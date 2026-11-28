@@ -359,9 +359,10 @@ cav_validate::case! {
         let spec = scene(world(planet(1.0e4, &layers), 0.25, 2, Vec::new()));
         let want = layers_read(&spec, 1.0e4, &layers);
         // Each interferometer. The gradiometer, a thousandth of either and their difference, is
-        // held to this relative to itself by `validation_a_planet_s_gradiometer_reads_as_its_layers`
-        // (TASK-S5-28, `docs/slices/S5.md` §7.18: two reads of the same 5.5e7 rad agree to some
-        // ulps of it, 1.3e-12 of their difference); here it is printed.
+        // held relative to the interferometers' phases by
+        // `validation_a_planet_s_gradiometer_reads_as_its_layers` (TASK-S5-30, `docs/slices/S5.md`
+        // §7.18: two reads of the same 5.5e7 rad agree to some ulps of it, 1.35e-12 of their
+        // difference); here it is printed relative to itself.
         let (mut error, mut own) = (0f64, 0f64);
         for (read, want) in reads(&spec).iter().zip(&want) {
             let got = read.audited.reading;
@@ -380,6 +381,45 @@ cav_validate::case! {
         let prism = against_prisms(&above, &[(2400.0, lo, hi)]);
         assert!(prism <= 1e-9, "{prism}");
         println!("B3: layers {error:.2e}; box above {prism:.2e}");
+        cav_validate::Measured::Error(error)
+    },
+}
+
+/// One shot's phase noise, radians (the coordinator's figure for AION-10, `docs/slices/S5.md`
+/// §7.18): what the gradiometer's absolute error is set beside.
+const SHOT_NOISE: f64 = 5e-5;
+
+cav_validate::case! {
+    test: validation_a_planet_s_gradiometer_reads_as_its_layers,
+    name: "world.planet_s_gradiometer_reads_as_its_layers",
+    subsystem: "world",
+    slice: "S5",
+    reference: ClosedForm,
+    against: "B3's gradiometer, restated after measuring (docs/slices/S5.md 7.18; as first written, 1e-12 of itself, it measured 1.35e-12, f64's floor for a difference of two 5.5e7 rad phases): a planet of 10 km in two layers, at the five towers, the gradiometer against its layers read as point masses at its centre, the worst difference relative to the smaller interferometer's phase. Control: the layers 1e-8 heavier differ by more than the tolerance",
+    unit: Relative,
+    tolerance: 1e-12,
+    measure: {
+        let layers = [(2000.0, 2700.0), (8000.0, 5500.0)];
+        let spec = scene(world(planet(1.0e4, &layers), 0.25, 2, Vec::new()));
+        let want = layers_read(&spec, 1.0e4, &layers);
+        let heavier: Vec<(f64, f64)> = layers.iter().map(|&(t, d)| (t, d * (1.0 + 1e-8))).collect();
+        let control = layers_read(&spec, 1.0e4, &heavier);
+        let (mut error, mut absolute, mut off) = (0f64, 0f64, f64::INFINITY);
+        for ((read, want), control) in reads(&spec).iter().zip(&want).zip(&control) {
+            let got = read.audited.reading;
+            let phase = want.lower.abs().min(want.upper.abs());
+            let difference = (gradiometer(got) - gradiometer(*want)).abs();
+            error = error.max(difference / phase);
+            absolute = absolute.max(difference);
+            off = off.min((gradiometer(*control) - gradiometer(*want)).abs() / phase);
+        }
+        // Control: a planet heavier by 1e-8 is seen at every tower.
+        assert!(off > 1e-12, "a planet 1e-8 heavier reads within {off:e} of an interferometer");
+        println!(
+            "B3: gradiometer {error:.2e} of an interferometer; {absolute:.2e} rad, {:.2e} of one shot's noise; \
+             control {off:.2e}",
+            absolute / SHOT_NOISE
+        );
         cav_validate::Measured::Error(error)
     },
 }

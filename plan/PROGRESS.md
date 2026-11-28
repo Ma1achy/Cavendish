@@ -49,7 +49,8 @@ pictures. Worth a second look: a plane's piece may reach below the slab (exact b
 the brief forbade it); a planet is one point mass of its layers; the sunk-box series is a slow case
 of its own.
 
-**For the owner: B3's gradiometer (TASK-S5-28, PR open, not merged; §7.18).** Written before
+**Answered 28 Nov 2026: B3's gradiometer, (a)** (below, "Questions for the owner").
+**For the owner: B3's gradiometer (TASK-S5-30, first filed as a second TASK-S5-28; §7.18).** Written before
 measuring: an empty planet's channels within 1e-12 relative of its layers read as point masses.
 Each interferometer is (9.4e-16); the gradiometer is 1.35e-12 of itself. It is a thousandth of
 either interferometer (5.5e4 against 5.5e7 rad), so the few ulps in which any two `f64` reads of
@@ -1059,9 +1060,14 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
-- **B3's gradiometer (TASK-S5-28, 28 Nov 2026):** an empty planet's gradiometer reads 1.35e-12 of
+- **B3's gradiometer (TASK-S5-30, 28 Nov 2026):** an empty planet's gradiometer reads 1.35e-12 of
   itself against its layers (criterion 1e-12); each interferometer 9.4e-16. Options (a), (b), (c)
   are in "S5 under way" above and `docs/slices/S5.md` §7.18.
+  **Answered 28 Nov 2026: (a)**, under the owner's delegation of accuracy-against-cost calls (the
+  coordinator's choice): the gradiometer is judged relative to each interferometer's phase,
+  1.35e-15 (≤ 1e-12; control, the layers 1e-8 heavier, 1.0e-11), and 7.5e-8 rad absolute,
+  1.5e-3 of one shot's noise; its absolute error is reported against one shot's noise. The compensated flight
+  sum is in `plan/IDEAS.md` for S23. The task's id was a second TASK-S5-28 (P8's): it is TASK-S5-30.
 - **L1 at 1e-6 (TASK-S5-27, 28 Nov 2026):** the criterion written first asked for 10× fewer
   leaves at each of 1e-2, 1e-4, 1e-6 rad on the town; measured 52×, 17.6× and **4.8×** (the read
   settles at all three; `docs/slices/S5.md` §7.9). It is a recorded measurement, no test fails.
