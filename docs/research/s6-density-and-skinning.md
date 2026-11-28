@@ -6,6 +6,22 @@ its source with an equation, section or page. Where I measured something, the sc
 are in [`s6-density-and-skinning/`](s6-density-and-skinning/) (standard library only, `python -I`).
 DOIs were checked against Crossref on 28 Nov 2026 unless the reading list says otherwise.
 
+> **Updated 28 Nov 2026 (fourth batch)** from two more primary sources, read whole: Holstein 2003
+> (*Geophysics* 68, 157–167) and Zhang & Jiang 2017 (*Geophys. J. Int.* 210, 1176–1190). What changes:
+> (i) **the far-field exponent depends on the edge functions, not only on the density order.**
+> Holstein's 4 and 5, which Ren et al. 2018 match, are for the *vertex* form. With the *line* form
+> (Strakhov's artanh with Pohánka's edge-length stabilisation) the linear-density kernel grows as
+> slopes 3 and 4, one order slower (Holstein p. 163, Fig. 1–2, Table 1). Cavendish's uniform kernel is
+> already line class, so the linear kernel should be built on its edge functions (§1.2, Decision).
+> (ii) **B3's reading is corrected**: the about-P split does carry the extra order. It multiplies the
+> uniform pieces' rounding by R/s (Holstein p. 164). With quadrature pieces, as in B3, that is harmless.
+> With closed-form pieces it is the whole extra order (§1.2). (iii) Zhang & Jiang print the García-Abdeslem
+> 2005 benchmark's prism and density law (§3, Eq. 54). They also measure f64 breakdown distances by
+> density order, 1630 / 340 / 110 body sizes for linear / quadratic / cubic (Table 2). So the
+> benchmark no longer needs the missing 2005 paper, and higher orders are confirmed near-only. The
+> recommendation's shape (moments far, closed forms near) is unchanged. The linear kernel's formulation
+> and the expected hand-over distance change.
+
 ## The answer in one paragraph
 
 **S6-07.** Read every density function the same way: as exact per-cell **moments** (mass, centre,
@@ -19,7 +35,8 @@ arbitrary closures) gets tensor Gauss–Legendre with the DLMF remainder bound, 
 kinks, and an a-posteriori check (n against n+2) that the bound holds. The closed forms for
 polynomial-density *polyhedra* (D'Urso 2014 for linear density with the full tensor; Ren et al. 2018 to
 cubic with the tensor; D'Urso & Trotta 2017 to cubic, `g_z` only) are near-field kernels and oracles.
-Their rounding error grows as `ε·(R/s)^κ` with κ ≈ 4.3–5.3 (Ren et al. 2018 Table 4), and Pohánka
+Their rounding error grows as `ε·(R/s)^κ` with κ ≈ 4.3–5.3 (Ren et al. 2018 Table 4; vertex class,
+and 3–4 with line-class edge functions, Holstein 2003 Fig. 2), and Pohánka
 (1998, p. 404) gives the same warning in words. So beyond a short distance the moments must take over,
 which is where the tree's opening rule already hands over. Noise and hashes are deterministic if they
 use only integer hashing and `+ − × floor`, evaluated once on the CPU in `f64` when the body is built.
@@ -55,6 +72,8 @@ exact per tetrahedron, and only the near field needs the polyhedral closed form.
 | [D'Urso & Trotta 2017](https://doi.org/10.1007/s10712-017-9411-9), *Surv. Geophys.* 38, 781–832 | trivariate polynomial `Σ c_ijk xⁱ yʲ zᵏ` up to cubic in each (Eq. 3–4); "easily extended" to higher degree (abstract, §6) | **vertical component `Δg_z` only** (Eq. 2; "the procedure … can be equally applied to all components", p. 785) | Gauss's theorem through rank-m tensors (Eq. 17–18), face integrals → 1-D → algebraic in vertex coordinates (§2.3–2.6); an arbitrary observation point by `r = s − p` and re-expanding the polynomial about `P` (Eq. 120–126, §3) | §5: the García-Abdeslem 2005 prism `[10,20]×[10,20]×[0,8]` km with the cubic depth law of Eq. (162). **Table 1 (p. 816) prints the analytical values to 15 digits**, at y = 10, 11, 12.5, 15 km and x = 0…30 km, z = 0, against Matlab adaptive quadrature, which fails (NaN) or keeps only three digits over the top face (p. 818). They also report that García-Abdeslem 2005's Fig. 3 was computed with wrong integration limits (p. 814–815). |
 | [Ren et al. 2018](https://doi.org/10.1007/s10712-018-9467-1), *Surv. Geophys.* 39, 901–935 (held; read 28 Nov for this note's question only) | polynomial up to cubic, horizontal and vertical | **gradient tensor** | volume → faces → edges with identities that lower the polynomial order (Introduction) | a depth-graded prism against García-Abdeslem 2005; an irregular polyhedron with linear density; a tetrahedron with horizontal and vertical cubic density. The trace (Laplace) is checked outside: relative trace error 2.74×10⁻¹³ % above the top face, 3.77×10⁻¹¹ % above a corner (§3, Table 2). **A measured far-field law** (§3.4, Eq. 25, Table 4), below. |
 | [García-Abdeslem 1992](https://doi.org/10.1190/1.1443261), *Geophysics* 57, 470–473 | any `ρ(z)` on a right rectangular prism | `g_z` | analytic in `x, y` (Eq. 3, 10), Gauss–Legendre in `z` (Eq. 11–13) | the constant-density prism against Banerjee & Das Gupta 1977: max difference below 10⁻⁶ mGal with n = 10 (p. 471). The singular end point is handled by Gauss nodes lying inside the interval (p. 471). |
+| [Holstein 2003](https://doi.org/10.1190/1.1543203), *Geophysics* 68, 157–167 (fourth batch, read whole) | linear, `Gρ = A + B·R` (Eq. 1) | potential, field **and gradient tensor** (Eq. 19–21); magnetics by Poisson's relation | split `V = V₁ + V₂` with `V₁ = (A + B·R_obs)V₀`, the uniform potential scaled by the density at the observation point (Eq. 3, 10–12), and `V₂ = ∫B·r/r dV` (Eq. 4) in closed form on the **same edge vectors `b_ij` as the uniform kernel** (Eq. 7–9, 13–15); vertex and line forms of `b_ij` in App. D (Eq. D-1, D-2–D-4) | Tables 2–3 (p. 161–162): potential on a 3×3×3 grid (step 0.001 body sizes) at one exterior and one interior point, central differences against the analytic field and tensor to the expected `h² = 10⁻⁶`, tensor symmetry, and the trace: 0 from the formulas outside (5.6×10⁻⁷ by differences), `−12.56637061 = −4π` at the centroid in units `Gρ̄ = 1` (−12.56637308 by differences). Fig. 3: the Laplacian on a traverse through the body is zero outside and linear inside. Fig. 1–2: rounding slopes measured at a simulated `ε = 10⁻⁷` against a reference computed at `10⁻¹⁰⁰` (App. C). The target is Holstein et al. 1999's polyhedron (App. C gives only its volume, centroid and density constants), so the tables cannot be reproduced without that paper. |
+| [Zhang & Jiang 2017](https://doi.org/10.1093/gji/ggx230), *Geophys. J. Int.* 210, 1176–1190 (fourth batch, read whole) | right rectangular prism; polynomial of any order in depth (§2.1), or a sum of polynomials in `x`, `y`, `z` (§2.2) | gravity vector (`U_x, U_y, U_z`) | analytic, from repeated integration by parts (§2, App. A); reduces to Li & Chouteau 1998 at order 0, Gallardo-Delgado 2003 at 2 and García-Abdeslem 2005 at 3 (p. 1181) | the García-Abdeslem 2005 prism, `[10, 20] × [10, 20] × [0, 8]` km, with its Green Canyon cubic law `Δρ(z) = −0.7477 + 2.03435×10⁻⁴ z − 2.6764×10⁻⁸ z² + 1.4247×10⁻¹² z³` g/cm³, `z` in metres, positive down (§3.1, Eq. 54). Results are figures and RMS differences against stacks of uniform sub-prisms (0.01–0.03 mGal at 560–3000 sub-prisms), with no printed table of values. **Error analysis (§3.3, Table 2)**: in f64 on the diagonal `X = Y = Z`, total loss of `U_z` at 1630, 340 and 110 body sizes for linear, quadratic and cubic fits (Eq. 57), and at 1480, 290, 105, 48, 27, 17 for orders 1–6 with unit coefficients. |
 
 [Martins et al. 2010](https://doi.org/10.1190/1.3380225), *Geophysics* 75, I21–I28, was supplied as
 `10.1190@1.2122413.pdf`. It is an inversion paper. It uses a rational ("parabolic") depth law
@@ -76,31 +95,83 @@ the batch. It is now on `papers-to-fetch.md`.
 - **Ren et al. 2018 §3.4:** the relative error grows as `ε = ε₁ λ^{−κ}`, where `λ⁻¹` is the
   dimensionless target distance (Eq. 25, after Holstein & Ketteridge 1996 and Holstein 2003). For
   linear density they measure **κ ≈ 4.31** for `T_xx, T_yy, T_zz, T_xy` and **≈ 5.28** for `T_xz,
-  T_yz`. This agrees with Holstein 2003's 4 and 5. Total loss of precision comes at 5×10³ to 7×10⁴
-  body sizes (Table 4; `paper-benchmarks.md` records the same numbers).
+  T_yz`. This agrees with Holstein 2003's 4 and 5 **for the vertex form** (below). Total loss of
+  precision comes at 5×10³ to 7×10⁴ body sizes (Table 4; `paper-benchmarks.md` records the same
+  numbers).
   At `f64`, 10⁻¹⁶·(R/s)^4.3 is 2×10⁻¹¹ at `R/s = 10`, 4×10⁻⁷ at 100 and 10⁻² at 1000. The uniform
   kernel in `cav_core::polyhedral` grows as `ε(R/s)²` by its rounding rules
   ([`exact-skin-and-partial-fill.md`](exact-skin-and-partial-fill.md) §1.1).
+- **Holstein 2003 (fourth batch, read whole): the exponent is set by the edge functions.** The
+  rounding error of the field formula is `O(εAδ^{min(λ,p)−1})` (Eq. 26). Here `λ = −1, 0` selects the
+  vertex or line form of the edge vector `b_ij`, `p = 0` means Pohánka's edge-length rewrite of the
+  algebraic differences (Eq. 23–24) is used, and `δ` is body size over distance. The relative error
+  is `εδ^{min(λ,p)−(3+φ)}` (Eq. 28), with `φ = 1` for the foreshortened components (`g_z`, `T_xz`,
+  `T_yz` on a horizontal track) and 0 for the rest (Eq. 40–44, p. 163). Measured at a simulated
+  `ε = 10⁻⁷`:
+  - the **vertex** form follows slopes **5** (foreshortened) and **4** (the rest) (Fig. 1; its
+    caption lists the pair in the other order, but the text on p. 163 and Eq. 28 agree with this);
+  - the **line** form (Strakhov's `2 artanh Λ_ij` for `b·ĥ`, App. D Eq. D-2, with Pohánka's rewrite)
+    follows slopes **4** and **3** (Fig. 2).
+
+  Pohánka's own algorithm stays vertex class, because his logarithm for `b·ĥ` is the vertex one
+  (p. 163). In each form the linear medium is exactly one order worse than the uniform one
+  (Conclusion, p. 164). So Ren et al.'s κ ≈ 4.3 and 5.3 mark their formulas as vertex class (their
+  App. B uses per-edge logarithms and arctangent differences; `paper-benchmarks/literature-notes.md`).
+  They are not a property of linear density as such. At `f64` a line-class linear kernel should
+  give `10⁻¹⁶(R/s)⁴ ≤ 10⁻⁹` out to `R/s ≈ 56`, and `(R/s)³` out to ≈ 215. For κ = 5.3 the same
+  arithmetic gives ≈ 21; the Decision below rounded that to 30. This is Holstein's analysis carried
+  to `f64` with unit prefactors, not a measurement.
+- **Holstein's cause of the extra order** (Conclusion, p. 164): "the individual terms exceed their
+  sum by a factor of the target distance to target size ratio". `V₁ = (A + B·R_obs)V₀` extrapolates
+  the density to the observation point, and `V₂` cancels it. So the split amplifies whatever relative
+  error the uniform pieces carry by about `R/s`.
+- **Zhang & Jiang 2017 (fourth batch, read whole)** measure the same trend by density order for
+  their prism formulas in `f64` (§3.3, Table 2). `U_z` is lost entirely at 1630, 340 and 110 body
+  sizes for linear, quadratic and cubic, and at 48, 27 and 17 for orders 4 to 6. They call this
+  "always enough for practical application" (p. 1188). At µrad it is not. A single power law through
+  their cubic point (κ ≈ 7.8 with ε = 1.1×10⁻¹⁶) reaches 10⁻⁹ near 8 body sizes. That is my
+  extrapolation, not their measurement.
 - **D'Urso & Trotta 2017 §3** re-expand the polynomial about the observation point (Eq. 124–126:
   `s s s = (r+p)(r+p)(r+p)`). Each monomial of degree k then brings terms of size `|p|^k` that cancel.
   This is the same mechanism as Pohánka's, and it gets worse with degree.
 - **What the about-P split itself costs (B3).** D'Urso 2014's Eq. (28) splits the field into the
   density at `P` times the uniform field, plus a correction. I measured that split alone, with
   quadrature in place of the closed form, so that only the split's own cancellation shows. It costs
-  `ε·|∇ρ|R/ρ̄`, which is 2×10⁻¹³ relative at `R/s = 10⁵` (B3). **The growth Ren et al. measure
-  therefore comes from the closed forms' face and edge terms, not from the density split.** A
-  frame-shift trick will not cure it.
+  `ε·|∇ρ|R/ρ̄`, which is 2×10⁻¹³ relative at `R/s = 10⁵` (B3). ~~The growth Ren et al. measure
+  therefore comes from the closed forms' face and edge terms, not from the density split.~~
+  **Corrected 28 Nov (fourth batch):** B3 shows that the split is harmless when its pieces are exact
+  to `ε`. Holstein 2003 (p. 164) shows that the split multiplies the pieces' own relative error by
+  about `R/s`. With closed-form pieces, whose relative error already grows as `(R/s)^{2…3}` (line)
+  or `(R/s)^{3…4}` (vertex), the split *is* the extra order. So the growth is the product of the two,
+  not the edge terms alone. Whether expanding the density about the body's centroid instead of `P`
+  removes that order is not shown by any source read: the second term, `B·∫(R − R̄)/r dV`, still has
+  to be evaluated in coordinates relative to `P`. Measure it before relying on it.
 
 **Decision.** Use a polynomial-density polyhedral closed form only in the near field, where the
 tree's opening rule already uses the exact kernel. The far field uses the exact moments (§2.1, §4),
 which have no such growth. With the κ ≈ 5.3 worst case, keeping the closed-form relative error below
-10⁻⁹ needs `R/s ≲ 30`. Measure the hand-over distance in the slice: run the near kernel against the
-moments, with a pass criterion written first. Do not take it from this estimate.
+10⁻⁹ needs `R/s ≲ 30`. With a line-class kernel (Holstein 2003, Fig. 2) the estimate is `R/s ≲ 56`
+for the foreshortened components and ≈ 215 for the rest (§1.2). Measure the hand-over distance in the
+slice: run the near kernel against the moments, with a pass criterion written first. Do not take it
+from this estimate. A suggested criterion, after Holstein's Fig. 1–2: on a horizontal diagonal track
+(his App. C: `(1/(√2δ), 1/(√2δ), 0)`, away from the body's symmetry axes), the fitted
+log-log slope of the relative error is ≤ 3.3 for `U`, `g_x`, `g_y`, `T_zz` and ≤ 4.3 for `g_z`,
+`T_xz`, `T_yz`, beyond the distance where rounding dominates. The control arm is the vertex-form
+`b·ĥ` (Eq. D-1), which must show slopes near 4 and 5.
 
 **Which closed form.** The gradiometer needs the tensor and the potential along the atoms' paths
-(plan §6 and `paper-flight-phase.md`), so `Δg_z`-only D'Urso & Trotta cannot be the kernel. Use
-**D'Urso 2014** for linear density (potential, vector and tensor, singularities handled: the tensor is
-singular only for a point on an edge's line, §7) and **Ren et al. 2018** for quadratic and cubic. Use
+(plan §6 and `paper-flight-phase.md`), so `Δg_z`-only D'Urso & Trotta cannot be the kernel.
+~~Use **D'Urso 2014** for linear density (potential, vector and tensor, singularities handled: the
+tensor is singular only for a point on an edge's line, §7) and **Ren et al. 2018** for quadratic and
+cubic.~~ **Changed 28 Nov (fourth batch):** for linear density use **Holstein 2003's formulation**
+(Eq. 19–21 with Eq. 13–18). It needs nothing but the uniform kernel's edge vectors `b_ij` plus two
+algebraic edge terms `d_ij`, `e_ij` (Eq. 17–18), and it is free of singularities except where the
+uniform tensor already has them (p. 159–160). Build it on `cav_core::polyhedral`'s line-class edge
+functions, which are the accurate artanh (`exact-skin-and-partial-fill.md` §1.1), and on Pohánka's
+edge-length form of the differences (Eq. 23–24). Holstein's analysis then puts it one order better
+than Ren et al.'s measured κ. Keep **D'Urso 2014** as an independent oracle for the same quantity: its
+singularity treatment and Eros checks are the best validated, but its rounding class was not analysed
+by anyone read. Use **Ren et al. 2018** for quadratic and cubic, if those are needed at all. Use
 **D'Urso & Trotta 2017 Table 1** as a 15-digit oracle for `g_z`. Linear density covers a graded layer
 and the polynomial density of a skinned tetrahedron (§4). Quadratic and cubic are rarer. A cheaper
 alternative for them in the near field is to split the tetrahedron and apply the linear form with
@@ -125,6 +196,16 @@ moment correction. Measure that against Ren et al. before writing a cubic kernel
    §6, Tables 1–2). Use it as the control arm against a sign or scaling error in the gradient term.
 5. **Exact moments of a polynomial body** in rationals (B4's method), against the voxel tree's summed
    cell moments.
+6. **Holstein 2003's self-consistency checks** (p. 161–163), for any linear kernel, with no reference
+   values needed. Central differences of `U` on a grid of step `h` must match the analytic field and
+   tensor to `O(h²)`. `T_xy` and `T_yx` follow different numerical paths and must agree. The trace
+   must be zero outside and `−4πGρ(P)` inside, varying linearly along a traverse (Fig. 3). His Tables
+   2–3 give 10-digit values, but only for Holstein et al. 1999's polyhedron, which is not held
+   (`papers-to-fetch.md`).
+7. **The García-Abdeslem 2005 benchmark without the 2005 paper.** Zhang & Jiang 2017 §3.1 print its
+   prism and density law (Eq. 54, g/cm³ with `z` in metres, positive down). D'Urso & Trotta print the
+   same law in kg/m³ with `z` in km (Eq. 162) and 15-digit `g_z` values (Table 1). Converting one law
+   into the other is the fixture's first check.
 
 ## 2. Quadrature for general density functions, with error bounds
 
@@ -601,10 +682,13 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
    and the n against n+2 check with bounded bisection otherwise. *Reason:* every case except the last
    is exact against a known answer (B1, B4, B6), the tree already reads moments, and the GPU never sees
    the density function.
-2. **Polynomial-density polyhedral closed forms only near.** Use D'Urso 2014 for linear density (it
-   has the tensor) and Ren et al. 2018 for higher degree, with D'Urso & Trotta 2017 Table 1 as an
-   oracle. *Reason:* their rounding grows as `(R/s)^{4.3…5.3}` (Ren et al. Table 4; Pohánka p. 404),
-   while moments do not.
+2. **Polynomial-density polyhedral closed forms only near.** For linear density use Holstein 2003's
+   formulation on Cavendish's line-class edge functions (changed 28 Nov, fourth batch; it has the
+   tensor). Keep D'Urso 2014 as its oracle, use Ren et al. 2018 for higher degree, and use D'Urso &
+   Trotta 2017 Table 1 as a `g_z` oracle. *Reason:* the vertex-class forms' rounding grows as
+   `(R/s)^{4.3…5.3}` (Ren et al. Table 4; Holstein Fig. 1; Pohánka p. 404) and the line-class one as
+   `(R/s)^{3…4}` (Holstein Fig. 2), while moments do not grow. Higher orders are worse again (Zhang &
+   Jiang Table 2).
 3. **Determinism by construction:** an integer hash, `+ − × floor` only, CPU `f64` at build time, and
    a golden digest test (B2) with a one-ulp control arm.
 4. **Oracles:** the graded sphere (point mass plus dipole, B5), D'Urso & Trotta Table 1, the
@@ -618,7 +702,14 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
 - D'Urso & Trotta's Table 1 columns are interleaved in the text extraction. Read the page image before
   turning it into a fixture.
 - D'Urso 2014's §6.1 comparison with Pohánka 1998, Holstein 2003 and Hamayun et al. 2009 is stated,
-  not tabulated. Holstein 2003 and García-Abdeslem 2005 (the shared benchmark) were not supplied.
+  not tabulated. García-Abdeslem 2005 was not supplied; its prism and law are now in hand from Zhang
+  & Jiang (§1.3 item 7). Holstein 2003 was read in the fourth batch, from a text extraction, with its
+  equations reconstructed from the garbled layout. **Check Eq. 19–21 against the page images before
+  porting them.**
+- Holstein's slopes were measured at a simulated single precision (`ε = 10⁻⁷`, Maple). That they hold
+  unchanged in `f64` is the analysis (Eq. 26–28), not a measurement. The `R/s ≈ 56` and 215 estimates
+  assume unit prefactors.
+- D'Urso 2014's rounding class (vertex or line) is not analysed in any source read.
 - The simplex-noise form in §2.3 is from general knowledge; the source papers were not supplied.
 - "Rust does not contract floating-point expressions" is stated without a primary source; B2's golden
   test is what settles it.
@@ -635,8 +726,11 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
   build time with the dropped power reported?
 - Does a density function ride with the material through skinning? This note assumes yes, as a rest
   density `ρ₀(X)` per element, so §4 makes it exact.
-- García-Abdeslem 2005 and Holstein 2003: fetch them, to have the benchmark's own table and the κ
-  source.
+- ~~García-Abdeslem 2005 and Holstein 2003: fetch them.~~ Holstein 2003 read (fourth batch).
+  García-Abdeslem 2005 is now optional (§1.3 item 7). Holstein et al. 1999 would make Holstein 2003's
+  tables a 10-digit linear-density oracle.
+- Does expanding the density about the centroid, rather than the observation point, remove the
+  linear kernel's extra order (§1.2)? Settle it with a measurement before relying on it.
 
 ## Reading list (density half)
 
@@ -648,6 +742,8 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
 | García-Abdeslem, J. 1992, *Gravitational attraction of a rectangular prism with depth-dependent density*, Geophysics 57, 470–473 | whole | [10.1190/1.1443261](https://doi.org/10.1190/1.1443261) |
 | Martins, C. M., Barbosa, V. C. F. & Silva, J. B. C. 2010, *Simultaneous 3D depth-to-basement and density-contrast estimates using gravity data and depth control at few points*, Geophysics 75, I21–I28 | methodology | [10.1190/1.3380225](https://doi.org/10.1190/1.3380225) |
 | Ren, Z. et al. 2018, *Gravity gradient tensor of arbitrary 3D polyhedral bodies with up to third-order polynomial horizontal and vertical mass contrasts*, Surv. Geophys. 39, 901–935 | introduction, validation, §3.4 | [10.1007/s10712-018-9467-1](https://doi.org/10.1007/s10712-018-9467-1) |
+| Holstein, H. 2003, *Gravimagnetic anomaly formulas for polyhedra of spatially linear media*, Geophysics 68(1), 157–167 (online 10 Sep 2002; the fourth batch's file was named `holstein2002.pdf`) | whole (fourth batch) | [10.1190/1.1543203](https://doi.org/10.1190/1.1543203) |
+| Zhang, J. & Jiang, L. 2017, *Analytical expressions for the gravitational vector field of a 3-D rectangular prism with density varying as an arbitrary-order polynomial function*, Geophys. J. Int. 210(2), 1176–1190 | whole (fourth batch) | [10.1093/gji/ggx230](https://doi.org/10.1093/gji/ggx230) |
 | Perlin, K. 2002, *Improving noise*, ACM Trans. Graph. 21(3), 681–682 | whole | [10.1145/566654.566636](https://doi.org/10.1145/566654.566636) |
 | NIST DLMF §3.5(v), Gauss quadrature, Eq. 3.5.19–3.5.21 | the section | https://dlmf.nist.gov/3.5#v |
 | Mirtich, B. 1996, *Fast and accurate computation of polyhedral mass properties*, J. Graphics Tools 1(2), 31–50 | cited for the method only, not re-read | [10.1080/10867651.1996.10487458](https://doi.org/10.1080/10867651.1996.10487458) |

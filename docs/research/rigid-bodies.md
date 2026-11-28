@@ -263,7 +263,20 @@ native-versus-wasm trajectory hash settles it).
   the exact form joins the S7 tests as the asymmetric-top oracle, used only for δ ≥ 1e-6 (where B10 puts it
   within 5e-11 rad of a converged splitting). The Celledoni & Säfström 2006 integrator, which "uses the exact
   solution of the Euler equations but uses an approximate expression for the attitude matrix" (p. 161, their
-  Ref. [12]), is still unread.
+  Ref. [12]), **was read on 28 Nov in the fourth batch, as its NTNU preprint** (Numerics No. 8/2005, 19 pp.;
+  the *J. Phys. A* version was not supplied). It is a Strang splitting, torque half-kick, free rotation,
+  torque half-kick (§2, Eq. (10)–(11)). In the free part the body angular momentum is advanced exactly
+  in `cn`, `sn`, `dn` (Eq. (13)–(14)), with the amplitude from the arithmetic–geometric mean to machine
+  epsilon (Eq. (15)–(18)). The **attitude is not exact**: it comes from one symmetric Magnus step
+  `Q = exp(skew(h T⁻¹π(t + h/2)))` by the Rodrigues formula, second order (Eq. (9)), or fourth order
+  ("SEJ4", §4.3). On the free top (I = 5, 4, 3, ω₀ = (1, 0, 2), reference `ode45` at 1e-14) the
+  angular-momentum error is ~1e-14 for any step and the energy error ~1e-16 over [0, 400] (§4.1,
+  Fig. 1–2). Attitude errors are not reported separately. The near-separatrix case gets one sentence:
+  the amplitude "can be found explicitly for the special cases k² = 1 or k² = 0" (end of §3). There
+  is no accuracy study as `k → 1`. **Effect: none.** Cavendish's flights are torque-free and the
+  attitude is the signal. A method whose attitude is a second- or fourth-order Magnus step is no more
+  accurate there than the Yoshida splitting already chosen, and it does not address B10's separatrix
+  loss.
   **v2 already has it**: `crates/source/src/integrator.rs` at tag `v2-prototype` ("McLachlan/Reich free-rigid-body
   Strang splitting … order 1,2,3,2,1"), which I read. **B2** (inertia 1, 2, 3; spin about the unstable intermediate
   axis; 20 s; reference RK4 at 1/8192 s):
@@ -862,7 +875,9 @@ the integer moments can run in parallel to (ii) as they are independent.
    Not settled: whether a reformulation (e.g. evaluating `L² − 2EI₁` and the theta arguments with compensated
    sums, or switching to the separatrix limit, where the functions become `tanh` and `sech`) recovers accuracy
    near δ = 0. That matters only if the oracle has to cover a body set spinning about its middle axis, which a
-   test can simply avoid. Celledoni & Säfström 2006 remains unread and is no longer needed for this item.
+   test can simply avoid. Celledoni & Säfström 2006 was read in the fourth batch (preprint, §1.1). It
+   has no separatrix treatment beyond noting the closed form at `k² = 1` (end of §3), so this item stays
+   as it is.
 7b. **Tonge's supplement: read 28 Nov (third batch)**, Tonge, Benevolenski, Voroshilov, "Proofs for 'Mass
    Splitting for Jitter-Free Parallel Rigid Body Simulation'" (2 pp., NVIDIA; no DOI of its own, it supplements
    [10.1145/2185520.2185601](https://doi.org/10.1145/2185520.2185601)). It holds four results, all for the
@@ -942,6 +957,6 @@ the integer moments can run in parallel to (ii) as they are independent.
 
 **Still unread, with what each would settle:**
 
-- Celledoni, Säfström 2006, *Efficient time-symmetric simulation of torqued rigid bodies using Jacobi elliptic functions*, J. Phys. A: Math. Gen. 39, 5463–5478, https://doi.org/10.1088/0305-4470/39/19/S08 (title and pages from Ref. [12] of the JCP paper; DOI Crossref-confirmed 28 Nov 2026). Still missing, and now optional: §9 7a is closed without it; it would show a torqued integrator built on the exact Euler solution with an approximate attitude (JCP paper p. 161).
-- Fassò 2003, *Comparison of splitting algorithms for the rigid body*, J. Comput. Phys. 189 (HLW's pointer; no DOI checked): which splitting of the kinetic energy is best.
+- ~~Celledoni, Säfström 2006~~: read 28 Nov 2026 (fourth batch) as the NTNU preprint, *Efficient time-symmetric simulation of torqued rigid bodies using Jacobi elliptic functions*, Preprint Numerics No. 8/2005: whole (§1–5, Figs. 1–8 by caption). Published as J. Phys. A: Math. Gen. 39, 5463–5478 (2006), https://doi.org/10.1088/0305-4470/39/19/S08 (Crossref-confirmed 28 Nov 2026), not seen; the published text may differ.
+- Fassò 2003, *Comparison of splitting algorithms for the rigid body*, J. Comput. Phys. 189, 527–538, https://doi.org/10.1016/S0021-9991(03)00232-8 (Crossref-confirmed 28 Nov 2026; also Ref. [5] of Celledoni & Säfström): which splitting of the kinetic energy is best. Optional.
 - McNeely, Puterbaugh, Troy 2006 is the follow-up and was read; Harada 2007 (GPU Gems 3 ch. 29, no DOI) only through a fetch summary: https://developer.nvidia.com/gpugems/gpugems3/part-v-physics-simulation/chapter-29-real-time-rigid-body-simulation-gpus

@@ -37,6 +37,14 @@
 > §3.2) and LSBB's site numbers (§5.1), but no environmental error budget; the MIGA line in §7 item 9 is
 > closed as "read, not what was wanted" (§2.4). No recommendation changes.
 
+> **Updated 28 Nov 2026 (fourth batch).** Neumeyer, Schmidt & Stoeber, *Improved determination of the
+> atmospheric attraction with 3D air density data and its reduction on ground gravity measurements*, in
+> *Dynamic Planet*, IAG Symposia 130, 541–548 (Springer, © 2007; earlier notes said 2006), read whole
+> from the scanned volume. It is the conference version of Neumeyer et al. 2004 with two additions
+> (§2.1): the SPI part isolated directly, by selecting epochs at one surface pressure, and a cumulative
+> integration radius of 1.5°. It confirms row 13a's ~2 µGal amplitude and **still does not state the
+> SPI field's horizontal scale**, so row 13a stays a factor-10 range. No recommendation changes.
+
 > **Changed after reading the primary sources (25 Nov 2026).** The owner fetched the sixteen papers this note
 > could not read, and ZAIGA was read from arXiv. Every [snippet], second-hand or from-memory claim below
 > has been checked against them and now cites page, section, table or equation. What moved:
@@ -269,6 +277,29 @@ time-varying signals.
   (surface pressure only) will miss. It is an upper bound for a given amplitude (the measured δg includes a
   uniform part that has no gradient), and ≪ 1 rad in any case, so it is a drift a twin needs, not a search
   limit. A 3-D density field (ECMWF-like, 0.5°, 6 h) driving the far-field air source would carry it.
+  **Neumeyer, Schmidt & Stoeber (IAG Symposia 130, 541–548; read 28 Nov, fourth batch)**
+  [doi:10.1007/978-3-540-49350-1_79](https://doi.org/10.1007/978-3-540-49350-1_79) repeat the 2004
+  method, with ECMWF fields at 0.5°, 60 levels and 6 h, and a point-mass sum (Eq. (1)) or the
+  spherical-segment potential (Eq. (2)). The two "deliver the same results within small error bars of
+  about ±0.1 %" (§4.1). They add four things:
+  - **The local zone flips sign.** The air column within 0.1° of the gravimeter has a strong seasonal
+    attraction, smaller in summer. The ring at 0.1–0.2° has the opposite sign, and the effect fades
+    by the 0.4–0.5° ring (§4.1, Fig. 2–3). Air rising above the sensor lowers `g_z`; air rising beside
+    it raises `g_z`. That is the attraction kernel's geometry, not the SPI field's scale.
+  - **1.5° of 3-D data is enough** for the cumulative attraction (§4.1, Fig. 4). This is tighter than
+    Abe et al.'s 5°, and the difference is in the sub-µGal tail Abe report beyond 1.5°.
+  - **The SPI part, isolated directly**: at Metsähovi, epochs at one surface pressure (1001 ± 0.25 hPa)
+    still spread by ~2.5 µGal, seasonally and at shorter periods (§4.2, Fig. 6). The 3-D attraction
+    minus a single-admittance attraction gives ~2 µGal in total (Fig. 7). The admittance is printed as
+    "−4.3 µgal/hPa" (p. 545). That is almost certainly −0.43 µGal/hPa, the 2004 paper's value, with a
+    lost decimal point.
+  - **Uses** (§5): with the 3-D reduction the SG's polar motion fits IERS better (Fig. 8), and the SG
+    agrees better with GRACE and the WGHM hydrology model, by about ±1 µGal between winter and summer
+    (Fig. 9). It also changes the annual tide's amplitude factor (Table 1) and FG5 absolute values at
+    Pecný (§5.4).
+
+  All of it is again at 6 h sampling or longer. **Effect on row 13a: none.** The amplitude is
+  confirmed, and the horizontal scale is still not given.
 - **Infrasound.** With δρ/ρ₀ = δp/(γp₀) and a wave fully reflected at the ground, the gravity perturbation is
   [Harms Eq. (143), (171)](https://arxiv.org/abs/1507.05850) **[read]**; for a detector at depth h,
   [Junca et al. 2019 Eq. (23)–(25)](https://arxiv.org/abs/1902.05337) **[read]** give
@@ -713,7 +744,8 @@ sees what each costs.
    illustrative. (Creutzfeldt's near-field shares are now read in both papers.)
 5. **Admittance**: now read in Merriam and Van Camp, and (28 Nov) Boy, Gegout & Hinderer 2002 and Boy & Chao
    2005 (§2.1): both are for periods ≥ 12 h and change nothing here. (28 Nov, third batch) Neumeyer et al.
-   2004 and Abe et al. read whole: they add row 13a. **Not verified:** the SPI field's horizontal scale,
+   2004 and Abe et al. read whole: they add row 13a. (Fourth batch) Neumeyer, Schmidt & Stoeber
+   (IAG Symposia 130) read whole: amplitude confirmed, scale still unstated (§2.1). **Not verified:** the SPI field's horizontal scale,
    which sets row 13a within a factor of 10 (100–1000 km swept); the amplitudes are read from the papers'
    text and figure captions, not digitised from the plots. Resolve with a 3-D reanalysis field (ECMWF or
    ERA5) at the site: compute Γ_zz directly from the density cells and compare with row 13's surface-pressure
@@ -809,15 +841,17 @@ sees what each costs.
   - Neumeyer, Hagedoorn, Leitloff, Schmidt, *Gravity reduction with three-dimensional atmospheric pressure data for precise ground gravity measurements*, J. Geodyn. 38, 437–450 (2004), [doi:10.1016/j.jog.2004.07.006](https://doi.org/10.1016/j.jog.2004.07.006) (Crossref-checked) — whole paper.
   - Abe, Kroner, Neumeyer, Chen, *Assessment of atmospheric reductions for terrestrial gravity observations*, Bulletin d'Information des Marées Terrestres, pp. 11825–11845 (volume 146 by the file name; year not printed, after 2009 by its references; no DOI found in Crossref) — whole paper.
   - Canuel et al. (MIGA), *Exploring gravity with the MIGA large scale atom interferometer*, Sci. Rep. 8, 14064 (2018), [doi:10.1038/s41598-018-32165-z](https://doi.org/10.1038/s41598-018-32165-z) (Crossref-checked), read as [arXiv:1703.02490v3](https://arxiv.org/abs/1703.02490) — whole paper (appendices A–B skimmed).
+- Read from an owner-supplied PDF on 28 Nov 2026, fourth batch (not committed):
+  - Neumeyer, Schmidt, Stoeber, *Improved determination of the atmospheric attraction with 3D air density data and its reduction on ground gravity measurements*, in P. Tregoning and C. Rizos (eds), *Dynamic Planet*, IAG Symposia 130, Springer, © 2007, pp. 541–548, [doi:10.1007/978-3-540-49350-1_79](https://doi.org/10.1007/978-3-540-49350-1_79) (Crossref-checked: title, three authors, pages) — whole chapter, from a scan with an OCR layer; figures read from page images.
 - This repository: `crates/cav-core/src/forward.rs`; `plan/REBUILD.md` §9, §9.3; `plan/PROGRESS.md` (For George, rulings);
   `docs/research/s13-heat.md` §5–6, `s14-wider-world.md`, `s15-instruments-anywhere.md`.
 
 ## Papers still unread
 
 Every paper in the earlier "could not read" list has now been read (above). Still unread, and worth
-fetching if a slice leans on them: the rest of ELGAR's companion paper (§7.1, §7.3–7.5); Neumeyer, Schmidt &
-Stoeber 2006 (IAG Symposia 130, 541–548, the improved 3-D attraction both atmospheric papers build on; not
-supplied, no DOI checked). MIGA's paper (Canuel et al. 2018) was read on 28 Nov (third batch) and is not a
+fetching if a slice leans on them: the rest of ELGAR's companion paper (§7.1, §7.3–7.5; the PDF is in the
+owner's library, so this is reading, not fetching). Neumeyer, Schmidt & Stoeber (IAG Symposia 130) was read
+on 28 Nov (fourth batch). MIGA's paper (Canuel et al. 2018) was read on 28 Nov (third batch) and is not a
 systematics budget (§7 item 9). Saulson 1984 was read on 27 Nov; the ELGAR companion (§6, §7.2), Fiorucci et al. and both
 Boy papers on 28 Nov (above). Safronova et al. 2013 and Porsev & Derevianko 2006 (Sr polarizabilities, rows 8 and 8a) were
 read in the third pass.

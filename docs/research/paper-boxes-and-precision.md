@@ -420,6 +420,27 @@ body.
     argument reduction, "work ... underway". A 512² Mandelbrot ran at 5–8 frames/s against 20–25 in
     f32 (GeForce 6800 GTX), 95 against 15 operations in the inner loop. It gives **no error bounds**:
     "much work remains to determine error-bounds on doublefloat operations".
+  - **Hida, Li & Bailey** (read 28 Nov 2026, fourth batch, as the 20-page preprint dated 30 Oct 2000,
+    from page images; published in Proc. ARITH-15, 2001, 155–162,
+    [doi:10.1109/ARITH.2001.930115](https://doi.org/10.1109/ARITH.2001.930115)). This is probably the
+    "Hida [2000]" Thall cites, given the date, but Thall prints no title, so that is an inference. It is
+    a **quad-double** paper. It contains **no double-double addition**: it defers double-double to Bailey
+    and Briggs (§1, p. 2). So it cannot settle whether Thall's addition is Joldes et al.'s Alg. 5 or 6.
+    What it does give, and what bears on the shaders:
+    - the building blocks: Quick-Two-Sum (needs |a| ≥ |b|), Two-Sum (6 operations, branch-free),
+      Dekker's Split with 2²⁷+1, and Two-Prod with and without an FMA (Alg. 3–7, pp. 3–4). For f32 the
+      split constant becomes 2¹²+1.
+    - an FMA caution that applies to WGSL as well (Alg. 7, p. 4): "some compilers emit FMA instructions
+      for a × b + c but not for a × b − c; in this case, some sign adjustments must be made."
+    - the same two-tier addition that Joldes et al. formalise for double-words (pp. 7–10). The fast
+      quad-double sum meets only the "Cray-style" bound `fl(a+b) = (1+δ₁)a + (1+δ₂)b`, which can lose
+      everything under cancellation. The accurate Shewchuk–Boldo sum meets `(1+δ)(a+b)` with
+      |δ| ≤ 2ε_qd and is 2–3.5 times slower (p. 9).
+    - an honest gap: "Necessary conditions for this renormalization algorithm to work correctly are,
+      unfortunately, not known" (p. 6).
+
+    **Effect: none on the decision.** The shaders should use Joldes et al.'s accurate addition (Alg. 6)
+    whatever Thall meant, because positions and offsets of opposite sign are the normal case here.
 
   So the float-float closed form needs its own log1p and atan2 with a measured or proven error; the
   basic operations cost about 6–20 f32 operations each and are bounded at ~10⁻¹⁴ relative.
@@ -453,9 +474,10 @@ WGSL (no log1p, atan2 permitted 4096 ULP).
 
 - **Sources.** Read first-hand by 28 Nov 2026: the AACB preprint, Darnell 2011 (the magazine issue),
   Dielissen & Kaldewaij 1991, Joldes et al. 2017 and Thall 2006 (a one-page poster abstract, so there
-  is no fuller Thall text to fetch). Still second-hand: Hida, Li & Bailey's QD algorithms (cited by
-  Thall and Joldes et al.), and which double-word addition (Joldes et al.'s Alg. 5 or 6) Thall's
-  "as in Hida" means.
+  is no fuller Thall text to fetch). Hida, Li & Bailey's preprint was read in the fourth batch (above).
+  It has no double-double addition, so which addition Thall's "as in Hida" means (Joldes et al.'s
+  Alg. 5 or 6) stays unknown, and no paper will settle it. It does not matter for Cavendish (Alg. 6
+  either way).
 - **The cost model.** Costs are a model (measured kernel times × counts), with no tree walk, cache
   or GPU. The box's 690 ns is a CPU f64 timing of an unoptimised kernel. One atan2 per face (6 per
   box) did not halve it, so transcendentals are not the whole cost; a tuned kernel may be 2–3 times

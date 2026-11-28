@@ -100,7 +100,19 @@ as Carlton & McCabe use them (T = 0.73 s, v_l = 3.86 m/s, Δr = 5 m, n = 1000, �
 **This is the right phase at first order in the source.** It is the action of the perturbing
 potential along the unperturbed arms, the perturbative result Hogan, Johnson & Kasevich use for
 gravity inhomogeneities ([arXiv:0806.3261](https://arxiv.org/abs/0806.3261) §5.2.1, eqs. 61–62, read).
-They credit it to Storey & Cohen-Tannoudji (1994; not read, in `papers-to-fetch.md`). Carlton &
+They credit it to Storey & Cohen-Tannoudji (1994), **read 28 Nov 2026 (fourth batch)**:
+[*J. Phys. II France* 4, 1999–2027](https://doi.org/10.1051/jp2:1994103), §1.3.4–1.3.5 and §2.3.
+For a Lagrangian `L₀ + εL₁`, "to first order in ε, the phase shift introduced into the final
+wavefunction by the perturbation is determined simply by the integral of the perturbation along the
+unperturbed path" (Eq. (51), p. 2010). The reason is that the perturbed and unperturbed classical
+paths share end points and their actions differ only at `O(ε²)` (Eq. (48)–(49)). Between the two
+arms it is the integral round the closed unperturbed path (Eq. (53), p. 2011), with the laser phases
+taken at the unperturbed vertices. Their check (§2.3, Eq. (85)–(91), pp. 2016–2017) treats uniform
+gravity as the perturbation and recovers the exact `kgT²`. Their conditions: a plane-wave
+(momentum-eigenstate) initial state, end points in the same Fresnel zone (Eq. (42), p. 2009), and,
+for potentials beyond quadratic, higher-order terms "sufficiently small" (end of §1.3.2, p. 2007).
+This supports reading Cavendish's integral as the whole first-order phase in the source, and the
+list below, which puts the laser-phase and separation terms at second order. Carlton &
 McCabe use exactly this integral for moving masses at the AION site, with V(z, t) of a moving point
 mass (their eqs. 11–12; read). They estimate the non-classical correction at ~10⁻¹⁶ g (§III, read),
 which is negligible here.
@@ -148,7 +160,8 @@ For instantaneous kicks and no floor, Δz is the triangle v_kick·(T − |t − 
 
 This is Cheinet et al.'s eq. 9, |G(ω)| = (4/ω) sin²(ωT/2), turned into an acceleration response by
 H_a = k_eff |ωG|/ω² (their eqs. 6, 9 and 20; [arXiv:physics/0510197](https://arxiv.org/abs/physics/0510197),
-read; published as [doi:10.1109/TIM.2007.915148](https://doi.org/10.1109/TIM.2007.915148), not read).
+read; published as [doi:10.1109/TIM.2007.915148](https://doi.org/10.1109/TIM.2007.915148), not read;
+the preprint is now in the owner's library, fourth batch).
 Results ([`transfer.py`](paper-flight-phase/transfer.py), [`transfer.json`](paper-flight-phase/transfer.json),
 figure [`transfer.pdf`](paper-flight-phase/transfer.pdf)):
 
@@ -451,9 +464,11 @@ launch-point read fails.
 
 - **AION-10's real pulse sequence and durations.** The finite-pulse low-pass (Cheinet eq. 8) is not
   modelled; at 1–50 ms trains it changes every signal by 0.14–7 % (`gradiometer-environment.md`).
-- **Storey & Cohen-Tannoudji 1994 and the published Cheinet** were not read (cited through Hogan et
-  al. and the arXiv preprint). Dimopoulos et al. 2008 (Hogan's ref. [34] on short-wavelength
-  suppression) was not read. All are in `papers-to-fetch.md`.
+- **The published Cheinet** was not read (the arXiv preprint was). Storey & Cohen-Tannoudji 1994 was
+  read on 28 Nov (fourth batch, §1). Its equations come from a scan whose text layer garbles them, so
+  the equation numbers and pages are checked but the symbols were read from the surrounding words.
+  Dimopoulos et al. 2008 (Hogan's ref. [34] on short-wavelength suppression) was not read, though the
+  owner's library holds it. The published Cheinet is in `papers-to-fetch.md`.
 - **The (d) world-frame line** was not computed with the flight read (only (c)'s quadrupole part):
   the quoted ~5×10⁻¹¹ rad is a scaling.
 - **The bunny** was read at 0.2 s spacing over ±5 s (the others at 0.1 s over ±6 s), for cost.
