@@ -1026,6 +1026,9 @@
 - id: TASK-S25-16
   milestone: S25
   title: "L1 at 1e-6 rad, carried from S5 (the owner's ruling of 28 Nov 2026, docs/slices/S5.md 7.9): town's tower 1 reads 688,799 leaves one by one, 4.8x fewer than the opened chunks' 3,284,512, missing L1's 10x; the read-speed tasks (06, 07, 09) take it on: at least 10x fewer at 1e-6, settled, W2 and W3 unchanged"
+- id: TASK-S25-17
+  milestone: S25
+  title: "No gaps while moving: the owner sees holes between LODs, voxels and chunks while flying (28 Nov 2026). Cracks at LOD boundaries (T-junctions between levels), chunks missing while they stream, and far-brick and near-mesh seams are closed - skirts or Transvoxel-style transition cells (Lengyel 2010) at level changes, CDLOD-style morphing (Strugar 2010), the stand-in kept until its replacement is drawn, S5-21's dither checked under motion; exit: a scripted flythrough of town and a world scene at several speeds, native and web, has zero background-coloured pixels inside the terrain's silhouette in every frame (a depth-hole detector), with a control arm that removes the fix and finds holes"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
