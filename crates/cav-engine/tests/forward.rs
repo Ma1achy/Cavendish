@@ -577,6 +577,24 @@ fn an_unsettled_reading_says_so() {
         cav_engine::world_text(&stopped),
         "world not settled: ledger 3e-3 rad, 2e-3 over τ (500 nodes)"
     );
+    // The status bar's badge (S5's review, I5): short enough to be whole (the bar cuts a part at 32
+    // characters), the node count kept; the full text is the tooltip's.
+    assert_eq!(cav_engine::world_badge(&settled), "world ≤ 3e-4 rad · 500 nodes");
+    assert_eq!(cav_engine::world_badge(&stopped), "world not settled: 2e-3 over τ");
+    let town = read::WorldLedger {
+        tolerance: 1e-2,
+        towers: vec![read::TowerLedger { accepted: 38_000, opened: 0, blocks: 229, ..tower(2e-3, true) }],
+    };
+    assert_eq!(cav_engine::world_badge(&town), "world ≤ 2e-3 rad · 38,229 nodes");
+    let huge = read::WorldLedger {
+        tolerance: 1e-2,
+        towers: vec![read::TowerLedger { accepted: 1_234_567, ..tower(2e-3, true) }],
+    };
+    for badge in [&settled, &stopped, &town, &huge].map(cav_engine::world_badge) {
+        assert!(badge.chars().count() <= 32, "{badge}");
+    }
+    // Control: the full text is longer than the bar's room, which is why the badge is short.
+    assert!(cav_engine::world_text(&town).chars().count() > 32);
     // A point mass on a tower's axis does not settle. The reading that comes back is the one
     // asked for (`refined`), and its heading must not pass the estimate off as a bound.
     let mut engine = loaded(dev::point());

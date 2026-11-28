@@ -14,7 +14,15 @@
 //!   and the Python under `python/`);
 //! - a snake-case word with two or more underscores (a test's name), or an upper-case constant
 //!   with an underscore: a word of the source;
-//! - `subsystem.case_name`: a validation case's name, quoted in the source.
+//! - `subsystem.case_name`: a validation case's name, quoted in the source;
+//! - `name!`: a macro, `macro_rules! name` in the source;
+//! - `Type { a, b, c }`: a struct literal, which must name every field of `struct Type` and no
+//!   other (with `..` in it, the fields it names must be the struct's), so that a field added
+//!   to the struct fails the recipe that builds one by hand (S5's review, I6).
+//!
+//! And a recipe that has a kind of thing implement a trait names every method of the trait
+//! ([`IMPLEMENTED`]): a method added, or a recipe that describes methods the trait does not have
+//! and leaves out the ones it does, fails.
 //!
 //! A recipe may mark a made-up example with `my` or `your` in it (`validation_my_case`,
 //! `YourKind`): those are not checked.
@@ -41,6 +49,19 @@ fn named(text: &str) -> Vec<(Kind, String)> {
             let lower = token.to_lowercase();
             if lower.contains("my") || lower.contains("your") || token.contains('<') || token.contains('…')
             {
+                continue;
+            }
+            // Struct literals anywhere in it, as a whole or inside a call.
+            let literals = struct_literals(token);
+            if !literals.is_empty() {
+                out.extend(literals.into_iter().map(|l| (Kind::Literal, l)));
+                continue;
+            }
+            if let Some(name) = token.strip_suffix('!')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                out.push((Kind::Macro, name.to_owned()));
                 continue;
             }
             let word =
@@ -93,6 +114,127 @@ enum Kind {
     Word,
     Member,
     Case,
+    Macro,
+    Literal,
+}
+
+/// The recipes that have a kind of thing implement a trait, and the traits: every method of
+/// each must be named in the recipe, bare or as `Trait::method`.
+pub const IMPLEMENTED: &[(&str, &[&str])] = &[("a-shape.md", &["Shape", "Clip", "CellClip", "Stateless"])];
+
+/// Every `Type { a, b, .. }` in a backticked token, alone or inside a call, as `"Type a b .."`: a
+/// capitalised name, then braces holding field names (and `..`) separated by commas.
+fn struct_literals(token: &str) -> Vec<String> {
+    let word = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut out = Vec::new();
+    for (at, _) in token.match_indices(" { ") {
+        let before = &token[..at];
+        let name =
+            &before[before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |i| i + 1)..];
+        let Some(end) = token[at + 3..].find(" }") else { continue };
+        let fields: Vec<&str> = token[at + 3..at + 3 + end].split(',').map(str::trim).collect();
+        let fields_ok =
+            fields.iter().all(|f| *f == ".." || (word(f) && f.starts_with(|c: char| c.is_ascii_lowercase())));
+        // An enum's variant (`Kind::Mesh { hash }`) is not a struct's literal.
+        let variant = before[..before.len() - name.len()].ends_with("::");
+        if word(name) && name.starts_with(|c: char| c.is_ascii_uppercase()) && fields_ok && !variant {
+            out.push(format!("{name} {}", fields.join(" ")));
+        }
+    }
+    out
+}
+
+/// The block (between its braces) of the first `kind name` declared in `source` (`struct`,
+/// `trait`), or `None`.
+fn block_of<'a>(source: &'a str, kind: &str, name: &str) -> Option<&'a str> {
+    let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+    let header = format!("{kind} {name}");
+    for (at, _) in source.match_indices(&header) {
+        if !(edge(source[..at].chars().next_back()) && edge(source[at + header.len()..].chars().next())) {
+            continue;
+        }
+        let Some(open) = source[at..].find(['{', ';', '(']).map(|o| at + o) else { continue };
+        if source.as_bytes()[open] != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[open + 1..open + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The items at the top level of a block: the text with every nested `{ … }` taken out.
+fn top_level(block: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for c in block.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The named fields of `struct name` in `source`, or `None` when there is no such struct.
+fn fields_of(source: &str, name: &str) -> Option<Vec<String>> {
+    let block = top_level(block_of(source, "struct", name)?);
+    let fields = block
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && !l.starts_with('#'))
+        .filter_map(|l| {
+            let l = l.strip_prefix("pub(crate) ").or_else(|| l.strip_prefix("pub ")).unwrap_or(l);
+            let (field, _) = l.split_once(':')?;
+            field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_').then(|| field.to_owned())
+        })
+        .collect();
+    Some(fields)
+}
+
+/// The methods (`fn name`) declared at the top level of `trait name` in `source`.
+fn methods_of(source: &str, name: &str) -> Vec<String> {
+    let Some(block) = block_of(source, "trait", name) else { return Vec::new() };
+    top_level(block)
+        .split("fn ")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+            Some(rest[..end].to_owned())
+        })
+        .collect()
+}
+
+/// The methods of each trait in `traits` (as `Trait::method`) that `recipe` does not name, bare
+/// (`` `m` ``, `` `m(…)` ``) or with its trait; a trait not in `source` is named as not found.
+fn unnamed_methods(source: &str, recipe: &str, traits: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in traits {
+        let methods = methods_of(source, t);
+        if methods.is_empty() {
+            out.push(format!("trait `{t}` (not found)"));
+        }
+        for m in methods {
+            let named = [format!("`{m}`"), format!("`{m}("), format!("{t}::{m}`"), format!("{t}::{m}(")];
+            if !named.iter().any(|n| recipe.contains(n.as_str())) {
+                out.push(format!("{t}::{m}"));
+            }
+        }
+    }
+    out
 }
 
 /// Whether `member` is written inside a block that declares or implements `owner`: the braces
@@ -156,6 +298,18 @@ fn missing(root: &Path, source: &str, recipe: &str) -> Vec<String> {
                 !has_member(source, owner, member)
             }
             Kind::Case => !source.contains(&format!("\"{name}\"")),
+            Kind::Macro => !has_word(source, &format!("macro_rules! {name}")),
+            Kind::Literal => {
+                let mut words = name.split(' ');
+                let owner = words.next().unwrap_or("");
+                let named: Vec<&str> = words.collect();
+                let open = named.contains(&"..");
+                fields_of(source, owner).is_none_or(|fields| {
+                    let listed: Vec<&str> = named.iter().copied().filter(|f| *f != "..").collect();
+                    listed.iter().any(|f| !fields.iter().any(|g| g == f))
+                        || (!open && fields.iter().any(|g| !listed.contains(&g.as_str())))
+                })
+            }
         })
         .map(|(kind, name)| format!("{kind:?} `{name}`"))
         .collect()
@@ -206,6 +360,12 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             let lost = missing(root, &source, &text);
             assert!(lost.is_empty(), "{} names what is not in the code: {lost:?}", path.display());
+            for (recipe, traits) in IMPLEMENTED {
+                if entry.file_name() == *recipe {
+                    let unnamed = unnamed_methods(&source, &text, traits);
+                    assert!(unnamed.is_empty(), "{} leaves out the methods {unnamed:?}", path.display());
+                }
+            }
             recipes += 1;
             names += named(&text).len();
             // Every recipe but the index names an example to read.
@@ -242,6 +402,36 @@ mod tests {
         assert_eq!(missing(root, two, "`Two::ALL` and `One::ALL`"), ["Member `Two::ALL`"]);
         // A word inside a longer word is not that word.
         assert!(has_word("fn key(", "key") && !has_word("fn monkey(", "key") && !has_word("keyed", "key"));
+        // A struct literal names every field (S5's review, I6: a-voxel-body.md built a
+        // `ShapeSpec` without the `representation` S5 added); with `..`, the fields it names.
+        let fields = "pub struct Spec {\n    /// A.\n    pub kind: Kind,\n    pub pitch: f64,\n    nested: Inner,\n}\n";
+        assert_eq!(fields_of(fields, "Spec"), Some(vec!["kind".into(), "pitch".into(), "nested".into()]));
+        assert!(missing(root, fields, "`Spec { kind, pitch, nested }`, `Spec { kind, .. }`").is_empty());
+        assert_eq!(
+            missing(root, fields, "`Spec { kind, pitch }`, `Spec { kind, colour, .. }`, `Absent { a }`"),
+            ["Literal `Spec kind pitch`", "Literal `Spec kind colour ..`", "Literal `Absent a`"]
+        );
+        // The recipe's own old line: the literal inside a call is found.
+        assert_eq!(
+            missing(
+                root,
+                &source,
+                "`BodySpec::shaped(label, mass, ShapeSpec { kind, pitch, supersample }, motion)`"
+            ),
+            ["Literal `ShapeSpec kind pitch supersample`"]
+        );
+        // A macro is one; a trait's methods are each named (S5's review, I6: a-shape.md gave
+        // `Clip` methods it does not have and never named `prepare`).
+        assert_eq!(
+            missing(root, &source, "`stateless_clip!` and `no_such_macro!`"),
+            ["Macro `no_such_macro`"]
+        );
+        let traits = "pub trait Clip: Sync {\n    fn prepare(&self) -> u8;\n}\npub trait Other { fn a(&self) {} fn b(&self); }\n";
+        assert_eq!(methods_of(traits, "Other"), ["a", "b"]);
+        assert_eq!(unnamed_methods(traits, "give it `work` and `clip`", &["Clip"]), ["Clip::prepare"]);
+        assert!(
+            unnamed_methods(traits, "its `Clip::prepare` and `a`, `b(x)`", &["Clip", "Other"]).is_empty()
+        );
         // Made-up examples and code blocks are not checked.
         assert!(
             named("`validation_my_case`, `YourKind::field`\n```\n`not_checked_in_a_block`\n```").is_empty()

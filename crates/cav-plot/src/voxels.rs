@@ -556,79 +556,107 @@ pub fn view(
     (drawing, drawn)
 }
 
-/// The world overlay's legend (`overlay octree|level|tower|ledger`, S5): a heading and one swatch
-/// for each level drawn (−4 … −1 the blocks below the chunk, 0 a chunk), each tower drawn, or the
-/// ledger's shares (base-10 exponents, least to greatest, and "leaves" for an opened chunk), in the
-/// colours the renderer draws them in ([`cav_render::scene::lod_box_colour`]). `None` when no box
-/// is drawn.
+/// The world's legend in a scene pane (S5), made from what is drawn: a row for the level tint
+/// (`overlay level` or `overlay bands`: one swatch for each level of `tint`, the levels the pane's
+/// picture drew, 0 a chunk's mesh and `k` a brick of level `k`, in [`cav_render::world::BANDS`]),
+/// a row for the world overlay's outlines (`overlay octree|level|tower|ledger`: one swatch for each
+/// level outlined, −4 … −1 the blocks below the chunk, 0 a chunk; each tower; or the ledger's shares,
+/// base-10 exponents, least to greatest, and "leaves" for an opened chunk, in the colours of
+/// [`cav_render::scene::lod_box_colour`]), and the frame's notes under them (a level the overlay's
+/// cap left out, a list merged to fit). `None` when nothing of it is drawn and there is nothing to
+/// say. `tint` must be empty when the world is not tinted.
 #[must_use]
 pub fn lod_legend(
     lod: &cav_sim::world::lod_view::LodFrame,
+    tint: &[u8],
     style: &Style,
     measure: &dyn Measure,
 ) -> Option<Drawing> {
     use cav_sim::world::lod_view::{LodBox, WorldOverlay};
-    if lod.boxes.is_empty() {
+    let byte = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round() as u8
+    };
+    let srgb = |c: [f32; 3]| Colour([byte(c[0]), byte(c[1]), byte(c[2])]);
+    let mut rows: Vec<(&str, Vec<(String, Colour)>)> = Vec::new();
+    if !tint.is_empty() {
+        let keys = tint.iter().map(|&l| (l.to_string(), srgb(cav_render::world::band_colour(l)))).collect();
+        rows.push(("tint · world level", keys));
+    }
+    if let Some(&any) = lod.boxes.first() {
+        let dark = is_dark(style);
+        let levels = (lod.levels.first().copied().unwrap_or(0), lod.levels.last().copied().unwrap_or(0));
+        let shares = lod
+            .boxes
+            .iter()
+            .map(|b| b.share)
+            .filter(|s| *s > 0.0)
+            .fold((f64::INFINITY, 0f64), |(a, b), s| (a.min(s), b.max(s)));
+        let colour = |b: &LodBox| {
+            let c = cav_render::scene::lod_box_colour(b, lod.overlay, levels, shares, dark);
+            srgb([c[0], c[1], c[2]])
+        };
+        rows.push(match lod.overlay {
+            WorldOverlay::Tower => {
+                let mut towers: Vec<usize> = lod.boxes.iter().filter_map(|b| b.tower).collect();
+                towers.sort_unstable();
+                towers.dedup();
+                let keys = towers
+                    .iter()
+                    .map(|&t| (format!("{}", t + 1), colour(&LodBox { tower: Some(t), ..any })))
+                    .collect();
+                ("outline · read by tower", keys)
+            }
+            WorldOverlay::Ledger => {
+                let mut keys = Vec::new();
+                if shares.1 > 0.0 {
+                    let (a, b) = (shares.0.log10(), shares.1.log10());
+                    for k in 0..=4 {
+                        let e = a + (b - a) * f64::from(k) / 4.0;
+                        keys.push((format!("{e:.1}"), colour(&LodBox { share: 10f64.powf(e), ..any })));
+                    }
+                }
+                if lod.boxes.iter().any(|b| b.share == 0.0) {
+                    keys.push(("leaves".to_owned(), colour(&LodBox { share: 0.0, ..any })));
+                }
+                ("outline · share of ledger, log10", keys)
+            }
+            _ => {
+                let keys = lod
+                    .levels
+                    .iter()
+                    .map(|&l| (l.to_string(), colour(&LodBox { level: l, ..any })))
+                    .collect();
+                ("outline · world level", keys)
+            }
+        });
+    }
+    if rows.is_empty() && lod.notes.is_empty() {
         return None;
     }
-    let dark = is_dark(style);
-    let levels = (lod.levels.first().copied().unwrap_or(0), lod.levels.last().copied().unwrap_or(0));
-    let shares = lod
-        .boxes
-        .iter()
-        .map(|b| b.share)
-        .filter(|s| *s > 0.0)
-        .fold((f64::INFINITY, 0f64), |(a, b), s| (a.min(s), b.max(s)));
-    let colour = |b: &LodBox| {
-        let c = cav_render::scene::lod_box_colour(b, lod.overlay, levels, shares, dark);
-        let byte = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-            (s * 255.0).round() as u8
-        };
-        Colour([byte(c[0]), byte(c[1]), byte(c[2])])
-    };
-    let any = lod.boxes[0];
-    let (title, keys): (&str, Vec<(String, Colour)>) = match lod.overlay {
-        WorldOverlay::Tower => {
-            let mut towers: Vec<usize> = lod.boxes.iter().filter_map(|b| b.tower).collect();
-            towers.sort_unstable();
-            towers.dedup();
-            let keys = towers
-                .iter()
-                .map(|&t| (format!("{}", t + 1), colour(&LodBox { tower: Some(t), ..any })))
-                .collect();
-            ("read by tower", keys)
-        }
-        WorldOverlay::Ledger => {
-            let mut keys = Vec::new();
-            if shares.1 > 0.0 {
-                let (a, b) = (shares.0.log10(), shares.1.log10());
-                for k in 0..=4 {
-                    let e = a + (b - a) * f64::from(k) / 4.0;
-                    keys.push((format!("{e:.1}"), colour(&LodBox { share: 10f64.powf(e), ..any })));
-                }
-            }
-            if lod.boxes.iter().any(|b| b.share == 0.0) {
-                keys.push(("leaves".to_owned(), colour(&LodBox { share: 0.0, ..any })));
-            }
-            ("share of ledger, log10", keys)
-        }
-        _ => {
-            let keys =
-                lod.levels.iter().map(|&l| (l.to_string(), colour(&LodBox { level: l, ..any }))).collect();
-            ("world level", keys)
-        }
-    };
     let size = style.text_size;
+    let small = 0.85 * size;
     let pad = 0.5 * size;
-    let [title_w, title_h] = measure.size(title, Face::Sans, size);
-    let label_w = keys.iter().map(|(l, _)| measure.size(l, Face::Mono, size)[0]).fold(0.0, f32::max);
-    let swatch = (1.6 * size).max(label_w + 0.3 * size);
-    let width = (swatch * keys.len() as f32).max(title_w) + 2.0 * pad;
     let (bar_h, label_h) = (0.9 * size, measure.size("0", Face::Mono, size)[1]);
-    let height = title_h + bar_h + label_h + 4.0 * pad;
-    let mut drawing = Drawing::new([width, height], format!("legend · {title}"));
+    let title_h = measure.size("Ag", Face::Sans, size)[1];
+    let note_h = measure.size("Ag", Face::Sans, small)[1];
+    // Every row's swatches are as wide as the widest label of any row, so the rows line up.
+    let label_w = rows
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().map(|(l, _)| measure.size(l, Face::Mono, size)[0]))
+        .fold(0.0, f32::max);
+    let swatch = (1.6 * size).max(label_w + 0.3 * size);
+    let width = rows
+        .iter()
+        .map(|(title, keys)| (swatch * keys.len() as f32).max(measure.size(title, Face::Sans, size)[0]))
+        .chain(lod.notes.iter().map(|n| measure.size(n, Face::Sans, small)[0]))
+        .fold(0.0, f32::max)
+        + 2.0 * pad;
+    let row_h = title_h + bar_h + label_h + 3.0 * pad;
+    let height = pad + row_h * rows.len() as f32 + (note_h + 0.3 * pad) * lod.notes.len() as f32 + pad;
+    let name = rows.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", ");
+    let mut drawing = Drawing::new([width, height], format!("legend · {name}"));
     drawing.items.push(Item::Rect {
         min: [0.0, 0.0],
         max: [width, height],
@@ -644,24 +672,32 @@ pub fn lod_legend(
         colour,
         turned: false,
     };
-    drawing.items.push(text([pad, pad], Anchor::LEFT_TOP, title.to_owned(), Face::Sans, size, style.text));
-    let top = 2.0 * pad + title_h;
-    for (k, (label, fill)) in keys.into_iter().enumerate() {
-        let x = pad + swatch * k as f32;
-        drawing.items.push(Item::Rect {
-            min: [x + 0.08 * swatch, top],
-            max: [x + 0.92 * swatch, top + bar_h],
-            fill: Some(fill),
-            stroke: Some((style.rule_width, style.rule)),
-        });
-        drawing.items.push(text(
-            [x + 0.5 * swatch, top + bar_h + pad],
-            Anchor::CENTRE_TOP,
-            label,
-            Face::Mono,
-            size,
-            style.text,
-        ));
+    let mut y = pad;
+    for (title, keys) in rows {
+        drawing.items.push(text([pad, y], Anchor::LEFT_TOP, title.to_owned(), Face::Sans, size, style.text));
+        let top = y + pad + title_h;
+        for (k, (label, fill)) in keys.into_iter().enumerate() {
+            let x = pad + swatch * k as f32;
+            drawing.items.push(Item::Rect {
+                min: [x + 0.08 * swatch, top],
+                max: [x + 0.92 * swatch, top + bar_h],
+                fill: Some(fill),
+                stroke: Some((style.rule_width, style.rule)),
+            });
+            drawing.items.push(text(
+                [x + 0.5 * swatch, top + bar_h + pad],
+                Anchor::CENTRE_TOP,
+                label,
+                Face::Mono,
+                size,
+                style.text,
+            ));
+        }
+        y += row_h;
+    }
+    for note in &lod.notes {
+        drawing.items.push(text([pad, y], Anchor::LEFT_TOP, note.clone(), Face::Sans, small, style.text));
+        y += note_h + 0.3 * pad;
     }
     Some(drawing)
 }

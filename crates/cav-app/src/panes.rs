@@ -38,6 +38,12 @@ pub trait PaneSurface {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The world's levels pane `pane`'s last picture drew, finest first (0 a chunk's mesh, `k` a
+    /// brick of level `k`): what a legend of the level tint keys. Empty when it drew no world.
+    fn world_levels(&self, _pane: usize) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// No GPU: the shell draws an empty pane. For tests of layout and input.
@@ -54,6 +60,8 @@ struct Slot {
     target: PaneTarget,
     id: egui::TextureId,
     generation: u64,
+    /// The world's levels its last picture drew, finest first.
+    levels: Vec<u8>,
 }
 
 /// Panes drawn by `cav-render` and registered with egui's wgpu renderer.
@@ -117,7 +125,7 @@ impl PaneSurface for GpuPanes {
                 None => egui.register_native_texture(&self.gpu.device, target.encoded_view(), wgpu_filter()),
             };
             // One less than the wanted generation, so the new texture is drawn below.
-            *slot = Some(Slot { target, id, generation: generation.wrapping_sub(1) });
+            *slot = Some(Slot { target, id, generation: generation.wrapping_sub(1), levels: Vec::new() });
         }
         let slot = slot.as_mut().expect("just filled");
         if slot.generation != generation {
@@ -129,6 +137,10 @@ impl PaneSurface for GpuPanes {
             } else {
                 self.renderer.draw(&self.gpu, &slot.target, frame).err()
             };
+            let mut levels: Vec<u8> = self.renderer.world_drawn().iter().map(|d| d.0).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            slot.levels = levels;
             // Meshes left for later frames: draw this pane again next frame.
             if self.renderer.world_incomplete() {
                 slot.generation = generation.wrapping_sub(1);
@@ -147,6 +159,10 @@ impl PaneSurface for GpuPanes {
 
     fn notes(&self) -> Vec<String> {
         self.renderer.world_counts().1
+    }
+
+    fn world_levels(&self, pane: usize) -> Vec<u8> {
+        self.slots.get(pane).and_then(Option::as_ref).map(|s| s.levels.clone()).unwrap_or_default()
     }
 }
 

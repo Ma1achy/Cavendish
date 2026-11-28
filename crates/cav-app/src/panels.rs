@@ -430,9 +430,19 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 let _ = shell.run("console");
             }
             // Right to left, so the last part first; a rule before each.
+            // The world's badge is its short form, whole at any width; the tooltip says it all.
+            let badge = match shell.engine.signal() {
+                (cav_engine::SignalState::Refined, Some(signal)) => {
+                    signal.world.as_ref().map(cav_engine::world_badge)
+                }
+                _ => None,
+            };
             for (name, whole, colour) in parts.iter().rev() {
                 ui.separator();
-                let painted = status_painted(name, whole);
+                let painted = match (&badge, *name) {
+                    (Some(badge), "world") => badge.clone(),
+                    _ => status_painted(name, whole),
+                };
                 let font = if *name == "frame" {
                     FontId::monospace(theme::SMALL_PT)
                 } else {
@@ -1555,11 +1565,15 @@ fn canvas(
                     let painter = ui.painter_at(rect);
                     let measure = cav_plot::paint::EguiMeasure(&painter);
                     let style = cav_plot::style::Style::screen();
-                    // The field's legend, the tree overlay's above it, the world overlay's above.
+                    // The world's levels as drawn, when it is tinted by them.
+                    let tinted = frame.view.overlay.bands
+                        || frame.view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
+                    let tint = if tinted { surface.world_levels(pane) } else { Vec::new() };
+                    // The field's legend, the tree overlay's above it, the world's above.
                     let keys = [
                         frame.voxels.and_then(|v| cav_plot::voxels::legend(v, frame.scene, &style, &measure)),
                         frame.voxels.and_then(|v| cav_plot::voxels::tree_legend(v, &style, &measure)),
-                        frame.lod.and_then(|l| cav_plot::voxels::lod_legend(l, &style, &measure)),
+                        frame.lod.and_then(|l| cav_plot::voxels::lod_legend(l, &tint, &style, &measure)),
                     ];
                     let mut bottom = rect.bottom();
                     for key in keys.into_iter().flatten() {
