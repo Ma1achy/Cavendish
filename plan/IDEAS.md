@@ -364,7 +364,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A layered piece of a planet** (TASK-S5-13): a piece of a planet may not reach below its top
   layer, since the overlap is taken at one density; one overlap voxelisation per layer it reaches
   (each layer a ball less the next) would lift that, at a voxelisation per layer.
-- **Compensated flight sums for a gradiometer under a large uniform field** (TASK-S5-28): a planet's
+- **Compensated flight sums for a gradiometer under a large uniform field** (TASK-S5-30; for S23's
+  precision-globe work): a planet's
   interferometers read 5.5e7 rad and their difference 5.5e4 rad, so the gradiometer keeps only
   about 1e-12 of itself; summing each interferometer's integrand in double-double, or integrating
   the difference of the two directly, would give the gradiometer its own digits.
