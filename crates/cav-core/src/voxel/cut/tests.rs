@@ -1097,3 +1097,140 @@ fn a_piece_s_surface_is_its_piece() {
     let refused = piece_surfaces(&ico, &tree, &all, 30).unwrap_err().0;
     assert!(refused.contains("more than 30 triangles"), "{refused}");
 }
+
+/// One far cell at one arm point pair, as C3b's per-cell check sees it (I2, `docs/slices/S5.md`
+/// §7.22).
+struct CellPoint {
+    /// Its error over its term plus its rounding allowance.
+    ratio: f64,
+    cell: usize,
+    /// The nearer arm point's distance from the cell's centre, metres.
+    at: f64,
+    /// The two arm points in the cell's frame, metres.
+    points: [Vec3; 2],
+    /// The closed form, the moments read, the ledger term and the rounding allowance, kg/m.
+    piece: f64,
+    by_moments: f64,
+    term: f64,
+    rounding: f64,
+}
+
+/// Every far cell at every arm point pair of the read, beyond `C3B_CELL_REACH` diagonals, kept.
+struct CellPoints<'a, P: Fn(f64) -> Vec3 + Sync> {
+    body: &'a crate::voxel::kernel::TreeBody<P>,
+    solids: &'a [PieceSolid],
+    density: f64,
+    diagonal: f64,
+    found: std::sync::Mutex<Vec<CellPoint>>,
+}
+
+impl<P: Fn(f64) -> Vec3 + Sync> crate::forward::Source for CellPoints<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+        let mut found = self.found.lock().unwrap();
+        for height in heights {
+            for k in 0..self.body.pieces() {
+                let (by_moments, piece, bound) = self.body.piece_terms(k, tower, height, lower, upper, time);
+                let Some(term) = bound else { continue };
+                let at = self.body.piece_distance(k, tower, height, lower, upper, time);
+                if at <= C3B_CELL_REACH * self.diagonal {
+                    continue;
+                }
+                let rounding = piece_rounding(&self.solids[k], self.density, at);
+                let centre = self.solids[k].centre - tower;
+                let point = |rise: f64| Vec3::new(-centre.x, -centre.y, height + rise - centre.z);
+                found.push(CellPoint {
+                    ratio: (by_moments - piece).abs() / (term + rounding),
+                    cell: k,
+                    at,
+                    points: [point(lower), point(upper)],
+                    piece,
+                    by_moments,
+                    term,
+                    rounding,
+                });
+            }
+        }
+        [0.0; 2]
+    }
+}
+
+#[test]
+#[ignore = "I2's measurement (docs/slices/S5.md 7.22): writes the worst far-cell points for scripts/c3b_cells_at_40_digits.py; run by hand"]
+fn c3b_s_far_cells_written_for_the_40_digit_reference() {
+    use crate::voxel::kernel::TreeBody;
+    let mut out = String::from("{\"density\": ");
+    for geometry in [C3Body::Icosahedron, C3Body::Torus] {
+        let C3 { reader, tower, tree, solids, .. } = c3(geometry);
+        let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
+        let check = CellPoints {
+            body: &body,
+            solids: &solids,
+            density: tree.density,
+            diagonal: tree.side(0) * 3f64.sqrt(),
+            found: std::sync::Mutex::new(Vec::new()),
+        };
+        let _ = reader.read(tower, &check, 10.0);
+        let mut found = check.found.into_inner().unwrap();
+        let over = found.iter().filter(|p| p.ratio > 1.0).count();
+        found.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
+        found.truncate(20);
+        eprintln!("{geometry:?}: {over} far-cell points over 1 beyond {C3B_CELL_REACH} diagonals; worst {:.3}", found[0].ratio);
+        if out.len() < 20 {
+            out += &format!("{:?}, \"geometries\": {{", tree.density);
+        } else {
+            out += ", ";
+        }
+        out += &format!("\"{geometry:?}\": [");
+        for (n, p) in found.iter().enumerate() {
+            let parts: Vec<String> = solids[p.cell]
+                .parts
+                .iter()
+                .map(|(sign, f)| {
+                    let v = f.vertices();
+                    let tris: Vec<String> = f
+                        .faces()
+                        .iter()
+                        .map(|face| {
+                            let c = face.corners.map(|i| v[i as usize]);
+                            format!(
+                                "[{}]",
+                                c.iter().map(|x| format!("[{:?}, {:?}, {:?}]", x.x, x.y, x.z)).collect::<Vec<_>>().join(", ")
+                            )
+                        })
+                        .collect();
+                    let potentials = p.points.map(|q| f.potential(sign * tree.density, q));
+                    format!(
+                        "{{\"sign\": {sign:?}, \"potentials\": [{:?}, {:?}], \"triangles\": [{}]}}",
+                        potentials[0],
+                        potentials[1],
+                        tris.join(", ")
+                    )
+                })
+                .collect();
+            out += &format!(
+                "{}{{\"cell\": {}, \"ratio\": {:?}, \"at\": {:?}, \"points\": [[{:?}, {:?}, {:?}], [{:?}, {:?}, {:?}]], \
+                 \"piece\": {:?}, \"by_moments\": {:?}, \"term\": {:?}, \"rounding\": {:?}, \"parts\": [{}]}}",
+                if n == 0 { "" } else { ", " },
+                p.cell,
+                p.ratio,
+                p.at,
+                p.points[0].x,
+                p.points[0].y,
+                p.points[0].z,
+                p.points[1].x,
+                p.points[1].y,
+                p.points[1].z,
+                p.piece,
+                p.by_moments,
+                p.term,
+                p.rounding,
+                parts.join(", ")
+            );
+        }
+        out += "]";
+    }
+    out += "}}";
+    let path = std::env::var("C3B_CELLS").unwrap_or_else(|_| "c3b_cells.json".into());
+    std::fs::write(&path, out).unwrap();
+    eprintln!("written {path}");
+}
