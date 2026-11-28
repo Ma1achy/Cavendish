@@ -1097,3 +1097,43 @@ fn a_piece_s_surface_is_its_piece() {
     let refused = piece_surfaces(&ico, &tree, &all, 30).unwrap_err().0;
     assert!(refused.contains("more than 30 triangles"), "{refused}");
 }
+
+/// C3b's ledger against the read's error, as W3 is judged (the owner's ruling of 28 Nov 2026,
+/// `docs/slices/S5.md` §7.3): the larger interferometer's ledger read through the flight over the
+/// larger interferometer's phase error, with every term of the ledger multiplied by `scale` (1 for
+/// the measure; the controls make it infinite or a million times). Also each interferometer's own
+/// ratio, `[lower, upper]`, printed.
+fn c3b_ledger_over_error(geometry: C3Body, scale: f64) -> (f64, [f64; 2]) {
+    use crate::voxel::kernel::TreeBody;
+    let C3 { reader, tower, exact, tree, solids } = c3(geometry);
+    let body = TreeBody::with_pieces(&tree, solids, |_| Vec3::ZERO);
+    let read = reader.read(tower, &body, 10.0);
+    let reference = reader.read(tower, &exact, 10.0);
+    let ledger = reader.read(tower, &body.ledger().unwrap().scaled(scale), 10.0);
+    let ledgers = [ledger.lower.abs(), ledger.upper.abs()];
+    let errors = [(read.lower - reference.lower).abs(), (read.upper - reference.upper).abs()];
+    (ledgers[0].max(ledgers[1]) / errors[0].max(errors[1]), [ledgers[0] / errors[0], ledgers[1] / errors[1]])
+}
+
+cav_validate::case! {
+    test: validation_c3b_s_ledger_is_not_vacuous,
+    name: "cut.pieces_ledger_is_not_vacuous",
+    subsystem: "voxel",
+    slice: "S5",
+    reference: ClosedForm,
+    against: "I3 (docs/slices/S5.md 7.22), W3's form as ruled: C3b's two geometries (the icosahedron and the torus mesh, the production Pieces read), the larger interferometer's ledger (TreeBody::ledger read through the flight) over the larger interferometer's phase error against the polyhedral closed form, the worst. Controls: the ledger's terms made infinite, and a million times themselves, fail it",
+    unit: Relative,
+    tolerance: 1000.0,
+    measure: {
+        let mut worst = 0f64;
+        for geometry in [C3Body::Icosahedron, C3Body::Torus] {
+            let (ratio, arms) = c3b_ledger_over_error(geometry, 1.0);
+            println!("I3 {geometry:?}: ledger/error {ratio:.0} (lower {:.0}, upper {:.0})", arms[0], arms[1]);
+            for scale in [f64::INFINITY, 1e6] {
+                let (control, _) = c3b_ledger_over_error(geometry, scale);
+                assert!(control > 1000.0, "{geometry:?}: the ledger {scale:e} times itself is {control:e} of the error");
+            }
+            worst = worst.max(ratio);
+        }
+        cav_validate::Measured::Error(worst)
+    },

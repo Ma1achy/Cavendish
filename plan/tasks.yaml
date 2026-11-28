@@ -885,6 +885,9 @@
 - id: TASK-S5-24
   milestone: S5
   title: The cube kernel's switch between closed form and series error-bounded, not 3 sides (docs/research/paper-boxes-and-precision.md)
+- id: TASK-S5-32
+  milestone: S5
+  title: "C3b's ledger held not vacuous (the S5 review's I3, W3's form as ruled, 1000): measured 1,798 on the icosahedron and 28,606 on the torus mesh, the lower interferometer; for the owner's ruling, not for merge until then"
 - id: TASK-S24-01
   milestone: S24
   title: "The S24 brief (docs/slices/S24.md) from docs/research/worlds.md: scope, criteria written before measuring, the task split"
