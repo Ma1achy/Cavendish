@@ -1065,7 +1065,8 @@ mutation). Left, all minor:
   are in "S5 under way" above and `docs/slices/S5.md` §7.18.
   **Answered 28 Nov 2026: (a)**, under the owner's delegation of accuracy-against-cost calls (the
   coordinator's choice): the gradiometer is judged relative to each interferometer's phase,
-  B3_PROGRESS; its absolute error is reported against one shot's noise. The compensated flight
+  1.35e-15 (≤ 1e-12; control, the layers 1e-8 heavier, 1.0e-11), and 7.5e-8 rad absolute,
+  1.5e-3 of one shot's noise; its absolute error is reported against one shot's noise. The compensated flight
   sum is in `plan/IDEAS.md` for S23. The task's id was a second TASK-S5-28 (P8's): it is TASK-S5-30.
 - **L1 at 1e-6 (TASK-S5-27, 28 Nov 2026):** the criterion written first asked for 10× fewer
   leaves at each of 1e-2, 1e-4, 1e-6 rad on the town; measured 52×, 17.6× and **4.8×** (the read
