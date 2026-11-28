@@ -224,6 +224,11 @@ Two of the draft's claims change (details in literature-notes §(d)):
   tetrahedron, κ = 3.2–4.2, total loss at 5×10³–7×10⁴ sizes) and Li & Chouteau 1998 (§5, Table I:
   double-precision vertex codes break at 10⁴–10⁵ sizes, with the verdict that nobody cares below
   1 µGal, p. 359, which the draft can answer).
+- **A third, for graded bodies** (batch 4): Holstein 2003 (*Geophysics* 68, 157–167, Fig. 1–2,
+  Table 1, p. 163–164). Linear density in the vertex form grows with slopes 5 and 4 and in the line
+  form with 4 and 3, one order worse than uniform in each class. The edge function, not the density,
+  picks the class. This supports the draft's framing (an edge-form choice moves a kernel between
+  classes) and can be cited beside H&K 1996 (`paper-benchmarks/literature-notes.md`).
 - **The log1p edge rule is H&K's.** Their eq. (24) is L_e = 2·artanh(ℓ/(a+b)) with the edge length
   formed directly, and p. 361 warns that ½ln((1+t)/(1−t)) loses accuracy for t ≈ γ ≪ 1. Cite H&K
   for it.

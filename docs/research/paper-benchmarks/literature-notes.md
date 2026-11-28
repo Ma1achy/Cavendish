@@ -313,7 +313,7 @@ translations into magnetic anomalies." *Geophysics* 44(4), 730–741, 1979. doi:
   eq. 45 makes the same move" stands**; "for the gradient tensor's log, to avoid the singularity"
   would be more exact.
 
-### Holstein 2002 [FULL] (batch 2, 28 Nov 2026); Holstein 2003 [NONE]
+### Holstein 2002 [FULL] (batch 2, 28 Nov 2026); Holstein 2003 [FULL] (batch 4, 28 Nov 2026)
 Holstein, H. "Gravimagnetic similarity in anomaly formulas for uniform polyhedra." *Geophysics*
 67(4), 1126–1133, 2002. doi:10.1190/1.1500373 (verified).
 - One edge vector b_ij = ĥ_ij C_ij − n_i Ω_ij carries gravity and magnetics (eq. 20); the Laplacian
@@ -334,8 +334,26 @@ Holstein, H. "Gravimagnetic similarity in anomaly formulas for uniform polyhedra
   surface method, not the facet height h_f times 2A_f inside the van Oosterom–Strackee atan2. Cite it
   with Werner 1994 and H&K 1996.
 Holstein, H. "Gravimagnetic anomaly formulas for polyhedra of spatially linear media." *Geophysics*
-68(1), 157–167. Crossref: online 2002-09-10, issue 2003. doi:10.1190/1.1543203 (verified). Not
-supplied; Ren et al. 2018 cite its κ estimates of 4 and 5 for linear density.
+68(1), 157–167. Crossref: online 2002-09-10, issue 2003. doi:10.1190/1.1543203 (verified). Read
+whole in the fourth batch (supplied as `holstein2002.pdf`).
+- Linear density on the uniform kernel's edge vectors b_ij (eqs 7–9, 13–21). The rounding error
+  is O(εAδ^{min(λ,p)−1}) (eq. 26), with λ = −1/0 for vertex/line b_ij and p = 0 for Pohánka's
+  edge-length rewrite (eqs 22–24, using **Strakhov et al. 1986a, b's** Λ_ij = L_ij/(r₁+r₂)). Table 1
+  gives the relative-error orders and the critical distances for potential, field and tensor.
+- **Measured slopes** at a simulated ε = 10⁻⁷ (Maple, reference at 10⁻¹⁰⁰, App. C): vertex form 5
+  (foreshortened g_z, T_zx, T_zy) and 4 (U, g_x, g_y, T_zz) (Fig. 1); line form 4 and 3 (Fig. 2).
+  Pohánka's algorithm stays vertex class, because his log for b·ĥ is the vertex one, even though his
+  arctangent is line class. Strakhov's artanh for b·ĥ with Pohánka's rewrite makes it line class
+  (p. 163).
+- **Conclusion (p. 164):** in each class the linear medium is one order worse than the uniform one,
+  so the cutoff moves from the fourth and third roots of ε to the fifth and fourth. The cause is the
+  split V = V₁ + V₂, whose "individual terms exceed their sum by a factor of the target distance to
+  target size ratio".
+- **Relation:** Ren et al. 2018's κ ≈ 4.3/5.3 for linear density are the vertex class, consistent
+  with their per-edge log and arctan form. This is the only source read that ties the far-field
+  exponent to the choice of edge function for a *graded* body, the same lever the draft pulls for
+  the uniform one. It also gives full citations for the Strakhov papers: Strakhov, Lapina & Yefimov
+  1986a, *Izvestiya, Earth Sciences* 22, 471–482, and 1986b, 22, 566–575 (now in `papers-to-fetch.md`).
 
 ### D'Urso 2013 [FULL, batch 2] and 2014 [PART: abstract, §6]
 D'Urso, M. G. "On the evaluation of the gravity effects of polyhedral bodies and a consistent
@@ -819,12 +837,15 @@ Mismatches and flags:
 
 ## (c) papers-to-fetch
 
-Updated 28 Nov 2026. Everything this list asked for in the first pass has now been supplied and read
-(see each entry's status), except:
-- Holstein 2003, "Gravimagnetic anomaly formulas for polyhedra of spatially linear media",
-  10.1190/1.1543203 (optional; the κ source Ren et al. 2018 cite).
+Updated 28 Nov 2026 (fourth batch: Holstein 2003 now read, above). Everything this list asked for in
+the first pass has now been supplied and read (see each entry's status), except:
 - Strakhov et al. 1986 and Strakhov & Lapina 1990 (cited by Werner 2017 §13.3 for a gore half-angle
-  form with an h·length numerator); no DOIs found, Russian-language journals.
+  form with an h·length numerator); no DOIs found, Russian-language journals. Holstein 2003's
+  references give the 1986 pair in full: Strakhov, Lapina & Yefimov, *Izvestiya, Earth Sciences* 22,
+  471–482 (1986a) and 566–575 (1986b).
+- Holstein, Schürholz, Starr & Chakraborty 1999, "Comparison of gravimetric formulas for uniform
+  polyhedra", *Geophysics* 64(5), 1438–1446, doi:10.1190/1.1444648 (Crossref-checked): it holds the
+  target polyhedron of Holstein 2003's Tables 2–3 and a comparison of uniform formulas (optional).
 - Duff 1989's printed venue and pages (the copy read is a 2024 retyping without them).
 These are carried in the repository's `papers-to-fetch.md`.
 
