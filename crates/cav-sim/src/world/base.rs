@@ -268,9 +268,11 @@ impl Base {
     }
 }
 
-/// `|p − c|² − R²` for the ball of radius `R` centred at `c = (0, 0, −R)`, formed as
+/// `|p − c|² − R²`, m², for the ball of radius `R` (`radius`, metres) centred at `c = (0, 0, −R)`,
+/// `p` a point in metres in the world's frame (x east, y north, z up), formed as
 /// `x² + y² + z(z + 2R)`: no cancellation of two numbers of the size `R²` near the surface, where
-/// pieces and towers are. Negative inside, zero on the surface.
+/// pieces and towers are. Negative inside, zero on the surface. Not a distance: its square root is
+/// not how far `p` is from the surface.
 #[must_use]
 pub fn ball_excess(p: Vec3, radius: f64) -> f64 {
     p.x * p.x + p.y * p.y + p.z * (p.z + 2.0 * radius)

@@ -401,3 +401,21 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   read's error (C3b). The pieces' own absolute moments (from their solids, as `cube_even_powers`
   does for a cube) would tighten it; the audited read could then report it beside the quadrature's
   estimate, and choose the reach per interferometer from a tolerance.
+- **P8's compact-body arm** (S5's review, minor 1; TASK-S5-31 left it): a second, regression-only
+  gate on compact bodies at their own constant (the calibration set's compact bodies need 7 to 44
+  of `ε(R/s)²`, the six measure 6.7 to 16.3). Honest only on bodies not used to set it and not yet
+  measured: a fresh fixture of compact bodies (`scripts/calibration_fixtures.py` with another seed,
+  `mp_reference.field` at 40 digits), `c_compact` fixed from the present calibration set's compact
+  bodies (44, rounded up) and written down before the fresh ones are read. The six cannot be the
+  held-out set: their values are on record.
+- **The vertex reach for the `Pieces` ledger** (TASK-S5-31, measured, not merged): each far cell's
+  reach from its piece's own vertices (`max |v − centroid|` over its parts) in place of the
+  centroid's distance from the cell's centre plus the half-diagonal: sound (distance from a point is
+  convex, so its largest over a polyhedron is at a vertex) and 2.3 times tighter on the icosahedron
+  (C3b's lower interferometer 1,798 → 773 times its error; body/ledger 8.2e-3 → 1.6e-2, the far cells
+  within 10 diagonals 0.62 of their terms), 1.6 times on the torus (28,606 → 17,643). On the I3 PR
+  for the owner's ruling (`docs/slices/S5.md` §7.22).
+- **A vertical fade for the seams** (TASK-S5-31): the band is now measured across, with a step at
+  its end up and down, so a camera rising through a ring's band sees that ring's ground change
+  level at once (it dithered whole before: the speckle). A fade in time (over a few frames of the
+  camera's vertical motion) would hide the step without the speckle.

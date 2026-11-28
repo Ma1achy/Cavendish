@@ -186,8 +186,13 @@ fn fs_brick(in: BrickOut) -> FragOut {
             centre = w.rings[min(level, 11u)].xyz;
             start = w.band.z - w.band.y;
         }
+        // Measured across, a step at the band's end up and down (`clipmap::seam_alpha`): a
+        // camera whose height falls in a ring's band does not dither the whole ring's ground.
         let d = abs(at - centre) / finer;
-        let alpha = clamp((max(max(d.x, d.y), d.z) - start) / w.band.y, 0.0, 1.0);
+        var alpha = clamp((max(d.x, d.y) - start) / w.band.y, 0.0, 1.0);
+        if d.z >= start + w.band.y {
+            alpha = 1.0;
+        }
         if bayer(in.clip.xy) >= alpha {
             discard;
         }

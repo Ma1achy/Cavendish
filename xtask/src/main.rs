@@ -20,6 +20,8 @@ mod python;
 #[cfg(test)]
 mod recipes;
 mod strays;
+#[cfg(test)]
+mod tasks;
 mod tiers;
 mod validate;
 mod web;

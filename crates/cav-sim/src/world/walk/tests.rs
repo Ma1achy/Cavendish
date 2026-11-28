@@ -476,9 +476,11 @@ fn measure_ledgers(cases: Vec<Case>) -> Ledgers {
     }
 }
 
+/// W3 held out (`docs/slices/S5.md` §7.3.1: its reads and expected outcome written before it was
+/// first run, in release, on 28 Nov 2026), kept in the slow tier since S5's review (minor 3) so
+/// that it guards the restated W3 on reads its criterion was not chosen on.
 #[test]
-#[ignore = "a held-out check of W3 as restated, run once in release (S5 §7.3.1: its reads and expected outcome written before it was run)"]
-fn held_out_w3() {
+fn slow_held_out_w3() {
     let town = vec![
         [20.0, -20.0, 0.0],
         [-30.0, 40.0, 0.0],
