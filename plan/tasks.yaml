@@ -582,6 +582,13 @@
   milestone: S6
   title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact"
 
+- id: TASK-S6-13
+  milestone: S6
+  title: "Live motion (the owner, 28 Nov 2026), beside the pre-baked kind: a body can be spawned at any time with initial conditions (position, velocity, orientation, angular velocity at t0) and a motion law integrated on the fly (ballistic under the local g, drag, springs, forces and torques given as data; S7 later adds contact). Deterministic: fixed-step integration with seeded randomness gives the same bits on every machine and thread count. The read sees a live body through its recorded trajectory with dense output (Hermite) between steps, the interpolation error bounded and carried in the ledger, so the quadrature stays honest; pre-baked and live bodies mix in one scene. Spawn from every surface (panel, console `spawn`, CLI, MCP). Oracles: a live ballistic body equals the closed-form parabola within its ledger, a live body given a pre-baked law reproduces it, replay from the log is bit-identical"
+- id: TASK-S6-14
+  milestone: S6
+  title: "Events and triggers as data (the owner, 28 Nov 2026): a scene carries rules 'when condition, do actions'. Conditions: a time, a shot number, a body entering or leaving a region, two bodies meeting, a reading crossing a threshold, another event. Actions: spawn or remove a body, switch its motion (pre-baked or live), apply an impulse, change a material or density, change a tower's schedule or noise, start or stop recording, mark the dataset. Events are evaluated in time order at exact crossing times (root-found, not at the next frame), logged, undoable in the editor, and replayed bit-identically; long runs (TASK-S6-12) and the live mode keep them bounded. Oracles: a time-triggered spawn equals the same body placed by hand, a region trigger fires at the analytic crossing time to 1e-9 s, a chain of events replays identically"
+
 - id: TASK-S14-12
   milestone: S14
   title: The solar system - bodies of the ephemeris with their own LOD trees; a detector on any of them
