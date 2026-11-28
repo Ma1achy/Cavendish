@@ -698,7 +698,23 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         body.octupole = octupole;
         assert_eq!(solids.len(), body.quads.len(), "one solid a cut cell");
         body.density = tree.density;
-        body.solids = solids.into_iter().zip(std::mem::take(&mut body.quads)).collect();
+        // Each far cell's reach from its piece's own vertices, where that is nearer than the
+        // centroid's distance from the cell's centre plus the half-diagonal: every point of a
+        // polyhedron is within its farthest vertex of any point (the distance is convex), and the
+        // piece is within its parts. A margin of 4 ulps for the rounding of the distances.
+        body.solids = solids
+            .into_iter()
+            .zip(std::mem::take(&mut body.quads))
+            .map(|(solid, mut q)| {
+                let far = solid
+                    .parts
+                    .iter()
+                    .flat_map(|(_, f)| f.vertices().iter().map(|v| (solid.centre + *v - q.centre).length()))
+                    .fold(0.0, f64::max);
+                q.reach = q.reach.min(far * (1.0 + 4.0 * f64::EPSILON));
+                (solid, q)
+            })
+            .collect();
         body
     }
 
