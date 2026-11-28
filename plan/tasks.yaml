@@ -436,6 +436,9 @@
 - id: TASK-S11-07
   milestone: S11
   title: 'Sampling studies: jitter, alias ratio, lost shots, lift excision'
+- id: TASK-S11-08
+  milestone: S11
+  title: "Each tower its own noise (the owner, 28 Nov 2026): a per-tower noise model as data - white phase noise per shot, coloured noise from a PSD, correlated noise shared between towers, drifts - seeded and keyed by shot index so any shot's noise is reproducible without generating the ones before it, over any length of run; oracles: the measured PSD of a long run matches the model, two runs with one seed are bit-identical, changing one tower's noise leaves the others' bits unchanged"
 - id: TASK-S12-01
   milestone: S12
   title: Beecroft stairwell scene and populations
@@ -569,6 +572,16 @@
 - id: TASK-S6-09
   milestone: S6
   title: 'Body orientation and rotation - a body''s pose is position plus orientation (unit quaternion) as closed-form functions of time: fixed orientation, spin about an axis, precession and nutation, tumbling, and spin about an offset axis (rotors, fans, turbines, centrifuges, a rotating machine part); the read rotates the body-frame tree exactly (moments rotated as tensors, clipped/exact pieces transformed); the drawn path and the periodogram show the rotation lines; oracles: a spinning axisymmetric body reads constant, a spinning dumbbell gives lines at 2f, an offset rotor at f, voxels fixed in the body vs the world as in the shapes study (docs/research/exact-skin-and-partial-fill.md)'
+- id: TASK-S6-10
+  milestone: S6
+  title: "Compositional motion as data (the owner, 28 Nov 2026): a motion is a tree written in the scene file - primitives (today's closed forms, keyframes with spline interpolation, a path along a polyline or Bezier/Catmull-Rom curve with a speed profile, waypoints with dwells) and combinators (sum and offset, sequence over time windows with continuity checked, repeat, time warp and easing, reverse, mirror, scale, and motion in another body's frame: a person walking on a moving train) acting on the pose (position and TASK-S6-09's orientation); breaks, period and fastest derived through the tree so the quadrature and the drawn path stay exact; editable from every surface (panel, console, CLI, MCP); oracles: a composed motion equals its hand-written closed form bit for bit, every kink listed, a discontinuity refused in words"
+- id: TASK-S6-11
+  milestone: S6
+  title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for"
+- id: TASK-S6-12
+  milestone: S6
+  title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact"
+
 - id: TASK-S14-12
   milestone: S14
   title: The solar system - bodies of the ephemeris with their own LOD trees; a detector on any of them
@@ -830,8 +843,8 @@
   milestone: S20
   title: "S20 review fixes: the room keeps the camera in, not out; the wheel's speed while walking; no Ctrl sprint and a leave-site guard on the web; Home's undo by label; the minors"
 - id: TASK-S22-01
-  milestone: S22
-  title: "A live mode: time keeps running and the signal, periodogram and timeline show a rolling window, bounded in memory (split from TASK-S20-09 by the S20 brief)"
+  milestone: S6
+  title: "A live mode: time keeps running and the signal, periodogram and timeline show a rolling window, bounded in memory (split from TASK-S20-09 by the S20 brief; moved to S6 by the owner, 28 Nov 2026: play forever rather than loop, for runs of any length with TASK-S6-12)"
 - id: TASK-S5-18
   milestone: S5
   title: The polyhedral-gravity paper's figures and tables regenerated with Cavendish (docs/papers/polyhedral-gravity/README.md lists the command for each), the shapes study folded in
