@@ -361,7 +361,7 @@ fn the_rounding_law_holds_on_the_calibration_set() {
 // point within 100 sizes, the relative error of `U` and of `g` at most `c·ε·(R/s)²`, `c` the
 // calibration set's (`ROUNDING_LAW`). As §3 first wrote it (≤ 1e-12) it measured 1.6e-10.
 cav_validate::case! {
-    test: polyhedral_agrees_with_the_40_digit_reference,
+    test: validation_polyhedral_agrees_with_the_40_digit_reference,
     name: "polyhedral.forty_digit_reference",
     subsystem: "polyhedral",
     slice: "S5",

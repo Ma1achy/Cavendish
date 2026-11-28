@@ -75,6 +75,26 @@ shape: Some((
 - From the console: `set bodies[0].shape.representation Exact`. In the inspector: the Shape card's
   Read row.
 
+### Exact skins: what a boundary cell carries (S5)
+
+Between `Sampled` and `Exact`, the body stays voxels but each cell its surface cuts is clipped
+exactly (`cav_core::voxel::cut`) and read by what it carries:
+
+| `representation` | A cut cell is read as | Order at 1.5 m (`docs/slices/S5/cut-cell-orders.svg`) |
+|---|---|---|
+| `Fill` | a cube at the cell's centre weighing its exact piece | about 2 |
+| `Centroid` | that cube moved to the piece's centroid | 2.8 to 4.1 |
+| `Second` | a point at the centroid with the piece's quadrupole (the cube within `PRISM_WITHIN` cells) | 3.8 to 4.9 |
+| `Pieces` | within `PIECE_WITHIN` (3) cells of an arm the clipped piece by the polyhedral kernel; beyond, `Second` and the piece's octupole | exact near; beyond, within its ledger |
+
+- `Pieces` takes polyhedra and meshes only (a curved solid's pieces are not polyhedra: refused in
+  words). Its read has a **ledger**, `TreeBody::ledger()`: a `Source` whose reading through the
+  flight bounds what the far cells' moments leave out, per interferometer (C3b: the error is about
+  1/160 of it). Rounding is not in it.
+- Every cell exact (`TreeBody::with_pieces_within(.., f64::INFINITY, ..)`) is the body to about
+  1e-15 (C3a); it costs a polyhedral read per cut cell per arm point, which is what the reach saves.
+- A new shape gets cut cells by giving its clipper ([a shape](a-shape.md), step 1).
+
 ## As a dev scene
 
 Follow [a-dev-scene.md](a-dev-scene.md): a builder in `crates/cav-sim/src/dev.rs` using

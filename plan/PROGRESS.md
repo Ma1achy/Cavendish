@@ -12,7 +12,27 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S18 the editor | done: TASK-S18-01 to 04, 07 to 22 merged; reviewed three times (`docs/slices/S18-review.md`, `-2`, `-3`), nothing important remains | `s18-the-editor` | brief and results: `docs/slices/S18.md` (§7.7–§7.8: the fixes); screenshots: `docs/slices/S18/`; recipe: `docs/extending/a-tool-or-panel.md` |
 | S19 the editor's second half | done: materials, mesh import, the Probe, the side panels redesigned; reviewed twice (`docs/slices/S19-review.md`, `-2`), every important finding fixed (TASK-S19-21 to 26); validation 116/116 | `s19-editor-second-half` | brief and results: `docs/slices/S19.md` (§7.9–§7.10); pictures: `docs/slices/S19/` |
 | S20 the workspace | done, tagged `s20-the-workspace` (reviewed, fixes re-checked in `docs/slices/S20-review.md`): TASK-S20-03 to 15 merged (dense panels, the mosaic, viewport headers, the tool palette, the transport, folders, the first-person and walk cameras, the drawn path); validation 116/116 | — | brief and results: `docs/slices/S20.md` (§7); pictures, session and timings: `docs/slices/S20/`; design as built: `docs/design/workspace.md`; recipes: `docs/extending/a-view-or-a-layout.md`, `something-the-camera-collides-with.md` |
+| S5 the world as one octree; exact skins | built, not reviewed: TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after review) | brief and results: `docs/slices/S5.md` (§7.1–§7.21); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
+
+## S5, the world as one octree; exact skins (28 Nov 2026) — built, not reviewed
+
+**Done.** Every S5 task is merged except TASK-S5-29 (the paper's remaining provisional rows, whose
+meshes are downloaded: open). The record is TASK-S5-23 (`docs/slices/S5.md` §7.21): `cargo xtask
+demo S5` (16 pictures, `cut-cell-orders.svg`, `bases.txt`), the tiers (quick 800, gpu 46, slow 62,
+oracle 65, the web build) and the validation report against `s20-the-workspace` (146 of 146 pass; 114 of S20's 116 unchanged to the last digit, the other two TASK-S5-24's).
+The owner's rulings of 28 Nov are recorded as restated after measuring: P8 to the rounding law
+(§7.19), C3 split into C3a and C3b with a new `Pieces` ledger (§7.20), L1's 4.8× at 1e-6 kept as
+missing 10× and carried to S25 (TASK-S25-16), B3's gradiometer relative to each interferometer
+under the owner's delegation (§7.18, TASK-S5-30). **Next:** the fresh review, then the tag (the
+coordinator's); then S25 (plan §9).
+
+**Decided at the record, worth a second look.** The grid's YAML had been unparseable since 25 Nov
+(seven unquoted titles), so the README's grid had not been redrawn; fixed, and `status: open`
+added for a task whose branch name a stray PR used (#265 on `task/TASK-S5-23`). The B3 follow-up
+had been given P8's id (TASK-S5-28); it is TASK-S5-30. `TASK-S3-20` is also in `plan/tasks.yaml`
+twice (old; left, as ids never change: worth the owner's decision). B3's sunk box joined nextest's
+`whole-machine` group (it met the two-minute watchdog beside the slow tier; 37 s alone).
 
 ## S5 under way (28 Nov 2026)
 
