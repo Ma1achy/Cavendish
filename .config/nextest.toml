@@ -39,3 +39,10 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(validation_the_benchmark_bodies_converge)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 3 }
+# B3's sunk box (TASK-S5-13): six worlds voxelised and read, each over every core: 37 s alone in a
+# debug build, past two minutes beside the slow tier's other tests (TASK-S5-23's oracle run). One
+# at a time among its group, up to three minutes.
+[[profile.default.overrides]]
+filter = 'test(validation_slow_a_sunk_box_falls_as_one_over_r)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 3 }

@@ -913,11 +913,11 @@ fn s4(root: &Path, web: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// S5, the world as one octree (`docs/slices/S5.md` §4), the steps the drawing tasks built
-/// (TASK-S5-13, 15 to 17, 20, 21): item 1 (the town as the camera, tower 1 and all five towers read
-/// it; the octree overlay), items 2 and 3 (the plane and the planet, and their readings), item 4 (a body drawn five ways) and item 5 (the seams cut and
-/// dithered). Release builds, each picture within a wall-clock limit. The slice's record
-/// (TASK-S5-23) adds the rest.
+/// S5, the world as one octree (`docs/slices/S5.md` §4): item 1 (the town as the camera, tower 1
+/// and all five towers read it; the octree overlay; the status bar with the ledger), items 2 and 3
+/// (the plane and the planet, and their readings), item 4 (a body drawn five ways), item 5 (the
+/// seams cut and dithered) and item 6 (the representations' convergence, drawn by
+/// `scripts/cut_cell_orders.py`). Release builds, each picture within a wall-clock limit.
 fn s5(root: &Path) -> Result<(), String> {
     let out = root.join("docs").join("slices").join("S5");
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -964,6 +964,35 @@ fn s5(root: &Path) -> Result<(), String> {
         )?;
         expect_png(&out, file, [1440, 900], &mut made)?;
     }
+    // 1. The status bar with the world's ledger, wide enough that it is not cut short.
+    capture_within(
+        &app,
+        &["--screenshot", &path("ledger.png"), "--size", "1920x1080", "--exec", town],
+        180,
+        None,
+    )?;
+    expect_png(&out, "ledger.png", [1920, 1080], &mut made)?;
+    // 6. The representations' convergence, drawn from Cavendish's own benchmark reads
+    // (`oracle/tests/benchmark.rs`, the paper's `data/cavendish/conv.json`).
+    let python = std::env::var(crate::python::INTERPRETER).unwrap_or_else(|_| "python".to_owned());
+    let figure = path("cut-cell-orders.svg");
+    let output = crate::gentle(&python)
+        .args([
+            &root.join("scripts").join("cut_cell_orders.py").to_string_lossy().into_owned(),
+            "--out",
+            &figure,
+        ])
+        .output()
+        .map_err(|e| format!("{python}: {e}"))?;
+    let drawn = std::fs::read(&figure).unwrap_or_default();
+    if !output.status.success() || !drawn.starts_with(b"<svg") || !drawn.trim_ascii_end().ends_with(b"</svg>")
+    {
+        return Err(format!(
+            "cut-cell-orders.svg was not drawn: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    made.push("cut-cell-orders.svg".to_owned());
     // 2. and 3. What the towers read of the plane and the planet.
     step("build cav", cargo(root, &["build", "--quiet", "-p", "cav"]))?;
     let cav = binary(root, "cav");
