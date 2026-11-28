@@ -976,12 +976,10 @@ fn s5(root: &Path) -> Result<(), String> {
     // (`oracle/tests/benchmark.rs`, the paper's `data/cavendish/conv.json`).
     let python = std::env::var(crate::python::INTERPRETER).unwrap_or_else(|_| "python".to_owned());
     let figure = path("cut-cell-orders.svg");
+    let script = root.join("scripts").join("cut_cell_orders.py");
     let output = crate::gentle(&python)
-        .args([
-            &root.join("scripts").join("cut_cell_orders.py").to_string_lossy().into_owned(),
-            "--out",
-            &figure,
-        ])
+        .arg(&script)
+        .args(["--out", &figure])
         .output()
         .map_err(|e| format!("{python}: {e}"))?;
     let drawn = std::fs::read(&figure).unwrap_or_default();
