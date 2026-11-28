@@ -98,6 +98,9 @@ the batch. It is now on `papers-to-fetch.md`.
   T_yz`. This agrees with Holstein 2003's 4 and 5 **for the vertex form** (below). Total loss of
   precision comes at 5×10³ to 7×10⁴ body sizes (Table 4; `paper-benchmarks.md` records the same
   numbers).
+  At `f64`, 10⁻¹⁶·(R/s)^4.3 is 2×10⁻¹¹ at `R/s = 10`, 4×10⁻⁷ at 100 and 10⁻² at 1000. The uniform
+  kernel in `cav_core::polyhedral` grows as `ε(R/s)²` by its rounding rules
+  ([`exact-skin-and-partial-fill.md`](exact-skin-and-partial-fill.md) §1.1).
 - **Holstein 2003 (fourth batch, read whole): the exponent is set by the edge functions.** The
   rounding error of the field formula is `O(εAδ^{min(λ,p)−1})` (Eq. 26). Here `λ = −1, 0` selects the
   vertex or line form of the edge vector `b_ij`, `p = 0` means Pohánka's edge-length rewrite of the
@@ -128,9 +131,6 @@ the batch. It is now on `papers-to-fetch.md`.
   "always enough for practical application" (p. 1188). At µrad it is not. A single power law through
   their cubic point (κ ≈ 7.8 with ε = 1.1×10⁻¹⁶) reaches 10⁻⁹ near 8 body sizes. That is my
   extrapolation, not their measurement.
-  At `f64`, 10⁻¹⁶·(R/s)^4.3 is 2×10⁻¹¹ at `R/s = 10`, 4×10⁻⁷ at 100 and 10⁻² at 1000. The uniform
-  kernel in `cav_core::polyhedral` grows as `ε(R/s)²` by its rounding rules
-  ([`exact-skin-and-partial-fill.md`](exact-skin-and-partial-fill.md) §1.1).
 - **D'Urso & Trotta 2017 §3** re-expand the polynomial about the observation point (Eq. 124–126:
   `s s s = (r+p)(r+p)(r+p)`). Each monomial of degree k then brings terms of size `|p|^k` that cancel.
   This is the same mechanism as Pohánka's, and it gets worse with degree.
