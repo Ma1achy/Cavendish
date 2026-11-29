@@ -44,6 +44,14 @@ for that); (b) W3's form with a higher limit; (c) as written, the case marked fa
 (d) leave C3b without a looseness gate and say so (the review's alternative: the ledger with one
 cell left out fails at that cell's worst point).
 
+**Tiers:** quick 806, gpu 46, slow 63, oracle 65, all at their floors; validation 148 of 148 against
+`s20-the-workspace`, every case of the report before unchanged to the last digit, two new. Pictures
+retaken: `lod-camera`, `lod-tower-1`, `ledger`, `seams-off`, `seams-on` (the demo whole). **Next:**
+the owner's ruling on I3, a re-check of these fixes, then the tag (the coordinator's); then S25.
+
+**Found and left:** grey patches in the dithered band at SE1's camera (`seams-on.png`), older than
+this task (the same with the shader before it); `plan/IDEAS.md`.
+
 **Decided, worth a second look.** The planet's gradiometer is its own number (the review's first
 option), so on a planet `gradiometer` is not exactly `lower − upper` (some ulps of 10¹⁰ rad
 phases); documented on `Contribution::gradiometer`. `Pieces` is refused for any kind that is not
