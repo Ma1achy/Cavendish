@@ -675,6 +675,17 @@ pub struct TowerRead {
     /// The base's closed form read alone ([`base::Base::source`], audited to the phase
     /// tolerance), or `None` on a patch.
     pub base: Option<Audited>,
+    /// The base's gradiometer read on its own, differenced node by node without cancellation
+    /// ([`base::Differenced`], audited to the phase tolerance): its `reading.lower` is the
+    /// gradiometer, lower minus upper, radians, and its `reading.upper` is zero. `None` on a
+    /// patch.
+    pub base_gradiometer: Option<Audited>,
+    /// The gradiometer, lower minus upper, radians: on a patch `audited`'s two phases
+    /// differenced; on a base the departures' differenced plus `base_gradiometer`'s, so that a
+    /// planet's 10¹⁰ rad interferometers do not take its digits (`docs/slices/S5.md` §7.22, I1).
+    /// It can then differ from `audited.reading.lower − audited.reading.upper` by the rounding of
+    /// those two phases (some ulps of each, 1e-4 rad at the largest planet).
+    pub gradiometer: f64,
     /// The ledger for each interferometer, radians: the accepted nodes' bounds read through the
     /// flight ([`walk::LedgerSource`]); 0 when the cut accepted nothing.
     pub ledger: [f64; 2],
@@ -767,7 +778,17 @@ pub fn read_tower(
             ledger[1] += b.upper.abs();
         }
     }
-    Ok(TowerRead { audited, departures: audited, base: None, ledger, cut, local: source.far.found })
+    let gradiometer = audited.reading.lower - audited.reading.upper;
+    Ok(TowerRead {
+        audited,
+        departures: audited,
+        base: None,
+        base_gradiometer: None,
+        gradiometer,
+        ledger,
+        cut,
+        local: source.far.found,
+    })
 }
 
 /// The whole world read at every tower of `spec`: the octree ([`Octree::build`]), each tower's walk
@@ -844,9 +865,24 @@ pub fn read_world(
             // The base in closed form, read on its own and added: the departures' walk, ledger and
             // expansion are not of it, and its phase (a planet's, 10⁴ rad and more) would take the
             // departures' digits if it were summed into the same quadrature.
-            let own = readers.of(at).read_to(aim.base, &base.source(), readouts[at], PHASE_TOLERANCE);
+            let source = base.source();
+            let own = readers.of(at).read_to(aim.base, &source, readouts[at], PHASE_TOLERANCE);
+            // Its gradiometer differenced node by node: the two phases' difference keeps their
+            // rounding, two shots' noise at the largest planet (§7.22, I1).
+            let differenced =
+                readers.of(at).read_to(aim.base, &base::Differenced(&source), readouts[at], PHASE_TOLERANCE);
             read.audited = add(read.departures, own);
+            // Its estimate covers the differenced gradiometer's as well as the two phases'.
+            read.audited.estimate = match (read.audited.estimate, differenced.estimate) {
+                (Some(a), Some(b)) => Some(a.max(read.departures.estimate.unwrap_or(0.0) + b)),
+                (a, b) => a.or(b),
+            };
+            read.audited.settled &= differenced.settled;
+            read.audited.nodes += differenced.nodes;
+            read.gradiometer =
+                (read.departures.reading.lower - read.departures.reading.upper) + differenced.reading.lower;
             read.base = Some(own);
+            read.base_gradiometer = Some(differenced);
         }
         out.push(read);
     }

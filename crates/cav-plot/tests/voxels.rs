@@ -379,3 +379,65 @@ fn the_tree_legend_is_made_from_the_depths_drawn() {
     // No tree overlay, no legend.
     assert!(tree_legend(&frame_of(&scene, LeafField::Level), &style, &Outlines).is_none());
 }
+
+#[test]
+fn the_world_s_legend_keys_every_level_drawn_and_says_the_cap() {
+    // I4 of the S5 review (docs/slices/S5.md 7.22): tower 1's picture tinted levels 0 to 2 and
+    // outlined the blocks of level −1 only, the overlay's cap having left −4 … −2 out.
+    use cav_sim::world::lod_view::{LodBox, LodFrame, WorldOverlay};
+    let style = Style::preset("screen").unwrap();
+    let block = LodBox {
+        boxed: cav_core::voxel::Aabb::new(cav_core::Vec3::ZERO, cav_core::Vec3::new(1.0, 1.0, 1.0)),
+        level: -1,
+        tower: Some(0),
+        share: 0.0,
+    };
+    let cap = "the overlay draws at most 20000 nodes: levels -4, -3, -2 left out".to_owned();
+    let frame = LodFrame {
+        overlay: WorldOverlay::Level,
+        boxes: vec![block; 3],
+        levels: vec![-1],
+        notes: vec![cap.clone()],
+        ..LodFrame::default()
+    };
+    let tint = [0u8, 1, 2];
+    let drawn = cav_plot::voxels::lod_legend(&frame, &tint, &style, &Outlines).unwrap();
+    let texts = drawn.texts();
+    // Every level drawn is keyed: the tint's (0 among them) and the outlines', and the cap is said.
+    assert_eq!(texts, ["tint · world level", "0", "1", "2", "outline · world level", "-1", cap.as_str()]);
+    // The tint's swatches are the shader's colours (`cav_render::world::BANDS`), in sRGB.
+    let swatches: Vec<_> = drawn
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Rect { fill: Some(fill), stroke: Some(_), min, .. } if min[0] > 0.0 => Some(*fill),
+            _ => None,
+        })
+        .collect();
+    let srgb = |v: f32| {
+        let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round() as u8
+    };
+    for (k, level) in tint.iter().enumerate() {
+        let c = cav_render::world::band_colour(*level);
+        assert_eq!(swatches[k], cav_plot::drawing::Colour([srgb(c[0]), srgb(c[1]), srgb(c[2])]));
+    }
+    // Controls: no tint, no tint row; no cap, nothing said of one; nothing drawn and nothing to
+    // say, no legend.
+    let untinted = cav_plot::voxels::lod_legend(&frame, &[], &style, &Outlines).unwrap();
+    assert!(!untinted.texts().iter().any(|t| t.starts_with("tint")));
+    let uncapped = LodFrame { notes: Vec::new(), ..frame.clone() };
+    assert!(
+        !cav_plot::voxels::lod_legend(&uncapped, &tint, &style, &Outlines)
+            .unwrap()
+            .texts()
+            .contains(&cap.as_str())
+    );
+    // The camera's view: no outlines, the tint alone keyed.
+    let camera = LodFrame { overlay: WorldOverlay::Level, ..LodFrame::default() };
+    assert_eq!(
+        cav_plot::voxels::lod_legend(&camera, &tint, &style, &Outlines).unwrap().texts()[0],
+        "tint · world level"
+    );
+    assert!(cav_plot::voxels::lod_legend(&camera, &[], &style, &Outlines).is_none());
+}

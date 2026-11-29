@@ -27,8 +27,11 @@ use cav_core::voxel::world::{CHUNK_DEPTH, Chunk, ChunkKey, WorldGrid};
 use super::{Cube, ReadLeaves, World};
 
 /// A block of fewer leaves than this is not a node of a chunk's tree: its leaves are read one by
-/// one. A node read by its expansion costs about four leaves' kernel ([`super::walk`]'s work), so
-/// a node of fewer than eight saves little and costs its summary (328 bytes).
+/// one. Two, not the eight first written (`docs/slices/S5.md` §7.9): an accepted block far from
+/// the tower is read through the local expansion, so it costs nothing per flight node while each
+/// of its leaves costs a kernel; measured on the town at 1e-2 rad, eight gave 58,888 leaves read
+/// and 11.5 s, two 31,155 and 2.4 s. What a node costs is its memory, `size_of::<InnerNode>()`
+/// (its [`Summary`], key, box and runs).
 pub const MIN_INNER_LEAVES: usize = 2;
 
 /// Where a block of a chunk's tree is: its chunk, its level (`2^level` cells a side, 1 to 4) and

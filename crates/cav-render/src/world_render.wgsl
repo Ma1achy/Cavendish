@@ -186,8 +186,16 @@ fn fs_brick(in: BrickOut) -> FragOut {
             centre = w.rings[min(level, 11u)].xyz;
             start = w.band.z - w.band.y;
         }
+        // Measured across; up and down a step at the band's end, and past it this level is
+        // whole only where the finer level's snapped box does not hold the point
+        // (`clipmap::seam_alpha`): a camera's height then neither dithers a ring's ground whole
+        // nor draws it twice, two levels' surfaces fighting.
         let d = abs(at - centre) / finer;
-        let alpha = clamp((max(max(d.x, d.y), d.z) - start) / w.band.y, 0.0, 1.0);
+        var alpha = clamp((max(d.x, d.y) - start) / w.band.y, 0.0, 1.0);
+        if alpha < 1.0 && d.z >= start + w.band.y {
+            let m = abs(at - w.rings[min(level, 11u)].xyz) / finer;
+            alpha = select(1.0, 0.0, max(max(m.x, m.y), m.z) < w.band.z);
+        }
         if bayer(in.clip.xy) >= alpha {
             discard;
         }

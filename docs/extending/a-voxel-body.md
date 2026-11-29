@@ -71,7 +71,8 @@ shape: Some((
   where `platonic-row`, the same solids as voxels, takes 1.8 s.
 - **What it weighs:** its `mass` with no material; with one, the material's density times the
   solid's exact volume.
-- It is still drawn as voxels at `pitch`.
+- In `draw voxels` (the default) it is drawn as its cells at `pitch`; `draw mesh` draws its own
+  faces (`cav_sim::body_draw`).
 - From the console: `set bodies[0].shape.representation Exact`. In the inspector: the Shape card's
   Read row.
 
@@ -80,17 +81,20 @@ shape: Some((
 Between `Sampled` and `Exact`, the body stays voxels but each cell its surface cuts is clipped
 exactly (`cav_core::voxel::cut`) and read by what it carries:
 
-| `representation` | A cut cell is read as | Order at 1.5 m (`docs/slices/S5/cut-cell-orders.svg`) |
+| `representation` | A cut cell is read as | Order at 1.5 m (C2, `docs/slices/S5.md` §7.6: an aligned and a turned cube, an icosahedron; `Sampled` 0.95) |
 |---|---|---|
-| `Fill` | a cube at the cell's centre weighing its exact piece | about 2 |
-| `Centroid` | that cube moved to the piece's centroid | 2.8 to 4.1 |
-| `Second` | a point at the centroid with the piece's quadrupole (the cube within `PRISM_WITHIN` cells) | 3.8 to 4.9 |
+| `Fill` | a cube at the cell's centre weighing its exact piece | 1.99 |
+| `Centroid` | that cube moved to the piece's centroid | 2.96 to 3.71 |
+| `Second` | a point at the centroid with the piece's quadrupole (the cube within `PRISM_WITHIN` cells) | 3.81 to 4.92 |
 | `Pieces` | within `PIECE_WITHIN` (3) cells of an arm the clipped piece by the polyhedral kernel; beyond, `Second` and the piece's octupole | exact near; beyond, within its ledger |
 
 - `Pieces` takes polyhedra and meshes only (a curved solid's pieces are not polyhedra: refused in
-  words). Its read has a **ledger**, `TreeBody::ledger()`: a `Source` whose reading through the
-  flight bounds what the far cells' moments leave out, per interferometer (C3b: the error is about
-  1/160 of it). Rounding is not in it.
+  words). Its read has a **ledger**, `TreeBody::ledger()`, which returns `Option<PiecesLedger>`
+  (`None` for a body read as `Second`): a `Source` whose reading through the flight bounds what the
+  far cells' moments leave out, per interferometer. Rounding is not in it. It is sound and loose
+  (`docs/slices/S5.md` §7.20, §7.22): at the worst arm point the body's error is about 1/160 of it,
+  in the upper interferometer's phase 1/160 to 1/180, in the lower one's (whose arms start level
+  with the solid) 1/1,800 on the icosahedron and 1/28,600 on the torus mesh.
 - Every cell exact (`TreeBody::with_pieces_within(.., f64::INFINITY, ..)`) is the body to about
   1e-15 (C3a); it costs a polyhedral read per cut cell per arm point, which is what the reach saves.
 - A new shape gets cut cells by giving its clipper ([a shape](a-shape.md), step 1).
@@ -98,8 +102,9 @@ exactly (`cav_core::voxel::cut`) and read by what it carries:
 ## As a dev scene
 
 Follow [a-dev-scene.md](a-dev-scene.md): a builder in `crates/cav-sim/src/dev.rs` using
-`BodySpec::shaped(label, mass, ShapeSpec { kind, pitch, supersample }, motion)`, added to
-`S3_SCENES`, a `LIBRARY` line, and the file written from the builder. Keep the leaves to a few
+`BodySpec::shaped(label, mass, ShapeSpec::new(kind, pitch, supersample), motion)` (then set
+`representation` or `material` on it), added to the list of the slice you are in (`S5_SCENES` as
+of S5; `S3_SCENES` holds S3's), a `LIBRARY` line, and the file written from the builder. Keep the leaves to a few
 thousand: `quick` parses every library scene, and the application reads the one it loads.
 
 ## Tests that then hold it

@@ -930,7 +930,9 @@ fn s5(root: &Path) -> Result<(), String> {
     let mut made: Vec<String> = Vec::new();
     let town = "load town; view iso; pan 0 0 0; zoom 320";
     let near = "load cut-cells; view iso; pan 2 0.05 2.5; zoom 4";
-    let far = "load town; pan 10 -10 2; orbit 225 7; zoom 14";
+    // SE1's camera (`gpu_ring_seams_are_hidden`): the eye 14 m up, 20° down, looking east over the
+    // town from 40 m west of it, the rings tinted by level so that the band between two shows.
+    let far = "load town; pan 16 0.3 -6.52; orbit 180 20; zoom 60; overlay level";
     let shots: Vec<(String, String)> = vec![
         // 1. The world as the camera wants it, as tower 1 reads it, as all five read it; the octree.
         ("lod-camera.png".into(), format!("{town}; lod-view camera; overlay level")),
@@ -948,7 +950,7 @@ fn s5(root: &Path) -> Result<(), String> {
             "draw-centroids.png".into(),
             "load cut-cells; view iso; pan 2 -0.7 2.5; zoom 1.6; draw pieces; overlay centroids".into(),
         ),
-        // 5. The same far view with the rings cut and dithered.
+        // 5. SE1's view with the rings cut and dithered, tinted by level.
         ("seams-off.png".into(), format!("{far}; seams off")),
         ("seams-on.png".into(), format!("{far}; seams dither")),
         // 2. and 3. The infinite plane with a building and a ditch; the layered planet with hills.

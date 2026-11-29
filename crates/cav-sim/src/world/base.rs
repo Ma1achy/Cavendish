@@ -268,9 +268,11 @@ impl Base {
     }
 }
 
-/// `|p − c|² − R²` for the ball of radius `R` centred at `c = (0, 0, −R)`, formed as
+/// `|p − c|² − R²`, m², for the ball of radius `R` (`radius`, metres) centred at `c = (0, 0, −R)`,
+/// `p` a point in metres in the world's frame (x east, y north, z up), formed as
 /// `x² + y² + z(z + 2R)`: no cancellation of two numbers of the size `R²` near the surface, where
-/// pieces and towers are. Negative inside, zero on the surface.
+/// pieces and towers are. Negative inside, zero on the surface. Not a distance: its square root is
+/// not how far `p` is from the surface.
 #[must_use]
 pub fn ball_excess(p: Vec3, radius: f64) -> f64 {
     p.x * p.x + p.y * p.y + p.z * (p.z + 2.0 * radius)
@@ -559,6 +561,63 @@ impl Source for Planet {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
         let centre = self.centre;
         Mass::point(self.mass, move |_| centre).difference(tower, heights, lower, upper, time)
+    }
+}
+
+impl Planet {
+    /// The gradiometer's integrand at one node, kg/m: the lower interferometer's
+    /// `(V(upper arm) − V(lower arm))/G` minus the upper one's (arguments as
+    /// [`Source::difference`]), formed without the cancellation of the two.
+    ///
+    /// Each interferometer's difference is `K s/P`, with `K = M(upper − lower)`, `s = α + β` and
+    /// `P = a b (a + b)`, where `α`, `β` are the upper and the lower arm's heights over the centre
+    /// and `a`, `b` their distances from it ([`Mass`]'s form). Between the two interferometers the
+    /// heights grow by `Δ = heights[1] − heights[0]`, so `s₁ = s₀ + 2Δ`, `a₁ − a₀ = Δ(α₀ + α₁)/(a₀ +
+    /// a₁)` (and so for `b`), and `P₁ − P₀` is a sum of terms of one sign; then `D₀ − D₁ =
+    /// K(s₀(P₁ − P₀) − 2ΔP₀)/(P₀P₁)`, whose two terms are of the same size (about 3 to 1 on the
+    /// axis), not 10⁶ times the result. At the largest planet the two interferometers' phases
+    /// differenced lose 1.3e-9 of the gradiometer (about 1e-4 rad, two shots' noise); this keeps
+    /// it to some ulps of itself (`docs/slices/S5.md` §7.22, I1).
+    ///
+    /// Only for points outside the planet and above its centre (`α`, `β` > 0), where every tower
+    /// of a valid scene is.
+    #[must_use]
+    pub fn gradiometer_difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64) -> f64 {
+        let offset = self.centre - tower;
+        let across = offset.x * offset.x + offset.y * offset.y;
+        let delta = heights[1] - heights[0];
+        // The lower interferometer's arms over the centre, and their distances.
+        let (alpha, beta) = (heights[0] + upper - offset.z, heights[0] + lower - offset.z);
+        let (alpha1, beta1) = (alpha + delta, beta + delta);
+        let distance = |z: f64| (across + z * z).sqrt();
+        let (a0, b0, a1, b1) = (distance(alpha), distance(beta), distance(alpha1), distance(beta1));
+        let da = delta * (alpha + alpha1) / (a0 + a1);
+        let db = delta * (beta + beta1) / (b0 + b1);
+        let (sum0, sum1) = (a0 + b0, a1 + b1);
+        let p0 = a0 * b0 * sum0;
+        let p1 = a1 * b1 * sum1;
+        let dp = da * b1 * sum1 + a0 * db * sum1 + a0 * b0 * (da + db);
+        let s0 = alpha + beta;
+        self.mass * (upper - lower) * (s0 * dp - 2.0 * delta * p0) / (p0 * p1)
+    }
+}
+
+/// A base's gradiometer as a source: its "lower" channel is the gradiometer's integrand (lower
+/// minus upper interferometer) formed node by node without cancellation, and its "upper" channel
+/// is zero, so a read of it with any [`cav_core::forward::Reader`] gives the base's gradiometer,
+/// lower minus upper, as `reading.lower`, radians. The plane's is zero (its two interferometers
+/// read the same bits); the planet's is [`Planet::gradiometer_difference`].
+///
+/// Not a source of matter: never add it to a reading of the two interferometers, and never read
+/// its `upper` channel.
+pub struct Differenced<'a>(pub &'a BaseSource);
+
+impl Source for Differenced<'_> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+        match self.0 {
+            BaseSource::Plane(_) => [0.0; 2],
+            BaseSource::Sphere(planet) => [planet.gradiometer_difference(tower, heights, lower, upper), 0.0],
+        }
     }
 }
 

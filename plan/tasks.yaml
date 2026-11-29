@@ -885,9 +885,12 @@
 - id: TASK-S5-24
   milestone: S5
   title: The cube kernel's switch between closed form and series error-bounded, not 3 sides (docs/research/paper-boxes-and-precision.md)
+- id: TASK-S5-31
+  milestone: S5
+  title: "The S5 review's findings (docs/slices/S5-review.md, S5.md 7.22): the planet's gradiometer differenced, C3b's 10-diagonal limit measured at 40 digits and its ledger held not vacuous, the LOD legends from what is drawn, the badge whole, the recipes true; the minors"
 - id: TASK-S5-32
   milestone: S5
-  title: "C3b's ledger held not vacuous (the S5 review's I3, W3's form as ruled, 1000): measured 1,798 on the icosahedron and 28,606 on the torus mesh, the lower interferometer; for the owner's ruling, not for merge until then"
+  title: "C3b's ledger held not vacuous (the S5 review's I3, by the owner's ruling (a) of 29 Nov 2026): per interferometer, the ledger at most 1000 times the far cells' errors at 40 digits summed without cancellation"
 - id: TASK-S24-01
   milestone: S24
   title: "The S24 brief (docs/slices/S24.md) from docs/research/worlds.md: scope, criteria written before measuring, the task split"

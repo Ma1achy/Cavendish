@@ -91,9 +91,13 @@ fn stored() -> f64 {
 
 #[test]
 fn slow_the_rings_miss_their_tolerance_at_half_the_radii() {
-    // Control: at half the stored radii the rings miss their tolerance somewhere.
+    // Control: at half the stored radii the rings miss their tolerance somewhere; and, a second
+    // arm (S5's review, minor 2: the half passed by 6.5 % at one read only), at a third.
     let halved = r1(0.5);
+    let third = r1(1.0 / 3.0);
+    println!("R1's control: worst error over tolerance at half the radii {halved:.3}, at a third {third:.3}");
     assert!(halved > 1.0, "halved radii stayed within τ: {halved}");
+    assert!(third > 1.0, "radii at a third stayed within τ: {third}");
 }
 
 cav_validate::case! {

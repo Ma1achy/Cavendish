@@ -80,6 +80,27 @@ pub fn world_text(world: &cav_sim::read::WorldLedger) -> String {
     }
 }
 
+/// [`world_text`] short enough for the status bar's badge, whose tooltip says it whole (S5's
+/// review, I5): "world ≤ 3e-4 rad · 38,229 nodes" when every walk settled (the nodes in thousands,
+/// "138k", from 100,000 up), otherwise "world not settled: 1e-3 over τ". At most 32 characters.
+#[must_use]
+pub fn world_badge(world: &cav_sim::read::WorldLedger) -> String {
+    let (within, nodes) = (world.worst(), world.nodes());
+    if world.settled() {
+        let nodes = if nodes >= 100_000 {
+            format!("{}k", nodes / 1000)
+        } else if nodes >= 1000 {
+            format!("{},{:03}", nodes / 1000, nodes % 1000)
+        } else {
+            nodes.to_string()
+        };
+        format!("world ≤ {within:.0e} rad · {nodes} nodes")
+    } else {
+        let ledger = world.towers.iter().map(|t| t.ledger).fold(0.0, f64::max);
+        format!("world not settled: {:.0e} over τ", ledger - world.tolerance)
+    }
+}
+
 /// A distance in metres in as few digits as it needs: 2, 0.5, 12.5, 0.03, 2e4 (to a tenth of a
 /// metre from 1 m up, a millimetre below).
 fn short_metres(metres: f64) -> String {

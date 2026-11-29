@@ -708,6 +708,28 @@ pub struct WorldPipelines {
     cull: wgpu::ComputePipeline,
 }
 
+/// The colours the world is tinted in by level (`overlay level`, `overlay bands`), linear light:
+/// level `k` (0 a chunk's mesh, `k` a brick of level `k`) in `BANDS[k % 8]`, Okabe and Ito's
+/// categorical set so that neighbouring levels differ in hue. The shader's `band` holds the same
+/// numbers (`world_render.wgsl`; `the_band_colours_are_the_shader_s` holds them equal): a legend
+/// of the tint reads them here.
+pub const BANDS: [[f32; 3]; 8] = [
+    [0.91, 0.62, 0.0],
+    [0.0, 0.29, 0.69],
+    [0.0, 0.42, 0.25],
+    [0.79, 0.15, 0.0],
+    [0.47, 0.13, 0.36],
+    [0.08, 0.53, 0.84],
+    [0.83, 0.79, 0.04],
+    [0.62, 0.25, 0.09],
+];
+
+/// The tint of world level `level` ([`BANDS`]), linear light.
+#[must_use]
+pub const fn band_colour(level: u8) -> [f32; 3] {
+    BANDS[(level % 8) as usize]
+}
+
 /// The render module's source: its own part and the march it shares with the parity kernel.
 #[must_use]
 pub fn render_source() -> String {
@@ -894,7 +916,8 @@ pub struct WorldGpu {
     /// What the last frame drew of the world, by `(level, key)`: the near chunks with a mesh (or
     /// meshed empty, buried whole: ready, with nothing to show), then the bricks marched. The
     /// chunks are drawn whether or not they are in the frustum (the GPU culls them); the bricks
-    /// only when they are. For tests of what a moving camera keeps on screen; not for drawing.
+    /// only when they are. For tests of what a moving camera keeps on screen and for the level tint's
+    /// legend (its levels); not for drawing.
     pub drawn: Vec<(u8, ChunkKey)>,
     /// GPU copies of what the streaming no longer holds, by `(level, key)` (they stay in
     /// `meshes` and `bricks`), and for how many prepares each has not stood in for anything
@@ -1658,6 +1681,28 @@ impl WorldGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_band_colours_are_the_shader_s() {
+        // The legend's colours are the shader's: every `vec3<f32>(…)` of `band`, in order.
+        let source = include_str!("world_render.wgsl");
+        let body = &source[source.find("fn band(").expect("the shader's band")..];
+        let body = &body[..body.find("return").expect("its end")];
+        let shader: Vec<[f32; 3]> = body
+            .split("vec3<f32>(")
+            .skip(1) // what comes before the first colour
+            .map(|c| {
+                let v: Vec<f32> =
+                    c[..c.find(')').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect();
+                [v[0], v[1], v[2]]
+            })
+            .collect();
+        assert_eq!(shader, BANDS.to_vec());
+        // Control: a colour changed is seen.
+        let mut changed = BANDS.to_vec();
+        changed[3][1] += 0.01;
+        assert_ne!(shader, changed);
+    }
 
     fn unit(seed: u64, n: u64) -> f64 {
         let mut z = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));

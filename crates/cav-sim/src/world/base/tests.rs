@@ -569,3 +569,149 @@ fn the_walk_is_within_its_ledger_on_signed_masses() {
     assert!(error > 0.0 && error <= sound, "{error} {sound}");
     assert!(error > broken, "{error} {broken}");
 }
+
+/// Double-double arithmetic (`hi + lo`, about 32 digits), for a reference of the planet's
+/// gradiometer that keeps the digits two `f64` phases lose when they are differenced (I1,
+/// `docs/slices/S5.md` §7.22). Dekker's and Knuth's error-free sums and products, with the
+/// product's error by a fused multiply-add.
+mod dd {
+    /// `hi + lo`, `|lo| ≤ ulp(hi)/2`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Dd {
+        pub hi: f64,
+        pub lo: f64,
+    }
+
+    fn two_sum(a: f64, b: f64) -> Dd {
+        let s = a + b;
+        let v = s - a;
+        Dd { hi: s, lo: (a - (s - v)) + (b - v) }
+    }
+
+    fn quick(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        Dd { hi: s, lo: lo - (s - hi) }
+    }
+
+    impl Dd {
+        pub const fn of(x: f64) -> Self {
+            Self { hi: x, lo: 0.0 }
+        }
+        pub fn add(self, o: Self) -> Self {
+            let s = two_sum(self.hi, o.hi);
+            let t = two_sum(self.lo, o.lo);
+            let s = quick(s.hi, s.lo + t.hi);
+            quick(s.hi, s.lo + t.lo)
+        }
+        pub fn neg(self) -> Self {
+            Self { hi: -self.hi, lo: -self.lo }
+        }
+        pub fn sub(self, o: Self) -> Self {
+            self.add(o.neg())
+        }
+        pub fn mul(self, o: Self) -> Self {
+            let p = self.hi * o.hi;
+            let e = self.hi.mul_add(o.hi, -p);
+            quick(p, e + (self.hi * o.lo + self.lo * o.hi))
+        }
+        pub fn div(self, o: Self) -> Self {
+            let q1 = self.hi / o.hi;
+            let r = self.sub(o.mul(Self::of(q1)));
+            let q2 = r.hi / o.hi;
+            let r = r.sub(o.mul(Self::of(q2)));
+            let q3 = r.hi / o.hi;
+            quick(q1, q2).add(Self::of(q3))
+        }
+        pub fn sqrt(self) -> Self {
+            // One Newton step from the f64 root doubles its digits.
+            let s = Self::of(self.hi.sqrt());
+            s.add(self.sub(s.mul(s)).div(Self::of(2.0 * s.hi)))
+        }
+        /// The nearest `f64`.
+        pub fn value(self) -> f64 {
+            self.hi + self.lo
+        }
+    }
+}
+
+/// The gradiometer (lower minus upper) of a point of `mass` kg at `centre` read by `reader` at
+/// the tower `tower` with its Gauss panels halved `level` times, every operation in double-double
+/// on the same `f64` inputs the read takes (the nodes' weights and arm rises, the heights, the
+/// mass, the positions): the read's own rule without its rounding, radians.
+fn gradiometer_in_double_double(reader: &Reader, tower: Vec3, mass: f64, centre: Vec3, level: u32) -> dd::Dd {
+    use dd::Dd;
+    let instrument = reader.instrument();
+    let heights = [0.0, instrument.ifo_separation];
+    let (ox, oy, oz) = (
+        Dd::of(centre.x).sub(Dd::of(tower.x)),
+        Dd::of(centre.y).sub(Dd::of(tower.y)),
+        Dd::of(centre.z).sub(Dd::of(tower.z)),
+    );
+    let across = ox.mul(ox).add(oy.mul(oy));
+    let mut sum = Dd::of(0.0);
+    reader.visit(level, &[], &mut |node| {
+        let d = heights.map(|h| {
+            let r = |rise: f64| {
+                let z = Dd::of(h).add(Dd::of(rise)).sub(oz);
+                across.add(z.mul(z)).sqrt()
+            };
+            // (V(upper) − V(lower))/G = −M (1/a − 1/b), a the upper arm's distance.
+            let (a, b) = (r(node.upper), r(node.lower));
+            Dd::of(mass).neg().mul(Dd::of(1.0).div(a).sub(Dd::of(1.0).div(b)))
+        });
+        sum = sum.add(Dd::of(node.weight).mul(d[0].sub(d[1])));
+    });
+    Dd::of(instrument.phase_scale()).mul(sum)
+}
+
+/// `|x − reference|`, radians, with the reference a double-double: `x − hi` is exact when the two
+/// are near.
+fn off(x: f64, reference: dd::Dd) -> f64 {
+    ((x - reference.hi) - reference.lo).abs()
+}
+
+cav_validate::case! {
+    test: validation_a_planet_s_gradiometer_is_differenced,
+    name: "world.planet_s_gradiometer_is_differenced",
+    subsystem: "world",
+    slice: "S5",
+    reference: Exact,
+    against: "I1 (docs/slices/S5.md 7.22): an empty uniform planet of 10 km and of MAX_PLANET_RADIUS (1e7 m), the five towers: the world's gradiometer (on a base, differenced node by node) against a double-double replay of the same Gauss rule on the same f64 inputs, the worst relative to itself (B3's gradiometer as first written). Control: the two interferometers' phases differenced, as before, exceed the tolerance at 1e7 m",
+    unit: Relative,
+    tolerance: 1e-12,
+    measure: {
+        let (mut error, mut before) = (0f64, 0f64);
+        for radius in [1.0e4, MAX_PLANET_RADIUS] {
+            let spec = scene(world(planet(radius, &[(radius, 5500.0)]), 0.25, 2, Vec::new()));
+            let readers = Readers::new(&spec);
+            let Some(Base::Sphere { mass, .. }) = Base::of(&spec.world.as_ref().unwrap().base) else {
+                panic!("a planet")
+            };
+            let centre = Vec3::new(0.0, 0.0, -radius);
+            for (n, read) in reads(&spec).iter().enumerate() {
+                let tower = Vec3::from_array(spec.array.towers[n].position);
+                // Each against the replay of its own rule (the two reads may halve differently).
+                let (own, differenced) = (read.base.unwrap(), read.base_gradiometer.unwrap());
+                let of = |level| gradiometer_in_double_double(readers.of(n), tower, mass, centre, level);
+                let (now, then) = (of(differenced.halvings), of(own.halvings));
+                let e = off(read.gradiometer, now) / now.value().abs();
+                let b = off(gradiometer(own.reading), then);
+                println!(
+                    "I1: R {radius:.0e} m, tower {n}: gradiometer {:.6e} rad, interferometers {:.3e} rad; \
+                     differenced {e:.2e} of itself; as two phases {b:.2e} rad, {:.2e} of itself, {:.2} shots' noise",
+                    now.value(),
+                    own.reading.lower,
+                    b / then.value().abs(),
+                    b / SHOT_NOISE
+                );
+                error = error.max(e);
+                if radius == MAX_PLANET_RADIUS {
+                    before = before.max(b / then.value().abs());
+                }
+            }
+        }
+        // Control: the phases differenced, as the read formed it before, are far outside.
+        assert!(before > 1e-12, "the two phases differenced are within {before:e} at 1e7 m");
+        cav_validate::Measured::Error(error)
+    },
+}
