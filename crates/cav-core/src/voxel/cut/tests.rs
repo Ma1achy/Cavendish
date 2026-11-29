@@ -1341,45 +1341,89 @@ cav_validate::case! {
     },
 }
 
-/// C3b's ledger against the read's error, as W3 is judged (the owner's ruling of 28 Nov 2026,
-/// `docs/slices/S5.md` §7.3): the larger interferometer's ledger read through the flight over the
-/// larger interferometer's phase error, with every term of the ledger multiplied by `scale` (1 for
-/// the measure; the controls make it infinite or a million times). Also each interferometer's own
-/// ratio, `[lower, upper]`, printed.
-fn c3b_ledger_over_error(geometry: C3Body, scale: f64) -> (f64, [f64; 2]) {
+/// I3 as ruled by the owner (option (a), 29 Nov 2026, `docs/slices/S5.md` §7.22): for each C3b
+/// geometry and interferometer (`[lower, upper]`), the ledger's terms at the points of I2's
+/// 40-digit fixture added, over the far cells' errors at the same points against the 40-digit
+/// reference added without cancellation (both kg/m, so the ratio is dimensionless). Every term is
+/// multiplied by `scale` (1 for the measure; the controls make it infinite or a million times; a
+/// zero term stays zero). Also returns the points counted per interferometer.
+fn c3b_ledger_over_cell_errors(scale: f64) -> Vec<(&'static str, [f64; 2], [usize; 2])> {
+    use crate::voxel::kernel::TreeBody;
+    let fixture = far_cells();
+    C3B_GEOMETRIES
+        .iter()
+        .map(|&(name, geometry)| {
+            let C3 { tower, tree, solids, .. } = c3(geometry);
+            let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
+            let (mut terms, mut errors, mut points) = ([0f64; 2], [0f64; 2], [0usize; 2]);
+            for p in fixture.iter().filter(|p| p.geometry == name) {
+                assert_eq!(
+                    piece_hash(&solids[p.cell]),
+                    p.shape,
+                    "{name} cell {}: the fixture is stale",
+                    p.cell
+                );
+                // The fixture's heights are the two interferometers' (0 m and 5 m), bit for bit.
+                let i = match p.height {
+                    0.0 => 0,
+                    5.0 => 1,
+                    h => panic!("{name} cell {}: a height {h} that is neither interferometer's", p.cell),
+                };
+                let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0);
+                let term = term.expect("a far cell");
+                terms[i] += if term == 0.0 { 0.0 } else { scale * term };
+                errors[i] += ((by_moments - p.reference.0) - p.reference.1).abs();
+                points[i] += 1;
+            }
+            (name, [terms[0] / errors[0], terms[1] / errors[1]], points)
+        })
+        .collect()
+}
+
+/// I3 as first written (W3's form, §7.22, kept on record, not gated): the larger interferometer's
+/// ledger read through the flight over the larger interferometer's signed phase error, and each
+/// interferometer's own `[lower, upper]`.
+fn c3b_ledger_over_phase_error(geometry: C3Body) -> (f64, [f64; 2]) {
     use crate::voxel::kernel::TreeBody;
     let C3 { reader, tower, exact, tree, solids } = c3(geometry);
     let body = TreeBody::with_pieces(&tree, solids, |_| Vec3::ZERO);
     let read = reader.read(tower, &body, 10.0);
     let reference = reader.read(tower, &exact, 10.0);
-    let ledger = reader.read(tower, &body.ledger().unwrap().scaled(scale), 10.0);
+    let ledger = reader.read(tower, &body.ledger().unwrap(), 10.0);
     let ledgers = [ledger.lower.abs(), ledger.upper.abs()];
     let errors = [(read.lower - reference.lower).abs(), (read.upper - reference.upper).abs()];
     (ledgers[0].max(ledgers[1]) / errors[0].max(errors[1]), [ledgers[0] / errors[0], ledgers[1] / errors[1]])
 }
 
-// In the slow tier by its name, not quick: it fails as written (1.76e4 against 1e3) and waits for
-// the owner's ruling (`docs/slices/S5.md` §7.22, TASK-S5-32), so it must not block every push of
-// this branch; `cargo xtask slow` and `validate` still run it and still fail on it.
 cav_validate::case! {
-    test: validation_slow_c3b_s_ledger_is_not_vacuous,
+    test: validation_c3b_s_ledger_is_not_vacuous,
     name: "cut.pieces_ledger_is_not_vacuous",
     subsystem: "voxel",
     slice: "S5",
-    reference: ClosedForm,
-    against: "I3 (docs/slices/S5.md 7.22), W3's form as ruled: C3b's two geometries (the icosahedron and the torus mesh, the production Pieces read), the larger interferometer's ledger (TreeBody::ledger read through the flight) over the larger interferometer's phase error against the polyhedral closed form, the worst. Controls: the ledger's terms made infinite, and a million times themselves, fail it",
+    reference: Exact,
+    against: "I3 (docs/slices/S5.md 7.22), as ruled by the owner (option (a), 29 Nov 2026): C3b's two geometries (the icosahedron and the torus mesh, the production Pieces read, each far cell's reach from its piece's vertices), per interferometer, the ledger's terms at the points of I2's 40-digit fixture (oracle/fixtures/c3b/far_cells.txt) added, over the far cells' errors there against the 40-digit reference added without cancellation: the worst of the four ratios. Controls: the terms made infinite, and a million times themselves, fail it",
     unit: Relative,
     tolerance: 1000.0,
     measure: {
         let mut worst = 0f64;
-        for geometry in [C3Body::Icosahedron, C3Body::Torus] {
-            let (ratio, arms) = c3b_ledger_over_error(geometry, 1.0);
-            println!("I3 {geometry:?}: ledger/error {ratio:.0} (lower {:.0}, upper {:.0})", arms[0], arms[1]);
-            for scale in [f64::INFINITY, 1e6] {
-                let (control, _) = c3b_ledger_over_error(geometry, scale);
-                assert!(control > 1000.0, "{geometry:?}: the ledger {scale:e} times itself is {control:e} of the error");
+        for (name, ratios, points) in c3b_ledger_over_cell_errors(1.0) {
+            println!(
+                "I3 {name}: ledger over the cells' errors at 40 digits, lower {:.1} ({} points), upper {:.1} ({} points)",
+                ratios[0], points[0], ratios[1], points[1]
+            );
+            worst = worst.max(ratios[0]).max(ratios[1]);
+        }
+        for scale in [f64::INFINITY, 1e6] {
+            for (name, ratios, _) in c3b_ledger_over_cell_errors(scale) {
+                for (i, ratio) in ratios.into_iter().enumerate() {
+                    assert!(ratio > 1000.0, "{name} interferometer {i}: the terms {scale:e} times themselves are {ratio:e} of the errors");
+                }
             }
-            worst = worst.max(ratio);
+        }
+        // As first written (recorded): the signed phase error, which far cells' signs cancel.
+        for (name, geometry) in C3B_GEOMETRIES {
+            let (ratio, arms) = c3b_ledger_over_phase_error(geometry);
+            println!("I3 {name}, as first written: ledger/phase error {ratio:.0} (lower {:.0}, upper {:.0})", arms[0], arms[1]);
         }
         cav_validate::Measured::Error(worst)
     },

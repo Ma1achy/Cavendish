@@ -528,8 +528,10 @@ struct Quad {
     third: [f64; 10],
     /// The cell's side, metres: within [`PRISM_WITHIN`] of it the piece is read as a cube there.
     side: f64,
-    /// Metres: all of the piece is within this of `centre` (the centroid's distance from the
-    /// cell's centre plus the cell's half-diagonal): what [`moments_bound`] needs.
+    /// Metres: all of the piece is within this of `centre`: the centroid's distance from the cell's
+    /// centre plus the cell's half-diagonal, or, for `Pieces` ([`TreeBody::with_pieces_within`]),
+    /// its piece's farthest vertex from `centre` where that is nearer (TASK-S5-32). What
+    /// [`moments_bound`] needs.
     reach: f64,
 }
 
@@ -752,7 +754,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     /// near an arm is not bounded); zero for a body with no cut cells.
     #[must_use]
     pub fn ledger(&self) -> Option<PiecesLedger<'_, P>> {
-        self.quads.is_empty().then_some(PiecesLedger { body: self, leave_out: None, scale: 1.0 })
+        self.quads.is_empty().then_some(PiecesLedger { body: self, leave_out: None })
     }
 
     /// Whether a cut cell is read as its exact piece at this interferometer: its cell's centre
@@ -867,8 +869,6 @@ pub struct PiecesLedger<'a, P: Fn(f64) -> Vec3 + Sync> {
     /// A control only: one cut cell (by its index in the tree's cuts) whose term is left out of
     /// the ledger. `None` for every read.
     leave_out: Option<usize>,
-    /// A control only: every term multiplied by this (1 for every read).
-    scale: f64,
 }
 
 impl<P: Fn(f64) -> Vec3 + Sync> PiecesLedger<'_, P> {
@@ -877,14 +877,6 @@ impl<P: Fn(f64) -> Vec3 + Sync> PiecesLedger<'_, P> {
     #[cfg(test)]
     pub(crate) fn leaving_out(mut self, k: usize) -> Self {
         self.leave_out = Some(k);
-        self
-    }
-
-    /// The same ledger with every term multiplied by `scale` (infinite: every term infinite): a
-    /// control of the ledger's looseness, never for a read.
-    #[cfg(test)]
-    pub(crate) fn scaled(mut self, scale: f64) -> Self {
-        self.scale = scale;
         self
     }
 }
@@ -903,11 +895,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
                 .filter(|(k, (solid, q))| {
                     Some(*k) != self.leave_out && !body.is_near(solid, q, offset, height, lower, upper)
                 })
-                .map(|(_, (_, q))| {
-                    let term = body.piece_bound(q, offset, height, lower, upper);
-                    // A zero term stays zero under any scale (no ∞ × 0).
-                    if term == 0.0 { 0.0 } else { self.scale * term }
-                })
+                .map(|(_, (_, q))| body.piece_bound(q, offset, height, lower, upper))
                 .sum()
         })
     }
