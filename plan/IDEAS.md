@@ -416,6 +416,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   within 10 diagonals 0.62 of their terms), 1.6 times on the torus (28,606 → 17,643). On the I3 PR
   for the owner's ruling (`docs/slices/S5.md` §7.22).
 - **A vertical fade for the seams** (TASK-S5-31): the band is now measured across, with a step at
-  its end up and down, so a camera rising through a ring's band sees that ring's ground change
-  level at once (it dithered whole before: the speckle). A fade in time (over a few frames of the
+  its end up and down (past it the coarser level gives way inside the finer box), so a camera rising
+  through a ring's band, or past its box's snapped bottom, sees that ring's ground change level at once (it dithered whole before: the speckle). A fade in time (over a few frames of the
   camera's vertical motion) would hide the step without the speckle.
+- **Grey ground in the dithered band** (found at TASK-S5-31's retake of `seams-on.png`, SE1's
+  camera with `overlay level`): patches of the band show grey, neither level's tint, where the
+  seams cut shows level 0; the same with the shader before TASK-S5-31. Likely the finer level's
+  chunks not drawn there in dither mode and the coarser level dithered away over nothing. SE1
+  measures the frame difference over snaps, not coverage: a coverage test of the band (every pixel
+  drawn by one level or the other) would have caught it.
