@@ -1,16 +1,21 @@
 //! Cavendish simulation: scenes as data, and what the instrument reads from them. The scene spec
 //! with its schema and paths, motions, presets, the schedule and its predicted spectral window,
 //! the read of a scene into a signal, bundles, the view spec and the built-in scene library.
-//! Voxel bodies (S3) and the world volume of static matter (S4, [`world`]); dynamics and fluids
-//! arrive with their slices.
+//! Voxel bodies (S3) with their representations and `Exact` bodies (S5, [`shape`], [`exact`]) and
+//! how they are drawn ([`body_draw`]); the world volume of static matter (S4) read as one octree
+//! with levels of detail, on a plane or a planet (S5, [`world`]); dynamics and fluids arrive with
+//! their slices.
 //!
 //! ## What this crate is for
 //! What a scene *is* and what the instrument reads from it: the scene spec, its validation and its
 //! built-in library; motions; edits by path with their units and stages; the schedule of every
 //! tower's shots; presets; the read (the forward model applied to a scene); bundles; the view
 //! spec that says how a scene is looked at; and the mosaic that says how a figure is divided
-//! into viewports ([`mosaic`]: pure data, with split, close, swap and resize as functions); and
-//! the scene tree's folders ([`folders`]: scene data for people, which the read ignores).
+//! into viewports ([`mosaic`]: pure data, with split, close, swap and resize as functions); the
+//! scene tree's folders ([`folders`]: scene data for people, which the read ignores); and the
+//! world ([`world`]): its pieces and base, the octree and each tower's walk on one ledger, the
+//! chunks' own trees, the rings tier, the local expansion, the clipmap and the LOD views and
+//! overlays that draw what the read made.
 //!
 //! ## What it may depend on
 //! Of the workspace, `cav-core` only (`cav-validate` in its tests).

@@ -116,7 +116,8 @@ fn side(chunk: f64, level: i8) -> f64 {
 }
 
 /// Radii measured from the ledger walk at each of `aims` (the trees of every chunk the walks open
-/// in `trees`, sorted by key; see [`super::walk::walk_into`]) at `tolerance`: the module's rule.
+/// in `trees`, sorted by key; see [`super::walk::walk_into`]) at `tolerance` (radians, the walk's
+/// ledger's tolerance, as `world.read.tolerance`): the module's rule.
 #[must_use]
 pub fn measured(octree: &Octree, trees: &[ChunkTree], aims: &[Aim], tolerance: f64) -> Radii {
     let mut sides = [NEVER; LEVELS];

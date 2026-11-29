@@ -22,21 +22,37 @@ a sample point is inside (`contains`), and what it can say about a whole box at 
      the shape is a unit ball, and the box stays a box.
    - `volume`, `centroid`, `second_moments`: in closed form, from a textbook (say which in the
      doc comment). The tests hold the voxelised body to them.
-   - `clip`: its cut-cell clipper (`crate::voxel::cut::Clip`), returning `Some(self)`, for every
-     representation but `Sampled` (S5). Without one the default `None` leaves the shape readable
-     only by its samples, and `voxelise_cut` refuses it in words. The clipper gives the moments of
-     the shape's part of a cell, about the cell's centre (`cut::Raw`, to third order), exactly or to
-     rounding: a convex solid clips `cut::Convex::from_box` by its faces' half-spaces (`Polyhedron`
-     is the model); a curved one integrates its chord along one axis exactly and the other two by
-     quadrature split at every kink (`cut/analytic.rs`: write the solid as a `Radial`, or scale or
-     permute it into one, as `Ellipsoid` and `Cylinder` do). Give it a `work` in the voxeliser's
-     units, calibrated by time (about 13 ns a unit: time it with `clip_time_per_cell`). A shape
-     whose pieces are polyhedra also gives them as signed convex pieces (`CellClip::convex`), which
-     `Pieces` reads by the polyhedral kernel near an arm; a curved one leaves the default `None`.
-     `draw pieces` draws each cut cell by `CellClip::surface`: the default fans a convex shape's
-     one positive piece; a shape whose pieces are signed (a mesh's prisms) must give the closed
-     boundary itself (`cut/mesh.rs` is the model), held by `a_piece_s_surface_is_its_piece`.
-2. A shape that is a polyhedron needs no new type: give `Polyhedron::hull` its vertices (at most
+   - `clip`: its cut-cell clipper, `Some(self)` once the shape implements
+     `crate::voxel::cut::Clip`, for every representation but `Sampled` (S5). Without one the
+     default `None` leaves the shape readable only by its samples, and `voxelise_cut` refuses it
+     in words. See the clipper below.
+2. The clipper (`crates/cav-core/src/voxel/cut/`). `Clip` has one method, `Clip::prepare(grid)`,
+   which makes once what clipping that grid's cells needs and returns a `CellClip`, the clipper
+   for one grid. `CellClip` has four:
+   - `CellClip::work(cell, boxed)`: what clipping one finest cell will cost, in the voxeliser's
+     units, counted before it is done (about 13 ns a unit: time it with
+     `clip_time_per_cell`);
+   - `CellClip::clip(cell, boxed)`: the moments of the shape's part of the cell about the cell's
+     centre (`cut::Raw`, to third order), exactly or to rounding. A convex solid clips
+     `cut::Convex::from_box` by its faces' half-spaces (`Polyhedron` is the model); a curved one
+     integrates its chord along one axis exactly and the other two by quadrature split at every
+     kink (`cut/analytic.rs`: write the solid as a `Radial`, or scale or permute it into one, as
+     `Ellipsoid` and `Cylinder` do);
+   - `CellClip::convex(cell, boxed)`: a shape whose pieces are polyhedra gives them as signed
+     convex pieces, which `Pieces` reads by the polyhedral kernel near an arm; a curved one leaves
+     the default `None`;
+   - `CellClip::surface(cell, boxed)`: what `draw pieces` draws of a cut cell. The default fans a
+     convex shape's one positive piece; a shape whose pieces are signed (a mesh's prisms) must give
+     the closed boundary itself (`cut/mesh.rs` is the model), held by
+     `a_piece_s_surface_is_its_piece`.
+
+   Most shapes need nothing made for the grid. Such a shape implements the crate's `Stateless`
+   instead (`Stateless::work`, `Stateless::clip`, `Stateless::convex`: the same without the cell's
+   index, `convex` defaulting to `None`) and joins the list in `stateless_clip!`
+   (`cut/analytic.rs`), which gives it `Clip::prepare` returning the shape itself through
+   `Borrowed`. A shape that does need something made (a mesh's 2-D bin of its triangles'
+   shadows) implements `Clip::prepare` and its own `CellClip`, as `cut/mesh.rs` does.
+3. A shape that is a polyhedron needs no new type: give `Polyhedron::hull` its vertices (at most
    100). A shape from a file is a mesh (`crate::voxel::mesh`).
 
 ## 2. The spec, in `cav-sim`
@@ -47,7 +63,12 @@ a sample point is inside (`contains`), and what it can say about a whole box at 
 3. `ShapeKind::solid`: the core shape, centred on the origin (the body's position).
 4. `ShapeKind::validate`: each number in its range, the field named in the refusal
    (`{at}.YourShape.field: …`).
-5. Its drawn surface, for `draw mesh` and `draw mesh-over-voxels` (S5): an arm of
+5. How it may be read (S5). A polyhedral kind (its faces flat) returns true from
+   `ShapeKind::is_polyhedral` and gives its solid to the polyhedral kernel in
+   `ShapeKind::faceted`: without both, `Exact` and `Pieces` refuse it at run time. A curved kind
+   leaves `is_polyhedral` false; `ShapeSpec::validate` then refuses `Pieces` for it in words (its
+   pieces are not polyhedra), with no line of its own.
+6. Its drawn surface, for `draw mesh` and `draw mesh-over-voxels` (S5): an arm of
    `cav_sim::body_draw::surface` giving its triangles in the body's frame, anticlockwise seen from
    outside, counted against `MAX_DRAWN_TRIANGLES` before any is made. A polyhedron gives its own
    faces (`Surface::tessellated` false); a curved solid a tessellation (`true`: the frame then

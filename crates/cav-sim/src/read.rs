@@ -564,7 +564,10 @@ pub struct Contribution {
     pub lower: Vec<f64>,
     /// δφ₂ likewise.
     pub upper: Vec<f64>,
-    /// ΔΦ likewise, with the instrument's sign.
+    /// ΔΦ likewise, with the instrument's sign. Formed as its own number, not always from the two
+    /// channels above: a world on a base differences the base's part node by node
+    /// ([`crate::world::TowerRead::gradiometer`]), so there it can differ from `lower − upper` by
+    /// those two phases' rounding (some ulps of each: 1e-4 rad at the largest planet).
     pub gradiometer: Vec<f64>,
     /// The largest quadrature estimate of any shot, radians.
     pub estimate: f64,
@@ -1092,7 +1095,9 @@ fn world_contribution(
         let value = |v: f64| (0..count).map(move |k| if shots.taken(at, k) { v } else { 0.0 });
         out.lower.extend(value(lower));
         out.upper.extend(value(upper));
-        out.gradiometer.extend(value(signed(at, lower, upper)));
+        // The read's own gradiometer (lower minus upper; on a base its part differenced node by
+        // node), signed as the instrument says: on a patch the same bits as the two differenced.
+        out.gradiometer.extend(value(signed(at, read.gradiometer, 0.0)));
     }
     out.world = Some(WorldLedger { tolerance, towers });
     out.view = Some(std::sync::Arc::new(view));

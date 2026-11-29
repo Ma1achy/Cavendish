@@ -76,8 +76,9 @@ const fn default_supersample() -> u8 {
 /// Every representation but `Sampled` clips each boundary cell exactly
 /// ([`cav_core::voxel::cut`]): a convex solid by its faces' half-spaces, a mesh by the signed
 /// vertical-prism decomposition, a curved solid by its analytic surface (no mesh). Interior cells
-/// are full cubes in every case. Measured in `docs/slices/S5.md` §7.6: on a 0.8 m cube 1.5 m
-/// from the surface, orders 1, 2, 3 and 5 in the pitch for `Sampled`, `Fill`, `Centroid`, `Second`.
+/// are full cubes in every case. Measured by C2 (`docs/slices/S5.md` §7.6, 1.5 m from the surface,
+/// in the pitch): `Sampled` 0.95, `Fill` 1.99, `Centroid` 2.96 to 3.71 and `Second` 3.81 to 4.92 over
+/// an aligned cube, a turned cube and an icosahedron (the aligned cube is the high end of each).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Representation {
     /// Each boundary cell weighed by how many of its `supersample³` sample points lie inside
@@ -692,15 +693,9 @@ impl ShapeSpec {
                 self.parts.len()
             ));
         }
-        if self.representation == Representation::Pieces
-            && matches!(
-                self.kind,
-                ShapeKind::Sphere { .. }
-                    | ShapeKind::Shell { .. }
-                    | ShapeKind::Cylinder { .. }
-                    | ShapeKind::Ellipsoid { .. }
-            )
-        {
+        // Not a list of the curved kinds: a kind is a polyhedron or it is refused, so a new curved
+        // kind is refused here without a line of its own (S5's review, I6).
+        if self.representation == Representation::Pieces && !self.kind.is_polyhedral() {
             return Err(format!(
                 "{at}.representation: Pieces reads a polyhedron or a mesh exactly; a {}'s pieces are not \
                  polyhedra (read it as Second)",

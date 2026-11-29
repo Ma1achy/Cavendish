@@ -749,8 +749,11 @@ impl<P: Fn(f64) -> Vec3 + Sync> crate::forward::Source for C3bCheck<'_, P> {
                 let Some(bound) = bound else { continue };
                 let error = (by_moments - piece).abs();
                 let at = self.body.piece_distance(k, tower, heights[i], lower, upper, time);
-                // Within C3B_CELL_REACH cell diagonals only: beyond, the piece's closed form
-                // rounds above its term, and the body's check covers it (`docs/slices/S5.md` §7.20).
+                // Within C3B_CELL_REACH cell diagonals only: beyond, the piece's `f64` closed form
+                // rounds above its term (measured at 40 digits, `docs/slices/S5.md` §7.22: cell
+                // 1063's closed form 1.3 times its allowance off, its moments read 0.001 of its
+                // term), and `validation_c3b_s_far_cells_are_within_their_terms` referees every far
+                // cell there against the 40-digit fixture instead.
                 if at > C3B_CELL_REACH * self.diagonal {
                     continue;
                 }
@@ -1096,4 +1099,244 @@ fn a_piece_s_surface_is_its_piece() {
     let all: Vec<usize> = (0..tree.cuts.len()).collect();
     let refused = piece_surfaces(&ico, &tree, &all, 30).unwrap_err().0;
     assert!(refused.contains("more than 30 triangles"), "{refused}");
+}
+
+/// One far cell at one arm point pair, as C3b's per-cell check sees it (I2, `docs/slices/S5.md`
+/// §7.22).
+#[derive(Clone, Copy)]
+struct CellPoint {
+    /// Its error against the `f64` closed form over its term plus its rounding allowance.
+    ratio: f64,
+    /// Its ledger term, kg/m.
+    term: f64,
+    /// The interferometer's launch height and the two arms' rises, metres.
+    height: f64,
+    lower: f64,
+    upper: f64,
+}
+
+/// Each far cell's arm point pair of largest term, and of worst `f64` check beyond
+/// [`C3B_CELL_REACH`] diagonals, over every arm point pair the read evaluates.
+struct CellPoints<'a, P: Fn(f64) -> Vec3 + Sync> {
+    body: &'a crate::voxel::kernel::TreeBody<P>,
+    solids: &'a [PieceSolid],
+    density: f64,
+    diagonal: f64,
+    /// Per cell: `[largest term, worst beyond the limit]`.
+    found: std::sync::Mutex<Vec<[Option<CellPoint>; 2]>>,
+}
+
+impl<P: Fn(f64) -> Vec3 + Sync> crate::forward::Source for CellPoints<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+        let mut found = self.found.lock().unwrap();
+        for height in heights {
+            for (k, kept) in found.iter_mut().enumerate() {
+                let (by_moments, piece, bound) = self.body.piece_terms(k, tower, height, lower, upper, time);
+                let Some(term) = bound else { continue };
+                let at = self.body.piece_distance(k, tower, height, lower, upper, time);
+                let rounding = piece_rounding(&self.solids[k], self.density, at);
+                let point = CellPoint {
+                    ratio: (by_moments - piece).abs() / (term + rounding),
+                    term,
+                    height,
+                    lower,
+                    upper,
+                };
+                if kept[0].is_none_or(|p| term > p.term) {
+                    kept[0] = Some(point);
+                }
+                if at > C3B_CELL_REACH * self.diagonal && kept[1].is_none_or(|p| point.ratio > p.ratio) {
+                    kept[1] = Some(point);
+                }
+            }
+        }
+        [0.0; 2]
+    }
+}
+
+/// The two C3b geometries by name, for the fixture.
+const C3B_GEOMETRIES: [(&str, C3Body); 2] = [("icosahedron", C3Body::Icosahedron), ("torus", C3Body::Torus)];
+
+#[test]
+#[ignore = "I2 (docs/slices/S5.md 7.22): writes C3b's far cells for scripts/c3b_cells_at_40_digits.py; run by hand"]
+fn c3b_s_far_cells_written_for_the_40_digit_reference() {
+    use crate::voxel::kernel::TreeBody;
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (name, geometry) in C3B_GEOMETRIES {
+        let C3 { reader, tower, tree, solids, .. } = c3(geometry);
+        let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
+        let check = CellPoints {
+            body: &body,
+            solids: &solids,
+            density: tree.density,
+            diagonal: tree.side(0) * 3f64.sqrt(),
+            found: std::sync::Mutex::new(vec![[None; 2]; body.pieces()]),
+        };
+        let _ = reader.read(tower, &check, 10.0);
+        let found = check.found.into_inner().unwrap();
+        let over = found.iter().filter(|k| k[1].is_some_and(|p| p.ratio > 1.0)).count();
+        eprintln!("{name}: {} far cells, {over} over 1 beyond {C3B_CELL_REACH} diagonals", found.len());
+        // One JSON object a line: the cell, its parts' triangles (the cell's frame), each point's
+        // `f64` inputs as bits, its arm points in the cell's frame and the closed form there.
+        for (k, kept) in found.iter().enumerate() {
+            let points: Vec<CellPoint> = kept.iter().flatten().copied().collect();
+            if points.is_empty() {
+                continue;
+            }
+            let centre = solids[k].centre - tower;
+            let parts: Vec<String> = solids[k]
+                .parts
+                .iter()
+                .map(|(sign, f)| {
+                    let v = f.vertices();
+                    let tris: Vec<String> = f
+                        .faces()
+                        .iter()
+                        .map(|face| {
+                            let c = face.corners.map(|i| v[i as usize]);
+                            let xyz: Vec<String> =
+                                c.iter().map(|x| format!("[{:?}, {:?}, {:?}]", x.x, x.y, x.z)).collect();
+                            format!("[{}]", xyz.join(", "))
+                        })
+                        .collect();
+                    format!("{{\"sign\": {sign:?}, \"triangles\": [{}]}}", tris.join(", "))
+                })
+                .collect();
+            let points: Vec<String> = points
+                .iter()
+                .map(|p| {
+                    let arm = |rise: f64| [-centre.x, -centre.y, p.height + rise - centre.z];
+                    let (piece_lower, piece_upper) = (arm(p.lower), arm(p.upper));
+                    let (_, piece, _) = body.piece_terms(k, tower, p.height, p.lower, p.upper, 10.0);
+                    format!(
+                        "{{\"bits\": [{}, {}, {}], \"lower\": {piece_lower:?}, \"upper\": {piece_upper:?}, \
+                         \"closed\": {}, \"shape\": {}}}",
+                        p.height.to_bits(),
+                        p.lower.to_bits(),
+                        p.upper.to_bits(),
+                        piece.to_bits(),
+                        piece_hash(&solids[k])
+                    )
+                })
+                .collect();
+            writeln!(
+                out,
+                "{{\"geometry\": \"{name}\", \"cell\": {k}, \"density\": {:?}, \"parts\": [{}], \"points\": [{}]}}",
+                tree.density,
+                parts.join(", "),
+                points.join(", ")
+            )
+            .unwrap();
+        }
+    }
+    let path = std::env::var("C3B_CELLS").unwrap_or_else(|_| "c3b_cells.jsonl".into());
+    std::fs::write(&path, out).unwrap();
+    eprintln!("written {path}");
+}
+
+/// FNV-1a over a piece's centre, its parts' signs and their vertices' bits: what the fixture's
+/// 40-digit values are of, so that a changed clipper is seen. (Not the closed form's own bits:
+/// `ln` and `atan2` may round differently on another platform.)
+fn piece_hash(solid: &PieceSolid) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |x: f64| {
+        for b in x.to_bits().to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for x in solid.centre.to_array() {
+        eat(x);
+    }
+    for (sign, part) in &solid.parts {
+        eat(*sign);
+        for v in part.vertices() {
+            for x in v.to_array() {
+                eat(x);
+            }
+        }
+    }
+    h
+}
+
+/// One line of `oracle/fixtures/c3b/far_cells.txt`: a far cell at one arm point pair, its `f64`
+/// inputs as bits, its piece's hash ([`piece_hash`]), and its piece's difference at 40 digits as a
+/// double-double.
+struct FarCell {
+    geometry: String,
+    cell: usize,
+    height: f64,
+    lower: f64,
+    upper: f64,
+    shape: u64,
+    reference: (f64, f64),
+}
+
+/// The fixture's lines.
+fn far_cells() -> Vec<FarCell> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/fixtures/c3b/far_cells.txt");
+    let text = std::fs::read_to_string(path).expect("oracle/fixtures/c3b/far_cells.txt");
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|line| {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(w.len(), 8, "{line}");
+            let bits = |s: &str| u64::from_str_radix(s, 16).unwrap();
+            FarCell {
+                geometry: w[0].to_owned(),
+                cell: w[1].parse().unwrap(),
+                height: f64::from_bits(bits(w[2])),
+                lower: f64::from_bits(bits(w[3])),
+                upper: f64::from_bits(bits(w[4])),
+                shape: bits(w[5]),
+                reference: (f64::from_bits(bits(w[6])), f64::from_bits(bits(w[7]))),
+            }
+        })
+        .collect()
+}
+
+/// The worst, over the fixture's points, of each far cell's moments read against its piece at 40
+/// digits over its own ledger term, and the number of points; with `octupole` false the moments
+/// read leaves its octupole out (the control) while the term stays the octupole's.
+fn far_cells_at_40_digits(octupole: bool) -> (f64, usize) {
+    use crate::voxel::kernel::TreeBody;
+    let fixture = far_cells();
+    let mut worst = 0f64;
+    for (name, geometry) in C3B_GEOMETRIES {
+        let C3 { tower, tree, solids, .. } = c3(geometry);
+        let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
+        let plain = TreeBody::with_pieces_within(&tree, solids.clone(), PIECE_WITHIN, false, |_| Vec3::ZERO);
+        for p in fixture.iter().filter(|p| p.geometry == name) {
+            let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0);
+            // The fixture is of these very pieces: a changed clipper is seen, not hidden.
+            assert_eq!(piece_hash(&solids[p.cell]), p.shape, "{name} cell {}: the fixture is stale", p.cell);
+            let term = term.expect("a far cell");
+            let read = if octupole {
+                by_moments
+            } else {
+                plain.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0).0
+            };
+            let error = ((read - p.reference.0) - p.reference.1).abs();
+            worst = worst.max(error / term);
+        }
+    }
+    (worst, fixture.len())
+}
+
+cav_validate::case! {
+    test: validation_c3b_s_far_cells_are_within_their_terms,
+    name: "cut.far_cells_within_their_terms_at_40_digits",
+    subsystem: "voxel",
+    slice: "S5",
+    reference: Exact,
+    against: "I2 (docs/slices/S5.md 7.22): C3b's far cells (read through their moments with the octupole) of the icosahedron and the torus mesh, each at its arm point pair of largest ledger term and at the one where its f64 check is worst beyond 10 cell diagonals, against the piece's difference at 40 digits (mp_reference.field; oracle/fixtures/c3b/far_cells.txt, its pieces checked to the bit): the worst error over the cell's own term. Control: with the octupole left out the read is outside the same terms",
+    unit: Relative,
+    tolerance: 1.0,
+    measure: {
+        let (worst, points) = far_cells_at_40_digits(true);
+        let (control, _) = far_cells_at_40_digits(false);
+        println!("I2: {points} far-cell points at 40 digits: moments read over term {worst:.3e}; octupole out {control:.3e}");
+        assert!(control > 1.0, "with its octupole left out the moments read is within its term ({control:e})");
+        cav_validate::Measured::Error(worst)
+    },
 }

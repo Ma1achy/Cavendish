@@ -202,6 +202,36 @@ pub fn seam_band(n: i64) -> Option<(f64, f64)> {
     (d0 > 0.5 * n + 0.5 * SEAM_SNAP).then_some((d0, w))
 }
 
+/// The coarser level's share of a point in the band between a level and the next finer one: the
+/// α of the seams' cross-fade (`world_render.wgsl` computes the same), 0 where the finer level
+/// alone is drawn, 1 where the coarser one is. `offset` is the point less the camera's continuous
+/// place (metres, the world's frame), `finer_side` the finer level's brick side (metres) and
+/// `band` its [`seam_band`].
+///
+/// `finer_holds` says whether the finer level's snapped box holds the point.
+///
+/// The fade is measured **across** (the larger of the two horizontal distances, in finer
+/// bricks): measured with the height as well, a camera whose height above the ground falls in a
+/// ring's band put all of that ring's ground in the band, and the whole ring dithered (S5's
+/// review, minor 5). Up and down it is a step at the band's end: inside it the finer level,
+/// which holds the point, is drawn alone; past it the coarser level is whole where the finer
+/// box does not hold the point and gives way where it does (else the two levels' differently
+/// shaped surfaces are both drawn there and fight: what `lod-camera.png` showed from 185 m up,
+/// the ground past the band's end below the camera but inside the finer box). A camera rising
+/// through a ring's band, or past its box's snapped bottom, so sees that ring's ground change
+/// level at once. Across, past the band's end, the coarser level is whole as before (a thin
+/// shell to the finer box's edge where both are drawn, so that a snap changes nothing seen).
+#[must_use]
+pub fn seam_alpha(offset: Vec3, finer_side: f64, band: (f64, f64), finer_holds: bool) -> f64 {
+    let (d0, w) = band;
+    let across = ((offset.x.abs().max(offset.y.abs()) / finer_side - d0) / w).clamp(0.0, 1.0);
+    if across < 1.0 && offset.z.abs() / finer_side >= d0 + w {
+        if finer_holds { 0.0 } else { 1.0 }
+    } else {
+        across
+    }
+}
+
 /// Where a view's camera is, for its clipmap: the eye in perspective, the target in an
 /// orthographic view (whose scale does not change with depth). Metres, the world's frame. The
 /// engine streams around it and the renderer draws around it: the same point for both.
@@ -480,6 +510,89 @@ mod tests {
             }
         }
         assert!(bare > checked / 10, "control: the coarser level's own bricks miss {bare} of {checked}");
+    }
+
+    #[test]
+    fn the_band_fades_across_and_leaves_no_ring_dithered_whole() {
+        // S5's review, minor 5 (criterion in `docs/slices/S5.md` §7.22): with the camera at SE1's
+        // height (14 m), at the town's home view's and at the demo's (`view iso; zoom 320`), and at
+        // every height from 1 to 400 m, no level's ground inside its band's start is dithered (a
+        // ring wholly in its band) or drawn by both levels (two surfaces fighting), and wherever
+        // the coarser level is not whole the finer level holds the point (nothing bare).
+        // Controls: the band measured with the height as well (the rule before) dithers some
+        // ring's ground there; a step to whole past the band's end up and down, whatever the
+        // finer box holds, draws some ring's ground twice.
+        let town = crate::dev::town();
+        let world = town.world.as_ref().unwrap();
+        let grid = WorldGrid {
+            origin: Vec3::from_array(world.origin),
+            pitch: world.pitch,
+            supersample: world.supersample,
+        };
+        let home = crate::ViewSpec::home(&town);
+        let demo = crate::ViewSpec { target: [0.0; 3], distance: 320.0, ..home.clone() };
+        let n = MAX_RING;
+        let band = seam_band(n).unwrap();
+        let before = |o: Vec3, side: f64| {
+            let d = o.x.abs().max(o.y.abs()).max(o.z.abs()) / side;
+            ((d - band.0) / band.1).clamp(0.0, 1.0)
+        };
+        let mut heights: Vec<f64> = (1..=400).map(f64::from).collect();
+        heights.extend([14.0, lod_centre(&home).z, lod_centre(&demo).z]);
+        let step = |o: Vec3, side: f64| {
+            if o.z.abs() / side >= band.0 + band.1 {
+                1.0
+            } else {
+                ((o.x.abs().max(o.y.abs()) / side - band.0) / band.1).clamp(0.0, 1.0)
+            }
+        };
+        let (mut dithered_before, mut twice_by_step, mut checked) = (0usize, 0usize, 0usize);
+        for (i, &h) in heights.iter().enumerate() {
+            let centre = Vec3::new(3.7, -2.1, h);
+            let ls = levels(&grid, centre, n, MAX_LEVELS);
+            for k in 1..ls.len() {
+                let finer = ls[k - 1];
+                let side = grid.brick_side(finer.level);
+                for s in 0..64u64 {
+                    // A point of the ground (z = 0) inside the band's start, across.
+                    let r = band.0 * side * unit(i as u64 * 100 + s, 1);
+                    let a = 2.0 * std::f64::consts::PI * unit(i as u64 * 100 + s, 2);
+                    let ground = Vec3::new(centre.x + r * a.cos(), centre.y + r * a.sin(), 0.0);
+                    let o = ground - centre;
+                    // Whether the finer level's box (not counting its own hole, which the level
+                    // finer still draws) holds a point.
+                    let holds = |p: Vec3| {
+                        let q = (p - grid.origin) * (1.0 / side);
+                        let k3 = [q.x.floor() as i64, q.y.floor() as i64, q.z.floor() as i64];
+                        (0..3).all(|a| k3[a] >= finer.lo[a] && k3[a] < finer.hi[a])
+                    };
+                    let alpha = seam_alpha(o, side, band, holds(ground));
+                    assert!(alpha == 0.0 || alpha == 1.0, "h {h}: level {k}'s ground dithers ({alpha})");
+                    assert!(!(alpha == 1.0 && holds(ground)), "h {h}: level {k}'s ground is drawn twice");
+                    dithered_before += usize::from(before(o, side) > 0.0 && before(o, side) < 1.0);
+                    twice_by_step += usize::from(step(o, side) == 1.0 && holds(ground));
+                    let anywhere = centre
+                        + Vec3::new(
+                            (2.0 * unit(i as u64 * 100 + s, 3) - 1.0) * (band.0 + band.1) * side,
+                            (2.0 * unit(i as u64 * 100 + s, 4) - 1.0) * (band.0 + band.1) * side,
+                            (2.0 * unit(i as u64 * 100 + s, 5) - 1.0) * (band.0 + band.1) * side,
+                        );
+                    // Wherever the coarser level is not whole, the finer level holds the point.
+                    if seam_alpha(anywhere - centre, side, band, holds(anywhere)) < 1.0 {
+                        assert!(holds(anywhere), "h {h}: level {k} leaves a point bare");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            dithered_before > checked / 100,
+            "control: the rule before dithered {dithered_before} of {checked}"
+        );
+        assert!(
+            twice_by_step > checked / 100,
+            "control: a plain step drew {twice_by_step} of {checked} twice"
+        );
     }
 
     #[test]
