@@ -42,6 +42,8 @@ worst (icosahedron 199.9 lower, 58.2 upper; torus 216.9, 75.2); the controls (te
 New quick case `cut.pieces_ledger_is_not_vacuous`. The tightening moves C3b's worst ratio 0.024 →
 0.617 and I2's 0.024 → 0.194, both still within 1. Worth a second look: the cells' errors are
 taken at the fixture's two points per cell, not through the flight (the fixture holds no flight).
+Tiers after it: quick 807 (23 s warm), slow 63; validation 149 of 149 against `s20-the-workspace`,
+the two moved values above and the new case the only changes.
 
 **Tiers:** quick 806, gpu 46, slow 63, oracle 65, all at their floors; validation 148 of 148 against
 `s20-the-workspace`, every case of the report before unchanged to the last digit, two new. Pictures
