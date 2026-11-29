@@ -12,10 +12,10 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S18 the editor | done: TASK-S18-01 to 04, 07 to 22 merged; reviewed three times (`docs/slices/S18-review.md`, `-2`, `-3`), nothing important remains | `s18-the-editor` | brief and results: `docs/slices/S18.md` (§7.7–§7.8: the fixes); screenshots: `docs/slices/S18/`; recipe: `docs/extending/a-tool-or-panel.md` |
 | S19 the editor's second half | done: materials, mesh import, the Probe, the side panels redesigned; reviewed twice (`docs/slices/S19-review.md`, `-2`), every important finding fixed (TASK-S19-21 to 26); validation 116/116 | `s19-editor-second-half` | brief and results: `docs/slices/S19.md` (§7.9–§7.10); pictures: `docs/slices/S19/` |
 | S20 the workspace | done, tagged `s20-the-workspace` (reviewed, fixes re-checked in `docs/slices/S20-review.md`): TASK-S20-03 to 15 merged (dense panels, the mosaic, viewport headers, the tool palette, the transport, folders, the first-person and walk cameras, the drawn path); validation 116/116 | — | brief and results: `docs/slices/S20.md` (§7); pictures, session and timings: `docs/slices/S20/`; design as built: `docs/design/workspace.md`; recipes: `docs/extending/a-view-or-a-layout.md`, `something-the-camera-collides-with.md` |
-| S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31 but I3, which is the owner's (TASK-S5-32, not for merge); TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
+| S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
-## S5 after its review (28 Nov 2026) — fixes done but I3, which is the owner's (TASK-S5-31)
+## S5 after its review (28 to 29 Nov 2026) — fixes done (TASK-S5-31, TASK-S5-32)
 
 **Done** (`docs/slices/S5.md` §7.22, criteria committed before measuring). I1: at the largest
 planet (1e7 m) the gradiometer as two phases differenced was off by 9.8e-5 rad, about two shots'
@@ -32,22 +32,21 @@ held-out check in the slow tier, a local check of `plan/tasks.yaml`, the slab ca
 traced to TASK-S5-27, the docs. Minor 1 (a compact-body P8 arm) left for `plan/IDEAS.md`: honest
 only on fresh bodies.
 
-**For the owner: I3, C3b's ledger against W3's limit (TASK-S5-32, its PR not for merge).** The
-criterion, W3's form as you ruled it (the larger interferometer's ledger over the larger
-interferometer's error, ≤ 1000), written before measuring, fails: 1,798 on the icosahedron and
-28,606 on the torus mesh, both the lower interferometer (arms level with the solid's base); the
-upper is 162 and 178. On the torus the lower error is small because the far cells' errors cancel,
-as at W3's yard. A sound tightening (each far cell's reach from its piece's vertices, on the PR)
-gives 773 and 17,643. Choose: (a) take the tightening and judge C3b's looseness at the upper
-interferometer, or per interferometer only where its error is not a cancellation (needs a rule
-for that); (b) W3's form with a higher limit; (c) as written, the case marked failing and known;
-(d) leave C3b without a looseness gate and say so (the review's alternative: the ledger with one
-cell left out fails at that cell's worst point).
+**I3, closed by the owner's ruling (a) of 29 Nov 2026 (TASK-S5-32, `docs/slices/S5.md` §7.22).**
+As first written (W3's form: the ledger over the signed phase error, ≤ 1000) it failed, 1,798 and
+28,606, because the far cells' signed errors cancel. Restated after measuring, with the owner's
+approval: per interferometer, the ledger's terms over the far cells' errors against the 40-digit
+reference added without cancellation, at I2's fixture points, ≤ 1000 (tolerance unchanged).
+Measured with each far cell's reach from its piece's vertices (sound, now merged): **216.9** at
+worst (icosahedron 199.9 lower, 58.2 upper; torus 216.9, 75.2); the controls (terms ∞, 1e6 ×) fail.
+New quick case `cut.pieces_ledger_is_not_vacuous`. The tightening moves C3b's worst ratio 0.024 →
+0.617 and I2's 0.024 → 0.194, both still within 1. Worth a second look: the cells' errors are
+taken at the fixture's two points per cell, not through the flight (the fixture holds no flight).
 
 **Tiers:** quick 806, gpu 46, slow 63, oracle 65, all at their floors; validation 148 of 148 against
 `s20-the-workspace`, every case of the report before unchanged to the last digit, two new. Pictures
 retaken: `lod-camera`, `lod-tower-1`, `ledger`, `seams-off`, `seams-on` (the demo whole). **Next:**
-the owner's ruling on I3, a re-check of these fixes, then the tag (the coordinator's); then S25.
+a re-check of these fixes, then the tag (the coordinator's); then S25.
 
 **Found and left:** grey patches in the dithered band at SE1's camera (`seams-on.png`), older than
 this task (the same with the shader before it); `plan/IDEAS.md`.
