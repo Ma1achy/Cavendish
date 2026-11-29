@@ -47,9 +47,29 @@ fn summary(times: &[f64]) -> [f64; 4] {
     [times.iter().sum::<f64>() / times.len() as f64, at(0.5), at(0.99), sorted[sorted.len() - 1]]
 }
 
+/// The median and the 99th percentile of the finite values of `values`, or `None` when none is.
+fn p50_p99(values: &[f64]) -> Option<[f64; 2]> {
+    let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    let [_, median, p99, _] = summary(&finite);
+    Some([median, p99])
+}
+
+/// Whether the flythrough's engine reads the world's gravity while it flies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode {
+    /// The engine's forward workers are held before their first job: the frame is measured
+    /// alone, with no read competing for the cores.
+    Off,
+    /// The read runs beside the frame, as in the application (it starts on load).
+    Beside,
+}
+
 /// Flies `frames` frames (stopping at the first that takes over `max_frame_ms`) at `size` pixels and `speed` metres a second (taking a frame as a
-/// sixtieth of a second), the world cached under `cache` when given, and returns the trace as
-/// CSV with the summary in its last lines.
+/// sixtieth of a second), the world cached under `cache` when given, the gravity read held off
+/// or beside it (`read`), and returns the trace as CSV with the summary in its last lines.
 ///
 /// # Errors
 /// When there is no GPU or the scene cannot be loaded.
@@ -60,9 +80,13 @@ pub fn flythrough(
     speed: f64,
     cache: Option<std::path::PathBuf>,
     max_frame_ms: f64,
+    read: ReadMode,
 ) -> Result<String, String> {
     let mut engine = Engine::new();
     engine.set_world_cache(cache);
+    // Held before the load schedules the read: the workers never start it. Nothing else of the
+    // engine changes, so the frame's own work is the same either way.
+    engine.hold_workers(read == ReadMode::Off);
     let spec = cav_sim::load(scene).map_err(|e| e.0)?;
     let world = spec.world.as_ref().ok_or_else(|| format!("{scene} has no world to fly over"))?;
     let built = cav_sim::world::World::new(world);
@@ -97,9 +121,22 @@ pub fn flythrough(
     let load = started.elapsed().as_secs_f64();
     let made = (engine.streaming().made, engine.streaming().cached);
     let mut out = String::from(
-        "frame,ms,poll_ms,draw_ms,mesh_ms,meshed,made,chunks,bricks,pending,meshes,bricks_on_gpu,vertices,resident_mb,marched,encode_ms,gpu_cull_ms,gpu_bodies_ms,gpu_chunks_ms,gpu_bricks_ms,gpu_lines_ms\n",
+        "frame,ms,poll_ms,draw_ms,mesh_ms,meshed,made,chunks,bricks,pending,meshes,bricks_on_gpu,vertices,resident_mb,marched,encode_ms,gpu_cull_ms,gpu_bodies_ms,gpu_chunks_ms,gpu_bricks_ms,gpu_lines_ms,cpu_ms\n",
     );
     let mut times = Vec::with_capacity(frames);
+    // The columns summarised at the end, by name: each frame's value.
+    let mut columns: [(&str, Vec<f64>); 10] = [
+        ("cpu_ms", vec![]),
+        ("poll_ms", vec![]),
+        ("mesh_ms", vec![]),
+        ("encode_ms", vec![]),
+        ("gpu_cull_ms", vec![]),
+        ("gpu_bodies_ms", vec![]),
+        ("gpu_chunks_ms", vec![]),
+        ("gpu_bricks_ms", vec![]),
+        ("gpu_lines_ms", vec![]),
+        ("resident_mb", vec![]),
+    ];
     let (mut meshed_before, mut made_before) = (0u64, made.0 + made.1);
     // What the renderer left out, by kind (the words before the colon), and in how many frames.
     let mut cuts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -126,14 +163,14 @@ pub fn flythrough(
         for note in &notes {
             *cuts.entry(note.split(':').next().unwrap_or_default().to_owned()).or_default() += 1;
         }
+        let resident_mb = engine.streaming().bytes() as f64 / 1048576.0;
         let _ = writeln!(
             out,
-            "{frame},{ms:.3},{polled:.3},{:.3},{mesh_ms:.3},{new_meshes},{new_made},{},{},{},{meshes},{bricks_on_gpu},{vertices},{:.1},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+            "{frame},{ms:.3},{polled:.3},{:.3},{mesh_ms:.3},{new_meshes},{new_made},{},{},{},{meshes},{bricks_on_gpu},{vertices},{resident_mb:.1},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{encoded:.3}",
             ms - polled,
             world.chunks.len(),
             world.bricks.len(),
             world.pending,
-            engine.streaming().bytes() as f64 / 1048576.0,
             renderer.world_marched(),
             encoded - polled,
             g[0],
@@ -142,6 +179,20 @@ pub fn flythrough(
             g[3],
             g[4]
         );
+        for (column, value) in columns.iter_mut().zip([
+            encoded,
+            polled,
+            mesh_ms,
+            encoded - polled,
+            g[0],
+            g[1],
+            g[2],
+            g[3],
+            g[4],
+            resident_mb,
+        ]) {
+            column.1.push(value);
+        }
         times.push(ms);
         // A frame this long would hold the owner's desktop (Windows stops answering a busy GPU
         // long before its 2 s reset): stop here, cleanly, and say so.
@@ -170,7 +221,161 @@ pub fn flythrough(
     for (kind, count) in &cuts {
         let _ = writeln!(out, "# not drawn in {count} of {} frames: {kind}", times.len());
     }
+    let _ = writeln!(
+        out,
+        "# the gravity read {}; columns over the trace, p50 and p99:",
+        match read {
+            ReadMode::Off => "held off (the frame alone)",
+            ReadMode::Beside => "beside the frame",
+        }
+    );
+    for (name, values) in std::iter::once(("ms", &times)).chain(columns.iter().map(|(n, v)| (*n, v))) {
+        if let Some([p50, p99]) = p50_p99(values) {
+            let _ = writeln!(out, "#   {name:14} {p50:9.3} {p99:9.3}");
+        }
+    }
     Ok(out)
+}
+
+/// FNV-1a over the bits of the signal's three channels: two reads give the same number exactly
+/// when they give the same bits.
+#[must_use]
+pub fn signal_hash(signal: &cav_sim::read::Signal) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for value in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer) {
+        for byte in value.to_bits().to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// How `cav bench read` reads: once fresh, then optionally again unchanged (`twice`) and after
+/// moving the piece labelled `edit` 2 m along x.
+pub struct ReadBench<'a> {
+    pub scene: &'a str,
+    pub twice: bool,
+    pub edit: Option<&'a str>,
+}
+
+/// `cav bench read`: the world read as `cav run` reads it, in one engine: the scene loaded and
+/// waited for until its signal (the whole contribution) and the playhead's reading are the
+/// current scene's; each read's wall time and its signal's hash ([`signal_hash`]). `--twice`
+/// loads the same scene again into the same engine and waits again (what a kept world would make
+/// cheap); `--edit <label>` moves that piece (a box) 2 m along x, one edit as the console's `set`
+/// makes it, and waits again. Threads are the read's (`CAV_THREADS`, [`cav_sim::read::threads`]).
+///
+/// # Errors
+/// When the scene does not load, the piece is not found or not a box, or a read is not whole
+/// within an hour.
+pub fn read(asked: &ReadBench) -> Result<String, String> {
+    use cav_engine::Command;
+    let patience = std::time::Duration::from_secs(3600);
+    let spec = cav_sim::load(asked.scene).map_err(|e| e.0)?;
+    // The edit is found before anything is read, so that a wrong label costs no read.
+    let edit = asked.edit.map(|label| edit_of(&spec, label).map(|command| (label, command))).transpose()?;
+    let mut engine = Engine::new();
+    engine.set_patience(patience);
+    let mut out = format!("# {}: the read on {} thread(s)\n", asked.scene, cav_sim::read::threads());
+    let timed =
+        |engine: &mut Engine, out: &mut String, what: &str, command: Command| -> Result<f64, String> {
+            let started = Instant::now();
+            engine.apply(command).map_err(|e| e.to_string())?;
+            if !engine.settle(patience) {
+                return Err(format!("{what}: not whole within {} s", patience.as_secs()));
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            let (_, signal) = engine.signal();
+            let signal = signal.ok_or_else(|| format!("{what}: no signal"))?;
+            let _ = writeln!(
+                out,
+                "{what:8} {seconds:9.3} s  signal {:016x}  settled {}  {} contribution(s) finished in all",
+                signal_hash(signal),
+                signal.settled,
+                engine.contributions_finished()
+            );
+            Ok(seconds)
+        };
+    let first = timed(&mut engine, &mut out, "fresh", Command::load(spec.clone()))?;
+    if asked.twice {
+        let again = timed(&mut engine, &mut out, "again", Command::load(spec.clone()))?;
+        let _ = writeln!(out, "# again / fresh = {:.3}", again / first);
+    }
+    if let Some((label, command)) = edit {
+        let edited = timed(&mut engine, &mut out, "edited", command)?;
+        let _ = writeln!(out, "# edited / fresh = {:.3} (`{label}` moved 2 m along x)", edited / first);
+    }
+    Ok(out)
+}
+
+/// The edit `cav bench read --edit` makes: the world piece labelled `label`, a box, moved 2 m
+/// along x, as the console's `set` of its centre.
+fn edit_of(spec: &cav_sim::SceneSpec, label: &str) -> Result<cav_engine::Command, String> {
+    let pieces = &spec.world.as_ref().ok_or_else(|| format!("`{}` has no world", spec.name))?.pieces;
+    let at = pieces
+        .iter()
+        .position(|p| p.label == label)
+        .ok_or_else(|| format!("no world piece is labelled `{label}`"))?;
+    let cav_sim::world::PieceKind::Box { centre, .. } = &pieces[at].kind else {
+        return Err(format!("`{label}` is not a box; only a box is moved"));
+    };
+    let moved = serde_json::json!([centre[0] + 2.0, centre[1], centre[2]]);
+    Ok(cav_engine::Command::set(&format!("world.pieces[{at}].kind.Box.centre"), moved))
+}
+
+/// `cav bench tower`: one tower's read of the world as the forward model makes it (`read_world`'s
+/// aim: its bubble, the read's work share, the local expansion's share of τ), at `tolerance`
+/// radians and readout 0: the octree's build, the walk into the chunks' trees (the chunks made
+/// included), the read, the leaves read one by one, and whether the walk and the quadrature
+/// settled. The columns of `docs/slices/S5.md` §7.9's table (`town_s_walk_measured`).
+///
+/// # Errors
+/// When the scene does not load, has no world, has no tower `tower` (from 1), or the read is
+/// refused.
+pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String> {
+    use cav_core::Vec3;
+    use cav_sim::world::{self, local, octree::Octree, walk};
+    let spec = cav_sim::load(scene).map_err(|e| e.0)?;
+    let world_spec = spec.world.as_ref().ok_or_else(|| format!("{scene} has no world to read"))?;
+    let n = tower.checked_sub(1).filter(|n| *n < spec.array.towers.len()).ok_or_else(|| {
+        format!("{scene} has towers 1 to {}; there is no tower {tower}", spec.array.towers.len())
+    })?;
+    let w = world::World::new(world_spec);
+    let started = Instant::now();
+    let octree = Octree::build(&w, &|| false)?.ok_or("cancelled")?;
+    let built = started.elapsed().as_secs_f64();
+    let readers = cav_sim::read::Readers::new(&spec);
+    let reader = readers.of(n);
+    let share = world::work_share(&spec);
+    let base = Vec3::from_array(spec.array.towers[n].position);
+    let aim = walk::Aim {
+        base,
+        height: spec.array.instrument_of(n).tower_height,
+        per: world::radians_per_kg_m(reader, base, 0.0),
+        tolerance: (1.0 - local::LOCAL_SHARE) * tolerance,
+        bubble: world_spec.read.radius,
+        max_work: world::max_work(reader, share),
+        max_nodes: walk::MAX_CUT_NODES,
+        rule: walk::Rule::Octupole,
+    };
+    let started = Instant::now();
+    let mut trees = Vec::new();
+    let cut = walk::walk_into(&octree, &aim, &w, &mut trees, &|| false)?.ok_or("cancelled")?;
+    let walked = started.elapsed().as_secs_f64();
+    let (opened, leaves, cut_settled) = (cut.opened.len(), cut.leaves, cut.settled);
+    let started = Instant::now();
+    let read = world::read_tower(&octree, &trees, reader, &aim, 0.0, tolerance, cut, share)?;
+    let reading = started.elapsed().as_secs_f64();
+    Ok(format!(
+        "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
+         octree {built:.3} s; walk and chunks made {walked:.3} s; read {reading:.3} s; {opened} chunks opened; \
+         {leaves} leaves read; walk settled {cut_settled}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
+        cav_sim::read::threads(),
+        read.audited.settled,
+        read.audited.nodes,
+        read.ledger[0] + read.ledger[1],
+        read.audited.estimate.unwrap_or(0.0),
+    ))
 }
 
 /// The tolerances `cav bench lod-radii` measures at, radians: the stored table's
@@ -306,5 +511,35 @@ mod tests {
         }
         assert!((loop_length(0.2) - 0.2 * loop_length(1.0)).abs() < 1e-9);
         assert_eq!(summary(&[1.0, 2.0, 3.0, 10.0]), [4.0, 3.0, 10.0, 10.0]);
+        // NaN (a GPU column with no timing) is left out of the percentiles; none at all is None.
+        assert_eq!(p50_p99(&[f64::NAN, 1.0, 2.0, 3.0]), Some([2.0, 3.0]));
+        assert_eq!(p50_p99(&[f64::NAN]), None);
+    }
+
+    #[test]
+    fn the_read_bench_s_edit_moves_the_named_box_two_metres() {
+        let spec = cav_sim::load("town").unwrap();
+        let command = edit_of(&spec, "building 3").unwrap();
+        let mut engine = Engine::new();
+        engine.hold_workers(true);
+        engine.apply(cav_engine::Command::load(spec.clone())).unwrap();
+        engine.apply(command).unwrap();
+        let at = spec.world.as_ref().unwrap().pieces.iter().position(|p| p.label == "building 3").unwrap();
+        let centre = |s: &cav_sim::SceneSpec| match &s.world.as_ref().unwrap().pieces[at].kind {
+            cav_sim::world::PieceKind::Box { centre, .. } => *centre,
+            _ => unreachable!("a box"),
+        };
+        let (before, after) = (centre(&spec), centre(engine.spec()));
+        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2.0, 0.0, 0.0]);
+        // Control: a label that is not there, and a piece that is not a box, are refused.
+        assert!(edit_of(&spec, "building 99").unwrap_err().contains("no world piece"));
+        assert!(edit_of(&spec, "ground").unwrap_err().contains("not a box"));
+    }
+
+    #[test]
+    fn the_tower_bench_names_the_towers_there_are() {
+        let why = tower("town", 9, 1e-2).unwrap_err();
+        assert!(why.contains("towers 1 to 5"), "{why}");
+        assert!(tower("town", 0, 1e-2).is_err());
     }
 }

@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
-exclude = ["oracle"] # its own workspace: v1 at v1-final is compiled only by `cargo xtask oracle`
+exclude = ["oracle", "tools"] # their own workspaces: v1 at v1-final is compiled only by `cargo xtask oracle`;
+# tools/sampler (unsafe, windows-sys) only by `cargo xtask profile`
 
 [workspace.package]
 version = "0.0.0"
@@ -92,6 +93,12 @@ opt-level = 3 # the hot numerical crate is optimised even in dev (REBUILD §8)
 [profile.debugging]
 inherits = "dev"
 debug = true # full debug info on demand: cargo build --profile debugging
+
+# Release code with line tables, for `cargo xtask profile` to name what it samples: the same
+# optimisation as release, in its own target/profiling, so release's builds are untouched.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
 
 # The browser build (`cargo xtask web`, docs/slices/S17.md): its own profile, so the native ones are
 # untouched. Small where size is what matters, fast where the numbers are made.

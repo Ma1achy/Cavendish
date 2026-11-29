@@ -45,6 +45,10 @@ pub fn quick(root: &Path, enforce_budget: bool) -> Result<(), String> {
         ("fmt", cargo(root, &["fmt", "--all", "--check"])),
         ("fmt (oracle)", cargo(root, &["fmt", "--manifest-path", ORACLE_MANIFEST, "--check"])),
         (
+            "fmt (sampler)",
+            cargo(root, &["fmt", "--manifest-path", crate::profile::SAMPLER_MANIFEST, "--check"]),
+        ),
+        (
             "clippy",
             cargo(root, &["clippy", "--workspace", "--all-targets", "--quiet", "--", "-D", "warnings"]),
         ),
@@ -390,7 +394,13 @@ mod tests {
         );
         // … which the main workspace leaves out, so `quick` never fetches or compiles v1.
         let main = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
-        assert!(main.contains("exclude = [\"oracle\"]"));
+        let exclude = main.lines().find(|l| l.starts_with("exclude = [")).expect("an exclude line");
+        assert!(exclude.contains("\"oracle\""), "{exclude}");
+        // The sampler likewise (`cargo xtask profile`): its own workspace, left out of the main one.
+        let sampler = std::fs::read_to_string(root.join(crate::profile::SAMPLER_MANIFEST)).unwrap();
+        assert!(sampler.lines().any(|line| line.trim() == "[workspace]"), "the sampler's own workspace");
+        assert!(exclude.contains("\"tools\""), "{exclude}");
+        assert!(crate::profile::SAMPLER_TARGET.starts_with("target/"));
         // Control: the tier's arguments name that manifest and no other.
         assert!(ORACLE_NEXTEST.contains(&ORACLE_MANIFEST) && !ORACLE_NEXTEST.contains(&"--workspace"));
         assert!(ORACLE_TARGET.starts_with("target/"), "artefacts stay under the excluded directory");

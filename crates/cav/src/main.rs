@@ -20,9 +20,20 @@ cav <command>
          [--size 1280x720] [--exec \"<commands>\"]
                                  draw a scene to a PNG, with no window
   bench flythrough [--scene stress-1e10] [--frames 600] [--size 1280x720] [--speed 15] [--cache <dir>]
-                   [--out <trace.csv>] [--max-frame-ms 250]
+                   [--out <trace.csv>] [--max-frame-ms 250] [--read off|beside]
                                  fly a scripted camera over a world (stress-1e10, or e.g. town, the loop
-                                 scaled to it) offscreen and print (or write) the frame-time trace
+                                 scaled to it) offscreen and print (or write) the frame-time trace and
+                                 each column's p50 and p99; --read off holds the gravity read off, so
+                                 the frame is measured alone (beside it by default); CAV_GPU_TIMING=1
+                                 times the GPU's passes
+  bench read [--scene town] [--twice] [--edit <piece label>] [--threads 1,8]
+                                 read the world as `cav run` does (the signal and the playhead's
+                                 reading): the wall time and the signal's hash; --twice loads it again
+                                 in the same engine, --edit moves that piece 2 m and reads again;
+                                 --threads runs it once a count (CAV_THREADS), each in its own process
+  bench tower [--scene town] [--tower 1] [--tolerance 1e-2]
+                                 one tower's world read: the octree's, the walk's and the read's times,
+                                 the chunks opened, the leaves read one by one, and whether it settled
   bench lod-radii [--scene town]  measure each octree level's nearest acceptance by the ledger walk at
                                  1e-2, 1e-4, 1e-6 rad, and check the rings tier at those radii and the
                                  stored ones against the leaf-exact read
@@ -399,10 +410,24 @@ fn set(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `cav render`: every option becomes a console command, so a render is a short engine session.
-/// `cav bench flythrough` and `cav bench lod-radii`: see `bench.rs`.
+/// `cav bench flythrough`, `read`, `tower` and `lod-radii`: see `bench.rs`.
 fn bench(rest: &[String]) -> Result<(), String> {
-    let mut args = Args::parse(rest, &["scene", "frames", "size", "cache", "out", "speed", "max-frame-ms"])?;
+    let options = [
+        "scene",
+        "frames",
+        "size",
+        "cache",
+        "out",
+        "speed",
+        "max-frame-ms",
+        "read",
+        "threads",
+        "edit",
+        "tower",
+        "tolerance",
+    ];
+    let mut args = Args::parse_with_flags(rest, &options, &["twice"])?;
+    let twice = args.flag("twice");
     let asked = args.option("scene");
     let frames = args
         .option("frames")
@@ -421,18 +446,61 @@ fn bench(rest: &[String]) -> Result<(), String> {
     let max_frame_ms = args
         .option("max-frame-ms")
         .map_or(Ok(250.0), |v| v.parse::<f64>().map_err(|_| format!("--max-frame-ms {v} is not a number")))?;
+    let read = match args.option("read").as_deref() {
+        None | Some("beside") => bench::ReadMode::Beside,
+        Some("off") => bench::ReadMode::Off,
+        Some(other) => return Err(format!("--read {other}: off (the frame alone) or beside")),
+    };
+    let threads = args.option("threads");
+    let edit = args.option("edit");
+    let tower = args
+        .option("tower")
+        .map_or(Ok(1), |t| t.parse::<usize>().map_err(|_| format!("--tower {t} is not a tower number")))?;
+    let tolerance = args
+        .option("tolerance")
+        .map(|t| {
+            t.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
+        })
+        .transpose()?;
     let out = args.option("out");
-    let [what] =
-        args.finish(1)?.try_into().map_err(|_| "bench takes what to run: flythrough or lod-radii")?;
-    if what == "lod-radii" {
-        print!("{}", bench::lod_radii(asked.as_deref().unwrap_or("town"))?);
-        return Ok(());
+    let [what] = args
+        .finish(1)?
+        .try_into()
+        .map_err(|_| "bench takes what to run: flythrough, read, tower or lod-radii")?;
+    match what.as_str() {
+        "lod-radii" => {
+            print!("{}", bench::lod_radii(asked.as_deref().unwrap_or("town"))?);
+            return Ok(());
+        }
+        "read" => {
+            let scene = asked.unwrap_or_else(|| "town".to_owned());
+            return match threads {
+                // Each count in a process of its own, as `cav run` would be, with CAV_THREADS set.
+                Some(list) => bench_read_on(&scene, twice, edit.as_deref(), &list),
+                None => {
+                    let asked = bench::ReadBench { scene: &scene, twice, edit: edit.as_deref() };
+                    print!("{}", bench::read(&asked)?);
+                    Ok(())
+                }
+            };
+        }
+        "tower" => {
+            let scene = asked.unwrap_or_else(|| "town".to_owned());
+            print!("{}", bench::tower(&scene, tower, tolerance.unwrap_or(1e-2))?);
+            return Ok(());
+        }
+        "flythrough" => {}
+        _ => {
+            return Err(format!(
+                "`{what}` is not a bench; there are `flythrough`, `read`, `tower` and `lod-radii`"
+            ));
+        }
     }
     let scene = asked.unwrap_or_else(|| "stress-1e10".to_owned());
-    if what != "flythrough" {
-        return Err(format!("`{what}` is not a bench; there are `flythrough` and `lod-radii`"));
-    }
-    let trace = bench::flythrough(&scene, frames, size, speed, cache, max_frame_ms)?;
+    let trace = bench::flythrough(&scene, frames, size, speed, cache, max_frame_ms, read)?;
     match out {
         Some(path) => {
             std::fs::write(&path, &trace).map_err(|e| format!("writing {path}: {e}"))?;
@@ -449,6 +517,46 @@ fn bench(rest: &[String]) -> Result<(), String> {
             );
         }
         None => print!("{trace}"),
+    }
+    Ok(())
+}
+
+/// `cav bench read --threads 1,8`: the read bench once a thread count, each in a fresh process of
+/// this binary with `CAV_THREADS` set (the read takes its thread count from it), its output
+/// printed as it finishes, then each count's speed-up on the first's.
+fn bench_read_on(scene: &str, twice: bool, edit: Option<&str>, list: &str) -> Result<(), String> {
+    let counts: Vec<usize> = list
+        .split(',')
+        .map(|t| t.trim().parse::<usize>().ok().filter(|n| (1..=64).contains(n)))
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("--threads {list}: counts from 1 to 64, separated by commas"))?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut walls = Vec::new();
+    for count in counts {
+        let mut command = std::process::Command::new(&me);
+        command.args(["bench", "read", "--scene", scene]).env("CAV_THREADS", count.to_string());
+        if twice {
+            command.arg("--twice");
+        }
+        if let Some(label) = edit {
+            command.args(["--edit", label]);
+        }
+        let output = command.output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        print!("{text}");
+        if !output.status.success() {
+            return Err(format!("on {count} thread(s): {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        // The fresh read's wall: the second word of its line.
+        let fresh = text.lines().find(|l| l.starts_with("fresh"));
+        if let Some(seconds) = fresh.and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()) {
+            walls.push((count, seconds));
+        }
+    }
+    if let Some((&(one, first), rest)) = walls.split_first() {
+        for &(count, seconds) in rest {
+            println!("# fresh on {count} thread(s): {:.2}x the speed on {one}", first / seconds);
+        }
     }
     Ok(())
 }

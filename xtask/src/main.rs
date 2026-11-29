@@ -9,6 +9,7 @@
 //! cargo xtask demo <slice>       the slice's demo, headless, with screenshots
 //! cargo xtask validate [--report] every validation case, tabulated; missing cases fail
 //! cargo xtask web [build|serve]  the browser build in target/web/dist; with no word, its tier
+//! cargo xtask profile -- <program> [args]  sample a program's stacks: folded stacks and shares
 //! cargo xtask hooks              install the pre-push hook that runs `quick`
 //! cargo xtask strays [--stop]     leftover processes on this PC: list, or stop those an agent's xtask started
 //! ```
@@ -16,6 +17,7 @@
 mod demo;
 #[cfg(test)]
 mod json;
+mod profile;
 mod python;
 #[cfg(test)]
 mod recipes;
@@ -79,6 +81,16 @@ cargo xtask <tier>
                      http://127.0.0.1:8000/ until stopped; `serve --exit-after <seconds>` stops by
                      itself (scripts always give one: on Windows, stopping cargo can leave
                      xtask.exe serving).
+  profile [--out <file.folded>] [--interval <ms>] [--top <n>] -- <program> [args]
+                     runs the program under the sampling profiler (tools/sampler, Windows, no
+                     administrator rights; built into target/sampler) at below normal priority:
+                     every busy thread's stack about 64 times a second. Writes folded stacks to
+                     --out (default target/profile/<program>.folded; flame-graph tools read them)
+                     and the top <n> (30) functions by self and inclusive share of the busy
+                     samples to <out>.shares.txt and the terminal. Names need line tables: build
+                     with `cargo build --profile profiling -p cav` (target/profiling/cav.exe).
+                     Threads that live under 20 ms are missed: profile a read on one thread
+                     (CAV_THREADS=1). The program's own output passes through.
   hooks              installs .git/hooks/pre-push, which runs `cargo xtask quick`.
   strays [--stop | --self-test]
                      lists processes an agent may have left running (scripts/strays.ps1: by command
@@ -123,6 +135,7 @@ fn main() -> ExitCode {
         ["web", "serve", "--exit-after", seconds] => {
             web::exit_after(seconds).and_then(|time| web::serve_forever(&root, Some(time)))
         }
+        ["profile", rest @ ..] => profile::run(&root, rest),
         ["hooks"] => hooks(&root),
         ["strays", rest @ ..] => strays::run(&root, rest),
         [] | ["help" | "--help" | "-h"] => {
