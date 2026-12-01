@@ -43,7 +43,41 @@
 //! zero background pixels inside the world's silhouette in every frame), with control arms
 //! ([`WorldGpu::without_resident_stand_ins`], [`WorldGpu::stand_ins_dithered`]).
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
+use std::hash::BuildHasherDefault;
+
+/// The maps a frame looks into thousands of times, keyed by chunk keys: hashed by [`KeyHasher`],
+/// not SipHash (TASK-S25-11: a tenth of the frame's CPU). The keys are the world's own, never an
+/// adversary's, so a hasher that is fast and not keyed is enough.
+type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<KeyHasher>>;
+/// See [`HashMap`].
+type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<KeyHasher>>;
+
+/// A small multiplicative hasher for chunk keys and levels (integers): each word mixed in by a
+/// multiply and a rotate.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0 ^ (self.0 >> 29);
+        h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (h >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(26) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -69,6 +103,9 @@ pub const MAX_CHUNK_SLOTS: usize = 8192;
 pub const MAX_BRICK_SLOTS: usize = 8192;
 /// The most vertices of chunk meshes on the GPU at once (12 bytes each).
 pub const MAX_WORLD_VERTICES: usize = 12 << 20;
+/// The most quads of chunk meshes the world's one quad buffer holds (8 bytes each, 48 MiB): twice
+/// the quads of [`MAX_WORLD_VERTICES`], for the arena's blocks are rounded up to a power of two.
+pub const MAX_WORLD_QUADS: usize = MAX_WORLD_VERTICES / 2;
 /// How many prepares a retired GPU copy (of a chunk or brick the streaming has let go) is kept
 /// while it stands in for nothing ([`stand_ins`]): a few frames of every pane sharing it, so
 /// that one pane's frame does not let go what another's is drawing.
@@ -198,6 +235,114 @@ pub struct Mesh {
     pub vertices: Vec<ChunkVertex>,
     /// Three a triangle.
     pub indices: Vec<u32>,
+}
+
+/// A mesh's quads as the world's one buffer holds them (TASK-S25-11), 8 bytes a quad, pulled by
+/// the vertex shader (`vs_quad`): word 0 the quad's plane (6 bits, 0 to 32 cells along its face's
+/// axis), its corner along the two other axes (5 bits each, `u = (axis + 1) % 3` then
+/// `v = (axis + 2) % 3`), its width and height less one (5 bits each) and its face (3 bits); word 1
+/// its world material (8 bits) and its chunk's slot (16 bits). Its four corners are
+/// [`greedy_mesh`]'s, in its order, so the two triangles are the same: [`unpack_quad`] gives them
+/// back (held by `quads_pack_the_mesh_s_corners`).
+///
+/// # Panics
+/// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
+#[must_use]
+pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
+    let (quads, rest) = mesh.vertices.as_chunks::<4>();
+    assert!(rest.is_empty(), "not greedy_mesh's: four vertices a quad");
+    quads
+        .iter()
+        .map(|v| {
+            let face = u32::from(v[0].attributes[0]);
+            let axis = (face / 2) as usize;
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            let [a, b] = [u32::from(v[0].cell[u]), u32::from(v[0].cell[w])];
+            let width = u32::from(v[1].cell[u]) - a;
+            let height = u32::from(v[2].cell[w]) - b;
+            assert!(width >= 1 && height >= 1 && a < 32 && b < 32, "not greedy_mesh's quad");
+            let plane = u32::from(v[0].cell[axis]);
+            [
+                plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
+                u32::from(v[0].attributes[1]) | slot << 8,
+            ]
+        })
+        .collect()
+}
+
+/// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s order, with its slot,
+/// face and material: the CPU twin of `vs_quad`'s unpacking.
+#[must_use]
+pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
+    let [q, m] = quad;
+    let plane = q & 63;
+    let (a, b) = ((q >> 6) & 31, (q >> 11) & 31);
+    let (width, height) = (((q >> 16) & 31) + 1, ((q >> 21) & 31) + 1);
+    let face = (q >> 26) & 7;
+    let axis = (face / 2) as usize;
+    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+    let corner = |du: u32, dv: u32| {
+        let mut p = [0u16; 4];
+        p[axis] = plane as u16;
+        p[u] = (a + du) as u16;
+        p[w] = (b + dv) as u16;
+        p[3] = (m >> 8) as u16;
+        ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, 0, 0] }
+    };
+    [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
+}
+
+/// The world's one buffer of quads, as blocks of a power of two quads each: a block given back is
+/// kept for the next mesh of its size class, and new ones are cut from the top.
+#[derive(Debug, Default)]
+struct QuadArena {
+    /// The first quad never yet given out.
+    top: u32,
+    /// The blocks given back, by size class (a block of class `c` holds `2^c` quads).
+    free: Vec<Vec<u32>>,
+}
+
+impl QuadArena {
+    /// A block for `quads` quads: its first quad and size class, or none when the buffer
+    /// (`capacity` quads) has no room.
+    fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
+        let class = quads.max(1).next_power_of_two().trailing_zeros() as usize;
+        if self.free.len() <= class {
+            self.free.resize(class + 1, Vec::new());
+        }
+        if let Some(at) = self.free[class].pop() {
+            return Some((at, class as u8));
+        }
+        let size = 1u32 << class;
+        (self.top.checked_add(size)? <= capacity).then(|| {
+            let at = self.top;
+            self.top += size;
+            (at, class as u8)
+        })
+    }
+
+    /// Gives a block back.
+    fn give(&mut self, (at, class): (u32, u8)) {
+        let class = usize::from(class);
+        if self.free.len() <= class {
+            self.free.resize(class + 1, Vec::new());
+        }
+        self.free[class].push(at);
+    }
+}
+
+/// The world's buffers that live as long as its renderer (TASK-S25-11): written each frame with
+/// `queue.write_buffer`, their bind groups made once (with the brick store and the quad buffer).
+struct Persistent {
+    uniform: wgpu::Buffer,
+    palette: wgpu::Buffer,
+    origins: wgpu::Buffer,
+    draws: wgpu::Buffer,
+    indirect: wgpu::Buffer,
+    cull_uniform: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    cull_group: wgpu::BindGroup,
 }
 
 /// The unit step along axis `axis` (0 x, 1 y, 2 z): the reference mesher's.
@@ -686,6 +831,8 @@ struct WorldUniform {
     /// For each level k from 1, the snapped middle of level k − 1's box relative to the target
     /// (xyz, metres): where the control measures from.
     rings: [[f32; 4]; 12],
+    /// x: how many chunk draws this frame (the quad buffer's draw list).
+    draws: [u32; 4],
 }
 
 /// What the cull shader reads.
@@ -699,8 +846,12 @@ struct CullUniform {
 /// One chunk's mesh on the GPU.
 struct GpuMesh {
     slot: u32,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    /// Its own vertex and index buffers: only for the per-chunk draw (`WorldGpu::per_chunk_draw`).
+    buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    /// Its block of the quad buffer (first quad, size class), and how many quads it has.
+    block: Option<(u32, u8)>,
+    quads: u32,
+    /// Its index count: six a quad.
     count: u32,
     vertex_count: usize,
     source: Arc<ChunkCells>,
@@ -734,6 +885,7 @@ fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
 pub struct WorldPipelines {
     layout: wgpu::BindGroupLayout,
     chunk: wgpu::RenderPipeline,
+    quads: wgpu::RenderPipeline,
     brick: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
@@ -801,7 +953,15 @@ impl WorldPipelines {
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world"),
-            entries: &[entry(0, uniform), entry(1, uniform), entry(2, storage), entry(3, storage)],
+            entries: &[
+                entry(0, uniform),
+                entry(1, uniform),
+                entry(2, storage),
+                entry(3, storage),
+                entry(4, storage),
+                entry(5, storage),
+                entry(6, storage),
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
@@ -811,7 +971,7 @@ impl WorldPipelines {
         let pipeline = |label: &str,
                         vs: &str,
                         fs: &str,
-                        buffer: wgpu::VertexBufferLayout<'_>,
+                        buffer: Option<wgpu::VertexBufferLayout<'_>>,
                         cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -820,7 +980,7 @@ impl WorldPipelines {
                     module: &module,
                     entry_point: Some(vs),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(buffer)],
+                    buffers: &[buffer],
                 },
                 primitive: wgpu::PrimitiveState { cull_mode: cull, ..wgpu::PrimitiveState::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -849,23 +1009,25 @@ impl WorldPipelines {
             "world chunks",
             "vs_chunk",
             "fs_chunk",
-            wgpu::VertexBufferLayout {
+            Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<ChunkVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Uint16x4, 1 => Uint8x4],
-            },
+            }),
             None,
         );
+        // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
+        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None);
         // Back faces: the march starts where the ray enters the box, or at the eye inside it.
         let brick = pipeline(
             "world bricks",
             "vs_brick",
             "fs_brick",
-            wgpu::VertexBufferLayout {
+            Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<BrickInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4],
-            },
+            }),
             Some(wgpu::Face::Front),
         );
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -906,7 +1068,7 @@ impl WorldPipelines {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        Self { layout, chunk, brick, cull_layout, cull }
+        Self { layout, chunk, quads, brick, cull_layout, cull }
     }
 }
 
@@ -937,6 +1099,19 @@ pub struct WorldGpu {
     bricks: HashMap<(u8, ChunkKey), (u32, Arc<Brick>)>,
     free_bricks: Vec<u32>,
     store: Option<wgpu::Buffer>,
+    /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
+    arena: Option<wgpu::Buffer>,
+    quads: QuadArena,
+    /// The buffers written each frame and their bind groups.
+    persistent: Option<Persistent>,
+    /// What the frame looked like when it last had nothing to mesh (a fingerprint of its resident
+    /// chunks, its near set and the meshes held), and how many meshes have been let go.
+    idle: Option<u64>,
+    dropped: u64,
+    /// True to draw each chunk from its own buffers with its own indirect draw, as S4 to S25-10
+    /// did: the reference of `gpu_the_world_draws_the_same_from_one_buffer` (TASK-S25-11). Set
+    /// before anything is drawn; never in the application.
+    pub per_chunk_draw: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -992,14 +1167,13 @@ impl std::fmt::Debug for WorldGpu {
     }
 }
 
-/// One frame's world: what to cull and draw, and the buffers that say it.
+/// One frame's world: what to cull and draw (the buffers that say it are the renderer's, written
+/// for this frame: draw it before the next pane is prepared).
 pub struct WorldDraw {
-    bind_group: wgpu::BindGroup,
-    cull_group: Option<wgpu::BindGroup>,
-    indirect: Option<wgpu::Buffer>,
-    /// The chunks drawn, in the order of their indirect draws: their slots.
+    /// The chunks drawn, in the order of their draws.
     chunks: Vec<ChunkKey>,
-    instances: Option<wgpu::Buffer>,
+    /// Their quads, in all.
+    quads: u32,
     bricks: u32,
 }
 
@@ -1039,8 +1213,12 @@ impl WorldGpu {
     /// Lets chunk `key`'s mesh go: its slot and vertices given back.
     fn drop_mesh(&mut self, key: ChunkKey) {
         if let Some(mesh) = self.meshes.remove(&key) {
+            self.dropped += 1;
             self.vertices -= mesh.vertex_count;
             self.free_meshes.push(mesh.slot);
+            if let Some(block) = mesh.block {
+                self.quads.give(block);
+            }
         }
         self.retired.remove(&(0, key));
     }
@@ -1171,6 +1349,9 @@ impl WorldGpu {
             *self = Self {
                 world: frame.world,
                 store: self.store.take(),
+                arena: self.arena.take(),
+                persistent: self.persistent.take(),
+                per_chunk_draw: self.per_chunk_draw,
                 caps: self.caps,
                 without_stand_ins: self.without_stand_ins,
                 without_resident_stand_ins: self.without_resident_stand_ins,
@@ -1201,6 +1382,21 @@ impl WorldGpu {
             })
             .clone();
         let store = &store;
+        let arena = self
+            .arena
+            .get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("world quads"),
+                    size: (MAX_WORLD_QUADS * 8) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        let arena = &arena;
+        if self.persistent.is_none() {
+            self.persistent = Some(Persistent::new(device, pipelines, store, arena));
+        }
         // What this camera's clipmap draws of what is resident, or what the LOD view's list names
         // (with, for an entry not resident and not on its way, its nearest resident ancestor).
         let levels = levels(&grid, lod_centre(view), frame.ring, frame.levels.max(1));
@@ -1209,8 +1405,8 @@ impl WorldGpu {
             && view.seams == cav_sim::world::clipmap::Seams::Dither
             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
         let centre_at = lod_centre(view);
-        let wanted: Option<std::collections::HashSet<(u8, ChunkKey)>> = list.map(|list| {
-            let mut set: std::collections::HashSet<(u8, ChunkKey)> = list.iter().copied().collect();
+        let wanted: Option<HashSet<(u8, ChunkKey)>> = list.map(|list| {
+            let mut set: HashSet<(u8, ChunkKey)> = list.iter().copied().collect();
             let mut by_ancestor = 0usize;
             for &(level, key) in list {
                 let resident = if level == 0 {
@@ -1278,7 +1474,30 @@ impl WorldGpu {
         // read uses (one in a page); the buffers are made here in the same order, so slots do not
         // depend on the thread count.
         let eye = camera.origin + camera.eye;
-        let mut todo = self.to_mesh(&near, frame, eye);
+        // Nothing to mesh last frame and nothing changed since (the resident chunks, by key and by
+        // the cells they hold; the near set; the meshes held): nothing to mesh now, without
+        // looking at every near chunk's neighbours again (TASK-S25-11: a quarter of the frame).
+        let print = {
+            let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+            let key = |k: &ChunkKey| {
+                (k.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (k.y as u64).rotate_left(21)
+                    ^ (k.z as u64).rotate_left(42)
+            };
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for (k, c) in &frame.chunks {
+                h = mix(mix(h, key(k)), Arc::as_ptr(c) as usize as u64);
+            }
+            for (k, _) in &near {
+                h = mix(h, key(k));
+            }
+            mix(
+                mix(mix(h, self.meshes.len() as u64), self.empty.len() as u64),
+                self.meshed ^ self.dropped.rotate_left(32),
+            )
+        };
+        let mut todo = if self.idle == Some(print) { Vec::new() } else { self.to_mesh(&near, frame, eye) };
+        let nothing_to_mesh = todo.is_empty();
         // At a cap with the same wanted as when it was reached: nothing is meshed (it would be
         // thrown away again), and the cap is said again.
         let fingerprint = self.fingerprint(&todo);
@@ -1337,7 +1556,7 @@ impl WorldGpu {
                     ready.push((key, cells, then, mesh));
                 }
             }
-            let taken: std::collections::HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
+            let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
             for (_, _, key, cells) in &todo {
                 if taken.contains(key) || mesher.in_flight.contains(key) {
                     continue;
@@ -1406,6 +1625,9 @@ impl WorldGpu {
                 // Buried whole: nothing to draw, and nothing to make again while it stays.
                 if let Some(old) = old {
                     self.free_meshes.push(old.slot);
+                    if let Some(block) = old.block {
+                        self.quads.give(block);
+                    }
                 }
                 self.empty.insert(*key, (Arc::clone(cells), now));
                 continue;
@@ -1449,35 +1671,81 @@ impl WorldGpu {
                 }
                 continue;
             }
-            let slot = match old {
+            // Its block of the quad buffer (when the world is drawn from it); none free: the cap.
+            let quads = (mesh.indices.len() / 6) as u32;
+            // The old mesh's block is given back first (this mesh replaces it); if no block is
+            // free for the new one, the old one is taken again (the same block: the last given).
+            let old_block = old.as_ref().and_then(|o| o.block);
+            if let Some(b) = old_block {
+                self.quads.give(b);
+            }
+            let room = (self.caps.vertices / 2) as u32;
+            let block = if self.per_chunk_draw {
+                None
+            } else {
+                match self.quads.take(quads, room) {
+                    Some(block) => Some(block),
+                    None => {
+                        if let Some((_, class)) = old_block {
+                            let again = self.quads.take(1 << class, room);
+                            debug_assert_eq!(again, old_block, "the old block is taken again");
+                        }
+                        let note = format!(
+                            "near field quads: the world's quad buffer is full ({} quads); meshes past it are not drawn",
+                            self.caps.vertices / 2
+                        );
+                        if let Some(old) = old {
+                            self.vertices += old.vertex_count;
+                            self.meshes.insert(*key, old);
+                        }
+                        if !self.notes.contains(&note) {
+                            self.notes.push(note);
+                        }
+                        continue;
+                    }
+                }
+            };
+            let slot = match &old {
                 Some(old) => old.slot,
                 None => self.free_meshes.pop().expect("a free slot, checked above"),
             };
-            for vertex in &mut mesh.vertices {
-                vertex.cell[3] = slot as u16;
-            }
-            let buffer = |label, contents: &[u8], usage| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents,
-                    usage,
-                })
+            let buffers = if self.per_chunk_draw {
+                for vertex in &mut mesh.vertices {
+                    vertex.cell[3] = slot as u16;
+                }
+                let buffer = |label, contents: &[u8], usage| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(label),
+                        contents,
+                        usage,
+                    })
+                };
+                Some((
+                    buffer(
+                        "chunk vertices",
+                        bytemuck::cast_slice(&mesh.vertices),
+                        wgpu::BufferUsages::VERTEX,
+                    ),
+                    buffer("chunk indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
+                ))
+            } else {
+                None
             };
+            if let Some((at, _)) = block {
+                gpu.queue.write_buffer(
+                    arena,
+                    u64::from(at) * 8,
+                    bytemuck::cast_slice(&pack_quads(&mesh, slot)),
+                );
+            }
             self.vertices += mesh.vertices.len();
             self.meshes.insert(
                 *key,
                 GpuMesh {
                     slot,
-                    vertices: buffer(
-                        "chunk vertices",
-                        bytemuck::cast_slice(&mesh.vertices),
-                        wgpu::BufferUsages::VERTEX,
-                    ),
-                    indices: buffer(
-                        "chunk indices",
-                        bytemuck::cast_slice(&mesh.indices),
-                        wgpu::BufferUsages::INDEX,
-                    ),
+                    buffers,
+                    block,
+                    quads,
                     count: mesh.indices.len() as u32,
                     vertex_count: mesh.vertices.len(),
                     source: Arc::clone(cells),
@@ -1486,6 +1754,8 @@ impl WorldGpu {
             );
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+        // Remembered only when nothing was to be made (so nothing was made, and `print` holds).
+        self.idle = nothing_to_mesh.then_some(print);
         // The fingerprint of what will be wanted next frame if nothing changes: what this frame
         // left (the same chunks as would be listed then), so that the next frame skips them.
         if self.full.is_some() {
@@ -1561,7 +1831,7 @@ impl WorldGpu {
             .chain(near.iter().filter(|(k, c)| !ready(k, c)).map(|(k, _)| (0, *k)))
             .chain(far.iter().filter(|(k, _)| !self.bricks.contains_key(*k) && seen(k)).map(|(k, _)| **k))
             .collect();
-        let near_keys: std::collections::HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
+        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
         let held = self
             .meshes
             .keys()
@@ -1625,7 +1895,10 @@ impl WorldGpu {
         // This frame's buffers: the chunks' origins by slot, the draws, the brick instances.
         let origin = camera.origin;
         let mut origins = vec![[0f32; 4]; MAX_CHUNK_SLOTS];
-        let mut draws: Vec<[u32; 2]> = Vec::new();
+        // Each drawn chunk: its slot, index count, first quad in the quad buffer, and its first
+        // quad in the frame's one draw (the quads of the chunks before it).
+        let mut draws: Vec<[u32; 4]> = Vec::new();
+        let mut total_quads = 0u32;
         let mut chunks = Vec::new();
         self.drawn.clear();
         let standing_chunks = standing.iter().filter(|(level, _)| *level == 0).map(|(_, k)| *k);
@@ -1633,7 +1906,8 @@ impl WorldGpu {
             if let Some(mesh) = self.meshes.get(&key) {
                 let lo = grid.chunk_box(key).lo - origin;
                 origins[mesh.slot as usize] = [lo.x as f32, lo.y as f32, lo.z as f32, 0.0];
-                draws.push([mesh.slot, mesh.count]);
+                draws.push([mesh.slot, mesh.count, mesh.block.map_or(0, |b| b.0), total_quads]);
+                total_quads += mesh.quads;
                 chunks.push(key);
                 self.drawn.push((0, key));
             } else if self.empty.contains_key(&key) && near_keys.contains(&key) {
@@ -1677,10 +1951,10 @@ impl WorldGpu {
         self.drawn.extend(order.iter().map(|(key, _)| *key));
         // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
         // something of this camera's not yet ready (its finer partner in the band is missing).
-        let whole_set: std::collections::HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
-            std::collections::HashSet::new()
+        let whole_set: HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
+            HashSet::default()
         } else {
-            let mut set: std::collections::HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
+            let mut set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
             for &(level, key) in &unready_items {
                 for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
                     set.insert((to, cav_sim::world::clipmap::ancestor(level, key, to)));
@@ -1731,87 +2005,51 @@ impl WorldGpu {
             seams: [centre[0], centre[1], centre[2], mode],
             band: [band.0 as f32, band.1 as f32, frame.ring as f32, 0.0],
             rings,
+            draws: [draws.len() as u32, 0, 0, 0],
         };
         let mut palette = [[0f32; 4]; 256];
         for (i, c) in frame.colours.iter().enumerate().take(256) {
             palette[i] = [linear(c[0]), linear(c[1]), linear(c[2]), 1.0];
         }
-        let init = |label, contents: &[u8], usage| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
-        };
-        let uniform_buffer = init("world", bytemuck::bytes_of(&uniform), wgpu::BufferUsages::UNIFORM);
-        let palette_buffer =
-            init("world palette", bytemuck::cast_slice(&palette), wgpu::BufferUsages::UNIFORM);
-        let origins_buffer =
-            init("world origins", bytemuck::cast_slice(&origins), wgpu::BufferUsages::STORAGE);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world"),
-            layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: palette_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: origins_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: store.as_entire_binding() },
-            ],
-        });
-        let (cull_group, indirect) = if draws.is_empty() {
-            (None, None)
-        } else {
+        // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
+        // and no bind group is made a frame.
+        let p = self.persistent.as_ref().expect("made above");
+        let queue = &gpu.queue;
+        queue.write_buffer(&p.uniform, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(&p.palette, 0, bytemuck::cast_slice(&palette));
+        let slots = draws.iter().map(|d| d[0] as usize + 1).max().unwrap_or(0);
+        queue.write_buffer(&p.origins, 0, bytemuck::cast_slice(&origins[..slots]));
+        if !draws.is_empty() {
             let cull =
                 CullUniform { planes, sizes: [grid.chunk_side() as f32, draws.len() as f32, 0.0, 0.0] };
-            let cull_buffer = init("world cull", bytemuck::bytes_of(&cull), wgpu::BufferUsages::UNIFORM);
-            let draws_buffer = init("world draws", bytemuck::cast_slice(&draws), wgpu::BufferUsages::STORAGE);
-            let indirect = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("world indirect"),
-                size: (draws.len() * 20) as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::INDIRECT
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world cull"),
-                layout: &pipelines.cull_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: cull_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: draws_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: origins_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
-                ],
-            });
-            (Some(group), Some(indirect))
-        };
-        let instances_buffer = (!instances.is_empty()).then(|| {
-            init("world bricks drawn", bytemuck::cast_slice(&instances), wgpu::BufferUsages::VERTEX)
-        });
-        Some(WorldDraw {
-            bind_group,
-            cull_group,
-            indirect,
-            chunks,
-            instances: instances_buffer,
-            bricks: instances.len() as u32,
-        })
-    }
-
-    /// The cull pass: one thread a drawn chunk, writing its indirect draw.
-    pub fn cull(&self, pipelines: &WorldPipelines, encoder: &mut wgpu::CommandEncoder, draw: &WorldDraw) {
-        if let Some(group) = &draw.cull_group {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("world cull"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.cull);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups((draw.chunks.len() as u32).div_ceil(64), 1, 1);
+            queue.write_buffer(&p.cull_uniform, 0, bytemuck::bytes_of(&cull));
+            queue.write_buffer(&p.draws, 0, bytemuck::cast_slice(&draws));
         }
+        if !instances.is_empty() {
+            queue.write_buffer(&p.instances, 0, bytemuck::cast_slice(&instances));
+        }
+        Some(WorldDraw { chunks, quads: total_quads, bricks: instances.len() as u32 })
     }
 
-    /// Draws the frame's chunks (each by its indirect draw) and bricks into `pass`.
+    /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
+    /// indirect draw: index count, and one instance or none).
+    pub fn cull(&self, pipelines: &WorldPipelines, encoder: &mut wgpu::CommandEncoder, draw: &WorldDraw) {
+        let Some(p) = &self.persistent else { return };
+        if draw.chunks.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("world cull"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.cull);
+        pass.set_bind_group(0, &p.cull_group, &[]);
+        pass.dispatch_workgroups((draw.chunks.len() as u32).div_ceil(64), 1, 1);
+    }
+
+    /// Draws the frame's chunks and bricks into `pass`: the chunks as one draw of every drawn
+    /// chunk's quads from the one quad buffer (the culled ones' corners collapsed in the vertex
+    /// stage), or, for the reference (`per_chunk_draw`), each by its own indirect draw.
     pub fn draw<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
@@ -1819,30 +2057,94 @@ impl WorldGpu {
         draw: &'a WorldDraw,
         timing: Option<&wgpu::QuerySet>,
     ) {
-        pass.set_bind_group(0, &draw.bind_group, &[]);
-        if let Some(indirect) = &draw.indirect {
-            pass.set_pipeline(&pipelines.chunk);
-            for (i, key) in draw.chunks.iter().enumerate() {
-                let Some(mesh) = self.meshes.get(key) else { continue };
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed_indirect(indirect, (i * 20) as u64);
+        let Some(p) = &self.persistent else { return };
+        pass.set_bind_group(0, &p.bind_group, &[]);
+        if !draw.chunks.is_empty() {
+            if self.per_chunk_draw {
+                pass.set_pipeline(&pipelines.chunk);
+                for (i, key) in draw.chunks.iter().enumerate() {
+                    let Some((vertices, indices)) = self.meshes.get(key).and_then(|m| m.buffers.as_ref())
+                    else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
+                }
+            } else {
+                pass.set_pipeline(&pipelines.quads);
+                pass.draw(0..6 * draw.quads, 0..1);
             }
         }
         if let Some(q) = timing {
             pass.write_timestamp(q, 3);
         }
-        if let Some(instances) = &draw.instances {
+        if draw.bricks > 0 {
             pass.set_pipeline(&pipelines.brick);
-            pass.set_vertex_buffer(0, instances.slice(..));
+            pass.set_vertex_buffer(
+                0,
+                p.instances.slice(..u64::from(draw.bricks) * size_of::<BrickInstance>() as u64),
+            );
             pass.draw(0..36, 0..draw.bricks);
         }
     }
 
-    /// For tests: the indirect draws' buffer of `draw` and its chunks, in order.
+    /// For tests: the cull pass's output (its indirect draws, 20 bytes a chunk) and the chunks
+    /// of `draw`, in order.
     #[must_use]
-    pub fn indirect<'a>(&self, draw: &'a WorldDraw) -> (Option<&'a wgpu::Buffer>, &'a [ChunkKey]) {
-        (draw.indirect.as_ref(), &draw.chunks)
+    pub fn indirect<'a>(&'a self, draw: &'a WorldDraw) -> (Option<&'a wgpu::Buffer>, &'a [ChunkKey]) {
+        (self.persistent.as_ref().filter(|_| !draw.chunks.is_empty()).map(|p| &p.indirect), &draw.chunks)
+    }
+}
+
+impl Persistent {
+    /// The buffers, at their largest, and their bind groups over `store` and `arena`.
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &WorldPipelines,
+        store: &wgpu::Buffer,
+        arena: &wgpu::Buffer,
+    ) -> Self {
+        let buffer = |label, size: usize, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        use wgpu::BufferUsages as U;
+        let uniform = buffer("world", size_of::<WorldUniform>(), U::UNIFORM);
+        let palette = buffer("world palette", 256 * 16, U::UNIFORM);
+        let origins = buffer("world origins", MAX_CHUNK_SLOTS * 16, U::STORAGE);
+        let draws = buffer("world draws", MAX_CHUNK_SLOTS * 16, U::STORAGE);
+        let indirect = buffer("world indirect", MAX_CHUNK_SLOTS * 20, U::STORAGE | U::INDIRECT | U::COPY_SRC);
+        let cull_uniform = buffer("world cull", size_of::<CullUniform>(), U::UNIFORM);
+        let instances = buffer("world bricks drawn", MAX_BRICK_SLOTS * size_of::<BrickInstance>(), U::VERTEX);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world"),
+            layout: &pipelines.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: origins.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: store.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: arena.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: indirect.as_entire_binding() },
+            ],
+        });
+        let cull_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world cull"),
+            layout: &pipelines.cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cull_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: origins.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
+            ],
+        });
+        Self { uniform, palette, origins, draws, indirect, cull_uniform, instances, bind_group, cull_group }
     }
 }
 
@@ -1893,7 +2195,7 @@ mod tests {
         let neighbours = [None, Some(&east[..]), None, None, None, None];
         let mesh = greedy_mesh(&cells, neighbours, 9);
         // The exposed faces, counted cell by cell: per face direction and material.
-        let mut want = HashMap::new();
+        let mut want = HashMap::default();
         let occupied = |c: [i32; 3]| -> bool {
             if c.iter().all(|v| (0..32).contains(v)) {
                 cells[cell_index(c.map(|v| v as u32))] != 0
@@ -1923,7 +2225,7 @@ mod tests {
                 }
             }
         }
-        let mut got = HashMap::new();
+        let mut got = HashMap::default();
         for quad in mesh.vertices.chunks(4) {
             let [a, _, c, _] = [quad[0], quad[1], quad[2], quad[3]];
             let face = a.attributes[0];
@@ -1947,6 +2249,75 @@ mod tests {
         let full = vec![1u8; 32 * 32 * 32];
         assert!(greedy_mesh(&full, [Some(&full[..]); 6], 0).indices.is_empty());
         assert_eq!(greedy_mesh(&full, [None; 6], 0).vertices.len(), 6 * 4);
+    }
+
+    #[test]
+    fn quads_pack_the_mesh_s_corners() {
+        // E7's format (TASK-S25-11): every quad of meshes at several fills, a ground and a full
+        // chunk alone (32-cell quads), packed and unpacked, is the mesh's four vertices, the slot
+        // put in; and the index pattern `vs_quad` draws is the mesh's. Control: one bit of a
+        // packed quad changed is a different quad.
+        let ground: Vec<u8> = (0..32 * 32 * 32usize)
+            .map(|i| {
+                let [x, y, z] = [i % 32, (i / 32) % 32, i / 1024];
+                u8::from(z < 10 + (x / 5 + y / 7) % 4) * (1 + u8::from(x > 20))
+            })
+            .collect();
+        let mut meshes = vec![
+            greedy_mesh(&ground, std::array::from_fn(|_| None), 0),
+            greedy_mesh(&[3; 32 * 32 * 32], std::array::from_fn(|_| None), 0),
+        ];
+        for (seed, fill) in [(4, 0.1), (5, 0.6)] {
+            meshes.push(greedy_mesh(&random_cells(seed, fill), std::array::from_fn(|_| None), 0));
+        }
+        let slot = 8191;
+        let mut quads = 0;
+        for mesh in &meshes {
+            let packed = pack_quads(mesh, slot);
+            assert_eq!(packed.len() * 4, mesh.vertices.len());
+            for (k, q) in packed.iter().enumerate() {
+                let mut want: [ChunkVertex; 4] = mesh.vertices[4 * k..4 * k + 4].try_into().unwrap();
+                for v in &mut want {
+                    v.cell[3] = slot as u16;
+                }
+                assert_eq!(unpack_quad(*q), want, "quad {k}");
+                let first = (4 * k) as u32;
+                assert_eq!(
+                    mesh.indices[6 * k..6 * k + 6],
+                    [first, first + 1, first + 2, first, first + 2, first + 3]
+                );
+            }
+            quads += packed.len();
+        }
+        assert!(quads > 2000 && meshes[1].vertices.len() == 24, "{quads}");
+        let q = pack_quads(&meshes[0], slot)[7];
+        for bit in 0..29 {
+            assert_ne!(unpack_quad([q[0] ^ (1 << bit), q[1]]), unpack_quad(q), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn the_quad_arena_gives_blocks_that_do_not_overlap() {
+        // TASK-S25-11: blocks of a power of two, none overlapping another held, none past the
+        // capacity; a block given back is given again for its size class. Control: past the
+        // capacity, none is given.
+        let mut arena = QuadArena::default();
+        let mut held: Vec<(u32, u32, (u32, u8))> = Vec::new();
+        for (i, n) in [1u32, 3, 4, 5, 70, 1000, 2, 9, 64, 65].iter().enumerate() {
+            let block = arena.take(*n, 4096).expect("room");
+            assert!((1u32 << block.1) >= *n, "{i}");
+            held.push((block.0, 1 << block.1, block));
+        }
+        for (a, x) in held.iter().enumerate() {
+            assert!(x.0 + x.1 <= 4096);
+            for y in &held[a + 1..] {
+                assert!(x.0 + x.1 <= y.0 || y.0 + y.1 <= x.0, "{x:?} overlaps {y:?}");
+            }
+        }
+        let given = held[5].2;
+        arena.give(given);
+        assert_eq!(arena.take(600, 4096), Some(given), "the block given back is given again");
+        assert_eq!(arena.take(4096, 4096), None, "past the capacity");
     }
 
     #[test]

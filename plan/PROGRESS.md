@@ -15,6 +15,26 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S25, speed: the engine core (1 Dec 2026) — under way
+
+**Done** (`docs/slices/S25.md` §7.1–§7.7; each task its own PR, merged): TASK-S25-01 the brief,
+-02 the baseline, TASK-S24-02 64-bit keys, -03 the world store (E1 met, E1b missed at 0.72×, E5,
+E9), -04 the octree updated on edit (E2 bit for bit; E2b missed at 0.92×: every tower's read is
+made again), -17 no gaps while moving (G1: zero holes over 36 scripted flights, before 1–2 million
+a flight; pictures `docs/slices/S25/gaps/`), -10 chunks made and meshed off the frame (E5b: frame
+p99 0.52× natively, 0.45× on one thread), -11 the world drawn from one buffer (E7, §7.7).
+
+**Open, in the brief's order:** -12 one cut, -05 the invariant series, -08 the pool, -06/-07/-16
+the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
+-15 the record (demo, tiers, validation against `s5-the-world-octree`).
+
+**Decided, worth a second look.** G1's paths keep the sky out of the frame so that every background
+pixel inside is a hole (the detector's definition counted concave sky between buildings); skirts
+were not built (no crack found). E2b and E1b are recorded missed, not moved: both wait on the towers
+read side by side (TASK-S25-08). The one-buffer draw culls by collapsing a culled chunk's corners
+in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
+stays the same on every run).
+
 ## S5 after its review (28 to 29 Nov 2026) — fixes done (TASK-S5-31, TASK-S5-32)
 
 **Done** (`docs/slices/S5.md` §7.22, criteria committed before measuring). I1: at the largest

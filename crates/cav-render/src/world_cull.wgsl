@@ -8,9 +8,12 @@ struct Cull {
 };
 
 struct Draw {
-    // x: the chunk's slot; y: its index count.
+    // The chunk's slot; its index count (six a quad); its first quad in the world's quad buffer;
+    // its first quad in the frame's one draw.
     slot: u32,
     count: u32,
+    offset: u32,
+    start: u32,
 };
 
 struct Indirect {

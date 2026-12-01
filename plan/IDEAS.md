@@ -464,3 +464,13 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   farthest bricks out while coarse stand-ins near the eye spend it. A budget that counts a stand-in
   by the pixels it adds over what is already drawn, or a coarser brick in place of the cut ones,
   would close it.
+- **Compact the drawn chunks on the GPU** (TASK-S25-11): the one draw covers every listed chunk's
+  quads, a culled chunk's corners collapsed in the vertex stage (about half the vertex
+  invocations wasted on a turned camera); a deterministic scan (not atomics, so the order and the
+  picture stay the same) over the cull's flags would draw only the visible chunks' quads.
+- **The quad arena without rounding** (TASK-S25-11): blocks are powers of two (up to 2× the
+  quads), so the buffer is twice the vertex cap's quads (48 MiB); a buddy allocator that splits
+  and merges, or a compaction when the top is reached, would halve it (the page's memory).
+- **The frame's rest** (TASK-S25-11): after the one-buffer draw the frame's CPU is the far bricks'
+  sort by distance, the scene's drawables rebuilt every frame (`drawables_hiding`, towers and
+  lines) and wgpu's submit; caching the drawables while the scene is unchanged is next.
