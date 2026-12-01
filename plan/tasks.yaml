@@ -1105,6 +1105,15 @@
 - id: TASK-S25-22
   milestone: S25
   title: "E7's frame time regained: the walk back from a face a neighbour buries (S25-20) bounded, so a brick buried whole behind a nearer surface no longer pays for it on every fragment; the bricks' GPU time and the flythrough against the baseline"
+- id: TASK-S25-23
+  milestone: S25
+  title: "A stand-in in front of a farther ready item drawn (since S25-21 the item behind showed through while the region waited): each stand-in region its own stencil value, a ready item writing its region's, a stand-in drawing where the stencil is not its own; the detector judging both by region, its control one stencil value; G1, the overlap (zero) and E7 kept"
+- id: TASK-S25-24
+  milestone: S25
+  title: "The seams' flicker, the owner's ruling (b) of 1 Dec 2026: the snapped-box rule left out inside the fade band so each point changes level once; G1 over every flight, the overlap detector, the flicker against 0.25x; (a) if (b) cannot be made whole"
+- id: TASK-S25-25
+  milestone: S25
+  title: "The patchable read (E2b, the owner's ruling of 1 Dec 2026): after an edit the changed cells read as new minus old through the same walk and kernels and added to each tower's kept read, within the ledger of a fresh read (town, world-box; control: the old cells not subtracted); E2b measured at 0.2x"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

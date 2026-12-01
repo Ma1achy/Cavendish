@@ -100,6 +100,11 @@ threads (`cav_sim::pool`, on `rayon`: the workspace forbids the `unsafe` a hand-
 pool needs; natively only) and the towers read side by side: E4 the same bits on 1, 2 and 8
 threads (terrain and town), no thread made outside the pool (a source check); E4b 5.32× on 8
 threads (met; `main` 2.73×); E1b the fresh read of town 0.17× the baseline (met; was 0.72×).
+-23 a stand-in in front of a farther ready item drawn (since -21 the item behind showed through):
+each stand-in region its own stencil value (`clipmap::stand_in_groups`); the detector judges by
+region (flat region colours, two codings), `missing` 0 from 1,411,996 (high circle) and 5,023
+(dive), the overlap still 0 (control 18.6 million), G1 and E7's same pixels unchanged, the frame
+within main's spread (§7.16; pictures `docs/slices/S25/overlap/`).
 
 **Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
 and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
@@ -1265,6 +1270,11 @@ mutation). Left, all minor:
   continuous place (one change a point, but the band then jumps a brick when the ring snaps, which
   S5 chose against); (b) the snapped-box rule left out inside the band (to be measured for holes
   and double drawing); (c) accept 0.58×. Until you say, nothing changes and the criterion stands.
+  **Answered 1 Dec 2026: (b)** ("Sure do ur recommendations", through the coordinator). The
+  snapped-box rule is left out inside the fade band, so that each point changes level once:
+  TASK-S25-24, measured for holes (G1 over every flight) and double drawing (the overlap
+  detector), the flicker judged against the unchanged 0.25×; if (b) brings back holes or double
+  drawing that cannot be fixed, (a) instead, with why recorded.
 - **E2b, re-reading after a one-building edit ≤ 0.2× a fresh read (S25, 1 Dec 2026; the interim
   review's I2, `docs/slices/S25-review-interim.md`).** Measured 0.92× (edited 11.87 s, fresh
   12.89 s). After an edit every tower's read is made again (each cut covers the edited chunk's
@@ -1275,6 +1285,12 @@ mutation). Left, all minor:
   the octree and the chunks after an edit ≤ 0.2× of a fresh build (met: 18.6 ms against 785 ms,
   §7.4); (c) fund a patchable read (each chunk's contribution kept at fixed flight nodes and
   patched, at new bits: `plan/IDEAS.md`). The criterion is unchanged until you say.
+  **Answered 1 Dec 2026: (c), the patchable read, funded in S25** (the coordinator's relay names it
+  option (a) of its own list; the ruling is the patchable read, the criterion kept at 0.2×):
+  TASK-S25-25. After an edit only the difference is read (the changed cells, new minus old,
+  through the same walk and kernels) and added to each tower's kept read; it agrees with a fresh
+  read within the read's ledger, not bit for bit, the bound stated in the ledger and tested
+  against a fresh read on town and world-box (control: the old cells' subtraction dropped).
 - **B3's gradiometer (TASK-S5-30, 28 Nov 2026):** an empty planet's gradiometer reads 1.35e-12 of
   itself against its layers (criterion 1e-12); each interferometer 9.4e-16. Options (a), (b), (c)
   are in "S5 under way" above and `docs/slices/S5.md` §7.18.
