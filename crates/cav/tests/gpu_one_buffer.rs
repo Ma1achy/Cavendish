@@ -11,6 +11,18 @@ use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec
 /// `town`'s world made whole for `view` and drawn whole at 480 × 270 by a renderer that draws it
 /// from one buffer or per chunk, held to `caps` when given.
 fn picture(gpu: &Gpu, spec: &SceneSpec, view: &ViewSpec, per_chunk: bool, caps: Option<GpuCaps>) -> Vec<u8> {
+    picture_with(gpu, spec, view, per_chunk, caps, false)
+}
+
+/// [`picture`], with the one-buffer draw's offsets off by one quad when `fault` (the control).
+fn picture_with(
+    gpu: &Gpu,
+    spec: &SceneSpec,
+    view: &ViewSpec,
+    per_chunk: bool,
+    caps: Option<GpuCaps>,
+    fault: bool,
+) -> Vec<u8> {
     let mut streaming = Streaming::default();
     streaming.refresh(spec, std::slice::from_ref(view), &[PaneContent::Scene]);
     while streaming.pending() > 0 {
@@ -23,6 +35,7 @@ fn picture(gpu: &Gpu, spec: &SceneSpec, view: &ViewSpec, per_chunk: bool, caps: 
             *world = cav_render::world::WorldGpu::with_caps(caps);
         }
         world.per_chunk_draw = per_chunk;
+        world.draw_offsets_off_by_one = fault;
     }
     let frame = Frame {
         scene: spec,
@@ -73,7 +86,13 @@ fn gpu_the_world_draws_the_same_from_one_buffer() {
         picture(&gpu, &spec, &views[0], false, Some(caps))
             == picture(&gpu, &spec, &views[0], true, Some(caps))
     );
-    // Control: the comparison sees a change of one cell (the camera's target moved 10 cm).
+    // Control (the S25 interim review's M5): a fault in the one-buffer path, every draw reading
+    // its quads one quad on in the buffer, is a different picture.
+    assert!(
+        picture_with(&gpu, &spec, &views[0], false, None, true)
+            != picture(&gpu, &spec, &views[0], true, None)
+    );
+    // And the comparison sees a change of one cell (the camera's target moved 10 cm).
     let mut moved = views[0].clone();
     moved.target[0] += 0.1;
     assert!(picture(&gpu, &spec, &moved, false, None) != picture(&gpu, &spec, &views[0], true, None));

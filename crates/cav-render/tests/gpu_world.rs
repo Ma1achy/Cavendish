@@ -325,6 +325,42 @@ fn prepare(gpu: &Gpu, renderer: &Renderer, world: &mut WorldGpu, frame: &WorldFr
 }
 
 #[test]
+fn gpu_a_mesh_made_from_old_neighbours_is_made_again() {
+    // The S25 interim review's M3: off the frame, a mesh made before a neighbour arrived is not
+    // taken in (its buried face would be drawn), and is made again. A full chunk A alone is
+    // handed to the meshing threads (six faces); before it is taken in, B arrives beside it: the
+    // frame that takes A's mesh in rejects it (nothing drawn of A yet). Control: taking in
+    // whatever comes back draws A's six faces that frame, the one against B among them.
+    let gpu = gpu();
+    let renderer = Renderer::new(&gpu);
+    let v = view([4.0, 4.0, 4.0], 30.0, 20.0, 30.0);
+    let (pipelines, _) = renderer.world_parts();
+    let camera = Camera::new(&v, 480.0 / 270.0);
+    for (stale, want) in [(false, [0, 0, 0]), (true, [1, 0, 24])] {
+        let mut world = WorldGpu::default();
+        world.set_background(true);
+        world.accept_stale_meshes = stale;
+        let mut frame = full_frame(&[[0, 0, 0]]);
+        // A handed out; its mesh (six faces) made while we wait.
+        world.prepare(&gpu, pipelines, &frame, &v, &camera, [480, 270], false);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // B arrives; the next frame takes in what is done: A's mesh, made without B.
+        frame.chunks.insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
+        world.prepare(&gpu, pipelines, &frame, &v, &camera, [480, 270], false);
+        assert_eq!(world.counts(), want, "stale meshes accepted: {stale}");
+        // And once nothing waits, A and B are ten faces either way (a stale mesh is made again).
+        for _ in 0..400 {
+            if !world.incomplete {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            world.prepare(&gpu, pipelines, &frame, &v, &camera, [480, 270], false);
+        }
+        assert_eq!(world.counts(), [2, 0, 40]);
+    }
+}
+
+#[test]
 fn gpu_meshes_past_the_vertex_cap_are_not_drawn() {
     // W7: the near field's caps reached with small ones; the nearest meshes are kept, the cap is
     // said, and a frame at the cap makes no meshes (the review's I5, I7).

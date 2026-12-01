@@ -194,3 +194,53 @@ fn two_reads_of_one_world_at_once_make_it_once() {
     // Control: a store that keeps nothing: each read makes its own.
     assert!(twice(&both(&WorldStore::new(0))));
 }
+
+#[test]
+fn every_input_of_a_read_is_in_its_keys() {
+    // The S25 interim review's M1: not only a box moved. A material's density changed, a piece's
+    // material swapped, the terrain's relief changed, the base made a plane and the plane's
+    // density changed: each misses the store (every tower's key new, not held) and reads the bits
+    // of a fresh read of the edited world. Control: the world unchanged is taken from the store.
+    let spec = terrain(1e-2);
+    let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let _ = read(&store, &spec, 0.0);
+    let held = tower_keys(&spec);
+    assert!(held.iter().all(|k| store.tower_hits(*k).is_some()));
+    let edit = |f: &dyn Fn(&mut crate::world::WorldSpec)| {
+        let mut out = spec.clone();
+        f(out.world.as_mut().unwrap());
+        out
+    };
+    let plane = |density: f64| crate::world::BaseSpec::Plane { surface: -20.0, density, thickness: 30.0 };
+    let edits: Vec<(&str, SceneSpec)> = vec![
+        ("density", edit(&|w| w.materials[1].density *= 1.5)),
+        ("material", edit(&|w| w.pieces[0].material = 0)),
+        (
+            "terrain",
+            edit(&|w| {
+                if let PieceKind::Terrain { relief, .. } = &mut w.pieces[1].kind {
+                    *relief *= 1.3;
+                }
+            }),
+        ),
+        ("base", edit(&|w| w.base = plane(2000.0))),
+        ("base density", edit(&|w| w.base = plane(2600.0))),
+    ];
+    let mut seen = vec![held.clone()];
+    for (name, edited) in &edits {
+        let keys = tower_keys(edited);
+        assert!(keys.iter().all(|k| seen.iter().all(|s| !s.contains(k))), "{name}: a key not new");
+        assert!(keys.iter().all(|k| store.tower_hits(*k).is_none()), "{name}: held before the read");
+        let through = read(&store, edited, 0.0);
+        assert_eq!(
+            bits(&through),
+            bits(&read(&WorldStore::new(0), edited, 0.0)),
+            "{name}: a fresh read's bits"
+        );
+        seen.push(keys);
+    }
+    // Control: the world as it was is taken from the store.
+    let before = store.tower_hits(held[0]).unwrap_or(0);
+    let _ = read(&store, &spec, 0.0);
+    assert!(store.tower_hits(held[0]).unwrap_or(0) > before, "the unchanged world is taken");
+}

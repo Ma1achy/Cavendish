@@ -474,3 +474,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The frame's rest** (TASK-S25-11): after the one-buffer draw the frame's CPU is the far bricks'
   sort by distance, the scene's drawables rebuilt every frame (`drawables_hiding`, towers and
   lines) and wgpu's submit; caching the drawables while the scene is unchanged is next.
+- **Wider store keys** (the S25 interim review's nits): the world store's keys are 64-bit FNV-1a;
+  a collision would serve a stale octree or read silently. The odds are negligible at the sizes
+  here (thousands of entries), but a 128-bit key would make it a non-question.
+- **`claim` and cancellation** (the S25 interim review's nits): a second read of a world waits for
+  the first without asking its own `cancelled`, so a job for a newer world can wait out the older
+  read's current tower (about 2 s natively).
