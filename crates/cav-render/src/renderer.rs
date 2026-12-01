@@ -13,7 +13,20 @@ use crate::scene::{Drawables, Line, Vertex};
 pub const COLOUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// The same bytes without the sRGB decoding on read; see [`PaneTarget::encoded_view`].
 const ENCODED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The depth and stencil format of every pane on `device`: 32-bit float depth (S4's, so that no
+/// picture's depth changes) with an 8-bit stencil, where the device has
+/// [`wgpu::Features::DEPTH32FLOAT_STENCIL8`] (asked for natively and in the page wherever the
+/// adapter has it, [`cav_gpu::wanted_features`]); else 24-bit depth with its stencil, core in
+/// WebGPU. The stencil marks the samples the world's ready items drew, so that a stand-in draws
+/// only where they drew nothing (TASK-S25-21, [`crate::world::WorldGpu::draw`]).
+#[must_use]
+pub fn depth_format(device: &wgpu::Device) -> wgpu::TextureFormat {
+    if device.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+        wgpu::TextureFormat::Depth32FloatStencil8
+    } else {
+        wgpu::TextureFormat::Depth24PlusStencil8
+    }
+}
 /// Samples per pixel: lines and edges are antialiased by multisampling.
 const SAMPLES: u32 = 4;
 
@@ -77,7 +90,7 @@ impl PaneTarget {
             encoded_view: colour.create_view(&encoded),
             multisampled: texture("pane, multisampled", COLOUR_FORMAT, SAMPLES, U::RENDER_ATTACHMENT, &[])
                 .create_view(&view),
-            depth: texture("pane, depth", DEPTH_FORMAT, SAMPLES, U::RENDER_ATTACHMENT, &[])
+            depth: texture("pane, depth", depth_format(&gpu.device), SAMPLES, U::RENDER_ATTACHMENT, &[])
                 .create_view(&view),
             colour,
         }
@@ -125,6 +138,9 @@ pub struct Renderer {
     /// Profiling only: the last frame's GPU times, ms (cull, ground and bodies, chunks, bricks,
     /// lines), when the device has timestamp queries (`CAV_GPU_TIMING`).
     gpu_times: std::sync::Mutex<Option<[f64; 5]>>,
+    /// For tests: the background drawn in this colour instead of the style's
+    /// ([`Self::set_background_colour`]).
+    background_colour: std::sync::Mutex<Option<[f32; 3]>>,
 }
 
 impl Renderer {
@@ -132,6 +148,7 @@ impl Renderer {
     #[must_use]
     pub fn new(gpu: &Gpu) -> Self {
         let device = &gpu.device;
+        let depth = depth_format(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cavendish"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
@@ -189,7 +206,7 @@ impl Renderer {
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: depth,
                     depth_write_enabled: Some(!xray),
                     depth_compare: Some(if xray {
                         wgpu::CompareFunction::Always
@@ -220,9 +237,10 @@ impl Renderer {
             line: pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false),
             line_xray: pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true),
             ground: pipeline("ground", "vs_ground", "fs_ground", None, false),
-            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, SAMPLES, DEPTH_FORMAT),
+            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, SAMPLES, depth),
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             gpu_times: std::sync::Mutex::new(None),
+            background_colour: std::sync::Mutex::new(None),
             globals_layout,
         }
     }
@@ -342,6 +360,15 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
     }
 
+    /// For tests: clears every later picture to `colour` (`[red, green, blue]`, linear light, each
+    /// 0 to 1) instead of the style's background, or to the style's again with `None`. Two
+    /// pictures cleared to two colours tell the pixels with no background sample at all (the same
+    /// in both) from those an edge leaves partly background (`stand_in_overlap` in
+    /// `crates/cav/tests/gpu_holes.rs`). Never set it in the application.
+    pub fn set_background_colour(&self, colour: Option<[f32; 3]>) {
+        *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = colour;
+    }
+
     /// The world's pipelines and GPU copies, for tests of the culling against its CPU twin.
     pub fn world_parts(&self) -> (&crate::world::WorldPipelines, &std::sync::Mutex<crate::world::WorldGpu>) {
         (&self.world, &self.world_gpu)
@@ -362,7 +389,11 @@ impl Renderer {
         // The ground fades out over a range that grows with the camera's distance.
         let range = (frame_range(camera)).min(camera.far * 0.9) as f32;
         let ground = things.ground;
-        let [r, g, b] = things.background;
+        let [r, g, b] = self
+            .background_colour
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {
             view_proj: camera.view_proj.to_f32(),
@@ -434,7 +465,10 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
                 }),
                 ..Default::default()
             });

@@ -86,9 +86,15 @@ whole; the seams' dither moved from the screen onto the world's cells; pictures
 `docs/slices/S25/gaps-fast/`). -20 the owner's open complaints: no lines at the bricks' edges (a face
 the neighbour buries followed back through the neighbours: 2,527 line pixels to 0); the
 stand-in-over-the-ready detector built, the fix open (two tried, neither kept: §7.12); the seams'
-flicker measured by level (0.58×, missed: a question below).
+flicker measured by level (0.58×, missed: a question below). -21 no stand-in drawn over what is
+ready (the owner's z-fighting while moving): the ready items drawn first marking the stencil, the
+stand-ins only on unmarked samples; the detector a gpu tier test (dive and high circle 0, from
+2,059 and 247,976; control 243,135), G1 unchanged; pictures `docs/slices/S25/overlap/` (§7.13).
+E7 measured again: frame p99 0.66× and CPU p50 0.74× of the baseline, missed, already so at `main`
+before -21 (§7.7 had 0.43× and 0.48×): the tasks since -12 took it back; -21 adds about 1 %.
 
-**Open, in the brief's order:** -05 the invariant series, -08 the pool, -06/-07/-16
+**Open, in the brief's order:** -22 E7's frame time regained and the background at the frame's
+edges when climbing (ground never made at any level, outside G1's detector), -08 the pool, -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
 -15 the record (demo, tiers, validation against `s5-the-world-octree`).
 
@@ -98,13 +104,14 @@ were not built (no crack found). E1b is recorded missed (0.72×), not moved: it 
 towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
 pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
-stays the same on every run). Since TASK-S25-20 (§7.12): three criteria written first are missed and kept
+stays the same on every run). Since TASK-S25-20 (§7.12): two criteria written first are missed and kept
 as `#[ignore]`d measurements, each with a tier test beside it whose bound was set after measuring
 (worth a second look): flat ground one colour (1 pinhole pixel where four bricks meet; the lines
-test passes at 0), no stand-in over the ready (open: 247,976 pixels on the high circle; a mask
-discarding cut it to 0.15× but broke G1, a mask skipping kept G1 but made it 2.6× worse; next: a
-depth pre-pass of the ready finer items, or stand-ins let go region by region), the dither's
-flicker (0.58×, below). The still camera's detector stays a
+test passes at 0), the dither's flicker (0.58×, below). The third, no stand-in over the ready, is
+met by TASK-S25-21 (§7.13). Worth a second look there: the detector now judges only pixels with no
+background sample in the picture without the stand-ins (an MSAA edge over a hole is the stand-in's
+to fill; counted as its blind spot, 49,099 pixels on the dive), and a stand-in in front of a
+farther ready item is not drawn there either (the item shows through while the region waits). The still camera's detector stays a
 measurement: a deterministic renderer cannot fight on a still camera, so no control can fail it.
 
 ## S6's brief (1 Dec 2026) — written ahead, waiting for S25

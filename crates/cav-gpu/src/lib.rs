@@ -18,6 +18,16 @@
 
 pub use wgpu;
 
+/// The optional features a device is made with wherever its adapter has them, natively and in a
+/// page (where eframe makes the device, asked for in `cav-app`'s web platform): today the 32-bit
+/// float depth with a stencil (`DEPTH32FLOAT_STENCIL8`), so that the stencil the world's stand-ins
+/// are tested against (TASK-S25-21) leaves the depth's precision as it was. Without it the
+/// renderer falls back to 24-bit depth (`cav_render::renderer::depth_format`).
+#[must_use]
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8
+}
+
 /// The instance, adapter, device and queue, kept together. Cloning is cheap: wgpu's handles are
 /// reference-counted.
 #[derive(Clone, Debug)]
