@@ -1,0 +1,67 @@
+2026-12-01T04:29:52 run town default before rep 1 : wall 18.28 s peak 1106 MB exit 0; load 9 % (most 32)
+2026-12-01T04:30:58 run town default after rep 1 : wall 13.55 s peak 617 MB exit 0; load 9 % (most 33)
+2026-12-01T04:32:09 run town default before rep 2 : wall 18.63 s peak 1105 MB exit 0; load 8 % (most 48)
+2026-12-01T04:33:14 run town default after rep 2 : wall 12.95 s peak 617 MB exit 0; load 8 % (most 28)
+2026-12-01T04:34:24 run town default before rep 3 : wall 18.13 s peak 1106 MB exit 0; load 11 % (most 51)
+2026-12-01T04:35:30 run town default after rep 3 : wall 13.19 s peak 616 MB exit 0; load 11 % (most 74)
+2026-12-01T04:38:21 read before rep 1 (wall 118.6 s, peak 6 MB, exit 0); load 13 % (most 47)
+2026-12-01T04:38:21   # town: the read on 1 thread(s)
+2026-12-01T04:38:21   fresh       44.999 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:38:21   again       41.847 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:38:21   # again / fresh = 0.930
+2026-12-01T04:38:21   # town: the read on 8 thread(s)
+2026-12-01T04:38:21   fresh       17.922 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:38:21   again       13.706 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:38:21   # again / fresh = 0.765
+2026-12-01T04:38:21   # fresh on 8 thread(s): 2.51x the speed on 1
+2026-12-01T04:40:07 read after rep 1 (wall 53.1 s, peak 6 MB, exit 0); load 8 % (most 31)
+2026-12-01T04:40:07   # town: the read on 1 thread(s)
+2026-12-01T04:40:07   fresh       39.823 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:40:07   again        0.006 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:40:07   # again / fresh = 0.000
+2026-12-01T04:40:07   # town: the read on 8 thread(s)
+2026-12-01T04:40:07   fresh       12.996 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:40:07   again        0.008 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:40:07   # again / fresh = 0.001
+2026-12-01T04:40:07   # fresh on 8 thread(s): 3.06x the speed on 1
+2026-12-01T04:42:58 read before rep 2 (wall 119.4 s, peak 6 MB, exit 0); load 7 % (most 29)
+2026-12-01T04:42:58   # town: the read on 1 thread(s)
+2026-12-01T04:42:58   fresh       45.433 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:42:58   again       42.033 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:42:58   # again / fresh = 0.925
+2026-12-01T04:42:58   # town: the read on 8 thread(s)
+2026-12-01T04:42:58   fresh       17.989 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:42:58   again       13.750 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:42:58   # again / fresh = 0.764
+2026-12-01T04:42:58   # fresh on 8 thread(s): 2.53x the speed on 1
+2026-12-01T04:44:44 read after rep 2 (wall 52.8 s, peak 6 MB, exit 0); load 7 % (most 34)
+2026-12-01T04:44:44   # town: the read on 1 thread(s)
+2026-12-01T04:44:44   fresh       39.724 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:44:44   again        0.006 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:44:44   # again / fresh = 0.000
+2026-12-01T04:44:44   # town: the read on 8 thread(s)
+2026-12-01T04:44:44   fresh       12.876 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:44:44   again        0.007 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:44:44   # again / fresh = 0.001
+2026-12-01T04:44:44   # fresh on 8 thread(s): 3.09x the speed on 1
+2026-12-01T04:47:36 read before rep 3 (wall 119.9 s, peak 6 MB, exit 0); load 9 % (most 50)
+2026-12-01T04:47:36   # town: the read on 1 thread(s)
+2026-12-01T04:47:36   fresh       46.015 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:47:36   again       42.075 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:47:36   # again / fresh = 0.914
+2026-12-01T04:47:36   # town: the read on 8 thread(s)
+2026-12-01T04:47:36   fresh       17.764 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:47:36   again       13.762 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:47:36   # again / fresh = 0.775
+2026-12-01T04:47:36   # fresh on 8 thread(s): 2.59x the speed on 1
+2026-12-01T04:49:21 read after rep 3 (wall 52.6 s, peak 6 MB, exit 0); load 8 % (most 39)
+2026-12-01T04:49:21   # town: the read on 1 thread(s)
+2026-12-01T04:49:21   fresh       39.535 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:49:21   again        0.007 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:49:21   # again / fresh = 0.000
+2026-12-01T04:49:21   # town: the read on 8 thread(s)
+2026-12-01T04:49:21   fresh       12.656 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:49:21   again        0.009 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-01T04:49:21   # again / fresh = 0.001
+2026-12-01T04:49:21   # fresh on 8 thread(s): 3.12x the speed on 1
+2026-12-01T04:49:21 done
