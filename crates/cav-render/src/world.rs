@@ -1291,7 +1291,10 @@ impl WorldGpu {
             _ => self.full = None,
         }
         let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
-        let mut skipped = if complete { 0 } else { todo.len().saturating_sub(most) };
+        // Off the frame the threads take everything wanted, a bounded number at a time; in the
+        // frame at most `most` are made.
+        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
+        let mut skipped = if complete || off_frame { 0 } else { todo.len().saturating_sub(most) };
         todo.truncate(todo.len() - skipped);
         // Each neighbour of `key`, and of each only the layer against it.
         let neighbours_of = |key: ChunkKey| -> [Option<Arc<ChunkCells>>; 6] {
@@ -1320,7 +1323,6 @@ impl WorldGpu {
         let meshing = web_time::Instant::now();
         // What is meshed this frame: each chunk with its cells and its neighbours as they were.
         let mut ready: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> = Vec::new();
-        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
         if off_frame {
             // Off the frame (TASK-S25-10): what the threads have done is taken in when its
             // chunk and neighbours are still the ones it was made from (else it is made again
@@ -1336,7 +1338,6 @@ impl WorldGpu {
                 }
             }
             let taken: std::collections::HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
-            let mut handed = 0;
             for (_, _, key, cells) in &todo {
                 if taken.contains(key) || mesher.in_flight.contains(key) {
                     continue;
@@ -1345,12 +1346,10 @@ impl WorldGpu {
                     break;
                 }
                 mesher.send(*key, Arc::clone(cells), neighbours_of(*key), around(frame, *key));
-                handed += 1;
             }
-            skipped = todo.len().saturating_sub(handed + taken.len());
-            if !mesher.in_flight.is_empty() {
-                skipped = skipped.max(1);
-            }
+            // Left for later frames: what is wanted and not taken in this frame (handed out or
+            // waiting to be).
+            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count();
         } else {
             // In batches (eight a thread), until MESH_MILLISECONDS have gone (at least one
             // batch; all of them for a picture taken once): what keeps a page's frame, which has
