@@ -99,6 +99,7 @@ pub fn flythrough(
     engine.apply(Command::load(spec)).map_err(|e| e.to_string())?;
     let gpu = Gpu::new()?;
     let renderer = Renderer::new(&gpu);
+    renderer.set_background_meshing(true);
     let target = PaneTarget::new(&gpu, size);
     let wait = |gpu: &Gpu| {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).map(|_| ()).map_err(|e| e.to_string())

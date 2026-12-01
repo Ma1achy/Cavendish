@@ -56,6 +56,13 @@ use cav_sim::world::clipmap::{WorldFrame, levels, lod_centre, stand_ins};
 
 use crate::camera::Camera;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "world/mesher_native.rs"]
+mod mesher;
+#[cfg(target_arch = "wasm32")]
+#[path = "world/mesher_web.rs"]
+mod mesher;
+
 /// The most chunk meshes on the GPU at once.
 pub const MAX_CHUNK_SLOTS: usize = 8192;
 /// The most bricks on the GPU at once.
@@ -702,6 +709,12 @@ struct GpuMesh {
     around: [bool; 6],
 }
 
+/// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
+/// along the face's axis on a + face, its last on a − face.
+fn facing_layer(face: usize) -> u32 {
+    if face % 2 == 1 { 0 } else { CHUNK_SIDE - 1 }
+}
+
 /// The six neighbours of a chunk, in face order (−x, +x, −y, +y, −z, +z).
 const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
 
@@ -963,6 +976,10 @@ pub struct WorldGpu {
     /// tests that fly a camera (`gpu_no_holes_while_flying_*`). Never set it in the application,
     /// whose frame is held to [`MESH_MILLISECONDS`].
     pub meshes_a_frame: Option<usize>,
+    /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
+    background: bool,
+    /// Those threads (natively, when `background`).
+    mesher: Option<mesher::Mesher>,
 }
 
 impl std::fmt::Debug for WorldGpu {
@@ -993,6 +1010,18 @@ fn linear(c: u8) -> f32 {
 }
 
 impl WorldGpu {
+    /// Whether chunk meshes are made on threads of their own, natively (the application's
+    /// window): a frame then hands out what is to be meshed and uploads what is done, never
+    /// waiting for a mesh (TASK-S25-10). Off by default and always in a page (one thread), and a
+    /// picture taken once (`complete`) or a frame held to [`WorldGpu::meshes_a_frame`] meshes on
+    /// its own thread as before, so that what it draws is the same on every machine.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on && mesher::AVAILABLE;
+        if !self.background {
+            self.mesher = None;
+        }
+    }
+
     /// A world's GPU copies held to `caps`, each at most its constant: for tests that reach the
     /// caps with a small world. The renderer's own is [`WorldGpu::default`]. Must not be used to
     /// raise a cap.
@@ -1147,6 +1176,7 @@ impl WorldGpu {
                 without_resident_stand_ins: self.without_resident_stand_ins,
                 stand_ins_dithered: self.stand_ins_dithered,
                 meshes_a_frame: self.meshes_a_frame,
+                background: self.background,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -1263,12 +1293,10 @@ impl WorldGpu {
         let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
         let mut skipped = if complete { 0 } else { todo.len().saturating_sub(most) };
         todo.truncate(todo.len() - skipped);
-        let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
-            // Of each neighbour only the layer against this chunk (its first along the face's
-            // axis on a + face, its last on a − face).
-            let neighbour = |face: usize| {
+        // Each neighbour of `key`, and of each only the layer against it.
+        let neighbours_of = |key: ChunkKey| -> [Option<Arc<ChunkCells>>; 6] {
+            std::array::from_fn(|face| {
                 let d = AROUND[face];
-                let layer = if face % 2 == 1 { 0 } else { CHUNK_SIDE - 1 };
                 frame
                     .chunks
                     .get(&ChunkKey::new(
@@ -1276,49 +1304,100 @@ impl WorldGpu {
                         key.y + i64::from(d[1]),
                         key.z + i64::from(d[2]),
                     ))
-                    .map(|c| c.materials_layer(face / 2, layer))
-            };
-            let cells_around: [Option<Vec<u8>>; 6] = std::array::from_fn(neighbour);
-            greedy_mesh(&cells.materials(), cells_around.each_ref().map(|n| n.as_deref()), 0)
-        };
-        // In batches (eight a thread), until MESH_MILLISECONDS have gone (at least one batch; all
-        // of them for a picture taken once): what keeps a page's frame, which has one thread,
-        // from meshing for tens of milliseconds (TASK-S4-27).
-        let meshing = web_time::Instant::now();
-        let threads = cav_sim::read::threads().max(1);
-        let mesh_batch = |part: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]| -> Vec<Mesh> {
-            let threads = threads.min(part.len()).max(1);
-            if threads == 1 {
-                return part.iter().map(|(_, _, key, cells)| mesh_of(*key, cells)).collect();
-            }
-            let per = part.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = part
-                    .chunks(per)
-                    .map(|share| {
-                        let mesh_of = &mesh_of;
-                        scope.spawn(move || {
-                            share.iter().map(|(_, _, key, cells)| mesh_of(*key, cells)).collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                    .cloned()
             })
         };
-        let mut meshes: Vec<Mesh> = Vec::with_capacity(todo.len());
-        for part in todo.chunks(threads * 8) {
-            let late =
-                self.meshes_a_frame.is_none() && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
-            if !complete && !meshes.is_empty() && late {
-                break;
+        let layers_around = |key: ChunkKey| -> [Option<Vec<u8>>; 6] {
+            let around = neighbours_of(key);
+            std::array::from_fn(|face| {
+                around[face].as_ref().map(|c| c.materials_layer(face / 2, facing_layer(face)))
+            })
+        };
+        let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
+            let cells_around = layers_around(key);
+            greedy_mesh(&cells.materials(), cells_around.each_ref().map(|n| n.as_deref()), 0)
+        };
+        let meshing = web_time::Instant::now();
+        // What is meshed this frame: each chunk with its cells and its neighbours as they were.
+        let mut ready: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> = Vec::new();
+        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
+        if off_frame {
+            // Off the frame (TASK-S25-10): what the threads have done is taken in when its
+            // chunk and neighbours are still the ones it was made from (else it is made again
+            // below); the rest of what is wanted is handed out, nearest first, a bounded
+            // number in flight. Nothing here waits.
+            let threads = cav_sim::read::threads().max(1);
+            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+            let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
+            for (key, cells, then, mesh) in mesher.done() {
+                let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
+                if current && around(frame, key) == then {
+                    ready.push((key, cells, then, mesh));
+                }
             }
-            meshes.extend(mesh_batch(part));
+            let taken: std::collections::HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
+            let mut handed = 0;
+            for (_, _, key, cells) in &todo {
+                if taken.contains(key) || mesher.in_flight.contains(key) {
+                    continue;
+                }
+                if mesher.in_flight.len() >= mesher::IN_FLIGHT_PER_THREAD * threads {
+                    break;
+                }
+                mesher.send(*key, Arc::clone(cells), neighbours_of(*key), around(frame, *key));
+                handed += 1;
+            }
+            skipped = todo.len().saturating_sub(handed + taken.len());
+            if !mesher.in_flight.is_empty() {
+                skipped = skipped.max(1);
+            }
+        } else {
+            // In batches (eight a thread), until MESH_MILLISECONDS have gone (at least one
+            // batch; all of them for a picture taken once): what keeps a page's frame, which has
+            // one thread, from meshing for tens of milliseconds (TASK-S4-27).
+            let threads = cav_sim::read::threads().max(1);
+            let mesh_batch = |part: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]| -> Vec<Mesh> {
+                let threads = threads.min(part.len()).max(1);
+                if threads == 1 {
+                    return part.iter().map(|(_, _, key, cells)| mesh_of(*key, cells)).collect();
+                }
+                let per = part.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = part
+                        .chunks(per)
+                        .map(|share| {
+                            let mesh_of = &mesh_of;
+                            scope.spawn(move || {
+                                share
+                                    .iter()
+                                    .map(|(_, _, key, cells)| mesh_of(*key, cells))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                })
+            };
+            let mut meshes: Vec<Mesh> = Vec::with_capacity(todo.len());
+            for part in todo.chunks(threads * 8) {
+                let late = self.meshes_a_frame.is_none()
+                    && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
+                if !complete && !meshes.is_empty() && late {
+                    break;
+                }
+                meshes.extend(mesh_batch(part));
+            }
+            skipped += todo.len() - meshes.len();
+            todo.truncate(meshes.len());
+            ready = todo
+                .iter()
+                .zip(meshes)
+                .map(|((_, _, key, cells), mesh)| (*key, Arc::clone(cells), around(frame, *key), mesh))
+                .collect();
         }
-        skipped += todo.len() - meshes.len();
-        todo.truncate(meshes.len());
-        self.meshed += meshes.len() as u64;
-        for ((_, _, key, cells), mut mesh) in todo.iter().zip(meshes) {
-            let now = around(frame, *key);
+        self.meshed += ready.len() as u64;
+        for (key, cells, now, mut mesh) in ready {
+            let (key, cells) = (&key, &cells);
             // A mesh made again replaces the old one: its slot and vertices are given back first.
             let old = self.meshes.remove(key);
             if let Some(old) = &old {

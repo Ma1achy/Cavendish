@@ -334,6 +334,14 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).incomplete
     }
 
+    /// Whether the world's chunk meshes are made off the frame, natively
+    /// ([`crate::world::WorldGpu::set_background`], TASK-S25-10): on in the application's window
+    /// and the flythrough bench; off by default, so that a test's frames are the same on every
+    /// machine.
+    pub fn set_background_meshing(&self, on: bool) {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
+    }
+
     /// The world's pipelines and GPU copies, for tests of the culling against its CPU twin.
     pub fn world_parts(&self) -> (&crate::world::WorldPipelines, &std::sync::Mutex<crate::world::WorldGpu>) {
         (&self.world, &self.world_gpu)

@@ -89,7 +89,7 @@
 # TASK-S25-17 (no gaps while moving): 1 new quick test (cav: the depth-hole detector finds a hole
 # and not the sky); 5 new gpu tests (cav: G1 over town and a terrain, natively and at a page's
 # rate, and its control arms).
-quick 822
+quick 823
 gpu 51
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
