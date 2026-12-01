@@ -425,3 +425,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   chunks not drawn there in dither mode and the coarser level dithered away over nothing. SE1
   measures the frame difference over snaps, not coverage: a coverage test of the band (every pixel
   drawn by one level or the other) would have caught it.
+- **A packed Morton `u64` beside `ChunkKey`** (TASK-S24-02): the key stayed three `i64` so every
+  sum made in key order keeps its order and bits; TASK-S25-09 (Morton nodes) can derive a
+  bias-shifted 3×21-bit Morton code per level as its sort key without changing the stored key.
+- **Retire S5's format-1 region files** (TASK-S24-02): converted on first use and left in place;
+  a `cav cache prune` could delete `v1-x*` folders once nothing reads them.
