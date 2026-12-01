@@ -292,32 +292,34 @@ pub fn ancestor(level: u8, key: ChunkKey, to: u8) -> ChunkKey {
 /// be a hole. So what was drawn there before stands in: an item of `held` (by `(level, key)`,
 /// what a renderer still has a copy of but does not draw this frame) is returned when its box
 /// overlaps the box of an item of `unready` (what the camera's clipmap draws there this frame but
-/// cannot yet): a coarser one holding it, or finer ones inside it. Nothing else of `held` is
-/// returned, so a stand-in goes the frame its region is ready. Order: `held`'s.
+/// cannot yet): the finest held one holding it (the item itself when it is held, being made
+/// again), or the finer ones inside it. A coarser held brick over one already standing in is not
+/// returned (TASK-S25-17: it would only draw over it, and spend the far field's budget, so that
+/// the farthest bricks were cut and left holes). Nothing else of `held` is returned, so a
+/// stand-in goes the frame its region is ready. Order: `held`'s.
 #[must_use]
 pub fn stand_ins(
     unready: impl IntoIterator<Item = (u8, ChunkKey)>,
     held: impl IntoIterator<Item = (u8, ChunkKey)>,
 ) -> Vec<(u8, ChunkKey)> {
     use std::collections::HashSet;
-    // Every unready item and every brick that holds one: a held item in this set has something
-    // unready inside it (or is itself unready).
-    let mut under: HashSet<(u8, ChunkKey)> = HashSet::new();
-    let mut unready_set: HashSet<(u8, ChunkKey)> = HashSet::new();
-    for (level, key) in unready {
-        unready_set.insert((level, key));
-        for to in level..MAX_LEVELS {
-            if !under.insert((to, ancestor(level, key, to))) {
-                break; // in already, and so are the bricks that hold it
-            }
-        }
-    }
-    if unready_set.is_empty() {
+    let unready: Vec<(u8, ChunkKey)> = unready.into_iter().collect();
+    if unready.is_empty() {
         return Vec::new();
+    }
+    let held: Vec<(u8, ChunkKey)> = held.into_iter().collect();
+    let held_set: HashSet<(u8, ChunkKey)> = held.iter().copied().collect();
+    let unready_set: HashSet<(u8, ChunkKey)> = unready.iter().copied().collect();
+    // For each unready item, the finest held item holding it (or itself).
+    let mut chosen: HashSet<(u8, ChunkKey)> = HashSet::new();
+    for &(level, key) in &unready {
+        if let Some(to) = (level..MAX_LEVELS).find(|&to| held_set.contains(&(to, ancestor(level, key, to)))) {
+            chosen.insert((to, ancestor(level, key, to)));
+        }
     }
     held.into_iter()
         .filter(|&(level, key)| {
-            under.contains(&(level, key))
+            chosen.contains(&(level, key))
                 || (level + 1..MAX_LEVELS).any(|to| unready_set.contains(&(to, ancestor(level, key, to))))
         })
         .collect()
@@ -433,9 +435,12 @@ mod tests {
     #[test]
     fn what_was_drawn_stands_in_until_what_replaces_it_is_ready() {
         let k = |x, y, z| ChunkKey::new(x, y, z);
-        // A chunk not yet ready: the level-1 brick holding it stands in, a neighbouring one not.
+        // A chunk not yet ready: the level-1 brick holding it stands in, a neighbouring one not,
+        // nor the level-2 brick over the level-1 one (TASK-S25-17); without the level-1 one, the
+        // level-2 brick does.
         let held = [(1, k(1, 1, 0)), (1, k(2, 2, 0)), (2, k(0, 0, 0)), (0, k(2, 3, 0))];
-        assert_eq!(stand_ins([(0, k(2, 3, 1))], held), vec![(1, k(1, 1, 0)), (2, k(0, 0, 0))]);
+        assert_eq!(stand_ins([(0, k(2, 3, 1))], held), vec![(1, k(1, 1, 0))]);
+        assert_eq!(stand_ins([(0, k(2, 3, 1))], [held[1], held[2], held[3]]), vec![(2, k(0, 0, 0))]);
         // A brick not yet ready: the chunks inside it stand in, those beside it not.
         let chunks = [(0, k(3, 3, 3)), (0, k(4, 0, 0)), (0, k(0, 0, 0)), (1, k(1, 1, 1)), (3, k(0, 0, 0))];
         assert_eq!(

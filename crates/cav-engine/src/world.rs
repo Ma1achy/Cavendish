@@ -6,7 +6,10 @@
 //! each pane that shows the scene, its camera's clipmap (`cav_sim::world::clipmap`), level 0 as
 //! chunks and the levels above as bricks; for each tower, every chunk within
 //! `world.stream.tower_radius` of its atoms' path. Residents no longer wanted are dropped; the
-//! rest wait in a queue, nearest first. Each [`Streaming::step`] (once a frame, from
+//! rest wait in a queue, nearest first. What is resident and no longer wanted but overlaps
+//! something wanted and waiting (a coarser brick round finer chunks not yet made, or finer ones
+//! inside a coarser brick) is kept until that is made, so that the renderer has something to draw
+//! there ([`Streaming::standing`], the stand-in rule of TASK-S25-17). Each [`Streaming::step`] (once a frame, from
 //! `Engine::poll`) makes at most a stated number of them within a stated time, so the frame is
 //! never held for long and the work is the same in a page, which has one thread.
 //!
@@ -27,7 +30,7 @@ use std::sync::Arc;
 use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_sim::world::World;
-use cav_sim::world::clipmap::{WorldFrame, level_count, levels, lod_centre, ring};
+use cav_sim::world::clipmap::{WorldFrame, level_count, levels, lod_centre, ring, stand_ins};
 use cav_sim::{PaneContent, SceneSpec, ViewSpec};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,6 +111,14 @@ pub struct Streaming {
     pub made: u64,
     /// See `made`.
     pub cached: u64,
+    /// What is resident though no longer wanted, kept because something wanted that overlaps
+    /// its box is not yet made (the stand-in rule, TASK-S25-17): dropped when nothing it stands
+    /// in for is waiting any more.
+    standing: HashSet<Want>,
+    /// The control of `gpu_no_holes_while_flying_controls` (TASK-S25-17): drop what is no
+    /// longer wanted at once, as S4 did, so that a region whose new level is not made yet holds
+    /// nothing the renderer has not drawn before. Never set it in the application.
+    pub without_stand_ins: bool,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -155,6 +166,13 @@ impl Streaming {
         std::mem::take(&mut self.notes)
     }
 
+    /// How many resident chunks and bricks are held only as stand-ins (no longer wanted, kept
+    /// until what they stand in for is made).
+    #[must_use]
+    pub fn standing(&self) -> usize {
+        self.standing.len()
+    }
+
     /// How many are waiting to be made.
     #[must_use]
     pub fn pending(&self) -> usize {
@@ -184,13 +202,15 @@ impl Streaming {
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
         let Some(world_spec) = &spec.world else {
-            *self = Self { cache: self.cache.take(), caps: self.caps, ..Self::default() };
+            let without_stand_ins = self.without_stand_ins;
+            *self = Self { cache: self.cache.take(), caps: self.caps, without_stand_ins, ..Self::default() };
             return;
         };
         let hash = world_spec.hash();
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             let cache = self.cache.take();
-            *self = Self { cache, caps: self.caps, ..Self::default() };
+            *self =
+                Self { cache, caps: self.caps, without_stand_ins: self.without_stand_ins, ..Self::default() };
             self.world = Some((hash, World::new(world_spec)));
         }
         let Some((_, world)) = &self.world else { return };
@@ -291,15 +311,42 @@ impl Streaming {
         let mut wanted: Vec<(Want, f64)> = wanted.into_iter().collect();
         wanted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         let most = self.caps.resident;
-        if wanted.len() > most {
+        // What is wanted and not yet resident: the queue below. What is resident and no longer
+        // wanted but overlaps some of it stays, standing in for it until it is made (the stand-in
+        // rule): its room is taken from the farthest wanted when the cap binds (a hole near the
+        // camera is worse than a far brick made later), at most half the cap; the rest is dropped.
+        let resident_now = |w: &Want| {
+            if w.0 == 0 { self.frame.chunks.contains_key(&w.1) } else { self.frame.bricks.contains_key(w) }
+        };
+        self.standing = if self.without_stand_ins {
+            HashSet::new()
+        } else {
+            let first: HashSet<Want> = wanted.iter().take(most).map(|(w, _)| *w).collect();
+            let unready = wanted
+                .iter()
+                .take(most)
+                .map(|(w, _)| *w)
+                .filter(|w| !resident_now(w) && !self.known_empty.contains(w));
+            let unwanted = self
+                .frame
+                .chunks
+                .keys()
+                .map(|k| (0, *k))
+                .chain(self.frame.bricks.keys().copied())
+                .filter(|w| !first.contains(w));
+            stand_ins(unready, unwanted).into_iter().take(most / 2).collect()
+        };
+        let room = most - self.standing.len();
+        if wanted.len() > room {
             // The towers' chunks are wanted at distance 0, so they are the last to go.
             self.notes.push(format!(
-                "the world's cameras and towers want {} chunks and bricks; the {most} that matter most are kept",
+                "the world's cameras and towers want {} chunks and bricks; the {room} that matter most are kept",
                 wanted.len()
             ));
-            wanted.truncate(most);
+            wanted.truncate(room);
         }
-        let keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
+        let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
+        keep.extend(self.standing.iter().copied());
         // Drop what is no longer wanted.
         let mut freed = 0usize;
         self.frame.chunks.retain(|key, cells| {
@@ -445,7 +492,28 @@ impl Streaming {
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
         }
         self.frame.pending = self.queue.len();
-        changed
+        changed | self.let_stand_ins_go()
+    }
+
+    /// Drops the stand-ins (`standing`) that no longer stand in for anything waiting. True when
+    /// one went.
+    fn let_stand_ins_go(&mut self) -> bool {
+        if self.standing.is_empty() {
+            return false;
+        }
+        let still: HashSet<Want> =
+            stand_ins(self.queue.iter().copied(), self.standing.iter().copied()).into_iter().collect();
+        let gone: Vec<Want> = self.standing.iter().filter(|w| !still.contains(w)).copied().collect();
+        for want in &gone {
+            let freed = if want.0 == 0 {
+                self.frame.chunks.remove(&want.1).map_or(0, |c| c.bytes())
+            } else {
+                self.frame.bricks.remove(want).map_or(0, |_| BRICK_BYTES)
+            };
+            self.bytes -= freed.min(self.bytes);
+        }
+        self.standing = still;
+        !gone.is_empty()
     }
 
     /// Whether `more` bytes fit under the bytes cap. When they do not, nothing more is made until
