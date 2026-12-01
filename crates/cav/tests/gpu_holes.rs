@@ -527,3 +527,17 @@ fn gpu_no_holes_flying_fast_control() {
     println!("G1 fast control: {flight:?}");
     assert!(flight.holes > flight.cut_holes, "the band dithered over nothing finds no hole: {flight:?}");
 }
+
+#[test]
+#[ignore = "pictures for the record of TASK-S25-19: CAV_HOLES_OUT and CAV_HOLES_SHOTS"]
+fn pictures_of_the_fast_flights() {
+    // The dives before (TASK-S25-19's fix taken out) and after, the same frames.
+    for scene in ["town", "stress-1e10"] {
+        let spec = cav_sim::load(scene).expect("a dev scene");
+        for (fixes, when) in [(Fixes::BandDitheredWithoutFiner, "before"), (Fixes::All, "after")] {
+            let label = format!("{when}-{scene}-dive-160-page");
+            let flight = fly(&spec, DIVE, 160.0, PAGE, fixes, picture(&label).as_deref());
+            println!("pictures {label}: {flight:?}");
+        }
+    }
+}
