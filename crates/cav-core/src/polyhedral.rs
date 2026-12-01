@@ -137,6 +137,20 @@ pub struct Faceted {
     size: f64,
 }
 
+/// A form of an edge's `L_e` from its ends' offsets and lengths, its direction and length
+/// ([`edge_log`]'s arguments).
+type EdgeLog = fn(Vec3, Vec3, f64, f64, Vec3, f64) -> f64;
+
+/// The per-point terms of the face form ([`Faceted::point_terms`]).
+struct PointTerms {
+    /// Per vertex, `r = v − p` (metres) and `|r|`.
+    r: Vec<(Vec3, f64)>,
+    /// Per edge, `L_e` ([`edge_log`]): infinite on the edge.
+    logs: Vec<f64>,
+    /// How near a face's plane, metres, counts as on it ([`PLANE_ROUNDING`]).
+    on_plane: f64,
+}
+
 /// A coordinate's bits, with −0 taken as 0, for finding vertices that are the same point.
 fn bits(v: Vec3) -> [u64; 3] {
     v.to_array().map(|x| if x == 0.0 { 0 } else { x.to_bits() })
@@ -330,6 +344,28 @@ impl Faceted {
     /// the solid at uniform `density` kg/m³. Finite everywhere, the surface included.
     #[must_use]
     pub fn field(&self, density: f64, point: Vec3) -> Field {
+        let terms = self.point_terms(point);
+        let (mut u, mut g, mut omega) = (0.0, Vec3::ZERO, 0.0);
+        for f in &self.faces {
+            let (h, w, s) = self.face_terms(f, &terms);
+            let b = s - h * w;
+            u += 0.5 * h * b;
+            g = g - f.normal * b;
+            omega += w;
+        }
+        Field { potential: -density * u, attraction: g * density, solid_angle: omega }
+    }
+
+    /// What the face form needs of every vertex and edge at `point` (metres, the solid's frame):
+    /// shared by [`Self::field`] and the linear-density kernel ([`linear`]), so the two read the
+    /// same edge and face terms.
+    fn point_terms(&self, point: Vec3) -> PointTerms {
+        self.point_terms_by(point, edge_log)
+    }
+
+    /// [`Self::point_terms`] with each edge's `L_e` by `log` (arguments as [`edge_log`]'s): the
+    /// kernels use [`edge_log`]; a test may put another form in its place as a control.
+    fn point_terms_by(&self, point: Vec3, log: EdgeLog) -> PointTerms {
         // Per vertex, r = v − p and |r|; per edge, its logarithm (infinite on the edge: dropped).
         let r: Vec<(Vec3, f64)> = self
             .vertices
@@ -345,33 +381,34 @@ impl Faceted {
             .map(|e| {
                 let (ra, a) = r[e.ends[0] as usize];
                 let (rb, b) = r[e.ends[1] as usize];
-                edge_log(ra, rb, a, b, e.direction, e.length)
+                log(ra, rb, a, b, e.direction, e.length)
             })
             .collect();
         let on_plane = PLANE_ROUNDING * (point.length() + self.reach);
-        let (mut u, mut g, mut omega) = (0.0, Vec3::ZERO, 0.0);
-        for f in &self.faces {
-            let [(r1, l1), (r2, l2), (r3, l3)] = f.corners.map(|c| r[c as usize]);
-            let h = f.normal.dot(r1);
-            let w = if h.abs() <= on_plane {
-                0.0
-            } else {
-                let den = l1 * l2 * l3 + l1 * r2.dot(r3) + l2 * r3.dot(r1) + l3 * r1.dot(r2);
-                2.0 * (h * f.twice_area).atan2(den)
-            };
-            let mut s = 0.0;
-            for k in 0..3 {
-                let log = logs[f.edges[k] as usize];
-                if log.is_finite() {
-                    s += f.edge_normals[k].dot(r[f.corners[k] as usize].0) * log;
-                }
+        PointTerms { r, logs, on_plane }
+    }
+
+    /// Face `f`'s `(h_f, ω_f, S_f)` at the point of `terms`: `h_f = n_f·r` (metres), its solid
+    /// angle (steradians, 0 within rounding of its plane) and `S_f = Σ_e (n_e·r_e) L_e` (metres,
+    /// an edge's term dropped where its logarithm is infinite).
+    fn face_terms(&self, f: &Face, terms: &PointTerms) -> (f64, f64, f64) {
+        let r = &terms.r;
+        let [(r1, l1), (r2, l2), (r3, l3)] = f.corners.map(|c| r[c as usize]);
+        let h = f.normal.dot(r1);
+        let w = if h.abs() <= terms.on_plane {
+            0.0
+        } else {
+            let den = l1 * l2 * l3 + l1 * r2.dot(r3) + l2 * r3.dot(r1) + l3 * r1.dot(r2);
+            2.0 * (h * f.twice_area).atan2(den)
+        };
+        let mut s = 0.0;
+        for k in 0..3 {
+            let log = terms.logs[f.edges[k] as usize];
+            if log.is_finite() {
+                s += f.edge_normals[k].dot(r[f.corners[k] as usize].0) * log;
             }
-            let b = s - h * w;
-            u += 0.5 * h * b;
-            g = g - f.normal * b;
-            omega += w;
         }
-        Field { potential: -density * u, attraction: g * density, solid_angle: omega }
+        (h, w, s)
     }
 
     /// `V/G`, kg/m (negative), at `point` (metres, the solid's frame) of the solid at uniform
@@ -504,6 +541,8 @@ fn edge_log(ra: Vec3, rb: Vec3, a: f64, b: f64, direction: Vec3, length: f64) ->
     };
     if gap > 0.0 { (2.0 * length / gap).ln_1p() } else { f64::INFINITY }
 }
+
+pub mod linear;
 
 #[cfg(test)]
 mod tests;

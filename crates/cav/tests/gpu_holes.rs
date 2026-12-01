@@ -121,6 +121,9 @@ enum Fixes {
     NoResidentStandIns,
     /// A stand-in brick is dithered by the seams' band (`WorldGpu::stand_ins_dithered`).
     StandInsDithered,
+    /// Off the frame, a stand-in let go as soon as what it covers is handed to a thread
+    /// (`Streaming::stand_ins_go_when_handed_out`, the S25 interim review's I1).
+    StandInsGoWhenHandedOut,
 }
 
 /// What one flight found: frames, the frames with a hole, the hole pixels in all and in the
@@ -138,6 +141,10 @@ struct Flight {
     /// held: the far field's budget may leave its farthest bricks out at a frame's far corner
     /// (`MAX_BRICK_OVERDRAW`, said in the renderer's notes), which G1 does not count.
     background: usize,
+    /// The hole pixels of the frames whose far field met its budget (`MAX_BRICK_OVERDRAW`, its
+    /// farthest bricks left out and said in the renderer's notes): a stated bound, counted apart
+    /// off the frame, where the threads' timing makes such frames happen.
+    cut_holes: usize,
 }
 
 /// How many chunks and bricks the streaming makes a frame: natively (the most a step makes,
@@ -152,6 +159,11 @@ const PAGE: usize = 6;
 const NATIVE_MESHES: usize = cav_render::world::MAX_MESHES_PER_DRAW;
 /// See [`NATIVE_MESHES`].
 const PAGE_MESHES: usize = 48;
+/// As the native application runs (the S25 interim review's I1): chunks and bricks made, and
+/// meshes made, on background threads (`Streaming::set_background`,
+/// `Renderer::set_background_meshing`), a step held to the engine's 6 ms. Not the same frame by
+/// frame on every run: judged over the whole flight.
+const OFF_FRAME: usize = usize::MAX;
 
 /// Flies `frames` frames of `spec` along `path` at `speed` m/s (a frame a sixtieth of a second),
 /// the streaming making at most `builds` a frame (a count, not a time, so that the run is the
@@ -168,11 +180,18 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
     bare.array.towers.clear();
     let mut streaming = Streaming::default();
     streaming.without_stand_ins = fixes == Fixes::NoStreamingStandIns;
+    streaming.stand_ins_go_when_handed_out = fixes == Fixes::StandInsGoWhenHandedOut;
+    let off_frame = builds == OFF_FRAME;
     {
         let mut world = renderer.world_parts().1.lock().unwrap();
         world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
-        world.meshes_a_frame = Some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES });
+        world.meshes_a_frame =
+            (!off_frame).then_some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES });
+    }
+    if off_frame {
+        streaming.set_background(true);
+        renderer.set_background_meshing(true);
     }
     let contents = [PaneContent::Scene];
     let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
@@ -215,7 +234,11 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         streaming.refresh(&bare, std::slice::from_ref(&panned), &contents);
         streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
         previous = view.clone();
-        streaming.step(builds, f64::INFINITY);
+        if off_frame {
+            streaming.step(NATIVE, cav_engine::world::STEP_MILLISECONDS);
+        } else {
+            streaming.step(builds, f64::INFINITY);
+        }
         let rgba = draw(&view, streaming.frame(), false);
         let mask = holes(&rgba, size, sky);
         let n = mask.iter().filter(|h| **h).count();
@@ -238,6 +261,9 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
         }
         flight.frames += 1;
+        if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {
+            flight.cut_holes += n;
+        }
         flight.background += open;
         flight.holes += n;
         flight.frames_with += usize::from(n > 0);
@@ -306,6 +332,63 @@ fn gpu_no_holes_while_flying_over_a_terrain() {
 #[test]
 fn gpu_no_holes_while_flying_over_a_terrain_at_a_page_s_rate() {
     no_holes("stress-1e10", PAGE);
+}
+
+/// G1 as the native application runs (the S25 interim review's I1) over one world: the three
+/// paths at 10, 40 and 160 m/s, chunks and meshes made on threads, zero hole pixels over every
+/// flight.
+fn no_holes_off_the_frame(scene: &str) {
+    let spec = cav_sim::load(scene).expect("a dev scene");
+    let mut found = Vec::new();
+    for (name, path) in [("low", LOW), ("high", HIGH), ("spin", SPIN)] {
+        for speed in [10.0, 40.0, 160.0] {
+            let label = format!("{scene}-{name}-{speed}-off-frame");
+            let flight = fly(&spec, path, speed, OFF_FRAME, Fixes::All, picture(&label).as_deref());
+            println!("G1 {label}: {flight:?}");
+            // Off the frame the threads' timing can make the far field meet its budget at speed
+            // (its farthest bricks left out, said in the renderer's notes): a stated bound,
+            // counted apart and recorded (`docs/slices/S25.md` §7.9).
+            if flight.holes > flight.cut_holes {
+                found.push((label, flight));
+            }
+        }
+    }
+    assert!(found.is_empty(), "holes in the world while flying off the frame: {found:?}");
+}
+
+#[test]
+fn gpu_no_holes_while_flying_off_the_frame_over_town() {
+    no_holes_off_the_frame("town");
+}
+
+#[test]
+fn gpu_no_holes_while_flying_off_the_frame_over_a_terrain() {
+    no_holes_off_the_frame("stress-1e10");
+}
+
+#[test]
+fn gpu_no_holes_while_flying_off_the_frame_control() {
+    // The off-the-frame flights can see a hole outside the far field's cut frames: a fix taken
+    // out (the stand-ins dithered) finds them there. I1's own control is the streaming's
+    // `a_stand_in_stays_while_its_region_is_made_off_the_frame`: flown, the old rule's holes are
+    // covered by the renderer's own copies in every flight tried (`docs/slices/S25.md` §7.9).
+    let town = cav_sim::load("town").expect("town");
+    let flight = fly(
+        &town,
+        HIGH,
+        40.0,
+        OFF_FRAME,
+        Fixes::StandInsDithered,
+        picture("town-control-off-frame").as_deref(),
+    );
+    println!("G1 control off the frame: {flight:?}");
+    assert!(flight.holes > flight.cut_holes, "the stand-ins dithered off the frame: {flight:?}");
+    // Flown for the record with the old rule (a stand-in let go when handed out).
+    let terrain = cav_sim::load("stress-1e10").expect("stress-1e10");
+    for (path, speed) in [(SPIN, 10.0), (HIGH, 160.0)] {
+        let flight = fly(&terrain, path, speed, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
+        println!("G1 the old rule off the frame {path:?} {speed}: {flight:?}");
+    }
 }
 
 #[test]

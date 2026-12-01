@@ -101,8 +101,16 @@ impl Cache {
         let converted = convert_v1(&bytes, world, region, grid).ok()?;
         let path = self.path(world, region);
         std::fs::create_dir_all(path.parent()?).ok()?;
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
-        file.write_all(&converted.bytes).ok()?;
+        // Written under a temporary name and renamed, so that a conversion cut short (the process
+        // killed, the disk full) leaves no truncated format-2 file that would stop the region
+        // from ever being converted or cached again (the S25 interim review's M10).
+        let partial = path.with_extension("cavr.partial");
+        let written = std::fs::File::create(&partial)
+            .and_then(|mut f| f.write_all(&converted.bytes).and_then(|()| f.sync_all()));
+        if written.is_err() || std::fs::rename(&partial, &path).is_err() {
+            let _ = std::fs::remove_file(&partial);
+            return None;
+        }
         self.converted += 1;
         Some(())
     }

@@ -333,19 +333,19 @@
   title: 'Live read: preview then refine, frame-budget scheduler (moved to S23 by the S5 brief)'
 - id: TASK-S6-01
   milestone: S6
-  title: Paths and populations
+  title: "Populations (docs/slices/S6.md 2): arrivals (Poisson by the hour, every so often, a count), a body template with spread masses, route families (road lanes, walks, flocks on band-limited random paths, drones, flights); members keyed by (seed, index); one source with its own ledger, far members by their moments; drawn as instances; members' truth tracks in the bundle (the paths themselves are TASK-S6-10's)"
 - id: TASK-S6-02
   milestone: S6
   title: Articulated walkers on per-bone trees
 - id: TASK-S6-03
   milestone: S6
-  title: 'Outdoor library: traffic, aircraft, birds, drones'
+  title: "Outdoor library: field-aircraft, road-traffic, air-birds, air-drones, room-people; the signal-size guide of M18 2 within x10, the airliner under shot noise"
 - id: TASK-S6-04
   milestone: S6
   title: 'Motion-geometry tests: harmonic ratio vs tilt and symmetries'
 - id: TASK-S6-05
-  milestone: S6
-  title: Source fingerprinting from combs
+  milestone: S11
+  title: "Source fingerprinting from combs (moved to S11 by the S6 brief: inference beside S11's non-learned baselines)"
 - id: TASK-S7-01
   milestone: S7
   title: Rigid solver with sub-stepping and exact rest
@@ -558,17 +558,17 @@
   milestone: S5
   title: Analytic bodies - the polyhedron (Platonic solids, flat-faced meshes) with the missing low multipoles as a test
 - id: TASK-S5-07
-  milestone: S6
-  title: Analytic bodies - the ellipsoid; sheets, polygons, discs, rods and rings; torus, cylinder and cone by exact 1-D integrals
+  milestone: S29
+  title: "Analytic bodies - the ellipsoid; sheets, polygons, discs, rods and rings; torus, cylinder and cone by exact 1-D integrals (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-06
-  milestone: S6
-  title: Shapes from 2-D profiles - extrude, revolve, sweep - with a recipe
+  milestone: S29
+  title: "Shapes from 2-D profiles - extrude, revolve, sweep - with a recipe (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-07
   milestone: S6
-  title: 'Density as a function, not only a constant - a material or layer may carry rho(x) in the body''s frame as data: polynomials (exact cut-cell moments; closed forms for mesh bodies near only: Holstein 2003 on the line-class edge functions for linear density, Ren et al. 2018 and D''Urso & Trotta 2017 above it), and any function - noise (Perlin/simplex/value), integer hash, piecewise, a sampled 3-D texture, sums and products of these - read by per-cell quadrature whose error is bounded against the phase tolerance; deterministic across platforms (integer hashes, no platform transcendental in the noise); oracles: a linearly graded slab and sphere in closed form, mass and moments of a polynomial body exact, quadrature control arm'
+  title: 'Density as a function, not only a constant - a material or layer may carry rho(x) in the body''s frame as data: polynomials (exact cut-cell moments; closed forms for mesh bodies near only: Holstein 2003 on the line-class edge functions for linear density, Ren et al. 2018 and D''Urso & Trotta 2017 above it), and any function - noise (Perlin/simplex/value), integer hash, piecewise, a sampled 3-D texture, sums and products of these - read by per-cell quadrature whose error is bounded against the phase tolerance; deterministic across platforms (integer hashes, no platform transcendental in the noise); oracles: a linearly graded slab and sphere in closed form, mass and moments of a polynomial body exact, quadrature control arm (the near-field linear kernel split off as TASK-S6-16 by the S6 brief)'
 - id: TASK-S6-08
   milestone: S6
-  title: 'Skinned deformation - a body embedded in a cage of tetrahedra, each carrying a fixed mass (mass conserved by construction), the cage driven by a skeleton and skin weights (linear blend and dual-quaternion), each deformed tetrahedron read by its exact polyhedral field near and its affine-mapped moments far; glTF import of skeleton, skin weights and clips; the same elements S7''s elastic solids deform; oracles: the rigid limit equals per-bone trees bit for bit, mass constant through every pose, a bent arm converges as the cage refines'
+  title: 'Skinned deformation - a body embedded in a cage of tetrahedra, each carrying a fixed mass (mass conserved by construction), the cage driven by a skeleton and skin weights (linear blend and dual-quaternion), each deformed tetrahedron read by its exact polyhedral field near and its affine-mapped moments far; the rigid/blended split at bind time, det A checked every pose (glTF import split off as TASK-S6-17 by the S6 brief); the same elements S28''s elastic solids deform; oracles: the rigid limit equals per-bone trees bit for bit, mass constant through every pose, a bent arm converges as the cage refines'
 - id: TASK-S6-09
   milestone: S6
   title: 'Body orientation and rotation - a body''s pose is position plus orientation (unit quaternion) as closed-form functions of time: fixed orientation, spin about an axis, precession and nutation, tumbling, and spin about an offset axis (rotors, fans, turbines, centrifuges, a rotating machine part); the read rotates the body-frame tree exactly (moments rotated as tensors, clipped/exact pieces transformed); the drawn path and the periodogram show the rotation lines; oracles: a spinning axisymmetric body reads constant, a spinning dumbbell gives lines at 2f, an offset rotor at f, voxels fixed in the body vs the world as in the shapes study (docs/research/exact-skin-and-partial-fill.md)'
@@ -576,18 +576,37 @@
   milestone: S6
   title: "Compositional motion as data (the owner, 28 Nov 2026): a motion is a tree written in the scene file - primitives (today's closed forms, keyframes with spline interpolation, a path along a polyline or Bezier/Catmull-Rom curve with a speed profile, waypoints with dwells) and combinators (sum and offset, sequence over time windows with continuity checked, repeat, time warp and easing, reverse, mirror, scale, and motion in another body's frame: a person walking on a moving train) acting on the pose (position and TASK-S6-09's orientation); breaks, period and fastest derived through the tree so the quadrature and the drawn path stay exact; editable from every surface (panel, console, CLI, MCP); oracles: a composed motion equals its hand-written closed form bit for bit, every kink listed, a discontinuity refused in words"
 - id: TASK-S6-11
-  milestone: S6
-  title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for"
+  milestone: S29
+  title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-12
-  milestone: S6
-  title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact"
+  milestone: S29
+  title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 
 - id: TASK-S6-13
-  milestone: S6
-  title: "Live motion (the owner, 28 Nov 2026), beside the pre-baked kind: a body can be spawned at any time with initial conditions (position, velocity, orientation, angular velocity at t0) and a motion law integrated on the fly (ballistic under the local g, drag, springs, forces and torques given as data; S7 later adds contact). Deterministic: fixed-step integration with seeded randomness gives the same bits on every machine and thread count. The read sees a live body through its recorded trajectory with dense output (Hermite) between steps, the interpolation error bounded and carried in the ledger, so the quadrature stays honest; pre-baked and live bodies mix in one scene. Spawn from every surface (panel, console `spawn`, CLI, MCP). Oracles: a live ballistic body equals the closed-form parabola within its ledger, a live body given a pre-baked law reproduces it, replay from the log is bit-identical"
+  milestone: S29
+  title: "Live motion (the owner, 28 Nov 2026), beside the pre-baked kind: a body can be spawned at any time with initial conditions (position, velocity, orientation, angular velocity at t0) and a motion law integrated on the fly (ballistic under the local g, drag, springs, forces and torques given as data; S7 later adds contact). Deterministic: fixed-step integration with seeded randomness gives the same bits on every machine and thread count. The read sees a live body through its recorded trajectory with dense output (Hermite) between steps, the interpolation error bounded and carried in the ledger, so the quadrature stays honest; pre-baked and live bodies mix in one scene. Spawn from every surface (panel, console `spawn`, CLI, MCP). Oracles: a live ballistic body equals the closed-form parabola within its ledger, a live body given a pre-baked law reproduces it, replay from the log is bit-identical (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-14
+  milestone: S29
+  title: "Events and triggers as data (the owner, 28 Nov 2026): a scene carries rules 'when condition, do actions'. Conditions: a time, a shot number, a body entering or leaving a region, two bodies meeting, a reading crossing a threshold, another event. Actions: spawn or remove a body, switch its motion (pre-baked or live), apply an impulse, change a material or density, change a tower's schedule or noise, start or stop recording, mark the dataset. Events are evaluated in time order at exact crossing times (root-found, not at the next frame), logged, undoable in the editor, and replayed bit-identically; long runs (TASK-S6-12) and the live mode keep them bounded. Oracles: a time-triggered spawn equals the same body placed by hand, a region trigger fires at the analytic crossing time to 1e-9 s, a chain of events replays identically (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
+
+- id: TASK-S6-15
   milestone: S6
-  title: "Events and triggers as data (the owner, 28 Nov 2026): a scene carries rules 'when condition, do actions'. Conditions: a time, a shot number, a body entering or leaving a region, two bodies meeting, a reading crossing a threshold, another event. Actions: spawn or remove a body, switch its motion (pre-baked or live), apply an impulse, change a material or density, change a tower's schedule or noise, start or stop recording, mark the dataset. Events are evaluated in time order at exact crossing times (root-found, not at the next frame), logged, undoable in the editor, and replayed bit-identically; long runs (TASK-S6-12) and the live mode keep them bounded. Oracles: a time-triggered spawn equals the same body placed by hand, a region trigger fires at the analytic crossing time to 1e-9 s, a chain of events replays identically"
+  title: "S6's brief (docs/slices/S6.md), the task split, and the S29 row of REBUILD 9"
+- id: TASK-S6-16
+  milestone: S6
+  title: "The linear-density polyhedron near field (split from TASK-S6-07 by the S6 brief): Faceted::field_linear on the line-class edge functions (Holstein 2003 Eq. 19-21, Pohanka's edge-length differences); oracles: Holstein 2003 Tables 2-3 to 10 figures, the uniform limit, Laplace and Poisson traces, the far slopes against the vertex form, D'Urso 2014; the hand-over to moments measured"
+- id: TASK-S6-17
+  milestone: S6
+  title: "glTF import of skeletons, skin weights and clips (split from TASK-S6-08 by the S6 brief): f64 at import, weights renormalised, the skinned node's transform ignored, the mesh voxelised and caged, interior weights by harmonic extension, nlerp rotations, morph targets and DQS with joint scale refused in words; an open sample figure fetched, pinned and credited"
+- id: TASK-S6-18
+  milestone: S6
+  title: "Town in motion at scale: town-in-motion (traffic both ways, walkers, a flock, drones, an aircraft); an hour of shots in real time and the playhead within one cycle on 8 threads, the world's read kept, the flythrough with members drawn; missing either is the owner's S23 question"
+- id: TASK-S6-19
+  milestone: S6
+  title: "S6's record: the demo, the tiers, the validation report against S25's tag, ARCHITECTURE, the recipes (a body or a motion, a population, a density function), PROGRESS"
+- id: TASK-S29-01
+  milestone: S29
+  title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
 
 - id: TASK-S14-12
   milestone: S14
@@ -850,8 +869,8 @@
   milestone: S20
   title: "S20 review fixes: the room keeps the camera in, not out; the wheel's speed while walking; no Ctrl sprint and a leave-site guard on the web; Home's undo by label; the minors"
 - id: TASK-S22-01
-  milestone: S6
-  title: "A live mode: time keeps running and the signal, periodogram and timeline show a rolling window, bounded in memory (split from TASK-S20-09 by the S20 brief; moved to S6 by the owner, 28 Nov 2026: play forever rather than loop, for runs of any length with TASK-S6-12)"
+  milestone: S29
+  title: "A live mode: time keeps running and the signal, periodogram and timeline show a rolling window, bounded in memory (split from TASK-S20-09 by the S20 brief; moved to S6 by the owner, 28 Nov 2026: play forever rather than loop, for runs of any length with TASK-S6-12) (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S5-18
   milestone: S5
   title: The polyhedral-gravity paper's figures and tables regenerated with Cavendish (docs/papers/polyhedral-gravity/README.md lists the command for each), the shapes study folded in
@@ -1053,6 +1072,9 @@
 - id: TASK-S25-17
   milestone: S25
   title: "No gaps while moving: the owner sees holes between LODs, voxels and chunks while flying (28 Nov 2026). Cracks at LOD boundaries (T-junctions between levels), chunks missing while they stream, and far-brick and near-mesh seams are closed - skirts or Transvoxel-style transition cells (Lengyel 2010) at level changes, CDLOD-style morphing (Strugar 2010), the stand-in kept until its replacement is drawn, S5-21's dither checked under motion; exit: a scripted flythrough of town and a world scene at several speeds, native and web, has zero background-coloured pixels inside the terrain's silhouette in every frame (a depth-hole detector), with a control arm that removes the fix and finds holes"
+- id: TASK-S25-18
+  milestone: S25
+  title: "The S25 interim review's fixes (docs/slices/S25-review-interim.md): I1, a stand-in let go when its region is handed to a maker thread, with G1 flown off the frame and its control; I2, E2b asked of the owner; M1-M10"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

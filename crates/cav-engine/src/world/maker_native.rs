@@ -44,7 +44,18 @@ impl Maker {
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
                     let Ok(Ok(want)) = next else { return };
-                    if sent.send((want, made(&world, cache.as_ref(), hash, want))).is_err() {
+                    // A panic making one thing is that thing refused, not a job left in flight
+                    // for good (the S25 interim review's M9).
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        made(&world, cache.as_ref(), hash, want)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Made::Refused(format!(
+                            "chunk {:?} could not be made: its maker panicked",
+                            want.1.to_array()
+                        ))
+                    });
+                    if sent.send((want, result)).is_err() {
                         return;
                     }
                 }
@@ -82,16 +93,25 @@ impl Maker {
 /// it; a brick made.
 fn made(world: &World, cache: Option<&Arc<Mutex<Cache>>>, hash: u64, want: Want) -> Made {
     let (level, key) = want;
-    let cached =
-        if level == 0 { cache.and_then(|c| c.lock().ok()?.load(hash, &world.grid, key)) } else { None };
+    let cached = if level == 0 {
+        cache
+            .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .and_then(|mut c| c.load(hash, &world.grid, key))
+    } else {
+        None
+    };
     if let Some(cells) = cached {
         return Made::Cached(cells);
     }
     match (make_one(world, want), cache) {
         (Made::Chunk(cells), Some(cache)) => {
-            if let Ok(mut cache) = cache.lock() {
-                cache.store(hash, &world.grid, key, cells.as_ref());
-            }
+            // A cache poisoned by a panic elsewhere is still used (it holds only files).
+            cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).store(
+                hash,
+                &world.grid,
+                key,
+                cells.as_ref(),
+            );
             Made::Stored(cells)
         }
         (made, _) => made,

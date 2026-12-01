@@ -1,6 +1,6 @@
 //! The meshing threads, natively (TASK-S25-10): each takes the next chunk to mesh from one
-//! channel, meshes it (`greedy_mesh`, with its neighbours' facing layers as they were when it
-//! was handed out, their facing layers taken there) and sends the mesh back on another. In a page there are none
+//! channel, meshes it (`greedy_mesh`, its neighbours as they were when it was handed out, their
+//! facing layers taken there) and sends the mesh back on another. In a page there are none
 //! (`mesher_web.rs`).
 
 use std::collections::HashSet;

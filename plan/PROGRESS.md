@@ -15,6 +15,34 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S6, TASK-S6-16 the linear-density polyhedron (1 Dec 2026) — built, not reviewed
+
+**Done** (branch `task/TASK-S6-16`, not yet a PR; notes and results
+`docs/slices/S6/TASK-S6-16.md`, the brief's row D9): `Faceted::field_linear(a, b, point)`, the
+closed-form potential, attraction and gradient tensor of a polyhedron of density `a + b·x`
+(Holstein 2003), in `cav_core::polyhedral::linear`. It is built on the uniform kernel's own edge
+and face terms, which moved into `point_terms`/`face_terms` without changing the uniform kernel's
+bits. Checks met, each with a control arm:
+- all 54 of Holstein 2003's ten-figure potentials, worst 4.7e-11, and his 18 eleven-figure
+  derivatives;
+- all 92 values of Holstein 1999's Table 2;
+- `b = 0` gives the uniform kernel bit for bit;
+- Laplace and Poisson hold to 1e-13;
+- the exact mass and centre of mass;
+- a mass-plus-dipole far field of order 2.
+
+Its error grows as about `ε(R/s)³`, so 1e-9 holds within `LINEAR_EXACT_WITHIN` = 20 sizes.
+
+**D9's slopes are met.** Over 24 distances, the line form's worst slope is 2.95 against ≤ 3.3
+(`T_zz` 2.86 ± 0.10) and 4.10 against ≤ 4.3. The vertex control's least slope is 4.05 against
+≥ 3.8 and 5.12 against ≥ 4.8. The first push's 3.96 for `T_zz` came from a five-point fit with one
+lucky low point; `docs/slices/S6/TASK-S6-16.md` §4 has the study (three tracks, errors split by
+term, Holstein 2003's classes quoted).
+
+**Differs from D9:** the hand-over is checked against volume quadrature, not exact
+moments, because no moment read is accurate to 1e-9 at 20 sizes. `oracle.durso_2014_linear` is not
+built (`plan/IDEAS.md`).
+
 ## S25, speed: the engine core (1 Dec 2026) — under way
 
 **Done** (`docs/slices/S25.md` §7.1–§7.7; each task its own PR, merged): TASK-S25-01 the brief,
@@ -31,10 +59,26 @@ the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 
 
 **Decided, worth a second look.** G1's paths keep the sky out of the frame so that every background
 pixel inside is a hole (the detector's definition counted concave sky between buildings); skirts
-were not built (no crack found). E2b and E1b are recorded missed, not moved: both wait on the towers
-read side by side (TASK-S25-08). The one-buffer draw culls by collapsing a culled chunk's corners
+were not built (no crack found). E1b is recorded missed (0.72×), not moved: it may be reached by the
+towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
+pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
 stays the same on every run).
+
+## S6's brief (1 Dec 2026) — written ahead, waiting for S25
+
+`docs/slices/S6.md` (TASK-S6-15), written in a cloud session while S25 runs, so that S6's builder
+can start when S25 is tagged. **S6 was too big for one slice and is split.** S6 keeps the owner's
+list (populations, walkers, skinned animation, density functions, TASK-S6-09's rotation), with
+paths as TASK-S6-10's motion trees and the outdoor library. A new **S29 "Time and events"** takes
+per-tower schedules, time without limit, live motion, events, the live mode (TASK-S6-11 to -14,
+TASK-S22-01) and the two shape tasks (TASK-S6-06, TASK-S5-07). Fingerprinting (TASK-S6-05) goes to
+S11. New tasks: TASK-S6-15 to -19 (the brief; the linear-density kernel split from -07; glTF split
+from -08; town in motion at scale; the record) and TASK-S29-01 (S29's brief). The S29 row is in
+`plan/REBUILD.md` §9. Nothing waits on the owner. The calls worth a second look are the brief's
+§9. The ones that touch the order: S29 runs after S6 and before S7, with S11 free beside it, and
+"populations overrun the CPU read" (the S23 trigger) is defined as missing T1 (an hour of shots
+in real time) or T2 (the playhead within one cycle).
 
 ## S5 after its review (28 to 29 Nov 2026) — fixes done (TASK-S5-31, TASK-S5-32)
 
@@ -1145,6 +1189,16 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **E2b, re-reading after a one-building edit ≤ 0.2× a fresh read (S25, 1 Dec 2026; the interim
+  review's I2, `docs/slices/S25-review-interim.md`).** Measured 0.92× (edited 11.87 s, fresh
+  12.89 s). After an edit every tower's read is made again (each cut covers the edited chunk's
+  ancestors), so edited ≈ R, the five towers' reads, and fresh ≈ R + B with B ≈ 1.0 s (the octree
+  and the voxelising an edit skips). 0.2× needs R ≤ 0.25 s for all five towers together; E3's own
+  target (≤ 0.33× of 2.3 s) is about 0.76 s for one tower, so even with the towers in parallel and
+  E3 met the ratio stays about 0.4–0.5. Options: (a) keep E2b as a recorded miss; (b) restate it as
+  the octree and the chunks after an edit ≤ 0.2× of a fresh build (met: 18.6 ms against 785 ms,
+  §7.4); (c) fund a patchable read (each chunk's contribution kept at fixed flight nodes and
+  patched, at new bits: `plan/IDEAS.md`). The criterion is unchanged until you say.
 - **B3's gradiometer (TASK-S5-30, 28 Nov 2026):** an empty planet's gradiometer reads 1.35e-12 of
   itself against its layers (criterion 1e-12); each interferometer 9.4e-16. Options (a), (b), (c)
   are in "S5 under way" above and `docs/slices/S5.md` §7.18.
