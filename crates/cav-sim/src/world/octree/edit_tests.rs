@@ -141,11 +141,15 @@ fn edited_octrees_are_fresh_builds(
     let (mut previous, _, _) = through(&store, spec.world.as_ref().unwrap());
     assert_eq!(store.remade(), None, "the first octree is built afresh");
     let (mut made, mut remade, mut checked, mut fresh_made) = (0, 0, 0, 0);
+    // Seconds updating through the store and building afresh (run in release to measure).
+    let (mut updating, mut building) = (0.0, 0.0);
     for step in 1..=edits {
         let what = edit(spec.world.as_mut().unwrap(), &mut draw, span);
         let world_spec = spec.world.as_ref().unwrap();
         world_spec.validate().unwrap_or_else(|e| panic!("edit {step} ({what}): {}", e.0));
+        let started = std::time::Instant::now();
         let (octree, trees, voxelised) = through(&store, world_spec);
+        updating += started.elapsed().as_secs_f64();
         let cost =
             store.remade().unwrap_or_else(|| panic!("edit {step} ({what}): made from the octree before"));
         // Summed again: the ancestors of the chunks changed, and the nodes the octree before had not.
@@ -160,7 +164,9 @@ fn edited_octrees_are_fresh_builds(
         // What a fresh build of this world would summarise: at least its chunks with matter.
         fresh_made += octree.level(0).len();
         if step % every == 0 || step == edits {
+            let started = std::time::Instant::now();
             let fresh = Octree::build(&World::new(world_spec), &|| false).unwrap().unwrap();
+            building += started.elapsed().as_secs_f64();
             assert_eq!(bits(&octree), bits(&fresh), "{}: the octree after edit {step} ({what})", spec.name);
             checked += 1;
             if step % cut_every == 0 || step == edits {
@@ -174,11 +180,14 @@ fn edited_octrees_are_fresh_builds(
             }
         }
     }
+    let name = &spec.name;
+    eprintln!("{name}: {edits} edits, {checked} checked; {remade} chunks made again, {made} voxelised");
+    eprintln!("{name}: fresh builds would make {fresh_made}; {:.1} an edit", remade as f64 / edits as f64);
     eprintln!(
-        "{}: {edits} edits, {checked} octrees checked bit for bit; {remade} chunks summarised again in all \
-         ({:.1} an edit), {made} voxelised, against at least {fresh_made} for fresh builds",
-        spec.name,
-        remade as f64 / edits as f64
+        "{name}: an update {:.1} ms, a fresh build {:.1} ms ({} threads)",
+        1e3 * updating / edits as f64,
+        1e3 * building / f64::from(checked),
+        crate::read::threads()
     );
     // Each edit made again what it reached, not the world.
     assert!(
