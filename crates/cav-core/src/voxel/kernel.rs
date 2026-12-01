@@ -46,22 +46,27 @@ pub const SERIES_EPSILON: f64 = f64::EPSILON / 2.0;
 pub const MAX_KERNEL_WORK: u64 = 2_000_000_000;
 
 /// One monomial `coef · n_x^a n_y^b n_z^c` of a `Q_l`.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Term {
     powers: [usize; 3],
     coef: f64,
 }
 
+#[cfg(test)]
 fn factorial(n: usize) -> f64 {
     (1..=n).fold(1.0, |f, k| f * k as f64)
 }
 
 /// `⟨u^e⟩` for `u` uniform on `[−1, 1]`.
+#[cfg(test)]
 fn mean_power(e: usize) -> f64 {
     if e % 2 == 1 { 0.0 } else { 1.0 / (e as f64 + 1.0) }
 }
 
-/// The monomials of `Q_l`, collected by their powers of `n`.
+/// The monomials of `Q_l`, collected by their powers of `n`: the derivation [`INVARIANT`] comes
+/// from, kept as the tests' reference.
+#[cfg(test)]
 fn q_terms(l: usize) -> Vec<Term> {
     let mut terms: Vec<Term> = Vec::new();
     for j in 0..=l / 2 {
@@ -97,7 +102,9 @@ fn q_terms(l: usize) -> Vec<Term> {
     terms
 }
 
-/// `Q_l` for every even `l` from 4 to [`MAX_ORDER`], made once.
+/// `Q_l` for every even `l` from 4 to [`MAX_ORDER`] as monomials of `n` (S3's form), made once:
+/// the reference [`INVARIANT`] is checked against.
+#[cfg(test)]
 fn table() -> &'static [Vec<Term>] {
     static TABLE: std::sync::OnceLock<Vec<Vec<Term>>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -105,9 +112,96 @@ fn table() -> &'static [Vec<Term>] {
     })
 }
 
-/// `Q_l(n)` at a unit vector `n`: the cube's Legendre term of order `l`, over `(s/2)^l`.
+/// `Q_l` in the cube's invariants (TASK-S25-05, `docs/research/performance-plan.md` §3.2): on the
+/// unit sphere `Q_l` is unchanged by the cube's 48 symmetries, so it is a polynomial in
+/// `σ₂ = X Y + Y Z + Z X` and `σ₃ = X Y Z` (`X = n_x²` and so on; `σ₁ = X + Y + Z = 1`), 2 to 10
+/// terms an order against `q_terms`' 10 to 165. Each entry is `(i, j, numerator, denominator)`
+/// of the coefficient of `σ₂^i σ₃^j`: exact rationals derived from `q_terms`' own (the cube's
+/// moments and Legendre's coefficients, homogenised by `σ₁` and reduced to the elementary
+/// symmetric polynomials; `docs/slices/S25/invariant/derive.py`), checked against it exactly by
+/// `the_invariant_coefficients_are_q_terms_exactly`. Index `(l − 4) / 2`.
+pub const INVARIANT: [&[(u8, u8, i64, i64)]; 7] = [
+    &[(0, 0, -7, 30), (1, 0, 7, 6)],
+    &[(0, 0, 2, 21), (0, 1, 11, 1), (1, 0, -1, 1)],
+    &[(0, 0, 11, 40), (0, 1, -143, 10), (1, 0, -99, 20), (2, 0, 143, 8)],
+    &[(0, 0, -13, 33), (0, 1, -1157, 6), (1, 0, 65, 6), (1, 1, 4199, 6), (2, 0, -221, 6)],
+    &[
+        (0, 0, -1999, 7280),
+        (0, 1, 60197, 140),
+        (0, 2, 29716, 5),
+        (1, 0, 5997, 560),
+        (1, 1, -45543, 20),
+        (2, 0, -81073, 560),
+        (3, 0, 7429, 16),
+    ],
+    &[
+        (0, 0, 17, 12),
+        (0, 1, 15181, 8),
+        (0, 2, -37145, 2),
+        (1, 0, -595, 8),
+        (1, 1, -66861, 4),
+        (2, 0, 646, 1),
+        (2, 1, 334305, 8),
+        (3, 0, -37145, 24),
+    ],
+    &[
+        (0, 0, -6175, 6528),
+        (0, 1, -367175, 48),
+        (0, 2, -2064825, 8),
+        (1, 0, 6175, 96),
+        (1, 1, 2112895, 24),
+        (1, 2, 1964315, 2),
+        (2, 0, -10925, 192),
+        (2, 1, -3611805, 16),
+        (3, 0, -146395, 32),
+        (4, 0, 1964315, 128),
+    ],
+];
+
+/// [`INVARIANT`] as `f64`, for Horner's rule: for each order, the coefficients of `σ₃^j` as a
+/// polynomial in `σ₂`, lowest power first. Each is `numerator / denominator` in `f64`, which is the
+/// rational correctly rounded (both are integers under 2⁵³, and IEEE division rounds correctly).
+fn invariant_table() -> &'static [Vec<Vec<f64>>] {
+    static TABLE: std::sync::OnceLock<Vec<Vec<Vec<f64>>>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        INVARIANT
+            .iter()
+            .map(|terms| {
+                let rows = 1 + terms.iter().map(|t| usize::from(t.1)).max().unwrap_or(0);
+                let mut out = vec![Vec::new(); rows];
+                for &(i, j, num, den) in *terms {
+                    let row = &mut out[usize::from(j)];
+                    if row.len() <= usize::from(i) {
+                        row.resize(usize::from(i) + 1, 0.0);
+                    }
+                    row[usize::from(i)] = num as f64 / den as f64;
+                }
+                out
+            })
+            .collect()
+    })
+}
+
+/// `Q_l(n)` at a unit vector `n`: the cube's Legendre term of order `l`, over `(s/2)^l`. In the
+/// cube's invariants ([`INVARIANT`]) by Horner's rule; zero for an odd `l` or one under 4, `NaN`
+/// past [`MAX_ORDER`].
 #[must_use]
 pub fn q(l: usize, n: Vec3) -> f64 {
+    if l > MAX_ORDER {
+        return f64::NAN;
+    }
+    if l < 4 || l % 2 == 1 {
+        return 0.0;
+    }
+    let (x, y, z) = (n.x * n.x, n.y * n.y, n.z * n.z);
+    let (s2, s3) = (x * y + y * z + z * x, x * y * z);
+    let horner = |row: &[f64], v: f64| row.iter().rev().fold(0.0, |acc, c| acc * v + c);
+    invariant_table()[(l - 4) / 2].iter().rev().fold(0.0, |acc, row| acc * s3 + horner(row, s2))
+}
+
+/// `Q_l(n)` from its monomials of `n` (S3's form, `q_terms`): the reference of [`q`].
+#[cfg(test)]
+fn q_monomials(l: usize, n: Vec3) -> f64 {
     if l > MAX_ORDER {
         return f64::NAN;
     }
@@ -1004,6 +1098,223 @@ mod tests {
         assert!(table()[2].is_empty() && table()[5].is_empty());
         // Control: Q_6 is not Q_4.
         assert!((q(6, Vec3::Z) - q(4, Vec3::Z)).abs() > 1e-3);
+    }
+
+    /// A unit vector from `k`, spread over the sphere (a fixed sequence, the same every run).
+    fn direction(k: u64) -> Vec3 {
+        let u = |m: u64| {
+            let mut z =
+                k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(m.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (z, phi) = (2.0 * u(1) - 1.0, std::f64::consts::TAU * u(2));
+        let r = (1.0 - z * z).sqrt();
+        Vec3::new(r * phi.cos(), r * phi.sin(), z)
+    }
+
+    /// The largest `s/(2R)` at which the kernel's series has a term of order `l`: where
+    /// [`order_needed`] gives an order of at least `l`, scanned from the cube out.
+    fn widest_ratio(l: usize) -> f64 {
+        let mut ratio = 0.0f64;
+        for k in 1..=20_000 {
+            let distance = 0.5 + f64::from(k) * 1e-3;
+            if order_needed(1.0, distance).is_some_and(|o| o >= l) {
+                ratio = ratio.max(0.5 / distance);
+            }
+        }
+        ratio
+    }
+
+    #[test]
+    fn the_invariant_series_is_the_kernel_s() {
+        // E3a (`docs/slices/S25.md` §3, TASK-S25-05): Q_l in the cube's invariants, at every
+        // order 4 … 16 and 200,000 directions, against its monomials' form (S3's): each term of
+        // the series, (s/2R)^l Q_l, within 1e-15 of the monopole at the widest ratio the kernel
+        // takes it at. Control: one coefficient a part in 10⁹ off is caught.
+        let ratios: Vec<f64> = (4..=MAX_ORDER).step_by(2).map(widest_ratio).collect();
+        assert!(ratios.iter().all(|r| *r > 0.05 && *r < 0.2), "{ratios:?}");
+        let mut worst = [0.0f64; 7];
+        for k in 0..200_000 {
+            let n = direction(k);
+            for (i, l) in (4..=MAX_ORDER).step_by(2).enumerate() {
+                let d = (q(l, n) - q_monomials(l, n)).abs() * ratios[i].powi(l as i32);
+                worst[i] = worst[i].max(d);
+            }
+        }
+        eprintln!("E3a: the worst term's difference over the monopole, l = 4 to 16: {worst:?}");
+        assert!(worst.iter().all(|w| *w <= 1e-15), "{worst:?}");
+        // Control: Q_4's σ₂ coefficient changed by a part in 10⁹.
+        let off = |n: Vec3| {
+            let (x, y, z) = (n.x * n.x, n.y * n.y, n.z * n.z);
+            -7.0 / 30.0 + 7.0 / 6.0 * (1.0 + 1e-9) * (x * y + y * z + z * x)
+        };
+        let caught = (0..1000).any(|k| {
+            let n = direction(k);
+            (off(n) - q_monomials(4, n)).abs() * ratios[0].powi(4) > 1e-15
+        });
+        assert!(caught, "a coefficient a part in 10^9 off is caught");
+    }
+
+    /// An exact rational, for re-deriving the series' coefficients (small enough for `i128`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Rational(i128, i128);
+
+    impl Rational {
+        fn new(n: i128, d: i128) -> Self {
+            fn gcd(a: i128, b: i128) -> i128 {
+                if b == 0 { a.abs() } else { gcd(b, a % b) }
+            }
+            let g = gcd(n, d).max(1) * d.signum();
+            Self(n / g, d / g)
+        }
+        fn add(self, o: Self) -> Self {
+            // Over the least common denominator, so that nothing passes `i128` on the way.
+            fn gcd(a: i128, b: i128) -> i128 {
+                if b == 0 { a.abs() } else { gcd(b, a % b) }
+            }
+            let l = self.1 / gcd(self.1, o.1) * o.1;
+            Self::new(self.0 * (l / self.1) + o.0 * (l / o.1), l)
+        }
+        fn mul(self, o: Self) -> Self {
+            let a = Self::new(self.0, o.1);
+            let b = Self::new(o.0, self.1);
+            Self::new(a.0 * b.0, a.1 * b.1)
+        }
+        fn pow(self, e: usize) -> Self {
+            (0..e).fold(Self(1, 1), |acc, _| acc.mul(self))
+        }
+    }
+
+    /// `q_terms(l)` in exact rationals: the same derivation, every step exact.
+    fn q_terms_exact(l: usize) -> Vec<([usize; 3], Rational)> {
+        let fact = |n: usize| (1..=n as i128).product::<i128>();
+        let mean = |e: usize| if e % 2 == 1 { Rational(0, 1) } else { Rational(1, e as i128 + 1) };
+        let mut terms: Vec<([usize; 3], Rational)> = Vec::new();
+        for j in 0..=l / 2 {
+            let sign = if j % 2 == 0 { 1 } else { -1 };
+            let c = Rational::new(
+                sign * fact(2 * l - 2 * j),
+                (1i128 << l) * fact(j) * fact(l - j) * fact(l - 2 * j),
+            );
+            let m = l - 2 * j;
+            for a in 0..=m {
+                for b in 0..=m - a {
+                    let cc = m - a - b;
+                    let multinomial = Rational::new(fact(m), fact(a) * fact(b) * fact(cc));
+                    let mut average = Rational(0, 1);
+                    for p in 0..=j {
+                        for q in 0..=j - p {
+                            let t = j - p - q;
+                            let w = Rational::new(fact(j), fact(p) * fact(q) * fact(t));
+                            average = average
+                                .add(w.mul(mean(a + 2 * p)).mul(mean(b + 2 * q)).mul(mean(cc + 2 * t)));
+                        }
+                    }
+                    let coef = c.mul(multinomial).mul(average);
+                    if coef.0 == 0 {
+                        continue;
+                    }
+                    match terms.iter_mut().find(|t| t.0 == [a, b, cc]) {
+                        Some(term) => term.1 = term.1.add(coef),
+                        None => terms.push(([a, b, cc], coef)),
+                    }
+                }
+            }
+        }
+        terms
+    }
+
+    /// `Q_l` at `n` from exact monomials.
+    fn exact_at(terms: &[([usize; 3], Rational)], n: &[Rational; 3]) -> Rational {
+        terms.iter().fold(Rational(0, 1), |acc, (p, c)| {
+            acc.add(c.mul(n[0].pow(p[0])).mul(n[1].pow(p[1])).mul(n[2].pow(p[2])))
+        })
+    }
+
+    /// `Q_l` at `n` from invariant coefficients, exactly; and the point's `(σ₂, σ₃)`.
+    fn invariant_at(terms: &[(u8, u8, i64, i64)], n: &[Rational; 3]) -> (Rational, (Rational, Rational)) {
+        let [x, y, z] = n.map(|v| v.mul(v));
+        let s2 = x.mul(y).add(y.mul(z)).add(z.mul(x));
+        let s3 = x.mul(y).mul(z);
+        let value = terms.iter().fold(Rational(0, 1), |acc, &(i, j, num, den)| {
+            acc.add(
+                Rational::new(i128::from(num), i128::from(den))
+                    .mul(s2.pow(usize::from(i)))
+                    .mul(s3.pow(usize::from(j))),
+            )
+        });
+        (value, (s2, s3))
+    }
+
+    #[test]
+    fn the_invariant_coefficients_are_q_terms_exactly() {
+        // E3a's exactness: at every rational point (a, b, c)/d of the unit sphere with d ≤ 15,
+        // Q_l from `q_terms`' derivation (done again in exact rationals) and from [`INVARIANT`]
+        // are the same rational, at every order, at more distinct points (σ₂, σ₃) than any order
+        // has coefficients. Control: one coefficient off by one in its numerator is caught.
+        let mut points = Vec::new();
+        for d in 1..=15i128 {
+            for a in 0..=d {
+                for b in a..=d {
+                    for c in b..=d {
+                        if a * a + b * b + c * c == d * d {
+                            points.push([Rational::new(a, d), Rational::new(b, d), Rational::new(c, d)]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut distinct = std::collections::BTreeSet::new();
+        for (k, l) in (4..=MAX_ORDER).step_by(2).enumerate() {
+            let exact = q_terms_exact(l);
+            for n in &points {
+                let (value, sigma) = invariant_at(INVARIANT[k], n);
+                assert_eq!(value, exact_at(&exact, n), "l = {l} at {n:?}");
+                distinct.insert(sigma);
+            }
+            assert!(distinct.len() > INVARIANT[k].len(), "l = {l}: {} points", distinct.len());
+        }
+        // Control: Q_16's last coefficient off by one in its numerator.
+        let mut wrong: Vec<(u8, u8, i64, i64)> = INVARIANT[6].to_vec();
+        wrong[9].2 += 1;
+        let exact = q_terms_exact(16);
+        assert!(points.iter().any(|n| invariant_at(&wrong, n).0 != exact_at(&exact, n)));
+    }
+
+    #[test]
+    fn the_invariant_series_is_closer_to_the_exact_value() {
+        // Recorded beside E3a: at the rational points of the sphere, the invariant form in `f64`
+        // against the exact value and the monomials' form against it (the monomials cancel at the
+        // high orders). Control: both are close (the comparison is of the same numbers).
+        let points = [
+            [1i128, 2, 2, 3],
+            [2, 3, 6, 7],
+            [1, 4, 8, 9],
+            [4, 4, 7, 9],
+            [2, 6, 9, 11],
+            [6, 6, 7, 11],
+            [3, 4, 12, 13],
+        ];
+        let (mut inv, mut mono) = (0.0f64, 0.0f64);
+        for l in (4..=MAX_ORDER).step_by(2) {
+            let exact = q_terms_exact(l);
+            for p in points {
+                let r = [Rational::new(p[0], p[3]), Rational::new(p[1], p[3]), Rational::new(p[2], p[3])];
+                let e = exact_at(&exact, &r);
+                let truth = e.0 as f64 / e.1 as f64;
+                let n = Vec3::new(
+                    p[0] as f64 / p[3] as f64,
+                    p[1] as f64 / p[3] as f64,
+                    p[2] as f64 / p[3] as f64,
+                );
+                inv = inv.max((q(l, n) - truth).abs());
+                mono = mono.max((q_monomials(l, n) - truth).abs());
+            }
+        }
+        eprintln!("Q_l's worst error against the exact value: invariants {inv:.2e}, monomials {mono:.2e}");
+        assert!(inv <= mono && inv < 1e-11 && mono < 1e-9, "{inv} {mono}");
     }
 
     /// The worst error over the sweep of the series to `order` against the quadrature, over its

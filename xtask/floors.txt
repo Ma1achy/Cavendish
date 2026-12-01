@@ -99,10 +99,11 @@
 # TASK-S25-19 (gaps at speed): 5 new gpu tests (cav: G1 fast over town and a terrain, off the
 # frame and at a page's rate, and its control).
 # TASK-S25-18 (the interim review's fixes): 1 new quick test (cav-engine: a stand-in stays while
-# its region is made off the frame); 4 new gpu
-# tests (cav: G1 off the frame over town and a terrain, and its control; cav-render: a mesh made
-# from old neighbours is made again).
-quick 845
+# its region is made off the frame); 4 new gpu tests (cav: G1 off the frame over town and a
+# terrain, and its control; cav-render: a mesh made from old neighbours is made again).
+# TASK-S25-05 (the series in invariants): 3 new quick tests (cav-core: E3a against the monomials,
+# the coefficients exactly, closer to the exact value).
+quick 848
 gpu 63
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
