@@ -19,6 +19,8 @@ struct World {
     band: vec4<f32>,
     // For level k from 1: the snapped middle of level k − 1's box (xyz).
     rings: array<vec4<f32>, 12>,
+    // x: how many chunk draws this frame.
+    draws: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> w: World;
@@ -29,6 +31,21 @@ struct World {
 // The bricks: BRICK_WORDS words each (32 768 occupancy bits, the 4³ sub-block mask, the 64
 // sub-block materials packed four to a word).
 @group(0) @binding(3) var<storage, read> bricks: array<u32>;
+// The world's one buffer of quads, 8 bytes each (`world::pack_quads`): word 0 the plane (6 bits),
+// the corner along u and v (5 bits each), width and height less one (5 bits each), the face
+// (3 bits); word 1 the material (8 bits) and the chunk's slot (16 bits).
+@group(0) @binding(4) var<storage, read> quads: array<vec2<u32>>;
+// This frame's chunk draws, in order (`WorldGpu::prepare_list`).
+struct Draw {
+    slot: u32,
+    count: u32,
+    offset: u32,
+    start: u32,
+};
+@group(0) @binding(5) var<storage, read> draws: array<Draw>;
+// The cull pass's output: each draw's indirect arguments, five words; word 1 is 1 when the chunk
+// is in the frustum.
+@group(0) @binding(6) var<storage, read> culled: array<u32>;
 
 
 // A colour for level k of the clipmap (the LOD bands): a categorical set, so that neighbouring
@@ -79,6 +96,56 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     out.clip = w.view_proj * vec4<f32>(position, 1.0);
     out.face = attributes.x;
     out.material = attributes.y;
+    return out;
+}
+
+// The chunks from the one quad buffer (TASK-S25-11): vertex `i` is corner [0, 1, 2, 0, 2, 3][i % 6]
+// of the frame's quad `i / 6`, found in the draw whose quads hold it (a binary search over the
+// draws' first quads); a culled chunk's corners all collapse to one point, so nothing is drawn.
+// The corner is `world::unpack_quad`'s and the position is `vs_chunk`'s arithmetic, so the
+// picture is the per-chunk draw's.
+@vertex
+fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
+    let q = vertex / 6u;
+    var lo = 0u;
+    var hi = w.draws.x;
+    while hi - lo > 1u {
+        let mid = (lo + hi) / 2u;
+        if draws[mid].start <= q {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let d = draws[lo];
+    var out: MeshOut;
+    out.face = 0u;
+    out.material = 0u;
+    if culled[lo * 5u + 1u] == 0u {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+    let word = quads[d.offset + q - d.start];
+    let plane = word.x & 63u;
+    let a = (word.x >> 6u) & 31u;
+    let b = (word.x >> 11u) & 31u;
+    let width = ((word.x >> 16u) & 31u) + 1u;
+    let height = ((word.x >> 21u) & 31u) + 1u;
+    let face = (word.x >> 26u) & 7u;
+    var corners = array<vec2<u32>, 6>(
+        vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),
+        vec2<u32>(0u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+    let c = corners[vertex % 6u];
+    let axis = face / 2u;
+    var cell = vec3<u32>(0u);
+    cell[axis] = plane;
+    cell[(axis + 1u) % 3u] = a + c.x * width;
+    cell[(axis + 2u) % 3u] = b + c.y * height;
+    let origin = origins[d.slot].xyz;
+    let position = origin + vec3<f32>(cell) * w.params.x;
+    out.clip = w.view_proj * vec4<f32>(position, 1.0);
+    out.face = face;
+    out.material = word.y & 255u;
     return out;
 }
 

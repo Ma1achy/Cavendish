@@ -478,7 +478,8 @@ impl Streaming {
             }
             changed |= self.take(hash, &world.grid, want, made);
         }
-        if let Some(note) = self.cache.as_ref().and_then(|c| c.lock().ok().and_then(|mut c| c.note())) {
+        // The cache's notes, when no thread holds it (the frame never waits for a file).
+        if let Some(note) = self.cache.as_ref().and_then(|c| c.try_lock().ok().and_then(|mut c| c.note())) {
             self.notes.push(note);
         }
         // Handed out: up to `most`, keeping the threads busy (twice as many in flight as
