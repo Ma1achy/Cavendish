@@ -19,7 +19,8 @@ struct World {
     band: vec4<f32>,
     // For level k from 1: the snapped middle of level k − 1's box (xyz).
     rings: array<vec4<f32>, 12>,
-    // x: how many chunk draws this frame.
+    // x: how many chunk draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the
+    // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells.
     draws: vec4<u32>,
 };
 
@@ -70,6 +71,14 @@ fn bayer(p: vec2<f32>) -> f32 {
     let x = u32(p.x) % 4u;
     let y = u32(p.y) % 4u;
     return (f32(m[x + 4u * y]) + 0.5) / 16.0;
+}
+
+// A number in [0, 1) from `v`, the same for the same `v` (PCG's output step).
+fn hash_unit(v: u32) -> f32 {
+    var x = v * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    return f32(x >> 8u) / 16777216.0;
 }
 
 fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
@@ -164,6 +173,7 @@ struct BrickOut {
     @location(1) @interpolate(flat) origin: vec3<f32>,
     @location(2) @interpolate(flat) params: vec4<f32>,
     @location(3) @interpolate(flat) slot: u32,
+    @location(4) @interpolate(flat) brick: u32,
 };
 
 // The 36 corners of a cube's twelve triangles, as bits of the corner index (x, y, z).
@@ -193,6 +203,7 @@ fn vs_brick(
     out.origin = origin.xyz;
     out.params = vec4<f32>(origin.w, f32(info.y), f32(info.z), 0.0);
     out.slot = info.x;
+    out.brick = info.w;
     return out;
 }
 
@@ -266,7 +277,15 @@ fn fs_brick(in: BrickOut) -> FragOut {
             let m = abs(at - w.rings[min(level, 11u)].xyz) / finer;
             alpha = select(1.0, 0.0, max(max(m.x, m.y), m.z) < w.band.z);
         }
-        if bayer(in.clip.xy) >= alpha {
+        // The threshold is the hit cell's own (TASK-S25-19): a hash of the brick's key and the
+        // cell, so a cell keeps its threshold as the camera moves and the fade does not crawl
+        // across the world; S5's was the screen's 4×4 pattern, which the world slid under.
+        let c = vec3<u32>(hit.cell);
+        var threshold = hash_unit(in.brick ^ (c.x + 32u * (c.y + 32u * c.z)) * 2654435761u);
+        if w.draws.y == 1u {
+            threshold = bayer(in.clip.xy);
+        }
+        if threshold >= alpha {
             discard;
         }
     }

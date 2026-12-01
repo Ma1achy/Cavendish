@@ -487,3 +487,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The linear kernel's far field past 20 sizes** (TASK-S6-07): its error grows as `ε(R/s)³`
   (`docs/slices/S6/TASK-S6-16.md` §4), and expanding the density about the body's centroid
   instead of `p` might take back the split's extra order for the potential. Unmeasured ([D] §1.2's last bullet).
+- **A stand-in masked where its children are ready** (TASK-S25-19): a coarse brick standing in
+  is marched whole over finer chunks already drawn inside it, so the two surfaces can fight for a
+  pixel while the camera moves; an 8-bit mask a brick (its children whose region is drawn by
+  something finer) and a discard in the march for a hit in a masked child would end it.
+- **A flicker measure that ignores rounding** (TASK-S25-19): the dither-stability measurement
+  counts the geometry's one-pixel rounding at moving edges as flicker; rendering an id per level
+  (not colour) and comparing only the seams' band would isolate the dither.
