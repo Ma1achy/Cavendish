@@ -15,6 +15,33 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S29's brief (1 Dec 2026) — written ahead, waiting for S6
+
+`docs/slices/S29.md` (TASK-S29-01), written while S6 waits on S25, so that S29's builder can start
+when S6 is tagged. Two strands: A, time and events (TASK-S6-11 to -14, TASK-S22-01), and B, shapes
+(TASK-S6-06, TASK-S5-07), which needs nothing from A. Settled in the brief, with bounds proved:
+- **time** is `Time { span: i64, offset: f64 }` with a span of 2²⁰ s. Every existing scene keeps
+  its bits, and an instant is exact to 1.2e-10 s at any time. Periodic phases are reduced exactly
+  in turns and evaluated by a portable sin and cos;
+- **events** are found by a conservative scan on the motions' speed bounds and bisected to 2⁻³⁰ s.
+  They are resolved into a scene without events, so the read is untouched;
+- **live bodies** are integrated by RK4, by a closed-form flight under gravity alone, and by
+  Yoshida–Cayley for rotation. They are read through quintic Hermite tracks, with a `live` ledger
+  line;
+- **the rolling mode** is `AtEnd::Forever`, a ring of 2¹⁶ shots a tower.
+
+New tasks: TASK-S29-02 to -07:
+- -02, the research note on analytic bodies, before TASK-S5-07;
+- -03, long runs in windows;
+- -04, portable trig;
+- -05, the asymmetric free top;
+- -06, events on readings, towers and the record;
+- -07, the record.
+
+TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was split off. Nothing
+waits on the owner. Two questions for George are below ("For George"). The calls worth a second
+look are the brief's §9.
+
 ## S6, TASK-S6-16 the linear-density polyhedron (1 Dec 2026) — built, not reviewed
 
 **Done** (branch `task/TASK-S6-16`, not yet a PR; notes and results
@@ -1254,6 +1281,13 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   tag>`; for S1 that is `s0-shell`.
 
 ## For George
+
+**Added 1 Dec 2026 (`docs/slices/S29.md`): the towers' clocks.**
+- Do the real towers fire from one shared trigger, or does each run on its own clock? The default
+  is one array clock, with each tower's schedule able to differ (cycle, start, offset, gaps,
+  windows, losses), and no drift between clocks.
+- How precisely are real shots timestamped (GPS-disciplined, to about a nanosecond?)? The default
+  is that a shot's time is exact, to 1.2e-10 s, with no timestamp noise.
 
 **Added 28 Nov 2026 (`docs/research/paper-real-read.md`): AION-10's real sequence numbers.** Every
 phase in the polyhedral-gravity paper is now the flight integral along Cavendish's model of the
