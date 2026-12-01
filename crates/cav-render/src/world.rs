@@ -43,7 +43,41 @@
 //! zero background pixels inside the world's silhouette in every frame), with control arms
 //! ([`WorldGpu::without_resident_stand_ins`], [`WorldGpu::stand_ins_dithered`]).
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
+use std::hash::BuildHasherDefault;
+
+/// The maps a frame looks into thousands of times, keyed by chunk keys: hashed by [`KeyHasher`],
+/// not SipHash (TASK-S25-11: a tenth of the frame's CPU). The keys are the world's own, never an
+/// adversary's, so a hasher that is fast and not keyed is enough.
+type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<KeyHasher>>;
+/// See [`HashMap`].
+type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<KeyHasher>>;
+
+/// A small multiplicative hasher for chunk keys and levels (integers): each word mixed in by a
+/// multiply and a rotate.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0 ^ (self.0 >> 29);
+        h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (h >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(26) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -1070,6 +1104,10 @@ pub struct WorldGpu {
     quads: QuadArena,
     /// The buffers written each frame and their bind groups.
     persistent: Option<Persistent>,
+    /// What the frame looked like when it last had nothing to mesh (a fingerprint of its resident
+    /// chunks, its near set and the meshes held), and how many meshes have been let go.
+    idle: Option<u64>,
+    dropped: u64,
     /// True to draw each chunk from its own buffers with its own indirect draw, as S4 to S25-10
     /// did: the reference of `gpu_the_world_draws_the_same_from_one_buffer` (TASK-S25-11). Set
     /// before anything is drawn; never in the application.
@@ -1175,6 +1213,7 @@ impl WorldGpu {
     /// Lets chunk `key`'s mesh go: its slot and vertices given back.
     fn drop_mesh(&mut self, key: ChunkKey) {
         if let Some(mesh) = self.meshes.remove(&key) {
+            self.dropped += 1;
             self.vertices -= mesh.vertex_count;
             self.free_meshes.push(mesh.slot);
             if let Some(block) = mesh.block {
@@ -1366,8 +1405,8 @@ impl WorldGpu {
             && view.seams == cav_sim::world::clipmap::Seams::Dither
             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
         let centre_at = lod_centre(view);
-        let wanted: Option<std::collections::HashSet<(u8, ChunkKey)>> = list.map(|list| {
-            let mut set: std::collections::HashSet<(u8, ChunkKey)> = list.iter().copied().collect();
+        let wanted: Option<HashSet<(u8, ChunkKey)>> = list.map(|list| {
+            let mut set: HashSet<(u8, ChunkKey)> = list.iter().copied().collect();
             let mut by_ancestor = 0usize;
             for &(level, key) in list {
                 let resident = if level == 0 {
@@ -1435,7 +1474,30 @@ impl WorldGpu {
         // read uses (one in a page); the buffers are made here in the same order, so slots do not
         // depend on the thread count.
         let eye = camera.origin + camera.eye;
-        let mut todo = self.to_mesh(&near, frame, eye);
+        // Nothing to mesh last frame and nothing changed since (the resident chunks, by key and by
+        // the cells they hold; the near set; the meshes held): nothing to mesh now, without
+        // looking at every near chunk's neighbours again (TASK-S25-11: a quarter of the frame).
+        let print = {
+            let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+            let key = |k: &ChunkKey| {
+                (k.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (k.y as u64).rotate_left(21)
+                    ^ (k.z as u64).rotate_left(42)
+            };
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for (k, c) in &frame.chunks {
+                h = mix(mix(h, key(k)), Arc::as_ptr(c) as usize as u64);
+            }
+            for (k, _) in &near {
+                h = mix(h, key(k));
+            }
+            mix(
+                mix(mix(h, self.meshes.len() as u64), self.empty.len() as u64),
+                self.meshed ^ self.dropped.rotate_left(32),
+            )
+        };
+        let mut todo = if self.idle == Some(print) { Vec::new() } else { self.to_mesh(&near, frame, eye) };
+        let nothing_to_mesh = todo.is_empty();
         // At a cap with the same wanted as when it was reached: nothing is meshed (it would be
         // thrown away again), and the cap is said again.
         let fingerprint = self.fingerprint(&todo);
@@ -1494,7 +1556,7 @@ impl WorldGpu {
                     ready.push((key, cells, then, mesh));
                 }
             }
-            let taken: std::collections::HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
+            let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
             for (_, _, key, cells) in &todo {
                 if taken.contains(key) || mesher.in_flight.contains(key) {
                     continue;
@@ -1692,6 +1754,8 @@ impl WorldGpu {
             );
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+        // Remembered only when nothing was to be made (so nothing was made, and `print` holds).
+        self.idle = nothing_to_mesh.then_some(print);
         // The fingerprint of what will be wanted next frame if nothing changes: what this frame
         // left (the same chunks as would be listed then), so that the next frame skips them.
         if self.full.is_some() {
@@ -1767,7 +1831,7 @@ impl WorldGpu {
             .chain(near.iter().filter(|(k, c)| !ready(k, c)).map(|(k, _)| (0, *k)))
             .chain(far.iter().filter(|(k, _)| !self.bricks.contains_key(*k) && seen(k)).map(|(k, _)| **k))
             .collect();
-        let near_keys: std::collections::HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
+        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
         let held = self
             .meshes
             .keys()
@@ -1887,10 +1951,10 @@ impl WorldGpu {
         self.drawn.extend(order.iter().map(|(key, _)| *key));
         // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
         // something of this camera's not yet ready (its finer partner in the band is missing).
-        let whole_set: std::collections::HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
-            std::collections::HashSet::new()
+        let whole_set: HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
+            HashSet::default()
         } else {
-            let mut set: std::collections::HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
+            let mut set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
             for &(level, key) in &unready_items {
                 for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
                     set.insert((to, cav_sim::world::clipmap::ancestor(level, key, to)));
@@ -2131,7 +2195,7 @@ mod tests {
         let neighbours = [None, Some(&east[..]), None, None, None, None];
         let mesh = greedy_mesh(&cells, neighbours, 9);
         // The exposed faces, counted cell by cell: per face direction and material.
-        let mut want = HashMap::new();
+        let mut want = HashMap::default();
         let occupied = |c: [i32; 3]| -> bool {
             if c.iter().all(|v| (0..32).contains(v)) {
                 cells[cell_index(c.map(|v| v as u32))] != 0
@@ -2161,7 +2225,7 @@ mod tests {
                 }
             }
         }
-        let mut got = HashMap::new();
+        let mut got = HashMap::default();
         for quad in mesh.vertices.chunks(4) {
             let [a, _, c, _] = [quad[0], quad[1], quad[2], quad[3]];
             let face = a.attributes[0];

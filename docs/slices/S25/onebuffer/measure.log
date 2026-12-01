@@ -1,0 +1,28 @@
+2026-12-01T13:56:13 warm before exit 0
+2026-12-01T13:56:16 warm s25-10 exit 0
+2026-12-01T13:56:19 warm after exit 0
+2026-12-01T13:57:16 fly-before-1 exit 0; load 13 % (most 42); #   ms                 3.831    14.629 |#   cpu_ms             2.193    12.885 |#   encode_ms          2.149     6.909
+2026-12-01T13:58:13 fly-s25-10-1 exit 0; load 13 % (most 44); #   ms                 4.225    10.023 |#   cpu_ms             2.748     7.889 |#   encode_ms          2.659     7.351
+2026-12-01T13:59:08 fly-after-1 exit 0; load 12 % (most 65); #   ms                 2.599     6.906 |#   cpu_ms             1.523     5.263 |#   encode_ms          1.472     3.803
+2026-12-01T14:00:05 fly-before-2 exit 0; load 12 % (most 42); #   ms                 3.648    14.322 |#   cpu_ms             2.173    12.800 |#   encode_ms          2.121     6.808
+2026-12-01T14:01:54 fly-s25-10-2 exit 0; load 11 % (most 43); #   ms                 4.178    13.084 |#   cpu_ms             2.582    11.420 |#   encode_ms          2.535     5.322
+2026-12-01T14:02:50 fly-after-2 exit 0; load 11 % (most 34); #   ms                 2.650     6.864 |#   cpu_ms             1.522     5.192 |#   encode_ms          1.480     3.298
+2026-12-01T14:03:47 fly-before-3 exit 0; load 12 % (most 40); #   ms                 4.002    19.001 |#   cpu_ms             2.201    17.051 |#   encode_ms          2.150     6.726
+2026-12-01T14:04:43 fly-s25-10-3 exit 0; load 14 % (most 38); #   ms                 3.865    10.300 |#   cpu_ms             2.459     8.002 |#   encode_ms          2.414     7.167
+2026-12-01T14:05:38 fly-after-3 exit 0; load 15 % (most 50); #   ms                 2.599     6.798 |#   cpu_ms             1.482     4.982 |#   encode_ms          1.447     3.638
+2026-12-01T14:06:35 fly-before-timed exit 0; load 12 % (most 29); #   gpu_cull_ms        0.010     0.012 |#   gpu_bodies_ms      0.031     0.040 |#   gpu_chunks_ms      0.119     0.225 |#   gpu_bricks_ms      1.186     2.060 |#   gpu_lines_ms       0.001     0.002
+2026-12-01T14:07:31 fly-s25-10-timed exit 0; load 11 % (most 34); #   gpu_cull_ms        0.009     0.010 |#   gpu_bodies_ms      0.026     0.039 |#   gpu_chunks_ms      0.117     0.223 |#   gpu_bricks_ms      1.077     2.183 |#   gpu_lines_ms       0.001     0.002
+2026-12-01T14:08:26 fly-after-timed exit 0; load 12 % (most 43); #   gpu_cull_ms        0.008     0.010 |#   gpu_bodies_ms      0.014     0.031 |#   gpu_chunks_ms      0.082     0.141 |#   gpu_bricks_ms      0.793     2.150 |#   gpu_lines_ms       0.001     0.002
+2026-12-01T14:08:26 done
+# second set (the binary with the frame's idle check and the key hasher; 'after' below is what §7.7 reports):
+2026-12-01T14:14:18 warm before exit 0
+2026-12-01T14:14:21 warm after exit 0
+2026-12-01T14:17:57 fly-before-1 exit 0; LOAD 50 % (most 77), not quiet; #   ms                 4.756    16.974 |#   cpu_ms             3.088    14.965 |#   encode_ms          2.954     7.953
+2026-12-01T14:21:29 fly-after-1 exit 0; LOAD 51 % (most 73), not quiet; #   ms                 2.285     6.593 |#   cpu_ms             1.126     5.295 |#   encode_ms          1.095     3.923
+2026-12-01T14:25:05 fly-before-2 exit 0; LOAD 49 % (most 100), not quiet; #   ms                 5.063    17.120 |#   cpu_ms             3.066    14.769 |#   encode_ms          2.941     8.427
+2026-12-01T14:26:00 fly-after-2 exit 0; load 12 % (most 47); #   ms                 2.179     6.267 |#   cpu_ms             1.043     4.881 |#   encode_ms          1.002     3.183
+2026-12-01T14:26:57 fly-before-3 exit 0; load 11 % (most 43); #   ms                 3.981    14.627 |#   cpu_ms             2.302    12.536 |#   encode_ms          2.249     8.110
+2026-12-01T14:27:52 fly-after-3 exit 0; load 11 % (most 43); #   ms                 2.109     6.253 |#   cpu_ms             1.020     4.768 |#   encode_ms          0.980     2.870
+2026-12-01T14:28:48 fly-before-timed exit 0; load 11 % (most 38); #   gpu_cull_ms        0.010     0.012 |#   gpu_bodies_ms      0.031     0.040 |#   gpu_chunks_ms      0.121     0.227 |#   gpu_bricks_ms      1.196     2.068 |#   gpu_lines_ms       0.001     0.002
+2026-12-01T14:29:44 fly-after-timed exit 0; load 13 % (most 51); #   gpu_cull_ms        0.008     0.010 |#   gpu_bodies_ms      0.014     0.031 |#   gpu_chunks_ms      0.083     0.141 |#   gpu_bricks_ms      0.777     2.157 |#   gpu_lines_ms       0.001     0.002
+2026-12-01T14:29:44 done
