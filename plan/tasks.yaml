@@ -559,7 +559,7 @@
   title: Analytic bodies - the polyhedron (Platonic solids, flat-faced meshes) with the missing low multipoles as a test
 - id: TASK-S5-07
   milestone: S29
-  title: "Analytic bodies - the ellipsoid; sheets, polygons, discs, rods and rings; torus, cylinder and cone by exact 1-D integrals (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
+  title: "Analytic bodies - the ellipsoid; sheets, polygons, discs, rods and rings; torus, cylinder and cone by exact 1-D integrals (moved to S29 by the S6 brief, docs/slices/S6.md 6) (its method question split off as the research note TASK-S29-02 by the S29 brief)"
 - id: TASK-S6-06
   milestone: S29
   title: "Shapes from 2-D profiles - extrude, revolve, sweep - with a recipe (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
@@ -580,14 +580,14 @@
   title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-12
   milestone: S29
-  title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
+  title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact (moved to S29 by the S6 brief, docs/slices/S6.md 6) (split by the S29 brief, docs/slices/S29.md 8: long runs read in windows, exact launches and walk checkpoints to TASK-S29-03, portable trig to TASK-S29-04)"
 
 - id: TASK-S6-13
   milestone: S29
-  title: "Live motion (the owner, 28 Nov 2026), beside the pre-baked kind: a body can be spawned at any time with initial conditions (position, velocity, orientation, angular velocity at t0) and a motion law integrated on the fly (ballistic under the local g, drag, springs, forces and torques given as data; S7 later adds contact). Deterministic: fixed-step integration with seeded randomness gives the same bits on every machine and thread count. The read sees a live body through its recorded trajectory with dense output (Hermite) between steps, the interpolation error bounded and carried in the ledger, so the quadrature stays honest; pre-baked and live bodies mix in one scene. Spawn from every surface (panel, console `spawn`, CLI, MCP). Oracles: a live ballistic body equals the closed-form parabola within its ledger, a live body given a pre-baked law reproduces it, replay from the log is bit-identical (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
+  title: "Live motion (the owner, 28 Nov 2026), beside the pre-baked kind: a body can be spawned at any time with initial conditions (position, velocity, orientation, angular velocity at t0) and a motion law integrated on the fly (ballistic under the local g, drag, springs, forces and torques given as data; S7 later adds contact). Deterministic: fixed-step integration with seeded randomness gives the same bits on every machine and thread count. The read sees a live body through its recorded trajectory with dense output (Hermite) between steps, the interpolation error bounded and carried in the ledger, so the quadrature stays honest; pre-baked and live bodies mix in one scene. Spawn from every surface (panel, console `spawn`, CLI, MCP). Oracles: a live ballistic body equals the closed-form parabola within its ledger, a live body given a pre-baked law reproduces it, replay from the log is bit-identical (moved to S29 by the S6 brief, docs/slices/S6.md 6) (split by the S29 brief, docs/slices/S29.md 8: the asymmetric free top to TASK-S29-05)"
 - id: TASK-S6-14
   milestone: S29
-  title: "Events and triggers as data (the owner, 28 Nov 2026): a scene carries rules 'when condition, do actions'. Conditions: a time, a shot number, a body entering or leaving a region, two bodies meeting, a reading crossing a threshold, another event. Actions: spawn or remove a body, switch its motion (pre-baked or live), apply an impulse, change a material or density, change a tower's schedule or noise, start or stop recording, mark the dataset. Events are evaluated in time order at exact crossing times (root-found, not at the next frame), logged, undoable in the editor, and replayed bit-identically; long runs (TASK-S6-12) and the live mode keep them bounded. Oracles: a time-triggered spawn equals the same body placed by hand, a region trigger fires at the analytic crossing time to 1e-9 s, a chain of events replays identically (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
+  title: "Events and triggers as data (the owner, 28 Nov 2026): a scene carries rules 'when condition, do actions'. Conditions: a time, a shot number, a body entering or leaving a region, two bodies meeting, a reading crossing a threshold, another event. Actions: spawn or remove a body, switch its motion (pre-baked or live), apply an impulse, change a material or density, change a tower's schedule or noise, start or stop recording, mark the dataset. Events are evaluated in time order at exact crossing times (root-found, not at the next frame), logged, undoable in the editor, and replayed bit-identically; long runs (TASK-S6-12) and the live mode keep them bounded. Oracles: a time-triggered spawn equals the same body placed by hand, a region trigger fires at the analytic crossing time to 1e-9 s, a chain of events replays identically (moved to S29 by the S6 brief, docs/slices/S6.md 6) (split by the S29 brief, docs/slices/S29.md 8: reading conditions and the tower, recording and dataset actions to TASK-S29-06)"
 
 - id: TASK-S6-15
   milestone: S6
@@ -607,6 +607,24 @@
 - id: TASK-S29-01
   milestone: S29
   title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
+- id: TASK-S29-02
+  milestone: S29
+  title: "Research note docs/research/s29-analytic-bodies.md (split from TASK-S5-07 by the S29 brief): for the ellipsoid, sheets, polygons, discs, rods, rings, torus, cylinder and cone, which have closed forms and which need a 1-D integral, its quadrature and error bound, independent references for each, and special functions that stay portable (Carlson's symmetric integrals by duplication, + - x / sqrt only)"
+- id: TASK-S29-03
+  milestone: S29
+  title: "Long runs read in windows (split from TASK-S6-12 by the S29 brief): a lazy TowerClock per tower, launches as their exact value rounded once, walk jitter as an exact i128 sum with a checkpoint every 2^16 shots, Shots for a window, cav run --from --to, time_span.npy and bundle version 5; oracles: a 30-year schedule's count and last shot exact, a window equal to the whole run's shots bit for bit"
+- id: TASK-S29-04
+  milestone: S29
+  title: "Portable trig (split from TASK-S6-12 by the S29 brief): cav_core::trig sin and cos of turns by exact octant reduction and a fixed polynomial (+ - x only), every pose through it; oracles: within 1 ulp of a 40-digit reference, the same digest natively and in wasm, THROUGH_LIBM emptied"
+- id: TASK-S29-05
+  milestone: S29
+  title: "The asymmetric free top through live motion (split from TASK-S6-13 by the S29 brief): the fourth-order Yoshida composition of the Strang splitting with Cayley rotations, torques as half kicks; oracle: van Zon and Schofield's exact form (docs/research/rigid-bodies.md B10) within 1e-9 rad over 20 s, order 4, the Strang control failing"
+- id: TASK-S29-06
+  milestone: S29
+  title: "Events on readings, towers and the record (split from TASK-S6-14 by the S29 brief): reading conditions found at shots in time-ordered blocks, the same on any thread count; the Schedule, Record and Mark actions, the bundle's recorded mask and marks; the Noise action wired with TASK-S11-08"
+- id: TASK-S29-07
+  milestone: S29
+  title: "S29's record: the demo, the tiers, the validation report against S6's tag, ARCHITECTURE, the recipes (a body or a motion, an event action, a shape, a source), PROGRESS"
 
 - id: TASK-S14-12
   milestone: S14
