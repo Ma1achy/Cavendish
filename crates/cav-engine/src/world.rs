@@ -873,9 +873,26 @@ mod tests {
         assert!(near_camera > 10 && !frame.bricks.is_empty(), "{near_camera}");
         assert!(frame.chunks.len() + frame.bricks.len() <= MAX_RESIDENT);
         assert!(streaming.bytes() <= MAX_RESIDENT_BYTES);
-        // Moving the camera drops what it no longer wants, but never a tower's chunks.
+        // Moving the camera drops what it no longer wants, but never a tower's chunks. Since
+        // TASK-S25-17 a chunk no longer wanted stays while it stands in for the coarser bricks
+        // now wanted over it (no hole as the camera leaves); so at once, every one left there is
+        // a stand-in, and once the streaming settles none is left.
         let moved = view_above([-300.0, 200.0, 0.0], 4.0);
-        streaming.refresh(&spec, &[moved], &contents);
+        streaming.refresh(&spec, std::slice::from_ref(&moved), &contents);
+        let left_behind: Vec<ChunkKey> = streaming
+            .frame()
+            .unwrap()
+            .chunks
+            .keys()
+            .filter(|k| grid.chunk_box(**k).centre().x > 250.0)
+            .copied()
+            .collect();
+        assert!(
+            left_behind.iter().all(|k| streaming.standing.contains(&(0, *k))),
+            "a chunk kept that stands in for nothing"
+        );
+        assert!(tower_chunks.iter().all(|k| streaming.frame().unwrap().chunks.contains_key(k)));
+        settle(&mut streaming);
         let frame = streaming.frame().unwrap();
         assert_eq!(frame.chunks.keys().filter(|k| grid.chunk_box(**k).centre().x > 250.0).count(), 0);
         assert!(tower_chunks.iter().all(|k| frame.chunks.contains_key(k)));
