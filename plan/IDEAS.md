@@ -455,9 +455,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   sky) is not counted, and the scripted paths keep the sky out of the frame so that every
   background pixel inside is one; a depth read-back (the far plane, not the colour) would let a
   path look at the horizon too.
-- **Stand-ins that draw only what is missing** (TASK-S25-17): a coarse brick standing in is
-  marched whole over the finer chunks already ready inside it (they fight a frame or two where
-  their surfaces differ); clipping its march to the unready children's boxes would end that.
+- **Stand-ins that draw only what is missing** (TASK-S25-17): done by TASK-S25-21 with the
+  stencil (the ready items mark their samples, the stand-ins draw only on unmarked ones). Left:
+  a stand-in in front of a farther ready item is not drawn there either, so the item behind
+  shows through for the frames the region waits. A stencil value a stand-in (the ready items
+  inside it writing their stand-in's number, each stand-in tested for its own) would keep it in
+  front; it costs a draw a stand-in and the ready items grouped by the stand-in they lie in.
 - **The far corner at speed** (TASK-S25-17): flying `stress-1e10` at 160 m s⁻¹ at a page's rate,
   one frame in 240 shows a sliver of background (98 to 388 pixels) at the frame's farthest corner,
   open to its edge (not a G1 hole): the far field's budget (`MAX_BRICK_OVERDRAW`) leaving its

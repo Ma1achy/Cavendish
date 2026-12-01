@@ -2151,7 +2151,8 @@ impl WorldGpu {
         let ready_chunks = ready_chunks.unwrap_or((chunks.len(), total_quads));
         // The ready bricks first, then the stand-ins: drawn in that order (TASK-S25-21).
         let standing_set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
-        let (mut order, standing_order): (Vec<((u8, ChunkKey), u32)>, Vec<_>) =
+        type Chosen = Vec<((u8, ChunkKey), u32)>;
+        let (mut order, standing_order): (Chosen, Chosen) =
             chosen.iter().map(|&i| held[i]).partition(|(key, _)| !standing_set.contains(key));
         let ready_bricks = order.len() as u32;
         if !self.stand_ins_hidden {
