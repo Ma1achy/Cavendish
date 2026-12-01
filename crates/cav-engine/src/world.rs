@@ -13,6 +13,12 @@
 //! `Engine::poll`) makes at most a stated number of them within a stated time, so the frame is
 //! never held for long and the work is the same in a page, which has one thread.
 //!
+//! **Off the frame** (TASK-S25-10). Natively the engine's streaming makes its chunks and bricks on
+//! threads of its own ([`Streaming::set_background`]): a step hands out what is queued, takes in
+//! what is done and never waits; what the camera no longer wants when it arrives is let go. In a
+//! page, which has one thread, and in tests that must be the same on every machine, a step makes
+//! them itself, in batches, as before.
+//!
 //! **Bounded** (`docs/slices/S4.md` §3.1, rows W5 and W6; [`Caps`]): at most [`MAX_RESIDENT`] chunks and
 //! bricks and [`MAX_RESIDENT_BYTES`] of them; the queue is what is wanted and not resident, so at
 //! most [`MAX_RESIDENT`]; the wanted set is cut to the nearest [`MAX_RESIDENT`] and the cut is
@@ -40,6 +46,13 @@ mod cache;
 #[path = "world/cache_web.rs"]
 mod cache;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "world/maker_native.rs"]
+mod maker;
+#[cfg(target_arch = "wasm32")]
+#[path = "world/maker_web.rs"]
+mod maker;
+
 pub use cache::Cache;
 
 /// The most chunks and bricks resident together.
@@ -66,6 +79,9 @@ enum Made {
     Cached(Option<ChunkCells>),
     /// A chunk made now.
     Chunk(Option<ChunkCells>),
+    /// A chunk made now and already written to the cache (by a background thread).
+    #[allow(dead_code)] // made only by the native threads (`world/maker_native.rs`)
+    Stored(Option<ChunkCells>),
     /// A brick made now.
     Brick(Option<cav_core::voxel::world::Brick>),
     /// A chunk that could not be made, and why.
@@ -93,13 +109,15 @@ impl Default for Caps {
 pub struct Streaming {
     /// What it holds itself to.
     caps: Caps,
-    /// The world being streamed: its hash, and its pieces made solids.
-    world: Option<(u64, World)>,
+    /// The world being streamed: its hash, and its pieces made solids (shared with the makers).
+    world: Option<(u64, Arc<World>)>,
     frame: WorldFrame,
     known_empty: HashSet<Want>,
     queue: VecDeque<Want>,
     bytes: usize,
-    cache: Option<Cache>,
+    /// The region cache, shared with the background threads, which read and write it off the
+    /// frame (TASK-S25-10).
+    cache: Option<Arc<std::sync::Mutex<Cache>>>,
     /// What streaming has to say once: a cut, a refusal.
     notes: Vec<String>,
     /// What the last refresh was asked for (the world, the cameras' snapped level boxes, the
@@ -119,6 +137,13 @@ pub struct Streaming {
     /// longer wanted at once, as S4 did, so that a region whose new level is not made yet holds
     /// nothing the renderer has not drawn before. Never set it in the application.
     pub without_stand_ins: bool,
+    /// Whether chunks and bricks are made on threads of their own ([`Streaming::set_background`]).
+    background: bool,
+    /// Those threads, for the world being streamed (natively, when `background`).
+    maker: Option<maker::Maker>,
+    /// What the last refresh wanted (and kept standing): something made after the camera moved on
+    /// is let go when it arrives.
+    keep: HashSet<Want>,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -152,7 +177,7 @@ impl Streaming {
     /// Reads and writes chunks through the region files under `folder` from now on (natively;
     /// in a page, nothing). `None` for no cache.
     pub fn set_cache(&mut self, folder: Option<std::path::PathBuf>) {
-        self.cache = folder.map(Cache::new);
+        self.cache = folder.map(|f| Arc::new(std::sync::Mutex::new(Cache::new(f))));
     }
 
     /// The resident world, when the scene has one.
@@ -176,7 +201,7 @@ impl Streaming {
     /// How many are waiting to be made.
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + self.in_flight().len()
     }
 
     /// Bytes resident.
@@ -202,16 +227,27 @@ impl Streaming {
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
         let Some(world_spec) = &spec.world else {
-            let without_stand_ins = self.without_stand_ins;
-            *self = Self { cache: self.cache.take(), caps: self.caps, without_stand_ins, ..Self::default() };
+            let (without_stand_ins, background) = (self.without_stand_ins, self.background);
+            *self = Self {
+                cache: self.cache.take(),
+                caps: self.caps,
+                without_stand_ins,
+                background,
+                ..Self::default()
+            };
             return;
         };
         let hash = world_spec.hash();
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             let cache = self.cache.take();
-            *self =
-                Self { cache, caps: self.caps, without_stand_ins: self.without_stand_ins, ..Self::default() };
-            self.world = Some((hash, World::new(world_spec)));
+            *self = Self {
+                cache,
+                caps: self.caps,
+                without_stand_ins: self.without_stand_ins,
+                background: self.background,
+                ..Self::default()
+            };
+            self.world = Some((hash, Arc::new(World::new(world_spec))));
         }
         let Some((_, world)) = &self.world else { return };
         let Some(extent) = world.extent() else {
@@ -368,31 +404,142 @@ impl Streaming {
         let resident = |w: &Want| {
             if w.0 == 0 { self.frame.chunks.contains_key(&w.1) } else { self.frame.bricks.contains_key(w) }
         };
+        let in_flight = self.in_flight();
         self.queue = wanted
             .iter()
             .map(|(w, _)| *w)
-            .filter(|w| !resident(w) && !self.known_empty.contains(w))
+            .filter(|w| !resident(w) && !self.known_empty.contains(w) && !in_flight.contains(w))
             .collect();
+        self.keep = keep;
         self.frame.grid = Some(grid);
         self.frame.colours.clone_from(&world.colours);
         self.frame.ring = n;
         self.frame.levels = count;
         self.frame.extent = Some(extent);
         self.frame.world = hash;
-        self.frame.pending = self.queue.len();
         self.frame.waiting = self.queue.iter().copied().collect();
+        // What is being made for the camera is waiting too; what it no longer wants is not.
+        self.frame.waiting.extend(in_flight.iter().filter(|w| self.keep.contains(w)));
+        self.frame.pending = self.frame.waiting.len();
+    }
+
+    /// Whether chunks and bricks are made on threads of their own, natively (the engine's
+    /// streaming): a step then never waits for them (TASK-S25-10). Off by default, and always off
+    /// in a page (one thread): a step makes them itself, so that what is resident after a step is
+    /// the same on every machine, which tests need.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on && maker::AVAILABLE;
+        if !self.background {
+            self.maker = None;
+        }
+    }
+
+    /// What is being made on the background threads now (none in a page or when off).
+    fn in_flight(&self) -> HashSet<Want> {
+        self.maker.as_ref().map(|m| m.in_flight.clone()).unwrap_or_default()
     }
 
     /// Makes what is queued, nearest first: at most `most` of them, in batches as wide as the
     /// read's threads, starting no batch once `milliseconds` have gone or the longest batch so far
     /// would take the step past them (at least one batch). True when something new became
     /// resident.
+    ///
+    /// With [`Streaming::set_background`] on (natively), it makes nothing itself: it takes in what
+    /// the background threads have made since the last step and hands them at most `most` more,
+    /// within `milliseconds` (reading the region cache on this thread); with `milliseconds`
+    /// infinite and something in flight, it waits for one to arrive (a load made whole).
     pub fn step(&mut self, most: usize, milliseconds: f64) -> bool {
         // Taken out while it is used, so that the rest of `self` can change; put back below.
         let Some((hash, world)) = self.world.take() else { return false };
-        let changed = self.make(hash, &world, most, milliseconds);
+        let changed = if self.background {
+            self.hand_out(hash, &world, most, milliseconds)
+        } else {
+            self.make(hash, &world, most, milliseconds)
+        };
         self.world = Some((hash, world));
         changed
+    }
+
+    /// The background step: what has been made taken in, what is queued handed out.
+    fn hand_out(&mut self, hash: u64, world: &Arc<World>, most: usize, milliseconds: f64) -> bool {
+        let started = web_time::Instant::now();
+        if self.maker.as_ref().is_none_or(|m| m.hash != hash) {
+            let cache = self.cache.clone();
+            self.maker = Some(maker::Maker::new(hash, Arc::clone(world), cache, cav_sim::read::threads()));
+        }
+        let mut changed = false;
+        // Taken in: everything done (a hash map insert each, and the region cache's write).
+        let wait = milliseconds.is_infinite();
+        let done = self.maker.as_mut().map(|m| m.done(wait)).unwrap_or_default();
+        for (want, made) in done {
+            self.frame.waiting.remove(&want);
+            if !self.keep.contains(&want) {
+                continue; // the camera has moved on
+            }
+            changed |= self.take(hash, &world.grid, want, made);
+        }
+        if let Some(note) = self.cache.as_ref().and_then(|c| c.lock().ok().and_then(|mut c| c.note())) {
+            self.notes.push(note);
+        }
+        // Handed out: up to `most`, keeping the threads busy (twice as many in flight as
+        // threads); the threads read and write the cache themselves.
+        let mut left = most.min(MAX_BUILDS_PER_POLL);
+        while left > 0 && started.elapsed().as_secs_f64() * 1e3 <= milliseconds {
+            let Some(maker) = self.maker.as_ref() else { break };
+            if maker.in_flight.len() >= 2 * maker.threads {
+                break;
+            }
+            let Some(want) = self.queue.pop_front() else { break };
+            left -= 1;
+            if let Some(maker) = self.maker.as_mut() {
+                maker.send(want);
+            }
+        }
+        self.frame.pending = self.queue.len() + self.maker.as_ref().map_or(0, |m| m.in_flight.len());
+        changed | self.let_stand_ins_go()
+    }
+
+    /// Takes in one thing made: resident (or remembered empty, or its refusal said), the region
+    /// cache written for a chunk made now. True when it became resident.
+    fn take(&mut self, hash: u64, grid: &cav_core::voxel::world::WorldGrid, want: Want, made: Made) -> bool {
+        let (level, key) = want;
+        match made {
+            Made::Cached(cells) => {
+                self.cached += 1;
+                self.keep_chunk(want, cells)
+            }
+            Made::Chunk(cells) => {
+                self.made += 1;
+                if let Some(Ok(mut cache)) = self.cache.as_ref().map(|c| c.lock()) {
+                    cache.store(hash, grid, key, cells.as_ref());
+                    self.notes.extend(cache.note());
+                }
+                self.keep_chunk(want, cells)
+            }
+            Made::Stored(cells) => {
+                self.made += 1;
+                self.keep_chunk(want, cells)
+            }
+            Made::Brick(brick) => {
+                self.made += 1;
+                match brick {
+                    Some(brick) if self.fits(BRICK_BYTES) => {
+                        self.bytes += BRICK_BYTES;
+                        self.frame.bricks.insert((level, key), Arc::new(brick));
+                        true
+                    }
+                    Some(_) => false,
+                    None => {
+                        self.forget_empty(want);
+                        false
+                    }
+                }
+            }
+            Made::Refused(why) => {
+                self.notes.push(why);
+                false
+            }
+        }
     }
 
     fn make(&mut self, hash: u64, world: &World, most: usize, milliseconds: f64) -> bool {
@@ -423,21 +570,14 @@ impl Streaming {
                 .iter()
                 .map(|&(level, key)| {
                     (level == 0)
-                        .then(|| self.cache.as_mut().and_then(|c| c.load(hash, &world.grid, key)))
+                        .then(|| {
+                            self.cache.as_ref().and_then(|c| c.lock().ok()?.load(hash, &world.grid, key))
+                        })
                         .flatten()
                         .map(Made::Cached)
                 })
                 .collect();
-            let make_one = |&(level, key): &Want| -> Made {
-                if level == 0 {
-                    match world.chunk(key) {
-                        Ok(chunk) => Made::Chunk(chunk.as_ref().map(ChunkCells::of)),
-                        Err(why) => Made::Refused(format!("chunk {:?} is not drawn: {why}", key.to_array())),
-                    }
-                } else {
-                    Made::Brick(world.brick(level, key))
-                }
-            };
+            let make_one = |want: &Want| make_one(world, *want);
             let missing: Vec<usize> = (0..batch.len()).filter(|&i| found[i].is_none()).collect();
             if missing.len() > 1 {
                 let results: Vec<(usize, Made)> = std::thread::scope(|scope| {
@@ -458,35 +598,8 @@ impl Streaming {
                 found[i] = Some(make_one(&batch[i]));
             }
             for (want, made) in batch.into_iter().zip(found) {
-                let (level, key) = want;
-                match made {
-                    Some(Made::Cached(cells)) => {
-                        self.cached += 1;
-                        changed |= self.keep_chunk(want, cells);
-                    }
-                    Some(Made::Chunk(cells)) => {
-                        self.made += 1;
-                        if let Some(cache) = self.cache.as_mut() {
-                            cache.store(hash, &world.grid, key, cells.as_ref());
-                            self.notes.extend(cache.note());
-                        }
-                        changed |= self.keep_chunk(want, cells);
-                    }
-                    Some(Made::Brick(brick)) => {
-                        self.made += 1;
-                        match brick {
-                            Some(brick) => {
-                                if self.fits(BRICK_BYTES) {
-                                    self.bytes += BRICK_BYTES;
-                                    self.frame.bricks.insert((level, key), Arc::new(brick));
-                                    changed = true;
-                                }
-                            }
-                            None => self.forget_empty(want),
-                        }
-                    }
-                    Some(Made::Refused(why)) => self.notes.push(why),
-                    None => {}
+                if let Some(made) = made {
+                    changed |= self.take(hash, &world.grid, want, made);
                 }
             }
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
@@ -559,6 +672,18 @@ impl Streaming {
     }
 }
 
+/// Makes one chunk (level 0) or brick of `world`, as wanted.
+fn make_one(world: &World, (level, key): Want) -> Made {
+    if level == 0 {
+        match world.chunk(key) {
+            Ok(chunk) => Made::Chunk(chunk.as_ref().map(ChunkCells::of)),
+            Err(why) => Made::Refused(format!("chunk {:?} is not drawn: {why}", key.to_array())),
+        }
+    } else {
+        Made::Brick(world.brick(level, key))
+    }
+}
+
 /// What a resident brick weighs: its bits, mask and materials.
 const BRICK_BYTES: usize = cav_core::voxel::world::Brick::WORDS * 4 + 8 + 64 + 64;
 
@@ -573,6 +698,59 @@ mod tests {
         view.target = target;
         view.distance = distance;
         view
+    }
+
+    /// Steps `streaming` until nothing is queued or in flight.
+    fn settle(streaming: &mut Streaming) {
+        for _ in 0..100_000 {
+            if streaming.pending() == 0 {
+                return;
+            }
+            streaming.step(MAX_BUILDS_PER_POLL, f64::INFINITY);
+        }
+        panic!("the streaming did not settle");
+    }
+
+    #[test]
+    fn chunks_made_off_the_frame_are_the_same_world() {
+        // E5b's correctness (TASK-S25-10): made on background threads, the resident world after
+        // the queue is empty is the one made in the frame's own batches, chunk by chunk and
+        // brick by brick; the camera moved half-way, what it no longer wants is let go when it
+        // arrives. Control: the camera elsewhere gives another world.
+        let mut spec = cav_sim::dev::stress_1e10();
+        spec.world.as_mut().unwrap().lod.error_px = 32.0;
+        let contents = [PaneContent::Scene];
+        let (here, there) = (view_above([300.0, 0.0, 0.0], 4.0), view_above([-300.0, 100.0, 0.0], 4.0));
+        let resident = |s: &Streaming| {
+            let f = s.frame().unwrap();
+            let chunks: BTreeMap<ChunkKey, Arc<ChunkCells>> =
+                f.chunks.iter().map(|(k, c)| (*k, Arc::clone(c))).collect();
+            let bricks: BTreeMap<Want, _> = f.bricks.iter().map(|(k, b)| (*k, Arc::clone(b))).collect();
+            (chunks, bricks)
+        };
+        let mut inline = Streaming::default();
+        inline.refresh(&spec, std::slice::from_ref(&there), &contents);
+        settle(&mut inline);
+        let mut background = Streaming::default();
+        background.set_background(true);
+        background.refresh(&spec, std::slice::from_ref(&here), &contents);
+        // Some handed out for `here`, then the camera moves before they are taken in.
+        background.step(64, f64::INFINITY);
+        assert!(background.pending() > 0);
+        background.refresh(&spec, std::slice::from_ref(&there), &contents);
+        settle(&mut background);
+        let (a, b) = (resident(&inline), resident(&background));
+        assert!(a.0.len() > 10 && !a.1.is_empty(), "{} chunks, {} bricks", a.0.len(), a.1.len());
+        assert_eq!(a.0.keys().collect::<Vec<_>>(), b.0.keys().collect::<Vec<_>>());
+        assert_eq!(a.1.keys().collect::<Vec<_>>(), b.1.keys().collect::<Vec<_>>());
+        assert!(a.0.iter().all(|(k, c)| **c == *b.0[k]), "a chunk differs");
+        assert!(a.1.iter().all(|(k, c)| **c == *b.1[k]), "a brick differs");
+        assert!(background.frame().unwrap().waiting.is_empty());
+        // Control: the camera left where it was gives a different world.
+        let mut stayed = Streaming::default();
+        stayed.refresh(&spec, std::slice::from_ref(&here), &contents);
+        settle(&mut stayed);
+        assert_ne!(resident(&stayed).0.keys().collect::<Vec<_>>(), a.0.keys().collect::<Vec<_>>());
     }
 
     #[test]

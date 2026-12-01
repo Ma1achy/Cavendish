@@ -340,7 +340,12 @@ impl Engine {
             patience: TYPED_LINE_PATIENCE,
             voxels: crate::voxels::Voxels::default(),
             lods: crate::lod::Lods::default(),
-            world: crate::world::Streaming::default(),
+            world: {
+                // Natively the world's chunks are made off the frame (TASK-S25-10).
+                let mut world = crate::world::Streaming::default();
+                world.set_background(true);
+                world
+            },
             dropped: Vec::new(),
             loads: 0,
         }

@@ -85,6 +85,7 @@ impl GpuPanes {
     #[must_use]
     pub fn new(gpu: Gpu, egui: Arc<RwLock<egui_wgpu::Renderer>>) -> Self {
         let renderer = Renderer::new(&gpu);
+        renderer.set_background_meshing(true);
         Self {
             gpu,
             renderer,
