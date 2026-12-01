@@ -438,3 +438,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   mostly the blocks' `Summary`s), over the 512 MiB store; keeping each chunk's leaves and making
   the blocks' summaries when a walk first opens the chunk, or holding the blocks' moments in
   fewer orders, would let a whole town's trees stay and an edit's octree re-sum them all.
+- **A cheap read after an edit** (TASK-S25-04): every tower's read is made again after an edit
+  (the cut covers the edited chunks, and the adaptive quadrature is not a sum of parts that could
+  be patched bit for bit), so E2b's re-read is the five reads; a read at fixed flight nodes kept
+  per chunk could be patched (old chunk out, new in) at the cost of new bits, or the towers read
+  side by side (TASK-S25-08) shortens it as it shortens a fresh read.
+- **Compare only the chunks a changed piece reaches** (TASK-S25-04): `update_with` asks every
+  searched chunk whether its tree key changed (chunks × pieces box tests, inside the 19 ms an
+  update of `town` takes); the changed pieces' boxes would name the candidates first for a world
+  of thousands of pieces.

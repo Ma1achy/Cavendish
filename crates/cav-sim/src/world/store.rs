@@ -11,6 +11,15 @@
 //! towers' reads as they are, the same bits; a world whose pieces changed misses its octree and
 //! its towers' reads but keeps the trees of the chunks no changed piece reaches.
 //!
+//! **An edit** (`docs/slices/S25.md` §2, E2). A world whose octree is not held but whose grid and
+//! base are those of one held (the world before an edit: a piece moved, resized, added or taken
+//! away) has its octree made from that one ([`Octree::update_with`]): the chunks whose tree key
+//! changed are made again and their ancestors summed again, the rest taken as they were; the same
+//! bits as a fresh build. Every tower's read is made again: a read sums the whole world through
+//! its cut, and the cut covers the edited chunks whatever it is, so no read of the world before
+//! the edit is a read of the world after it (and the quadrature, adaptive on the whole sum, is not
+//! a sum of parts that could be patched bit for bit).
+//!
 //! **Each chunk voxelised once.** When the octree is made with the store keeping, its pass makes
 //! each chunk's tree as it voxelises the chunk and sums the chunk's summary from the same cubes
 //! (the arithmetic of [`super::octree::chunk_summary`], so the same bits); the walks then open
@@ -43,7 +52,7 @@ use cav_core::voxel::summary::Summary;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 
 use super::inner::{ChunkTree, Tightness};
-use super::octree::Octree;
+use super::octree::{Octree, Remade};
 use super::{TowerRead, World, WorldReadSpec, WorldSpec, walk};
 
 // The platform seam: the cap natively and in a page.
@@ -204,6 +213,24 @@ pub fn tower_keys(spec: &crate::SceneSpec) -> Vec<u64> {
         .collect()
 }
 
+/// A world's octree as the store keeps it: with the keys of the world it is of and the chunks
+/// its search found, so that the octree of an edited world can be made from it
+/// ([`Octree::update_with`]).
+struct Built {
+    octree: Arc<Octree>,
+    keys: WorldKeys,
+    searched: Vec<ChunkKey>,
+}
+
+impl Built {
+    fn bytes(&self) -> usize {
+        self.octree.bytes()
+            + self.searched.capacity() * size_of::<ChunkKey>()
+            + self.keys.pieces.capacity() * size_of::<(Aabb, u64)>()
+            + size_of::<Self>()
+    }
+}
+
 /// What an entry is kept by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Key {
@@ -215,7 +242,7 @@ enum Key {
 /// What an entry holds.
 #[derive(Clone)]
 enum Value {
-    Octree(Arc<Octree>),
+    Octree(Arc<Built>),
     Tree(Arc<ChunkTree>),
     Tower(Arc<TowerRead>),
 }
@@ -304,6 +331,8 @@ pub struct WorldStore {
     /// The worlds (by octree key) being read now, and the signal that one has finished.
     busy: Mutex<HashSet<u64>>,
     freed: Condvar,
+    /// What the last octree made cost, when made from one before an edit.
+    remade: Mutex<Option<Remade>>,
 }
 
 /// A world being read ([`WorldStore::claim`]): another read of it waits until this is dropped.
@@ -329,6 +358,7 @@ impl WorldStore {
             held: Mutex::new(Entries::default()),
             busy: Mutex::new(HashSet::new()),
             freed: Condvar::new(),
+            remade: Mutex::new(None),
         }
     }
 
@@ -444,12 +474,9 @@ impl WorldStore {
         let grid = world.grid;
         // Taken first, so that the lock is let go before the trees are looked up.
         let held = self.lock().take(&Key::Octree(keys.octree));
-        if let Some(Value::Octree(octree)) = held {
-            let trees = octree
-                .level(0)
-                .filter_map(|id| octree.chunk(id))
-                .filter_map(|chunk| self.tree(keys.tree(&grid, chunk), chunk))
-                .collect();
+        if let Some(Value::Octree(built)) = held {
+            let octree = Arc::clone(&built.octree);
+            let trees = self.held_trees(&octree, keys, &[]);
             return Ok(Some((octree, trees)));
         }
         if !self.keeps() {
@@ -472,20 +499,81 @@ impl WorldStore {
             made.lock().unwrap_or_else(PoisonError::into_inner).push(tree);
             Ok((summary, leaves))
         };
-        let Some(octree) = Octree::build_with(crate::read::threads(), world, cancelled, &summary_of)? else {
-            return Ok(None);
+        let threads = crate::read::threads();
+        let built = match self.before(keys) {
+            // An edit of a world held: the chunks whose tree key changed made again, their
+            // ancestors summed again, the rest taken from the octree before.
+            Some(before) => {
+                let unchanged = |chunk: ChunkKey| before.keys.tree(&grid, chunk) == keys.tree(&grid, chunk);
+                let Some((octree, searched, remade)) = before.octree.update_with(
+                    &before.searched,
+                    threads,
+                    world,
+                    cancelled,
+                    &unchanged,
+                    &summary_of,
+                )?
+                else {
+                    return Ok(None);
+                };
+                *self.remade.lock().unwrap_or_else(PoisonError::into_inner) = Some(remade);
+                (octree, searched)
+            }
+            None => {
+                let Some(built) = Octree::build_searched(threads, world, cancelled, &summary_of)? else {
+                    return Ok(None);
+                };
+                *self.remade.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                built
+            }
         };
-        let mut trees = made.into_inner().unwrap_or_else(PoisonError::into_inner);
-        trees.sort_unstable_by_key(|t| t.key);
+        let (octree, searched) = built;
+        let mut made = made.into_inner().unwrap_or_else(PoisonError::into_inner);
+        made.sort_unstable_by_key(|t| t.key);
+        self.keep_trees(keys, &grid, &made);
         let octree = Arc::new(octree);
-        self.keep_trees(keys, &grid, &trees);
-        self.lock().put(
-            Key::Octree(keys.octree),
-            Value::Octree(Arc::clone(&octree)),
-            octree.bytes(),
-            self.cap,
-        );
+        // The chunks not made now (taken from the octree before an edit) by their trees held.
+        let trees = self.held_trees(&octree, keys, &made);
+        let built = Built { octree: Arc::clone(&octree), keys: keys.clone(), searched };
+        let bytes = built.bytes();
+        self.lock().put(Key::Octree(keys.octree), Value::Octree(Arc::new(built)), bytes, self.cap);
         Ok(Some((octree, trees)))
+    }
+
+    /// The trees of `octree`'s chunks: those of `made` (sorted by key), and for the rest those
+    /// held, by key.
+    fn held_trees(&self, octree: &Octree, keys: &WorldKeys, made: &[Arc<ChunkTree>]) -> Vec<Arc<ChunkTree>> {
+        let grid = *octree.grid();
+        octree
+            .level(0)
+            .filter_map(|id| octree.chunk(id))
+            .filter_map(|chunk| match made.binary_search_by_key(&chunk, |t| t.key) {
+                Ok(at) => Some(Arc::clone(&made[at])),
+                Err(_) => self.tree(keys.tree(&grid, chunk), chunk),
+            })
+            .collect()
+    }
+
+    /// The octree held of a world on the same grid and base as `keys`' (the most recently used
+    /// such), to make the octree of `keys`' world from: the world before an edit.
+    fn before(&self, keys: &WorldKeys) -> Option<Arc<Built>> {
+        let held = self.lock();
+        held.entries
+            .values()
+            .filter_map(|entry| match &entry.value {
+                Value::Octree(built) if built.keys.ground == keys.ground => Some((entry.used, built)),
+                _ => None,
+            })
+            .max_by_key(|(used, _)| *used)
+            .map(|(_, built)| Arc::clone(built))
+    }
+
+    /// What the last octree this store made cost, when it was made from the octree before an edit
+    /// ([`Octree::update_with`]); `None` when it was built afresh or none was made. For the record
+    /// and the tests.
+    #[must_use]
+    pub fn remade(&self) -> Option<Remade> {
+        *self.remade.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
