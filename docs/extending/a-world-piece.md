@@ -38,6 +38,13 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
    change to how an existing kind (or the voxeliser, or the precedence of pieces) makes its
    chunks must bump `VOXELISER_VERSION` in `crates/cav-core/src/voxel/world.rs`: cached chunks
    are keyed by it, and a warm cache would otherwise serve the old ones with no warning.
+7. **The world store** (S25, `crates/cav-sim/src/world/store.rs`). A piece is in the store's keys
+   by its kind's JSON and its material (`WorldKeys`): a new kind needs nothing there, but its
+   solid's `bounds` must hold every cell it fills, since a chunk's tree is keyed by the pieces
+   whose bounds reach the chunk (the voxeliser's own filter). A change to how an existing kind
+   is read (its chunks, or the read's arithmetic) changes no key: the store lives in one
+   process, so a new build starts empty, but a change made within a session (a test) must not
+   read through a store warmed before it. Bump `KEYS_VERSION` there if a key's coverage changes.
 
 ## Tests that then hold it
 

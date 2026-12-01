@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::read;
+use crate::world::inner::ChunkTree;
 use crate::world::tests::{aim, boxed, scene, world_of};
 use crate::world::walk::tests::{Case, case, terrain, world_box};
 use crate::world::walk::{far_field, walk};
@@ -48,7 +49,7 @@ fn measured(forced: Option<usize>) -> Vec<Measured> {
                 if cut.accepted.is_empty() {
                     continue;
                 }
-                let nodes = far_field(&case.tree, &[], &cut, Rule::Octupole).nodes;
+                let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Octupole).nodes;
                 let along = Along {
                     base,
                     height: probe.height,
@@ -175,7 +176,7 @@ fn a_point_off_the_line_is_read_directly() {
     let base = case.bases[0];
     let probe = aim(&case.spec, 0, base, 1e-4, Rule::Octupole);
     let cut = walk(&case.tree, &probe);
-    let nodes = far_field(&case.tree, &[], &cut, Rule::Octupole).nodes;
+    let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Octupole).nodes;
     assert!(!nodes.is_empty());
     let along = Along {
         base,

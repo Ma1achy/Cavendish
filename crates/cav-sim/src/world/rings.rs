@@ -23,12 +23,14 @@
 //!
 //! Frames and units: the world's frame, metres, radians; radii in a node's own sides.
 
+use std::borrow::Borrow;
+
 use cav_core::voxel::summary::Summary;
 use cav_core::voxel::world::ChunkKey;
 
 use super::inner::{ChunkTree, InnerKey, Part};
 use super::octree::{NodeKey, Octree};
-use super::walk::{Aim, Cut, summary_bound, walk_with};
+use super::walk::{Aim, Cut, find_tree, summary_bound, tree_at, walk_with};
 use super::{World, box_to_segment, to_segment};
 
 /// The lowest ring level: a block of 2 cells is `1 − 5`.
@@ -148,7 +150,7 @@ pub fn measured(octree: &Octree, trees: &[ChunkTree], aims: &[Aim], tolerance: f
 /// rule). `aim.tolerance` is not used: the rings are held to their table, not to a ledger.
 /// Deterministic: the cut's lists are sorted, and its ledger is summed in key order.
 #[must_use]
-pub fn rings_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree], radii: &Radii) -> Cut {
+pub fn rings_with<T: Borrow<ChunkTree>>(octree: &Octree, aim: &Aim, trees: &[T], radii: &Radii) -> Cut {
     let chunk = octree.grid().chunk_side();
     let accept = |summary: &Summary, boxed: &cav_core::voxel::Aabb, level: i8| -> Option<f64> {
         if box_to_segment(boxed, aim.base, aim.height) <= aim.bubble {
@@ -173,7 +175,7 @@ pub fn rings_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree], radii: &Radii
             match part {
                 Part::Leaves(r) => {
                     *leaves += u64::from(r.end - r.start);
-                    runs.push((trees[t].key, r.clone()));
+                    runs.push((tree_at(trees, t).key, r.clone()));
                 }
                 Part::Node(n) => blocks.push((t, *n)),
             }
@@ -192,8 +194,8 @@ pub fn rings_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree], radii: &Radii
         }
         let key = node.key.key;
         opened.push(key);
-        match trees.binary_search_by_key(&key, |t| t.key) {
-            Ok(t) => parts(t, trees[t].parts(), &mut blocks, &mut runs, &mut leaves),
+        match find_tree(trees, &key) {
+            Ok(t) => parts(t, tree_at(trees, t).parts(), &mut blocks, &mut runs, &mut leaves),
             Err(_) => {
                 whole.push(key);
                 leaves += node.leaves;
@@ -201,11 +203,11 @@ pub fn rings_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree], radii: &Radii
         }
     }
     while let Some((t, n)) = blocks.pop() {
-        let block = trees[t].node(n);
+        let block = tree_at(trees, t).node(n);
         if let Some(bound) = accept(&block.summary, &block.boxed, block_level(block.key)) {
             inner.push((block.key, bound));
         } else {
-            parts(t, trees[t].children(n), &mut blocks, &mut runs, &mut leaves);
+            parts(t, tree_at(trees, t).children(n), &mut blocks, &mut runs, &mut leaves);
         }
     }
     accepted.sort_unstable_by_key(|(k, _)| *k);
@@ -246,11 +248,11 @@ pub fn rings_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree], radii: &Radii
 ///
 /// # Errors
 /// When a chunk cannot be voxelised.
-pub fn rings_into(
+pub fn rings_into<T: Borrow<ChunkTree> + From<ChunkTree>>(
     octree: &Octree,
     aim: &Aim,
     world: &World,
-    trees: &mut Vec<ChunkTree>,
+    trees: &mut Vec<T>,
     radii: &Radii,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Cut>, String> {
@@ -260,8 +262,8 @@ pub fn rings_into(
             return Ok(Some(cut));
         }
         let Some(made) = super::open(world, &cut.whole, cancelled)? else { return Ok(None) };
-        trees.extend(made);
-        trees.sort_unstable_by_key(|t| t.key);
+        trees.extend(made.into_iter().map(T::from));
+        trees.sort_unstable_by_key(|t| <T as Borrow<ChunkTree>>::borrow(t).key);
     }
 }
 

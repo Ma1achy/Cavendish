@@ -1,0 +1,493 @@
+//! The world store (`docs/slices/S25.md` §2 "The engine's world store"): what a read of the world
+//! makes that a later read can use again, kept by a hash of what each thing depends on.
+//!
+//! **What is kept.** The [`Octree`] of a world (keyed by [`WorldKeys::octree`]: the grid, the base
+//! and every piece, not the read's settings), each chunk's [`ChunkTree`] (keyed by the chunk's key
+//! and the hash of the grid, the base and the pieces whose boxes reach it, in their order: what
+//! the voxeliser reads), and each tower's [`TowerRead`] (keyed by the octree's hash, the tower's
+//! aim, its reader's instrument bits, the read's settings and its share of the kernel's work). A
+//! read ([`super::read_world_in`]) looks each up before it makes it, and keeps what it made. So
+//! the playhead's reading of a static world after its signal, a second run and a seek take the
+//! towers' reads as they are, the same bits; a world whose pieces changed misses its octree and
+//! its towers' reads but keeps the trees of the chunks no changed piece reaches.
+//!
+//! **Each chunk voxelised once.** When the octree is made with the store keeping, its pass makes
+//! each chunk's tree as it voxelises the chunk and sums the chunk's summary from the same cubes
+//! (the arithmetic of [`super::octree::chunk_summary`], so the same bits); the walks then open
+//! those trees instead of voxelising the chunk again. A store that keeps nothing
+//! ([`WorldStore::new`] with a cap of 0) is S5's read: summaries only, each opened chunk made
+//! again.
+//!
+//! **Bounded.** The bytes held are counted (each entry by its own `bytes`) and held to the cap
+//! ([`MAX_WORLD_STORE_BYTES`] for the process's store) by dropping whole entries: chunks' trees
+//! first, then octrees and towers' reads, each least recently used first; an entry larger than
+//! the cap is not kept. A world whose trees do not all fit (`town`'s natively) keeps its octree
+//! and its towers' reads, so a second read of it still makes nothing. What a read holds while it
+//! runs (its octree and the trees it opened) is the read's, as in S5, and is not counted here.
+//!
+//! **Who holds one.** This crate keeps nothing between calls: a store is made by its caller and
+//! handed to the read ([`super::read_world_in`], `crate::read::contribution_in`,
+//! `crate::read::reading_in`); the plain reads make one for the call alone. The engine holds the
+//! process's (`cav_engine::forward::world_store`); in a page each Web Worker is its own process,
+//! with its own.
+//!
+//! **What it must not be used for:** anything but the read's own values. An entry is the bits a
+//! read made; the keys say what they depend on, and nothing outside the scene's spec may change
+//! them (a change of the read's arithmetic is a new build, whose store starts empty).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use cav_core::voxel::Aabb;
+use cav_core::voxel::summary::Summary;
+use cav_core::voxel::world::{ChunkKey, WorldGrid};
+
+use super::inner::{ChunkTree, Tightness};
+use super::octree::Octree;
+use super::{TowerRead, World, WorldReadSpec, WorldSpec, walk};
+
+// The platform seam: the cap natively and in a page.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "store/cap_native.rs"]
+mod cap;
+#[cfg(target_arch = "wasm32")]
+#[path = "store/cap_web.rs"]
+mod cap;
+pub use cap::MAX_WORLD_STORE_BYTES;
+
+/// FNV-1a, fed by parts.
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self
+    }
+
+    fn word(&mut self, word: u64) -> &mut Self {
+        self.bytes(&word.to_le_bytes())
+    }
+
+    fn float(&mut self, value: f64) -> &mut Self {
+        self.word(value.to_bits())
+    }
+}
+
+/// The hashes a world's things are kept by: of its grid and base, and of each piece.
+#[derive(Clone, Debug)]
+pub struct WorldKeys {
+    /// The grid (origin, pitch, supersample) and the base: what every chunk depends on besides
+    /// the pieces that reach it.
+    ground: u64,
+    /// Each piece's box and hash (its material's index and density, and its solid; not its
+    /// label), in order of precedence.
+    pieces: Vec<(Aabb, u64)>,
+    octree: u64,
+}
+
+/// The version of what the keys hash: a change of what a key covers is a new number.
+const KEYS_VERSION: u64 = 1;
+
+impl WorldKeys {
+    /// The keys of `spec` (which [`WorldSpec::validate`] has passed).
+    #[must_use]
+    pub fn of(spec: &WorldSpec) -> Self {
+        let mut ground = Fnv::new();
+        ground.word(KEYS_VERSION);
+        for v in spec.origin {
+            ground.float(v);
+        }
+        ground.float(spec.pitch).word(u64::from(spec.supersample));
+        ground.bytes(serde_json::to_string(&spec.base).unwrap_or_default().as_bytes());
+        let ground = ground.0;
+        let world = World::new(spec);
+        let pieces: Vec<(Aabb, u64)> = spec
+            .pieces
+            .iter()
+            .zip(&world.solids)
+            .map(|(piece, (solid, _))| {
+                let density = spec.materials.get(piece.material).map_or(0.0, |m| m.density);
+                let mut hash = Fnv::new();
+                hash.word(piece.material as u64).float(density);
+                hash.bytes(serde_json::to_string(&piece.kind).unwrap_or_default().as_bytes());
+                (solid.bounds(), hash.0)
+            })
+            .collect();
+        let mut octree = Fnv::new();
+        octree.word(ground).word(pieces.len() as u64);
+        for (_, hash) in &pieces {
+            octree.word(*hash);
+        }
+        Self { ground, pieces, octree: octree.0 }
+    }
+
+    /// The octree's key: the grid, the base and every piece, in order.
+    #[must_use]
+    pub const fn octree(&self) -> u64 {
+        self.octree
+    }
+
+    /// The key of chunk `key`'s tree on `grid` (the world's): the grid and base, and the pieces
+    /// whose boxes reach the chunk's box, in order, which is what the voxeliser reads of them
+    /// (`cav_core::voxel::world::voxelise_chunk` filters by the same test; on a base, the
+    /// pieces' overlap with it is read inside the chunk only).
+    #[must_use]
+    pub fn tree(&self, grid: &WorldGrid, key: ChunkKey) -> u64 {
+        let boxed = grid.chunk_box(key);
+        let mut hash = Fnv::new();
+        hash.word(self.ground);
+        for (bounds, piece) in &self.pieces {
+            if bounds.overlaps(&boxed) {
+                hash.word(*piece);
+            }
+        }
+        hash.0
+    }
+
+    /// The key of a tower's read: the octree's, the tower's aim (every field by its bits), its
+    /// reader's instrument ([`crate::read::instrument_key`]), the read's settings and its share
+    /// of the kernel's work. Not the readout: a static world's read does not depend on it.
+    #[must_use]
+    pub fn tower(
+        &self,
+        aim: &walk::Aim,
+        reader: &cav_core::forward::Reader,
+        read: &WorldReadSpec,
+        share: u64,
+    ) -> u64 {
+        // Every field by name, with no `..`: a field added to the aim does not compile here until
+        // it is in the key.
+        let walk::Aim { base, height, per, tolerance, bubble, max_work, max_nodes, rule } = *aim;
+        let mut hash = Fnv::new();
+        hash.word(self.octree);
+        for v in base.to_array() {
+            hash.float(v);
+        }
+        hash.float(height).float(per).float(tolerance).float(bubble).word(max_work).word(max_nodes as u64);
+        hash.word(match rule {
+            walk::Rule::Octupole => 0,
+            walk::Rule::Broken => 1,
+        });
+        for word in crate::read::instrument_key(reader.instrument()) {
+            hash.word(word);
+        }
+        let WorldReadSpec { radius, tolerance, walk } = *read;
+        hash.float(radius).float(tolerance).word(match walk {
+            super::WalkKind::Ledger => 0,
+            super::WalkKind::Rings => 1,
+        });
+        hash.word(share);
+        hash.0
+    }
+}
+
+/// The keys of the towers' reads of `spec`'s world, in the towers' order, as
+/// [`super::read_world`] makes them (at readout 0: they do not depend on it); empty without a
+/// world. For saying whether a read is held ([`WorldStore::tower_hits`]).
+#[must_use]
+pub fn tower_keys(spec: &crate::SceneSpec) -> Vec<u64> {
+    let Some(world_spec) = &spec.world else { return Vec::new() };
+    let keys = WorldKeys::of(world_spec);
+    let readers = crate::read::Readers::new(spec);
+    let share = super::work_share(spec);
+    (0..spec.array.towers.len())
+        .map(|at| {
+            let aim = super::aim_of(spec, world_spec, readers.of(at), at, 0.0, share);
+            keys.tower(&aim, readers.of(at), &world_spec.read, share)
+        })
+        .collect()
+}
+
+/// What an entry is kept by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Octree(u64),
+    Tree(u64, ChunkKey),
+    Tower(u64),
+}
+
+/// What an entry holds.
+#[derive(Clone)]
+enum Value {
+    Octree(Arc<Octree>),
+    Tree(Arc<ChunkTree>),
+    Tower(Arc<TowerRead>),
+}
+
+struct Entry {
+    value: Value,
+    bytes: usize,
+    /// When it was last used: its place in its class's order (`Entries::order`).
+    used: u64,
+    /// How many times it has been taken.
+    hits: u64,
+}
+
+/// Which order an entry is dropped in: chunks' trees (class 0) before octrees and towers' reads
+/// (class 1). A world's trees are most of its bytes (`town`'s are more than the native cap) and
+/// the cheapest to make again (one chunk each), while an octree or a tower's read stands for the
+/// whole world's: so no tree ever pushes out a read.
+const fn class(key: &Key) -> usize {
+    match key {
+        Key::Tree(..) => 0,
+        Key::Octree(_) | Key::Tower(_) => 1,
+    }
+}
+
+#[derive(Default)]
+struct Entries {
+    entries: HashMap<Key, Entry>,
+    /// Each class's entries by when they were last used, oldest first.
+    order: [BTreeMap<u64, Key>; 2],
+    bytes: usize,
+    clock: u64,
+}
+
+impl Entries {
+    fn take(&mut self, key: &Key) -> Option<Value> {
+        let entry = self.entries.get_mut(key)?;
+        let order = &mut self.order[class(key)];
+        order.remove(&entry.used);
+        self.clock += 1;
+        entry.used = self.clock;
+        entry.hits += 1;
+        order.insert(self.clock, *key);
+        Some(entry.value.clone())
+    }
+
+    fn put(&mut self, key: Key, value: Value, bytes: usize, cap: usize) {
+        if bytes > cap {
+            return;
+        }
+        self.clock += 1;
+        if let Some(old) = self.entries.insert(key, Entry { value, bytes, used: self.clock, hits: 0 }) {
+            self.order[class(&key)].remove(&old.used);
+            self.bytes -= old.bytes;
+        }
+        self.order[class(&key)].insert(self.clock, key);
+        self.bytes += bytes;
+        // Whole entries go, the trees first, each class least recently used first; the newest
+        // fits by itself.
+        while self.bytes > cap {
+            let Some((_, oldest)) = self.order.iter_mut().find_map(BTreeMap::pop_first) else { break };
+            if let Some(gone) = self.entries.remove(&oldest) {
+                self.bytes -= gone.bytes;
+            }
+        }
+    }
+}
+
+/// What a world store holds now, for the record and the tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Octrees held.
+    pub octrees: usize,
+    /// Chunks' trees held.
+    pub trees: usize,
+    /// Towers' reads held.
+    pub towers: usize,
+    /// Bytes held, as counted: never more than the cap.
+    pub bytes: usize,
+}
+
+/// The octrees, chunks' trees and towers' reads of the worlds read, by the hashes of
+/// [`WorldKeys`], within a cap of bytes.
+pub struct WorldStore {
+    cap: usize,
+    held: Mutex<Entries>,
+    /// The worlds (by octree key) being read now, and the signal that one has finished.
+    busy: Mutex<HashSet<u64>>,
+    freed: Condvar,
+}
+
+/// A world being read ([`WorldStore::claim`]): another read of it waits until this is dropped.
+pub struct Claim<'a> {
+    store: &'a WorldStore,
+    key: u64,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.store.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+        self.store.freed.notify_all();
+    }
+}
+
+impl WorldStore {
+    /// An empty store that holds at most `cap` bytes; 0 keeps nothing (S5's read, for the
+    /// controls).
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            held: Mutex::new(Entries::default()),
+            busy: Mutex::new(HashSet::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Whether it keeps anything.
+    #[must_use]
+    pub const fn keeps(&self) -> bool {
+        self.cap > 0
+    }
+
+    /// The most bytes it holds.
+    #[must_use]
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// What it holds now.
+    #[must_use]
+    pub fn held(&self) -> Held {
+        let held = self.lock();
+        let mut out = Held { bytes: held.bytes, ..Held::default() };
+        for key in held.entries.keys() {
+            match key {
+                Key::Octree(_) => out.octrees += 1,
+                Key::Tree(..) => out.trees += 1,
+                Key::Tower(_) => out.towers += 1,
+            }
+        }
+        out
+    }
+
+    /// How many times the tower read kept under `key` ([`WorldKeys::tower`]) has been taken;
+    /// `None` when it is not held.
+    #[must_use]
+    pub fn tower_hits(&self, key: u64) -> Option<u64> {
+        self.lock().entries.get(&Key::Tower(key)).map(|e| e.hits)
+    }
+
+    /// Drops everything it holds.
+    pub fn clear(&self) {
+        *self.lock() = Entries::default();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks the world `octree` (its [`WorldKeys::octree`]) as being read, first waiting while
+    /// another read of it is under way, so that the second takes what the first kept instead of
+    /// making it again beside it (natively the signal and the playhead's reading are asked for at
+    /// once, on two threads).
+    #[must_use]
+    pub fn claim(&self, octree: u64) -> Claim<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while busy.contains(&octree) {
+            busy = self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        busy.insert(octree);
+        Claim { store: self, key: octree }
+    }
+
+    /// The tower read kept under `key`, if held.
+    #[must_use]
+    pub fn tower(&self, key: u64) -> Option<Arc<TowerRead>> {
+        match self.lock().take(&Key::Tower(key)) {
+            Some(Value::Tower(read)) => Some(read),
+            _ => None,
+        }
+    }
+
+    /// Keeps `read` under `key` ([`WorldKeys::tower`]).
+    pub fn keep_tower(&self, key: u64, read: Arc<TowerRead>) {
+        let bytes = read.bytes();
+        self.lock().put(Key::Tower(key), Value::Tower(read), bytes, self.cap);
+    }
+
+    fn tree(&self, key: u64, chunk: ChunkKey) -> Option<Arc<ChunkTree>> {
+        match self.lock().take(&Key::Tree(key, chunk)) {
+            Some(Value::Tree(tree)) => Some(tree),
+            _ => None,
+        }
+    }
+
+    /// Keeps each of `trees` (chunks of the world `keys` describes, on its `grid`) that it does
+    /// not hold yet.
+    pub fn keep_trees(&self, keys: &WorldKeys, grid: &WorldGrid, trees: &[Arc<ChunkTree>]) {
+        if !self.keeps() {
+            return;
+        }
+        let mut held = self.lock();
+        for tree in trees {
+            let key = Key::Tree(keys.tree(grid, tree.key), tree.key);
+            if !held.entries.contains_key(&key) {
+                held.put(key, Value::Tree(Arc::clone(tree)), tree.bytes(), self.cap);
+            }
+        }
+    }
+
+    /// The octree of `world` (whose keys are `keys`) and the trees held of its chunks (sorted by
+    /// key): from the store when held, else made and kept. Made with the store keeping, the
+    /// octree's pass makes every chunk's tree as it voxelises it (or takes the tree held) and
+    /// sums the chunk's summary from the tree's cubes: the same bits as [`Octree::build`], and
+    /// each chunk voxelised once. `Ok(None)` when cancelled.
+    ///
+    /// # Errors
+    /// As [`Octree::build`].
+    #[allow(clippy::type_complexity)]
+    pub fn octree_of(
+        &self,
+        world: &World,
+        keys: &WorldKeys,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<(Arc<Octree>, Vec<Arc<ChunkTree>>)>, String> {
+        let grid = world.grid;
+        // Taken first, so that the lock is let go before the trees are looked up.
+        let held = self.lock().take(&Key::Octree(keys.octree));
+        if let Some(Value::Octree(octree)) = held {
+            let trees = octree
+                .level(0)
+                .filter_map(|id| octree.chunk(id))
+                .filter_map(|chunk| self.tree(keys.tree(&grid, chunk), chunk))
+                .collect();
+            return Ok(Some((octree, trees)));
+        }
+        if !self.keeps() {
+            return Ok(Octree::build(world, cancelled)?.map(|octree| (Arc::new(octree), Vec::new())));
+        }
+        let made: Mutex<Vec<Arc<ChunkTree>>> = Mutex::new(Vec::new());
+        let summary_of = |chunk: ChunkKey| -> Result<(Summary, u64), String> {
+            let centre = grid.chunk_box(chunk).centre();
+            let tree = match self.tree(keys.tree(&grid, chunk), chunk) {
+                Some(tree) => tree,
+                None => match world.read_leaves(chunk)? {
+                    Some(read) => Arc::new(ChunkTree::of_leaves(&grid, read, Tightness::default())),
+                    // No matter: the empty summary `chunk_summary` gives, and no tree.
+                    None => return Ok((Summary::of_cubes(centre, std::iter::empty()), 0)),
+                },
+            };
+            // `chunk_summary`'s arithmetic on the same cubes in the same order.
+            let summary = Summary::of_cubes(centre, tree.cubes.iter().copied());
+            let leaves = tree.cubes.len() as u64;
+            made.lock().unwrap_or_else(PoisonError::into_inner).push(tree);
+            Ok((summary, leaves))
+        };
+        let Some(octree) = Octree::build_with(crate::read::threads(), world, cancelled, &summary_of)? else {
+            return Ok(None);
+        };
+        let mut trees = made.into_inner().unwrap_or_else(PoisonError::into_inner);
+        trees.sort_unstable_by_key(|t| t.key);
+        let octree = Arc::new(octree);
+        self.keep_trees(keys, &grid, &trees);
+        self.lock().put(
+            Key::Octree(keys.octree),
+            Value::Octree(Arc::clone(&octree)),
+            octree.bytes(),
+            self.cap,
+        );
+        Ok(Some((octree, trees)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -43,7 +43,7 @@ impl Shared {
     /// more (the engine has gone).
     fn contribute(&self, batch: &Batch, (source, key): (SourceId, u64)) -> bool {
         let stale = || self.stale(batch);
-        match read::contribution(&batch.spec, source, &batch.shots, &stale) {
+        match read::contribution_in(super::world_store(), &batch.spec, source, &batch.shots, &stale) {
             Some(contribution) => self.outbox.send(Done { key, contribution }).is_ok(),
             None => true,
         }
@@ -56,7 +56,7 @@ impl Shared {
         if gone() {
             return true;
         }
-        match read::reading(&job.spec, job.time, &gone) {
+        match read::reading_in(super::world_store(), &job.spec, job.time, &gone) {
             Some(reading) => self.read_outbox.send((job.epoch, reading)).is_ok(),
             None => true,
         }

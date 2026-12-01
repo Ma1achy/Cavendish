@@ -91,3 +91,73 @@ fn slow_streaming_memory_is_bounded() {
     // Control: the scene wants several times the cap, and without it streaming holds that.
     assert!(whole > 4 * cap && whole_peak > cap + (2 << 20), "{whole} {whole_peak}");
 }
+
+#[test]
+fn slow_the_world_store_is_bounded() {
+    // E9 (`docs/slices/S25.md`): what the world store keeps is counted and held to its cap, and
+    // the count is true: once a read's own working set has gone, what is left live is the store's
+    // bytes and little more. `town`'s first tower read at 1e-2, 1e-4 and 1e-6 rad, then 64 edits
+    // (each a building moved) read at 1e-2, through a store of the native cap; then the three
+    // tolerances and 8 edits through a quarter of it. `town`'s trees alone are more than the cap
+    // (about 5,400 of 100 kB), so the trees are dropped and the reads kept.
+    use cav_sim::world::store::{MAX_WORLD_STORE_BYTES, WorldStore};
+    use cav_sim::world::{PieceKind, read_world_in};
+    let mut town = cav_sim::dev::town();
+    town.array.towers.truncate(1);
+    let read = |store: &WorldStore, spec: &cav_sim::SceneSpec| {
+        let readers = cav_sim::read::Readers::new(spec);
+        let ((), peak) =
+            peak_during(|| drop(read_world_in(store, spec, &readers, &[0.0], &|| false).unwrap().unwrap()));
+        peak
+    };
+    for (cap, edits) in [(MAX_WORLD_STORE_BYTES, 64), (MAX_WORLD_STORE_BYTES / 4, 8)] {
+        let before = cav_memtest::live();
+        let store = WorldStore::new(cap);
+        let mut most = 0;
+        let mut check = |what: &str, peak: usize| {
+            let held = store.held();
+            let live = cav_memtest::live().saturating_sub(before);
+            most = most.max(peak);
+            eprintln!(
+                "cap {} MiB, {what}: {held:?}, {} MiB live, read's peak {} MiB",
+                cap >> 20,
+                live >> 20,
+                peak >> 20
+            );
+            assert!(held.bytes <= cap, "{} bytes held under a cap of {cap}", held.bytes);
+            // The count is true: what is live is the store's count and at most 16 MiB more
+            // (the allocator's rounding of a few thousand entries, and the store's maps).
+            assert!(live <= held.bytes + (16 << 20), "{live} bytes live for {} counted", held.bytes);
+            assert!(held.octrees >= 1 && held.towers >= 1, "the reads are kept: {held:?}");
+        };
+        for tolerance in [1e-2, 1e-4, 1e-6] {
+            let mut spec = town.clone();
+            spec.world.as_mut().unwrap().read.tolerance = tolerance;
+            let peak = read(&store, &spec);
+            check(&format!("{tolerance:.0e}"), peak);
+        }
+        let mut spec = town.clone();
+        for edit in 0..edits {
+            let world = spec.world.as_mut().unwrap();
+            let boxes: Vec<usize> = (0..world.pieces.len())
+                .filter(|&n| {
+                    matches!(world.pieces[n].kind, PieceKind::Box { .. }) && world.pieces[n].label != "road"
+                })
+                .collect();
+            if let PieceKind::Box { centre, .. } = &mut world.pieces[boxes[edit % boxes.len()]].kind {
+                centre[0] += 0.5;
+            }
+            let peak = read(&store, &spec);
+            if edit % 8 == 7 {
+                check(&format!("after {} edits", edit + 1), peak);
+            }
+        }
+        check("at the end", 0);
+        eprintln!("cap {} MiB: peak heap of a read {} MiB", cap >> 20, most >> 20);
+        drop(store);
+    }
+    // Control: town's trees alone are more than the cap, so the cap is what holds the store.
+    let all = WorldStore::new(usize::MAX);
+    let _ = read(&all, &town);
+    assert!(all.held().bytes > MAX_WORLD_STORE_BYTES, "{:?}", all.held());
+}

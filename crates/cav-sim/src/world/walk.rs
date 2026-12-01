@@ -39,6 +39,7 @@
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, radians.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -250,16 +251,30 @@ fn exact_sum(queue: &BinaryHeap<Entry>) -> f64 {
 /// [`walk_with`] given no chunk's tree.
 #[must_use]
 pub fn walk(octree: &Octree, aim: &Aim) -> Cut {
-    walk_with(octree, aim, &[])
+    walk_with::<ChunkTree>(octree, aim, &[])
+}
+
+/// Tree `at` of `trees`, whether they are held directly or shared (`Arc<ChunkTree>`, as the
+/// world store keeps them).
+pub(crate) fn tree_at<T: Borrow<ChunkTree>>(trees: &[T], at: usize) -> &ChunkTree {
+    <T as Borrow<ChunkTree>>::borrow(&trees[at])
+}
+
+/// Where the tree of chunk `key` is in `trees` (sorted by key), or where it would go.
+///
+/// # Errors
+/// Where it would go, when it is not there.
+pub(crate) fn find_tree<T: Borrow<ChunkTree>>(trees: &[T], key: &ChunkKey) -> Result<usize, usize> {
+    trees.binary_search_by_key(key, |t| <T as Borrow<ChunkTree>>::borrow(t).key)
 }
 
 /// Walks `octree` for the tower `aim` describes: the Sum MAC on one global ledger (the module's
 /// documentation). A chunk it opens whose tree is in `trees` (sorted by key) is opened into it;
 /// one whose tree is not is read whole ([`Cut::whole`]). Deterministic: the same octree, aim and
 /// trees give the same cut, bit for bit, and the tree of a chunk the walk does not open changes
-/// nothing.
+/// nothing. The trees may be held directly or shared (`Arc<ChunkTree>`).
 #[must_use]
-pub fn walk_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree]) -> Cut {
+pub fn walk_with<T: Borrow<ChunkTree>>(octree: &Octree, aim: &Aim, trees: &[T]) -> Cut {
     let levels = octree.levels();
     let bounded = |summary: &Summary, boxed: &Aabb| {
         let forced = box_to_segment(boxed, aim.base, aim.height) <= aim.bubble;
@@ -271,7 +286,7 @@ pub fn walk_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree]) -> Cut {
         item: Item::Octree(id),
     };
     let block = |tree: usize, node: u32| {
-        let n = trees[tree].node(node);
+        let n = tree_at(trees, tree).node(node);
         Entry {
             bound: bounded(&n.summary, &n.boxed),
             key: Key::Inner(n.key),
@@ -321,13 +336,13 @@ pub fn walk_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree]) -> Cut {
         let opening = match top.item {
             Item::Octree(id) if octree.children(id).is_empty() => {
                 let key = octree.node(id).key.key;
-                match trees.binary_search_by_key(&key, |t| t.key) {
-                    Ok(t) => Opening::Parts(t, trees[t].parts()),
+                match find_tree(trees, &key) {
+                    Ok(t) => Opening::Parts(t, tree_at(trees, t).parts()),
                     Err(_) => Opening::Whole(key, octree.node(id).leaves),
                 }
             }
             Item::Octree(id) => Opening::Children(octree.children(id)),
-            Item::Inner { tree, node } => Opening::Parts(tree, trees[tree].children(node)),
+            Item::Inner { tree, node } => Opening::Parts(tree, tree_at(trees, tree).children(node)),
         };
         let (more_leaves, more_nodes) = match &opening {
             Opening::Whole(_, l) => (*l, 0),
@@ -368,11 +383,11 @@ pub fn walk_with(octree: &Octree, aim: &Aim, trees: &[ChunkTree]) -> Cut {
             }
             Opening::Parts(t, parts) => {
                 if matches!(top.item, Item::Octree(_)) {
-                    opened.push(trees[t].key);
+                    opened.push(tree_at(trees, t).key);
                 }
                 for part in parts {
                     match part {
-                        Part::Leaves(r) => runs.push((trees[t].key, r.clone())),
+                        Part::Leaves(r) => runs.push((tree_at(trees, t).key, r.clone())),
                         Part::Node(n) => add(block(t, *n), &mut queue, &mut finite, &mut infinite),
                     }
                 }
@@ -449,14 +464,29 @@ pub fn walk_into(
     trees: &mut Vec<ChunkTree>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Cut>, String> {
+    walk_into_any(octree, aim, world, trees, cancelled)
+}
+
+/// [`walk_into`] with the trees held directly or shared (`Arc<ChunkTree>`, as the world store
+/// keeps them): the trees it makes are added as `T`.
+///
+/// # Errors
+/// As [`walk_into`].
+pub fn walk_into_any<T: Borrow<ChunkTree> + From<ChunkTree>>(
+    octree: &Octree,
+    aim: &Aim,
+    world: &World,
+    trees: &mut Vec<T>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Cut>, String> {
     loop {
         let cut = walk_with(octree, aim, trees);
         if cut.whole.is_empty() {
             return Ok(Some(cut));
         }
         let Some(made) = super::open(world, &cut.whole, cancelled)? else { return Ok(None) };
-        trees.extend(made);
-        trees.sort_unstable_by_key(|t| t.key);
+        trees.extend(made.into_iter().map(T::from));
+        trees.sort_unstable_by_key(|t| <T as Borrow<ChunkTree>>::borrow(t).key);
     }
 }
 
@@ -478,16 +508,16 @@ pub struct Far {
 /// When a key of the cut is not one of the octree's nodes or of the trees' blocks (a cut of
 /// another octree, or trees missing).
 #[must_use]
-pub fn far_field(octree: &Octree, trees: &[ChunkTree], cut: &Cut, rule: Rule) -> Far {
+pub fn far_field<T: Borrow<ChunkTree>>(octree: &Octree, trees: &[T], cut: &Cut, rule: Rule) -> Far {
     let mut nodes: Vec<Summary> = cut
         .accepted
         .iter()
         .map(|key| *octree.summary(octree.find(*key).expect("a cut of this octree")))
         .collect();
     for key in &cut.inner {
-        let t = trees.binary_search_by_key(&key.chunk, |t| t.key).expect("the tree of an opened chunk");
-        let n = trees[t].find(*key).expect("a block of the tree");
-        nodes.push(trees[t].node(n).summary);
+        let t = tree_at(trees, find_tree(trees, &key.chunk).expect("the tree of an opened chunk"));
+        let n = t.find(*key).expect("a block of the tree");
+        nodes.push(t.node(n).summary);
     }
     Far { nodes, rule }
 }

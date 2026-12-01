@@ -3,8 +3,9 @@
 //! must never wait on a voxel body's seconds of work, `plan/REBUILD.md` §5.1).
 //!
 //! A job is a request ([`contribution_request`], [`reading_request`]); whoever runs it calls
-//! [`serve`], which is the very code a native worker thread runs (`cav_sim::read::contribution`
-//! and `cav_sim::read::reading` on the scene as sent), and the engine reads the answer back with
+//! [`serve`], which is the very code a native worker thread runs (`cav_sim::read::contribution_in`
+//! and `cav_sim::read::reading_in` on the scene as sent, through this process's
+//! [`super::world_store`]), and the engine reads the answer back with
 //! [`answer`]. The scene travels as JSON (exact: the workspace builds `serde_json` with
 //! `float_roundtrip`, and a scene's numbers are finite); the answer's numbers travel as their
 //! bits. So a job run through here gives the same bits as one run in place
@@ -170,7 +171,9 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                 SourceId::Body(n) => n < spec.bodies.len(),
             };
             let made = read::shots(&spec).ok().filter(|_| valid);
-            match made.and_then(|shots| read::contribution(&spec, source, &shots, &never)) {
+            match made
+                .and_then(|shots| read::contribution_in(super::world_store(), &spec, source, &shots, &never))
+            {
                 Some(contribution) => {
                     out.byte(CONTRIBUTION);
                     out.floats(&contribution.lower);
@@ -187,7 +190,7 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                 None => out.byte(NOTHING),
             }
         }
-        READING => match read::reading(&spec, f64::from_bits(head), &never) {
+        READING => match read::reading_in(super::world_store(), &spec, f64::from_bits(head), &never) {
             Some(reading) => {
                 out.byte(READING);
                 out.float(reading.time);

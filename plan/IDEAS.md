@@ -430,3 +430,11 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   bias-shifted 3×21-bit Morton code per level as its sort key without changing the stored key.
 - **Retire S5's format-1 region files** (TASK-S24-02): converted on first use and left in place;
   a `cav cache prune` could delete `v1-x*` folders once nothing reads them.
+- **One world read for both of a page's Web Workers** (TASK-S25-03): each worker keeps its own
+  world store, so a page reads a world once per worker that is handed a job for it; routing a
+  world's jobs to the worker that read it (the lane knows the request), or sending the kept
+  towers' reads over the wire, would make it once.
+- **Smaller chunk trees** (TASK-S25-03): `town`'s 5,350 trees are about 580 MB (108 kB a chunk,
+  mostly the blocks' `Summary`s), over the 512 MiB store; keeping each chunk's leaves and making
+  the blocks' summaries when a walk first opens the chunk, or holding the blocks' moments in
+  fewer orders, would let a whole town's trees stay and an edit's octree re-sum them all.

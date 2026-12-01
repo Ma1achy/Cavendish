@@ -27,6 +27,15 @@
 //! and then takes the latest. What is kept is counted in bytes and held to
 //! [`FORWARD_STORE_BYTES`]; a scene whose own contributions would not fit is refused with the
 //! numbers. Until a new result is whole, the last whole one stays in place, marked stale.
+//!
+//! **The world store** ([`world_store`], S25). Below the contributions, the world's read keeps
+//! its octree, its chunks' trees and each tower's read in the process's
+//! [`cav_sim::world::store::WorldStore`], by a hash of what each depends on and within
+//! [`cav_sim::world::store::MAX_WORLD_STORE_BYTES`]. Both workers read through it: the playhead's
+//! reading of a world the signal has read takes the towers' reads from it (no second read; the
+//! same bits), and a load of a world read before, or a seek, reads nothing. Natively the two
+//! threads share it, and the second to ask for a world waits for the first; in a page each Web
+//! Worker keeps its own (a worker reads a world once, then takes it from its store).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +86,14 @@ impl SignalState {
 pub const POLL_BUDGET: Duration = Duration::from_millis(8);
 
 pub mod wire;
+
+/// The process's world store: what both workers (and, in a page, each Web Worker's
+/// [`wire::serve`]) read the world through. Made empty at its first use; held to
+/// [`cav_sim::world::store::MAX_WORLD_STORE_BYTES`].
+pub fn world_store() -> &'static cav_sim::world::store::WorldStore {
+    static STORE: std::sync::OnceLock<cav_sim::world::store::WorldStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| cav_sim::world::store::WorldStore::new(cav_sim::world::store::MAX_WORLD_STORE_BYTES))
+}
 
 // The platform seam: where the two workers run. See the module's notes.
 #[cfg(not(target_arch = "wasm32"))]
@@ -698,6 +715,62 @@ mod tests {
         let mut moved = filed;
         moved.array.towers[1].position[0] += 1.0;
         assert_ne!(keys(&moved).0, keys(&plain).0, "control: a tower's place is in the common key");
+    }
+
+    /// The signal's bits and the reading's of `spec`, from a new forward stage (nothing kept in
+    /// its own store: what the engine had after a load).
+    fn signal_and_reading(spec: &SceneSpec) -> (Vec<u64>, Vec<u64>) {
+        let mut forward = Forward::new();
+        forward.schedule(spec, false);
+        forward.request_reading(spec, 0.0);
+        forward.settle(Duration::from_secs(600));
+        assert_eq!(forward.state(), SignalState::Refined);
+        let signal = forward.signal().unwrap();
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let (state, reading) = forward.reading();
+        assert_eq!(state, SignalState::Refined);
+        let phases: Vec<f64> =
+            reading.unwrap().towers.iter().flat_map(|p| [p.lower, p.upper, p.gradiometer]).collect();
+        ([bits(&signal.lower), bits(&signal.upper), bits(&signal.gradiometer)].concat(), bits(&phases))
+    }
+
+    #[test]
+    fn a_second_read_of_an_unchanged_world_is_kept() {
+        // E1 (`docs/slices/S25.md`): the world's octree and each tower's read are kept by the
+        // world store, so a second read of an unchanged world (a new engine's, or the playhead's
+        // reading beside the signal) takes them: the same bits, the reads taken, not made. A
+        // world of its own (an origin no other test uses), so that the process's store holds
+        // nothing of it before.
+        use cav_sim::world::store::tower_keys;
+        let global = world_store;
+        let mut spec = cav_sim::dev::world_box();
+        let world = spec.world.as_mut().unwrap();
+        (world.origin, world.read.tolerance) = ([0.0625, -0.125, 0.0], 1e-2);
+        let keys = tower_keys(&spec);
+        assert!(keys.iter().all(|k| global().tower_hits(*k).is_none()), "nothing held before");
+        let first = signal_and_reading(&spec);
+        // The signal and the reading asked for the world at once: one made it, the other took it.
+        assert!(keys.iter().all(|k| global().tower_hits(*k) == Some(1)));
+        let second = signal_and_reading(&spec);
+        assert_eq!(second, first, "the same bits");
+        assert!(keys.iter().all(|k| global().tower_hits(*k) == Some(3)), "both taken from the store");
+        // The reading under the playhead is the signal's value at a shot, bit for bit: a static
+        // world reads the same at every readout.
+        let shot = first.0.len() / 3 / keys.len();
+        assert_eq!(first.1[2], first.0[2 * first.0.len() / 3], "tower 1's gradiometer, {shot} shots a tower");
+        // Control: an edited piece misses. Its towers' keys are new and were not held; the read
+        // is made again, and differs.
+        let mut edited = spec.clone();
+        if let Some(cav_sim::world::PieceKind::Box { centre, .. }) =
+            edited.world.as_mut().unwrap().pieces.first_mut().map(|p| &mut p.kind)
+        {
+            centre[0] += 0.5;
+        }
+        let new_keys = tower_keys(&edited);
+        assert!(new_keys.iter().all(|k| !keys.contains(k) && global().tower_hits(*k).is_none()));
+        let moved = signal_and_reading(&edited);
+        assert_ne!(moved.0, first.0, "the edit is read");
+        assert!(new_keys.iter().all(|k| global().tower_hits(*k) == Some(1)));
     }
 
     #[test]

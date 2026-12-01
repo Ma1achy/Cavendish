@@ -20,7 +20,10 @@
 //! summary depends on its key alone, and everything above is made in key order.
 //!
 //! **What it keeps.** Summaries and leaf counts only (360 bytes a node, [`Octree::bytes`]); no chunk's
-//! cells. The walk ([`super::walk`]) makes again the chunks it opens, by key ([`chunk_cubes`]).
+//! cells. Built alone ([`Octree::build`]), the walk ([`super::walk`]) makes again the chunks it
+//! opens, by key ([`chunk_cubes`]); built through the world store ([`Octree::build_with`],
+//! `super::store::WorldStore::octree_of`), each chunk's tree is made in the same pass and handed
+//! to the walk, so that a read voxelises each chunk once.
 //!
 //! **Caps** (`docs/slices/S5.md` §3.1, X3), counted before anything is reserved: at most
 //! [`MAX_READ_CHUNKS_WHOLE`] chunks that may hold matter (and as many bricks at any level of the
@@ -145,9 +148,26 @@ impl Octree {
         world: &World,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, String> {
+        Self::build_with(threads, world, cancelled, &|key| chunk_summary(world, key))
+    }
+
+    /// [`Self::build_on`] with each chunk's summary and leaf count made by `summary_of` (what
+    /// [`chunk_summary`] gives, bit for bit, or the build is not this world's): how the world store
+    /// (`super::store`) makes each chunk's tree in the same pass and sums the summary from it, so
+    /// that a read voxelises each chunk once. Called once a chunk that may hold matter, on
+    /// `threads` threads, in no fixed order; the octree does not depend on that order.
+    ///
+    /// # Errors
+    /// As [`Self::build`], and what `summary_of` refuses.
+    pub fn build_with(
+        threads: usize,
+        world: &World,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
+    ) -> Result<Option<Self>, String> {
         let Some(keys) = chunk_keys(world, cancelled)? else { return Ok(None) };
         check_nodes(&keys)?;
-        let Some(chunks) = summaries(threads, world, &keys, cancelled)? else { return Ok(None) };
+        let Some(chunks) = summaries(threads, &keys, cancelled, summary_of)? else { return Ok(None) };
         Self::from_chunks(world.grid, chunks).map(Some)
     }
 
@@ -443,15 +463,16 @@ pub type Counted = (ChunkKey, Summary, u64);
 /// One chunk's summary and leaf count, or why it could not be made, by the key's index.
 type Found = (usize, Result<(Summary, u64), String>);
 
-/// The summaries of the chunks `keys` that hold matter, in key order, made on `threads` threads;
+/// The summaries of the chunks `keys` that hold matter (each made by `summary_of`), in key order,
+/// made on `threads` threads;
 /// `Ok(None)` when cancelled. Keys are handed out in order, so when one fails every earlier key
 /// has been made too, and the failure reported (the first by key) is the same on any number of
 /// threads.
 fn summaries(
     threads: usize,
-    world: &World,
     keys: &[ChunkKey],
     cancelled: &(dyn Fn() -> bool + Sync),
+    summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
 ) -> Result<Option<Vec<Counted>>, String> {
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -469,7 +490,7 @@ fn summaries(
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
-            let made = chunk_summary(world, keys[at]);
+            let made = summary_of(keys[at]);
             if made.is_err() {
                 stop.store(true, Ordering::Relaxed);
             }
