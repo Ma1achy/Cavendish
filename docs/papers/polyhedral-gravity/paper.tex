@@ -56,8 +56,9 @@ source level with the launch). These near-field figures scale with the arm separ
 proportional to $n$. The reference is the closed form for the potential and attraction of a uniform
 polyhedron (Werner and Scheeres), kept accurate in double precision by writing the van
 Oosterom--Strackee solid angle's numerator as the face's height times twice its area (Werner's 1994
-identity; far-field rounding $\varepsilon(R/s)^2$ instead of $\varepsilon(R/s)^3$) and by Holstein
-and Ketteridge's edge logarithm. Against a 40-digit evaluation it loses
+identity; far-field rounding $\varepsilon(R/s)^2$ instead of $\varepsilon(R/s)^3$) and by the
+edge-length form of the edge logarithm (Strakhov et al.\ 1986, as described by Holstein et al.\
+1999). Against a 40-digit evaluation it loses
 $7\times10^{-12}$--$2\times10^{-11}$ of $g$ at 100 body sizes, where ESA's and Harmonica's
 implementations lose $2\times10^{-9}$--$5\times10^{-8}$; the chain from the volume integral to faces
 and edges is formalised in Lean~4, with the divergence theorem for a general polyhedron as a
@@ -141,9 +142,14 @@ spherical-harmonic coefficients \citep{werner1997sh}, with the polygonal prism \
 the rectangular prism \citep{nagy1966,banerjee1977,nagy2000,fukushima2020} as special cases; \citet{li1998}
 review the forms for all space.
 \citet{werner2017} shows the solid angle hidden in all of these. That the forms lose accuracy with
-distance, and how to recover it, goes back to \citet{holstein1996}, including the accurate edge
-logarithm used here; \citet[App.~B]{holstein2002} gives the identity ``triple product $=$ twice an
-area'' per edge, and uses it against far-field cancellation in his surface method (his eqs.~42--43), and \citet{fukushima2020} measures the
+distance, and how to recover it, goes back to \citet{strakhov1986a,strakhov1986b}, as described by
+\citet[eqs.~46--49, p.~1442]{holstein1999}: they predicted and demonstrated that their line-type form
+is more accurate than a vertex-type one far from the body, and both the edge logarithm used here,
+$2\operatorname{artanh}\bigl(\ell/(a+b)\bigr)$, and a per-edge arctangent whose numerator is the
+edge's in-plane distance times its length are theirs. \citet{holstein1996} analyse the rounding by
+class; \citet[eqs.~59--70]{holstein1999} sum that per-edge product, twice an area, to twice the
+face's area against far-field cancellation in their surface method, which
+\citet[App.~B]{holstein2002} restates; and \citet{fukushima2020} measures the
 prism's error growing as the cube of distance. Representing a body by cells expanded about their
 centres is the basis of mascon models \citep{muller1968,werner1997,rathinam2019,wittick2019} and of
 tesseroid modelling \citep{grombein2013,uieda2016,soler2019}, at accuracy targets of $10^{-3}$ or
@@ -157,9 +163,12 @@ each piece's volume and moments to second order, ten numbers, is the conservativ
 as a point mass plus its second moment is the tesseroid truncation of \citet{grombein2013} and
 \citet{heck2007}.
 
-We claim only the following as new. (i) The numerator identity $N = h_f\,2A_f$ --- Werner's
-(\citeyear{werner1994}, eq.~3.4), written there for precomputation in a per-vertex form --- placed in
-the van Oosterom--Strackee single $\operatorname{atan2}$, with the analysis that the triple product as
+We claim only the following as new. (i) The numerator $N = h_f\,2A_f$ placed in the van
+Oosterom--Strackee single $\operatorname{atan2}$, which no source we have read does. The identity
+itself is Werner's (\citeyear{werner1994}, eq.~3.4), written there for precomputation in a per-vertex
+form; its per-edge counterpart is the numerator of Strakhov et al.'s arctangent (1986a,b, as described
+by \citealp{holstein1999}), summed to twice the face's area against cancellation by
+\citet{holstein1999}. With it come the analysis that the triple product as
 written carries an absolute error $\varepsilon R^3$ and puts the face term in Holstein and
 Ketteridge's vertex class, and its measurement (\S\ref{sec:stability}). (ii) The measured ladder of
 boundary-cell representations as a gravity source, in the phase of a gradiometer read by its flight
@@ -397,15 +406,19 @@ size as $\varepsilon\gamma^{-3}$ \citep[Table~4, the inclined track; along a hor
 Table~3 is one power worse]{holstein1996}. Equation (\ref{eq:result}) has edge-sized terms,
 \emph{provided} two sub-expressions are formed with care. The edge logarithm must be
 $L_e=\operatorname{log1p}\bigl(2\ell/(a+b-\ell)\bigr) = 2\operatorname{artanh}\bigl(\ell/(a+b)\bigr)$
-with the edge length formed directly, not the ratio of two numbers that both tend to $2R$: this is
-Holstein and Ketteridge's rule (\citeyear{holstein1996}, eq.~24 and p.~361). And the solid angle's
+with the edge length formed directly, not the ratio of two numbers that both tend to $2R$. The
+edge-length form is Strakhov et al.'s (1986a,b, as described by \citealp[eq.~49]{holstein1999}); the
+rounding argument for it is Holstein and Ketteridge's (\citeyear{holstein1996}, eq.~24 and p.~361).
+And the solid angle's
 numerator $N=\vr_1\cdot(\vr_2\times\vr_3)$, a triple product of vectors of length $R$, carries an
 absolute error $\varepsilon R^3$ and makes the face term vertex-sized. But $N = h_f\cdot2A_f$
 exactly, the face's height times twice its area, with $2A_f =
 |(\mathbf{v}_2-\mathbf{v}_1)\times(\mathbf{v}_3-\mathbf{v}_1)|$ formed from the face's own edge
-vectors. The identity is Werner's (\citeyear{werner1994}, eq.~3.4), who wrote it for precomputation;
-\citet{holstein2002} gives it per edge (his App.~B, eq.~B-2) and uses it against cancellation in his
-surface method (his eqs.~42--43). Written so in
+vectors. The identity is Werner's (\citeyear{werner1994}, eq.~3.4), who wrote it for precomputation. Per
+edge, as the edge's in-plane distance times its length, it is the numerator of Strakhov et al.'s
+arctangent (1986a,b, as described by \citealp[eqs.~46--48]{holstein1999}), and
+\citet[eqs.~59--70]{holstein1999} sum it to $2A$ against cancellation in their surface method, as
+\citet[App.~B, eq.~B-2]{holstein2002} restates. Written so in
 eq.~(\ref{eq:vos}), the face term stays in the edge class: the identity $N = h_f\,2A_f$ is
 machine-checked as \texttt{numerator\_rule} (\S\ref{sec:lean}); the rounding class is measured
 (Figure~\ref{fig:far}). The analysis holds per face; a sum over $F$ faces adds their roundings,
