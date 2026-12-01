@@ -42,8 +42,9 @@
 //! about `p` multiplies the uniform pieces' rounding by `R/s`: the relative error grows about one
 //! order faster than the uniform kernel's `ε(R/s)²` ([`super::EXACT_WITHIN`] does not apply).
 //! Measured on Holstein's target against volume quadrature (`docs/slices/S6/TASK-S6-16.md`
-//! §4): slopes 2.7–3.1 for `V`, `g_x`, `g_y`, `T_xx`, `T_yy`, `T_xy` and 3.8–4.2 for the foreshortened
-//! `g_z`, `T_xz`, `T_yz` on Holstein's horizontal diagonal, his line class; 1e-9 holds to
+//! §4): on Holstein's horizontal diagonal, slopes 2.7–3.1 for `V`, `g_x`, `g_y` and the tensor's
+//! horizontal and `zz` components, and 3.8–4.1 for the foreshortened `g_z`, `T_xz`, `T_yz` (each
+//! ±0.1–0.2 over 24 distances): his line class (eq. 28, Table 1). 1e-9 holds to
 //! [`LINEAR_EXACT_WITHIN`] sizes. Beyond it a graded body is read through its moments.
 //!
 //! **Not for:** a point on an edge or a vertex, where the tensor is infinite (as the uniform
@@ -207,7 +208,8 @@ impl Faceted {
 
     /// The potential, attraction, gradient tensor and solid-angle sum at `point` (metres, the
     /// solid's frame) of the solid of density `ρ(x) = a + b·x` (`a` kg/m³ at the solid's
-    /// origin, `b` kg/m⁴, the solid's frame), by Holstein 2003's closed form. Accurate within [`LINEAR_EXACT_WITHIN`] sizes; the tensor is not finite on an edge.
+    /// origin, `b` kg/m⁴, the solid's frame), by Holstein 2003's closed form. Accurate within
+    /// [`LINEAR_EXACT_WITHIN`] sizes; the tensor is not finite on an edge.
     ///
     /// With no gradient the potential and attraction equal [`Faceted::field`]'s (the same
     /// operations on the same terms, plus exact zeros).

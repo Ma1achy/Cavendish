@@ -94,7 +94,7 @@
 # TASK-S25-11 (the world from one buffer): 2 new quick tests (cav-render: the quads pack the
 # mesh's corners, the arena's blocks do not overlap); 1 new gpu test (cav: the same picture).
 # TASK-S25-12 (one cut): 1 new gpu test (cav: the LOD view switches within a frame).
-quick 843
+quick 844
 gpu 54
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
@@ -107,3 +107,4 @@ slow 66
 # TASK-S25-02 (profiling kept): 3 new quick tests (cav: the read bench's edit, the tower bench's towers; xtask: profile wants a program).
 oracle 65
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
+# TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.

@@ -33,9 +33,13 @@ bits. Checks met, each with a control arm:
 
 Its error grows as about `ε(R/s)³`, so 1e-9 holds within `LINEAR_EXACT_WITHIN` = 20 sizes.
 
-**Differs from D9 (for the brief's author):** D9's slope criterion is not met. `T_zz` has slope
-3.96 against ≤ 3.3, and the vertex-form control's `g_z` has 4.47 against ≥ 4.8. The test is written
-to D9 and ignored, with that reason. The hand-over is checked against volume quadrature, not exact
+**D9's slopes are met.** Over 24 distances, the line form's worst slope is 2.95 against ≤ 3.3
+(`T_zz` 2.86 ± 0.10) and 4.10 against ≤ 4.3. The vertex control's least slope is 4.05 against
+≥ 3.8 and 5.12 against ≥ 4.8. The first push's 3.96 for `T_zz` came from a five-point fit with one
+lucky low point; `docs/slices/S6/TASK-S6-16.md` §4 has the study (three tracks, errors split by
+term, Holstein 2003's classes quoted).
+
+**Differs from D9:** the hand-over is checked against volume quadrature, not exact
 moments, because no moment read is accurate to 1e-9 at 20 sizes. `oracle.durso_2014_linear` is not
 built (`plan/IDEAS.md`).
 

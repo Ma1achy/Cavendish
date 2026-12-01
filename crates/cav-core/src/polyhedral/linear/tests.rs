@@ -770,41 +770,54 @@ fn vertex_log(ra: Vec3, rb: Vec3, a: f64, b: f64, direction: Vec3, _length: f64)
 /// The components' names, in [`errors_at`]'s order.
 const COMPONENTS: [&str; 10] = ["V", "gx", "gy", "gz", "Txx", "Tyy", "Tzz", "Txy", "Txz", "Tyz"];
 
-/// Beyond the rounding floor: the distances (sizes) the slopes are fitted over.
-const SLOPE_RATIOS: [f64; 5] = [100.0, 300.0, 1000.0, 3000.0, 10000.0];
+/// The distances (sizes) the slopes are fitted over: 24 log-spaced from 50 to 5000, where
+/// rounding is well above the floor (about 1e-12 at 50 sizes) and below saturation. A rounding
+/// error swings by orders of magnitude from one distance to the next (at 100 sizes `T_zz`'s is
+/// 1.2e-10, against 3.6e-8 for `T_xx`), so a fit over five points scatters by ±0.5 or more;
+/// over these 24 the standard errors are 0.1–0.2 (`slope_study`).
+fn slope_ratios() -> Vec<f64> {
+    log_spaced(50.0, 5000.0, 24)
+}
 
-/// The fitted log-log slope of each component's relative error on Holstein's diagonal over
-/// [`SLOPE_RATIOS`], for density `d` with each edge's `L_e` by `log`.
-fn slopes(d: LinearDensity, log: crate::polyhedral::EdgeLog) -> [f64; 10] {
-    let rows: Vec<[f64; 10]> =
-        SLOPE_RATIOS.iter().map(|r| errors_by(on_the_diagonal(*r), d, log).1).collect();
+/// Each component's fitted log-log slope of relative error on Holstein's diagonal and its
+/// standard error, over [`slope_ratios`], for density `d` with each edge's `L_e` by `log`.
+fn slopes(d: LinearDensity, log: crate::polyhedral::EdgeLog) -> [(f64, f64); 10] {
+    let ratios = slope_ratios();
+    let rows: Vec<[f64; 10]> = ratios.iter().map(|r| errors_by(on_the_diagonal(*r), d, log).1).collect();
     std::array::from_fn(|c| {
-        let points: Vec<(f64, f64)> = SLOPE_RATIOS.iter().zip(&rows).map(|(r, e)| (*r, e[c])).collect();
-        cav_validate::fitted_order(&points).unwrap_or(f64::NAN)
+        let points: Vec<(f64, f64)> = ratios.iter().zip(&rows).map(|(r, e)| (*r, e[c])).collect();
+        slope_with_error(&points)
     })
 }
 
 /// D9's groups: `(U, g_x, g_y, T_zz)` and the foreshortened `(g_z, T_xz, T_yz)`, each as its
 /// `(least, greatest)` slope.
-fn slope_groups(s: &[f64; 10]) -> ((f64, f64), (f64, f64)) {
+fn slope_groups(s: &[(f64, f64); 10]) -> ((f64, f64), (f64, f64)) {
     let range = |cs: &[usize]| {
-        cs.iter().map(|&c| s[c]).fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+        cs.iter().map(|&c| s[c].0).fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
     };
     (range(&[0, 1, 2, 6]), range(&[3, 8, 9]))
 }
 
 #[test]
-#[ignore = "D9 as written is not met: T_zz's slope is 3.96 (> 3.3) and the vertex control's g_z 4.47 (< 4.8); docs/slices/S6/TASK-S6-16.md, for the brief's author"]
 fn the_linear_kernel_s_far_slope() {
     // docs/slices/S6.md D9 (the S6 brief): on Holstein's diagonal track the fitted slope of the
-    // relative error is ≤ 3.3 for U, g_x, g_y, T_zz and ≤ 4.3 for g_z, T_xz, T_yz (his line class, Fig. 2); the
-    // vertex form of eq. (D-1) shows ≥ 3.8 and ≥ 4.8 (his Fig. 1).
+    // relative error is ≤ 3.3 for U, g_x, g_y, T_zz and ≤ 4.3 for g_z, T_xz, T_yz (his line
+    // class: Holstein 2003 eq. 28 and Table 1, p. 159-160; the groups by eq. 40-44 and Fig. 2,
+    // p. 163); the vertex form of eq. (D-1) shows ≥ 3.8 and ≥ 4.8 (his Fig. 1).
     let line = slopes(holstein_density(), crate::polyhedral::edge_log);
     let vertex = slopes(holstein_density(), vertex_log);
-    let show = |s: &[f64; 10]| {
-        COMPONENTS.iter().zip(s).map(|(n, v)| format!("{n} {v:.2}")).collect::<Vec<_>>().join(", ")
+    let show = |s: &[(f64, f64); 10]| {
+        COMPONENTS
+            .iter()
+            .zip(s)
+            .map(|(n, (v, e))| format!("{n} {v:.2}±{e:.2}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     println!("line form: {}\nvertex form: {}", show(&line), show(&vertex));
+    // The fits must be good enough to judge a 0.3 margin.
+    assert!(line.iter().chain(&vertex).all(|(_, e)| *e < 0.3), "fits too loose: {}", show(&line));
     // Every component of a group: the line form's greatest slope within the bound, the vertex
     // form's least slope beyond it.
     let (line_plain, line_foreshortened) = slope_groups(&line);
@@ -816,19 +829,9 @@ fn the_linear_kernel_s_far_slope() {
 #[test]
 #[ignore = "a measurement for docs/slices/S6/TASK-S6-16.md, not a test"]
 fn the_far_field_error_grows() {
-    for ratio in [3.0, 10.0, 30.0].into_iter().chain(SLOPE_RATIOS) {
+    for ratio in [3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0] {
         let (worst, each) = errors_at(on_the_diagonal(ratio));
         println!("R/s = {ratio}: worst {worst:.2e}  {}", each.map(|e| format!("{e:.1e}")).join(" "));
-    }
-    let uniform = slopes(LinearDensity::uniform(1.0), crate::polyhedral::edge_log);
-    println!("uniform (g = 0) slopes: {uniform:.2?}");
-    let d = holstein_density();
-    for (what, g) in [
-        ("horizontal part of Holstein's gradient", Vec3::new(d.gradient.x, d.gradient.y, 0.0)),
-        ("vertical part", Vec3::new(0.0, 0.0, d.gradient.z)),
-    ] {
-        let s = slopes(LinearDensity { at_origin: d.at_origin, gradient: g }, crate::polyhedral::edge_log);
-        println!("{what}: slopes {s:.2?}");
     }
     println!("near-field worst within 30: {:e}; 20: {:e}", near_field_error(30.0), near_field_error(20.0));
 }
@@ -909,4 +912,108 @@ fn timing_against_the_uniform_kernel() {
         );
     }
     assert!(sink.is_finite());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The slope study (docs/slices/S6/TASK-S6-16.md §4): slopes with standard errors, by direction,
+// and T_zz's error split by term.
+
+/// The least-squares slope of `ln y` on `ln x` and its standard error (dimensionless).
+fn slope_with_error(points: &[(f64, f64)]) -> (f64, f64) {
+    let logs: Vec<(f64, f64)> = points.iter().map(|(x, y)| (x.ln(), y.ln())).collect();
+    let n = logs.len() as f64;
+    let (mx, my) = (logs.iter().map(|p| p.0).sum::<f64>() / n, logs.iter().map(|p| p.1).sum::<f64>() / n);
+    let sxx: f64 = logs.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let slope = logs.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / sxx;
+    let residual: f64 = logs.iter().map(|p| (p.1 - my - slope * (p.0 - mx)).powi(2)).sum();
+    (slope, (residual / (n - 2.0) / sxx).sqrt())
+}
+
+/// `count` log-spaced distances (sizes) from `lo` to `hi`.
+fn log_spaced(lo: f64, hi: f64, count: usize) -> Vec<f64> {
+    (0..count).map(|k| lo * (hi / lo).powf(k as f64 / (count - 1) as f64)).collect()
+}
+
+/// Per component, the relative error of `field` against the quadrature `(v, g, t)`.
+fn component_errors(field: &LinearField, (v, g, t): (f64, Vec3, Tensor)) -> [f64; 10] {
+    let rel = |x: f64, y: f64| (x - y).abs() / y.abs();
+    let (ga, gq) = (field.attraction.to_array(), g.to_array());
+    let mut each = [rel(field.potential, v), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for i in 0..3 {
+        each[1 + i] = rel(ga[i], gq[i]);
+    }
+    for (slot, (i, k)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+        each[4 + slot] = rel(field.tensor[i][k], t[i][k]);
+    }
+    each
+}
+
+#[test]
+#[ignore = "a measurement for docs/slices/S6/TASK-S6-16.md §4, not a test"]
+fn slope_study() {
+    let solid = target();
+    let d = holstein_density();
+    let uniform = LinearDensity::uniform(1.0);
+    let ratios = log_spaced(50.0, 5000.0, 24);
+    let directions = [
+        ("Holstein's diagonal (1, 1, 0)", Vec3::new(1.0, 1.0, 0.0).normalised()),
+        ("horizontal (1, -0.4, 0)", Vec3::new(1.0, -0.4, 0.0).normalised()),
+        ("elevated (0.48, -0.31, 0.82)", Vec3::new(0.48, -0.31, 0.82).normalised()),
+    ];
+    for (name, dir) in directions {
+        let mut rows: Vec<[[f64; 10]; 3]> = Vec::new();
+        let mut terms: Vec<[f64; 4]> = Vec::new();
+        for &ratio in &ratios {
+            let p = dir * (ratio * solid.size());
+            let reference = quadrature(&solid, d, p, 10);
+            let reference_uniform = quadrature(&solid, uniform, p, 10);
+            let parts = solid.linear_parts(d.gradient, p);
+            let line = Faceted::combine(d, p, &parts);
+            let vertex = Faceted::combine(d, p, &solid.linear_parts_by(d.gradient, p, vertex_log));
+            let flat = Faceted::combine(uniform, p, &solid.linear_parts(Vec3::ZERO, p));
+            rows.push([
+                component_errors(&line, reference),
+                component_errors(&vertex, reference),
+                component_errors(&flat, reference_uniform),
+            ]);
+            // T_zz = ρ(p)·T0_zz + 2 g_z A0_z + hw_zz: each term's error against its quadrature
+            // value, over |T_zz|. The references: T0 and A0 from the uniform quadrature (V/G =
+            // −I), hw as the rest of the full tensor's.
+            let (_, a0_ref, t0_ref) = reference_uniform;
+            let rho = d.at(p);
+            let tzz = reference.2[2][2];
+            let g = d.gradient;
+            let hw_ref = tzz - rho * t0_ref[2][2] - 2.0 * g.z * a0_ref.z;
+            terms.push([
+                (rho * (parts.t0[2][2] - t0_ref[2][2])).abs() / tzz.abs(),
+                (2.0 * g.z * (parts.a0.z - a0_ref.z)).abs() / tzz.abs(),
+                (parts.hw[2][2] - hw_ref).abs() / tzz.abs(),
+                // The sizes of the three terms against |T_zz|, at this distance.
+                (rho * t0_ref[2][2]).abs().max(hw_ref.abs()) / tzz.abs(),
+            ]);
+        }
+        println!(
+            "\n== {name}: {} distances, {} to {} sizes",
+            ratios.len(),
+            ratios[0],
+            ratios[ratios.len() - 1]
+        );
+        for (v, kernel) in ["line (the kernel)", "vertex (D-1)", "uniform (b = 0)"].iter().enumerate() {
+            let cells: Vec<String> = (0..10)
+                .map(|c| {
+                    let pts: Vec<(f64, f64)> = ratios.iter().zip(&rows).map(|(r, e)| (*r, e[v][c])).collect();
+                    let (s, se) = slope_with_error(&pts);
+                    format!("{} {s:.2}±{se:.2}", COMPONENTS[c])
+                })
+                .collect();
+            println!("{kernel}: {}", cells.join(", "));
+        }
+        for (t, what) in ["rho(p)·T0_zz", "2 g_z A0_z", "hw_zz"].iter().enumerate() {
+            let pts: Vec<(f64, f64)> = ratios.iter().zip(&terms).map(|(r, e)| (*r, e[t])).collect();
+            let (s, se) = slope_with_error(&pts);
+            println!("T_zz term {what}: error/|T_zz| slope {s:.2}±{se:.2}");
+        }
+        let last = terms[terms.len() - 1];
+        println!("largest term/|T_zz| at {} sizes: {:.2e}", ratios[ratios.len() - 1], last[3]);
+    }
 }
