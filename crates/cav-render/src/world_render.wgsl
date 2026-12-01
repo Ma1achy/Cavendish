@@ -30,6 +30,9 @@ struct World {
 // word, `NO_NEIGHBOUR` where none is resident (`WorldGpu::around`, TASK-S25-20).
 @group(0) @binding(7) var<storage, read> around: array<vec4<u32>>;
 const NO_NEIGHBOUR: u32 = 0xFFFFu;
+// How many cells a hit on a face a neighbour buries is followed back before the entry face is
+// kept instead (TASK-S25-22; `brick_fragment`).
+const MAX_BURIED_STEPS: u32 = 16u;
 
 // The slot of brick `slot`'s neighbour across `face` (as `axis_normal`), or `NO_NEIGHBOUR`.
 fn neighbour(slot: u32, face: u32) -> u32 {
@@ -292,7 +295,16 @@ fn brick_fragment(in: BrickOut) -> FragOut {
             let back = select(vec3<i32>(1), vec3<i32>(-1), up);
             let inv = vec3<f32>(1.0) / d;
             var behind = (vec3<f32>(c + select(vec3<i32>(1), vec3<i32>(0), up)) - p) * inv;
-            for (var k = 0u; k < 192u; k = k + 1u) {
+            // At most `MAX_BURIED_STEPS` cells back (TASK-S25-22): a sample that slipped under
+            // the ground at the shared face is a cell or two from its way out; a ray much deeper
+            // belongs to a brick buried whole behind a nearer surface, whose own fragment draws
+            // it. There the entry face is kept (hidden by that nearer surface, as before
+            // TASK-S25-20): walked back cell by cell, every buried brick's every fragment had
+            // doubled the bricks' GPU time.
+            let first = hit;
+            let first_base = base;
+            var out_found = false;
+            for (var k = 0u; k < MAX_BURIED_STEPS; k = k + 1u) {
                 // The latest boundary behind: where the ray came into the solid cell `c`.
                 var a = 0u;
                 if behind.y > behind[a] { a = 1u; }
@@ -309,11 +321,16 @@ fn brick_fragment(in: BrickOut) -> FragOut {
                     next[a] = next[a] - back[a] * 32;
                 }
                 if into == NO_NEIGHBOUR || !cell_set(into * BRICK_WORDS, next) {
+                    out_found = true;
                     break;
                 }
                 cur = into;
                 c = next;
                 behind[a] = behind[a] - abs(inv[a]);
+            }
+            if !out_found {
+                hit = first;
+                base = first_base;
             }
         }
     }

@@ -1102,6 +1102,9 @@
 - id: TASK-S25-21
   milestone: S25
   title: "No stand-in drawn over finer chunks that are ready (the owner's z-fighting while moving): the ready items drawn first, marking the stencil, the stand-ins only where it is unmarked; the detector a tier test with its control; G1 unchanged; pictures before and after"
+- id: TASK-S25-22
+  milestone: S25
+  title: "E7's frame time regained: the walk back from a face a neighbour buries (S25-20) bounded, so a brick buried whole behind a nearer surface no longer pays for it on every fragment; the bricks' GPU time and the flythrough against the baseline"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
