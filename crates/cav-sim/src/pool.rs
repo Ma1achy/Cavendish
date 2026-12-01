@@ -8,19 +8,20 @@
 //! and adds them in block order afterwards, so the bits do not depend on the threads
 //! (`the_read_is_the_same_on_any_thread_count`).
 //!
-//! **Never stuck, however it nests.** The calling thread works through the blocks itself; helpers
-//! queued to the workers join if they start before the blocks run out and otherwise do nothing.
-//! The caller waits only for the helpers that joined, so a step started on a worker (towers read
-//! side by side, each splitting its own pieces) finishes even when every worker is busy.
+//! **Never stuck, however it nests.** A step is a `rayon` scope: `threads` loops over one counter
+//! of blocks, and a worker that waits for its scope's loops to finish runs other queued work
+//! meanwhile, so a step started inside another (towers read side by side, each splitting its own
+//! pieces) finishes even when every worker is busy. `rayon` is used here only, and only for that:
+//! a pool whose work borrows from its caller cannot be written without `unsafe`, which the
+//! workspace forbids.
 //!
-//! **Bounded.** At most [`MAX_WORKERS`] workers; a step asks for `threads` (from
-//! [`crate::read::threads`]) and gets at most that many, the caller included.
+//! **Bounded.** At most [`MAX_WORKERS`] workers, made once; a step asks for `threads` (from
+//! [`crate::read::threads`]) and runs at most that many loops. In a page, where no thread can be
+//! made, every step runs on its caller.
 
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::cell::Cell;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 thread_local! {
     /// The thread count asked for on this thread ([`on_threads`]), and on a worker while it helps
@@ -46,175 +47,49 @@ pub fn on_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The most worker threads the pool makes: [`crate::read::threads`]' largest answer less the
-/// caller, which always works too.
-pub const MAX_WORKERS: usize = 63;
-
-/// A step's shared state: the next block to take, and who is still working on it.
-struct Step {
-    /// The next block index to hand out.
-    next: AtomicUsize,
-    /// How many blocks there are.
-    blocks: usize,
-    /// Set by the caller when it has taken its last block: a helper that starts after this does
-    /// nothing (and never touches the work).
-    closed: Mutex<bool>,
-    /// Helpers that joined and have not yet finished.
-    joined: Mutex<usize>,
-    /// Signalled when a joined helper finishes.
-    done: Condvar,
-    /// The first panic a helper met, handed to the caller.
-    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
-    /// Set when a helper panicked, so that the others stop taking blocks.
-    stop: AtomicBool,
-    /// The thread count the caller was asked for ([`asked`]), set on each helper while it helps.
-    asked: Option<usize>,
-    /// The work, its lifetime erased; valid while the caller is inside [`run`], which does not
-    /// return until every helper that joined has finished.
-    work: *const (dyn Fn(usize) + Sync),
+/// Runs `f` with [`asked`] answering `value` on this thread.
+fn with_asked<T>(value: Option<usize>, f: impl FnOnce() -> T) -> T {
+    let before = ASKED.with(|a| a.replace(value));
+    let out = f();
+    ASKED.with(|a| a.set(before));
+    out
 }
 
-// SAFETY: `work` points at a `Sync` closure that outlives every use (see `run`); the rest is
-// atomics and mutexes.
-unsafe impl Send for Step {}
-// SAFETY: as above.
-unsafe impl Sync for Step {}
+/// The most worker threads the pool makes.
+pub const MAX_WORKERS: usize = 64;
 
-impl Step {
-    /// Takes blocks until they run out (or a helper panicked).
-    fn take_blocks(&self, work: &(dyn Fn(usize) + Sync)) {
-        while !self.stop.load(Ordering::Relaxed) {
-            let at = self.next.fetch_add(1, Ordering::Relaxed);
-            if at >= self.blocks {
-                break;
-            }
-            work(at);
-        }
-    }
+// The workers: natively `rayon`'s pool; in a page none (every step runs on its caller).
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "pool/workers_native.rs"]
+mod workers;
+#[cfg(target_arch = "wasm32")]
+#[path = "pool/workers_web.rs"]
+mod workers;
 
-    /// What a helper does: joins if the step is still open, takes blocks, says it is done.
-    fn help(&self) {
-        {
-            let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
-            if *closed {
-                return;
-            }
-            *self.joined.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        }
-        // SAFETY: joined before the step closed, so the caller waits for this helper before
-        // `run` returns and the closure it points at goes.
-        let work = unsafe { &*self.work };
-        let before = ASKED.with(|a| a.replace(self.asked));
-        let ran = catch_unwind(AssertUnwindSafe(|| self.take_blocks(work)));
-        ASKED.with(|a| a.set(before));
-        if let Err(panic) = ran {
-            self.stop.store(true, Ordering::Relaxed);
-            self.panic.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(panic);
-        }
-        let mut joined = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
-        *joined -= 1;
-        if *joined == 0 {
-            self.done.notify_all();
-        }
-    }
-}
-
-/// The workers and the queue they take helpers from.
-struct Pool {
-    queue: Mutex<Sender<Arc<Step>>>,
-    made: AtomicUsize,
-    receiver: Arc<Mutex<Receiver<Arc<Step>>>>,
-}
-
-fn pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (sender, receiver) = channel();
-        Pool { queue: Mutex::new(sender), made: AtomicUsize::new(0), receiver: Arc::new(Mutex::new(receiver)) }
-    })
-}
-
-impl Pool {
-    /// Makes workers until there are `count` (at most [`MAX_WORKERS`]).
-    fn grow(&self, count: usize) {
-        let count = count.min(MAX_WORKERS);
-        while self.made.load(Ordering::Acquire) < count {
-            let n = self.made.fetch_add(1, Ordering::AcqRel);
-            if n >= count {
-                self.made.fetch_sub(1, Ordering::AcqRel);
-                break;
-            }
-            let receiver = Arc::clone(&self.receiver);
-            let spawned = std::thread::Builder::new().name(format!("cav-read-{n}")).spawn(move || {
-                loop {
-                    let step = receiver.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                    match step {
-                        Ok(step) => step.help(),
-                        Err(_) => break,
-                    }
-                }
-            });
-            if spawned.is_err() {
-                self.made.fetch_sub(1, Ordering::AcqRel);
-                break;
-            }
-        }
-    }
-}
-
-/// Runs `work(0)`, …, `work(blocks − 1)`, each once, on at most `threads` threads (the caller
-/// one of them), and returns when all are done. The order and the threads are not fixed: a
-/// caller combining the blocks' results keeps them apart and combines them in block order.
+/// Runs `work(0)`, …, `work(blocks − 1)`, each once, on at most `threads` threads, and returns
+/// when all are done. The order and the threads are not fixed: a caller combining the blocks'
+/// results keeps them apart and combines them in block order ([`map`]).
 ///
 /// # Panics
-/// When `work` panics: the first panic, on the caller's thread, after every block taken has
-/// finished.
+/// When `work` panics: the panic, on the caller's thread, once every block taken has finished.
 pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
-    let helpers = threads.saturating_sub(1).min(blocks.saturating_sub(1)).min(MAX_WORKERS);
-    if helpers == 0 {
-        (0..blocks).for_each(work);
-        return;
-    }
-    let pool = pool();
-    pool.grow(helpers);
-    // SAFETY: the lifetime is erased so the step can be shared with the workers; it is only
-    // dereferenced by helpers that joined before the step closed, and this function waits for
-    // every one of them below, so `work` outlives each use.
-    let erased: *const (dyn Fn(usize) + Sync + '_) = work;
-    let erased: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(erased) };
-    let step = Arc::new(Step {
-        next: AtomicUsize::new(0),
-        blocks,
-        closed: Mutex::new(false),
-        joined: Mutex::new(0),
-        done: Condvar::new(),
-        panic: Mutex::new(None),
-        stop: AtomicBool::new(false),
-        asked: asked(),
-        work: erased,
-    });
-    {
-        let queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..helpers {
-            // The workers live as long as the process, so the queue is never closed.
-            let _ = queue.send(Arc::clone(&step));
-        }
-    }
-    let mine = catch_unwind(AssertUnwindSafe(|| step.take_blocks(work)));
-    if mine.is_err() {
-        step.stop.store(true, Ordering::Relaxed);
-    }
-    *step.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
-    let mut joined = step.joined.lock().unwrap_or_else(PoisonError::into_inner);
-    while *joined > 0 {
-        joined = step.done.wait(joined).unwrap_or_else(PoisonError::into_inner);
-    }
-    drop(joined);
-    if let Err(panic) = mine {
-        resume_unwind(panic);
-    }
-    if let Some(panic) = step.panic.lock().unwrap_or_else(PoisonError::into_inner).take() {
-        resume_unwind(panic);
+    let lanes = threads.min(blocks).min(MAX_WORKERS);
+    let next = AtomicUsize::new(0);
+    let asked = asked();
+    let lane = || {
+        with_asked(asked, || {
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                if at >= blocks {
+                    break;
+                }
+                work(at);
+            }
+        });
+    };
+    // `lanes` loops over one counter: a loop that starts late finds the blocks taken and ends.
+    if lanes < 2 || !workers::lanes(lanes, &lane) {
+        lane();
     }
 }
 
@@ -235,6 +110,7 @@ pub fn map<T: Send>(threads: usize, blocks: usize, f: &(dyn Fn(usize) -> T + Syn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::catch_unwind;
 
     #[test]
     fn every_block_runs_once_on_several_threads() {

@@ -113,7 +113,7 @@ that):
 What stays the same without a seam: `web_time::Instant` is std's `Instant` natively and
 `performance.now()` in a page, so shipped code reads the clock through it (std's panics on wasm);
 `cav_sim::read::threads()` is 1 on the web (no environment, no parallelism), which takes the read's
-one-thread path. The engine's numbers in wasm are held to native by `cargo xtask web`
+one-thread path (`cav_sim::pool` then runs every step on its caller and makes no thread). The engine's numbers in wasm are held to native by `cargo xtask web`
 (`cav-engine/tests/web_equivalence.rs`): every number the same bits, except a listed few labels
 whose arithmetic goes through `sin`, `exp` and the like from another maths library
 (`THROUGH_LIBM`), held within 1e-12. Code that writes a file the
@@ -286,6 +286,7 @@ whose `Edit::View` step undo takes back. The engine keeps the scene as last open
 | A field of a scene (its type, unit, range, doc string) | `cav-sim/src/spec.rs`, `motion.rs` | [a body or a motion](extending/a-body-or-a-motion.md) |
 | Getting, setting and listing fields by path | `cav-sim/src/paths.rs` | — |
 | How a scene is read into a signal | `cav-sim/src/read.rs` | [a source](extending/a-source.md) |
+| The read's one pool of threads (S25): every parallel step of a read (a body's shots, the chunks opened, the octree's summaries, the leaves of a flight node, the local expansion's samples, the towers read side by side) runs as numbered blocks on one persistent pool (`rayon`, used nowhere else), each result kept apart and combined in block order, so the bits do not depend on the threads; `pool::on_threads` sets the count for a test; no thread is made in `cav-sim`'s read outside it (a source check) | `cav-sim/src/pool.rs` | — |
 | What a schedule is predicted to do | `cav-sim/src/schedule.rs` | — |
 | An instrument preset | `cav-sim/src/presets.rs` | — |
 | A dev scene | `cav-sim/src/dev.rs` and `scenes/dev/*.ron` | [a dev scene](extending/a-dev-scene.md) |

@@ -13,6 +13,10 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+# The pool's workers natively; a page makes no thread, so it has none (`cav_sim::pool`).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
 [dev-dependencies]
 cav-validate.workspace = true
 
