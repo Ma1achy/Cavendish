@@ -91,10 +91,13 @@ ready (the owner's z-fighting while moving): the ready items drawn first marking
 stand-ins only on unmarked samples; the detector a gpu tier test (dive and high circle 0, from
 2,059 and 247,976; control 243,135), G1 unchanged; pictures `docs/slices/S25/overlap/` (§7.13).
 E7 measured again: frame p99 0.66× and CPU p50 0.74× of the baseline, missed, already so at `main`
-before -21 (§7.7 had 0.43× and 0.48×): the tasks since -12 took it back; -21 adds about 1 %.
+before -21 (§7.7 had 0.43× and 0.48×); -21 adds about 1 %. -22 found it (§7.14): -20's walk back
+from a buried face ran on every fragment of every brick buried behind a nearer surface (the bricks'
+GPU pass 1.04 → 2.37 ms p50); bounded to 16 cells, the pass is 1.0 ms and the lines stay at 0.
+E7 frame p99 0.48× and CPU p99 0.40× (met; the runs not quiet, 19–24 %), CPU p50 0.75× (missed:
+the same S25-11 build that measured 1.04 ms in §7.7 measures 1.5–2.0 today).
 
-**Open, in the brief's order:** -22 E7's frame time regained and the background at the frame's
-edges when climbing (ground never made at any level, outside G1's detector), -08 the pool, -06/-07/-16
+**Open, in the brief's order:** -08 the pool, -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
 -15 the record (demo, tiers, validation against `s5-the-world-octree`).
 
