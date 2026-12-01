@@ -105,6 +105,10 @@ each stand-in region its own stencil value (`clipmap::stand_in_groups`); the det
 region (flat region colours, two codings), `missing` 0 from 1,411,996 (high circle) and 5,023
 (dive), the overlap still 0 (control 18.6 million), G1 and E7's same pixels unchanged, the frame
 within main's spread (§7.16; pictures `docs/slices/S25/overlap/`).
+-25 the patchable read (the owner's ruling on E2b): after an edit each tower's read is the read
+before plus the changed chunks, after less before (unchanged leaves cancelled, far chunks by their
+expansion with the bound in the ledger), within the ledgers of a fresh read (worst 1.9e-2 of the
+bounds; control, the old cells not subtracted, 4.5e4 and more); **E2b 0.142× (met)** (§7.17).
 
 **Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
 and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
@@ -123,8 +127,9 @@ the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 
 used in `cav-sim/src/pool` alone; X3's "at most cores − 2 while a window draws" not built. G1's paths keep the sky out of the frame so that every background
 pixel inside is a hole (the detector's definition counted concave sky between buildings); skirts
 were not built (no crack found). E1b is recorded missed (0.72×), not moved: it may be reached by the
-towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
-pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
+towers read side by side (TASK-S25-08). E2b, missed at 0.92× by re-reading every tower, is met by the patchable read the owner funded
+(TASK-S25-25: 0.142×); two store tests now ask an edited read to be within a fresh read's bounds,
+not its bits (worth a second look). The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
 stays the same on every run). Since TASK-S25-20 (§7.12): two criteria written first are missed and kept
 as `#[ignore]`d measurements, each with a tier test beside it whose bound was set after measuring

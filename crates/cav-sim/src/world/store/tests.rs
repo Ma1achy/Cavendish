@@ -46,6 +46,37 @@ fn bits(read: &WorldRead) -> (Vec<u64>, Vec<walk::Cut>) {
     (out.into_iter().map(f64::to_bits).collect(), read.towers.iter().map(|t| t.cut.clone()).collect())
 }
 
+/// The worst, over `a`'s and `b`'s towers and both interferometers and the gradiometer, of their
+/// difference over what their bounds allow it: the two reads' ledgers, local audits and
+/// estimates added (each read's error is within its own; TASK-S25-25), and 1e-13 of the phase
+/// for the order of the sums. At most 1 when the two agree within their bounds.
+fn over_bounds(a: &WorldRead, b: &WorldRead) -> f64 {
+    let mut worst: f64 = 0.0;
+    for (x, y) in a.towers.iter().zip(&b.towers) {
+        let slack = |t: &crate::world::TowerRead| t.local.audit + t.audited.estimate.unwrap_or(0.0);
+        let (sx, sy) = (slack(x), slack(y));
+        let phases = [
+            (x.audited.reading.lower, y.audited.reading.lower, x.ledger[0] + y.ledger[0] + sx + sy),
+            (x.audited.reading.upper, y.audited.reading.upper, x.ledger[1] + y.ledger[1] + sx + sy),
+            (
+                x.gradiometer,
+                y.gradiometer,
+                x.ledger[0] + x.ledger[1] + y.ledger[0] + y.ledger[1] + 2.0 * (sx + sy),
+            ),
+        ];
+        for (p, q, allowed) in phases {
+            let allowed = allowed + 1e-13 * p.abs().max(q.abs());
+            worst = worst.max((p - q).abs() / allowed);
+        }
+    }
+    worst
+}
+
+/// The towers' reads patched since they were made by a walk, summed.
+fn patched(read: &WorldRead) -> usize {
+    read.towers.iter().map(|t| t.patched).sum()
+}
+
 /// Whether some chunk is in `made` twice.
 fn twice(made: &[ChunkKey]) -> bool {
     let mut sorted = made.to_vec();
@@ -81,14 +112,17 @@ fn a_kept_read_is_the_same_bits_as_a_fresh_one() {
     assert!(keys.iter().all(|k| store.tower_hits(*k) == Some(1)), "every tower's read was taken");
     assert_eq!(second.view, first.view);
     // Control: an edited piece misses. Its towers' keys are new (not held before the read), the
-    // read is made again and differs, and it is the bits of a fresh read of the edited world,
-    // though the trees of the chunks the building does not reach were taken from the store.
+    // read differs, and (patched from the read before since TASK-S25-25) it is a fresh read of
+    // the edited world within their bounds, though the trees of the chunks the building does not
+    // reach were taken from the store.
     let edited = moved(&spec, 2.0);
     let new_keys = tower_keys(&edited);
     assert!(new_keys.iter().all(|k| !keys.contains(k) && store.tower_hits(*k).is_none()));
     let again = read(&store, &edited, 0.0);
     assert_ne!(bits(&again).0, bits(&first).0, "the edit is read");
-    assert_eq!(bits(&again), bits(&read(&WorldStore::new(0), &edited, 0.0)), "a fresh read's bits");
+    assert!(patched(&again) > 0, "patched from the read before");
+    let over = over_bounds(&again, &read(&WorldStore::new(0), &edited, 0.0));
+    assert!(over <= 1.0, "a fresh read's within their bounds: {over}");
     assert!(
         !again.made.is_empty() && 2 * again.made.len() < first.made.len(),
         "the chunks the building reaches are made again, the rest kept: {} of {}",
@@ -232,11 +266,16 @@ fn slow_every_input_of_a_read_is_in_its_keys() {
         assert!(keys.iter().all(|k| seen.iter().all(|s| !s.contains(k))), "{name}: a key not new");
         assert!(keys.iter().all(|k| store.tower_hits(*k).is_none()), "{name}: held before the read");
         let through = read(&store, edited, 0.0);
-        assert_eq!(
-            bits(&through),
-            bits(&read(&WorldStore::new(0), edited, 0.0)),
-            "{name}: a fresh read's bits"
-        );
+        let fresh = read(&WorldStore::new(0), edited, 0.0);
+        // Patched from a read before (TASK-S25-25): within the bounds of a fresh read; a change of
+        // the base (another ground) is read afresh: its bits.
+        if patched(&through) > 0 {
+            let over = over_bounds(&through, &fresh);
+            assert!(over <= 1.0, "{name}: a fresh read's within their bounds: {over}");
+        } else {
+            assert!(name.starts_with("base"), "{name}: not patched");
+            assert_eq!(bits(&through), bits(&fresh), "{name}: a fresh read's bits");
+        }
         seen.push(keys);
     }
     // Control: the world as it was is taken from the store.
@@ -269,4 +308,74 @@ fn slow_the_read_is_the_same_on_any_thread_count_on_town() {
     let mut town = crate::dev::town();
     town.world.as_mut().unwrap().read.tolerance = 1e-2;
     same_on_any_thread_count(&town);
+}
+
+/// TASK-S25-25 (E2b, the owner's ruling of 1 Dec 2026): `spec`'s world read, then edited by
+/// `edit`, read again through the same store (patched from the read before: the change alone) and
+/// afresh. Returns the patched read's worst difference over the bounds ([`over_bounds`]) and,
+/// the control, the same with the old cells not subtracted (the change's cubes the new chunks'
+/// alone).
+fn patched_against_fresh(spec: &SceneSpec, edit: &dyn Fn(&SceneSpec) -> SceneSpec) -> (f64, f64) {
+    let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let before = read(&store, spec, 0.0);
+    assert_eq!(patched(&before), 0);
+    let edited = edit(spec);
+    let through = read(&store, &edited, 0.0);
+    assert!(patched(&through) > 0, "{}: patched", spec.name);
+    let fresh = read(&WorldStore::new(0), &edited, 0.0);
+    assert_eq!(patched(&fresh), 0);
+    // The control: the same patch with the cubes of the chunks before the edit left out.
+    let world_spec = edited.world.as_ref().unwrap();
+    let keys = WorldKeys::of(world_spec);
+    let world = World::new(world_spec);
+    let (octree, trees) = store.octree_of(&world, &keys, &|| false).unwrap().unwrap();
+    let (_, changed) = store.edited_from(&keys, &octree).expect("the world before is held");
+    let mut empty = world_spec.clone();
+    empty.pieces.clear();
+    let new_only = crate::world::edit_cubes(&changed, &trees, &world, &World::new(&empty)).unwrap();
+    let readers = Readers::new(&edited);
+    let share = crate::world::work_share(&edited);
+    let mut control = WorldRead::default();
+    for (at, tower) in before.towers.iter().enumerate() {
+        let aim = crate::world::aim_of(&edited, world_spec, readers.of(at), at, 0.0, share);
+        control.towers.push(
+            crate::world::patch_tower(
+                tower,
+                &new_only,
+                changed.len(),
+                readers.of(at),
+                &aim,
+                0.0,
+                world_spec.read.tolerance,
+                share,
+            )
+            .unwrap(),
+        );
+    }
+    (over_bounds(&through, &fresh), over_bounds(&control, &fresh))
+}
+
+#[test]
+fn a_patched_read_is_a_fresh_read_within_their_ledgers() {
+    for tolerance in [1e-2, 1e-4] {
+        let (patched, control) = patched_against_fresh(&terrain(tolerance), &|s| moved(s, 2.0));
+        println!(
+            "terrain at {tolerance:.0e}: patched {patched:.3e} of the bounds, the control {control:.3e}"
+        );
+        assert!(patched <= 1.0, "patched: {patched}");
+        assert!(control > 1.0, "the control (the old cells not subtracted) is caught: {control}");
+    }
+}
+
+#[test]
+fn slow_a_patched_read_is_a_fresh_read_within_their_ledgers_on_town_and_world_box() {
+    let mut town = crate::dev::town();
+    town.world.as_mut().unwrap().read.tolerance = 1e-2;
+    let world_box = crate::dev::world_box();
+    for spec in [town, world_box] {
+        let (patched, control) = patched_against_fresh(&spec, &|s| moved(s, 2.0));
+        println!("{}: patched {patched:.3e} of the bounds, the control {control:.3e}", spec.name);
+        assert!(patched <= 1.0, "{}: patched {patched}", spec.name);
+        assert!(control > 1.0, "{}: the control is caught: {control}", spec.name);
+    }
 }
