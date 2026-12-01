@@ -7,7 +7,7 @@ use cav_sim::world::octree::NodeKey;
 
 /// An octree over a block of `nx × ny × nz` chunks: every chunk, and above them every node holding
 /// one, level by level to a single root.
-fn block_octree(nx: i32, ny: i32, nz: i32) -> ReadView {
+fn block_octree(nx: i64, ny: i64, nz: i64) -> ReadView {
     let mut nodes: Vec<NodeKey> = Vec::new();
     let mut level: Vec<ChunkKey> = Vec::new();
     for z in 0..nz {

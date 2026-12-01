@@ -35,6 +35,9 @@ pub trait Remote {
     fn take(&self, ticket: u64) -> Option<Vec<u8>>;
 }
 
+/// Bytes of a node's key on the wire: its level, then three `i64` (S25's 64-bit keys).
+const KEY_BYTES: usize = 1 + 24;
+
 thread_local! {
     static REMOTE: RefCell<Option<Rc<dyn Remote>>> = const { RefCell::new(None) };
 }
@@ -476,9 +479,9 @@ impl Reader<'_> {
 
     fn key(&mut self) -> Result<(u8, ChunkKey), String> {
         let level = self.byte()?;
-        let mut v = [0i32; 3];
+        let mut v = [0i64; 3];
         for a in &mut v {
-            *a = i32::from_le_bytes(self.take(4)?.try_into().map_err(|_| "a key")?);
+            *a = i64::from_le_bytes(self.take(8)?.try_into().map_err(|_| "a key")?);
         }
         Ok((level, ChunkKey::new(v[0], v[1], v[2])))
     }
@@ -505,24 +508,25 @@ impl Reader<'_> {
                 Some(WorldGrid { origin, pitch: self.float()?, supersample: self.byte()? })
             }
         };
-        let nodes = (0..self.items(13)?)
+        let nodes = (0..self.items(KEY_BYTES)?)
             .map(|_| self.key().map(|(level, key)| NodeKey { level, key }))
             .collect::<Result<Vec<_>, _>>()?;
         let mut towers = Vec::new();
         for _ in 0..self.items(32)? {
             let ledger = self.float()?;
-            let accepted = (0..self.items(21)?)
+            let accepted = (0..self.items(KEY_BYTES + 8)?)
                 .map(|_| Ok((self.key().map(|(level, key)| NodeKey { level, key })?, self.float()?)))
                 .collect::<Result<Vec<_>, String>>()?;
-            let inner = (0..self.items(25)?)
+            let inner = (0..self.items(KEY_BYTES + 12)?)
                 .map(|_| {
                     let (level, chunk) = self.key()?;
                     let key = u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| "a key")?);
                     Ok((InnerKey { chunk, level, key }, self.float()?))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let opened =
-                (0..self.items(13)?).map(|_| self.key().map(|(_, k)| k)).collect::<Result<Vec<_>, _>>()?;
+            let opened = (0..self.items(KEY_BYTES)?)
+                .map(|_| self.key().map(|(_, k)| k))
+                .collect::<Result<Vec<_>, _>>()?;
             towers.push(TowerCut { accepted, inner, opened, ledger });
         }
         Ok(Some(ReadView { grid, nodes, towers }))

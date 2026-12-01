@@ -207,7 +207,7 @@ fn keys_of(matter: &Matter, view: PaperView, level: u8) -> Option<(ChunkKey, Chu
                 return None;
             }
             let side = grid.brick_side(level);
-            let key = ((at - grid.origin.to_array()[axis]) / side).floor() as i32;
+            let key = ((at - grid.origin.to_array()[axis]) / side).floor() as i64;
             if axis == 0 {
                 (lo.x, hi.x) = (key, key);
             } else {
@@ -219,7 +219,7 @@ fn keys_of(matter: &Matter, view: PaperView, level: u8) -> Option<(ChunkKey, Chu
 }
 
 fn count(lo: ChunkKey, hi: ChunkKey) -> usize {
-    let side = |a: i32, b: i32| usize::try_from(i64::from(b) - i64::from(a) + 1).unwrap_or(0);
+    let side = |a: i64, b: i64| usize::try_from(b - a + 1).unwrap_or(0);
     side(lo.x, hi.x).saturating_mul(side(lo.y, hi.y)).saturating_mul(side(lo.z, hi.z))
 }
 
@@ -300,7 +300,7 @@ fn cells_of(
         near.iter().any(|p| p.solid.cover(&segment) != Cover::Outside)
     };
     for brick in found {
-        let key = brick.key.to_array().map(i64::from);
+        let key = brick.key.to_array();
         let boxed = grid.brick_box(level, brick.key);
         let near: Vec<_> = pieces.iter().copied().filter(|p| p.solid.bounds().overlaps(&boxed)).collect();
         let global = |c: u32, axis: usize| key[axis] * side + i64::from(c);

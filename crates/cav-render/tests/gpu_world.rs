@@ -74,7 +74,7 @@ fn gpu_world_culling_matches_the_cpu() {
         };
         for i in 0..100u64 {
             let k = [0, 1, 2].map(|a| level.lo[a] + (unit(camera_n * 1000 + i, 5 + a as u64) * 32.0) as i64);
-            let key = ChunkKey::new(k[0] as i32, k[1] as i32, k[2] as i32);
+            let key = ChunkKey::new(k[0], k[1], k[2]);
             frame.chunks.insert(key, Arc::new(ChunkCells { key, ..(*cells).clone() }));
         }
         let mut world = store.lock().unwrap();
@@ -400,7 +400,7 @@ fn full(key: ChunkKey) -> Arc<ChunkCells> {
 
 /// A frame of full chunks at `keys`, on a grid of 25 cm (chunks of 8 m), seen from `view`'s
 /// camera (within its level 0).
-fn full_frame(keys: &[[i32; 3]]) -> WorldFrame {
+fn full_frame(keys: &[[i64; 3]]) -> WorldFrame {
     let grid = cav_core::voxel::world::WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
     let mut frame = WorldFrame {
         grid: Some(grid),
@@ -577,11 +577,8 @@ fn gpu_the_world_near_the_eye_and_at_the_ring_is_drawn() {
     };
     // The chunk (of `full_frame`'s 8 m grid) holding `p`, and a frame of it alone.
     let chunk_at = |p: Vec3| {
-        let k = [p.x, p.y, p.z].map(|v| (v / 8.0).floor() as i32);
-        (
-            full_frame(&[k]),
-            Vec3::new(f64::from(k[0]) + 0.5, f64::from(k[1]) + 0.5, f64::from(k[2]) + 0.5) * 8.0,
-        )
+        let k = [p.x, p.y, p.z].map(|v| (v / 8.0).floor() as i64);
+        (full_frame(&[k]), Vec3::new(k[0] as f64 + 0.5, k[1] as f64 + 0.5, k[2] as f64 + 0.5) * 8.0)
     };
     // Whether the pixel where `p` lands differs from the empty picture's there.
     let drawn_at = |v: &ViewSpec, frame: &WorldFrame, p: Vec3| {

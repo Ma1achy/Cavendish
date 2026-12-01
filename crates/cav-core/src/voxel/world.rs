@@ -51,23 +51,53 @@ pub const BRICK_SIDE: u32 = 32;
 /// Cells along each side of a brick's sub-block: a brick is 4³ of them.
 pub const SUB_SIDE: u32 = 8;
 
+/// The largest magnitude a [`ChunkKey`]'s coordinate may have: `2^47` chunks. Within it a
+/// chunk's finest cell, `32·key + 31`, stays below `2^52`, so a key, a cell index and a corner in
+/// cells are all exact in an `f64` and no key arithmetic of this crate's callers (a child's
+/// `2·key + 1`, a cell's `32·key + c`, a neighbour's `key ± 1`) can overflow an `i64`. At a 1 cm
+/// pitch it is 4.5×10¹³ m from the origin, seven orders past a planet's radius
+/// (`docs/research/worlds.md` §7).
+pub const MAX_KEY: i64 = 1 << 47;
+
 /// Where a chunk is: its place in the world's grid of chunks, `[x, y, z]`, from the world's
 /// origin. A brick of level `k` is keyed the same way in units of `2^k` chunks.
+///
+/// Three `i64`, each within ±[`MAX_KEY`] (S25, TASK-S24-02; S5's was three `i32`, which a world
+/// of 1 cm cells passes at 6.9×10⁸ m and whose cell index `32·key` passes at 2.1×10⁷ m). The
+/// order is lexicographic in `(x, y, z)`, as it was, so every sum made in key order is made in the
+/// same order. A packed Morton key is a function of this one, made where an order needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkKey {
-    /// East.
-    pub x: i32,
-    /// North.
-    pub y: i32,
-    /// Up.
-    pub z: i32,
+    /// East, chunks.
+    pub x: i64,
+    /// North, chunks.
+    pub y: i64,
+    /// Up, chunks.
+    pub z: i64,
 }
 
 impl ChunkKey {
-    /// The key `[x, y, z]`.
+    /// The key `[x, y, z]`. A key from a position goes through [`WorldGrid::bricks_of`] (or
+    /// [`Self::checked`]), which keeps it within ±[`MAX_KEY`]; what callers derive from such a key
+    /// (a neighbour `k ± 1`, a child `2k + 1`, a cell `32k + 31`, a coarser ancestor) stays below
+    /// 2⁵³ and cannot overflow an `i64`, so key arithmetic needs no checks.
     #[must_use]
-    pub const fn new(x: i32, y: i32, z: i32) -> Self {
+    pub const fn new(x: i64, y: i64, z: i64) -> Self {
         Self { x, y, z }
+    }
+
+    /// The key `[x, y, z]` if each is within ±[`MAX_KEY`], else `None`.
+    #[must_use]
+    pub const fn checked(x: i64, y: i64, z: i64) -> Option<Self> {
+        if Self::in_range(x) && Self::in_range(y) && Self::in_range(z) {
+            Some(Self { x, y, z })
+        } else {
+            None
+        }
+    }
+
+    const fn in_range(v: i64) -> bool {
+        v.unsigned_abs() <= MAX_KEY as u64
     }
 
     /// The key of the brick of the next coarser level that holds this one: each coordinate
@@ -79,8 +109,14 @@ impl ChunkKey {
 
     /// The key as an array.
     #[must_use]
-    pub const fn to_array(self) -> [i32; 3] {
+    pub const fn to_array(self) -> [i64; 3] {
         [self.x, self.y, self.z]
+    }
+
+    /// The key as `f64`, chunks: exact, as every coordinate is within ±[`MAX_KEY`] < 2⁵³.
+    #[must_use]
+    pub const fn to_f64(self) -> [f64; 3] {
+        [self.x as f64, self.y as f64, self.z as f64]
     }
 }
 
@@ -145,7 +181,8 @@ impl WorldGrid {
     #[must_use]
     pub fn brick_box(&self, level: u8, key: ChunkKey) -> Aabb {
         let side = self.brick_side(level);
-        let lo = self.origin + Vec3::new(f64::from(key.x), f64::from(key.y), f64::from(key.z)) * side;
+        let [x, y, z] = key.to_f64();
+        let lo = self.origin + Vec3::new(x, y, z) * side;
         Aabb::new(lo, lo + Vec3::new(side, side, side))
     }
 
@@ -168,12 +205,12 @@ impl WorldGrid {
     }
 
     /// The keys of the bricks of level `level` that `boxed` touches, as an inclusive range `(lo,
-    /// hi)`. A coordinate beyond the `i32` range is clamped to it.
+    /// hi)`. A coordinate beyond ±[`MAX_KEY`] is clamped to it (a NaN is 0).
     #[must_use]
     pub fn bricks_of(&self, level: u8, boxed: &Aabb) -> (ChunkKey, ChunkKey) {
         let side = self.brick_side(level);
-        let at =
-            |v: f64, o: f64| ((v - o) / side).floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let limit = MAX_KEY as f64;
+        let at = |v: f64, o: f64| ((v - o) / side).floor().clamp(-limit, limit) as i64;
         let (o, lo, hi) = (self.origin, boxed.lo, boxed.hi);
         (
             ChunkKey::new(at(lo.x, o.x), at(lo.y, o.y), at(lo.z, o.z)),
@@ -839,6 +876,106 @@ mod tests {
             wavelength: 3.0,
             seed: 7,
         }
+    }
+
+    #[test]
+    fn keys_round_trip_at_the_planet_s_edge() {
+        // S25 K1 (TASK-S24-02): keys at ±2^40 chunks, at ±MAX_KEY and at a planet's radius
+        // (6.4e6 m) on a 1 cm grid, origin -> key -> origin exactly, and region files keyed by them.
+        use super::super::region::{self, Header, REGION_SIDE};
+        let cm = WorldGrid { origin: Vec3::ZERO, pitch: 0.01, supersample: 4 };
+        // 2^-7 m: the nearest dyadic pitch to 1 cm, on which a corner is exact in any frame.
+        let dyadic = WorldGrid { pitch: 1.0 / 128.0, ..cm };
+        let edge = 1i64 << 40;
+        let planet = 6.4e6;
+        let at_planet = (planet / cm.chunk_side()).floor() as i64;
+        assert_eq!(at_planet, 20_000_000);
+        let coords = [edge, -edge, MAX_KEY, -MAX_KEY, at_planet, -at_planet - 1, 0, -1, edge - 1];
+        let keys: Vec<ChunkKey> = coords
+            .iter()
+            .flat_map(|&c| [ChunkKey::new(c, -c, c), ChunkKey::new(c, 0, -1), ChunkKey::new(-1, c, 7)])
+            .collect();
+        let key_at = |grid: &WorldGrid, p: Vec3| grid.bricks_of(0, &Aabb::new(p, p)).0;
+        for g in [&cm, &dyadic] {
+            for &key in &keys {
+                let boxed = g.chunk_box(key);
+                // Origin -> key -> origin: the corner and the centre find the key, and the key
+                // gives the same corner, bit for bit.
+                assert_eq!(key_at(g, boxed.lo), key, "corner of {key:?} at pitch {}", g.pitch);
+                assert_eq!(key_at(g, boxed.centre()), key, "centre of {key:?}");
+                assert_eq!(
+                    g.chunk_box(key_at(g, boxed.lo)).lo.to_array().map(f64::to_bits),
+                    boxed.lo.to_array().map(f64::to_bits)
+                );
+                // The corner is the key times the side, exactly (no rounding at 2^40 chunks).
+                assert_eq!(boxed.lo.x, key.to_f64()[0] * g.chunk_side());
+                // Parent and child round-trip; the finest cell index is exact.
+                let child = ChunkKey::new(2 * key.x + 1, 2 * key.y, 2 * key.z + 1);
+                assert_eq!(child.parent(), key);
+                let cell = key.x * i64::from(CHUNK_SIDE) + i64::from(CHUNK_SIDE) - 1;
+                assert_eq!(cell as f64 as i64, cell);
+            }
+        }
+        // A point at the planet's radius on each axis, either side, lies in the chunk its key names.
+        for p in [Vec3::new(planet, -planet, planet), Vec3::new(-planet, planet, -planet)] {
+            let key = key_at(&cm, p);
+            let b = cm.chunk_box(key);
+            assert!(
+                (0..3).all(|a| b.lo.to_array()[a] <= p.to_array()[a] && p.to_array()[a] < b.hi.to_array()[a])
+            );
+        }
+        // A position past the bound is clamped to it, never wrapped.
+        let far = Vec3::new(1e300, -1e300, 0.0);
+        assert_eq!(key_at(&cm, far), ChunkKey::new(MAX_KEY, -MAX_KEY, 0));
+        assert_eq!(ChunkKey::checked(MAX_KEY + 1, 0, 0), None);
+        assert_eq!(ChunkKey::checked(-MAX_KEY, 0, 0), Some(ChunkKey::new(-MAX_KEY, 0, 0)));
+        // Region files keyed by them: the region and slot recompose the key; a header and an empty
+        // chunk's record round-trip; a record read as another key is refused.
+        for &key in &keys {
+            let (r, slot) = region::region_of(key);
+            let slot = slot as i64;
+            let side = REGION_SIDE;
+            let back = ChunkKey::new(
+                r.x * side + slot % side,
+                r.y * side + slot / side % side,
+                r.z * side + slot / (side * side),
+            );
+            assert_eq!(back, key);
+            let header = Header::new(0xC0FFEE, r);
+            let bytes = header.encode();
+            let len = bytes.len() as u64;
+            assert_eq!(Header::decode(&bytes, 0xC0FFEE, r, len).unwrap(), header);
+            let record = region::encode_chunk(key, cm.supersample, None);
+            assert_eq!(region::decode_chunk(&record, &cm, key).unwrap(), None);
+            let next = ChunkKey::new(key.x, key.y, key.z ^ 1);
+            assert!(region::decode_chunk(&record, &cm, next).is_err());
+        }
+        // A real chunk at the planet's radius: voxelised, stored in its region, read back the same.
+        let p = Vec3::new(planet, -planet, planet);
+        let house = cuboid(
+            [planet - 0.1, -planet - 0.1, planet - 0.05],
+            [planet + 0.2, -planet + 0.15, planet + 0.1],
+        );
+        let pieces = [Piece { solid: &house, material: 2 }];
+        let key = key_at(&cm, p);
+        let chunk = voxelise_chunk(&pieces, &cm, key).unwrap().unwrap();
+        let (r, slot) = region::region_of(key);
+        let mut file = region::Region::new(1, r);
+        file.put(slot, &region::encode_chunk(key, cm.supersample, Some(&chunk))).unwrap();
+        let read = region::Region::decode(file.bytes.clone(), 1, r).unwrap();
+        assert_eq!(region::decode_chunk(read.get(slot).unwrap(), &cm, key).unwrap(), Some(chunk));
+
+        // Control: S5's key, three i32, overflows there. ±2^40 chunks does not fit at all, and
+        // S5's clamp sent its corner to i32::MAX; at 6.4e6 m and 1 cm the chunk key itself fits
+        // (2.0e7 < 2^31) but its sample coordinate (32 cells × 4 samples a chunk) does not.
+        assert!(i32::try_from(edge).is_err());
+        let s5 =
+            |v: f64| (v / cm.chunk_side()).floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let lo = cm.chunk_box(ChunkKey::new(edge, 0, 0)).lo;
+        assert_ne!(i64::from(s5(lo.x)), edge);
+        let per_chunk = i32::try_from(CHUNK_SIDE).unwrap() * i32::from(cm.supersample);
+        assert_eq!(i32::try_from(at_planet).unwrap().checked_mul(per_chunk), None);
+        assert_eq!(at_planet.checked_mul(i64::from(per_chunk)), Some(2_560_000_000));
     }
 
     #[test]

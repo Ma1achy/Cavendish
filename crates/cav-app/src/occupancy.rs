@@ -345,12 +345,12 @@ mod tests {
             let x = (f64::from(n) + 0.5) * world.pitch;
             let point = [x, 7.1, 1.1];
             let key = cav_core::voxel::world::ChunkKey::new(
-                (point[0] / grid.chunk_side()).floor() as i32,
-                (point[1] / grid.chunk_side()).floor() as i32,
-                (point[2] / grid.chunk_side()).floor() as i32,
+                (point[0] / grid.chunk_side()).floor() as i64,
+                (point[1] / grid.chunk_side()).floor() as i64,
+                (point[2] / grid.chunk_side()).floor() as i64,
             );
             let cell = [0, 1, 2].map(|a| {
-                let start = f64::from(key.to_array()[a]) * grid.chunk_side();
+                let start = key.to_f64()[a] * grid.chunk_side();
                 ((point[a] - start) / world.pitch).floor() as u32
             });
             let chunk = chunks.entry(key.to_array()).or_insert_with(|| made.chunk(key).unwrap());

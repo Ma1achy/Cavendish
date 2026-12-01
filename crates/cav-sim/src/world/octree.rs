@@ -78,14 +78,16 @@ impl NodeKey {
     /// Which of its parent's eight it is: bit 0 for +x, bit 1 for +y, bit 2 for +z.
     #[must_use]
     pub fn octant(self) -> u8 {
-        let bit = |v: i32| v.rem_euclid(2) as u8;
+        let bit = |v: i64| v.rem_euclid(2) as u8;
         bit(self.key.x) | bit(self.key.y) << 1 | bit(self.key.z) << 2
     }
 
-    /// Its child in `octant` (of a node of level 1 or more).
+    /// Its child in `octant` (of a node of level 1 or more). In range: a node of level `l ≥ 1`
+    /// on a world's grid has coordinates within ±[`cav_core::voxel::world::MAX_KEY`]` / 2^l`, so
+    /// `2·k + 1` is within the bound of level `l − 1`.
     #[must_use]
     pub fn child(self, octant: u8) -> Self {
-        let bit = |b: u8| i32::from((octant >> b) & 1);
+        let bit = |b: u8| i64::from((octant >> b) & 1);
         let k = self.key;
         Self {
             level: self.level.saturating_sub(1),
