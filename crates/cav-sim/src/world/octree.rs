@@ -19,6 +19,12 @@
 //! is not asked for). The result is the same bits whatever the number of threads: each chunk's
 //! summary depends on its key alone, and everything above is made in key order.
 //!
+//! **After an edit** ([`Octree::update_with`], `docs/slices/S25.md` §2, E2). The chunks whose
+//! matter changed (the world store says which: their tree key changed) are summarised again, and
+//! only their ancestors summed again; every other node is taken from the octree before the edit.
+//! Since each summary is a function of its chunk's matter or of its children's, summed in key
+//! order, the result is the same bits as a fresh build.
+//!
 //! **What it keeps.** Summaries and leaf counts only (360 bytes a node, [`Octree::bytes`]); no chunk's
 //! cells. Built alone ([`Octree::build`]), the walk ([`super::walk`]) makes again the chunks it
 //! opens, by key ([`chunk_cubes`]); built through the world store ([`Octree::build_with`],
@@ -165,10 +171,24 @@ impl Octree {
         cancelled: &(dyn Fn() -> bool + Sync),
         summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
     ) -> Result<Option<Self>, String> {
+        Ok(Self::build_searched(threads, world, cancelled, summary_of)?.map(|(octree, _)| octree))
+    }
+
+    /// [`Self::build_with`], and the chunks its search found (sorted): what a later
+    /// [`Self::update_with`] is handed as `searched`.
+    ///
+    /// # Errors
+    /// As [`Self::build_with`].
+    pub fn build_searched(
+        threads: usize,
+        world: &World,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
+    ) -> Result<Option<(Self, Vec<ChunkKey>)>, String> {
         let Some(keys) = chunk_keys(world, cancelled)? else { return Ok(None) };
         check_nodes(&keys)?;
         let Some(chunks) = summaries(threads, &keys, cancelled, summary_of)? else { return Ok(None) };
-        Self::from_chunks(world.grid, chunks).map(Some)
+        Ok(Some((Self::from_chunks(world.grid, chunks)?, keys)))
     }
 
     /// The octree over the chunk summaries `chunks` (each `(key, summary about the chunk's
@@ -178,7 +198,72 @@ impl Octree {
     ///
     /// # Errors
     /// When a key comes twice or there would be more than [`MAX_WORLD_NODES`] nodes.
-    pub fn from_chunks(grid: WorldGrid, mut chunks: Vec<Counted>) -> Result<Self, String> {
+    pub fn from_chunks(grid: WorldGrid, chunks: Vec<Counted>) -> Result<Self, String> {
+        Self::assemble(grid, chunks, None).map(|(octree, _)| octree)
+    }
+
+    /// The octree of `world` after an edit, made from `self`, the octree of the world before it
+    /// (on the same grid), whose chunk search found `searched` (sorted): only the chunks that
+    /// changed are summarised again and only their ancestors summed again; the rest is taken from
+    /// `self`. `unchanged(key)` says that chunk `key` holds the same matter as before the edit
+    /// (the world store's test: the same tree key, `super::store::WorldKeys::tree`); `summary_of`
+    /// is [`Self::build_with`]'s. The same bits as [`Self::build_with`] on `world` whenever
+    /// `unchanged` is true only of chunks whose summary and leaf count are what they were
+    /// (`the_octree_after_an_edit_is_a_fresh_build`): every summary is a function of its chunk's
+    /// matter or of its children's, made in key order with the same arithmetic.
+    ///
+    /// Returns the octree, the chunks the search found now (sorted; the `searched` of the next
+    /// update) and what was made again. `Ok(None)` when cancelled.
+    ///
+    /// # Errors
+    /// As [`Self::build_with`].
+    pub fn update_with(
+        &self,
+        searched: &[ChunkKey],
+        threads: usize,
+        world: &World,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        unchanged: &(dyn Fn(ChunkKey) -> bool + Sync),
+        summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
+    ) -> Result<Option<(Self, Vec<ChunkKey>, Remade)>, String> {
+        let Some(keys) = chunk_keys(world, cancelled)? else { return Ok(None) };
+        check_nodes(&keys)?;
+        let mut kept = Vec::new();
+        let mut make = Vec::new();
+        for &key in &keys {
+            // A chunk searched before and holding the same matter is what it was: its node, or
+            // nothing when it was empty. One not searched before is made, whatever its key says.
+            if searched.binary_search(&key).is_ok() && unchanged(key) {
+                if let Some(id) = self.find(NodeKey::chunk(key)) {
+                    let node = &self.nodes[id];
+                    kept.push((key, node.summary, node.leaves));
+                }
+            } else {
+                make.push(key);
+            }
+        }
+        let Some(made) = summaries(threads, &make, cancelled, summary_of)? else { return Ok(None) };
+        // The chunks whose ancestors are summed again: those made, and those that had matter and
+        // are no longer searched (empty now).
+        let mut dirty: Vec<ChunkKey> = make.clone();
+        dirty.extend(
+            self.level(0).map(|id| self.nodes[id].key.key).filter(|k| keys.binary_search(k).is_err()),
+        );
+        let gone = dirty.len() - make.len();
+        kept.extend(made);
+        let (octree, ancestors) = Self::assemble(world.grid, kept, Some((self, &dirty)))?;
+        Ok(Some((octree, keys, Remade { chunks: make.len(), gone, ancestors })))
+    }
+
+    /// The octree over `chunks` (as [`Self::from_chunks`]); with `before` (an octree on the same
+    /// grid and the chunks changed since it), each node above the chunks none of whose
+    /// descendants changed is taken from it, the rest summed again. Also how many nodes above
+    /// the chunks were summed.
+    fn assemble(
+        grid: WorldGrid,
+        mut chunks: Vec<Counted>,
+        before: Option<(&Self, &[ChunkKey])>,
+    ) -> Result<(Self, usize), String> {
         chunks.retain(|(_, s, _)| !s.is_empty());
         chunks.sort_by_key(|(key, _, _)| *key);
         if let Some(twice) = chunks.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -197,8 +282,16 @@ impl Octree {
         let mut starts = vec![0, nodes.len()];
         let mut children = Vec::with_capacity(total.saturating_sub(keys.len()));
         let mut level = 0u8;
+        // The changed nodes of the level below, sorted: their parents are summed again.
+        let mut changed: Vec<ChunkKey> = before.map(|(_, dirty)| dirty.to_vec()).unwrap_or_default();
+        changed.sort_unstable();
+        changed.dedup();
+        let mut summed = 0;
         while starts[starts.len() - 1] - starts[starts.len() - 2] > MAX_ROOTS && level < MAX_LEVEL {
             let below = starts[starts.len() - 2]..starts[starts.len() - 1];
+            let mut parents: Vec<ChunkKey> = changed.iter().map(|k| k.parent()).collect();
+            parents.sort_unstable();
+            parents.dedup();
             // Each child under its parent, in octant order; parents then come in key order.
             let mut order: Vec<(ChunkKey, u8, u32)> =
                 below.map(|i| (nodes[i].key.key.parent(), nodes[i].key.octant(), i as u32)).collect();
@@ -208,20 +301,35 @@ impl Octree {
                 let parent = order[at].0;
                 let end = at + order[at..].iter().take_while(|o| o.0 == parent).count();
                 let key = NodeKey { level: level + 1, key: parent };
-                let parts: Vec<Summary> =
-                    order[at..end].iter().map(|o| nodes[o.2 as usize].summary).collect();
-                let centre = grid.brick_box(key.level, key.key).centre();
                 let first_child = children.len() as u32;
                 let mask = order[at..end].iter().fold(0u8, |m, o| m | 1 << o.1);
-                let leaves = order[at..end].iter().map(|o| nodes[o.2 as usize].leaves).sum();
+                // Taken as it was when nothing under it changed (then its children are the same
+                // nodes with the same summaries, and so is its sum); else summed.
+                let was = before
+                    .filter(|_| parents.binary_search(&parent).is_err())
+                    .and_then(|(old, _)| old.find(key).map(|id| old.nodes[id]))
+                    .filter(|old| old.mask == mask);
+                let (summary, leaves) = if let Some(old) = was {
+                    (old.summary, old.leaves)
+                } else {
+                    let parts: Vec<Summary> =
+                        order[at..end].iter().map(|o| nodes[o.2 as usize].summary).collect();
+                    let centre = grid.brick_box(key.level, key.key).centre();
+                    summed += 1;
+                    (
+                        Summary::sum(centre, &parts),
+                        order[at..end].iter().map(|o| nodes[o.2 as usize].leaves).sum(),
+                    )
+                };
                 children.extend(order[at..end].iter().map(|o| o.2));
-                nodes.push(OctNode { key, summary: Summary::sum(centre, &parts), mask, first_child, leaves });
+                nodes.push(OctNode { key, summary, mask, first_child, leaves });
                 at = end;
             }
             starts.push(nodes.len());
+            changed = parents;
             level += 1;
         }
-        Ok(Self { grid, nodes, starts, children })
+        Ok((Self { grid, nodes, starts, children }, summed))
     }
 
     /// The world's grid.
@@ -460,6 +568,21 @@ fn check_nodes(keys: &[ChunkKey]) -> Result<usize, String> {
 /// A chunk's key, its summary about its centre and how many leaf cubes it has.
 pub type Counted = (ChunkKey, Summary, u64);
 
+/// What [`Octree::update_with`] made again after an edit: what it cost, for the record and the
+/// tests (`docs/slices/S25.md` §3.1, X2: at most the chunks the search finds, within
+/// [`MAX_READ_CHUNKS_WHOLE`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Remade {
+    /// Chunks summarised again (each made by the update's `summary_of`).
+    pub chunks: usize,
+    /// Chunks that held matter before and are no longer searched (empty now): their ancestors are
+    /// summed again too.
+    pub gone: usize,
+    /// Nodes above the chunks summed again: at most `chunks + gone` times the levels above the
+    /// chunks.
+    pub ancestors: usize,
+}
+
 /// One chunk's summary and leaf count, or why it could not be made, by the key's index.
 type Found = (usize, Result<(Summary, u64), String>);
 
@@ -520,5 +643,7 @@ fn summaries(
     Ok(Some(out))
 }
 
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod tests;
