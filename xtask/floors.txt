@@ -100,7 +100,7 @@
 # its region is made off the frame; cav-sim: every input of a read is in its keys); 4 new gpu
 # tests (cav: G1 off the frame over town and a terrain, and its control; cav-render: a mesh made
 # from old neighbours is made again).
-quick 827
+quick 846
 gpu 58
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
@@ -111,3 +111,5 @@ slow 66
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
 oracle 65
+# TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
+# TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.

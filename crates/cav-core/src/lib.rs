@@ -6,7 +6,7 @@
 //! forms of a cadence's spectral window with keyed random numbers, and `.npy` files; the voxel
 //! tree, its shapes, the voxeliser, cut cells and their clippers, the cube kernel and the read of
 //! a voxel body (S3, S5); the world volume's chunks and bricks (S4) and the summaries of its
-//! octree's nodes (S5); the polyhedral closed form (S5).
+//! octree's nodes (S5); the polyhedral closed form (S5), and for a linear density (S6).
 //!
 //! ## What this crate is for
 //! The numbers and the physics every other crate shares: `f64` vectors and matrices, the physical
@@ -16,8 +16,8 @@
 //! and the cube kernel; the boundary cells clipped exactly and their moments and pieces
 //! (`voxel::cut`), and the `Pieces` read with its ledger (`voxel::kernel`); the world volume's
 //! chunks, bricks and region-file bytes (`voxel::world`, `voxel::region`) and a node's summary of
-//! its matter (`voxel::summary`); the gravity of a uniform polyhedron in closed form and a closed
-//! mesh's exact moments (`polyhedral`).
+//! its matter (`voxel::summary`); the gravity of a uniform or linearly graded polyhedron in closed
+//! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
