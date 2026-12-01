@@ -21,7 +21,8 @@ struct World {
     rings: array<vec4<f32>, 12>,
     // x: how many chunk draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the
     // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: 1 to draw a
-    // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`).
+    // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`); w: for
+    // tests, 1 or 2 to draw each item flat in its region's colour (`region_colour`), else 0.
     draws: vec4<u32>,
 };
 
@@ -41,7 +42,8 @@ fn neighbour(slot: u32, face: u32) -> u32 {
 }
 // Each material's colour, linear RGB, by world index (alpha unused).
 @group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 256>;
-// Each chunk slot's origin relative to the target (xyz), metres.
+// Each chunk slot's origin relative to the target (xyz), metres; w: its region tag
+// (`world::region_tag`, for `region_colour`).
 @group(0) @binding(2) var<storage, read> origins: array<vec4<f32>>;
 // The bricks: BRICK_WORDS words each (32 768 occupancy bits, the 4³ sub-block mask, the 64
 // sub-block materials packed four to a word).
@@ -95,6 +97,22 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
+// For tests (`WorldGpu::tint_by_region`): tag `tag`'s colour in coding `coding` (1 or 2), linear
+// light, so that the sRGB pane holds `world::tag_colour`'s bytes: each octal digit of the tag a
+// channel's level d/7 (coding 2: (7 − d)/7) in sRGB.
+fn region_colour(tag: u32, coding: u32) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i++) {
+        var d = (tag >> (3u * i)) & 7u;
+        if coding == 2u {
+            d = 7u - d;
+        }
+        let v = f32(d) / 7.0;
+        c[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
+    }
+    return c;
+}
+
 fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     if w.params.z < 0.5 {
         return base;
@@ -109,6 +127,7 @@ struct MeshOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) face: u32,
     @location(1) @interpolate(flat) material: u32,
+    @location(2) @interpolate(flat) tag: u32,
 };
 
 @vertex
@@ -119,6 +138,7 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     out.clip = w.view_proj * vec4<f32>(position, 1.0);
     out.face = attributes.x;
     out.material = attributes.y;
+    out.tag = u32(origins[cell.w].w);
     return out;
 }
 
@@ -144,6 +164,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     var out: MeshOut;
     out.face = 0u;
     out.material = 0u;
+    out.tag = 0u;
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return out;
@@ -169,11 +190,15 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.clip = w.view_proj * vec4<f32>(position, 1.0);
     out.face = face;
     out.material = word.y & 255u;
+    out.tag = u32(origins[d.slot].w);
     return out;
 }
 
 @fragment
 fn fs_chunk(in: MeshOut) -> @location(0) vec4<f32> {
+    if w.draws.w > 0u {
+        return vec4<f32>(region_colour(in.tag, w.draws.w), 1.0);
+    }
     var base = palette[in.material].rgb;
     if w.params.y > 0.5 {
         base = band(0u);
@@ -204,14 +229,15 @@ fn corner(i: u32) -> vec3<f32> {
 fn brick_vertex(vertex: u32, origin: vec4<f32>, info: vec4<u32>) -> BrickOut {
     // origin.xyz: the brick's corner relative to the target; origin.w: its cell, metres.
     // info.x: its slot; info.y: its level; info.z: 1 when it is drawn whole, never dithered (it
-    // stands in for something finer not yet ready, `WorldGpu::prepare_list`).
+    // stands in for something finer not yet ready, `WorldGpu::prepare_list`) in bit 0, its region
+    // tag above it (`world::region_tag`).
     let side = origin.w * 32.0;
     let local = origin.xyz + corner(vertex) * side;
     var out: BrickOut;
     out.clip = w.view_proj * vec4<f32>(local, 1.0);
     out.local = local;
     out.origin = origin.xyz;
-    out.params = vec4<f32>(origin.w, f32(info.y), f32(info.z), 0.0);
+    out.params = vec4<f32>(origin.w, f32(info.y), f32(info.z & 1u), f32(info.z >> 1u));
     out.slot = info.x;
     out.brick = info.w;
     return out;
@@ -379,6 +405,9 @@ fn brick_fragment(in: BrickOut) -> FragOut {
     }
     var out: FragOut;
     out.colour = vec4<f32>(shade(base_colour, axis_normal(hit.face)), 1.0);
+    if w.draws.w > 0u {
+        out.colour = vec4<f32>(region_colour(u32(in.params.w), w.draws.w), 1.0);
+    }
     out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
     return out;
 }

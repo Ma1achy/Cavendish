@@ -108,8 +108,10 @@
 # high circle, and its control).
 # TASK-S25-08 (the pool): 6 new quick tests (cav-sim: E4 on the terrain world, the pool's five
 # with the source check); 1 new slow test (cav-sim: E4 on town).
-quick 854
-gpu 66
+# TASK-S25-23 (a stand-in in front of the ready drawn): 1 new quick test (cav-sim: the stand-in
+# regions against a brute force); 1 new gpu test (cav: its control, one stencil value).
+quick 855
+gpu 67
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
