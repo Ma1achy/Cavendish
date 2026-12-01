@@ -196,7 +196,7 @@ fn two_reads_of_one_world_at_once_make_it_once() {
 }
 
 #[test]
-fn every_input_of_a_read_is_in_its_keys() {
+fn slow_every_input_of_a_read_is_in_its_keys() {
     // The S25 interim review's M1: not only a box moved. A material's density changed, a piece's
     // material swapped, the terrain's relief changed, the base made a plane and the plane's
     // density changed: each misses the store (every tower's key new, not held) and reads the bits

@@ -96,16 +96,17 @@
 # TASK-S25-11 (the world from one buffer): 2 new quick tests (cav-render: the quads pack the
 # mesh's corners, the arena's blocks do not overlap); 1 new gpu test (cav: the same picture).
 # TASK-S25-12 (one cut): 1 new gpu test (cav: the LOD view switches within a frame).
-# TASK-S25-18 (the interim review's fixes): 2 new quick tests (cav-engine: a stand-in stays while
-# its region is made off the frame; cav-sim: every input of a read is in its keys); 4 new gpu
+# TASK-S25-18 (the interim review's fixes): 1 new quick test (cav-engine: a stand-in stays while
+# its region is made off the frame); 4 new gpu
 # tests (cav: G1 off the frame over town and a terrain, and its control; cav-render: a mesh made
 # from old neighbours is made again).
-quick 846
+quick 845
 gpu 58
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
-slow 66
+# TASK-S25-18: 1 more slow test (cav-sim: every input of a read is in its keys, 30 s).
+slow 67
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
