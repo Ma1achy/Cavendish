@@ -176,6 +176,10 @@ impl ChunkTree {
         let start = out.parts.len() as u32;
         out.parts.extend(top);
         out.top = start..out.parts.len() as u32;
+        // Kept for long by the world store: no room held past what it holds.
+        out.cubes.shrink_to_fit();
+        out.nodes.shrink_to_fit();
+        out.parts.shrink_to_fit();
         out
     }
 
@@ -281,12 +285,12 @@ impl ChunkTree {
         self.nodes.iter().position(|n| n.key == key).map(|i| i as u32)
     }
 
-    /// The bytes it holds: its cubes, nodes and parts.
+    /// The bytes it holds: its cubes, nodes and parts (as allocated).
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.cubes.len() * size_of::<Cube>()
-            + self.nodes.len() * size_of::<InnerNode>()
-            + self.parts.len() * size_of::<Part>()
+        self.cubes.capacity() * size_of::<Cube>()
+            + self.nodes.capacity() * size_of::<InnerNode>()
+            + self.parts.capacity() * size_of::<Part>()
             + size_of::<Self>()
     }
 }

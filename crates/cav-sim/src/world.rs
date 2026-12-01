@@ -8,8 +8,8 @@
 //!
 //! **How it is read** ([`read_world`], source `World`; `docs/slices/S5.md` §2). The world is
 //! static, so each tower's reading is made once and holds for every shot. The whole world is
-//! read: its chunks merged upward into one octree of summaries ([`octree`], made anew for each
-//! read: this crate keeps nothing between calls), and each tower's walk ([`walk`]) picks the cut
+//! read: its chunks merged upward into one octree of summaries ([`octree`]), and each tower's
+//! walk ([`walk`]) picks the cut
 //! it reads by phase error on one global ledger: the node whose bound is largest is opened first,
 //! until the bounds of the nodes it accepts sum to `read.tolerance` radians. An accepted node is
 //! read through its expansion to the octupole about its centre; an opened chunk is opened into
@@ -22,10 +22,19 @@
 //! walk stopped by its caps says so and by how much its ledger is over (it is not settled); a
 //! world past the octree's caps is not read, and says why.
 //!
+//! **What is kept between reads** ([`store`], S25). A read through a [`store::WorldStore`]
+//! ([`read_world_in`]) takes from it, and keeps in it, the octree, every chunk's tree and each
+//! tower's read, by a hash of what each depends on (capped in bytes): a second read of an
+//! unchanged world (the playhead's reading after the signal, a second run, a seek) is made from
+//! them, the same bits. The octree's pass makes each chunk's tree as it voxelises it, so that a
+//! read voxelises each chunk once. The store is the caller's (the engine's): this crate keeps
+//! nothing between calls.
+//!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, kg/m³, radians.
 
+use std::borrow::Borrow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::Vec3;
 use cav_core::forward::{Audited, PHASE_TOLERANCE, Reader, Source};
@@ -368,6 +377,9 @@ pub struct World {
     /// The base under the pieces, `None` for a patch ([`base`]).
     pub base: Option<base::Base>,
     solids: Vec<(Box<dyn Solid>, u8)>,
+    /// Every chunk [`Self::read_leaves`] has made, in the order made, when counting
+    /// ([`Self::counting`]); `None` otherwise.
+    made: Option<Mutex<Vec<ChunkKey>>>,
 }
 
 impl World {
@@ -404,7 +416,23 @@ impl World {
             colours: spec.materials.iter().map(|m| parse_colour(&m.colour).unwrap_or([128; 3])).collect(),
             base: base::Base::of(&spec.base),
             solids,
+            made: None,
         }
+    }
+
+    /// The same world, counting every chunk [`Self::read_leaves`] makes ([`Self::made`]): for one
+    /// read, whose chunks bound the count; not for a world kept for long (the streaming's).
+    #[must_use]
+    pub fn counting(mut self) -> Self {
+        self.made = Some(Mutex::new(Vec::new()));
+        self
+    }
+
+    /// Every chunk [`Self::read_leaves`] has made since [`Self::counting`], in the order made,
+    /// once a making (a key made twice is there twice); empty when not counting.
+    #[must_use]
+    pub fn made(&self) -> Vec<ChunkKey> {
+        self.made.as_ref().map_or_else(Vec::new, |m| m.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     /// Chunk `key`'s matter as the instrument reads it: its leaves (Morton key of the first
@@ -416,6 +444,9 @@ impl World {
     /// # Errors
     /// When voxelising the pieces or their overlap passes its caps.
     pub fn read_leaves(&self, key: ChunkKey) -> Result<Option<ReadLeaves>, String> {
+        if let Some(made) = &self.made {
+            made.lock().unwrap_or_else(PoisonError::into_inner).push(key);
+        }
         let Some(chunk) = self.chunk(key)? else { return Ok(None) };
         let Some(base) = &self.base else {
             let cubes = chunk.cubes(&self.grid, &self.densities);
@@ -665,6 +696,7 @@ pub fn open(
 }
 
 /// What reading the world at one tower found.
+#[derive(Clone, Debug)]
 pub struct TowerRead {
     /// The reading, with the quadrature's audit: the departures' and, on a base, the base's added
     /// (estimates added, settled when both are).
@@ -696,6 +728,21 @@ pub struct TowerRead {
     pub local: local::LocalAudit,
 }
 
+impl TowerRead {
+    /// The bytes it holds, its cut's lists included: what the world store counts it as.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let cut = &self.cut;
+        size_of::<Self>()
+            + cut.accepted.capacity() * size_of::<octree::NodeKey>()
+            + cut.inner.capacity() * size_of::<inner::InnerKey>()
+            + (cut.opened.capacity() + cut.whole.capacity()) * size_of::<ChunkKey>()
+            + cut.runs.capacity() * size_of::<(ChunkKey, std::ops::Range<u32>)>()
+            + (cut.per_level.capacity() + cut.bounds.capacity()) * size_of::<f64>()
+            + cut.stopped.as_ref().map_or(0, String::capacity)
+    }
+}
+
 /// The most work one flight node of `reader` may do for one point pair, from the read's share of
 /// the kernel's work (`share` cube evaluations, [`work_share`]): each node evaluates every leaf
 /// and every accepted node (four leaves' worth) at two points for each of two interferometers.
@@ -706,7 +753,7 @@ pub fn max_work(reader: &Reader, share: u64) -> u64 {
 
 /// Reads the world at the tower `aim` describes (its base, height and flight's scale), with
 /// `reader`, at `readout`: the leaves `cut` reads one by one (from `trees`, which hold at least
-/// its opened chunks', sorted by key) with the exact kernel, and its accepted nodes by `aim.rule`, the
+/// its opened chunks', sorted by key, directly or shared) with the exact kernel, and its accepted nodes by `aim.rule`, the
 /// far ones through the tower's local expansion ([`local::Local::gather`], its audit within
 /// [`local::LOCAL_SHARE`] of `tolerance`); the quadrature audited to the larger of the phase
 /// tolerance and `tolerance` (radians, the world's), within `share` cube evaluations in all.
@@ -715,9 +762,9 @@ pub fn max_work(reader: &Reader, share: u64) -> u64 {
 /// When even the first rule of the read would pass `share`, with the numbers; or a chunk the cut
 /// opened is not in `opened`.
 #[allow(clippy::too_many_arguments)]
-pub fn read_tower(
+pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     octree: &Octree,
-    trees: &[inner::ChunkTree],
+    trees: &[T],
     reader: &Reader,
     aim: &walk::Aim,
     readout: f64,
@@ -727,9 +774,8 @@ pub fn read_tower(
 ) -> Result<TowerRead, String> {
     let mut cubes = Vec::with_capacity(usize::try_from(cut.leaves).unwrap_or(0));
     let tree = |key: &ChunkKey| {
-        trees
-            .binary_search_by_key(key, |t| t.key)
-            .map(|at| &trees[at])
+        walk::find_tree(trees, key)
+            .map(|at| walk::tree_at(trees, at))
             .map_err(|_| format!("chunk {:?} was opened but not made", key.to_array()))
     };
     for key in &cut.whole {
@@ -791,46 +837,68 @@ pub fn read_tower(
     })
 }
 
-/// The whole world read at every tower of `spec`: the octree ([`Octree::build`]), each tower's walk
-/// into the trees of the chunks it opens ([`walk::walk_into`]; a chunk any tower opened is made
-/// once), then each tower read ([`read_tower`]) at `readouts[n]`, with what the views draw of it.
-/// `Ok(None)` when cancelled.
+/// The whole world read at every tower of `spec`, through a store of its own that is dropped with
+/// the call ([`read_world_in`]): each chunk voxelised once, nothing kept.
 ///
 /// # Errors
-/// When the octree is refused (its caps), a chunk cannot be voxelised, or a tower's read would
-/// pass the kernel's share, with why.
+/// As [`read_world_in`].
 pub fn read_world(
     spec: &crate::SceneSpec,
     readers: &crate::read::Readers,
     readouts: &[f64],
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WorldRead>, String> {
+    read_world_in(&store::WorldStore::new(store::MAX_WORLD_STORE_BYTES), spec, readers, readouts, cancelled)
+}
+
+/// The whole world read at every tower of `spec`: the octree ([`Octree::build`]; with `store`
+/// keeping, made with every chunk's tree in the same pass), each tower's walk into the trees of
+/// the chunks it opens ([`walk::walk_into`]; a chunk any tower opened is made once), then each
+/// tower read ([`read_tower`]) at `readouts[n]`, with what the views draw of it. Whatever `store`
+/// holds of this world (the octree, chunks' trees, towers' reads, by the hashes of
+/// [`store::WorldKeys`]) is taken from it, not made, and what is made is kept there: the same bits
+/// either way. A static world's read does not depend on the readout, so `readouts` are in no key
+/// (`a_world_read_does_not_depend_on_the_readout`). Two calls for the same world at once: the
+/// second waits for the first, then takes what it kept. `Ok(None)` when cancelled.
+///
+/// # Errors
+/// When the octree is refused (its caps), a chunk cannot be voxelised, or a tower's read would
+/// pass the kernel's share, with why.
+pub fn read_world_in(
+    store: &store::WorldStore,
+    spec: &crate::SceneSpec,
+    readers: &crate::read::Readers,
+    readouts: &[f64],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WorldRead>, String> {
     let Some(world_spec) = &spec.world else { return Ok(Some(WorldRead::default())) };
-    let world = World::new(world_spec);
-    let Some(octree) = Octree::build(&world, cancelled)? else { return Ok(None) };
+    let world = World::new(world_spec).counting();
+    let keys = store::WorldKeys::of(world_spec);
+    // A second read of this world waits here for the first, then takes what it kept.
+    let _claim = store.claim(keys.octree());
+    if cancelled() {
+        return Ok(None);
+    }
+    let Some((octree, mut trees)) = store.octree_of(&world, &keys, cancelled)? else { return Ok(None) };
     let share = work_share(spec);
     let mut cuts = Vec::with_capacity(spec.array.towers.len());
     let mut aims = Vec::with_capacity(spec.array.towers.len());
-    let mut trees = Vec::new();
-    for (at, tower) in spec.array.towers.iter().enumerate() {
+    let mut kept = Vec::with_capacity(spec.array.towers.len());
+    for (at, &readout) in readouts.iter().enumerate().take(spec.array.towers.len()) {
         if cancelled() {
             return Ok(None);
         }
         let reader = readers.of(at);
-        let base = Vec3::from_array(tower.position);
-        let aim = walk::Aim {
-            base,
-            height: spec.array.instrument_of(at).tower_height,
-            per: radians_per_kg_m(reader, base, readouts[at]),
-            // The walk's ledger takes what the local expansion's audit leaves of the tolerance.
-            tolerance: (1.0 - local::LOCAL_SHARE) * world_spec.read.tolerance,
-            bubble: world_spec.read.radius,
-            max_work: max_work(reader, share),
-            max_nodes: walk::MAX_CUT_NODES,
-            rule: walk::Rule::Octupole,
-        };
+        let aim = aim_of(spec, world_spec, reader, at, readout, share);
+        let key = keys.tower(&aim, reader, &world_spec.read, share);
+        if let Some(read) = store.tower(key) {
+            kept.push((key, Some(read)));
+            cuts.push(None);
+            aims.push(aim);
+            continue;
+        }
         let cut = match world_spec.read.walk {
-            WalkKind::Ledger => walk::walk_into(&octree, &aim, &world, &mut trees, cancelled)?,
+            WalkKind::Ledger => walk::walk_into_any(&octree, &aim, &world, &mut trees, cancelled)?,
             WalkKind::Rings => {
                 let tolerance = world_spec.read.tolerance;
                 let radii = rings::row(tolerance).ok_or_else(|| {
@@ -843,14 +911,22 @@ pub fn read_world(
             }
         };
         let Some(cut) = cut else { return Ok(None) };
-        cuts.push(cut);
+        kept.push((key, None));
+        cuts.push(Some(cut));
         aims.push(aim);
     }
+    // The trees the walks made (chunks the store had dropped, or every opened chunk when it
+    // keeps nothing) are offered to it for the next read.
+    store.keep_trees(&keys, &world.grid, &trees);
     let mut out = Vec::with_capacity(cuts.len());
-    for (at, (aim, cut)) in aims.iter().zip(cuts).enumerate() {
+    for (at, ((aim, cut), (key, held))) in aims.iter().zip(cuts).zip(kept).enumerate() {
         if cancelled() {
             return Ok(None);
         }
+        let Some(cut) = cut else {
+            out.push(held.map(|read| (*read).clone()).expect("a kept read where no cut was made"));
+            continue;
+        };
         let mut read = read_tower(
             &octree,
             &trees,
@@ -884,6 +960,7 @@ pub fn read_world(
             read.base = Some(own);
             read.base_gradiometer = Some(differenced);
         }
+        store.keep_tower(key, Arc::new(read.clone()));
         out.push(read);
     }
     let view = lod_view::ReadView {
@@ -891,7 +968,32 @@ pub fn read_world(
         nodes: (0..octree.levels()).flat_map(|l| octree.level(l)).map(|id| octree.node(id).key).collect(),
         towers: out.iter().map(|t| lod_view::TowerCut::of(&t.cut)).collect(),
     };
-    Ok(Some(WorldRead { towers: out, view }))
+    Ok(Some(WorldRead { towers: out, view, made: world.made() }))
+}
+
+/// Tower `at`'s aim in a read of `spec`'s world (`world_spec`) by `reader` at `readout`, with
+/// `share` of the kernel's work ([`work_share`]): its base and height, its flight's radians per
+/// kg/m, the walk's share of the tolerance, the bubble and the caps.
+pub(crate) fn aim_of(
+    spec: &crate::SceneSpec,
+    world_spec: &WorldSpec,
+    reader: &Reader,
+    at: usize,
+    readout: f64,
+    share: u64,
+) -> walk::Aim {
+    let base = Vec3::from_array(spec.array.towers[at].position);
+    walk::Aim {
+        base,
+        height: spec.array.instrument_of(at).tower_height,
+        per: radians_per_kg_m(reader, base, readout),
+        // The walk's ledger takes what the local expansion's audit leaves of the tolerance.
+        tolerance: (1.0 - local::LOCAL_SHARE) * world_spec.read.tolerance,
+        bubble: world_spec.read.radius,
+        max_work: max_work(reader, share),
+        max_nodes: walk::MAX_CUT_NODES,
+        rule: walk::Rule::Octupole,
+    }
 }
 
 /// What reading the world found ([`read_world`]): each tower's read, and what the views draw of
@@ -902,6 +1004,10 @@ pub struct WorldRead {
     pub towers: Vec<TowerRead>,
     /// The octree's nodes and each tower's cut, for drawing.
     pub view: lod_view::ReadView,
+    /// Every chunk this read voxelised, once a making, in the order made (a chunk made twice is
+    /// there twice): for counting what a read cost (`each_chunk_is_voxelised_once_a_read`), not
+    /// for reading.
+    pub made: Vec<ChunkKey>,
 }
 
 /// Two audited reads of one shot added: readings and estimates added, settled when both are.
@@ -932,6 +1038,7 @@ pub mod local;
 pub mod lod_view;
 pub mod octree;
 pub mod rings;
+pub mod store;
 pub mod walk;
 
 #[cfg(test)]

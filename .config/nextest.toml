@@ -57,3 +57,9 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(validation_slow_a_sunk_box_falls_as_one_over_r)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 3 }
+# The world store's bound (TASK-S25-03, E9): town's first tower at three tolerances and 64 edits,
+# each read over every core; and E5 on the town: one at a time, up to eight minutes.
+[[profile.default.overrides]]
+filter = 'test(slow_the_world_store_is_bounded) | test(slow_each_chunk_is_voxelised_once_a_read_of_town)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 8 }

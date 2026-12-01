@@ -14,6 +14,7 @@ use cav_core::voxel::kernel::{MAX_KERNEL_WORK, TreeBody};
 
 use crate::exact::{ExactBody, ExactBound};
 use crate::shape::Representation;
+use crate::world::store::WorldStore;
 
 use crate::{FloorKind, SceneSpec};
 
@@ -722,7 +723,29 @@ pub fn contribution(
     shots: &Shots,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Contribution> {
-    contribution_on(threads(), spec, source, shots, cancelled)
+    contribution_in(&one_call(), spec, source, shots, cancelled)
+}
+
+/// A world store for one call: each chunk of the world voxelised once in it, nothing kept after.
+fn one_call() -> WorldStore {
+    WorldStore::new(crate::world::store::MAX_WORLD_STORE_BYTES)
+}
+
+/// [`contribution`] with the world read through `store`: what it holds of the world is taken
+/// (the same bits), and what the read makes is kept there for the next read
+/// ([`crate::world::read_world_in`]).
+///
+/// # Panics
+/// As [`contribution`].
+#[must_use]
+pub fn contribution_in(
+    store: &WorldStore,
+    spec: &SceneSpec,
+    source: SourceId,
+    shots: &Shots,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Contribution> {
+    contribution_with(store, threads(), spec, source, shots, cancelled)
 }
 
 /// How many shots of one tower a thread takes at a time. A constant: the cut does not depend on
@@ -766,6 +789,18 @@ pub fn threads() -> usize {
 /// As [`contribution`].
 #[must_use]
 pub fn contribution_on(
+    threads: usize,
+    spec: &SceneSpec,
+    source: SourceId,
+    shots: &Shots,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Contribution> {
+    contribution_with(&one_call(), threads, spec, source, shots, cancelled)
+}
+
+/// [`contribution_in`] on a stated number of threads.
+fn contribution_with(
+    store: &WorldStore,
     threads: usize,
     spec: &SceneSpec,
     source: SourceId,
@@ -837,7 +872,7 @@ pub fn contribution_on(
             }
         }
         SourceId::World => {
-            world_contribution(spec, shots, &readers, &mut out, &signed, cancelled)?;
+            world_contribution(store, spec, shots, &readers, &mut out, &signed, cancelled)?;
         }
         SourceId::Body(n) => {
             let body = mass(spec, n);
@@ -1020,6 +1055,7 @@ pub fn contribution_on(
 /// its ledger is over the tolerance; a world that cannot be read (past the octree's caps) reads
 /// nothing and says why. `None` when cancelled.
 fn world_contribution(
+    store: &WorldStore,
     spec: &SceneSpec,
     shots: &Shots,
     readers: &Readers,
@@ -1031,7 +1067,7 @@ fn world_contribution(
     let readouts: Vec<f64> = (0..spec.array.towers.len())
         .map(|at| if shots.count(at) > 0 { shots.readout(at, 0) } else { 0.0 })
         .collect();
-    let (reads, view) = match crate::world::read_world(spec, readers, &readouts, cancelled) {
+    let (reads, view) = match crate::world::read_world_in(store, spec, readers, &readouts, cancelled) {
         Ok(Some(read)) => (read.towers, read.view),
         Ok(None) => return None,
         Err(why) => {
@@ -1512,10 +1548,23 @@ pub struct ReadingAt {
 /// says yes the work stops and nothing is returned.
 #[must_use]
 pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ReadingAt> {
+    reading_in(&one_call(), spec, time, cancelled)
+}
+
+/// [`reading`] with the world read through `store` ([`contribution_in`]): the playhead's reading
+/// of a world whose read `store` holds (the signal's, kept by the engine) is composed from it,
+/// the same bits as reading it, since a static world's read does not depend on the readout.
+#[must_use]
+pub fn reading_in(
+    store: &WorldStore,
+    spec: &SceneSpec,
+    time: f64,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ReadingAt> {
     let shot = Shots::together(spec, vec![time]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
-        total.add(&contribution(spec, source, &shot, cancelled)?);
+        total.add(&contribution_in(store, spec, source, &shot, cancelled)?);
     }
     let towers = (0..total.towers)
         .map(|t| Phases { lower: total.lower[t], upper: total.upper[t], gradiometer: total.gradiometer[t] })

@@ -1,0 +1,196 @@
+//! The world store held to its bits, its count of chunks made and its cap (`docs/slices/S25.md`
+//! §3, E1, E5, E9).
+
+use super::*;
+use crate::SceneSpec;
+use crate::read::Readers;
+use crate::world::tests::scene;
+use crate::world::walk::tests::terrain_world;
+use crate::world::{PieceKind, WorldRead, read_world_in};
+
+/// The terrain world (a building on rolling ground) at 0.9 m, twice its pitch in the octree's
+/// tests, so that the tests here are cheap, read at `tolerance` radians by three towers: 12 m
+/// above the ground (where the walk opens chunks), and 120 and 210 m off (where it accepts
+/// nodes).
+fn terrain(tolerance: f64) -> SceneSpec {
+    let mut world = terrain_world();
+    world.pitch = 0.9;
+    world.read.tolerance = tolerance;
+    let mut spec = scene(world);
+    spec.array.towers.truncate(3);
+    for (tower, base) in
+        spec.array.towers.iter_mut().zip([[0.0, 0.0, 12.0], [120.0, 0.0, 1.2], [-150.0, -150.0, 1.2]])
+    {
+        tower.position = base;
+    }
+    spec
+}
+
+/// `spec`'s world read through `store`, every tower at `readout`.
+fn read(store: &WorldStore, spec: &SceneSpec, readout: f64) -> WorldRead {
+    let readers = Readers::new(spec);
+    let readouts = vec![readout; spec.array.towers.len()];
+    read_world_in(store, spec, &readers, &readouts, &|| false).unwrap().unwrap()
+}
+
+/// Every number a read gives, by its bits, and its cuts.
+fn bits(read: &WorldRead) -> (Vec<u64>, Vec<walk::Cut>) {
+    let mut out = Vec::new();
+    for t in &read.towers {
+        let a = t.audited;
+        out.extend([a.reading.lower, a.reading.upper, a.estimate.unwrap_or(-1.0), t.gradiometer]);
+        out.extend(t.ledger);
+        out.push(t.local.audit);
+        out.extend([a.nodes as f64, f64::from(a.halvings), f64::from(u8::from(a.settled))]);
+    }
+    (out.into_iter().map(f64::to_bits).collect(), read.towers.iter().map(|t| t.cut.clone()).collect())
+}
+
+/// Whether some chunk is in `made` twice.
+fn twice(made: &[ChunkKey]) -> bool {
+    let mut sorted = made.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0] == w[1])
+}
+
+/// `spec` with its first box piece moved `dx` metres along x.
+fn moved(spec: &SceneSpec, dx: f64) -> SceneSpec {
+    let mut out = spec.clone();
+    let piece =
+        out.world.as_mut().unwrap().pieces.iter_mut().find(|p| matches!(p.kind, PieceKind::Box { .. }));
+    let Some(PieceKind::Box { centre, .. }) = piece.map(|p| &mut p.kind) else { panic!("a box piece") };
+    centre[0] += dx;
+    out
+}
+
+#[test]
+fn a_kept_read_is_the_same_bits_as_a_fresh_one() {
+    // E1 in the read: a second read of an unchanged world is taken from the store, the same bits
+    // as the first and as S5's read (a store that keeps nothing), and makes nothing.
+    let spec = terrain(1e-2);
+    let fresh = read(&WorldStore::new(0), &spec, 0.0);
+    let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let keys = tower_keys(&spec);
+    assert!(keys.iter().all(|k| store.tower_hits(*k).is_none()));
+    let first = read(&store, &spec, 0.0);
+    assert_eq!(bits(&first), bits(&fresh), "made through the store: S5's bits");
+    assert!(!first.made.is_empty());
+    let second = read(&store, &spec, 0.0);
+    assert_eq!(bits(&second), bits(&fresh), "taken from the store: the same bits");
+    assert_eq!(second.made, [], "a kept read makes no chunk");
+    assert!(keys.iter().all(|k| store.tower_hits(*k) == Some(1)), "every tower's read was taken");
+    assert_eq!(second.view, first.view);
+    // Control: an edited piece misses. Its towers' keys are new (not held before the read), the
+    // read is made again and differs, and it is the bits of a fresh read of the edited world,
+    // though the trees of the chunks the building does not reach were taken from the store.
+    let edited = moved(&spec, 2.0);
+    let new_keys = tower_keys(&edited);
+    assert!(new_keys.iter().all(|k| !keys.contains(k) && store.tower_hits(*k).is_none()));
+    let again = read(&store, &edited, 0.0);
+    assert_ne!(bits(&again).0, bits(&first).0, "the edit is read");
+    assert_eq!(bits(&again), bits(&read(&WorldStore::new(0), &edited, 0.0)), "a fresh read's bits");
+    assert!(
+        !again.made.is_empty() && 2 * again.made.len() < first.made.len(),
+        "the chunks the building reaches are made again, the rest kept: {} of {}",
+        again.made.len(),
+        first.made.len()
+    );
+}
+
+/// Each chunk of `spec`'s world voxelised at most once in a read through a store, none when the
+/// store is warm, and some twice through a store that keeps nothing (S5's read).
+fn voxelised_once(spec: &SceneSpec) {
+    let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let first = read(&store, spec, 0.0);
+    assert!(!first.made.is_empty());
+    assert!(!twice(&first.made), "a chunk voxelised twice in one read");
+    let warm = read(&store, spec, 0.0);
+    assert_eq!(warm.made.len(), 0, "the store warm: nothing voxelised");
+    // Control: the store keeping nothing, the octree's pass and the walks each make the chunks
+    // they read, and the counter sees it.
+    let none = read(&WorldStore::new(0), spec, 0.0);
+    assert!(twice(&none.made), "S5's read voxelises an opened chunk twice");
+    assert_eq!(bits(&none), bits(&first));
+    eprintln!(
+        "{}: {} chunks made once through the store, {} makings without it; the store holds {:?}",
+        spec.name,
+        first.made.len(),
+        none.made.len(),
+        store.held()
+    );
+}
+
+#[test]
+fn each_chunk_is_voxelised_once_a_read() {
+    voxelised_once(&terrain(1e-4));
+}
+
+/// E5 on `town` itself (a minute or more in the test profile).
+#[test]
+fn slow_each_chunk_is_voxelised_once_a_read_of_town() {
+    let mut town = crate::dev::town();
+    town.world.as_mut().unwrap().read.tolerance = 1e-2;
+    voxelised_once(&town);
+}
+
+#[test]
+fn a_world_read_does_not_depend_on_the_readout() {
+    // The towers' reads are kept with no readout in their key: a static world reads the same
+    // bits at any readout (the flight's times reach no world source).
+    let spec = terrain(1e-2);
+    let none = WorldStore::new(0);
+    assert_eq!(bits(&read(&none, &spec, 0.0)), bits(&read(&none, &spec, 2.75)));
+    // Control: the two readouts are far enough apart to change what a moving body gives.
+    let pass = crate::dev::pass();
+    let at = |time: f64| crate::read::reading(&pass, time, &|| false).unwrap().towers;
+    assert_ne!(at(0.0), at(2.75));
+}
+
+#[test]
+fn the_store_holds_to_its_cap() {
+    // E9 in the read: the bytes held never pass the cap; the least recently used whole entries
+    // go first, and the reads are the same bits whatever was dropped.
+    let spec = terrain(1e-2);
+    let full = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let whole = read(&full, &spec, 0.0);
+    let all = full.held();
+    assert_eq!((all.octrees, all.towers), (1, 3));
+    assert!(all.trees > 10, "{all:?}");
+    let cap = all.bytes / 3;
+    let small = WorldStore::new(cap);
+    let first = read(&small, &spec, 0.0);
+    let held = small.held();
+    assert!(held.bytes <= cap, "{} bytes held under a cap of {cap}", held.bytes);
+    assert!(held.trees < all.trees, "some trees were dropped: {held:?}");
+    // The newest entries stay: the towers' reads, made last.
+    assert_eq!(held.towers, 3);
+    assert_eq!(bits(&first), bits(&whole));
+    let again = read(&small, &spec, 0.0);
+    assert_eq!(bits(&again), bits(&whole), "the same bits from what is left");
+    assert!(small.held().bytes <= cap);
+    // Control: the cap binds (the whole read is more than it), and an entry larger than the cap
+    // is not kept at all.
+    assert!(all.bytes > cap);
+    let tiny = WorldStore::new(64);
+    let _ = read(&tiny, &spec, 0.0);
+    assert_eq!(tiny.held(), Held::default());
+}
+
+#[test]
+fn two_reads_of_one_world_at_once_make_it_once() {
+    // Natively the signal and the playhead's reading ask for the world at once, on two threads:
+    // the second waits for the first and takes what it kept.
+    let spec = terrain(1e-2);
+    let both = |store: &WorldStore| {
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| read(store, &spec, 0.0));
+            let b = scope.spawn(|| read(store, &spec, 1.0));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(bits(&a), bits(&b));
+        [a.made, b.made].concat()
+    };
+    assert!(!twice(&both(&WorldStore::new(MAX_WORLD_STORE_BYTES))), "made once between them");
+    // Control: a store that keeps nothing: each read makes its own.
+    assert!(twice(&both(&WorldStore::new(0))));
+}
