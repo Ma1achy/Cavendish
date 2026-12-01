@@ -218,7 +218,8 @@ Two of the draft's claims change (details in literature-notes §(d)):
   area of the patch ij", summed to 2A_i, to cancel far-field terms analytically in his surface method.
   Nobody read uses it in the van Oosterom–Strackee form, and Werner 2017 (§16) says the numerics of
   the solid-angle formulas "have not been analyzed". §3 must cite Werner 1994 for the identity and
-  Holstein 2002 for the anti-cancellation use, and claim only its placement in the W&S solid angle,
+  Holstein 2002 for the anti-cancellation use (Holstein et al. 1999 first: see the fifth-batch bullet
+  below), and claim only its placement in the W&S solid angle,
   the rounding analysis and the measurement.
 - **Two more measured far-field laws** (batch 2): Ren et al. 2018 (§3.4, Table 4: tensor of a
   tetrahedron, κ = 3.2–4.2, total loss at 5×10³–7×10⁴ sizes) and Li & Chouteau 1998 (§5, Table I:
@@ -232,6 +233,19 @@ Two of the draft's claims change (details in literature-notes §(d)):
 - **The log1p edge rule is H&K's.** Their eq. (24) is L_e = 2·artanh(ℓ/(a+b)) with the edge length
   formed directly, and p. 361 warns that ½ln((1+t)/(1−t)) loses accuracy for t ≈ γ ≪ 1. Cite H&K
   for it.
+- **Fifth batch (1 Dec 2026): the earliest credit moves to Strakhov et al. 1986.** Holstein et al. 1999
+  (*Geophysics* 64, 1438–1446, now read) restate Strakhov, Lapina & Yefimov 1986a, b. Their edge
+  function is 2h artanh Λ with Λ = |L|/(r₁+r₂). Their per-edge arctangent argument is λ = hΛ/(|v|+Σ),
+  whose numerator is the edge distance times the edge length (eqs 46–49, p. 1442). Strakhov et al.
+  "predict and demonstrate superior numerical accuracy over a formula of the vertex type at large
+  dimensionless target distances" (p. 1442). Holstein et al.'s own surface method sums h·L to 2A
+  against cancellation (eqs 59–70, p. 1443), three years before Holstein 2002. So §3 should cite the
+  edge-length artanh and the h·length numerator as "Strakhov et al. (1986a, b), as given by Holstein
+  et al. (1999)". It should cite H&K 1996 for the rounding analysis, and Holstein et al. 1999 for the
+  class bound (eq. 71) and the 2A anti-cancellation use. The draft's claim narrows again, to h_f·2A_f
+  inside the van Oosterom–Strackee face atan2, which no source read uses
+  (`paper-benchmarks/literature-notes.md` §(d)). The 1986 papers themselves are unobtainable (the
+  owner searched at length) and are not needed.
 
 What is stated below comes from the parts that were read.
 
@@ -397,11 +411,14 @@ H&K Tables 2–5 and p. 362, Okabe eq. 45, the Salmon–Warren bound, the Castal
 Rathinam & Dempster.
 
 **Not verified:**
-- Works not supplied, so not checked for the numerator: Strakhov et al. 1986 and Strakhov & Lapina
-  1990 (Werner 2017 §13.3 says they accumulate gores' half-angle tangents with a numerator built from
-  h_ef(s₂−s₁), the same height-times-area shape), Götze & Lahmeyer 1988, Barnett 1976, Pohanka 1988.
-  The Russian papers are the likeliest place for an earlier rounding remark; they are not in English
-  libraries online.
+- Works not supplied, so not checked for the numerator: Götze & Lahmeyer 1988, Barnett 1976, Pohanka
+  1988. ~~Strakhov et al. 1986 and Strakhov & Lapina 1990 … the likeliest place for an earlier
+  rounding remark.~~ **Fifth batch:** those are unobtainable (the owner searched at length) and not
+  needed. Holstein et al. 1999 (p. 1442) report the rounding remark: Strakhov et al. "predict and
+  demonstrate" the line form's far-field advantage. Their earlier paper, Strakhov & Lapina 1982
+  (*Doklady AN SSSR* 262(5), 1095–1099, read), has no rounding remark: one arg of a complex product
+  per face (eq. 13) and a ratio log with a conjugate switch (eq. 12). The 1990 citation is probably
+  the English translation of *Geofiz. Zh.* 8(6), 20–31, 1986 (inferred from volume and issue).
 - H&K's figures were read as page images; their scatter values were not digitised.
 
 **Not measured:**
