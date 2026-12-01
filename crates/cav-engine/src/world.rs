@@ -129,6 +129,9 @@ pub struct Streaming {
     pub made: u64,
     /// See `made`.
     pub cached: u64,
+    /// How many things made on the background threads were let go on arrival, the camera having
+    /// moved on (for tests: the late arrival's path is taken).
+    pub let_go: u64,
     /// What is resident though no longer wanted, kept because something wanted that overlaps
     /// its box is not yet made (the stand-in rule, TASK-S25-17): dropped when nothing it stands
     /// in for is waiting any more.
@@ -139,6 +142,10 @@ pub struct Streaming {
     pub without_stand_ins: bool,
     /// Whether chunks and bricks are made on threads of their own ([`Streaming::set_background`]).
     background: bool,
+    /// The control of `gpu_no_holes_while_flying_off_the_frame` (the S25 interim review's I1):
+    /// a stand-in let go as soon as what it covers is handed to a background thread, as the first
+    /// build of TASK-S25-10 did. Never set it in the application.
+    pub stand_ins_go_when_handed_out: bool,
     /// Those threads, for the world being streamed (natively, when `background`).
     maker: Option<maker::Maker>,
     /// What the last refresh wanted (and kept standing): something made after the camera moved on
@@ -228,11 +235,13 @@ impl Streaming {
     ) {
         let Some(world_spec) = &spec.world else {
             let (without_stand_ins, background) = (self.without_stand_ins, self.background);
+            let stand_ins_go_when_handed_out = self.stand_ins_go_when_handed_out;
             *self = Self {
                 cache: self.cache.take(),
                 caps: self.caps,
                 without_stand_ins,
                 background,
+                stand_ins_go_when_handed_out,
                 ..Self::default()
             };
             return;
@@ -245,6 +254,7 @@ impl Streaming {
                 caps: self.caps,
                 without_stand_ins: self.without_stand_ins,
                 background: self.background,
+                stand_ins_go_when_handed_out: self.stand_ins_go_when_handed_out,
                 ..Self::default()
             };
             self.world = Some((hash, Arc::new(World::new(world_spec))));
@@ -474,6 +484,7 @@ impl Streaming {
         for (want, made) in done {
             self.frame.waiting.remove(&want);
             if !self.keep.contains(&want) {
+                self.let_go += 1;
                 continue; // the camera has moved on
             }
             changed |= self.take(hash, &world.grid, want, made);
@@ -615,8 +626,13 @@ impl Streaming {
         if self.standing.is_empty() {
             return false;
         }
-        let still: HashSet<Want> =
-            stand_ins(self.queue.iter().copied(), self.standing.iter().copied()).into_iter().collect();
+        // Waiting: what is queued, and what is being made on the background threads for what is
+        // still wanted (the S25 interim review's I1: counting the queue alone let a stand-in go
+        // the step its region was handed to a thread, a hole until it came back).
+        let in_flight = if self.stand_ins_go_when_handed_out { HashSet::new() } else { self.in_flight() };
+        let waiting =
+            self.queue.iter().copied().chain(in_flight.into_iter().filter(|w| self.keep.contains(w)));
+        let still: HashSet<Want> = stand_ins(waiting, self.standing.iter().copied()).into_iter().collect();
         let gone: Vec<Want> = self.standing.iter().filter(|w| !still.contains(w)).copied().collect();
         for want in &gone {
             let freed = if want.0 == 0 {
@@ -720,6 +736,8 @@ mod tests {
         // arrives. Control: the camera elsewhere gives another world.
         let mut spec = cav_sim::dev::stress_1e10();
         spec.world.as_mut().unwrap().lod.error_px = 32.0;
+        // No towers: their chunks are wanted by every view, so they would never arrive late.
+        spec.array.towers.clear();
         let contents = [PaneContent::Scene];
         let (here, there) = (view_above([300.0, 0.0, 0.0], 4.0), view_above([-300.0, 100.0, 0.0], 4.0));
         let resident = |s: &Streaming| {
@@ -736,7 +754,14 @@ mod tests {
         background.set_background(true);
         background.refresh(&spec, std::slice::from_ref(&here), &contents);
         // Some handed out for `here`, then the camera moves before they are taken in.
-        background.step(64, f64::INFINITY);
+        // (Stepped until some of `here`'s own chunks are in flight, not only the coarse bricks
+        // both views want, which come first.)
+        for _ in 0..100_000 {
+            background.step(64, 1.0);
+            if background.in_flight().iter().any(|w| w.0 == 0) {
+                break; // a chunk near `here` handed out and not yet taken in
+            }
+        }
         assert!(background.pending() > 0);
         background.refresh(&spec, std::slice::from_ref(&there), &contents);
         settle(&mut background);
@@ -747,11 +772,60 @@ mod tests {
         assert!(a.0.iter().all(|(k, c)| **c == *b.0[k]), "a chunk differs");
         assert!(a.1.iter().all(|(k, c)| **c == *b.1[k]), "a brick differs");
         assert!(background.frame().unwrap().waiting.is_empty());
+        // Some of what was in flight for `here` arrived after the move and was let go (the S25
+        // interim review's M4): the equality above is of a world that had late arrivals.
+        assert!(background.let_go > 0, "nothing arrived late");
         // Control: the camera left where it was gives a different world.
         let mut stayed = Streaming::default();
         stayed.refresh(&spec, std::slice::from_ref(&here), &contents);
         settle(&mut stayed);
         assert_ne!(resident(&stayed).0.keys().collect::<Vec<_>>(), a.0.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_stand_in_stays_while_its_region_is_made_off_the_frame() {
+        // The S25 interim review's I1: natively, what is handed to a background thread is still
+        // waiting, so no stand-in goes while something it stands in for is queued or in flight.
+        // The camera comes down over the ground (coarse bricks kept as stand-ins for the finer
+        // chunks now wanted) and the streaming is stepped until nothing waits: at every step, each
+        // stand-in let go has nothing it covers waiting. Control: letting a stand-in go when what
+        // it covers is handed out lets some go with their regions still in flight.
+        let mut spec = cav_sim::dev::stress_1e10();
+        spec.world.as_mut().unwrap().lod.error_px = 32.0;
+        let contents = [PaneContent::Scene];
+        let mut early = Vec::new();
+        for control in [false, true] {
+            let mut s = Streaming::default();
+            s.set_background(true);
+            s.stand_ins_go_when_handed_out = control;
+            s.refresh(&spec, &[view_above([300.0, 0.0, 0.0], 400.0)], &contents);
+            settle(&mut s);
+            s.refresh(&spec, &[view_above([300.0, 0.0, 0.0], 4.0)], &contents);
+            assert!(s.standing() > 0, "the camera's descent keeps stand-ins");
+            let mut gone_early = 0;
+            for _ in 0..100_000 {
+                if s.pending() == 0 {
+                    break;
+                }
+                let before = s.standing.clone();
+                s.step(MAX_BUILDS_PER_POLL, 1.0);
+                let waiting: Vec<Want> = s
+                    .queue
+                    .iter()
+                    .copied()
+                    .chain(s.in_flight().into_iter().filter(|w| s.keep.contains(w)))
+                    .collect();
+                for gone in before.difference(&s.standing) {
+                    if !stand_ins(waiting.iter().copied(), [*gone]).is_empty() {
+                        gone_early += 1;
+                    }
+                }
+            }
+            assert_eq!(s.pending(), 0);
+            early.push(gone_early);
+        }
+        assert_eq!(early[0], 0, "a stand-in went while what it covers was still waiting");
+        assert!(early[1] > 0, "the control: the old rule lets some go early: {early:?}");
     }
 
     #[test]

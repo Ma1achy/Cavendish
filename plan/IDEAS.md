@@ -469,11 +469,18 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   invocations wasted on a turned camera); a deterministic scan (not atomics, so the order and the
   picture stay the same) over the cull's flags would draw only the visible chunks' quads.
 - **The quad arena without rounding** (TASK-S25-11): blocks are powers of two (up to 2× the
-  quads), so the buffer is twice the vertex cap's quads (48 MiB); a buddy allocator that splits
-  and merges, or a compaction when the top is reached, would halve it (the page's memory).
+  quads), so the buffer is twice the vertex cap's quads (48 MiB). Since TASK-S25-18 it splits and
+  merges (a buddy allocator); a compaction, or blocks not rounded to powers, would halve it (the
+  page's memory).
 - **The frame's rest** (TASK-S25-11): after the one-buffer draw the frame's CPU is the far bricks'
   sort by distance, the scene's drawables rebuilt every frame (`drawables_hiding`, towers and
   lines) and wgpu's submit; caching the drawables while the scene is unchanged is next.
+- **Wider store keys** (the S25 interim review's nits): the world store's keys are 64-bit FNV-1a;
+  a collision would serve a stale octree or read silently. The odds are negligible at the sizes
+  here (thousands of entries), but a 128-bit key would make it a non-question.
+- **`claim` and cancellation** (the S25 interim review's nits): a second read of a world waits for
+  the first without asking its own `cancelled`, so a job for a newer world can wait out the older
+  read's current tower (about 2 s natively).
 - **D'Urso 2014 as a second linear-density oracle** (TASK-S6-07): the linear polyhedron is checked
   against Holstein's printed tables, quadrature and its own identities; D'Urso's distribution-theory
   form (Eq. 28, 43-47) is an independent closed form for the same quantity, and [D] §1.2 names it.

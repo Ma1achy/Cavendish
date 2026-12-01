@@ -299,8 +299,8 @@ impl Entries {
         }
         self.order[class(&key)].insert(self.clock, key);
         self.bytes += bytes;
-        // Whole entries go, the trees first, each class least recently used first; the newest
-        // fits by itself.
+        // Whole entries go, the trees first, each class least recently used first (a new tree
+        // may itself go before an older octree or read: trees are one chunk's work).
         while self.bytes > cap {
             let Some((_, oldest)) = self.order.iter_mut().find_map(BTreeMap::pop_first) else { break };
             if let Some(gone) = self.entries.remove(&oldest) {

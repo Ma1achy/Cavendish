@@ -52,7 +52,7 @@ pub const BRICK_SIDE: u32 = 32;
 pub const SUB_SIDE: u32 = 8;
 
 /// The largest magnitude a [`ChunkKey`]'s coordinate may have: `2^47` chunks. Within it a
-/// chunk's finest cell, `32·key + 31`, stays below `2^52`, so a key, a cell index and a corner in
+/// chunk's finest cell, `32·key + 31`, stays below `2^53`, so a key, a cell index and a corner in
 /// cells are all exact in an `f64` and no key arithmetic of this crate's callers (a child's
 /// `2·key + 1`, a cell's `32·key + c`, a neighbour's `key ± 1`) can overflow an `i64`. At a 1 cm
 /// pitch it is 4.5×10¹³ m from the origin, seven orders past a planet's radius

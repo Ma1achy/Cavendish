@@ -59,8 +59,9 @@ the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 
 
 **Decided, worth a second look.** G1's paths keep the sky out of the frame so that every background
 pixel inside is a hole (the detector's definition counted concave sky between buildings); skirts
-were not built (no crack found). E2b and E1b are recorded missed, not moved: both wait on the towers
-read side by side (TASK-S25-08). The one-buffer draw culls by collapsing a culled chunk's corners
+were not built (no crack found). E1b is recorded missed (0.72×), not moved: it may be reached by the
+towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
+pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
 stays the same on every run).
 
@@ -1188,6 +1189,16 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **E2b, re-reading after a one-building edit ≤ 0.2× a fresh read (S25, 1 Dec 2026; the interim
+  review's I2, `docs/slices/S25-review-interim.md`).** Measured 0.92× (edited 11.87 s, fresh
+  12.89 s). After an edit every tower's read is made again (each cut covers the edited chunk's
+  ancestors), so edited ≈ R, the five towers' reads, and fresh ≈ R + B with B ≈ 1.0 s (the octree
+  and the voxelising an edit skips). 0.2× needs R ≤ 0.25 s for all five towers together; E3's own
+  target (≤ 0.33× of 2.3 s) is about 0.76 s for one tower, so even with the towers in parallel and
+  E3 met the ratio stays about 0.4–0.5. Options: (a) keep E2b as a recorded miss; (b) restate it as
+  the octree and the chunks after an edit ≤ 0.2× of a fresh build (met: 18.6 ms against 785 ms,
+  §7.4); (c) fund a patchable read (each chunk's contribution kept at fixed flight nodes and
+  patched, at new bits: `plan/IDEAS.md`). The criterion is unchanged until you say.
 - **B3's gradiometer (TASK-S5-30, 28 Nov 2026):** an empty planet's gradiometer reads 1.35e-12 of
   itself against its layers (criterion 1e-12); each interferometer 9.4e-16. Options (a), (b), (c)
   are in "S5 under way" above and `docs/slices/S5.md` §7.18.

@@ -292,42 +292,107 @@ pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
     [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
 }
 
-/// The world's one buffer of quads, as blocks of a power of two quads each: a block given back is
-/// kept for the next mesh of its size class, and new ones are cut from the top.
+/// The world's one buffer of quads, as blocks of a power of two quads each, each aligned to its
+/// size (a buddy allocator): a block is cut from a free block of its class, else split from a
+/// larger free one, else from the top; a block given back merges with its free buddy, and the
+/// top comes down when the highest blocks are free (the S25 interim review's M2: without
+/// merging, a long session whose meshes change size only fragmented the buffer).
 #[derive(Debug, Default)]
 struct QuadArena {
-    /// The first quad never yet given out.
+    /// The first quad above every block given out or free.
     top: u32,
-    /// The blocks given back, by size class (a block of class `c` holds `2^c` quads).
-    free: Vec<Vec<u32>>,
+    /// The free blocks, by size class (a block of class `c` holds `2^c` quads), by first quad.
+    free: Vec<std::collections::BTreeSet<u32>>,
 }
 
 impl QuadArena {
+    fn class_list(&mut self, class: usize) -> &mut std::collections::BTreeSet<u32> {
+        if self.free.len() <= class {
+            self.free.resize(class + 1, std::collections::BTreeSet::new());
+        }
+        &mut self.free[class]
+    }
+
     /// A block for `quads` quads: its first quad and size class, or none when the buffer
     /// (`capacity` quads) has no room.
     fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
         let class = quads.max(1).next_power_of_two().trailing_zeros() as usize;
-        if self.free.len() <= class {
-            self.free.resize(class + 1, Vec::new());
-        }
-        if let Some(at) = self.free[class].pop() {
+        if let Some(at) = self.class_list(class).pop_first() {
             return Some((at, class as u8));
         }
+        // Split the smallest larger free block, the halves not taken freed.
+        if let Some(k) = (class + 1..self.free.len()).find(|&k| !self.free[k].is_empty()) {
+            let at = self.free[k].pop_first().expect("not empty");
+            for kk in (class..k).rev() {
+                self.class_list(kk).insert(at + (1 << kk));
+            }
+            return Some((at, class as u8));
+        }
+        // From the top, aligned to its size; the gap below it freed as aligned blocks.
         let size = 1u32 << class;
-        (self.top.checked_add(size)? <= capacity).then(|| {
+        let aligned = self.top.checked_add(size - 1)? & !(size - 1);
+        if aligned.checked_add(size)? > capacity {
+            return None;
+        }
+        while self.top < aligned {
+            let j = (0..=31)
+                .rev()
+                .find(|&j| self.top.is_multiple_of(1 << j) && self.top + (1 << j) <= aligned)
+                .unwrap_or(0);
             let at = self.top;
-            self.top += size;
-            (at, class as u8)
-        })
+            self.top += 1 << j;
+            // Aligned pieces of the gap, free as they are (no merging: their buddies are below).
+            self.class_list(j).insert(at);
+        }
+        self.top = aligned + size;
+        Some((aligned, class as u8))
     }
 
-    /// Gives a block back.
-    fn give(&mut self, (at, class): (u32, u8)) {
+    /// Takes again exactly the block `(at, class)` (given back, perhaps merged since): true when
+    /// it was free. What else of a merged block it was part of stays free.
+    fn take_exact(&mut self, (at, class): (u32, u8)) -> bool {
         let class = usize::from(class);
-        if self.free.len() <= class {
-            self.free.resize(class + 1, Vec::new());
+        for k in class..self.free.len() {
+            let base = at & !((1u32 << k) - 1);
+            if self.free[k].remove(&base) {
+                // Split back down, freeing each half that does not hold `at`.
+                for kk in (class..k).rev() {
+                    let half = 1u32 << kk;
+                    let lo = at & !((half << 1) - 1);
+                    let other = if at & half == 0 { lo + half } else { lo };
+                    self.class_list(kk).insert(other);
+                }
+                return true;
+            }
         }
-        self.free[class].push(at);
+        false
+    }
+
+    /// Gives a block back, merged with its buddy while that is free; the top lowered while the
+    /// block below it is free.
+    fn give(&mut self, (at, class): (u32, u8)) {
+        let (mut at, mut class) = (at, usize::from(class));
+        loop {
+            let buddy = at ^ (1u32 << class);
+            if buddy + (1 << class) <= self.top && self.class_list(class).remove(&buddy) {
+                at = at.min(buddy);
+                class += 1;
+            } else {
+                break;
+            }
+        }
+        if at + (1 << class) == self.top {
+            self.top = at;
+            // Free blocks now at the top come down too.
+            while let Some((c, a)) = (0..self.free.len())
+                .find_map(|c| self.free[c].last().filter(|a| **a + (1 << c) == self.top).map(|a| (c, *a)))
+            {
+                self.free[c].remove(&a);
+                self.top = a;
+            }
+        } else {
+            self.class_list(class).insert(at);
+        }
     }
 }
 
@@ -1151,6 +1216,14 @@ pub struct WorldGpu {
     /// tests that fly a camera (`gpu_no_holes_while_flying_*`). Never set it in the application,
     /// whose frame is held to [`MESH_MILLISECONDS`].
     pub meshes_a_frame: Option<usize>,
+    /// True to take in a mesh made off the frame whatever its chunk and neighbours are now: the
+    /// control of `gpu_a_mesh_made_from_old_neighbours_is_made_again` (the S25 interim review's
+    /// M3). Never set it otherwise.
+    pub accept_stale_meshes: bool,
+    /// True to read every chunk's quads one quad on in the quad buffer in the one-buffer draw: the
+    /// control of `gpu_the_world_draws_the_same_from_one_buffer` (the S25 interim review's M5).
+    /// Never set it otherwise.
+    pub draw_offsets_off_by_one: bool,
     /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -1358,6 +1431,8 @@ impl WorldGpu {
                 stand_ins_dithered: self.stand_ins_dithered,
                 meshes_a_frame: self.meshes_a_frame,
                 background: self.background,
+                accept_stale_meshes: self.accept_stale_meshes,
+                draw_offsets_off_by_one: self.draw_offsets_off_by_one,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -1552,7 +1627,7 @@ impl WorldGpu {
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
             for (key, cells, then, mesh) in mesher.done() {
                 let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
-                if current && around(frame, key) == then {
+                if self.accept_stale_meshes || (current && around(frame, key) == then) {
                     ready.push((key, cells, then, mesh));
                 }
             }
@@ -1673,33 +1748,51 @@ impl WorldGpu {
             }
             // Its block of the quad buffer (when the world is drawn from it); none free: the cap.
             let quads = (mesh.indices.len() / 6) as u32;
-            // The old mesh's block is given back first (this mesh replaces it); if no block is
-            // free for the new one, the old one is taken again (the same block: the last given).
+            // A block for the new mesh: tried with the old mesh's block held, then with it given
+            // back (this mesh replaces it); if none fits even so, the old block is taken back
+            // exactly (its quads are still the old mesh's) and the cap is said and remembered.
             let old_block = old.as_ref().and_then(|o| o.block);
-            if let Some(b) = old_block {
-                self.quads.give(b);
-            }
             let room = (self.caps.vertices / 2) as u32;
             let block = if self.per_chunk_draw {
                 None
             } else {
-                match self.quads.take(quads, room) {
-                    Some(block) => Some(block),
-                    None => {
-                        if let Some((_, class)) = old_block {
-                            let again = self.quads.take(1 << class, room);
-                            debug_assert_eq!(again, old_block, "the old block is taken again");
+                let mut got = self.quads.take(quads, room);
+                let mut old_given = false;
+                if got.is_none()
+                    && let Some(b) = old_block
+                {
+                    self.quads.give(b);
+                    old_given = true;
+                    got = self.quads.take(quads, room);
+                    if got.is_none() {
+                        let again = self.quads.take_exact(b);
+                        debug_assert!(again, "the old block is taken back");
+                        old_given = false;
+                    }
+                }
+                match got {
+                    Some(block) => {
+                        if !old_given && let Some(b) = old_block {
+                            self.quads.give(b);
                         }
+                        Some(block)
+                    }
+                    None => {
                         let note = format!(
-                            "near field quads: the world's quad buffer is full ({} quads); meshes past it are not drawn",
-                            self.caps.vertices / 2
+                            "near field quads: the world's quad buffer is full ({room} quads); meshes past it are not drawn"
                         );
                         if let Some(old) = old {
                             self.vertices += old.vertex_count;
                             self.meshes.insert(*key, old);
                         }
                         if !self.notes.contains(&note) {
-                            self.notes.push(note);
+                            self.notes.push(note.clone());
+                        }
+                        // Remembered, as the other caps are, so the same is not meshed again.
+                        match &mut self.full {
+                            Some((_, notes)) if !notes.contains(&note) => notes.push(note),
+                            Some(_) => {}
+                            None => self.full = Some((0, vec![note])),
                         }
                         continue;
                     }
@@ -1906,7 +1999,9 @@ impl WorldGpu {
             if let Some(mesh) = self.meshes.get(&key) {
                 let lo = grid.chunk_box(key).lo - origin;
                 origins[mesh.slot as usize] = [lo.x as f32, lo.y as f32, lo.z as f32, 0.0];
-                draws.push([mesh.slot, mesh.count, mesh.block.map_or(0, |b| b.0), total_quads]);
+                // (The control's fault: every draw reading its quads one quad on in the buffer.)
+                let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
+                draws.push([mesh.slot, mesh.count, offset, total_quads]);
                 total_quads += mesh.quads;
                 chunks.push(key);
                 self.drawn.push((0, key));
@@ -2318,6 +2413,27 @@ mod tests {
         arena.give(given);
         assert_eq!(arena.take(600, 4096), Some(given), "the block given back is given again");
         assert_eq!(arena.take(4096, 4096), None, "past the capacity");
+        // Every block aligned to its size (a buddy's address is the block's with one bit flipped).
+        assert!(held.iter().all(|(at, size, _)| at % size == 0));
+        // The S25 interim review's M2: after many small blocks come and go, the whole buffer is
+        // one block again (merged, the top come down), so a mesh the size of all of it fits.
+        let mut small = QuadArena::default();
+        let blocks: Vec<(u32, u8)> = (0..).map_while(|k| small.take(1 + k % 7, 1024)).collect();
+        assert!(blocks.len() > 150 && small.take(1024, 1024).is_none(), "full of small blocks");
+        for b in blocks.iter().step_by(2).chain(blocks.iter().skip(1).step_by(2)) {
+            small.give(*b);
+        }
+        assert_eq!(small.top, 0, "everything given back: nothing held");
+        assert_eq!(small.take(1024, 1024), Some((0, 10)), "the whole buffer in one block");
+        // A block given back and merged is taken back exactly.
+        let mut exact = QuadArena::default();
+        let a = exact.take(4, 64).unwrap();
+        let b = exact.take(4, 64).unwrap();
+        let _c = exact.take(8, 64).unwrap();
+        exact.give(a);
+        exact.give(b);
+        assert!(exact.take_exact(b));
+        assert_eq!(exact.take(4, 64), Some(a), "the rest of the merged block stays free");
     }
 
     #[test]
