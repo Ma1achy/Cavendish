@@ -450,7 +450,7 @@
   title: Published ordering and masked fraction reproduced
 - id: TASK-S13-01
   milestone: S13
-  title: 'Temperature on the voxels: material thermal properties, sources, the energy ledger'
+  title: 'Temperature on the voxels: material thermal properties, sources and sinks as data (held temperature, power, heated once, sunlight; time laws; switched by events), the energy ledger with source and sink lines'
 - id: TASK-S13-02
   milestone: S13
   title: Conduction in solids and contact between bodies

@@ -479,8 +479,31 @@ from a tower at 2.2e-2 rad, twenty times the shot noise, so none of this is deco
   material in the palette carries conductivity, heat capacity, emissivity and expansion coefficient.
   Energy is conserved to round-off across solid, air and water in every step; the bundle records the
   balance (in, out, stored) as it records the phase error.
-- **Sources.** Any body or surface can be a source: fixed temperature, fixed power (a person at about
-  100 W, a machine, a radiator), a schedule in time, or sunlight on outside surfaces.
+- **Sources and sinks, as data** (expanded by the owner, 1 Dec 2026). Any body, surface or region
+  carries a thermal law, one of the following:
+  - **held temperature** T(t): an ideal thermostat that puts in or takes out whatever power it takes;
+  - **power** P(t) in W: positive emits (a person at about 100 W, a machine, a radiator), negative absorbs (a
+    sink that deletes heat, useful for faking effects);
+  - **heated once**: a temperature set at a time, after which the body is left free to cool;
+  - **sunlight** on outside surfaces.
+
+  T(t) and P(t) use the same time functions as motion laws: constant; keyframes (steps or linear);
+  periodic (a duty cycle or a sine); an expression in t. The events of TASK-S6-14 gain the action
+  "set or change a thermal law", at an exact time or on a condition (for example, the radiator
+  switches on when someone enters the room).
+
+  Energy put in or taken out by these laws is its own pair of ledger lines (sources and sinks), so a
+  closed box with laws in it still balances to round-off. A sink cannot draw a cell below a floor
+  (0 K, or a minimum the scene sets); where the floor applies, the ledger records it.
+
+  A law has no gravity of its own: it reaches the towers only through the physics (air, water and
+  expansion).
+
+  Oracles:
+  - a power into a closed adiabatic box stores ∫P dt;
+  - an equal source and sink leave the box's energy unchanged;
+  - a body heated once and left cools as the lumped solution where Bi ≪ 1;
+  - an event-switched law equals the same law written as keyframes, bit for bit.
 - **Conduction in solids** on the voxel tree (the fluid's multigrid, reused), with contact between
   touching bodies.
 - **Convection in air and in water**, coupled to solids at their surfaces (conjugate heat transfer):
