@@ -215,6 +215,22 @@ fn install_panic_hook() {
     }));
 }
 
+/// eframe's options with the device asked for the features the renderer uses where the adapter
+/// has them ([`cav_gpu::wanted_features`]: the depth with a stencil the world's stand-ins are
+/// tested against, TASK-S25-21), on top of eframe's own device settings.
+fn web_options() -> eframe::WebOptions {
+    let mut options = eframe::WebOptions::default();
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let base = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.required_features |= cav_gpu::wanted_features(adapter);
+            descriptor
+        });
+    }
+    options
+}
+
 async fn run() -> Result<(), String> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let canvas = document
@@ -227,7 +243,7 @@ async fn run() -> Result<(), String> {
     runner
         .start(
             canvas,
-            eframe::WebOptions::default(),
+            web_options(),
             Box::new(|creation| {
                 theme::apply(&creation.egui_ctx);
                 let state =

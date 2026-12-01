@@ -42,6 +42,17 @@
 //! draw none of it). Held by `gpu_no_holes_while_flying_*` (`crates/cav/tests/gpu_holes.rs`:
 //! zero background pixels inside the world's silhouette in every frame), with control arms
 //! ([`WorldGpu::without_resident_stand_ins`], [`WorldGpu::stand_ins_dithered`]).
+//!
+//! **No stand-in over what is ready** (TASK-S25-21, the owner's z-fighting while moving). A
+//! stand-in is drawn whole, and its coarse surface stood above the finer chunks and bricks already
+//! ready inside it, by turns as the camera moved. So the frame draws what is ready first, each
+//! sample it draws marked in the stencil ([`STAND_IN_STENCIL`]), and the stand-ins after, only on
+//! samples left unmarked: a stand-in fills what is not ready and nothing else. Two masks of a
+//! stand-in's march by sub-block were tried first and dropped (`docs/slices/S25.md` §7.12): the
+//! levels' surfaces do not agree sub-block by sub-block. Held by
+//! `gpu_no_stand_in_over_what_is_ready` (control [`WorldGpu::stand_ins_over_the_ready`]). What it
+//! gives up: a stand-in in front of a ready item farther away is not drawn there either, so for the
+//! frames a region waits the ready item behind shows through it.
 
 use std::collections::HashMap as StdHashMap;
 use std::hash::BuildHasherDefault;
@@ -953,6 +964,12 @@ fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
     })
 }
 
+/// The stencil value a ready chunk or brick writes on every sample it draws, and the reference a
+/// stand-in is tested against: a stand-in draws only where the stencil is not this, so never
+/// over a finer item that is ready and drawn (TASK-S25-21, the owner's z-fighting while
+/// moving). The pane's depth format carries the stencil ([`crate::renderer::depth_format`]).
+pub const STAND_IN_STENCIL: u32 = 1;
+
 /// The pipelines of the world: made once per device with the renderer's.
 #[derive(Debug)]
 pub struct WorldPipelines {
@@ -960,6 +977,11 @@ pub struct WorldPipelines {
     chunk: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     brick: wgpu::RenderPipeline,
+    /// The same three for the stand-ins (TASK-S25-21): drawn after everything ready, only on
+    /// the samples whose stencil the ready items left unmarked ([`STAND_IN_STENCIL`]).
+    chunk_stand_in: wgpu::RenderPipeline,
+    quads_stand_in: wgpu::RenderPipeline,
+    brick_stand_in: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
 }
@@ -1042,11 +1064,27 @@ impl WorldPipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        // What is ready marks its samples; a stand-in draws only on samples left unmarked.
+        let face = |compare, pass_op| wgpu::StencilFaceState {
+            compare,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op,
+        };
+        let marks = {
+            let f = face(wgpu::CompareFunction::Always, wgpu::StencilOperation::Replace);
+            wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
+        };
+        let unmarked = {
+            let f = face(wgpu::CompareFunction::NotEqual, wgpu::StencilOperation::Keep);
+            wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
+        };
         let pipeline = |label: &str,
                         vs: &str,
                         fs: &str,
                         buffer: Option<wgpu::VertexBufferLayout<'_>>,
-                        cull: Option<wgpu::Face>| {
+                        cull: Option<wgpu::Face>,
+                        stencil: &wgpu::StencilState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -1061,7 +1099,7 @@ impl WorldPipelines {
                     format: depth,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
+                    stencil: stencil.clone(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -1079,19 +1117,18 @@ impl WorldPipelines {
                 cache: None,
             })
         };
-        let chunk = pipeline(
-            "world chunks",
-            "vs_chunk",
-            "fs_chunk",
-            Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<ChunkVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Uint16x4, 1 => Uint8x4],
-            }),
-            None,
-        );
+        let vertex_attributes = wgpu::vertex_attr_array![0 => Uint16x4, 1 => Uint8x4];
+        let vertices = || wgpu::VertexBufferLayout {
+            array_stride: size_of::<ChunkVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &vertex_attributes,
+        };
+        let chunk = pipeline("world chunks", "vs_chunk", "fs_chunk", Some(vertices()), None, &marks);
+        let chunk_stand_in =
+            pipeline("world chunks, stand-ins", "vs_chunk", "fs_chunk", Some(vertices()), None, &unmarked);
         // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
-        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None);
+        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks);
+        let quads_stand_in = pipeline("world quads, stand-ins", "vs_quad", "fs_chunk", None, None, &unmarked);
         // Back faces: the march starts where the ray enters the box, or at the eye inside it.
         let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
         let instances = || wgpu::VertexBufferLayout {
@@ -1099,8 +1136,22 @@ impl WorldPipelines {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &attributes,
         };
-        let brick =
-            pipeline("world bricks", "vs_brick", "fs_brick", Some(instances()), Some(wgpu::Face::Front));
+        let brick = pipeline(
+            "world bricks",
+            "vs_brick",
+            "fs_brick",
+            Some(instances()),
+            Some(wgpu::Face::Front),
+            &marks,
+        );
+        let brick_stand_in = pipeline(
+            "world bricks, stand-ins",
+            "vs_brick",
+            "fs_brick",
+            Some(instances()),
+            Some(wgpu::Face::Front),
+            &unmarked,
+        );
 
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world cull"),
@@ -1140,7 +1191,17 @@ impl WorldPipelines {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        Self { layout, chunk, quads, brick, cull_layout, cull }
+        Self {
+            layout,
+            chunk,
+            quads,
+            brick,
+            chunk_stand_in,
+            quads_stand_in,
+            brick_stand_in,
+            cull_layout,
+            cull,
+        }
     }
 }
 
@@ -1248,6 +1309,10 @@ pub struct WorldGpu {
     /// True to leave the stand-ins out of the frame's drawn bricks: what the detector of
     /// `gpu_no_stand_in_over_what_is_ready` compares a frame with. Never set it otherwise.
     pub stand_ins_hidden: bool,
+    /// True to draw the stand-ins over what is ready, as before TASK-S25-21 (their samples not
+    /// tested against the ready items' stencil): the control of
+    /// `gpu_no_stand_in_over_what_is_ready`. Never set it otherwise.
+    pub stand_ins_over_the_ready: bool,
     /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -1267,11 +1332,15 @@ impl std::fmt::Debug for WorldGpu {
 /// One frame's world: what to cull and draw (the buffers that say it are the renderer's, written
 /// for this frame: draw it before the next pane is prepared).
 pub struct WorldDraw {
-    /// The chunks drawn, in the order of their draws.
+    /// The chunks drawn, in the order of their draws: the ready ones, then the stand-ins.
     chunks: Vec<ChunkKey>,
     /// Their quads, in all.
     quads: u32,
+    /// The bricks marched: the ready ones, then the stand-ins.
     bricks: u32,
+    /// How many of `chunks`, of their quads and of the bricks are ready (not standing in): drawn
+    /// first, marking the stencil; the rest are drawn after them where it is unmarked.
+    ready: (usize, u32, u32),
 }
 
 /// sRGB to linear light, for the palette.
@@ -1462,6 +1531,7 @@ impl WorldGpu {
                 band_dithered_without_finer: self.band_dithered_without_finer,
                 buried_faces_drawn: self.buried_faces_drawn,
                 stand_ins_hidden: self.stand_ins_hidden,
+                stand_ins_over_the_ready: self.stand_ins_over_the_ready,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -2027,7 +2097,11 @@ impl WorldGpu {
         let mut chunks = Vec::new();
         self.drawn.clear();
         let standing_chunks = standing.iter().filter(|(level, _)| *level == 0).map(|(_, k)| *k);
-        for key in near.iter().map(|(k, _)| *k).chain(standing_chunks) {
+        let mut ready_chunks = None;
+        for (i, key) in near.iter().map(|(k, _)| *k).chain(standing_chunks).enumerate() {
+            if i == near.len() {
+                ready_chunks = Some((chunks.len(), total_quads));
+            }
             if let Some(mesh) = self.meshes.get(&key) {
                 let lo = grid.chunk_box(key).lo - origin;
                 origins[mesh.slot as usize] = [lo.x as f32, lo.y as f32, lo.z as f32, 0.0];
@@ -2074,10 +2148,14 @@ impl WorldGpu {
             ));
         }
         self.marched = chosen.iter().map(|&i| candidates[i].pixels).sum::<f64>() / pane;
-        let mut order: Vec<((u8, ChunkKey), u32)> = chosen.iter().map(|&i| held[i]).collect();
-        if self.stand_ins_hidden {
-            let standing_set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
-            order.retain(|(key, _)| !standing_set.contains(key));
+        let ready_chunks = ready_chunks.unwrap_or((chunks.len(), total_quads));
+        // The ready bricks first, then the stand-ins: drawn in that order (TASK-S25-21).
+        let standing_set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
+        let (mut order, standing_order): (Vec<((u8, ChunkKey), u32)>, Vec<_>) =
+            chosen.iter().map(|&i| held[i]).partition(|(key, _)| !standing_set.contains(key));
+        let ready_bricks = order.len() as u32;
+        if !self.stand_ins_hidden {
+            order.extend(standing_order);
         }
         self.drawn.extend(order.iter().map(|(key, _)| *key));
 
@@ -2203,7 +2281,12 @@ impl WorldGpu {
             queue.write_buffer(&p.around, 0, bytemuck::cast_slice(&table));
             self.around_stale = false;
         }
-        Some(WorldDraw { chunks, quads: total_quads, bricks: instances.len() as u32 })
+        Some(WorldDraw {
+            chunks,
+            quads: total_quads,
+            bricks: instances.len() as u32,
+            ready: (ready_chunks.0, ready_chunks.1, ready_bricks),
+        })
     }
 
     /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
@@ -2241,6 +2324,13 @@ impl WorldGpu {
     /// Draws the frame's chunks and bricks into `pass`: the chunks as one draw of every drawn
     /// chunk's quads from the one quad buffer (the culled ones' corners collapsed in the vertex
     /// stage), or, for the reference (`per_chunk_draw`), each by its own indirect draw.
+    ///
+    /// What is ready (this camera's chunks and bricks) is drawn first and marks every sample it
+    /// draws in the stencil; the stand-ins are drawn after it, only on samples left unmarked, so
+    /// that a stand-in fills what is not ready and never draws its coarse surface over a finer
+    /// one that is (TASK-S25-21; held by `gpu_no_stand_in_over_what_is_ready`, its control
+    /// [`WorldGpu::stand_ins_over_the_ready`]). The pass's depth attachment must have a stencil
+    /// cleared to 0 ([`crate::renderer::depth_format`]).
     pub fn draw<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
@@ -2250,11 +2340,25 @@ impl WorldGpu {
     ) {
         let Some(p) = &self.persistent else { return };
         pass.set_bind_group(0, &p.bind_group, &[]);
-        if !draw.chunks.is_empty() {
+        pass.set_stencil_reference(STAND_IN_STENCIL);
+        let (ready_chunks, ready_quads, ready_bricks) = draw.ready;
+        let over = self.stand_ins_over_the_ready;
+        let chunks = |pass: &mut wgpu::RenderPass<'a>,
+                      range: std::ops::Range<usize>,
+                      quads: std::ops::Range<u32>,
+                      stand_in: bool| {
+            if range.is_empty() {
+                return;
+            }
             if self.per_chunk_draw {
-                pass.set_pipeline(&pipelines.chunk);
-                for (i, key) in draw.chunks.iter().enumerate() {
-                    let Some((vertices, indices)) = self.meshes.get(key).and_then(|m| m.buffers.as_ref())
+                pass.set_pipeline(if stand_in && !over {
+                    &pipelines.chunk_stand_in
+                } else {
+                    &pipelines.chunk
+                });
+                for i in range {
+                    let Some((vertices, indices)) =
+                        self.meshes.get(&draw.chunks[i]).and_then(|m| m.buffers.as_ref())
                     else {
                         continue;
                     };
@@ -2262,22 +2366,34 @@ impl WorldGpu {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
                 }
-            } else {
-                pass.set_pipeline(&pipelines.quads);
-                pass.draw(0..6 * draw.quads, 0..1);
+            } else if !quads.is_empty() {
+                pass.set_pipeline(if stand_in && !over {
+                    &pipelines.quads_stand_in
+                } else {
+                    &pipelines.quads
+                });
+                pass.draw(6 * quads.start..6 * quads.end, 0..1);
             }
-        }
-        if let Some(q) = timing {
-            pass.write_timestamp(q, 3);
-        }
-        if draw.bricks > 0 {
-            pass.set_pipeline(&pipelines.brick);
+        };
+        let bricks = |pass: &mut wgpu::RenderPass<'a>, range: std::ops::Range<u32>, stand_in: bool| {
+            if range.is_empty() {
+                return;
+            }
+            pass.set_pipeline(if stand_in && !over { &pipelines.brick_stand_in } else { &pipelines.brick });
             pass.set_vertex_buffer(
                 0,
                 p.instances.slice(..u64::from(draw.bricks) * size_of::<BrickInstance>() as u64),
             );
-            pass.draw(0..36, 0..draw.bricks);
+            pass.draw(0..36, range);
+        };
+        chunks(pass, 0..ready_chunks, 0..ready_quads, false);
+        // (The chunks' time ends here: the stand-in chunks, few, are timed with the bricks.)
+        if let Some(q) = timing {
+            pass.write_timestamp(q, 3);
         }
+        bricks(pass, 0..ready_bricks, false);
+        chunks(pass, ready_chunks..draw.chunks.len(), ready_quads..draw.quads, true);
+        bricks(pass, ready_bricks..draw.bricks, true);
     }
 
     /// For tests: the cull pass's output (its indirect draws, 20 bytes a chunk) and the chunks

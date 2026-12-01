@@ -25,11 +25,12 @@ impl Gpu {
         let timing = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
-        let required_features = if std::env::var_os("CAV_GPU_TIMING").is_some() {
-            adapter.features() & timing
-        } else {
-            wgpu::Features::empty()
-        };
+        let required_features = crate::wanted_features(&adapter)
+            | if std::env::var_os("CAV_GPU_TIMING").is_some() {
+                adapter.features() & timing
+            } else {
+                wgpu::Features::empty()
+            };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("cavendish"),
             required_features,

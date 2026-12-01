@@ -542,13 +542,33 @@ fn pictures_of_the_fast_flights() {
     }
 }
 
-/// TASK-S25-20's detector of a stand-in drawn over what is ready (z-fighting while moving): a
-/// flight at a page's rate where each frame is drawn twice, as it is and again with the stand-ins
-/// left out (`stand_ins_hidden`, nothing meshed between). Wherever the second picture shows the
-/// world, the first must be the same: a stand-in may fill a hole, never draw over the finer level
-/// that is there. Returns the pixels that differ there, the frames with any, and the pixels
-/// the stand-ins drew (where the second picture is the background).
-fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64) -> (usize, usize, usize) {
+/// What [`stand_in_overlap`] found over one flight.
+#[derive(Debug, Default, Clone, Copy)]
+struct Overlap {
+    /// Pixels where a stand-in drew over what is ready: the picture without the stand-ins shows
+    /// the world there with no background sample, and the picture with them differs.
+    over: usize,
+    /// Frames with any such pixel.
+    frames: usize,
+    /// Pixels the stand-ins filled: the background without them, the world with them.
+    filled: usize,
+    /// Pixels the picture without the stand-ins leaves partly background (an edge of what is
+    /// ready over a hole): a stand-in may fill the background's samples there, so the pixel may
+    /// differ and is not judged (the detector's blind spot, recorded).
+    edges: usize,
+}
+
+/// TASK-S25-20's detector of a stand-in drawn over what is ready (z-fighting while moving), a
+/// tier test since TASK-S25-21: a flight at a page's rate where each frame is drawn as it is, then
+/// twice with the stand-ins left out (`stand_ins_hidden`, nothing meshed between), cleared to the
+/// background and to magenta. A pixel the same in both of those has no background sample: the
+/// world, ready, covers it whole, and there the frame as drawn must be the same (a stand-in may
+/// fill a hole, never draw over the finer level that is there). `over_the_ready` is the control
+/// (`WorldGpu::stand_ins_over_the_ready`: the stand-ins not tested against the ready items'
+/// stencil, as before TASK-S25-21). The extra prepares a frame age the renderer's idle retired
+/// copies faster than the application does (`RETIRED_PREPARES`); what each frame draws is
+/// compared within the frame.
+fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, over_the_ready: bool) -> Overlap {
     let gpu = Gpu::new().expect("a GPU");
     let gpu = &gpu;
     let renderer = Renderer::new(gpu);
@@ -561,6 +581,7 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64) -> (usize, usize, 
     {
         let mut world = renderer.world_parts().1.lock().unwrap();
         world.meshes_a_frame = Some(PAGE_MESHES);
+        world.stand_ins_over_the_ready = over_the_ready;
     }
     let contents = [PaneContent::Scene];
     let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
@@ -590,7 +611,7 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64) -> (usize, usize, 
         streaming.step(usize::MAX, f64::INFINITY);
     }
     draw(&first, streaming.frame(), true);
-    let (mut over, mut frames, mut filled) = (0, 0, 0);
+    let mut found = Overlap::default();
     let mut previous = first.clone();
     for f in 1..=240 {
         let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
@@ -607,52 +628,70 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64) -> (usize, usize, 
             world.meshes_a_frame = Some(0);
         }
         let without = draw(&view, streaming.frame(), false);
+        renderer.set_background_colour(Some([1.0, 0.0, 1.0]));
+        let without_magenta = draw(&view, streaming.frame(), false);
+        renderer.set_background_colour(None);
         {
             let mut world = renderer.world_parts().1.lock().unwrap();
             world.stand_ins_hidden = false;
             world.meshes_a_frame = Some(PAGE_MESHES);
         }
+        let mut here = 0;
+        let mut marked = shown.clone();
+        for (((a, b), c), m) in
+            shown.chunks(4).zip(without.chunks(4)).zip(without_magenta.chunks(4)).zip(marked.chunks_mut(4))
+        {
+            if b[..3] == sky {
+                found.filled += usize::from(a[..3] != sky);
+            } else if b[..3] != c[..3] {
+                found.edges += 1;
+            } else if a[..3] != b[..3] {
+                here += 1;
+                m.copy_from_slice(&[255, 0, 255, 255]);
+            }
+        }
         if let Ok(dir) = std::env::var("CAV_OVERLAP_OUT")
             && std::env::var("CAV_OVERLAP_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120) == f
         {
-            let tag = "overlap";
-            std::fs::write(format!("{dir}/{tag}-shown.png"), cav_render::encode_png(&shown, size).unwrap())
-                .unwrap();
-            std::fs::write(
-                format!("{dir}/{tag}-without.png"),
-                cav_render::encode_png(&without, size).unwrap(),
-            )
-            .unwrap();
-        }
-        let mut here = 0;
-        for (a, b) in shown.chunks(4).zip(without.chunks(4)) {
-            if b[..3] == sky {
-                filled += usize::from(a[..3] != sky);
-            } else if a[..3] != b[..3] {
-                here += 1;
+            let control = if over_the_ready { "-control" } else { "" };
+            let tag = format!("overlap-p{}{control}", path.pitch);
+            for (name, rgba) in [("shown", &shown), ("without", &without), ("marked", &marked)] {
+                let png = cav_render::encode_png(rgba, size).unwrap();
+                std::fs::write(format!("{dir}/{tag}-{name}.png"), png).unwrap();
             }
         }
-        over += here;
-        frames += usize::from(here > 0);
+        found.over += here;
+        found.frames += usize::from(here > 0);
         if here > 0 && std::env::var("CAV_OVERLAP_OUT").is_ok() {
             println!("overlap frame {f}: {here}");
         }
     }
-    (over, frames, filled)
+    found
 }
 
 #[test]
-#[ignore = "a measurement (TASK-S25-20, docs/slices/S25.md 7.12): open, its criterion not met"]
 fn gpu_no_stand_in_over_what_is_ready() {
     // TASK-S25-20 (the owner's z-fighting while moving), the criterion written first: over town,
     // diving and flying the circle high at 160 m/s at a page's rate, no pixel where a stand-in
-    // draws over the finer level that is there. Not met: the fix is open (§7.12).
+    // draws over the finer level that is there. Met by TASK-S25-21 (the stand-ins drawn after
+    // the ready items, only where those left the stencil unmarked; docs/slices/S25.md 7.13).
     let town = cav_sim::load("town").expect("town");
     let mut found = Vec::new();
     for (name, path) in [("dive", DIVE), ("high", HIGH)] {
-        let fixed = stand_in_overlap(&town, path, 160.0);
-        println!("stand-ins over the ready, {name}: {fixed:?} (pixels, frames, filled)");
+        let fixed = stand_in_overlap(&town, path, 160.0, false);
+        println!("stand-ins over the ready, {name}: {fixed:?}");
+        assert!(fixed.filled > 0, "{name}: the stand-ins fill something, or the flight tests nothing");
         found.push((name, fixed));
     }
-    assert!(found.iter().all(|(_, f)| f.0 == 0), "stand-ins drawn over what is ready: {found:?}");
+    assert!(found.iter().all(|(_, f)| f.over == 0), "stand-ins drawn over what is ready: {found:?}");
+}
+
+#[test]
+fn gpu_no_stand_in_over_what_is_ready_control() {
+    // The control: the stand-ins not tested against the stencil (as before TASK-S25-21) draw
+    // over what is ready on the high circle (TASK-S25-20 measured 247,976 pixels there).
+    let town = cav_sim::load("town").expect("town");
+    let control = stand_in_overlap(&town, HIGH, 160.0, true);
+    println!("stand-ins over the ready, the control: {control:?}");
+    assert!(control.over > 10_000, "the control finds the overlap: {control:?}");
 }
