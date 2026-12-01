@@ -15,6 +15,34 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S6, TASK-S6-16 the linear-density polyhedron (1 Dec 2026) — built, not reviewed
+
+**Done** (branch `task/TASK-S6-16`, not yet a PR; notes and results
+`docs/slices/S6/TASK-S6-16.md`, the brief's row D9): `Faceted::field_linear(a, b, point)`, the
+closed-form potential, attraction and gradient tensor of a polyhedron of density `a + b·x`
+(Holstein 2003), in `cav_core::polyhedral::linear`. It is built on the uniform kernel's own edge
+and face terms, which moved into `point_terms`/`face_terms` without changing the uniform kernel's
+bits. Checks met, each with a control arm:
+- all 54 of Holstein 2003's ten-figure potentials, worst 4.7e-11, and his 18 eleven-figure
+  derivatives;
+- all 92 values of Holstein 1999's Table 2;
+- `b = 0` gives the uniform kernel bit for bit;
+- Laplace and Poisson hold to 1e-13;
+- the exact mass and centre of mass;
+- a mass-plus-dipole far field of order 2.
+
+Its error grows as about `ε(R/s)³`, so 1e-9 holds within `LINEAR_EXACT_WITHIN` = 20 sizes.
+
+**D9's slopes are met.** Over 24 distances, the line form's worst slope is 2.95 against ≤ 3.3
+(`T_zz` 2.86 ± 0.10) and 4.10 against ≤ 4.3. The vertex control's least slope is 4.05 against
+≥ 3.8 and 5.12 against ≥ 4.8. The first push's 3.96 for `T_zz` came from a five-point fit with one
+lucky low point; `docs/slices/S6/TASK-S6-16.md` §4 has the study (three tracks, errors split by
+term, Holstein 2003's classes quoted).
+
+**Differs from D9:** the hand-over is checked against volume quadrature, not exact
+moments, because no moment read is accurate to 1e-9 at 20 sizes. `oracle.durso_2014_linear` is not
+built (`plan/IDEAS.md`).
+
 ## S25, speed: the engine core (1 Dec 2026) — under way
 
 **Done** (`docs/slices/S25.md` §7.1–§7.7; each task its own PR, merged): TASK-S25-01 the brief,

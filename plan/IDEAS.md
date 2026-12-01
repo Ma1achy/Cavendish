@@ -474,3 +474,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The frame's rest** (TASK-S25-11): after the one-buffer draw the frame's CPU is the far bricks'
   sort by distance, the scene's drawables rebuilt every frame (`drawables_hiding`, towers and
   lines) and wgpu's submit; caching the drawables while the scene is unchanged is next.
+- **D'Urso 2014 as a second linear-density oracle** (TASK-S6-07): the linear polyhedron is checked
+  against Holstein's printed tables, quadrature and its own identities; D'Urso's distribution-theory
+  form (Eq. 28, 43-47) is an independent closed form for the same quantity, and [D] §1.2 names it.
+- **The linear kernel's far field past 20 sizes** (TASK-S6-07): its error grows as `ε(R/s)³`
+  (`docs/slices/S6/TASK-S6-16.md` §4), and expanding the density about the body's centroid
+  instead of `p` might take back the split's extra order for the potential. Unmeasured ([D] §1.2's last bullet).
