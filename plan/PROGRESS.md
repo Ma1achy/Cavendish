@@ -36,6 +36,21 @@ read side by side (TASK-S25-08). The one-buffer draw culls by collapsing a culle
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
 stays the same on every run).
 
+## S6's brief (1 Dec 2026) — written ahead, waiting for S25
+
+`docs/slices/S6.md` (TASK-S6-15), written in a cloud session while S25 runs, so that S6's builder
+can start when S25 is tagged. **S6 was too big for one slice and is split.** S6 keeps the owner's
+list (populations, walkers, skinned animation, density functions, TASK-S6-09's rotation), with
+paths as TASK-S6-10's motion trees and the outdoor library. A new **S29 "Time and events"** takes
+per-tower schedules, time without limit, live motion, events, the live mode (TASK-S6-11 to -14,
+TASK-S22-01) and the two shape tasks (TASK-S6-06, TASK-S5-07). Fingerprinting (TASK-S6-05) goes to
+S11. New tasks: TASK-S6-15 to -19 (the brief; the linear-density kernel split from -07; glTF split
+from -08; town in motion at scale; the record) and TASK-S29-01 (S29's brief). The S29 row is in
+`plan/REBUILD.md` §9. Nothing waits on the owner. The calls worth a second look are the brief's
+§9. The ones that touch the order: S29 runs after S6 and before S7, with S11 free beside it, and
+"populations overrun the CPU read" (the S23 trigger) is defined as missing T1 (an hour of shots
+in real time) or T2 (the playhead within one cycle).
+
 ## S5 after its review (28 to 29 Nov 2026) — fixes done (TASK-S5-31, TASK-S5-32)
 
 **Done** (`docs/slices/S5.md` §7.22, criteria committed before measuring). I1: at the largest
