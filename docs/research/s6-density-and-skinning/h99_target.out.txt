@@ -1,0 +1,22 @@
+edges 16, unmatched or repeated directed edges: []
+V/alpha^3 = 1375/1296   Holstein 2003 (C-2): 1375/1296
+centroid/alpha = ['5/264', '125/1056', '-1541/2112']
+  Holstein 2003 (C-3): ['5/264', '125/1056', '-1541/2112']
+
+-- quadrature: 12x12 Gauss-Legendre per triangle, 4 sub-triangles each
+H99 T2 nu=8.2: 1.438504e-02  1.387437e-02  1.278664e-02  1.287748e-02   max rel diff 3.5e-06
+H99 T2 nu=5.0: 9.518400e-04  9.428202e-04  9.111626e-04  9.156375e-04   max rel diff 5.3e-07
+H99 T2 nu=3.0: 9.991363e-06  9.975047e-06  9.897454e-06  9.911441e-06   max rel diff 4.2e-07
+H99 T2 nu=2.0: 3.435086e-08  3.434288e-08  3.430191e-08  3.430971e-08   max rel diff 1.2e-06
+H99 Table 2: worst relative difference 3.5e-06 (6 printed figures: half a unit in the last place is up to 5e-6 relative)
+H03 Table 2: 27 potentials, max |ours - paper| = 4.7e-11 (10 printed figures: 5e-11)
+H03 Table 3: 27 potentials, max |ours - paper| = 2.1e-07 (10 printed figures: 5e-11)
+
+-- quadrature: 16x16 Gauss-Legendre per triangle, 16 sub-triangles each
+H99 T2 nu=8.2: 1.438504e-02  1.387437e-02  1.278664e-02  1.287748e-02   max rel diff 3.5e-06
+H99 T2 nu=5.0: 9.518400e-04  9.428202e-04  9.111626e-04  9.156375e-04   max rel diff 5.3e-07
+H99 T2 nu=3.0: 9.991363e-06  9.975047e-06  9.897454e-06  9.911441e-06   max rel diff 4.2e-07
+H99 T2 nu=2.0: 3.435086e-08  3.434288e-08  3.430191e-08  3.430971e-08   max rel diff 1.2e-06
+H99 Table 2: worst relative difference 3.5e-06 (6 printed figures: half a unit in the last place is up to 5e-6 relative)
+H03 Table 2: 27 potentials, max |ours - paper| = 4.7e-11 (10 printed figures: 5e-11)
+H03 Table 3: 27 potentials, max |ours - paper| = 4.7e-11 (10 printed figures: 5e-11)

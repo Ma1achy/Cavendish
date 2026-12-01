@@ -22,6 +22,14 @@ DOIs were checked against Crossref on 28 Nov 2026 unless the reading list says o
 > recommendation's shape (moments far, closed forms near) is unchanged. The linear kernel's formulation
 > and the expected hand-over distance change.
 
+> **Updated 1 Dec 2026 (fifth batch).** Holstein et al. 1999 is now held. Its test polyhedron is in
+> §1.4, exactly: vertices, facets, `α` and Holstein 2003's density law. An independent quadrature
+> reproduces all 54 ten-figure potentials of Holstein 2003 Tables 2–3 and Holstein 1999's uniform
+> Table 2 (`h99_target.py`). So TASK-S6-07 has a 10-digit linear-density oracle with a known answer.
+> The Russian texts in the batch (Strakhov & Lapina 1982; Bulychev et al. 2010; Pyatakov & Isaev 2012,
+> 2013) confirm the credit for the line-class artanh. Strakhov et al. 1986 stay unobtainable and are
+> not needed. No recommendation changes.
+
 ## The answer in one paragraph
 
 **S6-07.** Read every density function the same way: as exact per-cell **moments** (mass, centre,
@@ -113,6 +121,17 @@ the batch. It is now on `papers-to-fetch.md`.
   - the **line** form (Strakhov's `2 artanh Λ_ij` for `b·ĥ`, App. D Eq. D-2, with Pohánka's rewrite)
     follows slopes **4** and **3** (Fig. 2).
 
+  *Citation chain for "Strakhov's artanh"* (fifth batch). Strakhov, Lapina & Yefimov 1986a, b are
+  unobtainable: the owner searched for them at length, and they are not needed. The form is credited
+  to them through secondary sources that print it: Holstein 2003 (eq. 22, App. D, Eq. D-2), Werner
+  2017 (App. C, eqs 44–45, `L = 2 artanh[e/(r₁+r₂)]`, "advocated by Strakhov et al. (1986a,
+  p. 478)"), Pyatakov & Isaev 2013 (eq. 4, p. 81:
+  `v_i = 2Σ_j t_ij arth Λ_ij + …` with `Λ_ij = |L_ij|/(R_ij + R_i,j+1)`, citing Strakhov & Lapina
+  1983 and 1986), and Bulychev et al. 2010 (p. 59: Strakhov's segment potential
+  `ln[(R₁+R₂+L)/(R₁+R₂−L)]`). Strakhov & Lapina's earlier primary paper, held (*Doklady AN SSSR* 262(5),
+  1095–1099, 1982, eq. 12), still uses the ratio of `R + ℓ` terms, so the edge-length form came after
+  1982.
+
   Pohánka's own algorithm stays vertex class, because his logarithm for `b·ĥ` is the vertex one
   (p. 163). In each form the linear medium is exactly one order worse than the uniform one
   (Conclusion, p. 164). So Ren et al.'s κ ≈ 4.3 and 5.3 mark their formulas as vertex class (their
@@ -200,12 +219,74 @@ moment correction. Measure that against Ren et al. before writing a cubic kernel
    values needed. Central differences of `U` on a grid of step `h` must match the analytic field and
    tensor to `O(h²)`. `T_xy` and `T_yx` follow different numerical paths and must agree. The trace
    must be zero outside and `−4πGρ(P)` inside, varying linearly along a traverse (Fig. 3). His Tables
-   2–3 give 10-digit values, but only for Holstein et al. 1999's polyhedron, which is not held
-   (`papers-to-fetch.md`).
+   2–3 give 10-digit values for Holstein et al. 1999's polyhedron, now held and defined exactly in
+   §1.4: they are a 10-digit linear-density oracle (fifth batch).
 7. **The García-Abdeslem 2005 benchmark without the 2005 paper.** Zhang & Jiang 2017 §3.1 print its
    prism and density law (Eq. 54, g/cm³ with `z` in metres, positive down). D'Urso & Trotta print the
    same law in kg/m³ with `z` in km (Eq. 162) and 15-digit `g_z` values (Table 1). Converting one law
    into the other is the fixture's first check.
+
+### 1.4 Holstein's test polyhedron, exactly (for TASK-S6-07's fixture)
+
+Added 1 Dec 2026 from the fifth batch. Holstein, Schürholz, Starr & Chakraborty 1999 (*Geophysics*
+64(5), 1438–1446, [10.1190/1.1444648](https://doi.org/10.1190/1.1444648)) define the target in their
+Appendix A (p. 1446, read from the page image as well as the text layer). Holstein 2003 (App. C,
+p. 167) reuses it with a linear density. Together they give a body with printed values for a uniform
+and a linear density.
+
+**Vertices** (`x, y, z`, `z` up, arbitrary length units; Holstein 1999 App. A):
+
+| # | x | y | z | | # | x | y | z |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 10 | 10 | −12 | | 6 | 30 | 30 | −12 |
+| 2 | 10 | −10 | −12 | | 7 | 20 | 20 | −22 |
+| 3 | −10 | −10 | −12 | | 8 | 20 | −30 | −22 |
+| 4 | −10 | 10 | −12 | | 9 | −20 | −30 | −22 |
+| 5 | −20 | 30 | −12 | | 10 | −20 | 20 | −22 |
+
+**Facets**, vertex numbers "in righthanded order around the outward normal" (App. A): 1 (1, 6, 5, 4,
+3, 2); 2 (1, 2, 8, 7); 3 (2, 3, 9, 8); 4 (3, 4, 10, 9); 5 (4, 5, 10); 6 (5, 6, 7, 10); 7 (1, 7, 6);
+8 (7, 8, 9, 10). Ten vertices, 16 edges, 8 facets. The hexagonal top facet is non-convex (vertex 1 is
+reflex), and facet 7 lies in the vertical plane `x = y`.
+
+**Scale and density.** `α = 24`, "the typical linear target dimension derived from the approximate
+cube root of the target volume" (Holstein 1999 App. A). Holstein 2003 states lengths in units of `α`
+and gives, as rationals "so as to be precision independent" (eqs C-1 to C-5):
+- volume `V/α³ = 44000/3/24³` (= 1375/1296), centroid `R̄/α = [40, 250, −1541]/88/24`;
+- density `ρ/ρ̄ = A + (αB)·(R/α)` with `A = −80/645` and `αB = (24 × 4/645)·[1, 2, −10]`, so the density
+  doubles from `R₁/α = [0, 0, −12/24]` to `R₂/α = [0, 0, −22/24]` and equals the mean `ρ̄` at the
+  centroid; `Gρ̄ = 1`;
+- Tables 2–3 print `V̂ = V/α²` on a 3 × 3 × 3 grid of step 0.001 (in units of `α`) about the origin
+  (exterior) and about the centroid (interior), to 10 figures, with the analytic gradient and tensor at
+  the centre point.
+
+Holstein 1999 Table 2 is for **uniform** density: `g_z` normalised to its value at the origin, at
+`(±d, ±d, 0)` with `d = α/(γ√2)` and `γ = (100ε)^{1/ν}`, `ε = 2⁻²³`, for ν = 2.0 to 8.2, to 6 figures.
+Its Table 3 adds single-precision results of three algorithms at five distances.
+
+**Checked** ([`h99_target.py`](s6-density-and-skinning/h99_target.py), standard library, output
+[`h99_target.out.txt`](s6-density-and-skinning/h99_target.out.txt), 3 s). Independently of any closed
+form: exact rational volume and centroid equal (C-2) and (C-3); every facet is planar and every directed
+edge is used once each way. Surface quadrature (Gauss–Legendre on Duffy-mapped triangles, from
+`V₀ = ½Σ h_f ∫1/r dS` and `∫(R′−P)/r dV = Σ n_f ∫ r dS`) reproduces:
+- all 54 potentials of Holstein 2003 Tables 2–3 to within 4.7×10⁻¹¹, inside the printed 10 figures
+  (half a unit in the last place is 5×10⁻¹¹), at two quadrature refinements;
+- Holstein 1999 Table 2 (four of its 23 rows, all four tracks) to within 3.5×10⁻⁶ relative, inside its
+  6 printed figures.
+
+So the definition above, the orientation convention and the density law are read correctly. Pass
+criteria written before the run: the volume and centroid equal as rationals; every potential within
+half a unit of its last printed digit.
+
+**For the fixture (TASK-S6-07).** Build the body from this table with `α = 24`. Compare the linear
+kernel's `V` at the 54 grid points and its field and tensor at the two centres against Holstein 2003
+Tables 2–3. Holstein's own "exact (∂)" derivatives are his closed form in double precision; the
+potentials are what this check confirms. The control arm: perturb one vertex by 10⁻⁶ α, or flip the
+sign of `B`, and the comparison must fail. Holstein 1999 Table 2 is a uniform-kernel check on the same
+body at up to `d/α ≈ 205` (ν = 2.0), where the anomaly is 3.4×10⁻⁸ of its value at the origin. That
+makes it a far-field test of the line-class kernel too. Text-layer caveat: Holstein 2003's Table 2
+prints `V0−+` in its last block where the grid needs `V+−+`; the script places it by position, and the
+value agrees there.
 
 ## 2. Quadrature for general density functions, with error bounds
 
@@ -727,8 +808,15 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
 - Does a density function ride with the material through skinning? This note assumes yes, as a rest
   density `ρ₀(X)` per element, so §4 makes it exact.
 - ~~García-Abdeslem 2005 and Holstein 2003: fetch them.~~ Holstein 2003 read (fourth batch).
-  García-Abdeslem 2005 is now optional (§1.3 item 7). Holstein et al. 1999 would make Holstein 2003's
-  tables a 10-digit linear-density oracle.
+  García-Abdeslem 2005 is now optional (§1.3 item 7). ~~Holstein et al. 1999 would make Holstein
+  2003's tables a 10-digit linear-density oracle.~~ Done (fifth batch, §1.4).
+- Pyatakov & Isaev 2013 (*Geofizicheskiy Zhurnal* 35(2), 78–97, Table 2, p. 82) print 9-figure `g_z`
+  of a linear-density triangular prism out to 250 body diameters, from a Strakhov-style closed form
+  checked against Romberg quadrature. It would be a second linear-density oracle, with a far track. My
+  reading of their set-up (density `2 + x₃/18000` g/cm³ from the values at vertices A and C′, profile
+  `x₁ = 4000 + L`, `x₂ = 300`, `x₃ = 0`) matches the far values to 10⁻⁶ but not the near ones (22 % at
+  `L = 0`). So the density law or the profile origin is read wrongly. Their test body comes from
+  Isaev & Pyatakov 1990, which is not held. Settle it only if a second oracle is wanted.
 - Does expanding the density about the centroid, rather than the observation point, remove the
   linear kernel's extra order (§1.2)? Settle it with a measurement before relying on it.
 
@@ -743,6 +831,8 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
 | Martins, C. M., Barbosa, V. C. F. & Silva, J. B. C. 2010, *Simultaneous 3D depth-to-basement and density-contrast estimates using gravity data and depth control at few points*, Geophysics 75, I21–I28 | methodology | [10.1190/1.3380225](https://doi.org/10.1190/1.3380225) |
 | Ren, Z. et al. 2018, *Gravity gradient tensor of arbitrary 3D polyhedral bodies with up to third-order polynomial horizontal and vertical mass contrasts*, Surv. Geophys. 39, 901–935 | introduction, validation, §3.4 | [10.1007/s10712-018-9467-1](https://doi.org/10.1007/s10712-018-9467-1) |
 | Holstein, H. 2003, *Gravimagnetic anomaly formulas for polyhedra of spatially linear media*, Geophysics 68(1), 157–167 (online 10 Sep 2002; the fourth batch's file was named `holstein2002.pdf`) | whole (fourth batch) | [10.1190/1.1543203](https://doi.org/10.1190/1.1543203) |
+| Holstein, H., Schürholz, P., Starr, A. J. & Chakraborty, M. 1999, *Comparison of gravimetric formulas for uniform polyhedra*, Geophysics 64(5), 1438–1446 | whole (fifth batch; App. A and Table 2 also from page images) | [10.1190/1.1444648](https://doi.org/10.1190/1.1444648) |
+| Pyatakov, Yu. V. & Isaev, V. I. 2013, *Ispol'zovanie metodov teorii potentsiala pri reshenii pryamykh zadach geofiziki dlya trekhmernykh slozhnopostroennykh sred* (Potential-theory methods for forward problems in complex 3-D media), Geofizicheskiy Zhurnal 35(2), 78–97, in Russian | pp. 78–83 (fifth batch) | none |
 | Zhang, J. & Jiang, L. 2017, *Analytical expressions for the gravitational vector field of a 3-D rectangular prism with density varying as an arbitrary-order polynomial function*, Geophys. J. Int. 210(2), 1176–1190 | whole (fourth batch) | [10.1093/gji/ggx230](https://doi.org/10.1093/gji/ggx230) |
 | Perlin, K. 2002, *Improving noise*, ACM Trans. Graph. 21(3), 681–682 | whole | [10.1145/566654.566636](https://doi.org/10.1145/566654.566636) |
 | NIST DLMF §3.5(v), Gauss quadrature, Eq. 3.5.19–3.5.21 | the section | https://dlmf.nist.gov/3.5#v |
@@ -750,4 +840,5 @@ LBS-against-DQS volume numbers recorded as a measurement, not a pass criterion.
 
 Scripts: [`density_bench.py`](s6-density-and-skinning/density_bench.py) (B1–B6, standard library,
 output `density_bench.out.txt`) and [`k1_skin_volume.py`](s6-density-and-skinning/k1_skin_volume.py)
-(K1, needs NumPy, output `k1.out`).
+(K1, needs NumPy, output `k1.out`), and [`h99_target.py`](s6-density-and-skinning/h99_target.py)
+(§1.4, standard library, output `h99_target.out.txt`).

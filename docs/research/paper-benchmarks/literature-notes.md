@@ -355,6 +355,84 @@ whole in the fourth batch (supplied as `holstein2002.pdf`).
   the uniform one. It also gives full citations for the Strakhov papers: Strakhov, Lapina & Yefimov
   1986a, *Izvestiya, Earth Sciences* 22, 471–482, and 1986b, 22, 566–575 (now in `papers-to-fetch.md`).
 
+### Holstein et al. 1999 [FULL, pp. 1442–1443 and 1446 also as page images] (batch 5, 1 Dec 2026)
+Holstein, H., Schürholz, P., Starr, A. J., Chakraborty, M. "Comparison of gravimetric formulas for
+uniform polyhedra." *Geophysics* 64(5), 1438–1446, 1999. doi:10.1190/1.1444648 (verified).
+- **Classes and a bound.** Algorithms are vertex, line or surface type (p. 1438). Eq. (71), p. 1443:
+  a p-percent rounding error is reached at γ ≥ (ε·100/p)^{1/ν*}, with ν* = 4, 3, 2 for vertex, line and
+  surface. Fig. 2 (single precision) confirms all tested algorithms sit close to their bound. Table 3
+  shows absolute errors growing as γ^κ ε with κ = −1, 0, 1 (p. 1445). "Pohan" is vertex class and
+  "Strak" line class, measured (p. 1445).
+- **Strakhov et al. 1986a, b, as Holstein restates them** (eqs 46–49, p. 1442): per edge,
+  Λ = |L|/(r₂+r₁), Σ = ½(r₁+r₂−|L|Λ), λ = hΛ/(|v|+Σ), and c = 2h artanh Λ − 2|v| arctan λ. So
+  **the arctangent argument's numerator is h·L/(r₁+r₂): in-plane edge distance times edge length**,
+  which is twice the area of the edge's triangle from the sub-observation point. Holstein: "Strakhov et
+  al. (1986a,b) have achieved line-method accuracy in equation (49)."
+- **Strakhov et al. on rounding**, p. 1442: "Strakhov et al. predict and demonstrate superior numerical
+  accuracy over a formula of the vertex type at large dimensionless target distances, thereby
+  anticipating our concerns in Holstein and Ketteridge (1996) on numerical accuracy. However, their
+  formula is not optimal for nearby edges, where Λ near unity makes the arctanh function ill
+  conditioned." Their three suggestions (p. 1442): sum the arctangents before multiplying by v;
+  compact them to one per facet, Σ arctan λ_ij = arg Π(1 + iλ_ij) (eq. 57); compact in extended
+  precision "to reduce cancellation errors". Holstein: the third "will not improve line-method
+  accuracy", and Fig. 2 shows no gain (p. 1445).
+- **The analytical surface method** (eqs 59–70, p. 1443) is the h·L = 2A identity used against
+  cancellation: "hL is an O(αδ) polar area segment. As stated in Holstein and Ketteridge (1996),
+  analytical summation of this term over facet edges collapses to 2A". They difference eqs (49) and
+  (62) and "compensate by adding back the O(αγ) term 2A/(r_c+|v|)". This is three years before
+  Holstein 2002's App. B, which restates it.
+- **App. A** (p. 1446) defines the 10-vertex, 8-facet test target used here and in Holstein 2003. Its
+  exact definition, with a quadrature check against both papers' tables, is in
+  [`../s6-density-and-skinning.md`](../s6-density-and-skinning.md) §1.4.
+- **Relation:** this moves two of §(d)'s attributions earlier (corrected there). The per-edge h·L
+  numerator inside a half-angle arctangent, and a far-field accuracy argument for it, are Strakhov et
+  al. 1986, known through Holstein 1999. Its anti-cancellation use summed to 2A is Holstein et al.
+  1999's surface method.
+
+### Strakhov & Lapina 1982 [FULL, page images] and the Russian secondary sources (batch 5, 1 Dec 2026)
+Strakhov, V. N., Lapina, M. I. "Resheniya pryamykh zadach gravimetrii i magnitometrii dlya
+proizvol'nykh odnorodnykh mnogogrannikov" (Solutions of the forward problems of gravimetry and
+magnetometry for arbitrary homogeneous polyhedra). *Doklady Akademii Nauk SSSR* 262(5), 1095–1099,
+1982 (Math-Net.Ru `dan45074`; no DOI). In Russian; the formulas were read from page images, because
+the text layer garbles them.
+- Potential and derivatives to third order as sums of face potentials u_q, each in face coordinates
+  with complex variables (eqs 5–11). Valid inside and outside the body (p. 1098).
+- **Eq. (13): the face's solid angle is ω_q = arg W_q, with W_q = Π_ν (a_ν + i b_ν)**, one argument of
+  a product per face. So the arctangent compaction is already in 1982, not first in 1986. The
+  per-vertex b_ν = h[ℓ_ν(K_{ν+1}+h²) − ℓ_{ν+1}(K_ν+h²)] (my transcription; h = Im v_{ν,ν} the in-plane
+  edge distance, ℓ = Re v the along-edge coordinates, K_ν = (ζ−z)² + |ζ−z|R_ν) is not written as
+  h × edge length.
+- **Eq. (12): the logarithm's argument is a ratio, (R_{ν+1}+ℓ_{ν+1})/(R_ν+ℓ_ν), switched to the
+  conjugate ratio (R_ν−ℓ_ν)/(R_{ν+1}−ℓ_{ν+1}) when ℓ_{ν+1} < 0.** The stated reason is removable
+  singularities (p. 1098, remark 3), not rounding. The edge-length artanh form is not in this paper.
+- No rounding or far-field remark anywhere. Its virtues are stated as compactness, validity inside
+  and outside, and speed (a 48-face polyhedron on a BESM-6, p. 1099).
+
+**Secondary descriptions of the later Strakhov forms.** The 1986 originals are unobtainable: the
+owner searched for them at length, and they are not needed.
+- **Holstein et al. 1999** (above), eqs 46–49 and p. 1442: the 1986 forms and Strakhov et al.'s
+  rounding claim.
+- **Werner 2017**, App. C, eqs (44)–(45): L = 2 artanh[e/(r₁+r₂)], "advocated by Strakhov et al.
+  (1986a, p. 478)". §13.3: the gore half-angle form with numerator h_ef(s₂−s₁), from Strakhov et al.
+  1986a eq. 40 and Strakhov & Lapina 1990 eq. 36.
+- **Pyatakov & Isaev 2013** (*Geofizicheskiy Zhurnal* 35(2), 78–97, eq. 4, p. 81): the uniform
+  potential "by [Strakhov & Lapina 1983; 1986]" as v_i = 2Σ_j t_ij arth Λ_ij + |d_i| Σ_j atan[…],
+  Λ_ij = |L_ij|/(R_ij + R_i,j+1).
+- **Bulychev, Lygin & Melikhov 2010** (MSU lecture notes, lecture 5, p. 59): a uniform segment's
+  potential "proposed by V. N. Strakhov", G δ ln[(R₁+R₂+L)/(R₁+R₂−L)]. It is derived to be
+  coordinate-free and finite everywhere off the segment, because the naive ratio is 0/0 on the line's
+  extension. Rounding is not mentioned.
+- **Pyatakov & Isaev 2012** (*Izvestiya Tomskogo Politekhnicheskogo Universiteta* 320(1), 105–110,
+  p. 108): Strakhov (1985, *Geofiz. Zh.* 7(5), 3–9, not held) set accuracy, speed and stability as
+  the requirements for forward algorithms, and accuracy means analysing rounding error.
+- **Which "1990"?** Werner 2017 cites "Strakhov & Lapina (1990) … Geophys J 8(6):740–756". The
+  Russian sources cite Strakhov & Lapina, "Pryamye zadachi gravimetrii i magnitometrii dlya
+  odnorodnykh mnogogrannikov", *Geofizicheskiy Zhurnal* 1986, 8(6), 20–31 (Pyatakov & Isaev 2012
+  ref. 21; 2013). The same volume and issue suggest that Werner's 1990 item is the English translation
+  (*Geophysical Journal*, the translation journal) of that 1986 paper, not a later work. Inferred, not
+  verified. Two more Strakhov–Lapina items, neither held: *Izv. AN SSSR, Fizika Zemli* 1982, no. 4,
+  45–67 (Bulychev et al.'s references, pp. 47 and 70) and a 1983 chapter, Naukova Dumka, Kiev, 3–87.
+
 ### D'Urso 2013 [FULL, batch 2] and 2014 [PART: abstract, §6]
 D'Urso, M. G. "On the evaluation of the gravity effects of polyhedral bodies and a consistent
 treatment of related singularities." *Journal of Geodesy* 87(3), 239–252. Crossref: online
@@ -632,9 +710,12 @@ visible area (pp. 9–10). Zeroth moment only. The 2-D order-0 analogue of exact
 
 ### Duff 1989 [FULL, 2024 retyped copy] (batch 2)
 Duff, T. "Polygon scan conversion by exact convolution." October 1989; the copy read is a retyped
-version with a note of August 2024, paginated 1–15, which **does not print the venue**. The citation
+version with a note of August 2024, paginated 1–15, which **does not print the venue**. ~~The citation
 *Raster Imaging and Digital Typography*, CUP, 1989, pp. 154–168 (from a patent) remains unchecked;
-there is no DOI. §3 (pp. 4–6): a piecewise-polynomial kernel integrated exactly over the polygon
+there is no DOI.~~ **Checked 1 Dec 2026 (batch 5) against the printed book**: J. André & R. D. Hersch
+(eds), *Raster Imaging and Digital Typography: Proceedings of the International Conference, EPFL,
+October 1989*, Cambridge University Press, 1989, ISBN 0 521 37490 1. Duff's chapter is pp. 154–168
+(contents, p. vi, read as a page image; the chapter opens on book p. 154, the next one on p. 169). There is no DOI. §3 (pp. 4–6): a piecewise-polynomial kernel integrated exactly over the polygon
 clipped to each kernel piece by signed trapezoids under the edges (eqs 4–6): "Since h_ij is a
 polynomial, so are the definite integrals above." §6: linear shading exact too. The 2-D analogue of
 the draft's piece moments.
@@ -739,6 +820,16 @@ the reissue.
   author={Holstein, Horst},
   title={Gravimagnetic similarity in anomaly formulas for uniform polyhedra},
   journal={Geophysics}, volume={67}, number={4}, pages={1126--1133}, year={2002}, doi={10.1190/1.1500373}}
+@article{holstein1999,
+  author={Holstein, Horst and Sch{\"u}rholz, Peter and Starr, Andrew J. and Chakraborty, Mausumi},
+  title={Comparison of gravimetric formulas for uniform polyhedra},
+  journal={Geophysics}, volume={64}, number={5}, pages={1438--1446}, year={1999}, doi={10.1190/1.1444648}}
+@incollection{duff1989,
+  author={Duff, Tom},
+  title={Polygon scan conversion by exact convolution},
+  booktitle={Raster Imaging and Digital Typography: Proceedings of the International Conference, Lausanne, October 1989},
+  editor={Andr{'e}, Jacques and Hersch, Roger D.},
+  publisher={Cambridge University Press}, pages={154--168}, year={1989}, isbn={0-521-37490-1}}
 @article{durso2013,
   author={D'Urso, M. G.},
   title={On the evaluation of the gravity effects of polyhedral bodies and a consistent treatment of related singularities},
@@ -825,7 +916,7 @@ the reissue.
   pages={6--11}, year={1978}, doi={10.1145/800248.807360}}
 ```
 
-Without a DOI, as flagged above: Duff 1989 (Raster Imaging and Digital Typography, CUP, pp. 154–168)
+Without a DOI: Duff 1989 (Raster Imaging and Digital Typography, CUP, pp. 154–168, checked against the book in batch 5; entry above)
 and Hockney & Eastwood (edition to choose; the CRC reissue is doi:10.1201/9780367806934).
 
 Mismatches and flags:
@@ -837,17 +928,15 @@ Mismatches and flags:
 
 ## (c) papers-to-fetch
 
-Updated 28 Nov 2026 (fourth batch: Holstein 2003 now read, above). Everything this list asked for in
-the first pass has now been supplied and read (see each entry's status), except:
-- Strakhov et al. 1986 and Strakhov & Lapina 1990 (cited by Werner 2017 §13.3 for a gore half-angle
-  form with an h·length numerator); no DOIs found, Russian-language journals. Holstein 2003's
-  references give the 1986 pair in full: Strakhov, Lapina & Yefimov, *Izvestiya, Earth Sciences* 22,
-  471–482 (1986a) and 566–575 (1986b).
-- Holstein, Schürholz, Starr & Chakraborty 1999, "Comparison of gravimetric formulas for uniform
-  polyhedra", *Geophysics* 64(5), 1438–1446, doi:10.1190/1.1444648 (Crossref-checked): it holds the
-  target polyhedron of Holstein 2003's Tables 2–3 and a comparison of uniform formulas (optional).
-- Duff 1989's printed venue and pages (the copy read is a 2024 retyping without them).
-These are carried in the repository's `papers-to-fetch.md`.
+Updated 1 Dec 2026 (fifth batch). Everything this list asked for is now held and read, or closed:
+- Holstein, Schürholz, Starr & Chakraborty 1999, doi:10.1190/1.1444648: held and read (above).
+- Duff 1989's printed venue and pages: checked against the printed book (Duff entry above).
+- Strakhov, Lapina & Yefimov 1986a, b and Strakhov & Lapina 1990: **unobtainable; the owner searched
+  for them at length; not needed.** Their forms are credited through Holstein et al. 1999 (eqs 46–49,
+  57), Holstein 2003 (eq. 22, App. D), Werner 2017 (§13.3, App. C) and the Russian secondary sources
+  (Strakhov & Lapina 1982 entry above). The 1990 item is probably the English translation of
+  *Geofiz. Zh.* 8(6), 1986 (inferred).
+`papers-to-fetch.md` in the repository root carries what is still missing for other notes.
 
 ## (d) What is new and what is already in the literature
 
@@ -857,6 +946,11 @@ These are carried in the repository's `papers-to-fetch.md`.
   converges with distance. Fukushima 2020 measures cubic growth outside the Brillouin sphere for the
   prism (§3.2, Fig. 2). The draft's contribution is narrower: a specific stabilisation of the
   Werner–Scheeres solid-angle form. It should be framed as that and should cite both.
+  **Added 1 Dec 2026 (batch 5):** earlier still, Strakhov et al. 1986a, b "predict and demonstrate
+  superior numerical accuracy over a formula of the vertex type at large dimensionless target
+  distances" (Holstein et al. 1999, p. 1442; the 1986 papers are unobtainable, so this rests on
+  Holstein's account). Holstein et al. 1999 give the class bound γ ≥ (ε·100/p)^{1/ν*}, ν* = 4, 3, 2
+  (eq. 71, p. 1443), and measure it (Fig. 2, Table 3). Cite Holstein et al. 1999 beside H&K 1996.
 - **The h_f·2A_f numerator: the identity is published; its use against rounding in the
   van Oosterom–Strackee form is not, in anything read.** (27 Nov 2026, after reading all the
   polyhedral sources.)
@@ -879,6 +973,15 @@ These are carried in the repository's `papers-to-fetch.md`.
     to 2A_i, which his far-field surface method uses so that "analytical cancellation" happens before
     evaluation (eqs 42–43, p. 1131). His h_ij is the in-plane edge distance and the identity is per
     edge, inside his own surface method, not h_f·2A_f inside the van Oosterom–Strackee atan2.
+    **Corrected 1 Dec 2026 (batch 5): the surface method and this use are Holstein et al. 1999's**
+    (eqs 59–70, p. 1443: "hL is an O(αδ) polar area segment … analytical summation of this term over
+    facet edges collapses to 2A", with 2A/(r_c+|v|) added back after differencing). Holstein 2002
+    restates it. And the per-edge numerator h·L inside a half-angle arctangent is Strakhov et al.
+    1986a, b's λ = hΛ/(|v|+Σ), Λ = |L|/(r₁+r₂) (as restated by Holstein et al. 1999, eqs 46–48,
+    p. 1442; Werner 2017 §13.3 for the gore form). So the closest prior art is now Strakhov et al.
+    1986 for the per-edge h·L numerator, with a far-field accuracy argument, and Holstein et al. 1999
+    for summing it to 2A against cancellation. Still not found: h_f·2A_f as the numerator of the
+    van Oosterom–Strackee face atan2.
   - Okabe 1979 (eqs 33–35), Petrović 1996, Tsoulis & Petrović 2001, Tsoulis 2012, D'Urso 2013 and
     2014, Conway 2015, Ren et al. 2018 and Li & Chouteau 1998 have nothing like it; Ren (§3.4,
     Table 4) and Li & Chouteau (§5, Table I) do measure vertex-class far-field breakdown.
@@ -892,6 +995,14 @@ These are carried in the repository's `papers-to-fetch.md`.
   is the draft's L_e = 2·artanh(ℓ/(a+b)), and p. 361 warns that ½ln((1+t)/(1−t)) "is subject to large
   rounding error when t ≈ γ ≪ 1". The draft's log1p(2ℓ/(a+b−ℓ)) is that accurate artanh; cite H&K for
   it, not only for the near-edge form. W&S eq. (7) and Werner 1994 eq. (3.3) use the ratio form.
+  **Added 1 Dec 2026 (batch 5):** the edge-length form 2 artanh[L/(r₁+r₂)] itself is Strakhov et al.
+  1986a, b's (Holstein et al. 1999 eqs 46, 49, 55; Werner 2017 App. C, eq. 45, "advocated by Strakhov
+  et al. (1986a, p. 478)"; Pyatakov & Isaev 2013 eq. 4; Bulychev et al. 2010 p. 59, as a segment
+  potential). Strakhov & Lapina 1982 (eq. 12, read) still used the ratio with a conjugate switch, so
+  the form dates from 1983–86. Cite it as "Strakhov et al. (1986a), as given by Holstein et al.
+  (1999)", and H&K 1996 for the rounding argument. Holstein et al. (p. 1442) also warn that the artanh
+  is ill-conditioned "for nearby edges, where Λ near unity"; the draft's near-edge conjugate form
+  (H&K p. 362) is the answer to that.
 - **The near-edge conjugate form is known.** H&K p. 362 ("Replacing differences of the form r − |ℓ|
   by r₀²/(r + |ℓ|)", eqs 27–28) and Okabe eq. (45) (the conjugate log for the gradient tensor, to
   avoid a singularity). Fukushima 2020 eq. (24) uses the same move for the prism.
