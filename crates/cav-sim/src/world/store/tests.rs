@@ -244,3 +244,29 @@ fn slow_every_input_of_a_read_is_in_its_keys() {
     let _ = read(&store, &spec, 0.0);
     assert!(store.tower_hits(held[0]).unwrap_or(0) > before, "the unchanged world is taken");
 }
+
+/// `spec`'s world read through a fresh store on 1, 2 and 8 threads ([`crate::pool::on_threads`]):
+/// the same bits and cuts each time (E4, TASK-S25-08).
+fn same_on_any_thread_count(spec: &SceneSpec) {
+    let on = |threads| {
+        crate::pool::on_threads(threads, || bits(&read(&WorldStore::new(MAX_WORLD_STORE_BYTES), spec, 0.0)))
+    };
+    let one = on(1);
+    assert!(!one.0.is_empty());
+    for threads in [2, 8] {
+        assert!(on(threads) == one, "{}: the read on {threads} threads differs from one", spec.name);
+    }
+}
+
+#[test]
+fn the_read_is_the_same_on_any_thread_count() {
+    same_on_any_thread_count(&terrain(1e-4));
+}
+
+/// E4 on `town` itself (a few minutes in the test profile).
+#[test]
+fn slow_the_read_is_the_same_on_any_thread_count_on_town() {
+    let mut town = crate::dev::town();
+    town.world.as_mut().unwrap().read.tolerance = 1e-2;
+    same_on_any_thread_count(&town);
+}

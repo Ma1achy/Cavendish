@@ -95,13 +95,27 @@ before -21 (§7.7 had 0.43× and 0.48×); -21 adds about 1 %. -22 found it (§7.
 from a buried face ran on every fragment of every brick buried behind a nearer surface (the bricks'
 GPU pass 1.04 → 2.37 ms p50); bounded to 16 cells, the pass is 1.0 ms and the lines stay at 0.
 E7 frame p99 0.48× and CPU p99 0.40× (met; the runs not quiet, 19–24 %), CPU p50 0.75× (missed:
-the same S25-11 build that measured 1.04 ms in §7.7 measures 1.5–2.0 today).
+the same S25-11 build that measured 1.04 ms in §7.7 measures 1.5–2.0 today). -08 one pool of
+threads (`cav_sim::pool`, on `rayon`: the workspace forbids the `unsafe` a hand-written scoped
+pool needs; natively only) and the towers read side by side: E4 the same bits on 1, 2 and 8
+threads (terrain and town), no thread made outside the pool (a source check); E4b 5.32× on 8
+threads (met; `main` 2.73×); E1b the fresh read of town 0.17× the baseline (met; was 0.72×).
 
-**Open, in the brief's order:** -08 the pool, -06/-07/-16
+**Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
+and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
+a leaf whose series converges at a relaxed threshold `ε_s` (`order_needed` with `ε_s` instead of
+`SERIES_EPSILON`) takes that lower order, its truncation bounded by `ε_s·|M|(1/a + 1/b)` across the
+two arm points; a leaf that does not keeps today's exact path (split, prism), so no new bound is
+needed there. `ε_s` from the slack left after the walk and the local expansion
+(`τ − ledger − local`, per interferometer), and the `series` term `ε_s × read(Σ |M|(1/a + 1/b))`
+through the flight added to the ledger. The risk to check first: W3 (ledger ≤ 1000× the error)
+on `town`, since this term is a bound much looser than the truncation it covers.
+**Open, in the brief's order:** -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
 -15 the record (demo, tiers, validation against `s5-the-world-octree`).
 
-**Decided, worth a second look.** G1's paths keep the sky out of the frame so that every background
+**Decided, worth a second look.** `rayon` added (TASK-S25-08) for the read's pool, natively only,
+used in `cav-sim/src/pool` alone; X3's "at most cores − 2 while a window draws" not built. G1's paths keep the sky out of the frame so that every background
 pixel inside is a hole (the detector's definition counted concave sky between buildings); skirts
 were not built (no crack found). E1b is recorded missed (0.72×), not moved: it may be reached by the
 towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by

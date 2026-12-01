@@ -622,12 +622,8 @@ fn summaries(
         found.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
     };
     let workers = threads.clamp(1, keys.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(work);
-        }
-        work();
-    });
+    // Each block runs the queue's loop; a block that starts late finds it empty.
+    crate::pool::run(workers, workers, &|_| work());
     if was_cancelled.load(Ordering::Relaxed) {
         return Ok(None);
     }

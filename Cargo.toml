@@ -30,6 +30,10 @@ egui-wgpu = { version = "=0.37.0", default-features = false }
 bytemuck = { version = "1.25", features = ["derive"] }
 png = "0.18"
 pollster = "1.0"
+# The read's one pool of threads (TASK-S25-08, `cav-sim::pool`): a persistent pool whose steps
+# borrow from the caller and nest without deadlock. Written by hand it needs `unsafe` (a borrowed
+# closure handed to long-lived threads), which this workspace forbids.
+rayon = "1.11"
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io", "base64"] }
 ron = "=0.12.3"
 schemars = "1.2"
