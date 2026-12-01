@@ -322,12 +322,8 @@ fn sample(points: &[f64], f: &(dyn Fn(f64) -> f64 + Sync)) -> Vec<f64> {
         }
     };
     let workers = crate::read::threads().clamp(1, points.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(work);
-        }
-        work();
-    });
+    // Each block runs the queue's loop; a block that starts late finds it empty.
+    crate::pool::run(workers, workers, &|_| work());
     out.into_iter().map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
 }
 

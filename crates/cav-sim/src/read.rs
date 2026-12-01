@@ -769,11 +769,16 @@ struct Found {
     unsettled: Option<(usize, f64)>,
 }
 
-/// How many threads a contribution is read on: `CAV_THREADS` if it is set to a number from 1 to
-/// 64, else one fewer than the machine's cores (the window keeps one), at least 1 and at most 8.
-/// The number changes how long a read takes and nothing else (`engine.thread_count`).
+/// How many threads a contribution is read on: what [`crate::pool::on_threads`] asked for on
+/// this thread, else `CAV_THREADS` if it is set to a number from 1 to 64, else one fewer than the
+/// machine's cores (the window keeps one), at least 1 and at most 8. The number changes how long
+/// a read takes and nothing else (`engine.thread_count`,
+/// `the_read_is_the_same_on_any_thread_count`).
 #[must_use]
 pub fn threads() -> usize {
+    if let Some(asked) = crate::pool::asked() {
+        return asked;
+    }
     let asked = std::env::var("CAV_THREADS").ok().and_then(|text| text.trim().parse::<usize>().ok());
     match asked {
         Some(count) if (1..=64).contains(&count) => count,
@@ -991,12 +996,8 @@ fn contribution_with(
             if workers == 1 {
                 work();
             } else {
-                std::thread::scope(|scope| {
-                    for _ in 1..workers {
-                        scope.spawn(work);
-                    }
-                    work();
-                });
+                // Each block runs the queue's loop; a block that starts late finds it empty.
+                crate::pool::run(workers, workers, &|_| work());
             }
             if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;

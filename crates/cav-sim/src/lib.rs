@@ -38,6 +38,7 @@ pub mod materials;
 pub mod mosaic;
 pub mod motion;
 pub mod paths;
+pub mod pool;
 pub mod presets;
 pub mod probe;
 pub mod read;

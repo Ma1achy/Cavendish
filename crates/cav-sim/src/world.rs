@@ -604,12 +604,8 @@ impl Source for WorldSource {
                     }
                 };
                 let workers = crate::read::threads().clamp(1, blocks.len());
-                std::thread::scope(|scope| {
-                    for _ in 1..workers {
-                        scope.spawn(work);
-                    }
-                    work();
-                });
+                // Each block runs the queue's loop; a block that starts late finds it empty.
+                crate::pool::run(workers, workers, &|_| work());
                 sums.into_iter().map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).sum()
             };
             leaves + self.far.at(tower, height, lower, upper)
@@ -677,12 +673,8 @@ pub fn open(
         found.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
     };
     let workers = crate::read::threads().clamp(1, keys.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(work);
-        }
-        work();
-    });
+    // Each block runs the queue's loop; a block that starts late finds it empty.
+    crate::pool::run(workers, workers, &|_| work());
     if was_cancelled.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
@@ -918,14 +910,19 @@ pub fn read_world_in(
     // The trees the walks made (chunks the store had dropped, or every opened chunk when it
     // keeps nothing) are offered to it for the next read.
     store.keep_trees(&keys, &world.grid, &trees);
-    let mut out = Vec::with_capacity(cuts.len());
-    for (at, ((aim, cut), (key, held))) in aims.iter().zip(cuts).zip(kept).enumerate() {
+    // The towers read side by side on the pool (TASK-S25-08), each read's own steps nested in
+    // it; the reads come back in tower order, the first error by tower, whatever the threads.
+    let cuts: Vec<Mutex<Option<walk::Cut>>> = cuts.into_iter().map(Mutex::new).collect();
+    let read_one = |at: usize| -> Result<Option<TowerRead>, String> {
         if cancelled() {
             return Ok(None);
         }
-        let Some(cut) = cut else {
-            out.push(held.map(|read| (*read).clone()).expect("a kept read where no cut was made"));
-            continue;
+        let (aim, (key, held)) = (&aims[at], &kept[at]);
+        let key = *key;
+        let Some(cut) = cuts[at].lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            return Ok(Some(
+                held.as_ref().map(|read| (**read).clone()).expect("a kept read where no cut was made"),
+            ));
         };
         let mut read = read_tower(
             &octree,
@@ -961,6 +958,12 @@ pub fn read_world_in(
             read.base_gradiometer = Some(differenced);
         }
         store.keep_tower(key, Arc::new(read.clone()));
+        Ok(Some(read))
+    };
+    let reads = crate::pool::map(crate::read::threads(), aims.len(), &read_one);
+    let mut out = Vec::with_capacity(reads.len());
+    for read in reads {
+        let Some(read) = read? else { return Ok(None) };
         out.push(read);
     }
     let view = lod_view::ReadView {
