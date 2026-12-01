@@ -541,3 +541,118 @@ fn pictures_of_the_fast_flights() {
         }
     }
 }
+
+/// TASK-S25-20's detector of a stand-in drawn over what is ready (z-fighting while moving): a
+/// flight at a page's rate where each frame is drawn twice, as it is and again with the stand-ins
+/// left out (`stand_ins_hidden`, nothing meshed between). Wherever the second picture shows the
+/// world, the first must be the same: a stand-in may fill a hole, never draw over the finer level
+/// that is there. Returns the pixels that differ there, the frames with any, and the pixels
+/// the stand-ins drew (where the second picture is the background).
+fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64) -> (usize, usize, usize) {
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(gpu, size);
+    let template = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        world.meshes_a_frame = Some(PAGE_MESHES);
+    }
+    let contents = [PaneContent::Scene];
+    let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view,
+            highlight: None,
+            time: 0.0,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world,
+            lod: None,
+        };
+        if complete {
+            renderer.draw_complete(gpu, &target, frame).unwrap();
+        } else {
+            renderer.draw(gpu, &target, frame).unwrap();
+        }
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let first = camera_at(&template, path, 0.0, 0.0);
+    let empty = draw(&first, None, true);
+    let sky = [empty[0], empty[1], empty[2]];
+    streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    draw(&first, streaming.frame(), true);
+    let (mut over, mut frames, mut filled) = (0, 0, 0);
+    let mut previous = first.clone();
+    for f in 1..=240 {
+        let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
+        let mut panned = previous.clone();
+        panned.target = view.target;
+        streaming.refresh(&bare, std::slice::from_ref(&panned), &contents);
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        previous = view.clone();
+        streaming.step(PAGE, f64::INFINITY);
+        let shown = draw(&view, streaming.frame(), false);
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.stand_ins_hidden = true;
+            world.meshes_a_frame = Some(0);
+        }
+        let without = draw(&view, streaming.frame(), false);
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.stand_ins_hidden = false;
+            world.meshes_a_frame = Some(PAGE_MESHES);
+        }
+        if let Ok(dir) = std::env::var("CAV_OVERLAP_OUT")
+            && std::env::var("CAV_OVERLAP_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120) == f
+        {
+            let tag = "overlap";
+            std::fs::write(format!("{dir}/{tag}-shown.png"), cav_render::encode_png(&shown, size).unwrap())
+                .unwrap();
+            std::fs::write(
+                format!("{dir}/{tag}-without.png"),
+                cav_render::encode_png(&without, size).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut here = 0;
+        for (a, b) in shown.chunks(4).zip(without.chunks(4)) {
+            if b[..3] == sky {
+                filled += usize::from(a[..3] != sky);
+            } else if a[..3] != b[..3] {
+                here += 1;
+            }
+        }
+        over += here;
+        frames += usize::from(here > 0);
+        if here > 0 && std::env::var("CAV_OVERLAP_OUT").is_ok() {
+            println!("overlap frame {f}: {here}");
+        }
+    }
+    (over, frames, filled)
+}
+
+#[test]
+#[ignore = "a measurement (TASK-S25-20, docs/slices/S25.md 7.12): open, its criterion not met"]
+fn gpu_no_stand_in_over_what_is_ready() {
+    // TASK-S25-20 (the owner's z-fighting while moving), the criterion written first: over town,
+    // diving and flying the circle high at 160 m/s at a page's rate, no pixel where a stand-in
+    // draws over the finer level that is there. Not met: the fix is open (§7.12).
+    let town = cav_sim::load("town").expect("town");
+    let mut found = Vec::new();
+    for (name, path) in [("dive", DIVE), ("high", HIGH)] {
+        let fixed = stand_in_overlap(&town, path, 160.0);
+        println!("stand-ins over the ready, {name}: {fixed:?} (pixels, frames, filled)");
+        found.push((name, fixed));
+    }
+    assert!(found.iter().all(|(_, f)| f.0 == 0), "stand-ins drawn over what is ready: {found:?}");
+}

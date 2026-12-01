@@ -406,6 +406,8 @@ struct Persistent {
     indirect: wgpu::Buffer,
     cull_uniform: wgpu::Buffer,
     instances: wgpu::Buffer,
+    /// Each brick slot's six neighbours' slots (`WorldGpu::around`), 16 bytes a slot.
+    around: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
 }
@@ -879,6 +881,12 @@ struct BrickInstance {
     info: [u32; 4],
 }
 
+/// A neighbour's slot in the `around` table with no brick resident there (TASK-S25-20: for each
+/// slot, the slots of the brick's six neighbours at its level, −x, +x, −y, +y, −z, +z, two to a
+/// word, so the shader can follow a ray from brick to brick).
+const NO_NEIGHBOUR: u32 = 0xFFFF;
+const _: () = assert!(MAX_BRICK_SLOTS < NO_NEIGHBOUR as usize, "a brick's slot fits in 16 bits");
+
 /// What the world shaders read each frame.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -1026,6 +1034,7 @@ impl WorldPipelines {
                 entry(4, storage),
                 entry(5, storage),
                 entry(6, storage),
+                entry(7, storage),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1084,17 +1093,15 @@ impl WorldPipelines {
         // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
         let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None);
         // Back faces: the march starts where the ray enters the box, or at the eye inside it.
-        let brick = pipeline(
-            "world bricks",
-            "vs_brick",
-            "fs_brick",
-            Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<BrickInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4],
-            }),
-            Some(wgpu::Face::Front),
-        );
+        let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
+        let instances = || wgpu::VertexBufferLayout {
+            array_stride: size_of::<BrickInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &attributes,
+        };
+        let brick =
+            pipeline("world bricks", "vs_brick", "fs_brick", Some(instances()), Some(wgpu::Face::Front));
+
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world cull"),
             source: wgpu::ShaderSource::Wgsl(include_str!("world_cull.wgsl").into()),
@@ -1162,6 +1169,8 @@ pub struct WorldGpu {
     pub mesh_ms: f64,
     vertices: usize,
     bricks: HashMap<(u8, ChunkKey), (u32, Arc<Brick>)>,
+    /// True when `bricks` has changed since the neighbours' table was last written.
+    around_stale: bool,
     free_bricks: Vec<u32>,
     store: Option<wgpu::Buffer>,
     /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
@@ -1232,6 +1241,13 @@ pub struct WorldGpu {
     /// before TASK-S25-19: the control of the climbing and diving flights. Never set it
     /// otherwise.
     pub band_dithered_without_finer: bool,
+    /// True to draw a face a neighbouring brick buries, as before TASK-S25-20: the control of
+    /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
+    /// otherwise.
+    pub buried_faces_drawn: bool,
+    /// True to leave the stand-ins out of the frame's drawn bricks: what the detector of
+    /// `gpu_no_stand_in_over_what_is_ready` compares a frame with. Never set it otherwise.
+    pub stand_ins_hidden: bool,
     /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -1307,6 +1323,7 @@ impl WorldGpu {
     /// Lets brick `key` go: its slot given back.
     fn drop_brick(&mut self, key: (u8, ChunkKey)) {
         if let Some((slot, _)) = self.bricks.remove(&key) {
+            self.around_stale = true;
             self.free_bricks.push(slot);
         }
         self.retired.remove(&key);
@@ -1443,6 +1460,8 @@ impl WorldGpu {
                 draw_offsets_off_by_one: self.draw_offsets_off_by_one,
                 dither_in_the_screen: self.dither_in_the_screen,
                 band_dithered_without_finer: self.band_dithered_without_finer,
+                buried_faces_drawn: self.buried_faces_drawn,
+                stand_ins_hidden: self.stand_ins_hidden,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -1481,6 +1500,7 @@ impl WorldGpu {
         let arena = &arena;
         if self.persistent.is_none() {
             self.persistent = Some(Persistent::new(device, pipelines, store, arena));
+            self.around_stale = true;
         }
         // What this camera's clipmap draws of what is resident, or what the LOD view's list names
         // (with, for an entry not resident and not on its way, its nearest resident ancestor).
@@ -1916,6 +1936,7 @@ impl WorldGpu {
                 bytemuck::cast_slice(&brick_words(brick)),
             );
             self.bricks.insert(**key, (slot, Arc::clone(brick)));
+            self.around_stale = true;
         }
         // The handover (TASK-S4-26): what this camera's clipmap draws but cannot yet (waiting in
         // the streaming's queue, resident but not yet meshed, or a brick in view not uploaded),
@@ -1977,6 +1998,7 @@ impl WorldGpu {
                 bytemuck::cast_slice(&brick_words(brick)),
             );
             self.bricks.insert(*item, (slot, Arc::clone(brick)));
+            self.around_stale = true;
         }
         for idle in self.retired.values_mut() {
             *idle = idle.saturating_add(1);
@@ -2052,8 +2074,13 @@ impl WorldGpu {
             ));
         }
         self.marched = chosen.iter().map(|&i| candidates[i].pixels).sum::<f64>() / pane;
-        let order: Vec<((u8, ChunkKey), u32)> = chosen.iter().map(|&i| held[i]).collect();
+        let mut order: Vec<((u8, ChunkKey), u32)> = chosen.iter().map(|&i| held[i]).collect();
+        if self.stand_ins_hidden {
+            let standing_set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
+            order.retain(|(key, _)| !standing_set.contains(key));
+        }
         self.drawn.extend(order.iter().map(|(key, _)| *key));
+
         // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
         // something of this camera's not yet ready (its finer partner in the band is missing).
         let whole_set: HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
@@ -2140,7 +2167,12 @@ impl WorldGpu {
             seams: [centre[0], centre[1], centre[2], mode],
             band: [band.0 as f32, band.1 as f32, frame.ring as f32, 0.0],
             rings,
-            draws: [draws.len() as u32, u32::from(self.dither_in_the_screen), 0, 0],
+            draws: [
+                draws.len() as u32,
+                u32::from(self.dither_in_the_screen),
+                u32::from(self.buried_faces_drawn),
+                0,
+            ],
         };
         let mut palette = [[0f32; 4]; 256];
         for (i, c) in frame.colours.iter().enumerate().take(256) {
@@ -2163,6 +2195,14 @@ impl WorldGpu {
         if !instances.is_empty() {
             queue.write_buffer(&p.instances, 0, bytemuck::cast_slice(&instances));
         }
+        if self.around_stale {
+            let mut table = vec![[NO_NEIGHBOUR | (NO_NEIGHBOUR << 16); 4]; MAX_BRICK_SLOTS];
+            for (key, (slot, _)) in &self.bricks {
+                table[*slot as usize] = self.around(*key);
+            }
+            queue.write_buffer(&p.around, 0, bytemuck::cast_slice(&table));
+            self.around_stale = false;
+        }
         Some(WorldDraw { chunks, quads: total_quads, bricks: instances.len() as u32 })
     }
 
@@ -2180,6 +2220,22 @@ impl WorldGpu {
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
         pass.dispatch_workgroups((draw.chunks.len() as u32).div_ceil(64), 1, 1);
+    }
+
+    /// The slots of `key`'s six neighbours at its level, packed for the `around` table.
+    fn around(&self, key: (u8, ChunkKey)) -> [u32; 4] {
+        let (level, k) = key;
+        let slot = |dx: i64, dy: i64, dz: i64| {
+            let n = ChunkKey::new(k.x + dx, k.y + dy, k.z + dz);
+            self.bricks.get(&(level, n)).map_or(NO_NEIGHBOUR, |(slot, _)| *slot)
+        };
+        let pair = |a: u32, b: u32| a | (b << 16);
+        [
+            pair(slot(-1, 0, 0), slot(1, 0, 0)),
+            pair(slot(0, -1, 0), slot(0, 1, 0)),
+            pair(slot(0, 0, -1), slot(0, 0, 1)),
+            0,
+        ]
     }
 
     /// Draws the frame's chunks and bricks into `pass`: the chunks as one draw of every drawn
@@ -2256,6 +2312,7 @@ impl Persistent {
         let indirect = buffer("world indirect", MAX_CHUNK_SLOTS * 20, U::STORAGE | U::INDIRECT | U::COPY_SRC);
         let cull_uniform = buffer("world cull", size_of::<CullUniform>(), U::UNIFORM);
         let instances = buffer("world bricks drawn", MAX_BRICK_SLOTS * size_of::<BrickInstance>(), U::VERTEX);
+        let around = buffer("world bricks' neighbours", MAX_BRICK_SLOTS * 16, U::STORAGE);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world"),
             layout: &pipelines.layout,
@@ -2267,6 +2324,7 @@ impl Persistent {
                 wgpu::BindGroupEntry { binding: 4, resource: arena.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: draws.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: indirect.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: around.as_entire_binding() },
             ],
         });
         let cull_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2279,7 +2337,18 @@ impl Persistent {
                 wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
             ],
         });
-        Self { uniform, palette, origins, draws, indirect, cull_uniform, instances, bind_group, cull_group }
+        Self {
+            uniform,
+            palette,
+            origins,
+            draws,
+            indirect,
+            cull_uniform,
+            instances,
+            around,
+            bind_group,
+            cull_group,
+        }
     }
 }
 
