@@ -47,16 +47,16 @@ Chouteau 1998, Werner & Scheeres 1997 (an ADS scan) and Martins et al. 2010, aga
 misleading name `10.1190@1.2122413-2.pdf`.
 
 ## S6: density as a function (`s6-density-and-skinning.md`)
-- [ ] Optional: García-Abdeslem 2005, "The gravitational attraction of a right rectangular prism with
+- [x] Closed, not needed (owner, 1 Dec 2026: cannot find it; do not request again): García-Abdeslem 2005, "The gravitational attraction of a right rectangular prism with
   density varying with depth following a cubic polynomial", *Geophysics* 70(6), J39–J42:
   https://doi.org/10.1190/1.2122413 (Crossref prefixes the title with "Short Note:"). Its prism and
   law are in Zhang & Jiang 2017 (Eq. 54) and its values in D'Urso & Trotta 2017 (Table 1). The file
   supplied under this DOI's name, twice now, is Martins et al. 2010.
-- [ ] Optional: Isaev, V. I. & Pyatakov, Yu. V. 1990 (in Russian; full reference not seen, cited by
+- [x] Closed, not needed (owner, 1 Dec 2026: no DOI; do not request again): Isaev, V. I. & Pyatakov, Yu. V. 1990 (in Russian; full reference not seen, cited by
   Pyatakov & Isaev 2013). It holds the test body of their Table 2, a linear-density prism with 9-figure
   values out to 250 diameters. It is wanted only if a second linear-density oracle is needed (note
   §8).
-- [ ] Optional: Starostenko, V. I. & Legostaeva, O. V. 1998, closed forms for the field of an
+- [x] Closed, not needed (owner, 1 Dec 2026: no DOI; do not request again): Starostenko, V. I. & Legostaeva, O. V. 1998, closed forms for the field of an
   arbitrarily truncated inhomogeneous vertical prism, *Fizika Zemli* 1998, no. 12, 31–44 (in Russian;
   cited by the Uspensky seminar's Starostenko, Legostaeva & Makarenko 2005 and by Pyatakov & Isaev
   2013). No DOI found. Another graded-prism closed form, for comparison only.
