@@ -22,9 +22,10 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 E9), -04 the octree updated on edit (E2 bit for bit; E2b missed at 0.92×: every tower's read is
 made again), -17 no gaps while moving (G1: zero holes over 36 scripted flights, before 1–2 million
 a flight; pictures `docs/slices/S25/gaps/`), -10 chunks made and meshed off the frame (E5b: frame
-p99 0.52× natively, 0.45× on one thread), -11 the world drawn from one buffer (E7, §7.7).
+p99 0.52× natively, 0.45× on one thread), -11 the world drawn from one buffer (E7: CPU up to submit
+p50 0.48×, p99 0.38×, frame p99 0.43×, the same pixels), -12 the LOD view switched within a frame (E6).
 
-**Open, in the brief's order:** -12 one cut, -05 the invariant series, -08 the pool, -06/-07/-16
+**Open, in the brief's order:** -05 the invariant series, -08 the pool, -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
 -15 the record (demo, tiers, validation against `s5-the-world-octree`).
 
