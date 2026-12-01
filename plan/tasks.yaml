@@ -1093,6 +1093,9 @@
 - id: TASK-S25-18
   milestone: S25
   title: "The S25 interim review's fixes (docs/slices/S25-review-interim.md): I1, a stand-in let go when its region is handed to a maker thread, with G1 flown off the frame and its control; I2, E2b asked of the owner; M1-M10"
+- id: TASK-S25-19
+  milestone: S25
+  title: "No gaps at speed and climbing (the owner's report of 1 Dec 2026): the hole detector at 1,000 and 3,000 m/s and on dives and climbs, natively and at a page's rate; a z-fighting detector on a still camera; the seams' dither held to the world, measured for flicker; pictures"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

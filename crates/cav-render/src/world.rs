@@ -1224,6 +1224,14 @@ pub struct WorldGpu {
     /// control of `gpu_the_world_draws_the_same_from_one_buffer` (the S25 interim review's M5).
     /// Never set it otherwise.
     pub draw_offsets_off_by_one: bool,
+    /// True to fix the seams' dither in the screen (S5's 4×4 pattern) rather than on the world's
+    /// cells: the control of `gpu_the_seams_dither_does_not_crawl` (TASK-S25-19). Never set it
+    /// otherwise.
+    pub dither_in_the_screen: bool,
+    /// True to dither a brick in the seams' band even where nothing finer is drawn under it, as
+    /// before TASK-S25-19: the control of the climbing and diving flights. Never set it
+    /// otherwise.
+    pub band_dithered_without_finer: bool,
     /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -1433,6 +1441,8 @@ impl WorldGpu {
                 background: self.background,
                 accept_stale_meshes: self.accept_stale_meshes,
                 draw_offsets_off_by_one: self.draw_offsets_off_by_one,
+                dither_in_the_screen: self.dither_in_the_screen,
+                band_dithered_without_finer: self.band_dithered_without_finer,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -2055,6 +2065,27 @@ impl WorldGpu {
                     set.insert((to, cav_sim::world::clipmap::ancestor(level, key, to)));
                 }
             }
+            // A brick under which nothing finer is drawn this frame is drawn whole too
+            // (TASK-S25-19): the seams' band dithers a coarse level over the finer one, and where
+            // the finer level draws nothing (the camera high above its box's ground, or diving)
+            // the dither's gaps were holes.
+            if !self.band_dithered_without_finer {
+                let mut under: HashSet<(u8, ChunkKey)> = HashSet::default();
+                for &(level, key) in chunks
+                    .iter()
+                    .map(|k| (0u8, *k))
+                    .chain(order.iter().map(|(k, _)| *k))
+                    .collect::<Vec<_>>()
+                    .iter()
+                {
+                    for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                        if !under.insert((to, cav_sim::world::clipmap::ancestor(level, key, to))) {
+                            break;
+                        }
+                    }
+                }
+                set.extend(order.iter().map(|(k, _)| *k).filter(|k| !under.contains(k)));
+            }
             set
         };
         let mut instances: Vec<BrickInstance> = Vec::new();
@@ -2064,7 +2095,16 @@ impl WorldGpu {
             let cell = b.size().x / f64::from(BRICK_SIDE);
             instances.push(BrickInstance {
                 origin: [lo.x as f32, lo.y as f32, lo.z as f32, cell as f32],
-                info: [*slot, u32::from(key.0), u32::from(whole_set.contains(key)), 0],
+                info: [
+                    *slot,
+                    u32::from(key.0),
+                    u32::from(whole_set.contains(key)),
+                    // The brick's own number for the seams' dither (stable as it moves slots).
+                    (key.1.x as u32).wrapping_mul(0x9E37_79B9)
+                        ^ (key.1.y as u32).wrapping_mul(0x85EB_CA6B)
+                        ^ (key.1.z as u32).wrapping_mul(0xC2B2_AE35)
+                        ^ u32::from(key.0).wrapping_mul(0x27D4_EB2F),
+                ],
             });
         }
         let eye = camera.eye.to_f32();
@@ -2100,7 +2140,7 @@ impl WorldGpu {
             seams: [centre[0], centre[1], centre[2], mode],
             band: [band.0 as f32, band.1 as f32, frame.ring as f32, 0.0],
             rings,
-            draws: [draws.len() as u32, 0, 0, 0],
+            draws: [draws.len() as u32, u32::from(self.dither_in_the_screen), 0, 0],
         };
         let mut palette = [[0f32; 4]; 256];
         for (i, c) in frame.colours.iter().enumerate().take(256) {

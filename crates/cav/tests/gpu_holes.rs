@@ -88,19 +88,40 @@ struct Path {
     pitch: f64,
     distance: f64,
     spin: f64,
+    /// When above `distance`: a climb and dive instead of a circle, the eye going up and down the
+    /// view's ray between `distance` and `climb` metres from a fixed target (straight up and down
+    /// for a pitch of 90°), turning `spin` degrees a second (TASK-S25-19).
+    climb: f64,
 }
 
 /// Low over the ground: the near field, chunk by chunk (the frame from about 8 m to 54 m ahead).
-const LOW: Path = Path { radius: 30.0, pitch: 30.0, distance: 24.0, spin: 0.0 };
+const LOW: Path = Path { radius: 30.0, pitch: 30.0, distance: 24.0, spin: 0.0, climb: 0.0 };
 /// Higher, over the near field's edge: the frame from about 21 m to 77 m ahead of the eye, 40 m
 /// up, across the change from level 0 to level 1 (town's ring is 16 chunks, 51 m).
-const HIGH: Path = Path { radius: 30.0, pitch: 45.0, distance: 56.0, spin: 0.0 };
+const HIGH: Path = Path { radius: 30.0, pitch: 45.0, distance: 56.0, spin: 0.0, climb: 0.0 };
 /// Low and turning a whole turn a second as it goes: what comes into view was never drawn by
 /// this renderer (the streaming's own stand-ins are all there is).
-const SPIN: Path = Path { radius: 12.0, pitch: 30.0, distance: 24.0, spin: 360.0 };
+const SPIN: Path = Path { radius: 12.0, pitch: 30.0, distance: 24.0, spin: 360.0, climb: 0.0 };
+
+/// Straight down and up between 15 m and 600 m over the array, as the owner flew with Space and
+/// Shift (TASK-S25-19).
+const DIVE: Path = Path { radius: 30.0, pitch: 89.0, distance: 15.0, spin: 0.0, climb: 600.0 };
+/// The same, looking 60° down and turning a quarter turn a second: a dive and a turn at once.
+const DIVE_TURN: Path = Path { radius: 30.0, pitch: 60.0, distance: 15.0, spin: 90.0, climb: 600.0 };
 
 /// The camera `along` metres along `path`, `seconds` into the flight.
 fn camera_at(template: &ViewSpec, path: Path, along: f64, seconds: f64) -> ViewSpec {
+    if path.climb > path.distance {
+        // A triangle wave between `distance` and `climb` metres from the target.
+        let span = path.climb - path.distance;
+        let phase = along.rem_euclid(2.0 * span);
+        let mut view = template.clone();
+        view.target = [path.radius, 0.0, 0.0];
+        view.yaw = 90.0 + path.spin * seconds;
+        view.pitch = path.pitch;
+        view.distance = path.distance + if phase < span { phase } else { 2.0 * span - phase };
+        return view;
+    }
     let angle = along / path.radius;
     let mut view = template.clone();
     view.target = [path.radius * angle.cos(), path.radius * angle.sin(), 0.0];
@@ -124,6 +145,9 @@ enum Fixes {
     /// Off the frame, a stand-in let go as soon as what it covers is handed to a thread
     /// (`Streaming::stand_ins_go_when_handed_out`, the S25 interim review's I1).
     StandInsGoWhenHandedOut,
+    /// A brick in the seams' band dithered even where nothing finer is drawn under it
+    /// (`WorldGpu::band_dithered_without_finer`, TASK-S25-19).
+    BandDitheredWithoutFiner,
 }
 
 /// What one flight found: frames, the frames with a hole, the hole pixels in all and in the
@@ -186,6 +210,7 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         let mut world = renderer.world_parts().1.lock().unwrap();
         world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
+        world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
             (!off_frame).then_some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES });
     }
@@ -430,5 +455,89 @@ fn pictures_of_the_flights() {
         let label = format!("{name}-{speed}-page");
         let flight = fly(spec, path, speed, PAGE, Fixes::All, picture(&label).as_deref());
         println!("pictures {label}: {flight:?}");
+    }
+}
+
+/// G1 at speed and climbing (TASK-S25-19, the owner's report of 1 Dec 2026): over one world at
+/// one rate of building, the circles at 1,000 and 3,000 m/s, and the dive (straight down and up
+/// between 15 and 600 m) and the dive with a turn at 160, 1,000 and 3,000 m/s: zero hole pixels
+/// outside the frames whose far field met its budget (said, counted apart and recorded).
+fn no_holes_fast(scene: &str, builds: usize) {
+    let spec = cav_sim::load(scene).expect("a dev scene");
+    let mut found = Vec::new();
+    let flights = [
+        ("low", LOW, 1000.0),
+        ("low", LOW, 3000.0),
+        ("high", HIGH, 1000.0),
+        ("high", HIGH, 3000.0),
+        ("spin", SPIN, 1000.0),
+        ("spin", SPIN, 3000.0),
+        ("dive", DIVE, 160.0),
+        ("dive", DIVE, 1000.0),
+        ("dive", DIVE, 3000.0),
+        ("dive-turn", DIVE_TURN, 160.0),
+        ("dive-turn", DIVE_TURN, 1000.0),
+        ("dive-turn", DIVE_TURN, 3000.0),
+    ];
+    for (name, path, speed) in flights {
+        let rate = if builds == PAGE { "page" } else { "off-frame" };
+        let label = format!("{scene}-{name}-{speed}-{rate}");
+        let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
+        println!("G1 {label}: {flight:?}");
+        if flight.holes > flight.cut_holes {
+            found.push((label, flight));
+        }
+    }
+    assert!(found.is_empty(), "holes in the world at speed: {found:?}");
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_town_off_the_frame() {
+    no_holes_fast("town", OFF_FRAME);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_town_at_a_page_s_rate() {
+    no_holes_fast("town", PAGE);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_a_terrain_off_the_frame() {
+    no_holes_fast("stress-1e10", OFF_FRAME);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate() {
+    no_holes_fast("stress-1e10", PAGE);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_control() {
+    // TASK-S25-19's fix taken out: a brick in the seams' band dithered where nothing finer is
+    // drawn under it leaves holes on a dive.
+    let town = cav_sim::load("town").expect("town");
+    let flight = fly(
+        &town,
+        DIVE,
+        160.0,
+        PAGE,
+        Fixes::BandDitheredWithoutFiner,
+        picture("town-dive-control").as_deref(),
+    );
+    println!("G1 fast control: {flight:?}");
+    assert!(flight.holes > flight.cut_holes, "the band dithered over nothing finds no hole: {flight:?}");
+}
+
+#[test]
+#[ignore = "pictures for the record of TASK-S25-19: CAV_HOLES_OUT and CAV_HOLES_SHOTS"]
+fn pictures_of_the_fast_flights() {
+    // The dives before (TASK-S25-19's fix taken out) and after, the same frames.
+    for scene in ["town", "stress-1e10"] {
+        let spec = cav_sim::load(scene).expect("a dev scene");
+        for (fixes, when) in [(Fixes::BandDitheredWithoutFiner, "before"), (Fixes::All, "after")] {
+            let label = format!("{when}-{scene}-dive-160-page");
+            let flight = fly(&spec, DIVE, 160.0, PAGE, fixes, picture(&label).as_deref());
+            println!("pictures {label}: {flight:?}");
+        }
     }
 }

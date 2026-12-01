@@ -78,7 +78,12 @@ E9), -04 the octree updated on edit (E2 bit for bit; E2b missed at 0.92×: every
 made again), -17 no gaps while moving (G1: zero holes over 36 scripted flights, before 1–2 million
 a flight; pictures `docs/slices/S25/gaps/`), -10 chunks made and meshed off the frame (E5b: frame
 p99 0.52× natively, 0.45× on one thread), -11 the world drawn from one buffer (E7: CPU up to submit
-p50 0.48×, p99 0.38×, frame p99 0.43×, the same pixels), -12 the LOD view switched within a frame (E6).
+p50 0.48×, p99 0.38×, frame p99 0.43×, the same pixels), -12 the LOD view switched within a frame (E6). -18 the interim review's fixes (I1, M1–M10), -19 no
+gaps at speed and climbing (the owner's report: G1 now also at 1,000 and 3,000 m/s and on dives
+and climbs, natively and at a page's rate; every dive had ring-shaped holes where the seams' band
+dithered a coarse brick over a finer level that drew nothing there, fixed by drawing such a brick
+whole; the seams' dither moved from the screen onto the world's cells; pictures
+`docs/slices/S25/gaps-fast/`).
 
 **Open, in the brief's order:** -05 the invariant series, -08 the pool, -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
@@ -90,7 +95,12 @@ were not built (no crack found). E1b is recorded missed (0.72×), not moved: it 
 towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
 pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
-stays the same on every run).
+stays the same on every run). TASK-S25-19's two frame-to-frame detectors are kept as `#[ignore]`d
+measurements, not tier tests: the still camera's (0 pixels change, but no control arm built yet)
+and the dither's flicker (0.59× a screen-fixed dither's, criterion ≤ 0.25× missed; most of what is
+left is one-pixel rounding at moving edges, which the measure cannot yet tell from the dither). The
+z-fighting the owner may see while moving (a stand-in marched whole over finer chunks already
+drawn) is not fixed: in `plan/IDEAS.md`.
 
 ## S6's brief (1 Dec 2026) — written ahead, waiting for S25
 
