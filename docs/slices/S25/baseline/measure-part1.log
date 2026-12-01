@@ -1,0 +1,6 @@
+2026-11-29T02:36:03 run town threads 1 rep 1 : wall 50.43 s peak 1090 MB exit ; LOAD 31 % (most 65), not quiet
+2026-11-29T02:42:30 run town threads 1 rep 2 : wall 72.27 s peak 1079 MB exit ; LOAD 34 % (most 88), not quiet
+2026-11-29T02:48:34 run town threads 1 rep 3 : wall 50.01 s peak 1092 MB exit ; LOAD 33 % (most 85), not quiet
+2026-11-29T02:54:09 run town threads 8 rep 1 : wall 20.33 s peak 1108 MB exit ; LOAD 36 % (most 83), not quiet
+2026-11-29T02:59:45 run town threads 8 rep 2 : wall 20.56 s peak 1106 MB exit ; LOAD 34 % (most 77), not quiet
+2026-11-29T03:05:20 run town threads 8 rep 3 : wall 20.46 s peak 1108 MB exit ; LOAD 37 % (most 80), not quiet

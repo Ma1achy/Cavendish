@@ -1,0 +1,43 @@
+2026-11-29T04:16:59 read rep 1 (wall 218.1 s, exit 0); LOAD 47 % (most 88), not quiet
+2026-11-29T04:16:59   # town: the read on 1 thread(s)
+2026-11-29T04:16:59   fresh       66.707 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:16:59   again       45.612 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:16:59   # again / fresh = 0.684
+2026-11-29T04:16:59   edited      50.466 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:16:59   # edited / fresh = 0.757 (`building 3` moved 2 m along x)
+2026-11-29T04:16:59   # town: the read on 8 thread(s)
+2026-11-29T04:16:59   fresh       20.338 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:16:59   again       14.726 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:16:59   # again / fresh = 0.724
+2026-11-29T04:16:59   edited      20.071 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:16:59   # edited / fresh = 0.987 (`building 3` moved 2 m along x)
+2026-11-29T04:16:59   # fresh on 8 thread(s): 3.28x the speed on 1
+2026-11-29T04:21:14 read rep 2 (wall 202.4 s, exit 0); LOAD 34 % (most 77), not quiet
+2026-11-29T04:21:14   # town: the read on 1 thread(s)
+2026-11-29T04:21:14   fresh       49.729 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:21:14   again       45.273 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:21:14   # again / fresh = 0.910
+2026-11-29T04:21:14   edited      51.162 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:21:14   # edited / fresh = 1.029 (`building 3` moved 2 m along x)
+2026-11-29T04:21:14   # town: the read on 8 thread(s)
+2026-11-29T04:21:14   fresh       20.329 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:21:14   again       14.860 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:21:14   # again / fresh = 0.731
+2026-11-29T04:21:14   edited      20.796 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:21:14   # edited / fresh = 1.023 (`building 3` moved 2 m along x)
+2026-11-29T04:21:14   # fresh on 8 thread(s): 2.45x the speed on 1
+2026-11-29T04:25:28 read rep 3 (wall 201 s, exit 0); LOAD 30 % (most 73), not quiet
+2026-11-29T04:25:28   # town: the read on 1 thread(s)
+2026-11-29T04:25:28   fresh       49.976 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:25:28   again       45.041 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:25:28   # again / fresh = 0.901
+2026-11-29T04:25:28   edited      49.681 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:25:28   # edited / fresh = 0.994 (`building 3` moved 2 m along x)
+2026-11-29T04:25:28   # town: the read on 8 thread(s)
+2026-11-29T04:25:28   fresh       20.808 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:25:28   again       14.972 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-11-29T04:25:28   # again / fresh = 0.720
+2026-11-29T04:25:28   edited      20.450 s  signal 8ebf0a76a166ca31  settled true  2 contribution(s) finished in all
+2026-11-29T04:25:28   # edited / fresh = 0.983 (`building 3` moved 2 m along x)
+2026-11-29T04:25:28   # fresh on 8 thread(s): 2.40x the speed on 1
+2026-11-29T04:25:28 done
