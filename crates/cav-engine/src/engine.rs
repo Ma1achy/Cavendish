@@ -1827,7 +1827,8 @@ impl Engine {
     }
 
     /// Holds the forward workers before their next job, or lets them go on: for tests that must
-    /// say what happened on the caller's thread without a clock.
+    /// say what happened on the caller's thread without a clock, and for `cav bench flythrough
+    /// --read off`, which holds them before the load so that the frame is measured alone.
     #[doc(hidden)]
     pub fn hold_workers(&self, held: bool) {
         self.forward.hold(held);

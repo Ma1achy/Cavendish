@@ -80,7 +80,7 @@
 # keys every level drawn and says the cap); then 2 more (cav-sim: the seam band fades across and
 # leaves no ring dithered whole; xtask: the progress grid's tasks are readable).
 # TASK-S5-32 (I3 as ruled, option (a)): 1 new quick test (cav-core: C3b's ledger is not vacuous).
-quick 807
+quick 810
 gpu 46
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 slow 63
@@ -88,4 +88,5 @@ slow 63
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
+# TASK-S25-02 (profiling kept): 3 new quick tests (cav: the read bench's edit, the tower bench's towers; xtask: profile wants a program).
 oracle 65

@@ -1,0 +1,33 @@
+2026-11-29T03:14:55 run town threads default rep 1 : wall 20.35 s peak 1109 MB exit 0; LOAD 35 % (most 71), not quiet
+2026-11-29T03:16:08 run town threads default rep 2 : wall 20.71 s peak 1107 MB exit 0; LOAD 33 % (most 81), not quiet
+2026-11-29T03:17:21 run town threads default rep 3 : wall 20.3 s peak 1108 MB exit 0; LOAD 31 % (most 71), not quiet
+2026-11-29T03:18:18 tower 1 1e-2 rep 1 : octree 0.872 s; walk and chunks made 1.075 s; read 2.447 s; 4326 chunks opened; 31155 leaves read; walk settled true; read settled true (288 nodes); ledger 2.00e-3, estimate 1.59e-9; LOAD 36 % (most 74), not quiet
+2026-11-29T03:19:15 tower 1 1e-2 rep 2 : octree 0.882 s; walk and chunks made 1.175 s; read 2.437 s; 4326 chunks opened; 31155 leaves read; walk settled true; read settled true (288 nodes); ledger 2.00e-3, estimate 1.59e-9; LOAD 33 % (most 77), not quiet
+2026-11-29T03:20:12 tower 1 1e-2 rep 3 : octree 0.899 s; walk and chunks made 1.119 s; read 2.501 s; 4326 chunks opened; 31155 leaves read; walk settled true; read settled true (288 nodes); ledger 2.00e-3, estimate 1.59e-9; LOAD 35 % (most 73), not quiet
+2026-11-29T03:21:14 tower 1 1e-4 rep 1 : octree 1.088 s; walk and chunks made 1.434 s; read 6.572 s; 5350 chunks opened; 181256 leaves read; walk settled true; read settled true (288 nodes); ledger 2.13e-5, estimate 1.58e-9; LOAD 34 % (most 74), not quiet
+2026-11-29T03:22:16 tower 1 1e-4 rep 2 : octree 0.852 s; walk and chunks made 1.810 s; read 6.540 s; 5350 chunks opened; 181256 leaves read; walk settled true; read settled true (288 nodes); ledger 2.13e-5, estimate 1.58e-9; LOAD 32 % (most 67), not quiet
+2026-11-29T03:23:17 tower 1 1e-4 rep 3 : octree 0.981 s; walk and chunks made 1.390 s; read 6.620 s; 5350 chunks opened; 181256 leaves read; walk settled true; read settled true (288 nodes); ledger 2.13e-5, estimate 1.58e-9; LOAD 35 % (most 80), not quiet
+2026-11-29T03:24:31 tower 1 1e-6 rep 1 : octree 0.833 s; walk and chunks made 2.043 s; read 18.124 s; 5350 chunks opened; 688799 leaves read; walk settled true; read settled true (288 nodes); ledger 2.19e-7, estimate 1.59e-9; LOAD 32 % (most 70), not quiet
+2026-11-29T03:25:45 tower 1 1e-6 rep 2 : octree 0.849 s; walk and chunks made 2.061 s; read 18.260 s; 5350 chunks opened; 688799 leaves read; walk settled true; read settled true (288 nodes); ledger 2.19e-7, estimate 1.59e-9; LOAD 30 % (most 61), not quiet
+2026-11-29T03:26:59 tower 1 1e-6 rep 3 : octree 1.001 s; walk and chunks made 1.990 s; read 18.220 s; 5350 chunks opened; 688799 leaves read; walk settled true; read settled true (288 nodes); ledger 2.19e-7, estimate 1.59e-9; LOAD 34 % (most 78), not quiet
+2026-11-29T03:27:52 read rep 1 (wall 0.3 s, exit 1); LOAD 38 % (most 76), not quiet
+2026-11-29T03:28:44 read rep 2 (wall 0.3 s, exit 1); LOAD 36 % (most 75), not quiet
+2026-11-29T03:29:37 read rep 3 (wall 0.3 s, exit 1); LOAD 31 % (most 70), not quiet
+2026-11-29T03:29:53 fly warm-up exit 0
+2026-11-29T03:30:50 fly-off-default-1 exit 0 peak 128 MB; LOAD 41 % (most 91), not quiet
+2026-11-29T03:31:48 fly-off-default-2 exit 0 peak 129 MB; LOAD 39 % (most 79), not quiet
+2026-11-29T03:32:45 fly-off-default-3 exit 0 peak 128 MB; LOAD 38 % (most 72), not quiet
+2026-11-29T03:33:42 fly-off-default-timed exit 0 peak 156 MB; LOAD 32 % (most 73), not quiet
+2026-11-29T03:34:47 fly-beside-default-1 exit 0 peak 1186 MB; LOAD 37 % (most 82), not quiet
+2026-11-29T03:35:51 fly-beside-default-2 exit 0 peak 1183 MB; LOAD 35 % (most 73), not quiet
+2026-11-29T03:36:56 fly-beside-default-3 exit 0 peak 1180 MB; LOAD 35 % (most 73), not quiet
+2026-11-29T03:38:01 fly-beside-default-timed exit 0 peak 1247 MB; LOAD 37 % (most 73), not quiet
+2026-11-29T03:38:59 fly-off-1-1 exit 0 peak 128 MB; LOAD 31 % (most 65), not quiet
+2026-11-29T03:39:58 fly-off-1-2 exit 0 peak 129 MB; LOAD 31 % (most 79), not quiet
+2026-11-29T03:40:57 fly-off-1-3 exit 0 peak 128 MB; LOAD 36 % (most 87), not quiet
+2026-11-29T03:41:56 fly-off-1-timed exit 0 peak 153 MB; LOAD 36 % (most 78), not quiet
+2026-11-29T03:42:55 fly-beside-1-1 exit 0 peak 414 MB; LOAD 36 % (most 82), not quiet
+2026-11-29T03:43:55 fly-beside-1-2 exit 0 peak 392 MB; LOAD 35 % (most 72), not quiet
+2026-11-29T03:44:55 fly-beside-1-3 exit 0 peak 463 MB; LOAD 35 % (most 84), not quiet
+2026-11-29T03:45:55 fly-beside-1-timed exit 0 peak 497 MB; LOAD 53 % (most 97), not quiet
+2026-11-29T03:45:55 done

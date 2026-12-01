@@ -1,0 +1,24 @@
+﻿[package]
+name = "sampler"
+description = "A sampling profiler for Windows that needs no administrator rights: `cargo xtask profile`."
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A workspace of its own (like `oracle/`): it needs `unsafe` and `windows-sys`, which the main
+# workspace forbids and does not carry. Built only by `cargo xtask profile`, into target/sampler.
+[workspace]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_System_Kernel",
+  "Win32_System_SystemInformation",
+  "Win32_System_WindowsProgramming",
+] }
+
+[profile.release]
+debug = false

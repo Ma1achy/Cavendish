@@ -56,7 +56,7 @@ The ranked plan is §4; the slice is §6; the placement of everything is §7.
 - **Sampling profiler**: neither `cargo flamegraph` (needs DTrace or an elevated ETW session),
   `samply` (elevated on Windows) nor `wpr` kernel sampling (administrator) runs without
   administrator rights, and this session has none; Superluminal is not installed. So a small
-  out-of-process sampler was written (`docs/research/performance-plan/sampler/`, 230 lines, no
+  out-of-process sampler was written (kept as `tools/sampler/`, `cargo xtask profile`, since TASK-S25-02; 230 lines, no
   dependency but `windows-sys`): it suspends each thread of the child that used CPU since its last
   sample (`QueryThreadCycleTime`), walks the stack with DbgHelp's `StackWalk64`, resumes it, and
   writes folded stacks. It samples at Windows' timer resolution (about 64 Hz a thread here, 4,004
