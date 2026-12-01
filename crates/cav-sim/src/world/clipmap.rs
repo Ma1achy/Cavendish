@@ -58,7 +58,7 @@ impl Level {
     /// Whether this level draws brick `key` (of its own level).
     #[must_use]
     pub fn contains(&self, key: ChunkKey) -> bool {
-        let k = [i64::from(key.x), i64::from(key.y), i64::from(key.z)];
+        let k = key.to_array();
         let inside = |lo: [i64; 3], hi: [i64; 3]| (0..3).all(|a| k[a] >= lo[a] && k[a] < hi[a]);
         inside(self.lo, self.hi) && !self.hole.is_some_and(|(lo, hi)| inside(lo, hi))
     }
@@ -71,7 +71,7 @@ impl Level {
     #[must_use]
     pub fn blends(&self, key: ChunkKey, n: i64) -> bool {
         let (Some((lo, hi)), Some(band)) = (self.hole, seam_band(n)) else { return false };
-        let k = [i64::from(key.x), i64::from(key.y), i64::from(key.z)];
+        let k = key.to_array();
         let inside = |lo: [i64; 3], hi: [i64; 3]| (0..3).all(|a| k[a] >= lo[a] && k[a] < hi[a]);
         if !inside(lo, hi) {
             return false;
@@ -111,13 +111,12 @@ impl Level {
     ) -> impl Iterator<Item = ChunkKey> + '_ {
         let (a, b) = range;
         let (lo, hi) = (self.lo, self.hi);
-        let lo = [lo[0].max(a.x.into()), lo[1].max(a.y.into()), lo[2].max(a.z.into())];
-        let hi =
-            [hi[0].min(i64::from(b.x) + 1), hi[1].min(i64::from(b.y) + 1), hi[2].min(i64::from(b.z) + 1)];
+        let lo = [lo[0].max(a.x), lo[1].max(a.y), lo[2].max(a.z)];
+        let hi = [hi[0].min(b.x + 1), hi[1].min(b.y + 1), hi[2].min(b.z + 1)];
         (lo[2]..hi[2]).flat_map(move |z| {
             (lo[1]..hi[1]).flat_map(move |y| {
                 (lo[0]..hi[0])
-                    .map(move |x| ChunkKey::new(x as i32, y as i32, z as i32))
+                    .map(move |x| ChunkKey::new(x, y, z))
                     .filter(move |key| self.contains(*key) || (blend && self.blends(*key, n)))
             })
         })
@@ -126,17 +125,11 @@ impl Level {
     /// The keys of `range` (inclusive, as [`WorldGrid::bricks_of`] gives) that this level draws.
     pub fn keys(&self, range: (ChunkKey, ChunkKey)) -> impl Iterator<Item = ChunkKey> + '_ {
         let (a, b) = range;
-        let lo = [self.lo[0].max(a.x.into()), self.lo[1].max(a.y.into()), self.lo[2].max(a.z.into())];
-        let hi = [
-            self.hi[0].min(i64::from(b.x) + 1),
-            self.hi[1].min(i64::from(b.y) + 1),
-            self.hi[2].min(i64::from(b.z) + 1),
-        ];
+        let lo = [self.lo[0].max(a.x), self.lo[1].max(a.y), self.lo[2].max(a.z)];
+        let hi = [self.hi[0].min(b.x + 1), self.hi[1].min(b.y + 1), self.hi[2].min(b.z + 1)];
         (lo[2]..hi[2]).flat_map(move |z| {
             (lo[1]..hi[1]).flat_map(move |y| {
-                (lo[0]..hi[0])
-                    .map(move |x| ChunkKey::new(x as i32, y as i32, z as i32))
-                    .filter(move |key| self.contains(*key))
+                (lo[0]..hi[0]).map(move |x| ChunkKey::new(x, y, z)).filter(move |key| self.contains(*key))
             })
         })
     }
@@ -273,8 +266,8 @@ pub fn level_count(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> u8 
     for count in 1..=MAX_LEVELS {
         let last = levels(grid, centre, n, count)[usize::from(count - 1)];
         let (lo, hi) = grid.bricks_of(last.level, extent);
-        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| i64::from(*a) >= b)
-            && [hi.x, hi.y, hi.z].iter().zip(last.hi).all(|(a, b)| i64::from(*a) < b);
+        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| *a >= b)
+            && [hi.x, hi.y, hi.z].iter().zip(last.hi).all(|(a, b)| *a < b);
         if covers {
             return count;
         }
@@ -286,7 +279,7 @@ pub fn level_count(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> u8 
 /// level 0): each level's bricks are twice the side of the one below, on the same origin.
 #[must_use]
 pub fn ancestor(level: u8, key: ChunkKey, to: u8) -> ChunkKey {
-    let s = 1i32 << (to.saturating_sub(level)).min(30);
+    let s = 1i64 << (to.saturating_sub(level)).min(62);
     ChunkKey::new(key.x.div_euclid(s), key.y.div_euclid(s), key.z.div_euclid(s))
 }
 
@@ -377,7 +370,7 @@ mod tests {
             .iter()
             .filter(|l| {
                 let k = cell.map(|v| v.div_euclid(1 << l.level));
-                l.contains(ChunkKey::new(k[0] as i32, k[1] as i32, k[2] as i32))
+                l.contains(ChunkKey::new(k[0], k[1], k[2]))
             })
             .count()
     }
@@ -406,7 +399,7 @@ mod tests {
                 // The camera's own brick is level 0's.
                 let own = [centre.x - grid.origin.x, centre.y - grid.origin.y, centre.z - grid.origin.z]
                     .map(|v| (v / side).floor() as i64);
-                assert!(levels[0].contains(ChunkKey::new(own[0] as i32, own[1] as i32, own[2] as i32)));
+                assert!(levels[0].contains(ChunkKey::new(own[0], own[1], own[2])));
             }
         }
         // Control: levels centred each on its own camera brick, not snapped, leave cells drawn by
@@ -493,9 +486,9 @@ mod tests {
                         let side = grid.brick_side(level);
                         let r = at - grid.origin;
                         ChunkKey::new(
-                            (r.x / side).floor() as i32,
-                            (r.y / side).floor() as i32,
-                            (r.z / side).floor() as i32,
+                            (r.x / side).floor() as i64,
+                            (r.y / side).floor() as i64,
+                            (r.z / side).floor() as i64,
                         )
                     };
                     assert!(finer.contains(key_of(finer.level)), "the band is inside the finer ring");

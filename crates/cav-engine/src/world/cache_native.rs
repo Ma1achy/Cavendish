@@ -5,6 +5,11 @@
 //! of making chunks never reads another's chunks. Append-only: a chunk's record is written once at
 //! the end of its region's file and its slot set in the header.
 //!
+//! **S5's files.** Region format 1 (S5) keyed chunks by `i32`; format 2 by 64-bit keys. A region
+//! with no format-2 file but a format-1 file under `v1-x<voxeliser>/` is converted on first use
+//! (`cav_core::voxel::region::convert_v1`: every record checked, the same chunks) and written as
+//! a format-2 file; the old file is left as it was. One that cannot be converted is made afresh.
+//!
 //! A region file is made with `create_new` (never over one that is there). A file that is there
 //! but cannot be read as a region of this world (another version, half written by another
 //! process, damaged) is left alone: its chunks are made again and not cached, and that is said
@@ -17,7 +22,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use cav_core::voxel::region::{
-    HEADER_BYTES, Header, MAX_REGION_BYTES, VERSION, decode_chunk, encode_cells, region_of, slot_position,
+    HEADER_BYTES, Header, MAX_REGION_BYTES, VERSION, convert_v1, decode_chunk, encode_cells, region_of,
+    slot_position,
 };
 use cav_core::voxel::world::{ChunkCells, ChunkKey, VOXELISER_VERSION, WorldGrid};
 
@@ -39,6 +45,8 @@ pub struct Cache {
     passed_over: std::collections::HashSet<(u64, ChunkKey)>,
     stopped: bool,
     note: Option<String>,
+    /// Format-1 (S5) region files converted to format 2 this session.
+    converted: usize,
 }
 
 impl Cache {
@@ -58,19 +66,54 @@ impl Cache {
             passed_over: std::collections::HashSet::new(),
             stopped: false,
             note: None,
+            converted: 0,
         }
     }
 
     fn path(&self, world: u64, region: ChunkKey) -> PathBuf {
+        self.path_of(VERSION, world, region)
+    }
+
+    /// Where format `version`'s file of the region is.
+    fn path_of(&self, version: u32, world: u64, region: ChunkKey) -> PathBuf {
         self.folder
-            .join(format!("v{VERSION}-x{}", self.voxeliser))
+            .join(format!("v{version}-x{}", self.voxeliser))
             .join(format!("{world:016x}"))
             .join(format!("r.{}.{}.{}.cavr", region.x, region.y, region.z))
     }
 
-    /// The region's header, read from its file if it is not held.
-    fn header(&mut self, world: u64, region: ChunkKey) -> Option<&Header> {
+    /// How many format-1 (S5) region files this cache has converted.
+    #[must_use]
+    pub const fn converted(&self) -> usize {
+        self.converted
+    }
+
+    /// Converts the region's format-1 file, when there is one and no format-2 file, into a new
+    /// format-2 file; `None` when there is nothing to convert or it cannot be (then the region is
+    /// made afresh).
+    fn convert(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> Option<()> {
+        let old = self.path_of(1, world, region);
+        let length = std::fs::metadata(&old).ok()?.len();
+        if length > MAX_REGION_BYTES as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&old).ok()?;
+        let converted = convert_v1(&bytes, world, region, grid).ok()?;
+        let path = self.path(world, region);
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+        file.write_all(&converted.bytes).ok()?;
+        self.converted += 1;
+        Some(())
+    }
+
+    /// The region's header, read from its file if it is not held (converting S5's file first
+    /// when only that is there).
+    fn header(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> Option<&Header> {
         if !self.headers.contains_key(&(world, region)) {
+            if !self.path(world, region).exists() {
+                self.convert(world, grid, region)?;
+            }
             let mut file = std::fs::File::open(self.path(world, region)).ok()?;
             let length = file.metadata().ok()?.len();
             let mut head = vec![0u8; HEADER_BYTES];
@@ -88,7 +131,7 @@ impl Cache {
     /// empty, `None` when it is not there (or cannot be read).
     pub fn load(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Option<ChunkCells>> {
         let (region, slot) = region_of(key);
-        let (offset, length) = self.header(world, region)?.slots[slot];
+        let (offset, length) = self.header(world, grid, region)?.slots[slot];
         if length == 0 {
             return None;
         }
@@ -144,7 +187,7 @@ impl Cache {
         if self.passed_over.contains(&(world, region)) {
             return Ok(());
         }
-        if self.header(world, region).is_none() {
+        if self.header(world, grid, region).is_none() {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -270,5 +313,57 @@ mod tests {
         assert_eq!(fresh.load(hash, &world.grid, key), Some(cells));
         assert_ne!(std::fs::read(&path).unwrap(), foreign);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn s5_s_region_files_are_read_and_converted() {
+        // TASK-S24-02 (S25 K1): a region file S5's build wrote (format 1, `i32` keys; made by the
+        // baseline binary's `cav bench flythrough --scene world-box --cache`) is read, converted to
+        // format 2 and gives the same chunks as making them now.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/s5-region-v1/world-box.0609dcfa06c12c93.r.0.0.0.cavr");
+        let old = std::fs::read(&fixture).unwrap();
+        assert_eq!(&old[4..8], &1u32.to_le_bytes(), "the fixture is format 1");
+        let spec = cav_sim::dev::world_box().world.unwrap();
+        let world = World::new(&spec);
+        let hash = spec.hash();
+        assert_eq!(hash, 0x0609_dcfa_06c1_2c93, "world-box's spec is the one the fixture was made of");
+        let region = ChunkKey::new(0, 0, 0);
+        let run = |name: &str, bytes: &[u8]| {
+            let folder =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cache").join(name);
+            let _ = std::fs::remove_dir_all(&folder);
+            let mut cache = Cache::new(folder.clone());
+            let v1 = cache.path_of(1, hash, region);
+            std::fs::create_dir_all(v1.parent().unwrap()).unwrap();
+            std::fs::write(&v1, bytes).unwrap();
+            let mut found = Vec::new();
+            for slot in 0..cav_core::voxel::region::SLOTS {
+                let r = cav_core::voxel::region::REGION_SIDE as usize;
+                let key = ChunkKey::new((slot % r) as i64, (slot / r % r) as i64, (slot / (r * r)) as i64);
+                if let Some(cells) = cache.load(hash, &world.grid, key) {
+                    found.push((key, cells));
+                }
+            }
+            let written = cache.path(hash, region).exists();
+            assert_eq!(std::fs::read(&v1).unwrap(), bytes, "the old file is left as it was");
+            let _ = std::fs::remove_dir_all(&folder);
+            (cache.converted(), found, written)
+        };
+        let (converted, found, written) = run("convert", &old);
+        assert_eq!(converted, 1);
+        assert!(written, "the converted region is written in format 2");
+        assert!(found.iter().filter(|(_, c)| c.is_some()).count() >= 1, "{} chunks", found.len());
+        for (key, cells) in &found {
+            let made = world.chunk(*key).unwrap().as_ref().map(ChunkCells::of);
+            assert_eq!(cells, &made, "{key:?}");
+        }
+        // Control: the same file with one leaf's byte changed (its last record's last byte, a
+        // material index) is not converted, and nothing of it is served.
+        let mut damaged = old.clone();
+        let last = damaged.len() - 1;
+        damaged[last] = 0xFF;
+        let (converted, found, written) = run("convert-damaged", &damaged);
+        assert_eq!((converted, found.len(), written), (0, 0, false));
     }
 }

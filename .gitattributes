@@ -16,3 +16,4 @@
 *.npz binary
 *.pkl binary
 *.webp binary
+*.cavr binary

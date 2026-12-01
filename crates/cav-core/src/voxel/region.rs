@@ -5,8 +5,8 @@
 //! file is a header and the chunks' bytes after it:
 //!
 //! ```text
-//! "CAVR" · version u32 · world hash u64 · region key i32×3 · 512 × (offset u32, length u32)
-//! chunk:  key i32×3 · supersample u8 · palette length u8 · palette · leaf count u32 · leaves (key u32, level u8, count u8, material u8)
+//! "CAVR" · version u32 · world hash u64 · region key i64×3 · 512 × (offset u32, length u32)
+//! chunk:  key i64×3 · supersample u8 · palette length u8 · palette · leaf count u32 · leaves (key u32, level u8, count u8, material u8)
 //! ```
 //!
 //! little-endian throughout. A slot of length 0 holds nothing (not yet made); an empty chunk is a
@@ -19,6 +19,11 @@
 //! the leaves by [`VoxTree::build`]'s own checks (aligned, inside, not overlapping, counts in
 //! range). Must not be used to exchange chunks between versions: the version is the format's,
 //! and a new one is a new number.
+//!
+//! **Version 2** (S25, TASK-S24-02) keys regions and chunks by 64-bit keys ([`ChunkKey`]); S5's
+//! version 1 had `i32` keys and is otherwise the same bytes. A version-1 file is not read as one:
+//! [`convert_v1`] reads it whole, checks every record as [`decode_chunk`] does, and gives the
+//! version-2 region of the same chunks.
 
 use super::morton;
 use super::tree::{Leaf, VoxTree};
@@ -26,18 +31,20 @@ use super::world::{CHUNK_CELLS, Chunk, ChunkCells, ChunkKey, MAX_MATERIALS, Worl
 use super::{Budget, VoxelError};
 
 /// Chunks along each side of a region.
-pub const REGION_SIDE: i32 = 8;
+pub const REGION_SIDE: i64 = 8;
 /// Chunks in a region.
 pub const SLOTS: usize = (REGION_SIDE * REGION_SIDE * REGION_SIDE) as usize;
 /// The format's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAGIC: [u8; 4] = *b"CAVR";
 /// Bytes of a region's header: magic, version, hash, key, then the slots.
-pub const HEADER_BYTES: usize = 4 + 4 + 8 + 12 + SLOTS * 8;
+pub const HEADER_BYTES: usize = 4 + 4 + 8 + KEY_BYTES + SLOTS * 8;
+/// Bytes of a key on disk: three `i64`.
+const KEY_BYTES: usize = 24;
 /// Bytes of one leaf on disk.
 const LEAF_BYTES: usize = 7;
 /// The most bytes one chunk's record can be: key, supersample, palette, leaves.
-pub const MAX_CHUNK_BYTES: usize = 12 + 1 + 1 + MAX_MATERIALS + 4 + CHUNK_CELLS * LEAF_BYTES;
+pub const MAX_CHUNK_BYTES: usize = KEY_BYTES + 1 + 1 + MAX_MATERIALS + 4 + CHUNK_CELLS * LEAF_BYTES;
 /// The most bytes a region file can be: its header and every slot at its largest.
 pub const MAX_REGION_BYTES: usize = HEADER_BYTES + SLOTS * MAX_CHUNK_BYTES;
 
@@ -56,7 +63,7 @@ pub fn region_of(key: ChunkKey) -> (ChunkKey, usize) {
 /// Where slot `slot`'s entry is in the header, in bytes from the file's start.
 #[must_use]
 pub const fn slot_position(slot: usize) -> u64 {
-    (28 + slot * 8) as u64
+    (HEADER_BYTES - SLOTS * 8 + slot * 8) as u64
 }
 
 /// Chunk `key`'s record: `chunk`'s leaves and palette, or an empty record for `None` (made, and
@@ -79,7 +86,7 @@ pub fn encode_cells(key: ChunkKey, supersample: u8, cells: Option<&ChunkCells>) 
 }
 
 fn encode(key: ChunkKey, supersample: u8, leaves: &[Leaf], palette: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + 2 + palette.len() + 4 + leaves.len() * LEAF_BYTES);
+    let mut out = Vec::with_capacity(KEY_BYTES + 2 + palette.len() + 4 + leaves.len() * LEAF_BYTES);
     for c in key.to_array() {
         out.extend(c.to_le_bytes());
     }
@@ -107,9 +114,9 @@ pub fn decode_chunk(bytes: &[u8], grid: &WorldGrid, key: ChunkKey) -> Result<Opt
     }
     let mut cursor = Cursor { bytes, at: 0 };
     let mut take = |n: usize| cursor.take(n).ok_or_else(|| bad("the record is cut short"));
-    let mut ints = [0i32; 3];
+    let mut ints = [0i64; 3];
     for c in &mut ints {
-        *c = i32::from_le_bytes(take(4)?.try_into().unwrap_or_default());
+        *c = i64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
     }
     if ints != key.to_array() {
         return Err(bad(&format!("the record is of chunk {ints:?}")));
@@ -127,8 +134,8 @@ pub fn decode_chunk(bytes: &[u8], grid: &WorldGrid, key: ChunkKey) -> Result<Opt
     if count > CHUNK_CELLS {
         return Err(bad(&format!("{count} leaves is more than a chunk's {CHUNK_CELLS} cells")));
     }
-    // Palette and leaves follow the fixed 18 bytes of key, supersample, lengths and count.
-    let rest = bytes.len() - (18 + palette_len);
+    // Palette and leaves follow the fixed bytes of key, supersample, lengths and count.
+    let rest = bytes.len() - (KEY_BYTES + 6 + palette_len);
     if rest != count * LEAF_BYTES {
         return Err(bad(&format!("{count} leaves need {} bytes; {rest} are there", count * LEAF_BYTES)));
     }
@@ -225,6 +232,9 @@ impl Header {
             return Err(bad("not a region file"));
         }
         let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        if word(4) == 1 {
+            return Err(bad("version 1 (S5's 32-bit keys): read it with convert_v1"));
+        }
         if word(4) != VERSION {
             return Err(bad(&format!("version {} is not this build's {VERSION}", word(4))));
         }
@@ -232,7 +242,7 @@ impl Header {
         if hash != world {
             return Err(bad("the file is of another world"));
         }
-        let key = [16, 20, 24].map(|at| word(at) as i32);
+        let key = [16, 24, 32].map(|at| i64::from_le_bytes(head[at..at + 8].try_into().unwrap_or_default()));
         if key != region.to_array() {
             return Err(bad(&format!("the file is of region {key:?}")));
         }
@@ -313,6 +323,72 @@ impl Region {
     }
 }
 
+/// Bytes of a version-1 (S5) region's header: its key was three `i32`.
+pub const V1_HEADER_BYTES: usize = 4 + 4 + 8 + 12 + SLOTS * 8;
+
+/// Reads a whole version-1 region file (S5's format: the same as version 2 but for `i32` keys, in
+/// the header and at the head of each record) of world `world`'s region `region` on `grid`, and
+/// gives the version-2 region holding the same chunks in the same slots. Every record is checked
+/// as [`decode_chunk`] checks one (so a damaged file is refused, never half converted), and a
+/// converted record is its old bytes with the key widened: the chunk it decodes to is the same.
+///
+/// # Errors
+/// When the file is not a version-1 region of this world and region (magic, version, hash, key,
+/// a slot outside the file, past [`MAX_REGION_BYTES`]), or any record is not a chunk of its slot.
+pub fn convert_v1(
+    bytes: &[u8],
+    world: u64,
+    region: ChunkKey,
+    grid: &WorldGrid,
+) -> Result<Region, VoxelError> {
+    let bad = |what: &str| VoxelError(format!("version-1 region {:?}: {what}", region.to_array()));
+    if bytes.len() > MAX_REGION_BYTES {
+        return Err(bad(&format!("{} bytes is more than a region can be, {MAX_REGION_BYTES}", bytes.len())));
+    }
+    let head = bytes.get(..V1_HEADER_BYTES).ok_or_else(|| bad("the header is cut short"))?;
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    if head[..4] != MAGIC {
+        return Err(bad("not a region file"));
+    }
+    if word(4) != 1 {
+        return Err(bad(&format!("version {} is not 1", word(4))));
+    }
+    if u64::from(word(8)) | u64::from(word(12)) << 32 != world {
+        return Err(bad("the file is of another world"));
+    }
+    // An `i32` widens to the same `i64`: the comparison is exact for every key the file can hold.
+    let key = [16, 20, 24].map(|at| i64::from(word(at) as i32));
+    if key != region.to_array() {
+        return Err(bad(&format!("the file is of region {key:?}")));
+    }
+    let mut out = Region::new(world, region);
+    for slot in 0..SLOTS {
+        let at = 28 + slot * 8;
+        let (offset, length) = (word(at) as usize, word(at + 4) as usize);
+        if length == 0 {
+            continue;
+        }
+        let record = bytes
+            .get(offset..offset + length)
+            .filter(|_| offset >= V1_HEADER_BYTES && length > 12)
+            .ok_or_else(|| bad(&format!("slot {slot} points outside the file")))?;
+        let old = [0, 4, 8]
+            .map(|at| i64::from(i32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default())));
+        let chunk = ChunkKey::checked(old[0], old[1], old[2]).ok_or_else(|| bad("a key out of range"))?;
+        if region_of(chunk) != (region, slot) {
+            return Err(bad(&format!("slot {slot} holds chunk {old:?}, not one of its own")));
+        }
+        let mut wide = Vec::with_capacity(KEY_BYTES + length - 12);
+        for c in old {
+            wide.extend(c.to_le_bytes());
+        }
+        wide.extend(&record[12..]);
+        decode_chunk(&wide, grid, chunk).map_err(|e| bad(&e.0))?;
+        out.put(slot, &wide)?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +465,7 @@ mod tests {
         assert!(Region::decode(bytes.clone(), 10, key).is_err());
         assert!(Region::decode(bytes.clone(), 9, ChunkKey::new(1, 0, 0)).is_err());
         let mut v = bytes.clone();
-        v[4] = 2;
+        v[4] = 3;
         assert!(Region::decode(v, 9, key).is_err());
         let mut v = bytes.clone();
         v[0] = b'X';
@@ -399,12 +475,12 @@ mod tests {
         assert!(decode_chunk(&record, &grid, ChunkKey::new(0, 0, 1)).is_err());
         assert!(decode_chunk(&record[..record.len() - 1], &grid, key).is_err());
         let mut v = record.clone();
-        v[14 + 1..14 + 5].copy_from_slice(&u32::MAX.to_le_bytes());
+        v[26 + 1..26 + 5].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_chunk(&v, &grid, key).is_err());
         let two = encode_chunk(key, grid.supersample, None);
         let mut v = two.clone();
-        v[13] = 2;
-        v.splice(14..14, [3, 1]);
+        v[25] = 2;
+        v.splice(26..26, [3, 1]);
         assert!(decode_chunk(&v, &grid, key).is_err(), "palette out of order");
         let other = WorldGrid { supersample: 3, ..grid };
         assert!(decode_chunk(&record, &other, key).is_err());
@@ -418,6 +494,88 @@ mod tests {
         // An empty chunk is remembered as empty.
         assert_eq!(decode_chunk(&two, &grid, key).unwrap(), None);
         // The caps are what a full chunk needs.
-        const { assert!(MAX_CHUNK_BYTES >= 12 + 2 + 255 + 4 + 32_768 * 7 && MAX_REGION_BYTES < 128 << 20) };
+        const { assert!(MAX_CHUNK_BYTES >= 24 + 2 + 255 + 4 + 32_768 * 7 && MAX_REGION_BYTES < 128 << 20) };
+    }
+
+    /// `region` as S5's version 1 wrote it: the same bytes with `i32` keys.
+    fn narrow(region: &Region) -> Vec<u8> {
+        let key = |k: [i64; 3]| {
+            k.iter().flat_map(|c| i32::try_from(*c).unwrap().to_le_bytes()).collect::<Vec<u8>>()
+        };
+        let mut out = Vec::new();
+        out.extend(MAGIC);
+        out.extend(1u32.to_le_bytes());
+        out.extend(region.header.world.to_le_bytes());
+        out.extend(key(region.header.region.to_array()));
+        let mut records = Vec::new();
+        let mut slots = Vec::new();
+        for slot in 0..SLOTS {
+            match region.get(slot) {
+                Some(r) => {
+                    let wide: [i64; 3] =
+                        [0, 8, 16].map(|at| i64::from_le_bytes(r[at..at + 8].try_into().unwrap()));
+                    let record = [key(wide), r[KEY_BYTES..].to_vec()].concat();
+                    slots.push(((V1_HEADER_BYTES + records.len()) as u32, record.len() as u32));
+                    records.extend(record);
+                }
+                None => slots.push((0, 0)),
+            }
+        }
+        for (o, l) in slots {
+            out.extend(o.to_le_bytes());
+            out.extend(l.to_le_bytes());
+        }
+        out.extend(records);
+        out
+    }
+
+    #[test]
+    fn a_version_1_region_is_converted_to_the_same_chunks() {
+        let (grid, terrain, house) = world();
+        // The origin at 0: the region of negative keys below it holds the terrain's corner.
+        let grid = WorldGrid { origin: Vec3::ZERO, ..grid };
+        let pieces = [Piece { solid: &house, material: 3 }, Piece { solid: &terrain, material: 1 }];
+        // A region of negative keys, so the widening of a negative `i32` is exercised.
+        let at = ChunkKey::new(-1, -1, -1);
+        let mut region = Region::new(0xBEEF, at);
+        let mut kept = Vec::new();
+        for (x, y, z) in [(-1, -1, -1), (-2, -1, -1), (-8, -8, -8), (-3, -5, -2)] {
+            let key = ChunkKey::new(x, y, z);
+            let chunk = voxelise_chunk(&pieces, &grid, key).unwrap();
+            let (r, slot) = region_of(key);
+            assert_eq!(r, at);
+            region.put(slot, &encode_chunk(key, grid.supersample, chunk.as_ref())).unwrap();
+            kept.push((key, chunk));
+        }
+        assert!(kept.iter().any(|(_, c)| c.is_some()));
+        let old = narrow(&region);
+        // A version-1 file is never read as a version-2 one; converted, it is the same region.
+        let why = Region::decode(old.clone(), 0xBEEF, at).unwrap_err();
+        assert!(why.0.contains("convert_v1"), "{why:?}");
+        let converted = convert_v1(&old, 0xBEEF, at, &grid).unwrap();
+        // The same records in the same slots (written in slot order, so at other offsets).
+        assert_eq!(converted.header.region, at);
+        for slot in 0..SLOTS {
+            assert_eq!(converted.get(slot), region.get(slot), "slot {slot}");
+        }
+        for (key, chunk) in &kept {
+            assert_eq!(&decode_chunk(converted.get(region_of(*key).1).unwrap(), &grid, *key).unwrap(), chunk);
+        }
+        // Controls, each refused: another world, another region, a version-2 file, a record cut
+        // (its length one short), a record moved to another chunk's slot.
+        assert!(convert_v1(&old, 0xBEEE, at, &grid).is_err());
+        assert!(convert_v1(&old, 0xBEEF, ChunkKey::new(-1, -1, 0), &grid).is_err());
+        assert!(convert_v1(&region.bytes, 0xBEEF, at, &grid).is_err());
+        let first = (0..SLOTS).find(|&s| region.get(s).is_some()).unwrap();
+        let mut cut = old.clone();
+        let at_len = 28 + first * 8 + 4;
+        let length = u32::from_le_bytes(cut[at_len..at_len + 4].try_into().unwrap());
+        cut[at_len..at_len + 4].copy_from_slice(&(length - 1).to_le_bytes());
+        assert!(convert_v1(&cut, 0xBEEF, at, &grid).is_err());
+        let mut moved = old;
+        let entry = moved[28 + first * 8..28 + first * 8 + 8].to_vec();
+        let other = (0..SLOTS).find(|&s| region.get(s).is_none()).unwrap();
+        moved[28 + other * 8..28 + other * 8 + 8].copy_from_slice(&entry);
+        assert!(convert_v1(&moved, 0xBEEF, at, &grid).is_err());
     }
 }

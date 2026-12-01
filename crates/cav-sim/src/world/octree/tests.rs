@@ -222,7 +222,7 @@ fn bits(tree: &Octree) -> Vec<u64> {
         let n = tree.node(id);
         let s = &n.summary;
         out.extend([u64::from(n.key.level), u64::from(n.mask), u64::from(n.first_child), n.leaves]);
-        out.extend(n.key.key.to_array().map(|k| u64::from(k as u32)));
+        out.extend(n.key.key.to_array().map(i64::cast_unsigned));
         out.extend(s.centre.to_array().map(f64::to_bits));
         out.push(s.mass.to_bits());
         out.extend(s.first.iter().chain(&s.second).chain(&s.third).chain(&s.absolute).map(|v| v.to_bits()));
@@ -322,7 +322,7 @@ fn the_octree_is_bounded() {
     // Chunks spread so that none shares a parent make more nodes than the cap: refused before
     // anything is reserved, naming the number.
     let grid = World::new(&terrain_world()).grid;
-    let spread: Vec<(ChunkKey, Summary, u64)> = (0..MAX_WORLD_NODES as i32 / 4)
+    let spread: Vec<(ChunkKey, Summary, u64)> = (0..MAX_WORLD_NODES as i64 / 4)
         .map(|i| {
             let key = ChunkKey::new(64 * i, 0, 0);
             let centre = grid.chunk_box(key).centre();

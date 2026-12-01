@@ -695,7 +695,13 @@ const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0,
 
 /// Which of `key`'s neighbours are resident in `frame`, in face order.
 fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
-    AROUND.map(|d| frame.chunks.contains_key(&ChunkKey::new(key.x + d[0], key.y + d[1], key.z + d[2])))
+    AROUND.map(|d| {
+        frame.chunks.contains_key(&ChunkKey::new(
+            key.x + i64::from(d[0]),
+            key.y + i64::from(d[1]),
+            key.z + i64::from(d[2]),
+        ))
+    })
 }
 
 /// The pipelines of the world: made once per device with the renderer's.
@@ -1235,7 +1241,11 @@ impl WorldGpu {
                 let layer = if face % 2 == 1 { 0 } else { CHUNK_SIDE - 1 };
                 frame
                     .chunks
-                    .get(&ChunkKey::new(key.x + d[0], key.y + d[1], key.z + d[2]))
+                    .get(&ChunkKey::new(
+                        key.x + i64::from(d[0]),
+                        key.y + i64::from(d[1]),
+                        key.z + i64::from(d[2]),
+                    ))
                     .map(|c| c.materials_layer(face / 2, layer))
             };
             let cells_around: [Option<Vec<u8>>; 6] = std::array::from_fn(neighbour);
