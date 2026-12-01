@@ -116,14 +116,15 @@ fn vs_brick(
     @location(1) info: vec4<u32>,
 ) -> BrickOut {
     // origin.xyz: the brick's corner relative to the target; origin.w: its cell, metres.
-    // info.x: its slot; info.y: its level.
+    // info.x: its slot; info.y: its level; info.z: 1 when it is drawn whole, never dithered (it
+    // stands in for something finer not yet ready, `WorldGpu::prepare_list`).
     let side = origin.w * 32.0;
     let local = origin.xyz + corner(vertex) * side;
     var out: BrickOut;
     out.clip = w.view_proj * vec4<f32>(local, 1.0);
     out.local = local;
     out.origin = origin.xyz;
-    out.params = vec4<f32>(origin.w, f32(info.y), 0.0, 0.0);
+    out.params = vec4<f32>(origin.w, f32(info.y), f32(info.z), 0.0);
     out.slot = info.x;
     return out;
 }
@@ -176,9 +177,11 @@ fn fs_brick(in: BrickOut) -> FragOut {
     // The seams' cross-fade (`docs/slices/S5.md` §2 "Seams"): over the band inside the finer
     // ring's edge this coarser level keeps a pixel by a 4×4 ordered dither on α, its share there,
     // measured from the camera's continuous place so that a snap changes nothing; the finer level
-    // is drawn whole under it. Outside the finer ring α is 1.
+    // is drawn whole under it. Outside the finer ring α is 1. A brick standing in for finer ones
+    // not yet ready is drawn whole wherever it is (TASK-S25-17: else the band, or the finer ring
+    // it stands in inside, is a hole).
     let level = u32(in.params.y);
-    if w.seams.w > 0.5 && level >= 1u {
+    if w.seams.w > 0.5 && level >= 1u && in.params.z < 0.5 {
         let finer = w.params.w * exp2(f32(level - 1u));
         var centre = w.seams.xyz;
         var start = w.band.x;

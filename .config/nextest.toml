@@ -63,3 +63,10 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(slow_the_world_store_is_bounded) | test(slow_each_chunk_is_voxelised_once_a_read_of_town)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 8 }
+# G1, no holes while flying (TASK-S25-17): each test flies nine or more 240-frame flights over a
+# world, every frame drawn and read back (60 to 130 s in a debug build); one at a time, up to five
+# minutes each.
+[[profile.default.overrides]]
+filter = 'test(gpu_no_holes_while_flying)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 5 }

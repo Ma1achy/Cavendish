@@ -447,3 +447,20 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   searched chunk whether its tree key changed (chunks × pieces box tests, inside the 19 ms an
   update of `town` takes); the changed pieces' boxes would name the candidates first for a world
   of thousands of pieces.
+- **Skirts at level changes, if a crack is ever found** (TASK-S25-17): the depth-hole detector
+  found no crack between a level's meshes and the next level's bricks on any scripted flight, so
+  no skirts were built; if a world with cliffs at a ring's edge shows one, skirts on the near
+  meshes' boundary faces are the cheapest of `docs/research/voxel-engines.md`'s options.
+- **The detector's blind spot** (TASK-S25-17): a hole on the silhouette's own edge (open to the
+  sky) is not counted, and the scripted paths keep the sky out of the frame so that every
+  background pixel inside is one; a depth read-back (the far plane, not the colour) would let a
+  path look at the horizon too.
+- **Stand-ins that draw only what is missing** (TASK-S25-17): a coarse brick standing in is
+  marched whole over the finer chunks already ready inside it (they fight a frame or two where
+  their surfaces differ); clipping its march to the unready children's boxes would end that.
+- **The far corner at speed** (TASK-S25-17): flying `stress-1e10` at 160 m s⁻¹ at a page's rate,
+  one frame in 240 shows a sliver of background (98 to 388 pixels) at the frame's farthest corner,
+  open to its edge (not a G1 hole): the far field's budget (`MAX_BRICK_OVERDRAW`) leaving its
+  farthest bricks out while coarse stand-ins near the eye spend it. A budget that counts a stand-in
+  by the pixels it adds over what is already drawn, or a coarser brick in place of the cut ones,
+  would close it.

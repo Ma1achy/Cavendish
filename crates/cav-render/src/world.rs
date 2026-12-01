@@ -30,6 +30,18 @@
 //! ([`cav_sim::world::clipmap::stand_ins`]); it goes when it has stood in for nothing for
 //! [`RETIRED_PREPARES`] prepares, or first when its room is needed. Held by
 //! `gpu_a_moving_camera_never_loses_what_it_drew` (control: [`WorldGpu::without_stand_ins`]).
+//!
+//! **No holes while moving** (TASK-S25-17, the owner's report of 28 Nov 2026). Three things more
+//! close what the camera saw through while a region waited for its new level: only the finest
+//! held brick over something unready stands in, not every coarser one over it too (they drew
+//! over each other and spent the far field's budget, so its farthest bricks were cut, leaving
+//! holes: [`stand_ins`]); a brick the streaming holds stands in here even when this renderer
+//! never drew it (it came into view as the camera turned), uploaded when chosen; and a stand-in
+//! brick, or one holding something of this camera's not yet ready, is drawn whole, never
+//! dithered by the seams' band (inside the finer ring it stands in for, the band's dither would
+//! draw none of it). Held by `gpu_no_holes_while_flying_*` (`crates/cav/tests/gpu_holes.rs`:
+//! zero background pixels inside the world's silhouette in every frame), with control arms
+//! ([`WorldGpu::without_resident_stand_ins`], [`WorldGpu::stand_ins_dithered`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -937,6 +949,20 @@ pub struct WorldGpu {
     /// of the test that holds it (`gpu_a_moving_camera_never_loses_what_it_drew`). Never set it
     /// otherwise.
     pub without_stand_ins: bool,
+    /// True to draw in stand-in only what this renderer already has a copy of, as before
+    /// TASK-S25-17, not a brick the streaming holds that was never drawn here (one that comes
+    /// into view as the camera turns): a control arm of `gpu_no_holes_while_flying`. Never set it
+    /// otherwise.
+    pub without_resident_stand_ins: bool,
+    /// True to dither a stand-in brick in the seams' band like any other, as before
+    /// TASK-S25-17, so that inside the finer ring it stands in for it is not drawn at all: a
+    /// control arm of `gpu_no_holes_while_flying`. Never set it otherwise.
+    pub stand_ins_dithered: bool,
+    /// When set, a frame makes at most this many meshes (and at most [`MAX_MESHES_PER_DRAW`])
+    /// with no limit of time, so that what is drawn does not depend on the machine's speed: for
+    /// tests that fly a camera (`gpu_no_holes_while_flying_*`). Never set it in the application,
+    /// whose frame is held to [`MESH_MILLISECONDS`].
+    pub meshes_a_frame: Option<usize>,
 }
 
 impl std::fmt::Debug for WorldGpu {
@@ -1118,6 +1144,9 @@ impl WorldGpu {
                 store: self.store.take(),
                 caps: self.caps,
                 without_stand_ins: self.without_stand_ins,
+                without_resident_stand_ins: self.without_resident_stand_ins,
+                stand_ins_dithered: self.stand_ins_dithered,
+                meshes_a_frame: self.meshes_a_frame,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
             };
@@ -1231,7 +1260,8 @@ impl WorldGpu {
             }
             _ => self.full = None,
         }
-        let mut skipped = if complete { 0 } else { todo.len().saturating_sub(MAX_MESHES_PER_DRAW) };
+        let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
+        let mut skipped = if complete { 0 } else { todo.len().saturating_sub(most) };
         todo.truncate(todo.len() - skipped);
         let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
             // Of each neighbour only the layer against this chunk (its first along the face's
@@ -1277,7 +1307,9 @@ impl WorldGpu {
         };
         let mut meshes: Vec<Mesh> = Vec::with_capacity(todo.len());
         for part in todo.chunks(threads * 8) {
-            if !complete && !meshes.is_empty() && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS {
+            let late =
+                self.meshes_a_frame.is_none() && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
+            if !complete && !meshes.is_empty() && late {
                 break;
             }
             meshes.extend(mesh_batch(part));
@@ -1458,8 +1490,43 @@ impl WorldGpu {
             .filter(|k| !near_keys.contains(k))
             .map(|k| (0, *k))
             // A retired brick the camera selects again stands in for itself while it is made again.
-            .chain(self.bricks.keys().filter(|k| !selected(**k) || self.retired.contains_key(*k)).copied());
-        let standing = if self.without_stand_ins { Vec::new() } else { stand_ins(unready, held) };
+            .chain(self.bricks.keys().filter(|k| !selected(**k) || self.retired.contains_key(*k)).copied())
+            // And a brick the streaming still holds (standing in, or for another camera) that this
+            // camera has no copy of yet, when it is in view: uploaded below if it stands in.
+            .chain(
+                frame
+                    .bricks
+                    .keys()
+                    .filter(|k| {
+                        !self.without_resident_stand_ins
+                            && k.0 > 0
+                            && !selected(**k)
+                            && !self.bricks.contains_key(*k)
+                            && seen(k)
+                    })
+                    .copied(),
+            );
+        let unready_items = unready;
+        let standing =
+            if self.without_stand_ins { Vec::new() } else { stand_ins(unready_items.iter().copied(), held) };
+        for item in &standing {
+            if item.0 == 0 || self.bricks.contains_key(item) {
+                continue;
+            }
+            let Some(brick) = frame.bricks.get(item) else { continue };
+            if self.free_bricks.is_empty()
+                && let Some(out) = unseen.pop()
+            {
+                self.drop_brick(out);
+            }
+            let Some(slot) = self.free_bricks.pop() else { break };
+            gpu.queue.write_buffer(
+                store,
+                (slot as usize * BRICK_WORDS * 4) as u64,
+                bytemuck::cast_slice(&brick_words(brick)),
+            );
+            self.bricks.insert(*item, (slot, Arc::clone(brick)));
+        }
         for idle in self.retired.values_mut() {
             *idle = idle.saturating_add(1);
         }
@@ -1530,6 +1597,19 @@ impl WorldGpu {
         self.marched = chosen.iter().map(|&i| candidates[i].pixels).sum::<f64>() / pane;
         let order: Vec<((u8, ChunkKey), u32)> = chosen.iter().map(|&i| held[i]).collect();
         self.drawn.extend(order.iter().map(|(key, _)| *key));
+        // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
+        // something of this camera's not yet ready (its finer partner in the band is missing).
+        let whole_set: std::collections::HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
+            std::collections::HashSet::new()
+        } else {
+            let mut set: std::collections::HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
+            for &(level, key) in &unready_items {
+                for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                    set.insert((to, cav_sim::world::clipmap::ancestor(level, key, to)));
+                }
+            }
+            set
+        };
         let mut instances: Vec<BrickInstance> = Vec::new();
         for (key, slot) in &order {
             let b = grid.brick_box(key.0, key.1);
@@ -1537,7 +1617,7 @@ impl WorldGpu {
             let cell = b.size().x / f64::from(BRICK_SIDE);
             instances.push(BrickInstance {
                 origin: [lo.x as f32, lo.y as f32, lo.z as f32, cell as f32],
-                info: [*slot, u32::from(key.0), 0, 0],
+                info: [*slot, u32::from(key.0), u32::from(whole_set.contains(key)), 0],
             });
         }
         let eye = camera.eye.to_f32();
