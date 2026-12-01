@@ -20,11 +20,22 @@ struct World {
     // For level k from 1: the snapped middle of level k − 1's box (xyz).
     rings: array<vec4<f32>, 12>,
     // x: how many chunk draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the
-    // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells.
+    // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: 1 to draw a
+    // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`).
     draws: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> w: World;
+// For each brick slot, its six neighbours' slots at its level (−x, +x, −y, +y, −z, +z), two to a
+// word, `NO_NEIGHBOUR` where none is resident (`WorldGpu::around`, TASK-S25-20).
+@group(0) @binding(7) var<storage, read> around: array<vec4<u32>>;
+const NO_NEIGHBOUR: u32 = 0xFFFFu;
+
+// The slot of brick `slot`'s neighbour across `face` (as `axis_normal`), or `NO_NEIGHBOUR`.
+fn neighbour(slot: u32, face: u32) -> u32 {
+    let word = around[slot][face / 2u];
+    return select(word & 0xFFFFu, word >> 16u, face % 2u == 1u);
+}
 // Each material's colour, linear RGB, by world index (alpha unused).
 @group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 256>;
 // Each chunk slot's origin relative to the target (xyz), metres.
@@ -176,6 +187,7 @@ struct BrickOut {
     @location(4) @interpolate(flat) brick: u32,
 };
 
+
 // The 36 corners of a cube's twelve triangles, as bits of the corner index (x, y, z).
 fn corner(i: u32) -> vec3<f32> {
     var faces = array<u32, 36>(
@@ -186,12 +198,7 @@ fn corner(i: u32) -> vec3<f32> {
     return vec3<f32>(f32(c & 1u), f32((c >> 1u) & 1u), f32((c >> 2u) & 1u));
 }
 
-@vertex
-fn vs_brick(
-    @builtin(vertex_index) vertex: u32,
-    @location(0) origin: vec4<f32>,
-    @location(1) info: vec4<u32>,
-) -> BrickOut {
+fn brick_vertex(vertex: u32, origin: vec4<f32>, info: vec4<u32>) -> BrickOut {
     // origin.xyz: the brick's corner relative to the target; origin.w: its cell, metres.
     // info.x: its slot; info.y: its level; info.z: 1 when it is drawn whole, never dithered (it
     // stands in for something finer not yet ready, `WorldGpu::prepare_list`).
@@ -207,13 +214,27 @@ fn vs_brick(
     return out;
 }
 
+@vertex
+fn vs_brick(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) origin: vec4<f32>,
+    @location(1) info: vec4<u32>,
+) -> BrickOut {
+    return brick_vertex(vertex, origin, info);
+}
+
+@fragment
+fn fs_brick(in: BrickOut) -> FragOut {
+    return brick_fragment(in);
+}
+
+
 struct FragOut {
     @location(0) colour: vec4<f32>,
     @builtin(frag_depth) depth: f32,
 };
 
-@fragment
-fn fs_brick(in: BrickOut) -> FragOut {
+fn brick_fragment(in: BrickOut) -> FragOut {
     let cell = in.params.x;
     let side = cell * 32.0;
     // The ray: from the eye (perspective) or along the view through this point (orthographic).
@@ -245,10 +266,56 @@ fn fs_brick(in: BrickOut) -> FragOut {
         discard;
     }
     let start = (ray_from + dir * enter - in.origin) / cell;
-    let base = in.slot * BRICK_WORDS;
-    let hit = march(base, start, dir / cell, entry_face);
+    var base = in.slot * BRICK_WORDS;
+    var hit = march(base, start, dir / cell, entry_face);
     if hit.hit == 0u {
         discard;
+    }
+    // A hit on the face the ray came in by, where the neighbouring brick's cell across it is
+    // solid, is a face that neighbour buries (TASK-S25-20): this ray met the ground in the
+    // neighbour first. It happens where two bricks meet, a fragment's one ray standing for all
+    // the samples the brick covers in a pixel; drawn, it was a thin dark line along the bricks'
+    // edges. The ray is followed back, from brick to brick (`around`), to the first empty cell,
+    // and meets the ground on the face between that cell and the solid one after it.
+    if hit.t == 0.0 && enter > 0.0 && hit.face == entry_face && w.draws.z == 0u {
+        let axis = entry_face / 2u;
+        var cur = neighbour(in.slot, entry_face);
+        var c = hit.cell;
+        c[axis] = select(0, 31, entry_face % 2u == 0u);
+        if cur != NO_NEIGHBOUR && cell_set(cur * BRICK_WORDS, c) {
+            // In `cur`'s cells: the ray's start moved by a brick along the axis.
+            var p = start;
+            p[axis] = p[axis] + select(-32.0, 32.0, entry_face % 2u == 0u);
+            let d = nonzero(dir / cell);
+            let up = d > vec3<f32>(0.0);
+            // Backwards: t falling from 0, cell by cell.
+            let back = select(vec3<i32>(1), vec3<i32>(-1), up);
+            let inv = vec3<f32>(1.0) / d;
+            var behind = (vec3<f32>(c + select(vec3<i32>(1), vec3<i32>(0), up)) - p) * inv;
+            for (var k = 0u; k < 192u; k = k + 1u) {
+                // The latest boundary behind: where the ray came into the solid cell `c`.
+                var a = 0u;
+                if behind.y > behind[a] { a = 1u; }
+                if behind.z > behind[a] { a = 2u; }
+                hit.t = behind[a];
+                hit.face = face_of(a, -back[a]);
+                hit.cell = c;
+                base = cur * BRICK_WORDS;
+                var next = c;
+                next[a] = next[a] + back[a];
+                var into = cur;
+                if next[a] < 0 || next[a] > 31 {
+                    into = neighbour(cur, a * 2u + select(0u, 1u, back[a] > 0));
+                    next[a] = next[a] - back[a] * 32;
+                }
+                if into == NO_NEIGHBOUR || !cell_set(into * BRICK_WORDS, next) {
+                    break;
+                }
+                cur = into;
+                c = next;
+                behind[a] = behind[a] - abs(inv[a]);
+            }
+        }
     }
     let at = ray_from + dir * (enter + hit.t);
     let clip = w.view_proj * vec4<f32>(at, 1.0);

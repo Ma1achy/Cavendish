@@ -83,7 +83,10 @@ gaps at speed and climbing (the owner's report: G1 now also at 1,000 and 3,000 m
 and climbs, natively and at a page's rate; every dive had ring-shaped holes where the seams' band
 dithered a coarse brick over a finer level that drew nothing there, fixed by drawing such a brick
 whole; the seams' dither moved from the screen onto the world's cells; pictures
-`docs/slices/S25/gaps-fast/`).
+`docs/slices/S25/gaps-fast/`). -20 the owner's open complaints: no lines at the bricks' edges (a face
+the neighbour buries followed back through the neighbours: 2,527 line pixels to 0); the
+stand-in-over-the-ready detector built, the fix open (two tried, neither kept: §7.12); the seams'
+flicker measured by level (0.58×, missed: a question below).
 
 **Open, in the brief's order:** -05 the invariant series, -08 the pool, -06/-07/-16
 the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
@@ -95,12 +98,14 @@ were not built (no crack found). E1b is recorded missed (0.72×), not moved: it 
 towers read side by side (TASK-S25-08). E2b is recorded missed (0.92×) and cannot be reached by
 pooling the towers (the interim review's I2): a question for the owner below. The one-buffer draw culls by collapsing a culled chunk's corners
 in the vertex stage rather than compacting the list with atomics (the order, and so the picture,
-stays the same on every run). TASK-S25-19's two frame-to-frame detectors are kept as `#[ignore]`d
-measurements, not tier tests: the still camera's (0 pixels change, but no control arm built yet)
-and the dither's flicker (0.59× a screen-fixed dither's, criterion ≤ 0.25× missed; most of what is
-left is one-pixel rounding at moving edges, which the measure cannot yet tell from the dither). The
-z-fighting the owner may see while moving (a stand-in marched whole over finer chunks already
-drawn) is not fixed: in `plan/IDEAS.md`.
+stays the same on every run). Since TASK-S25-20 (§7.12): three criteria written first are missed and kept
+as `#[ignore]`d measurements, each with a tier test beside it whose bound was set after measuring
+(worth a second look): flat ground one colour (1 pinhole pixel where four bricks meet; the lines
+test passes at 0), no stand-in over the ready (open: 247,976 pixels on the high circle; a mask
+discarding cut it to 0.15× but broke G1, a mask skipping kept G1 but made it 2.6× worse; next: a
+depth pre-pass of the ready finer items, or stand-ins let go region by region), the dither's
+flicker (0.58×, below). The still camera's detector stays a
+measurement: a deterministic renderer cannot fight on a still camera, so no control can fail it.
 
 ## S6's brief (1 Dec 2026) — written ahead, waiting for S25
 
@@ -1226,6 +1231,16 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **The seams' fade flickers where a point changes level twice (S25, TASK-S25-20, 1 Dec 2026;
+  `docs/slices/S25.md` §7.12).** Criterion (yours, through the coordinator): the fade's flicker at
+  most 0.25× a screen-fixed dither's. Measured by level, with the geometry's rounding left out:
+  2,958 world points flicker against 5,075 (0.58×); with the seams cut, 0. Every one changes level
+  exactly twice in one band: once as the continuous fade passes its threshold, once as the finer
+  ring's snapped box moves past it. The dither's pattern cannot remove that (it is now fixed per
+  world cell). Options: (a) the fade measured from the snapped box rather than the camera's
+  continuous place (one change a point, but the band then jumps a brick when the ring snaps, which
+  S5 chose against); (b) the snapped-box rule left out inside the band (to be measured for holes
+  and double drawing); (c) accept 0.58×. Until you say, nothing changes and the criterion stands.
 - **E2b, re-reading after a one-building edit ≤ 0.2× a fresh read (S25, 1 Dec 2026; the interim
   review's I2, `docs/slices/S25-review-interim.md`).** Measured 0.92× (edited 11.87 s, fresh
   12.89 s). After an edit every tower's read is made again (each cut covers the edited chunk's

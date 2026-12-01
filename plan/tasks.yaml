@@ -1096,6 +1096,9 @@
 - id: TASK-S25-19
   milestone: S25
   title: "No gaps at speed and climbing (the owner's report of 1 Dec 2026): the hole detector at 1,000 and 3,000 m/s and on dives and climbs, natively and at a page's rate; a z-fighting detector on a still camera; the seams' dither held to the world, measured for flicker; pictures"
+- id: TASK-S25-20
+  milestone: S25
+  title: "The owner's open complaints after S25-19: no lines at the bricks' edges (a face a neighbour buries followed back through the neighbours); the stand-in-over-the-ready detector (fix open); the seams' flicker measured by level (a question for the owner)"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
