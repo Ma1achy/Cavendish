@@ -34,6 +34,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use crate::time::Time;
 use crate::{Vec3, constants};
 
 /// Which way round the two interferometers are differenced.
@@ -534,20 +535,21 @@ pub trait Source: Sync {
     /// - `lower`, `upper`: the lower and the upper *arm's* rise above its launch point, metres,
     ///   up. Both interferometers fly the same pair of arms, so an arm point of interferometer
     ///   `k` is at `tower + ẑ·(heights[k] + rise)`.
-    /// - `time`: seconds on the scene's clock (absolute scene time, not flight time τ): the
-    ///   source is evaluated at the same instant as the atoms.
+    /// - `time`: the instant on the scene's clock (absolute scene time, not flight time τ): the
+    ///   source is evaluated at the same instant as the atoms. A [`Time`], not seconds, so that a
+    ///   periodic law can reduce its phase exactly (`docs/slices/S29.md` §2).
     ///
     /// It must be nothing when `lower` equals `upper` (the two arms at one point): the
     /// integrator relies on that and does not ask while both arms are on the floor. Multiply by
     /// [`Instrument::phase_scale`] and a weight in seconds to get radians; the result is not a
     /// potential and must not be compared between sources without that.
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2];
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2];
 
     /// Pushes onto `out` the times strictly inside `(from, to)` at which the source is not
-    /// smooth: it appears, vanishes, starts or stops. All three are seconds on the scene's clock
+    /// smooth: it appears, vanishes, starts or stops. All three are instants on the scene's clock
     /// (not flight time); the order pushed does not matter. The Gauss rule cuts its pieces
     /// there.
-    fn breaks(&self, _from: f64, _to: f64, _out: &mut Vec<f64>) {}
+    fn breaks(&self, _from: Time, _to: Time, _out: &mut Vec<Time>) {}
 }
 
 /// The two interferometers' phases for one shot, radians.
@@ -673,16 +675,14 @@ impl Reader {
 
     /// The breaks of the source inside the flight read out at `readout`, as flight times. The
     /// reference rules do not cut at them.
-    fn breaks(&self, source: &dyn Source, readout: f64) -> Vec<f64> {
-        let mut breaks = Vec::new();
+    fn breaks(&self, source: &dyn Source, readout: Time) -> Vec<f64> {
+        let mut at = Vec::new();
         if matches!(self.instrument.quadrature, Quadrature::Gauss { .. }) {
             let launch = readout - self.instrument.flight_time();
-            source.breaks(launch, readout, &mut breaks);
-            for b in &mut breaks {
-                *b -= launch;
-            }
+            source.breaks(launch, readout, &mut at);
+            return at.into_iter().map(|b| b.since(launch)).collect();
         }
-        breaks
+        Vec::new()
     }
 
     /// Visits the nodes of the flight with the panels halved `level` times, cut at `breaks`: the
@@ -693,7 +693,7 @@ impl Reader {
     }
 
     /// The flight integral at one level of refinement, node by node.
-    fn sum(&self, level: u32, breaks: &[f64], tower: Vec3, source: &dyn Source, readout: f64) -> Reading {
+    fn sum(&self, level: u32, breaks: &[f64], tower: Vec3, source: &dyn Source, readout: Time) -> Reading {
         let launch = readout - self.instrument.flight_time();
         let heights = [0.0, self.instrument.ifo_separation];
         let mut sum = [0.0; 2];
@@ -707,10 +707,12 @@ impl Reader {
     }
 
     /// What `source` adds to the shot of the tower at `tower` (its base, metres, the world's
-    /// frame) that is read out at `readout` seconds of scene time: launched at `readout − 2T`, integrated over the flight with the rule of the
+    /// frame) that is read out at `readout` on the scene's clock (seconds as an `f64`, or a
+    /// [`Time`]): launched at `readout − 2T`, integrated over the flight with the rule of the
     /// instrument as it stands. [`Self::read_to`] is the read that checks itself.
     #[must_use]
-    pub fn read(&self, tower: Vec3, source: &dyn Source, readout: f64) -> Reading {
+    pub fn read(&self, tower: Vec3, source: &dyn Source, readout: impl Into<Time>) -> Reading {
+        let readout = readout.into();
         let breaks = self.breaks(source, readout);
         self.sum(0, &breaks, tower, source, readout)
     }
@@ -724,7 +726,13 @@ impl Reader {
     /// all, counted before each rule is run. A read that stops for either reason says so
     /// (`settled` is false) and still returns its best reading and its estimate.
     #[must_use]
-    pub fn read_to(&self, tower: Vec3, source: &dyn Source, readout: f64, tolerance: f64) -> Audited {
+    pub fn read_to(
+        &self,
+        tower: Vec3,
+        source: &dyn Source,
+        readout: impl Into<Time>,
+        tolerance: f64,
+    ) -> Audited {
         self.read_to_within(tower, source, readout, tolerance, MAX_NODES)
     }
 
@@ -736,10 +744,11 @@ impl Reader {
         &self,
         tower: Vec3,
         source: &dyn Source,
-        readout: f64,
+        readout: impl Into<Time>,
         tolerance: f64,
         max_nodes: u64,
     ) -> Audited {
+        let readout = readout.into();
         let breaks = self.breaks(source, readout);
         let mut nodes = self.instrument.node_count(&breaks);
         let mut reading = self.sum(0, &breaks, tower, source, readout);
@@ -774,7 +783,7 @@ impl Reader {
     /// The gradiometer's phase from `source` alone, radians, with the sign and the rule of the
     /// instrument. `tower` and `readout` are as for [`Self::read`].
     #[must_use]
-    pub fn phase(&self, tower: Vec3, source: &dyn Source, readout: f64) -> f64 {
+    pub fn phase(&self, tower: Vec3, source: &dyn Source, readout: impl Into<Time>) -> f64 {
         self.read(tower, source, readout).gradiometer(self.instrument.sign)
     }
 }
@@ -784,31 +793,31 @@ impl Reader {
 /// Outside itself a uniform sphere is a point mass; inside, its potential is
 /// `−GM(3R² − r²)/(2R³)`, finite at the centre, so a sphere may pass through an atom's path where
 /// a point may not.
-pub struct Mass<P: Fn(f64) -> Vec3 + Sync> {
+pub struct Mass<P: Fn(Time) -> Vec3 + Sync> {
     /// Kilograms.
     pub mass: f64,
     /// The sphere's radius, metres; zero for a point.
     pub radius: f64,
-    /// Where its centre is at a time: seconds on the scene's clock in, metres in the world's
+    /// Where its centre is at a time: an instant on the scene's clock in, metres in the world's
     /// frame (x east, y north, z up) out.
     pub position: P,
-    /// `(from, until)`, seconds on the scene's clock: it exists from the first time up to but
-    /// not including the second, and adds nothing outside.
-    pub exists: (f64, f64),
-    /// Times at which its motion is not smooth, seconds on the scene's clock, in any order.
-    pub breaks: Vec<f64>,
+    /// `(from, until)` on the scene's clock: it exists from the first time up to but not
+    /// including the second, and adds nothing outside.
+    pub exists: (Time, Time),
+    /// Times at which its motion is not smooth, on the scene's clock, in any order.
+    pub breaks: Vec<Time>,
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> Mass<P> {
+impl<P: Fn(Time) -> Vec3 + Sync> Mass<P> {
     /// A point mass of `mass` kilograms that always exists and moves smoothly; `position` is as
     /// the field of that name.
     pub const fn point(mass: f64, position: P) -> Self {
-        Self { mass, radius: 0.0, position, exists: (f64::NEG_INFINITY, f64::INFINITY), breaks: Vec::new() }
+        Self { mass, radius: 0.0, position, exists: (Time::MIN, Time::MAX), breaks: Vec::new() }
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> Source for Mass<P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> Source for Mass<P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         if !(time >= self.exists.0 && time < self.exists.1) {
             return [0.0; 2];
         }
@@ -836,7 +845,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for Mass<P> {
         })
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         let ends = [self.exists.0, self.exists.1];
         out.extend(self.breaks.iter().chain(&ends).copied().filter(|t| *t > from && *t < to));
     }
@@ -857,7 +866,7 @@ pub struct Slab {
 }
 
 impl Source for Slab {
-    fn difference(&self, _: Vec3, _: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, _: Vec3, _: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         [TAU * self.density * self.thickness * (upper - lower); 2]
     }
 }
@@ -878,7 +887,7 @@ pub struct AxialDisc {
 }
 
 impl Source for AxialDisc {
-    fn difference(&self, _: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, _: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         let r = self.radius;
         let f = |s: f64| 0.5 * (s * s.hypot(r) + r * r * (s / r).asinh()) - 0.5 * s * s;
         let potential = |z: f64| {
@@ -896,7 +905,7 @@ mod tests {
     const ORIGIN: Vec3 = Vec3::ZERO;
 
     /// A fixed point mass.
-    fn fixed(mass: f64, at: Vec3) -> Mass<impl Fn(f64) -> Vec3 + Sync> {
+    fn fixed(mass: f64, at: Vec3) -> Mass<impl Fn(Time) -> Vec3 + Sync> {
         Mass::point(mass, move |_| at)
     }
 
@@ -1110,11 +1119,11 @@ mod tests {
     fn the_phase_is_linear_in_mass_and_sources_superpose() {
         let reader = Reader::new(Instrument::aion10());
         let a = fixed(3.0, Vec3::new(5.0, 0.0, 1.0));
-        let b = Mass::point(8.0, |t: f64| Vec3::new(-2.0, 6.0, 1.0 + (0.6 * t).cos()));
+        let b = Mass::point(8.0, |t: Time| Vec3::new(-2.0, 6.0, 1.0 + (0.6 * t.seconds()).cos()));
         let (ra, rb) = (reader.read(ORIGIN, &a, 4.0), reader.read(ORIGIN, &b, 4.0));
         struct Both<'a>(&'a dyn Source, &'a dyn Source);
         impl Source for Both<'_> {
-            fn difference(&self, t: Vec3, h: [f64; 2], l: f64, u: f64, time: f64) -> [f64; 2] {
+            fn difference(&self, t: Vec3, h: [f64; 2], l: f64, u: f64, time: Time) -> [f64; 2] {
                 let (x, y) = (self.0.difference(t, h, l, u, time), self.1.difference(t, h, l, u, time));
                 [x[0] + y[0], x[1] + y[1]]
             }
@@ -1164,11 +1173,11 @@ mod tests {
         // The potential is continuous across the surface.
         let sphere = Mass { radius: 0.2, ..fixed(1.0, ORIGIN) };
         let h = [0.0, 5.0];
-        let inside = sphere.difference(ORIGIN, h, 0.1, 0.2 - 1e-9, 0.0)[0];
-        let outside = sphere.difference(ORIGIN, h, 0.1, 0.2 + 1e-9, 0.0)[0];
+        let inside = sphere.difference(ORIGIN, h, 0.1, 0.2 - 1e-9, Time::ZERO)[0];
+        let outside = sphere.difference(ORIGIN, h, 0.1, 0.2 + 1e-9, Time::ZERO)[0];
         assert!((inside - outside).abs() < 1e-7 * inside.abs(), "{inside} {outside}");
         // At the centre: V/G = −3M/(2R); at the surface −M/R.
-        let centre_to_surface = sphere.difference(ORIGIN, h, 0.0, 0.2, 0.0)[0];
+        let centre_to_surface = sphere.difference(ORIGIN, h, 0.0, 0.2, Time::ZERO)[0];
         assert!((centre_to_surface - (-1.0 / 0.2 + 1.5 / 0.2)).abs() < 1e-12);
     }
 
@@ -1180,7 +1189,7 @@ mod tests {
         let always = reader.read(ORIGIN, &fixed(20.0, at), 3.0).lower;
         // Present for the whole flight, the first half, the second half.
         let window = |from: f64, until: f64| {
-            reader.read(ORIGIN, &Mass { exists: (from, until), ..fixed(20.0, at) }, 3.0).lower
+            reader.read(ORIGIN, &Mass { exists: (Time::from_seconds(from), Time::from_seconds(until)), ..fixed(20.0, at) }, 3.0).lower
         };
         let (first, second) = (window(0.0, 2.0), window(2.0, 10.0));
         assert_eq!(window(0.0, 10.0), always);
@@ -1196,7 +1205,7 @@ mod tests {
         let [lower, upper] = instrument.arms();
         let tau = 2.2005 - (3.0 - 1.46);
         let integrand =
-            fixed(20.0, at).difference(ORIGIN, [0.0, 5.0], lower.rise(tau), upper.rise(tau), 0.0)[0];
+            fixed(20.0, at).difference(ORIGIN, [0.0, 5.0], lower.rise(tau), upper.rise(tau), Time::ZERO)[0];
         let expected = instrument.phase_scale() * integrand * 1e-3;
         assert!(flash != 0.0 && (flash / expected - 1.0).abs() < 1e-6, "{flash} against {expected}");
     }
@@ -1225,7 +1234,7 @@ mod tests {
     fn a_disc_on_the_axis_matches_rings_of_point_masses() {
         // The closed form against the same disc as a sum of point masses, at two heights.
         let disc = AxialDisc { density: 1000.0, thickness: 0.5, radius: 3.0, depth: 1.0 };
-        let closed = disc.difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, 0.0);
+        let closed = disc.difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, Time::ZERO);
         let (rings, layers, spokes) = (400, 40, 1);
         let mut summed = [0.0f64; 2];
         for ring in 0..rings {
@@ -1235,7 +1244,7 @@ mod tests {
                 // On the axis a ring is one point at its radius.
                 let mass = 1000.0 * TAU * rho * (3.0 / f64::from(rings)) * (0.5 / f64::from(layers))
                     / f64::from(spokes);
-                let d = fixed(mass, Vec3::new(rho, 0.0, z)).difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, 0.0);
+                let d = fixed(mass, Vec3::new(rho, 0.0, z)).difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, Time::ZERO);
                 summed[0] += d[0];
                 summed[1] += d[1];
             }
@@ -1249,7 +1258,7 @@ mod tests {
             );
         }
         // Control: a disc of another radius is told apart.
-        let wider = AxialDisc { radius: 3.1, ..disc }.difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, 0.0);
+        let wider = AxialDisc { radius: 3.1, ..disc }.difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, Time::ZERO);
         assert!((wider[0] / summed[0] - 1.0).abs() > 1e-3);
     }
 
@@ -1276,7 +1285,7 @@ mod tests {
         // And a source that is not a number stops the audit at once.
         struct Broken;
         impl Source for Broken {
-            fn difference(&self, _: Vec3, _: [f64; 2], _: f64, _: f64, _: f64) -> [f64; 2] {
+            fn difference(&self, _: Vec3, _: [f64; 2], _: f64, _: f64, _: Time) -> [f64; 2] {
                 [f64::NAN; 2]
             }
         }
@@ -1305,7 +1314,7 @@ mod tests {
         path: fn(f64) -> Vec3,
         (first, step, count): (f64, f64, usize),
     ) -> Vec<f64> {
-        let source = Mass::point(mass, path);
+        let source = Mass::point(mass, move |t: Time| path(t.seconds()));
         (0..count).map(|n| reader.phase(tower, &source, first + n as f64 * step)).collect()
     }
 
@@ -1369,7 +1378,7 @@ mod tests {
         order: (6.0, 0.5),
         measure: {
             let instrument = Instrument { floor: false, ..Instrument::aion10() };
-            let source = Mass::point(1.0, anchor_oscillation);
+            let source = Mass::point(1.0, |t: Time| anchor_oscillation(t.seconds()));
             let reference = fine(instrument, 12, 0.73 / 64.0).read(ORIGIN, &source, 3.0).lower;
             // One panel for each half of the flight (h = T) is not yet in the asymptotic range: with
             // it the fit was 6.65 (docs/slices/S1.md §7.1). The order is fitted from T/2 down.
@@ -1401,7 +1410,7 @@ mod tests {
         measure: {
             let instrument = Instrument::aion10();
             let (reader, reference) = (Reader::new(instrument), fine(instrument, 12, 0.1 / 64.0));
-            let source = Mass::point(10.0, close_pass);
+            let source = Mass::point(10.0, |t: Time| close_pass(t.seconds()));
             let apart = |a: Reading, b: Reading| (a.lower - b.lower).abs().max((a.upper - b.upper).abs());
             let (mut audited_error, mut fixed_error, mut halvings) = (0.0f64, 0.0f64, 0);
             for shot in 0..25 {
@@ -1440,7 +1449,7 @@ mod tests {
             }
         };
         let tower = round(Vec3::new(3.7, 0.4, 0.0) + shift);
-        let source = Mass::point(1.0, move |t| round(anchor_oscillation(t) + shift));
+        let source = Mass::point(1.0, move |t: Time| round(anchor_oscillation(t.seconds()) + shift));
         (0..41).map(|n| reader.phase(tower, &source, 0.25 * f64::from(n))).collect()
     }
 

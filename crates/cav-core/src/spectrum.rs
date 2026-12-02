@@ -922,7 +922,7 @@ mod tests {
         // Control: a mass oscillating at 0.05 Hz, read by the forward model, has a comb.
         let reader = Reader::new(Instrument::aion10());
         let source =
-            Mass::point(1.0, |t: f64| crate::Vec3::new(3.0, 0.0, 1.0 + 0.5 * (TAU * 0.05 * t).cos()));
+            Mass::point(1.0, |t: crate::time::Time| crate::Vec3::new(3.0, 0.0, 1.0 + 0.5 * (TAU * 0.05 * t.seconds()).cos()));
         let series: Vec<f64> =
             (0..2000).map(|k| reader.phase(crate::Vec3::ZERO, &source, 1.46 + 2.0 * f64::from(k))).collect();
         let comb = periodogram(&series, dt, Classical::SCRIPTS);

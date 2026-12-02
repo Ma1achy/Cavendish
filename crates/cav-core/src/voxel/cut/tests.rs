@@ -3,6 +3,7 @@
 
 use super::convex::box_raw;
 use super::*;
+use crate::time::Time;
 use crate::polyhedral::Faceted;
 use crate::voxel::mesh::{Mesh, box_mesh, torus_mesh};
 use crate::voxel::shape::{Cuboid, Cylinder, Ellipsoid, Platonic, Polyhedron, Shell, Sphere};
@@ -287,7 +288,7 @@ fn cut_cells_are_bounded() {
 struct ExactSource(Faceted, f64);
 
 impl crate::forward::Source for ExactSource {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         let at = Vec3::ZERO - tower;
         heights.map(|h| {
             self.0.difference(self.1, [-at.x, -at.y], h + lower - at.z, h + upper - at.z, lower - upper)
@@ -625,7 +626,7 @@ fn c3_read_with(how: C3Read, change: impl FnOnce(&mut Vec<PieceSolid>, Vec3)) ->
     let C3 { reader, tower, exact, tree, mut solids } = c3(C3Body::Icosahedron);
     change(&mut solids, tower);
     let reference = reader.read(tower, &exact, 10.0);
-    let origin: fn(f64) -> Vec3 = |_| Vec3::ZERO;
+    let origin: fn(Time) -> Vec3 = |_| Vec3::ZERO;
     let body = match how {
         C3Read::Pieces(cells, octupole) => {
             TreeBody::with_pieces_within(&tree, solids, cells, octupole, origin)
@@ -715,7 +716,7 @@ fn piece_rounding(solid: &PieceSolid, density: f64, distance: f64) -> f64 {
 
 /// A source that, at every arm point pair the reader asks for, reads the `Pieces` body, its
 /// ledger and the exact solid, and keeps the worst ratios C3b holds below 1.
-struct C3bCheck<'a, P: Fn(f64) -> Vec3 + Sync> {
+struct C3bCheck<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a crate::voxel::kernel::TreeBody<P>,
     exact: &'a ExactSource,
     /// The cut cells' solids, in the tree's order, and their density (kg/m³).
@@ -727,8 +728,8 @@ struct C3bCheck<'a, P: Fn(f64) -> Vec3 + Sync> {
     worst: std::sync::Mutex<([f64; 2], Vec<f64>)>,
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> crate::forward::Source for C3bCheck<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> crate::forward::Source for C3bCheck<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let read = self.body.difference(tower, heights, lower, upper, time);
         let ledger = self
             .body
@@ -1117,7 +1118,7 @@ struct CellPoint {
 
 /// Each far cell's arm point pair of largest term, and of worst `f64` check beyond
 /// [`C3B_CELL_REACH`] diagonals, over every arm point pair the read evaluates.
-struct CellPoints<'a, P: Fn(f64) -> Vec3 + Sync> {
+struct CellPoints<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a crate::voxel::kernel::TreeBody<P>,
     solids: &'a [PieceSolid],
     density: f64,
@@ -1126,8 +1127,8 @@ struct CellPoints<'a, P: Fn(f64) -> Vec3 + Sync> {
     found: std::sync::Mutex<Vec<[Option<CellPoint>; 2]>>,
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> crate::forward::Source for CellPoints<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> crate::forward::Source for CellPoints<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let mut found = self.found.lock().unwrap();
         for height in heights {
             for (k, kept) in found.iter_mut().enumerate() {
@@ -1208,7 +1209,7 @@ fn c3b_s_far_cells_written_for_the_40_digit_reference() {
                 .map(|p| {
                     let arm = |rise: f64| [-centre.x, -centre.y, p.height + rise - centre.z];
                     let (piece_lower, piece_upper) = (arm(p.lower), arm(p.upper));
-                    let (_, piece, _) = body.piece_terms(k, tower, p.height, p.lower, p.upper, 10.0);
+                    let (_, piece, _) = body.piece_terms(k, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
                     format!(
                         "{{\"bits\": [{}, {}, {}], \"lower\": {piece_lower:?}, \"upper\": {piece_upper:?}, \
                          \"closed\": {}, \"shape\": {}}}",
@@ -1307,14 +1308,14 @@ fn far_cells_at_40_digits(octupole: bool) -> (f64, usize) {
         let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
         let plain = TreeBody::with_pieces_within(&tree, solids.clone(), PIECE_WITHIN, false, |_| Vec3::ZERO);
         for p in fixture.iter().filter(|p| p.geometry == name) {
-            let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0);
+            let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
             // The fixture is of these very pieces: a changed clipper is seen, not hidden.
             assert_eq!(piece_hash(&solids[p.cell]), p.shape, "{name} cell {}: the fixture is stale", p.cell);
             let term = term.expect("a far cell");
             let read = if octupole {
                 by_moments
             } else {
-                plain.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0).0
+                plain.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0)).0
             };
             let error = ((read - p.reference.0) - p.reference.1).abs();
             worst = worst.max(error / term);
@@ -1369,7 +1370,7 @@ fn c3b_ledger_over_cell_errors(scale: f64) -> Vec<(&'static str, [f64; 2], [usiz
                     5.0 => 1,
                     h => panic!("{name} cell {}: a height {h} that is neither interferometer's", p.cell),
                 };
-                let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, 10.0);
+                let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
                 let term = term.expect("a far cell");
                 terms[i] += if term == 0.0 { 0.0 } else { scale * term };
                 errors[i] += ((by_moments - p.reference.0) - p.reference.1).abs();
