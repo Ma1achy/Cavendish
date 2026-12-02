@@ -59,7 +59,32 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         out.push((format!("{name}/periodogram.frequencies"), periodogram.frequencies));
         out.push((format!("{name}/periodogram.power"), periodogram.power));
     }
+    out.extend(trig());
     out
+}
+
+/// The portable trigonometry (`cav_core::trig`, C7 of `docs/slices/S29.md`): a digest of
+/// `sin_cos_turns` at 10⁶ points over a turn and at whole turns up to 2⁵¹ plus a fraction (FNV-1a
+/// over the bits, its two halves as exact numbers), and every thousandth pair itself, so a
+/// difference says where. Held to the bit: it uses no maths library.
+fn trig() -> Vec<(String, Vec<f64>)> {
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut sample = Vec::new();
+    let large = [1e3, 1e9, 2f64.powi(40), 2f64.powi(51)].into_iter().flat_map(|n| [n + 0.1, -(n + 0.3)]);
+    let points = (0..1_000_000).map(|i| f64::from(i) * 1e-6).chain(large);
+    for (i, x) in points.enumerate() {
+        let (s, c) = cav_core::trig::sin_cos_turns(x);
+        for v in [s, c] {
+            for byte in v.to_bits().to_le_bytes() {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        if i % 1000 == 0 {
+            sample.extend([s, c]);
+        }
+    }
+    let halves = vec![(digest >> 32) as f64, (digest & 0xffff_ffff) as f64];
+    vec![("trig/sin_cos_turns.digest".to_owned(), halves), ("trig/sin_cos_turns.sample".to_owned(), sample)]
 }
 
 /// The numbers as text: one line `label index bits` a number, bits in hexadecimal.

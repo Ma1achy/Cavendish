@@ -98,6 +98,16 @@ the first run, its closed-form second moments included (the hemispheres' `r²/5 
 The steps of section 2 were not needed to test it and were not followed then; the voxel-body
 recipe covers putting a shape in a scene.
 
+## A solid of revolution, or a thin body
+
+A cone, torus or annulus is `cav_core::voxel::revolved::Revolved { centre, axis, section }`: add a
+`Section` (`contains` on `(ρ², z)`, and `rectangle`, its exact cover of the `(ρ, z)` rectangle a box
+maps to, with the closed volume and second moments). Add it to `voxel::tests::shapes` and `surface`
+and every conservativeness and volume test runs on it. A **thin** body (no volume: `Ring`, `Rod`,
+`Sheet`, `Disc`) is read `Exact` only and *drawn* by a proxy one pitch thick (`ShapeKind::solid_drawn`);
+its exact read is a `cav_core::analytic::Analytic`
+([a source](a-source.md#an-analytic-body-a-closed-form-or-an-exact-1-d-integral-task-s5-07)).
+
 ## A mesh rather than a new kind
 
 Often a new kind is not needed: an OBJ or STL file is imported as a body (`import <file> fit

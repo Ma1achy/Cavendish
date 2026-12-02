@@ -50,28 +50,50 @@ Rust definitions, so the docs, the Python stubs and the engine cannot drift.
 ## 3. Using it
 
 ```python
+"""Windows of a population of walkers, for a training loop."""
+
+from __future__ import annotations
+
 import cavendish as cav
 from cavendish import Err
 
-src = cav.Source.scenes("scenes/room/people.ron",
-                        vary      = {"population.walkers.count": cav.Uniform(1, 4),
-                                "population.walkers.mass": cav.Normal(75, 12),
-                                "array.preset": cav.Choice(["aion10", "aice100"])},
-                        count = 200_000, root_seed = 7)
+src = cav.Source.scenes(
+    "scenes/room/people.ron",
+    vary       = {
+        "population.walkers.count": cav.Uniform(1, 4),
+        "population.walkers.mass":  cav.Normal(75, 12),
+        "array.preset":             cav.Choice(["aion10", "aice100"]),
+    },
+    count      = 200_000,
+    root_seed  = 7,
+)
 if isinstance(src, Err):
-    raise SystemExit(f"cannot build the source: {src.err_value!r}")
-split = cav.split(src.ok_value, by = "scene_seed", salt = "run-1", val = 0.05, test = 0.05)
-batches = cav.batches(src.ok_value, table = "shots", window = 64, batch_size = 32,
-                      inputs = ["phase", "readout_time", "mask"],
-                      targets = ["tracks.position@shot"],      # aligned to each shot's readout time
-                      indices = split.ok_value["train"], seed = 0, threads = 8)
-for b in batches.ok_value:
+    raise SystemExit(f"cannot build the source: {src.error!r}")
+split = cav.split(src.value, by = "scene_seed", salt = "run-1", val = 0.05, test = 0.05)
+if isinstance(split, Err):
+    raise SystemExit(f"cannot split: {split.error!r}")
+batches = cav.batches(
+    src.value,
+    table      = "shots",
+    window     = 64,
+    batch_size = 32,
+    inputs     = ["phase", "readout_time", "mask"],
+    targets    = ["tracks.position@shot"],      # aligned to each shot's readout time
+    indices    = split.value["train"],
+    seed       = 0,
+    threads    = 8,
+)
+if isinstance(batches, Err):
+    raise SystemExit(f"cannot batch: {batches.error!r}")
+for b in batches.value:
     b["phase"]   # [B, T, D] float32   (T shots, D towers)
     b["mask"]    # [B, T, D] bool
     b["target"]  # [B, T, S, 3] with b["target_mask"] for absent sources
     b["meta"]    # per-window: scene hash, preset, seeds, numerics
-cav.write_manifest("run-1.json", cav.manifest(src.ok_value, split.ok_value["train"],
-                                              ledger = batches.ok_value.ledger))
+cav.write_manifest(
+    "run-1.json",
+    cav.manifest(src.value, split.value["train"], ledger = batches.value.ledger),
+)
 ```
 
 - **Results, not exceptions**, exactly as Four: `cav.Result[T, cav.Error]` with `Ok`/`Err`, `match`-able

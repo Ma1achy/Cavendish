@@ -73,6 +73,13 @@ pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&st
             .map_or([0.0, 0.0, 1.0], |body| body.motion.anchor().0);
         return cav_sim::Motion::starter(kind, at).and_then(|motion| serde_json::to_value(motion).ok());
     }
+    // A body's orientation, added or changed to a kind: the kind's starter, which has a unit axis
+    // (the schema's template would have the zero vector, which is not an axis).
+    if path.ends_with(".orientation")
+        && let Some(orientation) = cav_sim::Orientation::starter(variant.unwrap_or("Fixed"))
+    {
+        return serde_json::to_value(orientation).ok();
+    }
     // A body's first part: a ball of its own material on its surface, two cells across.
     if let Some(shape) = path.strip_suffix(".parts[]") {
         let pitch = paths::get(&spec.to_value(), &format!("{shape}.pitch")).ok()?.as_f64()?;

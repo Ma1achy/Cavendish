@@ -225,6 +225,176 @@ impl Mul for Mat4 {
     }
 }
 
+/// A unit quaternion `w + x i + y j + z k`: a rotation, `f64`, Hamilton's convention.
+///
+/// `rotate` takes a vector from a body's frame to the frame the body is turned in (the world's),
+/// so a body's pose `(position, rotation)` places a body-frame point `p` at
+/// `position + rotation.rotate(p)`. Plain `f64` with no `mul_add`, so the arithmetic is the same
+/// on every machine (`docs/research/rigid-bodies.md` §4); the constructors that take an angle use
+/// the platform's `sin` and `cos`, as `Motion` does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quat {
+    /// The scalar part: `cos(angle/2)` for a turn by `angle`.
+    pub w: f64,
+    /// The first component of the vector part: `sin(angle/2)` times the axis' x.
+    pub x: f64,
+    /// The second component of the vector part.
+    pub y: f64,
+    /// The third component of the vector part.
+    pub z: f64,
+}
+
+impl Quat {
+    /// No turn.
+    pub const IDENTITY: Self = Self { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+
+    /// The turn by `angle` radians, right-handed, about the unit vector `axis` (it is normalised
+    /// here, so a vector that is nearly one is fine; the zero vector gives no turn).
+    #[must_use]
+    pub fn from_axis_angle(axis: Vec3, angle: f64) -> Self {
+        let n = axis.normalised();
+        if n == Vec3::ZERO {
+            return Self::IDENTITY;
+        }
+        let (s, c) = (0.5 * angle).sin_cos();
+        Self { w: c, x: n.x * s, y: n.y * s, z: n.z * s }
+    }
+
+    /// The turn `Rz(phi) · Rx(theta) · Rz(psi)` (z–x–z Euler angles, radians): `psi` about the
+    /// body's own z first, then `theta` about x, then `phi` about the world's z.
+    #[must_use]
+    pub fn from_euler_zxz(phi: f64, theta: f64, psi: f64) -> Self {
+        Self::from_axis_angle(Vec3::Z, phi)
+            .mul(Self::from_axis_angle(Vec3::X, theta))
+            .mul(Self::from_axis_angle(Vec3::Z, psi))
+    }
+
+    /// The shortest turn that takes the unit vector `from` to the unit vector `to` (the
+    /// identity when they agree; a half turn about a perpendicular axis when they are opposite).
+    #[must_use]
+    pub fn between(from: Vec3, to: Vec3) -> Self {
+        let (a, b) = (from.normalised(), to.normalised());
+        let d = a.dot(b);
+        if d > 1.0 - 1e-15 {
+            return Self::IDENTITY;
+        }
+        if d < -1.0 + 1e-15 {
+            let perpendicular = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            return Self::from_axis_angle(a.cross(perpendicular), std::f64::consts::PI);
+        }
+        let c = a.cross(b);
+        Self { w: 1.0 + d, x: c.x, y: c.y, z: c.z }.normalised()
+    }
+
+    /// The Hamilton product `self · o`: the turn `o` first, then `self`.
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn mul(self, o: Self) -> Self {
+        Self {
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+        }
+    }
+
+    /// The opposite turn (the inverse, for a unit quaternion).
+    #[must_use]
+    pub const fn conjugate(self) -> Self {
+        Self { w: self.w, x: -self.x, y: -self.y, z: -self.z }
+    }
+
+    /// The same turn scaled to unit length (the identity for the zero quaternion).
+    #[must_use]
+    pub fn normalised(self) -> Self {
+        let l = (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if l > 0.0 {
+            Self { w: self.w / l, x: self.x / l, y: self.y / l, z: self.z / l }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    /// Whether this is exactly no turn (`w = 1`, the vector part zero, a negative zero counting
+    /// as zero). The reads take their old vertical path exactly then.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.w == 1.0 && self.x == 0.0 && self.y == 0.0 && self.z == 0.0
+    }
+
+    /// `v` turned: `v + 2w (u × v) + 2 u × (u × v)`, `u` the vector part.
+    #[must_use]
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let u = Vec3::new(self.x, self.y, self.z);
+        let t = u.cross(v) * 2.0;
+        v + t * self.w + u.cross(t)
+    }
+
+    /// `v` turned back: [`Self::rotate`] of the opposite turn, so `rotate_inverse(rotate(v)) = v`.
+    /// It takes a world-frame vector to the body's frame.
+    #[must_use]
+    pub fn rotate_inverse(self, v: Vec3) -> Vec3 {
+        self.conjugate().rotate(v)
+    }
+
+    /// The turn as a matrix `R` with `R v = rotate(v)`, rows first: `m[row][column]`.
+    #[must_use]
+    pub fn to_matrix(self) -> [[f64; 3]; 3] {
+        let cols = [Vec3::X, Vec3::Y, Vec3::Z].map(|e| self.rotate(e).to_array());
+        [
+            [cols[0][0], cols[1][0], cols[2][0]],
+            [cols[0][1], cols[1][1], cols[2][1]],
+            [cols[0][2], cols[1][2], cols[2][2]],
+        ]
+    }
+
+    /// The normalised linear blend from `self` (at `s = 0`) to `o` (at `s = 1`), taking the short
+    /// way round. Its rate is not constant along the way: for a constant-rate turn use the
+    /// closed forms of the scene's `Orientation`.
+    #[must_use]
+    pub fn nlerp(self, o: Self, s: f64) -> Self {
+        let sign = if self.w * o.w + self.x * o.x + self.y * o.y + self.z * o.z < 0.0 { -1.0 } else { 1.0 };
+        let k = s * sign;
+        Self {
+            w: self.w * (1.0 - s) + o.w * k,
+            x: self.x * (1.0 - s) + o.x * k,
+            y: self.y * (1.0 - s) + o.y * k,
+            z: self.z * (1.0 - s) + o.z * k,
+        }
+        .normalised()
+    }
+}
+
+/// Where a body's frame is, and how it is turned: the position of its origin in the world's
+/// frame (metres) and the turn that takes its own axes to the world's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    /// Where the body's origin (its centre) is, metres, in the world's frame.
+    pub position: Vec3,
+    /// How the body is turned: body frame to world frame.
+    pub rotation: Quat,
+}
+
+impl Pose {
+    /// A pose at `position` with no turn.
+    #[must_use]
+    pub const fn at(position: Vec3) -> Self {
+        Self { position, rotation: Quat::IDENTITY }
+    }
+
+    /// The world-frame point of body-frame point `p`, metres.
+    #[must_use]
+    pub fn apply(&self, p: Vec3) -> Vec3 {
+        self.position + self.rotation.rotate(p)
+    }
+
+    /// The body-frame point of world-frame point `p`, metres: the inverse of [`Self::apply`].
+    #[must_use]
+    pub fn invert(&self, p: Vec3) -> Vec3 {
+        self.rotation.rotate_inverse(p - self.position)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

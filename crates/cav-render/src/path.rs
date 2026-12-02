@@ -80,7 +80,22 @@ impl Path {
 /// start and stop). A body at rest has none.
 #[must_use]
 pub fn has_path(body: &BodySpec, gravity: f64) -> bool {
-    body.motion.frequency(gravity).is_some() || !body.motion.breaks().is_empty()
+    body.motion.frequency(gravity).is_some() || !body.motion.breaks().is_empty() || orbit_rate(body).is_some()
+}
+
+/// How often a body's centre goes round the pivot it turns about, hertz: `Some` for a body on a
+/// `Spin` with a pivot (an offset rotor, whose centre moves though its motion may not), else
+/// `None`. Its path is the centre's, not the motion's alone (TASK-S6-09).
+#[must_use]
+pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
+    match &body.orientation {
+        Some(cav_sim::Orientation::Spin { frequency, pivot, .. })
+            if *frequency > 0.0 && *pivot != [0.0; 3] =>
+        {
+            Some(*frequency)
+        }
+        _ => None,
+    }
 }
 
 /// How many pieces each body's path may have in `scene`: [`PATH_PIECES`], or an even share of
@@ -100,7 +115,14 @@ pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> 
     let (appears, vanishes) = body.exists();
     let from = appears.max(0.0);
     let mut to = vanishes.min(duration).min(from + PATH_SPAN);
-    if let Some(period) = body.motion.period(gravity)
+    // A body going round a pivot repeats as its motion does; one at rest does so as its turn
+    // does; a moving one about a pivot has no one period to say (it is drawn over its life).
+    let period = match (orbit_rate(body), &body.motion) {
+        (Some(rate), Motion::Static { .. }) => Some(1.0 / rate),
+        (Some(_), _) => None,
+        (None, motion) => motion.period(gravity),
+    };
+    if let Some(period) = period
         && period < to - from
     {
         to = from + period;
@@ -148,18 +170,34 @@ struct Piece {
 /// most `allowance` pieces. `gravity` is the site's, metres per second squared. See this
 /// module's notes for the rule and its bound.
 #[must_use]
-pub fn path_of(motion: &Motion, gravity: f64, (from, to): (f64, f64), allowance: usize) -> Path {
+pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
+    let place = |t: f64| Vec3::from_array(motion.position(t, gravity));
+    path_through(&place, &motion.breaks(), motion.fastest(gravity), span, allowance)
+}
+
+/// The path of a point that is at `place(t)` at `t` seconds, from `from` to `to` (`span`), in at
+/// most `allowance` pieces: [`path_of`] for any position, given where its kinks are (`breaks`,
+/// seconds) and how quick its quickest part is (`fastest`, hertz). The body's own path, with a
+/// pivot, is one of these.
+#[must_use]
+pub fn path_through(
+    place: &dyn Fn(f64) -> Vec3,
+    breaks: &[f64],
+    fastest: f64,
+    (from, to): (f64, f64),
+    allowance: usize,
+) -> Path {
     let allowance = allowance.max(1);
-    let knot = |t: f64| Knot { t, at: Vec3::from_array(motion.position(t, gravity)) };
+    let knot = |t: f64| Knot { t, at: place(t) };
     if to <= from || !from.is_finite() || !to.is_finite() {
         return Path::default();
     }
     // The smooth stretches: cut at the motion's kinks.
     let mut cuts = vec![from];
-    cuts.extend(motion.breaks().into_iter().filter(|t| *t > from && *t < to));
+    cuts.extend(breaks.iter().copied().filter(|t| *t > from && *t < to));
     cuts.push(to);
     // Four pieces to each period of the quickest part, to begin with.
-    let rate = motion.fastest(gravity).max(0.0) * SEEDS_PER_PERIOD;
+    let rate = fastest.max(0.0) * SEEDS_PER_PERIOD;
     let seeds: Vec<f64> = cuts.windows(2).map(|w| ((w[1] - w[0]) * rate).ceil().max(1.0)).collect();
     let wanted: f64 = seeds.iter().sum();
     let mut capped = false;
@@ -242,8 +280,21 @@ pub fn path(body: &BodySpec, gravity: f64, duration: f64, allowance: usize) -> P
         return Path::default();
     }
     match span(body, gravity, duration) {
-        Some(stretch) => path_of(&body.motion, gravity, stretch, allowance),
+        Some(stretch) => path_of_body(body, gravity, stretch, allowance),
         None => Path::default(),
+    }
+}
+
+/// The path of body's centre over `span`: its motion's, or, for a body going round a pivot, where
+/// its pose puts it ([`BodySpec::position`]).
+fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
+    match orbit_rate(body) {
+        None => path_of(&body.motion, gravity, span, allowance),
+        Some(rate) => {
+            let place = |t: f64| Vec3::from_array(body.position(t, gravity));
+            let fastest = body.motion.fastest(gravity).max(rate);
+            path_through(&place, &body.motion.breaks(), fastest, span, allowance)
+        }
     }
 }
 
@@ -258,11 +309,12 @@ pub fn capped(scene: &SceneSpec) -> Vec<String> {
     for body in scene.bodies.iter().filter(|b| has_path(b, gravity)) {
         let Some((from, to)) = span(body, gravity, scene.duration) else { continue };
         let stretches = 1.0 + body.motion.breaks().len() as f64;
-        let seeds = (to - from) * body.motion.fastest(gravity).max(0.0) * SEEDS_PER_PERIOD + stretches;
+        let fastest = body.motion.fastest(gravity).max(orbit_rate(body).unwrap_or(0.0));
+        let seeds = (to - from) * fastest.max(0.0) * SEEDS_PER_PERIOD + stretches;
         if seeds * f64::from(1_u32 << MAX_DEPTH) <= allowance as f64 {
             continue;
         }
-        if path_of(&body.motion, gravity, (from, to), allowance).capped {
+        if path_of_body(body, gravity, (from, to), allowance).capped {
             labels.push(body.label.clone());
         }
     }

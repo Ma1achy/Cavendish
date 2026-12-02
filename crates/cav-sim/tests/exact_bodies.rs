@@ -249,16 +249,17 @@ fn an_exact_body_is_bounded() {
     )]);
     let part = contribution(&scene, SourceId::Body(0), &shots(&scene).unwrap(), &|| false).unwrap();
     assert!(!part.settled && part.warnings.iter().any(|w| w.contains("10200")), "{:?}", part.warnings);
-    // A curved solid and a body with parts are refused, naming the field.
+    // A solid the exact read has no form for (a hollow ball) and a body with parts are refused,
+    // naming the field. (A Sphere is read exactly since TASK-S5-07.)
     let mut sphere = scene_with(vec![]);
     sphere.bodies.push(BodySpec::shaped(
         "ball",
         1.0,
-        exact(ShapeKind::Sphere { radius: 0.3 }, 0.05),
+        exact(ShapeKind::Shell { outer: 0.3, inner: 0.1 }, 0.05),
         Motion::Static { position: [2.0, 0.0, 1.0] },
     ));
     let why = sphere.validate().unwrap_err().0;
-    assert!(why.starts_with("bodies[0].shape.representation") && why.contains("Sphere"), "{why}");
+    assert!(why.starts_with("bodies[0].shape.representation") && why.contains("Shell"), "{why}");
     let mut parted = exact(ShapeKind::Cuboid { size: [0.5; 3] }, 0.05);
     parted.material = Some("steel".into());
     parted.parts.push(cav_sim::shape::PartSpec {

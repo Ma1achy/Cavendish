@@ -85,6 +85,36 @@ pub fn lift(body: &BodySpec) -> f64 {
                 }
             }
             ShapeKind::Ellipsoid { radii } => radii[2],
+            ShapeKind::Cone { radius, height, axis } => {
+                if *axis == crate::Axis::Z {
+                    height / 2.0
+                } else {
+                    *radius
+                }
+            }
+            ShapeKind::Torus { major, minor, axis } => {
+                if *axis == crate::Axis::Z {
+                    *minor
+                } else {
+                    major + minor
+                }
+            }
+            ShapeKind::Ring { radius, axis } => {
+                if *axis == crate::Axis::Z {
+                    0.0
+                } else {
+                    *radius
+                }
+            }
+            ShapeKind::Disc { outer, axis, .. } => {
+                if *axis == crate::Axis::Z {
+                    0.0
+                } else {
+                    *outer
+                }
+            }
+            ShapeKind::Rod { from, to } => (-from.0[2]).max(-to.0[2]).max(0.0),
+            ShapeKind::Sheet { corners } => corners.iter().map(|v| -v.0[2]).fold(0.0_f64, f64::max),
             // The circumradius bounds every solid's half height.
             ShapeKind::Platonic { solid, edge } => edge * circumradius(*solid),
             ShapeKind::Polyhedron { vertices } => vertices.iter().map(|v| -v.0[2]).fold(0.0_f64, f64::max),
@@ -110,6 +140,18 @@ pub fn reach(body: &BodySpec) -> f64 {
             }
             ShapeKind::Cylinder { radius, length, .. } => radius.hypot(0.5 * length),
             ShapeKind::Ellipsoid { radii } => radii.iter().copied().fold(0.0, f64::max),
+            ShapeKind::Cone { radius, height, .. } => radius.hypot(0.5 * height),
+            ShapeKind::Torus { major, minor, .. } => major + minor,
+            ShapeKind::Ring { radius, .. } => *radius,
+            ShapeKind::Disc { outer, .. } => *outer,
+            ShapeKind::Rod { from, to } => [from, to]
+                .iter()
+                .map(|v| (v.0[0] * v.0[0] + v.0[1] * v.0[1] + v.0[2] * v.0[2]).sqrt())
+                .fold(0.0, f64::max),
+            ShapeKind::Sheet { corners } => corners
+                .iter()
+                .map(|v| (v.0[0] * v.0[0] + v.0[1] * v.0[1] + v.0[2] * v.0[2]).sqrt())
+                .fold(0.0, f64::max),
             ShapeKind::Platonic { solid, edge } => edge * circumradius(*solid),
             ShapeKind::Polyhedron { vertices } => vertices
                 .iter()

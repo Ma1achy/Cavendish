@@ -673,7 +673,7 @@ pub fn drawing_within(
         .bodies
         .iter()
         .filter(|b| b.appears.is_none_or(|t| time >= t) && b.vanishes.is_none_or(|t| time < t))
-        .map(|b| b.motion.position(time, gravity))
+        .map(|b| b.position(time, gravity))
         .collect();
 
     // What the drawing must hold, in (u, v) metres.

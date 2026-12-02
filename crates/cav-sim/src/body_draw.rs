@@ -13,6 +13,7 @@
 //! so.
 
 use cav_core::Vec3;
+use cav_core::polyhedral::Faceted;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -220,6 +221,51 @@ fn cylinder(radius: f64, half: f64, axis: usize) -> Vec<[Vec3; 3]> {
     out.into_iter().map(|t| t.map(turn)).collect()
 }
 
+/// The sides of the turn of a solid of revolution's surface.
+const REVOLVE_SIDES: u32 = 48;
+
+/// A circle of radius `b` about `(major, 0)` in the `(ρ, z)` half-plane, anticlockwise, as a
+/// polygon of 24 corners.
+fn circle(major: f64, b: f64) -> Vec<[f64; 2]> {
+    (0..24)
+        .map(|k| {
+            let a = std::f64::consts::TAU * f64::from(k) / 24.0;
+            [major + b * a.cos(), b * a.sin()]
+        })
+        .collect()
+}
+
+/// The surface of the solid made by turning the closed polygon `profile` (anticlockwise in the
+/// `(ρ, z)` half-plane, `ρ ≥ 0`) about the z axis, then the axes turned so that z becomes `axis`
+/// (a cyclic turn keeps the winding): triangles anticlockwise seen from outside.
+fn revolved(profile: &[[f64; 2]], axis: usize) -> Vec<[Vec3; 3]> {
+    let turn = |p: Vec3| match axis {
+        0 => Vec3::new(p.z, p.x, p.y),
+        1 => Vec3::new(p.y, p.z, p.x),
+        _ => p,
+    };
+    let n = REVOLVE_SIDES;
+    let at = |p: [f64; 2], k: u32| {
+        let a = std::f64::consts::TAU * f64::from(k % n) / f64::from(n);
+        Vec3::new(p[0] * a.cos(), p[0] * a.sin(), p[1])
+    };
+    let mut out = Vec::new();
+    for (i, a) in profile.iter().enumerate() {
+        let b = profile[(i + 1) % profile.len()];
+        for k in 0..n {
+            let (a0, a1, b0, b1) = (at(*a, k), at(*a, k + 1), at(b, k), at(b, k + 1));
+            // A point on the axis makes one of the two triangles flat: left out.
+            if a[0] > 0.0 {
+                out.push([a0, a1, b1]);
+            }
+            if b[0] > 0.0 {
+                out.push([a0, b1, b0]);
+            }
+        }
+    }
+    out.into_iter().map(|t| t.map(turn)).collect()
+}
+
 /// The surface of `kind` as triangles, in the body's frame ([`Surface`]): a mesh's own triangles
 /// (read from its file or the session's held copy), a polyhedron's faces, a box's twelve; a curved
 /// solid tessellated.
@@ -253,6 +299,33 @@ pub fn surface(kind: &ShapeKind) -> Result<Surface, String> {
         }
         ShapeKind::Cylinder { radius, length, axis } => {
             tessellated(cylinder(*radius, 0.5 * length, *axis as usize))
+        }
+        ShapeKind::Cone { radius, height, axis } => tessellated(revolved(
+            &[[0.0, -0.5 * height], [*radius, -0.5 * height], [0.0, 0.5 * height]],
+            *axis as usize,
+        )),
+        ShapeKind::Torus { major, minor, axis } => {
+            tessellated(revolved(&circle(*major, *minor), *axis as usize))
+        }
+        ShapeKind::Ring { radius, axis } => {
+            let tube = (0.005 * radius).max(1e-6);
+            tessellated(revolved(&circle(*radius, tube), *axis as usize))
+        }
+        ShapeKind::Disc { outer, inner, axis } => {
+            let half = (0.005 * outer).max(1e-6);
+            tessellated(revolved(
+                &[[*inner, -half], [*outer, -half], [*outer, half], [*inner, half]],
+                *axis as usize,
+            ))
+        }
+        ShapeKind::Rod { .. } | ShapeKind::Sheet { .. } => {
+            let hull = kind.thin_hull(0.0)?;
+            let solid = Faceted::from_polyhedron(&hull).map_err(|e| e.0)?;
+            let v = solid.vertices();
+            Surface {
+                triangles: solid.faces().iter().map(|f| f.corners.map(|i| v[i as usize])).collect(),
+                tessellated: false,
+            }
         }
         ShapeKind::Mesh { file, scale, hash } => {
             // The mesh the solid is made of (`ShapeKind::solid`), in the same frame.
