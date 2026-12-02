@@ -13,7 +13,7 @@
 //! **At the end** ([`AtEnd`], `end loop|stop|run-on`) playing loops to the start (as it begins),
 //! stops with the playhead at exactly the duration, or runs on: the scene's duration grows by
 //! its length at the start of the run, each extension continuing the same `set` so that a whole
-//! run is one undo, up to the schema's limit (`cav_sim::spec::limits::DURATION`), where playing
+//! run is one undo, up to `cav_sim::spec::limits::RUN_ON`, where playing
 //! stops and the log says so ([`crate::Shell::advance`]). Each extension is an edit: the engine
 //! computes the signal again for the longer timeline, off the frame's thread.
 //!

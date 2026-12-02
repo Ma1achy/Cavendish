@@ -1828,6 +1828,16 @@ impl Engine {
         self.patience = patience;
     }
 
+    /// Reads the window `[from, to)` of a long run (the shots launched in it, numbered as the run
+    /// numbers them), or, with `None`, the whole run, and asks for it afresh. It is a setting of the
+    /// reading, like the patience: not part of the scene, not journalled and not undone. A bundle
+    /// written while it is set is of the window (`first_shot` in its manifest says which shots).
+    /// `cav run --from --to` sets it.
+    pub fn set_window(&mut self, window: Option<[Time; 2]>) {
+        self.forward.set_window(window);
+        self.schedule(true);
+    }
+
     /// Holds the series worker alone before its next job, or lets it go on; readings still
     /// arrive. For tests that must say a reading did not wait for the series, without a clock.
     #[doc(hidden)]

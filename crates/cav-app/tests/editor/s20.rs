@@ -2210,7 +2210,7 @@ fn the_end_loops_stops_or_runs_on() {
     assert_eq!(rig.shell.engine.depth(), (depth.0 + 1, 0));
 
     // The longest timeline: the run goes up to it, then stops there and says so.
-    let limit = cav_sim::spec::limits::DURATION;
+    let limit = cav_sim::spec::limits::RUN_ON;
     let mut rig = fresh("run-on");
     rig.shell.run("set array.instrument.cycle 10000").unwrap();
     rig.shell.run("set duration 600000").unwrap();
