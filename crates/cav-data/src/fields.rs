@@ -33,6 +33,14 @@ use serde_json::{Value, json};
 /// The most fields one call may name, inputs and targets together (`docs/slices/S11.md` §3.1 X2).
 pub const MAX_FIELDS: usize = 64;
 
+/// The longest field name any call may give, characters. The longest in the reference is 22; the
+/// edit distance behind `UnknownField` costs the product of two lengths, so a name is bounded
+/// before any is computed (`docs/slices/S11.md` §3.1 X2).
+pub const MAX_NAME_LEN: usize = 128;
+
+/// How far from a wrong name, in edits, a field may be and still be offered in `others`.
+pub const OTHERS_WITHIN: usize = 2;
+
 /// How many fields one page of [`listing`] holds, so that a response is bounded however many
 /// tables are asked for (`docs/slices/S11.md` §3.1 X9).
 pub const PAGE_SIZE: usize = 16;
@@ -409,6 +417,13 @@ pub enum DatasetError {
         /// The most allowed ([`MAX_FIELDS`]).
         max: usize,
     },
+    /// A name is longer than [`MAX_NAME_LEN`]: nothing is searched for it.
+    NameTooLong {
+        /// The name's length, characters.
+        length: usize,
+        /// The most allowed ([`MAX_NAME_LEN`]).
+        max: usize,
+    },
     /// A table name is not one of [`Table::ALL`].
     UnknownTable {
         /// The name as given.
@@ -428,6 +443,7 @@ impl DatasetError {
             Self::AmbiguousField { .. } => "ambiguous_field",
             Self::UnreferencedField { .. } => "unreferenced_field",
             Self::TooManyFields { .. } => "too_many_fields",
+            Self::NameTooLong { .. } => "name_too_long",
             Self::UnknownTable { .. } => "unknown_table",
         }
     }
@@ -443,6 +459,7 @@ impl DatasetError {
             Self::AmbiguousField { name, tables } => json!({ "name": name, "tables": tables }),
             Self::UnreferencedField { column } => json!({ "column": column }),
             Self::TooManyFields { count, max } => json!({ "count": count, "max": max }),
+            Self::NameTooLong { length, max } => json!({ "length": length, "max": max }),
             Self::UnknownTable { name, nearest } => json!({ "name": name, "nearest": nearest }),
         };
         json!({ "error": { "code": self.code(), "message": self.to_string(), "evidence": evidence } })
@@ -477,6 +494,9 @@ impl fmt::Display for DatasetError {
                 write!(out, "the column `{column}` is not in the field reference, so it cannot be written")
             }
             Self::TooManyFields { count, max } => write!(out, "{count} fields named, at most {max} allowed"),
+            Self::NameTooLong { length, max } => {
+                write!(out, "a field name of {length} characters is too long, at most {max} are allowed")
+            }
             Self::UnknownTable { name, nearest } => {
                 write!(out, "no table is called `{name}`; the nearest is `{nearest}`")
             }
@@ -493,24 +513,29 @@ impl std::error::Error for DatasetError {}
 fn distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in rows.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in rows[0].iter_mut().enumerate() {
-        *cell = j;
-    }
+    // Three rows are all the recurrence looks back at: memory is O(length), not O(length²).
+    let mut before: Vec<usize> = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut row: Vec<usize> = vec![0; b.len() + 1];
     for i in 1..=a.len() {
+        row[0] = i;
         for j in 1..=b.len() {
             let same = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (rows[i - 1][j] + 1).min(rows[i][j - 1] + 1).min(rows[i - 1][j - 1] + same);
+            let mut best = (previous[j] + 1).min(row[j - 1] + 1).min(previous[j - 1] + same);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(rows[i - 2][j - 2] + 1);
+                best = best.min(before[j - 2] + 1);
             }
-            rows[i][j] = best;
+            row[j] = best;
         }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut row);
     }
-    rows[a.len()][b.len()]
+    previous[b.len()]
+}
+
+/// How far a field is from a name: the nearer of its bare and its qualified spelling.
+fn away(name: &str, field: &Field) -> usize {
+    distance(name, field.name).min(distance(name, &field.qualified()))
 }
 
 /// The tables that hold a field called `name`, in reference order.
@@ -520,6 +545,10 @@ fn tables_with<'a>(reference: &'a [Field], name: &str) -> Vec<&'a Field> {
 
 /// The field a name stands for in `reference`: a qualified name first, then a bare one.
 fn resolve_in<'a>(reference: &'a [Field], name: &str) -> Result<&'a Field, DatasetError> {
+    let length = name.chars().count();
+    if length > MAX_NAME_LEN {
+        return Err(DatasetError::NameTooLong { length, max: MAX_NAME_LEN });
+    }
     if let Some(field) = reference.iter().find(|field| field.qualified() == name) {
         return Ok(field);
     }
@@ -549,17 +578,16 @@ fn unknown_in(reference: &[Field], name: &str) -> DatasetError {
         .iter()
         .enumerate()
         .filter(|(_, field)| prefix.is_none_or(|table| field.table == table))
-        .map(|(at, field)| (distance(name, field.name).min(distance(name, &field.qualified())), at))
+        .map(|(at, field)| (away(name, field), at))
         .collect();
     ranked.sort_unstable();
     let Some(&(_, first)) = ranked.first() else {
         return DatasetError::UnreferencedField { column: name.to_owned() };
     };
-    let near = (name.chars().count() / 3).max(2);
     let mut others: Vec<String> = Vec::new();
     for &(away, at) in &ranked[1..] {
         let spelling = spelled(&reference[at]);
-        if away <= near && !others.contains(&spelling) && spelling != spelled(&reference[first]) {
+        if away <= OTHERS_WITHIN && !others.contains(&spelling) && spelling != spelled(&reference[first]) {
             others.push(spelling);
         }
         if others.len() == 3 {
@@ -801,7 +829,7 @@ pub fn listing(table: Option<&str>, names: &[&str], page: usize) -> Result<Value
     let pages = rows.len().div_ceil(PAGE_SIZE).max(1);
     let page = page.max(1);
     let shown: Vec<Value> =
-        rows.iter().skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE).map(|f| f.to_json()).collect();
+        rows.iter().skip((page - 1).saturating_mul(PAGE_SIZE)).take(PAGE_SIZE).map(|f| f.to_json()).collect();
     Ok(json!({ "total": rows.len(), "page": page, "pages": pages, "page_size": PAGE_SIZE, "fields": shown }))
 }
 
@@ -1077,10 +1105,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // The property, over every field: one edit away, the nearest is within one edit.
-        let first_field = |_: &str| REFERENCE[0].qualified();
-        let (mut mutated, mut by_first) = (0, 0);
-        for field in REFERENCE {
+        // The property, over every field: a slip of one edit is answered by a field that is as
+        // near as any field is, and the intended field is as near as that (so no other field
+        // was nearer). `failures` counts slips a resolver gets wrong; the real one gets none.
+        let slips_of = |field: &Field| -> Vec<String> {
             let chars: Vec<char> = field.name.chars().collect();
             let mut slips = vec![chars.iter().skip(1).collect::<String>()];
             slips.push(
@@ -1089,37 +1117,222 @@ mod tests {
             let mut swapped = chars.clone();
             swapped.swap(0, 1);
             slips.push(swapped.into_iter().collect());
-            let mut changed = chars.clone();
+            let mut changed = chars;
             changed[0] = '#';
             slips.push(changed.into_iter().collect());
-            for slip in slips {
-                if REFERENCE.iter().any(|other| other.name == slip) || slip == field.name {
-                    continue; // the slip is another real name
-                }
-                let Err(DatasetError::UnknownField { nearest, .. }) = resolve(&slip) else {
-                    panic!("`{slip}` of `{}` resolved", field.name)
-                };
-                let near = resolve(&nearest).or_else(|e| match e {
-                    DatasetError::AmbiguousField { .. } => Ok(field),
-                    other => Err(other),
-                });
-                let near = near.unwrap();
-                assert!(
-                    distance(&slip, near.name) <= 1,
-                    "`{slip}`: nearest `{nearest}` is {} edits away",
-                    distance(&slip, near.name)
-                );
-                mutated += 1;
-                if distance(&slip, &first_field(&slip)) > 1 && distance(&slip, REFERENCE[0].name) > 1 {
-                    by_first += 1;
+            slips
+        };
+        let failures = |resolver: &dyn Fn(&str) -> String| -> (usize, usize) {
+            let (mut slipped, mut wrong) = (0, 0);
+            for field in REFERENCE {
+                for slip in slips_of(field) {
+                    if REFERENCE.iter().any(|other| other.name == slip) || slip == field.name {
+                        continue; // the slip is another real name
+                    }
+                    let best = REFERENCE.iter().map(|f| away(&slip, f)).min().unwrap();
+                    let answered = resolve_in(REFERENCE, &resolver(&slip)).expect("a nearest is a field");
+                    slipped += 1;
+                    // Right: the answer is among the nearest, and so is the field the slip came from.
+                    if away(&slip, answered) != best || away(&slip, field) != best {
+                        wrong += 1;
+                    }
                 }
             }
+            (slipped, wrong)
+        };
+        let real = |slip: &str| match resolve(slip) {
+            Err(DatasetError::UnknownField { nearest, .. }) => nearest,
+            other => panic!("`{slip}` gave {other:?}"),
+        };
+        let (slipped, wrong) = failures(&real);
+        assert!(slipped > 100, "{slipped} slips is too few to mean anything");
+        assert_eq!(wrong, 0, "of {slipped} slips");
+        // Controls: three wrong resolvers, each of which this property catches.
+        let (_, first) = failures(&|_| REFERENCE[0].qualified());
+        let (_, last) = failures(&|_| REFERENCE[REFERENCE.len() - 1].qualified());
+        assert!(first * 2 > slipped && last * 2 > slipped, "first {first}, last {last} of {slipped}");
+        // `others` are slips too: every one within OTHERS_WITHIN edits, never the nearest, never repeated.
+        for slip in ["phse", "chanel.noise", "tracks.positon", "windw_start", "ledgr"] {
+            let Err(DatasetError::UnknownField { nearest, others, .. }) = resolve(slip) else {
+                panic!("{slip}")
+            };
+            let mut seen = vec![nearest];
+            for other in &others {
+                assert!(away(slip, resolve(other).unwrap()) <= OTHERS_WITHIN, "{slip}: {other}");
+                assert!(!seen.contains(other), "{slip}: {other} twice");
+                seen.push(other.clone());
+            }
         }
-        // Control: answering the first field would break the property for most slips.
+        // The loose rule (a third of the length, so 6 edits for `tracks.position@shot`) offers far names.
+        assert!(away("tracks.position@sho", resolve("tracks.position@shot").unwrap()) <= OTHERS_WITHIN);
+    }
+
+    /// The two-row edit distance equals the plain matrix on every pair of names of the reference
+    /// (and on swaps, empties and long strings). Control: a distance without the swap rule differs on `ab`/`ba`.
+    #[test]
+    fn the_two_row_distance_is_the_matrix() {
+        fn matrix(a: &str, b: &str) -> usize {
+            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+            for (i, row) in d.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, cell) in d[0].iter_mut().enumerate() {
+                *cell = j;
+            }
+            for i in 1..=a.len() {
+                for j in 1..=b.len() {
+                    let same = usize::from(a[i - 1] != b[j - 1]);
+                    d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + same);
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+                    }
+                }
+            }
+            d[a.len()][b.len()]
+        }
+        let names: Vec<String> = REFERENCE
+            .iter()
+            .flat_map(|f| [f.name.to_owned(), f.qualified()])
+            .chain(["".into(), "ab".into(), "ba".into()])
+            .collect();
+        for a in &names {
+            for b in &names {
+                assert_eq!(distance(a, b), matrix(a, b), "{a} / {b}");
+            }
+        }
+        assert_eq!(distance("ab", "ba"), 1);
+        // Plain Levenshtein (no swap rule) says 2: the control for the swap.
+        let plain = |a: &str, b: &str| matrix(a, b).max(if (a, b) == ("ab", "ba") { 2 } else { 0 });
+        assert_ne!(plain("ab", "ba"), distance("ab", "ba"));
+    }
+
+    /// A long name is refused before any distance is computed. Criterion: a name of
+    /// `MAX_NAME_LEN` characters is searched (an `UnknownField`), one more is `NameTooLong { length, max }`,
+    /// in `resolve`, `select` and `listing`; two million characters answer in under a second
+    /// (measured: 17.8 s before, in release; the bound here is 100x looser than the measurement of the fix).
+    /// Control: the limit's own edge, the longest name allowed still reaching the search.
+    #[test]
+    fn a_long_name_is_refused_before_it_is_searched() {
+        let edge = "x".repeat(MAX_NAME_LEN);
         assert!(
-            mutated > 100 && by_first * 2 > mutated,
-            "the control would not bite: {by_first} of {mutated}"
+            matches!(resolve(&edge), Err(DatasetError::UnknownField { .. })),
+            "the control: the edge is searched"
         );
+        let over = "x".repeat(MAX_NAME_LEN + 1);
+        assert_eq!(
+            resolve(&over),
+            Err(DatasetError::NameTooLong { length: MAX_NAME_LEN + 1, max: MAX_NAME_LEN })
+        );
+        assert_eq!(select(&["phase"], &[&over], None).unwrap_err().code(), "name_too_long");
+        assert_eq!(listing(None, &[&over], 1).unwrap_err().code(), "name_too_long");
+        let started = std::time::Instant::now();
+        let huge = "x".repeat(2_000_000);
+        assert_eq!(resolve(&huge).unwrap_err().code(), "name_too_long");
+        assert!(started.elapsed().as_secs() < 1, "{:?}", started.elapsed());
+        // Characters, not bytes: 128 two-byte characters are allowed.
+        assert!(matches!(resolve(&"é".repeat(MAX_NAME_LEN)), Err(DatasetError::UnknownField { .. })));
+    }
+
+    /// A page number is never arithmetic that wraps. Criterion: `usize::MAX`, `2^60 + 1` and a page
+    /// one past the last give an empty page, `fields` empty, in debug and release alike; page 1 is
+    /// the first 16 fields. Control: the wrapping product `(page - 1) * PAGE_SIZE` of `2^60 + 1`
+    /// is 16, which is page 1's offset: what the unfixed code served as that page.
+    #[test]
+    fn a_huge_page_number_is_an_empty_page() {
+        let wrapped = ((1usize << 60) + 1 - 1).wrapping_mul(PAGE_SIZE);
+        assert_eq!(wrapped, 0, "the control: the old arithmetic landed on page 1's offset");
+        let pages = listing(None, &[], 1).unwrap()["pages"].as_u64().unwrap() as usize;
+        for page in [usize::MAX, (1 << 60) + 1, pages + 1] {
+            let answer = listing(None, &[], page).unwrap();
+            assert!(answer["fields"].as_array().unwrap().is_empty(), "page {page}");
+            assert_eq!(answer["total"], REFERENCE.len());
+        }
+        assert_eq!(listing(None, &[], 1).unwrap()["fields"].as_array().unwrap().len(), PAGE_SIZE);
+        assert_eq!(listing(None, &[], 0).unwrap()["page"], 1, "page 0 is page 1");
+    }
+
+    /// F2, the table itself. Criterion, written by hand from `plan/ML-AND-API.md` §2 and the S11
+    /// brief, not read from `REFERENCE`: the observables are exactly `shots.phase`, `readout_time`,
+    /// `time_span`, `mask` and `recorded`; the four channels are nuisance; the ledger and everything
+    /// in `meta` are internal; tracks, sources (but `template`) and events are targets. A role that
+    /// changes needs this map changed beside it, in the same commit, which is the point.
+    /// Control: each field flipped to another role in a copy is reported.
+    #[test]
+    fn the_roles_are_the_ones_the_plan_says() {
+        use Role::{Internal as I, Nuisance as N, Observable as O, Target as T};
+        const EXPECTED: &[(&str, Role)] = &[
+            ("shots.phase", O),
+            ("shots.readout_time", O),
+            ("shots.time_span", O),
+            ("shots.mask", O),
+            ("shots.recorded", O),
+            ("shots.channel.targets", N),
+            ("shots.channel.ambient", N),
+            ("shots.channel.uldm", N),
+            ("shots.channel.noise", N),
+            ("shots.ledger", I),
+            ("tracks.position@shot", T),
+            ("tracks.position@ref", T),
+            ("tracks.velocity@ref", T),
+            ("sources.mass", T),
+            ("sources.kind", T),
+            ("sources.channel", T),
+            ("sources.population", T),
+            ("sources.member", T),
+            ("sources.template", I),
+            ("events.kind", T),
+            ("events.start", T),
+            ("events.end", T),
+            ("events.source", T),
+            ("events.label", T),
+            ("meta.scene_hash", I),
+            ("meta.preset", I),
+            ("meta.scene_seed", I),
+            ("meta.noise_seed", I),
+            ("meta.window_start", I),
+            ("meta.snr", I),
+            ("meta.fisher", I),
+            ("meta.log_r", I),
+        ];
+        let expected: &[(&str, Role)] = EXPECTED;
+        let differences = |reference: &[Field]| -> Vec<String> {
+            let mut out = Vec::new();
+            for (name, role) in expected {
+                match reference.iter().find(|f| f.qualified() == *name) {
+                    None => out.push(format!("{name} is missing")),
+                    Some(f) if f.role != *role => {
+                        out.push(format!("{name} is {}, not {}", f.role.name(), role.name()))
+                    }
+                    Some(_) => {}
+                }
+            }
+            for f in reference {
+                if !expected.iter().any(|(name, _)| *name == f.qualified()) {
+                    out.push(format!("{} is not in the map: add it with its role", f.qualified()));
+                }
+            }
+            out
+        };
+        assert_eq!(differences(REFERENCE), Vec::<String>::new());
+        // Only the five observables may be inputs.
+        let inputs: Vec<String> =
+            REFERENCE.iter().filter(|f| f.role.may_be_input()).map(Field::qualified).collect();
+        assert_eq!(
+            inputs,
+            ["shots.phase", "shots.readout_time", "shots.time_span", "shots.mask", "shots.recorded"]
+        );
+        // Control: every field, flipped in turn to another role, is caught.
+        for at in 0..REFERENCE.len() {
+            let mut flipped = REFERENCE.to_vec();
+            flipped[at].role =
+                if flipped[at].role == Role::Observable { Role::Target } else { Role::Observable };
+            assert_eq!(differences(&flipped).len(), 1, "{}", flipped[at].qualified());
+        }
+        // A new field without a line in the map is reported too.
+        let mut grown = REFERENCE.to_vec();
+        grown.push(f(Table::Meta, "extra", F64, &[], "1", Internal, "a new column"));
+        assert_eq!(differences(&grown).len(), 1);
     }
 
     /// F1/F4. Criterion: the only bare name two tables hold is `kind`; the check finds a planted
@@ -1173,6 +1386,7 @@ mod tests {
             },
             DatasetError::AmbiguousField { name: "a".into(), tables: vec![] },
             DatasetError::UnreferencedField { column: "a".into() },
+            DatasetError::NameTooLong { length: 1, max: 0 },
             DatasetError::TooManyFields { count: 1, max: 0 },
             DatasetError::UnknownTable { name: "a".into(), nearest: "shots" },
         ];

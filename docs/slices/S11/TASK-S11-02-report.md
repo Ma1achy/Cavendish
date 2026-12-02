@@ -8,9 +8,9 @@ Branch `task/TASK-S11-02` (also `claude/task-s11-02-fields-roles-wjc5tq`). Brief
 - `xtask` PLAN row for `cav-data`; `docs/ARCHITECTURE.md` rows; recipe `docs/extending/a-dataset-field.md`.
 
 ## Tests (all with control arms; criteria are in their doc comments, written before measuring)
-- `cav-data`: 8 pass (`every_field_has_a_role_unit_and_shape`, `a_column_outside_the_reference_is_refused`, `the_field_docs_and_stubs_are_generated`, `a_target_among_inputs_is_refused`, `unknown_field_names_its_nearest`, `only_kind_is_held_by_two_tables`, `the_listing_is_paged_and_typed`, `errors_carry_stable_distinct_codes`).
+- `cav-data`: 12 pass after the review (`the_roles_are_the_ones_the_plan_says`, `a_long_name_is_refused_before_it_is_searched`, `a_huge_page_number_is_an_empty_page`, `the_two_row_distance_is_the_matrix` added; `unknown_field_names_its_nearest` tightened), 8 before: (`every_field_has_a_role_unit_and_shape`, `a_column_outside_the_reference_is_refused`, `the_field_docs_and_stubs_are_generated`, `a_target_among_inputs_is_refused`, `unknown_field_names_its_nearest`, `only_kind_is_held_by_two_tables`, `the_listing_is_paged_and_typed`, `errors_carry_stable_distinct_codes`).
 - `cav --test mcp -- --skip gpu_`: 8 pass, including `mcp_fields_pages_the_reference_and_types_its_errors`.
-- `cargo test -p xtask`: 43 pass (dependency table, recipes). clippy `-D warnings` clean on `cav-data`, `cav`, `xtask`; `cargo fmt --check` clean.
+- `cargo test -p xtask`: 43 of 43 here (the reviewer's box had 42: `cargo tree --offline` missing a download); dependency table and recipes pass. clippy `-D warnings` clean on `cav-data`, `cav`, `xtask`; `cargo fmt --check` clean.
 - The F1 control found a real fault on its first run (a `|` in `meta.log_r`'s description); fixed, not the check.
 
 ## Not run, and why
@@ -23,3 +23,6 @@ Nothing new. Run the existing `gpu_mcp_*` tests in `crates/cav/tests/mcp.rs` as 
 
 ## Calls worth a second look
 See §7. Chiefly: the three extra error variants, `Meta` as a fifth table, `tracks.position@shot` as `[T, D, S, 3]`, snake_case error codes (S11-01 must mirror them), and that internal fields are not refused as targets.
+
+## After the review (PR 342)
+See `docs/slices/S11.md` §7, "Review of PR 342": the role map, `MAX_NAME_LEN` and `NameTooLong`, a two-row distance, saturating page arithmetic, a real alternative-resolver control for F4. Each fix was run with its change reverted and failed.

@@ -28,7 +28,11 @@ be shown the column, so choosing it is the one real decision.
    fails and says so.
 4. **Write the column**: the builder's code (later tasks of S11) calls `check_columns` before it
    writes, so a column without a row fails the build naming it.
-5. **Tests that hold it**: `every_field_has_a_role_unit_and_shape` (the row is complete),
-   `a_target_among_inputs_is_refused` (every non-observable is refused as an input, by loop over the
-   reference, so your row is checked without a new test), `a_column_outside_the_reference_is_refused`
-   and `mcp_fields_pages_the_reference_and_types_its_errors`.
+5. **Add its line to the role map** in `the_roles_are_the_ones_the_plan_says`
+   (`crates/cav-data/src/fields.rs`): the qualified name and the role, written by hand. This is the one
+   guard of the role itself: `a_target_among_inputs_is_refused` checks that `select` obeys the table,
+   not that the table is right, and the generated files follow whatever the row says once blessed.
+   The test fails for a row missing from the map and for a role that differs, so a role changes in two
+   places in one commit, on purpose.
+6. **Other tests that hold it**: `every_field_has_a_role_unit_and_shape` (the row is complete),
+   `a_column_outside_the_reference_is_refused` and `mcp_fields_pages_the_reference_and_types_its_errors`.
