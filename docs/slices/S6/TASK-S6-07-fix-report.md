@@ -175,6 +175,15 @@ and `validation_c3b_s_ledger_is_not_vacuous` (voxel::cut: "torus cell 0: the fix
 on this Linux box on origin/main too (checked in a worktree at the merge-base: the same three). They
 use the platform's sin and cos; not touched.
 
-## 7. For the coordinator
+## 7. For the coordinator (on the owner's PC)
 
-See §8 (filled in at the end).
+- `cargo xtask quick`, `gpu` and `oracle` could not be run here (winit has no X11 or Wayland
+  feature on this Linux box, so `cav-app` does not build; pyright fails on
+  `python/tests/test_figures.py`, untouched). Clippy (all but `cav-app`), fmt and the tests of
+  cav-core and cav-sim were run by hand.
+- `xtask/floors.txt` after the merge is an estimate (quick 937, gpu 69, oracle 70); set it to the
+  counts measured.
+- Regenerate the validation report: `cargo xtask validate --report --against s5-the-world-octree`
+  (main's was taken in the merge conflict, not regenerated). `density.graded_sphere` is now in the
+  quick tier.
+- No gpu-tier test or picture was added by these fixes.
