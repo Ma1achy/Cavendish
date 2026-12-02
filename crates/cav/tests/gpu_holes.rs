@@ -648,12 +648,13 @@ fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> Ban
     found
 }
 
-/// The pixels that differ between frames drawn with the band's skip as `skip` and never
-/// skipped (TASK-S25-29), over the flights of the band's test; and the most in one frame.
-fn skip_differences(skip: cav_render::world::BandSkip) -> (usize, usize) {
+/// The pixels that differ between frames drawn with the band's limit as `skip` and never
+/// limited (TASK-S25-29), over `flights` (paths and speeds over town at a page's rate); and the
+/// most in one frame.
+fn skip_differences(skip: cav_render::world::BandSkip, flights: &[(Path, f64)]) -> (usize, usize) {
     use cav_render::world::BandSkip;
     let (mut differ, mut worst) = (0, 0);
-    for (path, speed) in [(DIVE_TURN, 160.0), (DIVE_TURN, 1000.0), (DIVE, 160.0)] {
+    for &(path, speed) in flights {
         fly_drawing_twice(
             "town",
             path,
@@ -675,7 +676,8 @@ fn skip_differences(skip: cav_render::world::BandSkip) -> (usize, usize) {
 /// frame drawn with the skip is the frame drawn marching every fragment, byte for byte.
 #[test]
 fn gpu_the_band_skip_changes_no_pixel() {
-    let (differ, worst) = skip_differences(cav_render::world::BandSkip::AsBuilt);
+    let flights = [(DIVE_TURN, 160.0), (DIVE_TURN, 1000.0), (DIVE, 160.0)];
+    let (differ, worst) = skip_differences(cav_render::world::BandSkip::AsBuilt, &flights);
     println!("band skip: {differ} pixels differ, at most {worst} in a frame");
     assert_eq!(differ, 0, "the band's skip changed {differ} pixels");
 }
@@ -686,7 +688,8 @@ fn gpu_the_band_skip_changes_no_pixel() {
 fn gpu_the_band_skip_changes_no_pixel_control() {
     use cav_render::world::BandSkip;
     for fault in [BandSkip::FaultInTheBand, BandSkip::FaultInTheReady, BandSkip::FaultAtTheBandEnd] {
-        let (differ, worst) = skip_differences(fault);
+        // One flight each (the dive with a turn at 160 m/s), within the tier's time a test.
+        let (differ, worst) = skip_differences(fault, &[(DIVE_TURN, 160.0)]);
         println!("band skip {fault:?}: {differ} pixels differ, at most {worst} in a frame");
         assert!(differ > 0, "the fault {fault:?} is not seen");
     }

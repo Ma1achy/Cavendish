@@ -73,6 +73,12 @@
 //! middle of the hit cell's column, so that a column, one dither threshold, is kept or given way
 //! whole. Held by `gpu_the_band_is_drawn_only_over_what_is_drawn` (control
 //! [`WorldGpu::band_in_one_pass`]) and by G1.
+//!
+//! **The band's limit on the march** (TASK-S25-29). Each pass marches only what it can draw: from
+//! the ray's stretch in the brick, where its hit can lie, the band's pass skips a ray that never
+//! meets the band and stops one where it leaves the band's end, and the ready pass skips a ray
+//! that stays inside the band's end ([`BandSkip`]). Conservative, so no pixel changes:
+//! `gpu_the_band_skip_changes_no_pixel`, with three planted faults as its control.
 
 use std::collections::HashMap as StdHashMap;
 use std::hash::BuildHasherDefault;
