@@ -135,6 +135,9 @@ impl<P: Fn(Time) -> Vec3 + Sync> ExactBody<P> {
         summary.mass = moments.mass;
         summary.second = moments.second;
         summary.third = moments.third;
+        // An analytic body's moments go to the octupole: its summary is read to it, and bounded
+        // from the hexadecapole on (TASK-S25-16), whatever a summary of cubes carries.
+        summary.kept = 3;
         let weight = moments.mass.abs();
         let mut power = weight;
         for a in summary.absolute.iter_mut().take(ABSOLUTE_ORDERS) {

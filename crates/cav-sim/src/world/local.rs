@@ -301,7 +301,7 @@ impl From<Far> for Local {
     /// Every node of `far` read directly, with no series.
     fn from(far: Far) -> Self {
         let found = LocalAudit { near: far.nodes.len(), ..LocalAudit::default() };
-        Self { near: far, far: Far { nodes: Vec::new(), rule: Rule::Octupole }, series: None, found }
+        Self { near: far, far: Far { nodes: Vec::new(), rule: Rule::Multipole }, series: None, found }
     }
 }
 

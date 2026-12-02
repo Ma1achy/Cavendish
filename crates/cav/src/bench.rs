@@ -357,7 +357,7 @@ pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String
         bubble: world_spec.read.radius,
         max_work: world::max_work(reader, share),
         max_nodes: walk::MAX_CUT_NODES,
-        rule: walk::Rule::Octupole,
+        rule: walk::Rule::Multipole,
     };
     let started = Instant::now();
     let mut trees = Vec::new();
@@ -443,7 +443,7 @@ pub fn lod_radii(scene: &str) -> Result<String, String> {
             bubble: 0.0,
             max_work: u64::MAX,
             max_nodes: walk::MAX_CUT_NODES,
-            rule: walk::Rule::Octupole,
+            rule: walk::Rule::Multipole,
         })
         .collect();
     let _ = writeln!(
