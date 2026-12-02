@@ -937,6 +937,29 @@ struct WorldUniform {
     rings: [[f32; 4]; 12],
     /// x: how many chunk draws this frame (the quad buffer's draw list).
     draws: [u32; 4],
+    /// x: the band's skip of the march ([`BandSkip`] as a number); y, z, w unused.
+    tests: [u32; 4],
+}
+
+/// How the bricks' shader skips the march of a fragment the seams' band would discard whole
+/// (TASK-S25-29): in the band's pass, a ray whose samples in the brick are all outside the band;
+/// in the ready pass, one whose samples are all inside it. Only tests choose other than
+/// [`BandSkip::AsBuilt`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BandSkip {
+    /// Skipped where the ray's segment in the brick, widened for the hit cell's column and a
+    /// hit followed back from a buried face, cannot be drawn: changes no pixel.
+    #[default]
+    AsBuilt = 0,
+    /// Never skipped (every fragment marched, as before TASK-S25-29): what the test compares
+    /// with.
+    Never = 1,
+    /// A planted fault, a control of the test: the band's start moved out by half its width in
+    /// the band pass's skip, so samples with α in (0, ½) are lost.
+    FaultInTheBand = 2,
+    /// A planted fault, the other control: the band's end moved out by half its width in the
+    /// ready pass's skip, so samples just past the band's end (α 1, drawn whole) are lost.
+    FaultInTheReady = 3,
 }
 
 /// What the cull shader reads.
@@ -1391,6 +1414,10 @@ pub struct WorldGpu {
     /// `gpu_the_band_is_drawn_only_over_what_is_drawn` compares a frame with. Never set it
     /// otherwise.
     pub band_pass_skipped: bool,
+    /// How the bricks' shader skips a fragment's march that the seams' band would discard whole
+    /// (TASK-S25-29, `band_skipped` in `world_render.wgsl`). [`BandSkip::AsBuilt`] but in the test
+    /// that holds the skip changes no pixel (`gpu_the_band_skip_changes_no_pixel`) and its control.
+    pub band_skip: BandSkip,
     /// True to draw a face a neighbouring brick buries, as before TASK-S25-20: the control of
     /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
     /// otherwise.
@@ -1719,6 +1746,7 @@ impl WorldGpu {
                 band_dithered_without_finer: self.band_dithered_without_finer,
                 band_in_one_pass: self.band_in_one_pass,
                 band_pass_skipped: self.band_pass_skipped,
+                band_skip: self.band_skip,
                 buried_faces_drawn: self.buried_faces_drawn,
                 stand_ins_hidden: self.stand_ins_hidden,
                 stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -2547,6 +2575,7 @@ impl WorldGpu {
                 u32::from(self.buried_faces_drawn),
                 self.tint_by_region,
             ],
+            tests: [self.band_skip as u32, 0, 0, 0],
         };
         let mut palette = [[0f32; 4]; 256];
         for (i, c) in frame.colours.iter().enumerate().take(256) {
