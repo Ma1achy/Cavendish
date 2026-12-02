@@ -487,69 +487,6 @@ pub fn lod_radii(scene: &str) -> Result<String, String> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_flythrough_path_loops_and_looks_ahead() {
-        let (start, ..) = path(0.0, 1.0);
-        let (end, ..) = path(1.0, 1.0);
-        assert!((start[0] - end[0]).abs() < 1e-6 && (start[1] - end[1]).abs() < 1e-6);
-        // It starts by the array and goes out over the town, within the kilometre.
-        assert!(start[0].abs() < 30.0 && start[1].abs() < 30.0);
-        let (far, ..) = path(0.5, 1.0);
-        assert!(far[0] < -400.0 && far[0] > -500.0);
-        for i in 0..100 {
-            let (t, yaw, pitch, distance) = path(f64::from(i) / 100.0, 1.0);
-            assert!(t[0].abs() <= 500.0 && t[1].abs() <= 500.0, "{t:?}");
-            assert!(pitch > 0.0 && distance > 0.0 && yaw.is_finite());
-            // The camera is behind the target: the next target is ahead, away from the eye.
-            let (next, ..) = path(f64::from(i) / 100.0 + 0.001, 1.0);
-            let eye = [t[0] + yaw.to_radians().cos(), t[1] + yaw.to_radians().sin()];
-            let ahead = (next[0] - t[0]) * (t[0] - eye[0]) + (next[1] - t[1]) * (t[1] - eye[1]);
-            assert!(ahead > 0.0, "at {i} the camera looks back");
-        }
-        // Scaled for town's 200 m: within ±100 m, and its length scales with it.
-        for i in 0..100 {
-            let (t, ..) = path(f64::from(i) / 100.0, 0.2);
-            assert!(t[0].abs() <= 100.0 && t[1].abs() <= 100.0, "{t:?}");
-        }
-        assert!((loop_length(0.2) - 0.2 * loop_length(1.0)).abs() < 1e-9);
-        assert_eq!(summary(&[1.0, 2.0, 3.0, 10.0]), [4.0, 3.0, 10.0, 10.0]);
-        // NaN (a GPU column with no timing) is left out of the percentiles; none at all is None.
-        assert_eq!(p50_p99(&[f64::NAN, 1.0, 2.0, 3.0]), Some([2.0, 3.0]));
-        assert_eq!(p50_p99(&[f64::NAN]), None);
-    }
-
-    #[test]
-    fn the_read_bench_s_edit_moves_the_named_box_two_metres() {
-        let spec = cav_sim::load("town").unwrap();
-        let command = edit_of(&spec, "building 3").unwrap();
-        let mut engine = Engine::new();
-        engine.hold_workers(true);
-        engine.apply(cav_engine::Command::load(spec.clone())).unwrap();
-        engine.apply(command).unwrap();
-        let at = spec.world.as_ref().unwrap().pieces.iter().position(|p| p.label == "building 3").unwrap();
-        let centre = |s: &cav_sim::SceneSpec| match &s.world.as_ref().unwrap().pieces[at].kind {
-            cav_sim::world::PieceKind::Box { centre, .. } => *centre,
-            _ => unreachable!("a box"),
-        };
-        let (before, after) = (centre(&spec), centre(engine.spec()));
-        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2.0, 0.0, 0.0]);
-        // Control: a label that is not there, and a piece that is not a box, are refused.
-        assert!(edit_of(&spec, "building 99").unwrap_err().contains("no world piece"));
-        assert!(edit_of(&spec, "ground").unwrap_err().contains("not a box"));
-    }
-
-    #[test]
-    fn the_tower_bench_names_the_towers_there_are() {
-        let why = tower("town", 9, 1e-2).unwrap_err();
-        assert!(why.contains("towers 1 to 5"), "{why}");
-        assert!(tower("town", 0, 1e-2).is_err());
-    }
-}
-
 /// `cav bench live --bodies N [--seconds S]` (S29 row T2): `N` live bodies on RK4 at the default
 /// step 2⁻⁸ s for `S` seconds (an hour by default), with step doubling as the ledger takes it
 /// (the coarse run and the run at half the step), on one thread, nothing recorded. One body is
@@ -619,4 +556,67 @@ pub fn live(bodies: usize, seconds: f64) -> Result<String, String> {
     )
     .unwrap();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flythrough_path_loops_and_looks_ahead() {
+        let (start, ..) = path(0.0, 1.0);
+        let (end, ..) = path(1.0, 1.0);
+        assert!((start[0] - end[0]).abs() < 1e-6 && (start[1] - end[1]).abs() < 1e-6);
+        // It starts by the array and goes out over the town, within the kilometre.
+        assert!(start[0].abs() < 30.0 && start[1].abs() < 30.0);
+        let (far, ..) = path(0.5, 1.0);
+        assert!(far[0] < -400.0 && far[0] > -500.0);
+        for i in 0..100 {
+            let (t, yaw, pitch, distance) = path(f64::from(i) / 100.0, 1.0);
+            assert!(t[0].abs() <= 500.0 && t[1].abs() <= 500.0, "{t:?}");
+            assert!(pitch > 0.0 && distance > 0.0 && yaw.is_finite());
+            // The camera is behind the target: the next target is ahead, away from the eye.
+            let (next, ..) = path(f64::from(i) / 100.0 + 0.001, 1.0);
+            let eye = [t[0] + yaw.to_radians().cos(), t[1] + yaw.to_radians().sin()];
+            let ahead = (next[0] - t[0]) * (t[0] - eye[0]) + (next[1] - t[1]) * (t[1] - eye[1]);
+            assert!(ahead > 0.0, "at {i} the camera looks back");
+        }
+        // Scaled for town's 200 m: within ±100 m, and its length scales with it.
+        for i in 0..100 {
+            let (t, ..) = path(f64::from(i) / 100.0, 0.2);
+            assert!(t[0].abs() <= 100.0 && t[1].abs() <= 100.0, "{t:?}");
+        }
+        assert!((loop_length(0.2) - 0.2 * loop_length(1.0)).abs() < 1e-9);
+        assert_eq!(summary(&[1.0, 2.0, 3.0, 10.0]), [4.0, 3.0, 10.0, 10.0]);
+        // NaN (a GPU column with no timing) is left out of the percentiles; none at all is None.
+        assert_eq!(p50_p99(&[f64::NAN, 1.0, 2.0, 3.0]), Some([2.0, 3.0]));
+        assert_eq!(p50_p99(&[f64::NAN]), None);
+    }
+
+    #[test]
+    fn the_read_bench_s_edit_moves_the_named_box_two_metres() {
+        let spec = cav_sim::load("town").unwrap();
+        let command = edit_of(&spec, "building 3").unwrap();
+        let mut engine = Engine::new();
+        engine.hold_workers(true);
+        engine.apply(cav_engine::Command::load(spec.clone())).unwrap();
+        engine.apply(command).unwrap();
+        let at = spec.world.as_ref().unwrap().pieces.iter().position(|p| p.label == "building 3").unwrap();
+        let centre = |s: &cav_sim::SceneSpec| match &s.world.as_ref().unwrap().pieces[at].kind {
+            cav_sim::world::PieceKind::Box { centre, .. } => *centre,
+            _ => unreachable!("a box"),
+        };
+        let (before, after) = (centre(&spec), centre(engine.spec()));
+        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [2.0, 0.0, 0.0]);
+        // Control: a label that is not there, and a piece that is not a box, are refused.
+        assert!(edit_of(&spec, "building 99").unwrap_err().contains("no world piece"));
+        assert!(edit_of(&spec, "ground").unwrap_err().contains("not a box"));
+    }
+
+    #[test]
+    fn the_tower_bench_names_the_towers_there_are() {
+        let why = tower("town", 9, 1e-2).unwrap_err();
+        assert!(why.contains("towers 1 to 5"), "{why}");
+        assert!(tower("town", 0, 1e-2).is_err());
+    }
 }

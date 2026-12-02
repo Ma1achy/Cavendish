@@ -474,7 +474,7 @@ impl Live {
         point("state.spin", self.state.spin, 1.0e4)?;
         let q = self.state.orientation;
         let length = q.iter().map(|c| c * c).sum::<f64>().sqrt();
-        if !q.iter().all(|c| c.is_finite()) || !(length > 1.0e-6) || length > 1.0e6 {
+        if !q.iter().all(|c| c.is_finite()) || length <= 1.0e-6 || length > 1.0e6 {
             return Err(format!(
                 "{}: {q:?} must be a quaternion of some length, not zero",
                 here("state.orientation")
