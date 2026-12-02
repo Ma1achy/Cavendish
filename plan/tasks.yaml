@@ -1210,6 +1210,9 @@
 - id: TASK-S25-29
   milestone: S25
   title: "The seams' band pass's GPU cost (E7 bricks p50 1.59 ms against -26's 0.97 on the 1660 SUPER: 0.34 ms the band's second march, 0.28 ms the level count): skip the march before it where the ray's segment in the brick cannot reach the band (ready pass) or cannot leave it (band pass), or a narrower margin in choosing the band's bricks; G1, the band test and the flicker held; measured on a faster GPU"
+- id: TASK-S25-30
+  milestone: S25
+  title: "Main's gpu tier red (2 Dec 2026): G1's twelve fast flights over the terrain at a page's rate past their 5-minute watchdog under load; G1 itself held (every hole in a far-field-cut frame); each fast-flight test split into its circles and its dives, no flight or assertion changed"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
