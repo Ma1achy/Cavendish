@@ -34,6 +34,8 @@ cav <command>
   bench tower [--scene town] [--tower 1] [--tolerance 1e-2]
                                  one tower's world read: the octree's, the walk's and the read's times,
                                  the chunks opened, the leaves read one by one, and whether it settled
+  bench schedule [--years 30]   a tower's shot clock over that many years at a 2 s cycle: the count and
+                                 last shot, a seek and a window, timed for each kind of schedule (T5)
   bench lod-radii [--scene town]  measure each octree level's nearest acceptance by the ledger walk at
                                  1e-2, 1e-4, 1e-6 rad, and check the rings tier at those radii and the
                                  stored ones against the leaf-exact read
@@ -472,6 +474,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "edit",
         "tower",
         "tolerance",
+        "years",
     ];
     let mut args = Args::parse_with_flags(rest, &options, &["twice"])?;
     let twice = args.flag("twice");
@@ -512,12 +515,19 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
         })
         .transpose()?;
+    let years = args
+        .option("years")
+        .map_or(Ok(30.0), |y| y.parse::<f64>().map_err(|_| format!("--years {y} is not a number")))?;
     let out = args.option("out");
     let [what] = args
         .finish(1)?
         .try_into()
-        .map_err(|_| "bench takes what to run: flythrough, read, tower or lod-radii")?;
+        .map_err(|_| "bench takes what to run: flythrough, read, tower, schedule or lod-radii")?;
     match what.as_str() {
+        "schedule" => {
+            print!("{}", bench::schedule(years)?);
+            return Ok(());
+        }
         "lod-radii" => {
             print!("{}", bench::lod_radii(asked.as_deref().unwrap_or("town"))?);
             return Ok(());
@@ -542,7 +552,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "flythrough" => {}
         _ => {
             return Err(format!(
-                "`{what}` is not a bench; there are `flythrough`, `read`, `tower` and `lod-radii`"
+                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `schedule` and `lod-radii`"
             ));
         }
     }

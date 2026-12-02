@@ -1213,9 +1213,9 @@ cav_validate::case! {
         rushed.set_patience(LONG);
         exit_session(&mut rushed, &dirs[4], false);
         // The replays put their exports under file names alone, so the layouts are the same:
-        // two bundles of nineteen files and a scene.
+        // two bundles of twenty-three files (nineteen, and the four of bundle version 5) and a scene.
         let files = files_of(&dirs[0]);
-        assert_eq!(files.len(), 39, "{:?}", files.keys().collect::<Vec<_>>());
+        assert_eq!(files.len(), 47, "{:?}", files.keys().collect::<Vec<_>>());
         assert!(files.contains_key("first/signal.npy") && files.contains_key("second/manifest.json"));
         let differing: usize = dirs[1..].iter().map(|dir| files_differing(&dirs[0], dir)).sum();
         // The provenance in particular: each manifest's bytes are the session's in every replay,
@@ -1295,7 +1295,7 @@ fn a_bundle_waits_for_a_refined_signal() {
             .collect::<Vec<_>>()
     );
     assert_eq!(engine.journal().len(), journal + 1);
-    assert!(engine.log().iter().next_back().unwrap().message.contains("(19 files)"));
+    assert!(engine.log().iter().next_back().unwrap().message.contains("(23 files)"));
     // The manifest names the engine's revision: the build's, a commit or `unknown`.
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("stale").join("manifest.json")).unwrap())

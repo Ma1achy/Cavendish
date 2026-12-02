@@ -719,7 +719,7 @@ mod tests {
             .folder_edit(&FolderEdit::Move { items: vec![FolderItem::Tower(2)], to: Some("g".into()) })
             .unwrap();
         assert!(filed.bodies[0].folder.is_some() && filed.array.towers[1].folder.is_some());
-        let keys = |spec: &SceneSpec| (common(spec), key(common(spec), spec, SourceId::Body(0)));
+        let keys = |spec: &SceneSpec| (common(spec, None), key(common(spec, None), spec, SourceId::Body(0)));
         assert_eq!(keys(&filed), keys(&plain));
         let mut heavier = filed.clone();
         heavier.bodies[0].mass = 101.0;
