@@ -171,7 +171,8 @@ fn a_live_scene_replays_bit_for_bit() {
         _ => None,
     });
     let value = nudged.expect("the first spawn is in the journal");
-    value["motion"]["Live"]["state"]["velocity"][2] = serde_json::json!(f64::from_bits(4.0_f64.to_bits() + 1));
+    value["motion"]["Live"]["state"]["velocity"][2] =
+        serde_json::json!(f64::from_bits(4.0_f64.to_bits() + 1));
     let changed = Engine::replay(&other).unwrap();
     assert_ne!(signal_of(&changed), bits, "a one-bit change of a throw shows in the signal");
 }

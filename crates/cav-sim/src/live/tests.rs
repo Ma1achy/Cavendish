@@ -303,3 +303,37 @@ fn keyframes_and_waves_are_what_they_say() {
     // Control: a constant is not a wave.
     assert_eq!(TimeFunction::Constant.at(1.0), TimeFunction::Constant.at(7.3));
 }
+
+#[test]
+fn the_solo_memo_never_changes_an_answer() {
+    // A body asked in a scrambled order through the memo, and each time by a track made fresh
+    // (`Tracks::solo`, no memo): the same bits. Control: another mass is another body.
+    let live = Live {
+        at: Time::from_seconds(0.25),
+        state: LiveState::at_rest([1.0, 0.0, 2.0]),
+        law: Law {
+            drag: Some(Drag::Quadratic { c: 0.05 }),
+            springs: vec![Spring {
+                to: SpringEnd::Point { position: [0.0, 0.0, 3.0] },
+                stiffness: 6.0,
+                rest: 0.5,
+                damping: 0.1,
+            }],
+            ..Law::default()
+        },
+        step: 1.0 / 64.0,
+    };
+    let times = [7.5, 0.5, 3.25, 12.0, 0.25, 9.75, 3.25];
+    for t in times {
+        let memoised = live.solo(Time::from_seconds(t), 9.81, 1.5);
+        let fresh = Tracks::solo(&live, 9.81, 1.5).unwrap().sample(0, Time::from_seconds(t)).unwrap();
+        assert_eq!(
+            memoised.position.to_array().map(f64::to_bits),
+            fresh.position.to_array().map(f64::to_bits),
+            "t = {t}"
+        );
+    }
+    let heavier = live.solo(Time::from_seconds(7.5), 9.81, 3.0);
+    let lighter = live.solo(Time::from_seconds(7.5), 9.81, 1.5);
+    assert_ne!(heavier.position.to_array(), lighter.position.to_array());
+}

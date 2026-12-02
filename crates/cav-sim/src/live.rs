@@ -414,6 +414,19 @@ impl Live {
         !self.is_flight() || !self.is_constant_spin()
     }
 
+    /// The quickest oscillation the law can make, hertz, for a body of `mass` kilograms: a spring's
+    /// `√(k/m)/2π` and a periodic force's frequency, the largest. An estimate, for choosing how
+    /// finely to look at the path before measuring it; zero for a flight.
+    #[must_use]
+    pub fn fastest(&self, mass: f64) -> f64 {
+        let springs = self.law.springs.iter().map(|s| (s.stiffness / mass).sqrt() / std::f64::consts::TAU);
+        let waves = self.law.forces.iter().chain(&self.law.torques).filter_map(|f| match f.law {
+            TimeFunction::Periodic { frequency, .. } => Some(frequency),
+            _ => None,
+        });
+        springs.chain(waves).fold(0.0, f64::max)
+    }
+
     /// The times at which the motion is not smooth: the spawn.
     #[must_use]
     pub fn breaks(&self) -> Vec<Time> {
@@ -428,10 +441,12 @@ impl Live {
     /// integrated from the spawn at every call, `O(steps)`: for the read, build [`Tracks`].
     #[must_use]
     pub fn solo(&self, t: Time, gravity: f64, mass: f64) -> Sample {
-        match Tracks::solo(self, gravity, mass) {
-            Some(tracks) => tracks.sample(0, t).unwrap_or_else(|| self.sample_closed(t, gravity)),
-            None => self.sample_closed(t, gravity),
+        if !self.is_stepped() {
+            return self.sample_closed(t, gravity);
         }
+        solo_memo(self, gravity, mass, |tracks| {
+            tracks.sample(0, t).unwrap_or_else(|| self.sample_closed(t, gravity))
+        })
     }
 
     /// The closed-form sample (a flight and a constant spin); a stepped part is its state at the
@@ -558,6 +573,42 @@ impl Live {
     pub fn velocity(&self, t: Time, gravity: f64, mass: f64) -> Vec3 {
         self.solo(t, gravity, mass).velocity
     }
+}
+
+thread_local! {
+    /// The solo tracks this thread asked for lately: `(live, gravity, mass, tracks)`, newest
+    /// first. A memo of a pure function, so that a drawing that asks a stepped body's pose every
+    /// frame runs its law once, not once a frame; what it holds never changes an answer (a track
+    /// is the same bits however far it has been run; a test holds it).
+    static SOLO: std::cell::RefCell<Vec<(Live, f64, f64, Tracks)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The solo tracks a thread keeps: at most this many bodies, each at most [`SOLO_STEPS`] steps.
+const SOLO_KEPT: usize = 8;
+/// The most steps a solo track may have run and still be kept.
+const SOLO_STEPS: usize = 1 << 19;
+
+/// Runs `ask` on the solo tracks of `live` (made here the first time, then kept for the next call
+/// of this thread, newest first).
+fn solo_memo<R>(live: &Live, gravity: f64, mass: f64, ask: impl Fn(&Tracks) -> R) -> R {
+    SOLO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let found = memo.iter().position(|(l, g, m, _)| {
+            g.to_bits() == gravity.to_bits() && m.to_bits() == mass.to_bits() && l == live
+        });
+        let index = found.unwrap_or_else(|| {
+            let tracks = Tracks::solo(live, gravity, mass).expect("a stepped body has tracks");
+            memo.insert(0, (live.clone(), gravity, mass, tracks));
+            memo.truncate(SOLO_KEPT);
+            0
+        });
+        let answer = ask(&memo[index].3);
+        // Too long to keep: drop it (the next ask starts over, as a call with no memo does).
+        if memo[index].3.built_steps(0) > SOLO_STEPS {
+            memo.remove(index);
+        }
+        answer
+    })
 }
 
 /// Gives a body an impulse at an instant: the body becomes live there, with the state it had

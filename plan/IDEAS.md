@@ -598,3 +598,13 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+
+## From TASK-S6-13 (live motion)
+- **Windowed tracks with checkpoints** (the brief's design): a track held whole to 2²⁰ steps (176 MB a body) refuses a long stepped run in words. A track that keeps the steps still to be read and a checkpoint (the full state, exact) every 2¹² steps, so a seek back restores and integrates forward to the same bits, would run an hour or a day of a stepped body in bounded memory (and is what `AtEnd::Forever` needs).
+- **Inertia from the body's tree**: `Law.inertia` is a field today; S3's tree has the body's mass, centre and inertia tensor. A live body that is a voxel body would take its principal moments and axes from it (the principal frame is then not the body's frame: a rotation of the tensor).
+- **A time function that is an expression** (`sin(2πt) · exp(−t/3)`): S25 has no expression language to reuse (a density field is a closed list of kinds); a small, portable evaluator (+ − × ÷ √ and the portable trig) would serve forces, torques and S13's thermal laws.
+- **Forces and springs at offset points** (a torque from a force; a spring from a body-frame point): `Spring.to` and `Force` act at the centre; an offset point makes a torque `r × F` and needs the rotation inside the translation's stages.
+- **A spring that pulls both bodies** (`Spring.to: Body`) as one entry: today the pair lists it twice, once on each body.
+- **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
+- **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
+- **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.

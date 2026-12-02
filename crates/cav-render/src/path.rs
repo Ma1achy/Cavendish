@@ -296,6 +296,17 @@ pub fn path(body: &BodySpec, gravity: f64, duration: f64, allowance: usize) -> P
 /// The path of body's centre over `span`: its motion's, or, for a body going round a pivot, where
 /// its pose puts it ([`BodySpec::position`]).
 fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
+    // A live body on a stepped law (TASK-S6-13) is sampled through one track, run once: asked
+    // piece by piece through `motion.position` it would be integrated from its spawn each time.
+    if let Some(live) = body.motion.as_live().filter(|l| l.is_stepped())
+        && let Some(tracks) = cav_sim::live::Tracks::solo(live, gravity, body.mass)
+    {
+        let place = |t: f64| {
+            let at = cav_core::time::Time::from_seconds(t);
+            tracks.sample(0, at).map_or(Vec3::ZERO, |s| s.position)
+        };
+        return path_through(&place, &break_seconds(&body.motion), live.fastest(body.mass), span, allowance);
+    }
     match orbit_rate(body) {
         None => path_of(&body.motion, gravity, span, allowance),
         Some(rate) => {
@@ -425,5 +436,60 @@ mod tests {
         // (Sixteen chords: at this radius the centimetre is the larger allowance.)
         let round: f64 = ring.knots.windows(2).map(|w| (w[1].at - w[0].at).length()).sum();
         assert!(round < TAU * 0.4 && TAU * 0.4 - round < 0.02, "{round} m round");
+    }
+
+    /// TASK-S6-13: a stepped live body is drawn through one track, run once. Criterion (written
+    /// before it was measured): the path of a body on a spring over 2,000 s at the default step
+    /// (512,000 steps) is made in under 5 s, every knot is where the body's track puts it, and
+    /// the path has more pieces than the one it would have as a straight flight (a spring
+    /// bends it). Control: a fresh integration from the spawn for each knot (what drawing piece by
+    /// piece without the track would cost; the first form of this control, `Motion::position`, was
+    /// kept fast by the solo memo, so its premise was wrong and it is now the fresh track) costs at
+    /// least ten times more a knot than the path did.
+    #[test]
+    fn a_stepped_live_body_is_drawn_through_its_track() {
+        use cav_sim::live::{Law, Live, LiveState, Spring, SpringEnd};
+        let live = Live {
+            at: cav_core::time::Time::from_seconds(1.0),
+            state: LiveState { velocity: [0.3, 0.0, 0.0], ..LiveState::at_rest([1.0, 0.0, 2.0]) },
+            law: Law {
+                gravity: false,
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                    stiffness: 2.0,
+                    rest: 0.0,
+                    damping: 0.01,
+                }],
+                ..Law::default()
+            },
+            step: 1.0 / 256.0,
+        };
+        let body = BodySpec::moving("spring", 1.0, Motion::Live(live.clone()));
+        let start = std::time::Instant::now();
+        let drawn = path(&body, G, 2000.0, 4096);
+        let took = start.elapsed().as_secs_f64();
+        assert!(took < 5.0, "the path took {took} s");
+        assert!(drawn.pieces() > 8, "{} pieces", drawn.pieces());
+        let tracks = cav_sim::live::Tracks::solo(&live, G, 1.0).unwrap();
+        for knot in drawn.knots.iter().step_by(7) {
+            let at = tracks.sample(0, cav_core::time::Time::from_seconds(knot.t)).unwrap().position;
+            assert_eq!(
+                at.to_array().map(f64::to_bits),
+                knot.at.to_array().map(f64::to_bits),
+                "t = {}",
+                knot.t
+            );
+        }
+        // Control: a fresh integration from the spawn for each of 20 knots at the end.
+        let late: Vec<f64> = drawn.knots.iter().rev().take(20).map(|k| k.t).collect();
+        let start = std::time::Instant::now();
+        for t in &late {
+            let fresh = cav_sim::live::Tracks::solo(&live, G, 1.0).unwrap();
+            let _ = fresh.sample(0, cav_core::time::Time::from_seconds(*t));
+        }
+        let slow = start.elapsed().as_secs_f64() / late.len() as f64;
+        let fast = took / drawn.knots.len() as f64;
+        assert!(slow >= 10.0 * fast, "a fresh track a knot {slow:e} s against the path's {fast:e} s a knot");
+        eprintln!("live path: {took:.3} s for {} knots; a fresh track a knot {slow:.3} s", drawn.knots.len());
     }
 }

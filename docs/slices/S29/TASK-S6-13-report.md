@@ -1,0 +1,103 @@
+# TASK-S6-13: live motion
+
+Branch `task/TASK-S6-13` (a draft PR to `main`), built on TASK-S6-12 (time without limit). Rows of
+`docs/slices/S29.md` §3: L1, L2, L3, L5 (all but the wasm half), L6 (all but "a time before its
+rule could fire"), L7 and T2; **L4 (the asymmetric free top) is TASK-S29-05**. Every criterion was
+written in the head of its test file (`crates/cav-sim/tests/live_motion.rs`, `crates/cav/tests/
+spawn.rs`) before anything was measured.
+
+## What was built
+
+| Part | Where |
+|---|---|
+| `Motion::Live(Live { at, state, law, step })`, `Law` (gravity, `Drag`, `Spring`, `Force`/torque as `TimeFunction`, `inertia`), validation naming the field | `cav-sim/src/live.rs`, `motion.rs` |
+| Gravity alone: the closed-form flight `x₀ + v₀τ + ½gτ²` (ledger line 0); a constant spin: closed form through `time::turns` and `trig` | `live::flight`, `live::closed_rotation` |
+| RK4 for a system of bodies joined by springs (one `Group`, body order, two force evaluations a step, no allocation) | `live/integrate.rs` |
+| Strang splitting of the free rigid body with Cayley rotations and torque half kicks (second order; TASK-S29-05 composes it to fourth) | `integrate::Rotor` |
+| `Tracks`: recorded `(x, v, a)` and `(q, q̇, q̈)` at each step's end, run on demand under a lock, the quintic Hermite between steps, the track also run at half the step | `live/track.rs` |
+| The ledger's `live` line: `LiveBound` (the point-mass bound as a source), `read::live_ledger`, added to a shot's estimate | `live.rs`, `read.rs` |
+| `Poses::new` makes the scene's tracks once; `read.rs` (`mass_with`, `voxel_body`) and the render path go through them | `pose.rs`, `read.rs`, `cav-render/src/path.rs` |
+| `Motion::velocity` (exact, every kind), `BodySpec::velocity`, `live::impulse` | `motion.rs`, `spec.rs`, `live.rs` |
+| Spawn: `live::spawn` (one spec), console `spawn`, `cav spawn`, MCP via `command`, `Shell::throw_at` for the panel | `live.rs`, `cav-engine/src/console.rs`, `cav/src/main.rs`, `cav-app/src/shell.rs` |
+| `cav bench live --bodies 1,100` | `cav/src/bench.rs` |
+| `docs/ARCHITECTURE.md` (a row), `docs/extending/a-body-or-a-motion.md` (a section), `docs/slices/S29.md` §7, `plan/IDEAS.md` | |
+
+## Criteria and measurements
+
+| Row | Criterion (before measuring) | Measured | |
+|---|---|---|---|
+| L1 | flight = the parabola bit for bit at 10⁴ times, line 0; RK4 forced by a zero spring within the ledger and the line ≤ 1e-9 rad at tower 1 over 60 s; symplectic Euler misses ≥ 1e-3 m at 10 s | bits equal, line 0; worst error ÷ line **0.16**; line **3.7e-14 rad**; Euler 0.19 m | met |
+| L2 | a live spring is `Linear` within the ledger's metres over 10³ periods and its radians at the shots; a live `Circular` likewise; RK2 leaves the ledger | worst error ÷ line 0.39; radians within (line + the quadrature's estimate) at five towers; RK2 9.1e-2 m against a line of 3.8e-7 m | met |
+| L3 | true error ≤ line at every one of 6,000 shots, steps 2⁻⁴ … 2⁻¹⁰, damped spring and quadratic-drag fall; largest line ≤ 100× largest error; the line without its interpolation part is below the error at 2⁻⁴ | all hold; the line is 1.9× the error at 2⁻⁴ (spring), 26× at 2⁻¹⁰ (the rounding floor); doubling alone below the error between nodes at 2⁻⁴ | met, after a correction (below) |
+| L5 | same bits on 1, 2, 8 threads, from the scene's JSON, tracks asked in a scrambled order; the journal replayed gives the same digest, bytes and signal; `mul_add` never called | all hold; a one-bit force or velocity change shows | met, except the wasm half and `dev-events` (below) |
+| L6 | console, `run_script`, `Insert`, `cav spawn`: the same body bytes, one journal entry, one undo; refusals in words | holds | met, except "a time before its rule could fire" |
+| L7 | `velocity` of all seven kinds ≤ 1e-9 relative of a centred difference; `Δv = J/m` exact, `ΔL = r × J` to 1e-14; a forward difference breaks the first check | holds | met |
+| T2 | an hour of one body (921,600 steps with doubling) ≤ 1 s on one thread; 100 bodies with springs ≤ 60 s | **0.64 s**, **48.5 s** (the cloud box, not the build PC) | met here |
+
+**The one correction a measurement forced (L3).** The ledger's rounding floor was first the
+statistical `16 ε √steps`; the L3 test caught it 0.05 % optimistic on a fall from 10 km (the same
+fraction is added at every step, so the rounding does not average out: B1's secular drift). It is
+now `ε · steps · (|x| + τ|v|)`, linear in the steps, never optimistic. The test, the oracle and its
+tolerance did not move. Also: L3's control arm and the render test's first control were wrong in
+premise once, and say so in their comments.
+
+## Calls worth a second look
+
+1. **The brief's point-mass bound is dimensionally right** as written (`m δx (1/r_l² + 1/r_u²)`:
+   the potential differences the flight integrates, not accelerations): built as written.
+2. **Integration error = step doubling's difference × 2**, not "the largest difference": Richardson's
+   16/15 with a margin, so that the line bounds the error of the *coarse* track as recorded.
+3. **A rounding floor in the line**, linear in the steps (above).
+4. **Inertia is a field of the law** (`Law.inertia`, kg m², principal axes = the body's axes), not read
+   from the body's tree (S3): the tree's tensor needs a principal-frame rotation (`plan/IDEAS.md`).
+   A body with no inertia and no torque turns at a constant spin, in closed form.
+5. **A force's time function is a constant, keyframes or a periodic law**: S25 has no expression
+   language to reuse (a density field is a closed list of kinds).
+6. **A track is held whole** to `MAX_TRACK_STEPS` = 2²⁰ (176 MB a body), not windowed with
+   checkpoints every 2¹² steps (the brief; 2²² held): a stepped body whose run is longer is refused
+   in words by `SceneSpec::validate` (a coarser step, a `vanishes`, or gravity alone, which has no
+   steps). The "seek back through a checkpoint" arm is therefore trivial: a track is never dropped,
+   and the test asks it in scrambled order instead. `plan/IDEAS.md` has the windowed design.
+7. **A spring pulls the body that lists it** only; a pair lists it twice. Bodies a spring joins must
+   spawn at the same instant and step alike (refused in words otherwise).
+8. **`BodySpec::pose` of a stepped live body integrates it alone** (a spring to another body left
+   out) behind one per-thread memo of pure answers (`live::solo_memo`; `cav-sim`'s `lib.rs` doc now
+   says its state is three things). Scene-level consumers (the read, `Poses`) are exact; the
+   renderer's per-frame pose, the camera, the inspector and `Motion::position` (one kilogram) are
+   solo, so a body sprung to another live body is *drawn* as if alone. The path of a stepped body is
+   drawn through one track (a test).
+9. **A live body has no `orientation`** (refused in words) and is `turned` in the read whenever it is
+   live (the turned code path is slower for a body that never turns; an identity rotation takes the
+   vertical path inside the kernels as before).
+10. **An impulse on a pre-baked body** takes its velocity and turn at the instant and zero spin (a
+    `Spin` orientation's rate is not read); one on a live body that turns under an inertia is
+    refused (its spin is not read back from the track).
+11. **`limits::DURATION` is still 1e6** (S29's 1e12 comes with TASK-S29-03); `Live.at` is a `Time`.
+
+## What the coordinator must run on the owner's PC
+
+No gpu-tier test is needed for this task. Pictures: none were made (no GPU). To run:
+- `cargo xtask quick` (it cannot run here: `cav-app` does not compile on Linux in this workspace
+  (winit has no backend feature), and pyright's numpy stubs fail in this container). Everything
+  else in it ran per crate: `clippy --workspace --all-targets --exclude cav-app -D warnings` clean;
+  `cav-sim` 226 lib + every integration test, `cav-engine`, `cav`, `cav-render`, `cav-plot` pass.
+  `cav-app` has one new function (`Shell::throw_at`) written without a compiler: check it builds.
+- `cargo xtask validate --report --against s5-the-world-octree` (or S6's tag): two cases are new,
+  `live.ballistic_is_the_parabola` (Relative, tolerance 1.0: worst error ÷ ledger) and
+  `live.ledger_bounds_the_error` (same unit); the report's diff should be those two.
+- `cavendish` web equivalence (`cargo xtask web`) for L5's wasm half: a live scene's digest in the
+  page against native. Not run; the integrators use only `+ − × ÷ √` and the portable trig.
+- `cav bench live --bodies 1,100` on the PC for T2 (here 0.64 s and 48.5 s).
+- The app: a live body drawn and moved (`spawn sphere at 2 0 3 v 0 0 4` in the console, play), the
+  inspector's motion drop-down gives `Live` (its editors come from the schema; `Keyframe`s and the
+  law's lists are the first nested lists of this shape in a motion: look at them).
+
+## Pre-existing in this container (the same on `origin/main` at 778d5e2)
+`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`
+and `short_scenes_keep_their_bits` (`exact-solids`) fail identically without this task; recorded, not changed.
+
+## Not done
+- L5's wasm half and `dev-events` (no events yet: TASK-S6-14).
+- The panel's throw gesture (a drag that sets `velocity`): `Shell::throw_at` is the call.
+- L6's "a body spawned at a time before its rule could fire": needs events.
+- TASK-S29-05's Yoshida composition and the asymmetric top's oracle (L4).
