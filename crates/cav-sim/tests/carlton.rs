@@ -100,6 +100,20 @@ fn walk(
     start: f64,
     rests: bool,
 ) -> (Vec<BodySpec>, f64) {
+    walk_in(label, mass, points, speeds, start, rests, true)
+}
+
+/// As [`walk`]; with `windows` false no body has an `appears` or a `vanishes`, so every leg's mass
+/// is there for the whole scene: the broken chain that the controls of C3 must see.
+fn walk_in(
+    label: &str,
+    mass: f64,
+    points: &[[f64; 3]],
+    speeds: &[f64],
+    start: f64,
+    rests: bool,
+    windows: bool,
+) -> (Vec<BodySpec>, f64) {
     assert_eq!(points.len(), speeds.len() + 1);
     let mut bodies = Vec::new();
     let mut now = start;
@@ -113,8 +127,10 @@ fn walk(
             mass,
             Motion::Pass { from, to, start: now, speed: *speed },
         );
-        body.appears = if rests && leg == 0 { None } else { Some(now) };
-        body.vanishes = if rests && leg + 1 == speeds.len() { None } else { Some(end) };
+        if windows {
+            body.appears = if rests && leg == 0 { None } else { Some(now) };
+            body.vanishes = if rests && leg + 1 == speeds.len() { None } else { Some(end) };
+        }
         bodies.push(body);
         now = end;
     }
@@ -158,8 +174,8 @@ fn trajectories(factor: f64) -> Vec<(&'static str, Vec<BodySpec>, f64)> {
 
 /// The four non-rodent panels of the paper's own Fig. 3 at the geometry read off the plot
 /// (`docs/slices/S12.md` §7, TASK-S12-07), 60 s long: lift 1000 kg at D = 10 m rising from z = 0 at
-/// 2.5 m/s from t = 20 s to z = 30 m; stairs 100 kg walking in at 1 m/s from D = 22 m to a column
-/// D = 2 m from the axis, climbing 10 m at 0.5 m/s from t = 20 s, and walking out at 1 m/s from t =
+/// 2.5 m/s from t = 20 s to z = 30 m; stairs 100 kg walking in at 1 m/s from D = 21.5 m to a column
+/// D = 1.5 m from the axis, climbing 10 m at 0.5 m/s from t = 20 s, and walking out at 1 m/s from t =
 /// 40 s; foyer 100 kg at y = 5 m, z = 12 m, at 1 m/s through x = 0 at t = 30 s; car 1000 kg at
 /// y = 20 m, z = 12 m, at 10 m/s through x = 0 at t = 30 s.
 fn paper_trajectories() -> Vec<(&'static str, Vec<BodySpec>)> {
@@ -219,7 +235,12 @@ fn extreme(values: &[f64]) -> f64 {
 /// readouts every 0.04 s across the closest approach (at 30 s; the 1.46 s flight is read out
 /// 0.73 s later at its middle).
 fn car_peak(d: f64, mass: f64) -> f64 {
-    let (bodies, _) = walk("car", mass, &[[-300.0, d, 12.0], [300.0, d, 12.0]], &[10.0], 0.0, false);
+    car_peak_at(d, 12.0, mass)
+}
+
+/// As [`car_peak`] for a road `h` metres above the lower launch point.
+fn car_peak_at(d: f64, h: f64, mass: f64) -> f64 {
+    let (bodies, _) = walk("car", mass, &[[-300.0, d, h], [300.0, d, h]], &[10.0], 0.0, false);
     let scene = scene(bodies, 70.0, SignSpec::LowerMinusUpper);
     extreme(&series(&scene, 29.0, 37.0, 0.04))
 }
@@ -227,8 +248,13 @@ fn car_peak(d: f64, mass: f64) -> f64 {
 /// The local log-slope `d ln|peak| / d ln D` at `d`, from the peaks at `0.9 d` and `1.1 d`
 /// (error O(0.1²) of the third derivative).
 fn peak_slope(d: f64) -> f64 {
+    peak_slope_at(d, 12.0)
+}
+
+/// As [`peak_slope`] for a road `h` metres up.
+fn peak_slope_at(d: f64, h: f64) -> f64 {
     let (a, b) = (0.9 * d, 1.1 * d);
-    (car_peak(b, 3000.0).abs().ln() - car_peak(a, 3000.0).abs().ln()) / (b / a).ln()
+    (car_peak_at(b, h, 3000.0).abs().ln() - car_peak_at(a, h, 3000.0).abs().ln()) / (b / a).ln()
 }
 
 /// The peak |ΔΦ| of a series, radians.
@@ -262,8 +288,12 @@ fn a_cars_peak_follows_eq_13_with_distance() {
     for d in [150.0, 200.0, 400.0, 800.0] {
         let slope = peak_slope(d);
         assert!((-3.1..=-2.9).contains(&slope), "slope at {d} m is {slope}");
-        // Control: a law with the slope −2.5 does not meet the same criterion.
-        assert!(!(-3.1..=-2.9).contains(&(-2.5)));
+        // Control: the same measurement with the road at h = 60 m (Eq. 13's slope at 150 m is then
+        // −2.2, its zero having moved out to 85 m) is read by the engine outside the window.
+        let wrong = peak_slope_at(d, 60.0);
+        if d == 150.0 {
+            assert!(!(-3.1..=-2.9).contains(&wrong), "h = 60 m at {d} m reads {wrong}");
+        }
     }
 
     // The near slopes follow the refined Eq. 13 (measured gaps 0.027, 0.015, 0.009), to 0.05.
@@ -323,6 +353,31 @@ fn carlton_fig3_replay() {
     assert!(extreme(foyer) > 0.0, "{}", extreme(foyer));
     assert!(extreme(car) < 0.0, "{}", extreme(car));
     // The car's size is recorded in the ignored test below.
+
+    // The legs are chained: before its first leg appears and after its last has vanished a
+    // trajectory reads exactly nothing (the lift, which waits, excepted).
+    for (name, values) in [("stairs", stairs), ("foyer", foyer), ("car", car)] {
+        let (first, last) = (values[0], values[values.len() - 1]);
+        assert!(first.abs() < 1.0e-12 && last.abs() < 1.0e-12, "{name}: {first} before, {last} after");
+    }
+    // Control: with no `appears` or `vanishes` every leg's mass is there all the time and reads.
+    let broken = {
+        let (bodies, end) = walk_in(
+            "stairs",
+            75.0,
+            &[[10.5, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 0.0, 15.0], [10.5, 0.0, 15.0]],
+            &[1.0, 0.5, 1.0],
+            2.0,
+            false,
+            false,
+        );
+        series(&scene(bodies, end + 2.0, SignSpec::LowerMinusUpper), 1.5, end + 2.0, 0.1)
+    };
+    assert!(
+        broken[0].abs() > 1.0e-3 && broken[broken.len() - 1].abs() > 1.0e-3,
+        "{:?}",
+        (broken[0], broken[broken.len() - 1])
+    );
 
     // Control 1: the interferometer sign swapped makes the foyer negative and the car positive.
     let swapped = replay(1.0, SignSpec::UpperMinusLower);
@@ -392,7 +447,14 @@ fn fig3_at_the_papers_own_masses() {
     assert!(!within(extreme(named(&swapped, "foyer")), FIG3_FOYER_PEAK, 0.05));
     assert!(!within(extreme(named(&swapped, "car")), FIG3_CAR_PEAK, 0.05));
     // Control: the foyer's mass 20 % up leaves the 5 % window.
-    assert!(!within(1.2 * foyer, FIG3_FOYER_PEAK, 0.05));
+    let heavy = {
+        let (bodies, _) = walk("foyer", 120.0, &[[-30.0, 5.0, 12.0], [30.0, 5.0, 12.0]], &[1.0], 0.0, false);
+        extreme(&series(&scene(bodies, 60.0, SignSpec::LowerMinusUpper), 1.5, 60.0, 0.1))
+    };
+    assert!(!within(heavy, FIG3_FOYER_PEAK, 0.05), "{heavy}");
+    // The lift at rest is the one value that misses the figure (−1.03); this is a regression pin on
+    // the engine's own number (−0.597), not agreement with the paper.
+    assert!((lift[0] + 0.597).abs() < 0.01, "{}", lift[0]);
 }
 
 /// The rodents at S12.md §2.1's patch: five of 0.25 kg wandering 10 × 10 m centred under the tower
@@ -427,10 +489,11 @@ fn the_rodents_follow_the_closed_form() {
         assert!((reading / closed - 1.0).abs() < 0.10, "D = {d}: {reading} against {closed}");
     }
     // The five of the run: the sum is the five alone added.
-    let mut sum = vec![0.0; 48];
+    let mut sum: Vec<f64> = Vec::new();
     for rodent in &all {
         let one = series(&scene(rodent.clone(), duration, SignSpec::LowerMinusUpper), 2.0, duration, 2.0);
         assert!((50.0e-6..=200.0e-6).contains(&peak(&one)), "{}", peak(&one));
+        sum.resize(one.len(), 0.0);
         for (total, v) in sum.iter_mut().zip(&one) {
             *total += v;
         }
@@ -454,4 +517,23 @@ fn the_rodents_follow_the_closed_form() {
         1.0,
     )[0];
     assert!((one / half - 2.0).abs() < 1.0e-9);
+}
+
+/// Two collinear legs at one speed are one `Pass`: the join of a chain is exact (the quadrature is
+/// cut at the leg's end and nothing is added or lost there). Control: a second leg with the
+/// speed 5 % different is not the single pass.
+#[test]
+fn a_chain_of_collinear_legs_is_one_pass() {
+    let line = [[-30.0, 5.0, 12.0], [0.0, 5.0, 12.0], [30.0, 5.0, 12.0]];
+    let (chain, _) = walk("chain", 100.0, &line, &[1.0, 1.0], 0.0, false);
+    let (single, _) = walk("single", 100.0, &[line[0], line[2]], &[1.0], 0.0, false);
+    let read =
+        |bodies: Vec<BodySpec>| series(&scene(bodies, 60.0, SignSpec::LowerMinusUpper), 1.5, 60.0, 0.1);
+    let (a, b) = (read(chain), read(single));
+    let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    assert!(worst < 1.0e-9, "{worst}");
+    let (kinked, _) = walk("kinked", 100.0, &line, &[1.0, 1.05], 0.0, false);
+    let c = read(kinked);
+    let off = a.iter().zip(&c).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    assert!(off > 1.0e-4, "{off}");
 }

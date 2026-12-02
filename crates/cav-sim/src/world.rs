@@ -272,6 +272,11 @@ impl WorldSpec {
         }
         for (n, m) in self.materials.iter().enumerate() {
             m.validate(&format!("world.materials[{n}]"))?;
+            if m.field.is_some() {
+                return fail(format!(
+                    "world.materials[{n}].field: a world's materials cannot carry a density field yet (bodies can)"
+                ));
+            }
         }
         if self.pieces.len() > MAX_PIECES {
             return fail(format!("world.pieces: {} pieces is more than {MAX_PIECES}", self.pieces.len()));
@@ -1515,7 +1520,11 @@ pub(crate) fn aim_of(
         bubble: world_spec.read.radius,
         max_work: max_work(reader, share),
         max_nodes: walk::MAX_CUT_NODES,
-        rule: walk::Rule::Octupole,
+        // The rings' radii were measured with S5's octupole rule (TASK-S25-16).
+        rule: match world_spec.read.walk {
+            WalkKind::Ledger => walk::Rule::Multipole,
+            WalkKind::Rings => walk::Rule::Octupole,
+        },
     }
 }
 

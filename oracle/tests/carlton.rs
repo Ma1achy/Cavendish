@@ -102,6 +102,35 @@ fn zero_crossing(instrument: Instrument, h: f64, low: f64, high: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// The worst relative difference between the engine and Eq. 13 with the atoms' derived height at
+/// D = 400 m for h = 6, 12 and 20 m (measured 1.0e-4), with its control: Eq. 13 as written is 2.4e-3
+/// and 4.6e-3 off at h = 12 and 20 m, so a height shifted by 2.5 m instead (half of Δr only) fails
+/// the bar.
+fn refined_gap() -> f64 {
+    let instrument = Instrument::aion10();
+    let atoms = arm_height(&instrument);
+    let gap = |shift: f64, h: f64| {
+        relative(engine(instrument, 1000.0, 400.0, h), eq13(&instrument, 1000.0, 400.0, h - shift))
+    };
+    let worst = [6.0, 12.0, 20.0].iter().map(|&h| gap(atoms, h)).fold(0.0, f64::max);
+    let half_gap_only =
+        [12.0, 20.0].iter().map(|&h| gap(0.5 * instrument.ifo_separation, h)).fold(0.0, f64::max);
+    assert!(half_gap_only > 3.0e-4, "{half_gap_only}");
+    worst
+}
+
+cav_validate::case! {
+    test: validation_carlton_eq13_atoms_height,
+    name: "oracle.carlton_eq13_atoms_height",
+    subsystem: "forward",
+    slice: "S12",
+    reference: Paper,
+    against: "Carlton and McCabe Eq. 13 with h replaced by h minus the atoms' height (4.669 m: the arms' separation-weighted mean height plus half the interferometer gap, derived from the arms, not fitted; so a check of the engine against a form built from its own arms, not an independent oracle): the worst relative difference at D = 400 m for h = 6, 12, 20 m; the control with only half the gap as the shift misses the bar",
+    unit: Relative,
+    tolerance: 3e-4,
+    measure: cav_validate::Measured::Error(refined_gap()),
+}
+
 /// Every check of C1, with its controls; returns the engine's relative difference from Eq. 13 as
 /// written at D = 1000 m (C1a), the case's number.
 fn closed_form_checks() -> f64 {
@@ -152,8 +181,9 @@ fn closed_form_checks() -> f64 {
     assert_eq!(changes.len(), 1, "{changes:?}");
     let zero = zero_crossing(instrument, 12.0, 5.0, 30.0);
     assert!((0.75 * 12.0..=1.05 * 12.0).contains(&zero), "D₀ = {zero} m at h = 12 m (measured 9.593)");
-    // Control: Eq. 13's own zero, √2 h, is outside that window.
-    assert!(!(0.75 * 12.0..=1.05 * 12.0).contains(&(2f64.sqrt() * 12.0)));
+    // Control: the brief's criterion, the engine's own zero within 0.1 m of √2 h, fails on the
+    // number just computed (it is 7.4 m away).
+    assert!((zero - 2f64.sqrt() * 12.0).abs() > 0.1, "{zero}");
     // D₀/h rises towards √2 with h (measured 1.07, 1.28, 1.35 at h = 20, 50, 100).
     let ratios: Vec<f64> = [12.0, 20.0, 50.0, 100.0, 400.0, 2000.0]
         .iter()
@@ -162,14 +192,15 @@ fn closed_form_checks() -> f64 {
     assert!(ratios.windows(2).all(|pair| pair[1] > pair[0]), "{ratios:?}");
     let last = *ratios.last().expect("ratios");
     assert!(relative(last, 2f64.sqrt()) < 0.01, "D₀/h at h = 2000 m is {last}");
-    // Control: a (D² − h²) law has D₀/h = 1.
-    assert!(relative(1.0, 2f64.sqrt()) > 0.01);
-    // The refined form's zero, √2 (h − atoms) (measured within 0.2 % at 50 m and 0.04 % at 100 m).
+    // Control: the engine's D₀/h at h = 2000 m is far from 1, the ratio of a (D² − h²) law, and
+    // at h = 12 m it is far from √2.
+    assert!((last - 1.0).abs() > 0.3 && relative(ratios[0], 2f64.sqrt()) > 0.3, "{ratios:?}");
+    // The refined form's zero, √2 (h − atoms) (measured within 0.19 % at 50 m, 0.04 % at 100 m, 0.002 % at 400 m; gated at 0.3 %).
     for h in [50.0, 100.0, 400.0] {
         let zero = zero_crossing(instrument, h, 0.5 * h, 2.0 * h);
-        assert!(relative(zero, 2f64.sqrt() * (h - atoms)) < 0.005, "h = {h}: {zero}");
-        // Control: the unshifted √2 h is off by more.
-        assert!(relative(zero, 2f64.sqrt() * h) > 0.005 || h > 100.0, "h = {h}: {zero}");
+        assert!(relative(zero, 2f64.sqrt() * (h - atoms)) < 0.003, "h = {h}: {zero}");
+        // Control: the unshifted √2 h misses the same bar (by 0.9 %, 4.7 %, 1.2 %).
+        assert!(relative(zero, 2f64.sqrt() * h) > 0.003, "h = {h}: {zero}");
     }
     far
 }

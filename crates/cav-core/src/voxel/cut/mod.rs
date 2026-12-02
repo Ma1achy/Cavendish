@@ -42,7 +42,9 @@ mod pieces;
 mod tests;
 
 pub use convex::Convex;
-pub use pieces::{MAX_PIECE_TRIANGLES, PIECE_WITHIN, PieceSolid, PieceSurface, piece_solids, piece_surfaces};
+pub use pieces::{
+    MAX_PIECE_TRIANGLES, PIECE_WITHIN, PieceSolid, PieceSurface, piece_parts, piece_solids, piece_surfaces,
+};
 
 use crate::Vec3;
 
