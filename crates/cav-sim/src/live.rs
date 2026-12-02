@@ -619,6 +619,38 @@ pub fn impulse(
     Ok(made)
 }
 
+/// What `spawn` adds: the body of the starter named `starter` ([`crate::starters`]) put at `at`
+/// (metres, the world's frame), thrown at the instant `time` with `velocity` (m/s) and `spin`
+/// (rad/s, the world's frame), under gravity alone at the default step, and there from that
+/// instant (`appears`). Returns the scene's list and the item as JSON: one `Insert`, the same
+/// bytes from the console, the command line, the panel and MCP.
+///
+/// # Errors
+/// A starter that is not a body (a tower), a name that is not a starter, or numbers that are
+/// not finite.
+pub fn spawn(
+    spec: &crate::spec::SceneSpec,
+    starter: &str,
+    at: [f64; 3],
+    velocity: [f64; 3],
+    spin: [f64; 3],
+    time: Time,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let (list, value) = crate::starters::make(spec, starter, at)?;
+    if list != "bodies" {
+        return Err(format!("`{starter}` is not a body; only a body can be thrown"));
+    }
+    let mut body: BodySpec = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let state = LiveState { position: at, velocity, orientation: [1.0, 0.0, 0.0, 0.0], spin };
+    let live = Live::thrown(time, state);
+    live.validate("spawn")?;
+    body.motion = Motion::Live(live);
+    body.orientation = None;
+    body.appears = Some(time.seconds());
+    let value = serde_json::to_value(&body).map_err(|e| e.to_string())?;
+    Ok((list, value))
+}
+
 /// The scene-level checks of live bodies: how many, where a spring to another body goes, and
 /// whether a stepped body's track fits.
 ///

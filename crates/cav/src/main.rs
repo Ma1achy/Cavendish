@@ -121,6 +121,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             Ok(())
         }
         "set" => set(rest),
+        "spawn" => spawn(rest),
         "replay" => replay(rest),
         "run" => run_scene(rest),
         "figure" => figure(rest),
@@ -407,6 +408,32 @@ fn set(rest: &[String]) -> Result<(), String> {
     session.engine.apply(command)?;
     session.engine.spec().save(&target).map_err(|e| e.0)?;
     println!("{described}\nsaved {target}");
+    Ok(())
+}
+
+/// `cav spawn <scene> "<starter> at x y z [v vx vy vz] [spin wx wy wz]" [--time s] [--out file]`:
+/// load, move the playhead to `--time` (0 by default), throw the body as the console's `spawn`
+/// does (the same `Insert`, with the same checks), save.
+fn spawn(rest: &[String]) -> Result<(), String> {
+    let mut args = Args::parse(rest, &["out", "time"])?;
+    let out = args.option("out");
+    let time = args
+        .option("time")
+        .map_or(Ok(0.0), |t| t.parse::<f64>().map_err(|_| format!("--time {t} is not a number of seconds")))?;
+    let [scene, what]: [String; 2] =
+        args.finish(2)?.try_into().map_err(|_| "spawn takes a scene and what to throw, in quotes")?;
+    let is_library = cav_sim::LIBRARY.iter().any(|known| known.name == scene);
+    let Some(target) = out.or_else(|| (!is_library).then(|| scene.clone())) else {
+        return Err(format!(
+            "`{scene}` is a library scene, built into the binary: say where the edited scene goes with --out <file.ron>"
+        ));
+    };
+    let mut session = Session::new();
+    session.load(&scene)?;
+    session.engine.apply(cav_engine::Command::Seek(cav_core::time::Time::from_seconds(time)))?;
+    let answer = session.engine.run_line(&format!("spawn {what}"))?;
+    session.engine.spec().save(&target).map_err(|e| e.0)?;
+    println!("{answer}\nsaved {target}");
     Ok(())
 }
 
