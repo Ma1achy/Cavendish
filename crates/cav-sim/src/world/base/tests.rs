@@ -9,6 +9,7 @@ use crate::read::Readers;
 use crate::world::tests::{boxed, scene};
 use crate::world::{LodSpec, MaterialSpec, PieceSpec, StreamSpec, World, WorldReadSpec, WorldSpec};
 use cav_core::forward::{PHASE_TOLERANCE, Reader, Reading};
+use cav_core::time::Time;
 use cav_core::voxel::kernel::prism_potential;
 use cav_core::voxel::world::{ChunkKey, Piece, raster_chunk};
 
@@ -65,7 +66,7 @@ struct Prism {
 }
 
 impl Source for Prism {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         heights.map(|h| {
             let at = |rise: f64| {
                 let p = tower + Vec3::new(0.0, 0.0, h + rise);

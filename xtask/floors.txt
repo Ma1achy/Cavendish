@@ -155,9 +155,13 @@
 # Measured on the PC after the review fixes (cav-app compiled there too): quick 943.
 # TASK-S6-06 merged with main after TASK-S6-07, measured by its reviewer: quick 984 (main's 964 + the task's 19 + the starter test of 63af8ba1); gpu 74.
 # Merged with main after TASK-S25-16: quick 984 + 4 = 988.
+# TASK-S6-12: 19 new quick tests (time, trig-in-turns, the C1/C4/C8 oracles); merged with main
+# after TASK-S25-30 and TASK-S6-06: quick 988 + 19 = 1007, as measured.
 # TASK-S25-13 (the shared ray query): 4 new quick tests (cav-core: E8 against the brute force,
-# its controls, a ray's steps capped, a resident chunk's brick is the chunk's); 988 + 4 = 992.
-quick 992
+# its controls, a ray's steps capped, a resident chunk's brick is the chunk's); merged with main after TASK-S6-12 and
+# TASK-S25-09: 1007 + 4 = 1011; E8b (cav-app: picking finds the world, through the headless app on
+# town, with its controls): 1011 + 1 = 1012.
+quick 1012
 gpu 78
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).

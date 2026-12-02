@@ -587,6 +587,11 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   curved field loses 1e-12 or less (the bound says where); the finest cells cost the leaf count.
 - **D3b against `Faceted::field_linear`** on a finite graded prism, as a second reference.
 
+- **Portable FFT twiddles (from TASK-S6-12's review).** `cav_core::spectrum`'s `Complex::unit` takes the
+  platform's `f64::sin_cos`, so a periodogram's power differs between native and the page in the last bits
+  (C8's two `THROUGH_LIBM` labels). Twiddles as `trig::sin_cos_turns(k / n)` would be portable and at
+  least as accurate; it moves every spectrum's bits, so it wants its own task and fixture review.
+
 ## From TASK-S6-06 (shapes from profiles)
 - **Triangulate a profile with holes** (ear clipping with bridged holes): it gives `draw mesh` for `Extrude`, `Revolve` and `Sweep`, and an extruded polygon as a `Faceted` solid, so `Pieces`, the cut-cell skins and `Exact` for it (`docs/slices/S29.md` §7, TASK-S6-06 items 3 and 4).
 - **A twisting sweep** (`twist`, a total turn of the profile along the path): each segment is then a screw, not a prism; the closed forms would be integrals over the turn. Needs its own oracle (a twisted square bar).

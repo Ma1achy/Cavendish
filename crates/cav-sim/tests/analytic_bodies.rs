@@ -128,16 +128,16 @@ fn near_far_bound(kind: &ShapeKind, distance: f64) -> ([f64; 2], [f64; 2], [f64;
     let solid = || kind.analytic().unwrap();
     let density = 1000.0_f64.min(100.0 / solid().measure());
     // In the direction the rounding law is stated for (0.48, 0.6, 0.64), as the research note's §4.7.
-    let place = move |_t: f64| Vec3::new(0.48 * distance, 0.6 * distance, 0.64 * distance);
+    let place = move |_t: cav_core::time::Time| Vec3::new(0.48 * distance, 0.6 * distance, 0.64 * distance);
     let near = ExactBody::analytic(solid(), density, 0.0, place);
     let far = ExactBody::analytic(solid(), density, 1.0, place);
     let tower = Vec3::ZERO;
     let heights = [0.0, 1.0];
     let (lower, upper) = (0.0, 1.0);
     (
-        near.difference(tower, heights, lower, upper, 0.0),
-        far.difference(tower, heights, lower, upper, 0.0),
-        ExactBound(&far).difference(tower, heights, lower, upper, 0.0),
+        near.difference(tower, heights, lower, upper, cav_core::time::Time::ZERO),
+        far.difference(tower, heights, lower, upper, cav_core::time::Time::ZERO),
+        ExactBound(&far).difference(tower, heights, lower, upper, cav_core::time::Time::ZERO),
     )
 }
 

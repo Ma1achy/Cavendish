@@ -364,8 +364,10 @@ pub fn pick(
     }
     let at = |t: f64| std::array::from_fn(|a| origin[a] + t * direction[a]);
     let world = world_occupancy(engine).and_then(|occupancy| {
-        let o = cav_core::Vec3::from_array(origin);
-        occupancy.cast(o, cav_core::Vec3::from_array(direction), MAX_PICK).hit
+        // `t` is in the direction's units: a perspective ray's direction runs from the eye to
+        // the target (the view's distance long), so the limit in metres is divided by its length.
+        let d = cav_core::Vec3::from_array(direction);
+        occupancy.cast(cav_core::Vec3::from_array(origin), d, MAX_PICK / d.length()).hit
     });
     match (best, world) {
         (Some((t, n)), w) if w.is_none_or(|w| t <= w.t) => {

@@ -1336,7 +1336,7 @@ fn signal(engine: &Engine, subject: &Subject, style: &Style, measure: &dyn Measu
         described.series.push((spec.array.towers[*tower].label.clone(), colour, dash.to_vec()));
     }
     described.towers.clone_from(&which);
-    let time = engine.time();
+    let time = engine.time().seconds();
     if !style.house && (from..=to).contains(&time) {
         let at = place(area, &x, &y, (time, y.lo)).x;
         sheet.rule(pos2(at, area.top()), pos2(at, area.bottom()), style.playhead, &[]);
@@ -1591,7 +1591,7 @@ pub fn flight_span(engine: &Engine, span: Option<[f64; 2]>) -> [f64; 2] {
     let spec = engine.spec();
     let (cycle, flight_time) =
         (spec.array.instrument.cycle, spec.array.instrument.instrument().flight_time());
-    let time = engine.time();
+    let time = engine.time().seconds();
     span.unwrap_or([(time - 2.0 * cycle).max(-flight_time), time + 2.0 * cycle])
 }
 
@@ -1652,7 +1652,7 @@ fn flight(engine: &Engine, subject: &Subject, style: &Style, measure: &dyn Measu
             return sheet.finish(drawn, described);
         }
     };
-    let time = engine.time();
+    let time = engine.time().seconds();
     let [from, to] = flight_span(engine, subject.span);
     let x = Axis { lo: from, hi: to, log: false };
     let y = Axis { lo: 0.0, hi: top, log: false };

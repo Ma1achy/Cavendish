@@ -1057,8 +1057,8 @@ impl Shell {
             Needs::Shapes => spec.bodies.iter().any(|b| b.shape.is_some()),
             Needs::World => spec.world.is_some(),
             Needs::Viewports => self.engine.panes() > 1,
-            Needs::AfterStart => self.engine.time() > 0.0,
-            Needs::BeforeEnd => self.engine.time() < spec.duration,
+            Needs::AfterStart => self.engine.time().seconds() > 0.0,
+            Needs::BeforeEnd => self.engine.time().seconds() < spec.duration,
             Needs::ShotBefore => crate::transport::place_now(self).is_ok_and(|p| p.earlier.is_some()),
             Needs::ShotAfter => crate::transport::place_now(self).is_ok_and(|p| p.later.is_some()),
         }
@@ -1699,8 +1699,11 @@ impl Shell {
                 // The selection (or, with nothing selected, the whole scene) fills the active
                 // pane from the present direction: one camera command.
                 let pane = self.engine.active_pane();
-                let (centre, radius) =
-                    crate::camera::bounds_of(self.engine.spec(), self.engine.selection(), self.engine.time());
+                let (centre, radius) = crate::camera::bounds_of(
+                    self.engine.spec(),
+                    self.engine.selection(),
+                    self.engine.time().seconds(),
+                );
                 // A voxel body's selection box stays in the pane too.
                 let cage = crate::camera::cage_of(self.engine.spec(), self.engine.selection());
                 let command = crate::camera::frame_caged(
@@ -2269,19 +2272,20 @@ impl Shell {
         }
         let step = f64::from(ctx.input(|i| i.stable_dt)).min(0.1) * self.speed;
         let duration = self.engine.spec().duration;
+        // The playhead is a `Time`: a step added to it keeps every digit however late it is.
         let next = self.engine.time() + step;
-        if next < duration {
+        if next < cav_core::time::Time::from_seconds(duration) {
             self.apply(Command::Seek(next));
         } else {
             match self.at_end {
                 AtEnd::Loop => {
-                    self.apply(Command::Seek(0.0));
+                    self.apply(Command::Seek(cav_core::time::Time::from_seconds(0.0)));
                 }
                 AtEnd::Stop => {
-                    self.apply(Command::Seek(duration));
+                    self.apply(Command::Seek(cav_core::time::Time::from_seconds(duration)));
                     self.playing = false;
                 }
-                AtEnd::RunOn => self.run_on_past(next),
+                AtEnd::RunOn => self.run_on_past(next.seconds()),
             }
         }
         ctx.request_repaint();
@@ -2304,7 +2308,7 @@ impl Shell {
         let mut run = self.run_on.unwrap_or_else(|| crate::transport::RunOn::new(duration));
         self.run_on = Some(run);
         if duration >= limit {
-            self.apply(Command::Seek(duration));
+            self.apply(Command::Seek(cav_core::time::Time::from_seconds(duration)));
             self.playing = false;
             self.engine.note(
                 Level::Warn,
@@ -2319,7 +2323,7 @@ impl Shell {
         let set = crate::editors::command_for("duration", serde_json::json!(longer), continues);
         if self.apply(set) {
             self.run_on = Some(run);
-            self.apply(Command::Seek(next.min(longer)));
+            self.apply(Command::Seek(cav_core::time::Time::from_seconds(next.min(longer))));
         } else {
             // The engine has said why (in the log, the console open).
             self.playing = false;

@@ -30,6 +30,7 @@
 
 use cav_core::Vec3;
 use cav_core::forward::{Mass, Slab, Source};
+use cav_core::time::Time;
 use cav_core::voxel::morton::{self, span};
 use cav_core::voxel::world::{CHUNK_DEPTH, Chunk, Solid, WorldGrid};
 use cav_core::voxel::{Aabb, Cover};
@@ -539,7 +540,7 @@ pub enum BaseSource {
 }
 
 impl Source for BaseSource {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         match self {
             Self::Plane(slab) => slab.difference(tower, heights, lower, upper, time),
             Self::Sphere(planet) => planet.difference(tower, heights, lower, upper, time),
@@ -558,7 +559,7 @@ pub struct Planet {
 }
 
 impl Source for Planet {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let centre = self.centre;
         Mass::point(self.mass, move |_| centre).difference(tower, heights, lower, upper, time)
     }
@@ -613,7 +614,7 @@ impl Planet {
 pub struct Differenced<'a>(pub &'a BaseSource);
 
 impl Source for Differenced<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         match self.0 {
             BaseSource::Plane(_) => [0.0; 2],
             BaseSource::Sphere(planet) => [planet.gradiometer_difference(tower, heights, lower, upper), 0.0],

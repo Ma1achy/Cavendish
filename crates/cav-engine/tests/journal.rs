@@ -206,7 +206,7 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     let long = "x".repeat(3000);
     let mut n = 0;
     while engine.held().2 {
-        engine.apply(Command::Seek(1.0 + f64::from(n))).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0 + f64::from(n)))).unwrap();
         engine.apply(Command::set("description", json!(format!("{long} {n}")))).unwrap();
         n += 1;
     }
@@ -233,8 +233,8 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     // Commands after the stop are compared with the command before them, not with the journal's
     // last entry, which no longer moves. A seek now is not a step of the scrub that the journal
     // happens to end with: the journal is left exactly as it stopped.
-    engine.apply(Command::Seek(2.5)).unwrap();
-    engine.apply(Command::Seek(3.5)).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(2.5))).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(3.5))).unwrap();
     assert_eq!(engine.journal(), frozen.as_slice(), "the stopped journal was rewritten");
     // And a drag after the stop is still one step of undo: its steps continue one another.
     let steps = |engine: &Engine| {
@@ -248,7 +248,7 @@ fn a_journal_that_has_stopped_can_be_started_again() {
             .unwrap();
     }
     assert_eq!(steps(&engine), before + 1, "a drag after the journal stopped is one undo step");
-    engine.apply(Command::Seek(4.25)).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(4.25))).unwrap();
 
     // The way on. The state is kept: scene, comparison, panes, what each shows, cameras,
     // playhead, selection. The undo history starts again.
@@ -264,7 +264,16 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     let answer = engine.run_line("journal restart").unwrap();
     assert!(answer.starts_with("the journal starts again"), "{answer}");
     assert_eq!(state(&engine), kept);
-    assert_eq!(kept.1, (Some("AICE 140 m".to_owned()), 2, 0, 4.25, Some(Target::Tower(3))));
+    assert_eq!(
+        kept.1,
+        (
+            Some("AICE 140 m".to_owned()),
+            2,
+            0,
+            cav_core::time::Time::from_seconds(4.25),
+            Some(Target::Tower(3))
+        )
+    );
     assert_eq!(engine.history(), (true, false));
     assert_eq!(steps(&engine), 1);
     // The journal is whole again and is the session: it replays to this state, from memory and
@@ -392,4 +401,48 @@ fn a_bundle_under_a_comparison_is_the_scenes_own_and_says_so() {
     for (name, bytes) in &plain {
         assert_eq!(*bytes == compared[name], name != "manifest.json", "{name}");
     }
+}
+
+/// A session of S6's build, for row C1: loads `comb`, edits, seeks, selects. Run at S6's build only
+/// (`CAV_S6_JOURNAL=dir cargo test -p cav-engine --test journal s6_journal_write -- --ignored`).
+#[test]
+#[ignore = "made once, at S6's build"]
+fn s6_journal_write() {
+    let dir = std::path::PathBuf::from(std::env::var("CAV_S6_JOURNAL").expect("a directory"));
+    let mut engine = Engine::new();
+    engine.apply(Command::load(cav_sim::load("comb").unwrap())).unwrap();
+    engine
+        .apply(Command::Set { path: "bodies[0].mass".into(), value: json!(7.5), continues: false })
+        .unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(2.5))).unwrap();
+    engine.apply(Command::Select(Some(Target::Body(1)))).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0 / 3.0))).unwrap();
+    std::fs::write(dir.join("s6-journal.json"), cav_engine::journal::write(engine.journal())).unwrap();
+    // One line of the digest fixture: `<std::env::consts::OS> <digest>`.
+    std::fs::write(dir.join("s6-journal.digest"), engine.digest()).unwrap();
+}
+
+/// Criterion (row C1), written first: the journal an S6 build wrote (bare-number seeks, below a
+/// span) is read by this build and replays to the digest S6's engine had on this platform, to the
+/// bit; control: the same journal with one seek moved by a microsecond replays to another digest.
+/// The digest is per platform because a view's framing goes through the platform's `tan`, `sin`
+/// and `cos` (`ViewSpec::frame`), at S6 as now: S6's build on Windows gives Windows' digest.
+#[test]
+fn an_s6_journal_replays() {
+    let text = include_str!("fixtures/s6-journal.json");
+    let digests = include_str!("fixtures/s6-journal.digest");
+    let os = std::env::consts::OS;
+    let want = digests
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix(os).map(str::trim))
+        .unwrap_or_else(|| panic!("no S6 digest for {os}: make one at a61bf93 (`s6_journal_write`)"));
+    let journal = cav_engine::journal::parse(text).unwrap();
+    assert!(journal.iter().any(|c| matches!(c, Command::Seek(_))), "the journal seeks");
+    assert_eq!(Engine::replay(&journal).unwrap().digest(), want.trim());
+    assert_eq!(cav_engine::journal::write(&journal), text, "and writes back the same bytes");
+    let moved = text.replace("0.3333333333333333", "0.3333343333333333");
+    assert_ne!(moved, text);
+    let other = cav_engine::journal::parse(&moved).unwrap();
+    assert_ne!(Engine::replay(&other).unwrap().digest(), want.trim());
 }

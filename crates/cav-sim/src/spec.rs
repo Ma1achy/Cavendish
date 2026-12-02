@@ -781,7 +781,8 @@ impl BodySpec {
     /// position, the same bits, with no turn. Every place that put a body by `motion.position`
     /// asks this (or [`crate::Poses`], which asks it for each body of a scene).
     #[must_use]
-    pub fn pose(&self, t: f64, gravity: f64) -> cav_core::Pose {
+    pub fn pose(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> cav_core::Pose {
+        let t = t.into();
         let anchor = cav_core::Vec3::from_array(self.motion.position(t, gravity));
         match &self.orientation {
             None => cav_core::Pose::at(anchor),
@@ -792,7 +793,7 @@ impl BodySpec {
     /// Where the body's centre is at `t` (metres, the world's frame): [`Self::pose`]'s position,
     /// as `[x, y, z]`.
     #[must_use]
-    pub fn position(&self, t: f64, gravity: f64) -> [f64; 3] {
+    pub fn position(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> [f64; 3] {
         self.pose(t, gravity).position.to_array()
     }
 
@@ -803,11 +804,14 @@ impl BodySpec {
         Self { shape: Some(shape), ..Self::moving(label, mass, motion) }
     }
 
-    /// When the body exists, `(from, until)`: from the first time up to the second, seconds on
-    /// the scene's clock; −∞ and +∞ where the spec gives no time.
+    /// When the body exists, `(from, until)`: from the first time up to the second, on the
+    /// scene's clock; [`cav_core::time::Time::MIN`] and `MAX` where the spec gives no time.
     #[must_use]
-    pub fn exists(&self) -> (f64, f64) {
-        (self.appears.unwrap_or(f64::NEG_INFINITY), self.vanishes.unwrap_or(f64::INFINITY))
+    pub fn exists(&self) -> (cav_core::time::Time, cav_core::time::Time) {
+        (
+            self.appears.map_or(cav_core::time::Time::MIN, cav_core::time::Time::from_seconds),
+            self.vanishes.map_or(cav_core::time::Time::MAX, cav_core::time::Time::from_seconds),
+        )
     }
 
     /// Whether the body weighs its materials (a voxel body with a `material`) rather than its
@@ -1222,7 +1226,9 @@ impl SceneSpec {
         for body in &self.bodies {
             for step in 0..=8 {
                 let time = self.duration * f64::from(step) / 8.0;
-                include(body.position(time, self.array.instrument.gravity));
+                include(
+                    body.position(cav_core::time::Time::from_seconds(time), self.array.instrument.gravity),
+                );
             }
         }
         // A scene that places nothing (no towers, no room, no bodies) is a box about the origin,
