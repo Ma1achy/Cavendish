@@ -1,0 +1,12 @@
+[package]
+name = "spanbench"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["registry"] }
+tracing-chrome = "0.7"
+puffin = "0.19"
+tracy-client = { version = "0.18", default-features = false, features = ["enable"] }
+[profile.release]
+debug = 1

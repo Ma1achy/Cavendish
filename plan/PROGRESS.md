@@ -15,6 +15,18 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, not built
+
+The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
+app and first of all for the agents that optimise it. `docs/research/profiler.md` is the note (own thin
+`cav-prof` facade, measured 56 ns a span against `tracing`'s 150 to 1,092; deterministic work counters
+beside times; GPU timestamps with no stall; memory by allocator and by owner; `cav profile run`,
+`compare`, `diff`; the panel; MCP tools; a `perf` tier that never fails on times on the build PC).
+Tasks TASK-S25-31 to 41 are in `plan/tasks.yaml` and `docs/slices/S25.md` §7.28 and §8. Not run here:
+the gpu tier and the demos (nothing built). Calls worth a second look: `prof` compiled into native
+builds by default (flips to opt-in if P2 fails); our own facade rather than `tracing`; whether to own
+Superluminal (paid) and run Tracy.
+
 ## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
 
 Results, measurements and the places it parts from the research note: `docs/slices/S29.md` §7
