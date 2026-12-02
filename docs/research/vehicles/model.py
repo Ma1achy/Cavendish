@@ -5,15 +5,13 @@ radians. Vehicle frame: x forward, y left, z up, origin on the road under the FR
 line, on the car's mid-line; the rear axle is at x = -wheelbase.
 
 A part is a uniform cuboid (`Box`) or a uniform wheel, a solid cylinder about a y-axis line (`Wheel`).
-Each is sampled by midpoint points of equal mass, so the mass, centre and inertia are those of the
-sampled points, converging to the part's own as `n` grows (the tests in `checks()` bound the error).
+Each is sampled by points of equal mass (a box by the 2-point Gauss rule on each axis, so its mass, centre and
+second moments are exact; a wheel by equal-area rings), and `exact_properties` uses the parts' own tensors.
 
-The reading follows `crates/cav-core/src/defaults.rs` and the note `docs/research/
-gradiometer-environment.md` (sizes.py): 87Sr, 698 nm, n = 1000 kicks, T = 0.73 s, IFO separation
-5 m. A static mass reads  dphi = k_eff T^2 (g_z(upper IFO) - g_z(lower IFO)),  which for a point mass
-at horizontal range D and height offset h is Carlton and McCabe's Eq. (13). The real read integrates
-the arms' flight (they rise 0.76 m and fall); that is a few per cent on a gradient and cancels in
-the ratios this note uses (shape against point mass).
+`reading` is the QUASI-STATIC estimate  dphi = k_eff T^2 (g_z(upper IFO) - g_z(lower IFO))  (87Sr, 698 nm, n = 1000 kicks,
+T = 0.73 s, IFO separation 5 m; for a point mass it is Carlton and McCabe's Eq. 13). It is NOT the engine's read: the arms separate
+by metres during the 1.46 s flight, so in the near field the two differ by tens of per cent (the note's section 5 shows the ratio).
+It is kept only for that comparison; every size in the note comes from the engine (`engine.py`, `engine_probe.rs`, `engine_sizes.py`).
 """
 
 from __future__ import annotations
@@ -46,8 +44,12 @@ class Box:
         lx, ly, lz = self.size
         return self.mass / 12.0 * np.diag([ly**2 + lz**2, lx**2 + lz**2, lx**2 + ly**2])
 
-    def sample(self, n: int = 4) -> tuple[np.ndarray, np.ndarray]:
-        u = (np.arange(n) + 0.5) / n - 0.5
+    def sample(self, n: int = 2) -> tuple[np.ndarray, np.ndarray]:
+        """`n` points per axis (n = 2: the 2-point Gauss rule, 8 points, exact in mass, centre, second and third moments; n = 4: each
+        axis split in two, 64 points)."""
+        k = max(1, n // 2)
+        sub = (np.arange(k) + 0.5) / k - 0.5
+        u = (sub[:, None] + np.array([-0.5, 0.5])[None, :] / math.sqrt(3.0) / k).ravel()
         gx, gy, gz = np.meshgrid(u, u, u, indexing="ij")
         pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1) * np.array(self.size)
         pts = pts + np.array(self.centre)
@@ -71,19 +73,20 @@ class Wheel:
         side = m * (3 * r**2 + w**2) / 12.0
         return np.diag([side, 0.5 * m * r**2, side])
 
-    def sample(self, n: int = 4, spin: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-        """Midpoint rings in r (equal area) and 16 angles; `spin` turns the sample points about y."""
-        nr, na, ny = n * 2, 16, max(2, n // 2)
+    def sample(self, n: int = 2, spin: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+        """Three equal-area rings, 12 angles and 2 Gauss points across the width (times n/2 each for n > 2); `spin` turns the points about y."""
+        k = max(1, n // 2)
+        nr, na = 3 * k, 12 * k
         r = self.radius * np.sqrt((np.arange(nr) + 0.5) / nr)  # equal-area annuli
         a = (np.arange(na) + 0.5) / na * 2 * math.pi + spin
-        y = ((np.arange(ny) + 0.5) / ny - 0.5) * self.width
+        y = np.array([-0.5, 0.5]) * self.width / math.sqrt(3.0) if k == 1 else ((np.arange(2 * k) + 0.5) / (2 * k) - 0.5) * self.width
         rr, aa, yy = np.meshgrid(r, a, y, indexing="ij")
         pts = np.stack([rr * np.cos(aa), yy, rr * np.sin(aa)], axis=-1).reshape(-1, 3)
         pts = pts + np.array(self.centre)
         return pts, np.full(len(pts), self.mass / len(pts))
 
 
-def assemble(parts: list, n: int = 4) -> tuple[np.ndarray, np.ndarray, list[str]]:
+def assemble(parts: list, n: int = 2) -> tuple[np.ndarray, np.ndarray, list[str]]:
     """All sample points, masses and each point's group, from a list of parts."""
     p, m, grp = [], [], []
     for part in parts:

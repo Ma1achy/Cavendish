@@ -7,12 +7,14 @@ shell knobs so the published axle split, centre height and pitch inertia come ou
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.optimize import least_squares
 
 import model as M
+import nhtsa as N
 
 PETROL_KG_PER_L = 0.74  # density of petrol, kg/L (0.72-0.77; memory, not verified)
 
@@ -137,10 +139,24 @@ def fit(s: CarSpec) -> tuple[tuple[float, float, float], list]:
     return tuple(r.x), build(s, *r.x)
 
 
-HATCH = CarSpec("hatchback (VW Golf VIII 1.5 TSI)", 1240, 2.636, 1.549, 4.284, 1.789, 1.456, 0.84, 0.316, 50, front_frac=0.60, h_cg=0.55, ky_over_wb=0.47)
-SALOON = CarSpec("saloon (Toyota Camry XV70 2.5)", 1517, 2.825, 1.585, 4.880, 1.840, 1.445, 0.95, 0.33, 60, front_frac=0.61, h_cg=0.55, ky_over_wb=0.476)
-SUV = CarSpec("SUV (Toyota RAV4 2.0 FWD)", 1585, 2.690, 1.600, 4.600, 1.855, 1.690, 0.90, 0.35, 55, front_frac=0.55, h_cg=0.68, ky_over_wb=0.472)
-EV_HATCH = CarSpec("battery-electric hatchback (VW ID.3 Pro 62 kWh)", 1737, 2.770, 1.542, 4.261, 1.809, 1.568, 0.84, 0.33, 0, battery_kg=400.0, motor_kg=90.0, motor_at_rear=True, front_frac=0.48, h_cg=0.52, ky_over_wb=0.47)
+def _spec(name, group, kerb, wb, track, length, width, height, front_oh, tyre_r, tank_l=50.0, **kw):
+    """A car whose front-fraction and height targets are the NHTSA class means (`nhtsa.targets`: the CLASS, not the model) and whose pitch
+    target is the 16-row regression's `sqrt(c_yy)` (what test V1 names as the regressed target)."""
+    t = N.targets(group)
+    return CarSpec(name, kerb, wb, track, length, width, height, front_oh, tyre_r, tank_l, front_frac=kw.pop("front_frac", t["front"]),
+                   h_cg=kw.pop("h_cg", t["h_roof"] * height), ky_over_wb=kw.pop("ky_over_wb", N.pitch_target()), **kw)
+
+
+HATCH = _spec("hatchback (VW Golf VIII 1.5 TSI)", "compact", 1240, 2.636, 1.549, 4.284, 1.789, 1.456, 0.84, 0.316, 50)
+SALOON = _spec("saloon (Toyota Camry XV70 2.5)", "car", 1517, 2.825, 1.585, 4.880, 1.840, 1.445, 0.95, 0.33, 60)
+SUV = _spec("SUV (Toyota RAV4 2.0 FWD)", "suv", 1585, 2.690, 1.600, 4.600, 1.855, 1.690, 0.90, 0.35, 55)
+# The battery-electric car: NO measured target exists (no EV inertia or CG height found), so front fraction and height are ASSUMED.
+EV_HATCH = _spec("battery-electric hatchback (VW ID.3 Pro 62 kWh)", "car", 1737, 2.770, 1.542, 4.261, 1.809, 1.568, 0.84, 0.33, 0,
+                 battery_kg=400.0, motor_kg=90.0, motor_at_rear=True, front_frac=0.48, h_cg=0.52)
+# The held-out car: the NCAC 2010 Yaris. Its dimensions below are from memory of the model (assumed, not read), its mass is the NCAC test mass;
+# NONE of its measured numbers (front fraction 0.597, h 0.558 m, inertia 1498 / 1647 / 388) is a target: the targets are the compact-class means.
+YARIS = _spec("Toyota Yaris 2010 (NCAC, held out)", "compact", 1078, 2.54, 1.47, 3.89, 1.695, 1.50, 0.80, 0.29, 42)
+YARIS_MEASURED = {"mass": 1078.0, "front": 0.597, "h": 0.558, "iyy": 1498.0, "izz": 1647.0, "ixx": 388.0}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -223,12 +239,14 @@ def rigid_lorry(payload: float = 10_650.0) -> list:
 
 def artic_lorry(payload: float = 28_500.0) -> list:
     """Tractor 6x2 (7,500 kg, assumed) with a 13.6 m tri-axle curtainsider (tare 7,000 kg, derived from secondary listings),
-    44 t gross. Tractor wheelbase 3.8 m, fifth wheel 0.3 m ahead of the drive axle (assumed); kingpin to trailer axle
-    group 9.5 m (assumed; legal limit 12 m, Directive 96/53/EC read). Payload CG at 2.05 m (UMTRI-99-19: 80 in nominal, read)."""
+    44 t gross. Tractor wheelbase 3.8 m, cab over the front axle (front overhang 1.2 m, assumed), fifth wheel 0.3 m ahead of the drive
+    axle (assumed); kingpin to the middle trailer axle 9.5 m (assumed: the Directive 96/53/EC limit is 12 m to the trailer's REAR, read).
+    Payload CG at 2.05 m (UMTRI-99-19: 80 in nominal, read). This layout is NOT a legal one: `artic_ring` shows it breaks the
+    Directive's 12.5 m / 5.3 m swept ring (the note, section 4.1), so no test may assume it satisfies it."""
     wb = 3.8
     kp = -wb + 0.3  # kingpin x, ahead of the drive axle by 0.3 m
     p = [
-        M.Box("cab", 1100, (0.6, 0, 2.0), (2.3, 2.45, 2.0), "sprung"),
+        M.Box("cab", 1100, (0.05, 0, 2.0), (2.3, 2.45, 2.0), "sprung"),
         M.Box("engine 12.8 L and gearbox", 1500, (0.1, 0, 0.9), (1.9, 0.9, 1.0), "sprung"),
         M.Box("frame, tanks, fifth wheel, misc", 2000, (-wb / 2, 0, 0.95), (wb + 1.0, 1.0, 0.8), "sprung"),
         M.Box("front axle", 700, (0, 0, 0.5), (0.5, 2.0, 0.4), "unsprung"),
@@ -276,3 +294,18 @@ def bicycle() -> list:
         M.Box("frame, saddle, chain, mudguards", 9.0, (-0.55, 0, 0.55), (0.9, 0.06, 0.45), "sprung"),
     ]
     return p + occupant(72.0, (-0.75, 0.0, 0.95), "rider")
+
+
+def artic_ring(r1: float, front_overhang: float = 1.2, wb: float = 3.8, a: float = 0.3, width: float = 2.55,
+               l2: tuple[float, ...] = (8.19, 9.5, 10.81)) -> dict:
+    """Steady turn of the articulated layout with the tractor's rear-axle centre on a circle of radius `r1` (m), in the note's section 4.1.
+
+    Returns the outer radius (front outer corner), R_front, R_kp, R2 of every trailer axle and the inner radius (R2 of the REAR trailer
+    axle less half the body width). Refuses (ValueError) when R_kp < L2: the steady-state formula has no real solution there (the trailer
+    would have to swing outside the circle: it jackknifes).
+    """
+    r_kp = math.hypot(r1, a)
+    if r_kp < max(l2):
+        raise ValueError(f"R_kp = {r_kp:.2f} m is less than the longest kingpin-to-axle distance {max(l2):.2f} m: no steady turn")
+    r2 = [math.sqrt(r_kp**2 - d**2) for d in l2]
+    return {"outer": math.hypot(r1 + width / 2, wb + front_overhang), "r_front": math.hypot(r1, wb), "r_kp": r_kp, "r2": r2, "inner": min(r2) - width / 2}
