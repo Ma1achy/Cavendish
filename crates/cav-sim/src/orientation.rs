@@ -20,11 +20,13 @@
 //! world's at `t = 0` for an orientation whose angles start at zero. `pivot` is in the body's
 //! frame, metres from its centre. Times are seconds on the scene's clock.
 //!
-//! The closed forms use the platform's `sin` and `cos`, as [`crate::Motion`] does (the journal's
-//! rule is "the same binary on the same platform").
+//! Every angle is carried in turns and reduced exactly from the instant ([`cav_core::time::turns`]),
+//! then turned into a quaternion through the portable trig ([`cav_core::trig`]): the same bits at
+//! any time of any run, on every platform (`docs/slices/S29.md` §2). A degree is turned into turns
+//! once, by `/ 360`.
 
-use std::f64::consts::TAU;
-
+use cav_core::time::{Time, turns};
+use cav_core::trig::{cos_turns, sin_turns};
 use cav_core::{Pose, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -132,6 +134,11 @@ fn radians(degrees: f64) -> f64 {
     degrees.to_radians()
 }
 
+/// Degrees as turns.
+fn in_turns(degrees: f64) -> f64 {
+    degrees / 360.0
+}
+
 impl Orientation {
     /// The names of the kinds of orientation, as the spec writes them.
     pub const KINDS: [&'static str; 4] = ["Fixed", "Spin", "Precession", "FreeTop"];
@@ -174,15 +181,16 @@ impl Orientation {
         }
     }
 
-    /// How the body is turned at `t` seconds on the scene's clock: body frame to world frame.
+    /// How the body is turned at `t` on the scene's clock: body frame to world frame.
     /// A turn of nothing (a `Fixed` angle of 0, a `Spin` at `t = 0` with no phase) is exactly
     /// [`Quat::IDENTITY`] (up to the sign of a zero), which the read takes as no turn at all.
     #[must_use]
-    pub fn rotation(&self, t: f64) -> Quat {
+    pub fn rotation(&self, t: impl Into<Time>) -> Quat {
+        let t = t.into();
         match *self {
-            Self::Fixed { axis, angle } => Quat::from_axis_angle(Vec3::from_array(axis), radians(angle)),
+            Self::Fixed { axis, angle } => Quat::from_axis_turns(Vec3::from_array(axis), in_turns(angle)),
             Self::Spin { axis, frequency, phase, .. } => {
-                Quat::from_axis_angle(Vec3::from_array(axis), TAU * frequency * t + radians(phase))
+                Quat::from_axis_turns(Vec3::from_array(axis), turns(frequency, t) + in_turns(phase))
             }
             Self::Precession {
                 axis,
@@ -192,19 +200,20 @@ impl Orientation {
                 nutation_frequency,
                 spin_frequency,
             } => {
-                let theta = radians(tilt) + radians(nutation) * (TAU * nutation_frequency * t).sin();
-                Self::frame_of(axis).mul(Quat::from_euler_zxz(
-                    TAU * precession_frequency * t,
+                let theta = in_turns(tilt) + in_turns(nutation) * sin_turns(turns(nutation_frequency, t));
+                Self::frame_of(axis).mul(Quat::from_euler_zxz_turns(
+                    turns(precession_frequency, t),
                     theta,
-                    TAU * spin_frequency * t,
+                    turns(spin_frequency, t),
                 ))
             }
             Self::FreeTop { axis, tilt, precession_frequency, inertia_ratio, phase } => {
-                let theta = radians(tilt);
-                let phi = TAU * precession_frequency * t + radians(phase);
-                // ψ̇ = φ̇ cos θ (1/ratio − 1): Euler's equations for I₁ = I₂, torque-free.
-                let psi = TAU * precession_frequency * t * theta.cos() * (1.0 / inertia_ratio - 1.0);
-                Self::frame_of(axis).mul(Quat::from_euler_zxz(phi, theta, psi))
+                let theta = in_turns(tilt);
+                let phi = turns(precession_frequency, t) + in_turns(phase);
+                // ψ̇ = φ̇ cos θ (1/ratio − 1): Euler's equations for I₁ = I₂, torque-free. The
+                // rate is one frequency, so that its phase is reduced exactly.
+                let psi = turns(precession_frequency * cos_turns(theta) * (1.0 / inertia_ratio - 1.0), t);
+                Self::frame_of(axis).mul(Quat::from_euler_zxz_turns(phi, theta, psi))
             }
         }
     }
@@ -253,7 +262,8 @@ impl Orientation {
     /// pivot is, and the centre is `anchor − R·pivot`; with none the centre is `anchor` itself,
     /// the same bits.
     #[must_use]
-    pub fn pose_at(&self, anchor: Vec3, t: f64) -> Pose {
+    pub fn pose_at(&self, anchor: Vec3, t: impl Into<Time>) -> Pose {
+        let t = t.into();
         let rotation = self.rotation(t);
         let pivot = self.pivot();
         let position = if pivot == Vec3::ZERO { anchor } else { anchor - rotation.rotate(pivot) };
@@ -337,6 +347,8 @@ impl Orientation {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
     use super::*;
 
     fn close(a: Vec3, b: Vec3, tolerance: f64) -> bool {

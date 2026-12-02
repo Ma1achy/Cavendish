@@ -125,7 +125,7 @@ fn line_from_vertical(f: f64) -> impl Fn(f64, f64) -> Vec3 + Copy + Send + Sync 
 /// sampling (`own` false), or by the engine's own audited model.
 fn series(at: impl Fn(f64) -> Vec3 + Clone + Send + Sync + 'static, times: &[f64], own: bool) -> Vec<f64> {
     let instrument = script_instrument();
-    let source = Mass::point(MASS, at);
+    let source = Mass::point(MASS, move |t: cav_core::time::Time| at(t.seconds()));
     if own {
         let reader = Reader::new(instrument);
         return times

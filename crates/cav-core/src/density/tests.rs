@@ -847,7 +847,14 @@ struct ClosedLinear {
 }
 
 impl Source for ClosedLinear {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(
+        &self,
+        tower: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        _: crate::time::Time,
+    ) -> [f64; 2] {
         heights.map(|h| {
             let at = |z: f64| {
                 self.solid.field_linear(self.a, self.b, tower + Vec3::new(0.0, 0.0, h + z)).potential

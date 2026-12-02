@@ -245,7 +245,7 @@ pub fn place_now(shell: &Shell) -> Result<Place, String> {
     if tower >= shots.towers() {
         return Err("the shots are being made".to_owned());
     }
-    Ok(place(shots, tower, shell.engine.time(), shell.engine.spec().duration))
+    Ok(place(shots, tower, shell.engine.time().seconds(), shell.engine.spec().duration))
 }
 
 /// A speed as the transport writes it: `1×`, `0.25×`.
@@ -262,7 +262,7 @@ pub fn speed_text(speed: f64) -> String {
 /// # Errors
 /// When there is nowhere to step to: no shot that way, or the playhead at that end.
 pub fn step(shell: &mut Shell, steps: i64, cycle: bool) -> Result<(), String> {
-    let (time, duration) = (shell.engine.time(), shell.engine.spec().duration);
+    let (time, duration) = (shell.engine.time().seconds(), shell.engine.spec().duration);
     let back = steps < 0;
     let target = if cycle {
         let tower = tower(shell).ok_or("the scene has no towers, so no cadence")?;
@@ -290,7 +290,11 @@ pub fn step(shell: &mut Shell, steps: i64, cycle: bool) -> Result<(), String> {
         at
     };
     shell.playing = false;
-    if shell.apply(Command::Seek(target)) { Ok(()) } else { Err("the seek was refused".to_owned()) }
+    if shell.apply(Command::Seek(cav_core::time::Time::from_seconds(target))) {
+        Ok(())
+    } else {
+        Err("the seek was refused".to_owned())
+    }
 }
 
 /// The tooltip of the control that runs the action `id`: its name, its key and what it does,
@@ -665,7 +669,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &mut egui::Ui, facts: &[String], capti
     ui.add_space(2.0 * theme::GRID);
 
     // The time, typed to seek; the duration beside it, typed to set it.
-    let (time, duration) = (shell.engine.time(), shell.engine.spec().duration);
+    let (time, duration) = (shell.engine.time().seconds(), shell.engine.spec().duration);
     let (time_text, duration_text) = (format!("{time:.2}"), format!("{duration:.2}"));
     let digits = mono_width(ui, &duration_text).max(mono_width(ui, "00.00"));
     word(shell, ui, "t");
@@ -761,7 +765,7 @@ fn seek_shot(shell: &mut Shell, typed: &str) {
     match found {
         Ok(readout) => {
             shell.playing = false;
-            shell.apply(Command::Seek(readout));
+            shell.apply(Command::Seek(cav_core::time::Time::from_seconds(readout)));
         }
         Err(why) => refuse(shell, why),
     }

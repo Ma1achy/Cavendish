@@ -266,7 +266,7 @@ fn overlay_rows(shell: &Shell, pane: usize) -> Vec<Row> {
         off.heading = Some("Section plane");
     }
     let spec = shell.engine.spec();
-    let time = shell.engine.time();
+    let time = shell.engine.time().seconds();
     let shapes = spec.bodies.iter().any(|b| b.shape.is_some());
     for (axis, word) in [(cav_sim::Axis::X, "x"), (cav_sim::Axis::Y, "y"), (cav_sim::Axis::Z, "z")] {
         let (lo, hi) = cav_sim::voxel_view::section_span(spec, axis, time).unwrap_or((0.0, 0.0));
@@ -980,7 +980,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
         let foot = |shell: &mut Shell, ui: &mut egui::Ui, asked: &mut Asked| {
             // The section plane's place, while there is one: a slider over the voxel bodies' span.
             let Some(section) = view.section else { return };
-            let time = shell.engine.time();
+            let time = shell.engine.time().seconds();
             let Some((lo, hi)) = cav_sim::voxel_view::section_span(shell.engine.spec(), section.axis, time)
             else {
                 return;
