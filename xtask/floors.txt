@@ -148,10 +148,14 @@
 # and its control of three planted faults); gpu 72 + 2 = 74.
 # Merged with main (TASK-S25-06/29): quick 962 + 2 = 964; gpu 74.
 # Merged with main (TASK-S25-16's 4 above): quick 964 + 4 = 968.
-quick 968
 # TASK-S25-30 (main's gpu tier red: the twelve fast flights over the terrain at a page's rate past
 # their 5-minute watchdog under load, G1 held): each of the four fast-flight tests split into its
 # circles and its dives, the same flights; gpu 74 + 4 = 78.
+# TASK-S6-06 (profile shapes): 3 more quick tests after the review (cav-core: a Catmull–Rom bend accepted at the default chords, the profile moments in closed form; cav-sim: a Catmull–Rom sweep validates), on the PC's 934 with ac25daf merged.
+# Measured on the PC after the review fixes (cav-app compiled there too): quick 943.
+# TASK-S6-06 merged with main after TASK-S6-07, measured by its reviewer: quick 984 (main's 964 + the task's 19 + the starter test of 63af8ba1); gpu 74.
+# Merged with main after TASK-S25-16: quick 984 + 4 = 988.
+quick 988
 gpu 78
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
