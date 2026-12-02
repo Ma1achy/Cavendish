@@ -226,7 +226,7 @@ fn run_scene(rest: &[String]) -> Result<(), String> {
         // A missing end is the run's: from its start, or to the timeline's end.
         let end = cav_core::time::Time::from_seconds(session.engine.spec().duration);
         let (from, to) = (from.unwrap_or(cav_core::time::Time::ZERO), to.unwrap_or(end));
-        if !(to > from) {
+        if from.partial_cmp(&to) != Some(std::cmp::Ordering::Less) {
             return Err(format!("--from {from} s must be before --to {to} s"));
         }
         session.engine.set_window(Some([from, to]));

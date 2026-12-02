@@ -615,7 +615,8 @@ fn cli_run_reads_a_window() {
     scene.duration = 120.0;
     scene.array.schedule.loss = 0.1;
     scene.array.schedule.seed = 4;
-    let shots = cav_sim::read::Shots::window(&scene, [Time::from_seconds(20.0), Time::from_seconds(60.0)]).unwrap();
+    let shots =
+        cav_sim::read::Shots::window(&scene, [Time::from_seconds(20.0), Time::from_seconds(60.0)]).unwrap();
     assert!(shots.first.iter().all(|first| *first > 0), "the window starts past shot 0: {:?}", shots.first);
     let signal = cav_sim::read::signal_of(&scene, &shots).unwrap();
     let build = cav_sim::bundle::Build { version: "t".into(), revision: "t".into(), dirty: Some(false) };
@@ -652,7 +653,18 @@ fn cli_run_reads_a_window() {
     let (by_unit, by_seconds) = (root.join("by unit"), root.join("by seconds"));
     let late = "set duration 90000";
     for (out, from) in [(&by_unit, "1d"), (&by_seconds, "86400")] {
-        let done = cav(&["run", "staggered", "--out", out.to_str().unwrap(), "--exec", late, "--from", from, "--to", "86460"]);
+        let done = cav(&[
+            "run",
+            "staggered",
+            "--out",
+            out.to_str().unwrap(),
+            "--exec",
+            late,
+            "--from",
+            from,
+            "--to",
+            "86460",
+        ]);
         assert!(done.status.success(), "{}", stderr(&done));
     }
     for name in ["signal.npy", "detector_time.npy", "time_offset.npy"] {

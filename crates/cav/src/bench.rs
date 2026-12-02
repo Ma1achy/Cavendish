@@ -65,7 +65,10 @@ pub fn schedule(years: f64) -> Result<String, String> {
     const YEAR: f64 = 365.25 * 86_400.0;
     let duration = years * YEAR;
     if !(duration > 0.0 && duration <= cav_sim::spec::limits::DURATION) {
-        return Err(format!("--years {years}: more than 0 and at most {} years", cav_sim::spec::limits::DURATION / YEAR));
+        return Err(format!(
+            "--years {years}: more than 0 and at most {} years",
+            cav_sim::spec::limits::DURATION / YEAR
+        ));
     }
     let jitter = |model, kind, delta| Some(JitterSpec { model, kind, delta });
     let kinds = [
@@ -73,24 +76,34 @@ pub fn schedule(years: f64) -> Result<String, String> {
         ("alternating", ScheduleSpec { alternate: Some(2.5), ..ScheduleSpec::default() }, false),
         (
             "grid jitter",
-            ScheduleSpec { jitter: jitter(JitterModel::Grid, JitterKind::Symmetric, 0.25), seed: 3, ..ScheduleSpec::default() },
+            ScheduleSpec {
+                jitter: jitter(JitterModel::Grid, JitterKind::Symmetric, 0.25),
+                seed: 3,
+                ..ScheduleSpec::default()
+            },
             false,
         ),
         (
             "walk jitter",
-            ScheduleSpec { jitter: jitter(JitterModel::Walk, JitterKind::Positive, 0.3), seed: 3, ..ScheduleSpec::default() },
+            ScheduleSpec {
+                jitter: jitter(JitterModel::Walk, JitterKind::Positive, 0.3),
+                seed: 3,
+                ..ScheduleSpec::default()
+            },
             true,
         ),
     ];
     let mut out = format!("# a tower's shot clock over {years} Julian years ({duration} s) at a 2 s cycle\n");
-    out += "# kind          shots          last shot (s)     count+last   seek to the middle   a 1 h window\n";
+    out +=
+        "# kind          shots          last shot (s)     count+last   seek to the middle   a 1 h window\n";
     for (name, schedule, walk) in kinds {
         let clock = TowerClock::new(&schedule, 2.0, duration);
         let started = Instant::now();
         let count = clock.count()?;
         let last = clock.launch(count - 1);
         let counted = started.elapsed();
-        let before = last < Time::from_seconds(duration) && clock.launch(count) >= Time::from_seconds(duration);
+        let before =
+            last < Time::from_seconds(duration) && clock.launch(count) >= Time::from_seconds(duration);
         let started = Instant::now();
         let middle = clock.launch(count / 2);
         let seek = started.elapsed();
