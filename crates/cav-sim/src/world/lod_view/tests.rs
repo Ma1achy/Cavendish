@@ -19,7 +19,7 @@ fn cuts(case: &Case, bases: &[Vec3], tolerance: f64) -> Vec<TowerCut> {
     bases
         .iter()
         .map(|&base| {
-            let a = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+            let a = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
             let cut = walk::walk_into(&case.tree, &a, &case.world, &mut trees, &|| false).unwrap().unwrap();
             TowerCut::of(&cut)
         })
