@@ -1616,7 +1616,7 @@ fn each_transport_button_issues_its_command() {
     rig.frames(vec![vec![]; 6]);
     assert_eq!(rig.shell.engine.time().seconds(), paused);
     // The step buttons: on to the first readout and back to the start's side of it.
-    let first = rig.shell.engine.shots().unwrap().readout(0, 0);
+    let first = rig.shell.engine.shots().unwrap().readout(0, 0).seconds();
     rig.click_button("step 1");
     assert_eq!(rig.shell.engine.time().seconds().to_bits(), first.to_bits());
     rig.click_button("step 1");
@@ -1669,7 +1669,7 @@ fn each_transport_button_issues_its_command() {
     assert_eq!(transport(&rig, "shot").text, "2", "the second shot is in flight at 3.2 s");
     // The shot's number goes to that shot's readout.
     typed(&mut rig, "shot", "3");
-    let third = rig.shell.engine.shots().unwrap().readout(0, 2);
+    let third = rig.shell.engine.shots().unwrap().readout(0, 2).seconds();
     assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     assert_eq!(transport(&rig, "shot").text, "3");
     // Control: letters are no time and 9 is no shot of six; each is refused in words.
@@ -1707,7 +1707,7 @@ fn a_step_lands_on_a_shot_time() {
     rig.frames(vec![vec![], vec![]]);
     let readouts: Vec<f64> = {
         let shots = rig.shell.engine.shots().unwrap();
-        (0..shots.count(0)).map(|k| shots.readout(0, k)).collect()
+        (0..shots.count(0)).map(|k| shots.readout(0, k).seconds()).collect()
     };
     assert_eq!(readouts.len(), 6);
     let bits = |rig: &Rig| rig.shell.engine.time().seconds().to_bits();
@@ -1800,7 +1800,7 @@ fn a_step_lands_on_a_shot_time() {
     rig.shell.run("seek 0").unwrap();
     rig.shell.run("select tower 2").unwrap();
     rig.shell.run("step 1").unwrap();
-    let late = rig.shell.engine.shots().unwrap().readout(1, 0);
+    let late = rig.shell.engine.shots().unwrap().readout(1, 0).seconds();
     assert_eq!(bits(&rig), late.to_bits());
     assert!((late - readouts[0] - 0.3).abs() < 1e-12 && late != readouts[0], "control: another time");
     rig.shell.run("select none").unwrap();
@@ -3247,7 +3247,7 @@ fn slow_task_transport_and_folders() {
     rig.events = 0;
     let start = rig.shell.engine.spec().clone();
     let (depth, journal) = (rig.shell.engine.depth().0, rig.shell.engine.journal().len());
-    let third = rig.shell.engine.shots().unwrap().readout(0, 2);
+    let third = rig.shell.engine.shots().unwrap().readout(0, 2).seconds();
 
     // The duration, typed where it is read: a click in its box, 20, Enter. One edit.
     rig.click(transport(&rig, "duration").rect.center());

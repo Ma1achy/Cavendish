@@ -136,7 +136,7 @@ fn the_signal_is_computed_on_the_worker_and_arrives() {
     let Reply::Signal(reply) = engine.query(&query).unwrap() else { panic!("a signal") };
     assert_eq!((reply.state.as_str(), reply.tower), ("refined", 2));
     assert_eq!(bits(&reply.values), bits(cold.channel(1, cav_core::forward::Channel::Lower)));
-    assert_eq!(reply.times, cold.times(1));
+    assert_eq!(reply.times, cold.times(1).iter().map(|t| t.seconds()).collect::<Vec<f64>>());
     assert!(reply.estimate <= 1e-10);
     // The log says a signal arrived.
     let said = engine.log().select(&LogFilter {

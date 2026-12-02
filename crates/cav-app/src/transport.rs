@@ -28,6 +28,7 @@
 //! the buttons edit nothing; the commands issued are the engine's `seek` and, for the duration,
 //! its `set`.
 
+use cav_core::time::Time;
 use cav_engine::Command;
 use cav_sim::read::Shots;
 use egui::{Align, Align2, Color32, Rect, RichText, Sense, pos2, vec2};
@@ -213,8 +214,9 @@ pub fn place(shots: &Shots, tower: usize, time: f64, duration: f64) -> Place {
     let count = shots.count(tower);
     // The readouts rise, so each bound is one bisection (`Shots::readout` is the same sum).
     let before = |limit: f64, inclusive: bool| {
+        let limit = Time::from_seconds(limit);
         shots.times(tower).partition_point(|clock| {
-            let readout = clock + shots.offsets[tower];
+            let readout = *clock + shots.offsets[tower];
             if inclusive { readout <= limit } else { readout < limit }
         })
     };
@@ -224,13 +226,14 @@ pub fn place(shots: &Shots, tower: usize, time: f64, duration: f64) -> Place {
     let (earlier, later) = (below.min(end), read.max(first));
     // The first shot not read out before the playhead is in flight if it was launched by then
     // (the timeline's rule for lighting a bar: launch ≤ time ≤ readout).
-    let flying = (below < count && shots.flown(tower, below).launch <= time).then_some(below + 1);
+    let flying =
+        (below < count && shots.flown(tower, below).launch <= Time::from_seconds(time)).then_some(below + 1);
     Place {
         count,
         read,
         shown: flying.unwrap_or(read),
-        earlier: (earlier > first).then(|| shots.readout(tower, earlier - 1)),
-        later: (later < end).then(|| shots.readout(tower, later)),
+        earlier: (earlier > first).then(|| shots.readout(tower, earlier - 1).seconds()),
+        later: (later < end).then(|| shots.readout(tower, later).seconds()),
     }
 }
 
@@ -750,7 +753,7 @@ fn seek_shot(shell: &mut Shell, typed: &str) {
         Err(why) => Err(why.to_owned()),
         Ok(shots) => match typed.parse::<usize>() {
             Ok(n) if n >= 1 && n <= shots.count(tower) => {
-                let readout = shots.readout(tower, n - 1);
+                let readout = shots.readout(tower, n - 1).seconds();
                 if (0.0..=duration).contains(&readout) {
                     Ok(readout)
                 } else {
@@ -814,7 +817,7 @@ mod tests {
     fn a_place_is_among_the_shots_own_readouts() {
         // Six shots, read out at 1.46, 3.46, …, 11.46 s on a 12 s timeline.
         let all = shots(12.0, 0.0);
-        let readout = |k: usize| all.readout(0, k);
+        let readout = |k: usize| all.readout(0, k).seconds();
         let at = |time: f64| place(&all, 0, time, 12.0);
         assert_eq!(at(0.0), Place { count: 6, read: 0, shown: 1, earlier: None, later: Some(readout(0)) });
         // On a shot: it is read out; the steps are its neighbours, not itself.
@@ -834,21 +837,21 @@ mod tests {
         // the count read out, which is what disagreed with the lit bar.
         let flying = at(3.2);
         let second = all.flown(0, 1);
-        assert!(second.launch <= 3.2 && 3.2 <= second.readout, "{second:?}");
+        assert!(second.launch <= 3.2 && second.readout >= 3.2, "{second:?}");
         assert_eq!((flying.shown, flying.read), (2, 1));
         assert_eq!(at(readout(1) + 0.1).shown, 2, "after its readout, before the next launch");
         // A shot launched before the end and read out after it is counted and cannot be reached.
         let cut = shots(10.5, 0.0);
         assert_eq!(cut.count(0), 6);
         assert!(cut.readout(0, 5) > 10.5);
-        let last = place(&cut, 0, cut.readout(0, 4), 10.5);
+        let last = place(&cut, 0, cut.readout(0, 4).seconds(), 10.5);
         assert_eq!((last.read, last.later), (5, None), "the sixth is read out after the end");
         // An offset that puts the first readout before zero: it cannot be stepped back to.
         let early = shots(12.0, -2.0);
         assert!(early.readout(0, 0) < 0.0);
-        let first = place(&early, 0, early.readout(0, 1), 12.0);
+        let first = place(&early, 0, early.readout(0, 1).seconds(), 12.0);
         assert_eq!((first.read, first.earlier), (2, None));
-        assert_eq!(place(&early, 0, 0.0, 12.0).later, Some(early.readout(0, 1)));
+        assert_eq!(place(&early, 0, 0.0, 12.0).later, Some(early.readout(0, 1).seconds()));
         // Control: every answer is one of the shots' own times, to the bit.
         for time in [0.0, 0.3, 1.46, 5.0, 7.777, 11.9] {
             let here = at(time);

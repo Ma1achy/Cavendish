@@ -1486,15 +1486,17 @@ impl Engine {
                     None => 0..signal.count(tower - 1),
                     Some([from, to]) => {
                         let times = signal.times(tower - 1);
-                        times.partition_point(|t| t + offset < *from)
-                            ..times.partition_point(|t| t + offset <= *to)
+                        times.partition_point(|t| *t + offset < *from)
+                            ..times.partition_point(|t| *t + offset <= *to)
                     }
                 };
                 Ok(Reply::Signal(SignalReply {
                     tower: *tower,
                     channel: *channel,
                     state: if signal.is_some() { state } else { Standing::Computing },
-                    times: signal.map_or_else(Vec::new, |s| s.readouts(tower - 1)[stretch(s)].to_vec()),
+                    times: signal.map_or_else(Vec::new, |s| {
+                        s.readouts(tower - 1)[stretch(s)].iter().map(|t| t.seconds()).collect()
+                    }),
                     taken: signal.map_or_else(Vec::new, |s| s.taken(tower - 1)[stretch(s)].to_vec()),
                     values: signal.map_or_else(Vec::new, |s| {
                         s.channel(tower - 1, channel.channel())[stretch(s)].to_vec()
