@@ -40,7 +40,10 @@ fn spawn_from_every_surface() {
     let body = console.spec().bodies.last().unwrap();
     let live = body.motion.as_live().expect("a live body");
     assert_eq!(live.at, Time::from_seconds(2.5));
-    assert_eq!((live.state.position, live.state.velocity, live.state.spin), ([2.0, 0.0, 3.0], [0.0, 0.0, 4.0], [0.0, 0.0, 1.0]));
+    assert_eq!(
+        (live.state.position, live.state.velocity, live.state.spin),
+        ([2.0, 0.0, 3.0], [0.0, 0.0, 4.0], [0.0, 0.0, 1.0])
+    );
     assert_eq!(body.appears, Some(2.5), "it is there from the instant it is thrown");
     assert!(body.orientation.is_none() && console.spec().validate().is_ok());
     console.run_line("undo").unwrap();
@@ -53,9 +56,15 @@ fn spawn_from_every_surface() {
 
     // The panel's Place tool: an `Insert` of the shared spec.
     let mut panel = at_the_playhead();
-    let (list, value) =
-        cav_sim::live::spawn(panel.spec(), "sphere", [2.0, 0.0, 3.0], [0.0, 0.0, 4.0], [0.0, 0.0, 1.0], Time::from_seconds(2.5))
-            .unwrap();
+    let (list, value) = cav_sim::live::spawn(
+        panel.spec(),
+        "sphere",
+        [2.0, 0.0, 3.0],
+        [0.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+        Time::from_seconds(2.5),
+    )
+    .unwrap();
     let journal = panel.journal().len();
     panel.apply(Edit::Insert { path: list.to_owned(), index: None, value }).unwrap();
     assert_eq!(panel.journal().len(), journal + 1);
@@ -67,7 +76,15 @@ fn spawn_from_every_surface() {
     let file = dir.join("spawn-from-the-command-line.ron");
     let _ = std::fs::remove_file(&file);
     let out = Command::new(env!("CARGO_BIN_EXE_cav"))
-        .args(["spawn", "void", "sphere at 2 0 3 v 0 0 4 spin 0 0 1", "--time", "2.5", "--out", file.to_str().unwrap()])
+        .args([
+            "spawn",
+            "void",
+            "sphere at 2 0 3 v 0 0 4 spin 0 0 1",
+            "--time",
+            "2.5",
+            "--out",
+            file.to_str().unwrap(),
+        ])
         .output()
         .expect("cav runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

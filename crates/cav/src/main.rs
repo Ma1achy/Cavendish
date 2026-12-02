@@ -417,9 +417,9 @@ fn set(rest: &[String]) -> Result<(), String> {
 fn spawn(rest: &[String]) -> Result<(), String> {
     let mut args = Args::parse(rest, &["out", "time"])?;
     let out = args.option("out");
-    let time = args
-        .option("time")
-        .map_or(Ok(0.0), |t| t.parse::<f64>().map_err(|_| format!("--time {t} is not a number of seconds")))?;
+    let time = args.option("time").map_or(Ok(0.0), |t| {
+        t.parse::<f64>().map_err(|_| format!("--time {t} is not a number of seconds"))
+    })?;
     let [scene, what]: [String; 2] =
         args.finish(2)?.try_into().map_err(|_| "spawn takes a scene and what to throw, in quotes")?;
     let is_library = cav_sim::LIBRARY.iter().any(|known| known.name == scene);
@@ -452,6 +452,8 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "edit",
         "tower",
         "tolerance",
+        "bodies",
+        "seconds",
     ];
     let mut args = Args::parse_with_flags(rest, &options, &["twice"])?;
     let twice = args.flag("twice");
@@ -492,11 +494,12 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
         })
         .transpose()?;
+    let (bodies, seconds) = (args.option("bodies"), args.option("seconds"));
     let out = args.option("out");
     let [what] = args
         .finish(1)?
         .try_into()
-        .map_err(|_| "bench takes what to run: flythrough, read, tower or lod-radii")?;
+        .map_err(|_| "bench takes what to run: flythrough, read, tower, live or lod-radii")?;
     match what.as_str() {
         "lod-radii" => {
             print!("{}", bench::lod_radii(asked.as_deref().unwrap_or("town"))?);
@@ -513,6 +516,18 @@ fn bench(rest: &[String]) -> Result<(), String> {
                     Ok(())
                 }
             };
+        }
+        "live" => {
+            // `--bodies 1,100`: each count in turn (an hour of each by default).
+            let seconds = seconds.map_or(Ok(3600.0), |s| {
+                s.parse::<f64>().map_err(|_| format!("--seconds {s} is not a number of seconds"))
+            })?;
+            for count in bodies.as_deref().unwrap_or("1").split(',') {
+                let count =
+                    count.trim().parse::<usize>().map_err(|_| format!("--bodies {count} is not a count"))?;
+                print!("{}", bench::live(count, seconds)?);
+            }
+            return Ok(());
         }
         "tower" => {
             let scene = asked.unwrap_or_else(|| "town".to_owned());

@@ -85,6 +85,9 @@ pub struct Group {
     pub v: Vec<V3>,
     /// Seconds since the spawn.
     pub tau: f64,
+    /// The applied forces at `tau`.
+    now: Vec<V3>,
+    stages: Stages,
 }
 
 impl Group {
@@ -93,7 +96,8 @@ impl Group {
     pub fn new(members: Vec<Member>, gravity: f64) -> Self {
         let x = members.iter().map(|m| m.start.0).collect();
         let v = members.iter().map(|m| m.start.1).collect();
-        Self { members, gravity, x, v, tau: 0.0 }
+        let now = members.iter().map(|m| total(&m.forces, 0.0)).collect();
+        Self { members, gravity, x, v, tau: 0.0, now, stages: Stages::default() }
     }
 
     /// How many members.
@@ -108,8 +112,15 @@ impl Group {
         self.members.is_empty()
     }
 
-    /// The acceleration of every member at `tau` in the state `(x, v)`, m/s².
-    pub fn accelerations(&self, tau: f64, x: &[V3], v: &[V3], out: &mut [V3]) {
+    /// The forces the members' time functions give at `tau`, N.
+    fn applied(&self, tau: f64, out: &mut Vec<V3>) {
+        out.clear();
+        out.extend(self.members.iter().map(|m| total(&m.forces, tau)));
+    }
+
+    /// The acceleration of every member in the state `(x, v)` under the applied forces
+    /// `applied` (N, the members' [`Force`]s at the instant), m/s².
+    fn accelerations(&self, applied: &[V3], x: &[V3], v: &[V3], out: &mut [V3]) {
         for (i, member) in self.members.iter().enumerate() {
             let mut force = [0.0; 3];
             if let Some(drag) = member.drag {
@@ -139,10 +150,9 @@ impl Group {
                     force[d] -= pull * n[d];
                 }
             }
-            let applied = total(&member.forces, tau);
             let mut a = [0.0; 3];
             for d in 0..3 {
-                a[d] = (force[d] + applied[d]) / member.mass;
+                a[d] = (force[d] + applied[i][d]) / member.mass;
             }
             if member.gravity {
                 a[2] += -self.gravity;
@@ -155,41 +165,97 @@ impl Group {
     #[must_use]
     pub fn acceleration_now(&self) -> Vec<V3> {
         let mut a = vec![[0.0; 3]; self.members.len()];
-        self.accelerations(self.tau, &self.x, &self.v, &mut a);
+        self.accelerations(&self.now, &self.x, &self.v, &mut a);
         a
     }
 
-    /// One RK4 step of `h` seconds.
+    /// One RK4 step of `h` seconds. The stages live in buffers the group keeps, so a step
+    /// allocates nothing.
     pub fn step(&mut self, h: f64) {
         let n = self.members.len();
         let (tau, half) = (self.tau, 0.5 * h);
-        let zero = vec![[0.0; 3]; n];
-        let (mut a1, mut a2, mut a3, mut a4) = (zero.clone(), zero.clone(), zero.clone(), zero);
-        let advance = |base: &[V3], rate: &[V3], by: f64| -> Vec<V3> {
-            base.iter()
-                .zip(rate)
-                .map(|(b, r)| [b[0] + r[0] * by, b[1] + r[1] * by, b[2] + r[2] * by])
-                .collect()
-        };
-        let (x1, v1) = (self.x.clone(), self.v.clone());
-        self.accelerations(tau, &x1, &v1, &mut a1);
-        let (x2, v2) = (advance(&x1, &v1, half), advance(&v1, &a1, half));
-        self.accelerations(tau + half, &x2, &v2, &mut a2);
-        let (x3, v3) = (advance(&x1, &v2, half), advance(&v1, &a2, half));
-        self.accelerations(tau + half, &x3, &v3, &mut a3);
-        let (x4, v4) = (advance(&x1, &v3, h), advance(&v1, &a3, h));
-        self.accelerations(tau + h, &x4, &v4, &mut a4);
+        let mut st = std::mem::take(&mut self.stages);
+        st.ensure(n);
+        // The time functions at the three instants of the step, the first known from the last
+        // step's end: two evaluations a step, not four.
+        let mut middle = std::mem::take(&mut st.middle);
+        self.applied(tau + half, &mut middle);
+        let mut end = std::mem::take(&mut st.end);
+        self.applied(tau + h, &mut end);
+        self.accelerations(&self.now, &self.x, &self.v, &mut st.a1);
+        for i in 0..n {
+            for d in 0..3 {
+                st.x2[i][d] = self.x[i][d] + self.v[i][d] * half;
+                st.v2[i][d] = self.v[i][d] + st.a1[i][d] * half;
+            }
+        }
+        self.accelerations(&middle, &st.x2, &st.v2, &mut st.a2);
+        for i in 0..n {
+            for d in 0..3 {
+                st.x3[i][d] = self.x[i][d] + st.v2[i][d] * half;
+                st.v3[i][d] = self.v[i][d] + st.a2[i][d] * half;
+            }
+        }
+        self.accelerations(&middle, &st.x3, &st.v3, &mut st.a3);
+        for i in 0..n {
+            for d in 0..3 {
+                st.x4[i][d] = self.x[i][d] + st.v3[i][d] * h;
+                st.v4[i][d] = self.v[i][d] + st.a3[i][d] * h;
+            }
+        }
+        self.accelerations(&end, &st.x4, &st.v4, &mut st.a4);
         let sixth = h / 6.0;
         for i in 0..n {
             for d in 0..3 {
                 // k1 + 2 (k2 + k3) + k4, in this order.
-                let dx = v1[i][d] + (v2[i][d] + v3[i][d]) * 2.0 + v4[i][d];
-                let dv = a1[i][d] + (a2[i][d] + a3[i][d]) * 2.0 + a4[i][d];
-                self.x[i][d] = x1[i][d] + dx * sixth;
-                self.v[i][d] = v1[i][d] + dv * sixth;
+                let dx = self.v[i][d] + (st.v2[i][d] + st.v3[i][d]) * 2.0 + st.v4[i][d];
+                let dv = st.a1[i][d] + (st.a2[i][d] + st.a3[i][d]) * 2.0 + st.a4[i][d];
+                self.x[i][d] += dx * sixth;
+                self.v[i][d] += dv * sixth;
             }
         }
+        // The next step's first instant is this one's last.
+        std::mem::swap(&mut self.now, &mut end);
+        st.middle = middle;
+        st.end = end;
+        self.stages = st;
         self.tau = tau + h;
+    }
+}
+
+/// The buffers of one RK4 step: the states and accelerations of the four stages.
+#[derive(Clone, Debug, Default)]
+struct Stages {
+    x2: Vec<V3>,
+    v2: Vec<V3>,
+    x3: Vec<V3>,
+    v3: Vec<V3>,
+    x4: Vec<V3>,
+    v4: Vec<V3>,
+    a1: Vec<V3>,
+    a2: Vec<V3>,
+    a3: Vec<V3>,
+    a4: Vec<V3>,
+    middle: Vec<V3>,
+    end: Vec<V3>,
+}
+
+impl Stages {
+    fn ensure(&mut self, n: usize) {
+        for buffer in [
+            &mut self.x2,
+            &mut self.v2,
+            &mut self.x3,
+            &mut self.v3,
+            &mut self.x4,
+            &mut self.v4,
+            &mut self.a1,
+            &mut self.a2,
+            &mut self.a3,
+            &mut self.a4,
+        ] {
+            buffer.resize(n, [0.0; 3]);
+        }
     }
 }
 
