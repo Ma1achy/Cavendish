@@ -26,6 +26,13 @@ wire cannot accumulate it and equal times have equal phases. Tested: `low_cannot
   times, ledger estimate and bundle `.npy` bytes; 7 with periodic motion (comb, oscillator-zoo, superposition, mirror-pair,
   staggered, cadence-lab, mixed-array) within 1e-12 of peak (worst 5.1e-14). `an_s6_journal_replays` (cav-engine; journal and digest
   from S6's build): replays to S6's digest and writes back the same bytes.
+  *Review (on Windows):* the Linux-made hashes failed on Windows only because the `ron` crate's pretty printer ends lines with
+  CR LF there; with the scene text hashed with LF, every bit scene matches the Linux fixture, and S6's build run on Windows gives
+  the same bits for them (no `ln`/`atan2` platform difference). Added in the review, all made at `a61bf93` (on Windows): 13 more
+  dev scenes (all but `scaffold`, `town`, `planet` for time, and `periodic-laws`, new), 29 in all, 19 to the bit, 10 bounded
+  (worst 1.9e-13 of peak, `folded-comb`); `c1-s6-times.txt`, every scene's file and schedule (times, offsets, flights, shots taken)
+  to the bit, the bounded scenes' too; the brief's control, readout times rounded to 1 ns, moves 4,645 of `cadence-lab`'s 4,650
+  shots and is caught (the other scenes' times are whole nanoseconds).
   **May move, and why:** any scene with a periodic motion or an orientation (phase in turns, portable trig; ≤ a few ulps of the position).
 - `timing.zero_offsets`: see S29.md §7. Worst phase difference to the tag 2.1e-15 rad (3.5e-14 of the 6.1e-2 rad peak) on Linux.
 

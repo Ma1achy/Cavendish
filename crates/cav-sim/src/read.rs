@@ -1996,6 +1996,29 @@ mod tests {
         assert!(quiet.estimate <= PHASE_TOLERANCE);
     }
 
+    /// The comb's signal against the tag's printout (`tower time phase` lines): every readout time
+    /// to the bit, or the line where one differs; then the worst phase difference, the printout's
+    /// peak and how many lines were compared.
+    fn against_the_tag(frozen: &str, ours: &Signal) -> Result<(f64, f64, usize), String> {
+        let mut compared = 0;
+        let (mut worst_phase, mut peak) = (0.0f64, 0.0f64);
+        for line in frozen.lines().filter(|line| !line.starts_with('#')) {
+            let mut words = line.split_whitespace();
+            let tower: usize = words.next().unwrap().parse().unwrap();
+            let (time, phase): (f64, f64) =
+                (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
+            let k = compared % ours.times(0).len();
+            let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
+            if ours.times(0)[k].to_bits() != time.to_bits() {
+                return Err(format!("line {compared}: the schedule is not the tag's"));
+            }
+            worst_phase = worst_phase.max((here - phase).abs());
+            peak = peak.max(phase.abs());
+            compared += 1;
+        }
+        Ok((worst_phase, peak, compared))
+    }
+
     /// How many values of two series differ in any bit.
     fn bits_differing(a: &[f64], b: &[f64]) -> usize {
         assert_eq!(a.len(), b.len());
@@ -2016,8 +2039,8 @@ mod tests {
             // (1) the schedule is the old one *exactly*: every readout time against the tag's, and
             // with every offset zero each channel against S1's own arithmetic by today's reader, to the
             // bit (the same code on both sides, so no maths library in the difference); (2) the comb's
-            // phases against the tag's: within 1e-12 of the signal's peak. The comb is a `Modes`
-            // oscillator, whose phase is now reduced in turns and placed by the portable sine
+            // phases against the tag's: within 1e-12 of the signal's peak. The comb is a `Linear`
+            // oscillator, whose phase is now reduced in turns and placed by the portable cosine
             // (`cav_core::trig`, 1 ulp) where the tag called the platform's `cos`: its position moves
             // by a few ulps, not bits-for-bits, on any platform. The bound is the oscillator's own
             // rounding: 2 ulp of a position of 1 m through the read's sensitivity, 1e-12 of peak is
@@ -2055,31 +2078,25 @@ mod tests {
             // `s1-point-mass` printed it, every readout time and every phase, to the bit.
             let frozen = include_str!("../tests/fixtures/s1-comb-signal.txt");
             let ours = signal(&dev::comb()).unwrap();
-            let mut compared = 0;
-            let (mut worst_phase, mut peak) = (0.0f64, 0.0f64);
-            for line in frozen.lines().filter(|line| !line.starts_with('#')) {
-                let mut words = line.split_whitespace();
-                let tower: usize = words.next().unwrap().parse().unwrap();
-                let (time, phase): (f64, f64) =
-                    (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
-                let k = compared % ours.times(0).len();
-                let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
-                assert_eq!(ours.times(0)[k].to_bits(), time.to_bits(), "the schedule is the tag's, to the bit");
-                worst_phase = worst_phase.max((here - phase).abs());
-                peak = peak.max(phase.abs());
-                compared += 1;
-            }
+            let (worst_phase, peak, compared) = against_the_tag(frozen, &ours).unwrap();
             assert_eq!(differing, 0, "the engine's own arithmetic is the schedule's, to the bit");
             eprintln!("timing.zero_offsets: worst phase difference to the tag {worst_phase:e} rad = {:e} of the peak {peak:e} rad", worst_phase / peak);
             assert_eq!(compared, 5 * ours.times(0).len(), "the fixture has every shot of every tower");
-            // Control: the fixture is not today's numbers by construction: one bit of one of its
-            // phases changed is one difference.
-            let first = frozen.lines().find(|line| !line.starts_with('#')).unwrap();
-            let phase: f64 = first.split_whitespace().nth(2).unwrap().parse().unwrap();
-            let nudged_phase = f64::from_bits(phase.to_bits() ^ 1);
-            assert_ne!(nudged_phase.to_bits(), ours.channel(0, Channel::Gradiometer)[0].to_bits());
-            // Control: a phase moved by 1e-9 of the peak is outside the bound.
-            assert!((phase * (1.0 + 1e-9) - phase).abs() / peak > 1e-12 || phase == 0.0);
+            // Controls, through the same comparison: the printout with one phase moved by 1e-9 of
+            // the peak is outside the bound; with one readout time's last bit flipped, refused.
+            let edit = |f: &dyn Fn(f64, f64) -> (f64, f64)| -> String {
+                let mut lines: Vec<String> = frozen.lines().map(str::to_owned).collect();
+                let i = lines.iter().position(|line| !line.starts_with('#')).unwrap() + 7;
+                let w: Vec<&str> = lines[i].split_whitespace().collect();
+                let (time, phase) = f(w[1].parse().unwrap(), w[2].parse().unwrap());
+                lines[i] = format!("{} {time:?} {phase:?}", w[0]);
+                lines.join("\n")
+            };
+            let moved = against_the_tag(&edit(&|t, p| (t, p + 1e-9 * peak)), &ours).unwrap();
+            assert!(moved.0 / moved.1 > 1e-12, "a phase moved by 1e-9 of the peak is found");
+            let unmoved = against_the_tag(&edit(&|t, p| (t, p)), &ours).unwrap();
+            assert_eq!(unmoved.0.to_bits(), worst_phase.to_bits(), "the edit alone moves nothing");
+            assert!(against_the_tag(&edit(&|t, p| (f64::from_bits(t.to_bits() ^ 1), p)), &ours).is_err());
             // Control: an offset of a millisecond on one tower changes that tower's bits.
             let mut nudged = dev::comb();
             nudged.array.towers[2].timing.offset = 1e-3;
