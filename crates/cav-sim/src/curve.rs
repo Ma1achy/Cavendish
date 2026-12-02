@@ -347,7 +347,7 @@ impl Route {
             if r > 0.0 {
                 let (theta, half_tan, _) = turn(i);
                 // (A turn within a nanoradian of a half turn is a reversal.)
-                if !(half_tan < 2.0e9) {
+                if half_tan.is_nan() || half_tan >= 2.0e9 {
                     return Err(format!(
                         "points[{i}] turns the path back on itself; a reversal cannot be rounded (use a corner radius of 0)"
                     ));
