@@ -1,0 +1,10 @@
+2026-12-02T04:26:41 read before rep 1 (wall 124.2 s, peak 6 MB, exit 0); load 10 % (most 41)
+2026-12-02T04:26:41   # town: the read on 1 thread(s)
+2026-12-02T04:26:41   fresh       47.585 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-02T04:26:41   again       43.023 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-02T04:26:41   # again / fresh = 0.904
+2026-12-02T04:26:41   # town: the read on 8 thread(s)
+2026-12-02T04:26:41   fresh       18.901 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-02T04:26:41   again       14.532 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+2026-12-02T04:26:41   # again / fresh = 0.769
+2026-12-02T04:26:41   # fresh on 8 thread(s): 2.52x the speed on 1

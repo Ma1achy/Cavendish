@@ -1,0 +1,9 @@
+# town: the read on 1 thread(s)
+fresh       46.252 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+again       42.999 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+# again / fresh = 0.930
+# town: the read on 8 thread(s)
+fresh       18.789 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+again       14.142 s  signal 59fc4145077f10b7  settled true  1 contribution(s) finished in all
+# again / fresh = 0.753
+# fresh on 8 thread(s): 2.46x the speed on 1

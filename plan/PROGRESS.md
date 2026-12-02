@@ -161,6 +161,15 @@ expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** a
 -24 the seams' flicker by your ruling: (b) changes nothing measured; (a) meets the flicker but
 breaks SE1 (1.37× against ≤ 0.5×). Neither kept; a question below (§7.18).
 
+-26 the second interim review's fixes (§7.20): I1 every WGSL module held to the spec's operator
+grammar (quick) and compiled by Chrome's Tint (web tier), each with a planted control; I2 confirmed by
+the probe (4 at once on 2 threads, 8 on 3) and fixed by a lane budget shared by nested steps
+(exactly 2, 3, 5; control more); X3 built (a window keeps two cores); I3 the stand-in detector numbers
+each item and makes the regions from the items' boxes (control: the far bricks left out, 18.2 million
+`over`); M8 the detector at one sample a pixel (`edges` 0); M5 E4's control; M2, M6 the record and
+the docs. M1 found real (721 line pixels at a 3°/5° grazing view) and fixable (0 with the walk
+scaled by elevation) but the fix doubles the terrain flight's GPU time, so it is not shipped: a
+recorded measurement, open. E7/E4b/E1b re-measured quiet: see §7.20.
 **Next (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
