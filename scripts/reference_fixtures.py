@@ -7,9 +7,12 @@
     <clone>/fig2_10m             ──>  <out>/fig2_10m/           panels b, c, d; ULDM; noise; periodograms
     <clone>/fig2_uldm_folding    ──>  <out>/fig2_uldm_folding/  the same, on the 100 m instrument
     <clone>/fig2_folding_map.py  ──>  <out>/fig2_folding_map/   the fold_frequency triangle wave
-    <clone>/cuboid               ──>  <out>/cuboid/             the shaky wall: potential table, phase series, doubled grid
-    <clone>/cylinder             ──>  <out>/cylinder/           cylinder against point mass, the sweeps of parts 1 and 2
-    <clone>/scaffold             ──>  <out>/scaffold/           48 members, one mode: potential table, phase, doubled grid
+    <clone>/cuboid               ──>  <out>/cuboid/             the shaky wall: potential table,
+                                                                phase series, doubled grid
+    <clone>/cylinder             ──>  <out>/cylinder/           cylinder against point mass, the
+                                                                sweeps of parts 1 and 2
+    <clone>/scaffold             ──>  <out>/scaffold/           48 members, one mode: potential
+                                                                table, phase, doubled grid
     <clone>/scaffold_multimode   ──>  <out>/scaffold_multimode/ the same, eight modes
 
 The S3 cases take minutes to an hour each: ``--only cuboid,cylinder`` runs some of them alone.
@@ -32,7 +35,8 @@ The clone is untrusted input: run this from outside it, with ``-I``, from a thro
 has numpy and matplotlib and nothing else.
 
 Usage:
-    python -I scripts/reference_fixtures.py <clone-dir> <out-dir> [--only cuboid,cylinder,scaffold,scaffold_multimode]
+    python -I scripts/reference_fixtures.py <clone-dir> <out-dir> \
+        [--only cuboid,cylinder,scaffold,scaffold_multimode]
 
 Needs Python 3.10, numpy 2 and matplotlib.
 """
@@ -70,7 +74,7 @@ ARMS      = ("lower1", "upper1", "lower2", "upper2")
 PANELS    = ("b", "c", "d")
 
 
-# ======================================== RUNNING A SCRIPT ========================================
+# ==================================== RUNNING A SCRIPT ====================================
 
 
 @dataclass(frozen = True)
@@ -81,7 +85,8 @@ class Case:
         script    (str):            The script's file name in the clone.
         directory (str):            The fixture directory's name.
         overrides (dict[str, str]): Module constants to replace, as Python source.
-        cycle     (float):          The script's cycle time, seconds: with ``T_total`` it gives the shots.
+        cycle     (float):          The script's cycle time, seconds: with ``T_total`` it gives the
+                                    shots.
     """
 
     script:    str
@@ -93,7 +98,11 @@ class Case:
 def _silence() -> None:
     """Makes ``plt.show`` and ``Figure.savefig`` do nothing: the scripts save to a Desktop path."""
     setattr(plt, "show", lambda *a, **k: None)  # pyright: ignore[reportUnknownLambdaType]
-    setattr(matplotlib.figure.Figure, "savefig", lambda self, *a, **k: None)  # pyright: ignore[reportUnknownLambdaType]
+    setattr(
+        matplotlib.figure.Figure,
+        "savefig",
+        lambda self, *a, **k: None,  # pyright: ignore[reportUnknownLambdaType]
+    )
 
 
 def _substituted(source: str, overrides: Mapping[str, str]) -> str:
@@ -144,7 +153,10 @@ def _load(clone: Path, case: Case) -> Namespace:
     with contextlib.redirect_stdout(io.StringIO()):
         exec(compile(source, str(path), "exec"), namespace)  # noqa: S102 - the point of this harness
     plt.close("all")
-    if float(cast(float, namespace["T_total"])) != total or int(cast(int, namespace["N_cycles"])) != shots:
+    if (
+        float(cast(float, namespace["T_total"])) != total
+        or int(cast(int, namespace["N_cycles"])) != shots
+    ):
         raise SystemExit(f"{case.script}: the overrides did not take: T_total = {namespace['T_total']}")
     return namespace
 
@@ -173,7 +185,7 @@ def _same_time(table: Array, launch: float) -> Array:
     return np.concatenate([[launch], table[:-1]])
 
 
-# ======================================== WRITING A CASE ========================================
+# ===================================== WRITING A CASE =====================================
 
 
 def _write(out: Path, case: Case, arrays: Mapping[str, Array], meta: dict[str, object]) -> None:
@@ -190,7 +202,11 @@ def _write(out: Path, case: Case, arrays: Mapping[str, Array], meta: dict[str, o
     for stale in directory.glob("*.npy"):
         stale.unlink()
     for name, array in arrays.items():
-        np.save(directory / f"{name}.npy", np.ascontiguousarray(array, dtype = np.float64), allow_pickle = False)
+        np.save(
+            directory / f"{name}.npy",
+            np.ascontiguousarray(array, dtype = np.float64),
+            allow_pickle = False,
+        )
     record: dict[str, object] = {
         "script":     case.script,
         "upstream":   UPSTREAM,
@@ -211,10 +227,13 @@ def _write(out: Path, case: Case, arrays: Mapping[str, Array], meta: dict[str, o
 def _offset(published: Array, same_time: Array) -> dict[str, float]:
     """The size of a series and of the one-step offset in it, for ``meta.json`` and the provenance."""
     peak = float(np.max(np.abs(published)))
-    return {"peak_abs_phase": peak, "max_offset_over_peak": float(np.max(np.abs(published - same_time))) / peak}
+    return {
+        "peak_abs_phase": peak,
+        "max_offset_over_peak": float(np.max(np.abs(published - same_time))) / peak,
+    }
 
 
-# ======================================== THE CASES ========================================
+# ======================================= THE CASES ========================================
 
 _INSTRUMENT = ("m_atom", "hbar", "G", "g", "n", "T", "dt")
 
@@ -229,7 +248,9 @@ def one_d_oscillator(clone: Path, out: Path) -> None:
     """
     case = Case("1D_oscillator", "1d_oscillator", {"T_total": "2000"}, 2.0)
     ns   = _load(clone, case)
-    potential_difference = cast(Callable[[Array, Array, float, Array, float], Array], ns["potential_difference"])
+    potential_difference = cast(
+        Callable[[Array, Array, float, Array, float], Array], ns["potential_difference"]
+    )
     dt, cycles = _number(ns, "dt"), int(cast(int, ns["N_cycles"]))
     window     = int(cast(int, ns["L"]))
     length     = int(cast(int, ns["N_tot"]))
@@ -244,15 +265,21 @@ def one_d_oscillator(clone: Path, out: Path) -> None:
         tiled = {arm: np.tile(table, cycles)[:length] for arm, table in arms.items()}
         integrals: list[Array] = []
         for ifo in ("1", "2"):
-            difference = potential_difference(tiled[f"lower{ifo}"], tiled[f"upper{ifo}"], distance, height, mass)
-            running    = np.concatenate(([0.0], np.cumsum(0.5 * (difference[1:] + difference[:-1]) * dt)))
+            difference = potential_difference(
+                tiled[f"lower{ifo}"], tiled[f"upper{ifo}"], distance, height, mass
+            )
+            running    = np.concatenate(
+                ([0.0], np.cumsum(0.5 * (difference[1:] + difference[:-1]) * dt))
+            )
             integrals.append(running[window:] - running[:-window])
         return (scale * integrals[0] - scale * integrals[1])[index]
 
     published = _array(ns["subsample_phase_diff"])
     control   = float(np.max(np.abs(series(tables) - published)) / np.max(np.abs(published)))
     if control > 1e-15:
-        raise SystemExit(f"1D_oscillator: the recomputation differs from the script by {control:.3e} of the peak")
+        raise SystemExit(
+            f"1D_oscillator: the recomputation differs from the script by {control:.3e} of the peak"
+        )
     launches  = {"lower1": 0.0, "upper1": 0.0, "lower2": 5.0, "upper2": 5.0}
     same_time = series({arm: _same_time(table, launches[arm]) for arm, table in tables.items()})
     arrays: dict[str, Array] = {
@@ -265,17 +292,21 @@ def one_d_oscillator(clone: Path, out: Path) -> None:
     }
     _write(out, case, arrays, {
         "instrument":  {**_constants(ns, _INSTRUMENT), "u0": _number(ns, "u_initial"),
-                        "v_kick": _number(ns, "velocity_boost"), "cycle": _number(ns, "cycle_time"), "ifo_heights": [0.0, 5.0]},
-        "oscillator":  {"M": mass, "D": distance, "h0": _number(ns, "h_0"), "amp": _number(ns, "A"), "f": _number(ns, "f")},
+                        "v_kick": _number(ns, "velocity_boost"), "cycle": _number(ns, "cycle_time"),
+                        "ifo_heights": [0.0, 5.0]},
+        "oscillator":  {"M": mass, "D": distance, "h0": _number(ns, "h_0"), "amp": _number(ns, "A"),
+                        "f": _number(ns, "f")},
         "window_samples": window,
         "recomputation_control_relative": control,
-        "periodogram": "the script's own DFT: no mean subtraction, DC kept, bins up to and including Nyquist",
+        "periodogram": "the script's own DFT: no mean subtraction, DC kept, bins up to and including "
+                       "Nyquist",
         **_offset(published, same_time),
     })
 
 
 def hundred_metre_oscillators(clone: Path, out: Path) -> None:
-    """``100m_oscillators``: AICE, oscillator A alone (``phases_multi``: no ULDM, no noise); 4000 shots."""
+    """``100m_oscillators``: AICE, oscillator A alone (``phases_multi``: no ULDM, no noise); 4000 shots.
+    """
     case = Case("100m_oscillators", "100m_oscillators", {"T_total": "2e4"}, 5.0)
     ns   = _load(clone, case)
     compute   = cast(Callable[[object], Array], ns["compute_phases"])
@@ -283,17 +314,30 @@ def hundred_metre_oscillators(clone: Path, out: Path) -> None:
     tables    = {arm: _array(ns[arm]) for arm in ARMS}
     same_time = _with_same_time_arms(ns, lambda: _array(compute(ns["active_oscillators"])))
     active    = cast(list[dict[str, object]], ns["active_oscillators"])
-    _write(out, case, {"t": _array(ns["t_meas"]), "phase_published": published, "phase_same_time": same_time, **tables}, {
-        "instrument":  {**_constants(ns, (*_INSTRUMENT, "u0", "v_kick", "T_cyc", "delta_r")), "ifo_heights": [0.0, _number(ns, "delta_r")]},
-        "oscillators": [_plain(o) for o in active],
-        **_offset(published, same_time),
-    })
+    _write(
+        out,
+        case,
+        {
+            "t": _array(ns["t_meas"]),
+            "phase_published": published,
+            "phase_same_time": same_time,
+            **tables,
+        },
+        {
+            "instrument":  {**_constants(ns, (*_INSTRUMENT, "u0", "v_kick", "T_cyc", "delta_r")),
+                            "ifo_heights": [0.0, _number(ns, "delta_r")]},
+            "oscillators": [_plain(o) for o in active],
+            **_offset(published, same_time),
+        },
+    )
 
 
 def _with_same_time_arms(ns: Namespace, compute: Callable[[], Array]) -> Array:
     """Runs ``compute`` with the namespace's four arm tables moved back one step, then restores them."""
     kept     = {arm: ns[arm] for arm in ARMS}
-    launches = {"lower1": 0.0, "upper1": 0.0, "lower2": _number(ns, "delta_r"), "upper2": _number(ns, "delta_r")}
+    launches = {
+        "lower1": 0.0, "upper1": 0.0, "lower2": _number(ns, "delta_r"), "upper2": _number(ns, "delta_r")
+    }
     try:
         for arm in ARMS:
             ns[arm] = _same_time(_array(kept[arm]), launches[arm])
@@ -304,7 +348,8 @@ def _with_same_time_arms(ns: Namespace, compute: Callable[[], Array]) -> Array:
 
 
 def figure_two(clone: Path, out: Path, case: Case) -> None:
-    """A ``fig2_*`` script: panels b and c (vertical oscillators) and d (a circle), ULDM, noise, periodograms."""
+    """A ``fig2_*`` script: panels b and c (vertical oscillators) and d (a circle), ULDM, noise,
+    periodograms."""
     ns          = _load(clone, case)
     compute     = cast(Callable[..., Array], ns["compute_phases"])
     periodogram = cast(Callable[[Array], tuple[Array, Array]], ns["periodogram"])
@@ -357,7 +402,8 @@ def figure_two(clone: Path, out: Path, case: Case) -> None:
         nearest = int(np.argmin(np.abs(frequencies - k * fundamental)))
         comb[f"{k}f0"] = float(np.sqrt(arrays["S_clean_b"][nearest])) * 1e6
     _write(out, case, arrays, {
-        "instrument":  {**_constants(ns, (*_INSTRUMENT, "u0", "v_kick", "T_cyc", "delta_r", "f_N")), "ifo_heights": [0.0, _number(ns, "delta_r")]},
+        "instrument":  {**_constants(ns, (*_INSTRUMENT, "u0", "v_kick", "T_cyc", "delta_r", "f_N")),
+                        "ifo_heights": [0.0, _number(ns, "delta_r")]},
         "oscillators": oscillators,
         "uldm":        _constants(ns, ("f_phi", "m_phi", "shot_noise_asd")),
         "panels":      sizes,
@@ -377,7 +423,7 @@ def folding_map(clone: Path, out: Path) -> None:
     _write(out, case, {"f_true": true, "f_obs": seen}, {"f_N": nyquist})
 
 
-# ==================================== EXTENDED BODIES (S3) ====================================
+# ================================== EXTENDED BODIES (S3) ==================================
 #
 # ``cuboid``, ``cylinder``, ``scaffold`` and ``scaffold_multimode`` (VALIDATION §2.3). Their
 # lengths are ``N`` cycles of 2 s (or ``T_total``), and their tables of the potential are module
@@ -419,7 +465,13 @@ def _replaced(source: str, overrides: Mapping[str, str]) -> str:
     return source
 
 
-def _run(clone: Path, script: str, overrides: Mapping[str, str], shots: Callable[[Namespace], int], expected: int) -> tuple[Namespace, float]:
+def _run(
+    clone:     Path,
+    script:    str,
+    overrides: Mapping[str, str],
+    shots:     Callable[[Namespace], int],
+    expected:  int,
+) -> tuple[Namespace, float]:
     """Executes ``script`` with ``overrides`` as ``_load`` does, after checking the shots the
     overrides imply against the cap, and checks the namespace agrees afterwards. Returns the
     namespace and the seconds it took."""
@@ -435,7 +487,9 @@ def _run(clone: Path, script: str, overrides: Mapping[str, str], shots: Callable
     took = time.perf_counter() - started
     plt.close("all")
     if shots(namespace) != expected:
-        raise SystemExit(f"{script}: the overrides did not take: {shots(namespace)} shots, not {expected}")
+        raise SystemExit(
+            f"{script}: the overrides did not take: {shots(namespace)} shots, not {expected}"
+        )
     return namespace, took
 
 
@@ -458,7 +512,9 @@ def _members(namespace: Namespace) -> dict[str, Array]:
     members = cast(list[dict[str, object]], namespace["members"])
     axis    = {"x": 0.0, "y": 1.0, "z": 2.0}
     return {
-        "member_centre": np.array([[float(cast(float, m[k])) for k in ("dx", "dy", "dz")] for m in members]),
+        "member_centre": np.array(
+            [[float(cast(float, m[k])) for k in ("dx", "dy", "dz")] for m in members]
+        ),
         "member_mass":   np.array([float(cast(float, m["M"])) for m in members]),
         "member_radius": np.array([float(cast(float, m["R"])) for m in members]),
         "member_length": np.array([float(cast(float, m["H"])) for m in members]),
@@ -471,7 +527,9 @@ def cuboid(clone: Path, out: Path) -> None:
     same series with both of its table's grids doubled."""
     case = Case("cuboid", "cuboid", {"N": "20"}, 2.0)
     ns, took = _run(clone, case.script, case.overrides, _shots_of, 20)
-    doubled, took2 = _run(clone, case.script, {"N": "20", "n_zgrid": "100", "n_x0grid": "100"}, _shots_of, 20)
+    doubled, took2 = _run(
+        clone, case.script, {"N": "20", "n_zgrid": "100", "n_x0grid": "100"}, _shots_of, 20
+    )
     series, series2 = _array(ns["phase_difference"]), _array(doubled["phase_difference"])
     arrays = {
         "V_grid": _array(ns["V_grid"]), "x0_grid": _array(ns["x0_grid"]), "z_grid": _array(ns["z_grid"]),
@@ -479,10 +537,11 @@ def cuboid(clone: Path, out: Path) -> None:
     }
     peak = float(np.max(np.abs(series - series.mean())))
     _write(out, case, arrays, {
-        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n", "dt", "N", "M_cub", "a_cub", "b_cub", "c_cub", "y_0", "z_0",
-                                "x_0_centre", "x_0_amp", "f_osc", "n_zgrid", "n_x0grid")),
+        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n", "dt", "N", "M_cub", "a_cub", "b_cub", "c_cub",
+                                "y_0", "z_0", "x_0_centre", "x_0_amp", "f_osc", "n_zgrid", "n_x0grid")),
         "doubled_overrides": {"n_zgrid": 100, "n_x0grid": 100},
-        "readout": "shot k is integrated over [t_k - 1, t_k - 1 + 2T], t_k = subsample_times[k] (the script's own window)",
+        "readout": "shot k is integrated over [t_k - 1, t_k - 1 + 2T], t_k = subsample_times[k] "
+                   "(the script's own window)",
         "peak_ac_phase": peak,
         "table_change_over_peak_ac": float(np.max(np.abs(series2 - series))) / peak,
         "seconds": {"run": took, "doubled": took2},
@@ -519,45 +578,69 @@ def cylinder(clone: Path, out: Path) -> None:
         "potential_points": points, "potential": values,
     }
     _write(out, case, arrays, {
-        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n_kicks", "dt", "N", "M_total", "x_0_centre", "x_0_amp", "f_osc", "y_0",
-                                "z_0_cyl", "H_fixed", "R_fixed", "n_zgrid", "n_x0grid", "M_cyl", "R_cyl", "x_0_cen",
-                                "x_0_amp2", "f_osc2", "w_0", "n_x0grid2", "n_zgrid2")),
-        "part1": "max_R[i]: largest AC |ΔΦ| of the cylinder (H = H_fixed) at R_sweep[i], centre height z_0_cyl; max_H likewise with R = R_fixed; pm_max the point mass",
-        "part2": "results[i, j]: largest AC |ΔΦ| of the cylinder (R = R_cyl) at h0_vals[i], H_vals[j]; pm_refs[i] the point mass at h0_vals[i]",
-        "potential_points": "columns x, y, z, x0, y0, z0, M, R, H: the script's cylinder_potential at each row",
+        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n_kicks", "dt", "N", "M_total", "x_0_centre",
+                                "x_0_amp", "f_osc", "y_0", "z_0_cyl", "H_fixed", "R_fixed", "n_zgrid",
+                                "n_x0grid", "M_cyl", "R_cyl", "x_0_cen", "x_0_amp2", "f_osc2", "w_0",
+                                "n_x0grid2", "n_zgrid2")),
+        "part1": "max_R[i]: largest AC |ΔΦ| of the cylinder (H = H_fixed) at R_sweep[i], centre height "
+                 "z_0_cyl; max_H likewise with R = R_fixed; pm_max the point mass",
+        "part2": "results[i, j]: largest AC |ΔΦ| of the cylinder (R = R_cyl) at h0_vals[i], H_vals[j]; "
+                 "pm_refs[i] the point mass at h0_vals[i]",
+        "potential_points": "columns x, y, z, x0, y0, z0, M, R, H: the script's cylinder_potential at "
+                            "each row",
         "seconds": {"run": took},
     })
 
 
-def _scaffold(clone: Path, out: Path, case: Case, shots: int, doubled: dict[str, str], modes: bool) -> None:
+def _scaffold(
+    clone:   Path,
+    out:     Path,
+    case:    Case,
+    shots:   int,
+    doubled: dict[str, str],
+    modes:   bool,
+) -> None:
     """A scaffold script: its potential table, its phase series, and the series again with the
     table's grids doubled."""
     ns, took = _run(clone, case.script, case.overrides, _shots_of, shots)
     ns2, took2 = _run(clone, case.script, {**case.overrides, **doubled}, _shots_of, shots)
     series, series2 = _array(ns["pd_ac"]), _array(ns2["pd_ac"])
     arrays = {
-        "V_grid": _array(ns["V_grid"]), "alpha_grid": _array(ns["alpha_grid"]), "z_grid": _array(ns["z_grid"]),
+        "V_grid": _array(ns["V_grid"]), "alpha_grid": _array(ns["alpha_grid"]),
+        "z_grid": _array(ns["z_grid"]),
         "subsample_times": _array(ns["subsample_times"]),
         "phase": _array(ns["phase_diff_raw" if modes else "phase_diff"]), "phase_ac": series,
         "phase_ac_doubled": series2, "amplitudes": _array(ns["amplitudes"]), **_members(ns),
     }
     meta: dict[str, object] = {
-        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n_kicks", "dt", "N", "T_total", "T_cycle", "rho_steel", "R_edge",
-                                "L_cube", "N_cubes", "A_bottom", "A_top", "n_zgrid", "n_alpha", "f_osc")),
+        "constants": _base(ns, (*_SCRIPT_CONSTANTS, "n_kicks", "dt", "N", "T_total", "T_cycle",
+                                "rho_steel", "R_edge", "L_cube", "N_cubes", "A_bottom", "A_top",
+                                "n_zgrid", "n_alpha", "f_osc")),
         "doubled_overrides": doubled,
         "peak_ac_phase": float(np.max(np.abs(series))),
-        "table_change_over_peak_ac": float(np.max(np.abs(series2 - series))) / float(np.max(np.abs(series))),
+        "table_change_over_peak_ac": (
+            float(np.max(np.abs(series2 - series))) / float(np.max(np.abs(series)))
+        ),
         "seconds": {"run": took, "doubled": took2},
     }
     if modes:
         meta["modes"] = [_plain(m) for m in cast(list[dict[str, object]], ns["modes"])]
-        meta["note_for_george"] = "A_top is 1e-4 m while the script's comment says 1 mm; the fixture keeps 1e-4"
+        meta["note_for_george"] = (
+            "A_top is 1e-4 m while the script's comment says 1 mm; the fixture keeps 1e-4"
+        )
     _write(out, case, arrays, meta)
 
 
 def scaffold(clone: Path, out: Path) -> None:
     """``scaffold``: one mode at 22.4 Hz, 50 cycles."""
-    _scaffold(clone, out, Case("scaffold", "scaffold", {"N": "50"}, 2.0), 50, {"n_zgrid": "60", "n_alpha": "24"}, False)
+    _scaffold(
+        clone,
+        out,
+        Case("scaffold", "scaffold", {"N": "50"}, 2.0),
+        50,
+        {"n_zgrid": "60", "n_alpha": "24"},
+        False,
+    )
 
 
 def scaffold_multimode(clone: Path, out: Path) -> None:
@@ -567,12 +650,15 @@ def scaffold_multimode(clone: Path, out: Path) -> None:
 
 
 BODIES: dict[str, Callable[[Path, Path], None]] = {
-    "cuboid": cuboid, "cylinder": cylinder, "scaffold": scaffold, "scaffold_multimode": scaffold_multimode,
+    "cuboid":             cuboid,
+    "cylinder":           cylinder,
+    "scaffold":           scaffold,
+    "scaffold_multimode": scaffold_multimode,
 }
 """The S3 cases, by name: each can be run on its own (``--only``), since together they take hours."""
 
 
-# ======================================== MAIN ========================================
+# ========================================== MAIN ==========================================
 
 
 def main(arguments: list[str]) -> int:
@@ -586,7 +672,11 @@ def main(arguments: list[str]) -> int:
         print(__doc__)
         return 2
     clone, out = Path(arguments[0]).resolve(), Path(arguments[1]).resolve()
-    if clone in Path(__file__).resolve().parents or clone in Path.cwd().resolve().parents or clone == Path.cwd().resolve():
+    if (
+        clone in Path(__file__).resolve().parents
+        or clone in Path.cwd().resolve().parents
+        or clone == Path.cwd().resolve()
+    ):
         raise SystemExit("run this from outside the clone, and keep the harness outside it")
     _silence()
     if only:
@@ -600,7 +690,9 @@ def main(arguments: list[str]) -> int:
     folding_map(clone, out)
     for case in BODIES.values():
         case(clone, out)
-    total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file() and f.suffix in {".npy", ".json"})
+    total = sum(
+        f.stat().st_size for f in out.rglob("*") if f.is_file() and f.suffix in {".npy", ".json"}
+    )
     print(f"{'total':<20} {total / 1e6:.2f} MB in {out}")
     return 0
 

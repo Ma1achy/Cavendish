@@ -36,14 +36,26 @@ import numpy.typing as npt
 
 Array = npt.NDArray[np.float64]
 
-# ======================================== THE VISIONS ========================================
+# ====================================== THE VISIONS =======================================
 
 MACHADO: dict[str, list[list[float]]] = {
     # Machado, Oliveira and Fernandes, "A physiologically-based model for simulation of color
     # vision deficiency", IEEE TVCG 15(6), 2009: severity 1.0, applied to linear RGB.
-    "protanopia":   [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
-    "deuteranopia": [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
-    "tritanopia":   [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]],
+    "protanopia":   [
+        [0.152286, 1.052583, -0.204868],
+        [0.114503, 0.786281, 0.099216],
+        [-0.003882, -0.048116, 1.051998],
+    ],
+    "deuteranopia": [
+        [0.367322, 0.860646, -0.227968],
+        [0.280085, 0.672501, 0.047413],
+        [-0.011820, 0.042940, 0.968881],
+    ],
+    "tritanopia":   [
+        [1.255528, -0.076749, -0.178779],
+        [-0.078411, 0.930809, 0.147602],
+        [0.004733, 0.691367, 0.303900],
+    ],
 }
 
 VIENOT_LMS: list[list[float]] = [
@@ -95,7 +107,10 @@ def seen(linear: Array) -> list[Array]:
         list[Array]: Seven arrays ``[N, 3]``, in the order of ``visions()``.
     """
     out = [linear]
-    out += [np.clip(linear @ np.array(MACHADO[kind]).T, 0.0, 1.0) for kind in ("protanopia", "deuteranopia", "tritanopia")]
+    out += [
+        np.clip(linear @ np.array(MACHADO[kind]).T, 0.0, 1.0)
+        for kind in ("protanopia", "deuteranopia", "tritanopia")
+    ]
     out += [np.clip(linear @ vienot(kind).T, 0.0, 1.0) for kind in ("protanopia", "deuteranopia")]
     first, second, normal = (np.array(part) for part in BRETTEL_TRITAN)
     side = (linear @ normal >= 0.0)[:, None]
@@ -103,7 +118,7 @@ def seen(linear: Array) -> list[Array]:
     return out
 
 
-# ======================================== THE MEASURES ========================================
+# ====================================== THE MEASURES ======================================
 
 
 def linear_of(rgb: Array) -> Array:
@@ -115,10 +130,15 @@ def linear_of(rgb: Array) -> Array:
 def lab_of(linear: Array) -> Array:
     """Linear sRGB ``[N, 3]`` as CIE L*a*b* (D65)."""
     xyz = linear @ np.array([
-        [0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041],
+        [0.4124564, 0.3575761, 0.1804375],
+        [0.2126729, 0.7151522, 0.0721750],
+        [0.0193339, 0.1191920, 0.9503041],
     ]).T / np.array([0.95047, 1.0, 1.08883])
     f = np.where(xyz > 216.0 / 24389.0, np.cbrt(xyz), (24389.0 / 27.0 * xyz + 16.0) / 116.0)
-    return np.stack([116.0 * f[:, 1] - 16.0, 500.0 * (f[:, 0] - f[:, 1]), 200.0 * (f[:, 1] - f[:, 2])], axis = 1)
+    return np.stack(
+        [116.0 * f[:, 1] - 16.0, 500.0 * (f[:, 0] - f[:, 1]), 200.0 * (f[:, 1] - f[:, 2])],
+        axis = 1,
+    )
 
 
 def oklab_of(linear: Array) -> Array:
@@ -153,11 +173,17 @@ def ciede2000(first: Array, second: Array) -> Array:
     h1         = np.where(c1 == 0.0, 0.0, np.degrees(np.arctan2(b1, a1)) % 360.0)
     h2         = np.where(c2 == 0.0, 0.0, np.degrees(np.arctan2(b2, a2)) % 360.0)
     grey       = c1 * c2 == 0.0
-    turn       = np.where(grey, 0.0, np.where(np.abs(h2 - h1) <= 180.0, h2 - h1, np.where(h2 - h1 > 180.0, h2 - h1 - 360.0, h2 - h1 + 360.0)))
+    turn       = np.where(grey, 0.0, np.where(
+        np.abs(h2 - h1) <= 180.0, h2 - h1, np.where(h2 - h1 > 180.0, h2 - h1 - 360.0, h2 - h1 + 360.0),
+    ))
     dl, dc     = l2 - l1, c2 - c1
     dh         = 2.0 * np.sqrt(c1 * c2) * np.sin(np.radians(turn / 2.0))
     l, c       = (l1 + l2) / 2.0, (c1 + c2) / 2.0
-    h          = np.where(grey, h1 + h2, np.where(np.abs(h1 - h2) <= 180.0, (h1 + h2) / 2.0, np.where(h1 + h2 < 360.0, (h1 + h2 + 360.0) / 2.0, (h1 + h2 - 360.0) / 2.0)))
+    h          = np.where(grey, h1 + h2, np.where(
+        np.abs(h1 - h2) <= 180.0,
+        (h1 + h2) / 2.0,
+        np.where(h1 + h2 < 360.0, (h1 + h2 + 360.0) / 2.0, (h1 + h2 - 360.0) / 2.0),
+    ))
     t          = (1.0 - 0.17 * np.cos(np.radians(h - 30.0)) + 0.24 * np.cos(np.radians(2.0 * h))
                   + 0.32 * np.cos(np.radians(3.0 * h + 6.0)) - 0.20 * np.cos(np.radians(4.0 * h - 63.0)))
     rotation   = -np.sin(np.radians(60.0 * np.exp(-(((h - 275.0) / 25.0) ** 2)))) * 2.0 * seventh(c)
@@ -198,10 +224,11 @@ def apart(first: Array, second: Array) -> Array:
 
 
 SHIFT: float = 0.0
-"""What ``apart`` adds to the conditions of the palette before: ``target - 12`` with ``--hold``, else 0."""
+"""What ``apart`` adds to the conditions of the palette before: ``target - 12`` with ``--hold``, else
+0."""
 
 
-# ========================================= THE SEARCH =========================================
+# ======================================= THE SEARCH =======================================
 
 
 def candidates(step: int) -> Array:
@@ -220,7 +247,10 @@ def allowed(rgb: Array) -> npt.NDArray[np.bool_]:
     ok     = oklab_of(linear) / 100.0
     chroma = np.hypot(ok[:, 1], ok[:, 2])
     # The validator's light surface is #fcfcfb, a shade under white: 3:1 there is 3.07:1 on white.
-    return (ok[:, 0] >= 0.435) & (ok[:, 0] <= 0.765) & (chroma >= 0.105) & (contrast_on_white(linear) >= 3.08)
+    return (
+        (ok[:, 0] >= 0.435) & (ok[:, 0] <= 0.765) & (chroma >= 0.105)
+        & (contrast_on_white(linear) >= 3.08)
+    )
 
 
 def greys(rgb: Array) -> float:
@@ -250,7 +280,13 @@ HELD_TARGETS: tuple[float, ...] = (12.0, 11.75, 11.5, 11.25, 11.0, 10.75, 10.5)
 """With ``--hold``: the least pair asked of Vienot's and Brettel's simulations alone."""
 
 
-def settle(pairs: Array, lightness: Array, target: float, rng: np.random.Generator, moves: int) -> tuple[list[int], float]:
+def settle(
+    pairs:     Array,
+    lightness: Array,
+    target:    float,
+    rng:       np.random.Generator,
+    moves:     int,
+) -> tuple[list[int], float]:
     """
     Eight colours of the pool with no pair nearer than ``target``, if the moves find them.
 
@@ -275,7 +311,10 @@ def settle(pairs: Array, lightness: Array, target: float, rng: np.random.Generat
         """What each candidate would leave short in ``slot``, ``[N]``."""
         short = np.sum(np.maximum(0.0, target - pairs[:, others]) ** 2, axis = 1)
         if slot < 4 and grey:
-            short = short + 4.0 * np.sum(np.maximum(0.0, 8.0 - np.abs(lightness[:, None] - lightness[grey][None, :])) ** 2, axis = 1)
+            short = short + 4.0 * np.sum(
+                np.maximum(0.0, 8.0 - np.abs(lightness[:, None] - lightness[grey][None, :])) ** 2,
+                axis = 1,
+            )
         return short
 
     best: tuple[list[int], float] = (members, np.inf)
@@ -366,15 +405,19 @@ def ordered(rgb: Array) -> Array:
     then alternating, so neighbours in a key differ most), then the rest by lightness.
     """
     lightness = lab_of(linear_of(rgb))[:, 0]
-    four      = max(itertools.combinations(range(len(rgb)), 4),
-                    key = lambda four: min(abs(lightness[a] - lightness[b]) for a, b in itertools.combinations(four, 2)))
+    four      = max(
+        itertools.combinations(range(len(rgb)), 4),
+        key = lambda four: min(
+            abs(lightness[a] - lightness[b]) for a, b in itertools.combinations(four, 2)
+        ),
+    )
     by_grey   = sorted(four, key = lambda n: lightness[n])
     first     = [by_grey[0], by_grey[2], by_grey[1], by_grey[3]]
     rest      = sorted((n for n in range(len(rgb)) if n not in four), key = lambda n: lightness[n])
     return rgb[first + rest]
 
 
-# ========================================= THE TABLE =========================================
+# ======================================= THE TABLE ========================================
 
 
 def table(rgb: Array) -> bool:
@@ -392,9 +435,14 @@ def table(rgb: Array) -> bool:
         passed      = passed and least >= 12.0
         print(f"  {name:<22} least CIEDE2000 {least:6.2f}  ({hexes[a]} and {hexes[b]})")
     lightness = labs[0][:, 0]
-    gap       = min(abs(lightness[a] - lightness[b]) for a, b in itertools.combinations(range(min(4, len(rgb))), 2))
+    gap       = min(
+        abs(lightness[a] - lightness[b]) for a, b in itertools.combinations(range(min(4, len(rgb))), 2)
+    )
     contrast  = contrast_on_white(linear)
-    print("  L*: " + ", ".join(f"{value:.1f}" for value in lightness) + f"; least gap of the first four {gap:.1f}")
+    print(
+        "  L*: " + ", ".join(f"{value:.1f}" for value in lightness)
+        + f"; least gap of the first four {gap:.1f}"
+    )
     print("  contrast on white: " + ", ".join(f"{value:.2f}" for value in contrast))
     return passed and gap >= 8.0 and bool(np.all(contrast >= 3.0))
 
@@ -402,10 +450,17 @@ def table(rgb: Array) -> bool:
 def main() -> int:
     """Searches (or measures ``--measure``'s colours), prints the table; 0 when it passes."""
     parser = argparse.ArgumentParser(description = __doc__.split("\n\n")[0])
-    parser.add_argument("--measure", help = "eight colours as rrggbb,rrggbb,...: measure them, search nothing")
+    parser.add_argument(
+        "--measure", help = "eight colours as rrggbb,rrggbb,...: measure them, search nothing",
+    )
     parser.add_argument("--step", type = int, default = 12, help = "the grid's spacing, sRGB bytes")
-    parser.add_argument("--starts", type = int, default = 64, help = "how many first colours to start from")
-    parser.add_argument("--hold", action = "store_true", help = "hold the conditions of the palette before at 12; lower only Vienot's and Brettel's")
+    parser.add_argument(
+        "--starts", type = int, default = 64, help = "how many first colours to start from",
+    )
+    parser.add_argument(
+        "--hold", action = "store_true",
+        help = "hold the conditions of the palette before at 12; lower only Vienot's and Brettel's",
+    )
     args = parser.parse_args()
     if args.measure:
         rgb = np.array([[int(colour.strip().lstrip("#")[k:k + 2], 16) for k in (0, 2, 4)]

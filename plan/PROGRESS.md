@@ -15,6 +15,13 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## The owner's Python style (2 Dec 2026) — TASK-PY-STYLE
+
+The owner asked (2 Dec 2026) that the Python API, examples and scripts follow their style
+(`.claude/skills/python-style`, from Four): the package, its tests and `scripts/` are in it, and
+`scripts/style_check.py` (run by `cargo xtask quick`, beside pyright strict, with a planted-violation
+control) keeps them there; the research records (`docs/research`, `docs/papers`) and `brand/` were left as written.
+
 ## S29, TASK-S29-04 portable trig (2 Dec 2026) — built, not reviewed
 
 **Done** (branch `task/TASK-S29-04`, PR #322; results `docs/slices/S29.md` §7.1): `cav_core::trig`
