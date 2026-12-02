@@ -2,7 +2,7 @@
 
 **Done.** `docs/slices/S12.md` (TASK-S12-04), in the shape of S6's brief: what the owner can newly do,
 the design in one page (the site table, the five populations, the Rayleigh-wave ground, the ordering
-and the masking), 36 requirements each with a named test, tier, criterion and control arm, the
+and the masking), 33 requirements each with a named test, tier, criterion and control arm, the
 demo, the budget, what moves out, the task order and the calls worth a second look.
 
 **Also changed.** `plan/tasks.yaml` (TASK-S12-01 to -03 given fuller titles; new TASK-S12-04 to -08;
