@@ -112,7 +112,9 @@
 # regions against a brute force); 1 new gpu test (cav: its control, one stencil value).
 # TASK-S25-25 (the patchable read): 1 new quick test (cav-sim: a patched read within the ledgers
 # of a fresh one, terrain); 1 new slow test (the same on town and world-box).
-quick 856
+# TASK-S25-07 (the budgeted series order): 3 new quick tests (cav-core: the series at a given
+# order is the kernel's branch; cav-sim: E3b's validation case and its control).
+quick 866
 gpu 67
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
@@ -126,3 +128,4 @@ slow 69
 oracle 65
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
 # TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.
+# TASK-S29-04 (portable trig): 7 new quick tests (cav-core: trig, the case trig.sin_cos_turns among them), quick 859 -> 866 after the merge with TASK-S25-07's 3.

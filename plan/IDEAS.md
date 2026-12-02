@@ -507,3 +507,22 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   bodies beyond S7's time of impact and speculative contacts.
 - **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
   not build.
+
+
+## From S29
+- **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
+  cube, cut cells) stay the platform's while `THROUGH_LIBM` shows them agreeing on the page's
+  scenes. If that check ever fails, they go the way of `cav_core::trig`: an exact reduction (the
+  exponent off for `ln`, octants and `y/x` with one division for `atan2`), a fixed polynomial with
+  `+ − ×` only, a 40-digit fixture. `trig` takes turns, not radians, for the same reason.
+- **Radians through `trig`** (TASK-S29-04): only if a caller cannot carry its phase in turns; it
+  would need Payne–Hanek or a three-part Cody–Waite reduction by `π/2`, which turns never do.
+
+## From the S11 brief
+- **Learned heads beyond the first model** (`docs/slices/S11.md` §6): count and multi-body set prediction, the learned denoiser (with the injected-target check), the transient detector against the rolling σ, ULDM sensitivity, and learned fingerprinting. They are Gradar's, on S11's benchmark sets. After S12.
+- **A JAX iterator** beside the torch adapter ([ML] §3). When someone asks for it.
+- **The `fields` table** (voxel and air snapshots at a chosen level of detail) for models that see the world. S8, with air.
+- **The real-data path**: the `shots` table read from the instrument's files, so a model trained on Cavendish runs unchanged on real data. When AION data exists.
+- **Template-bank metrics** for straight tracks (Owen's construction on φ(θ), `docs/research/gradar-inference.md` §10): the bank's size per family at a 0.97 match.
+- **Tower layout by experimental design**: maximise det F for the stairwell's populations (`gradar-inference.md` §10). For George, after S12.
+- **Datasets from the GPU read** (S23), with `verify`'s "within the ledger" verdict in place of bit for bit.

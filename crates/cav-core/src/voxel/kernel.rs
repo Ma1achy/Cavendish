@@ -237,6 +237,38 @@ pub fn order_needed(side: f64, distance: f64) -> Option<usize> {
     [0, 4, 6, 8, 10, 12, 14, 16].into_iter().find(|&l| series_bound(l, side, distance) <= SERIES_EPSILON)
 }
 
+/// The lowest order whose bound ([`series_bound`]) is at most `epsilon` of the monopole for a cube
+/// of side `side` at `distance` (both metres), or `None` when even [`MAX_ORDER`]'s is not: the
+/// read's budgeted order (TASK-S25-07), `epsilon` from the read's tolerance rather than the
+/// rounding of one `f64` ([`order_needed`]). Must not be given an `epsilon` below
+/// [`SERIES_EPSILON`] (it would ask more than the kernel's own order gives).
+#[must_use]
+pub fn order_within(side: f64, distance: f64, epsilon: f64) -> Option<usize> {
+    [0, 4, 6, 8, 10, 12, 14, 16].into_iter().find(|&l| series_bound(l, side, distance) <= epsilon)
+}
+
+/// `(V(upper) − V(lower))/G` (kg/m) of a uniform cube by its series to `order`, the monopole
+/// differenced without cancellation: [`cube_difference`]'s series branch at a given order (its
+/// arguments the same). What the series leaves out is at most [`series_bound`]`(order, side, r)`
+/// of `|M|/r` at each point `r` from the centre; the caller holds the order to its budget.
+#[must_use]
+pub fn series_difference(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: f64,
+    above: f64,
+    gap: f64,
+    order: usize,
+) -> f64 {
+    let horizontal = across[0] * across[0] + across[1] * across[1];
+    let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
+    let monopole = -mass * gap * (below + above) / (a * b * (a + b));
+    let du = Vec3::new(across[0], across[1], above);
+    let dl = Vec3::new(across[0], across[1], below);
+    monopole - mass * (correction(order, side, du, a) - correction(order, side, dl, b))
+}
+
 /// The series' correction to order `order`: `Σ_{l=4..order} (s/2)^l Q_l(n)/R^{l+1}`, metres⁻¹
 /// (multiply by `−M` for `V/G`).
 fn correction(order: usize, side: f64, d: Vec3, distance: f64) -> f64 {
@@ -1125,6 +1157,42 @@ mod tests {
             }
         }
         ratio
+    }
+
+    #[test]
+    fn the_series_at_a_given_order_is_the_kernel_s_branch() {
+        // TASK-S25-07: `series_difference` at the order the kernel would take is the kernel's
+        // difference, bit for bit, wherever the kernel takes the series; and `order_within` at
+        // `SERIES_EPSILON` is `order_needed`. Control: one order lower differs.
+        let mut seed = 11u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut same, mut lower_differs) = (0, 0);
+        for _ in 0..20_000 {
+            let side = 0.05 + 2.0 * unit();
+            let across = [40.0 * (unit() - 0.5), 40.0 * (unit() - 0.5)];
+            let below = 30.0 * (unit() - 0.5);
+            let gap = 0.5 + 5.0 * unit();
+            let above = below - gap;
+            let h = across[0].hypot(across[1]);
+            let nearer = h.hypot(below).min(h.hypot(above));
+            assert_eq!(order_within(side, nearer, SERIES_EPSILON), order_needed(side, nearer));
+            let Some(order) = order_needed(side, nearer) else { continue };
+            let kernel = cube_difference(2.5, side, across, below, above, gap);
+            assert_eq!(
+                series_difference(2.5, side, across, below, above, gap, order).to_bits(),
+                kernel.to_bits()
+            );
+            same += 1;
+            if order >= 6 {
+                let lower = series_difference(2.5, side, across, below, above, gap, order - 2);
+                lower_differs += usize::from(lower.to_bits() != kernel.to_bits());
+            }
+        }
+        assert!(same > 10_000, "{same}");
+        assert!(lower_differs > 100, "control: one order lower differs {lower_differs}");
     }
 
     #[test]
