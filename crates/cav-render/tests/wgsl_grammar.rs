@@ -408,8 +408,8 @@ fn the_grammar_check_finds_what_tint_refuses() {
         assert!(!violations(source).is_empty(), "not found: {source}");
     }
     let world = include_str!("../src/world_render.wgsl").replace(
-        "in.brick ^ ((c.x + 32u * (c.y + 32u * c.z)) * 2654435761u)",
-        "in.brick ^ (c.x + 32u * (c.y + 32u * c.z)) * 2654435761u",
+        "in.brick ^ ((c.x + 32u * c.y) * 2654435761u)",
+        "in.brick ^ (c.x + 32u * c.y) * 2654435761u",
     );
     assert_ne!(
         world,

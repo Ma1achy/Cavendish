@@ -56,12 +56,23 @@
 //! stand-in was left out wherever anything ready drew, so a ready item farther away showed through
 //! it while its region waited. Now each stand-in region ([`stand_in_groups`]: stand-ins and the
 //! ready items that overlap them, joined) has its own stencil value: a ready item writes its
-//! region's (0 when it overlaps no stand-in), and a stand-in draws where the stencil is not its
+//! region's ([`READY_STENCIL`] when it overlaps no stand-in), and a stand-in draws where the stencil is not its
 //! own, so over its own region's ready items never and in front of any other's by depth. Held by
 //! the same test (`missing`; control [`WorldGpu::one_stencil_value`]). What remains: inside one
 //! region a stand-in is still left out wherever a ready item of the region drew, also where it is
 //! in front of it (a coarse building over finer ground that is ready); the region is the finest
 //! unit the stencil can tell apart without the levels' surfaces agreeing.
+//!
+//! **The seams' band only over what is drawn** (TASK-S25-27). The band dithers a coarse level
+//! over the finer one drawn whole under it; where the finer level draws nothing (a coarse
+//! silhouette's surplus, its bigger cells past the finer one's edge, against the sky) the dither's
+//! gaps were background pixels inside the world. So the ready pass leaves out every sample in a
+//! brick's band, and a pass after it (`brick_band`, the band's bricks only, drawn last among the
+//! ready ones) draws them, dithered, only where the stencil is not 0, that is where something
+//! ready drew; the surplus is then drawn only past the band's end. The fade is measured at the
+//! middle of the hit cell's column, so that a column, one dither threshold, is kept or given way
+//! whole. Held by `gpu_the_band_is_drawn_only_over_what_is_drawn` (control
+//! [`WorldGpu::band_in_one_pass`]) and by G1.
 
 use std::collections::HashMap as StdHashMap;
 use std::hash::BuildHasherDefault;
@@ -979,6 +990,11 @@ fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
 /// ([`crate::renderer::depth_format`]).
 pub const STAND_IN_STENCIL: u32 = 1;
 
+/// The stencil value a ready item near no stand-in writes (TASK-S25-27): not 0, so that 0 says a
+/// sample nothing ready drew, where the seams' band pass ([`WorldPipelines`]' `brick_band`)
+/// draws nothing; stand-in regions are 1 to [`cav_sim::world::clipmap::MAX_STAND_IN_GROUPS`].
+pub const READY_STENCIL: u32 = 255;
+
 /// The pipelines of the world: made once per device with the renderer's.
 #[derive(Debug)]
 pub struct WorldPipelines {
@@ -991,6 +1007,18 @@ pub struct WorldPipelines {
     chunk_stand_in: wgpu::RenderPipeline,
     quads_stand_in: wgpu::RenderPipeline,
     brick_stand_in: wgpu::RenderPipeline,
+    /// The seams' band (TASK-S25-27): the band's bricks again, after everything ready, drawing
+    /// only their samples in the band, dithered, and only where something ready drew (the
+    /// stencil not 0); the ready pass leaves those samples out. So a coarse silhouette's surplus
+    /// past the finer level's is never dithered against the sky.
+    brick_band: wgpu::RenderPipeline,
+    /// Around the band's pass, over the whole pane and only where the stencil is 0 (nothing
+    /// drawn): the depth set to the nearest, so that no band sample passes there, and back to
+    /// the cleared farthest after it. Nothing else draws a sample's depth without marking its
+    /// stencil (`renderer`: the ground and bodies mark it), so the restore is exact.
+    depth_near: wgpu::RenderPipeline,
+    /// See `depth_near`.
+    depth_far: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
 }
@@ -1088,12 +1116,20 @@ impl WorldPipelines {
             let f = face(wgpu::CompareFunction::NotEqual, wgpu::StencilOperation::Keep);
             wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
         };
+        // The band's pass marks as the ready items do; where nothing drew it fails the depth test
+        // (`depth_near`, drawn only where the stencil is 0).
+        let unwritten = {
+            let f = face(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep);
+            wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
+        };
         let pipeline = |label: &str,
                         vs: &str,
                         fs: &str,
                         buffer: Option<wgpu::VertexBufferLayout<'_>>,
                         cull: Option<wgpu::Face>,
-                        stencil: &wgpu::StencilState| {
+                        stencil: &wgpu::StencilState,
+                        depth_compare: wgpu::CompareFunction,
+                        colour: wgpu::ColorWrites| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -1107,7 +1143,7 @@ impl WorldPipelines {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: depth,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(depth_compare),
                     stencil: stencil.clone(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1119,7 +1155,7 @@ impl WorldPipelines {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: colour,
                     })],
                 }),
                 multiview_mask: None,
@@ -1132,12 +1168,23 @@ impl WorldPipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &vertex_attributes,
         };
-        let chunk = pipeline("world chunks", "vs_chunk", "fs_chunk", Some(vertices()), None, &marks);
-        let chunk_stand_in =
-            pipeline("world chunks, stand-ins", "vs_chunk", "fs_chunk", Some(vertices()), None, &unmarked);
+        let (less_equal, all) = (wgpu::CompareFunction::LessEqual, wgpu::ColorWrites::ALL);
+        let chunk =
+            pipeline("world chunks", "vs_chunk", "fs_chunk", Some(vertices()), None, &marks, less_equal, all);
+        let chunk_stand_in = pipeline(
+            "world chunks, stand-ins",
+            "vs_chunk",
+            "fs_chunk",
+            Some(vertices()),
+            None,
+            &unmarked,
+            less_equal,
+            all,
+        );
         // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
-        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks);
-        let quads_stand_in = pipeline("world quads, stand-ins", "vs_quad", "fs_chunk", None, None, &unmarked);
+        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks, less_equal, all);
+        let quads_stand_in =
+            pipeline("world quads, stand-ins", "vs_quad", "fs_chunk", None, None, &unmarked, less_equal, all);
         // Back faces: the march starts where the ray enters the box, or at the eye inside it.
         let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
         let instances = || wgpu::VertexBufferLayout {
@@ -1152,6 +1199,8 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &marks,
+            less_equal,
+            all,
         );
         let brick_stand_in = pipeline(
             "world bricks, stand-ins",
@@ -1160,7 +1209,26 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &unmarked,
+            less_equal,
+            all,
         );
+        // Less or equal, as the ready pass (a coarse level's flat ground at the finer one's depth
+        // is dithered over it); never over `depth_near`'s 0, as the band's samples are kept off 0.
+        let brick_band = pipeline(
+            "world bricks, the seams' band",
+            "vs_brick",
+            "fs_brick_band",
+            Some(instances()),
+            Some(wgpu::Face::Front),
+            &marks,
+            less_equal,
+            all,
+        );
+        let (none, always) = (wgpu::ColorWrites::empty(), wgpu::CompareFunction::Always);
+        let depth_near =
+            pipeline("world depth near", "vs_full", "fs_depth_near", None, None, &unwritten, always, none);
+        let depth_far =
+            pipeline("world depth far", "vs_full", "fs_depth_far", None, None, &unwritten, always, none);
 
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world cull"),
@@ -1208,6 +1276,9 @@ impl WorldPipelines {
             chunk_stand_in,
             quads_stand_in,
             brick_stand_in,
+            brick_band,
+            depth_near,
+            depth_far,
             cull_layout,
             cull,
         }
@@ -1311,6 +1382,15 @@ pub struct WorldGpu {
     /// before TASK-S25-19: the control of the climbing and diving flights. Never set it
     /// otherwise.
     pub band_dithered_without_finer: bool,
+    /// True to dither the seams' band in the one pass of the ready bricks, as before TASK-S25-27:
+    /// a coarse brick's dithered samples drawn wherever they fall, also where nothing finer is
+    /// drawn (a silhouette's surplus against the sky). The control of the band's own pass (G1 at
+    /// the world's edge, `gpu_the_band_is_drawn_only_over_what_is_drawn`). Never set it otherwise.
+    pub band_in_one_pass: bool,
+    /// True to leave the seams' band pass out: the band's samples then drawn by no pass. What
+    /// `gpu_the_band_is_drawn_only_over_what_is_drawn` compares a frame with. Never set it
+    /// otherwise.
+    pub band_pass_skipped: bool,
     /// True to draw a face a neighbouring brick buries, as before TASK-S25-20: the control of
     /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
     /// otherwise.
@@ -1380,6 +1460,10 @@ pub struct WorldDraw {
     chunk_runs: Vec<Run>,
     /// The bricks in runs the same way (`quads` the instances).
     brick_runs: Vec<Run>,
+    /// The instances drawn again by the seams' band pass (TASK-S25-27): the last of the ready
+    /// bricks, those whose box reaches into their band, in runs by region as `brick_runs`. Empty
+    /// with the band in one pass.
+    band_runs: Vec<Run>,
 }
 
 /// A run of a frame's chunks or bricks drawn with one stencil value (TASK-S25-23): ready items
@@ -1633,6 +1717,8 @@ impl WorldGpu {
                 draw_offsets_off_by_one: self.draw_offsets_off_by_one,
                 dither_in_the_screen: self.dither_in_the_screen,
                 band_dithered_without_finer: self.band_dithered_without_finer,
+                band_in_one_pass: self.band_in_one_pass,
+                band_pass_skipped: self.band_pass_skipped,
                 buried_faces_drawn: self.buried_faces_drawn,
                 stand_ins_hidden: self.stand_ins_hidden,
                 stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -2291,7 +2377,13 @@ impl WorldGpu {
         }
         self.marched = chosen.iter().map(|&i| candidates[i].pixels).sum::<f64>() / pane;
         chunk_marks.push((chunks.len(), total_quads));
-        let stencil = |region: u8| if self.one_stencil_value { STAND_IN_STENCIL } else { u32::from(region) };
+        // What is ready near no stand-in marks READY_STENCIL, not 0: 0 is left to the samples
+        // nothing ready drew, where the seams' band pass draws nothing (TASK-S25-27).
+        let stencil = |region: u8| match (self.one_stencil_value, region) {
+            (true, _) => STAND_IN_STENCIL,
+            (false, 0) => READY_STENCIL,
+            (false, r) => u32::from(r),
+        };
         let chunk_runs: Vec<Run> =
             runs_of(chunk_order.iter().map(|(region, stand_in, _)| (*region, *stand_in)))
                 .into_iter()
@@ -2317,16 +2409,6 @@ impl WorldGpu {
         let brick_region = |i: usize, key: &(u8, ChunkKey)| {
             if i < ready_bricks { (regions.of_ready(*key), false) } else { (region_of_standing[key], true) }
         };
-        let brick_runs: Vec<Run> =
-            runs_of(order.iter().enumerate().map(|(i, (key, _))| brick_region(i, key)))
-                .into_iter()
-                .map(|((region, stand_in), range)| Run {
-                    stand_in,
-                    stencil: stencil(region),
-                    chunks: 0..0,
-                    quads: range.start as u32..range.end as u32,
-                })
-                .collect();
         self.drawn.extend(order.iter().map(|(key, _)| *key));
 
         // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
@@ -2363,6 +2445,47 @@ impl WorldGpu {
             }
             set
         };
+        // The seams' band in a pass of its own (TASK-S25-27): the ready bricks whose band samples
+        // it draws go last among the ready ones (stable, so nearest first still), and are drawn
+        // again after everything ready. A brick is in it when it is dithered (level 1 or more, not
+        // whole) and its box, with the half brick a hit followed back from a buried face can move
+        // (`MAX_BURIED_STEPS`), reaches across into its band, measured as the shader does.
+        let split = blend && !self.band_in_one_pass;
+        let band = cav_sim::world::clipmap::seam_band(frame.ring).unwrap_or((0.0, 1.0));
+        let centre_world = lod_centre(view);
+        let in_band = |key: &(u8, ChunkKey)| {
+            if !split || key.0 == 0 || whole_set.contains(key) {
+                return false;
+            }
+            if self.seams_on_the_snapped_edge {
+                return true;
+            }
+            let b = grid.brick_box(key.0, key.1);
+            let finer = grid.brick_side(key.0 - 1);
+            let margin = 0.5 * grid.brick_side(key.0) + 1e-3 * finer;
+            let (mut near, mut far) = (0f64, 0f64);
+            for (c, lo, hi) in [(centre_world.x, b.lo.x, b.hi.x), (centre_world.y, b.lo.y, b.hi.y)] {
+                near = near.max((lo - c).max(c - hi).max(0.0) - margin);
+                far = far.max((c - lo).abs().max((hi - c).abs()) + margin);
+            }
+            near < (band.0 + band.1) * finer && far > band.0 * finer
+        };
+        let (mut ready_order, rest) = (order[..ready_bricks].to_vec(), order[ready_bricks..].to_vec());
+        ready_order.sort_by_key(|(key, _)| in_band(key));
+        let band_bricks = ready_order.iter().filter(|(key, _)| in_band(key)).count();
+        order = ready_order;
+        order.extend(rest);
+        let band_range = (ready_bricks - band_bricks) as u32..ready_bricks as u32;
+        let brick_runs: Vec<Run> =
+            runs_of(order.iter().enumerate().map(|(i, (key, _))| brick_region(i, key)))
+                .into_iter()
+                .map(|((region, stand_in), range)| Run {
+                    stand_in,
+                    stencil: stencil(region),
+                    chunks: 0..0,
+                    quads: range.start as u32..range.end as u32,
+                })
+                .collect();
         let mut instances: Vec<BrickInstance> = Vec::new();
         for (i, (key, slot)) in order.iter().enumerate() {
             let (region, stand_in) = brick_region(i, key);
@@ -2395,7 +2518,6 @@ impl WorldGpu {
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         // The seams' band (`seam_band`, in the finer level's bricks) and where it is measured from:
         // the camera's continuous place, or (the control) each finer ring's snapped middle.
-        let band = cav_sim::world::clipmap::seam_band(frame.ring).unwrap_or((0.0, 1.0));
         let mode = match (blend, self.seams_on_the_snapped_edge) {
             (false, _) => 0.0,
             (true, false) => 1.0,
@@ -2417,7 +2539,7 @@ impl WorldGpu {
             forward: [forward[0], forward[1], forward[2], 0.0],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], mode],
-            band: [band.0 as f32, band.1 as f32, frame.ring as f32, 0.0],
+            band: [band.0 as f32, band.1 as f32, frame.ring as f32, f32::from(u8::from(split))],
             rings,
             draws: [
                 draws.len() as u32,
@@ -2455,7 +2577,16 @@ impl WorldGpu {
             queue.write_buffer(&p.around, 0, bytemuck::cast_slice(&table));
             self.around_stale = false;
         }
-        Some(WorldDraw { chunks, bricks: instances.len() as u32, chunk_runs, brick_runs })
+        let band_runs: Vec<Run> = brick_runs
+            .iter()
+            .filter(|r| !r.stand_in)
+            .map(|r| Run {
+                quads: r.quads.start.max(band_range.start)..r.quads.end.min(band_range.end),
+                ..r.clone()
+            })
+            .filter(|r| !r.quads.is_empty())
+            .collect();
+        Some(WorldDraw { chunks, bricks: instances.len() as u32, chunk_runs, brick_runs, band_runs })
     }
 
     /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
@@ -2567,6 +2698,27 @@ impl WorldGpu {
             pass.write_timestamp(q, 3);
         }
         brick_runs(pass, false);
+        // The seams' band: its dithered samples, only where something ready drew (TASK-S25-27).
+        // Where nothing drew (the stencil 0) the depth is made the nearest for the band's pass and
+        // given back after it; the band's samples mark their region as the ready items do, so a
+        // stand-in of their region is not drawn over them.
+        if !draw.band_runs.is_empty() && !self.band_pass_skipped {
+            pass.set_stencil_reference(0);
+            pass.set_pipeline(&pipelines.depth_near);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&pipelines.brick_band);
+            pass.set_vertex_buffer(
+                0,
+                p.instances.slice(..u64::from(draw.bricks) * size_of::<BrickInstance>() as u64),
+            );
+            for run in &draw.band_runs {
+                pass.set_stencil_reference(run.stencil);
+                pass.draw(0..36, run.quads.clone());
+            }
+            pass.set_stencil_reference(0);
+            pass.set_pipeline(&pipelines.depth_far);
+            pass.draw(0..3, 0..1);
+        }
         chunk_runs(pass, true);
         brick_runs(pass, true);
     }
