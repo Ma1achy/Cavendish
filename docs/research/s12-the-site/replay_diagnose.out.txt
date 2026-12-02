@@ -1,0 +1,18 @@
+stairs: figure min -6.0515 max 2.5640
+  D (m)   min      max     shift(s) of best curve match   misfit
+   1.5  -6.651  +3.032   +1.50   0.2485
+   1.6  -6.127  +2.674   +1.50   0.2130
+   1.7  -5.657  +2.364   +1.50   0.1952
+   1.8  -5.233  +2.094   +1.50   0.1905
+   1.9  -4.851  +1.869   +1.50   0.1955
+   2.0  -4.504  +1.675   +1.50   0.2075
+   2.5  -3.187  +1.045   +1.50   0.3187
+stairs at D = 1.5: the shape (time of the dip and of the peak), replay at shift 0 vs the figure
+  replay dip at t = 29.0 s, peak at 20.0 s; figure dip at 25.5 s, peak at 35.5 s
+rodents: one at the figure's mean D for rat 0, depth h scanned; the figure's rat-0 mean is 39.4 µrad
+  h = -15 m: mean 52.7 µrad
+  h = -16 m: mean 48.4 µrad
+  h = -17 m: mean 44.4 µrad
+  h = -18 m: mean 40.7 µrad
+  h = -19 m: mean 37.3 µrad
+  h = -20 m: mean 34.2 µrad
