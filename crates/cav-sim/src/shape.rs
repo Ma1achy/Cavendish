@@ -99,10 +99,13 @@ pub enum Representation {
     /// (`Cuboid`, `Platonic`, `Polyhedron`, `Mesh`, `Triangles`): a curved solid's pieces are not
     /// polyhedra.
     Pieces,
-    /// No voxels: the solid itself, by the polyhedral closed form near and its exact moments far
-    /// ([`crate::exact`]). For a polyhedron (`Cuboid`, `Platonic`, `Polyhedron`) or a closed mesh
-    /// (`Mesh`, `Triangles`) of at most 10,000 triangles, of one material and with no parts. It is
-    /// still drawn as voxels at `pitch` (by their sampled count: no cell is clipped).
+    /// No voxels: the solid itself, by its closed form (the polyhedral one, or an analytic body's:
+    /// [`cav_core::analytic`]) near and its exact moments far ([`crate::exact`]). For a polyhedron
+    /// (`Cuboid`, `Platonic`, `Polyhedron`) or a closed mesh (`Mesh`, `Triangles`) of at most 10,000
+    /// triangles, or a `Sphere`, `Ellipsoid`, `Cylinder`, `Cone`, `Torus`, `Ring`, `Rod`, `Sheet` or
+    /// `Disc`; of one material and with no parts. It is still drawn as voxels at `pitch` (by their
+    /// sampled count: no cell is clipped; a thin body one pitch thick). The only representation of
+    /// a body with no volume (`Ring`, `Rod`, `Sheet`, `Disc`).
     Exact,
 }
 
