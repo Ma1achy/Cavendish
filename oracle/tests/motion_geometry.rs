@@ -339,6 +339,9 @@ cav_validate::case! {
     measure: cav_validate::Measured::Error(linear_direction_sweep()),
 }
 
+/// A source's place at a time, seconds in, metres out (the tower at the origin).
+type Place = Box<dyn Fn(f64) -> Vec3 + Send + Sync>;
+
 /// `fig2_multi_directional.py`'s `traj_pendulum`: the small-amplitude spherical pendulum (length
 /// `l`, semi-axes `a`, `b`) whose ellipse precesses at `Ω = (3/8)·ω₀·a·b/l²`, hanging from `l` above
 /// the source's height.
@@ -373,7 +376,7 @@ fn pendulum_and_sphere() -> f64 {
     let f_pend = (g / l).sqrt() / TAU;
     let vertical_line = |t: f64| Vec3::new(D, 0.0, H0 + AMP * (TAU * 0.02 * t).cos());
     let across = tilted_across_d(F_CIRC);
-    let panels: [(&str, f64, f64, Box<dyn Fn(f64) -> Vec3 + Send + Sync>); 5] = [
+    let panels: [(&str, f64, f64, Place); 5] = [
         ("b", 0.02, 0.0, Box::new(vertical_line)),
         ("c", F_CIRC, 0.0, Box::new(move |t| across(0.0, t))),
         (
