@@ -569,3 +569,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   still reads S5's octupole, because its `RINGS` radii were measured with it. Re-measured with the
   summaries' fourth and fifth orders and exact even absolute moments, the radii would shrink. The control at half the radii then needs its
   second arm checked again.
+
+- **A leaf's summary cheaper** (TASK-S25-16, `docs/slices/S25.md` §7.25.1): `add_cube` is about 5.5×
+  `main`'s since it makes the fifth moments and every even absolute moment exactly. The exact even
+  moments could stop where the bound's terms stop mattering (past `A_10`, say, the far corner's),
+  or be made once per leaf about its chunk's centre and carried to the blocks (looser), measured
+  against W3.

@@ -131,7 +131,7 @@ cav_validate::case! {
     subsystem: "world",
     slice: "S5",
     reference: Exact,
-    against: "every node's mass, first, second, third and (since TASK-S25-16) fourth raw moments about its centre, carried up the octree, against the direct sum over its chunks' cubes about the same centre (world-box and a small terrain world), each order relative to the node's mass times its side to that power",
+    against: "every node's mass, first, second, third and (since TASK-S25-16) fourth and fifth raw moments about its centre, carried up the octree, against the direct sum over its chunks' cubes about the same centre (world-box and a small terrain world), each order relative to the node's mass times its side to that power",
     unit: Relative,
     tolerance: 1e-13,
     measure: {

@@ -513,7 +513,7 @@ cav_validate::case! {
     subsystem: "world",
     slice: "S5",
     reference: Exact,
-    against: "the whole world read by the walk (accepted nodes by their octupole, opened chunks leaf by leaf) against every chunk read leaf by leaf, on world-box and town at eight tower bases each and tolerances 1e-2, 1e-4, 1e-6 rad: the worst error over the reported ledger, each interferometer and the gradiometer (control: the_walk_needs_its_bound)",
+    against: "the whole world read by the walk (accepted nodes by their expansion, to order 5 since TASK-S25-16, opened chunks leaf by leaf) against every chunk read leaf by leaf, on world-box and town at eight tower bases each and tolerances 1e-2, 1e-4, 1e-6 rad: the worst error over the reported ledger, each interferometer and the gradiometer (control: the_walk_needs_its_bound)",
     unit: Relative,
     tolerance: 1.0,
     measure: cav_validate::Measured::Error(ledgers().error_over_ledger),
