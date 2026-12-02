@@ -129,14 +129,17 @@
 # Together after merging main: quick 918 + 6 = 924; gpu 68 + 1 = 69.
 # TASK-S6-07 after its review's fixes and the merge with main, measured on the owner's PC: quick
 # 956 (main's 924 + 32: the task's 13, D2b moved here from slow, and the fixes' tests).
-quick 956
+# TASK-S6-07 after the second review's fixes, measured on the owner's PC by its reviewer: quick 960
+# (+5 new: I1's quadratic half, the curvature-following bound, the noise bound, the jet, M-a's cut cells; -1: I1 moved to slow).
+quick 960
 gpu 69
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
 # TASK-S25-18: 1 more slow test (cav-sim: every input of a read is in its keys, 30 s).
 # TASK-S6-07: slow 72 measured (main's 70 + D3b and the Exact body; D2b moved to quick, M4).
-slow 72
+# TASK-S6-07 second review's fixes: slow 75 measured (+3: I1 and the curved estimate at the review's pitch, M-b).
+slow 75
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
