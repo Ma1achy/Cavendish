@@ -31,6 +31,7 @@
 //! go to the series. Measured in `docs/slices/S5.md` §7.4.
 
 use crate::forward::Source;
+use crate::time::Time;
 use crate::{Quat, Vec3};
 
 use super::tree::VoxTree;
@@ -874,7 +875,7 @@ pub fn moments_bound(mass: f64, reach: f64, first: usize, across: [f64; 2], belo
 
 /// A voxel body as the forward model sees it: every leaf of a tree a uniform cube, the tree's
 /// frame carried to where the body is.
-pub struct TreeBody<P: Fn(f64) -> Vec3 + Sync> {
+pub struct TreeBody<P: Fn(Time) -> Vec3 + Sync> {
     /// The leaves as `(centre in the body's frame, metres; mass, kg; side, metres)`, in Morton
     /// order: the order they are summed in.
     cubes: Vec<(Vec3, f64, f64)>,
@@ -906,24 +907,24 @@ pub struct TreeBody<P: Fn(f64) -> Vec3 + Sync> {
     /// Where the body's frame is at a time: seconds on the scene's clock in, metres in the world's
     /// frame out. Whether and how it turns is [`Self::turn`].
     pub position: P,
-    /// How the body is turned at a time (seconds on the scene's clock in; body frame to world
+    /// How the body is turned at a time (an instant on the scene's clock in; body frame to world
     /// frame out), or `None` (the default) for a body that does not turn. A body with none, or
     /// whose turn is exactly [`Quat::IDENTITY`] at the time asked, is read by the vertical code
     /// above, bit for bit as before turning existed; otherwise the arm points and the arm line
     /// are taken into the body's frame (`Rᵀ(p − x)`, `Rᵀẑ`) and read by the `_along` kernels.
     /// Set it with [`Self::turned`].
     turn: Option<Turn>,
-    /// `(from, until)`, seconds on the scene's clock: it exists from the first up to the second.
-    pub exists: (f64, f64),
-    /// Times at which its motion is not smooth, seconds on the scene's clock.
-    pub breaks: Vec<f64>,
+    /// `(from, until)` on the scene's clock: it exists from the first up to the second.
+    pub exists: (Time, Time),
+    /// Times at which its motion is not smooth, on the scene's clock.
+    pub breaks: Vec<Time>,
 }
 
 /// How a body is turned as a function of time: seconds on the scene's clock in, the turn from the
 /// body's frame to the world's out.
-pub type Turn = Box<dyn Fn(f64) -> Quat + Send + Sync>;
+pub type Turn = Box<dyn Fn(Time) -> Quat + Send + Sync>;
 
-impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
+impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     /// The same body, turned as `turn` says at each time (see [`Self::turn`]'s documentation).
     /// `position` is then the position of the body's origin, the point the body turns about
     /// (for a spin about an offset pivot, the pose's position, not the pivot).
@@ -931,7 +932,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     /// Not for a graded body (TASK-S6-07): its read along a turned line is not built, and reading
     /// one at a time when it is turned panics.
     #[must_use]
-    pub fn turned(mut self, turn: impl Fn(f64) -> Quat + Send + Sync + 'static) -> Self {
+    pub fn turned(mut self, turn: impl Fn(Time) -> Quat + Send + Sync + 'static) -> Self {
         self.turn = Some(Box::new(turn));
         self
     }
@@ -977,7 +978,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             octupole: false,
             position,
             turn: None,
-            exists: (f64::NEG_INFINITY, f64::INFINITY),
+            exists: (Time::MIN, Time::MAX),
             breaks: Vec::new(),
         }
     }
@@ -1157,7 +1158,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             octupole: false,
             position,
             turn: None,
-            exists: (f64::NEG_INFINITY, f64::INFINITY),
+            exists: (Time::MIN, Time::MAX),
             breaks: Vec::new(),
         }
     }
@@ -1268,7 +1269,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         height: f64,
         lower: f64,
         upper: f64,
-        time: f64,
+        time: Time,
     ) -> (f64, f64, Option<f64>) {
         let offset = (self.position)(time) - tower;
         let (solid, q) = &self.solids[k];
@@ -1291,7 +1292,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         height: f64,
         lower: f64,
         upper: f64,
-        time: f64,
+        time: Time,
     ) -> f64 {
         let at = (self.position)(time) - tower + self.solids[k].0.centre;
         let horizontal = at.x.hypot(at.y);
@@ -1305,10 +1306,10 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
+impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     /// The turn at `time` if there is one that is not exactly none: the case that is read in the
     /// body's frame. `None` takes the vertical code.
-    fn turn_at(&self, time: f64) -> Option<Quat> {
+    fn turn_at(&self, time: Time) -> Option<Quat> {
         self.turn.as_ref().map(|f| f(time)).filter(|q| !q.is_identity())
     }
 
@@ -1367,7 +1368,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         heights: [f64; 2],
         lower: f64,
         upper: f64,
-        time: f64,
+        time: Time,
     ) -> [f64; 2] {
         // Graded leaves (TASK-S6-07) have no read along a turned line yet; `cav_sim` refuses such a
         // body before it gets here.
@@ -1403,14 +1404,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
 
 /// The ledger of a `Pieces` read ([`TreeBody::ledger`]): what the cut cells read through their
 /// moments may leave out, as a [`Source`] (kg/m at each interferometer, never negative).
-pub struct PiecesLedger<'a, P: Fn(f64) -> Vec3 + Sync> {
+pub struct PiecesLedger<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a TreeBody<P>,
     /// A control only: one cut cell (by its index in the tree's cuts) whose term is left out of
     /// the ledger. `None` for every read.
     leave_out: Option<usize>,
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> PiecesLedger<'_, P> {
+impl<P: Fn(Time) -> Vec3 + Sync> PiecesLedger<'_, P> {
     /// The same ledger with cut cell `k`'s term left out: a control that must fail, never for a
     /// read.
     #[cfg(test)]
@@ -1420,8 +1421,8 @@ impl<P: Fn(f64) -> Vec3 + Sync> PiecesLedger<'_, P> {
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let body = self.body;
         if !(time >= body.exists.0 && time < body.exists.1) {
             return [0.0; 2];
@@ -1454,7 +1455,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
         })
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         self.body.breaks(from, to, out);
     }
 }
@@ -1466,12 +1467,12 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
 /// its whole residual is left out, bounded by its absolute mass over the arm points' distances
 /// from its cell; far, the cell's moments are [`PiecesLedger`]'s (to the third order, the rest
 /// bounded there).
-pub struct GradedLedger<'a, P: Fn(f64) -> Vec3 + Sync> {
+pub struct GradedLedger<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a TreeBody<P>,
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let body = self.body;
         if !(time >= body.exists.0 && time < body.exists.1) {
             return [0.0; 2];
@@ -1501,13 +1502,13 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
         })
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         self.body.breaks(from, to, out);
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> Source for TreeBody<P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> Source for TreeBody<P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         if !(time >= self.exists.0 && time < self.exists.1) {
             return [0.0; 2];
         }
@@ -1551,7 +1552,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for TreeBody<P> {
         })
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         let ends = [self.exists.0, self.exists.1];
         out.extend(self.breaks.iter().chain(&ends).copied().filter(|t| *t > from && *t < to));
     }
@@ -2248,7 +2249,7 @@ mod tests {
     type Rule = fn(f64, f64, [f64; 2], f64, f64, f64) -> f64;
 
     impl Source for Block {
-        fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+        fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
             let at = self.centre - tower;
             heights.map(|height| {
                 let (below, above) = (height + lower - at.z, height + upper - at.z);
@@ -2264,7 +2265,7 @@ mod tests {
     }
 
     impl Source for Leaves {
-        fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+        fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
             heights.map(|height| {
                 let mut sum = 0.0;
                 for &(centre, mass, side) in &self.cubes {

@@ -31,7 +31,7 @@
 //! round trip is **to the bit**: [`decode_chunk`] of [`encode_chunk`] is the chunk it was given.
 //! No floating-point number is written.
 //!
-//! **A general compressor was measured and does earn its place** (`docs/slices/S25.md` §7.26,
+//! **A general compressor was measured and does earn its place** (`docs/slices/S25.md` §7.29,
 //! C6): deflate takes the columns' bytes to 0.26 to 0.57 of their length. It is not here: this
 //! crate takes no outside crate. `cav-engine`'s `sealed` module deflates a packed record under
 //! the version number [`SEALED_VERSION`] (a record that is `sealed` is not read here; it says so).

@@ -1,5 +1,5 @@
 //! Packed chunks are read with every count checked before it is reserved (`docs/slices/S25.md`
-//! §7.26, criterion C4): a fuzz of 200,000 hostile records, none of which makes a decode hold more
+//! §7.29, criterion C4): a fuzz of 200,000 hostile records, none of which makes a decode hold more
 //! than a megabyte, panic, or read back as anything but what it re-encodes to. Measured with the
 //! counting allocator; one test at a time holds the allocator's counters (the lock below).
 

@@ -1008,7 +1008,7 @@
   title: "f64 world positions with local frames for the render and the read, audited - every chunk origin and node centre from integer keys times a dyadic pitch, every GPU number an offset formed in f64 on the CPU; precision-far grows to 1e7 m on the CPU: town reads and draws the same there as at the origin (S23 ports it to the GPU)"
 - id: TASK-S24-04
   milestone: S25
-  title: "Chunk addressing that can wrap a cube-sphere - a 64-bit surface tile key (face, level, i, j) beside the Cartesian chunk key, the map from a tile to the chunks under it and back, neighbours across face edges; the plane is the one-face case; generation, streaming and caches keyed by it (docs/research/worlds.md 7)"
+  title: "Chunk addressing that can wrap a cube-sphere - a 64-bit surface tile key (face, level, i, j) beside the Cartesian chunk key, the map from a tile to the chunks under it and back, neighbours across face edges; the plane is the one-face case; the interface generation, streaming and caches key by (docs/research/worlds.md 7); the wiring is TASK-S24-15"
 - id: TASK-S24-05
   milestone: S25
   title: "The recipe format and deterministic chunk generation - a world as layers written as data (base, shape, strata, features, structures, detail, edits), versioned and hashed; chunk = f(seed, recipe hash, key) on integer cell coordinates; integer-hash noise (pcg3d) and only IEEE basic operations, with a lint refusing platform transcendentals in generators; today's Terrain ported as its first layer (its sin replaced); oracles: the same bytes on 1, 2, 6 threads and in the page, every shared face of neighbours bit-equal, controls: chunk-local float coordinates and a sin call (docs/research/worlds.md 2, 4)"
@@ -1036,6 +1036,9 @@
 - id: TASK-S24-13
   milestone: S24
   title: "Generated terrain against terrain corrections - the same column heights as an independent prism sum (Nagy prisms in the oracle, Harmonica's prism_layer as a cross-check in a script) at >= 8 tower positions within the ledger at 1e-6 rad; Hammer-zone and Bouguer checks; the gravity read unchanged within its ledger on every S5 scene"
+- id: TASK-S24-15
+  milestone: S25
+  title: "Generation, streaming and caches keyed by TASK-S24-04's tiles - the generator (TASK-S24-05) making a tile's chunks from Surface::chunks_under, the streaming asking neighbour() for what comes next, the region cache paged by a coarse tile (file_stem); one-face plane first, the same tests through the cube; after TASK-S24-05 and S25's world reads merge"
 - id: TASK-S24-14
   milestone: S24
   title: "S24's record: the demo (a seeded Minecraft-style world, an infinite plane, a planet from orbit), the validation report against the previous tag, ARCHITECTURE, a recipe for a new world layer (docs/extending/a-world-layer.md), PROGRESS"
@@ -1210,6 +1213,9 @@
 - id: TASK-S25-29
   milestone: S25
   title: "The seams' band pass's GPU cost (E7 bricks p50 1.59 ms against -26's 0.97 on the 1660 SUPER: 0.34 ms the band's second march, 0.28 ms the level count): skip the march before it where the ray's segment in the brick cannot reach the band (ready pass) or cannot leave it (band pass), or a narrower margin in choosing the band's bricks; G1, the band test and the flicker held; measured on a faster GPU"
+- id: TASK-S25-30
+  milestone: S25
+  title: "Main's gpu tier red (2 Dec 2026): G1's twelve fast flights over the terrain at a page's rate past their 5-minute watchdog under load; G1 itself held (every hole in a far-field-cut frame); each fast-flight test split into its circles and its dives, no flight or assertion changed"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn edits_and_commands_are_weighed_by_what_they_carry() {
-        let small = weigh(&Command::Seek(1.0));
+        let small = weigh(&Command::Seek(cav_core::time::Time::from_seconds(1.0)));
         let load = weigh(&Command::load(cav_sim::dev::oscillator_zoo()));
         assert!(load > small + 1000, "{load} against {small}");
         let long = "x".repeat(10_000);

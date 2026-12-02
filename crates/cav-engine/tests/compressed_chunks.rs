@@ -1,4 +1,4 @@
-//! `town`'s chunks, packed and sealed (`docs/slices/S25.md` §7.26, criteria C1, C2 and C5): every
+//! `town`'s chunks, packed and sealed (`docs/slices/S25.md` §7.29, criteria C1, C2 and C5): every
 //! chunk of a window of the town (ground, a building, the road) reads back to the bit and is
 //! shorter than S5's record; `town_measured` (release, ignored) does the same for every chunk of
 //! the town and prints the ratio and the speed.
