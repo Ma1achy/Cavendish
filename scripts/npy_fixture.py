@@ -24,8 +24,9 @@ import numpy.typing as npt
 
 OUT = Path(__file__).resolve().parent.parent / "crates" / "cav-core" / "tests" / "fixtures"
 
-# The values a text format loses: -0.0, the smallest and the largest subnormal, the largest finite number,
-# both infinities, a quiet NaN with a payload and a negative signalling NaN. `AWKWARD` in npy.rs is this list.
+# The values a text format loses: -0.0, the smallest and the largest subnormal, the largest finite
+# number, both infinities, a quiet NaN with a payload and a negative signalling NaN. `AWKWARD` in npy.rs
+# is this list.
 AWKWARD: list[int] = [
     0x8000_0000_0000_0000,
     0x0000_0000_0000_0001,

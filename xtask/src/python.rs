@@ -1,16 +1,25 @@
-//! The Python side of the oracle tier: `python/cavendish_figures` is typed (pyright, strict) and
-//! its tests pass, on figures that `cav figure` has just written as well as on its own.
+//! The Python side of the tiers. The quick tier checks the owner's style (`scripts/style_check.py`,
+//! with its planted-violation control) and runs pyright, strict, over `python/`. The oracle tier
+//! also runs the package's tests, on figures that `cav figure` has just written as well as on
+//! their own.
 //!
 //! Nothing here is skipped: an interpreter, a module or a checker that is not there fails the
 //! step, saying what is missing.
 
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use crate::{cargo, step};
 
 /// The step's name, in every message it gives.
 pub const STEP: &str = "python_is_typed_and_its_tests_pass";
+
+/// The quick tier's name for the style check and pyright, in every message they give.
+pub const QUICK_STEP: &str = "python_keeps_the_owners_style";
+
+/// The checker of the owner's Python style (`.claude/skills/python-style`): spacing, banners,
+/// aligned columns, private methods, the future import and the line length.
+pub const CHECKER: &str = "scripts/style_check.py";
 
 /// The environment variable that names the interpreter, in place of `python` on the path.
 pub const INTERPRETER: &str = "CAV_PYTHON";
@@ -58,6 +67,25 @@ pub fn missing(interpreter: &str) -> Option<String> {
             absent.join(" ")
         )
     })
+}
+
+/// The quick tier's Python steps, ready to run beside clippy: the style check, the checker held to
+/// its planted violations (its control arm), and pyright, strict, over `python/`.
+///
+/// Fails, naming what is missing, when there is no interpreter or no module to run them.
+pub fn quick_steps(root: &Path) -> Result<Vec<(&'static str, Command)>, String> {
+    let interpreter = std::env::var(INTERPRETER).unwrap_or_else(|_| "python".to_owned());
+    if let Some(why) = missing(&interpreter) {
+        return Err(why);
+    }
+    let checker = root.join(CHECKER);
+    let mut style = crate::gentle(&interpreter);
+    style.current_dir(root).arg(&checker);
+    let mut control = crate::gentle(&interpreter);
+    control.current_dir(root).arg(&checker).arg("--self-test");
+    let mut pyright = crate::gentle(&interpreter);
+    pyright.current_dir(root.join("python")).args(["-m", "pyright"]);
+    Ok(vec![("python style", style), ("python style (control)", control), ("pyright", pyright)])
 }
 
 /// Runs pyright over `python/` and then the package's tests, with real figures to read.
@@ -113,5 +141,24 @@ mod tests {
         if runs(&here, "import numpy, matplotlib, pyright") {
             assert_eq!(missing(&here), None);
         }
+    }
+
+    #[test]
+    fn the_quick_tier_checks_the_python_style_and_its_types() {
+        // The step is in `quick`, beside clippy, and not behind a condition.
+        let tiers = include_str!("tiers.rs");
+        let quick = tiers.split("pub fn quick").nth(1).expect("the quick tier");
+        let body = quick.split("\n}\n").next().unwrap();
+        assert!(body.contains("crate::python::quick_steps(root)?"), "the quick tier lacks the Python steps");
+        // It holds the checker, and the checker's own control, and pyright.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert!(root.join(CHECKER).is_file(), "{CHECKER} is not there");
+        let here = std::env::var(INTERPRETER).unwrap_or_else(|_| "python".to_owned());
+        if missing(&here).is_none() {
+            let steps = quick_steps(root).expect("an interpreter with everything has the steps");
+            let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, ["python style", "python style (control)", "pyright"]);
+        }
+        assert_eq!(QUICK_STEP, "python_keeps_the_owners_style");
     }
 }

@@ -114,7 +114,9 @@
 # of a fresh one, terrain); 1 new slow test (the same on town and world-box).
 # TASK-S25-07 (the budgeted series order): 3 new quick tests (cav-core: the series at a given
 # order is the kernel's branch; cav-sim: E3b's validation case and its control).
-quick 859
+# TASK-PY-STYLE (the Python style checked in quick): 1 new quick test (xtask: the quick tier runs the
+# Python style check and pyright).
+quick 860
 gpu 67
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
