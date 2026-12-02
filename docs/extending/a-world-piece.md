@@ -96,7 +96,8 @@ elevation tile, a cache page, what to stream next) use the tiles of `cav-core/sr
    ask for (`chunks_under`, refused above a limit), and a tile to its four neighbours (`neighbour`),
    across the cube's face edges too.
 2. Key a cache or a region file by the tile at a coarse level (`TileKey::file_stem`), not by a
-   chunk. Put nothing in a tile's content that depends on which face it is on: two tiles that share
+   chunk. The stem's hex sorts as the `u64` does (face, level, i, j), which is not contiguous in
+   space: it names a page, it does not order a scan (that would need a Morton or Hilbert order). Put nothing in a tile's content that depends on which face it is on: two tiles that share
    an edge share its points exactly (`TileKey::corner`), and a generator must make the same values
    on both sides from them.
 3. The plane is the one face (`PLANE_FACE`, `u = x`, `v = y`): code written against `Surface` works

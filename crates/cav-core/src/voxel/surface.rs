@@ -39,8 +39,9 @@
 //!
 //! Frames and units: the planet's (or the world's) frame, x east, y north, z up; keys are chunks,
 //! half chunks where noted; a tile corner's point is an integer vector in units of
-//! `1/(3·4^level)` of the cube's half side. Must not hold anything that voxelises: the tile's
-//! contents are made by whoever generates them.
+//! `1/(3·4^level)` of the cube's half side. This file holds the addressing only (keys, the
+//! maps between tiles and chunks, neighbours): what a tile contains is made by whoever generates
+//! it.
 
 use std::ops::RangeInclusive;
 
@@ -350,7 +351,10 @@ pub fn crossing(face: u8, side: Side) -> Crossing {
         Side::MinusV => (neg(f.v), f.u),
         Side::PlusV => (f.v, f.u),
     };
-    let nf = FACES.iter().position(|g| g.normal == dir).unwrap_or(0);
+    let nf = FACES
+        .iter()
+        .position(|g| g.normal == dir)
+        .expect("the six faces' normals include every axis direction");
     let g = &FACES[nf];
     let (wu, wv) = (dot8(along, g.u), dot8(along, g.v));
     let along_is_u = wu != 0;
@@ -381,7 +385,7 @@ pub fn neighbour_with(tile: TileKey, side: Side, cross: impl Fn(u8, Side) -> Cro
         let across = if c.across_high { last } else { 0 };
         if c.along_is_u { (c.face, along, across) } else { (c.face, across, along) }
     };
-    TileKey::new(face, level, i, j).unwrap_or(tile)
+    TileKey::new(face, level, i, j).expect("a crossing lands on a tile of the same level")
 }
 
 /// A tile's neighbour on `side` across the cube: within the face if it can, else on the face
@@ -425,11 +429,16 @@ pub fn edge_points(tile: TileKey, side: Side, depth: u8) -> Vec<[i64; 3]> {
     points
 }
 
-/// Why a list of a tile's chunks was refused: more chunks, or more layers, than the cap.
+/// Why a list of a tile's chunks was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooManyChunks {
-    /// The cap that was passed.
-    pub limit: usize,
+pub enum ChunksUnderError {
+    /// The tile's chunks, or (on the cube) the layers to look through, pass the cap.
+    TooMany {
+        /// The cap that was passed (at most [`MAX_TILE_CHUNKS`]).
+        limit: usize,
+    },
+    /// A layer is outside ±[`MAX_KEY`] chunks: no [`ChunkKey`] is there.
+    LayersOutOfRange,
 }
 
 /// A surface the tiles index: the cube-sphere, or the plane as its one face.
@@ -507,20 +516,28 @@ impl Surface {
     /// [`MAX_TILE_CHUNKS`]), before anything is reserved.
     ///
     /// # Errors
-    /// [`TooManyChunks`] as above.
+    /// [`ChunksUnderError::TooMany`] as above; [`ChunksUnderError::LayersOutOfRange`] if a layer
+    /// of a non-empty range is outside ±[`MAX_KEY`] (so no key this returns breaks `ChunkKey`'s
+    /// bound).
     pub fn chunks_under(
         self,
         tile: TileKey,
         layers: RangeInclusive<i64>,
         limit: usize,
-    ) -> Result<Vec<ChunkKey>, TooManyChunks> {
+    ) -> Result<Vec<ChunkKey>, ChunksUnderError> {
         let limit = limit.min(MAX_TILE_CHUNKS);
-        let err = TooManyChunks { limit };
+        let err = ChunksUnderError::TooMany { limit };
         match self {
             Self::CubeSphere => cube_chunks_under(tile, layers, limit, true),
             Self::Plane => {
                 if tile.face() != PLANE_FACE {
                     return Ok(Vec::new());
+                }
+                if layers.start() <= layers.end()
+                    && (layers.start().unsigned_abs() > MAX_KEY as u64
+                        || layers.end().unsigned_abs() > MAX_KEY as u64)
+                {
+                    return Err(ChunksUnderError::LayersOutOfRange);
                 }
                 let s = u32::from(MAX_LEVEL - tile.level());
                 let side = 1i64 << s;
@@ -552,14 +569,17 @@ fn cube_chunks_under(
     layers: RangeInclusive<i64>,
     limit: usize,
     filter: bool,
-) -> Result<Vec<ChunkKey>, TooManyChunks> {
-    let err = TooManyChunks { limit };
+) -> Result<Vec<ChunkKey>, ChunksUnderError> {
+    let err = ChunksUnderError::TooMany { limit };
     let first = (*layers.start()).max(0);
     let last_layer = *layers.end();
     if last_layer < first {
         return Ok(Vec::new());
     }
-    if (last_layer - first) as u128 >= limit as u128 || last_layer > MAX_KEY {
+    if last_layer > MAX_KEY {
+        return Err(ChunksUnderError::LayersOutOfRange);
+    }
+    if (last_layer - first) as u128 >= limit as u128 {
         return Err(err);
     }
     let f = &FACES[usize::from(tile.face())];
@@ -620,7 +640,9 @@ fn cube_chunks_under(
 /// radius `r` is between `r / √(1 + u² + v²)` at the tile's farthest corner and at its nearest
 /// point. The bounds are made in `f64` and widened by one layer each way, so no chunk of the
 /// shell is left out (the tests hold it to every chunk of a brute-force shell); it may list one
-/// or two layers too many. Negative or reversed radii give an empty range.
+/// or two layers too many: **the widening is slack, not a proof** (the test measures how much of
+/// it is used). Negative, reversed, `NaN` or infinite radii give an empty range; a huge finite
+/// radius is clamped to ±[`MAX_KEY`] layers.
 #[must_use]
 pub fn shell_layers(tile: TileKey, r_min: f64, r_max: f64) -> RangeInclusive<i64> {
     let level = tile.level();
@@ -631,12 +653,13 @@ pub fn shell_layers(tile: TileKey, r_min: f64, r_max: f64) -> RangeInclusive<i64
     let far = |lo: f64, hi: f64| lo.abs().max(hi.abs());
     let s_min = (1.0 + near(u0, u1).powi(2) + near(v0, v1).powi(2)).sqrt();
     let s_max = (1.0 + far(u0, u1).powi(2) + far(v0, v1).powi(2)).sqrt();
-    if r_max < r_min || r_max < 0.0 {
+    if !(r_min.is_finite() && r_max.is_finite()) || r_max < r_min || r_max < 0.0 {
         return RangeInclusive::new(0, -1);
     }
-    let lo = (r_min.max(0.0) / s_max - 0.5).floor() as i64 - 1;
-    let hi = (r_max / s_min - 0.5).ceil() as i64 + 1;
-    lo.max(0)..=hi
+    let cap = MAX_KEY as f64;
+    let lo = ((r_min.max(0.0) / s_max - 0.5).floor() - 1.0).clamp(0.0, cap) as i64;
+    let hi = ((r_max / s_min - 0.5).ceil() + 1.0).clamp(0.0, cap) as i64;
+    lo..=hi
 }
 
 #[cfg(test)]

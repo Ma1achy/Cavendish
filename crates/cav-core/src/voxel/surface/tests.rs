@@ -316,7 +316,7 @@ fn chunks_and_tiles_partition_the_cube() {
     }
     // The cap: a tile of the planet's whole face is refused before anything is reserved.
     let whole = TileKey::new(0, 0, 0, 0).expect("a tile");
-    assert_eq!(cube.chunks_under(whole, 0..=10_000, 1000), Err(TooManyChunks { limit: 1000 }));
+    assert_eq!(cube.chunks_under(whole, 0..=10_000, 1000), Err(ChunksUnderError::TooMany { limit: 1000 }));
     assert!(cube.chunks_under(whole, 0..=i64::MAX, usize::MAX).is_err());
     assert_eq!(cube.chunks_under(whole, RangeInclusive::new(5, 4), 10), Ok(Vec::new()));
 }
@@ -507,7 +507,7 @@ fn the_plane_is_the_one_face_case() {
     assert_eq!(FACES[usize::from(PLANE_FACE)].v, [0, 1, 0]);
     assert_eq!(
         plane.chunks_under(TileKey::new(PLANE_FACE, 1, 1, 0).expect("a tile"), 0..=0, 1 << 24).err(),
-        Some(TooManyChunks { limit: 1 << 24 })
+        Some(ChunksUnderError::TooMany { limit: 1 << 24 })
     );
 }
 
@@ -588,3 +588,99 @@ fn shell_layers_hold_every_chunk_of_the_shell() {
     assert!(r.end() - r.start() <= 6, "{r:?}");
     assert!(shell_layers(t, 5.0, 4.0).is_empty());
 }
+
+// 8. Hostile input (the review's findings).
+
+#[test]
+fn hostile_radii_and_layers_are_refused_or_clamped() {
+    // shell_layers: a non-finite radius is an empty range, a huge one is clamped; none panics.
+    let t = TileKey::new(0, 3, 2, 5).expect("a tile");
+    assert!(shell_layers(t, 0.0, f64::INFINITY).is_empty());
+    assert!(shell_layers(t, f64::NAN, 5.0).is_empty());
+    assert!(shell_layers(t, 1.0, f64::NAN).is_empty());
+    assert!(shell_layers(t, f64::NEG_INFINITY, 5.0).is_empty());
+    assert_eq!(*shell_layers(t, 0.0, 1e30).end(), MAX_KEY);
+    assert_eq!(*shell_layers(t, 1e30, 1e30).start(), MAX_KEY);
+    assert!(!shell_layers(t, 3.0, 4.0).is_empty());
+    // Control: the unclamped conversion of the review's repro overflows an i64.
+    assert!(((1e30f64 / 1.0 - 0.5).ceil() as i64).checked_add(1).is_none());
+
+    // The plane refuses layers no ChunkKey can hold; the edge itself is allowed.
+    let plane = Surface::Plane;
+    let tile = TileKey::new(PLANE_FACE, 28, 5, 5).expect("a tile");
+    for layers in
+        [1i64 << 60..=1 << 60, i64::MAX..=i64::MAX, i64::MIN..=i64::MIN, -MAX_KEY - 1..=0, 0..=MAX_KEY + 1]
+    {
+        assert_eq!(
+            plane.chunks_under(tile, layers.clone(), 10),
+            Err(ChunksUnderError::LayersOutOfRange),
+            "{layers:?}"
+        );
+    }
+    for z in [-MAX_KEY, MAX_KEY] {
+        let got = plane.chunks_under(tile, z..=z, 10).expect("the edge is a key");
+        assert!(got.iter().all(|k| ChunkKey::checked(k.x, k.y, k.z).is_some()));
+        assert_eq!(got.len(), 1);
+    }
+    // An empty range is empty, not an error, whatever its ends.
+    assert_eq!(plane.chunks_under(tile, RangeInclusive::new(5, 4), 10), Ok(Vec::new()));
+    // The cube: a layer past the key space is refused as well.
+    let cube = Surface::CubeSphere;
+    assert_eq!(cube.chunks_under(tile, 0..=MAX_KEY + 1, 10), Err(ChunksUnderError::LayersOutOfRange));
+}
+
+#[test]
+fn a_huge_layer_range_is_refused_before_it_is_walked() {
+    // On a fine tile the first layers hold nothing, so only the span guard stops a walk of 2^47
+    // layers: it must answer at once, and at exactly the limit.
+    let cube = Surface::CubeSphere;
+    let fine = TileKey::new(0, 28, 5, 5).expect("a tile");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        cube.chunks_under(fine, 0..=MAX_KEY, MAX_TILE_CHUNKS),
+        Err(ChunksUnderError::TooMany { limit: MAX_TILE_CHUNKS })
+    );
+    assert!(start.elapsed().as_secs_f64() < 1.0, "the guard must refuse without walking the layers");
+    // Exactly at the guard: a span of limit − 1 is walked (and holds nothing near the centre), a
+    // span of limit is refused.
+    assert_eq!(cube.chunks_under(fine, 0..=99, 100), Ok(Vec::new()));
+    assert_eq!(cube.chunks_under(fine, 0..=100, 100), Err(ChunksUnderError::TooMany { limit: 100 }));
+}
+
+#[test]
+fn shell_layers_slack_is_measured() {
+    // How loose the range is against the exact layers of a brute-force shell: the least and the
+    // greatest layer of the shell's chunks under each tile, against the range's ends.
+    let cube = Surface::CubeSphere;
+    let (r_min, r_max) = (9.0f64, 13.4f64);
+    let (lo4, hi4) = ((4.0 * r_min * r_min) as i64, (4.0 * r_max * r_max) as i64);
+    let mut exact: std::collections::BTreeMap<TileKey, (i64, i64)> = std::collections::BTreeMap::new();
+    for level in 0..=3u8 {
+        for c in brute_chunks() {
+            let sq: i64 = centre(c).iter().map(|v| v * v).sum();
+            if sq < lo4 || sq > hi4 {
+                continue;
+            }
+            let t = cube.tile_of_chunk(c, level).expect("a tile");
+            let l = cube_layer(c);
+            let e = exact.entry(t).or_insert((l, l));
+            *e = (e.0.min(l), e.1.max(l));
+        }
+    }
+    let (mut worst_lo, mut worst_hi) = (0i64, 0i64);
+    for (t, (lo, hi)) in &exact {
+        let r = shell_layers(*t, r_min, r_max);
+        assert!(*r.start() <= *lo && *r.end() >= *hi, "{t:?}: {r:?} against {lo}..={hi}");
+        worst_lo = worst_lo.max(lo - r.start());
+        worst_hi = worst_hi.max(r.end() - hi);
+    }
+    eprintln!("shell_layers slack over {} tiles: at most {worst_lo} below, {worst_hi} above", exact.len());
+    assert!(worst_lo <= SLACK_BELOW && worst_hi <= SLACK_ABOVE, "the range loosened: {worst_lo}, {worst_hi}");
+}
+
+/// The most layers the range may reach past the exact shell, below and above, in the test above:
+/// the one-layer widening each way plus the cone's own looseness (the nearest and farthest points
+/// of a tile are not both occupied). Written after measuring (3 below and 8 above at worst, over 198 tiles; one layer of headroom; §7.26), so it guards against
+/// loosening, not against the widening being removed.
+const SLACK_BELOW: i64 = 4;
+const SLACK_ABOVE: i64 = 9;
