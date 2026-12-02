@@ -31,9 +31,10 @@
 //! round trip is **to the bit**: [`decode_chunk`] of [`encode_chunk`] is the chunk it was given.
 //! No floating-point number is written.
 //!
-//! **A general compressor was measured and did not earn its place** (`docs/slices/S25.md` §7,
-//! TASK-S24-06): this crate takes no dependency, and the bytes after the columns compress by
-//! little more than the columns already did.
+//! **A general compressor was measured and does earn its place** (`docs/slices/S25.md` §7.25,
+//! C6): deflate takes the columns' bytes to 0.26 to 0.57 of their length. It is not here: this
+//! crate takes no outside crate. `cav-engine`'s `sealed` module deflates a packed record under
+//! the version number [`SEALED_VERSION`] (a record that is `sealed` is not read here; it says so).
 //!
 //! **Everything read is checked before anything is reserved.** The version, the key, the
 //! supersampling and the palette against the world's; the leaf count against [`CHUNK_CELLS`];
@@ -56,6 +57,9 @@ use super::{MAX_SUPERSAMPLE, VoxelError, morton};
 
 /// The packed format's version, the first byte of a record.
 pub const PACKED_VERSION: u8 = 1;
+
+/// The version byte of a record deflated by `cav-engine::sealed`, which is not read here.
+pub const SEALED_VERSION: u8 = 2;
 
 /// The longest packed record that is read at all, bytes: the key, the counts and the palette,
 /// and five columns at their longest (a mode byte and at most two bytes a leaf).
@@ -96,7 +100,11 @@ pub fn encode_chunk(key: ChunkKey, supersample: u8, chunk: Option<&Chunk>) -> Re
 ///
 /// # Errors
 /// As [`encode_chunk`].
-pub fn encode_cells(key: ChunkKey, supersample: u8, cells: Option<&ChunkCells>) -> Result<Vec<u8>, VoxelError> {
+pub fn encode_cells(
+    key: ChunkKey,
+    supersample: u8,
+    cells: Option<&ChunkCells>,
+) -> Result<Vec<u8>, VoxelError> {
     match cells {
         Some(c) => encode(key, supersample, &c.leaves, &c.palette),
         None => encode(key, supersample, &[], &[]),
@@ -127,7 +135,10 @@ fn encode(key: ChunkKey, supersample: u8, leaves: &[Leaf], palette: &[u8]) -> Re
         let span = u64::from(morton::span(leaf.level.min(CHUNK_DEPTH)));
         let at = u64::from(leaf.key);
         if leaf.level > CHUNK_DEPTH || at % span != 0 || at < end || at + span > CHUNK_CELLS as u64 {
-            return Err(bad(format!("a leaf at {at}, level {}, is out of order, unaligned or outside", leaf.level)));
+            return Err(bad(format!(
+                "a leaf at {at}, level {}, is out of order, unaligned or outside",
+                leaf.level
+            )));
         }
         if leaf.count == 0 || u32::from(leaf.count) > full {
             return Err(bad(format!("a count of {} is not from 1 to {full}", leaf.count)));
@@ -205,7 +216,9 @@ fn put_column(out: &mut Vec<u8>, values: &[u32], max: u32) {
     }
     let size_constant = 1 + varint_len(first);
     let size_packed = 1 + packed_bytes(values.len(), bits);
-    let size_runs = 1 + varint_len(runs.len() as u32) + runs.iter().map(|&(l, v)| varint_len(l) + varint_len(v)).sum::<usize>();
+    let size_runs = 1
+        + varint_len(runs.len() as u32)
+        + runs.iter().map(|&(l, v)| varint_len(l) + varint_len(v)).sum::<usize>();
     if constant && size_constant <= size_packed && size_constant <= size_runs {
         out.push(MODE_CONSTANT);
         put_varint(out, u64::from(first));
@@ -372,11 +385,17 @@ impl<'a> Cursor<'a> {
 fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>, Vec<Leaf>)>, VoxelError> {
     let bad = |what: &str| VoxelError(format!("chunk {:?}: {what}", key.to_array()));
     if bytes.len() > MAX_PACKED_BYTES {
-        return Err(bad(&format!("{} bytes is more than a packed chunk can be, {MAX_PACKED_BYTES}", bytes.len())));
+        return Err(bad(&format!(
+            "{} bytes is more than a packed chunk can be, {MAX_PACKED_BYTES}",
+            bytes.len()
+        )));
     }
     let mut cur = Cursor { bytes };
     let all = (|| -> Result<Option<(Vec<u8>, Vec<Leaf>)>, String> {
         let version = cur.byte()?;
+        if version == SEALED_VERSION {
+            return Err("a sealed (deflated) record: unseal it first (cav-engine's sealed::unseal)".into());
+        }
         if version != PACKED_VERSION {
             return Err(format!("packed version {version} is not this build's {PACKED_VERSION}"));
         }
@@ -393,7 +412,9 @@ fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>
         }
         let palette_len = usize::from(cur.byte()?);
         let palette = cur.take(palette_len)?.to_vec();
-        if palette.windows(2).any(|w| w[0] >= w[1]) || palette.iter().any(|&m| usize::from(m) >= MAX_MATERIALS) {
+        if palette.windows(2).any(|w| w[0] >= w[1])
+            || palette.iter().any(|&m| usize::from(m) >= MAX_MATERIALS)
+        {
             return Err("the palette is not ascending world materials".into());
         }
         let count = cur.varint32()? as usize;
@@ -404,7 +425,11 @@ fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>
             if !palette.is_empty() {
                 return Err("a palette with no leaves".into());
             }
-            return if cur.bytes.is_empty() { Ok(None) } else { Err("bytes left after an empty chunk".into()) };
+            return if cur.bytes.is_empty() {
+                Ok(None)
+            } else {
+                Err("bytes left after an empty chunk".into())
+            };
         }
         if palette.is_empty() {
             return Err("leaves with no palette".into());
@@ -551,7 +576,8 @@ mod tests {
     /// The noise terrain: 8 m of rough ground over a 20 m square, at 10 cm, `k = 3`.
     pub(crate) fn noise_world() -> (WorldGrid, Vec<(ChunkKey, Option<Chunk>)>) {
         let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.1, supersample: 3 };
-        let noise = Noise { seed: 11, level: 0.5, amplitude: 1.0, lo: [0.0, 0.0], hi: [12.8, 12.8], bottom: -0.8 };
+        let noise =
+            Noise { seed: 11, level: 0.5, amplitude: 1.0, lo: [0.0, 0.0], hi: [12.8, 12.8], bottom: -0.8 };
         let layer = Cuboid { centre: Vec3::new(6.4, 6.4, -0.9), half: Vec3::new(6.4, 6.4, 0.1) };
         let pieces = [Piece { solid: &layer, material: 2 }, Piece { solid: &noise, material: 0 }];
         (grid, every_chunk(&pieces, &grid, [0, 0, -1], [3, 3, 1]))
@@ -592,11 +618,97 @@ mod tests {
     }
 
     #[test]
+    fn the_packed_record_is_shorter() {
+        // C2: in total at most 0.35 of S5's record, and no chunk longer than its record.
+        for (name, (grid, chunks)) in [("smooth", smooth_world()), ("noise", noise_world())] {
+            let (mut old, mut new) = (0usize, 0usize);
+            for (key, chunk) in &chunks {
+                let a = crate::voxel::region::encode_chunk(*key, grid.supersample, chunk.as_ref()).len();
+                let b = encode_chunk(*key, grid.supersample, chunk.as_ref()).unwrap().len();
+                assert!(b <= a, "{name} {key:?}: {b} against {a}");
+                (old, new) = (old + a, new + b);
+            }
+            eprintln!("{name}: {new} of {old} bytes ({:.3})", new as f64 / old as f64);
+            assert!(new as f64 <= 0.35 * old as f64, "{name}: {new} of {old}");
+            // Control: the criterion is one S5's own record does not meet.
+            assert!(old as f64 > 0.35 * old as f64);
+        }
+    }
+
+    /// The ratio and the speed (release): `cargo test -p cav-core --release packed_measured --
+    /// --ignored --nocapture`. With `CAV_PACKED_DUMP` set to a path, writes every world's packed
+    /// records there, each after its length (u32, little-endian), for an outside compressor (C6).
+    #[test]
+    #[ignore = "a measurement, release"]
+    fn packed_measured() {
+        let mut dump = Vec::new();
+        for (name, (grid, chunks)) in [("smooth", smooth_world()), ("noise", noise_world())] {
+            let k = grid.supersample;
+            let records: Vec<_> = chunks
+                .iter()
+                .map(|(key, c)| (*key, crate::voxel::region::encode_chunk(*key, k, c.as_ref())))
+                .collect();
+            let old: usize = records.iter().map(|(_, r)| r.len()).sum();
+            let time = |f: &mut dyn FnMut()| {
+                let start = std::time::Instant::now();
+                let mut rounds = 0;
+                while start.elapsed().as_secs_f64() < 0.5 {
+                    f();
+                    rounds += 1;
+                }
+                start.elapsed().as_secs_f64() / f64::from(rounds)
+            };
+            let encode_s = time(&mut || {
+                for (key, c) in &chunks {
+                    std::hint::black_box(encode_chunk(*key, k, c.as_ref()).unwrap());
+                }
+            });
+            let packed: Vec<_> =
+                chunks.iter().map(|(key, c)| encode_chunk(*key, k, c.as_ref()).unwrap()).collect();
+            let new: usize = packed.iter().map(Vec::len).sum();
+            let cells_s = time(&mut || {
+                for ((key, _), p) in chunks.iter().zip(&packed) {
+                    std::hint::black_box(decode_cells(p, k, *key).unwrap());
+                }
+            });
+            let chunk_s = time(&mut || {
+                for ((key, _), p) in chunks.iter().zip(&packed) {
+                    std::hint::black_box(decode_chunk(p, &grid, *key).unwrap());
+                }
+            });
+            let old_s = time(&mut || {
+                for (key, r) in &records {
+                    std::hint::black_box(crate::voxel::region::decode_chunk(r, &grid, *key).unwrap());
+                }
+            });
+            let mb = |bytes: usize, s: f64| bytes as f64 / 1e6 / s;
+            eprintln!(
+                "{name}: {} chunks, {} non-empty; S5 {old} B, packed {new} B, ratio {:.3}; encode {:.0} MB/s, decode_cells {:.0} MB/s, decode_chunk {:.0} MB/s (S5's decode_chunk {:.0} MB/s); all of S5 bytes",
+                chunks.len(),
+                chunks.iter().filter(|(_, c)| c.is_some()).count(),
+                new as f64 / old as f64,
+                mb(old, encode_s),
+                mb(old, cells_s),
+                mb(old, chunk_s),
+                mb(old, old_s)
+            );
+            for p in &packed {
+                dump.extend((p.len() as u32).to_le_bytes());
+                dump.extend(p);
+            }
+        }
+        if let Ok(path) = std::env::var("CAV_PACKED_DUMP") {
+            std::fs::write(path, dump).unwrap();
+        }
+    }
+
+    #[test]
     fn a_changed_chunk_is_a_changed_record() {
         // Control for the round trip: every field of a leaf is in the bytes, so a chunk altered
         // in any one of them does not decode to the original.
         let (grid, chunks) = noise_world();
-        let (key, chunk) = chunks.iter().find(|(_, c)| c.as_ref().is_some_and(|c| c.tree.leaves.len() > 50)).unwrap();
+        let (key, chunk) =
+            chunks.iter().find(|(_, c)| c.as_ref().is_some_and(|c| c.tree.leaves.len() > 50)).unwrap();
         let chunk = chunk.as_ref().unwrap();
         let k = grid.supersample;
         let original = encode_chunk(*key, k, Some(chunk)).unwrap();
@@ -633,7 +745,12 @@ mod tests {
         // Every finest cell its own leaf, materials and counts as irregular as can be.
         let k = 6u8;
         let leaves: Vec<Leaf> = (0..CHUNK_CELLS as u32)
-            .map(|i| Leaf { key: i, level: 0, count: 1 + (i.wrapping_mul(2_654_435_761) >> 24) as u8 % 216, material: (i % 255) as u8 })
+            .map(|i| Leaf {
+                key: i,
+                level: 0,
+                count: 1 + (i.wrapping_mul(2_654_435_761) >> 24) as u8 % 216,
+                material: (i % 255) as u8,
+            })
             .collect();
         let palette: Vec<u8> = (0..255).collect();
         let key = ChunkKey::new(-(1 << 40), 1 << 40, 7);
@@ -650,7 +767,8 @@ mod tests {
     fn a_broken_record_is_refused() {
         let (grid, chunks) = noise_world();
         let k = grid.supersample;
-        let (key, chunk) = chunks.iter().find(|(_, c)| c.as_ref().is_some_and(|c| c.tree.leaves.len() > 50)).unwrap();
+        let (key, chunk) =
+            chunks.iter().find(|(_, c)| c.as_ref().is_some_and(|c| c.tree.leaves.len() > 50)).unwrap();
         let good = encode_chunk(*key, k, chunk.as_ref()).unwrap();
         assert!(decode_chunk(&good, &grid, *key).unwrap().is_some());
         // Controls: each is refused, and the good one above was not.

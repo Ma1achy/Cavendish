@@ -35,6 +35,7 @@ pub mod history;
 pub mod journal;
 pub mod lod;
 pub mod log;
+pub mod sealed;
 pub mod voxels;
 pub mod world;
 
