@@ -94,9 +94,10 @@ A uniform body whose potential reduces to Carlson's `R_F`, `R_D`, `R_C` or the A
 2. **`impl Analytic`**: `potential` (`V/G = −density·U`), `attraction` (`g = ∇U`), exact `moments`
    about the centroid, `measure` (volume, area or length), `reach` (a rigorous bound),
    `size`, `cost`, and a **`Rounding`** class: `Flat` if `U` keeps relative ε at every distance,
-   else `Grows { constant, power }`. Measure the arm difference at R = 3 … 1e5 against 50 digits
+   else `Rounding::Grows` with its constant and power. Measure the arm difference at R = 3 … 1e5 against 50 digits
    (`rounding_classes_hold_their_laws`) and set the law so that it bounds the error where it
-   matters. An axis along x or y is `Turned::new(body, axis)`.
+   matters. An axis along x or y is `Turned::new(body, axis)`. A body with an orientation (S6) is read
+   near through `difference_along`, which the trait gives from `potential`.
 3. **The oracles**: 50-digit references from an independent reduction in
    `scripts/analytic_fixtures.py` (fixtures, not Python at test time); `U` and `g` to 1e-14 (a 1-D
    integral 1e-13), Laplace outside and Poisson inside from `T`, the sphere or thin limit,
