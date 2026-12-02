@@ -110,7 +110,10 @@ def _points() -> list[float]:
             points += [k / 8 - 2.0**-e, k / 8 + 2.0**-e]
     for e in [*range(1, 1075, 7), 1022, 1073, 1074]:
         points += [2.0**-e, -(2.0**-e), 3 * 2.0**-e if e < 1073 else 2.0**-e]
-    for n in [2.0**20, 1e6, 1e9, 2.0**40, 1e12, 2.0**47, 2.0**49, 2.0**50, 2.0**51, 2.0**52 - 1, 2.0**52, 1e17, 1e300]:
+    for n in [
+        2.0**20, 1e6, 1e9, 2.0**40, 1e12, 2.0**47, 2.0**49, 2.0**50, 2.0**51, 2.0**52 - 1, 2.0**52,
+        1e17, 1e300,
+    ]:
         for f in [0.1, 0.123456789, 0.25, 0.375, 1 / 3, 0.875]:
             points += [n + f, -(n + f)]
     return points
@@ -126,14 +129,19 @@ def main() -> None:
     print(f"const S0: (f64, f64) = ({s0[0]!r}, {s0[1]!r});")
     print(f"const C1: (f64, f64) = ({c1[0]!r}, {c1[1]!r});")
     print(f"const S1_LOW: f64 = {s1[1]!r};")
-    print("const SIN: [f64; {}] = [{}];".format(len(sin_fit), ", ".join(repr(float(c)) for c in sin_fit)))
-    print("const COS: [f64; {}] = [{}];".format(len(cos_fit), ", ".join(repr(float(c)) for c in cos_fit)))
-    print(f"sin polynomial: {_worst(sin_tail, True):.3e} ulp; one degree less: {_worst(sin_tail[:-1], True):.3e} ulp")
-    print(f"cos polynomial: {_worst(cos_tail, False):.3e} ulp; one degree less: {_worst(cos_tail[:-1], False):.3e} ulp")
+    sin_list = ", ".join(repr(float(c)) for c in sin_fit)
+    print("const SIN: [f64; {}] = [{}];".format(len(sin_fit), sin_list))
+    cos_list = ", ".join(repr(float(c)) for c in cos_fit)
+    print("const COS: [f64; {}] = [{}];".format(len(cos_fit), cos_list))
+    print(f"sin polynomial: {_worst(sin_tail, True):.3e} ulp; "
+          f"one degree less: {_worst(sin_tail[:-1], True):.3e} ulp")
+    print(f"cos polynomial: {_worst(cos_tail, False):.3e} ulp; "
+          f"one degree less: {_worst(cos_tail[:-1], False):.3e} ulp")
 
     mp.mp.dps = 40
     lines = [
-        "# sin(2 pi x) and cos(2 pi x) at 40 digits (mpmath sinpi, cospi of 2x), by scripts/trig_turns_at_40_digits.py:",
+        "# sin(2 pi x) and cos(2 pi x) at 40 digits (mpmath sinpi, cospi of 2x), "
+        "by scripts/trig_turns_at_40_digits.py:",
         "# x sin_hi sin_lo cos_hi cos_lo, each the hexadecimal bits of an f64.",
     ]
     for x in _points():

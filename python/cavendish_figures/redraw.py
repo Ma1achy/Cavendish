@@ -52,7 +52,7 @@ from .figure import Axis, Column, Figure, Flags
 from .result import Err, Ok, Result
 from .style import PRESETS, dash, sheets
 
-# ========================================== DRAWING ==========================================
+# ======================================== DRAWING =========================================
 
 _SUBMULTIPLES: dict[str, float] = {"rad": 1.0, "mrad": 1e3, "µrad": 1e6, "nrad": 1e9}
 
@@ -145,16 +145,25 @@ def _signal(axes: Axes, figure: Figure, width: float) -> None:
         stretch, dots = _drawn_as(figure, n)
         inside = (series.x >= lo) & (series.x <= hi)
         few    = dots if dots is not None else int(np.count_nonzero(inside)) <= _SHOTS_MARKED
-        style  = dash(n, width) if series.dash is None else ("solid" if not series.dash else (0.0, series.dash))
+        style  = (
+            dash(n, width) if series.dash is None
+            else ("solid" if not series.dash else (0.0, series.dash))
+        )
         if stretch is not None:
             # Upper and lower lines of every run, one artist, broken by NaN between them.
             pieces: list[Column] = []
             places: list[Column] = []
-            for at, most, least in envelope(series.x[inside], series.y[inside] * multiple, series.taken[inside], stretch):
+            for at, most, least in envelope(
+                series.x[inside], series.y[inside] * multiple, series.taken[inside], stretch
+            ):
                 places += [at, np.array([np.nan]), at, np.array([np.nan])]
                 pieces += [most, np.array([np.nan]), least, np.array([np.nan])]
-            axes.plot(np.concatenate(places) if places else np.array([]), np.concatenate(pieces) if pieces else np.array([]),
-                      color = series.colour, linestyle = style, linewidth = width * 0.8, label = series.name, gid = _SERIES)
+            axes.plot(
+                np.concatenate(places) if places else np.array([]),
+                np.concatenate(pieces) if pieces else np.array([]),
+                color = series.colour, linestyle = style, linewidth = width * 0.8,
+                label = series.name, gid = _SERIES,
+            )
             continue
         axes.plot(
             series.x, np.where(series.taken, series.y * multiple, np.nan),
@@ -186,20 +195,33 @@ def _legend(axes: Axes, columns: int) -> None:
     # as the key is placed, so it is laid out and looked at again each time.
     ncols, top = max(columns, 1), 1.0
     for _ in range(12):
-        key = axes.legend(loc = "lower left", bbox_to_anchor = (0.0, top), ncols = ncols, borderaxespad = 0.2,
-                          fontsize = "small")
+        key = axes.legend(
+            loc = "lower left", bbox_to_anchor = (0.0, top), ncols = ncols, borderaxespad = 0.2,
+            fontsize = "small",
+        )
         canvas.draw_without_rendering()
         box, frame = key.get_window_extent(renderer), axes.get_window_extent(renderer)
         if box.width > frame.width and ncols > 1:
             ncols -= 1
             continue
-        highest = max([float(text.get_window_extent(renderer).y1) for text in axes.texts if text.get_text()], default = 0.0)
+        highest = max(
+            [float(text.get_window_extent(renderer).y1) for text in axes.texts if text.get_text()],
+            default = 0.0,
+        )
         if box.y0 >= highest + 1.0:
             return
         top += (highest + 2.0 - float(box.y0)) / max(float(frame.height), 1.0)
 
 
-def _stem(axes: Axes, x: float, top: float, floor: float, colour: str, folded: bool, width: float) -> None:
+def _stem(
+    axes:   Axes,
+    x:      float,
+    top:    float,
+    floor:  float,
+    colour: str,
+    folded: bool,
+    width:  float,
+) -> None:
     """One stem from the bottom of the axes to ``top``, dashed if folded, with a dot on top."""
     style = (0.0, (4.0 * width, 3.0 * width)) if folded else "solid"
     axes.plot([x, x], [floor, top], color = colour, linestyle = style, linewidth = width * 0.6)
@@ -221,9 +243,14 @@ def _periodogram(axes: Axes, figure: Figure, width: float) -> None:
         # As the figure named them; else in µrad/√Hz, plain numbers as Cavendish writes them.
         label = named if isinstance(named, str) else (
             "shot-noise floors, " + " and ".join(f"{value * 1e6:g}" for value in levels) + " µrad/√Hz")
-        axes.axhline(level, color = colours.reference, linewidth = width * 0.6, label = label if n == 0 else None)
+        axes.axhline(
+            level, color = colours.reference, linewidth = width * 0.6, label = label if n == 0 else None
+        )
     for series in figure.series:
-        axes.plot(series.x, np.maximum(series.y, floor), color = colours.spectrum, linestyle = "solid", gid = _SERIES)
+        axes.plot(
+            series.x, np.maximum(series.y, floor),
+            color = colours.spectrum, linestyle = "solid", gid = _SERIES,
+        )
     for n, node in enumerate(rows_of(figure.marks.get("combs"))):
         comb   = table(node)
         own    = comb.get("colour")
@@ -231,8 +258,13 @@ def _periodogram(axes: Axes, figure: Figure, width: float) -> None:
         for item in rows_of(comb.get("stems")):
             stem            = table(item)
             appears, height = number(stem.get("appears_at_hz")), number(stem.get("height"))
-            if appears is not None and height is not None and figure.x.range[0] <= appears <= figure.x.range[1]:
-                _stem(axes, appears, max(height, floor), floor, colour, stem.get("folded") is True, width)
+            if (
+                appears is not None and height is not None
+                and figure.x.range[0] <= appears <= figure.x.range[1]
+            ):
+                _stem(
+                    axes, appears, max(height, floor), floor, colour, stem.get("folded") is True, width
+                )
                 _label(axes, appears, max(height, floor), stem.get("label"), colour)
         body, fundamental = comb.get("body"), number(comb.get("fundamental_hz"))
         if isinstance(body, str) and fundamental is not None:
@@ -263,7 +295,9 @@ def _cadence(axes: Axes, figure: Figure, width: float) -> None:
             _stem(axes, at, max(height, floor), floor, colours.series[0], False, width)
             _label(axes, at, max(height, floor), line.get("label"), colours.series[0])
             if n == 0:
-                axes.plot([], [], color = colours.series[0], label = "the lines the closed forms predict")
+                axes.plot(
+                    [], [], color = colours.series[0], label = "the lines the closed forms predict"
+                )
     level = number(figure.marks.get("predicted_floor"))
     if level is not None and level > 0.0:
         axes.axhline(max(level, floor), color = colours.reference, linewidth = width * 0.6,
@@ -278,7 +312,9 @@ def _flight(axes: Axes, figure: Figure, width: float) -> None:
     The vertical axis is therefore this drawing's own (a row for each tower), not the record's
     heights. A shot the tower did not take is the bar's outline only.
     """
-    tower, launch, readout = figure.columns.get("tower"), figure.columns.get("launch"), figure.columns.get("readout")
+    tower, launch, readout = (
+        figure.columns.get("tower"), figure.columns.get("launch"), figure.columns.get("readout")
+    )
     if tower is None or launch is None or readout is None:
         return
     flags   = figure.columns.get("taken")
@@ -298,7 +334,7 @@ def _flight(axes: Axes, figure: Figure, width: float) -> None:
     axes.set_ylabel("each bar a shot, launch to readout")
 
 
-# =========================================== MARKS ===========================================
+# ========================================= MARKS ==========================================
 
 _POWER = re.compile(r"^(.*?)10\^([-−]?\d+)$")
 
@@ -328,7 +364,7 @@ def _marks(ruler: Ruler, axis: Axis, multiple: float) -> None:
     ruler.set_minor_formatter(NullFormatter())
 
 
-# =========================================== FACES ===========================================
+# ========================================= FACES ==========================================
 
 _TEXT_FACE:    str = "Ubuntu-Light.ttf"
 _NUMBERS_FACE: str = "UbuntuMono-Regular.ttf"
@@ -350,9 +386,13 @@ def _faces(folder: Path) -> Result[tuple[dict[str, object], str | None], FigureE
         return Err(NoFonts(folder = folder, why = "it is not a folder"))
     found = sorted(folder.glob("*.ttf"))
     if not found:
-        return Err(NoFonts(folder = folder, why = "it holds no .ttf file; `cav fonts --out <dir>` writes them"))
+        return Err(NoFonts(
+            folder = folder, why = "it holds no .ttf file; `cav fonts --out <dir>` writes them"
+        ))
     if not any(file.name == _TEXT_FACE for file in found):
-        return Err(NoFonts(folder = folder, why = f"it holds no {_TEXT_FACE}; `cav fonts --out <dir>` writes it"))
+        return Err(NoFonts(
+            folder = folder, why = f"it holds no {_TEXT_FACE}; `cav fonts --out <dir>` writes it"
+        ))
     manager = font_manager.fontManager
     for file in found:
         if not any(Path(entry.fname) == file for entry in manager.ttflist):
@@ -360,7 +400,10 @@ def _faces(folder: Path) -> Result[tuple[dict[str, object], str | None], FigureE
                 manager.addfont(file)
             except (OSError, RuntimeError, ValueError) as why:
                 return Err(NoFonts(folder = folder, why = f"{file.name} is not a font: {why}"))
-    entries = {Path(entry.fname).name: entry for entry in manager.ttflist if Path(entry.fname).parent == folder}
+    entries = {
+        Path(entry.fname).name: entry for entry in manager.ttflist
+        if Path(entry.fname).parent == folder
+    }
     text    = entries[_TEXT_FACE]
     numbers = entries.get(_NUMBERS_FACE)
     weight  = text.weight
@@ -392,10 +435,14 @@ def _style(
     return Ok(([*layers, rc], numbers))
 
 
-# ========================================== REDRAWING ==========================================
+# ======================================= REDRAWING ========================================
 
 
-def redraw(figure: Figure, out: str | Path, fonts: str | Path | None = None) -> Result[Path, FigureError]:
+def redraw(
+    figure: Figure,
+    out:    str | Path,
+    fonts:  str | Path | None = None,
+) -> Result[Path, FigureError]:
     """
     Draws a figure again with matplotlib, as its record says it was drawn, and saves it.
 
@@ -466,7 +513,9 @@ def draw(figure: Figure, fonts: str | Path | None = None) -> Result[tuple[Canvas
     layers, numbers = style.value
     with matplotlib.style.context(layers):
         width    = float(matplotlib.rcParams["lines.linewidth"])
-        canvas   = Canvas(figsize = (figure.size_mm[0] / 25.4, figure.size_mm[1] / 25.4), layout = "constrained")
+        canvas   = Canvas(
+            figsize = (figure.size_mm[0] / 25.4, figure.size_mm[1] / 25.4), layout = "constrained"
+        )
         axes     = canvas.add_subplot()
         multiple = _multiple(figure)
         axes.set_xscale("log" if figure.x.log else "linear")
