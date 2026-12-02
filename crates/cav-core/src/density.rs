@@ -166,6 +166,14 @@ pub trait Field: Sync {
     /// polynomial, and returns `false` (with `out` unspecified) when there would be more than
     /// `most`.
     fn planes(&self, axis: usize, lo: f64, hi: f64, most: usize, out: &mut Vec<f64>) -> bool;
+    /// A range `(least, greatest)` that encloses the field over the box `lo..hi` (metres, the
+    /// body's frame), kg/m³: sound, not tight (an interval bound). `None` (the default) where the
+    /// field gives none; the check that the density stays above 0 is then of its quadrature nodes
+    /// and the cell's corners only, which cannot see a dip between them.
+    fn range(&self, lo: Vec3, hi: Vec3) -> Option<(f64, f64)> {
+        let _ = (lo, hi);
+        None
+    }
 }
 
 impl DensityField {
@@ -636,6 +644,151 @@ impl Field for DensityField {
             }
         }
     }
+
+    fn range(&self, lo: Vec3, hi: Vec3) -> Option<(f64, f64)> {
+        let (l, h) = (lo.to_array(), hi.to_array());
+        match self {
+            Self::Polynomial(terms) => {
+                let mut sum = (0.0, 0.0);
+                for ([a, b, c], k) in terms {
+                    let x = interval_power(l[0], h[0], *a);
+                    let y = interval_power(l[1], h[1], *b);
+                    let z = interval_power(l[2], h[2], *c);
+                    let (t0, t1) = interval_product(interval_product(x, y), z);
+                    let (u, v) = (k * t0, k * t1);
+                    sum = (sum.0 + u.min(v), sum.1 + u.max(v));
+                }
+                Some(sum)
+            }
+            Self::Noise { kind: NoiseKind::Perlin, amplitude, .. } => {
+                let m = PERLIN_RANGE * amplitude.abs();
+                Some((-m, m))
+            }
+            Self::Noise { kind: NoiseKind::Value, wavelength, amplitude, seed } => {
+                // The blend is a convex combination of the lattice points' values: the range of the
+                // values of every lattice point whose cell the box touches.
+                let (i0, i1) = (l.map(|c| lattice(c / wavelength)), h.map(|c| lattice(c / wavelength)));
+                let count = (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 2))?;
+                let m = amplitude.abs();
+                if count > MAX_RANGE_LATTICE {
+                    return Some((-m, m));
+                }
+                let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in i0[0]..=i1[0].saturating_add(1) {
+                    for j in i0[1]..=i1[1].saturating_add(1) {
+                        for k in i0[2]..=i1[2].saturating_add(1) {
+                            let v = lattice_value(i, j, k, *seed) * amplitude;
+                            least = least.min(v);
+                            greatest = greatest.max(v);
+                        }
+                    }
+                }
+                Some((least, greatest))
+            }
+            Self::Hash { cell, amplitude, seed } => {
+                let (i0, i1) = (l.map(|c| lattice(c / cell)), h.map(|c| lattice(c / cell)));
+                let count = (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 1))?;
+                let m = amplitude.abs();
+                if count > MAX_RANGE_LATTICE {
+                    return Some((-m, m));
+                }
+                let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in i0[0]..=i1[0] {
+                    for j in i0[1]..=i1[1] {
+                        for k in i0[2]..=i1[2] {
+                            let v = lattice_value(i, j, k, *seed) * amplitude;
+                            least = least.min(v);
+                            greatest = greatest.max(v);
+                        }
+                    }
+                }
+                Some((least, greatest))
+            }
+            Self::Piecewise { axis, breaks, values } => {
+                let a = usize::from(*axis);
+                let (first, last) = (breaks.partition_point(|b| *b <= l[a]), breaks.partition_point(|b| *b <= h[a]));
+                let slice = &values[first..=last.min(values.len() - 1)];
+                Some((slice.iter().copied().fold(f64::INFINITY, f64::min), slice.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+            }
+            Self::Sampled { origin, pitch, dims, values } => {
+                // Blended trilinearly inside its samples' box (a convex combination of the samples
+                // of the cells touched), 0 outside it.
+                let (o, inv) = (origin.to_array(), 1.0 / pitch);
+                let (mut first, mut end, mut outside) = ([0usize; 3], [0usize; 3], false);
+                for a in 0..3 {
+                    let top = f64::from(dims[a] - 1);
+                    let (q0, q1) = ((l[a] - o[a]) * inv, (h[a] - o[a]) * inv);
+                    if q1 < 0.0 || q0 > top {
+                        return Some((0.0, 0.0));
+                    }
+                    outside |= q0 < 0.0 || q1 > top;
+                    first[a] = q0.max(0.0).floor() as usize;
+                    end[a] = (q1.min(top).ceil() as usize).min(dims[a] as usize - 1);
+                }
+                let count: u64 = (0..3).map(|a| (end[a] - first[a] + 1) as u64).product();
+                if count > MAX_RANGE_LATTICE {
+                    return None;
+                }
+                let (nx, ny) = (dims[0] as usize, dims[1] as usize);
+                let (mut least, mut greatest) = if outside { (0.0, 0.0) } else { (f64::INFINITY, f64::NEG_INFINITY) };
+                for k in first[2]..=end[2] {
+                    for j in first[1]..=end[1] {
+                        for i in first[0]..=end[0] {
+                            let v = values[i + nx * (j + ny * k)];
+                            least = least.min(v);
+                            greatest = greatest.max(v);
+                        }
+                    }
+                }
+                Some((least, greatest))
+            }
+            Self::Sum(terms) => {
+                let mut sum = (0.0, 0.0);
+                for t in terms {
+                    let r = t.range(lo, hi)?;
+                    sum = (sum.0 + r.0, sum.1 + r.1);
+                }
+                Some(sum)
+            }
+            Self::Product(terms) => {
+                let mut product = (1.0, 1.0);
+                for t in terms {
+                    product = interval_product(product, t.range(lo, hi)?);
+                }
+                Some(product)
+            }
+        }
+    }
+}
+
+/// The most that improved noise reaches, over `|amplitude|`: the worst of any assignment of the
+/// twelve gradients to the lattice corners, as the supremum over the cell of the blend of each
+/// corner's largest dot product (`max_g g·(p − corner)`), 1.0363 on a grid of 101 points an axis
+/// (`docs/slices/S6/TASK-S6-07-fix-report.md`, M3), rounded up by 1.3 %: a bound, not the range
+/// the noise reaches for its own gradients.
+pub const PERLIN_RANGE: f64 = 1.05;
+
+/// The most lattice points [`Field::range`] looks at for a box before it gives the field's whole
+/// range (noise, hash) or none (a texture).
+const MAX_RANGE_LATTICE: u64 = 4096;
+
+/// `[lo, hi]^p`, an interval.
+fn interval_power(lo: f64, hi: f64, p: u8) -> (f64, f64) {
+    if p == 0 {
+        return (1.0, 1.0);
+    }
+    let (a, b) = (power(lo, p), power(hi, p));
+    if p % 2 == 0 {
+        if lo <= 0.0 && hi >= 0.0 { (0.0, a.max(b)) } else { (a.min(b), a.max(b)) }
+    } else {
+        (a, b)
+    }
+}
+
+/// The product of two intervals.
+fn interval_product(x: (f64, f64), y: (f64, f64)) -> (f64, f64) {
+    let q = [x.0 * y.0, x.0 * y.1, x.1 * y.0, x.1 * y.1];
+    (q.iter().copied().fold(f64::INFINITY, f64::min), q.iter().copied().fold(f64::NEG_INFINITY, f64::max))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -848,6 +1001,34 @@ impl Integrator<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The least that `base + field` can be shown to stay above over `b`, kg/m³: the interval
+    /// bound of [`Field::range`] over the box, bisected to [`RANGE_DEPTH`] levels where it is below
+    /// 0 (the dependency of an interval bound loses a little; halving wins it back). A bound, so it
+    /// may be below the density's true least, never above it. `None` where the field gives no range.
+    fn guaranteed_least(&self, b: &Aabb) -> Option<f64> {
+        fn walk(base: f64, field: &dyn Field, lo: Vec3, hi: Vec3, depth: u32) -> Option<f64> {
+            let (least, greatest) = field.range(lo, hi)?;
+            // The rounding of the interval's own arithmetic, widened for.
+            let least = base + least - 1e-12 * (least.abs() + greatest.abs());
+            if least >= 0.0 || depth == 0 {
+                return Some(least);
+            }
+            let mid = (lo + hi) * 0.5;
+            let mut worst = f64::INFINITY;
+            for octant in 0..8u8 {
+                let pick = |bit: u8, a: f64, m: f64, b: f64| if octant >> bit & 1 == 0 { (a, m) } else { (m, b) };
+                let (x, y, z) = (
+                    pick(0, lo.x, mid.x, hi.x),
+                    pick(1, lo.y, mid.y, hi.y),
+                    pick(2, lo.z, mid.z, hi.z),
+                );
+                worst = worst.min(walk(base, field, Vec3::new(x.0, y.0, z.0), Vec3::new(x.1, y.1, z.1), depth - 1)?);
+            }
+            Some(worst)
+        }
+        walk(self.base, self.field, b.lo, b.hi, RANGE_DEPTH)
     }
 
     /// The box `b`'s moments about its centre: exact where the field allows, else adaptive.
@@ -1142,6 +1323,7 @@ pub fn box_moments(base: f64, field: &dyn Field, b: &Aabb) -> Result<(Moments, f
     let mut it = Integrator { base, field, work: 0, least: f64::INFINITY };
     let integral = it.boxed(b)?;
     negative(it.least, "the box")?;
+    not_shown(it.guaranteed_least(b), "the box")?;
     Ok((moments_of(&integral.raw, b.centre(), "the box")?, integral.error))
 }
 
@@ -1159,7 +1341,36 @@ pub fn convex_moments(
     let mut it = Integrator { base, field, work: 0, least: f64::INFINITY };
     let integral = it.convex(parts, centre)?;
     negative(it.least, "the piece")?;
+    // The pieces lie within the box of their vertices (in the frame of `centre`).
+    let mut hull: Option<([f64; 3], [f64; 3])> = None;
+    for (_, part) in parts {
+        for v in &part.vertices {
+            let p = (*v + centre).to_array();
+            hull = Some(hull.map_or((p, p), |(lo, hi)| {
+                (std::array::from_fn(|a| lo[a].min(p[a])), std::array::from_fn(|a| hi[a].max(p[a])))
+            }));
+        }
+    }
+    if let Some((lo, hi)) = hull {
+        not_shown(it.guaranteed_least(&Aabb::new(Vec3::from_array(lo), Vec3::from_array(hi))), "the piece")?;
+    }
     Ok((moments_of(&integral.raw, centre, "the piece")?, integral.error))
+}
+
+/// How many times [`Integrator::guaranteed_least`] halves a box where its interval bound is below 0.
+const RANGE_DEPTH: u32 = 3;
+
+/// Refuses a density that cannot be shown to stay above 0 over `b` (`guaranteed`, kg/m³, from
+/// [`Integrator::guaranteed_least`]; `None`: the field gives no range, and the nodes' check
+/// stands): matter is never negative, which the read's bounds take.
+fn not_shown(guaranteed: Option<f64>, what: &str) -> Result<(), DensityError> {
+    match guaranteed {
+        Some(least) if least < 0.0 => Err(DensityError(format!(
+            "{what}: the density field cannot be shown to keep the density above 0 (it may reach {least} kg/m³ \
+             there): matter cannot weigh less than nothing; make the field gentler or the base density larger"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a density below 0 met at a quadrature node of `what` (`least`, kg/m³): the read's bounds
@@ -1167,7 +1378,7 @@ pub fn convex_moments(
 fn negative(least: f64, what: &str) -> Result<(), DensityError> {
     if least < 0.0 {
         return Err(DensityError(format!(
-            "{what}: the density field drives the density to {least} kg/m³, below 0: matter cannot weigh less              than nothing"
+            "{what}: the density field drives the density to {least} kg/m³, below 0: matter cannot weigh less than nothing"
         )));
     }
     Ok(())
@@ -1237,6 +1448,7 @@ pub fn grade(
         };
         let what = format!("the cell at {corner:?} (level {}, key {})", leaf.level, leaf.key);
         negative(it.least, &what)?;
+        not_shown(it.guaranteed_least(&block), &what)?;
         let m = moments_of(&integral.raw, block.centre(), &what)?;
         if integral.error > 0.0 {
             ledger.estimated += 1;

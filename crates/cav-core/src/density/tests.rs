@@ -3,7 +3,7 @@
 use super::*;
 use crate::forward::{Instrument, Quadrature, Reader, Source};
 use crate::polyhedral::Faceted;
-use crate::voxel::cut::{Weight, piece_parts, voxelise_cut};
+use crate::voxel::cut::{Convex, Weight, piece_parts, voxelise_cut};
 use crate::voxel::kernel::TreeBody;
 use crate::voxel::shape::{Cuboid, Polyhedron, Shape};
 use crate::voxel::{Grid, Leaf, VoxTree, raster, voxelise};
@@ -480,6 +480,7 @@ fn quadrature_bounds_hold() {
     eprintln!("D7 observed/bound: {ratios:?}");
     assert!(ratios.iter().all(|r| *r <= 1.0), "{ratios:?}");
     assert!(ratios[4..].iter().all(|r| *r >= 0.5), "{ratios:?}");
+    assert!(ratios[2..4].iter().all(|r| *r >= 0.5), "h/λ = 1, n = 3 and 4: {ratios:?}");
     assert!(ratios[..2].iter().all(|r| (0.4..0.5).contains(r)), "the recorded miss moved: {ratios:?}");
     assert!(control.iter().any(|r| !(0.5..=1.0).contains(r)), "{control:?}");
 
@@ -1074,4 +1075,89 @@ fn a_curved_solid_s_cut_cells_are_refused_without_pieces() {
     assert!(!tree.cuts.is_empty());
     let parts = piece_parts(&ball, &tree).unwrap();
     assert!(grade(&tree, 2000.0, &field, Some(&parts)).is_ok());
+}
+
+#[test]
+fn a_dip_between_the_nodes_is_refused_by_the_interval_bound() {
+    // M3 (the review): the negative-density check looked at the quadrature nodes and the cell's
+    // corners, which cannot see a dip between them. A cell of side 1 m under `1000 + (40x² − 1001 +
+    // 1e-9 x³)`: its least is −1 at x = 0 (the cubic term makes the rule 4 points an axis, none at
+    // the centre), and every node and corner is above 0. The interval bound refuses it, naming the
+    // cell. Controls: the same cell with −999 (positive everywhere) is graded; a cut cell's piece
+    // (convex_moments) with the same dip is refused; a noise whose bound exceeds the base
+    // (amplitude 2000 over 2000: the bound is 1.05 × that) is refused, 1500 is not.
+    let cell = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.5, 0.5, 0.5) };
+    let grid = Grid::around(cell.bounds(), 1.0, 1).unwrap();
+    let tree = voxelise(&cell, &grid, 1.0, 0).unwrap();
+    assert_eq!(tree.leaves.len(), 1);
+    let dip = |c: f64| DensityField::Polynomial(vec![([2, 0, 0], 40.0), ([0, 0, 0], c), ([3, 0, 0], 1e-9)]);
+    let nodes: Vec<f64> = rule(4).iter().map(|(x, _)| 0.5 * x).collect();
+    let least_at_nodes = nodes.iter().map(|x| 1000.0 + dip(-1001.0).at(Vec3::new(*x, 0.0, 0.0))).fold(f64::INFINITY, f64::min);
+    assert!(least_at_nodes > 0.0, "the nodes miss the dip: {least_at_nodes}");
+    let why = grade(&tree, 1000.0, &dip(-1001.0), None).unwrap_err().0;
+    assert!(why.contains("cannot be shown to keep the density above 0") && why.contains("the cell at"), "{why}");
+    assert!(grade(&tree, 1000.0, &dip(-999.0), None).is_ok(), "control: positive everywhere");
+    // A piece: the same cell as one convex part.
+    let part = [(1.0, Convex::from_box(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)))];
+    assert!(convex_moments(1000.0, &dip(-1001.0), &part, Vec3::ZERO).is_err());
+    assert!(convex_moments(1000.0, &dip(-999.0), &part, Vec3::ZERO).is_ok());
+    // Noise: bounded by 1.05 amplitude, whatever its gradients are.
+    let noise = |amplitude| DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude, seed: 3 };
+    assert!(grade(&tree, 2000.0, &noise(1500.0), None).is_ok());
+    assert!(grade(&tree, 2000.0, &noise(2000.0), None).is_err());
+}
+
+#[test]
+fn the_range_of_each_field_encloses_it() {
+    // `Field::range` is sound: over many boxes, the field's value at 200 points of each is inside
+    // its range, for every kind.
+    let texture = DensityField::Sampled {
+        origin: Vec3::new(-0.3, -0.2, -0.4),
+        pitch: 0.2,
+        dims: [4, 4, 4],
+        values: (0..64).map(|k| 100.0 * f64::from((k * 37) % 11) - 400.0).collect(),
+    };
+    let fields = [
+        DensityField::Polynomial(vec![([2, 1, 0], 300.0), ([0, 0, 3], -200.0), ([1, 1, 1], 90.0), ([0, 0, 0], 50.0)]),
+        DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.17, amplitude: 300.0, seed: 3 },
+        DensityField::Noise { kind: NoiseKind::Value, wavelength: 0.23, amplitude: 300.0, seed: 4 },
+        DensityField::Hash { cell: 0.11, amplitude: 250.0, seed: 5 },
+        DensityField::Piecewise { axis: 1, breaks: vec![-0.1, 0.2], values: vec![5.0, -70.0, 120.0] },
+        texture.clone(),
+        DensityField::Sum(vec![texture.clone(), DensityField::Hash { cell: 0.3, amplitude: 30.0, seed: 1 }]),
+        DensityField::Product(vec![
+            DensityField::Polynomial(vec![([1, 0, 0], 2.0), ([0, 0, 0], 1.0)]),
+            DensityField::Piecewise { axis: 0, breaks: vec![0.0], values: vec![-3.0, 4.0] },
+        ]),
+    ];
+    let boxes = [
+        (Vec3::new(-0.35, -0.2, -0.1), Vec3::new(-0.2, -0.05, 0.05)),
+        (Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)),
+        (Vec3::new(0.3, 0.1, 0.2), Vec3::new(0.31, 0.12, 0.23)),
+        (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(-1.0, -1.0, -1.0)),
+    ];
+    let mut tight = 0usize;
+    for field in &fields {
+        for (lo, hi) in boxes {
+            let (least, greatest) = field.range(lo, hi).expect("a range");
+            let width = greatest - least;
+            let mut escaped = false;
+            for k in 0..200 {
+                let f = |n: usize| ((n * 7919 + 13) % 997) as f64 / 997.0;
+                let p = Vec3::new(
+                    lo.x + (hi.x - lo.x) * f(3 * k),
+                    lo.y + (hi.y - lo.y) * f(3 * k + 1),
+                    lo.z + (hi.z - lo.z) * f(3 * k + 2),
+                );
+                let v = field.at(p);
+                assert!(v >= least - 1e-9 * width.max(1.0) && v <= greatest + 1e-9 * width.max(1.0), "{field:?} {v} not in {least}..{greatest}");
+                escaped |= v < least + 0.1 * width || v > greatest - 0.1 * width;
+            }
+            tight += usize::from(escaped);
+        }
+    }
+    // Control: a range narrowed by a tenth at each end is violated, so the ranges carry
+    // information: in at least a quarter of the cases (the polynomial's and the noise's bounds are
+    // loose by nature; measured 14 of 32).
+    assert!(tight >= fields.len() * boxes.len() / 4, "{tight}");
 }

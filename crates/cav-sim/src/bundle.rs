@@ -588,7 +588,7 @@ fn manifest_of(
                         beside it; audit, the expansion's audit (radians, not a bound); settled, whether the walk \
                         reached the tolerance. The tower's estimate (error_estimate.npy) includes ledger and audit",
         "density": density_ledgers(spec),
-        "density_means": "one entry for each body, in order: null for a body whose material has no density field; else                           how its voxels' moments were integrated (TASK-S6-07): worst, the worst cell's estimated error                           over its mass (0 when every cell is exact); at, that cell's Morton key and level; estimated, the                           cells read by the adaptive rule; capped, those that hit its bisection cap; cells, every graded                           cell; or error, why it was not graded",
+ "density_means": "one entry for each body, in order: null for a body whose material has no density field; else how its voxels' moments were integrated (TASK-S6-07): worst, the worst cell's estimated error over its mass (0 when every cell is exact); at, that cell's Morton key and level; estimated, the cells read by the adaptive rule; capped, those that hit its bisection cap; cells, every graded cell; or error, why it was not graded",
         "warnings": signal.warnings.iter().map(|warning| warning.text.clone()).collect::<Vec<_>>(),
         "comparison": comparison,
         "numerics": numerics(spec, build),
