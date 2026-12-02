@@ -165,7 +165,9 @@
 # main after TASK-S7-08, measured on the owner's PC: quick 1025 + 11 = 1036.
 # TASK-S24-06 (compressed chunks): 13 new quick tests (cav-core, cav-engine, cav-memtest); merged with
 # main after TASK-S24-04, measured on the owner's PC: quick 1036 + 13 = 1049.
-quick 1049
+# TASK-S11-02 (cav-data fields and roles): 13 new quick tests (cav-data, cav); merged with main
+# after TASK-S24-06, measured on the owner's PC: quick 1049 + 13 = 1062.
+quick 1062
 gpu 78
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
