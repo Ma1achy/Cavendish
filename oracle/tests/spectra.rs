@@ -15,7 +15,9 @@ use oracle::fixture;
 /// amplitude `amp` at `f` hertz, at the shot times of a fixture directory.
 fn engine_series(instrument: Instrument, dir: &str, amp: f64, f: f64) -> Vec<f64> {
     let reader = Reader::new(instrument);
-    let source = Mass::point(1.0, move |t: cav_core::time::Time| Vec3::new(3.0, 0.0, 1.0 + amp * (TAU * f * t.seconds()).cos()));
+    let source = Mass::point(1.0, move |t: cav_core::time::Time| {
+        Vec3::new(3.0, 0.0, 1.0 + amp * (TAU * f * t.seconds()).cos())
+    });
     fixture(&format!("scripts/{dir}/t.npy"))
         .iter()
         .map(|&t| {

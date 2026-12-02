@@ -29,7 +29,71 @@ const PATIENCE: Duration = Duration::from_secs(600);
 /// (the Lomb–Scargle or FFT periodogram), and a box in the world volume (its chunks, read through
 /// the cube kernel; S4).
 fn scenes() -> Vec<SceneSpec> {
-    vec![dev::point(), dev::sphere(), dev::comb(), dev::world_box()]
+    vec![dev::point(), dev::sphere(), dev::comb(), dev::world_box(), periodic_laws()]
+}
+
+/// Row C4's scene: one tower and a body on each periodic law of S29 (`Linear`, `Circular`,
+/// `Modes`, a `Pendulum` and a `Sphere` motion, and a turned voxel cube on `Spin`), all at
+/// frequencies whose phases the portable sine places, so every label of it is held to the bit.
+fn periodic_laws() -> SceneSpec {
+    use cav_sim::{BodySpec, ModeSpec, Motion, Orientation, ShapeKind, ShapeSpec};
+    let mut scene = dev::void();
+    scene.name = "periodic-laws".into();
+    scene.array.towers = vec![cav_sim::TowerSpec::at("tower 1", [0.0, 0.0, 0.0])];
+    scene.duration = 12.0;
+    let at = [2.0, 0.0, 1.0];
+    let moving = |label: &str, motion| BodySpec::moving(label, 1.0, motion);
+    scene.bodies = vec![
+        moving(
+            "linear",
+            Motion::Linear { centre: at, amplitude: [0.2, 0.1, 0.3], frequency: 0.25, phase: 90.0 },
+        ),
+        moving(
+            "circular",
+            Motion::Circular {
+                centre: at,
+                u: [0.3, 0.0, 0.0],
+                v: [0.0, 0.0, 0.3],
+                frequency: 0.3,
+                phase: 30.0,
+            },
+        ),
+        moving(
+            "modes",
+            Motion::Modes {
+                centre: at,
+                amplitude: [0.2, 0.1, 0.3],
+                modes: vec![
+                    ModeSpec { frequency: 0.25, scale: 1.0, phase: 0.0 },
+                    ModeSpec { frequency: 0.7, scale: 0.5, phase: 45.0 },
+                ],
+            },
+        ),
+        moving(
+            "pendulum",
+            Motion::Pendulum { pivot: [-2.0, 0.0, 3.0], length: 2.0, major: 0.4, minor: 0.2, azimuth: 20.0 },
+        ),
+        moving(
+            "sphere",
+            Motion::Sphere {
+                centre: [0.0, 2.0, 1.0],
+                radius: 0.5,
+                tilt: 30.0,
+                tilt_frequency: 0.2,
+                spin_frequency: 0.1,
+            },
+        ),
+    ];
+    let mut cube = BodySpec::shaped(
+        "spinning",
+        5.0,
+        ShapeSpec::new(ShapeKind::Cuboid { size: [0.4, 0.2, 0.1] }, 0.05, 1),
+        Motion::Static { position: [0.0, -2.0, 1.0] },
+    );
+    cube.orientation =
+        Some(Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.15, phase: 10.0, pivot: [0.0; 3] });
+    scene.bodies.push(cube);
+    scene
 }
 
 /// Every number the engine gives a client for each scene, labelled `scene/what`.
@@ -230,6 +294,42 @@ fn the_comparison_finds_a_changed_bit() {
     // A shorter list is a fault.
     let shorter = vec![ours[0].clone()];
     assert!(!compare(&ours, &as_text(&shorter)).holds());
+}
+
+/// Row C8's control, as the row words it: **an oscillator put back through `f64::cos` is a different
+/// arithmetic from the portable one, so the bit-for-bit comparison would catch it.** The same
+/// `Linear` law is read once through the engine (`Motion::position`: `turns` and the portable
+/// sine) and once with its phase placed by the platform's `cos` (`TAU · f · t`, the form before
+/// TASK-S6-12), tower and quadrature the same: some shot's phase differs in its bits, so under the
+/// wasm run's last-bit-exact comparison an oscillator left on `f64::cos` is found and its labels
+/// would have to go back on `THROUGH_LIBM`.
+#[test]
+fn an_oscillator_through_the_platform_cos_is_a_different_number() {
+    use cav_core::Vec3;
+    use cav_core::forward::{Instrument, Mass, Reader};
+    use cav_core::time::Time;
+    let motion = cav_sim::Motion::Linear {
+        centre: [2.0, 0.0, 1.0],
+        amplitude: [0.2, 0.1, 0.3],
+        frequency: 0.3,
+        phase: 25.0,
+    };
+    let reader = Reader::new(Instrument::aion10());
+    let portable = Mass::point(1.0, |t: Time| Vec3::from_array(motion.position(t, 9.81)));
+    let libm = Mass::point(1.0, |t: Time| {
+        let c = (std::f64::consts::TAU * 0.3 * t.seconds() + 25.0_f64.to_radians()).cos();
+        Vec3::new(2.0, 0.0, 1.0) + Vec3::new(0.2, 0.1, 0.3) * c
+    });
+    let differing = (0..200)
+        .filter(|k| {
+            let t = 1.46 + 0.37 * f64::from(*k);
+            reader.phase(Vec3::ZERO, &portable, t).to_bits() != reader.phase(Vec3::ZERO, &libm, t).to_bits()
+        })
+        .count();
+    assert!(
+        differing > 10,
+        "{differing} of 200 shots differ in their bits: the comparison can tell the two apart"
+    );
 }
 
 /// Natively: writes the numbers for the wasm run. Ignored outside `cargo xtask web`.

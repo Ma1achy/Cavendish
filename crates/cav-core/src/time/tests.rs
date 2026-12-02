@@ -1,13 +1,13 @@
 //! Rows C2 and C3 of `docs/slices/S29.md` §3, and the time's own edge cases.
 //!
 //! Criteria, written before measuring:
-//! - **C2** over 10⁵ random times to ±2⁴⁰ spans whose offsets are multiples of 2⁻⁶⁰ s (so the test's
+//! - **C2** over 10⁶ random times to ±2⁴⁰ spans whose offsets are multiples of 2⁻⁶⁰ s (so the test's
 //!   `i128` count of 2⁻⁶⁰ s holds them exactly): every `Time`-valued result (`+ f64`, `plus`,
 //!   `minus`, `midpoint`) is within 2⁻³³ s of the exact value; every `f64`-valued one (`since`,
 //!   `seconds`, `rem`) is within one ulp of it (`rem`: of the period); `cmp` is the exact order,
 //!   including equal instants written two ways; offsets stay under a span. Control: one `f64` of
 //!   seconds misses by ≥ 1e-8 s at 1e9 s.
-//! - **C3** over 10⁵ `(f, t)` with `f` log-uniform in 1e-9 to 1e3 Hz and `t` to 1e12 s:
+//! - **C3** over 10⁶ `(f, t)` with `f` log-uniform in 1e-9 to 1e3 Hz and `t` to 1e12 s:
 //!   [`turns`] is within 2⁻⁵⁰ turns of the fraction formed in 256-bit integers. Control:
 //!   `(f * t).fract()` with `t` as one `f64` misses by ≥ 1e-8 turns somewhere over 10⁴ instants
 //!   near 1e9 s at 1 Hz.
@@ -67,7 +67,7 @@ fn a_time_is_exact_to_its_bound() {
     let mut rng = Rng(1);
     let bound = pow2(-33);
     let mut worst = 0.0f64;
-    for _ in 0..100_000 {
+    for _ in 0..1_000_000 {
         let (a, ea) = random_time(&mut rng, 1 << 40);
         let (b, eb) = random_time(&mut rng, 1 << 40);
         // Normalised forms.
@@ -237,7 +237,7 @@ fn turns_are_the_exact_fraction() {
     let mut rng = Rng(5);
     let bound = pow2(-50);
     let mut worst = 0.0f64;
-    for _ in 0..100_000 {
+    for _ in 0..1_000_000 {
         let f = log_uniform(&mut rng, 1.0e-9, 1.0e3);
         // t to 1e12 s: about 9.5e5 spans.
         let (t, units) = random_time(&mut rng, 1_000_000);
@@ -382,7 +382,7 @@ fn a_sum_keeps_its_phase() {
             (u as i128, u / pow2(GRID))
         };
         let ((u1, d1), (u2, d2)) = (length(), length());
-        let sum = (t + d1) + d2;
+        let sum = t.add_exact(d1).add_exact(d2);
         let (m, e) = decompose(f);
         // decompose strips trailing zeros: m is odd, f = m 2ᵉ.
         let k = (GRID - e) as u32;
@@ -397,4 +397,51 @@ fn a_sum_keeps_its_phase() {
     }
     assert!(worst <= pow2(-50), "worst {worst:e} turns");
     assert!(dropped >= 1.0e-12, "control: dropping `low` must miss, missed by {dropped:e}");
+}
+
+/// Criteria, written first (the review of TASK-S6-12, item 3): `low` cannot grow in a time that is
+/// kept. (1) Every time the public operators make has `low() == 0`: after 2·10⁶ playhead steps of
+/// 1/60 s from 9·10⁵ s (`+`), and from `plus`, `minus`, `midpoint`, `from_periods`, `new`. (2) Equal
+/// times have equal phases: `from_seconds(1000.0) + 0.1` and `from_seconds(1000.1)` are equal and
+/// `turns` agrees to the bit at 1 kHz. (3) One `add_exact` leaves `|low| ≤ 2⁻³³ s` (half an ulp of a sum under 2²¹ s) over 10⁵
+/// random sums. Control: 2·10⁶ chained `add_exact` steps do pile `low` up past 1e-6 s (the
+/// accumulation the review found when the playhead used it), so the test would fail on that.
+#[test]
+fn low_cannot_grow_in_a_kept_time() {
+    let step = 1.0 / 60.0;
+    let mut playhead = Time::from_seconds(9.0e5);
+    let mut exact = Time::from_seconds(9.0e5);
+    for k in 0..2_000_000u32 {
+        playhead += step;
+        exact = exact.add_exact(step);
+        if k % 250_000 == 0 {
+            assert_eq!(playhead.low(), 0.0);
+        }
+    }
+    assert_eq!(playhead.low(), 0.0, "the playhead's low after 2e6 frames");
+    assert!(exact.low().abs() > 1.0e-6, "control: chained add_exact piles up low: {:e}", exact.low());
+    let mut rng = Rng(9);
+    for _ in 0..1_000 {
+        let (a, _) = random_time(&mut rng, 1 << 30);
+        let (b, _) = random_time(&mut rng, 1 << 30);
+        for t in
+            [a.plus(b), a.minus(b), a.midpoint(b), Time::from_periods(1_000_003, 1.46), Time::new(2, 3.5)]
+        {
+            assert_eq!(t.low(), 0.0);
+        }
+    }
+    let (a, b) = (Time::from_seconds(1000.0) + 0.1, Time::from_seconds(1000.1));
+    assert_eq!(a, b);
+    assert_eq!(turns(1000.0, a).to_bits(), turns(1000.0, b).to_bits(), "equal times, equal phases");
+    for _ in 0..100_000 {
+        let (t, _) = random_time(&mut rng, 1 << 20);
+        let dt = (rng.unit() - 0.5) * 4000.0;
+        let sum = t.add_exact(dt);
+        assert!(sum.low().abs() <= pow2(-33), "{:e}", sum.low());
+    }
+    // A time written under a span is one (a bare number in a file).
+    let t = Time::from_seconds(1.0e6) + (-1.5e6);
+    assert_eq!((t.span(), t.seconds()), (0, -5.0e5));
+    let t = Time::from_seconds(-1.0e6) + 1.5e6;
+    assert_eq!((t.span(), t.seconds()), (0, 5.0e5));
 }

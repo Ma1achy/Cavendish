@@ -47,11 +47,14 @@ pub struct Time {
     span: i64,
     /// Seconds within the span's frame, `|offset| < SPAN` (or NaN, for a time that is not one).
     offset: f64,
-    /// What the offset's roundings left out: `span · SPAN + offset + low` is the exact value an
-    /// addition formed, `|low| ≤ ulp(offset)`. Only [`turns`] and [`Time::rem`] read it: order,
-    /// equality, [`Time::since`] and [`Time::seconds`] do not, so that every operation on times
-    /// under a span stays today's `f64` operation, bit for bit. It lets a flight's node time
-    /// `launch + τ` carry its phase without the 2⁻³³ s a late offset's rounding would cost.
+    /// What an offset's roundings left out: `span · SPAN + offset + low` is the exact value. It is
+    /// **zero for every time the public operators make** (`+`, `-`, `plus`, `minus`, `midpoint`,
+    /// `from_periods`, `new`, `from_seconds`, the serde form), so equal times have equal phases and
+    /// the playhead cannot accumulate it. Only [`Time::add_exact`] sets it, once per call (so
+    /// `|low| ≤ 2⁻³³ s` for each call (half an ulp of a sum under 2²¹ s): a flight node's time, `launch + τ` with
+    /// `launch = readout − 2T`, carries at most two). [`turns`], [`Time::rem`] and
+    /// [`Time::since_exact`] read it; order, equality, [`Time::since`] and [`Time::seconds`] do not,
+    /// so that every operation on times under a span stays today's `f64` operation, bit for bit.
     low: f64,
 }
 
@@ -136,8 +139,11 @@ impl Time {
     /// infinities; an offset that is NaN stays NaN.
     #[must_use]
     pub fn new(span: i64, offset: f64) -> Self {
-        if offset.is_nan() || offset.abs() < SPAN {
+        if offset.is_nan() || (offset.abs() < SPAN && span.unsigned_abs() != 1) {
             return Self { span, offset, low: 0.0 };
+        }
+        if offset.abs() < SPAN {
+            return Self::saturating(i128::from(span), offset).without_low();
         }
         if offset.is_infinite() {
             return if offset > 0.0 { Self::MAX } else { Self::MIN };
@@ -150,14 +156,37 @@ impl Time {
     }
 
     /// The same time with `low` as what its offset's roundings left out.
-    const fn with_low(mut self, low: f64) -> Self {
-        self.low = low;
+    fn with_low(mut self, low: f64) -> Self {
+        self.low += low;
         self
+    }
+
+    /// The same time with no `low`: what every public operator returns.
+    const fn without_low(mut self) -> Self {
+        self.low = 0.0;
+        self
+    }
+
+    /// What the offset's roundings left out, seconds: zero for every time the public operators
+    /// make; see the field's documentation. `|low| ≤ 2⁻³³ s` per [`Time::add_exact`].
+    #[must_use]
+    pub const fn low(self) -> f64 {
+        self.low
     }
 
     /// A normalised time from a wide span count.
     fn saturating(span: i128, offset: f64) -> Self {
         match i64::try_from(span) {
+            // One span and an offset of the other sign is a time under a span: written as one, so
+            // that it is a bare number in a file (`Time::from_seconds(1e6) + -1.5e6`).
+            Ok(1) if offset < 0.0 => {
+                let (s, e) = two_sum(offset, SPAN);
+                Self { span: 0, offset: s, low: e }
+            }
+            Ok(-1) if offset > 0.0 => {
+                let (s, e) = two_sum(offset, -SPAN);
+                Self { span: 0, offset: s, low: e }
+            }
             Ok(span) if span != i64::MIN && span != i64::MAX => Self { span, offset, low: 0.0 },
             _ if span > 0 => Self::MAX,
             _ => Self::MIN,
@@ -246,8 +275,8 @@ impl Time {
     /// `self + other`, both as lengths: one rounding of the offsets' sum.
     #[must_use]
     pub fn plus(self, other: Self) -> Self {
-        let (offset, rounded) = two_sum(self.offset, other.offset);
-        Self::saturating_sum(self.span, other.span, offset).with_low(self.low + other.low + rounded)
+        let (offset, _rounded) = two_sum(self.offset, other.offset);
+        Self::saturating_sum(self.span, other.span, offset).without_low()
     }
 
     /// `self − other` as a time: one rounding of the offsets' difference. (`self − other` with
@@ -294,9 +323,7 @@ impl Time {
                 let span = p >> shift;
                 let rest = p - (span << shift);
                 let offset = rest as f64;
-                // What the one rounding of the offset left out, so that a phase keeps it.
-                let low = scale2((rest - offset as i128) as f64, e);
-                Self::saturating(span, scale2(offset, e)).with_low(low)
+                Self::saturating(span, scale2(offset, e)).without_low()
             }
         };
         if negative { -magnitude } else { magnitude }
@@ -345,10 +372,13 @@ impl Time {
         let sum = i128::from(self.span) + i128::from(other.span);
         let (half, odd) = (sum.div_euclid(2), sum.rem_euclid(2));
         // (a + b)/2 = half·SPAN + odd·SPAN/2 + (oa + ob)/2.
+        // Twice the offset, formed once: (oa + ob + odd·SPAN) rounded to at most 2⁻³² s, then halved
+        // exactly, so the whole is within 2⁻³³ s.
         let (sum, e1) = two_sum(self.offset, other.offset);
-        let (offset, e2) = two_sum(sum * 0.5, if odd == 1 { SPAN * 0.5 } else { 0.0 });
+        let (twice, e2) = two_sum(sum, if odd == 1 { SPAN } else { 0.0 });
+        let offset = 0.5 * (twice + (e1 + e2));
         let k = (offset / SPAN).trunc();
-        Self::saturating(half + k as i128, offset - k * SPAN).with_low(0.5 * (self.low + other.low + e1) + e2)
+        Self::saturating(half + k as i128, offset - k * SPAN).without_low()
     }
 
     /// The remainder of `self` after whole `period`s, in `[0, period)` seconds, from the exact
@@ -520,8 +550,19 @@ impl Add<f64> for Time {
     type Output = Self;
     /// The time `seconds` later: the whole spans of `seconds` are added to the count exactly, and
     /// the rest to the offset, rounded once (at most 2⁻³³ s). For span 0 and a result under a
-    /// span it is `f64` addition, bit for bit.
+    /// span it is `f64` addition, bit for bit. The result has no `low` ([`Time::add_exact`] keeps it).
     fn add(self, seconds: f64) -> Self {
+        self.add_exact(seconds).without_low()
+    }
+}
+
+impl Time {
+    /// [`Self::add`] that keeps the rounding of the offset's sum in `low` (at most ½ ulp), so that
+    /// a phase taken from the result is that of the exact sum: for a flight's node time
+    /// (`readout − 2T`, then `+ τ`) and nothing that is stored, sent or compared. Each call adds
+    /// its own rounding to `low`; chaining many is not what it is for (`docs` of the field).
+    #[must_use]
+    pub fn add_exact(self, seconds: f64) -> Self {
         if !seconds.is_finite() {
             return if seconds.is_nan() {
                 Self { span: self.span, offset: f64::NAN, low: 0.0 }

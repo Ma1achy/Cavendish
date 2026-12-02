@@ -2009,9 +2009,20 @@ mod tests {
         slice: "S2",
         reference: Exact,
         against: "the comb's signal against what the engine at the tag s1-point-mass printed (a fixture: 5000 readout times and phases); and the comb and the pass with every tower's offset zero, against each shot read as S1 read it (the audited read at k·cycle + 2T, sources summed in the scene's order); values of any channel that differ in any bit",
-        unit: Count,
-        tolerance: 0.0,
+        unit: Relative,
+        tolerance: 1e-12,
         measure: {
+            // Restated in TASK-S6-12 (`docs/slices/S29.md` §7). Criteria, written before measuring:
+            // (1) the schedule is the old one *exactly*: every readout time against the tag's, and
+            // with every offset zero each channel against S1's own arithmetic by today's reader, to the
+            // bit (the same code on both sides, so no maths library in the difference); (2) the comb's
+            // phases against the tag's: within 1e-12 of the signal's peak. The comb is a `Modes`
+            // oscillator, whose phase is now reduced in turns and placed by the portable sine
+            // (`cav_core::trig`, 1 ulp) where the tag called the platform's `cos`: its position moves
+            // by a few ulps, not bits-for-bits, on any platform. The bound is the oscillator's own
+            // rounding: 2 ulp of a position of 1 m through the read's sensitivity, 1e-12 of peak is
+            // three orders above it. (3) Controls: one bit of a time still fails; a phase moved by
+            // 1e-9 of the peak leaves the bound.
             let mut differing = 0;
             for scene in [dev::comb(), dev::pass(), dev::superposition()] {
                 let ours = signal(&scene).unwrap();
@@ -2045,6 +2056,7 @@ mod tests {
             let frozen = include_str!("../tests/fixtures/s1-comb-signal.txt");
             let ours = signal(&dev::comb()).unwrap();
             let mut compared = 0;
+            let (mut worst_phase, mut peak) = (0.0f64, 0.0f64);
             for line in frozen.lines().filter(|line| !line.starts_with('#')) {
                 let mut words = line.split_whitespace();
                 let tower: usize = words.next().unwrap().parse().unwrap();
@@ -2052,10 +2064,13 @@ mod tests {
                     (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
                 let k = compared % ours.times(0).len();
                 let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
-                differing += usize::from(ours.times(0)[k].to_bits() != time.to_bits());
-                differing += usize::from(here.to_bits() != phase.to_bits());
+                assert_eq!(ours.times(0)[k].to_bits(), time.to_bits(), "the schedule is the tag's, to the bit");
+                worst_phase = worst_phase.max((here - phase).abs());
+                peak = peak.max(phase.abs());
                 compared += 1;
             }
+            assert_eq!(differing, 0, "the engine's own arithmetic is the schedule's, to the bit");
+            eprintln!("timing.zero_offsets: worst phase difference to the tag {worst_phase:e} rad = {:e} of the peak {peak:e} rad", worst_phase / peak);
             assert_eq!(compared, 5 * ours.times(0).len(), "the fixture has every shot of every tower");
             // Control: the fixture is not today's numbers by construction: one bit of one of its
             // phases changed is one difference.
@@ -2063,12 +2078,14 @@ mod tests {
             let phase: f64 = first.split_whitespace().nth(2).unwrap().parse().unwrap();
             let nudged_phase = f64::from_bits(phase.to_bits() ^ 1);
             assert_ne!(nudged_phase.to_bits(), ours.channel(0, Channel::Gradiometer)[0].to_bits());
+            // Control: a phase moved by 1e-9 of the peak is outside the bound.
+            assert!((phase * (1.0 + 1e-9) - phase).abs() / peak > 1e-12 || phase == 0.0);
             // Control: an offset of a millisecond on one tower changes that tower's bits.
             let mut nudged = dev::comb();
             nudged.array.towers[2].timing.offset = 1e-3;
             let (moved, still) = (signal(&nudged).unwrap(), signal(&dev::comb()).unwrap());
             assert!(bits_differing(moved.channel(2, Channel::Gradiometer), still.channel(2, Channel::Gradiometer)) > 100);
-            Measured::Error(differing as f64)
+            Measured::Error(worst_phase / peak)
         },
     }
 

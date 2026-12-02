@@ -22,7 +22,7 @@
 //! `f64` 0.3 Hz times the instant, formed in the test's own 128-bit integers (not by `turns`):
 //! within 1e-12 rad at N up to 10¹⁰. Control: the `f64`-seconds form misses it at N = 10⁸.
 
-use cav_core::forward::{Instrument, Mass, Reader};
+use cav_core::forward::{Instrument, Mass, Reader, Source};
 use cav_core::time::Time;
 use cav_core::voxel::kernel::TreeBody;
 use cav_core::voxel::tree::{Leaf, VoxTree};
@@ -231,15 +231,32 @@ fn a_frequency_that_is_not_dyadic_is_the_exact_phase() {
         let whole = n / 3 * 10;
         let t = Time::from_seconds(8.0) + whole as f64;
         let phase0 = exact_turns(f, whole + 8);
-        // The reference: the phase at a node is the exact phase of the readout plus f times the
-        // node's offset from it, in plain `f64` (the offset is under a flight).
-        let reference = |s: Time| {
-            let dt = s.since_exact(t);
-            let turns = phase0 + f * dt;
-            Vec3::from_array(centre) + Vec3::from_array(amplitude) * (std::f64::consts::TAU * turns).cos()
+        // The reference, independent of `Time`'s arithmetic: the flight's nodes from `reader.visit`,
+        // each at the exact phase of the readout plus f times its `τ − 2T` (a number under a
+        // flight, in plain `f64`), summed as the reader does.
+        let instrument = *reader.instrument();
+        let flight = instrument.flight_time();
+        let truth = {
+            let mut sum = [0.0f64; 2];
+            reader.visit(0, &[], &mut |node| {
+                let turns = phase0 + f * (node.tau - flight);
+                let at = Vec3::from_array(centre)
+                    + Vec3::from_array(amplitude) * (std::f64::consts::TAU * turns).cos();
+                let d = Mass::point(1.0, move |_: Time| at).difference(
+                    Vec3::ZERO,
+                    [0.0, instrument.ifo_separation],
+                    node.lower,
+                    node.upper,
+                    Time::ZERO,
+                );
+                sum[0] += node.weight * d[0];
+                sum[1] += node.weight * d[1];
+            });
+            let scale = instrument.phase_scale();
+            cav_core::forward::Reading { lower: scale * sum[0], upper: scale * sum[1] }
+                .gradiometer(instrument.sign)
         };
         let ours = reading(&reader, place, t);
-        let truth = reading(&reader, reference, t);
         worst = worst.max((ours - truth).abs());
         if n == 3_000_000_000 {
             // Control: the f64-seconds closed form at 3e9 × 10/3 s = 1e10 s.
@@ -267,7 +284,7 @@ fn the_phases_of_a_flights_nodes_are_one_phase_at_any_time() {
     for n in NS {
         let t = later(t0, n);
         for &tau in &nodes {
-            let (a, b) = ((t0 - flight) + tau, (t - flight) + tau);
+            let (a, b) = ((t0.add_exact(-flight)).add_exact(tau), (t.add_exact(-flight)).add_exact(tau));
             let (pa, pb) = (turns(0.25, a), turns(0.25, b));
             worst = worst.max((pa - pb).abs());
             differing += usize::from(pa.to_bits() != pb.to_bits());
@@ -284,7 +301,7 @@ fn the_phases_of_a_flights_nodes_are_one_phase_at_any_time() {
     for n in NS {
         let t = later(t0, n);
         for &tau in &nodes {
-            let (a, b) = ((t0 - flight) + tau, (t - flight) + tau);
+            let (a, b) = ((t0.add_exact(-flight)).add_exact(tau), (t.add_exact(-flight)).add_exact(tau));
             let (pa, pb) =
                 (turns(0.25, Time::new(a.span(), a.offset())), turns(0.25, Time::new(b.span(), b.offset())));
             dropped = dropped.max((pa - pb).abs());

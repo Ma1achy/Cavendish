@@ -402,3 +402,38 @@ fn a_bundle_under_a_comparison_is_the_scenes_own_and_says_so() {
         assert_eq!(*bytes == compared[name], name != "manifest.json", "{name}");
     }
 }
+
+/// A session of S6's build, for row C1: loads `comb`, edits, seeks, selects. Run at S6's build only
+/// (`CAV_S6_JOURNAL=dir cargo test -p cav-engine --test journal s6_journal_write -- --ignored`).
+#[test]
+#[ignore = "made once, at S6's build"]
+fn s6_journal_write() {
+    let dir = std::path::PathBuf::from(std::env::var("CAV_S6_JOURNAL").expect("a directory"));
+    let mut engine = Engine::new();
+    engine.apply(Command::load(cav_sim::load("comb").unwrap())).unwrap();
+    engine
+        .apply(Command::Set { path: "bodies[0].mass".into(), value: json!(7.5), continues: false })
+        .unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(2.5))).unwrap();
+    engine.apply(Command::Select(Some(Target::Body(1)))).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0 / 3.0))).unwrap();
+    std::fs::write(dir.join("s6-journal.json"), cav_engine::journal::write(engine.journal())).unwrap();
+    std::fs::write(dir.join("s6-journal.digest"), engine.digest()).unwrap();
+}
+
+/// Criterion (row C1), written first: the journal an S6 build wrote (bare-number seeks, below a
+/// span) is read by this build and replays to the digest S6's engine had, to the bit; control: the
+/// same journal with one seek moved by a microsecond replays to another digest.
+#[test]
+fn an_s6_journal_replays() {
+    let text = include_str!("fixtures/s6-journal.json");
+    let want = include_str!("fixtures/s6-journal.digest");
+    let journal = cav_engine::journal::parse(text).unwrap();
+    assert!(journal.iter().any(|c| matches!(c, Command::Seek(_))), "the journal seeks");
+    assert_eq!(Engine::replay(&journal).unwrap().digest(), want.trim());
+    assert_eq!(cav_engine::journal::write(&journal), text, "and writes back the same bytes");
+    let moved = text.replace("0.3333333333333333", "0.3333343333333333");
+    assert_ne!(moved, text);
+    let other = cav_engine::journal::parse(&moved).unwrap();
+    assert_ne!(Engine::replay(&other).unwrap().digest(), want.trim());
+}

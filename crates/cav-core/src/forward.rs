@@ -678,7 +678,7 @@ impl Reader {
     fn breaks(&self, source: &dyn Source, readout: Time) -> Vec<f64> {
         let mut at = Vec::new();
         if matches!(self.instrument.quadrature, Quadrature::Gauss { .. }) {
-            let launch = readout - self.instrument.flight_time();
+            let launch = readout.add_exact(-self.instrument.flight_time());
             source.breaks(launch, readout, &mut at);
             return at.into_iter().map(|b| b.since(launch)).collect();
         }
@@ -694,11 +694,11 @@ impl Reader {
 
     /// The flight integral at one level of refinement, node by node.
     fn sum(&self, level: u32, breaks: &[f64], tower: Vec3, source: &dyn Source, readout: Time) -> Reading {
-        let launch = readout - self.instrument.flight_time();
+        let launch = readout.add_exact(-self.instrument.flight_time());
         let heights = [0.0, self.instrument.ifo_separation];
         let mut sum = [0.0; 2];
         self.visit(level, breaks, &mut |node| {
-            let d = source.difference(tower, heights, node.lower, node.upper, launch + node.tau);
+            let d = source.difference(tower, heights, node.lower, node.upper, launch.add_exact(node.tau));
             sum[0] += node.weight * d[0];
             sum[1] += node.weight * d[1];
         });

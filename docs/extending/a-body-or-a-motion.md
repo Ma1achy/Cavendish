@@ -23,8 +23,8 @@ motion must be a function of `t` alone, cheap, and smooth between the times it s
    by 360 once, and places the body with `cos_turns`, `sin_cos_turns` (`cav_core::trig`). Never
    `TAU * frequency * t.seconds()`: at 30 years that loses seven digits of phase, and the oracle
    `validation_a_reading_n_periods_on_is_the_reading_now` (`crates/cav-sim/tests/time_without_limit.rs`)
-   fails it. A repeat of a period in seconds is `t.rem(period)`. Write the new law's own check in
-   that file: the reading `N` periods on, `N` up to 10¹⁰, is the reading now. A `Time` is made from
+   fails it. A repeat of a period in seconds is `t.rem(period)`. Add the new law to `measure_dyadic` in
+   that file, so that the reading `N` periods on, `N` up to 10¹⁰, is checked to be the reading now. A `Time` is made from
    seconds by `Time::from_seconds` (the same bits below one span, 1,048,576 s), and a callable that
    takes `impl Into<Time>` takes seconds as an `f64` too.
 3. **Where it is not smooth.** In `Motion::breaks()`, the times at which the path has a kink (a

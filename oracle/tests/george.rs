@@ -360,7 +360,8 @@ fn cylinder_and_point(h: f64, h0: f64) -> (f64, f64) {
         ac(&series).iter().fold(0f64, |m, v| m.max(v.abs()))
     };
     let body = TreeBody::new(&tree, |t: cav_core::time::Time| Vec3::new(x0(t.seconds()), 0.0, h0));
-    let point = cav_core::forward::Mass::point(100.0, |t: cav_core::time::Time| Vec3::new(x0(t.seconds()), 0.0, h0));
+    let point =
+        cav_core::forward::Mass::point(100.0, |t: cav_core::time::Time| Vec3::new(x0(t.seconds()), 0.0, h0));
     (largest(&body), largest(&point))
 }
 
