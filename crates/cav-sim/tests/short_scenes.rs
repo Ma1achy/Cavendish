@@ -196,7 +196,9 @@ fn short_scenes_keep_their_bits() {
         }
         if frozen.contains(" bits ") { exact += 1 } else { bounded += 1 }
     }
-    eprintln!("C1: {exact} scenes to the bit, {bounded} within a bound, worst {worst:e} of the peak ({worst_name})");
+    eprintln!(
+        "C1: {exact} scenes to the bit, {bounded} within a bound, worst {worst:e} of the peak ({worst_name})"
+    );
     assert_eq!(exact + bounded, SCENES.len(), "the fixture names every scene");
     assert!(exact >= 6 && bounded >= 3, "the fixture holds both kinds");
     // Controls: a hash with one bit changed, and a gradiometer moved by 1e-9 of its peak, are found.
@@ -218,7 +220,11 @@ fn short_scenes_keep_their_bits() {
     for frozen in times.lines().filter(|l| !l.starts_with('#')) {
         let name = frozen.split(' ').next().unwrap();
         let (scene, signal) = &read[name];
-        assert_eq!(schedule_line_of(name, scene, signal), frozen, "{name}: the schedule or the scene file moved");
+        assert_eq!(
+            schedule_line_of(name, scene, signal),
+            frozen,
+            "{name}: the schedule or the scene file moved"
+        );
         scheduled += 1;
     }
     assert_eq!(scheduled, SCENES.len(), "the schedule fixture names every scene");
