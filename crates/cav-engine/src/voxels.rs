@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use cav_core::time::Time;
 use cav_core::voxel::VoxTree;
 use cav_sim::voxel_view::{BodyDraw, Extras, Look, PieceSurface, Surface, VoxelFrame, voxel_frame_drawn};
 use cav_sim::{SceneSpec, ShapeSpec, ViewSpec};
@@ -93,7 +94,7 @@ impl Voxels {
     /// cache, only within what the bodies before it (in the scene's order) left, and a body past
     /// it is not drawn as voxels and is named with the numbers. Trees no longer in use are then
     /// dropped, oldest first, until all those kept are within the budget too.
-    pub fn refresh(&mut self, spec: &SceneSpec, time: f64, views: &[ViewSpec]) -> Vec<String> {
+    pub fn refresh(&mut self, spec: &SceneSpec, time: Time, views: &[ViewSpec]) -> Vec<String> {
         let mut notes = Vec::new();
         self.trees.clear();
         let mut in_use = 0usize;

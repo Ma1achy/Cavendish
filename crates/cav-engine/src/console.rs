@@ -4,6 +4,7 @@
 //! second path into the engine, only another way to write the first. [`describe`] is the inverse:
 //! the line that would issue a given command, which is also what the log shows.
 
+use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, LIBRARY, NamedView, Projection, SceneSpec, Target};
 
@@ -953,7 +954,7 @@ impl Engine {
                 Ok(Request::Ask(Query::Signal { tower, channel, span, compared }))
             }
             ("reading", []) => Ok(Request::Ask(Query::Reading(None))),
-            ("reading", [t]) => Ok(Request::Ask(Query::Reading(Some(number(t, "seconds", name)?)))),
+            ("reading", [t]) => Ok(Request::Ask(Query::Reading(Some(Time::from_seconds(number(t, "seconds", name)?))))),
             ("undo", []) => Ok(Request::Do(Command::Undo)),
             ("redo", []) => Ok(Request::Do(Command::Redo)),
             ("select", ["none"]) => Ok(Request::Do(Command::Select(None))),
@@ -970,9 +971,9 @@ impl Engine {
             }
             // `start` and `end` are read here, against the scene as it is: the command (and the
             // journal's line) is the seek to that time.
-            ("seek", ["start"]) => Ok(Request::Do(Command::Seek(0.0))),
-            ("seek", ["end"]) => Ok(Request::Do(Command::Seek(self.spec().duration))),
-            ("seek", [t]) => Ok(Request::Do(Command::Seek(number(t, "seconds", name)?))),
+            ("seek", ["start"]) => Ok(Request::Do(Command::Seek(Time::ZERO))),
+            ("seek", ["end"]) => Ok(Request::Do(Command::Seek(Time::from_seconds(self.spec().duration)))),
+            ("seek", [t]) => Ok(Request::Do(Command::Seek(Time::from_seconds(number(t, "seconds", name)?)))),
             ("view", ["home"]) => view(ViewCommand::Home { pane }),
             ("view", [direction]) => match NamedView::parse(direction) {
                 Some(named) => view(ViewCommand::Look { pane, view: named }),

@@ -60,6 +60,30 @@ pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Time, D::Error> {
     TimeRepr::deserialize(d).map(Time::from)
 }
 
+/// The same for an `Option<Time>`: absent is `null`, as for any other optional number.
+pub mod option {
+    use cav_core::time::Time;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::TimeRepr;
+
+    /// `#[serde(with = "cav_sim::time_serde::option")]`.
+    ///
+    /// # Errors
+    /// As the serialiser's.
+    pub fn serialize<S: Serializer>(t: &Option<Time>, s: S) -> Result<S::Ok, S::Error> {
+        t.map(TimeRepr::from).serialize(s)
+    }
+
+    /// `#[serde(with = "cav_sim::time_serde::option")]`.
+    ///
+    /// # Errors
+    /// As the deserialiser's.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
+        Option::<TimeRepr>::deserialize(d).map(|r| r.map(Time::from))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

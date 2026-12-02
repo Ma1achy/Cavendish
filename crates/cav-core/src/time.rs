@@ -180,6 +180,18 @@ impl Time {
         self.span != i64::MIN && self.span != i64::MAX && self.offset.is_finite()
     }
 
+    /// `self` limited to `min..=max`; a time that is NaN stays NaN.
+    #[must_use]
+    pub fn clamp(self, min: Self, max: Self) -> Self {
+        if self < min {
+            min
+        } else if self > max {
+            max
+        } else {
+            self
+        }
+    }
+
     /// The nearest `f64` of seconds (one rounding): `offset` itself for a time under a span, the
     /// bits the old `f64` clock held.
     #[must_use]
@@ -464,6 +476,19 @@ impl Neg for Time {
             i64::MAX => Self::MIN,
             i64::MIN => Self::MAX,
             span => Self { span: -span, offset: -self.offset },
+        }
+    }
+}
+
+impl std::fmt::Display for Time {
+    /// Seconds as an `f64` is written below a span, like the plain number it was; a later time is
+    /// written as its spans and its offset, which keep every digit.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.span {
+            0 => std::fmt::Display::fmt(&self.offset, f),
+            i64::MAX => f.write_str("inf"),
+            i64::MIN => f.write_str("-inf"),
+            span => write!(f, "{span} spans of {SPAN} s and {} s", self.offset),
         }
     }
 }

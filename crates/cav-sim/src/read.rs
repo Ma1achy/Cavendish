@@ -1540,8 +1540,8 @@ pub fn signal_at(spec: &SceneSpec, times: Vec<f64>) -> Result<Signal, String> {
 /// What every tower would read from one shot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadingAt {
-    /// When the shot is read out, seconds.
-    pub time: f64,
+    /// When the shot is read out, on the scene's clock.
+    pub time: Time,
     /// Each tower's phases, in the towers' order.
     pub towers: Vec<Phases>,
     /// The largest quadrature estimate of any source at any tower, radians.
@@ -1561,7 +1561,11 @@ pub struct ReadingAt {
 /// playhead, with the audit's estimate and its warnings. `cancelled` is asked as it goes; when it
 /// says yes the work stops and nothing is returned.
 #[must_use]
-pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ReadingAt> {
+pub fn reading(
+    spec: &SceneSpec,
+    time: impl Into<Time>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ReadingAt> {
     reading_in(&one_call(), spec, time, cancelled)
 }
 
@@ -1572,10 +1576,12 @@ pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync
 pub fn reading_in(
     store: &WorldStore,
     spec: &SceneSpec,
-    time: f64,
+    time: impl Into<Time>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<ReadingAt> {
-    let shot = Shots::together(spec, vec![time]);
+    let time = time.into();
+    // A shot's readout is seconds below a span until the schedule is windowed (TASK-S29-03).
+    let shot = Shots::together(spec, vec![time.seconds()]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
         total.add(&contribution_in(store, spec, source, &shot, cancelled)?);

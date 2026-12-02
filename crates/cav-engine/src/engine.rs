@@ -5,6 +5,7 @@
 //! What is fixed already is the shape: state changes only through [`Engine::apply`], every applied
 //! command is journalled, and the journal replayed on a fresh engine gives the same state.
 
+use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, SceneView, Target, ViewSpec};
 use serde::Serialize;
@@ -197,7 +198,7 @@ const DISTANCE_RANGE: (f64, f64) = (0.05, 1.0e5);
 #[derive(Debug)]
 pub struct Engine {
     spec: SceneSpec,
-    time: f64,
+    time: Time,
     selection: Option<Target>,
     /// How the figure is divided into viewports. A pane's number is its label's rank in it.
     mosaic: Mosaic,
@@ -274,7 +275,8 @@ pub const MAX_DROPPED_BYTES: usize = 64 << 20;
 #[derive(Serialize)]
 struct State<'a> {
     spec: &'a SceneSpec,
-    time: f64,
+    #[serde(with = "cav_sim::time_serde")]
+    time: Time,
     selection: Option<Target>,
     mosaic: &'a Mosaic,
     panes: usize,
@@ -309,7 +311,7 @@ impl Engine {
         forward.request_reading(&spec, 0.0);
         Self {
             spec,
-            time: 0.0,
+            time: Time::ZERO,
             selection: None,
             mosaic: Mosaic::single(),
             panes: 1,
@@ -1142,7 +1144,7 @@ impl Engine {
                     view.hidden.clear();
                 }
                 self.history.edited(step);
-                self.time = 0.0;
+                self.time = Time::ZERO;
                 self.selection = None;
                 // Every pane keeps its direction, projection and style and re-frames the new scene.
                 for view in &mut self.views {
@@ -1197,7 +1199,7 @@ impl Engine {
                 self.compare = Some((instrument.clone(), Forward::new()));
                 self.schedule(false);
             }
-            (Command::Seek(t), _) => self.time = t.clamp(0.0, self.spec.duration),
+            (Command::Seek(t), _) => self.time = t.clamp(Time::ZERO, Time::from_seconds(self.spec.duration)),
             (Command::Select(target), _) => self.selection = *target,
             (Command::View(view), _) => self.perform_view(view),
             // What is left changes nothing here, and is named so that a new command is a
@@ -1281,7 +1283,7 @@ impl Engine {
     /// After undo or redo the cameras stay where they are; the playhead and the selection are kept
     /// only as far as the restored scene allows.
     fn settle_after_history(&mut self) {
-        self.time = self.time.clamp(0.0, self.spec.duration);
+        self.time = self.time.clamp(Time::ZERO, Time::from_seconds(self.spec.duration));
         if self.selection.is_some_and(|target| self.check_target(target).is_err()) {
             self.selection = None;
         }
@@ -1814,8 +1816,8 @@ impl Engine {
     /// Asks the reading worker for the reading of a shot read out at `time`, which need not be the
     /// playhead. The answer arrives by [`Self::poll`] or [`Self::settle`]; the next command that
     /// moves the playhead or edits the scene asks for the playhead's again.
-    pub fn ask_reading(&mut self, time: f64) {
-        self.forward.request_reading(&self.spec, time);
+    pub fn ask_reading(&mut self, time: impl Into<Time>) {
+        self.forward.request_reading(&self.spec, time.into());
     }
 
     /// How long `run_line` waits for the numbers a line asks for ([`TYPED_LINE_PATIENCE`] unless
@@ -1957,9 +1959,9 @@ impl Engine {
         &self.spec
     }
 
-    /// The playhead, seconds.
+    /// The playhead, on the scene's clock.
     #[must_use]
-    pub const fn time(&self) -> f64 {
+    pub const fn time(&self) -> Time {
         self.time
     }
 
