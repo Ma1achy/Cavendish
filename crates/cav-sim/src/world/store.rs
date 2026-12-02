@@ -15,10 +15,12 @@
 //! base are those of one held (the world before an edit: a piece moved, resized, added or taken
 //! away) has its octree made from that one ([`Octree::update_with`]): the chunks whose tree key
 //! changed are made again and their ancestors summed again, the rest taken as they were; the same
-//! bits as a fresh build. Every tower's read is made again: a read sums the whole world through
-//! its cut, and the cut covers the edited chunks whatever it is, so no read of the world before
-//! the edit is a read of the world after it (and the quadrature, adaptive on the whole sum, is not
-//! a sum of parts that could be patched bit for bit).
+//! bits as a fresh build. Each tower's read is then patched from its read before, where that is
+//! held (TASK-S25-25, the owner's ruling of 1 Dec 2026 on E2b): the changed chunks, after less
+//! before, read alone and added ([`WorldStore::edited_from`], [`super::patch_tower`]). A patched
+//! read is not the bits of a fresh one (the quadrature, adaptive on the whole sum, is not a sum of
+//! parts) but agrees with it within the two reads' ledgers and estimates; an edit of the grid or
+//! the base, or one that changes more than [`MAX_PATCH_CHUNKS`] chunks, is read afresh.
 //!
 //! **Each chunk voxelised once.** When the octree is made with the store keeping, its pass makes
 //! each chunk's tree as it voxelises the chunk and sums the chunk's summary from the same cubes
@@ -88,6 +90,18 @@ impl Fnv {
     }
 }
 
+/// The most chunks an edit may change for the towers' reads to be patched rather than made again
+/// (TASK-S25-25): past it a fresh read is cheaper than reading the change twice.
+pub const MAX_PATCH_CHUNKS: usize = 4096;
+
+impl WorldKeys {
+    /// The world these are the keys of.
+    #[must_use]
+    pub fn spec(&self) -> &WorldSpec {
+        &self.spec
+    }
+}
+
 /// The hashes a world's things are kept by: of its grid and base, and of each piece.
 #[derive(Clone, Debug)]
 pub struct WorldKeys {
@@ -98,6 +112,9 @@ pub struct WorldKeys {
     /// label), in order of precedence.
     pieces: Vec<(Aabb, u64)>,
     octree: u64,
+    /// The world these are the keys of: what a read patched after an edit voxelises the chunks
+    /// before the edit from (TASK-S25-25). Not hashed.
+    spec: Arc<WorldSpec>,
 }
 
 /// The version of what the keys hash: a change of what a key covers is a new number.
@@ -133,7 +150,7 @@ impl WorldKeys {
         for (_, hash) in &pieces {
             octree.word(*hash);
         }
-        Self { ground, pieces, octree: octree.0 }
+        Self { ground, pieces, octree: octree.0, spec: Arc::new(spec.clone()) }
     }
 
     /// The octree's key: the grid, the base and every piece, in order.
@@ -227,6 +244,7 @@ impl Built {
         self.octree.bytes()
             + self.searched.capacity() * size_of::<ChunkKey>()
             + self.keys.pieces.capacity() * size_of::<(Aabb, u64)>()
+            + self.keys.spec.pieces.capacity() * size_of::<super::PieceSpec>()
             + size_of::<Self>()
     }
 }
@@ -566,6 +584,38 @@ impl WorldStore {
             })
             .max_by_key(|(used, _)| *used)
             .map(|(_, built)| Arc::clone(built))
+    }
+
+    /// The world before an edit, for patching the towers' reads of `keys`' world (TASK-S25-25):
+    /// the most recently used octree held on the same grid and base as `keys`' but of another
+    /// world, with its keys and the chunks whose trees differ between the two (sorted), when they
+    /// are at most [`MAX_PATCH_CHUNKS`]. `octree` is `keys`' world's.
+    #[must_use]
+    pub fn edited_from(&self, keys: &WorldKeys, octree: &Octree) -> Option<(WorldKeys, Vec<ChunkKey>)> {
+        let before = {
+            let held = self.lock();
+            held.entries
+                .values()
+                .filter_map(|entry| match &entry.value {
+                    Value::Octree(built)
+                        if built.keys.ground == keys.ground && built.keys.octree != keys.octree =>
+                    {
+                        Some((entry.used, Arc::clone(built)))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(used, _)| *used)
+                .map(|(_, built)| built)?
+        };
+        let grid = *octree.grid();
+        let chunks = |o: &Octree| o.level(0).filter_map(|id| o.chunk(id)).collect::<Vec<_>>();
+        let mut all: Vec<ChunkKey> = chunks(octree);
+        all.extend(chunks(&before.octree));
+        all.sort_unstable();
+        all.dedup();
+        let changed: Vec<ChunkKey> =
+            all.into_iter().filter(|&c| before.keys.tree(&grid, c) != keys.tree(&grid, c)).collect();
+        (changed.len() <= MAX_PATCH_CHUNKS).then(|| (before.keys.clone(), changed))
     }
 
     /// What the last octree this store made cost, when it was made from the octree before an edit

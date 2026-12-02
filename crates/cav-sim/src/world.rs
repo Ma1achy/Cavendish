@@ -27,8 +27,9 @@
 //! tower's read, by a hash of what each depends on (capped in bytes): a second read of an
 //! unchanged world (the playhead's reading after the signal, a second run, a seek) is made from
 //! them, the same bits. The octree's pass makes each chunk's tree as it voxelises it, so that a
-//! read voxelises each chunk once. The store is the caller's (the engine's): this crate keeps
-//! nothing between calls.
+//! read voxelises each chunk once. After an edit, a tower's read is patched from its read before
+//! ([`patch_tower`], TASK-S25-25): the change alone is read, within the ledger. The store is the
+//! caller's (the engine's): this crate keeps nothing between calls.
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, kg/m³, radians.
 
@@ -718,6 +719,10 @@ pub struct TowerRead {
     /// What the local expansion of its far field found: its degree, its nodes, its audit
     /// (radians, added to the read's estimate beside the ledger).
     pub local: local::LocalAudit,
+    /// How many chunks' changes have been patched into this read since it was made by a walk
+    /// (TASK-S25-25, [`patch_tower`]); 0 for a read made afresh. A patched read's `cut`,
+    /// `ledger` and `local` are those of the read it was patched from.
+    pub patched: usize,
 }
 
 impl TowerRead {
@@ -826,7 +831,144 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         ledger,
         cut,
         local: source.far.found,
+        patched: 0,
     })
+}
+
+/// The change an edit made, chunk by chunk (TASK-S25-25): each changed chunk's centre (metres,
+/// the world's frame) and its leaves after the edit with its leaves before negated, a leaf the
+/// edit left as it was dropped from both (what they read cancels: most of a moved building's
+/// interior). What [`patch_tower`] reads.
+pub type EditChange = Vec<(Vec3, Vec<Cube>)>;
+
+/// The change of an edit ([`EditChange`]) over its `changed` chunks. `after` are the trees of the
+/// world after (sorted by key, as [`read_world_in`] holds them); a chunk not among them is
+/// voxelised from `after_world`; `before` is the world before the edit. Each chunk's cubes are
+/// sorted by their bits, so the patched read does not depend on the order the trees were made in.
+///
+/// # Errors
+/// When a chunk cannot be voxelised.
+pub fn edit_cubes<T: Borrow<inner::ChunkTree>>(
+    changed: &[ChunkKey],
+    after: &[T],
+    after_world: &World,
+    before: &World,
+) -> Result<EditChange, String> {
+    let bits =
+        |c: &Cube| (c.0.x.to_bits(), c.0.y.to_bits(), c.0.z.to_bits(), c.2.to_bits(), c.1.abs().to_bits());
+    let mut out = Vec::with_capacity(changed.len());
+    for &chunk in changed {
+        let mut cubes = Vec::new();
+        match walk::find_tree(after, &chunk) {
+            Ok(at) => cubes.extend_from_slice(&walk::tree_at(after, at).cubes),
+            Err(_) => {
+                if let Some(read) = after_world.read_leaves(chunk)? {
+                    cubes.extend(read.cubes);
+                }
+            }
+        }
+        if let Some(read) = before.read_leaves(chunk)? {
+            cubes.extend(read.cubes.into_iter().map(|(centre, mass, side)| (centre, -mass, side)));
+        }
+        cubes.sort_by(|a, b| bits(a).cmp(&bits(b)).then(a.1.total_cmp(&b.1)));
+        let mut kept: Vec<Cube> = Vec::with_capacity(cubes.len());
+        let mut i = 0;
+        while i < cubes.len() {
+            if i + 1 < cubes.len() && bits(&cubes[i]) == bits(&cubes[i + 1]) && cubes[i].1 == -cubes[i + 1].1
+            {
+                i += 2;
+            } else {
+                kept.push(cubes[i]);
+                i += 1;
+            }
+        }
+        if !kept.is_empty() {
+            out.push((after_world.grid.chunk_box(chunk).centre(), kept));
+        }
+    }
+    Ok(out)
+}
+
+/// The share of what a kept read leaves of its tolerance that a patch may spend on reading
+/// changed chunks by their expansion rather than leaf by leaf ([`patch_tower`]).
+pub const PATCH_SHARE: f64 = 0.5;
+
+/// A tower's read after an edit, patched from its read before (TASK-S25-25, the owner's ruling
+/// of 1 Dec 2026 on E2b): `kept`, the read of the world before, plus the edit's change
+/// (`change`, [`edit_cubes`]: the changed chunks after, less the same chunks before) read through
+/// the same reader, its quadrature audited to the same tolerance. Each changed chunk is read by
+/// its octupole expansion where the expansion's bound ([`walk::Rule::bound`], at the chunk's least
+/// distance from the atoms' path, over the tower's height) through the flight (`aim.per`) is at
+/// most its even share of [`PATCH_SHARE`] of what the kept read leaves of `tolerance` (its ledgers
+/// and local audit taken off); else leaf by leaf with the exact kernel.
+///
+/// It is not the bits of a fresh read (the cut, the quadrature and the order of the sums
+/// differ), but within the same kind of bound: the kept read's error is within its ledger and
+/// estimate, the change's within its own estimate and the bounds of the chunks read by their
+/// expansion (read through the flight, [`walk::LedgerSource`], and added to the ledger), and
+/// these add (`a_patched_read_is_a_fresh_read_within_their_ledgers`). Its `cut` and `local` are
+/// the kept read's.
+///
+/// # Errors
+/// When the change's quadrature would pass `share` cube evaluations.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_tower(
+    kept: &TowerRead,
+    change: &[(Vec3, Vec<Cube>)],
+    changed: usize,
+    reader: &Reader,
+    aim: &walk::Aim,
+    readout: f64,
+    tolerance: f64,
+    share: u64,
+) -> Result<TowerRead, String> {
+    let along = local::Along {
+        base: aim.base,
+        height: aim.height,
+        per: aim.per,
+        share: local::LOCAL_SHARE * tolerance,
+        most: local::MAX_LOCAL_DEGREE,
+        forced: None,
+    };
+    let left = tolerance - kept.ledger[0] - kept.ledger[1] - kept.local.audit;
+    let each = if change.is_empty() { 0.0 } else { (PATCH_SHARE * left).max(0.0) / change.len() as f64 };
+    let mut cubes = Vec::new();
+    let mut nodes = Vec::new();
+    for (centre, leaves) in change {
+        let summary = cav_core::voxel::summary::Summary::of_cubes(*centre, leaves.iter().copied());
+        let bound = aim.rule.bound(&summary, to_segment(*centre, aim.base, aim.height), aim.height);
+        if leaves.len() > 4 && bound * aim.per <= each {
+            nodes.push(summary);
+        } else {
+            cubes.extend_from_slice(leaves);
+        }
+    }
+    let source = WorldSource { cubes, far: local::Local::gather(nodes, aim.rule, &along) };
+    let per_node = 4 * (source.cubes.len() as u64 + source.far.work());
+    let first = reader.instrument().node_count(&[]);
+    if per_node > 0 && first * per_node > share {
+        return Err(format!(
+            "an edit's {} changed cubes × {first} flight nodes is more than the {share} evaluations one read \
+             of the world may make",
+            source.cubes.len()
+        ));
+    }
+    let max_nodes = share.checked_div(per_node).unwrap_or(u64::MAX);
+    let read_change =
+        reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes);
+    let mut read = kept.clone();
+    for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
+        if !nodes.is_empty() {
+            let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule: aim.rule }, readout);
+            read.ledger[0] += b.lower.abs();
+            read.ledger[1] += b.upper.abs();
+        }
+    }
+    read.audited = add(kept.audited, read_change);
+    read.departures = add(kept.departures, read_change);
+    read.gradiometer = kept.gradiometer + (read_change.reading.lower - read_change.reading.upper);
+    read.patched = kept.patched + changed;
+    Ok(read)
 }
 
 /// The whole world read at every tower of `spec`, through a store of its own that is dropped with
@@ -873,9 +1015,15 @@ pub fn read_world_in(
     }
     let Some((octree, mut trees)) = store.octree_of(&world, &keys, cancelled)? else { return Ok(None) };
     let share = work_share(spec);
+    // After an edit of a world this store read before, each tower's read is patched from its read
+    // before (TASK-S25-25) where that is held: the change read alone, not the whole world.
+    let edited = store.edited_from(&keys, &octree);
+    let mut change: Option<EditChange> = None;
     let mut cuts = Vec::with_capacity(spec.array.towers.len());
     let mut aims = Vec::with_capacity(spec.array.towers.len());
     let mut kept = Vec::with_capacity(spec.array.towers.len());
+    // Each tower's read before the edit, where its read is patched from it (on the pool below).
+    let mut patches: Vec<Option<Arc<TowerRead>>> = Vec::with_capacity(spec.array.towers.len());
     for (at, &readout) in readouts.iter().enumerate().take(spec.array.towers.len()) {
         if cancelled() {
             return Ok(None);
@@ -887,8 +1035,22 @@ pub fn read_world_in(
             kept.push((key, Some(read)));
             cuts.push(None);
             aims.push(aim);
+            patches.push(None);
             continue;
         }
+        if let Some((before, changed)) = &edited
+            && let Some(read_before) = store.tower(before.tower(&aim, reader, &world_spec.read, share))
+        {
+            if change.is_none() {
+                change = Some(edit_cubes(changed, &trees, &world, &World::new(before.spec()))?);
+            }
+            kept.push((key, None));
+            cuts.push(None);
+            aims.push(aim);
+            patches.push(Some(read_before));
+            continue;
+        }
+        patches.push(None);
         let cut = match world_spec.read.walk {
             WalkKind::Ledger => walk::walk_into_any(&octree, &aim, &world, &mut trees, cancelled)?,
             WalkKind::Rings => {
@@ -920,6 +1082,20 @@ pub fn read_world_in(
         let (aim, (key, held)) = (&aims[at], &kept[at]);
         let key = *key;
         let Some(cut) = cuts[at].lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            if let (Some(before), Some(cubes), Some((_, changed))) = (&patches[at], &change, &edited) {
+                let read = patch_tower(
+                    before,
+                    cubes,
+                    changed.len(),
+                    readers.of(at),
+                    aim,
+                    readouts[at],
+                    world_spec.read.tolerance,
+                    share,
+                )?;
+                store.keep_tower(key, Arc::new(read.clone()));
+                return Ok(Some(read));
+            }
             return Ok(Some(
                 held.as_ref().map(|read| (**read).clone()).expect("a kept read where no cut was made"),
             ));
