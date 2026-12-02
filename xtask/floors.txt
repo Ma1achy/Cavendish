@@ -157,8 +157,8 @@
 # Merged with main after TASK-S25-16: quick 984 + 4 = 988.
 # TASK-S6-12: 19 new quick tests (time, trig-in-turns, the C1/C4/C8 oracles); merged with main
 # after TASK-S25-30 and TASK-S6-06: quick 988 + 19 = 1007, as measured.
-# TASK-S6-10 (motion trees), merged with main after TASK-S6-12: its 10 new quick tests and the review's 7 (see its S6.md section 7): quick 1007 + 17 = 1024 (to be set to the measured count).
-quick 1024
+# TASK-S6-10 (motion trees), merged with main after TASK-S6-12: its 10 new quick tests and the review's 7 (see its S6.md section 7): quick 1007 + 19 = 1026, as measured (nextest, Linux: 1026 run).
+quick 1026
 gpu 78
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
