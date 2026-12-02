@@ -1,0 +1,14 @@
+Leaf spacing against the bias of the sampled PSD, 262144 shots, segments 8192, 24 seeds; bias = mean over the band of est/model - 1
+  kind                 leaf h (s)   band 0.5-0.75 Nyq   0.75-1 Nyq   top 3 % of the band   ns/shot
+  lorentzian tau 20 s     0.25000     -0.0775              -0.1090       -0.1258                 200
+  lorentzian tau 20 s     0.06250     -0.0187              -0.0279       -0.0413                 266
+  lorentzian tau 20 s     0.01562     -0.0041              -0.0072       -0.0192                 285
+  lorentzian tau 20 s     0.00391     -0.0005              -0.0022       -0.0136                 296
+  lorentzian tau 20 s     0.00098     +0.0004              -0.0010       -0.0122                 379
+  1/f, 2 terms/decade     0.25000     -0.0073              -0.0127       -0.0122                2103
+  1/f, 2 terms/decade     0.06250     -0.0013              -0.0068       -0.0060                2466
+  1/f, 2 terms/decade     0.01562     +0.0006              -0.0051       -0.0044                3029
+
+real	0m14.233s
+user	0m54.590s
+sys	0m0.048s

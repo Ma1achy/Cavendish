@@ -1,0 +1,6 @@
+Welch segment length against the bias near Nyquist, 1/f 2 terms/decade, leaf 1/1024, 1048576 shots, 8 seeds; bias of est/model - 1 in 0.75-1 Nyq
+  segment 2^ 9: bias -0.0080
+  segment 2^11: bias -0.0024
+  segment 2^13: bias -0.0007
+  segment 2^15: bias -0.0003
+  segment 2^17: bias -0.0006

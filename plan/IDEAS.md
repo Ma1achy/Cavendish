@@ -554,3 +554,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Template-bank metrics** for straight tracks (Owen's construction on φ(θ), `docs/research/gradar-inference.md` §10): the bank's size per family at a 0.97 match.
 - **Tower layout by experimental design**: maximise det F for the stairwell's populations (`gradar-inference.md` §10). For George, after S12.
 - **Datasets from the GPU read** (S23), with `verify`'s "within the ledger" verdict in place of bit for bit.
+
+## From S12's brief (2 Dec 2026)
+- **Body waves and local sources in the ground**: P and SV plane waves, and a pump or the lift's own vibration as a radiated field, which dominate near a source at depth (Beker et al., `docs/research/elastic-solids.md` §5.1). The Rayleigh-only ledger names the omission. S14 or later.
+- **Layered ground and topography** in the kinematic field (Hughes & Thorne's multilayer β′; `docs/research/elastic-solids.md` §10 Q9), and the stairwell's cavity beyond the (ka)² bound by the voxel sum in a cut-out shaft (`rayleigh_shaft_cavity`). When a site model exists.
+- **Machinery lines at 30–100 Hz aliased into 0–0.25 Hz**: the flight's sinc² suppresses them, and the factor is worth a number for the site. S12's record, or S15's systematics.
+- **A lift that ramps and goes down, a counterweight as the default, weekday and weekend rate profiles, a stairs-closed regime**: the site table's defaults, once George answers.
+- **A portable `exp`** for the ground's amplitudes, if the page's `THROUGH_LIBM` check names it (S12 §6).
+- **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
+- **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.

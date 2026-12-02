@@ -1,0 +1,3 @@
+4
+x86_64
+model name	: Intel(R) Xeon(R) Processor @ 2.10GHz

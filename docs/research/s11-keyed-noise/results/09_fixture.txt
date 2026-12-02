@@ -1,0 +1,5 @@
+keyed(2026, 16, k % 5, k), k < 100000: sha256 f77f5ab7ebb2eab25ef457db3c4193ddf7f81c17354d403b6791b80552a9f69b; first 0x02fd2ea4fe7affc9 0xfb1d13711fda96f8
+gauss_from_word of those: sha256 ffe4638880dd162376ca745fa2994204a0633a87ca3b66190cef1a7a69a8494c; first bits 0xc002241d6e5566af (-2.2676342601597166)
+OUTerm(sigma2 1, tau 3, seed 2026, term 1, who 7) at 1e5 + 1.46 k + jitter, k < 20000: sha256 6062ef7751e309103f83c48bf691f10616888cef8038c841f38eaf5b933a4dcf; R = 6, J = 14
+OUTerm(2.5, 1e5, 2026, 2, 7) at 9.15e8 + 1.46 k, k < 2000: sha256 6a4b0464a48e7b04328d12ff48399a7eaf2ce1cdf36c956dc647b837888eb07b; R = 21, J = 14
+WienerTerm(q 1e-3, seed 2026, term 3, who 7, D0 2^40, h 2^-10) at 9.15e8 + 1.46 k, k < 2000: sha256 63974cc24162d33eff5c74146ee2dd89a9362c45a2c516eaf3d834636d4bdefe

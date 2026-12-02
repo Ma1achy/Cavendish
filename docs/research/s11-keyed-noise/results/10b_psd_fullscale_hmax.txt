@@ -1,0 +1,28 @@
+leaf cap h_max = 0.0012 s (infinity: none)
+N3 at full scale: 1048576 shots at 1.46 s, Welch segments 131072 (Hann, 50 % overlap, 15 segments), 20 log bins 7.84e-6..0.342 Hz; 10/T_run = 6.53e-6 Hz
+  white                  bins used 20; seed 5000 z [+0.1, +1.6, -1.1, +0.4, +0.2, +0.5, -0.7, -0.1, -0.8, -0.6, +0.1, +0.6, -2.3, -0.9, +1.9, -1.3, +2.5, +1.5, +0.8, +0.6] -> PASS
+                         over 100 seeds: cells beyond 2 SE 0.047 (expect 0.046), beyond 3 SE 0.0035 (expect 0.0027), realisations with any bin beyond 3 SE 6/100
+                         mean z by bin (bias; SE of the mean 0.1): [+0.25, +0.04, +0.05, -0.02, +0.19, +0.05, +0.13, -0.09, -0.10, -0.09, +0.12, -0.08, -0.08, -0.15, -0.00, +0.10, +0.12, -0.04, -0.02, +0.06]
+                         SD of z by bin (1 expected): [0.96, 0.98, 0.99, 0.89, 0.94, 0.90, 1.26, 0.95, 1.16, 1.04, 0.94, 1.03, 1.23, 1.11, 1.11, 0.76, 0.93, 0.91, 0.80, 0.96]
+                         first-bin / last-bin relative SD of the estimate: 0.259 / 0.002
+  lorentzian tau 20 s    bins used 20; seed 5000 z [+1.4, -0.2, -0.1, +0.8, -1.3, +1.2, -0.5, -2.3, +0.5, +0.8, +2.3, +0.8, +1.3, +2.0, +2.0, -1.7, -0.5, +0.6, -0.5, -0.3] -> PASS
+                         over 100 seeds: cells beyond 2 SE 0.069 (expect 0.046), beyond 3 SE 0.0080 (expect 0.0027), realisations with any bin beyond 3 SE 16/100
+                         mean z by bin (bias; SE of the mean 0.1): [+0.25, -0.05, -0.03, +0.09, +0.03, -0.16, -0.15, +0.01, +0.14, -0.19, +0.11, +0.07, -0.00, -0.06, -0.16, +0.11, +0.04, +0.10, -0.03, -0.20]
+                         SD of z by bin (1 expected): [1.40, 0.84, 1.27, 0.75, 0.87, 1.30, 1.13, 1.04, 1.09, 1.18, 1.12, 0.99, 1.14, 0.93, 1.05, 1.22, 0.70, 1.23, 1.00, 0.85]
+                         first-bin / last-bin relative SD of the estimate: 0.193 / 0.003
+  random walk q 0.01     bins used 20; seed 5000 z [+1.5, +0.5, -0.2, -0.1, +0.0, +1.2, -0.5, -1.8, +1.0, -0.8, +0.7, -2.1, +1.2, -0.6, +0.6, -1.0, +0.1, -0.7, +0.2, -1.0] -> PASS
+                         over 100 seeds: cells beyond 2 SE 0.081 (expect 0.046), beyond 3 SE 0.0100 (expect 0.0027), realisations with any bin beyond 3 SE 18/100
+                         mean z by bin (bias; SE of the mean 0.1): [+1.20, +0.50, +0.21, +0.06, +0.09, +0.07, +0.07, -0.07, -0.12, -0.03, -0.04, +0.07, -0.11, -0.04, +0.08, +0.12, +0.15, -0.03, -0.08, -0.16]
+                         SD of z by bin (1 expected): [0.91, 1.13, 0.93, 0.99, 1.20, 1.47, 1.18, 1.06, 1.08, 1.04, 1.39, 1.16, 0.97, 1.13, 1.11, 1.09, 0.75, 1.19, 1.04, 0.98]
+                         first-bin / last-bin relative SD of the estimate: 0.477 / 0.002
+  1/f, 2 terms/decade    bins used 20; seed 5000 z [-0.5, +2.0, -0.9, +0.8, +0.6, -1.4, -0.6, -0.1, +1.0, -1.4, +1.3, -0.5, +1.1, -0.2, -1.2, +1.2, -0.6, -1.1, -1.0, -0.8] -> PASS
+                         over 100 seeds: cells beyond 2 SE 0.051 (expect 0.046), beyond 3 SE 0.0065 (expect 0.0027), realisations with any bin beyond 3 SE 12/100
+                         mean z by bin (bias; SE of the mean 0.1): [+0.52, +0.02, -0.12, -0.03, +0.12, +0.04, +0.01, +0.01, -0.03, -0.20, -0.04, -0.07, -0.06, -0.03, +0.01, +0.18, +0.11, -0.20, -0.11, -0.41]
+                         SD of z by bin (1 expected): [1.15, 0.95, 0.83, 1.08, 1.17, 0.94, 1.34, 0.70, 0.79, 1.04, 0.95, 0.96, 1.04, 0.81, 1.18, 1.12, 0.98, 1.03, 0.82, 1.14]
+                         first-bin / last-bin relative SD of the estimate: 0.255 / 0.002
+  1/f, 4 terms/decade    bins used 20; seed 5000 z [+2.5, +0.4, +0.3, +0.7, -0.6, +0.6, +0.9, +1.0, -0.6, -0.6, +1.2, -0.1, +1.3, +0.5, +1.5, -0.7, -0.9, +0.5, -1.5, +1.1] -> PASS
+                         over 100 seeds: cells beyond 2 SE 0.052 (expect 0.046), beyond 3 SE 0.0045 (expect 0.0027), realisations with any bin beyond 3 SE 9/100
+                         mean z by bin (bias; SE of the mean 0.1): [+0.37, +0.14, +0.12, +0.02, -0.01, -0.03, -0.04, -0.01, -0.05, -0.04, +0.05, +0.04, +0.05, +0.09, -0.02, -0.16, -0.09, -0.11, -0.24, -0.37]
+                         SD of z by bin (1 expected): [0.95, 0.89, 1.08, 0.87, 0.97, 1.13, 1.10, 0.95, 0.92, 0.74, 0.90, 1.20, 1.06, 1.21, 0.93, 0.82, 0.95, 1.07, 1.20, 1.02]
+                         first-bin / last-bin relative SD of the estimate: 0.330 / 0.002
+  control: 1/f series against the exponent-1.2 model (amplitude matched at 0.02 Hz): worst relative bin error 0.91 (the bin SEs are 0.01 to 0.3) -> FAIL (as it must)
