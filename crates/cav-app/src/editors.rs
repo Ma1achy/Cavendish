@@ -80,6 +80,13 @@ pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&st
     {
         return serde_json::to_value(orientation).ok();
     }
+    // A body's shape changed to a profile kind: its starter (the schema's template is an empty
+    // polygon, which is refused).
+    if path.ends_with(".shape.kind")
+        && let Some(kind) = variant.and_then(cav_sim::ShapeKind::starter)
+    {
+        return serde_json::to_value(kind).ok();
+    }
     // A body's first part: a ball of its own material on its surface, two cells across.
     if let Some(shape) = path.strip_suffix(".parts[]") {
         let pitch = paths::get(&spec.to_value(), &format!("{shape}.pitch")).ok()?.as_f64()?;
@@ -1105,6 +1112,26 @@ pub fn structure(shell: &mut Shell, ui: &mut egui::Ui, scope: &str, prefix: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_kind_is_picked_from_its_starter() {
+        // The inspector's kind menu calls `starter` with the variant's name: the three profile kinds
+        // give a valid shape (the schema's template of one is an empty polygon, which is refused).
+        let spec = cav_sim::dev::point();
+        for name in ["Extrude", "Revolve", "Sweep"] {
+            let value = starter(&spec, "bodies[0].shape.kind", Some(name)).unwrap();
+            let kind: cav_sim::ShapeKind = serde_json::from_value(value).unwrap();
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.validate("k"), Ok(()), "{name}");
+        }
+        // Control: another kind is not given a profile starter.
+        let other = starter(&spec, "bodies[0].shape.kind", Some("Sphere"));
+        assert!(
+            other
+                .and_then(|v| serde_json::from_value::<cav_sim::ShapeKind>(v).ok())
+                .is_none_or(|k| !k.is_profiled())
+        );
+    }
 
     /// The editors shown for everything under `prefix`, drawn once with no window.
     fn drawn(shell: &mut Shell, prefix: &str) -> usize {

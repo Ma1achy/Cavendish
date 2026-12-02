@@ -382,6 +382,7 @@ even absolute moments are exact (odd ones by its own Cauchy–Schwarz): town's t
 **40,922 leaves** (from 688,801; 80× fewer than the opened chunks, criterion 10×), W3 held out
 **321** (≤ 1000; the hexadecapole alone had 6,817, the fifth order alone 2,764), W2 0.069. A summary
 is 624 bytes (2^19 of them 327 MB). E3 (read, alternated, the coordinator's window): **0.08×, 0.081×, 0.089×** of the baseline at 1e-2, 1e-4, 1e-6 (`main` 0.31×, 0.40×, 0.43×). The cost: a leaf's summary is about 5.5× `main`'s to make (470 against 87 ns), so the town's octree takes about 1.5 s against 0.9 (§7.25.1); the whole read of a tower is still no slower than `main`'s.
+-30 main's gpu tier red after -06/-29 merged: `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` past its 5-minute watchdog under load. Not a G1 regression: alone in the tier's debug build it passed in 214 s, and its only holes (279 and 79 on the two high circles) are all in frames whose far field met its budget (`cut_holes`, the stated bound). Each of the four fast-flight tests is now two (its six circles, its six dives), the same flights and assertion; gpu floor 78.
 **Next (from the S25 builder after -16, 2 Dec 2026):** TASK-S25-09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
 Open from -16: the rings tier keeps S5's octupole rule (its radii were measured with it; re-measured
 for order 5 they would shrink, `plan/IDEAS.md`).
