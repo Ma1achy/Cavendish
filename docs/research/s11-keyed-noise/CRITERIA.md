@@ -102,3 +102,36 @@ Philox4x32-10, Threefry2x64-20, and stream splitting (one sequential SplitMix64 
   at its first 10⁵ outputs (`07_cross_check.py`). The family-wise false-failure measurement uses
   24 seeds of the white kind (cheap) and the Rust run for the coloured kinds.
 - A4 C7 coherence: 2¹⁵ samples, segments of 2⁸, 12 bins, 24 seeds per case.
+
+## Added after the first run of 01 and 02 (NOT pre-registered; labelled so)
+
+First-run findings that prompted these: (i) N2's round trip |Φ(z(p))/p − 1| ≤ 2e-15 is missed (2.6e-14
+at p = 1.4e-16). The criterion was mis-specified: an error δz in z becomes a relative error |z|·δz in
+p in the tail (dΦ/Φ = (φ(z)/Φ)·dz ≈ |z|·dz), so z accurate to AS241's own stated 1e-16 relative gives
+p to about 7e-15 at z = 8.2. It is recorded as **missed as written**, not moved. (ii) The 4096-quantile
+control passes AD (quantisation 1/8192 is below the sampling noise 1/√n of the AD test), and the
+linear-combiner-plus-one-mix control passes G2 and G3. Both are reported as controls that the tests
+cannot see. The arms below are added so that the failure of a *control* is not the only evidence.
+
+- A5 (z-error) the relative error of z itself against a 90-digit Newton refinement of Φ, over the
+  same p: reported next to the AS241 claim ("accurate to about 1 part in 10**16", statlib header). No
+  pass mark is invented after the fact; it is compared with the stated claim.
+- A6 (tail counts) over 10⁶ keyed Gaussians the counts of |z| > 4 and |z| > 5 (expected 63.3 and 0.57)
+  within 4 Poisson SE; the table control must fail this arm.
+- A7 (collision witness) the linear-plus-one-mix control collides on a constructed pair of keys
+  ((s, t) and (s − C2, t + 1)); `keyed` is shown collision-free on that pair by the bijection-per-field
+  argument and by a scan of 2²⁰ keys with distinct low fields for repeated words.
+- A8 (GF(2) linearity) xorshift64 streams from seeds 1, 2, 3 satisfy out₃ = out₁ ⊕ out₂ at every
+  position (the defect of seeding a linear generator with adjacent integers).
+- A9 C1's range is d/τ ∈ [2⁻¹⁰, 32] (the leaf is at d/τ = 2⁻¹⁰ for leaf/τ = 1/512; a smaller ratio is
+  never built), and N2's reference samples are 3,000 p values and 2,000 arguments of ln and exp (the
+  90-digit series in `decimal` is slow).
+- A10 (written before 04 was run) C7's "every bin below the 0.1 % point of Beta(1, K − 1)" is mis-specified
+  for the same reason as N3's family-wise rule: over 12 log bins × 24 seeds a correct generator
+  breaks it with probability 1 − 0.999^288 = 25 %. Replaced before measuring by the log-bin
+  statistic z_b = (mean over the bin of |γ̂| − mean of the same statistic over 40 replicates of
+  white pairs built with the same fraction) / (their standard deviation), all 12 |z_b| < 3, which is
+  also the PSD test's form. The 40 replicates give the measured null mean and spread, so K_eff is
+  measured, not taken from a formula (as C5 requires). The same applies to C5's 12 bins × 24 seeds:
+  a correct generator breaks "every bin within 3 SE" in 12 × 0.0027 = 3.2 % of realisations (the S11
+  brief's N3 has 20 bins: 5.3 %), reported as measured.

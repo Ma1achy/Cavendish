@@ -1,0 +1,13 @@
+N1 the sampler calls only: ppnd16 (+ - * / sqrt), ln_portable (bit casts, + - * /), keyed (integer ops)
+N2 ln_portable over 2000 arguments in [2^-53, 1): worst error 1.81 ulp (criterion <= 2)
+N2 exp_portable over 2000 arguments in [-40, 0]: worst error 0.87 ulp (criterion <= 2)
+N2 round trip |Phi(z(p))/p - 1| over 3009 p in (0, 1/2): worst 2.58e-14 at p = 1.399e-16 (criterion <= 2e-15)
+A5 relative error of z against Newton-refined 90-digit quantile over 1200 p: worst 5.41e-16 at p = 1.453e-08 (AS241 states about 1e-16)
+   portable vs statistics.NormalDist.inv_cdf (libm log): worst relative difference 6.37e-16
+   extreme keyed Gaussians: word 0 -> -8.209536, word 2^64-1 -> 8.209536 (symmetric: True)
+N3 distribution of 1000000 keyed Gaussians (seed 2026, stream 16, tower 0, shot 0..n-1):
+  keyed AS241                        mean z -0.31  var z +1.06  skew z -1.07  exkurt z  -0.65  AD    0.41  max|z|  4.73  PASS
+  control: sum of 12 uniforms - 6    mean z -0.05  var z +0.06  skew z +0.09  exkurt z -10.43  AD    4.92  max|z|  4.38  FAIL
+  control: table of 4096 quantiles   mean z -0.02  var z -0.10  skew z +0.35  exkurt z  -0.87  AD    0.59  max|z|  3.67  PASS
+A6 tail counts keyed AS241                               : |z|>4 48 (expected 63.3, z -1.93); |z|>5 0 (expected 0.57, z -0.76)
+A6 tail counts control: table of 4096 quantiles (10^6)   : |z|>4 0 (expected 63.3, z -7.96); |z|>5 0 (expected 0.57, z -0.76)

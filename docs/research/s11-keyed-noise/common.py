@@ -187,15 +187,20 @@ class OUTerm:
         self.draws += 1
         return gauss(self.seed, self.stream, self.who, node_key(level, index))
 
-    def root(self, n: int) -> float:
-        return self.sigma * self.g(0, n)
+    def root(self, n: int, cache: dict | None = None) -> float:
+        if cache is not None and (0, n) in cache:
+            return cache[(0, n)]
+        v = self.sigma * self.g(0, n)
+        if cache is not None:
+            cache[(0, n)] = v
+        return v
 
     def value(self, t: float, cache: dict | None = None) -> float:
         J = self.J
         N = math.floor(t / self.h)  # exact: division by a power of two
         s = t / self.h - N  # exact
         n0 = N >> J
-        left, right = self.root(n0), self.root(n0 + 1)
+        left, right = self.root(n0, cache), self.root(n0 + 1, cache)
         for j in range(1, J + 1):
             p = N >> (J - j + 1)
             if cache is not None and (j, p) in cache:

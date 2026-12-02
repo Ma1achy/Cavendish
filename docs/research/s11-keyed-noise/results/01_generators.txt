@@ -1,0 +1,62 @@
+G1 known-answer vectors (Random123 tests/kat_vectors, 3 each): PASS
+SplitMix64 jump-ahead identity (stream = counter through mix): True
+LCG advance(1000) == 1000 steps: True | steps for delta=1e9: 30 (multiplies ~ 2 per step)
+
+G2 avalanche: cells (positions x 64 bits), cells beyond 5 SE, worst |z|; 4096 trials/position
+  keyed (4 x SplitMix mix)     cells  16384  beyond-5SE     0  worst   3.78  PASS
+  Philox4x32-10                cells  12288  beyond-5SE     0  worst   3.53  PASS
+  Threefry2x64-20              cells  16384  beyond-5SE     0  worst   4.09  PASS
+  control: xor-fields, 1 mix   cells  16384  beyond-5SE     0  worst   4.09  PASS
+  control: linear + 1 mix      cells  16384  beyond-5SE     0  worst   3.94  PASS
+  control: linear, no mix      cells  16384  beyond-5SE 15643  worst  64.00  FAIL
+
+G3 structured lattices: lag-1 z, worst bit-frequency z, byte chi-square z, key-exchange corr z
+  keyed (4 x SplitMix mix) (N = 1048576)
+    shot 0..N-1                lag1  -0.01  bit  2.72  chi  -0.12  mean 0.4992 var*12 0.9994  pass
+    tower x shot               lag1  -1.80  bit  2.70  chi  -0.75  mean 0.5001 var*12 1.0011  pass
+    stream x shot              lag1  +1.41  bit  2.51  chi  -1.89  mean 0.4999 var*12 0.9997  pass
+    seed x shot                lag1  -0.82  bit  2.38  chi  -1.51  mean 0.5002 var*12 1.0001  pass
+    diagonal (s+i, shot-i)     lag1  -0.36  bit  1.98  chi  -0.74  mean 0.4999 var*12 0.9989  pass
+    key-field exchange (a,b)<->(b,a) corr z  +0.36  pass
+  Philox4x32-10 (N = 65536)
+    shot 0..N-1                lag1  -1.35  bit  2.34  chi  +1.19  mean 0.5004 var*12 1.0029  pass
+    tower x shot               lag1  -1.69  bit  2.46  chi  -0.98  mean 0.4992 var*12 1.0010  pass
+    stream x shot              lag1  -1.38  bit  3.90  chi  -0.67  mean 0.5008 var*12 0.9946  pass
+    seed x shot                lag1  +0.12  bit  2.37  chi  -1.10  mean 0.5002 var*12 1.0053  pass
+    diagonal (s+i, shot-i)     lag1  -0.69  bit  3.00  chi  -0.33  mean 0.5002 var*12 1.0025  pass
+    key-field exchange (a,b)<->(b,a) corr z  -0.22  pass
+  Threefry2x64-20 (N = 65536)
+    shot 0..N-1                lag1  -0.26  bit  2.48  chi  -1.73  mean 0.5007 var*12 1.0079  pass
+    tower x shot               lag1  -1.03  bit  2.70  chi  +0.68  mean 0.4974 var*12 1.0044  pass
+    stream x shot              lag1  +0.62  bit  2.52  chi  -0.51  mean 0.5001 var*12 1.0077  pass
+    seed x shot                lag1  +1.25  bit  2.38  chi  +0.17  mean 0.5002 var*12 0.9927  pass
+    diagonal (s+i, shot-i)     lag1  +2.98  bit  2.90  chi  -0.85  mean 0.4998 var*12 1.0030  pass
+    key-field exchange (a,b)<->(b,a) corr z  +2.08  pass
+  control: xor-fields, 1 mix (N = 1048576)
+    shot 0..N-1                lag1  +0.94  bit  2.83  chi  +0.93  mean 0.5001 var*12 0.9997  pass
+    tower x shot               lag1 -25.07  bit 110.00  chi +11316.08  mean 0.4930 var*12 1.0333  FAIL
+    stream x shot              lag1 -25.09  bit 110.00  chi +11316.08  mean 0.4930 var*12 1.0333  FAIL
+    seed x shot                lag1 -25.10  bit 110.00  chi +11316.08  mean 0.4930 var*12 1.0333  FAIL
+    diagonal (s+i, shot-i)     lag1 +662.24  bit 1022.70  chi +4066383.70  mean 0.2679 var*12 0.6383  FAIL
+    key-field exchange (a,b)<->(b,a) corr z +256.00  FAIL
+  control: linear + 1 mix (N = 1048576)
+    shot 0..N-1                lag1  +0.39  bit  2.96  chi  +0.97  mean 0.5004 var*12 1.0001  pass
+    tower x shot               lag1  -0.55  bit  2.41  chi  +1.07  mean 0.5004 var*12 0.9986  pass
+    stream x shot              lag1  +0.42  bit  2.06  chi  +1.06  mean 0.4997 var*12 1.0015  pass
+    seed x shot                lag1  +0.71  bit  2.19  chi  -1.13  mean 0.4994 var*12 1.0003  pass
+    diagonal (s+i, shot-i)     lag1  -0.81  bit  2.48  chi  -0.26  mean 0.5004 var*12 0.9993  pass
+    key-field exchange (a,b)<->(b,a) corr z  +3.87  pass
+  control: linear, no mix (N = 1048576)
+    shot 0..N-1                lag1 +534.68  bit  0.04  chi -11.28  mean 0.5000 var*12 1.0000  FAIL
+    tower x shot               lag1 +533.66  bit  0.07  chi -11.22  mean 0.5000 var*12 1.0000  FAIL
+    stream x shot              lag1 +533.78  bit  0.12  chi -11.22  mean 0.5000 var*12 1.0000  FAIL
+    seed x shot                lag1 +532.06  bit 16.00  chi +2896.31  mean 0.4990 var*12 1.0037  FAIL
+    diagonal (s+i, shot-i)     lag1 +534.68  bit 1024.00  chi +40616.13  mean 0.5000 var*12 1.0000  FAIL
+    key-field exchange (a,b)<->(b,a) corr z  +0.00  pass
+
+
+A7 control 'linear + 1 mix': key (seed, tower) and (seed - C2, tower + 1) give the same word: True
+A7 keyed: 2^20 keys with distinct (stream, tower, shot): repeated words 0 (birthday expectation 3.0e-08)
+A8 xorshift64 seeds 1, 2, 3: out3 == out1 ^ out2 at 64 of 64 positions
+stream splitting by adjacent seeds, xorshift64, first 64 numbers of 64 streams: worst |corr z| vs stream 0 = 2.71
+  first outputs of seeds 1..4: ['0x40822041', '0x81044082', '0xc18660c3', '0x102088104'] (small seeds: low-entropy states, the Matsumoto et al. 2007 defect)
