@@ -233,3 +233,184 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
     let c = wrong_way.difference(Vec3::ZERO, heights, lower, upper, 1.0);
     assert!((a[0] - c[0]).abs() > 1e-6 * a[0].abs(), "the other way round must differ: {a:?} {c:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// P4, P5, P6: what a turning body sounds like.
+
+/// The first `n` shots (a whole number of periods of the lines looked at): `(times, values)`.
+fn first(series: (Vec<f64>, Vec<f64>), n: usize) -> (Vec<f64>, Vec<f64>) {
+    assert!(series.0.len() >= n, "{} shots, wanted {n}", series.0.len());
+    (series.0[..n].to_vec(), series.1[..n].to_vec())
+}
+
+/// A 1.0 × 0.1 × 0.1 m bar of voxels (pitch 0.05 m, 2 samples a side), of `material`.
+fn bar(material: Option<&str>) -> ShapeSpec {
+    ShapeSpec { material: material.map(str::to_owned), ..ShapeSpec::new(ShapeKind::Cuboid { size: [1.0, 0.1, 0.1] }, 0.05, 2) }
+}
+
+/// A scene of one bar, 2 m from tower 1 at the height of its atoms, spinning at `f` about the
+/// vertical through its centre, over 210 s (100 shots at the 2 s cycle are used).
+fn spinning_bar(f: f64, heavier_end: bool) -> (Vec<f64>, Vec<f64>) {
+    use cav_sim::shape::{PartKind, PartMode, PartSpec};
+    let mut shape = bar(Some("steel"));
+    let mut scene = scene_with(210.0, Vec::new());
+    if heavier_end {
+        // The last 0.1 m of the bar a hundredth denser than the rest: one end 1 % heavier.
+        let steel = cav_sim::materials::find(&[], "steel").unwrap().density;
+        scene.materials.push(cav_sim::MaterialSpec::plain("heavier steel", 1.01 * steel, "#8090a0"));
+        shape.parts.push(PartSpec {
+            mode: PartMode::Paint,
+            material: Some("heavier steel".into()),
+            at: [0.45, 0.0, 0.0],
+            kind: PartKind::Solid { shape: ShapeKind::Cuboid { size: [0.1, 0.1, 0.1] } },
+        });
+    }
+    let body = turned(BodySpec::shaped("bar", 1.0, shape, Motion::Static { position: [2.0, 0.0, 2.5] }), spin(f, [0.0; 3]));
+    scene.bodies = vec![body];
+    assert_eq!(scene.validate(), Ok(()));
+    first(gradiometer(&scene), 100)
+}
+
+/// P4. Criterion, written first: a steel bar 1.0 × 0.1 × 0.1 m spinning at f = 0.05 Hz about the
+/// vertical through its centre, 2 m from tower 1: the lines at f and 3f are each at most 1e-9 of
+/// the line at 2f (which is there: the bar is a dumbbell), and 4f is there too; control: one end
+/// 1 % heavier puts a line at f at least 1e-3 of the line at 2f.
+fn dumbbell_odd_lines() -> f64 {
+    let f = 0.05;
+    let (times, values) = spinning_bar(f, false);
+    let lines: Vec<f64> = (1..=4).map(|k| line(&times, &values, f64::from(k) * f)).collect();
+    eprintln!("P4 the bar's lines at f, 2f, 3f, 4f (rad): {lines:?}");
+    assert!(lines[1] > 1e-9, "the 2f line is heard: {:e} rad", lines[1]);
+    assert!(lines[3] > 0.0, "and so is 4f");
+    let (times, values) = spinning_bar(f, true);
+    let heavier: Vec<f64> = (1..=2).map(|k| line(&times, &values, f64::from(k) * f)).collect();
+    eprintln!("P4 control, one end 1 % heavier: lines at f, 2f (rad): {heavier:?}");
+    assert!(heavier[0] >= 1e-3 * heavier[1], "the control must show a line at f: {heavier:?}");
+    lines[0].max(lines[2]) / lines[1]
+}
+
+cav_validate::case! {
+    test: validation_a_spinning_dumbbell_reads_at_2f,
+    name: "pose.spinning_dumbbell_reads_at_2f",
+    subsystem: "pose",
+    slice: "S6",
+    reference: ClosedForm,
+    against: "a steel bar 1.0 × 0.1 × 0.1 m of voxels spinning at 0.05 Hz about the vertical through its centre, 2 m from tower 1 (100 shots, whole periods): the larger of the lines at f and 3f over the line at 2f (a dumbbell has only even harmonics)",
+    unit: Relative,
+    tolerance: 1e-9,
+    measure: cav_validate::Measured::Error(dumbbell_odd_lines()),
+}
+
+/// One body alone at tower 1, 100 shots of it, as `(times, values)`.
+fn alone(body: BodySpec) -> (Vec<f64>, Vec<f64>) {
+    first(gradiometer(&scene_with(210.0, vec![body])), 100)
+}
+
+/// A body of 100 kg (a point, or a 0.2 m voxel cube) beside tower 1, on `motion`.
+fn rotor_body(point: bool, motion: Motion, orientation: Option<Orientation>) -> BodySpec {
+    let mut body = if point {
+        BodySpec::moving("rotor", 100.0, motion)
+    } else {
+        BodySpec::shaped("rotor", 100.0, ShapeSpec::new(ShapeKind::Cuboid { size: [0.2; 3] }, 0.05, 2), motion)
+    };
+    body.orientation = orientation;
+    body
+}
+
+/// P5. Criterion, written first: (a) a point mass on `Spin { pivot }` reads as the same mass on
+/// `Circular` with the same frequency and radius, within 1e-13 of the larger of the two at every
+/// shot; (b) a voxel cube 0.2 m on the arm (0.5 m from the pivot): a line at f, its 4f lattice line
+/// recorded; (c) control: the same cube with the pivot at 0 has no line at f above 1e-12 of its
+/// static signal.
+fn rotor_agreement() -> f64 {
+    let (f, r, at) = (0.05, 0.5, [2.0, 0.0, 2.5]);
+    let spun = alone(rotor_body(true, Motion::Static { position: at }, Some(spin(f, [r, 0.0, 0.0]))));
+    // centre − R(t)·pivot = at − r (cos θ, sin θ, 0): a circle with u = −r x̂ and v = −r ŷ.
+    let orbit = Motion::Circular { centre: at, u: [-r, 0.0, 0.0], v: [0.0, -r, 0.0], frequency: f, phase: 0.0 };
+    let circled = alone(rotor_body(true, orbit, None));
+    let worst = spun.1.iter().zip(&circled.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
+    // Control: the pivot on the other side is another orbit.
+    let other = alone(rotor_body(true, Motion::Static { position: at }, Some(spin(f, [-r, 0.0, 0.0]))));
+    let miss = spun.1.iter().zip(&other.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
+    assert!(miss > 1e-3, "an orbit on the other side must differ: {miss:e}");
+
+    // (b) the cube on the arm: a line at f; (c) at the centre none.
+    let cube = alone(rotor_body(false, Motion::Static { position: at }, Some(spin(f, [r, 0.0, 0.0]))));
+    let (at_f, at_4f) = (line(&cube.0, &cube.1, f), line(&cube.0, &cube.1, 4.0 * f));
+    let still = alone(rotor_body(false, Motion::Static { position: at }, None));
+    let centred = alone(rotor_body(false, Motion::Static { position: at }, Some(spin(f, [0.0; 3]))));
+    let centred_f = line(&centred.0, &centred.1, f);
+    let static_signal = still.1.iter().sum::<f64>() / still.1.len() as f64;
+    eprintln!(
+        "P5 the offset cube: line at f {at_f:.3e} rad, its 4f lattice line {at_4f:.3e} rad (the orbit sets f, the lattice 4f); \
+         point on Spin against Circular {worst:.2e}; centred cube's line at f {centred_f:.2e} against its static signal {static_signal:.3e}"
+    );
+    assert!(at_f > 1e-6, "the orbiting cube has a line at f: {at_f:e}");
+    assert!(centred_f <= 1e-12 * static_signal.abs(), "a cube turning about its centre has no line at f: {centred_f:e}");
+    worst
+}
+
+cav_validate::case! {
+    test: validation_an_offset_rotor_reads_at_f,
+    name: "pose.offset_rotor_reads_at_f",
+    subsystem: "pose",
+    slice: "S6",
+    reference: ClosedForm,
+    against: "a point mass of 100 kg on Spin with a pivot 0.5 m from its centre, against the same mass on Circular with the same frequency and radius, every one of 100 shots beside tower 1; the voxel cube on the arm has a line at f and the centred cube none",
+    unit: Relative,
+    tolerance: 1e-13,
+    measure: cav_validate::Measured::Error(rotor_agreement()),
+}
+
+/// A voxel cylinder (radius 0.3 m, 0.6 m long, axis z, pitch 0.05 m: twelve cells across, so the
+/// lattice is symmetric about the axis) of steel, spinning about its axis at `f`; with `extra`, a
+/// 0.05 m cell added on one side that is empty on the other, the control.
+fn spinning_cylinder(f: f64, extra: bool) -> (Vec<f64>, Vec<f64>) {
+    use cav_sim::shape::{PartKind, PartMode, PartSpec};
+    let mut shape = ShapeSpec {
+        material: Some("steel".into()),
+        ..ShapeSpec::new(ShapeKind::Cylinder { radius: 0.3, length: 0.6, axis: cav_sim::Axis::Z }, 0.05, 2)
+    };
+    if extra {
+        shape.parts.push(PartSpec {
+            mode: PartMode::Add,
+            material: Some("steel".into()),
+            at: [0.325, 0.0, 0.0],
+            kind: PartKind::Solid { shape: ShapeKind::Cuboid { size: [0.05; 3] } },
+        });
+    }
+    alone(turned(BodySpec::shaped("cylinder", 1.0, shape, Motion::Static { position: [1.6, 0.0, 2.5] }), spin(f, [0.0; 3])))
+}
+
+/// P6. Criterion, written first: a voxel cylinder spinning about its axis at f = 0.025 Hz: every
+/// line from f to 9f other than 4f and 8f is at most 1e-9 of the largest line; 4f is there (the
+/// lattice's); control: the same cylinder with a cell added on one side has a line at f above that
+/// bar. Recorded, not gated: a cylinder re-voxelised in the world each shot is the same cylinder
+/// every shot (the shape is round), so it has no line at all, and the lattice lines are what the
+/// body-fixed voxels add (the shapes study, `docs/research/exact-skin-and-partial-fill.md` §3.1).
+fn lattice_only_lines() -> f64 {
+    let f = 0.025;
+    let (times, values) = spinning_cylinder(f, false);
+    let lines: Vec<f64> = (1..=9).map(|k| line(&times, &values, f64::from(k) * f)).collect();
+    let largest = lines.iter().fold(0.0f64, |m, v| m.max(*v));
+    eprintln!("P6 the cylinder's lines at f … 9f (rad): {lines:?}");
+    assert!(lines[3] > 0.0 && lines[3] == largest || lines[7] == largest, "the largest is a lattice line: {lines:?}");
+    let off_lattice = lines.iter().enumerate().filter(|(k, _)| (k + 1) % 4 != 0).map(|(_, v)| *v).fold(0.0f64, f64::max);
+    let (times, values) = spinning_cylinder(f, true);
+    let broken = line(&times, &values, f);
+    eprintln!("P6 control, a cell added on one side: the line at f is {broken:e} rad");
+    assert!(broken > 1e-9 * largest, "the control must add a line at f: {broken:e} against {largest:e}");
+    off_lattice / largest
+}
+
+cav_validate::case! {
+    test: validation_a_spinning_cylinder_shows_only_lattice_lines,
+    name: "pose.spinning_cylinder_shows_only_lattice_lines",
+    subsystem: "pose",
+    slice: "S6",
+    reference: ClosedForm,
+    against: "a steel voxel cylinder (radius 0.3 m, 0.6 m long, twelve cells across) spinning about its axis at 0.025 Hz beside tower 1: the largest line among f … 9f other than 4f and 8f over the largest line (the lattice's, at 4f)",
+    unit: Relative,
+    tolerance: 1e-9,
+    measure: cav_validate::Measured::Error(lattice_only_lines()),
+}
