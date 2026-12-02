@@ -1,0 +1,16 @@
+k_eff = 9.0017e+09 rad/m; T = 0.73 s; dr = 5.0 m
+  D =   800 m, h = 12 m, 1000 kg: flight -3.125348e-06 rad, Eq. 13 -3.123462e-06 rad, ratio 1.00060
+  D =   400 m, h = 12 m, 1000 kg: flight -2.497272e-05 rad, Eq. 13 -2.491189e-05 rad, ratio 1.00244
+  D =   200 m, h = 12 m, 1000 kg: flight -1.988229e-04 rad, Eq. 13 -1.968865e-04 rad, ratio 1.00983
+  D =   100 m, h = 12 m, 1000 kg: flight -1.560311e-03 rad, Eq. 13 -1.500139e-03 rad, ratio 1.04011
+  D =    50 m, h = 12 m, 1000 kg: flight -1.156387e-02 rad, Eq. 13 -9.850934e-03 rad, ratio 1.17389
+sign change of the flight phase at D = [] m; Eq. 13's: sqrt(2) h = 16.97 m
+effective height at which a uniform gradient is read through the flight: 2.169 m (above each launch point)
+Eq. 13 with h shifted by the effective height (h -> h - 2.17 m): -2.494511e-05 ratio 1.00111
+
+Where the flight phase changes sign, against Eq. 13's sqrt(2) h and the effective-height form sqrt(2)(h - 2.169):
+  h =    12 m: crossing at D =    9.590 m; sqrt(2) h =   16.971; sqrt(2)(h - 2.169) =   13.903
+  h =    30 m: crossing at D =   35.598 m; sqrt(2) h =   42.426; sqrt(2)(h - 2.169) =   39.359
+  h =   100 m: crossing at D =  134.748 m; sqrt(2) h =  141.421; sqrt(2)(h - 2.169) =  138.354
+  h =   200 m: crossing at D =  276.190 m; sqrt(2) h =  282.843; sqrt(2)(h - 2.169) =  279.775
+  h =   400 m: crossing at D =  559.010 m; sqrt(2) h =  565.685; sqrt(2)(h - 2.169) =  562.618

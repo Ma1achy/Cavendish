@@ -26,7 +26,7 @@ fn v1_series(anchor: &Anchor, tower: Vec3) -> Vec<f64> {
 /// The same series from the engine's forward model with the given instrument.
 fn engine_series(instrument: Instrument, anchor: &Anchor, tower: Vec3) -> Vec<f64> {
     let reader = Reader::new(instrument);
-    let source = Mass::point(anchor.mass, anchor.path);
+    let source = Mass::point(anchor.mass, move |t: cav_core::time::Time| (anchor.path)(t.seconds()));
     anchor.times().map(|t| reader.phase(tower, &source, t)).collect()
 }
 
@@ -241,7 +241,7 @@ fn the_published_anchor_sizes_are_what_the_references_give() {
     let times = fixture("scripts/1d_oscillator/t.npy");
     let engine_swing = |mass: f64| {
         let reader = Reader::new(Instrument::aion10());
-        let source = Mass::point(mass, anchors::OSCILLATION.path);
+        let source = Mass::point(mass, |t: cav_core::time::Time| (anchors::OSCILLATION.path)(t.seconds()));
         let series: Vec<f64> = times.iter().map(|&t| reader.phase(Vec3::ZERO, &source, t)).collect();
         swing(&series) * mrad
     };

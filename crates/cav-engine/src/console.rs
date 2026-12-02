@@ -4,6 +4,7 @@
 //! second path into the engine, only another way to write the first. [`describe`] is the inverse:
 //! the line that would issue a given command, which is also what the log shows.
 
+use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, LIBRARY, NamedView, Projection, SceneSpec, Target};
 
@@ -953,7 +954,9 @@ impl Engine {
                 Ok(Request::Ask(Query::Signal { tower, channel, span, compared }))
             }
             ("reading", []) => Ok(Request::Ask(Query::Reading(None))),
-            ("reading", [t]) => Ok(Request::Ask(Query::Reading(Some(number(t, "seconds", name)?)))),
+            ("reading", [t]) => {
+                Ok(Request::Ask(Query::Reading(Some(Time::from_seconds(number(t, "seconds", name)?)))))
+            }
             ("undo", []) => Ok(Request::Do(Command::Undo)),
             ("redo", []) => Ok(Request::Do(Command::Redo)),
             ("select", ["none"]) => Ok(Request::Do(Command::Select(None))),
@@ -970,9 +973,9 @@ impl Engine {
             }
             // `start` and `end` are read here, against the scene as it is: the command (and the
             // journal's line) is the seek to that time.
-            ("seek", ["start"]) => Ok(Request::Do(Command::Seek(0.0))),
-            ("seek", ["end"]) => Ok(Request::Do(Command::Seek(self.spec().duration))),
-            ("seek", [t]) => Ok(Request::Do(Command::Seek(number(t, "seconds", name)?))),
+            ("seek", ["start"]) => Ok(Request::Do(Command::Seek(Time::ZERO))),
+            ("seek", ["end"]) => Ok(Request::Do(Command::Seek(Time::from_seconds(self.spec().duration)))),
+            ("seek", [t]) => Ok(Request::Do(Command::Seek(Time::from_seconds(number(t, "seconds", name)?)))),
             ("view", ["home"]) => view(ViewCommand::Home { pane }),
             ("view", [direction]) => match NamedView::parse(direction) {
                 Some(named) => view(ViewCommand::Look { pane, view: named }),
@@ -1713,7 +1716,7 @@ mod tests {
             ("select world", Command::Select(Some(Target::World))),
             ("select body 2", Command::Select(Some(Target::Body(2)))),
             ("select none", Command::Select(None)),
-            ("seek 4.2", Command::Seek(4.2)),
+            ("seek 4.2", Command::Seek(cav_core::time::Time::from_seconds(4.2))),
             ("view top", Command::View(ViewCommand::Look { pane: 0, view: NamedView::Top })),
             ("view west @3", Command::View(ViewCommand::Look { pane: 2, view: NamedView::West })),
             ("view home", Command::View(ViewCommand::Home { pane: 0 })),
@@ -1926,11 +1929,21 @@ mod tests {
         }
         // `seek start` and `seek end` are read against the scene and are the seek to that time
         // (which is what the log and the journal then say: `seek 0`, `seek 12`).
-        assert_eq!(engine.parse("seek start"), Ok(Request::Do(Command::Seek(0.0))));
-        assert_eq!(engine.parse("seek end"), Ok(Request::Do(Command::Seek(engine.spec().duration))));
+        assert_eq!(
+            engine.parse("seek start"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(0.0))))
+        );
+        assert_eq!(
+            engine.parse("seek end"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(engine.spec().duration))))
+        );
         let mut longer = Engine::new();
         longer.run_line("set duration 20").unwrap();
-        assert_eq!(longer.parse("seek end"), Ok(Request::Do(Command::Seek(20.0))), "the scene's own end");
+        assert_eq!(
+            longer.parse("seek end"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(20.0)))),
+            "the scene's own end"
+        );
         assert!(engine.parse("seek middle").is_err());
         // Control: lines that differ give commands that differ.
         assert_ne!(engine.parse("view top"), engine.parse("view bottom"));

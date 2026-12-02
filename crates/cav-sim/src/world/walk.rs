@@ -39,6 +39,7 @@
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, radians.
 
+use cav_core::time::Time;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -552,7 +553,7 @@ impl Far {
 }
 
 impl Source for Far {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| self.at(tower, height, lower, upper))
     }
 }
@@ -569,7 +570,7 @@ pub struct LedgerSource<'a> {
 }
 
 impl Source for LedgerSource<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let (z0, z1) = (tower.z + height + lower.min(upper), (upper - lower).abs());
             let base = Vec3::new(tower.x, tower.y, z0);

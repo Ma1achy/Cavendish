@@ -31,7 +31,7 @@ fn gpu_meshes_made_off_the_frame_draw_the_same() {
         scene: &spec,
         view: &view,
         highlight: None,
-        time: 0.0,
+        time: cav_core::time::Time::ZERO,
         content: PaneContent::Scene,
         span: None,
         voxels: None,

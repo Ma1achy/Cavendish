@@ -9,11 +9,12 @@
 //! frame; [`Poses`] is where those frames are resolved, once per read, and cycles refused. Until
 //! then each body's pose depends on that body alone.
 
+use cav_core::time::Time;
 use cav_core::{Pose, Quat, Vec3};
 
 use crate::spec::{BodySpec, SceneSpec};
 
-/// The poses of a scene's bodies, by index, as functions of time (seconds on the scene's clock).
+/// The poses of a scene's bodies, by index, as functions of time (instants on the scene's clock).
 #[derive(Clone, Copy, Debug)]
 pub struct Poses<'a> {
     bodies: &'a [BodySpec],
@@ -40,31 +41,31 @@ impl<'a> Poses<'a> {
         self.bodies.is_empty()
     }
 
-    /// Body `n`'s pose at `t` seconds.
+    /// Body `n`'s pose at `t`.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn pose(&self, n: usize, t: f64) -> Pose {
+    pub fn pose(&self, n: usize, t: impl Into<Time>) -> Pose {
         self.bodies[n].pose(t, self.gravity)
     }
 
-    /// Where body `n`'s centre is at `t` seconds, metres, the world's frame.
+    /// Where body `n`'s centre is at `t`, metres, the world's frame.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn position(&self, n: usize, t: f64) -> Vec3 {
+    pub fn position(&self, n: usize, t: impl Into<Time>) -> Vec3 {
         self.pose(n, t).position
     }
 
-    /// Body `n`'s turn at `t` seconds: body frame to world frame. [`Quat::IDENTITY`] for a body
+    /// Body `n`'s turn at `t`: body frame to world frame. [`Quat::IDENTITY`] for a body
     /// with no orientation.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn rotation(&self, n: usize, t: f64) -> Quat {
+    pub fn rotation(&self, n: usize, t: impl Into<Time>) -> Quat {
         self.pose(n, t).rotation
     }
 

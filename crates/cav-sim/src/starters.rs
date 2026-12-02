@@ -120,6 +120,10 @@ pub fn lift(body: &BodySpec) -> f64 {
             ShapeKind::Polyhedron { vertices } => vertices.iter().map(|v| -v.0[2]).fold(0.0_f64, f64::max),
             ShapeKind::Mesh { .. } => 0.0,
             ShapeKind::Triangles { vertices, .. } => vertices.iter().map(|v| -v.0[2]).fold(0.0_f64, f64::max),
+            // The lowest point of the solid's box, which is known without a file.
+            kind @ (ShapeKind::Extrude { .. } | ShapeKind::Revolve { .. } | ShapeKind::Sweep { .. }) => {
+                kind.bounds().map_or(0.0, |b| (-b.lo.z).max(0.0))
+            }
         },
         None => body.radius,
     }
@@ -158,6 +162,12 @@ pub fn reach(body: &BodySpec) -> f64 {
                 .map(|v| (v.0[0] * v.0[0] + v.0[1] * v.0[1] + v.0[2] * v.0[2]).sqrt())
                 .fold(0.0, f64::max),
             ShapeKind::Mesh { .. } => 1.0,
+            kind @ (ShapeKind::Extrude { .. } | ShapeKind::Revolve { .. } | ShapeKind::Sweep { .. }) => {
+                kind.bounds().map_or(1.0, |b| {
+                    let far = |lo: f64, hi: f64| lo.abs().max(hi.abs());
+                    far(b.lo.x, b.hi.x).hypot(far(b.lo.y, b.hi.y)).hypot(far(b.lo.z, b.hi.z))
+                })
+            }
             ShapeKind::Triangles { vertices, .. } => vertices
                 .iter()
                 .map(|v| (v.0[0] * v.0[0] + v.0[1] * v.0[1] + v.0[2] * v.0[2]).sqrt())

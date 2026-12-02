@@ -23,10 +23,11 @@
 //! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); the
 //! ellipsoid, ring, rod, sheet, disc and solids of revolution as exact potentials, `g` and `T` from
 //! jets, with their exact moments (`analytic`); sine and cosine of turns, the same bits on every
-//! platform (`trig`, S29); a material's density field, its noise and hashes, and the exact moments
-//! of each leaf under it (`density`), read by `voxel::graded`; the fundamental Rayleigh wave of a
-//! homogeneous half-space (speed, `γ`, the traction-free field) and the potential, acceleration and
-//! vertical gradient it makes in closed form (`rayleigh`, S12).
+//! platform (`trig`, S29); time as whole spans and an offset, with phases reduced exactly (`time`, S29);
+//! a material's density field, its noise and hashes, and the exact moments of each leaf under it
+//! (`density`), read by `voxel::graded`; the fundamental Rayleigh wave of a homogeneous half-space
+//! (speed, `γ`, the traction-free field) and the potential, acceleration and vertical gradient it
+//! makes in closed form (`rayleigh`, S12).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -48,6 +49,7 @@ pub mod npy;
 pub mod polyhedral;
 pub mod rayleigh;
 pub mod spectrum;
+pub mod time;
 pub mod trig;
 pub mod voxel;
 

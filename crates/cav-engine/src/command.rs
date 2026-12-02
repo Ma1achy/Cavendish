@@ -3,6 +3,7 @@
 //! Everything is plain serialisable data, so a command can come from a button, a console line, the
 //! CLI, an MCP tool or a file, and be journalled and replayed.
 
+use cav_core::time::Time;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, Target, ViewSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -74,8 +75,13 @@ pub enum Command {
         /// The first stage to compute again.
         from: Stage,
     },
-    /// Move the playhead to this time, seconds; clamped to the scene's duration.
-    Seek(f64),
+    /// Move the playhead to this time (seconds as a number, or `{span, offset}` past one span of
+    /// 1,048,576 s); clamped to the scene's duration.
+    Seek(
+        #[serde(with = "cav_sim::time_serde")]
+        #[schemars(with = "cav_sim::time_serde::TimeRepr")]
+        Time,
+    ),
     /// Select something, or nothing.
     Select(Option<Target>),
     /// Change how a pane looks at the scene. Never an edit.
@@ -616,7 +622,11 @@ pub enum Query {
     /// none is given). The engine's reading worker computes it; this answers with the last whole
     /// reading and says whether it is the one asked for (`refined`), an earlier one (`stale`) or
     /// none yet (`computing`). Nothing is computed on the caller's thread.
-    Reading(Option<f64>),
+    Reading(
+        #[serde(default, with = "cav_sim::time_serde::option")]
+        #[schemars(with = "Option<cav_sim::time_serde::TimeRepr>")]
+        Option<Time>,
+    ),
     /// The periodogram of one channel of one tower's signal, with the combs of the scene's
     /// oscillating bodies: the classical periodogram when the tower's shots are evenly spaced and
     /// all taken, the Lomb–Scargle periodogram (by non-uniform FFT) otherwise; the reply's
@@ -825,8 +835,10 @@ pub struct SignalReply {
 /// What every tower reads from one shot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadingReply {
-    /// When the shot these numbers are for is read out, seconds.
-    pub time: f64,
+    /// When the shot these numbers are for is read out, on the scene's clock.
+    #[serde(with = "cav_sim::time_serde")]
+    #[schemars(with = "cav_sim::time_serde::TimeRepr")]
+    pub time: Time,
     /// `refined`: the reading asked for. `stale`: the last whole reading, for an earlier time or
     /// scene; ask again. `computing`: there is none to show yet.
     pub state: Standing,
@@ -917,8 +929,10 @@ pub struct Stats {
     pub room: bool,
     /// Whether the scene has a floor.
     pub floor: bool,
-    /// The playhead, seconds.
-    pub time: f64,
+    /// The playhead, on the scene's clock.
+    #[serde(with = "cav_sim::time_serde")]
+    #[schemars(with = "cav_sim::time_serde::TimeRepr")]
+    pub time: Time,
     /// The timeline's length, seconds.
     pub duration: f64,
     /// What is selected.

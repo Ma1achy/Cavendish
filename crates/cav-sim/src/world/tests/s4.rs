@@ -6,6 +6,7 @@
 
 use cav_core::Vec3;
 use cav_core::forward::Source;
+use cav_core::time::Time;
 use cav_core::voxel::tree::Moments;
 use cav_core::voxel::world::{Chunk, WorldGrid};
 
@@ -133,7 +134,7 @@ impl Multipole {
 pub(super) struct Moments4(pub(super) Vec<Multipole>);
 
 impl Source for Moments4 {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let mut sum = 0.0;
             for far in &self.0 {
@@ -150,7 +151,7 @@ impl Source for Moments4 {
 pub(super) struct Bound4<'a>(pub(super) &'a [Multipole]);
 
 impl Source for Bound4<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let (z0, z1) = (tower.z + height + lower.min(upper), (upper - lower).abs());
             let base = Vec3::new(tower.x, tower.y, z0);

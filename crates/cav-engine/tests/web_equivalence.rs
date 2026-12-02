@@ -29,7 +29,71 @@ const PATIENCE: Duration = Duration::from_secs(600);
 /// (the Lomb–Scargle or FFT periodogram), and a box in the world volume (its chunks, read through
 /// the cube kernel; S4).
 fn scenes() -> Vec<SceneSpec> {
-    vec![dev::point(), dev::sphere(), dev::comb(), dev::world_box()]
+    vec![dev::point(), dev::sphere(), dev::comb(), dev::world_box(), periodic_laws()]
+}
+
+/// Row C4's scene: one tower and a body on each periodic law of S29 (`Linear`, `Circular`,
+/// `Modes`, a `Pendulum` and a `Sphere` motion, and a turned voxel cube on `Spin`), all at
+/// frequencies whose phases the portable sine places, so every label of it is held to the bit.
+fn periodic_laws() -> SceneSpec {
+    use cav_sim::{BodySpec, ModeSpec, Motion, Orientation, ShapeKind, ShapeSpec};
+    let mut scene = dev::void();
+    scene.name = "periodic-laws".into();
+    scene.array.towers = vec![cav_sim::TowerSpec::at("tower 1", [0.0, 0.0, 0.0])];
+    scene.duration = 12.0;
+    let at = [2.0, 0.0, 1.0];
+    let moving = |label: &str, motion| BodySpec::moving(label, 1.0, motion);
+    scene.bodies = vec![
+        moving(
+            "linear",
+            Motion::Linear { centre: at, amplitude: [0.2, 0.1, 0.3], frequency: 0.25, phase: 90.0 },
+        ),
+        moving(
+            "circular",
+            Motion::Circular {
+                centre: at,
+                u: [0.3, 0.0, 0.0],
+                v: [0.0, 0.0, 0.3],
+                frequency: 0.3,
+                phase: 30.0,
+            },
+        ),
+        moving(
+            "modes",
+            Motion::Modes {
+                centre: at,
+                amplitude: [0.2, 0.1, 0.3],
+                modes: vec![
+                    ModeSpec { frequency: 0.25, scale: 1.0, phase: 0.0 },
+                    ModeSpec { frequency: 0.7, scale: 0.5, phase: 45.0 },
+                ],
+            },
+        ),
+        moving(
+            "pendulum",
+            Motion::Pendulum { pivot: [-2.0, 0.0, 3.0], length: 2.0, major: 0.4, minor: 0.2, azimuth: 20.0 },
+        ),
+        moving(
+            "sphere",
+            Motion::Sphere {
+                centre: [0.0, 2.0, 1.0],
+                radius: 0.5,
+                tilt: 30.0,
+                tilt_frequency: 0.2,
+                spin_frequency: 0.1,
+            },
+        ),
+    ];
+    let mut cube = BodySpec::shaped(
+        "spinning",
+        5.0,
+        ShapeSpec::new(ShapeKind::Cuboid { size: [0.4, 0.2, 0.1] }, 0.05, 1),
+        Motion::Static { position: [0.0, -2.0, 1.0] },
+    );
+    cube.orientation =
+        Some(Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.15, phase: 10.0, pivot: [0.0; 3] });
+    scene.bodies.push(cube);
+    scene
 }
 
 /// Every number the engine gives a client for each scene, labelled `scene/what`.
@@ -39,7 +103,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         let name = scene.name.clone();
         let mut engine = Engine::new();
         engine.apply(Command::load(scene)).expect("a dev scene loads");
-        engine.apply(Command::Seek(1.0)).expect("a seek");
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0))).expect("a seek");
         assert!(engine.settle(PATIENCE), "{name}: not settled in {PATIENCE:?}");
         let (_, signal) = engine.signal();
         let signal = signal.expect("a settled scene has a signal");
@@ -47,7 +111,9 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         out.push((format!("{name}/signal.upper"), signal.upper.clone()));
         out.push((format!("{name}/signal.gradiometer"), signal.gradiometer.clone()));
         out.push((format!("{name}/signal.clock"), signal.clock.clone()));
-        let Ok(Reply::Reading(reading)) = engine.query(&Query::Reading(Some(1.0))) else {
+        let Ok(Reply::Reading(reading)) =
+            engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0))))
+        else {
             panic!("{name}: no reading")
         };
         let phases = reading.towers.iter().flat_map(|t| [t.lower, t.upper, t.gradiometer]).collect();
@@ -125,18 +191,18 @@ impl Found {
 }
 
 /// The labels whose numbers go through `sin`, `cos`, `exp` or `log`, and so may differ in their
-/// last bits (wasm takes Rust's own maths library, native the platform's): `comb`'s oscillator
-/// is placed by a sine, which reaches its three signal channels, the reading under the playhead
-/// and, through those signal values, its periodogram's power (the FFT's own twiddles are the same
-/// bits on both: S17's second review, item 4). Every other label is held to the bit. A
-/// label is added here only with a line in the slice notes saying which function it goes through.
-const THROUGH_LIBM: [&str; 5] = [
-    "comb/signal.lower",
-    "comb/signal.upper",
-    "comb/signal.gradiometer",
-    "comb/reading@1s",
-    "comb/periodogram.power",
-];
+/// last bits (wasm takes Rust's own maths library, native the platform's). Since TASK-S6-12 /
+/// TASK-S29-04 (`docs/slices/S29.md` §3, row C8) every motion's phase is reduced in turns
+/// (`cav_core::time::turns`) and placed by the portable sine (`cav_core::trig`, `+ − ×` only), so
+/// `comb`'s signal channels and the reading under the playhead are held to the bit, as is every
+/// label of the new scenes but one kind. **What is left:** a periodogram's power, whose FFT
+/// takes its twiddles from `Complex::unit` (`cav_core::spectrum`), the platform's `f64::sin_cos`:
+/// measured on Windows in TASK-S6-12's review, 500 of `comb`'s and 3 of `periodic-laws`' powers
+/// differ (bins whose power is at the rounding level, e.g. `comb`'s bin 0: 1.13e-34 natively,
+/// 1.23e-34 in wasm), so they are held to [`TOLERANCE`] of the largest power. (The task had taken the twiddles
+/// to be portable; on Windows they are not.) A label is added here only with a line in the slice
+/// notes saying which function it goes through.
+const THROUGH_LIBM: [&str; 2] = ["comb/periodogram.power", "periodic-laws/periodogram.power"];
 
 /// Holds `ours` to `theirs` (as [`as_text`] writes them).
 fn compare(ours: &[(String, Vec<f64>)], theirs: &str) -> Found {
@@ -209,28 +275,77 @@ fn the_comparison_finds_a_changed_bit() {
     let same = compare(&ours, &as_text(&ours));
     assert_eq!((same.numbers, same.same_bits, same.worst, same.faults.len()), (5, 5, 0.0, 0));
     assert!(same.holds());
-    // One number moved by its last bit under a label whose arithmetic is the same: found, named,
-    // and the comparison FAILS.
-    let mut moved = ours.clone();
-    moved[0].1[1] = f64::from_bits((-2.5_f64).to_bits() + 1);
-    let found = compare(&ours, &as_text(&moved));
-    assert_eq!(found.same_bits, 4);
-    assert_eq!(found.differing, vec![("a/x".to_owned(), 1)]);
-    assert!(found.changed_bit.as_deref().is_some_and(|at| at.starts_with("a/x 1:")), "{found:?}");
-    assert!(!found.holds(), "a last-bit change outside THROUGH_LIBM must fail: {found:?}");
-    // The same last bit under a label of THROUGH_LIBM is within the tolerance and holds; a part
-    // in a thousand there does not.
-    let mut moved = ours.clone();
-    moved[1].1[1] = f64::from_bits(7.0_f64.to_bits() + 1);
-    let found = compare(&ours, &as_text(&moved));
-    assert!(found.changed_bit.is_none() && found.worst > 0.0 && found.worst < 1e-15, "{found:?}");
-    assert!(found.worst_at.starts_with("comb/periodogram.power 1:"), "{found:?}");
-    assert!(found.holds());
-    moved[1].1[1] = 7.0 * (1.0 + 1e-3);
-    assert!(!compare(&ours, &as_text(&moved)).holds());
+    // One number moved by its last bit: found, named, and the comparison FAILS, under any label
+    // outside THROUGH_LIBM. `comb`'s signal was exempt until the oscillator went through the
+    // portable sine: now a last bit under it fails too (the control the row C8 asks for: put one
+    // oscillator back through `f64::cos` and its labels are on this list again).
+    let ours = vec![
+        ("a/x".to_owned(), vec![1.0, -2.5, 3.25e-9]),
+        ("comb/signal.gradiometer".to_owned(), vec![0.0_f64, 7.0]),
+    ];
+    for (label, index) in [("a/x", 1), ("comb/signal.gradiometer", 1)] {
+        let mut moved = ours.clone();
+        let slot = moved.iter().position(|(l, _)| l == label).unwrap();
+        let bits = moved[slot].1[index].to_bits();
+        moved[slot].1[index] = f64::from_bits(bits + 1);
+        let found = compare(&ours, &as_text(&moved));
+        assert_eq!(found.same_bits, 4, "{label}");
+        assert_eq!(found.differing, vec![(label.to_owned(), 1)]);
+        assert!(
+            found.changed_bit.as_deref().is_some_and(|at| at.starts_with(&format!("{label} {index}:"))),
+            "{found:?}"
+        );
+        assert!(!found.holds(), "a last-bit change must fail under {label}: {found:?}");
+    }
+    // Only periodograms are exempt (their FFT's twiddles), and under them a last bit holds while
+    // a difference of 1e-9 of the largest power does not.
+    assert!(THROUGH_LIBM.iter().all(|l| l.ends_with("/periodogram.power")), "{THROUGH_LIBM:?}");
+    let power = vec![("comb/periodogram.power".to_owned(), vec![1e-34_f64, 7.0])];
+    let mut last_bit = power.clone();
+    last_bit[0].1[0] = f64::from_bits(last_bit[0].1[0].to_bits() + 1);
+    assert!(compare(&power, &as_text(&last_bit)).holds(), "a last bit under an exempt label holds");
+    let mut far = power.clone();
+    far[0].1[0] += 1e-9 * 7.0;
+    assert!(!compare(&power, &as_text(&far)).holds(), "1e-9 of the peak under an exempt label fails");
     // A shorter list is a fault.
     let shorter = vec![ours[0].clone()];
     assert!(!compare(&ours, &as_text(&shorter)).holds());
+}
+
+/// Row C8's control, as the row words it: **an oscillator put back through `f64::cos` is a different
+/// arithmetic from the portable one, so the bit-for-bit comparison would catch it.** The same
+/// `Linear` law is read once through the engine (`Motion::position`: `turns` and the portable
+/// sine) and once with its phase placed by the platform's `cos` (`TAU · f · t`, the form before
+/// TASK-S6-12), tower and quadrature the same: some shot's phase differs in its bits, so under the
+/// wasm run's last-bit-exact comparison an oscillator left on `f64::cos` is found and its labels
+/// would have to go back on `THROUGH_LIBM`.
+#[test]
+fn an_oscillator_through_the_platform_cos_is_a_different_number() {
+    use cav_core::Vec3;
+    use cav_core::forward::{Instrument, Mass, Reader};
+    use cav_core::time::Time;
+    let motion = cav_sim::Motion::Linear {
+        centre: [2.0, 0.0, 1.0],
+        amplitude: [0.2, 0.1, 0.3],
+        frequency: 0.3,
+        phase: 25.0,
+    };
+    let reader = Reader::new(Instrument::aion10());
+    let portable = Mass::point(1.0, |t: Time| Vec3::from_array(motion.position(t, 9.81)));
+    let libm = Mass::point(1.0, |t: Time| {
+        let c = (std::f64::consts::TAU * 0.3 * t.seconds() + 25.0_f64.to_radians()).cos();
+        Vec3::new(2.0, 0.0, 1.0) + Vec3::new(0.2, 0.1, 0.3) * c
+    });
+    let differing = (0..200)
+        .filter(|k| {
+            let t = 1.46 + 0.37 * f64::from(*k);
+            reader.phase(Vec3::ZERO, &portable, t).to_bits() != reader.phase(Vec3::ZERO, &libm, t).to_bits()
+        })
+        .count();
+    assert!(
+        differing > 10,
+        "{differing} of 200 shots differ in their bits: the comparison can tell the two apart"
+    );
 }
 
 /// Natively: writes the numbers for the wasm run. Ignored outside `cargo xtask web`.
