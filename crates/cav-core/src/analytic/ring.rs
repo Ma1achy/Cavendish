@@ -20,7 +20,7 @@
 //! Frames: the body's own, axis along z, metres. Mass in kg, densities per length or area.
 
 use super::gauss::{Quadrature, graded_panels, nodes};
-use super::real::{Jet, Real};
+use super::real::{Jet, Real, norm2};
 use super::special::{agm, rd, rf};
 use crate::Vec3;
 use crate::voxel::tree::Moments;
@@ -98,7 +98,7 @@ pub fn axisymmetric_field(
     y: f64,
     z: f64,
 ) -> (f64, [f64; 3], [[f64; 3]; 3]) {
-    let rho = x.hypot(y);
+    let rho = norm2(x, y);
     let j = u(Jet::variable(rho, 0), Jet::variable(z, 1));
     let (u_r, u_z) = (j.g[0], j.g[1]);
     let (u_rr, u_rz, u_zz) = (j.h[0][0], j.h[0][1], j.h[1][1]);
@@ -116,7 +116,8 @@ pub fn axisymmetric_field(
     for a in 0..3 {
         for b in 0..3 {
             let (za, zb) = (f64::from(u8::from(a == 2)), f64::from(u8::from(b == 2)));
-            let in_plane = if a < 2 && b < 2 { f64::from(u8::from(a == b)) - r_hat[a] * r_hat[b] } else { 0.0 };
+            let in_plane =
+                if a < 2 && b < 2 { f64::from(u8::from(a == b)) - r_hat[a] * r_hat[b] } else { 0.0 };
             t[a][b] = u_rr * r_hat[a] * r_hat[b]
                 + u_rz * (r_hat[a] * zb + za * r_hat[b])
                 + u_zz * za * zb

@@ -86,7 +86,8 @@ impl Rounding {
         let (c, p) = self.law();
         let mut grown = over_gap;
         for _ in 0..p {
-            grown *= ratio;
+            // Nearer than one size the rounding is at ε and the law's factor stays at 1.
+            grown *= ratio.max(1.0);
         }
         // The same expression as `exact::CLOSED_WITHIN` for `Faceted`: `1e-9 / (100 ε)`.
         grown <= 1e-9 / (c * f64::EPSILON)
@@ -253,11 +254,15 @@ impl Ring {
 
 impl Analytic for Ring {
     fn potential(&self, density: f64, point: Vec3) -> f64 {
-        -density * 2.0 * PI * self.radius * ring::ring_potential(self.radius, point.x.hypot(point.y), point.z)
+        -density
+            * 2.0
+            * PI
+            * self.radius
+            * ring::ring_potential(self.radius, real::norm2(point.x, point.y), point.z)
     }
 
     fn attraction(&self, density: f64, point: Vec3) -> Vec3 {
-        let rho = point.x.hypot(point.y);
+        let rho = real::norm2(point.x, point.y);
         let (g_rho, g_z) = ring::ring_attraction(self.radius, rho, point.z);
         let m = density * 2.0 * PI * self.radius;
         if rho == 0.0 {
@@ -365,11 +370,8 @@ impl Sheet {
     pub fn new(corners: &[Vec3]) -> Result<Self, String> {
         let poly = Polygon::new(corners)?;
         let centre = sheet_centre(&poly);
-        let reach = poly
-            .vertices()
-            .iter()
-            .map(|v| (Vec3::from_array(*v) - centre).length())
-            .fold(0.0, f64::max);
+        let reach =
+            poly.vertices().iter().map(|v| (Vec3::from_array(*v) - centre).length()).fold(0.0, f64::max);
         Ok(Self { poly, reach })
     }
 
@@ -383,7 +385,10 @@ impl Sheet {
     #[must_use]
     pub fn field(&self, point: Vec3) -> (f64, [f64; 3], [[f64; 3]; 3]) {
         let p = point.to_array();
-        let u = rod::sheet_potential(&self.poly, [Jet::<3>::variable(p[0], 0), Jet::variable(p[1], 1), Jet::variable(p[2], 2)]);
+        let u = rod::sheet_potential(
+            &self.poly,
+            [Jet::<3>::variable(p[0], 0), Jet::variable(p[1], 1), Jet::variable(p[2], 2)],
+        );
         (u.v, rod::sheet_attraction(&self.poly, p), u.h)
     }
 }
@@ -460,7 +465,14 @@ impl Disc {
 
 impl Analytic for Disc {
     fn potential(&self, density: f64, point: Vec3) -> f64 {
-        -density * ring::disc_potential(self.inner, self.outer, point.x.hypot(point.y), point.z, self.quadrature)
+        -density
+            * ring::disc_potential(
+                self.inner,
+                self.outer,
+                real::norm2(point.x, point.y),
+                point.z,
+                self.quadrature,
+            )
     }
 
     fn attraction(&self, density: f64, point: Vec3) -> Vec3 {
@@ -509,14 +521,14 @@ impl Revolved {
     /// A cylinder of radius `a` and length `l`, centred on the origin, axis z.
     #[must_use]
     pub fn cylinder(a: f64, l: f64) -> Self {
-        let reach = a.hypot(0.5 * l);
+        let reach = real::norm2(a, 0.5 * l);
         Self::named(revolve::cylinder_profile(a, -0.5 * l, 0.5 * l), revolve::cylinder_moments(a, l), reach)
     }
 
     /// A cone of base radius `a` and height `h`: the base at `z = −h/2`, the apex at `h/2`.
     #[must_use]
     pub fn cone(a: f64, h: f64) -> Self {
-        let reach = (0.75 * h).max(a.hypot(0.25 * h));
+        let reach = (0.75 * h).max(real::norm2(a, 0.25 * h));
         Self::named(revolve::cone_profile(a, -0.5 * h, h), revolve::cone_moments(a, h), reach)
     }
 
@@ -540,8 +552,10 @@ impl Revolved {
             return Err("a profile has at least one piece".into());
         }
         let unit = revolve::profile_moments(&pieces);
-        if !(unit.mass > 0.0) || !unit.mass.is_finite() {
-            return Err("the profile encloses no volume (it must run anticlockwise in (s, z) with s ≥ 0)".into());
+        if unit.mass.is_nan() || unit.mass <= 0.0 || !unit.mass.is_finite() {
+            return Err(
+                "the profile encloses no volume (it must run anticlockwise in (s, z) with s ≥ 0)".into()
+            );
         }
         let c = unit.centre.z;
         let mut reach = 0.0_f64;
@@ -552,14 +566,18 @@ impl Revolved {
                         if p[0] < 0.0 {
                             return Err("a profile has s ≥ 0".into());
                         }
-                        reach = reach.max(p[0].hypot(p[1] - c));
+                        reach = reach.max(real::norm2(p[0], p[1] - c));
                     }
                 }
                 Piece::Arc { centre, a, b, .. } => {
-                    if centre[0] - a.max(b) < -1e-12 * a.max(b) {
+                    // The arc's s at 33 parameters (a rational curve: no extremum between).
+                    let low = (0..=32)
+                        .map(|k| piece.at(-1.0 + f64::from(k) / 16.0).0)
+                        .fold(f64::INFINITY, f64::min);
+                    if low < -1e-12 * a.max(b) {
                         return Err("a profile has s ≥ 0".into());
                     }
-                    reach = reach.max(centre[0].hypot(centre[1] - c) + a.max(b));
+                    reach = reach.max(real::norm2(centre[0], centre[1] - c) + a.max(b));
                 }
             }
         }
@@ -588,11 +606,17 @@ impl Revolved {
 
 impl Analytic for Revolved {
     fn potential(&self, density: f64, point: Vec3) -> f64 {
-        -density * revolve::revolve_potential(&self.pieces, point.x.hypot(point.y), point.z, self.quadrature)
+        -density
+            * revolve::revolve_potential(
+                &self.pieces,
+                real::norm2(point.x, point.y),
+                point.z,
+                self.quadrature,
+            )
     }
 
     fn attraction(&self, density: f64, point: Vec3) -> Vec3 {
-        let rho = point.x.hypot(point.y);
+        let rho = real::norm2(point.x, point.y);
         let (g_rho, g_z) = revolve::revolve_attraction(&self.pieces, rho, point.z, self.quadrature);
         if rho == 0.0 {
             Vec3::new(0.0, 0.0, density * g_z)

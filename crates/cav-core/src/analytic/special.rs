@@ -37,8 +37,15 @@ fn max3(a: f64, b: f64, c: f64) -> f64 {
 /// degree-5 series (Carlson 1995 eqs (9)–(14)).
 #[must_use]
 pub fn rf<T: Real>(x: T, y: T, z: T) -> T {
+    rf_with(x, y, z, Q_F)
+}
+
+/// [`rf`] with another stopping constant `(3r)^(−1/6)`: a looser relative error `r` stops sooner
+/// (the test's control arm).
+#[must_use]
+pub fn rf_with<T: Real>(x: T, y: T, z: T, stop: f64) -> T {
     let a0 = (x + y + z) / 3.0;
-    let q = Q_F * max3((a0 - x).value().abs(), (a0 - y).value().abs(), (a0 - z).value().abs());
+    let q = stop * max3((a0 - x).value().abs(), (a0 - y).value().abs(), (a0 - z).value().abs());
     let (mut a, mut xm, mut ym, mut zm) = (a0, x, y, z);
     let mut pw = 1.0;
     for _ in 0..MAX_STEPS {
@@ -66,8 +73,14 @@ pub fn rf<T: Real>(x: T, y: T, z: T) -> T {
 /// zero. Duplication with a running sum (Carlson 1995 eqs (35)–(41)).
 #[must_use]
 pub fn rd<T: Real>(x: T, y: T, z: T) -> T {
+    rd_with(x, y, z, Q_D)
+}
+
+/// [`rd`] with another stopping constant `(r/4)^(−1/6)` (the test's control arm).
+#[must_use]
+pub fn rd_with<T: Real>(x: T, y: T, z: T, stop: f64) -> T {
     let a0 = (x + y + z * 3.0) / 5.0;
-    let q = Q_D * max3((a0 - x).value().abs(), (a0 - y).value().abs(), (a0 - z).value().abs());
+    let q = stop * max3((a0 - x).value().abs(), (a0 - y).value().abs(), (a0 - z).value().abs());
     let (mut a, mut xm, mut ym, mut zm) = (a0, x, y, z);
     let mut pw = 1.0;
     let mut total = T::constant(0.0);
@@ -92,10 +105,10 @@ pub fn rd<T: Real>(x: T, y: T, z: T) -> T {
     let e3 = (xy * 3.0 - z2 * 8.0) * bz;
     let e4 = (xy - z2) * z2 * 3.0;
     let e5 = xy * z2 * bz;
-    let series = e2 * (-3.0 / 14.0) + e3 / 6.0 + e2 * e2 * (9.0 / 88.0) - e4 * (3.0 / 22.0)
-        - e2 * e3 * (9.0 / 52.0)
-        + e5 * (3.0 / 26.0)
-        + 1.0;
+    let series =
+        e2 * (-3.0 / 14.0) + e3 / 6.0 + e2 * e2 * (9.0 / 88.0) - e4 * (3.0 / 22.0) - e2 * e3 * (9.0 / 52.0)
+            + e5 * (3.0 / 26.0)
+            + 1.0;
     series / (a * a.root() * pw) + total * 3.0
 }
 

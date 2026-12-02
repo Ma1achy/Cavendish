@@ -11,9 +11,17 @@
 //! see; without the cap order 12 missed 1e-11 on a torus's axis and inside a spheroid
 //! (`docs/research/s29-analytic-bodies.md` §3.6, §4.6).
 //!
+//! A point exactly on the body's surface (an arm in a sheet's plane, a point on a cylinder's wall)
+//! has its foot at distance zero: the narrowest panel is `2⁻⁴⁰` of its piece, so the integral there
+//! is held to about 1e-11 of its value, not 1e-16 (measured, `docs/slices/S29.md` §7).
+//!
 //! The nodes and weights are on `[0, 1]`, generated once at 50 digits by
-//! `scripts/analytic_fixtures.py` (the same `Decimal` Newton iteration as the research note's
-//! `reference.py`) and written here to 22 digits, so nothing is computed at run time.
+//! the research note's `reference.py` (`gauss01`, a 50-digit `Decimal` Newton iteration) and written
+//! here as the nearest `f64`, so nothing is computed at run time.
+
+/// The narrowest panel next to the foot, as a fraction of its piece: `2⁻⁴⁰`, about 1e-12. Its
+/// nodes then stay 1e-14 of a piece from the foot, far above the rounding of a coordinate.
+const FLOOR: f64 = 9.094_947_017_729_282e-13;
 
 /// The quadrature of a 1-D integral: its Gauss order and the longest panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,7 +67,10 @@ pub fn graded_panels(t_star: f64, d: f64, lo: f64, hi: f64, cap: f64, out: &mut 
     out.clear();
     let span = hi - lo;
     let t_star = t_star.clamp(lo, hi);
-    let d = d.max(1e-15 * span);
+    // Nearer than this the panels' nodes would round onto the foot itself (an arm exactly on the
+    // body's surface): the integral is then held to about 1e-11 of its value, as the module's
+    // documentation says.
+    let d = d.max(FLOOR * span);
     let mut cuts: Vec<f64> = Vec::with_capacity(48);
     cuts.push(lo);
     cuts.push(hi);
@@ -91,31 +102,31 @@ pub fn graded_panels(t_star: f64, d: f64, lo: f64, hi: f64, cap: f64, out: &mut 
 }
 
 const ORDER_3: [(f64, f64); 3] = [
-    (1.1270166537925831148207e-1, 2.7777777777777777777778e-1),
-    (5.0000000000000000000000e-1, 4.4444444444444444444444e-1),
-    (8.8729833462074168851793e-1, 2.7777777777777777777778e-1),
+    (0.11270166537925831, 0.2777777777777778),
+    (0.5, 0.4444444444444444),
+    (0.8872983346207417, 0.2777777777777778),
 ];
 
 const ORDER_6: [(f64, f64); 6] = [
-    (3.3765242898423986093849e-2, 8.5662246189585172520148e-2),
-    (1.6939530676686774316930e-1, 1.8038078652406930378492e-1),
-    (3.8069040695840154568475e-1, 2.3395696728634552369494e-1),
-    (6.1930959304159845431525e-1, 2.3395696728634552369494e-1),
-    (8.3060469323313225683070e-1, 1.8038078652406930378492e-1),
-    (9.6623475710157601390615e-1, 8.5662246189585172520148e-2),
+    (0.03376524289842399, 0.08566224618958518),
+    (0.16939530676686773, 0.1803807865240693),
+    (0.38069040695840156, 0.23395696728634552),
+    (0.6193095930415985, 0.23395696728634552),
+    (0.8306046932331322, 0.1803807865240693),
+    (0.966234757101576, 0.08566224618958518),
 ];
 
 const ORDER_12: [(f64, f64); 12] = [
-    (9.2196828766403746547255e-3, 2.3587668193255913597308e-2),
-    (4.7941371814762571660767e-2, 5.3469662997659215480127e-2),
-    (1.1504866290284765648155e-1, 8.0039164271673113167326e-2),
-    (2.0634102285669127635165e-1, 1.0158371336153296087453e-1),
-    (3.1608425050090990312365e-1, 1.1674626826917740438042e-1),
-    (4.3738329574426554226378e-1, 1.2457352290670139250028e-1),
-    (5.6261670425573445773622e-1, 1.2457352290670139250028e-1),
-    (6.8391574949909009687635e-1, 1.1674626826917740438042e-1),
-    (7.9365897714330872364835e-1, 1.0158371336153296087453e-1),
-    (8.8495133709715234351845e-1, 8.0039164271673113167326e-2),
-    (9.5205862818523742833923e-1, 5.3469662997659215480127e-2),
-    (9.9078031712335962534527e-1, 2.3587668193255913597308e-2),
+    (0.009219682876640375, 0.023587668193255914),
+    (0.04794137181476257, 0.05346966299765921),
+    (0.11504866290284765, 0.08003916427167311),
+    (0.2063410228566913, 0.10158371336153296),
+    (0.3160842505009099, 0.1167462682691774),
+    (0.43738329574426554, 0.12457352290670139),
+    (0.5626167042557345, 0.12457352290670139),
+    (0.6839157494990901, 0.1167462682691774),
+    (0.7936589771433087, 0.10158371336153296),
+    (0.8849513370971523, 0.08003916427167311),
+    (0.9520586281852375, 0.05346966299765921),
+    (0.9907803171233597, 0.023587668193255914),
 ];

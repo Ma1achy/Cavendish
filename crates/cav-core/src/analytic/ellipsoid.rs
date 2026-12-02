@@ -46,7 +46,7 @@ pub fn ellipsoid_lambda(ax: [f64; 3], p: [f64; 3]) -> f64 {
         }
         let next = lam - f / df;
         // The monotone sequence has stopped rising: rounding level.
-        if !(next > lam) {
+        if next.is_nan() || next <= lam {
             break;
         }
         lam = next;

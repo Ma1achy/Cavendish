@@ -23,7 +23,7 @@
 //! closed form (rationals × π), and the profile integrals check those.
 
 use super::gauss::{Quadrature, graded_panels, nodes};
-use super::real::{Jet, Real};
+use super::real::{Jet, Real, norm2};
 use super::ring::{axisymmetric_field, ring_kernels};
 use crate::Vec3;
 use crate::voxel::tree::Moments;
@@ -69,9 +69,12 @@ impl Piece {
     #[must_use]
     pub fn at(&self, t: f64) -> (f64, f64, f64, f64) {
         match *self {
-            Self::Line { from, to } => {
-                (from[0] + t * (to[0] - from[0]), from[1] + t * (to[1] - from[1]), to[0] - from[0], to[1] - from[1])
-            }
+            Self::Line { from, to } => (
+                from[0] + t * (to[0] - from[0]),
+                from[1] + t * (to[1] - from[1]),
+                to[0] - from[0],
+                to[1] - from[1],
+            ),
             Self::Arc { centre, e1, a, b } => {
                 let e2 = [-e1[1], e1[0]];
                 let w = 1.0 + t * t;
@@ -98,7 +101,7 @@ impl Piece {
                 let len2 = ds * ds + dz * dz;
                 let t = ((rho - from[0]) * ds + (z - from[1]) * dz) / len2;
                 let tc = t.clamp(0.0, 1.0);
-                let d = (from[0] + tc * ds - rho).hypot(from[1] + tc * dz - z);
+                let d = norm2(from[0] + tc * ds - rho, from[1] + tc * dz - z);
                 (t, d / len2.sqrt())
             }
             Self::Arc { centre, e1, a, b } => {
@@ -106,12 +109,18 @@ impl Piece {
                 let (px, pz) = (rho - centre[0], z - centre[1]);
                 let x = (px * e1[0] + pz * e1[1]) / a;
                 let y = (px * e2[0] + pz * e2[1]) / b;
-                let r = x.hypot(y);
+                let r = norm2(x, y);
                 // tan(θ/2) = y/(r + x): the foot's parameter without a trigonometric function.
-                let t = if r + x > 0.0 { y / (r + x) } else if y >= 0.0 { 1.0 } else { -1.0 };
+                let t = if r + x > 0.0 {
+                    y / (r + x)
+                } else if y >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let tc = t.clamp(-1.0, 1.0);
                 let (s, zz, _, _) = self.at(tc);
-                let d = (s - rho).hypot(zz - z);
+                let d = norm2(s - rho, zz - z);
                 (t, d / (2.0 * a.max(b)))
             }
         }
@@ -171,7 +180,13 @@ pub fn revolve_attraction(pieces: &[Piece], rho: f64, z: f64, quad: Quadrature) 
 
 /// `U`, `g` and `T` (density 1) at `(x, y, z)` from the meridional jet.
 #[must_use]
-pub fn revolve_field(pieces: &[Piece], x: f64, y: f64, z: f64, quad: Quadrature) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+pub fn revolve_field(
+    pieces: &[Piece],
+    x: f64,
+    y: f64,
+    z: f64,
+    quad: Quadrature,
+) -> (f64, [f64; 3], [[f64; 3]; 3]) {
     axisymmetric_field(|rho: Jet<2>, zz: Jet<2>| revolve_potential(pieces, rho, zz, quad), x, y, z)
 }
 
@@ -186,7 +201,10 @@ pub fn profile_moments(pieces: &[Piece]) -> Moments {
         let (lo, hi) = piece.range();
         let n = 8;
         for k in 0..n {
-            let (a, b) = (lo + (hi - lo) * f64::from(k) / f64::from(n), lo + (hi - lo) * f64::from(k + 1) / f64::from(n));
+            let (a, b) = (
+                lo + (hi - lo) * f64::from(k) / f64::from(n),
+                lo + (hi - lo) * f64::from(k + 1) / f64::from(n),
+            );
             for &(node, w) in nodes(12) {
                 let (s, z, _, zt) = piece.at(a + (b - a) * node);
                 let vol = PI * s * s * zt * w * (b - a);
@@ -280,7 +298,12 @@ pub fn cone_moments(a: f64, h: f64) -> Moments {
 pub fn torus_moments(big_r: f64, b: f64) -> Moments {
     let m = 2.0 * PI * PI * big_r * b * b;
     let sxx = m * (big_r * big_r / 2.0 + 3.0 * b * b / 8.0);
-    Moments { mass: m, centre: Vec3::ZERO, second: [sxx, sxx, m * b * b / 4.0, 0.0, 0.0, 0.0], third: [0.0; 10] }
+    Moments {
+        mass: m,
+        centre: Vec3::ZERO,
+        second: [sxx, sxx, m * b * b / 4.0, 0.0, 0.0, 0.0],
+        third: [0.0; 10],
+    }
 }
 
 /// A [`Moments`] of density 1 scaled to `density`.

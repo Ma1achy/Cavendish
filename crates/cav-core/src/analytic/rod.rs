@@ -131,8 +131,7 @@ pub fn rod_hessian(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> [[f64; 3]; 3] {
         for j in 0..3 {
             let id = if i == j { 1.0 } else { 0.0 };
             out[i][j] = 4.0 * t.length * t.s / (d * d) * w[i] * w[j]
-                - 2.0 * t.length / d
-                    * ((id - t.e1[i] * t.e1[j]) / t.r1 + (id - t.e2[i] * t.e2[j]) / t.r2);
+                - 2.0 * t.length / d * ((id - t.e1[i] * t.e1[j]) / t.r1 + (id - t.e2[i] * t.e2[j]) / t.r2);
         }
     }
     out
@@ -166,7 +165,7 @@ impl Polygon {
         }
         let twice_area = dot3(raw, raw).sqrt();
         let size = v.iter().map(|p| dot3(minus3(*p, v[0]), minus3(*p, v[0])).sqrt()).fold(0.0, f64::max);
-        if !(twice_area > 1e-12 * size * size) || !twice_area.is_finite() {
+        if twice_area.is_nan() || twice_area <= 1e-12 * size * size || !twice_area.is_finite() {
             return Err("the corners of a sheet enclose no area".into());
         }
         let normal = [raw[0] / twice_area, raw[1] / twice_area, raw[2] / twice_area];
@@ -178,14 +177,13 @@ impl Polygon {
             let e = minus3(v[(i + 1) % m], v[i]);
             let ne = cross3(e, normal);
             let l = dot3(ne, ne).sqrt();
-            if !(l > 0.0) {
+            if l.is_nan() || l <= 0.0 {
                 return Err("two corners of a sheet are the same".into());
             }
             edge_normals.push([ne[0] / l, ne[1] / l, ne[2] / l]);
         }
-        let fan_areas = (1..m - 1)
-            .map(|i| dot3(normal, cross3(minus3(v[i], v[0]), minus3(v[i + 1], v[0]))))
-            .collect();
+        let fan_areas =
+            (1..m - 1).map(|i| dot3(normal, cross3(minus3(v[i], v[0]), minus3(v[i + 1], v[0])))).collect();
         Ok(Self { verts: v, normal, edge_normals, fan_areas })
     }
 
@@ -280,7 +278,14 @@ pub fn rod_moments(a: [f64; 3], b: [f64; 3], density: f64) -> Moments {
     Moments {
         mass,
         centre: Vec3::new(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])),
-        second: [k * u[0] * u[0], k * u[1] * u[1], k * u[2] * u[2], k * u[0] * u[1], k * u[0] * u[2], k * u[1] * u[2]],
+        second: [
+            k * u[0] * u[0],
+            k * u[1] * u[1],
+            k * u[2] * u[2],
+            k * u[0] * u[1],
+            k * u[0] * u[2],
+            k * u[1] * u[2],
+        ],
         third: [0.0; 10],
     }
 }

@@ -8,6 +8,13 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+/// `√(a² + b²)` by one square root: the same bits on every platform, unlike a `hypot` of the
+/// platform's maths library (`docs/slices/S29.md`: no platform transcendental in a read).
+#[must_use]
+pub fn norm2(a: f64, b: f64) -> f64 {
+    (a * a + b * b).sqrt()
+}
+
 /// A number the kernels may be written over: `f64` or a [`Jet`].
 pub trait Real:
     Copy
@@ -75,12 +82,8 @@ impl<const N: usize> Jet<N> {
     fn scale(self, c: f64) -> Self {
         let mut out = self;
         out.v *= c;
-        for i in 0..N {
-            out.g[i] *= c;
-            for j in 0..N {
-                out.h[i][j] *= c;
-            }
-        }
+        out.g.iter_mut().for_each(|x| *x *= c);
+        out.h.iter_mut().flatten().for_each(|x| *x *= c);
         out
     }
 
@@ -145,6 +148,7 @@ impl<const N: usize> Mul for Jet<N> {
 
 impl<const N: usize> Div for Jet<N> {
     type Output = Self;
+    #[allow(clippy::suspicious_arithmetic_impl)] // f / g = f · (1/g)
     fn div(self, o: Self) -> Self {
         self * o.recip()
     }
@@ -188,6 +192,11 @@ impl<const N: usize> Real for Jet<N> {
     }
 
     fn root(self) -> Self {
+        // The square root of a constant zero (the zero argument of the complete integrals) is a
+        // constant zero: its derivative is not needed, and `0 · ∞` would make it NaN.
+        if self.v == 0.0 && self.g.iter().all(|x| *x == 0.0) {
+            return Self::new(0.0);
+        }
         let s = self.v.sqrt();
         let (a, b) = (0.5 / s, 0.25 / (s * s * s));
         let mut out = Self::new(s);
