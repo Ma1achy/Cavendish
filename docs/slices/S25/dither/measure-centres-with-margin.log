@@ -1,0 +1,57 @@
+== camera
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 21 world points flicker (their level changes twice or more) with the dither on the world, 4090 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 35.96s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.101 (0.067 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 17.1 ms, dithered 18.7 ms; 18.6 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 19.23s
+== snapped
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 0 world points flicker (their level changes twice or more) with the dither on the world, 5217 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 34.35s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 2.094 (1.373 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 15.3 ms, dithered 16.9 ms; 17.2 s
+thread 'gpu_ring_seams_are_hidden' (39868) panicked at crates\cav-render\tests\gpu_world.rs:962:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 17.85s
+== eased:4
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 3 world points flicker (their level changes twice or more) with the dither on the world, 4601 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 33.10s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.715 (0.468 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 16.1 ms, dithered 17.4 ms; 25.7 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 26.42s
+== eased:8
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 5 world points flicker (their level changes twice or more) with the dither on the world, 3868 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 38.23s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.402 (0.263 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 17.2 ms, dithered 17.6 ms; 33.2 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 33.75s
+== eased:16
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 3 world points flicker (their level changes twice or more) with the dither on the world, 5951 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 41.51s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.212 (0.139 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 65.5 ms, dithered 39.6 ms; 86.4 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 87.36s
+== ramped:0.25
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 4 world points flicker (their level changes twice or more) with the dither on the world, 5109 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 64.99s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.045 (0.029 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 53.5 ms, dithered 61.1 ms; 36.3 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 37.44s
+== ramped:0.5
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 6 world points flicker (their level changes twice or more) with the dither on the world, 4716 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 54.19s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.044 (0.029 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 29.7 ms, dithered 33.2 ms; 27.4 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 28.72s
+== ramped:1
+     Running tests\gpu_flicker.rs (.claude/shared-target/s25\debug\build\cav/3dba3080719f1142\out\gpu_flicker-3dba3080719f1142.exe)
+cut seams: 0 world points flicker
+sliding 2 pixels a frame: 10 world points flicker (their level changes twice or more) with the dither on the world, 3986 in the screen
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 57.29s
+SE1: mean difference in the bands over 50 snaps: cut 1.525, dithered 0.044 (0.029 of cut), control 1.462 (0.958 of cut); a frame (render and read back, 320x180): cut 31.4 ms, dithered 28.9 ms; 23.7 s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 24.35s
