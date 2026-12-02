@@ -9,12 +9,22 @@
 //! the parametrisation was written here first. George has confirmed that it matches the
 //! report's (23 Nov 2026).
 //!
+//! Since TASK-S6-10 a motion is also a *tree* (see [`crate::motion_tree`]): `Path`, `Waypoints` and
+//! `Keys` are new leaves, and `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` and
+//! `In` are combinators that hold motions of their own. The seven closed forms above keep their
+//! bytes and their arithmetic.
+//!
 //! Frame: metres, x east, y north, z up; seconds; angles in degrees; frequencies in hertz.
 
 use std::f64::consts::TAU;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::motion_tree::{
+    Between, CurveKind, Cycle, Key, MAX_MOTION_DEPTH, MAX_MOTION_NODES, MAX_PATH_POINTS, NoFrames, Node,
+    Piece, Stop, TimeMap,
+};
 
 /// Where a body is as a function of time. Every position is `[x, y, z]` (east, north, up) in
 /// metres in the world's frame; a displacement (`amplitude`, `u`, `v`) is in the same axes,
@@ -145,6 +155,125 @@ pub enum Motion {
         #[schemars(length(min = 1, max = 64))]
         modes: Vec<ModeSpec>,
     },
+    /// A walk along a path through `points`: a polyline with rounded corners, a Catmull–Rom curve
+    /// or Bézier pieces, at `speed` (after a ramp up and before a ramp down, if `ramp` is set).
+    /// The body waits at the first point until `start` and stays at the last.
+    Path {
+        /// The points the path goes through (a Bézier path's controls too), metres, at least two,
+        /// neighbours apart.
+        #[schemars(length(min = 2, max = 4096))]
+        #[schemars(extend("x-unit" = "m"))]
+        points: Vec<[f64; 3]>,
+        /// Which curve goes through them.
+        curve: CurveKind,
+        /// For a polyline: the radius of the arc that rounds each corner, metres; 0 for sharp
+        /// corners.
+        #[schemars(range(min = 0.0, max = 1.0e6))]
+        #[schemars(extend("x-unit" = "m"))]
+        corners: f64,
+        /// The cruising speed along the path, metres per second.
+        #[schemars(range(max = 1.0e4), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m/s"))]
+        speed: f64,
+        /// How long it takes to speed up from rest to `speed` and, at the end, to slow to rest,
+        /// seconds; 0 sets off and stops at once.
+        #[schemars(range(min = 0.0, max = 1.0e6))]
+        #[schemars(extend("x-unit" = "s"))]
+        ramp: f64,
+        /// When it sets off, seconds.
+        #[schemars(extend("x-unit" = "s"))]
+        start: f64,
+    },
+    /// A walk through `stops` in order, at `speed`, standing at each for its `dwell`. A stop with
+    /// no dwell has its corner rounded by `corners`; one with a dwell is reached exactly.
+    Waypoints {
+        /// The stops, at least two.
+        #[schemars(length(min = 2, max = 4096))]
+        stops: Vec<Stop>,
+        /// The walking speed, metres per second.
+        #[schemars(range(max = 1.0e4), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m/s"))]
+        speed: f64,
+        /// The radius of the arc that rounds a corner it walks through, metres; 0 for sharp.
+        #[schemars(range(min = 0.0, max = 1.0e6))]
+        #[schemars(extend("x-unit" = "m"))]
+        corners: f64,
+        /// When it sets off (or begins the first stop's dwell), seconds.
+        #[schemars(extend("x-unit" = "s"))]
+        start: f64,
+    },
+    /// Keyframes: where the body is at given times, and how it goes between them. It is at the
+    /// first key's place before the first time and the last key's after the last.
+    Keys {
+        /// The keys, at least one, each later than the one before.
+        #[schemars(length(min = 1, max = 4096))]
+        keys: Vec<Key>,
+        /// How it goes from key to key.
+        between: Between,
+    },
+    /// The positions of its motions added: an offset is a `Sum` with a `Static`. At least one.
+    Sum(#[schemars(length(min = 1, max = 256))] Vec<Motion>),
+    /// Motions one after another, each until its time; they must meet where they join (to a
+    /// nanometre), or the sequence is refused. After the last it stays where it ended.
+    Sequence(#[schemars(length(min = 1, max = 4096))] Vec<Piece>),
+    /// The motion's first `period` seconds, over and over (from `t = 0`, and backwards). It must
+    /// close: where it is at `period` is where it was at 0.
+    Repeat {
+        /// Seconds.
+        #[schemars(range(max = 1.0e6), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "s"))]
+        period: f64,
+        /// What is repeated.
+        motion: Box<Motion>,
+    },
+    /// A motion whose clock is mapped: played faster or slower, started later, or eased.
+    Warp {
+        /// How the clock is mapped.
+        map: TimeMap,
+        /// What is played.
+        motion: Box<Motion>,
+    },
+    /// A motion played backwards about a time: at `about + d` it is where it was at `about − d`.
+    Reverse {
+        /// The time it turns round at, seconds.
+        #[schemars(extend("x-unit" = "s"))]
+        about: f64,
+        /// What is played backwards.
+        motion: Box<Motion>,
+    },
+    /// A motion reflected in a plane.
+    Mirror {
+        /// A point on the plane, metres.
+        #[schemars(extend("x-unit" = "m"))]
+        point: [f64; 3],
+        /// The plane's normal (any length but 0).
+        #[schemars(extend("x-unit" = "1"))]
+        normal: [f64; 3],
+        /// What is reflected.
+        motion: Box<Motion>,
+    },
+    /// A motion scaled about a point: every displacement from `about` is `factor` times as long.
+    Scale {
+        /// The point that stays where it is, metres.
+        #[schemars(extend("x-unit" = "m"))]
+        about: [f64; 3],
+        /// The factor; negative turns it through the point.
+        #[schemars(range(min = -1.0e6, max = 1.0e6))]
+        #[schemars(extend("x-unit" = "1"))]
+        factor: f64,
+        /// What is scaled.
+        motion: Box<Motion>,
+    },
+    /// A motion in another body's frame: the body named by `frame` is the origin and the axes of
+    /// this one's positions, so a person walking in a moving train is a walk `In` the train. The
+    /// frame body's pose (its position and its turn) at each instant is composed with this
+    /// motion's. Frames may nest (a person in a train in a ship), never in a circle.
+    In {
+        /// The label of the body whose frame it is.
+        frame: String,
+        /// The motion in that frame, metres from the frame body's centre in its axes.
+        motion: Box<Motion>,
+    },
 }
 
 /// One mode of [`Motion::Modes`]: `scale · cos(2π·frequency·t + phase)`.
@@ -176,14 +305,27 @@ fn scaled(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `p` reflected in the plane through `point` with the (not necessarily unit) `normal`.
+fn mirrored(p: [f64; 3], point: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
+    let n = scaled(normal, 1.0 / dot(normal, normal).sqrt());
+    sub(p, scaled(n, 2.0 * dot(n, sub(p, point))))
+}
+
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 impl Motion {
     /// The names of the kinds of motion, as the spec writes them.
-    pub const KINDS: [&'static str; 7] =
-        ["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes"];
+    pub const KINDS: [&'static str; 18] = crate::motion_tree::KINDS;
 
     /// A motion of the named kind that passes through or about `at` (`[x, y, z]`, metres, the
     /// world's frame) and is valid as it
@@ -218,8 +360,138 @@ impl Motion {
                 amplitude: [1e-3, 0.0, 0.0],
                 modes: vec![ModeSpec { frequency: 2.3, scale: 1.0, phase: 0.0 }],
             },
+            "Path" => Self::Path {
+                points: vec![at, [x + 4.0, y, z], [x + 4.0, y + 4.0, z]],
+                curve: CurveKind::Polyline,
+                corners: 1.0,
+                speed: 1.0,
+                ramp: 0.0,
+                start: 0.0,
+            },
+            "Waypoints" => Self::Waypoints {
+                stops: vec![
+                    Stop { at, dwell: 2.0 },
+                    Stop { at: [x + 4.0, y, z], dwell: 0.0 },
+                    Stop { at: [x + 4.0, y + 4.0, z], dwell: 2.0 },
+                ],
+                speed: 1.0,
+                corners: 1.0,
+                start: 0.0,
+            },
+            "Keys" => Self::Keys {
+                keys: vec![Key { t: 0.0, at }, Key { t: 10.0, at: [x + 4.0, y, z] }],
+                between: Between::Linear,
+            },
+            "Sum" => Self::Sum(vec![
+                Self::Static { position: at },
+                Self::Linear { centre: [0.0; 3], amplitude: [0.0, 0.0, 0.5], frequency: 0.05, phase: 0.0 },
+            ]),
+            "Sequence" => Self::Sequence(vec![
+                Piece {
+                    until: 10.0,
+                    motion: Self::Pass { from: at, to: [x + 4.0, y, z], start: 0.0, speed: 1.0 },
+                },
+                Piece {
+                    until: 20.0,
+                    motion: Self::Pass {
+                        from: [x + 4.0, y, z],
+                        to: [x + 4.0, y + 4.0, z],
+                        start: 10.0,
+                        speed: 1.0,
+                    },
+                },
+            ]),
+            "Repeat" => Self::Repeat {
+                period: 20.0,
+                motion: Box::new(Self::Linear {
+                    centre: at,
+                    amplitude: [0.0, 0.0, 0.5],
+                    frequency: 0.05,
+                    phase: 0.0,
+                }),
+            },
+            "Warp" => Self::Warp {
+                map: TimeMap::Rate { rate: 0.5, offset: 0.0 },
+                motion: Box::new(Self::Linear {
+                    centre: at,
+                    amplitude: [0.0, 0.0, 0.5],
+                    frequency: 0.1,
+                    phase: 0.0,
+                }),
+            },
+            "Reverse" => Self::Reverse {
+                about: 0.0,
+                motion: Box::new(Self::Pass { from: at, to: [x + 4.0, y, z], start: 0.0, speed: 1.0 }),
+            },
+            "Mirror" => Self::Mirror {
+                point: at,
+                normal: [1.0, 0.0, 0.0],
+                motion: Box::new(Self::Linear {
+                    centre: [x + 1.0, y, z],
+                    amplitude: [0.0, 0.0, 0.5],
+                    frequency: 0.05,
+                    phase: 0.0,
+                }),
+            },
+            "Scale" => Self::Scale {
+                about: at,
+                factor: 2.0,
+                motion: Box::new(Self::Linear {
+                    centre: at,
+                    amplitude: [0.0, 0.0, 0.5],
+                    frequency: 0.05,
+                    phase: 0.0,
+                }),
+            },
+            "In" => Self::In {
+                frame: "frame".to_owned(),
+                motion: Box::new(Self::Linear {
+                    centre: [0.0; 3],
+                    amplitude: [0.0, 0.0, 0.5],
+                    frequency: 0.05,
+                    phase: 0.0,
+                }),
+            },
             _ => return None,
         })
+    }
+
+    /// Whether this is one of the seven closed forms the engine always had, not a path or a
+    /// combinator: its position is a plain function of `t` with no tables to build.
+    #[must_use]
+    pub const fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Self::Static { .. }
+                | Self::Pass { .. }
+                | Self::Linear { .. }
+                | Self::Circular { .. }
+                | Self::Pendulum { .. }
+                | Self::Sphere { .. }
+                | Self::Modes { .. }
+        )
+    }
+
+    /// Whether a closed form stays where it is at every time (`false` for every tree kind: ask
+    /// the tree's [`Cycle`]).
+    #[must_use]
+    pub fn is_still(&self) -> bool {
+        match *self {
+            Self::Static { .. } => true,
+            Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency == 0.0,
+            Self::Sphere { tilt_frequency, spin_frequency, .. } => {
+                tilt_frequency == 0.0 && spin_frequency == 0.0
+            }
+            Self::Modes { ref modes, .. } => modes.iter().all(|m| m.frequency == 0.0),
+            _ => false,
+        }
+    }
+
+    /// This motion compiled for evaluation with no scene around it: every `In` frame is at rest
+    /// at the origin. `None` when it cannot be built (a path whose corners do not fit: the spec's
+    /// validation says so in words).
+    fn compiled(&self) -> Option<Node> {
+        Node::compile(self, &|_| Some(0)).ok()
     }
 
     /// Where the body is at `t` seconds on the scene's clock: `[x, y, z]` (east, north, up),
@@ -227,11 +499,17 @@ impl Motion {
     /// pendulum uses it.
     #[must_use]
     pub fn position(&self, t: f64, gravity: f64) -> [f64; 3] {
+        if !self.is_plain() {
+            // A tree: compiled here, at every call (see `crate::motion_tree`). Ask `Poses` in a loop.
+            return self.compiled().map_or_else(
+                || self.anchor().0,
+                |node| node.eval(t, gravity, &NoFrames).position.to_array(),
+            );
+        }
         if let Self::Modes { centre, amplitude, modes } = self {
             return add(*centre, scaled(*amplitude, Self::alpha(modes, t)));
         }
         match *self {
-            Self::Modes { .. } => unreachable!("taken above"),
             Self::Static { position } => position,
             Self::Pass { from, to, start, speed } => {
                 let length = distance(from, to);
@@ -266,6 +544,7 @@ impl Motion {
                 let across = radius * from_down.sin();
                 add(centre, [across * cos, across * sin, -radius * from_down.cos()])
             }
+            _ => unreachable!("a plain motion is taken here: the rest are above"),
         }
     }
 
@@ -273,6 +552,9 @@ impl Motion {
     /// order: a pass starts and stops. Empty for a motion that is smooth throughout.
     #[must_use]
     pub fn breaks(&self) -> Vec<f64> {
+        if !self.is_plain() {
+            return self.breaks_within(-crate::spec::limits::DURATION, crate::spec::limits::DURATION);
+        }
         match *self {
             Self::Pass { from, to, start, speed } => vec![start, start + distance(from, to) / speed],
             // Each kind is named, so that a new one is a compile error here until someone has
@@ -283,9 +565,21 @@ impl Motion {
             | Self::Pendulum { .. }
             | Self::Sphere { .. }
             | Self::Modes { .. } => Vec::new(),
+            _ => unreachable!("a plain motion is taken here"),
         }
     }
 
+    /// The times in `[from, to]` (seconds on the scene's clock) at which the motion is not
+    /// smooth, in rising order, each once: [`Self::breaks`] for a motion of any tree, in a
+    /// stretch of time (a repeat has a kink in every copy, so the stretch says how many). `In`
+    /// frames are at rest: [`crate::Poses::breaks`] has the frames' own kinks.
+    #[must_use]
+    pub fn breaks_within(&self, from: f64, to: f64) -> Vec<f64> {
+        if self.is_plain() {
+            return self.breaks().into_iter().filter(|t| *t >= from && *t <= to).collect();
+        }
+        self.compiled().map_or_else(Vec::new, |node| node.breaks(from, to, 9.81, &NoFrames))
+    }
     /// `α(t) = Σ scale · cos(2π·frequency·t + phase)` over `modes`: the shared coordinate of
     /// [`Motion::Modes`], summed in the order given. Dimensionless.
     #[must_use]
@@ -294,25 +588,74 @@ impl Motion {
     }
 
     /// `(point, field)`: the point a drag moves (`[x, y, z]`, metres, the world's frame), and the
-    /// path of that field within the motion (after `bodies[n].motion.`): the position of a static body, the start of a pass, the centre of an
-    /// oscillator, the pivot of a pendulum. Moving it moves the whole path without changing its shape,
-    /// except for a pass, whose far end stays where it is.
+    /// path of that field within the motion (after `bodies[n].motion.`): the position of a static
+    /// body, the start of a pass, the centre of an oscillator, the pivot of a pendulum, the first
+    /// point of a path, the first key. Moving it moves the whole path without changing its shape,
+    /// except for a pass, whose far end stays where it is. A combinator's is its first motion's
+    /// (through a `Mirror` or a `Scale` the point is where it appears, and [`Self::anchor_for`]
+    /// says what to set to put it somewhere; through an `In` it is in the frame's coordinates).
     #[must_use]
-    pub const fn anchor(&self) -> ([f64; 3], &'static str) {
-        match *self {
-            Self::Static { position } => (position, "Static.position"),
-            Self::Pass { from, .. } => (from, "Pass.from"),
-            Self::Linear { centre, .. } => (centre, "Linear.centre"),
-            Self::Circular { centre, .. } => (centre, "Circular.centre"),
-            Self::Pendulum { pivot, .. } => (pivot, "Pendulum.pivot"),
-            Self::Sphere { centre, .. } => (centre, "Sphere.centre"),
-            Self::Modes { centre, .. } => (centre, "Modes.centre"),
+    pub fn anchor(&self) -> ([f64; 3], String) {
+        let named = |p: [f64; 3], path: &str| (p, path.to_owned());
+        let through = |inner: &Self, prefix: &str| {
+            let (p, path) = inner.anchor();
+            (p, format!("{prefix}.{path}"))
+        };
+        match self {
+            Self::Static { position } => named(*position, "Static.position"),
+            Self::Pass { from, .. } => named(*from, "Pass.from"),
+            Self::Linear { centre, .. } => named(*centre, "Linear.centre"),
+            Self::Circular { centre, .. } => named(*centre, "Circular.centre"),
+            Self::Pendulum { pivot, .. } => named(*pivot, "Pendulum.pivot"),
+            Self::Sphere { centre, .. } => named(*centre, "Sphere.centre"),
+            Self::Modes { centre, .. } => named(*centre, "Modes.centre"),
+            Self::Path { points, .. } => named(points[0], "Path.points[0]"),
+            Self::Waypoints { stops, .. } => named(stops[0].at, "Waypoints.stops[0].at"),
+            Self::Keys { keys, .. } => named(keys[0].at, "Keys.keys[0].at"),
+            Self::Sum(parts) => through(&parts[0], "Sum[0]"),
+            Self::Sequence(pieces) => through(&pieces[0].motion, "Sequence[0].motion"),
+            Self::Repeat { motion, .. } => through(motion, "Repeat.motion"),
+            Self::Warp { motion, .. } => through(motion, "Warp.motion"),
+            Self::Reverse { motion, .. } => through(motion, "Reverse.motion"),
+            Self::In { motion, .. } => through(motion, "In.motion"),
+            Self::Mirror { point, normal, motion } => {
+                let (p, path) = motion.anchor();
+                (mirrored(p, *point, *normal), format!("Mirror.motion.{path}"))
+            }
+            Self::Scale { about, factor, motion } => {
+                let (p, path) = motion.anchor();
+                (add(*about, scaled(sub(p, *about), *factor)), format!("Scale.motion.{path}"))
+            }
+        }
+    }
+
+    /// What to set the field [`Self::anchor`] names to, so that the point it moves appears at
+    /// `world` (`[x, y, z]`, metres): `world` itself for a motion that is not mirrored or scaled,
+    /// and the point that is mirrored or scaled to it for one that is.
+    #[must_use]
+    pub fn anchor_for(&self, world: [f64; 3]) -> [f64; 3] {
+        match self {
+            Self::Sum(parts) => parts[0].anchor_for(world),
+            Self::Sequence(pieces) => pieces[0].motion.anchor_for(world),
+            Self::Repeat { motion, .. }
+            | Self::Warp { motion, .. }
+            | Self::Reverse { motion, .. }
+            | Self::In { motion, .. } => motion.anchor_for(world),
+            // A reflection is its own inverse.
+            Self::Mirror { point, normal, motion } => motion.anchor_for(mirrored(world, *point, *normal)),
+            Self::Scale { about, factor, motion } => {
+                motion.anchor_for(add(*about, scaled(sub(world, *about), 1.0 / factor)))
+            }
+            _ => world,
         }
     }
 
     /// The same motion moved by `by` (metres, the world's frame): every point it is defined by
-    /// (a position, a pass's both ends, a centre, a pivot) shifted alike; displacements,
-    /// frequencies and phases unchanged. What `add` and `duplicate` place a body with.
+    /// (a position, a pass's both ends, a centre, a pivot, a path's points) shifted alike;
+    /// displacements, frequencies and phases unchanged. What `add` and `duplicate` place a body
+    /// with. A `Sum` moves its first motion; a `Mirror` and a `Scale` move theirs by what puts the
+    /// result `by` away; an `In` moves its local path by `by` (right while its frame is not
+    /// turned).
     #[must_use]
     pub fn shifted(&self, by: [f64; 3]) -> Self {
         let mut moved = self.clone();
@@ -327,6 +670,21 @@ impl Motion {
                 *from = add(*from, by);
                 *to = add(*to, by);
             }
+            Self::Path { points, .. } => points.iter_mut().for_each(|p| *p = add(*p, by)),
+            Self::Waypoints { stops, .. } => stops.iter_mut().for_each(|s| s.at = add(s.at, by)),
+            Self::Keys { keys, .. } => keys.iter_mut().for_each(|k| k.at = add(k.at, by)),
+            Self::Sum(parts) => parts[0] = parts[0].shifted(by),
+            Self::Sequence(pieces) => pieces.iter_mut().for_each(|p| p.motion = p.motion.shifted(by)),
+            Self::Repeat { motion, .. }
+            | Self::Warp { motion, .. }
+            | Self::Reverse { motion, .. }
+            | Self::In { motion, .. } => **motion = motion.shifted(by),
+            Self::Mirror { normal, motion, .. } => {
+                // The reflection of a displacement: the displacement less twice its part along the normal.
+                let n = scaled(*normal, 1.0 / dot(*normal, *normal).sqrt());
+                **motion = motion.shifted(sub(by, scaled(n, 2.0 * dot(n, by))));
+            }
+            Self::Scale { factor, motion, .. } => **motion = motion.shifted(scaled(by, 1.0 / *factor)),
         }
         moved
     }
@@ -335,6 +693,9 @@ impl Motion {
     /// drawn from. `None` for a body at rest or on a pass, or an oscillator that does not move.
     #[must_use]
     pub fn frequency(&self, gravity: f64) -> Option<f64> {
+        if !self.is_plain() {
+            return self.period(gravity).map(|period| 1.0 / period);
+        }
         let frequency = match *self {
             Self::Static { .. } | Self::Pass { .. } => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
@@ -345,6 +706,7 @@ impl Motion {
                 [one] => one.frequency,
                 _ => return None,
             },
+            _ => unreachable!("a plain motion is taken here"),
         };
         (frequency > 0.0).then_some(frequency)
     }
@@ -361,6 +723,12 @@ impl Motion {
     /// [`Self::fastest`]; with those three its path is drawn right at any frequency.
     #[must_use]
     pub fn period(&self, gravity: f64) -> Option<f64> {
+        if !self.is_plain() {
+            return match self.compiled()?.cycle(gravity, &NoFrames) {
+                Cycle::Every(period) => Some(period),
+                Cycle::Still | Cycle::Never => None,
+            };
+        }
         let frequency = match *self {
             Self::Static { .. } | Self::Pass { .. } => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
@@ -383,6 +751,7 @@ impl Motion {
                 [first, rest @ ..] if rest.iter().all(|m| m.frequency == first.frequency) => first.frequency,
                 _ => return None,
             },
+            _ => unreachable!("a plain motion is taken here"),
         };
         (frequency.is_finite() && frequency > 0.0).then(|| 1.0 / frequency)
     }
@@ -393,6 +762,9 @@ impl Motion {
     /// starts with four pieces to each of these periods); never read into a signal.
     #[must_use]
     pub fn fastest(&self, gravity: f64) -> f64 {
+        if !self.is_plain() {
+            return self.compiled().map_or(0.0, |node| node.fastest(gravity, &NoFrames));
+        }
         match *self {
             Self::Static { .. } | Self::Pass { .. } => 0.0,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
@@ -407,6 +779,7 @@ impl Motion {
                 2.0 * (1.0 + tilt.to_radians().ceil()) * tilt_frequency + spin_frequency
             }
             Self::Modes { ref modes, .. } => modes.iter().map(|m| m.frequency).fold(0.0, f64::max),
+            _ => unreachable!("a plain motion is taken here"),
         }
     }
 
@@ -421,6 +794,17 @@ impl Motion {
             Self::Pendulum { .. } => "pendulum",
             Self::Sphere { .. } => "sphere",
             Self::Modes { .. } => "modes",
+            Self::Path { .. } => "path",
+            Self::Waypoints { .. } => "waypoints",
+            Self::Keys { .. } => "keys",
+            Self::Sum(_) => "sum",
+            Self::Sequence(_) => "sequence",
+            Self::Repeat { .. } => "repeat",
+            Self::Warp { .. } => "warp",
+            Self::Reverse { .. } => "reverse",
+            Self::Mirror { .. } => "mirror",
+            Self::Scale { .. } => "scale",
+            Self::In { .. } => "in",
         }
     }
 
@@ -441,6 +825,19 @@ impl Motion {
             inside.then_some(()).ok_or_else(|| {
                 let bound = if open { "above" } else { "at least" };
                 format!("{at}.{}.{name}: {value} must be {bound} {least} and at most {most}", self.variant())
+            })
+        };
+        // The size of the whole tree, said once, at its root (the first call, before any recursion).
+        let (depth, nodes) = (self.depth(), self.nodes());
+        if depth > MAX_MOTION_DEPTH {
+            return Err(format!("{at}: the motion is nested {depth} deep; at most {MAX_MOTION_DEPTH}"));
+        }
+        if nodes > MAX_MOTION_NODES {
+            return Err(format!("{at}: the motion has {nodes} parts; at most {MAX_MOTION_NODES}"));
+        }
+        let count = |name: &str, n: usize, least: usize| {
+            (least..=MAX_PATH_POINTS).contains(&n).then_some(()).ok_or_else(|| {
+                format!("{at}.{}.{name}: {n} of them; from {least} to {MAX_PATH_POINTS}", self.variant())
             })
         };
         match *self {
@@ -502,6 +899,149 @@ impl Motion {
                 }
                 Ok(())
             }
+            Self::Path { ref points, curve, corners, speed, ramp, start } => {
+                count("points", points.len(), 2)?;
+                for (k, p) in points.iter().enumerate() {
+                    point(&format!("points[{k}]"), *p)?;
+                    if k > 0 && *p == points[k - 1] {
+                        return Err(format!(
+                            "{at}.Path.points[{k}]: the same point as points[{}]; neighbours must be apart",
+                            k - 1
+                        ));
+                    }
+                }
+                number("corners", corners, 0.0, limits::POSITION, false)?;
+                number("speed", speed, 0.0, limits::SPEED, true)?;
+                number("ramp", ramp, 0.0, limits::DURATION, false)?;
+                number("start", start, -limits::DURATION, limits::DURATION, false)?;
+                let _ = curve;
+                Node::compile_at(self, &|_| Some(0), at)?;
+                self.check_joints(at)
+            }
+            Self::Waypoints { ref stops, speed, corners, start } => {
+                count("stops", stops.len(), 2)?;
+                for (k, stop) in stops.iter().enumerate() {
+                    point(&format!("stops[{k}].at"), stop.at)?;
+                    number(&format!("stops[{k}].dwell"), stop.dwell, 0.0, limits::DURATION, false)?;
+                    if k > 0 && stop.at == stops[k - 1].at {
+                        return Err(format!(
+                            "{at}.Waypoints.stops[{k}].at: the same place as stops[{}]; neighbours must be apart",
+                            k - 1
+                        ));
+                    }
+                }
+                number("speed", speed, 0.0, limits::SPEED, true)?;
+                number("corners", corners, 0.0, limits::POSITION, false)?;
+                number("start", start, -limits::DURATION, limits::DURATION, false)?;
+                Node::compile_at(self, &|_| Some(0), at)?;
+                Ok(())
+            }
+            Self::Keys { ref keys, between: _ } => {
+                count("keys", keys.len(), 1)?;
+                for (k, key) in keys.iter().enumerate() {
+                    number(&format!("keys[{k}].t"), key.t, -limits::DURATION, limits::DURATION, false)?;
+                    point(&format!("keys[{k}].at"), key.at)?;
+                    if k > 0 && key.t <= keys[k - 1].t {
+                        return Err(format!(
+                            "{at}.Keys.keys[{k}].t: {} s is not after keys[{}] at {} s; the keys must rise in time",
+                            key.t,
+                            k - 1,
+                            keys[k - 1].t
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::Sum(ref parts) => {
+                count("parts", parts.len(), 1).map_err(|e| e.replace(".Sum.parts", ".Sum"))?;
+                for (k, part) in parts.iter().enumerate() {
+                    part.validate(&format!("{at}.Sum[{k}]"))?;
+                }
+                self.check_joints(at)
+            }
+            Self::Sequence(ref pieces) => {
+                count("pieces", pieces.len(), 1).map_err(|e| e.replace(".Sequence.pieces", ".Sequence"))?;
+                for (k, piece) in pieces.iter().enumerate() {
+                    number(&format!("[{k}].until"), piece.until, -limits::DURATION, limits::DURATION, false)
+                        .map_err(|e| e.replace(".Sequence.[", ".Sequence["))?;
+                    if k > 0 && piece.until <= pieces[k - 1].until {
+                        return Err(format!(
+                            "{at}.Sequence[{k}].until: {} s is not after piece {} ending at {} s; the pieces' ends must rise",
+                            piece.until,
+                            k - 1,
+                            pieces[k - 1].until
+                        ));
+                    }
+                    piece.motion.validate(&format!("{at}.Sequence[{k}].motion"))?;
+                }
+                self.check_joints(at)
+            }
+            Self::Repeat { period, ref motion } => {
+                number("period", period, 0.0, limits::DURATION, true)?;
+                motion.validate(&format!("{at}.Repeat.motion"))?;
+                self.check_joints(at)
+            }
+            Self::Warp { map, ref motion } => {
+                match map {
+                    TimeMap::Rate { rate, offset } => {
+                        number("map.Rate.rate", rate, 0.0, 1.0e6, true)?;
+                        number("map.Rate.offset", offset, -limits::DURATION, limits::DURATION, false)?;
+                    }
+                    TimeMap::Eased { from, until, ease: _ } => {
+                        number("map.Eased.from", from, -limits::DURATION, limits::DURATION, false)?;
+                        number("map.Eased.until", until, -limits::DURATION, limits::DURATION, false)?;
+                        if until <= from {
+                            return Err(format!(
+                                "{at}.Warp.map.Eased.until: {until} s is not after `from` ({from} s): the easing needs a window"
+                            ));
+                        }
+                    }
+                }
+                motion.validate(&format!("{at}.Warp.motion"))
+            }
+            Self::Reverse { about, ref motion } => {
+                number("about", about, -limits::DURATION, limits::DURATION, false)?;
+                motion.validate(&format!("{at}.Reverse.motion"))
+            }
+            Self::Mirror { point: on, normal, ref motion } => {
+                point("point", on)?;
+                point("normal", normal)?;
+                if dot(normal, normal) <= 0.0 {
+                    return Err(format!(
+                        "{at}.Mirror.normal: {normal:?} has no direction; the plane needs a normal"
+                    ));
+                }
+                motion.validate(&format!("{at}.Mirror.motion"))
+            }
+            Self::Scale { about, factor, ref motion } => {
+                point("about", about)?;
+                number("factor", factor, -1.0e6, 1.0e6, false)?;
+                if factor == 0.0 {
+                    return Err(format!("{at}.Scale.factor: 0 would put the whole motion at one point"));
+                }
+                motion.validate(&format!("{at}.Scale.motion"))
+            }
+            Self::In { ref frame, ref motion } => {
+                if frame.is_empty() || frame.len() > 256 {
+                    return Err(format!(
+                        "{at}.In.frame: the label of the body whose frame it is (1 to 256 characters), not `{frame}`"
+                    ));
+                }
+                motion.validate(&format!("{at}.In.motion"))?;
+                self.check_joints(at)
+            }
+        }
+    }
+
+    /// Checks the joints of a tree with no `In` in it: its sequences' pieces meet and its repeats
+    /// close (a tree with an `In` is checked by the scene, with the frames).
+    fn check_joints(&self, at: &str) -> Result<(), String> {
+        if !self.frame_labels().is_empty() {
+            return Ok(());
+        }
+        match self.compiled() {
+            Some(node) => node.check_joints(at, 9.81, &NoFrames),
+            None => Ok(()),
         }
     }
 
@@ -515,6 +1055,17 @@ impl Motion {
             Self::Pendulum { .. } => "Pendulum",
             Self::Sphere { .. } => "Sphere",
             Self::Modes { .. } => "Modes",
+            Self::Path { .. } => "Path",
+            Self::Waypoints { .. } => "Waypoints",
+            Self::Keys { .. } => "Keys",
+            Self::Sum(_) => "Sum",
+            Self::Sequence(_) => "Sequence",
+            Self::Repeat { .. } => "Repeat",
+            Self::Warp { .. } => "Warp",
+            Self::Reverse { .. } => "Reverse",
+            Self::Mirror { .. } => "Mirror",
+            Self::Scale { .. } => "Scale",
+            Self::In { .. } => "In",
         }
     }
 }
