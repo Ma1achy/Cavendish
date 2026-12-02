@@ -89,3 +89,16 @@ Philox4x32-10, Threefry2x64-20, and stream splitting (one sequential SplitMix64 
 - R1 every number in the note is printed by a script in this directory; `run_all.sh` regenerates
   `results/*.txt`; the note quotes them.
 - R2 where a source's equation or page could not be read, the note says so.
+
+## Amendments (made before any script was run; pure-Python run time is the reason for each)
+
+- A1 G3 on Philox4x32-10 and Threefry2x64-20 uses 2¹⁶ words per lattice (they carry BigCrush evidence
+  of their own, Salmon et al. 2011 §2.2 and Table 2); `keyed` and the controls use 2²⁰.
+- A2 C3 uses 4,000 seeds (SE from the sample's own fourth moment), not 20,000.
+- A3 C5 in Python uses 2¹⁵ samples at a 1 s cycle, Welch segments of 2⁸ (Hann, 50 % overlap), 12 log
+  bins from 4/(segment length) to Nyquist. The low-frequency end (below the segment's resolution) is
+  checked by C3 (covariance at lags up to 8τ) and by the 2²⁰-sample Rust run in `lab.rs` (10/T_run
+  to Nyquist, 20 bins), which uses the same arithmetic and is held to the Python values bit for bit
+  at its first 10⁵ outputs (`07_cross_check.py`). The family-wise false-failure measurement uses
+  24 seeds of the white kind (cheap) and the Rust run for the coloured kinds.
+- A4 C7 coherence: 2¹⁵ samples, segments of 2⁸, 12 bins, 24 seeds per case.
