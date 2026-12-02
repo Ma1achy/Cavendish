@@ -27,6 +27,9 @@
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
 //! - [`region`]: chunks as bytes, eight cubed to a region file (S4).
+//! - [`surface`]: a 64-bit surface tile key (face, level, i, j) beside the chunk key, the map from a
+//!   tile to the chunks under it and back, and neighbours across a cube's face edges; the plane is
+//!   its one-face case (S25).
 //! - [`summary`]: a node of the world's octree: raw moments about its own centre, the absolute
 //!   moments that bound what the octupole leaves out, and its reach (S5).
 //!
@@ -46,6 +49,7 @@ pub mod region;
 pub mod revolved;
 pub mod shape;
 pub mod summary;
+pub mod surface;
 pub mod tree;
 pub mod turn;
 mod voxeliser;
