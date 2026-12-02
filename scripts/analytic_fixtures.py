@@ -14,8 +14,9 @@ values of the f64 inputs, each by a different reduction from the kernel it check
     cone, torus the on-axis 1-D integral; rings summed over the cross-section off it
 
 `g` is a sixth-order central difference of the 50-digit `U` at a step of 2^-24, from points whose
-coordinates are dyadic (so the displaced points are exact floats): its truncation is far below 1e-19 at the distances used.
-Run from anywhere; only the standard library. The file's SHA-256 and FNV-1a are printed; the Rust test pins the FNV-1a (a hand edit fails it).
+coordinates are dyadic (so the displaced points are exact floats): its truncation is far below
+1e-19 at the distances used. Run from anywhere; only the standard library. The file's SHA-256 and
+FNV-1a are printed; the Rust test pins the FNV-1a (a hand edit fails it).
 
     python3 scripts/analytic_fixtures.py
 """
@@ -71,15 +72,18 @@ def dyadic(x: float, bits: int = 20) -> float:
 
 
 # --- ring, a = 1 ----------------------------------------------------------------------------------
-RING = [("generic", 1.5, 0.7), ("near_axis", 2.0 ** -10, 0.5), ("plane_inside", 0.5, 0.0), ("plane_outside", 2.0, 0.0),
+RING = [("generic", 1.5, 0.7), ("near_axis", 2.0 ** -10, 0.5), ("plane_inside", 0.5, 0.0),
+        ("plane_outside", 2.0, 0.0),
         ("axis", 0.0, 0.75), ("e-3", 1.0 + 2.0 ** -10, 0.0), ("e-6", 1.0, 2.0 ** -20),
-        ("e-9", 1.0, 2.0 ** -30), ("far10", 6.0, 8.0), ("far1e3", 600.0, 800.0), ("far1e5", 60000.0, 80000.0),
+        ("e-9", 1.0, 2.0 ** -30), ("far10", 6.0, 8.0), ("far1e3", 600.0, 800.0),
+        ("far1e5", 60000.0, 80000.0),
         ("far1e6", 600000.0, 800000.0)]
 for label, rho, z in RING:
     u = R.ring_u(1.0, rho, z, 60)
     outs = {"U": u}
     if label in ("generic", "near_axis", "plane_inside", "plane_outside", "axis", "e-3", "far10"):
-        gr, gz = gradient(lambda r, zz: R.ring_u(1.0, r, zz, 60), [rho, z], [0, 1]) if rho > 0 else (D(0), None)
+        gr, gz = (gradient(lambda r, zz: R.ring_u(1.0, r, zz, 60), [rho, z], [0, 1])
+                  if rho > 0 else (D(0), None))
         if rho == 0:
             gz = gradient(lambda zz: R.ring_u(1.0, 0.0, zz, 60), [z], [0])[0]
         outs["gr"], outs["gz"] = gr, gz
@@ -87,9 +91,10 @@ for label, rho, z in RING:
 
 # --- ellipsoid (3, 2, 1) --------------------------------------------------------------------------
 AX = [3.0, 2.0, 1.0]
-ELL = [("centre", [0.0, 0.0, 0.0]), ("inside", [1.0, 0.5, 0.25]), ("in1e-9", [3.0 * (1 - 1e-9), 0.0, 0.0]),
-       ("out1e-9", [3.0 * (1 + 1e-9), 0.0, 0.0]), ("axis_z", [0.0, 0.0, 1.5]), ("generic", [1.25, 0.75, 1.875]),
-       ("far10", [4.8, 6.0, 6.4]), ("far1e3", [480.0, 600.0, 640.0]), ("far1e6", [480000.0, 600000.0, 640000.0]),
+ELL = [("centre", [0.0, 0.0, 0.0]), ("inside", [1.0, 0.5, 0.25]),
+       ("in1e-9", [3.0 * (1 - 1e-9), 0.0, 0.0]), ("out1e-9", [3.0 * (1 + 1e-9), 0.0, 0.0]),
+       ("axis_z", [0.0, 0.0, 1.5]), ("generic", [1.25, 0.75, 1.875]), ("far10", [4.8, 6.0, 6.4]),
+       ("far1e3", [480.0, 600.0, 640.0]), ("far1e6", [480000.0, 600000.0, 640000.0]),
        ("sphere_like_far", [1e5, 0.0, 0.0])]
 for label, p in ELL:
     u, g = R.ellipsoid(AX, p, 60)
@@ -114,7 +119,8 @@ def off(base, direction, d):
 ROD = [("broadside_1e-2", off(mid, across, 1e-2)), ("broadside_1e-5", off(mid, across, 1e-5)),
        ("broadside_1e-8", off(mid, across, 1e-8)), ("broadside_1e-10", off(mid, across, 1e-10)),
        ("beyond_end_1e-6", off(B, u_hat, 1e-6)), ("beside_end_1e-7", off(B, across, 1e-7)),
-       ("generic", [0.75, 0.5, -0.25]), ("far1e3", [480.0, 600.0, 640.0]), ("far1e5", [48000.0, 60000.0, 64000.0]),
+       ("generic", [0.75, 0.5, -0.25]), ("far1e3", [480.0, 600.0, 640.0]),
+       ("far1e5", [48000.0, 60000.0, 64000.0]),
        ("far1e6", [480000.0, 600000.0, 640000.0]), ("far_axis_1e6", off(mid, u_hat, 1e6))]
 for label, p in ROD:
     record("rod", label, {"a": A, "b": B, "p": p}, {"U": R.rod_u(A, B, p)})
@@ -135,8 +141,9 @@ for label, p in [("beyond_end_1e-6", [0.5 + 1e-6, 0.0, 0.0]), ("beside_end_1e-7"
 # --- sheets: a square and a regular pentagon -------------------------------------------------------
 SQUARE = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]]
 PENTAGON = [[math.cos(2 * math.pi * k / 5), math.sin(2 * math.pi * k / 5), 0.0] for k in range(5)]
-SHEET_PTS = [("above", [0.25, 0.125, 0.5]), ("beside", [1.5, 0.25, 0.125]), ("off_plane_1e-7", [0.25, 0.125, 1e-7]),
-             ("on_sheet", [0.25, 0.125, 0.0]), ("below", [-2.0, 1.0, -3.0]), ("corner_beyond", [1.0, 1.0, 1e-6]),
+SHEET_PTS = [("above", [0.25, 0.125, 0.5]), ("beside", [1.5, 0.25, 0.125]),
+             ("off_plane_1e-7", [0.25, 0.125, 1e-7]), ("on_sheet", [0.25, 0.125, 0.0]),
+             ("below", [-2.0, 1.0, -3.0]), ("corner_beyond", [1.0, 1.0, 1e-6]),
              ("r10", [4.8, 6.0, 6.4]), ("r100", [48.0, 60.0, 64.0]), ("r1e3", [480.0, 600.0, 640.0])]
 for name, verts in (("square", SQUARE), ("pentagon", PENTAGON)):
     for label, p in SHEET_PTS:
@@ -159,15 +166,17 @@ def disc_axis(a: float, z: float) -> Decimal:
 
 def disc_rings(inner: float, outer: float, rho: float, z: float, n: int = 60) -> Decimal:
     i_, o_, r_, z_ = R.dec(inner), R.dec(outer), R.dec(rho), R.dec(z)
-    f = lambda s: 2 * R.pi() * s / R.agm(((s - r_) ** 2 + z_ * z_).sqrt(), ((s + r_) ** 2 + z_ * z_).sqrt())
+    f = lambda s: 2 * R.pi() * s / R.agm(((s - r_) ** 2 + z_ * z_).sqrt(),
+                                         ((s + r_) ** 2 + z_ * z_).sqrt())
     return R.integrate(f, i_, o_, n, r_, max(abs(z_), D(10) ** -30))
 
 
 for z in (1.0, 2.0 ** -10, 2.0 ** -20, 1000.0):
-    record("disc", f"axis_{z:g}", {"inner": [0.0], "outer": [1.0], "rho": [0.0], "z": [z]}, {"U": disc_axis(1.0, z)})
+    record("disc", f"axis_{z:g}", {"inner": [0.0], "outer": [1.0], "rho": [0.0], "z": [z]},
+           {"U": disc_axis(1.0, z)})
 for inner in (0.0, 0.4):
-    for label, rho, z in [("rim_above", 1.0, 2.0 ** -20), ("plane_outside", 2.0, 0.0), ("inside", 0.5, 0.25),
-                          ("generic", 1.5, 0.375), ("plane_inside", 0.75, 0.0)]:
+    for label, rho, z in [("rim_above", 1.0, 2.0 ** -20), ("plane_outside", 2.0, 0.0),
+                          ("inside", 0.5, 0.25), ("generic", 1.5, 0.375), ("plane_inside", 0.75, 0.0)]:
         if inner > 0 and label == "inside":
             rho = 0.75
         u = disc_rings(inner, 1.0, rho, z)
@@ -175,17 +184,20 @@ for inner in (0.0, 0.4):
         if label in ("generic", "inside"):
             gr, gz = gradient(lambda r, zz: disc_rings(inner, 1.0, r, zz, 40), [rho, z], [0, 1])
             outs["gr"], outs["gz"] = gr, gz
-        record("disc", f"in{inner:g}_{label}", {"inner": [inner], "outer": [1.0], "rho": [rho], "z": [z]}, outs)
+        record("disc", f"in{inner:g}_{label}",
+               {"inner": [inner], "outer": [1.0], "rho": [rho], "z": [z]}, outs)
 
 # --- cylinder a = L = 1 (z in [-1/2, 1/2]) -------------------------------------------------------
-for label, z in [("axis_above", 1.0), ("axis_1e-6", 0.5 + 2.0 ** -20), ("axis_inside", -0.5 + 0.25), ("axis_far", 1000.0)]:
+for label, z in [("axis_above", 1.0), ("axis_1e-6", 0.5 + 2.0 ** -20), ("axis_inside", -0.5 + 0.25),
+                 ("axis_far", 1000.0)]:
     u = R.cylinder_axis_u(1.0, -0.5, 0.5, z)
     gz = gradient(lambda zz: R.cylinder_axis_u(1.0, -0.5, 0.5, zz), [z], [0])[0] if abs(z) < 10 else None
     outs = {"U": u}
     if gz is not None:
         outs["gz"] = gz
     record("cylinder", label, {"a": [1.0], "l": [1.0], "rho": [0.0], "z": [z]}, outs)
-for label, rho, z in [("off_a", 1.5, 0.5), ("off_b", 0.5, 0.625), ("wall_out_0.0625", 1.0625, 0.25), ("wall_out_0.125", 1.125, 0.25), ("below", 0.75, -0.75)]:
+for label, rho, z in [("off_a", 1.5, 0.5), ("off_b", 0.5, 0.625), ("wall_out_0.0625", 1.0625, 0.25),
+                      ("wall_out_0.125", 1.125, 0.25), ("below", 0.75, -0.75)]:
     record("cylinder", label, {"a": [1.0], "l": [1.0], "rho": [rho], "z": [z]},
            {"U": R.cylinder_u(1.0, -0.5, 0.5, rho, z, 110)})
 
@@ -194,13 +206,15 @@ for label, z in [("axis_above", 1.5), ("axis_past_apex_1e-6", 1.0 + 2.0 ** -20),
                  ("axis_below_base", -2.0)]:
     graded = label == "axis_past_apex_1e-6"
     u = R.cone_axis_u(1.0, -1.0, 2.0, z, 80, graded)
-    gz = gradient(lambda zz: R.cone_axis_u(1.0, -1.0, 2.0, zz, 80, graded), [z], [0])[0] if graded is False else None
+    gz = (gradient(lambda zz: R.cone_axis_u(1.0, -1.0, 2.0, zz, 80, graded), [z], [0])[0]
+          if graded is False else None)
     outs = {"U": u}
     if gz is not None:
         outs["gz"] = gz
     record("cone", label, {"a": [1.0], "h": [2.0], "rho": [0.0], "z": [z]}, outs)
 for label, rho, z in [("off_a", 1.25, 0.0), ("off_b", 1.0, -0.5), ("above_apex", 0.25, 1.5)]:
-    record("cone", label, {"a": [1.0], "h": [2.0], "rho": [rho], "z": [z]}, {"U": R.cone_u(1.0, -1.0, 2.0, rho, z, 60)})
+    record("cone", label, {"a": [1.0], "h": [2.0], "rho": [rho], "z": [z]},
+           {"U": R.cone_u(1.0, -1.0, 2.0, rho, z, 60)})
 
 # --- torus R = 1, b = 0.4 ------------------------------------------------------------------------
 for label, z in [("axis_centre", 0.0), ("axis_z0.5", 0.5), ("axis_far", 100.0)]:
@@ -230,8 +244,10 @@ for r in (3.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0):
     b = R.torus_u(TORUS_BIG, TORUS_SMALL, rho1, q[2], 40)
     record("delta_torus", f"r{r:g}", {"big_r": [TORUS_BIG], "b": [TORUS_SMALL], "p": p}, {"dU": b - a})
 
-text = ("# Generated by scripts/analytic_fixtures.py (TASK-S5-07): 50-digit references for the analytic bodies.\n"
-        "# kind label | inputs | outputs (U positive, g = grad U). Do not edit by hand.\n" + "\n".join(lines) + "\n")
+text = ("# Generated by scripts/analytic_fixtures.py (TASK-S5-07): "
+        "50-digit references for the analytic bodies.\n"
+        "# kind label | inputs | outputs (U positive, g = grad U). Do not edit by hand.\n"
+        + "\n".join(lines) + "\n")
 OUT.write_text(text)
 fnv = 0xCBF29CE484222325
 for byte in text.encode():
