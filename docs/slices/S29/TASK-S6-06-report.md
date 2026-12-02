@@ -46,7 +46,11 @@ numbers: `docs/slices/S29.md` §7, "TASK-S6-06". Recipe: `docs/extending/a-shape
   `docs/slices/S29/scenes/profiles.ron` (written by the ignored test `write_the_profiles_scene`),
   `draw voxels` only (no mesh drawing for these kinds).
 
+## Tests run here
+`cargo nextest` quick filter, workspace without `cav-app` (not buildable here): 727 run, 720 pass. Clippy `-D warnings` clean on the same set; `cargo xtask quick` itself fails here on `cav-app` (winit) and on pyright in `python/tests/test_figures.py` (numpy typing, not touched). The recipes check passes.
+
 ## Pre-existing failures here (same on `origin/main`)
+Also `dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`, `read::tests::validation_zero_offsets_are_the_old_schedule`, `polyhedral::linear::tests::the_linear_kernel_s_far_slope` (platform maths). And:
 `voxel::cut::tests::validation_c3b_s_far_cells_are_within_their_terms` and
 `validation_c3b_s_ledger_is_not_vacuous` ("torus cell 0: the fixture is stale").
 

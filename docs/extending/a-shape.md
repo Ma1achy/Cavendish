@@ -114,7 +114,7 @@ Often a new kind is a plane figure made into a solid, and needs no new type: wri
 `ShapeKind::Extrude { profile, height, axis }` pushes it along an axis, `Revolve { profile, axis,
 angle }` turns it (the profile's x is the distance from the axis, its y the position along it; a
 circle off the axis is a torus, a rectangle against it a cylinder; `angle` is in turns), and
-`Sweep { profile, path }` carries it along a polyline or Catmull–Rom path with a mitre at each bend
+`Sweep` carries it along a polyline or Catmull–Rom path with a mitre at each bend
 and no twist. A `ProfileSpec` (`cav-sim/src/profile.rs`) is an `outline` (`Polygon`, `Circle`,
 `RoundedRect`, closed `CatmullRom`) and up to 64 `holes`. Example scene:
 `docs/slices/S29/scenes/profiles.ron`; example test: `cav-sim/tests/profiles.rs`.
