@@ -19,7 +19,6 @@ cut-cells 140ea39453c7d592
 exact-solids 3487778ff25dfbdc
 folded-comb 3a7e3a202d990f62
 hollow-sphere 78c04a236d642ebf
-plane 3911e3ee0c6d39a4
 platonic-row 4c8e7f1a17f321d2
 precision-far ca3f47e0cc08144d
 ring-orbit e55429e20db95b49

@@ -29,9 +29,12 @@ use cav_sim::{Orientation, SceneSpec};
 
 /// Every dev and library scene fast enough for a quick test: all but `scaffold` (30 s in a debug
 /// build), `town` (3.4 s) and `planet` (2 s), which their own tests read, and `periodic-laws`,
-/// which S6 did not have (C8 holds it). The first 16 lines of the fixture were made on Linux, the
+/// which S6 did not have (C8 holds it). `plane` was in it until TASK-S25-06 (the near leaves split
+/// for the flight) changed its read on purpose, after S6: with that split's budget set to zero it
+/// is S6's bits again (measured in TASK-S6-12's review), so it left this list, not its fixture
+/// line's meaning. The first 16 lines of the fixture were made on Linux, the
 /// rest on Windows, both at a61bf93.
-const SCENES: [&str; 29] = [
+const SCENES: [&str; 28] = [
     "room",
     "void",
     "infinite-floor",
@@ -52,7 +55,6 @@ const SCENES: [&str; 29] = [
     "exact-solids",
     "folded-comb",
     "hollow-sphere",
-    "plane",
     "platonic-row",
     "precision-far",
     "ring-orbit",

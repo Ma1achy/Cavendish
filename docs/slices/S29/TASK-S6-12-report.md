@@ -29,7 +29,7 @@ wire cannot accumulate it and equal times have equal phases. Tested: `low_cannot
   *Review (on Windows):* the Linux-made hashes failed on Windows only because the `ron` crate's pretty printer ends lines with
   CR LF there; with the scene text hashed with LF, every bit scene matches the Linux fixture, and S6's build run on Windows gives
   the same bits for them (no `ln`/`atan2` platform difference). Added in the review, all made at `a61bf93` (on Windows): 13 more
-  dev scenes (all but `scaffold`, `town`, `planet` for time, and `periodic-laws`, new), 29 in all, 19 to the bit, 10 bounded
+  dev scenes (all but `scaffold`, `town`, `planet` for time, and `periodic-laws`, new), 28 in all (`plane` left when TASK-S25-06 changed its read; with that split off it is S6's bits), 18 to the bit, 10 bounded
   (worst 1.9e-13 of peak, `folded-comb`); `c1-s6-times.txt`, every scene's file and schedule (times, offsets, flights, shots taken)
   to the bit, the bounded scenes' too; the brief's control, readout times rounded to 1 ns, moves 4,645 of `cadence-lab`'s 4,650
   shots and is caught (the other scenes' times are whole nanoseconds).
