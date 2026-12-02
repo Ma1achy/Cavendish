@@ -34,7 +34,7 @@ pub fn run() -> Result<(), String> {
         scene: &scene,
         view: &view,
         highlight: None,
-        time: 0.0,
+        time: cav_core::time::Time::ZERO,
         content: cav_sim::PaneContent::Scene,
         span: None,
         voxels: None,

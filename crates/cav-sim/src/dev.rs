@@ -1051,9 +1051,11 @@ mod tests {
         let flight = |scene: &SceneSpec| (4.0, 4.0 + 2.0 * scene.array.instrument.half_sequence);
         let scene = switch_on();
         let (appears, vanishes) = scene.bodies[0].exists();
+        let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
         assert!(appears > flight(&scene).0 && appears < flight(&scene).1 && vanishes == f64::INFINITY);
         let scene = flash();
         let (appears, vanishes) = scene.bodies[0].exists();
+        let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
         assert!(appears > flight(&scene).0 && vanishes < flight(&scene).1);
         assert!((vanishes - appears - 1e-3).abs() < 1e-12, "one millisecond");
 
