@@ -795,6 +795,18 @@ impl BodySpec {
         }
     }
 
+    /// How fast the body's centre moves at `t`, metres per second, the world's frame: its
+    /// motion's exact velocity ([`crate::Motion::velocity`]), or a live body's own with the body's
+    /// mass. (A `Spin` orientation's pivot, which moves the centre, is not read.)
+    #[must_use]
+    pub fn velocity(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> [f64; 3] {
+        let t = t.into();
+        match self.motion.as_live() {
+            Some(live) => live.solo(t, gravity, self.mass).velocity.to_array(),
+            None => self.motion.velocity(t, gravity),
+        }
+    }
+
     /// Where the body's centre is at `t` (metres, the world's frame): [`Self::pose`]'s position,
     /// as `[x, y, z]`.
     #[must_use]

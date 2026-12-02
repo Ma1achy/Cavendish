@@ -288,6 +288,8 @@ impl Rotor {
     #[must_use]
     pub fn energy(&self) -> f64 {
         let i = self.inertia;
-        0.5 * (self.pi[0] * self.pi[0] / i[0] + self.pi[1] * self.pi[1] / i[1] + self.pi[2] * self.pi[2] / i[2])
+        0.5 * (self.pi[0] * self.pi[0] / i[0]
+            + self.pi[1] * self.pi[1] / i[1]
+            + self.pi[2] * self.pi[2] / i[2])
     }
 }

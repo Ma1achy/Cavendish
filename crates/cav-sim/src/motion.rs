@@ -304,6 +304,80 @@ impl Motion {
         }
     }
 
+    /// How fast the body moves at `t`: `[vx, vy, vz]`, metres per second, the world's frame, the
+    /// exact derivative of [`Self::position`] by the closed forms (a pass is at rest before its
+    /// start and after its stop, and at its speed between: the right-hand derivative at a kink).
+    /// What an impulse on a pre-baked body adds to ([`crate::live::impulse`], TASK-S6-13).
+    /// `gravity` is the site's, m/s²; a live body's velocity is its own law's, for one kilogram
+    /// (a body's own: [`crate::BodySpec::velocity`]).
+    #[must_use]
+    pub fn velocity(&self, t: impl Into<Time>, gravity: f64) -> [f64; 3] {
+        let t = t.into();
+        let omega = |f: f64| TAU * f;
+        match *self {
+            Self::Static { .. } => [0.0; 3],
+            Self::Pass { from, to, start, speed } => {
+                let length = distance(from, to);
+                let along = t.since(Time::from_seconds(start)) * speed;
+                if along < 0.0 || along >= length {
+                    [0.0; 3]
+                } else {
+                    scaled([to[0] - from[0], to[1] - from[1], to[2] - from[2]], speed / length)
+                }
+            }
+            Self::Linear { amplitude, frequency, phase, .. } => {
+                let sin = sin_turns(turns(frequency, t) + phase / 360.0);
+                scaled(amplitude, -omega(frequency) * sin)
+            }
+            Self::Circular { u, v, frequency, phase, .. } => {
+                let (sin, cos) = sin_cos_turns(turns(frequency, t) + phase / 360.0);
+                add(scaled(u, -omega(frequency) * sin), scaled(v, omega(frequency) * cos))
+            }
+            Self::Pendulum { length, major, minor, azimuth, .. } => {
+                let swing = (gravity / length).sqrt();
+                let precession = 0.375 * swing * major * minor / (length * length);
+                let swing_turns = turns(swing / TAU, t);
+                let (s_sin, s_cos) = sin_cos_turns(swing_turns);
+                let (x0, y0) = (major * s_cos, minor * s_sin);
+                let (dx0, dy0) = (-major * swing * s_sin, minor * swing * s_cos);
+                let (sin, cos) = sin_cos_turns(turns(precession / TAU, t) + azimuth / 360.0);
+                let (x, y) = (x0 * cos - y0 * sin, x0 * sin + y0 * cos);
+                let (dx, dy) =
+                    (dx0 * cos - dy0 * sin - precession * y, dx0 * sin + dy0 * cos + precession * x);
+                let radicand = length * length - x * x - y * y;
+                let dz = if radicand > 0.0 { (x * dx + y * dy) / radicand.sqrt() } else { 0.0 };
+                [dx, dy, dz]
+            }
+            Self::Sphere { radius, tilt, tilt_frequency, spin_frequency, .. } => {
+                // θ = 2π · tilt/360 · cos(2π f_t t), φ = 2π f_s t.
+                let lean = tilt / 360.0;
+                let (t_sin, t_cos) = sin_cos_turns(turns(tilt_frequency, t));
+                let theta = TAU * lean * t_cos;
+                let dtheta = -TAU * lean * omega(tilt_frequency) * t_sin;
+                let dphi = omega(spin_frequency);
+                let (sin, cos) = sin_cos_turns(turns(spin_frequency, t));
+                let (sin_t, cos_t) = sin_cos_turns(lean * t_cos);
+                let _ = theta;
+                [
+                    radius * (cos_t * dtheta * cos - sin_t * dphi * sin),
+                    radius * (cos_t * dtheta * sin + sin_t * dphi * cos),
+                    radius * sin_t * dtheta,
+                ]
+            }
+            Self::Modes { amplitude, ref modes, .. } => {
+                let rate: f64 = modes
+                    .iter()
+                    .map(|m| {
+                        -m.scale * omega(m.frequency) * sin_turns(turns(m.frequency, t) + m.phase / 360.0)
+                    })
+                    .sum();
+                scaled(amplitude, rate)
+            }
+            // A motion alone has no mass: for one kilogram, as `position`.
+            Self::Live(ref live) => live.solo(t, gravity, 1.0).velocity.to_array(),
+        }
+    }
+
     /// The times at which the motion is not smooth, on the scene's clock, in rising order: a pass
     /// starts and stops. Empty for a motion that is smooth throughout.
     #[must_use]

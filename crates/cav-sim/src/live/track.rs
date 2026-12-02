@@ -60,7 +60,8 @@ impl TransTrack {
         let coarse = Group::new(members, gravity);
         let fine = coarse.clone();
         let a = coarse.acceleration_now();
-        let nodes = (0..coarse.len()).map(|i| vec![Node { x: coarse.x[i], v: coarse.v[i], a: a[i] }]).collect();
+        let nodes =
+            (0..coarse.len()).map(|i| vec![Node { x: coarse.x[i], v: coarse.v[i], a: a[i] }]).collect();
         let error = (0..coarse.len()).map(|_| vec![0.0]).collect();
         Self { h, coarse, fine, nodes, error }
     }
@@ -107,7 +108,8 @@ fn rot_node(rotor: &Rotor) -> RotNode {
     let (d, dd) = (half(w), half(al));
     let w2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
     let qd = [d.w, d.x, d.y, d.z];
-    let qdd = [dd.w - 0.25 * w2 * q[0], dd.x - 0.25 * w2 * q[1], dd.y - 0.25 * w2 * q[2], dd.z - 0.25 * w2 * q[3]];
+    let qdd =
+        [dd.w - 0.25 * w2 * q[0], dd.x - 0.25 * w2 * q[1], dd.y - 0.25 * w2 * q[2], dd.z - 0.25 * w2 * q[3]];
     RotNode { q, qd, qdd }
 }
 
@@ -164,7 +166,12 @@ fn basis_rate(s: f64) -> [f64; 6] {
 
 /// The quintic through `(p₀, d₀, dd₀)` and `(p₁, d₁, dd₁)` at `s`, over a step of `h` seconds.
 fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 {
-    w[0] * p[0] + w[1] * (h * d[0]) + w[2] * (h * h * dd[0]) + w[3] * p[1] + w[4] * (h * d[1]) + w[5] * (h * h * dd[1])
+    w[0] * p[0]
+        + w[1] * (h * d[0])
+        + w[2] * (h * h * dd[0])
+        + w[3] * p[1]
+        + w[4] * (h * d[1])
+        + w[5] * (h * h * dd[1])
 }
 
 /// The cubic-to-quintic gap at the step's middle for one component: the interpolation error
@@ -205,7 +212,12 @@ pub struct Tracks {
 impl std::fmt::Debug for Tracks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let live = self.entries.iter().filter(|e| e.is_some()).count();
-        write!(f, "Tracks {{ live: {live}, translating: {}, turning: {} }}", self.trans.len(), self.rots.len())
+        write!(
+            f,
+            "Tracks {{ live: {live}, translating: {}, turning: {} }}",
+            self.trans.len(),
+            self.rots.len()
+        )
     }
 }
 
@@ -219,10 +231,7 @@ impl Tracks {
         mass: &dyn Fn(usize) -> f64,
         reach: &dyn Fn(usize) -> f64,
     ) -> Option<Self> {
-        let live: Vec<Option<&Live>> = bodies
-            .iter()
-            .map(|b| b.motion.as_live())
-            .collect();
+        let live: Vec<Option<&Live>> = bodies.iter().map(|b| b.motion.as_live()).collect();
         if live.iter().all(Option::is_none) {
             return None;
         }
@@ -268,8 +277,9 @@ impl Tracks {
             if group_of[i].is_some() {
                 continue;
             }
-            let members: Vec<usize> =
-                (0..n).filter(|&j| live[j].is_some() && (j == i || (coupled[j] && root(&mut parent, j) == r))).collect();
+            let members: Vec<usize> = (0..n)
+                .filter(|&j| live[j].is_some() && (j == i || (coupled[j] && root(&mut parent, j) == r)))
+                .collect();
             let index = trans.len();
             let built: Vec<Member> = members
                 .iter()
@@ -421,18 +431,26 @@ impl Tracks {
             let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (a, b) = (track.nodes[member][k], track.nodes[member][k + 1]);
             let integration = track.error[member][k].max(track.error[member][k + 1]);
-            let interpolation = (0..3)
-                .map(|d| middle_gap(track.h, [a.v[d], b.v[d]], [a.a[d], b.a[d]]))
-                .fold(0.0, f64::max)
-                * 3.0_f64.sqrt();
-            total += integration + interpolation;
+            let interpolation =
+                (0..3).map(|d| middle_gap(track.h, [a.v[d], b.v[d]], [a.a[d], b.a[d]])).fold(0.0, f64::max)
+                    * 3.0_f64.sqrt();
+            // The rounding of the additions, linear in the steps: each adds at most half an ulp of
+            // the position, and the velocity's, carried over the time since the spawn. (A
+            // statistical `√steps` floor was the first form, and the ledger test caught it
+            // 0.05 % optimistic on a fall from 10 km, where the same fraction is added at every
+            // step and the rounding does not average out: B1's secular drift.)
+            let size = |p: V3| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let rounding = f64::EPSILON * ((k + 1) as f64) * (size(a.x) + tau.max(0.0) * size(a.v));
+            total += integration + interpolation + rounding;
         }
         if let Some(index) = entry.rotation {
             self.ensure_rot(index, k + 2);
             let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (a, b) = (track.nodes[k], track.nodes[k + 1]);
             let integration = track.error[k].max(track.error[k + 1]);
-            let gap = (0..4).map(|d| middle_gap(track.h, [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]).powi(2)).sum::<f64>();
+            let gap = (0..4)
+                .map(|d| middle_gap(track.h, [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]).powi(2))
+                .sum::<f64>();
             // A gap of `g` in the quaternion is an angle of 2 g.
             let angle = integration + 2.0 * gap.sqrt();
             total += entry.reach * angle;

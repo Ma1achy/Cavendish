@@ -609,12 +609,17 @@ fn base(position: [f64; 3]) -> Vec3 {
 }
 
 /// The body as the forward model takes it.
+#[cfg(test)]
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
     mass_with(spec, n, crate::Poses::new(spec))
 }
 
 /// [`mass`] with the scene's poses already made (a live body's tracks are made once, there).
-fn mass_with<'a>(spec: &'a SceneSpec, n: usize, poses: crate::Poses<'a>) -> Mass<impl Fn(Time) -> Vec3 + Sync + 'a> {
+fn mass_with<'a>(
+    spec: &'a SceneSpec,
+    n: usize,
+    poses: crate::Poses<'a>,
+) -> Mass<impl Fn(Time) -> Vec3 + Sync + 'a> {
     let body = &spec.bodies[n];
     Mass {
         mass: body.mass,
@@ -623,6 +628,36 @@ fn mass_with<'a>(spec: &'a SceneSpec, n: usize, poses: crate::Poses<'a>) -> Mass
         exists: body.exists(),
         breaks: body.motion.breaks(),
     }
+}
+
+/// The ledger line of a live body's track at one shot, radians: what the point-mass bound
+/// (`crate::live`) says the body's recorded pose may be wrong by in the phase a tower reads out at
+/// `readout` (seconds on the scene's clock). Zero for a body that is not live, and for one whose
+/// law is a closed form (a flight is rounding). `mass` is the body's, kilograms.
+#[must_use]
+pub fn live_ledger(
+    spec: &SceneSpec,
+    poses: &crate::Poses<'_>,
+    n: usize,
+    mass: f64,
+    reader: &Reader,
+    tower: Vec3,
+    readout: f64,
+) -> f64 {
+    let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
+    let place = |t: Time| poses.position(n, t);
+    let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+    let source = crate::live::LiveBound {
+        mass,
+        reach: tracks.reach(n),
+        position: &place,
+        error: &error,
+        exists: spec.bodies[n].exists(),
+        breaks: spec.bodies[n].motion.breaks(),
+    };
+    let bound = reader.read(tower, &source, readout);
+    let bound = bound.lower.abs() + bound.upper.abs();
+    if bound.is_nan() { f64::INFINITY } else { bound }
 }
 
 /// The key an instrument's reader is shared by: every field of the forward model's
@@ -913,20 +948,7 @@ fn contribution_with(
             // the flight as a source (`crate::live`'s point-mass bound), added to the estimate.
             let live_mass = spec.bodies[n].mass_in(spec).unwrap_or(spec.bodies[n].mass);
             let live_bound = |reader: &Reader, tower: Vec3, readout: f64| -> f64 {
-                let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
-                let place = |t: Time| poses.position(n, t);
-                let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
-                let source = crate::live::LiveBound {
-                    mass: live_mass,
-                    reach: tracks.reach(n),
-                    position: &place,
-                    error: &error,
-                    exists: spec.bodies[n].exists(),
-                    breaks: spec.bodies[n].motion.breaks(),
-                };
-                let bound = reader.read(tower, &source, readout);
-                let bound = bound.lower.abs() + bound.upper.abs();
-                if bound.is_nan() { f64::INFINITY } else { bound }
+                live_ledger(spec, &poses, n, live_mass, reader, tower, readout)
             };
             let read_one =
                 |reader: &Reader, tower: Vec3, readout: f64| -> (cav_core::forward::Audited, bool) {
@@ -1339,7 +1361,8 @@ fn voxel_body<'a>(
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
         } else if let Some(turn) = live_turn.clone() {
-            source = source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
+            source =
+                source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
         }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
@@ -1370,7 +1393,8 @@ fn voxel_body<'a>(
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
         } else if let Some(turn) = live_turn {
-            source = source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
+            source =
+                source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
         }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();

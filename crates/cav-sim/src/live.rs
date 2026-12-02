@@ -46,6 +46,9 @@ use cav_core::forward::Source;
 use cav_core::time::{Time, turns};
 use cav_core::trig::sin_cos_turns;
 use cav_core::{Pose, Quat, Vec3};
+
+use crate::motion::Motion;
+use crate::spec::BodySpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -133,14 +136,21 @@ impl TimeFunction {
             Self::Constant => Ok(()),
             Self::Keyframes { points } => {
                 if points.is_empty() || points.len() > MAX_KEYFRAMES {
-                    return Err(format!("{at}.Keyframes.points: {} points; from 1 to {MAX_KEYFRAMES}", points.len()));
+                    return Err(format!(
+                        "{at}.Keyframes.points: {} points; from 1 to {MAX_KEYFRAMES}",
+                        points.len()
+                    ));
                 }
                 for (k, p) in points.iter().enumerate() {
                     if !p[0].is_finite() || !p[1].is_finite() || p[1].abs() > 1.0e12 {
-                        return Err(format!("{at}.Keyframes.points[{k}]: {p:?} must be finite (value within ±1e12)"));
+                        return Err(format!(
+                            "{at}.Keyframes.points[{k}]: {p:?} must be finite (value within ±1e12)"
+                        ));
                     }
                     if k > 0 && p[0] <= points[k - 1][0] {
-                        return Err(format!("{at}.Keyframes.points[{k}]: its time must be later than the one before"));
+                        return Err(format!(
+                            "{at}.Keyframes.points[{k}]: its time must be later than the one before"
+                        ));
                     }
                 }
                 Ok(())
@@ -282,7 +292,14 @@ fn yes() -> bool {
 
 impl Default for Law {
     fn default() -> Self {
-        Self { gravity: true, drag: None, springs: Vec::new(), forces: Vec::new(), torques: Vec::new(), inertia: None }
+        Self {
+            gravity: true,
+            drag: None,
+            springs: Vec::new(),
+            forces: Vec::new(),
+            torques: Vec::new(),
+            inertia: None,
+        }
     }
 }
 
@@ -414,7 +431,11 @@ impl Live {
     pub(crate) fn sample_closed(&self, t: Time, gravity: f64) -> Sample {
         let tau = t.since(self.at).max(0.0);
         let (position, velocity) = flight(&self.state, gravity, tau);
-        Sample { position: Vec3::from_array(position), velocity: Vec3::from_array(velocity), rotation: closed_rotation(&self.state, tau) }
+        Sample {
+            position: Vec3::from_array(position),
+            velocity: Vec3::from_array(velocity),
+            rotation: closed_rotation(&self.state, tau),
+        }
     }
 
     /// The pose of [`Self::solo`].
@@ -446,9 +467,13 @@ impl Live {
         let q = self.state.orientation;
         let length = q.iter().map(|c| c * c).sum::<f64>().sqrt();
         if !q.iter().all(|c| c.is_finite()) || !(length > 1.0e-6) || length > 1.0e6 {
-            return Err(format!("{}: {q:?} must be a quaternion of some length, not zero", here("state.orientation")));
+            return Err(format!(
+                "{}: {q:?} must be a quaternion of some length, not zero",
+                here("state.orientation")
+            ));
         }
-        let power_of_two = self.step.is_finite() && self.step > 0.0 && self.step.to_bits() & ((1 << 52) - 1) == 0;
+        let power_of_two =
+            self.step.is_finite() && self.step > 0.0 && self.step.to_bits() & ((1 << 52) - 1) == 0;
         if !power_of_two || !(STEP_MIN..=STEP_MAX).contains(&self.step) {
             return Err(format!(
                 "{}: {} must be a power of two from 2^-16 ({STEP_MIN}) to 2^-2 ({STEP_MAX}) seconds, so that \
@@ -464,14 +489,21 @@ impl Live {
                 return Err(format!("{}: {v} must be from 0 to 1e9", here("law.drag")));
             }
         }
-        for (name, count) in [("springs", law.springs.len()), ("forces", law.forces.len()), ("torques", law.torques.len())] {
+        for (name, count) in
+            [("springs", law.springs.len()), ("forces", law.forces.len()), ("torques", law.torques.len())]
+        {
             if count > MAX_FORCES {
-                return Err(format!("{}: {count} listed; at most {MAX_FORCES}", here(&format!("law.{name}"))));
+                return Err(format!(
+                    "{}: {count} listed; at most {MAX_FORCES}",
+                    here(&format!("law.{name}"))
+                ));
             }
         }
         for (k, spring) in law.springs.iter().enumerate() {
             let name = format!("law.springs[{k}]");
-            for (field, v) in [("stiffness", spring.stiffness), ("rest", spring.rest), ("damping", spring.damping)] {
+            for (field, v) in
+                [("stiffness", spring.stiffness), ("rest", spring.rest), ("damping", spring.damping)]
+            {
                 if !(v.is_finite() && (0.0..=1.0e9).contains(&v)) {
                     return Err(format!("{}: {v} must be from 0 to 1e9", here(&format!("{name}.{field}"))));
                 }
@@ -510,6 +542,81 @@ impl Live {
     pub fn velocity(&self, t: Time, gravity: f64, mass: f64) -> Vec3 {
         self.solo(t, gravity, mass).velocity
     }
+}
+
+/// Gives a body an impulse at an instant: the body becomes live there, with the state it had
+/// (its position and its exact velocity, [`BodySpec::velocity`]; its turn) and then the changes
+/// `Δv = J/m` and `ΔL = r × J`, `r` the point struck relative to the centre. A pre-baked body
+/// (any of [`crate::Motion`]'s kinds) is turned into [`Motion::Live`] under `law`; a live one
+/// keeps its law and continues from where its track is.
+///
+/// `impulse` is `J`, newton seconds, the world's frame; `point` is where it is applied, metres,
+/// the world's frame (the centre for none). A blow off the centre needs `law.inertia`, to turn
+/// `ΔL` into a spin: `Δω = R I⁻¹ Rᵀ ΔL`. The result has no `orientation` (a live body's turn is
+/// its own) and keeps everything else of the body.
+///
+/// # Errors
+/// A blow off the centre on a body with no inertia; one on a live body whose rotation is stepped
+/// (its spin at the instant is not read back from the track yet); the new body's checks.
+pub fn impulse(
+    body: &BodySpec,
+    t: Time,
+    gravity: f64,
+    impulse: [f64; 3],
+    point: [f64; 3],
+    law: Law,
+) -> Result<BodySpec, String> {
+    let pose = body.pose(t, gravity);
+    let velocity = body.velocity(t, gravity);
+    let live = body.motion.as_live();
+    if live.is_some_and(|l| !l.is_constant_spin()) {
+        return Err(format!(
+            "`{}`: an impulse on a live body that turns under an inertia is not built yet (its spin at the \
+             instant is not read back from the track)",
+            body.label
+        ));
+    }
+    let (law, spin0) = match live {
+        Some(l) => (l.law.clone(), l.state.spin),
+        None => (law, [0.0; 3]),
+    };
+    let r = [point[0] - pose.position.x, point[1] - pose.position.y, point[2] - pose.position.z];
+    let arm = [
+        r[1] * impulse[2] - r[2] * impulse[1],
+        r[2] * impulse[0] - r[0] * impulse[2],
+        r[0] * impulse[1] - r[1] * impulse[0],
+    ];
+    let off_centre = arm.iter().any(|c| *c != 0.0);
+    let mut spin = spin0;
+    if off_centre {
+        let Some(inertia) = law.inertia else {
+            return Err(format!(
+                "`{}`: a blow off the centre needs the body's inertia (`law.inertia`) to become a spin",
+                body.label
+            ));
+        };
+        let body_arm = pose.rotation.rotate_inverse(Vec3::from_array(arm)).to_array();
+        let turn = Vec3::new(body_arm[0] / inertia[0], body_arm[1] / inertia[1], body_arm[2] / inertia[2]);
+        let delta = pose.rotation.rotate(turn).to_array();
+        for d in 0..3 {
+            spin[d] += delta[d];
+        }
+    }
+    let state = LiveState {
+        position: pose.position.to_array(),
+        velocity: [
+            velocity[0] + impulse[0] / body.mass,
+            velocity[1] + impulse[1] / body.mass,
+            velocity[2] + impulse[2] / body.mass,
+        ],
+        orientation: [pose.rotation.w, pose.rotation.x, pose.rotation.y, pose.rotation.z],
+        spin,
+    };
+    let step = live.map_or(STEP_DEFAULT, |l| l.step);
+    let mut made = body.clone();
+    made.motion = Motion::Live(Live { at: t, state, law, step });
+    made.orientation = None;
+    Ok(made)
 }
 
 /// The scene-level checks of live bodies: how many, where a spring to another body goes, and
