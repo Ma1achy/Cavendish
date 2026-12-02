@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**157 of 157 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**162 of 162 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -159,6 +159,14 @@ is shown as **missing**, never left out.
 | `polyhedral.linear_holstein_2003_potentials` (S6) | published paper: Holstein 2003 Tables 2-3: the 54 ten-figure potentials V/alpha^2 of Holstein 1999's target with the linear density of eq. (C-5), on grids of step 0.001 alpha about the origin (outside) and the centroid (inside): how many miss half a unit in their last printed figure | 0 | 0 | count | 0% |  | pass |
 | `polyhedral.linear_uniform_limit` (S6) | exact self-consistency: the linear kernel with no gradient against the uniform kernel on Holstein's target at 44 points outside, inside and far: the number of points where V, g or the solid-angle sum differ in any bit | 0 | 0 | count | 0% |  | pass |
 
+## pose
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `pose.spinning_cylinder_shows_only_lattice_lines` (S6) | closed form: a steel voxel cylinder (radius 0.3 m, 0.6 m long, twelve cells across) spinning about its axis at 0.025 Hz beside tower 1: the largest line among f … 9f other than 4f and 8f over the largest line (the lattice's, at 4f) | 2.902e-11 | 1.000e-9 | relative | 3% |  | pass |
+| `pose.offset_rotor_reads_at_f` (S6) | closed form: a point mass of 100 kg on Spin with a pivot 0.5 m from its centre, against the same mass on Circular with the same frequency and radius, every one of 100 shots beside tower 1; the voxel cube on the arm has a line at f and the centred cube none | 2.896e-16 | 1.000e-13 | relative | 0% |  | pass |
+| `pose.spinning_dumbbell_reads_at_2f` (S6) | closed form: a steel bar 1.0 × 0.1 × 0.1 m of voxels spinning at 0.05 Hz about the vertical through its centre, 2 m from tower 1 (100 shots, whole periods): the larger of the lines at f and 3f over the line at 2f (a dumbbell has only even harmonics) | 3.129e-15 | 1.000e-9 | relative | 0% |  | pass |
+
 ## presets
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
@@ -212,6 +220,12 @@ is shown as **missing**, never left out.
 | `timing.offset_shifts_one_tower` (S2) | exact self-consistency: the comb with tower 3 fired 0.292 s late: that tower reads what the synchronous scene reads at t + 0.292 s; largest difference as a fraction of the peak (the other towers must be unchanged to the bit) | 0 | 1.000e-12 | relative | 0% |  | pass |
 | `timing.zero_offsets` (S2) | exact self-consistency: the comb's signal against what the engine at the tag s1-point-mass printed (a fixture: 5000 readout times and phases); and the comb and the pass with every tower's offset zero, against each shot read as S1 read it (the audited read at k·cycle + 2T, sources summed in the scene's order); values of any channel that differ in any bit | 0 | 0 | count | 0% |  | pass |
 
+## trig
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `trig.sin_cos_turns` (S29) | reference recording: sin(2 pi x) and cos(2 pi x) of x in turns at 40 digits (mpmath, oracle/fixtures/trig: a turn, the hard cases by every eighth, the tiny and the huge) and in double-double at 1e6 points over a turn; largest error in ulp of the exact value | 0.5886 | 1 | ulps | 59% |  | pass |
+
 ## validate
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
@@ -260,8 +274,9 @@ is shown as **missing**, never left out.
 | `world.planet_reads_as_its_layers` (S5) | closed form: a planet of 10 km in two layers, at the five towers: each interferometer against its layers read as point masses at its centre, the worst relative difference; a box above its surface against the prism (≤ 1e-9); the sunk box is world.sunk_box_falls_as_one_over_r | 9.422e-16 | 1.000e-12 | relative | 0% |  | pass |
 | `world.planet_s_gradiometer_is_differenced` (S5) | exact self-consistency: I1 (docs/slices/S5.md 7.22): an empty uniform planet of 10 km and of MAX_PLANET_RADIUS (1e7 m), the five towers: the world's gradiometer (on a base, differenced node by node) against a double-double replay of the same Gauss rule on the same f64 inputs, the worst relative to itself (B3's gradiometer as first written). Control: the two interferometers' phases differenced, as before, exceed the tolerance at 1e7 m | 5.706e-16 | 1.000e-12 | relative | 0% |  | pass |
 | `world.box_reads_as_a_voxel_body` (S4) | exact self-consistency: a box of concrete over four chunks of the world against the same box made a voxel body: the worst relative difference of any channel of any tower | 4.565e-16 | 1.000e-12 | relative | 0% |  | pass |
+| `world.series_order_within_its_ledger` (S25) | exact self-consistency: the terrain world's leaves at their budgeted series orders against the same leaves each by the kernel's own order (to the rounding of one f64), at three tower bases and budgets of 1e-2, 1e-4 and 1e-6 rad: the worst error over the bound the orders report, each interferometer (control: each order one lower) | 2.277e-4 | 1 | relative | 0% |  | pass |
 | `world.box_reads_as_the_prism` (S4) | closed form: a box of concrete on the world's cells: each tower's gradiometer against the closed form of the prism, the worst relative difference | 1.739e-13 | 1.000e-9 | relative | 0% |  | pass |
-| `world.departures_on_a_plane` (S5) | closed form: a plane (2000 kg/m3) under a box standing on it, a building with a 1 m foundation, a ditch of air, and the building and the ditch together: each tower's departure gradiometer against the prisms (the box's; above and below the surface at its density and its density less the plane's; minus the ditch's at the plane's), the worst relative difference (control: the ditch of a patch reads nothing) | 1.078e-13 | 1.000e-9 | relative | 0% |  | pass |
+| `world.departures_on_a_plane` (S5) | closed form: a plane (2000 kg/m3) under a box standing on it, a building with a 1 m foundation, a ditch of air, and the building and the ditch together: each tower's departure gradiometer against the prisms (the box's; above and below the surface at its density and its density less the plane's; minus the ditch's at the plane's), the worst relative difference (control: the ditch of a patch reads nothing) | 1.064e-13 | 1.000e-9 | relative | 0% |  | pass |
 | `world.local_expansion_within_its_share` (S5) | exact self-consistency: the same reads: each expansion's audit over its share of the tolerance (LOCAL_SHARE of it), the worst | 2.635e-8 | 1 | relative | 0% |  | pass |
 | `world.empty_plane_reads_no_gradient` (S5) | closed form: an infinite plane (2000 kg/m3, 8 m thick) with no pieces, at the five towers: the worst gradiometer, radians (control: the same slab as a 200 m patch reads at least 1 rad) | 0 | 1.000e-12 | radians | 0% |  | pass |
 | `world.local_expansion_is_the_far_field` (S5) | exact self-consistency: each cut's accepted nodes read through the flight by the tower's local expansion (near nodes directly, the rest by the Chebyshev series on the arm span) against the same nodes read directly, on world-box, the terrain world and a 40 m slab at 5 cm with two blocks, at every base that accepts a node and 1e-2, 1e-4, 1e-6 rad: the worst error over the expansion's audit, each interferometer and the gradiometer, less 1e-13 of the phase (control: degree 4 misses its share) | 0 | 1 | relative | 0% |  | pass |
