@@ -612,7 +612,9 @@ fn density_ledgers(
             // The grading that made the tree the caller lent, kept on it; a body with no lent tree
             // is made (and graded) here.
             let ledger = match trees.get(n).and_then(Option::as_ref) {
-                Some(tree) if tree.graded.is_empty() || tree.density_ledger.is_some() => Ok(tree.density_ledger),
+                Some(tree) if tree.graded.is_empty() || tree.density_ledger.is_some() => {
+                    Ok(tree.density_ledger)
+                }
                 _ => shape.density_ledger(&spec.materials),
             };
             match ledger {

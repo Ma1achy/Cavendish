@@ -668,7 +668,8 @@ impl Field for DensityField {
                 // The blend is a convex combination of the lattice points' values: the range of the
                 // values of every lattice point whose cell the box touches.
                 let (i0, i1) = (l.map(|c| lattice(c / wavelength)), h.map(|c| lattice(c / wavelength)));
-                let count = (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 2))?;
+                let count =
+                    (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 2))?;
                 let m = amplitude.abs();
                 if count > MAX_RANGE_LATTICE {
                     return Some((-m, m));
@@ -687,7 +688,8 @@ impl Field for DensityField {
             }
             Self::Hash { cell, amplitude, seed } => {
                 let (i0, i1) = (l.map(|c| lattice(c / cell)), h.map(|c| lattice(c / cell)));
-                let count = (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 1))?;
+                let count =
+                    (0..3).try_fold(1u64, |n, a| n.checked_mul((i1[a] - i0[a]).unsigned_abs() + 1))?;
                 let m = amplitude.abs();
                 if count > MAX_RANGE_LATTICE {
                     return Some((-m, m));
@@ -706,9 +708,13 @@ impl Field for DensityField {
             }
             Self::Piecewise { axis, breaks, values } => {
                 let a = usize::from(*axis);
-                let (first, last) = (breaks.partition_point(|b| *b <= l[a]), breaks.partition_point(|b| *b <= h[a]));
+                let (first, last) =
+                    (breaks.partition_point(|b| *b <= l[a]), breaks.partition_point(|b| *b <= h[a]));
                 let slice = &values[first..=last.min(values.len() - 1)];
-                Some((slice.iter().copied().fold(f64::INFINITY, f64::min), slice.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+                Some((
+                    slice.iter().copied().fold(f64::INFINITY, f64::min),
+                    slice.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ))
             }
             Self::Sampled { origin, pitch, dims, values } => {
                 // Blended trilinearly inside its samples' box (a convex combination of the samples
@@ -730,7 +736,8 @@ impl Field for DensityField {
                     return None;
                 }
                 let (nx, ny) = (dims[0] as usize, dims[1] as usize);
-                let (mut least, mut greatest) = if outside { (0.0, 0.0) } else { (f64::INFINITY, f64::NEG_INFINITY) };
+                let (mut least, mut greatest) =
+                    if outside { (0.0, 0.0) } else { (f64::INFINITY, f64::NEG_INFINITY) };
                 for k in first[2]..=end[2] {
                     for j in first[1]..=end[1] {
                         for i in first[0]..=end[0] {
@@ -778,7 +785,7 @@ fn interval_power(lo: f64, hi: f64, p: u8) -> (f64, f64) {
         return (1.0, 1.0);
     }
     let (a, b) = (power(lo, p), power(hi, p));
-    if p % 2 == 0 {
+    if p.is_multiple_of(2) {
         if lo <= 0.0 && hi >= 0.0 { (0.0, a.max(b)) } else { (a.min(b), a.max(b)) }
     } else {
         (a, b)
@@ -1021,13 +1028,17 @@ impl Integrator<'_> {
             let mid = (lo + hi) * 0.5;
             let mut worst = f64::INFINITY;
             for octant in 0..8u8 {
-                let pick = |bit: u8, a: f64, m: f64, b: f64| if octant >> bit & 1 == 0 { (a, m) } else { (m, b) };
-                let (x, y, z) = (
-                    pick(0, lo.x, mid.x, hi.x),
-                    pick(1, lo.y, mid.y, hi.y),
-                    pick(2, lo.z, mid.z, hi.z),
-                );
-                worst = worst.min(walk(base, field, Vec3::new(x.0, y.0, z.0), Vec3::new(x.1, y.1, z.1), depth - 1)?);
+                let pick =
+                    |bit: u8, a: f64, m: f64, b: f64| if octant >> bit & 1 == 0 { (a, m) } else { (m, b) };
+                let (x, y, z) =
+                    (pick(0, lo.x, mid.x, hi.x), pick(1, lo.y, mid.y, hi.y), pick(2, lo.z, mid.z, hi.z));
+                worst = worst.min(walk(
+                    base,
+                    field,
+                    Vec3::new(x.0, y.0, z.0),
+                    Vec3::new(x.1, y.1, z.1),
+                    depth - 1,
+                )?);
             }
             Some(worst)
         }

@@ -669,8 +669,7 @@ fn ball_by_quadrature_of(a: f64, rho: &dyn Fn(Vec3) -> f64, p: Vec3) -> (f64, Ve
             for ip in 0..nphi {
                 let phi = std::f64::consts::TAU * f64::from(ip) / f64::from(nphi);
                 let s = Vec3::new(r * st * phi.cos(), r * st * phi.sin(), r * ct);
-                let dm =
-                    wr * 0.5 * a * wt * (std::f64::consts::TAU / f64::from(nphi)) * r * r * rho(s);
+                let dm = wr * 0.5 * a * wt * (std::f64::consts::TAU / f64::from(nphi)) * r * r * rho(s);
                 let d = s - p;
                 let d2 = d.dot(d);
                 let dn = d2.sqrt();
@@ -723,7 +722,12 @@ fn inside_ball_by_quadrature(a: f64, rho: &dyn Fn(f64) -> f64, p: Vec3) -> Vec3 
             let far = -b + (b * b + a * a - p.dot(p)).sqrt();
             for &(xs, ws) in radial {
                 let s = 0.5 * far * (xs + 1.0);
-                let w = ws * 0.5 * far * wt * (std::f64::consts::TAU / f64::from(nphi)) * rho((p + n * s).length());
+                let w = ws
+                    * 0.5
+                    * far
+                    * wt
+                    * (std::f64::consts::TAU / f64::from(nphi))
+                    * rho((p + n * s).length());
                 for (acc, c) in g.iter_mut().zip(n.to_array()) {
                     *acc = acc.add(Dd::of(w * c));
                 }
@@ -752,7 +756,8 @@ fn d2_a_radial_density_is_a_point_outside_and_its_enclosed_mass_inside() {
         let p = dir * (radii * a);
         let (u, g, _) = ball_by_quadrature_of(a, &|s: Vec3| rho(s.length()), p);
         let (m, r) = (mass(a), p.length());
-        worst = worst.max((u + m / r).abs() / (m / r)).max((g + p * (m / (r * r * r))).length() / (m / (r * r)));
+        worst =
+            worst.max((u + m / r).abs() / (m / r)).max((g + p * (m / (r * r * r))).length() / (m / (r * r)));
         let flat = 4.0 * pi * rho0 * a.powi(3) / 3.0;
         control = control.min((u + flat / r).abs() / (m / r));
     }
@@ -768,7 +773,8 @@ fn d2_a_radial_density_is_a_point_outside_and_its_enclosed_mass_inside() {
         let want = p * (-mass(r) / (r * r * r));
         let attraction = g;
         worst = worst.max((attraction - want).length() / want.length());
-        inside_control = inside_control.min((attraction - p * (-mass(a) / (r * r * r))).length() / want.length());
+        inside_control =
+            inside_control.min((attraction - p * (-mass(a) / (r * r * r))).length() / want.length());
         eprintln!("D2a radial inside {fraction}: {:.1e}", (attraction - want).length() / want.length());
     }
     assert!(worst <= 1e-13, "{worst:e}");
@@ -981,7 +987,10 @@ fn i1_bound(tree: &VoxTree, offset: Vec3) -> f64 {
 fn i1_fields() -> [(&'static str, DensityField); 2] {
     [
         ("quadratic", DensityField::Polynomial(vec![([2, 0, 0], 4000.0), ([0, 0, 2], -3000.0)])),
-        ("noise", DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude: 800.0, seed: 7 }),
+        (
+            "noise",
+            DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude: 800.0, seed: 7 },
+        ),
     ]
 }
 
@@ -1061,7 +1070,8 @@ fn a_curved_solid_s_cut_cells_are_refused_without_pieces() {
     // pieces given by the wrong count is refused too; a polyhedron's cut cells with theirs are graded.
     let sphere = crate::voxel::shape::Sphere { centre: Vec3::ZERO, radius: 0.4 };
     let grid = Grid::around(sphere.bounds(), 0.1, 1).unwrap();
-    let tree = voxelise_cut(&sphere, &grid, Weight::Density(2000.0), 0, crate::voxel::Budget::DEFAULT).unwrap();
+    let tree =
+        voxelise_cut(&sphere, &grid, Weight::Density(2000.0), 0, crate::voxel::Budget::DEFAULT).unwrap();
     assert!(!tree.cuts.is_empty());
     let field = DensityField::Polynomial(vec![([0, 0, 1], 100.0)]);
     let why = grade(&tree, 2000.0, &field, None).unwrap_err().0;
@@ -1092,17 +1102,22 @@ fn a_dip_between_the_nodes_is_refused_by_the_interval_bound() {
     assert_eq!(tree.leaves.len(), 1);
     let dip = |c: f64| DensityField::Polynomial(vec![([2, 0, 0], 40.0), ([0, 0, 0], c), ([3, 0, 0], 1e-9)]);
     let nodes: Vec<f64> = rule(4).iter().map(|(x, _)| 0.5 * x).collect();
-    let least_at_nodes = nodes.iter().map(|x| 1000.0 + dip(-1001.0).at(Vec3::new(*x, 0.0, 0.0))).fold(f64::INFINITY, f64::min);
+    let least_at_nodes =
+        nodes.iter().map(|x| 1000.0 + dip(-1001.0).at(Vec3::new(*x, 0.0, 0.0))).fold(f64::INFINITY, f64::min);
     assert!(least_at_nodes > 0.0, "the nodes miss the dip: {least_at_nodes}");
     let why = grade(&tree, 1000.0, &dip(-1001.0), None).unwrap_err().0;
-    assert!(why.contains("cannot be shown to keep the density above 0") && why.contains("the cell at"), "{why}");
+    assert!(
+        why.contains("cannot be shown to keep the density above 0") && why.contains("the cell at"),
+        "{why}"
+    );
     assert!(grade(&tree, 1000.0, &dip(-999.0), None).is_ok(), "control: positive everywhere");
     // A piece: the same cell as one convex part.
     let part = [(1.0, Convex::from_box(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)))];
     assert!(convex_moments(1000.0, &dip(-1001.0), &part, Vec3::ZERO).is_err());
     assert!(convex_moments(1000.0, &dip(-999.0), &part, Vec3::ZERO).is_ok());
     // Noise: bounded by 1.05 amplitude, whatever its gradients are.
-    let noise = |amplitude| DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude, seed: 3 };
+    let noise =
+        |amplitude| DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude, seed: 3 };
     assert!(grade(&tree, 2000.0, &noise(1500.0), None).is_ok());
     assert!(grade(&tree, 2000.0, &noise(2000.0), None).is_err());
 }
@@ -1118,7 +1133,12 @@ fn the_range_of_each_field_encloses_it() {
         values: (0..64).map(|k| 100.0 * f64::from((k * 37) % 11) - 400.0).collect(),
     };
     let fields = [
-        DensityField::Polynomial(vec![([2, 1, 0], 300.0), ([0, 0, 3], -200.0), ([1, 1, 1], 90.0), ([0, 0, 0], 50.0)]),
+        DensityField::Polynomial(vec![
+            ([2, 1, 0], 300.0),
+            ([0, 0, 3], -200.0),
+            ([1, 1, 1], 90.0),
+            ([0, 0, 0], 50.0),
+        ]),
         DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.17, amplitude: 300.0, seed: 3 },
         DensityField::Noise { kind: NoiseKind::Value, wavelength: 0.23, amplitude: 300.0, seed: 4 },
         DensityField::Hash { cell: 0.11, amplitude: 250.0, seed: 5 },
@@ -1150,7 +1170,10 @@ fn the_range_of_each_field_encloses_it() {
                     lo.z + (hi.z - lo.z) * f(3 * k + 2),
                 );
                 let v = field.at(p);
-                assert!(v >= least - 1e-9 * width.max(1.0) && v <= greatest + 1e-9 * width.max(1.0), "{field:?} {v} not in {least}..{greatest}");
+                assert!(
+                    v >= least - 1e-9 * width.max(1.0) && v <= greatest + 1e-9 * width.max(1.0),
+                    "{field:?} {v} not in {least}..{greatest}"
+                );
                 escaped |= v < least + 0.1 * width || v > greatest - 0.1 * width;
             }
             tight += usize::from(escaped);

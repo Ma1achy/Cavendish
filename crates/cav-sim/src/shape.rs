@@ -1191,12 +1191,9 @@ impl ShapeSpec {
         };
         let graded = cav_core::density::grade(&tree, material.density, field, parts.as_deref())
             .map_err(|e| format!("material `{}`'s density field: {}", material.label, e.0))?;
-        let tree = if linear {
-            tree.with_graded_linear(graded.moments)
-        } else {
-            tree.with_graded(graded.moments)
-        }
-        .map_err(|e| e.0)?;
+        let tree =
+            if linear { tree.with_graded_linear(graded.moments) } else { tree.with_graded(graded.moments) }
+                .map_err(|e| e.0)?;
         Ok(tree.with_density_ledger(graded.ledger))
     }
 

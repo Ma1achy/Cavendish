@@ -478,12 +478,8 @@ mod tests {
             third: [0.0; 10],
         };
         let thick = Piece { second: [1e-4, 1e-4, 1e-6, 0.0, 0.0, 0.0], ..flat };
-        let m = Moments {
-            mass: 20.0,
-            centre: Vec3::new(0.0, 0.0, 0.002),
-            second: [0.0; 6],
-            third: [0.0; 10],
-        };
+        let m =
+            Moments { mass: 20.0, centre: Vec3::new(0.0, 0.0, 0.002), second: [0.0; 6], third: [0.0; 10] };
         let (a, b) = best_linear(&flat, &m, Vec3::ZERO);
         assert_eq!((a, b), (2000.0, Vec3::ZERO));
         let (_, b) = best_linear(&thick, &m, Vec3::ZERO);

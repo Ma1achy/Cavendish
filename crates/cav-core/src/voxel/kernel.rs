@@ -1091,7 +1091,8 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
                 .zip(&body.linear)
                 .map(|(cut, &(a, b))| {
                     let leaf = super::Leaf { key: cut.key, level: 0, count: 1, material: 0 };
-                    let linear = (a.abs() + (b.x.abs() + b.y.abs() + b.z.abs()) * 0.5 * side) * cut.piece.volume;
+                    let linear =
+                        (a.abs() + (b.x.abs() + b.y.abs() + b.z.abs()) * 0.5 * side) * cut.piece.volume;
                     tree.leaf_mass(&leaf) + linear
                 })
                 .collect();
@@ -1175,7 +1176,8 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     /// for a body that is not graded or whose density has no curvature across a leaf.
     #[must_use]
     pub fn graded_ledger(&self) -> Option<GradedLedger<'_, P>> {
-        (self.curved && (!self.graded.is_empty() || !self.linear.is_empty())).then_some(GradedLedger { body: self })
+        (self.curved && (!self.graded.is_empty() || !self.linear.is_empty()))
+            .then_some(GradedLedger { body: self })
     }
 
     /// Whether a cut cell is read as its exact piece at this interferometer: its cell's centre

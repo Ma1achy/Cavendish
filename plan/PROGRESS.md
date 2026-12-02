@@ -161,7 +161,7 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
-## S6, TASK-S6-07 density as a function of position (2 Dec 2026) — built, not reviewed
+## S6, TASK-S6-07 density as a function of position (2 Dec 2026) — reviewed, fixes in `docs/slices/S6/TASK-S6-07-fix-report.md`, to be re-checked
 
 **Done** (branch `task/TASK-S6-07`, pushed, no PR; notes and results
 `docs/slices/S6/TASK-S6-07.md`, rows D1–D8 and D10). What it adds:
@@ -188,8 +188,16 @@ top face), D5 natively, D6, D8 (3.7e-16), D10, and the exit.
 - D7's lower edge 0.5: the ratio is 0.42 and 0.47 at h/λ = 1, n = 1 and 2. [D]'s "0.6–0.985" misread
   its own B6 output.
 
-**Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). The
-residual of a degree ≥ 2 field near a tower is left out and not bounded. A turned graded voxel
+**The review's fixes** (fix report): a field with curvature is graded on the finest cells (no
+merged leaf: a merged leaf lost 2.2e-2 rad near an arm), and what a graded leaf's read leaves out
+of its residual is bounded and added to the read's estimate (`GradedLedger`; loose, 1e-2 rad near
+where the error is 1e-8); the negative-density check is an interval bound; the refusals and the
+Probe in a graded slab are tested; D2a's radial half added; the hand-over's gate moved from 1e-14
+to 1e-12 (the first was from one direction). **For the coordinator:** regenerate the validation
+report on the owner's PC against `s5-the-world-octree` (this box merged main's, unregenerated),
+and run the gpu tier.
+
+**Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). A turned graded voxel
 body (TASK-S6-09 merged meanwhile) is refused in words: its graded leaves have no read along a
 turned line yet. A turned `Exact` body with a linear field is read.
 

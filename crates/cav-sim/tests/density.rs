@@ -289,7 +289,11 @@ fn a_curved_field_reports_what_it_leaves_out() {
 fn why_not(scene: &SceneSpec) -> String {
     let shots = shots(scene).unwrap();
     let c = contribution(scene, SourceId::Body(0), &shots, &|| false).unwrap();
-    if c.settled { String::new() } else { c.warnings.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join("; ") }
+    if c.settled {
+        String::new()
+    } else {
+        c.warnings.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join("; ")
+    }
 }
 
 #[test]
@@ -316,7 +320,10 @@ fn a_world_material_cannot_carry_a_field() {
     assert_eq!(scene.validate(), Ok(()));
     scene.world.as_mut().unwrap().materials[0].field = Some(DensityFieldSpec::linear([0.0, 0.0, 100.0]));
     let why = scene.validate().unwrap_err().to_string();
-    assert!(why.contains("world.materials[0].field") && why.contains("cannot carry a density field"), "{why}");
+    assert!(
+        why.contains("world.materials[0].field") && why.contains("cannot carry a density field"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -355,7 +362,10 @@ fn an_exact_body_takes_only_a_linear_field() {
     // closed form, which is linear); degree 1 is read. Control: the linear one reads.
     let kind = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
     let scene = |field| {
-        scene_with(vec![material(Some(field))], vec![body(kind.clone(), 0.04, Representation::Exact, [1.2, 0.4, 2.5])])
+        scene_with(
+            vec![material(Some(field))],
+            vec![body(kind.clone(), 0.04, Representation::Exact, [1.2, 0.4, 2.5])],
+        )
     };
     let why = why_not(&scene(quadratic()));
     assert!(why.contains("must be a polynomial of degree at most 1"), "{why}");
@@ -371,7 +381,10 @@ fn a_curved_solid_s_cut_cells_cannot_be_graded() {
     let sphere = ShapeKind::Sphere { radius: 0.4 };
     let field = || Some(DensityFieldSpec::linear([0.0, 0.0, 200.0]));
     let tree = |kind: &ShapeKind, representation| {
-        let s = scene_with(vec![material(field())], vec![body(kind.clone(), 0.1, representation, [1.0, 0.0, 2.0])]);
+        let s = scene_with(
+            vec![material(field())],
+            vec![body(kind.clone(), 0.1, representation, [1.0, 0.0, 2.0])],
+        );
         s.bodies[0].shape.as_ref().unwrap().tree(1.0, &s.materials)
     };
     let why = tree(&sphere, Representation::Second).unwrap_err();
@@ -441,10 +454,8 @@ fn a_turned_exact_body_with_a_linear_field_is_the_unturned_one_rotated() {
     let moved = [c * p[0] + s * p[1], -s * p[0] + c * p[1], p[2]];
     let field = || Some(DensityFieldSpec::linear([200.0, 300.0, 500.0]));
     let turned_scene = |at: [f64; 3], angle: f64, field| {
-        let mut scene = scene_with(
-            vec![material(field)],
-            vec![body(kind.clone(), 0.04, Representation::Exact, at)],
-        );
+        let mut scene =
+            scene_with(vec![material(field)], vec![body(kind.clone(), 0.04, Representation::Exact, at)]);
         if angle != 0.0 {
             scene.bodies[0].orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle });
         }
@@ -479,7 +490,10 @@ fn the_probe_adds_a_graded_leaf_s_dipole_beyond_three_sides() {
             s.material = Some("rock".into());
             s
         };
-        scene_with(vec![m], vec![BodySpec::shaped("cube", 1.0, shape, Motion::Static { position: [0.0, 0.0, 0.0] })])
+        scene_with(
+            vec![m],
+            vec![BodySpec::shaped("cube", 1.0, shape, Motion::Static { position: [0.0, 0.0, 0.0] })],
+        )
     };
     let graded = scene(Some(DensityFieldSpec::linear([0.0, 0.0, 2000.0])));
     let plain = scene(None);
@@ -491,7 +505,8 @@ fn the_probe_adds_a_graded_leaf_s_dipole_beyond_three_sides() {
         })
         .unwrap();
         let p = cav_core::Vec3::from_array(point);
-        cube.field_linear(rho, cav_core::Vec3::new(0.0, 0.0, 2000.0), p).attraction * cav_core::constants::BIG_G
+        cube.field_linear(rho, cav_core::Vec3::new(0.0, 0.0, 2000.0), p).attraction
+            * cav_core::constants::BIG_G
     };
     let got = |s: &SceneSpec| cav_sim::probe::probe(s, &[], 0.0, point).g;
     let miss = |g: [f64; 3]| (cav_core::Vec3::from_array(g) - want).length() / want.length();

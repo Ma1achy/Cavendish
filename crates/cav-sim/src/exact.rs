@@ -322,7 +322,11 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for ExactBody<P> {
                     }
                     let at = |h: f64| {
                         faceted
-                            .field_linear(self.density, *b, Vec3::new(across[0] + c.x, across[1] + c.y, h + c.z))
+                            .field_linear(
+                                self.density,
+                                *b,
+                                Vec3::new(across[0] + c.x, across[1] + c.y, h + c.z),
+                            )
                             .potential
                     };
                     return at(above) - at(below);
