@@ -43,6 +43,48 @@ hull) and refuses a material and any representation but `Exact`; `Shell` is not 
 of its piece (a point on a body's own surface is held to about 1e-11); the oriented rod loses
 `ε|r|/d` within 1e-7 of its line.
 
+## S11's brief (2 Dec 2026) — written ahead, waiting for S29
+
+`docs/slices/S11.md` (TASK-S11-09), written while S25 runs, so that S11's builder can start when
+S29 is tagged (the run order S25 → S6 → S29 → S11 → S12). Settled in the brief:
+- **three crates**: `cav-data` (fields and roles, the dataset spec, sources, windows, shards,
+  manifests, splits, `verify`, the cache), `cav-infer` (the likelihood, the baselines, combs) and
+  `cav-py` (pyo3; `unsafe_code = "deny"` there alone, because pyo3's macros cannot live under
+  `forbid`);
+- **one engine call** behind the GUI's dataset panel, `cav batch`, MCP's `dataset_build` and
+  Python, all giving the same bytes;
+- **manifests that regenerate bit for bit** on the same build and platform, with SHA-256 per
+  array. `cav verify` gives one of three verdicts: identical, within the ledger, or failed with
+  the place named;
+- **S29's long runs** sampled in windows and split by day-long blocks with guard gaps; marks and
+  recording become labels and masks;
+- **noise at batch time**, keyed by `(noise_seed, epoch, window)`;
+- **the exit as restated** by the research round (B4), on Cavendish's own read, both presets;
+- **one small NPE model** beside the baseline and the bound;
+- **comb fingerprinting** (TASK-S6-05);
+- **the sampling studies** against new fixtures from the cadence scripts, compared over seeds
+  within 3 standard errors.
+
+New tasks: TASK-S11-09 to -17:
+- -10, the research note on keyed noise, before TASK-S11-08;
+- -11, channels and the ULDM tone;
+- -12, the cache, split from -03;
+- -13, the dataset spec and sources;
+- -14, torch, split from -01;
+- -15, the other baselines, split from -05;
+- -16, the first model;
+- -17, the record.
+
+The S11 row of `plan/REBUILD.md` §9 states the restated exit. The calls worth a second look are the
+brief's §9.
+
+**For the owner (nothing waits on it):** Gradar already exists outside this repository (S1's note
+on the sign change "matters to Gradar's existing data"). Should S11's trained model live in
+Cavendish, as `python/examples/npe/` (the default: one small model that proves the path to the CRB
+table), or should Gradar's own code be the model that S11 judges against the baseline? And are any
+of the benchmark sets to be published (Zenodo, Hugging Face)? The default is that they are built
+locally and never published.
+
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
 `docs/slices/S29.md` (TASK-S29-01), written while S6 waits on S25, so that S29's builder can start
@@ -132,11 +174,15 @@ threads (met; `main` 2.73×); E1b the fresh read of town 0.17× the baseline (me
 each stand-in region its own stencil value (`clipmap::stand_in_groups`); the detector judges by
 region (flat region colours, two codings), `missing` 0 from 1,411,996 (high circle) and 5,023
 (dive), the overlap still 0 (control 18.6 million), G1 and E7's same pixels unchanged, the frame
-within main's spread (§7.16; pictures `docs/slices/S25/overlap/`).
+within main's spread; E7 against the baseline is **missed** (frame p99 0.603×, CPU p99 0.504×, the second interim review's I4: a quiet, alternated run is owed) (§7.16; pictures `docs/slices/S25/overlap/`).
 -25 the patchable read (the owner's ruling on E2b): after an edit each tower's read is the read
 before plus the changed chunks, after less before (unchanged leaves cancelled, far chunks by their
 expansion with the bound in the ledger), within the ledgers of a fresh read (worst 1.9e-2 of the
 bounds; control, the old cells not subtracted, 4.5e4 and more); **E2b 0.142× (met)** (§7.17).
+-07 each leaf's series order from the read's budget (a quarter of what the walk and the local
+expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** at 0.30×, 0.44×,
+0.42× of the baseline at 1e-2, 1e-4, 1e-6 (load 14–41 %, not quiet); E3b 2.3e-4 of its bound
+(control 1.95). -06 (the split bounded) not built; L1 at 1e-6 still 4.8× (-16 open) (§7.19).
 
 **Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
 and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
@@ -1379,6 +1425,16 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   tag>`; for S1 that is `s0-shell`.
 
 ## For George
+
+**Added 2 Dec 2026 (`docs/slices/S11.md`): the noise and the first task.**
+- What is AION-10's expected phase noise per shot beyond atom shot noise? Is any part coloured
+  (1/f, drifts), or common to the towers (laser phase noise shared through one laser)? The
+  default is white at 10⁻⁴ rad/√Hz (5×10⁻⁵ rad a shot at 2 s), independent per tower, with no
+  drift. Stray et al. 2022's field budget was detection-limited, not shot-noise-limited.
+- Which inference task matters first to the collaboration? The default is tracking one body on a
+  straight track (mass, position, velocity), then oscillator fingerprinting.
+- Is there a data format the real instrument will write? The `shots` table is ready to be read
+  from one, so that a model trained on Cavendish runs unchanged on real data.
 
 **Added 1 Dec 2026 (`docs/slices/S29.md`): the towers' clocks.**
 - Do the real towers fire from one shared trigger, or does each run on its own clock? The default
