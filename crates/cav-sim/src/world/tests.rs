@@ -69,7 +69,7 @@ pub(crate) fn leaf_exact(reader: &Reader, base: Vec3, leaves: &[Cube]) -> Readin
             .map(|share| {
                 scope.spawn(move || {
                     let far = Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
-                    reader.read(base, &WorldSource::new(share, &[], far), 0.0)
+                    reader.read(base, &WorldSource { cubes: share.to_vec(), far, orders: Vec::new() }, 0.0)
                 })
             })
             .collect();
@@ -104,7 +104,8 @@ pub(crate) fn walked(
         let t = &trees[trees.binary_search_by_key(key, |t| t.key).unwrap()];
         cubes.extend_from_slice(&t.cubes[run.start as usize..run.end as usize]);
     }
-    let source = WorldSource::new(&cubes, &[], walk::far_field(tree, &trees, &cut, rule).into());
+    let source =
+        WorldSource { cubes, far: walk::far_field(tree, &trees, &cut, rule).into(), orders: Vec::new() };
     let reading = reader.read(base, &source, 0.0);
     let ledger = reader.read(base, &LedgerSource { nodes: &source.far.near.nodes, rule }, 0.0);
     (reading, [ledger.lower.abs(), ledger.upper.abs()], cut)
@@ -381,11 +382,11 @@ fn moments_against_bound() -> &'static (f64, f64) {
         // S4's chunk through its moments about its centre of mass (`s4`), as S4 measured it; the
         // walk's summaries about each chunk's centre are measured in `r7_looseness_by_q`.
         let multipole = s4::Multipole::of(&chunk, &w.grid, &w.densities);
-        let leaves = WorldSource::new(
-            &chunk.cubes(&w.grid, &w.densities),
-            &[],
-            Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
-        );
+        let leaves = WorldSource {
+            cubes: chunk.cubes(&w.grid, &w.densities),
+            far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
+            orders: Vec::new(),
+        };
         let readers = read::Readers::new(&spec);
         let reader = readers.of(0);
         let (mut worst_over, mut loosest) = (0f64, 0f64);
@@ -713,7 +714,11 @@ fn r7_looseness_by_q() {
     exact.absolute = cav_core::voxel::summary::cubes_absolute(centre, cubes.iter().copied());
     let readers = read::Readers::new(&spec);
     let reader = readers.of(0);
-    let leaves = WorldSource::new(&cubes, &[], Far { nodes: Vec::new(), rule: Rule::Multipole }.into());
+    let leaves = WorldSource {
+        cubes: cubes.clone(),
+        far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
+        orders: Vec::new(),
+    };
     println!("centre {centre:?}, centre of mass {com:?}");
     // The signed error of each interferometer about the centre, finely in q around 0.05.
     for k in 0..=24 {
@@ -721,7 +726,11 @@ fn r7_looseness_by_q() {
         let s = about(centre);
         let base = Vec3::new(centre.x + s.reach / q, centre.y, 0.0);
         let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-        let far = WorldSource::new(&[], &[], Far { nodes: vec![s], rule: Rule::Multipole }.into());
+        let far = WorldSource {
+            cubes: Vec::new(),
+            far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
+            orders: Vec::new(),
+        };
         let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
         let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
         println!(
@@ -740,7 +749,11 @@ fn r7_looseness_by_q() {
             let distance = about(centre).reach / q;
             let base = Vec3::new(centre.x + distance, centre.y, 0.0);
             let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-            let far = WorldSource::new(&[], &[], Far { nodes: vec![s], rule: Rule::Multipole }.into());
+            let far = WorldSource {
+                cubes: Vec::new(),
+                far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
+                orders: Vec::new(),
+            };
             let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
             let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
             let (el, eu) = ((truth.lower - got.lower).abs(), (truth.upper - got.upper).abs());
@@ -787,8 +800,9 @@ fn series_within_its_ledger(below: bool) -> (f64, f64, f64) {
             budgeted += orders.iter().filter(|o| **o != EXACT_ORDER).count();
             all += cubes.len();
             let far = || Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
-            let exact = reader.read(base, &WorldSource::new(&cubes, &[], far()), 0.0);
-            let got = reader.read(base, &WorldSource::new(&cubes, &orders, far()), 0.0);
+            let exact =
+                reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders: Vec::new() }, 0.0);
+            let got = reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders }, 0.0);
             for (e, g) in [(exact.lower, got.lower), (exact.upper, got.upper)] {
                 worst = worst.max((g - e).abs() / (bound + 1e-13 * e.abs()));
             }
@@ -1042,7 +1056,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
         })
         .collect();
     let rule = walk::Rule::Multipole;
-    let source = WorldSource::new(&cubes, &[], walk::Far { nodes: Vec::new(), rule }.into());
+    let source = WorldSource { cubes, far: walk::Far { nodes: Vec::new(), rule }.into(), orders: Vec::new() };
     let source = &source;
     let towers = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(150.0, -20.0, 1.0), Vec3::new(-40.0, 90.0, 3.0)];
     crate::pool::with_fault(fault as u8, || {
@@ -1086,67 +1100,4 @@ fn the_leaves_sum_the_same_on_any_thread_count_control() {
         println!("by worker on {threads} threads: {differ} of {} sums differ from one", one.len());
         assert!(differ > 0, "the sum by worker on {threads} threads is caught");
     }
-}
-
-#[test]
-fn the_leaves_by_regime_are_the_leaves_one_by_one() {
-    // TASK-S25-09 (`docs/slices/S25.md` §7.27): the leaves held as arrays by regime read, at every
-    // point, the same bits as the leaves read one by one in the cut's order (`leaves_at`, the read
-    // before the layout), block by block and whole on 1 and 8 threads, every series order the
-    // budget gives (0, 4, …, 16), an odd one, and the kernel's own way mixed through 2½ blocks.
-    // Control: the same values added regime by regime differ somewhere, so the bits see the order.
-    let mut seed = 0x2545_F491_4F6C_DD1Du64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let choices = [0u8, 4, 6, 8, 10, 12, 14, 16, 5, EXACT_ORDER];
-    let n = LEAF_BLOCK * 2 + LEAF_BLOCK / 2;
-    let mut cubes: Vec<Cube> = Vec::with_capacity(n);
-    let mut orders = Vec::with_capacity(n);
-    for _ in 0..n {
-        let order = choices[((next() * choices.len() as f64) as usize).min(choices.len() - 1)];
-        // The kernel's own leaves near the towers' line, the series' ones further out.
-        let reach = if order == EXACT_ORDER { 6.0 } else { 120.0 };
-        let (r, angle) = (2.0 + reach * next(), std::f64::consts::TAU * next());
-        let centre = Vec3::new(r * angle.cos(), r * angle.sin(), 15.0 * next() - 10.0);
-        let mass = if next() < 0.1 { -(1e2 + 1e4 * next()) } else { 1e2 + 1e4 * next() };
-        cubes.push((centre, mass, 0.2 + next()));
-        orders.push(order);
-    }
-    let leaves = leaves::Leaves::new(&cubes, &orders);
-    assert_eq!(leaves.len(), n);
-    assert_eq!(leaves.blocks(), 3);
-    assert_eq!(leaves.cubes(), cubes.iter().copied().zip(orders.iter().copied()).collect::<Vec<_>>());
-    let regimes = leaves.regimes();
-    assert_eq!(regimes.series.len(), 9, "{regimes:?}");
-    assert!(regimes.near > 100, "{regimes:?}");
-    let (mut points, mut caught) = (0, 0);
-    for tower in [Vec3::ZERO, Vec3::new(0.3, -0.2, 0.0)] {
-        for k in 0..6 {
-            let (height, lower, upper) = (0.5 * f64::from(k), 0.25, 0.25 + 1.5 + 0.7 * f64::from(k));
-            let mut whole = 0.0f64;
-            for (b, (cs, os)) in cubes.chunks(LEAF_BLOCK).zip(orders.chunks(LEAF_BLOCK)).enumerate() {
-                let want = leaves_at(cs, os, tower, height, lower, upper);
-                let got = leaves.block_sum(b, tower, height, lower, upper);
-                assert_eq!(got.to_bits(), want.to_bits(), "block {b} at {tower:?} {height} {lower} {upper}");
-                let by_regime = leaves.block_sum_by_regime(b, tower, height, lower, upper);
-                caught += usize::from(by_regime.to_bits() != want.to_bits());
-                points += 1;
-                whole += want;
-            }
-            let rule = walk::Rule::Multipole;
-            let source = WorldSource::new(&cubes, &orders, walk::Far { nodes: Vec::new(), rule }.into());
-            for threads in [1, 8] {
-                let got = crate::pool::on_threads(threads, || {
-                    source.difference(tower, [height, height], lower, upper, Time::ZERO)
-                });
-                assert_eq!(got.map(f64::to_bits), [whole.to_bits(); 2], "{threads} threads");
-            }
-        }
-    }
-    println!("added by regime: {caught} of {points} block sums differ");
-    assert!(caught * 2 > points, "control: the regime order differs at most points ({caught} of {points})");
 }

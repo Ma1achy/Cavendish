@@ -159,10 +159,9 @@ pub const INVARIANT: [&[(u8, u8, i64, i64)]; 7] = [
     ],
 ];
 
-/// [`INVARIANT`] as `f64`, for Horner's rule, the reference the constant table ([`ROWS`]) is held
-/// to bit for bit (`the_constant_rows_are_the_invariant_table_s`): for each order, the
-/// coefficients of `σ₃^j` as a polynomial in `σ₂`, lowest power first.
-#[cfg(test)]
+/// [`INVARIANT`] as `f64`, for Horner's rule: for each order, the coefficients of `σ₃^j` as a
+/// polynomial in `σ₂`, lowest power first. Each is `numerator / denominator` in `f64`, which is the
+/// rational correctly rounded (both are integers under 2⁵³, and IEEE division rounds correctly).
 fn invariant_table() -> &'static [Vec<Vec<f64>>] {
     static TABLE: std::sync::OnceLock<Vec<Vec<Vec<f64>>>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -184,84 +183,11 @@ fn invariant_table() -> &'static [Vec<Vec<f64>>] {
     })
 }
 
-/// `Q_l` of one order in `f64`, for Horner's rule: `coefficients[j][i]` is that of `σ₂^i σ₃^j`,
-/// `lengths[j]` how many of row `j` are used (one past its highest power of `σ₂`), `rows` one past
-/// the highest power of `σ₃`.
-#[derive(Clone, Copy)]
-struct Rows {
-    coefficients: [[f64; 5]; 3],
-    lengths: [usize; 3],
-    rows: usize,
-}
-
-/// [`INVARIANT`] made into [`Rows`] at compile time (TASK-S25-09): each coefficient is
-/// `numerator / denominator` in `f64`, the rational correctly rounded (both are integers under
-/// 2⁵³, and IEEE division rounds correctly). A constant, so that a series of a known order
-/// ([`series_difference_to`]) has its coefficients in its code and its loop over leaves
-/// vectorises. Index `(l − 4) / 2`.
-const ROWS: [Rows; 7] = {
-    let mut out = [Rows { coefficients: [[0.0; 5]; 3], lengths: [0; 3], rows: 0 }; 7];
-    let mut k = 0;
-    while k < INVARIANT.len() {
-        let terms = INVARIANT[k];
-        let mut t = 0;
-        while t < terms.len() {
-            let (i, j, num, den) = terms[t];
-            let (i, j) = (i as usize, j as usize);
-            out[k].coefficients[j][i] = num as f64 / den as f64;
-            if out[k].lengths[j] <= i {
-                out[k].lengths[j] = i + 1;
-            }
-            if out[k].rows <= j {
-                out[k].rows = j + 1;
-            }
-            t += 1;
-        }
-        k += 1;
-    }
-    out
-};
-
-/// `Q_l(n)` for an even `l` from 4 to [`MAX_ORDER`] (not checked): [`q`]'s arithmetic, from the
-/// constant [`ROWS`]. Inlined, so that with `l` known its loops unroll.
-#[inline(always)]
-fn q_even(l: usize, n: Vec3) -> f64 {
-    let (x, y, z) = (n.x * n.x, n.y * n.y, n.z * n.z);
-    let (s2, s3) = (x * y + y * z + z * x, x * y * z);
-    let rows = &ROWS[(l - 4) / 2];
-    let mut sum = 0.0;
-    let mut j = rows.rows;
-    while j > 0 {
-        j -= 1;
-        let mut row = 0.0;
-        let mut i = rows.lengths[j];
-        while i > 0 {
-            i -= 1;
-            row = row * s2 + rows.coefficients[j][i];
-        }
-        sum = sum * s3 + row;
-    }
-    sum
-}
-
 /// `Q_l(n)` at a unit vector `n`: the cube's Legendre term of order `l`, over `(s/2)^l`. In the
 /// cube's invariants ([`INVARIANT`]) by Horner's rule; zero for an odd `l` or one under 4, `NaN`
 /// past [`MAX_ORDER`].
 #[must_use]
 pub fn q(l: usize, n: Vec3) -> f64 {
-    if l > MAX_ORDER {
-        return f64::NAN;
-    }
-    if l < 4 || l % 2 == 1 {
-        return 0.0;
-    }
-    q_even(l, n)
-}
-
-/// [`q`] as TASK-S25-05 made it, from [`invariant_table`]: the reference [`q`] is held to bit for
-/// bit.
-#[cfg(test)]
-fn q_by_table(l: usize, n: Vec3) -> f64 {
     if l > MAX_ORDER {
         return f64::NAN;
     }
@@ -326,8 +252,6 @@ pub fn order_within(side: f64, distance: f64, epsilon: f64) -> Option<usize> {
 /// differenced without cancellation: [`cube_difference`]'s series branch at a given order (its
 /// arguments the same). What the series leaves out is at most [`series_bound`]`(order, side, r)`
 /// of `|M|/r` at each point `r` from the centre; the caller holds the order to its budget.
-/// The same bits as [`series_difference_to`] at the same order (it is called for every order the
-/// kernel takes).
 #[must_use]
 pub fn series_difference(
     mass: f64,
@@ -338,62 +262,12 @@ pub fn series_difference(
     gap: f64,
     order: usize,
 ) -> f64 {
-    let f = match order {
-        0..=3 => series_difference_to::<0>,
-        4 | 5 => series_difference_to::<4>,
-        6 | 7 => series_difference_to::<6>,
-        8 | 9 => series_difference_to::<8>,
-        10 | 11 => series_difference_to::<10>,
-        12 | 13 => series_difference_to::<12>,
-        14 | 15 => series_difference_to::<14>,
-        16 | 17 => series_difference_to::<16>,
-        // From the order past the highest, `q` is `NaN`, and so is the result, as it always was.
-        _ => return f64::NAN,
-    };
-    f(mass, side, across, below, above, gap)
-}
-
-/// [`series_difference`] at the order `ORDER` known when compiled (TASK-S25-09): its arithmetic,
-/// operation for operation, so the same bits, with the series' coefficients constants of the
-/// code. Inlined, so a loop over leaves of one order (`cav_sim::world`'s leaves by regime) has no
-/// call and no table in it and vectorises. `ORDER` is 0 (the monopole alone) or an even order
-/// from 4 to [`MAX_ORDER`]; another fails to compile.
-#[inline(always)]
-#[must_use]
-pub fn series_difference_to<const ORDER: usize>(
-    mass: f64,
-    side: f64,
-    across: [f64; 2],
-    below: f64,
-    above: f64,
-    gap: f64,
-) -> f64 {
-    const { assert!(ORDER == 0 || (ORDER >= 4 && ORDER <= MAX_ORDER && ORDER.is_multiple_of(2))) };
     let horizontal = across[0] * across[0] + across[1] * across[1];
     let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
     let monopole = -mass * gap * (below + above) / (a * b * (a + b));
     let du = Vec3::new(across[0], across[1], above);
     let dl = Vec3::new(across[0], across[1], below);
-    monopole - mass * (correction_to::<ORDER>(side, du, a) - correction_to::<ORDER>(side, dl, b))
-}
-
-/// [`correction`] at an order known when compiled: the same operations, so the same bits.
-#[inline(always)]
-fn correction_to<const ORDER: usize>(side: f64, d: Vec3, distance: f64) -> f64 {
-    if ORDER < 4 {
-        return 0.0;
-    }
-    let n = d * (1.0 / distance);
-    let ratio = 0.5 * side / distance;
-    let mut sum = 0.0;
-    let mut scale = ratio.powi(4) / distance;
-    let mut l = 4;
-    while l <= ORDER {
-        sum += scale * q_even(l, n);
-        scale *= ratio * ratio;
-        l += 2;
-    }
-    sum
+    monopole - mass * (correction(order, side, du, a) - correction(order, side, dl, b))
 }
 
 /// The series' correction to order `order`: `Σ_{l=4..order} (s/2)^l Q_l(n)/R^{l+1}`, metres⁻¹
@@ -1803,81 +1677,6 @@ mod tests {
         }
         assert!(same > 10_000, "{same}");
         assert!(lower_differs > 100, "control: one order lower differs {lower_differs}");
-    }
-
-    /// [`series_difference`] as TASK-S25-07 made it: the order a runtime loop, `Q_l` from the
-    /// table made at run time ([`q_by_table`]). The reference of the constant-order form.
-    fn series_difference_by_table(
-        mass: f64,
-        side: f64,
-        across: [f64; 2],
-        below: f64,
-        above: f64,
-        gap: f64,
-        order: usize,
-    ) -> f64 {
-        let correction = |d: Vec3, distance: f64| {
-            if order < 4 {
-                return 0.0;
-            }
-            let n = d * (1.0 / distance);
-            let ratio = 0.5 * side / distance;
-            let mut sum = 0.0;
-            let mut scale = ratio.powi(4) / distance;
-            for l in (4..=order).step_by(2) {
-                sum += scale * q_by_table(l, n);
-                scale *= ratio * ratio;
-            }
-            sum
-        };
-        let horizontal = across[0] * across[0] + across[1] * across[1];
-        let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
-        let monopole = -mass * gap * (below + above) / (a * b * (a + b));
-        let du = Vec3::new(across[0], across[1], above);
-        let dl = Vec3::new(across[0], across[1], below);
-        monopole - mass * (correction(du, a) - correction(dl, b))
-    }
-
-    #[test]
-    fn the_constant_rows_are_the_invariant_table_s() {
-        // TASK-S25-09: `Q_l` from the compile-time rows, and the series at an order known when
-        // compiled, are TASK-S25-05's and -07's run-time forms bit for bit: at 200,000
-        // directions and every order, and at 20,000 random leaves and points at every order the
-        // kernel takes (0, 4, …, 16; the odd ones and those past 16 as they were). Control: the
-        // rows with Q_4's constant one ulp off differ at some direction.
-        for k in 0..200_000 {
-            let n = direction(k);
-            for l in (4..=MAX_ORDER).step_by(2) {
-                assert_eq!(q(l, n).to_bits(), q_by_table(l, n).to_bits(), "l = {l} at {n:?}");
-            }
-        }
-        let mut seed = 23u64;
-        let mut unit = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 11) as f64 / (1u64 << 53) as f64
-        };
-        for _ in 0..20_000 {
-            let side = 0.05 + 2.0 * unit();
-            let mass = 1e4 * (unit() - 0.3);
-            let across = [40.0 * (unit() - 0.5), 40.0 * (unit() - 0.5)];
-            let below = 30.0 * (unit() - 0.5);
-            let gap = 0.5 + 5.0 * unit();
-            let above = below - gap;
-            for order in 0..=MAX_ORDER + 3 {
-                let got = series_difference(mass, side, across, below, above, gap, order);
-                let want = series_difference_by_table(mass, side, across, below, above, gap, order);
-                assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()), "{order}");
-            }
-        }
-        // Control: Q_4's constant term one ulp up.
-        let mut rows = ROWS;
-        rows[0].coefficients[0][0] = f64::from_bits(rows[0].coefficients[0][0].to_bits() + 1);
-        let off = |n: Vec3| {
-            let (x, y, z) = (n.x * n.x, n.y * n.y, n.z * n.z);
-            let s2 = x * y + y * z + z * x;
-            rows[0].coefficients[0][1] * s2 + rows[0].coefficients[0][0]
-        };
-        assert!((0..1000).map(direction).any(|n| off(n).to_bits() != q(4, n).to_bits()));
     }
 
     #[test]

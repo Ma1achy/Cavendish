@@ -301,7 +301,11 @@ pub fn cut_error(
         cubes.extend_from_slice(&t.cubes[r.start as usize..r.end as usize]);
     }
     let rule = super::walk::Rule::Octupole;
-    let leaves = super::WorldSource::new(&cubes, &[], super::walk::Far { nodes: Vec::new(), rule }.into());
+    let leaves = super::WorldSource {
+        cubes,
+        far: super::walk::Far { nodes: Vec::new(), rule }.into(),
+        orders: Vec::new(),
+    };
     let exact = reader.read(base, &leaves, 0.0);
     let got = reader.read(base, &super::walk::far_field(octree, trees, cut, rule), 0.0);
     let arm = |e: f64, g: f64| (g - e).abs();

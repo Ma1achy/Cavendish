@@ -372,19 +372,15 @@ pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String
     let started = Instant::now();
     let read = world::read_tower(&octree, &trees, reader, &aim, 0.0, tolerance, cut, share)?;
     let reading = started.elapsed().as_secs_f64();
-    let series: Vec<String> = read.regimes.series.iter().map(|(o, n)| format!("{o}: {n}")).collect();
     Ok(format!(
         "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
          octree {built:.3} s; walk and chunks made {walked:.3} s (the walk alone {walk_alone:.3} s); read {reading:.3} s; {opened} chunks opened; \
-         {leaves} leaves read; walk settled {cut_settled}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n\
-         leaves by regime (after the near split): series by order {{{}}}; the kernel's own way {}\n",
+         {leaves} leaves read; walk settled {cut_settled}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
         cav_sim::read::threads(),
         read.audited.settled,
         read.audited.nodes,
         read.ledger[0] + read.ledger[1],
         read.audited.estimate.unwrap_or(0.0),
-        series.join(", "),
-        read.regimes.near,
     ))
 }
 
