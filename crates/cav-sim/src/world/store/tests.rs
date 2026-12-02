@@ -304,18 +304,22 @@ fn the_read_is_the_same_on_any_thread_count() {
 
 #[test]
 fn the_read_is_the_same_on_any_thread_count_control() {
-    // The second interim review's M5: the comparison sees a sum made in the order the threads
-    // finish. With the leaves' blocks added as they finish (`SUM_AS_FINISHED`), some read on 2 or
-    // 8 threads differs from the read on one (eight tries each: the order is the threads').
+    // The comparison sees the leaves' sums at all: with the last block of leaves lost whenever
+    // more than one thread reads (`SumFault::LastLost`, carried to the workers by
+    // `pool::with_fault`), the read on 2 and on 8 threads differs from one.
+    // Deterministic. (TASK-S25-28: the first control, the blocks added as the threads finished,
+    // was caught 2 runs in 3: the order moves a leaf sum by an ulp of it, 456 of the read's 1,152
+    // sums, and that is below the read's last bit; the order is held by
+    // `the_leaves_sum_the_same_on_any_thread_count` in `world::tests`, at the sums themselves.)
     let spec = terrain(1e-4);
     let on = |threads| {
-        crate::pool::on_threads(threads, || bits(&read(&WorldStore::new(MAX_WORLD_STORE_BYTES), &spec, 0.0)))
+        crate::pool::with_fault(crate::world::SumFault::LastLost as u8, || {
+            crate::pool::on_threads(threads, || bits(&read(&WorldStore::new(MAX_WORLD_STORE_BYTES), &spec, 0.0)))
+        })
     };
-    crate::world::SUM_AS_FINISHED.store(true, std::sync::atomic::Ordering::Relaxed);
     let one = on(1);
-    let differs = (0..8).any(|_| [2, 8].into_iter().any(|threads| on(threads) != one));
-    crate::world::SUM_AS_FINISHED.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert!(differs, "a sum in the threads' order is caught");
+    let differs = [2, 8].map(|threads| on(threads) != one);
+    assert_eq!(differs, [true, true], "a block of leaves lost on more threads is caught");
 }
 
 /// E4 on `town` itself (a few minutes in the test profile).

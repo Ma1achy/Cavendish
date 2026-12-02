@@ -61,6 +61,9 @@ struct Context {
     asked: Option<usize>,
     /// The budget of the step this thread is a lane of, if it is one.
     budget: Option<Arc<Budget>>,
+    /// For tests: a fault to make, carried to every worker that helps (`fault`, TASK-S25-28).
+    #[cfg(test)]
+    fault: u8,
 }
 
 thread_local! {
@@ -105,7 +108,22 @@ pub fn asked() -> Option<usize> {
 /// 2 and 8 threads in one process (`the_read_is_the_same_on_any_thread_count`).
 pub fn on_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
     let budget = CONTEXT.with(|c| c.borrow().budget.clone());
-    within(Context { asked: Some(threads.clamp(1, 64)), budget }, f)
+    let here = CONTEXT.with(|c| c.borrow().clone());
+    within(Context { asked: Some(threads.clamp(1, 64)), budget, ..here }, f)
+}
+
+/// For tests: runs `f` with [`fault`] answering `fault` on this thread and on every worker that
+/// helps a step it starts (how a control plants a fault in a read made on many threads).
+#[cfg(test)]
+pub(crate) fn with_fault<T>(fault: u8, f: impl FnOnce() -> T) -> T {
+    let here = CONTEXT.with(|c| c.borrow().clone());
+    within(Context { fault, ..here }, f)
+}
+
+/// For tests: the fault asked for by [`with_fault`] on this thread or its step's caller, 0 for none.
+#[cfg(test)]
+pub(crate) fn fault() -> u8 {
+    CONTEXT.with(|c| c.borrow().fault)
 }
 
 /// The most worker threads the pool makes.
@@ -186,7 +204,7 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
         let all = crate::read::threads().max(threads).min(MAX_WORKERS);
         Arc::new(Budget { free: AtomicUsize::new(all.saturating_sub(1)) })
     });
-    let context = Context { asked: here.asked, budget: Some(budget.clone()) };
+    let context = Context { budget: Some(budget.clone()), ..here };
     let lane = || {
         within(context.clone(), || {
             loop {
