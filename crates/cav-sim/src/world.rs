@@ -1515,7 +1515,11 @@ pub(crate) fn aim_of(
         bubble: world_spec.read.radius,
         max_work: max_work(reader, share),
         max_nodes: walk::MAX_CUT_NODES,
-        rule: walk::Rule::Multipole,
+        // The rings' radii were measured with S5's octupole rule (TASK-S25-16).
+        rule: match world_spec.read.walk {
+            WalkKind::Ledger => walk::Rule::Multipole,
+            WalkKind::Rings => walk::Rule::Octupole,
+        },
     }
 }
 

@@ -199,6 +199,7 @@ impl WorldKeys {
         hash.word(match rule {
             walk::Rule::Multipole => 0,
             walk::Rule::Broken => 1,
+            walk::Rule::Octupole => 2,
         });
         for word in crate::read::instrument_key(reader.instrument()) {
             hash.word(word);

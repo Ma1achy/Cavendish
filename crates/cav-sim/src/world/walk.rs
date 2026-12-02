@@ -71,6 +71,11 @@ pub enum Rule {
     /// ([`Summary::bound`]).
     #[default]
     Multipole,
+    /// S5's rule: the expansion to the octupole whatever the summary carries, and the bound from
+    /// order 4 by the gradient's form alone. Kept for the rings tier ([`super::rings`]), whose
+    /// radii ([`super::rings::RINGS`]) were measured with it (TASK-S25-16: the hexadecapole would
+    /// let them shrink, not measured).
+    Octupole,
     /// A control (`the_walk_needs_its_bound`): the octupole dropped from the expansion and the
     /// factor `l + 1` replaced by 1 in the bound, which no longer covers what is left out. Never
     /// for a read.
@@ -84,6 +89,7 @@ impl Rule {
     pub fn bound(self, summary: &Summary, distance: f64, separation: f64) -> f64 {
         match self {
             Self::Multipole => summary.bound(distance, separation),
+            Self::Octupole => summary.bound_by(FIRST_LEFT_OUT, &|l| (l + 1) as f64, distance, separation),
             // The factor `l + 1` of the gradient's form replaced by 1, and the value's form kept
             // (never above the sound bound's terms: Summary::bound).
             Self::Broken => {
@@ -98,6 +104,7 @@ impl Rule {
     pub fn difference(self, summary: &Summary, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
         let order = match self {
             Self::Multipole => summary.kept,
+            Self::Octupole => 3,
             Self::Broken => 2,
         };
         summary.difference_to(order, across, below, above, gap)
