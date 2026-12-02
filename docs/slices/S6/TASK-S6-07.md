@@ -125,7 +125,7 @@ from one `box_moments` call. Each cell's `g_z` is summed to third order with com
 - The same run at 50 m gave 1.05e-10, and at 25 m 6.6e-12. The error falls as `s⁴`, the fourth
   order a cube leaves out, so the pitch sets the error until the oracle's own 15 digits. 40 m is
   the pitch where the left-out orders are below 1e-10 of `g_z`, as the row asks. The run takes
-  138 s on 2 threads.
+  40 s on 4 threads (138 s on one passed the oracle tier's limit of 120 s a test).
 - The 12 points on the top face or its edge are recorded, not gated: 7.2e-4 to 2.9e-3. Cells
   touching the point are read through their moments, which do not converge there.
 - Control: the cubic term dropped misses by ≥ 1e-6.

@@ -135,24 +135,51 @@ fn voxel_gz(points: &[Vec3], side: f64, law: [f64; 4]) -> Vec<f64> {
         ([0, 0, 2], -law[2] / 1e6),
         ([0, 0, 3], -law[3] / 1e9),
     ]);
-    // Neumaier sums, one a point.
-    let mut sums = vec![(0.0f64, 0.0f64); points.len()];
+    // Neumaier sums, one a point, each thread its own layers (k ≡ thread mod threads), then the
+    // threads' sums added in order: the same bits on any machine with the same thread count.
+    let threads = 4;
     let half = 0.5 * side;
-    for k in 0..nz {
-        let (z0, z1) = (k as f64 * side, (k + 1) as f64 * side);
-        let cell = Aabb::new(Vec3::new(-half, -half, z0), Vec3::new(half, half, z1));
-        let (m, _) = box_moments(-law[0], &negated, &cell).expect("the layer's cell");
-        for i in 0..nx {
-            let x = 10_000.0 + (i as f64 + 0.5) * side;
-            for j in 0..nx {
-                let y = 10_000.0 + (j as f64 + 0.5) * side;
-                let c = m.centre + Vec3::new(x, y, 0.0);
-                for (p, (sum, carry)) in points.iter().zip(sums.iter_mut()) {
-                    let term = cell_gz(m.mass, c, &m.second, &m.third, *p);
-                    let t = *sum + term;
-                    *carry += if sum.abs() >= term.abs() { (*sum - t) + term } else { (term - t) + *sum };
-                    *sum = t;
-                }
+    let partial: Vec<Vec<(f64, f64)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let negated = &negated;
+                scope.spawn(move || {
+                    let mut sums = vec![(0.0f64, 0.0f64); points.len()];
+                    for k in (thread..nz).step_by(threads) {
+                        let (z0, z1) = (k as f64 * side, (k + 1) as f64 * side);
+                        let cell = Aabb::new(Vec3::new(-half, -half, z0), Vec3::new(half, half, z1));
+                        let (m, _) = box_moments(-law[0], negated, &cell).expect("the layer's cell");
+                        for i in 0..nx {
+                            let x = 10_000.0 + (i as f64 + 0.5) * side;
+                            for j in 0..nx {
+                                let y = 10_000.0 + (j as f64 + 0.5) * side;
+                                let c = m.centre + Vec3::new(x, y, 0.0);
+                                for (p, (sum, carry)) in points.iter().zip(sums.iter_mut()) {
+                                    let term = cell_gz(m.mass, c, &m.second, &m.third, *p);
+                                    let t = *sum + term;
+                                    *carry += if sum.abs() >= term.abs() {
+                                        (*sum - t) + term
+                                    } else {
+                                        (term - t) + *sum
+                                    };
+                                    *sum = t;
+                                }
+                            }
+                        }
+                    }
+                    sums
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("a thread of the sum")).collect()
+    });
+    let mut sums = vec![(0.0f64, 0.0f64); points.len()];
+    for part in partial {
+        for ((sum, carry), (s, c)) in sums.iter_mut().zip(part) {
+            for term in [s, c] {
+                let t = *sum + term;
+                *carry += if sum.abs() >= term.abs() { (*sum - t) + term } else { (term - t) + *sum };
+                *sum = t;
             }
         }
     }
