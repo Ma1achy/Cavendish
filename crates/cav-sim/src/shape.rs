@@ -11,9 +11,11 @@
 //! not turn), metres.
 
 use cav_core::Vec3;
+use cav_core::analytic::{self, Analytic};
 use cav_core::polyhedral::Faceted;
 use cav_core::voxel::cut::{self, Weight, voxelise_cut};
 use cav_core::voxel::layers::{self, Layer, Mode, Moved, Region, Stroke, Whole};
+use cav_core::voxel::revolved::{Revolved, Section};
 use cav_core::voxel::shape::{Cuboid, Cylinder, Ellipsoid, Platonic, Polyhedron, Shape, Shell, Sphere};
 use cav_core::voxel::{Aabb, Budget, Grid, VoxTree, mesh::Mesh, voxelise_within};
 
@@ -97,10 +99,13 @@ pub enum Representation {
     /// (`Cuboid`, `Platonic`, `Polyhedron`, `Mesh`, `Triangles`): a curved solid's pieces are not
     /// polyhedra.
     Pieces,
-    /// No voxels: the solid itself, by the polyhedral closed form near and its exact moments far
-    /// ([`crate::exact`]). For a polyhedron (`Cuboid`, `Platonic`, `Polyhedron`) or a closed mesh
-    /// (`Mesh`, `Triangles`) of at most 10,000 triangles, of one material and with no parts. It is
-    /// still drawn as voxels at `pitch` (by their sampled count: no cell is clipped).
+    /// No voxels: the solid itself, by its closed form (the polyhedral one, or an analytic body's:
+    /// [`cav_core::analytic`]) near and its exact moments far ([`crate::exact`]). For a polyhedron
+    /// (`Cuboid`, `Platonic`, `Polyhedron`) or a closed mesh (`Mesh`, `Triangles`) of at most 10,000
+    /// triangles, or a `Sphere`, `Ellipsoid`, `Cylinder`, `Cone`, `Torus`, `Ring`, `Rod`, `Sheet` or
+    /// `Disc`; of one material and with no parts. It is still drawn as voxels at `pitch` (by their
+    /// sampled count: no cell is clipped; a thin body one pitch thick). The only representation of
+    /// a body with no volume (`Ring`, `Rod`, `Sheet`, `Disc`).
     Exact,
 }
 
@@ -269,6 +274,11 @@ impl Region for Owned {
     }
 }
 
+/// The default axis of a turned solid: up.
+const fn axis_z() -> Axis {
+    Axis::Z
+}
+
 /// Which axis something lies along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Axis {
@@ -340,6 +350,80 @@ pub enum ShapeKind {
         /// Its semi-axes along x, y and z, metres; each above 0 and at most 1e3.
         #[schemars(extend("x-unit" = "m"))]
         radii: [f64; 3],
+    },
+    /// A solid cone: its base `radius` at the foot of its `axis` (half the `height` below the
+    /// body's position) and its apex half the `height` above. Read `Exact` by an exact 1-D integral
+    /// ([`cav_core::analytic`]), or by its voxels.
+    Cone {
+        /// The base's radius, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        radius: f64,
+        /// Its height from base to apex, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        height: f64,
+        /// Which axis its apex lies along (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
+    },
+    /// A solid torus in the plane across its `axis` through the body's position: a tube of radius
+    /// `minor` about a circle of radius `major`.
+    Torus {
+        /// The circle's radius, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        major: f64,
+        /// The tube's radius, metres; less than `major`.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        minor: f64,
+        /// The axis through the hole (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
+    },
+    /// A thin ring: a wire of line density `mass / (2π radius)` in the plane across its `axis`
+    /// through the body's position. Has no volume: read `Exact` only (drawn as a thin torus).
+    Ring {
+        /// Its radius, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        radius: f64,
+        /// The axis through the ring (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
+    },
+    /// A thin straight rod from one end to the other (from the body's position, metres): a line
+    /// density `mass / length`. Has no volume: read `Exact` only (drawn as a thin prism).
+    Rod {
+        /// One end; each coordinate within ±1e3 m.
+        from: Vertex,
+        /// The other end, distinct from the first.
+        to: Vertex,
+    },
+    /// A thin flat sheet: a plane polygon of surface density `mass / area`. Has no volume: read
+    /// `Exact` only (drawn as a thin prism of its convex hull).
+    Sheet {
+        /// The corners in order, anticlockwise about the sheet's normal (up is `+z` seen from
+        /// above), in one plane; from 3 to 50, each coordinate within ±1e3 m. A rectangle is four.
+        #[schemars(length(min = 3, max = 50))]
+        corners: Vec<Vertex>,
+    },
+    /// A thin flat disc or annulus in the plane across its `axis` through the body's position: a
+    /// surface density `mass / area`. Has no volume: read `Exact` only (drawn thin).
+    Disc {
+        /// The outer radius, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        outer: f64,
+        /// The inner radius, metres: 0 (the default) for a disc, less than `outer`.
+        #[serde(default)]
+        #[schemars(range(min = 0.0, max = 1.0e3))]
+        #[schemars(extend("x-unit" = "m"))]
+        inner: f64,
+        /// The axis through the disc (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
     },
     /// A Platonic solid in its textbook orientation.
     Platonic {
@@ -422,8 +506,23 @@ pub const MAX_SIZE: f64 = 1.0e3;
 
 impl ShapeKind {
     /// The names of the kinds, as the spec writes them.
-    pub const KINDS: [&'static str; 9] =
-        ["Sphere", "Shell", "Cuboid", "Cylinder", "Ellipsoid", "Platonic", "Polyhedron", "Mesh", "Triangles"];
+    pub const KINDS: [&'static str; 15] = [
+        "Sphere",
+        "Shell",
+        "Cuboid",
+        "Cylinder",
+        "Ellipsoid",
+        "Cone",
+        "Torus",
+        "Ring",
+        "Rod",
+        "Sheet",
+        "Disc",
+        "Platonic",
+        "Polyhedron",
+        "Mesh",
+        "Triangles",
+    ];
 
     /// The kind's name as written in a scene file.
     #[must_use]
@@ -434,6 +533,12 @@ impl ShapeKind {
             Self::Cuboid { .. } => "Cuboid",
             Self::Cylinder { .. } => "Cylinder",
             Self::Ellipsoid { .. } => "Ellipsoid",
+            Self::Cone { .. } => "Cone",
+            Self::Torus { .. } => "Torus",
+            Self::Ring { .. } => "Ring",
+            Self::Rod { .. } => "Rod",
+            Self::Sheet { .. } => "Sheet",
+            Self::Disc { .. } => "Disc",
             Self::Platonic { .. } => "Platonic",
             Self::Polyhedron { .. } => "Polyhedron",
             Self::Mesh { .. } => "Mesh",
@@ -446,7 +551,42 @@ impl ShapeKind {
     /// # Errors
     /// When a polyhedron's vertices span no volume, or a mesh cannot be read or is refused.
     pub fn solid(&self) -> Result<Box<dyn Shape>, String> {
+        self.solid_drawn(0.0)
+    }
+
+    /// [`Self::solid`] for voxelising at `pitch` metres: a thin kind (`Ring`, `Rod`, `Sheet`,
+    /// `Disc`, which have no volume) is drawn as a body one pitch thick (a hundredth of its size at
+    /// least), so that its voxels show where it is. Its read, when `Exact`, does not use them.
+    ///
+    /// # Errors
+    /// As [`Self::solid`].
+    pub fn solid_drawn(&self, pitch: f64) -> Result<Box<dyn Shape>, String> {
+        let thick = |size: f64| pitch.max(0.01 * size);
         Ok(match self {
+            Self::Cone { radius, height, axis } => Box::new(Revolved {
+                centre: Vec3::ZERO,
+                axis: *axis as usize,
+                section: Section::Cone { radius: *radius, height: *height },
+            }),
+            Self::Torus { major, minor, axis } => Box::new(Revolved {
+                centre: Vec3::ZERO,
+                axis: *axis as usize,
+                section: Section::Torus { major: *major, minor: *minor },
+            }),
+            Self::Ring { radius, axis } => Box::new(Revolved {
+                centre: Vec3::ZERO,
+                axis: *axis as usize,
+                section: Section::Torus {
+                    major: *radius,
+                    minor: (0.5 * thick(2.0 * radius)).min(0.45 * radius),
+                },
+            }),
+            Self::Disc { outer, inner, axis } => Box::new(Revolved {
+                centre: Vec3::ZERO,
+                axis: *axis as usize,
+                section: Section::Annulus { inner: *inner, outer: *outer, half: 0.5 * thick(2.0 * outer) },
+            }),
+            Self::Rod { .. } | Self::Sheet { .. } => Box::new(self.thin_hull(pitch)?),
             Self::Sphere { radius } => Box::new(Sphere { centre: Vec3::ZERO, radius: *radius }),
             Self::Shell { outer, inner } => {
                 Box::new(Shell { centre: Vec3::ZERO, outer: *outer, inner: *inner })
@@ -478,6 +618,113 @@ impl ShapeKind {
                 )
                 .map_err(|e| e.0)?,
             ),
+        })
+    }
+
+    /// A `Rod` or `Sheet` drawn as a convex prism `pitch` metres thick (a hundredth of its size at
+    /// least): the rod's end faces are squares across it, the sheet's two faces its corners lifted
+    /// and lowered along its normal (a non-convex sheet is drawn as its convex hull).
+    ///
+    /// # Errors
+    /// For another kind, or a sheet whose corners are not one plane.
+    pub fn thin_hull(&self, pitch: f64) -> Result<Polyhedron, String> {
+        let thick = |size: f64| pitch.max(0.01 * size);
+        match self {
+            Self::Rod { from, to } => {
+                let (a, b) = (Vec3::from_array(from.0), Vec3::from_array(to.0));
+                let u = (b - a).normalised();
+                // Any vector across the rod, then the second across both.
+                let helper = if u.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                let e1 = u.cross(helper).normalised();
+                let e2 = u.cross(e1);
+                let h = 0.5 * thick((b - a).length());
+                let mut points = Vec::with_capacity(8);
+                for end in [a, b] {
+                    for (s1, s2) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                        points.push(end + e1 * (s1 * h) + e2 * (s2 * h));
+                    }
+                }
+                Polyhedron::hull(&points).map_err(|e| e.0)
+            }
+            Self::Sheet { corners } => {
+                let points: Vec<Vec3> = corners.iter().map(|v| Vec3::from_array(v.0)).collect();
+                let sheet = analytic::Sheet::new(&points)?;
+                let n = Vec3::from_array(sheet.polygon().normal());
+                let h = 0.5 * thick(2.0 * Analytic::reach(&sheet));
+                let both: Vec<Vec3> = points.iter().flat_map(|p| [*p + n * h, *p - n * h]).collect();
+                Polyhedron::hull(&both).map_err(|e| e.0)
+            }
+            other => Err(format!("a {} is not drawn as a prism", other.name())),
+        }
+    }
+
+    /// Whether it has no volume (`Ring`, `Rod`, `Sheet`, `Disc`): it is read `Exact` only, and what
+    /// it weighs is its `mass` over its length or area.
+    #[must_use]
+    pub const fn is_thin(&self) -> bool {
+        matches!(self, Self::Ring { .. } | Self::Rod { .. } | Self::Sheet { .. } | Self::Disc { .. })
+    }
+
+    /// Whether [`Self::analytic`] can read it exactly: a polyhedron or mesh, or one of the bodies
+    /// of [`cav_core::analytic`] (the sphere, ellipsoid, cylinder, cone, torus, ring, rod, sheet,
+    /// disc). Not a `Shell`, whose cavity is not one of them.
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        self.is_polyhedral()
+            || matches!(
+                self,
+                Self::Sphere { .. }
+                    | Self::Ellipsoid { .. }
+                    | Self::Cylinder { .. }
+                    | Self::Cone { .. }
+                    | Self::Torus { .. }
+                    | Self::Ring { .. }
+                    | Self::Rod { .. }
+                    | Self::Sheet { .. }
+                    | Self::Disc { .. }
+            )
+    }
+
+    /// The body as the exact read takes it ([`Analytic`]): its closed form or exact 1-D integral
+    /// ([`cav_core::analytic`]), or the polyhedral closed form ([`Self::faceted`]), in the body's
+    /// frame as [`Self::solid`] centres it, metres.
+    ///
+    /// # Errors
+    /// For a `Shell`; a mesh that cannot be read, is too large or is refused; a sheet whose corners
+    /// are not one plane, in words.
+    pub fn analytic(&self) -> Result<Box<dyn Analytic>, String> {
+        Ok(match self {
+            Self::Sphere { radius } => Box::new(analytic::Ellipsoid { radii: [*radius; 3] }),
+            Self::Ellipsoid { radii } => Box::new(analytic::Ellipsoid { radii: *radii }),
+            Self::Cylinder { radius, length, axis } => Box::new(analytic::Turned::new(
+                analytic::Revolved::cylinder(*radius, *length),
+                *axis as usize,
+            )),
+            Self::Cone { radius, height, axis } => {
+                Box::new(analytic::Turned::new(analytic::Revolved::cone(*radius, *height), *axis as usize))
+            }
+            Self::Torus { major, minor, axis } => {
+                Box::new(analytic::Turned::new(analytic::Revolved::torus(*major, *minor), *axis as usize))
+            }
+            Self::Ring { radius, axis } => {
+                Box::new(analytic::Turned::new(analytic::Ring { radius: *radius }, *axis as usize))
+            }
+            Self::Disc { outer, inner, axis } => {
+                Box::new(analytic::Turned::new(analytic::Disc::new(*inner, *outer), *axis as usize))
+            }
+            Self::Rod { from, to } => {
+                Box::new(analytic::Rod { from: Vec3::from_array(from.0), to: Vec3::from_array(to.0) })
+            }
+            Self::Sheet { corners } => {
+                let points: Vec<Vec3> = corners.iter().map(|v| Vec3::from_array(v.0)).collect();
+                Box::new(analytic::Sheet::new(&points)?)
+            }
+            Self::Shell { .. } => {
+                return Err(
+                    "a Shell is not read exactly (its cavity is not a body the exact read has)".into()
+                );
+            }
+            _ => Box::new(self.faceted()?),
         })
     }
 
@@ -588,6 +835,37 @@ impl ShapeKind {
             Self::Cuboid { size: s } => s.iter().try_for_each(|v| size("size", *v)),
             Self::Cylinder { radius, length, .. } => size("radius", *radius).and(size("length", *length)),
             Self::Ellipsoid { radii } => radii.iter().try_for_each(|v| size("radii", *v)),
+            Self::Cone { radius, height, .. } => size("radius", *radius).and(size("height", *height)),
+            Self::Torus { major, minor, .. } => size("major", *major).and(size("minor", *minor)).and(
+                (minor < major).then_some(()).ok_or_else(|| {
+                    format!("{at}.minor: {minor} m must be less than the major radius {major} m (a torus that crosses itself has no hole)")
+                }),
+            ),
+            Self::Ring { radius, .. } => size("radius", *radius),
+            Self::Disc { outer, inner, .. } => size("outer", *outer).and(
+                (inner.is_finite() && *inner >= 0.0 && inner < outer).then_some(()).ok_or_else(|| {
+                    format!("{at}.inner: {inner} m must be from 0 to less than the outer radius")
+                }),
+            ),
+            Self::Rod { from, to } => {
+                if from.0.iter().chain(&to.0).any(|c| !(c.is_finite() && c.abs() <= MAX_SIZE)) {
+                    return Err(format!("{at}: every coordinate within ±{MAX_SIZE} m"));
+                }
+                if from == to {
+                    return Err(format!("{at}: the two ends are the same point"));
+                }
+                Ok(())
+            }
+            Self::Sheet { corners } => {
+                if !(3..=50).contains(&corners.len()) {
+                    return Err(format!("{at}.corners: {} corners; from 3 to 50", corners.len()));
+                }
+                if corners.iter().flat_map(|v| v.0).any(|c| !(c.is_finite() && c.abs() <= MAX_SIZE)) {
+                    return Err(format!("{at}.corners: every coordinate within ±{MAX_SIZE} m"));
+                }
+                let points: Vec<Vec3> = corners.iter().map(|v| Vec3::from_array(v.0)).collect();
+                analytic::Sheet::new(&points).map(|_| ()).map_err(|e| format!("{at}.corners: {e}"))
+            }
             Self::Platonic { edge, .. } => size("edge", *edge),
             Self::Polyhedron { vertices } => {
                 if !(4..=cav_core::voxel::shape::MAX_POLYHEDRON_VERTICES).contains(&vertices.len()) {
@@ -712,11 +990,27 @@ impl ShapeSpec {
         for (n, part) in self.parts.iter().enumerate() {
             part.validate(&format!("{at}.parts[{n}]"))?;
         }
+        if self.kind.is_thin() {
+            if self.representation != Representation::Exact {
+                return Err(format!(
+                    "{at}.representation: a {} has no volume to voxelise: read it Exact (its mass is spread \
+                     over its length or area)",
+                    self.kind.name()
+                ));
+            }
+            if self.material.is_some() {
+                return Err(format!(
+                    "{at}.material: a {} has no volume, so no material's density: give the body a mass",
+                    self.kind.name()
+                ));
+            }
+        }
         if self.representation == Representation::Exact {
-            if !self.kind.is_polyhedral() {
+            if !self.kind.is_exact() {
                 return Err(format!(
                     "{at}.representation: Exact reads a polyhedron or a mesh (Cuboid, Platonic, Polyhedron, Mesh, \
-                     Triangles), not a {}; a curved solid is read by its voxels (Sampled)",
+                     Triangles) or a Sphere, Ellipsoid, Cylinder, Cone, Torus, Ring, Rod, Sheet or Disc, not a {}; \
+                     read it by its voxels (Sampled)",
                     self.kind.name()
                 ));
             }
@@ -816,7 +1110,7 @@ impl ShapeSpec {
         materials: &[MaterialSpec],
         bytes: usize,
     ) -> Result<VoxTree, String> {
-        let solid = self.kind.solid()?;
+        let solid = self.kind.solid_drawn(self.pitch)?;
         let budget = Budget::with_bytes(bytes);
         if self.representation.is_cut() {
             if !self.parts.is_empty() {
@@ -872,6 +1166,16 @@ mod tests {
             ShapeKind::Cuboid { size: [0.4, 0.3, 0.2] },
             ShapeKind::Cylinder { radius: 0.2, length: 0.6, axis: Axis::Y },
             ShapeKind::Ellipsoid { radii: [0.3, 0.2, 0.1] },
+            ShapeKind::Cone { radius: 0.2, height: 0.5, axis: Axis::X },
+            ShapeKind::Torus { major: 0.3, minor: 0.1, axis: Axis::Z },
+            ShapeKind::Ring { radius: 0.3, axis: Axis::Y },
+            ShapeKind::Rod { from: Vertex([-0.3, 0.0, 0.1]), to: Vertex([0.3, 0.2, 0.0]) },
+            ShapeKind::Sheet {
+                corners: [[-0.3, -0.2, 0.0], [0.3, -0.2, 0.0], [0.3, 0.2, 0.0], [-0.3, 0.2, 0.0]]
+                    .map(Vertex)
+                    .to_vec(),
+            },
+            ShapeKind::Disc { outer: 0.3, inner: 0.1, axis: Axis::Z },
             ShapeKind::Platonic { solid: PlatonicSolid::Dodecahedron, edge: 0.2 },
             ShapeKind::Polyhedron {
                 vertices: [[0.0; 3], [0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.3]].map(Vertex).to_vec(),
@@ -887,7 +1191,11 @@ mod tests {
         ];
         assert_eq!(kinds.len() + 1, ShapeKind::KINDS.len(), "every kind but the mesh, which needs a file");
         for kind in kinds {
-            let spec = ShapeSpec::new(kind, 0.05, 2);
+            let mut spec = ShapeSpec::new(kind, 0.05, 2);
+            // A thin body has no volume to voxelise: it is read Exact, and drawn as voxels.
+            if spec.kind.is_thin() {
+                spec.representation = Representation::Exact;
+            }
             assert_eq!(spec.validate("shape"), Ok(()));
             let tree = spec.tree(12.0, &[]).unwrap();
             assert!((tree.body().mass - 12.0).abs() < 1e-12, "{:?}", spec.kind);

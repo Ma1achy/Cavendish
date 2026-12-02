@@ -1229,8 +1229,8 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
-        let solid = shape.kind.faceted()?;
-        let density = exact_density(spec, n, &solid)?;
+        let solid = shape.kind.analytic()?;
+        let density = exact_density(spec, n, solid.as_ref())?;
         // The narrowest of the instruments' widest arm separations: the closed form is held to it.
         let separation = readers
             .readers
@@ -1240,14 +1240,19 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
                 instrument.kick_velocity().abs() * instrument.half_sequence
             })
             .fold(f64::INFINITY, f64::min);
-        let mut source = ExactBody::new(solid, density, separation, position);
+        let mut source = ExactBody::analytic(solid, density, separation, position);
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
         }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let faces = source.faces();
-        (Shaped::Exact(Box::new(source)), 4 * faces as u64, format!("{faces} triangles"))
+        let what = if shape.kind.is_polyhedral() {
+            format!("{faces} triangles")
+        } else {
+            format!("{faces} kernel evaluations a point")
+        };
+        (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
         let mut source = if shape.representation == Representation::Pieces {
@@ -1282,21 +1287,21 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     Ok(Some(VoxelBody { source, max_nodes: share / per_node.max(1), still }))
 }
 
-/// The uniform density of `Exact` body `n` whose solid is `solid`, kg/m³: its material's, or its
-/// `mass` over the solid's volume when it has none.
+/// The uniform density of `Exact` body `n` whose solid is `solid`: its material's (kg/m³), or its
+/// `mass` over the solid's volume, area or length when it has none (kg/m³, kg/m² or kg/m).
 ///
 /// # Errors
 /// When its material is found neither in the scene nor in the library.
 pub(crate) fn exact_density(
     spec: &SceneSpec,
     n: usize,
-    solid: &cav_core::polyhedral::Faceted,
+    solid: &dyn cav_core::analytic::Analytic,
 ) -> Result<f64, String> {
     let body = &spec.bodies[n];
     let shape = body.shape.as_ref().ok_or("not a shaped body")?;
     match shape.materials(&spec.materials, "material")?.first() {
         Some(material) => Ok(material.density),
-        None => Ok(body.mass / solid.volume()),
+        None => Ok(body.mass / solid.measure()),
     }
 }
 /// A body watched while it is read: it is the body as a [`Source`], and it notes whether its

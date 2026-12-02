@@ -25,6 +25,7 @@
 //! Frames: the solid's own frame is the body's, centred on the body's position (the world's axes:
 //! bodies do not turn), metres; masses kg; densities kg/m³; the source's results kg/m (`V/G`).
 
+use cav_core::analytic::{Analytic, Rounding};
 use cav_core::forward::Source;
 use cav_core::polyhedral::Faceted;
 use cav_core::voxel::kernel::upper_point_in_body;
@@ -41,13 +42,15 @@ pub const CLOSED_WITHIN: f64 = 1e-9 / (100.0 * f64::EPSILON);
 /// A solid of uniform density read exactly as a source of the forward model: the closed form
 /// near, the moments far (the module's documentation).
 pub struct ExactBody<P: Fn(f64) -> Vec3 + Sync> {
-    solid: Faceted,
+    solid: Box<dyn Analytic>,
     /// kg/m³.
     density: f64,
     /// The moments about the centroid, with `A_l = M r^l` and reach `r`.
     summary: Summary,
-    /// The solid's size `s`, metres ([`Faceted::size`]).
+    /// The solid's size `s`, metres ([`Analytic::size`]).
     size: f64,
+    /// How its closed form's rounding grows with distance ([`Analytic::rounding`]).
+    rounding: Rounding,
     /// The arm separation `G` the closed form's rounding is held to, metres.
     separation: f64,
     /// Where the body's frame is at a time: seconds on the scene's clock in, metres in the world's
@@ -68,8 +71,16 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
     /// instruments that read it), at `position`, always there.
     #[must_use]
     pub fn new(solid: Faceted, density: f64, separation: f64, position: P) -> Self {
+        Self::analytic(Box::new(solid), density, separation, position)
+    }
+
+    /// Any body of [`cav_core::analytic`] (or a [`Faceted`] solid) at uniform `density` (kg/m³ for
+    /// a solid, kg/m² for a sheet or disc, kg/m for a rod or ring), its closed form held to arms
+    /// `separation` metres apart, at `position`, always there.
+    #[must_use]
+    pub fn analytic(solid: Box<dyn Analytic>, density: f64, separation: f64, position: P) -> Self {
         let moments = solid.moments(density);
-        let reach = 0.5 * solid.size();
+        let reach = solid.reach();
         let mut summary = Summary::empty(moments.centre);
         summary.mass = moments.mass;
         summary.second = moments.second;
@@ -81,12 +92,13 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
             power *= reach;
         }
         summary.reach = reach;
-        let size = solid.size();
+        let (size, rounding) = (solid.size(), solid.rounding());
         Self {
             solid,
             density,
             summary,
             size,
+            rounding,
             separation,
             position,
             turn: None,
@@ -109,10 +121,17 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
         self.turn.as_ref().map(|f| f(time)).filter(|q| !q.is_identity())
     }
 
-    /// How many triangles each arm point costs: the read's work per point.
+    /// How many kernel evaluations (triangles, rings) each arm point costs: the read's work per
+    /// point ([`Analytic::cost`]).
     #[must_use]
     pub fn faces(&self) -> usize {
-        self.solid.faces().len()
+        self.solid.cost()
+    }
+
+    /// The body read, as the source takes it.
+    #[must_use]
+    pub fn solid(&self) -> &dyn Analytic {
+        self.solid.as_ref()
     }
 
     /// The solid's mass, kg.
@@ -123,11 +142,19 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
 
     /// Whether the closed form is the read at `distance` metres from the centroid.
     fn closed(&self, distance: f64) -> bool {
-        let ratio = distance / self.size;
         // With no arm separation (no kick) the arms are at one point and nothing cancels.
-        self.separation <= 0.0
-            || distance < 2.0 * self.summary.reach
-            || ratio * ratio * distance / self.separation <= CLOSED_WITHIN
+        if self.separation <= 0.0 || distance < 2.0 * self.summary.reach {
+            return true;
+        }
+        // Rule (b): the moments are as exact as the form where the octupole's bound, `5 (e/R)⁴`,
+        // is under 1e-12 of the monopole's difference (about 1500 reaches).
+        let reach2 = self.summary.reach * self.summary.reach;
+        let d2 = distance * distance;
+        if d2 * d2 >= 5.0e12 * reach2 * reach2 {
+            return false;
+        }
+        // Rule (a): the form's own rounding in the arm difference is within 1e-9.
+        self.rounding.within(distance / self.size, distance / self.separation)
     }
 
     /// The arm points of one interferometer relative to the centroid: `(across, below, above)` as

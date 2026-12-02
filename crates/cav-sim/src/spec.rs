@@ -817,7 +817,7 @@ impl BodySpec {
             {
                 let density =
                     shape.materials(&scene.materials, "material")?.first().map_or(0.0, |m| m.density);
-                Ok(density * shape.kind.faceted()?.volume())
+                Ok(density * shape.kind.analytic()?.measure())
             }
             Some(shape) if shape.material.is_some() => {
                 Ok(shape.tree(self.mass, &scene.materials)?.body().mass)

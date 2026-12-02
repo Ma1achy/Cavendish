@@ -497,3 +497,31 @@ fn the_leaf_shares_of_a_turned_body_sum_to_its_read() {
         "the control: {unturned_sum} against {whole}"
     );
 }
+
+/// An analytic body read exactly and turned (TASK-S5-07 met TASK-S6-09 at the merge: the near
+/// read of a turned body goes through `Analytic::difference_along`). Criterion, written first: an
+/// `Exact` ellipsoid with radii (0.6, 0.3, 0.2) m turned a quarter turn about z, 2 m from tower 1,
+/// reads as the unturned ellipsoid with radii (0.3, 0.6, 0.2) to 1e-12 of the largest reading at
+/// every shot; control: the same ellipsoid unturned is at least 1e-6 away.
+#[test]
+fn a_turned_analytic_body_reads_as_its_turned_twin() {
+    use cav_sim::shape::Representation;
+    let ellipsoid = |radii: [f64; 3], orientation: Option<Orientation>| {
+        let shape = ShapeSpec {
+            representation: Representation::Exact,
+            ..ShapeSpec::new(ShapeKind::Ellipsoid { radii }, 0.05, 2)
+        };
+        let mut body =
+            BodySpec::shaped("ellipsoid", 100.0, shape, Motion::Static { position: [2.0, 0.5, 2.5] });
+        body.orientation = orientation;
+        gradiometer(&scene_with(20.0, vec![body])).1
+    };
+    let quarter = Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 90.0 };
+    let turned = ellipsoid([0.6, 0.3, 0.2], Some(quarter));
+    let twin = ellipsoid([0.3, 0.6, 0.2], None);
+    let unturned = ellipsoid([0.6, 0.3, 0.2], None);
+    let largest = twin.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let off = |a: &[f64]| a.iter().zip(&twin).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) / largest;
+    assert!(off(&turned) <= 1e-12, "the turned ellipsoid is {:e} from its twin", off(&turned));
+    assert!(off(&unturned) >= 1e-6, "the control: unturned is only {:e} away", off(&unturned));
+}

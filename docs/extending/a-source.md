@@ -77,3 +77,35 @@ read, so the null or closed form of the first bullet is what shows it is there.
   test that finds this.
 - A source that allocates per call: `difference` is called millions of times a second.
 - Forgetting step 7: everything works until the second edit.
+
+## An analytic body: a closed form or an exact 1-D integral (TASK-S5-07)
+
+**Example to read:** `Ellipsoid` (closed form), `Revolved` (a 1-D integral) in
+`crates/cav-core/src/analytic.rs`, and `ShapeKind::analytic` in `crates/cav-sim/src/shape.rs`.
+Method and the proofs of its bounds: `docs/research/s29-analytic-bodies.md`.
+
+A uniform body whose potential reduces to Carlson's `R_F`, `R_D`, `R_C` or the AGM needs no voxels.
+
+1. **The kernel**, in `cav-core/src/analytic/`: a function of the field point written once over
+   [`Real`](../../crates/cav-core/src/analytic/real.rs) (`f64` for the read, a `Jet` for `g` and `T`),
+   in `+ − × ÷ √` only (no `sin`, `ln`, `powf`, `hypot`: `norm2`; a logarithm or arctangent through
+   `rc`), with its stopping rules on values. A function of `(ρ, z)` uses `Jet<2>` so the axis is a
+   point; `axisymmetric_field` makes Cartesian `g`, `T` of it.
+2. **`impl Analytic`**: `potential` (`V/G = −density·U`), `attraction` (`g = ∇U`), exact `moments`
+   about the centroid, `measure` (volume, area or length), `reach` (a rigorous bound),
+   `size`, `cost`, and a **`Rounding`** class: `Flat` if `U` keeps relative ε at every distance,
+   else `Rounding::Grows` with its constant and power. Measure the arm difference at R = 3 … 1e5 against 50 digits
+   (`rounding_classes_hold_their_laws`) and set the law so that it bounds the error where it
+   matters. An axis along x or y is `Turned::new(body, axis)`. A body with an orientation (S6) is read
+   near through `difference_along`, which the trait gives from `potential`.
+3. **The oracles**: 50-digit references from an independent reduction in
+   `scripts/analytic_fixtures.py` (fixtures, not Python at test time); `U` and `g` to 1e-14 (a 1-D
+   integral 1e-13), Laplace outside and Poisson inside from `T`, the sphere or thin limit,
+   moments against a closed form. **Every one has a control arm**: the same kernel at half the order,
+   without its cancellation-free form, without a term, which must fail.
+4. **The scene**: a `ShapeKind` variant (`shape.rs`: `name`, `KINDS`, `validate`, `analytic`,
+   `is_exact`, a voxel proxy in `solid_drawn` for drawing, a surface in `body_draw.rs`, a size in
+   `starters.rs`). A body with no volume is `is_thin` (read Exact only, weighs its mass over its
+   length or area). The read (`ExactBody::analytic`) and the probe need nothing more.
+5. `cav-sim/tests/analytic_bodies.rs`: add it to `kinds()`; it is then placed, weighed, read, read
+   far, and its voxel version (if it has volume) is held to converge.

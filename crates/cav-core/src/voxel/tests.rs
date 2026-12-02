@@ -48,6 +48,26 @@ fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
     for solid in Platonic::ALL {
         out.push((format!("{solid:?}"), Box::new(solid.solid(0.6).moved(at))));
     }
+    // The solids of revolution of the analytic bodies (TASK-S5-07).
+    for axis in 0..3 {
+        use super::revolved::{Revolved, Section};
+        out.push((
+            format!("cone {axis}"),
+            Box::new(Revolved { centre: at, axis, section: Section::Cone { radius: 0.3, height: 1.0 } }),
+        ));
+        out.push((
+            format!("torus {axis}"),
+            Box::new(Revolved { centre: at, axis, section: Section::Torus { major: 0.35, minor: 0.15 } }),
+        ));
+        out.push((
+            format!("annulus {axis}"),
+            Box::new(Revolved {
+                centre: at,
+                axis,
+                section: Section::Annulus { inner: 0.15, outer: 0.45, half: 0.1 },
+            }),
+        ));
+    }
     let mut numbers = Numbers(7);
     let points: Vec<Vec3> = (0..12)
         .map(|_| Vec3::new(numbers.next() - 0.5, numbers.next() - 0.5, numbers.next() - 0.5) + at)
@@ -226,6 +246,12 @@ fn surface(name: &str) -> f64 {
             1.011 * 4.0 * PI * mean.powf(1.0 / p)
         }
         n if n.starts_with("cylinder") => 2.0 * PI * 0.3 * (0.3 + 1.0),
+        // Base disc plus the slant (radius 0.3, height 1).
+        n if n.starts_with("cone") => PI * 0.09 + PI * 0.3 * (0.09f64 + 1.0).sqrt(),
+        // 4π² R b.
+        n if n.starts_with("torus") => 4.0 * PI * PI * 0.35 * 0.15,
+        // Two faces and the two walls (inner 0.15, outer 0.45, thickness 0.2).
+        n if n.starts_with("annulus") => 2.0 * PI * (0.2025 - 0.0225) + 2.0 * PI * (0.45 + 0.15) * 0.2,
         "Tetrahedron" => 3f64.sqrt() * edge * edge,
         "Cube" => 6.0 * edge * edge,
         "Octahedron" => 2.0 * 3f64.sqrt() * edge * edge,
