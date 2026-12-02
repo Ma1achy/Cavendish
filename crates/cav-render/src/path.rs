@@ -113,6 +113,8 @@ pub fn allowance(scene: &SceneSpec) -> usize {
 #[must_use]
 pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> {
     let (appears, vanishes) = body.exists();
+    // Drawn over a stretch of at most PATH_SPAN: plain seconds resolve it to 1e-7 s even at 1e9 s.
+    let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
     let from = appears.max(0.0);
     let mut to = vanishes.min(duration).min(from + PATH_SPAN);
     // A body going round a pivot repeats as its motion does; one at rest does so as its turn
@@ -128,6 +130,12 @@ pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> 
         to = from + period;
     }
     (to > from).then_some((from, to))
+}
+
+/// A motion's kinks as plain seconds: a path is cut over a short stretch, which `f64` seconds
+/// resolve.
+fn break_seconds(motion: &Motion) -> Vec<f64> {
+    motion.breaks().iter().map(|b| b.seconds()).collect()
 }
 
 /// How far `p` is from the segment `a`–`b`, metres.
@@ -172,7 +180,7 @@ struct Piece {
 #[must_use]
 pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
     let place = |t: f64| Vec3::from_array(motion.position(t, gravity));
-    path_through(&place, &motion.breaks(), motion.fastest(gravity), span, allowance)
+    path_through(&place, &break_seconds(motion), motion.fastest(gravity), span, allowance)
 }
 
 /// The path of a point that is at `place(t)` at `t` seconds, from `from` to `to` (`span`), in at
@@ -293,7 +301,7 @@ fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usiz
         Some(rate) => {
             let place = |t: f64| Vec3::from_array(body.position(t, gravity));
             let fastest = body.motion.fastest(gravity).max(rate);
-            path_through(&place, &body.motion.breaks(), fastest, span, allowance)
+            path_through(&place, &break_seconds(&body.motion), fastest, span, allowance)
         }
     }
 }

@@ -8,7 +8,7 @@
 //! its workers so that no command waits for a computation.
 //!
 //! ## What it may depend on
-//! `cav-core` and `cav-sim`, and nothing that draws: no `cav-gpu`, `cav-render`, `cav-plot` or
+//! `cav-core` and `cav-sim`, `miniz_oxide` for sealed chunks (`sealed`), and nothing that draws: no `cav-gpu`, `cav-render`, `cav-plot` or
 //! `cav-app`. A client that can draw installs what the engine cannot do itself (a figure exporter).
 //! It must not block a command on a computation, and must not hold state that a journal cannot
 //! reproduce.
@@ -18,9 +18,9 @@
 //!
 //! let mut engine = Engine::new();
 //! engine.run_line("load void").unwrap();           // text and typed commands are the same path
-//! engine.apply(Command::Seek(1.5)).unwrap();
+//! engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.5))).unwrap();
 //! let Reply::Stats(stats) = engine.query(&Query::Stats).unwrap() else { unreachable!() };
-//! assert_eq!((stats.scene.as_str(), stats.time), ("void", 1.5));
+//! assert_eq!((stats.scene.as_str(), stats.time), ("void", Time::from_seconds(1.5)));
 //! assert_eq!(Engine::replay(engine.journal()).unwrap().digest(), engine.digest());
 //! ```
 
@@ -35,6 +35,7 @@ pub mod history;
 pub mod journal;
 pub mod lod;
 pub mod log;
+pub mod sealed;
 pub mod voxels;
 pub mod world;
 
@@ -243,14 +244,16 @@ mod tests {
         // (one cost it two to three seconds of its ten), so the example is held here.
         let mut engine = Engine::new();
         engine.run_line("load void").unwrap();
-        engine.apply(Command::Seek(1.5)).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.5))).unwrap();
         let Reply::Stats(stats) = engine.query(&Query::Stats).unwrap() else { unreachable!() };
-        assert_eq!((stats.scene.as_str(), stats.time), ("void", 1.5));
+        assert_eq!((stats.scene.as_str(), stats.time), ("void", cav_core::time::Time::from_seconds(1.5)));
         assert_eq!(Engine::replay(engine.journal()).unwrap().digest(), engine.digest());
         // Control: the text in the documentation is this code. If either changes, this fails.
         let documented = include_str!("lib.rs");
-        for line in ["engine.run_line(\"load void\").unwrap();", "engine.apply(Command::Seek(1.5)).unwrap();"]
-        {
+        for line in [
+            "engine.run_line(\"load void\").unwrap();",
+            "engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.5))).unwrap();",
+        ] {
             assert!(documented.contains(&format!("//! {line}")), "the example no longer says `{line}`");
         }
     }
@@ -259,7 +262,7 @@ mod tests {
     fn commands_and_queries_round_trip_through_json() {
         let commands = vec![
             Command::load(SceneSpec::room()),
-            Command::Seek(0.1 + 0.2),
+            Command::Seek(cav_core::time::Time::from_seconds(0.1 + 0.2)),
             Command::Select(Some(Target::Tower(4))),
             Command::Select(None),
             Command::Undo,
@@ -323,7 +326,10 @@ mod tests {
             assert_eq!(serde_json::from_str::<Reply>(&sent).unwrap(), reply);
         }
         // Control: the wire form is tagged, so a command is not mistaken for another.
-        assert_eq!(serde_json::to_string(&Command::Seek(1.5)).unwrap(), r#"{"Seek":1.5}"#);
+        assert_eq!(
+            serde_json::to_string(&Command::Seek(cav_core::time::Time::from_seconds(1.5))).unwrap(),
+            r#"{"Seek":1.5}"#
+        );
         assert!(serde_json::from_str::<Command>(r#"{"Seek":"soon"}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"Explode":1}"#).is_err());
     }

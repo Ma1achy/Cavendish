@@ -226,8 +226,8 @@ pub struct SceneView<'a> {
     pub view: &'a ViewSpec,
     /// What is selected, drawn highlighted.
     pub highlight: Option<crate::Target>,
-    /// The playhead, seconds on the scene's clock: bodies are drawn where they are at this time.
-    pub time: f64,
+    /// The playhead on the scene's clock: bodies are drawn where they are at this time.
+    pub time: cav_core::time::Time,
     /// What the pane shows. A renderer of scenes draws [`PaneContent::Scene`] and must refuse the
     /// others rather than draw the scene in their place.
     pub content: PaneContent,

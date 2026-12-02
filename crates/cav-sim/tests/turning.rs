@@ -221,11 +221,17 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
         for k in 0..40 {
             let t = 0.37 * f64::from(k) + 0.11;
             let turn = orientation.rotation(t);
-            let got = body.difference(Vec3::ZERO, heights, lower, upper, t);
+            let got =
+                body.difference(Vec3::ZERO, heights, lower, upper, cav_core::time::Time::from_seconds(t));
             let want = reference(&tree, turn, position, Vec3::ZERO, heights, lower, upper);
             assert_eq!(bits(&got), bits(&want), "{} at t = {t}", orientation.kind());
-            let plain =
-                TreeBody::new(&tree, move |_| position).difference(Vec3::ZERO, heights, lower, upper, t);
+            let plain = TreeBody::new(&tree, move |_| position).difference(
+                Vec3::ZERO,
+                heights,
+                lower,
+                upper,
+                cav_core::time::Time::from_seconds(t),
+            );
             differs = differs.max((got[0] - plain[0]).abs() / plain[0].abs());
             // Control: the pose applied twice.
             let twice = reference(&tree, turn.mul(turn), position, Vec3::ZERO, heights, lower, upper);
@@ -246,8 +252,8 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
     let o = quarter.clone();
     let by_turning = TreeBody::new(&tree, move |_| position).turned(move |t| o.rotation(t));
     let (a, b) = (
-        on_lattice.difference(Vec3::ZERO, heights, lower, upper, 1.0),
-        by_turning.difference(Vec3::ZERO, heights, lower, upper, 1.0),
+        on_lattice.difference(Vec3::ZERO, heights, lower, upper, cav_core::time::Time::from_seconds(1.0)),
+        by_turning.difference(Vec3::ZERO, heights, lower, upper, cav_core::time::Time::from_seconds(1.0)),
     );
     for k in 0..2 {
         assert!((a[k] - b[k]).abs() <= 1e-11 * a[k].abs(), "{a:?} against {b:?}");
@@ -255,7 +261,7 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
     // Control: R and Rᵀ swapped (a quarter turn the other way) is the lattice turned the other way.
     let other = Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: -90.0 };
     let wrong_way = TreeBody::new(&tree, move |_| position).turned(move |t| other.rotation(t));
-    let c = wrong_way.difference(Vec3::ZERO, heights, lower, upper, 1.0);
+    let c = wrong_way.difference(Vec3::ZERO, heights, lower, upper, cav_core::time::Time::from_seconds(1.0));
     assert!((a[0] - c[0]).abs() > 1e-6 * a[0].abs(), "the other way round must differ: {a:?} {c:?}");
 }
 

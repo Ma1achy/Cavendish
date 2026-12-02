@@ -1,0 +1,10 @@
+left spine at x = 3361, frame rows 44..1123
+major tick rows (y px): [ 115.5  337.   558.5  780.5 1001. ]
+y -> log10(sigma) fit: slope -0.004516 per px, residual max 0.0025 decades (uniform ticks)
+threshold line: y = 1007.0 px (rows 1003..1011), value 9.434e-05 rad
+F1 (within 10 % of 1.0e-4, i.e. 0.04 decade): PASS
+quiet floor of the rolling sigma (median of points below 1.2e-4): 7.505e-05 rad over 47778 pixels
+F3 (6.0e-5 <= floor <= 7.7e-5): PASS
+rolling sigma of white noise (N = 101): mean 0.9956 sigma, std 0.0705 sigma; threshold 1.3481 sigma, closed form 1.3536 sigma (0.4 % apart)
+F2: the sigma implied by the line = 70.0 µrad; 1e-4/sqrt(2) = 70.7 µrad (-1.0 %); 250 µrad would put the line at 3.37e-04 rad (3.6x the measured one)
+F2: PASS

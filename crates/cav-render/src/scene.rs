@@ -8,6 +8,7 @@ use std::f64::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::Vec3;
+use cav_core::time::Time;
 use cav_sim::body_draw::BodyDraw;
 use cav_sim::{DrawStyle, SceneSpec, Target};
 
@@ -396,16 +397,16 @@ pub fn drawables(scene: &SceneSpec, style: DrawStyle, highlight: Option<Target>,
 
 /// Builds what to draw for `scene` in `style`, relative to `origin` (the view's target, metres,
 /// the world's frame), with `highlight` drawn as the selection and every body where it is at
-/// `time` seconds on the scene's clock.
+/// `time` on the scene's clock (seconds as an `f64`, or a [`Time`]).
 #[must_use]
 pub fn drawables_at(
     scene: &SceneSpec,
     style: DrawStyle,
     highlight: Option<Target>,
     origin: Vec3,
-    time: f64,
+    time: impl Into<Time>,
 ) -> Drawables {
-    drawables_with(scene, style, highlight, origin, time, None)
+    drawables_with(scene, style, highlight, origin, time.into(), None)
 }
 
 /// The colours of the overlay boxes, by tree level (repeating): the dark styles' tower colours.
@@ -463,10 +464,10 @@ pub fn drawables_with(
     style: DrawStyle,
     highlight: Option<Target>,
     origin: Vec3,
-    time: f64,
+    time: impl Into<Time>,
     voxels: Option<&cav_sim::voxel_view::VoxelFrame>,
 ) -> Drawables {
-    drawables_hiding(scene, style, highlight, origin, time, voxels, &[])
+    drawables_hiding(scene, style, highlight, origin, time.into(), voxels, &[])
 }
 
 /// [`drawables_with`] without the bodies whose labels are in `hidden` (a view's hidden bodies,
@@ -477,10 +478,11 @@ pub fn drawables_hiding(
     style: DrawStyle,
     highlight: Option<Target>,
     origin: Vec3,
-    time: f64,
+    time: impl Into<Time>,
     voxels: Option<&cav_sim::voxel_view::VoxelFrame>,
     hidden: &[String],
 ) -> Drawables {
+    let time: Time = time.into();
     let paper = style == DrawStyle::Paper;
     let palette = if paper { &PAPER } else { &DARK };
     // Wireframe and paper draw edges; the other styles also fill surfaces.

@@ -426,7 +426,7 @@ fn provenance(
             "channel": figure.channel.name(),
             "span": figure.span,
             "pane": figure.pane + 1,
-            "playhead_s": engine.time(),
+            "playhead_s": engine.time().seconds(),
         },
         "engine": cav_engine::build().json(),
         "numerics": cav_sim::bundle::numerics(spec, cav_engine::build()),
@@ -603,8 +603,16 @@ fn paper(
         dirty: build.dirty,
     };
     let view = figure.paper.unwrap_or_default();
-    let (drawing, drawn) =
-        crate::paper::drawing(spec, engine.time(), view, &style, points, figure.title, &revision, &Outlines);
+    let (drawing, drawn) = crate::paper::drawing(
+        spec,
+        engine.time().seconds(),
+        view,
+        &style,
+        points,
+        figure.title,
+        &revision,
+        &Outlines,
+    );
     let (mut shared, mut provenance) = provenance(engine, figure, file, &style);
     merge(
         &mut provenance,

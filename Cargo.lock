@@ -280,6 +280,7 @@ dependencies = [
  "cav-core",
  "cav-sim",
  "cav-validate",
+ "miniz_oxide 0.9.1",
  "schemars",
  "serde",
  "serde_json",
@@ -302,6 +303,7 @@ dependencies = [
  "cav-core",
  "cav-engine",
  "cav-sim",
+ "miniz_oxide 0.9.1",
  "serde_json",
 ]
 
