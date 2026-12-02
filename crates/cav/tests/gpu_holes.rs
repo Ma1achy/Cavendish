@@ -461,25 +461,14 @@ fn pictures_of_the_flights() {
 /// G1 at speed and climbing (TASK-S25-19, the owner's report of 1 Dec 2026): over one world at
 /// one rate of building, the circles at 1,000 and 3,000 m/s, and the dive (straight down and up
 /// between 15 and 600 m) and the dive with a turn at 160, 1,000 and 3,000 m/s: zero hole pixels
-/// outside the frames whose far field met its budget (said, counted apart and recorded).
-fn no_holes_fast(scene: &str, builds: usize) {
+/// outside the frames whose far field met its budget (said, counted apart and recorded). Each
+/// world and rate is two tests, [`CIRCLES`] and [`DIVES`], so that each stays well within its
+/// five-minute watchdog on a loaded PC (TASK-S25-30: the twelve flights over the terrain at a
+/// page's rate took 214 s alone in the tier's debug build and passed 300 s under load).
+fn no_holes_fast(scene: &str, builds: usize, flights: &[(&str, Path, f64)]) {
     let spec = cav_sim::load(scene).expect("a dev scene");
     let mut found = Vec::new();
-    let flights = [
-        ("low", LOW, 1000.0),
-        ("low", LOW, 3000.0),
-        ("high", HIGH, 1000.0),
-        ("high", HIGH, 3000.0),
-        ("spin", SPIN, 1000.0),
-        ("spin", SPIN, 3000.0),
-        ("dive", DIVE, 160.0),
-        ("dive", DIVE, 1000.0),
-        ("dive", DIVE, 3000.0),
-        ("dive-turn", DIVE_TURN, 160.0),
-        ("dive-turn", DIVE_TURN, 1000.0),
-        ("dive-turn", DIVE_TURN, 3000.0),
-    ];
-    for (name, path, speed) in flights {
+    for &(name, path, speed) in flights {
         let rate = if builds == PAGE { "page" } else { "off-frame" };
         let label = format!("{scene}-{name}-{speed}-{rate}");
         let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
@@ -491,24 +480,64 @@ fn no_holes_fast(scene: &str, builds: usize) {
     assert!(found.is_empty(), "holes in the world at speed: {found:?}");
 }
 
+/// The circles of [`no_holes_fast`]: low, high and spinning, at 1,000 and 3,000 m/s.
+const CIRCLES: [(&str, Path, f64); 6] = [
+    ("low", LOW, 1000.0),
+    ("low", LOW, 3000.0),
+    ("high", HIGH, 1000.0),
+    ("high", HIGH, 3000.0),
+    ("spin", SPIN, 1000.0),
+    ("spin", SPIN, 3000.0),
+];
+
+/// The dives of [`no_holes_fast`]: straight and with a turn, at 160, 1,000 and 3,000 m/s.
+const DIVES: [(&str, Path, f64); 6] = [
+    ("dive", DIVE, 160.0),
+    ("dive", DIVE, 1000.0),
+    ("dive", DIVE, 3000.0),
+    ("dive-turn", DIVE_TURN, 160.0),
+    ("dive-turn", DIVE_TURN, 1000.0),
+    ("dive-turn", DIVE_TURN, 3000.0),
+];
+
 #[test]
 fn gpu_no_holes_flying_fast_over_town_off_the_frame() {
-    no_holes_fast("town", OFF_FRAME);
+    no_holes_fast("town", OFF_FRAME, &CIRCLES);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_town_off_the_frame_diving() {
+    no_holes_fast("town", OFF_FRAME, &DIVES);
 }
 
 #[test]
 fn gpu_no_holes_flying_fast_over_town_at_a_page_s_rate() {
-    no_holes_fast("town", PAGE);
+    no_holes_fast("town", PAGE, &CIRCLES);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_town_at_a_page_s_rate_diving() {
+    no_holes_fast("town", PAGE, &DIVES);
 }
 
 #[test]
 fn gpu_no_holes_flying_fast_over_a_terrain_off_the_frame() {
-    no_holes_fast("stress-1e10", OFF_FRAME);
+    no_holes_fast("stress-1e10", OFF_FRAME, &CIRCLES);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_a_terrain_off_the_frame_diving() {
+    no_holes_fast("stress-1e10", OFF_FRAME, &DIVES);
 }
 
 #[test]
 fn gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate() {
-    no_holes_fast("stress-1e10", PAGE);
+    no_holes_fast("stress-1e10", PAGE, &CIRCLES);
+}
+
+#[test]
+fn gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate_diving() {
+    no_holes_fast("stress-1e10", PAGE, &DIVES);
 }
 
 #[test]
