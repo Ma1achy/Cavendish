@@ -238,6 +238,66 @@ fn the_expansion_is_the_cubes_within_its_bound() {
     assert!(worst_ratio > 1e-4, "the bound is never approached: {worst_ratio:e}");
 }
 
+/// TASK-S25-16: the bound where its value form is the smaller (gaps of 5 to 40 node sides, a tall
+/// tower beside a small node, points from 1.5 to 20 sides away in many directions): the expansion
+/// within it, the value form taken in most cases, and the bound approached (within 100× of the
+/// error somewhere: not vacuous). Control: the octupole left out passes the bound in some cases
+/// (written first as "most"; measured 81 of 538, the octupole's share is small this far out at
+/// these gaps: `docs/slices/S25.md` §7.25).
+#[test]
+fn the_bound_holds_beside_a_tall_tower() {
+    let (centre, size) = (Vec3::new(1.0, 2.0, -0.5), 2.0);
+    let some = cubes(30, centre, size, 3);
+    let summary = Summary::of_cubes(centre, some.iter().copied());
+    let mut s = Scatter(7);
+    let (mut checked, mut by_value, mut without_octupole_fails) = (0, 0, 0);
+    let mut worst_ratio = 0f64;
+    for _ in 0..600 {
+        let distance = size * (1.5 + 18.5 * s.next().powi(2));
+        let theta = std::f64::consts::PI * s.next();
+        let phi = 2.0 * std::f64::consts::PI * s.next();
+        let dir = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+        let gap = size * (5.0 + 35.0 * s.next());
+        // The segment starts below the point `distance` away and rises `gap` past it, so that
+        // it passes the node's level in some cases and not in others.
+        let lower = centre + dir * distance - Vec3::new(0.0, 0.0, gap * s.next());
+        let r = to_segment(centre, lower, gap);
+        if summary.reach >= r {
+            continue;
+        }
+        let across = [lower.x - centre.x, lower.y - centre.y];
+        let below = lower.z - centre.z;
+        let above = below + gap;
+        let expansion = summary.difference(across, below, above, -gap);
+        let exact: f64 = some
+            .iter()
+            .map(|&(at, m, side)| {
+                let a = [lower.x - at.x, lower.y - at.y];
+                let b = lower.z - at.z;
+                cube_difference(m, side, a, b, b + gap, -gap)
+            })
+            .sum();
+        let error = (expansion - exact).abs();
+        let bound = summary.bound(r, gap);
+        assert!(error <= bound, "at {distance} m, gap {gap}: error {error:e} over bound {bound:e}");
+        worst_ratio = worst_ratio.max(error / bound);
+        checked += 1;
+        if 2.0 * r < 5.0 * gap {
+            by_value += 1;
+        }
+        let short = summary.difference_to(2, across, below, above, -gap);
+        if (short - exact).abs() > bound {
+            without_octupole_fails += 1;
+        }
+    }
+    println!(
+        "{checked} checked, {by_value} by the value form; worst error {worst_ratio:.3e} of the bound;          control: octupole left out {without_octupole_fails}"
+    );
+    assert!(checked > 400 && by_value > checked / 2, "{checked} {by_value}");
+    assert!(without_octupole_fails > checked / 10, "{without_octupole_fails} of {checked}");
+    assert!(worst_ratio > 1e-2, "the bound is never approached: {worst_ratio:e}");
+}
+
 #[test]
 fn the_bound_is_infinite_within_the_reach() {
     let summary = Summary::of_cubes(Vec3::ZERO, [(Vec3::new(0.5, 0.0, 0.0), 1.0, 0.2)]);

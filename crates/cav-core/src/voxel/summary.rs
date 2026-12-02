@@ -304,19 +304,19 @@ impl Summary {
 
     /// The most the orders the expansion leaves out (`l ≥ 4`) can change `V/G` between two points
     /// `separation` metres apart on a line every point of which is at least `distance` (`R`)
-    /// metres from the centre, kg/m: `separation × Σ_{l≥4} (l+1) A_l / R^{l+2}`, the `A_l` to
-    /// `l = 16` and past it `A_16 e^{l−16}` (since `s ≤ e`), summed until its terms are below
-    /// 1e-17 of the first. `(l+1)/R^{l+2}` is the most the gradient of an order-`l` term per unit
-    /// `s^l` can be (S4's `the_legendre_gradient_bound_holds`). Infinite when `e/R ≥ 1` (the
-    /// series does not converge) or `R` is not positive.
+    /// metres from the centre, kg/m: `Σ_{l≥4} A_l min((l+1) separation / R^{l+2}, 2 / R^{l+1})`,
+    /// the `A_l` to `l = 16` and past it `A_16 e^{l−16}` (since `s ≤ e`), summed until its terms are
+    /// below 1e-17 of the first. Each order's term is the smaller of two bounds that each hold:
+    /// its gradient along the line (`(l+1)/R^{l+2}` is the most the gradient of an order-`l` term
+    /// per unit `s^l` can be, S4's `the_legendre_gradient_bound_holds`) times the separation, and
+    /// its value at the two points added (`|P_l| ≤ 1`: at most `1/R^{l+1}` per unit `s^l` at each),
+    /// which is the smaller once the separation passes `2R/(l+1)` (a node near a tall tower;
+    /// TASK-S25-16, as [`crate::voxel::kernel::moments_bound`] takes it for bodies). Infinite when
+    /// `e/R ≥ 1` (the series does not converge) or `R` is not positive.
     #[must_use]
     pub fn bound(&self, distance: f64, separation: f64) -> f64 {
-        self.bound_from(FIRST_LEFT_OUT, distance, separation)
-    }
-
-    /// [`Self::bound`] for the orders from `first` on.
-    fn bound_from(&self, first: usize, distance: f64, separation: f64) -> f64 {
-        self.bound_by(first, &|l| (l + 1) as f64, distance, separation)
+        let value = 2.0 * distance / separation.abs();
+        self.bound_by(FIRST_LEFT_OUT, &|l| ((l + 1) as f64).min(value), distance, separation)
     }
 
     /// [`Self::bound`] for the orders from `first` on, with `factor(l)` in place of the gradient's

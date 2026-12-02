@@ -83,7 +83,12 @@ impl Rule {
     pub fn bound(self, summary: &Summary, distance: f64, separation: f64) -> f64 {
         match self {
             Self::Octupole => summary.bound(distance, separation),
-            Self::Broken => summary.bound_by(FIRST_LEFT_OUT, &|_| 1.0, distance, separation),
+            // The factor `l + 1` of the gradient's form replaced by 1, and the value's form kept
+            // (never above the sound bound's terms: Summary::bound).
+            Self::Broken => {
+                let value = 2.0 * distance / separation.abs();
+                summary.bound_by(FIRST_LEFT_OUT, &|_| value.min(1.0), distance, separation)
+            }
         }
     }
 
