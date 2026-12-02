@@ -348,22 +348,46 @@
   title: "Source fingerprinting from combs (moved to S11 by the S6 brief: inference beside S11's non-learned baselines): cav-infer's comb search with folds, f0 above Nyquist resolved by jitter or reported ambiguous, tilt from the harmonic ratio as a pair (S11 brief: C1-C5)"
 - id: TASK-S7-01
   milestone: S7
-  title: Rigid solver with sub-stepping and exact rest
+  title: "Rigid solver with sub-stepping and exact rest: the soft step on the analytic colliders first (flight into contact, time of impact, restitution, Coulomb friction, the energy and momentum budgets); S7's brief docs/slices/S7.md 2 (islands and sleeping split to TASK-S7-10, the exact island solve to TASK-S7-11)"
 - id: TASK-S7-02
   milestone: S7
-  title: Voxel contact from distance sidecars
+  title: "Voxel contact from distance sidecars: a normal and signed distance per boundary leaf, the dual-tree midphase, reduction to four points, warm-start features, the floor, the world chunks, kinematic colliders, tunnelling, the rolling-sphere decision (docs/slices/S7.md 2, 3.2)"
 - id: TASK-S7-03
-  milestone: S7
-  title: 'Destruction: split into new bodies, mass conserved'
+  milestone: S30
+  title: "Destruction: split into new bodies, mass conserved (moved to S30 by the S7 brief, docs/slices/S7.md 6: the flood fill by face adjacency, children with the parent's unit and exact integer moments, velocities through the split)"
 - id: TASK-S7-04
-  milestone: S7
-  title: Structural support pass
+  milestone: S30
+  title: "Structural support pass (moved to S30 by the S7 brief, docs/slices/S7.md 6: what nothing holds up falls)"
 - id: TASK-S7-05
   milestone: S28
   title: 'Voxel FE modal analysis: cantilever and plate modes - the elastic mesh and operator (Q1 with incompatible modes, selective integration for nu >= 0.4, hanging nodes, sparse f64 on the CPU), patch test, cantilever and plate against the CPU shift-invert oracle, MacNeal-Harder beams (docs/research/elastic-solids.md 8, its S7-05a; moved to S28 by the owner''s ruling of 28 Nov 2026)'
 - id: TASK-S7-06
   milestone: S7
-  title: contact-gallery and million-bodies scenes
+  title: "contact-gallery and the S7 dev and library scenes (dev-drop, dev-stack, dev-heavy, dev-cradle, dev-incline, dev-pile, toppling-tower); million-bodies moved out by the S7 brief (docs/slices/S7.md 6): it needs its own research note first and is in plan/IDEAS.md"
+- id: TASK-S7-07
+  milestone: S7
+  title: "The S7 brief (docs/slices/S7.md): rigid dynamics and voxel contact, split from the plan's row; S30 takes destruction; the tasks split"
+- id: TASK-S7-08
+  milestone: S7
+  title: "Lattice moments: exact integer sums of a Sampled tree's mass moments per material, order- and thread-free; VoxTree::build_with_unit; mass, centre and inertia from them; the principal frame by a fixed-order Jacobi (docs/slices/S7.md 2, rows M1-M3)"
+- id: TASK-S7-09
+  milestone: S7
+  title: "The spec and the surfaces: BodySpec.contact, SceneSpec.dynamics and its tiers, friction and restitution on materials and the floor, the dynamics stage and its cache key, spawn ... contact, push, Subsystem::Dynamics, schema and widgets (docs/slices/S7.md 2, rows U1-U3)"
+- id: TASK-S7-10
+  milestone: S7
+  title: "Islands and sleeping: union-find islands, per-island sleep and wake, the island-parallel solve merged in sorted order, determinism on any thread count and in the page, the checkpoint (docs/slices/S7.md 2, rows Z1-Z3, Z5, D1-D4, K1-K3)"
+- id: TASK-S7-11
+  milestone: S7
+  title: "The exact island solve for heavy-on-light stacks in 3-D with friction (staggered exact solves, Fischer-Burmeister Newton as the fallback), the measured trigger ratio (docs/research/rigid-bodies.md 9 item 7; docs/slices/S7.md rows K4-K6)"
+- id: TASK-S7-12
+  milestone: S7
+  title: "Tracks and the read: DynTracks as S29 tracks in flight, contact and asleep segments, breaks at impacts, the contact ledger line, the bundle's track and event tables (version 6), store keys per body track (docs/slices/S7.md 2, rows T1-T4, Z4)"
+- id: TASK-S7-13
+  milestone: S7
+  title: "The app: the contacts overlay, island colours and sleeper tint, impact and sleep marks on the lane, the inspector card, the Dynamics panel (docs/slices/S7.md, rows U4, U5)"
+- id: TASK-S7-14
+  milestone: S7
+  title: "S7's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (new a-contact-body.md; a-body-or-a-motion.md and a-material.md updated), PROGRESS"
 - id: TASK-S8-01
   milestone: S8
   title: Uniform GPU fluid on the world volume
@@ -1069,6 +1093,21 @@
 - id: TASK-S28-05
   milestone: S28
   title: "S28's record: the demo, the validation report against the previous tag, ARCHITECTURE, PROGRESS"
+- id: TASK-S7-15
+  milestone: S7
+  title: "The camera's body pushes things (the coordinator, 2 Dec 2026): TASK-S6-20's walker as a kinematic collider with contact, its bones prescribed by the camera's recorded track and never pushed off its path; the contact impulse log; walking into a light box moves it by exactly the contact impulse (docs/slices/S7.md 2, row C8)"
+- id: TASK-S30-01
+  milestone: S30
+  title: "The S30 brief (docs/slices/S30.md): Things that break, from docs/research/rigid-bodies.md 3 and the rows drafted in docs/slices/S7.md 6"
+- id: TASK-S30-02
+  milestone: S30
+  title: "Carve and blast: removing voxels from a body as commands from every surface (shape, ray, blast), logged and undoable"
+- id: TASK-S30-03
+  milestone: S30
+  title: "Small fragments as debris below a leaf-count threshold, and the demolition scenes"
+- id: TASK-S30-04
+  milestone: S30
+  title: "S30's record: the demo, the validation report against S7's tag, ARCHITECTURE, PROGRESS"
 - id: TASK-S25-01
   milestone: S25
   title: "S25's brief from docs/research/performance-plan.md: the exits as speed-ups on the build PC against the S5 tag, web budgets, the read unchanged within its ledger"

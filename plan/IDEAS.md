@@ -494,6 +494,20 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The linear kernel's far field past 20 sizes** (TASK-S6-07): its error grows as `ε(R/s)³`
   (`docs/slices/S6/TASK-S6-16.md` §4), and expanding the density about the body's centroid
   instead of `p` might take back the split's extra order for the potential. Unmeasured ([D] §1.2's last bullet).
+- **A million bodies (S7's `million-bodies` scene, moved out by `docs/slices/S7.md` §6).** Loose
+  particles, granular matter (MPM or cellular) or ballistic bodies, with no exact rest, on the
+  GPU, read through a population-style source with its own ledger. It needs its own research note
+  first ([`docs/research/rigid-bodies.md`](../docs/research/rigid-bodies.md) §5, §10) and a GPU
+  that is not correctness-only.
+- **Joints and ragdolls** (S7's "not in"): hinge, ball and fixed joints between rigid bodies, with
+  the exact island solve extended to them; S6's walkers stay kinematic until then.
+- **A grab tool** for live bodies: a spring from the picked body to the pointer ray (S29's spring
+  law with a moving anchor), after S22's tools.
+- **Rolling resistance and contact patches** for wheels, and continuous collision for thin fast
+  bodies beyond S7's time of impact and speculative contacts.
+- **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
+  not build.
+
 
 ## From S29
 - **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,

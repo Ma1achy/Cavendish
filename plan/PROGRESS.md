@@ -109,6 +109,34 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
+## S7's brief (2 Dec 2026) — written ahead, waiting for S29
+
+`docs/slices/S7.md` (TASK-S7-07), written while S6 and S29 wait on S25, so that S7's builder can
+start when S29 is tagged. **S7 is split in two**: S7 keeps rigid dynamics and voxel contact, and
+the new **S30 "Things that break"** takes destruction, the support pass and debris (TASK-S7-03 and
+-04 move there; the S30 rows are drafted in the brief's §6; the S30 row is in `plan/REBUILD.md`
+§9). Settled in the brief:
+- **mass properties** come from exact integer lattice sums (`Sampled` trees), so centres, inertia
+  and, later, splits are order- and thread-free; cut and graded bodies take `f64` moments, and "to
+  the bit" is stated narrowly for them;
+- **the dynamics** are S29's closed-form flight plus a soft-step contact solver (substeps of 2⁻¹⁰
+  s, relax sweep, velocity-level restitution and Coulomb friction), time of impact by bisection to
+  2⁻³⁰ s, per-island sleeping that never writes a sleeper, and an exact island solve for
+  heavy-on-light stacks;
+- **contact** is a dual-tree descent with feature ids stable between frames, reduced to four points,
+  with a normal and a signed distance on each boundary leaf (the task's "distance sidecars");
+- **six open points are decided by measurement with the rule written first** (§3.2): voxel normals
+  against analytic colliders (the rolling sphere, 3 %), the exact solve's formulation, the trigger
+  mass ratio, the sleep thresholds, the rest penetration, the contact softness;
+- **the track** is S29's, in flight, contact and asleep segments, with a `contact` ledger line
+  that K6 tests against the reference tier.
+
+New tasks: TASK-S7-07 to -15 (-15, added 2 Dec 2026 on the coordinator's word: TASK-S6-20's camera body pushes things, row C8) (the brief, lattice moments, the spec and surfaces, islands and
+sleeping, the exact island solve, tracks and the read, the app, the record) and TASK-S30-01 to -04.
+TASK-S7-06 is narrowed (`million-bodies` goes to `plan/IDEAS.md`). Nothing waits on the owner. The
+calls worth a second look are the brief's §9. The one that touches the order: **the split itself**.
+If it is rejected, §1's opening says how the rows and tasks fold back.
+
 ## S6, TASK-S6-16 the linear-density polyhedron (1 Dec 2026) — built, not reviewed
 
 **Done** (branch `task/TASK-S6-16`, not yet a PR; notes and results
