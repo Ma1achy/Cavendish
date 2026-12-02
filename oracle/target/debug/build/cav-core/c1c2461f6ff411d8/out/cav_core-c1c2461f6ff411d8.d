@@ -1,0 +1,45 @@
+/home/user/Cavendish/oracle/target/debug/build/cav-core/c1c2461f6ff411d8/out/cav_core-c1c2461f6ff411d8.d: /home/user/Cavendish/crates/cav-core/src/lib.rs /home/user/Cavendish/crates/cav-core/src/analytic.rs /home/user/Cavendish/crates/cav-core/src/analytic/ellipsoid.rs /home/user/Cavendish/crates/cav-core/src/analytic/gauss.rs /home/user/Cavendish/crates/cav-core/src/analytic/real.rs /home/user/Cavendish/crates/cav-core/src/analytic/revolve.rs /home/user/Cavendish/crates/cav-core/src/analytic/ring.rs /home/user/Cavendish/crates/cav-core/src/analytic/rod.rs /home/user/Cavendish/crates/cav-core/src/analytic/special.rs /home/user/Cavendish/crates/cav-core/src/anchors.rs /home/user/Cavendish/crates/cav-core/src/cadence.rs /home/user/Cavendish/crates/cav-core/src/constants.rs /home/user/Cavendish/crates/cav-core/src/defaults.rs /home/user/Cavendish/crates/cav-core/src/forward.rs /home/user/Cavendish/crates/cav-core/src/maths.rs /home/user/Cavendish/crates/cav-core/src/npy.rs /home/user/Cavendish/crates/cav-core/src/polyhedral.rs /home/user/Cavendish/crates/cav-core/src/polyhedral/linear.rs /home/user/Cavendish/crates/cav-core/src/spectrum.rs /home/user/Cavendish/crates/cav-core/src/time.rs /home/user/Cavendish/crates/cav-core/src/trig.rs /home/user/Cavendish/crates/cav-core/src/voxel/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/analytic.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/convex.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/pieces.rs /home/user/Cavendish/crates/cav-core/src/voxel/kernel.rs /home/user/Cavendish/crates/cav-core/src/voxel/layers.rs /home/user/Cavendish/crates/cav-core/src/voxel/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/morton.rs /home/user/Cavendish/crates/cav-core/src/voxel/region.rs /home/user/Cavendish/crates/cav-core/src/voxel/revolved.rs /home/user/Cavendish/crates/cav-core/src/voxel/shape.rs /home/user/Cavendish/crates/cav-core/src/voxel/summary.rs /home/user/Cavendish/crates/cav-core/src/voxel/tree.rs /home/user/Cavendish/crates/cav-core/src/voxel/turn.rs /home/user/Cavendish/crates/cav-core/src/voxel/voxeliser.rs /home/user/Cavendish/crates/cav-core/src/voxel/world.rs
+
+/home/user/Cavendish/oracle/target/debug/build/cav-core/c1c2461f6ff411d8/out/libcav_core-c1c2461f6ff411d8.rlib: /home/user/Cavendish/crates/cav-core/src/lib.rs /home/user/Cavendish/crates/cav-core/src/analytic.rs /home/user/Cavendish/crates/cav-core/src/analytic/ellipsoid.rs /home/user/Cavendish/crates/cav-core/src/analytic/gauss.rs /home/user/Cavendish/crates/cav-core/src/analytic/real.rs /home/user/Cavendish/crates/cav-core/src/analytic/revolve.rs /home/user/Cavendish/crates/cav-core/src/analytic/ring.rs /home/user/Cavendish/crates/cav-core/src/analytic/rod.rs /home/user/Cavendish/crates/cav-core/src/analytic/special.rs /home/user/Cavendish/crates/cav-core/src/anchors.rs /home/user/Cavendish/crates/cav-core/src/cadence.rs /home/user/Cavendish/crates/cav-core/src/constants.rs /home/user/Cavendish/crates/cav-core/src/defaults.rs /home/user/Cavendish/crates/cav-core/src/forward.rs /home/user/Cavendish/crates/cav-core/src/maths.rs /home/user/Cavendish/crates/cav-core/src/npy.rs /home/user/Cavendish/crates/cav-core/src/polyhedral.rs /home/user/Cavendish/crates/cav-core/src/polyhedral/linear.rs /home/user/Cavendish/crates/cav-core/src/spectrum.rs /home/user/Cavendish/crates/cav-core/src/time.rs /home/user/Cavendish/crates/cav-core/src/trig.rs /home/user/Cavendish/crates/cav-core/src/voxel/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/analytic.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/convex.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/pieces.rs /home/user/Cavendish/crates/cav-core/src/voxel/kernel.rs /home/user/Cavendish/crates/cav-core/src/voxel/layers.rs /home/user/Cavendish/crates/cav-core/src/voxel/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/morton.rs /home/user/Cavendish/crates/cav-core/src/voxel/region.rs /home/user/Cavendish/crates/cav-core/src/voxel/revolved.rs /home/user/Cavendish/crates/cav-core/src/voxel/shape.rs /home/user/Cavendish/crates/cav-core/src/voxel/summary.rs /home/user/Cavendish/crates/cav-core/src/voxel/tree.rs /home/user/Cavendish/crates/cav-core/src/voxel/turn.rs /home/user/Cavendish/crates/cav-core/src/voxel/voxeliser.rs /home/user/Cavendish/crates/cav-core/src/voxel/world.rs
+
+/home/user/Cavendish/oracle/target/debug/build/cav-core/c1c2461f6ff411d8/out/libcav_core-c1c2461f6ff411d8.rmeta: /home/user/Cavendish/crates/cav-core/src/lib.rs /home/user/Cavendish/crates/cav-core/src/analytic.rs /home/user/Cavendish/crates/cav-core/src/analytic/ellipsoid.rs /home/user/Cavendish/crates/cav-core/src/analytic/gauss.rs /home/user/Cavendish/crates/cav-core/src/analytic/real.rs /home/user/Cavendish/crates/cav-core/src/analytic/revolve.rs /home/user/Cavendish/crates/cav-core/src/analytic/ring.rs /home/user/Cavendish/crates/cav-core/src/analytic/rod.rs /home/user/Cavendish/crates/cav-core/src/analytic/special.rs /home/user/Cavendish/crates/cav-core/src/anchors.rs /home/user/Cavendish/crates/cav-core/src/cadence.rs /home/user/Cavendish/crates/cav-core/src/constants.rs /home/user/Cavendish/crates/cav-core/src/defaults.rs /home/user/Cavendish/crates/cav-core/src/forward.rs /home/user/Cavendish/crates/cav-core/src/maths.rs /home/user/Cavendish/crates/cav-core/src/npy.rs /home/user/Cavendish/crates/cav-core/src/polyhedral.rs /home/user/Cavendish/crates/cav-core/src/polyhedral/linear.rs /home/user/Cavendish/crates/cav-core/src/spectrum.rs /home/user/Cavendish/crates/cav-core/src/time.rs /home/user/Cavendish/crates/cav-core/src/trig.rs /home/user/Cavendish/crates/cav-core/src/voxel/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mod.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/analytic.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/convex.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/cut/pieces.rs /home/user/Cavendish/crates/cav-core/src/voxel/kernel.rs /home/user/Cavendish/crates/cav-core/src/voxel/layers.rs /home/user/Cavendish/crates/cav-core/src/voxel/mesh.rs /home/user/Cavendish/crates/cav-core/src/voxel/morton.rs /home/user/Cavendish/crates/cav-core/src/voxel/region.rs /home/user/Cavendish/crates/cav-core/src/voxel/revolved.rs /home/user/Cavendish/crates/cav-core/src/voxel/shape.rs /home/user/Cavendish/crates/cav-core/src/voxel/summary.rs /home/user/Cavendish/crates/cav-core/src/voxel/tree.rs /home/user/Cavendish/crates/cav-core/src/voxel/turn.rs /home/user/Cavendish/crates/cav-core/src/voxel/voxeliser.rs /home/user/Cavendish/crates/cav-core/src/voxel/world.rs
+
+/home/user/Cavendish/crates/cav-core/src/lib.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/ellipsoid.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/gauss.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/real.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/revolve.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/ring.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/rod.rs:
+/home/user/Cavendish/crates/cav-core/src/analytic/special.rs:
+/home/user/Cavendish/crates/cav-core/src/anchors.rs:
+/home/user/Cavendish/crates/cav-core/src/cadence.rs:
+/home/user/Cavendish/crates/cav-core/src/constants.rs:
+/home/user/Cavendish/crates/cav-core/src/defaults.rs:
+/home/user/Cavendish/crates/cav-core/src/forward.rs:
+/home/user/Cavendish/crates/cav-core/src/maths.rs:
+/home/user/Cavendish/crates/cav-core/src/npy.rs:
+/home/user/Cavendish/crates/cav-core/src/polyhedral.rs:
+/home/user/Cavendish/crates/cav-core/src/polyhedral/linear.rs:
+/home/user/Cavendish/crates/cav-core/src/spectrum.rs:
+/home/user/Cavendish/crates/cav-core/src/time.rs:
+/home/user/Cavendish/crates/cav-core/src/trig.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/mod.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/cut/mod.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/cut/analytic.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/cut/convex.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/cut/mesh.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/cut/pieces.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/kernel.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/layers.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/mesh.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/morton.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/region.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/revolved.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/shape.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/summary.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/tree.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/turn.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/voxeliser.rs:
+/home/user/Cavendish/crates/cav-core/src/voxel/world.rs:

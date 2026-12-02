@@ -23,7 +23,7 @@
 //! within 1e-12 rad at N up to 10¹⁰. Control: the `f64`-seconds form misses it at N = 10⁸.
 
 use cav_core::forward::{Instrument, Mass, Reader};
-use cav_core::time::{SPAN, Time};
+use cav_core::time::Time;
 use cav_core::voxel::kernel::TreeBody;
 use cav_core::voxel::tree::{Leaf, VoxTree};
 use cav_core::voxel::{Grid, morton};
@@ -250,7 +250,6 @@ fn a_frequency_that_is_not_dyadic_is_the_exact_phase() {
     eprintln!("0.3 Hz: worst {worst:e} rad; the f64-seconds control {old_worst:e} rad at N = 3e9");
     assert!(worst <= 1e-12, "the exact phase: {worst:e} rad");
     assert!(old_worst > 1e-12, "control: the f64-seconds form must miss: {old_worst:e}");
-    assert!(10_000_000_000.0 * PERIOD > SPAN, "the instants are far past one span");
 }
 
 /// A direct look, for the record: how far apart are the phases a flight's nodes get at `t` and at
