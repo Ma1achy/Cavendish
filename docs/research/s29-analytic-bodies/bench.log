@@ -1,0 +1,235 @@
+
+== C1 Carlson's check values: relative to his 14 digits, and ulps against 50 digits
+fn | args | Carlson | f64 | rel vs Carlson | ulp vs 50 digits
+rf | (1.0, 2.0, 0.0) | 1.3110287771461 | 1.31102877714606 | 3.05e-14 | 5.68e-01
+rf | (0.5, 1.0, 0.0) | 1.8540746773014 | 1.854074677301372 | 1.50e-14 | 8.10e-01
+rf | (2.0, 3.0, 4.0) | 0.58408284167715 | 0.5840828416771517 | 2.98e-15 | 3.26e-01
+rc | (0.0, 0.25) | 3.1415926535898 | 3.141592653589793 | 2.19e-15 | 2.76e-01
+rc | (2.25, 2.0) | 0.69314718055995 | 0.6931471805599452 | 6.96e-15 | 1.21e+00
+rd | (0.0, 2.0, 1.0) | 1.7972103521034 | 1.7972103521033886 | 6.32e-15 | 1.49e+00
+rd | (2.0, 3.0, 4.0) | 0.16510527294261 | 0.16510527294261051 | 3.12e-15 | 6.74e-01
+
+== C1 against independent 50-digit routes
+check | ulp
+rf(1,2,0) vs pi/(2 M(1, sqrt 2)) | 5.68e-01
+rc(9/4,2) vs ln 2 | 1.21e+00
+rc(0,1/4) vs pi | 2.76e-01
+
+== Complete case R_F(0, y, 1): duplication steps vs AGM steps, and errors
+y | R_F dup steps | R_D dup steps | AGM steps | R_F dup err | R_F AGM err
+1.00e+00 | 5 | 6 | 0 | 1.02e-16 | 3.90e-17
+1.00e-02 | 6 | 7 | 4 | 1.07e-18 | 2.41e-16
+1.00e-04 | 7 | 7 | 5 | 2.83e-17 | 2.83e-17
+1.00e-08 | 8 | 8 | 6 | 2.87e-17 | 1.39e-16
+1.00e-12 | 8 | 9 | 6 | 1.05e-16 | 1.17e-17
+1.00e-16 | 9 | 9 | 7 | 7.23e-17 | 1.07e-16
+[c1_carlson done at 0 s]
+
+== C2 ring (a = 1, mass 1): U = 1/AGM(r1, r2) and g by R_D against 50 digits
+point | U err | ref conv | AGM50 vs quad50 | g (R_D) err | g (jets) err | Laplace |trT|/|T|
+generic | 4.57e-17 | 5.95e-49 | 7.92e-48 | 3.02e-16 | 6.72e-16 | 1.12e-15
+near axis | 9.46e-17 | 4.25e-49 | 8.07e-48 | 1.54e-16 | 6.20e-16 | 5.74e-14
+in plane inside | 1.30e-16 | 8.39e-49 | 8.01e-48 | 1.22e-16 | 3.85e-17 | 5.87e-16
+in plane outside | 1.30e-16 | 4.10e-49 | 8.01e-48 | 8.36e-17 | 8.36e-17 | 1.42e-16
+0.001 from ring | 4.08e-16 | 2.80e-49 | 5.24e-48 | 4.05e-17 | 4.32e-16 | 3.33e-16
+1e-06 from ring | 2.60e-16 | 5.16e-47 | 5.27e-45 | 4.74e-16 | 2.46e-16 | 6.49e-16
+1e-09 from ring | 6.98e-17 | 3.19e-43 | 6.30e-42 | 1.88e-16 | 3.97e-16 | 3.14e-16
+far R=10 | 1.66e-16 | 3.11e-49 | 8.92e-48 | 8.51e-17 | 5.19e-16 | 7.67e-17
+far R=1000 | 6.07e-17 | 8.90e-49 | 7.85e-48 | 2.11e-16 | 8.40e-17 | 1.44e-16
+far R=100000 | 8.14e-17 | 3.80e-49 | 8.23e-48 | 1.82e-16 | 3.44e-16 | 4.11e-16
+far R=1e+06 | 1.47e-17 | 3.20e-49 | 8.07e-48 | 4.25e-17 | 5.47e-16 | 5.35e-16
+[c2_ring done at 1 s]
+
+== C2 ellipsoid (3, 2, 1): Carlson closed form against Kellogg's integral at 50 digits
+point | U err | ref conv | g err | Laplace/Poisson
+interior | 1.73e-16 | 4.92e-47 | 2.45e-16 | 0.00e+00
+centre | 2.30e-16 | 2.23e-47 | 0.00e+00 | 0.00e+00
+surface -1e-9 | 1.86e-16 | 4.83e-46 | 2.70e-16 | 0.00e+00
+surface +1e-9 | 1.36e-16 | 4.83e-46 | 1.02e-16 | 0.00e+00
+on z axis outside | 7.40e-17 | 7.99e-50 | 1.21e-17 | 1.28e-16
+generic | 1.99e-17 | 0.00e+00 | 2.38e-16 | 3.27e-16
+far R=10 | 1.18e-16 | 3.19e-49 | 2.41e-16 | 4.13e-16
+far R=100 | 1.86e-16 | 1.59e-49 | 2.80e-16 | 3.51e-16
+far R=1000 | 1.78e-17 | 3.58e-49 | 4.51e-16 | 5.71e-16
+far R=10000 | 4.15e-17 | 2.39e-49 | 3.94e-16 | 1.12e-16
+far R=100000 | 9.25e-17 | 0.00e+00 | 1.69e-16 | 1.09e-16
+far R=1e+06 | 9.33e-17 | 2.39e-49 | 2.14e-16 | 1.06e-16
+
+== ellipsoid -> sphere (1, 1, 1): against the shell theorem
+point | U err
+inside r=0.5 | 0.00e+00
+outside r=2 | 0.00e+00
+outside r=1e6 | 0.00e+00
+[c2_ellipsoid done at 1 s]
+
+== C2/C5 rod (L = 1): 2L R_C form vs the naive ln (control), against 50 digits
+point | U err (R_C) | U err (naive) | Laplace
+broadside d=0.01 | 3.54e-16 | 5.40e-14 | 1.82e-16
+broadside d=1e-05 | 2.84e-16 | 3.60e-09 | 3.81e-16
+broadside d=1e-08 | 9.00e-17 | 2.84e-03 | 4.00e-16
+broadside d=1e-10 | 4.44e-16 | inf | 0.00e+00
+beyond end 1e-6 | 2.01e-16 | 1.60e-12 | 0.00e+00
+near end | 2.08e-16 | 9.84e-11 | 6.25e-16
+far R=10 | 3.47e-16 | 4.82e-16 | 1.42e-16
+far R=1000 | 1.86e-16 | 1.04e-13 | 1.44e-16
+far R=100000 | 1.09e-16 | 3.62e-12 | 5.48e-16
+far R=1e+06 | 8.27e-18 | 5.60e-11 | 1.34e-16
+far on axis R=1000 | 6.25e-17 | 7.62e-14 | 0.00e+00
+far on axis R=1e+06 | 4.88e-17 | 5.63e-12 | 0.00e+00
+[c2_rod done at 1 s]
+
+== C2 polygon sheet: Werner & Scheeres eq. (8) in f64 against itself at 50 digits (and a 2-D rule)
+poly | point | U err | U vs 2-D rule | Laplace
+square | above | 3.31e-16 | 3.31e-16 | 2.39e-16
+square | beside | 4.67e-16 | 4.67e-16 | 6.80e-16
+square | near plane | 2.93e-18 | nan | 0.00e+00
+square | far R=10 | 2.55e-15 | nan | 6.02e-15
+square | far R=100 | 1.14e-14 | nan | 1.18e-14
+square | far R=1000 | 2.65e-14 | nan | 9.19e-14
+square | far R=10000 | 1.61e-12 | nan | 3.59e-12
+square | far R=100000 | 3.53e-12 | nan | 3.93e-11
+square | far R=1e+06 | 1.65e-10 | nan | 4.38e-10
+pentagon | above | 7.48e-17 | 2.53e-16 | 2.85e-16
+pentagon | beside | 1.36e-16 | 1.36e-16 | 4.48e-16
+pentagon | near plane | 2.15e-16 | nan | 0.00e+00
+pentagon | far R=10 | 5.36e-16 | nan | 9.10e-16
+pentagon | far R=100 | 3.09e-15 | nan | 9.86e-14
+pentagon | far R=1000 | 1.85e-12 | nan | 6.28e-12
+pentagon | far R=10000 | 3.54e-10 | nan | 1.13e-09
+pentagon | far R=100000 | 3.18e-08 | nan | 1.09e-07
+pentagon | far R=1e+06 | 3.52e-06 | nan | 1.00e-05
+
+== polygon sheet: the jump of g across the sheet
+what | f64 |  | exact
+g_z(+0) - g_z(-0) | -1.26e+01 | expected -4 pi | -1.26e+01
+
+== polygon sheet g against 50-digit central differences (step 1e-5: agreement to ~1e-10 expected)
+g err
+1.14e-10
+[c2_polygon done at 1 s]
+
+== C3 disc sheet by rings (order 12; order 6 is the control)
+point | U err n=12 | U err n=6
+axis z=1 | 3.24e-16 | 3.59e-16
+axis z=0.001 | 7.68e-16 | 3.90e-12
+axis z=1e-06 | 5.14e-16 | 4.19e-15
+axis z=1000 | 3.00e-16 | 3.00e-16
+rim, z=1e-6 | 3.33e-16 | 1.05e-11
+outside, in plane | 9.89e-16 | 5.92e-16
+generic | 2.67e-16 | 1.34e-13
+[c3_disc done at 1 s]
+
+== cylinder against Na et al. (2015) Table 1 (GM = R = L = 1, z = 1; 6 digits published)
+x | Na | ours | |diff|
+0 | 6.20e-01 | 6.20e-01 | 7.19e-07
+1 | 5.39e-01 | 5.39e-01 | 5.72e-07
+2 | 4.00e-01 | 4.00e-01 | 4.49e-07
+3 | 2.99e-01 | 2.99e-01 | 3.16e-07
+4 | 2.35e-01 | 2.35e-01 | 4.53e-08
+5 | 1.92e-01 | 1.92e-01 | 3.13e-07
+6 | 1.62e-01 | 1.62e-01 | 2.46e-07
+7 | 1.40e-01 | 1.40e-01 | 4.19e-07
+8 | 1.23e-01 | 1.23e-01 | 9.57e-08
+9 | 1.10e-01 | 1.10e-01 | 1.92e-07
+10 | 9.90e-02 | 9.90e-02 | 5.32e-08
+
+== cone (a = 1, h = 2) moments from the profile against the closed forms of section 3.6
+moment | profile | closed | rel
+volume | 2.09e+00 | 2.09e+00 | 4.24e-16
+centroid_z | 5.00e-01 | 5.00e-01 | 2.22e-16
+S_xx | 3.14e-01 | 3.14e-01 | 0.00e+00
+S_zz | 3.14e-01 | 3.14e-01 | 7.07e-16
+T_zzz | 1.05e-01 | 1.05e-01 | 3.98e-16
+T_xxz | -5.24e-02 | -5.24e-02 | 9.28e-16
+
+== volumes by pi oint s^2 dz
+body | f64 | exact | rel
+cylinder | 3.14e+00 | 3.14e+00 | 0.00e+00
+cone | 2.09e+00 | 2.09e+00 | 4.24e-16
+torus | 3.16e+00 | 3.16e+00 | 2.81e-16
+spheroid | 1.68e+01 | 1.68e+01 | 4.24e-16
+
+== the 50-digit torus references' own convergence
+reference | rel change
+torus area sum n=60 vs 80 at (2.0, 0.3) | 3.02e-30
+torus area sum n=60 vs 80 at (0.3, 0.2) | 2.41e-14
+torus area sum n=60 vs 80 at (1.0, 0.6) | 6.38e-12
+
+== C3 revolved solids: U by the divergence theorem, 1-D in the profile, orders 3/6/12/16
+body | point | n=3 | n=6 | n=12 | n=16
+cylinder | axis z=1 | 8.16e-09 | 4.93e-16 | 6.07e-16 | 9.89e-16
+cylinder | axis z=1e-6 (above top) | 4.28e-09 | 1.51e-15 | 4.52e-16 | 6.39e-16
+cylinder | axis inside z=-0.5 | 1.68e-07 | 1.26e-13 | 6.45e-16 | 1.08e-16
+cylinder | axis z=1e3 | 3.90e-15 | 4.47e-14 | 2.41e-13 | 2.97e-13
+cylinder | off axis (1.5, 0.5) | 5.65e-09 | 6.44e-16 | 1.41e-15 | 1.35e-16
+cylinder | off axis (0.5, 0.6) | 6.84e-09 | 1.17e-14 | 1.71e-16 | 9.46e-16
+cone | axis z=2.5 | 1.88e-06 | 5.08e-11 | 4.42e-16 | 8.05e-16
+cone | axis apex+1e-6 | 1.06e-09 | 7.93e-16 | 1.05e-16 | 5.54e-16
+cone | axis inside z=1 | 1.32e-05 | 7.01e-10 | 6.68e-16 | 1.45e-16
+cone | off axis (1.2, 1.0) | 8.49e-09 | 1.87e-13 | 3.56e-16 | 3.49e-16
+torus | centre | 4.74e-06 | 2.77e-11 | 4.17e-16 | 2.73e-16
+torus | axis z=0.5 | 6.83e-07 | 1.21e-11 | 2.72e-17 | 1.33e-16
+torus | off axis (2, 0.3) | 4.95e-08 | 2.95e-13 | 2.63e-16 | 1.06e-15
+torus | hole (0.3, 0.2) | 2.86e-07 | 1.24e-13 | 3.41e-16 | 2.33e-16
+torus | above tube (1, 0.6) | 2.74e-06 | 3.62e-10 | 9.56e-17 | 2.52e-16
+
+== spheroid (2, 2, 1): revolve (order 12) against the Carlson ellipsoid
+point | U diff | g diff
+generic | 0.00e+00 | 8.59e-16
+inside | 5.30e-16 | 2.99e-16
+surface +1e-6 | 6.50e-16 | 8.38e-16
+surface +1e-9 | 1.62e-16 | 1.01e-15
+surface -1e-9 | 9.75e-16 | 1.34e-15
+far R=1e3 | 1.08e-13 | 3.45e-13
+
+== C4 revolved: Laplace/Poisson of T by jets, and jets' g against the direct g integral
+body | point | |tr T + 4pi[in]|/|T| | g jets vs direct
+cylinder | (1.5, 0.3, 0.5) | 4.65e-16 | 8.98e-16
+cylinder | (0.3, 0.2, -0.5) | 2.70e-16 | 4.91e-16
+torus | (2.0, 0.5, 0.3) | 6.43e-16 | 1.03e-15
+torus | (1.0, 0.1, 0.1) | 0.00e+00 | 3.91e-15
+cone | (1.2, 0.4, 1.0) | 1.38e-15 | 4.83e-16
+[c3_revolved done at 7 s]
+
+== C6 rounding against distance R (body sizes ~1-3 m; arm gap G = 1 m)
+R | torus U | torus dU | ellipsoid U | ellipsoid dU | sheet U | sheet dU
+3.00e+00 | 3.79e-16 | 1.09e-15 | 5.68e-16 | 2.80e-15 | 4.66e-16 | 1.42e-15
+1.00e+01 | 1.86e-15 | 1.43e-14 | 1.18e-16 | 1.67e-15 | 2.55e-15 | 1.10e-13
+1.00e+02 | 2.04e-15 | 1.70e-12 | 1.86e-16 | 1.29e-14 | 1.14e-14 | 2.76e-12
+1.00e+03 | 4.87e-14 | 2.43e-10 | 1.78e-17 | 9.72e-14 | 2.65e-14 | 1.63e-10
+1.00e+04 | 8.27e-13 | 7.87e-09 | 4.15e-17 | 4.88e-13 | 1.61e-12 | 2.84e-08
+1.00e+05 | 2.44e-11 | 6.75e-07 | 9.25e-17 | 2.44e-11 | 3.53e-12 | 8.35e-07
+[c6_rounding done at 8 s]
+
+== controls: each should fail
+control | error
+ring AGM two steps short, 0.001 from ring | 1.92e-15
+ring AGM two steps short, 1e-06 from ring | 9.39e-09
+ring AGM two steps short, 1e-09 from ring | 3.73e-12
+ellipsoid R_F, R_D at r = 1e-6, (4.0, 1.0, 1.0) | 4.26e-09
+ellipsoid R_F, R_D at r = 1e-6, (0.5, 0.3, 0.2) | 1.93e-09
+ellipsoid T without the lambda term: |tr T|/|T| | 2.59e+00
+sheet without h w: jump + 4 pi | 1.26e+01
+[controls done at 8 s]
+
+== revolved read: panels and ring kernels per point (order 12)
+point | panels | kernels
+torus far R=10 | 9 | 108
+torus 0.1 off | 14 | 168
+torus 1e-3 off | 26 | 312
+torus 1e-6 off | 46 | 552
+torus 1e-9 off | 66 | 792
+[nodes done at 8 s]
+
+== cost per call in CPython (us) and as multiples of a point mass
+kernel | us | x point mass
+point mass 1/r | 1.37e-01 | 1.00e+00
+ring U (AGM) | 1.89e+00 | 1.39e+01
+ring g (2 R_D) | 1.50e+01 | 1.10e+02
+rod U, g, T | 1.38e+01 | 1.01e+02
+ellipsoid U, g, T | 4.55e+01 | 3.33e+02
+square sheet U, g, T | 9.62e+01 | 7.04e+02
+torus U, far (R=10) | 3.02e+03 | 2.21e+04
+torus U, near (1e-3) | 9.93e+03 | 7.27e+04
+torus U, g, T by jets (R=10) | 1.30e+05 | 9.50e+05
+[timing done at 9 s]

@@ -18,9 +18,10 @@
 //! (`voxel::cut`), and the `Pieces` read with its ledger (`voxel::kernel`); the world volume's
 //! chunks, bricks and region-file bytes (`voxel::world`, `voxel::region`) and a node's summary of
 //! its matter (`voxel::summary`); the gravity of a uniform or linearly graded polyhedron in closed
-//! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); a
-//! material's density field, its noise and hashes, and the exact moments of each leaf under it
-//! (`density`), read by `voxel::graded`.
+//! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); the
+//! sine and cosine of turns, the same bits on every platform (`trig`, S29); a material's density
+//! field, its noise and hashes, and the exact moments of each leaf under it (`density`), read by
+//! `voxel::graded`.
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -40,6 +41,7 @@ pub mod maths;
 pub mod npy;
 pub mod polyhedral;
 pub mod spectrum;
+pub mod trig;
 pub mod voxel;
 
 pub use maths::{Mat4, Vec3};

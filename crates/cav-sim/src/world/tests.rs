@@ -68,7 +68,7 @@ pub(crate) fn leaf_exact(reader: &Reader, base: Vec3, leaves: &[Cube]) -> Readin
             .map(|share| {
                 scope.spawn(move || {
                     let far = Far { nodes: Vec::new(), rule: Rule::Octupole }.into();
-                    reader.read(base, &WorldSource { cubes: share.to_vec(), far }, 0.0)
+                    reader.read(base, &WorldSource { cubes: share.to_vec(), far, orders: Vec::new() }, 0.0)
                 })
             })
             .collect();
@@ -103,7 +103,8 @@ pub(crate) fn walked(
         let t = &trees[trees.binary_search_by_key(key, |t| t.key).unwrap()];
         cubes.extend_from_slice(&t.cubes[run.start as usize..run.end as usize]);
     }
-    let source = WorldSource { cubes, far: walk::far_field(tree, &trees, &cut, rule).into() };
+    let source =
+        WorldSource { cubes, far: walk::far_field(tree, &trees, &cut, rule).into(), orders: Vec::new() };
     let reading = reader.read(base, &source, 0.0);
     let ledger = reader.read(base, &LedgerSource { nodes: &source.far.near.nodes, rule }, 0.0);
     (reading, [ledger.lower.abs(), ledger.upper.abs()], cut)
@@ -383,6 +384,7 @@ fn moments_against_bound() -> &'static (f64, f64) {
         let leaves = WorldSource {
             cubes: chunk.cubes(&w.grid, &w.densities),
             far: Far { nodes: Vec::new(), rule: Rule::Octupole }.into(),
+            orders: Vec::new(),
         };
         let readers = read::Readers::new(&spec);
         let reader = readers.of(0);
@@ -711,8 +713,11 @@ fn r7_looseness_by_q() {
     exact.absolute = cav_core::voxel::summary::cubes_absolute(centre, cubes.iter().copied());
     let readers = read::Readers::new(&spec);
     let reader = readers.of(0);
-    let leaves =
-        WorldSource { cubes: cubes.clone(), far: Far { nodes: Vec::new(), rule: Rule::Octupole }.into() };
+    let leaves = WorldSource {
+        cubes: cubes.clone(),
+        far: Far { nodes: Vec::new(), rule: Rule::Octupole }.into(),
+        orders: Vec::new(),
+    };
     println!("centre {centre:?}, centre of mass {com:?}");
     // The signed error of each interferometer about the centre, finely in q around 0.05.
     for k in 0..=24 {
@@ -720,7 +725,11 @@ fn r7_looseness_by_q() {
         let s = about(centre);
         let base = Vec3::new(centre.x + s.reach / q, centre.y, 0.0);
         let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-        let far = WorldSource { cubes: Vec::new(), far: Far { nodes: vec![s], rule: Rule::Octupole }.into() };
+        let far = WorldSource {
+            cubes: Vec::new(),
+            far: Far { nodes: vec![s], rule: Rule::Octupole }.into(),
+            orders: Vec::new(),
+        };
         let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
         let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Octupole }, 0.0);
         println!(
@@ -739,8 +748,11 @@ fn r7_looseness_by_q() {
             let distance = about(centre).reach / q;
             let base = Vec3::new(centre.x + distance, centre.y, 0.0);
             let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-            let far =
-                WorldSource { cubes: Vec::new(), far: Far { nodes: vec![s], rule: Rule::Octupole }.into() };
+            let far = WorldSource {
+                cubes: Vec::new(),
+                far: Far { nodes: vec![s], rule: Rule::Octupole }.into(),
+                orders: Vec::new(),
+            };
             let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
             let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Octupole }, 0.0);
             let (el, eu) = ((truth.lower - got.lower).abs(), (truth.upper - got.upper).abs());
@@ -754,4 +766,71 @@ fn r7_looseness_by_q() {
             );
         }
     }
+}
+
+/// E3b (TASK-S25-07): the leaves of the terrain world read at their budgeted series orders
+/// ([`budgeted_orders`]) against the same leaves each the kernel's own way, at three tower bases
+/// and three budgets: the worst error over the bound the orders report, each interferometer.
+/// Returns `(worst error / bound, worst bound / budget, the share of leaves on a budgeted order)`;
+/// with `below` each budgeted order is taken one order lower than its bound asked (the control).
+fn series_within_its_ledger(below: bool) -> (f64, f64, f64) {
+    let world_spec = walk::tests::terrain_world();
+    let spec = scene(world_spec.clone());
+    let world = World::new(&world_spec);
+    let tree = Octree::build(&world, &|| false).unwrap().unwrap();
+    let keys: Vec<ChunkKey> = tree.level(0).filter_map(|id| tree.chunk(id)).collect();
+    let made = open(&world, &keys, &|| false).unwrap().unwrap();
+    let cubes: Vec<Cube> = made.iter().flat_map(|t| t.cubes.iter().copied()).collect();
+    let readers = read::Readers::new(&spec);
+    let reader = readers.of(0);
+    let (mut worst, mut used, mut budgeted, mut all) = (0f64, 0f64, 0usize, 0usize);
+    for base in [Vec3::new(0.0, 0.0, 12.0), Vec3::new(30.0, -20.0, 2.0), Vec3::new(-60.0, 40.0, 1.0)] {
+        for budget in [1e-2, 1e-4, 1e-6] {
+            let aim = aim(&spec, 0, base, budget, Rule::Octupole);
+            let (mut orders, bound) = budgeted_orders(&cubes, &aim, budget);
+            assert!(bound <= budget * (1.0 + 1e-12), "the orders' bound {bound} within {budget}");
+            if below {
+                for o in &mut orders {
+                    if *o != EXACT_ORDER {
+                        *o = o.saturating_sub(2).max(if *o > 4 { 4 } else { 0 });
+                    }
+                }
+            }
+            budgeted += orders.iter().filter(|o| **o != EXACT_ORDER).count();
+            all += cubes.len();
+            let far = || Far { nodes: Vec::new(), rule: Rule::Octupole }.into();
+            let exact =
+                reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders: Vec::new() }, 0.0);
+            let got = reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders }, 0.0);
+            for (e, g) in [(exact.lower, got.lower), (exact.upper, got.upper)] {
+                worst = worst.max((g - e).abs() / (bound + 1e-13 * e.abs()));
+            }
+            used = used.max(bound / budget);
+        }
+    }
+    (worst, used, budgeted as f64 / all as f64)
+}
+
+cav_validate::case! {
+    test: validation_the_series_order_is_within_its_ledger,
+    name: "world.series_order_within_its_ledger",
+    subsystem: "world",
+    slice: "S25",
+    reference: Exact,
+    against: "the terrain world's leaves at their budgeted series orders against the same leaves each by the kernel's own order (to the rounding of one f64), at three tower bases and budgets of 1e-2, 1e-4 and 1e-6 rad: the worst error over the bound the orders report, each interferometer (control: each order one lower)",
+    unit: Relative,
+    tolerance: 1.0,
+    measure: cav_validate::Measured::Error(series_within_its_ledger(false).0),
+}
+
+#[test]
+fn the_series_order_from_the_budget_needs_its_order() {
+    let (worst, used, share) = series_within_its_ledger(false);
+    println!(
+        "budgeted: worst error {worst:.3e} of the bound, the bound {used:.3e} of the budget, {share:.3} of the leaves budgeted"
+    );
+    assert!(worst <= 1.0 && share > 0.5, "{worst} {share}");
+    let (control, _, _) = series_within_its_ledger(true);
+    println!("control (each order one lower): {control:.3e} of the bound");
+    assert!(control > 1.0, "the control (one order lower) breaks the bound: {control}");
 }

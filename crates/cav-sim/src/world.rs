@@ -574,6 +574,68 @@ pub struct WorldSource {
     /// The accepted nodes: near ones directly, the rest through the tower's local expansion
     /// ([`local::Local`]).
     pub far: local::Local,
+    /// Each leaf's series order from the read's budget ([`budgeted_orders`], TASK-S25-07), in the
+    /// order of `cubes`, [`EXACT_ORDER`] for a leaf the kernel takes its own way; empty for every
+    /// leaf the kernel's own way (to the rounding of one `f64`).
+    pub orders: Vec<u8>,
+}
+
+/// The order a leaf is read at when the kernel chooses its own ([`cube_difference`]: the series
+/// to rounding, the halves, or the prism).
+pub const EXACT_ORDER: u8 = u8::MAX;
+
+/// The share of what the walk's ledger and the local expansion's audit leave of the read's
+/// tolerance that the leaves' series may spend (TASK-S25-07): their truncation bound, added to
+/// both interferometers' ledgers, is at most this of it (so the two together at most twice).
+pub const SERIES_SHARE: f64 = 0.25;
+
+/// Each leaf's series order from the read's budget (TASK-S25-07, `docs/slices/S25.md` §7.19) and
+/// the bound on what the orders leave out, radians, for each interferometer.
+///
+/// A leaf at least `R` metres from the atoms' path (the vertical segment from `aim.base` up
+/// `aim.height`, which holds every arm point) whose series converges there takes the lowest order
+/// whose bound ([`cav_core::voxel::kernel::series_bound`]) is at most `ε` of its monopole, so that
+/// at every arm point the series leaves out at most `ε|M|/R` and between the two arm points
+/// `2ε|M|/R`; through the flight that is at most `aim.per × 2ε Σ|M|/R` radians on each
+/// interferometer (the quadrature's weights are positive). `ε` is chosen so that this is
+/// `budget`, and never below the kernel's own [`cav_core::voxel::kernel::SERIES_EPSILON`]; the
+/// bound returned is the orders' own (each leaf's bound at its order, not `ε`), at most `budget`.
+/// A leaf whose series does not converge at `ε` (one within reach of the path) keeps
+/// [`EXACT_ORDER`]: the kernel's own way, its error the kernel's rounding as before.
+#[must_use]
+pub fn budgeted_orders(cubes: &[Cube], aim: &walk::Aim, budget: f64) -> (Vec<u8>, f64) {
+    use cav_core::voxel::kernel::{SERIES_EPSILON, order_within, series_bound};
+    let reach = |side: f64| side * 3f64.sqrt() / 2.0;
+    let near: Vec<f64> = cubes.iter().map(|&(c, _, _)| to_segment(c, aim.base, aim.height)).collect();
+    let weight: f64 = cubes
+        .iter()
+        .zip(&near)
+        .filter(|((_, _, side), r)| **r > reach(*side))
+        .map(|((_, mass, _), r)| 2.0 * mass.abs() / r)
+        .sum();
+    let positive = |v: f64| v > 0.0 && v.is_finite();
+    if !positive(budget) || !positive(weight) || !positive(aim.per) {
+        return (Vec::new(), 0.0);
+    }
+    let epsilon = (budget / (aim.per * weight)).max(SERIES_EPSILON);
+    let mut bound = 0.0;
+    let orders = cubes
+        .iter()
+        .zip(&near)
+        .map(|(&(_, mass, side), &r)| {
+            if r <= reach(side) {
+                return EXACT_ORDER;
+            }
+            match order_within(side, r, epsilon) {
+                Some(order) => {
+                    bound += 2.0 * mass.abs() * series_bound(order, side, r) / r;
+                    order as u8
+                }
+                None => EXACT_ORDER,
+            }
+        })
+        .collect();
+    (orders, aim.per * bound)
 }
 
 /// Leaves a [`WorldSource`] sums on one thread: past this, its leaves are summed in blocks of
@@ -581,13 +643,25 @@ pub struct WorldSource {
 /// do not depend on the number of threads.
 pub const LEAF_BLOCK: usize = 1 << 12;
 
-/// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order.
-fn leaves_at(cubes: &[Cube], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
+/// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
+/// order of `orders` (the same length, or empty: every one the kernel's own way).
+fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
     let mut sum = 0.0;
-    for &(centre, mass, side) in cubes {
+    for (i, &(centre, mass, side)) in cubes.iter().enumerate() {
         let at = centre - tower;
         let (below, above) = (height + lower - at.z, height + upper - at.z);
-        sum += cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper);
+        sum += match orders.get(i) {
+            Some(&order) if order != EXACT_ORDER => cav_core::voxel::kernel::series_difference(
+                mass,
+                side,
+                [-at.x, -at.y],
+                below,
+                above,
+                lower - upper,
+                usize::from(order),
+            ),
+            _ => cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper),
+        };
     }
     sum
 }
@@ -596,7 +670,7 @@ impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
         heights.map(|height| {
             let leaves = if self.cubes.len() <= LEAF_BLOCK {
-                leaves_at(&self.cubes, tower, height, lower, upper)
+                leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
             } else {
                 let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
                 let next = AtomicUsize::new(0);
@@ -605,8 +679,10 @@ impl Source for WorldSource {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
                         let Some(block) = blocks.get(at) else { break };
+                        let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
+                        let orders = &orders[..orders.len().min(block.len())];
                         *sums[at].lock().unwrap_or_else(PoisonError::into_inner) =
-                            leaves_at(block, tower, height, lower, upper);
+                            leaves_at(block, orders, tower, height, lower, upper);
                     }
                 };
                 let workers = crate::read::threads().clamp(1, blocks.len());
@@ -724,6 +800,9 @@ pub struct TowerRead {
     /// What the local expansion of its far field found: its degree, its nodes, its audit
     /// (radians, added to the read's estimate beside the ledger).
     pub local: local::LocalAudit,
+    /// The bound on what the leaves' budgeted series orders leave out, radians, on each
+    /// interferometer ([`budgeted_orders`], TASK-S25-07): already in `ledger`, both entries.
+    pub series: f64,
     /// How many chunks' changes have been patched into this read since it was made by a walk
     /// (TASK-S25-25, [`patch_tower`]); 0 for a read made afresh. A patched read's `cut`,
     /// `ledger` and `local` are those of the read it was patched from.
@@ -796,7 +875,25 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         most: local::MAX_LOCAL_DEGREE,
         forced: None,
     };
-    let source = WorldSource { cubes, far: local::Local::gather(nodes, rule, &along) };
+    let mut source =
+        WorldSource { cubes, far: local::Local::gather(nodes, rule, &along), orders: Vec::new() };
+    // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
+    // (each reading is of positive bounds through positive weights, so the two add).
+    let mut ledger = [0.0; 2];
+    for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
+        if !nodes.is_empty() {
+            let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
+            ledger[0] += b.lower.abs();
+            ledger[1] += b.upper.abs();
+        }
+    }
+    // The leaves' series orders from what the walk and the local expansion leave of the
+    // tolerance (TASK-S25-07); their bound goes in both interferometers' ledgers.
+    let left = tolerance - ledger[0] - ledger[1] - source.far.found.audit;
+    let (orders, series) = budgeted_orders(&source.cubes, aim, SERIES_SHARE * left.max(0.0));
+    source.orders = orders;
+    ledger[0] += series;
+    ledger[1] += series;
     // Each flight node evaluates every cube, and the far field (an accepted node read directly
     // counted as four cubes, the series by its terms), at two points for each of two
     // interferometers.
@@ -816,16 +913,6 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     // tolerance: a scene that asks for its world within 1e-3 rad does not pay for 1e-10.
     let audited =
         reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes);
-    // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
-    // (each reading is of positive bounds through positive weights, so the two add).
-    let mut ledger = [0.0; 2];
-    for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
-        if !nodes.is_empty() {
-            let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
-            ledger[0] += b.lower.abs();
-            ledger[1] += b.upper.abs();
-        }
-    }
     let gradiometer = audited.reading.lower - audited.reading.upper;
     Ok(TowerRead {
         audited,
@@ -836,6 +923,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         ledger,
         cut,
         local: source.far.found,
+        series,
         patched: 0,
     })
 }
@@ -948,7 +1036,8 @@ pub fn patch_tower(
             cubes.extend_from_slice(leaves);
         }
     }
-    let source = WorldSource { cubes, far: local::Local::gather(nodes, aim.rule, &along) };
+    let source =
+        WorldSource { cubes, far: local::Local::gather(nodes, aim.rule, &along), orders: Vec::new() };
     let per_node = 4 * (source.cubes.len() as u64 + source.far.work());
     let first = reader.instrument().node_count(&[]);
     if per_node > 0 && first * per_node > share {

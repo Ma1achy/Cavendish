@@ -28,7 +28,8 @@ unclear, do the sensible thing and record one line on what you chose and why.
 - `cargo xtask quick` before every commit (under 30 s warm); `cargo xtask gpu` and `cargo xtask oracle`
   before a slice is done; `cargo xtask demo <slice>` for screenshots.
 - `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings` clean.
-- Python follows `.claude/skills/python-style` (Four's style), pyright strict.
+- Python follows `.claude/skills/python-style` (Four's style), pyright strict; `cargo xtask quick` runs
+  `scripts/style_check.py` (its `--fix` mends the spacing) and pyright. Research records and `brand/` are left as written.
 
 ## Quality bar
 - A test that guards a property has a control arm that fails when the property is broken.

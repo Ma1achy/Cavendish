@@ -47,7 +47,9 @@ def worst(first: Array, second: Array) -> Array:
     for n, (left, right) in enumerate(zip(a, b)):
         out = np.minimum(out, ps.ciede2000(ps.lab_of(left), ps.lab_of(right)))
         if n < 4:
-            ok  = np.linalg.norm(ps.oklab_of(left)[:, None, :] - ps.oklab_of(right)[None, :, :], axis = 2)
+            ok  = np.linalg.norm(
+                ps.oklab_of(left)[:, None, :] - ps.oklab_of(right)[None, :, :], axis = 2
+            )
             out = np.minimum(out, ok - 3.0 if n == 0 else ok + 4.0)
     return out
 
@@ -74,7 +76,10 @@ def main() -> int:
     high     = grid[(light >= 49.5) & (light <= 52.5)]
     low      = low[worst(low, KEPT).min(axis = 1) >= 13.0]
     high     = high[worst(high, KEPT).min(axis = 1) >= 13.0]
-    pairs    = np.minimum(np.minimum(worst(low, KEPT).min(axis = 1)[:, None], worst(high, KEPT).min(axis = 1)[None, :]), worst(low, high))
+    pairs    = np.minimum(
+        np.minimum(worst(low, KEPT).min(axis = 1)[:, None], worst(high, KEPT).min(axis = 1)[None, :]),
+        worst(low, high),
+    )
     fifth    = ps.candidates(8)
     fifth    = fifth[away(fifth, kept)]
     to_kept  = worst(fifth, KEPT).min(axis = 1)
@@ -84,7 +89,13 @@ def main() -> int:
         if not away(low[i:i + 1], hue(high[j:j + 1]))[0]:
             continue
         ok    = away(fifth, np.concatenate([kept, hue(np.array([low[i], high[j]]))]))
-        score = np.where(ok, np.minimum(np.minimum(to_kept, worst(fifth, low[i:i + 1])[:, 0]), worst(fifth, high[j:j + 1])[:, 0]), -1.0)
+        score = np.where(
+            ok,
+            np.minimum(
+                np.minimum(to_kept, worst(fifth, low[i:i + 1])[:, 0]), worst(fifth, high[j:j + 1])[:, 0]
+            ),
+            -1.0,
+        )
         m     = int(np.argmax(score))
         total = min(float(pairs[i, j]), float(score[m]))
         if total > best[0]:
@@ -94,7 +105,10 @@ def main() -> int:
         return 1
     low_c, high_c, fifth_c = best[1]
     order = [KEPT[0], low_c, high_c, KEPT[1], fifth_c]
-    print(f"worst {best[0]:.2f}:", ", ".join("#%02x%02x%02x" % tuple(int(v) for v in colour) for colour in order))
+    print(
+        f"worst {best[0]:.2f}:",
+        ", ".join("#%02x%02x%02x" % tuple(int(v) for v in colour) for colour in order),
+    )
     return 0
 
 
