@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use cav_core::Vec3;
+use cav_core::time::Time;
 use cav_core::voxel::kernel::cube_potential;
 use cav_core::voxel::{Leaf, VoxTree, morton};
 
@@ -108,6 +109,21 @@ fn cube_field(mass: f64, side: f64, d: Vec3) -> Vec3 {
     Vec3::from_array(out)
 }
 
+/// The dipole's field at `d` metres from the centre of a leaf of side `side` whose mass sits
+/// `first / mass` off its centre (`first` the first moment about the centre, kg m), m/s²: the
+/// zero-mean linear part of a graded leaf's density, which a uniform cube of the leaf's mass leaves
+/// out. Only beyond three sides (the field is then a display value); nearer, the leaf is read as
+/// its mean density's cube and this part is not in the probe's `g` (the leaf phases are another
+/// thing: they take the graded cube whole, `TreeBody::single`). `g = G (p/r³ − 3 (p·d) d/r⁵)`.
+fn dipole_field(first: Vec3, side: f64, d: Vec3) -> Vec3 {
+    let r2 = d.dot(d);
+    if r2 <= 9.0 * side * side {
+        return Vec3::ZERO;
+    }
+    let r = r2.sqrt();
+    (first * (1.0 / (r2 * r)) - d * (3.0 * first.dot(d) / (r2 * r2 * r))) * G
+}
+
 /// The finest cell of `leaf` that holds `p` (metres, the body's frame, inside or on the leaf's
 /// box): a leaf of level 0 with the leaf's count and material.
 fn finest_cell(tree: &VoxTree, leaf: &Leaf, p: Vec3) -> Leaf {
@@ -133,8 +149,12 @@ fn floor_field(scene: &SceneSpec, z: f64) -> Option<f64> {
     let FloorKind::Slab { thickness } = floor.kind else { return None };
     let (top, bottom) = (floor.height, floor.height - thickness);
     let z = z.clamp(bottom, top);
-    // The matter below the point pulls it down, the matter above pulls it up.
-    Some(-2.0 * std::f64::consts::PI * G * floor.density * ((z - bottom) - (top - z)))
+    // The matter below the point pulls it down, the matter above pulls it up: each its column
+    // mass, the density `density + gradient·d` at depth `d` (TASK-S6-07).
+    let g = floor.gradient.unwrap_or(0.0);
+    let column = |from: f64, to: f64| floor.density * (to - from) + 0.5 * g * (to * to - from * from);
+    let (above, below) = (column(0.0, top - z), column(top - z, thickness));
+    Some(-2.0 * std::f64::consts::PI * G * (below - above))
 }
 
 /// The probe's reading at `point` (metres, the world's frame) of `scene` at `time`, with
@@ -143,7 +163,13 @@ fn floor_field(scene: &SceneSpec, z: f64) -> Option<f64> {
 /// body whose leaf's box holds the point, or is within a millionth of its side of it (a point
 /// picked on a face).
 #[must_use]
-pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point: [f64; 3]) -> Probe {
+pub fn probe(
+    scene: &SceneSpec,
+    trees: &[Option<Arc<VoxTree>>],
+    time: impl Into<Time>,
+    point: [f64; 3],
+) -> Probe {
+    let time = time.into();
     let p = Vec3::from_array(point);
     let poses = crate::Poses::new(scene);
     let mut g = Vec3::ZERO;
@@ -204,6 +230,10 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
             let side = tree.side(leaf.level);
             if !exact {
                 g = g + cube_field(tree.leaf_mass(leaf), side, p - centre);
+                if let Some(m) = tree.graded_of(leaf) {
+                    let first = (m.centre - tree.block_centre(leaf.key, leaf.level)) * m.mass;
+                    g = g + dipole_field(first, side, p - centre);
+                }
             }
             let off = p - centre;
             let reach = 0.5 * side * (1.0 + 1e-6);
@@ -433,14 +463,19 @@ mod tests {
         empty.bodies.clear();
         assert_ne!(probe(&empty, &[], 0.0, point).g, with.g, "the control: the ball is counted");
         // A slab floor, 0.5 m thick, under the point.
-        scene.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::Slab { thickness: 0.5 }, density: 2400.0 });
+        scene.floor = Some(FloorSpec {
+            height: 0.0,
+            kind: FloorKind::Slab { thickness: 0.5 },
+            density: 2400.0,
+            gradient: None,
+        });
         let floored = probe(&scene, &trees, 0.0, point);
         let slab = -2.0 * std::f64::consts::PI * G * 2400.0 * 0.5;
         assert!((floored.floor.unwrap()[2] - slab).abs() < 1e-15, "{:?}", floored.floor);
         assert!((floored.g[2] - with.g[2] - slab).abs() < 1e-15);
         assert_eq!(floored.counted(), "the bodies and the floor");
-        scene.floor = Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0 });
+        scene.floor =
+            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
         let half = probe(&scene, &trees, 0.0, point);
         assert!(half.floor.is_none() && half.not_counted.iter().any(|w| w.starts_with("the floor")));
         assert!(half.words(&scene).contains("not counted: the floor"));

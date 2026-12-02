@@ -32,7 +32,8 @@ fn slab_scene(towers: usize, shots: usize, density: f64) -> SceneSpec {
     scene.array.instrument.half_sequence = 0.2;
     scene.array.instrument.cycle = 0.5;
     scene.duration = 0.5 * shots as f64;
-    scene.floor = Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 1.0 }, density });
+    scene.floor =
+        Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 1.0 }, density, gradient: None });
     assert_eq!(scene.validate(), Ok(()));
     scene
 }
@@ -273,7 +274,7 @@ fn the_journal_is_bounded_and_says_when_it_is_no_longer_whole() {
     assert!(roomy.held().2 && roomy.journal().len() == 3);
     let mut short = Engine::new();
     short.apply(Command::load(dev::point())).unwrap();
-    short.apply(Command::Seek(2.0)).unwrap();
+    short.apply(Command::Seek(cav_core::time::Time::from_seconds(2.0))).unwrap();
     assert!(short.held().2);
     let Ok(cav_engine::Reply::Journal(journal)) = short.query(&Query::Journal) else { panic!("a journal") };
     assert_eq!(Engine::replay(&journal).unwrap().digest(), short.digest());

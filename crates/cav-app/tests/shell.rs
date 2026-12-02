@@ -319,16 +319,16 @@ fn keys_issue_engine_commands() {
     // Control: in navigation mode the arrows move between the timeline's elements, not the time.
     while rig.shell.keyboard.focused() != "timeline/scrubber" {
         rig.key(Key::ArrowRight, Modifiers::NONE);
-        assert_eq!(rig.shell.engine.time(), 0.0, "an arrow in navigation mode is not a step");
+        assert_eq!(rig.shell.engine.time().seconds(), 0.0, "an arrow in navigation mode is not a step");
     }
     rig.key(Key::Enter, Modifiers::NONE);
     rig.key(Key::ArrowRight, Modifiers::NONE);
     rig.key(Key::ArrowRight, Modifiers::NONE);
-    assert_eq!(rig.shell.engine.time(), 0.2);
+    assert_eq!(rig.shell.engine.time().seconds(), 0.2);
     rig.key(Key::ArrowLeft, Modifiers::NONE);
-    assert_eq!(rig.shell.engine.time(), 0.1);
+    assert_eq!(rig.shell.engine.time().seconds(), 0.1);
     rig.key(Key::ArrowRight, Modifiers::SHIFT);
-    assert!((rig.shell.engine.time() - 1.1).abs() < 1e-12, "Shift ×10");
+    assert!((rig.shell.engine.time().seconds() - 1.1).abs() < 1e-12, "Shift ×10");
     rig.key(Key::Escape, Modifiers::NONE);
     rig.key(Key::Escape, Modifiers::NONE);
     assert_eq!(rig.shell.keyboard.focus, ["timeline"]);
@@ -477,26 +477,34 @@ fn the_timeline_scrubs_and_playback_moves_the_playhead() {
     let at = pos2(lanes.left() + 0.75 * lanes.width(), timeline.bottom() - 20.0);
     rig.click(at);
     assert!(matches!(rig.last_command(), Some(Command::Seek(_))), "{:?}", rig.last_command());
-    assert!((rig.shell.engine.time() - 9.0).abs() < 0.05, "scrubbed to {}", rig.shell.engine.time());
+    assert!(
+        (rig.shell.engine.time().seconds() - 9.0).abs() < 0.05,
+        "scrubbed to {}",
+        rig.shell.engine.time().seconds()
+    );
     // A drag is a run of seeks: one journal entry.
     rig.drag(at, at - vec2(200.0, 0.0), PointerButton::Primary);
-    assert!(rig.shell.engine.time() < 8.0);
+    assert!(rig.shell.engine.time().seconds() < 8.0);
     assert_eq!(rig.shell.engine.journal().len(), 1);
 
     // Playing advances the playhead by the frames' time, and loops at the end.
     rig.shell.run("seek 0").unwrap();
     rig.shell.run("play").unwrap();
     rig.frames(vec![vec![]; 30]);
-    let played = rig.shell.engine.time();
+    let played = rig.shell.engine.time().seconds();
     assert!(played > 0.3 && played < 0.7, "30 frames at 60 Hz played {played} s");
     rig.shell.run("seek 11.99").unwrap();
     rig.frames(vec![vec![]; 3]);
-    assert!(rig.shell.engine.time() < 1.0, "the playhead loops: {}", rig.shell.engine.time());
+    assert!(
+        rig.shell.engine.time().seconds() < 1.0,
+        "the playhead loops: {}",
+        rig.shell.engine.time().seconds()
+    );
     // Control: paused, frames do not move it.
     rig.shell.run("pause").unwrap();
-    let paused = rig.shell.engine.time();
+    let paused = rig.shell.engine.time().seconds();
     rig.frames(vec![vec![]; 10]);
-    assert_eq!(rig.shell.engine.time(), paused);
+    assert_eq!(rig.shell.engine.time().seconds(), paused);
 }
 
 #[test]
@@ -913,7 +921,11 @@ fn panes_show_plots_and_the_scene() {
     // Dragging on the signal plot moves the playhead to where the pointer is.
     let point = pos2(signal.area.left() + 0.6 * signal.area.width(), signal.area.center().y);
     rig.click(point);
-    assert!((rig.shell.engine.time() - 240.0).abs() < 1.0, "the playhead is at {}", rig.shell.engine.time());
+    assert!(
+        (rig.shell.engine.time().seconds() - 240.0).abs() < 1.0,
+        "the playhead is at {}",
+        rig.shell.engine.time().seconds()
+    );
     // Control: back to the scene, and nothing is plotted in that pane.
     rig.shell.run("show scene @2").unwrap();
     rig.frames(vec![vec![]]);
@@ -936,6 +948,7 @@ fn every_schema_field_has_a_widget() {
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
+        gradient: None,
     });
     // Every primitive and combinator of the motion trees (TASK-S6-10), each as a body's motion,
     // and a tree nested four deep: the widget test covers every field of every one of them.
@@ -1235,7 +1248,7 @@ fn lane_drag_edits_offset() {
     assert_eq!(rig.shell.engine.journal().len(), journal + 1);
     let Some(Command::Set { path, continues, .. }) = rig.last_command() else { panic!("a set") };
     assert_eq!((path.as_str(), *continues), ("array.towers[3].timing.offset", false));
-    assert_eq!(rig.shell.engine.time(), 0.0);
+    assert_eq!(rig.shell.engine.time().seconds(), 0.0);
     // The bar is drawn where the tower now fires.
     rig.frames(vec![vec![]]);
     let bar = rig.shell.layout().lanes[3].1;
@@ -1246,7 +1259,7 @@ fn lane_drag_edits_offset() {
     rig.frames(vec![vec![]]);
     rig.drag(from, from + vec2(60.0, 0.0), PointerButton::Primary);
     assert_eq!(rig.shell.engine.spec(), &before);
-    assert!(rig.shell.engine.time() > 0.0);
+    assert!(rig.shell.engine.time().seconds() > 0.0);
 }
 
 const JITTERED: &[&str] = &[

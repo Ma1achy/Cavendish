@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use cav_core::time::Time;
 use cav_core::{Pose, Quat, Vec3};
 
 use crate::Orientation;
@@ -34,7 +35,7 @@ const NO_FRAME: usize = usize::MAX;
 /// chain of frames is a polynomial amount of work and not a walk of every path.
 #[derive(Clone, Debug, Default)]
 struct Memo {
-    breaks: HashMap<(usize, u64, u64), Vec<f64>>,
+    breaks: HashMap<(usize, i64, u64, i64, u64), Vec<Time>>,
     cycle: HashMap<usize, Cycle>,
     fastest: HashMap<usize, f64>,
     turned: HashMap<usize, bool>,
@@ -262,12 +263,13 @@ impl Poses {
         self.nodes.is_empty()
     }
 
-    /// Body `n`'s pose at `t` seconds.
+    /// Body `n`'s pose at `t`.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn pose(&self, n: usize, t: f64) -> Pose {
+    pub fn pose(&self, n: usize, t: impl Into<Time>) -> Pose {
+        let t = t.into();
         // Where the motion puts the body, and the turn of the frame it is in (none, unless `In`).
         let at = self.nodes[n].eval(t, self.gravity, self);
         match &self.orientations[n] {
@@ -283,22 +285,22 @@ impl Poses {
         }
     }
 
-    /// Where body `n`'s centre is at `t` seconds, metres, the world's frame.
+    /// Where body `n`'s centre is at `t`, metres, the world's frame.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn position(&self, n: usize, t: f64) -> Vec3 {
+    pub fn position(&self, n: usize, t: impl Into<Time>) -> Vec3 {
         self.pose(n, t).position
     }
 
-    /// Body `n`'s turn at `t` seconds: body frame to world frame. [`Quat::IDENTITY`] for a body
-    /// with no orientation, not in a turned frame.
+    /// Body `n`'s turn at `t`: body frame to world frame. [`Quat::IDENTITY`] for a body
+    /// with no orientation.
     ///
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn rotation(&self, n: usize, t: f64) -> Quat {
+    pub fn rotation(&self, n: usize, t: impl Into<Time>) -> Quat {
         self.pose(n, t).rotation
     }
 
@@ -336,8 +338,8 @@ impl Poses {
     /// # Panics
     /// When there is no body `n`.
     #[must_use]
-    pub fn breaks(&self, n: usize, from: f64, to: f64) -> Vec<f64> {
-        self.nodes[n].breaks(from, to, self)
+    pub fn breaks(&self, n: usize, from: impl Into<Time>, to: impl Into<Time>) -> Vec<Time> {
+        self.nodes[n].breaks(from.into(), to.into(), self)
     }
 
     /// Whether body `n`'s position repeats: its motion's [`Cycle`], with its frames'.
@@ -385,18 +387,18 @@ impl Poses {
 }
 
 impl Frames for Poses {
-    fn pose(&self, body: usize, t: f64) -> Pose {
+    fn pose(&self, body: usize, t: Time) -> Pose {
         if body >= self.nodes.len() {
             return Pose::at(Vec3::ZERO);
         }
         Poses::pose(self, body, t)
     }
 
-    fn breaks(&self, body: usize, lo: f64, hi: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>) {
         if body >= self.nodes.len() {
             return;
         }
-        let key = (body, lo.to_bits(), hi.to_bits());
+        let key = (body, lo.span(), lo.offset().to_bits(), hi.span(), hi.offset().to_bits());
         if let Some(known) = self.lock().breaks.get(&key) {
             out.extend_from_slice(known);
             return;

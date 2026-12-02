@@ -141,6 +141,8 @@ pub fn allowance_with(scene: &SceneSpec, poses: &Poses) -> usize {
 pub fn span(scene: &SceneSpec, poses: &Poses, n: usize) -> Option<(f64, f64)> {
     let (body, duration) = (&scene.bodies[n], scene.duration);
     let (appears, vanishes) = body.exists();
+    // Drawn over a stretch of at most PATH_SPAN: plain seconds resolve it to 1e-7 s even at 1e9 s.
+    let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
     let from = appears.max(0.0);
     let mut to = vanishes.min(duration).min(from + PATH_SPAN);
     // A body going round a pivot repeats as its motion does; one at rest does so as its turn
@@ -156,6 +158,12 @@ pub fn span(scene: &SceneSpec, poses: &Poses, n: usize) -> Option<(f64, f64)> {
         to = from + period;
     }
     (to > from).then_some((from, to))
+}
+
+/// A motion's kinks as plain seconds: a path is cut over a short stretch, which `f64` seconds
+/// resolve.
+fn seconds(times: &[cav_core::time::Time]) -> Vec<f64> {
+    times.iter().map(|b| b.seconds()).collect()
 }
 
 /// How far `p` is from the segment `a`–`b`, metres.
@@ -201,7 +209,13 @@ struct Piece {
 pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
     let placed = motion.placed(gravity);
     let place = |t: f64| Vec3::from_array(placed(t));
-    path_through(&place, &motion.breaks_within(span.0, span.1), motion.fastest(gravity), span, allowance)
+    path_through(
+        &place,
+        &seconds(&motion.breaks_within(span.0, span.1)),
+        motion.fastest(gravity),
+        span,
+        allowance,
+    )
 }
 
 /// The path of a point that is at `place(t)` at `t` seconds, from `from` to `to` (`span`), in at
@@ -327,7 +341,7 @@ fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), al
     let place = |t: f64| poses.position(n, t);
     let rate = orbit_rate(&scene.bodies[n]).unwrap_or(0.0);
     let fastest = poses.fastest(n).max(rate);
-    path_through(&place, &poses.breaks(n, span.0, span.1), fastest, span, allowance)
+    path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), fastest, span, allowance)
 }
 
 /// The labels of the bodies whose paths meet their cap in `scene` and are drawn coarser than
@@ -613,7 +627,8 @@ mod tests {
         assert!(matches!(sharp, Motion::Path { corners, .. } if *corners == 0.0), "{}", sharp.kind());
         let placed = sharp.placed(G);
         let place = |t: f64| Vec3::from_array(placed(t));
-        let listed = path_through(&place, &sharp.breaks_within(0.0, 12.0), sharp.fastest(G), (0.0, 12.0), 8);
+        let listed =
+            path_through(&place, &seconds(&sharp.breaks_within(0.0, 12.0)), sharp.fastest(G), (0.0, 12.0), 8);
         assert!(!listed.capped && worst_sag(sharp, &listed) <= SAG_FLOOR, "{} pieces", listed.pieces());
         let unlisted = path_through(&place, &[], 0.0, (0.0, 12.0), 8);
         assert!(

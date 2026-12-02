@@ -9,6 +9,7 @@ use crate::read::Readers;
 use crate::world::tests::{boxed, scene};
 use crate::world::{LodSpec, MaterialSpec, PieceSpec, StreamSpec, World, WorldReadSpec, WorldSpec};
 use cav_core::forward::{PHASE_TOLERANCE, Reader, Reading};
+use cav_core::time::Time;
 use cav_core::voxel::kernel::prism_potential;
 use cav_core::voxel::world::{ChunkKey, Piece, raster_chunk};
 
@@ -65,7 +66,7 @@ struct Prism {
 }
 
 impl Source for Prism {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         heights.map(|h| {
             let at = |rise: f64| {
                 let p = tower + Vec3::new(0.0, 0.0, h + rise);
@@ -492,11 +493,11 @@ fn signed_ledgers() -> (f64, f64, usize) {
                 bubble: 0.0,
                 max_work: u64::MAX,
                 max_nodes: MAX_CUT_NODES,
-                rule: Rule::Octupole,
+                rule: Rule::Multipole,
             };
             let cut = walk_with(&tree, &probe, &made);
             assert!(cut.settled);
-            let far = far_field(&tree, &made, &cut, Rule::Octupole);
+            let far = far_field(&tree, &made, &cut, Rule::Multipole);
             let tree_of = |k: &ChunkKey| &made[made.binary_search_by_key(k, |t| t.key).unwrap()];
             let mut leaves: Vec<crate::world::Cube> = Vec::new();
             for key in &cut.accepted {
@@ -514,7 +515,7 @@ fn signed_ledgers() -> (f64, f64, usize) {
             accepted += cut.accepted.len() + cut.inner.len();
             let exact = crate::world::tests::leaf_exact(&reader, base, &leaves);
             let got = reader.read(base, &far, 0.0);
-            let bound = reader.read(base, &LedgerSource { nodes: &far.nodes, rule: Rule::Octupole }, 0.0);
+            let bound = reader.read(base, &LedgerSource { nodes: &far.nodes, rule: Rule::Multipole }, 0.0);
             let ledger = [bound.lower.abs(), bound.upper.abs()];
             let arm = |e: f64, g: f64, l: f64| (g - e).abs() / (l + 1e-13 * e.abs());
             let g = ((got.lower - got.upper) - (exact.lower - exact.upper)).abs()

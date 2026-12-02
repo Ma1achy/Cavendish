@@ -3,6 +3,7 @@
 //! anything was measured, and a number that misses is recorded in §7, not moved.
 
 use cav_core::forward::{Mass, Reader};
+use cav_core::time::Time;
 use cav_core::{Quat, Vec3};
 use cav_sim::{
     Between, BodySpec, CurveKind, Ease, Key, Motion, Orientation, Piece, SceneSpec, Stop, TimeMap, TowerSpec,
@@ -36,6 +37,11 @@ fn times(n: usize, lo: f64, hi: f64) -> Vec<f64> {
 
 fn bits(p: [f64; 3]) -> [u64; 3] {
     p.map(f64::to_bits)
+}
+
+/// Times as plain seconds, for the comparisons below (they are all within a span).
+fn secs(times: &[Time]) -> Vec<f64> {
+    times.iter().map(|t| t.seconds()).collect()
 }
 
 fn gap(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -407,7 +413,7 @@ fn every_kink_of_a_composed_motion_is_listed() {
         ),
     ];
     for (name, motion, (lo, hi), want) in &cases {
-        let got = motion.breaks_within(*lo, *hi);
+        let got = secs(&motion.breaks_within(*lo, *hi));
         let loose = name.contains("easing") || name.contains("rounded");
         let tolerance = if loose { 1e-12 } else { 0.0 };
         let equal = |a: &[f64], b: &[f64]| {
@@ -428,7 +434,7 @@ fn every_kink_of_a_composed_motion_is_listed() {
             continue;
         };
         if !want.is_empty() {
-            let unmapped = inner.breaks_within(*lo, *hi);
+            let unmapped = secs(&inner.breaks_within(*lo, *hi));
             assert!(
                 !equal(&unmapped, want),
                 "{name}: the child's own list is the answer, so nothing is mapped"
@@ -445,7 +451,7 @@ fn every_kink_of_a_composed_motion_is_listed() {
         ),
     ]);
     assert_eq!(scene.validate(), Ok(()));
-    let got = scene.poses().breaks(1, -100.0, 100.0);
+    let got = secs(&scene.poses().breaks(1, -100.0, 100.0));
     assert!(sorted_close(&got, &[2.0, 5.0, 8.0, 12.0]), "{got:?}");
     assert_eq!(scene.poses().breaks(0, -100.0, 100.0), [2.0, 12.0]);
 }
@@ -458,8 +464,8 @@ fn read_with(scene: &SceneSpec, n: usize, readout: f64, breaks: Vec<f64>) -> [f6
         mass: scene.bodies[n].mass,
         radius: 0.0,
         position: |t| poses.position(n, t),
-        exists: (f64::NEG_INFINITY, f64::INFINITY),
-        breaks,
+        exists: (Time::MIN, Time::MAX),
+        breaks: breaks.into_iter().map(Time::from_seconds).collect(),
     };
     let reader = Reader::new(scene.array.instrument.instrument());
     let reading = reader.read(Vec3::from_array(scene.array.towers[0].position), &mass, readout);
@@ -494,7 +500,7 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
     let scene = bodies(warped);
     assert_eq!(scene.validate(), Ok(()));
     let by_hand = read_with(&scene, 0, readout, vec![9.3, 9.3 + 8.0 / 3.0]);
-    let derived = read_with(&scene, 0, readout, scene.poses().breaks(0, -2000.0, 2000.0));
+    let derived = read_with(&scene, 0, readout, secs(&scene.poses().breaks(0, -2000.0, 2000.0)));
     assert!(
         (derived[0] - by_hand[0]).abs() <= PHASE_TOLERANCE
             && (derived[1] - by_hand[1]).abs() <= PHASE_TOLERANCE,
@@ -509,7 +515,10 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
         &scene,
         0,
         readout,
-        scene.bodies[0].motion.breaks_within(-2000.0, 2000.0).into_iter().filter(|t| *t > 18.0).collect(),
+        secs(&scene.bodies[0].motion.breaks_within(-2000.0, 2000.0))
+            .into_iter()
+            .filter(|t| *t > 18.0)
+            .collect(),
     );
     println!("M2 warp control: dropped breaks miss by {:e} rad", (dropped[0] - by_hand[0]).abs());
     assert!(
@@ -522,7 +531,7 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
     assert_eq!(scene.validate(), Ok(()));
     let all = vec![9.3, 9.3 + 8.0 / 3.0, 9.6, 9.6 + 5.0];
     let by_hand = read_with(&scene, 0, readout, all.clone());
-    let derived = read_with(&scene, 0, readout, scene.poses().breaks(0, -2000.0, 2000.0));
+    let derived = read_with(&scene, 0, readout, secs(&scene.poses().breaks(0, -2000.0, 2000.0)));
     assert!(
         (derived[0] - by_hand[0]).abs() <= PHASE_TOLERANCE
             && (derived[1] - by_hand[1]).abs() <= PHASE_TOLERANCE,
@@ -989,16 +998,16 @@ fn a_walker_on_a_train_is_read_where_it_is() {
     let readout = 8.0;
     let poses = scene.poses();
     let breaks = poses.breaks(1, -2000.0, 2000.0);
-    let through = read_with(&scene, 1, readout, breaks.clone());
+    let through = read_with(&scene, 1, readout, secs(&breaks));
     // The same point, placed by the closure the test writes itself.
     let hand_mass = Mass {
         mass: 200.0,
         radius: 0.0,
-        position: |t: f64| {
+        position: |t: Time| {
             let (a, b) = (train.position(t, G), walk.position(t, G));
             Vec3::new(a[0] + b[0], a[1] + b[1], a[2] + b[2])
         },
-        exists: (f64::NEG_INFINITY, f64::INFINITY),
+        exists: (Time::MIN, Time::MAX),
         breaks,
     };
     let reader = Reader::new(by_hand.array.instrument.instrument());
@@ -1034,7 +1043,7 @@ fn a_cubic_through_keys_is_cut_at_every_key() {
     let derived = scene.poses().breaks(0, -2000.0, 2100.0);
     assert_eq!(derived, times, "a kink at every key");
     let every = read_with(&scene, 0, 10.0, times.clone());
-    let read = read_with(&scene, 0, 10.0, derived);
+    let read = read_with(&scene, 0, 10.0, secs(&derived));
     let miss = (read[0] - every[0]).abs().max((read[1] - every[1]).abs());
     println!("I1 derived against every key: {miss:e} rad");
     assert!(miss <= PHASE_TOLERANCE, "{miss:e}");

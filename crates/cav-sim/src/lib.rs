@@ -47,11 +47,13 @@ pub mod pool;
 pub mod pose;
 pub mod presets;
 pub mod probe;
+pub mod profile;
 pub mod read;
 pub mod schedule;
 pub mod shape;
 pub mod spec;
 pub mod starters;
+pub mod time_serde;
 pub mod view;
 pub mod voxel_view;
 pub mod world;
@@ -63,6 +65,7 @@ pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use orientation::Orientation;
 pub use pose::Poses;
+pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,

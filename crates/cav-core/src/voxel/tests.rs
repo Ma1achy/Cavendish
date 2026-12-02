@@ -31,6 +31,13 @@ fn mesh_of(p: &Polyhedron) -> Mesh {
     Mesh::new(p.vertices.clone(), triangles).unwrap()
 }
 
+/// An L (a 0.6 m square without a 0.3 m corner), a vase (ρ, z) and a bent pipe's radius and path:
+/// the profile shapes of `shapes`, their surface areas in `surface`.
+const ELL: [[f64; 2]; 6] = [[-0.3, -0.3], [0.3, -0.3], [0.3, 0.0], [0.0, 0.0], [0.0, 0.3], [-0.3, 0.3]];
+const VASE: [[f64; 2]; 6] = [[0.0, -0.5], [0.3, -0.5], [0.3, 0.0], [0.15, 0.3], [0.2, 0.5], [0.0, 0.5]];
+const PIPE: (f64, [[f64; 3]; 4]) =
+    (0.12, [[-0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.3], [0.3, 0.5, 0.6]]);
+
 /// Every kind of shape, each about a metre across, centred at `at`.
 fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
     let mut out: Vec<(String, Box<dyn Shape>)> = vec![
@@ -67,6 +74,19 @@ fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
                 section: Section::Annulus { inner: 0.15, outer: 0.45, half: 0.1 },
             }),
         ));
+    }
+    // The solids made from 2-D profiles (TASK-S6-06).
+    for axis in 0..3 {
+        use super::profiled::{Extruded, Lathe, Outline, Profile, Swept};
+        let ell = Profile::new(Outline::Polygon(ELL.to_vec()), vec![]).unwrap();
+        out.push((format!("extruded L {axis}"), Box::new(Extruded { profile: ell, axis, half_height: 0.3 })));
+        let vase = Profile::new(Outline::Polygon(VASE.to_vec()), vec![]).unwrap();
+        out.push((format!("lathe vase {axis}"), Box::new(Lathe::new(vase, axis, 1.0).unwrap())));
+        if axis == 0 {
+            let circle = Profile::new(Outline::circle([0.0, 0.0], PIPE.0), vec![]).unwrap();
+            let path: Vec<Vec3> = PIPE.1.iter().map(|p| Vec3::from_array(*p) + at).collect();
+            out.push(("swept pipe".into(), Box::new(Swept::new(circle, &path).unwrap())));
+        }
     }
     let mut numbers = Numbers(7);
     let points: Vec<Vec3> = (0..12)
@@ -252,6 +272,30 @@ fn surface(name: &str) -> f64 {
         n if n.starts_with("torus") => 4.0 * PI * PI * 0.35 * 0.15,
         // Two faces and the two walls (inner 0.15, outer 0.45, thickness 0.2).
         n if n.starts_with("annulus") => 2.0 * PI * (0.2025 - 0.0225) + 2.0 * PI * (0.45 + 0.15) * 0.2,
+        // Two faces of the L's 0.27 m² and its 2.4 m rim 0.6 m high.
+        n if n.starts_with("extruded L") => 2.0 * 0.27 + 2.4 * 0.6,
+        // The frusta's sides, π (r₁ + r₂) times the slant, round the vase's edges.
+        n if n.starts_with("lathe vase") => {
+            let sides: f64 = (0..VASE.len())
+                .map(|i| {
+                    let (a, b) = (VASE[i], VASE[(i + 1) % VASE.len()]);
+                    PI * (a[0] + b[0]) * (b[0] - a[0]).hypot(b[1] - a[1])
+                })
+                .sum();
+            sides
+        }
+        // A tube's wall, 2π r per metre of the path, and two end discs.
+        "swept pipe" => {
+            let length: f64 = PIPE
+                .1
+                .windows(2)
+                .map(|w| {
+                    ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2))
+                        .sqrt()
+                })
+                .sum();
+            2.0 * PI * PIPE.0 * length + 2.0 * PI * PIPE.0 * PIPE.0
+        }
         "Tetrahedron" => 3f64.sqrt() * edge * edge,
         "Cube" => 6.0 * edge * edge,
         "Octahedron" => 2.0 * 3f64.sqrt() * edge * edge,

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use cav_core::Vec3;
 use cav_core::forward::{PHASE_TOLERANCE, Reader};
+use cav_core::time::Time;
 use cav_core::voxel::VoxTree;
 use cav_core::voxel::kernel::{MAX_KERNEL_WORK, TreeBody};
 use cav_core::voxel::tree::CutEntry;
@@ -62,6 +63,9 @@ pub enum LeafField {
     /// What the leaf is made of: each in its material's own colour (S19); a uniform body in
     /// [`UNIFORM_COLOUR`]. Its value is the material's place in the body's palette.
     Material,
+    /// The leaf's mean density, kg/m³: its mass over the volume of its matter (its block's
+    /// volume times its fill). Shows a material's density field (TASK-S6-07).
+    Density,
 }
 
 /// The colour of a body with no material when the view colours by material: a neutral grey,
@@ -70,7 +74,7 @@ pub const UNIFORM_COLOUR: [u8; 3] = [0x9a, 0x9a, 0x9a];
 
 impl LeafField {
     /// Every field, in the order menus list them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Level,
         Self::Depth,
         Self::Mass,
@@ -79,6 +83,7 @@ impl LeafField {
         Self::Distance,
         Self::Phase,
         Self::Material,
+        Self::Density,
     ];
 
     /// The word commands use.
@@ -93,6 +98,7 @@ impl LeafField {
             Self::Phase => "phase",
             Self::Depth => "depth",
             Self::Material => "material",
+            Self::Density => "density",
         }
     }
 
@@ -113,6 +119,7 @@ impl LeafField {
             Self::Height | Self::Distance => "m",
             Self::Phase => "rad",
             Self::Material => "material",
+            Self::Density => "kg/m³",
         }
     }
 
@@ -409,7 +416,12 @@ pub fn eye_direction(yaw: f64, pitch: f64) -> Vec3 {
 /// a section plane finds something. None when no body is made of voxels (a mesh's extent is not
 /// known without its file and counts as 2 m either side of its position).
 #[must_use]
-pub fn section_span(scene: &SceneSpec, axis: crate::shape::Axis, time: f64) -> Option<(f64, f64)> {
+pub fn section_span(
+    scene: &SceneSpec,
+    axis: crate::shape::Axis,
+    time: impl Into<Time>,
+) -> Option<(f64, f64)> {
+    let time = time.into();
     let a = axis as usize;
     scene
         .bodies
@@ -529,7 +541,7 @@ pub struct Look {
 }
 
 /// The world position of body `n` at `time` (its tree's origin), metres.
-fn body_at(scene: &SceneSpec, n: usize, time: f64) -> Vec3 {
+fn body_at(scene: &SceneSpec, n: usize, time: Time) -> Vec3 {
     crate::Poses::of(scene, n).position(n, time)
 }
 
@@ -545,8 +557,9 @@ pub fn leaf_phases(
     tree: &VoxTree,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: impl Into<Time>,
 ) -> Result<Vec<f64>, String> {
+    let time = time.into();
     leaf_phases_turned(scene, None, tree, at, tower, time)
 }
 
@@ -561,8 +574,9 @@ pub fn leaf_phases_of(
     tree: &VoxTree,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: impl Into<Time>,
 ) -> Result<Vec<f64>, String> {
+    let time = time.into();
     leaf_phases_turned(scene, scene.bodies.get(n).and_then(|b| b.orientation.as_ref()), tree, at, tower, time)
 }
 
@@ -572,7 +586,7 @@ fn leaf_phases_turned(
     tree: &VoxTree,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: Time,
 ) -> Result<Vec<f64>, String> {
     let base =
         scene.array.towers.get(tower).ok_or_else(|| format!("there is no tower {}", tower + 1))?.position;
@@ -607,7 +621,7 @@ fn one_leaf(
     leaf: &cav_core::voxel::Leaf,
     at: Vec3,
     base: [f64; 3],
-    time: f64,
+    time: Time,
     most_nodes: u64,
 ) -> f64 {
     let mut body = TreeBody::single(tree, leaf, |_| at);
@@ -632,8 +646,9 @@ pub fn leaf_phase(
     leaf: &cav_core::voxel::Leaf,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: impl Into<Time>,
 ) -> Result<f64, String> {
+    let time = time.into();
     leaf_phase_turned(scene, None, tree, leaf, at, tower, time)
 }
 
@@ -648,8 +663,9 @@ pub fn leaf_phase_of(
     leaf: &cav_core::voxel::Leaf,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: impl Into<Time>,
 ) -> Result<f64, String> {
+    let time = time.into();
     let orientation = scene.bodies.get(n).and_then(|b| b.orientation.as_ref());
     leaf_phase_turned(scene, orientation, tree, leaf, at, tower, time)
 }
@@ -661,7 +677,7 @@ fn leaf_phase_turned(
     leaf: &cav_core::voxel::Leaf,
     at: Vec3,
     tower: usize,
-    time: f64,
+    time: Time,
 ) -> Result<f64, String> {
     let base =
         scene.array.towers.get(tower).ok_or_else(|| format!("there is no tower {}", tower + 1))?.position;
@@ -678,8 +694,9 @@ pub fn voxel_frame(
     trees: &[Option<Arc<VoxTree>>],
     colouring: Colouring,
     overlay: Overlay,
-    time: f64,
+    time: impl Into<Time>,
 ) -> VoxelFrame {
+    let time = time.into();
     voxel_frame_cut(scene, trees, colouring, overlay, None, time)
 }
 
@@ -692,8 +709,9 @@ pub fn voxel_frame_cut(
     colouring: Colouring,
     overlay: Overlay,
     cutting: Option<Cutting>,
-    time: f64,
+    time: impl Into<Time>,
 ) -> VoxelFrame {
+    let time = time.into();
     voxel_frame_drawn(scene, trees, &[], Look { colouring, overlay, cutting, draw: BodyDraw::Voxels }, time)
 }
 
@@ -713,8 +731,9 @@ pub fn voxel_frame_drawn(
     trees: &[Option<Arc<VoxTree>>],
     extras: &[Extras],
     look: Look,
-    time: f64,
+    time: impl Into<Time>,
 ) -> VoxelFrame {
+    let time = time.into();
     let Look { overlay, cutting, draw, .. } = look;
     let colouring =
         if draw.shades_by_fill() { Colouring { field: LeafField::Fill, tower: 0 } } else { look.colouring };
@@ -858,6 +877,11 @@ pub fn voxel_frame_drawn(
                 }
                 LeafField::Fill => mass / full,
                 LeafField::Material => f64::from(material),
+                LeafField::Density => {
+                    let samples = tree.leaves[leaves.clone()].iter().map(|l| l.samples() as f64).sum::<f64>();
+                    let fill = samples / (k3 * f64::from(1u32 << (3 * u32::from(lvl))));
+                    mass / (side * side * side * fill)
+                }
                 LeafField::Height => centre.z,
                 LeafField::Distance => towers
                     .iter()
@@ -1012,7 +1036,7 @@ fn tree_overlay(
     present: &[(usize, &Arc<VoxTree>)],
     asked: TreeOverlay,
     cutting: Option<Cutting>,
-    time: f64,
+    time: Time,
     frame: &mut VoxelFrame,
 ) {
     let kept = |tree: &VoxTree, at: Vec3, block: (u32, u8)| {

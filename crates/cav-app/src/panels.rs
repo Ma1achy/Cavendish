@@ -687,7 +687,7 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
     });
     let labels: Vec<String> = spec.array.towers.iter().map(|t| t.label.clone()).collect();
     let offsets: Vec<f64> = spec.array.towers.iter().map(|t| t.timing.offset).collect();
-    let (time, selected) = (shell.engine.time(), shell.selected_tower());
+    let (time, selected) = (shell.engine.time().seconds(), shell.selected_tower());
     let response = egui::ScrollArea::vertical()
         .id_salt("lanes")
         .auto_shrink([false, false])
@@ -708,7 +708,9 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
     for (axis, steps, _, _) in shell.take_adjust("timeline/scrubber") {
         if axis == 0 {
             shell.playing = false;
-            shell.apply(Command::Seek(shell.engine.time() + steps * crate::shell::SCRUB_STEP));
+            shell.apply(Command::Seek(cav_core::time::Time::from_seconds(
+                shell.engine.time().seconds() + steps * crate::shell::SCRUB_STEP,
+            )));
         }
     }
     // A lane dragged with Shift: a `set` of that tower's offset, each step continuing the last,
@@ -727,7 +729,7 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
     }
     if let Some(t) = response.seek {
         shell.playing = false;
-        shell.apply(Command::Seek(t));
+        shell.apply(Command::Seek(cav_core::time::Time::from_seconds(t)));
     }
     if let Some(n) = response.select {
         shell.apply(Command::Select(Some(Target::Tower(n + 1))));
@@ -1637,7 +1639,7 @@ fn canvas(
                     && (response.clicked() || response.dragged())
                     && let Some(point) = response.interact_pointer_pos()
                 {
-                    asked.commands.push(Command::Seek(value(point)));
+                    asked.commands.push(Command::Seek(cav_core::time::Time::from_seconds(value(point))));
                 }
             }
         }

@@ -61,6 +61,7 @@ impl Wizard {
                     height: 0.0,
                     kind: cav_sim::FloorKind::HalfSpace,
                     density: 2400.0,
+                    gradient: None,
                 });
             }
             _ => {}

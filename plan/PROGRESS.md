@@ -161,6 +161,58 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
+## S6, TASK-S6-07 density as a function of position (2 Dec 2026) — reviewed, fixes in `docs/slices/S6/TASK-S6-07-fix-report.md`, to be re-checked
+
+**Done** (branch `task/TASK-S6-07`, pushed, no PR; notes and results
+`docs/slices/S6/TASK-S6-07.md`, rows D1–D8 and D10). What it adds:
+- **The field.** A material's `field` (`DensityFieldSpec`) adds a polynomial, improved Perlin or
+  value noise, an integer hash, piecewise values, a sampled texture, or sums and products of these
+  to its density, in the body's frame. `cav_core::density` integrates it once into each leaf's
+  exact moments: split at the field's planes, Gauss–Legendre of the right order, and cut cells
+  through tetrahedra. A field with no structure is integrated `n` against `n + 2`, and its estimate
+  goes into the bundle's new `density` line.
+- **The read.** `cav_core::voxel::graded` reads a graded leaf's best linear density exactly (the
+  cube kernel, then the zero-mean part by Holstein's closed form within 5 sides and by point sets
+  or its dipole and octupole beyond), and the rest as a quadrupole and an octupole.
+- **Graded cut cells** (`Pieces`) and **`Exact` bodies with a linear field** use TASK-S6-16 near.
+- **Also:** `floor.gradient` (kg/m⁴), colour by density, and refusals in words (density below 0
+  naming the body and the cell; a curved solid's cut cells; parts; world materials).
+- **The exit holds:** a material without a field takes the old path to the bit.
+
+**Met:** D1, D2a, D2b (on a polyhedron), D3a, D4 (4.3e-11 against 1e-9 at the 16 points off the
+top face), D5 natively, D6, D8 (3.7e-16), D10, and the exit.
+
+**Missed, recorded, not moved:**
+- D3b's "order ≥ 1": the measured order is 0.999. An edge term approaches order 1 from below, so
+  the case holds order 1 ± 0.1.
+- D7's lower edge 0.5: the ratio is 0.42 and 0.47 at h/λ = 1, n = 1 and 2. [D]'s "0.6–0.985" misread
+  its own B6 output.
+
+**The review's fixes** (fix report): a field with curvature is graded on the finest cells (no
+merged leaf: a merged leaf lost 2.2e-2 rad near an arm), and what a graded leaf's read leaves out
+of its residual is bounded and added to the read's estimate (`GradedLedger`; loose, 1e-2 rad near
+where the error is 1e-8); the negative-density check is an interval bound; the refusals and the
+Probe in a graded slab are tested; D2a's radial half added; the hand-over's gate moved from 1e-14
+to 1e-12 (the first was from one direction). **For the coordinator:** regenerate the validation
+report on the owner's PC against `s5-the-world-octree` (this box merged main's, unregenerated),
+and run the gpu tier.
+
+**Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). A turned graded voxel
+body (TASK-S6-09 merged meanwhile) is refused in words: its graded leaves have no read along a
+turned line yet. A turned `Exact` body with a linear field is read.
+
+**Improved on the way:** the Gauss–Legendre rules are now symmetric to the bit, with weights that
+sum to 2. That took a constant density's cell mass from about 3 ulps off to exact, and is why D1
+and D6 meet their 1e-15 and 1e-16.
+
+**Calls worth a second look:**
+- the graded read differs from the brief's "cube plus departure", which could not meet D8;
+- D2a measures G_zz against `|g|/r`;
+- D2b uses a geodesic polyhedron;
+- D3b's error tolerance (2.5e-2) was set after measuring;
+- D8 is at 16 cells, not 32;
+- the D3b case and the Exact-body test are in the slow tier.
+
 ## S7's brief (2 Dec 2026) — written ahead, waiting for S29
 
 `docs/slices/S7.md` (TASK-S7-07), written while S6 and S29 wait on S25, so that S7's builder can
@@ -297,8 +349,28 @@ faster GPU (TASK-S25-29).
 (`the_leaves_sum_the_same_on_any_thread_count`, its control the sums dealt by worker, 8 of 24
 changed), the read's own control a block lost on more than one thread (caught 3 runs of 3); the
 fault asked per thread (`pool::with_fault`), the global switch gone. The flaky control is closed.
-**Next (from the S25 builder after -28, 2 Dec 2026):** TASK-S25-29 (the band pass's cost); then
-TASK-S25-06, -16 (L1 at 1e-6 still 4.8×), -09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+-29 the band's pass made cheaper (§7.23): each pass marches only what it can draw
+(`band_march_limit`: the hit's stretch on the ray known before the march, a buried entry's within
+20 cells back), no pixel changed (`gpu_the_band_skip_changes_no_pixel`, three planted faults as
+control); E7 **missed** (bricks p50 1.240 ms against `main`'s 1.538, 0.81×; -26's 0.972 needs ≤ 1.07; quiet
+window), to be measured on a faster GPU. Band and flicker tests one at a time in the gpu tier (watchdog 5 min);
+gpu floor 74. `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` met its 5-minute watchdog
+alone under the PC's load on origin/main as on the branch (every flight 0 holes before the kill).
+Note for builders: never build a second worktree into the shared target (`s25`); the two builds
+overwrite each other's `xtask.exe` and rlibs (`cargo clean -p cav-render` mended it).
+-06 the near leaves' split bounded by the budget (§7.24): a near leaf is halved once against the
+atoms' path when every half then takes a series within the split's share (`SPLIT_SHARE`, a
+quarter), its bound in both ledgers; E3c worst 1.1e-3 of the leaf's bound (control, each piece by
+its monopole, 9.5e6); deeper splits measured slower. -16 L1 at 1e-6 (§7.25): the walk's nodes now
+carry the fourth and fifth raw moments and are read to order 5, bounded from order 6, and a leaf's
+even absolute moments are exact (odd ones by its own Cauchy–Schwarz): town's tower 1 at 1e-6 reads
+**40,922 leaves** (from 688,801; 80× fewer than the opened chunks, criterion 10×), W3 held out
+**321** (≤ 1000; the hexadecapole alone had 6,817, the fifth order alone 2,764), W2 0.069. A summary
+is 624 bytes (2^19 of them 327 MB). E3 (read, alternated, the coordinator's window): **0.08×, 0.081×, 0.089×** of the baseline at 1e-2, 1e-4, 1e-6 (`main` 0.31×, 0.40×, 0.43×). The cost: a leaf's summary is about 5.5× `main`'s to make (470 against 87 ns), so the town's octree takes about 1.5 s against 0.9 (§7.25.1); the whole read of a tower is still no slower than `main`'s.
+-30 main's gpu tier red after -06/-29 merged: `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` past its 5-minute watchdog under load. Not a G1 regression: alone in the tier's debug build it passed in 214 s, and its only holes (279 and 79 on the two high circles) are all in frames whose far field met its budget (`cut_holes`, the stated bound). Each of the four fast-flight tests is now two (its six circles, its six dives), the same flights and assertion; gpu floor 78.
+**Next (from the S25 builder after -16, 2 Dec 2026):** TASK-S25-09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+Open from -16: the rings tier keeps S5's octupole rule (its radii were measured with it; re-measured
+for order 5 they would shrink, `plan/IDEAS.md`).
 Also open: M1's grazing lines (a cheaper "slipped under" test, e.g. the brick's 4³ summary mask
 above the hit); M4 and M7's ignored measurements, to run.
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second

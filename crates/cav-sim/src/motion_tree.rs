@@ -26,6 +26,7 @@
 //! body the motion belongs to (the world's, unless the motion is under `In`); times seconds;
 //! speeds metres per second; angles degrees.
 
+use cav_core::time::{SPAN, Time};
 use cav_core::{Pose, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -169,17 +170,65 @@ pub enum TimeMap {
     },
 }
 
+/// `rate · t` as a time, the span's part exact: `span · (rate · 2²⁰)` is formed in integers
+/// ([`Time::from_periods`]; `rate · 2²⁰` is exact), the offset's and what its roundings left out
+/// (`low`) added with their own roundings kept (`Time::add_exact`), so that a rate that is a power
+/// of two (or any dyadic) gives the same bits for the same instant however it was reached. Below a
+/// span it is `rate · t` as it always was.
+fn scale_time(t: Time, rate: f64) -> Time {
+    let spans = Time::from_periods(t.span(), rate * SPAN);
+    let with_offset = if t.span() == 0 {
+        Time::from_seconds(rate * t.offset())
+    } else {
+        spans.add_exact(rate * t.offset())
+    };
+    if t.low() == 0.0 { with_offset } else { with_offset.add_exact(rate * t.low()) }
+}
+
+/// `t / rate` as a time, the span's part by integer division: `rate = m·2ᵉ` and
+/// `span · 2²⁰ / rate = span · 2^(20 − e) / m`, whole seconds and a remainder over `m`, so a quotient
+/// at thirty years has its digits. The offset's part is divided in `f64`. Where `2^(20 − e)` would
+/// not fit (a rate under 2⁻⁴⁰ or over 2²⁰) the quotient is the nearest `f64` of seconds.
+fn divide_time(t: Time, rate: f64) -> Time {
+    if t.span() == 0 {
+        return Time::from_seconds(t.offset() / rate);
+    }
+    let bits = rate.to_bits();
+    let raw = ((bits >> 52) & 0x7ff) as i32;
+    if raw == 0 || raw == 0x7ff || rate <= 0.0 {
+        return Time::from_seconds(t.seconds() / rate);
+    }
+    let mut m = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let mut e = raw - 1075;
+    let zeros = m.trailing_zeros();
+    m >>= zeros;
+    e += zeros as i32;
+    let shift = 20 - e;
+    if !(0..=60).contains(&shift) {
+        return Time::from_seconds(t.seconds() / rate);
+    }
+    let n = i128::from(t.span()) << shift;
+    let m = i128::from(m);
+    let (whole, rest) = (n.div_euclid(m), n.rem_euclid(m));
+    let (spans, seconds) = (whole.div_euclid(1 << 20), whole.rem_euclid(1 << 20));
+    let spans = i64::try_from(spans).unwrap_or(if spans > 0 { i64::MAX } else { i64::MIN });
+    Time::new(spans, seconds as f64 + rest as f64 / m as f64 + t.offset() / rate)
+}
+
 impl TimeMap {
-    /// The motion's clock at the scene's `t`.
+    /// The motion's clock at the scene's `t`. A rate scales the span's part exactly, an easing
+    /// takes its window's seconds from the exact difference, so neither loses a digit at a late
+    /// time.
     #[must_use]
-    pub fn apply(&self, t: f64) -> f64 {
+    pub fn apply(&self, t: Time) -> Time {
         match *self {
-            Self::Rate { rate, offset } => offset + rate * t,
+            Self::Rate { rate, offset } => scale_time(t, rate).add_exact(offset),
             Self::Eased { from, until, ease } => {
-                if t <= from || t >= until {
+                let (start, end) = (Time::from_seconds(from), Time::from_seconds(until));
+                if t <= start || t >= end {
                     t
                 } else {
-                    from + (until - from) * ease.apply((t - from) / (until - from))
+                    start + (until - from) * ease.apply(t.since_exact(start) / (until - from))
                 }
             }
         }
@@ -187,14 +236,15 @@ impl TimeMap {
 
     /// The scene's time at which the motion's clock reads `tau`.
     #[must_use]
-    pub fn invert(&self, tau: f64) -> f64 {
+    pub fn invert(&self, tau: Time) -> Time {
         match *self {
-            Self::Rate { rate, offset } => (tau - offset) / rate,
+            Self::Rate { rate, offset } => divide_time(tau.minus(Time::from_seconds(offset)), rate),
             Self::Eased { from, until, ease } => {
-                if tau <= from || tau >= until {
+                let (start, end) = (Time::from_seconds(from), Time::from_seconds(until));
+                if tau <= start || tau >= end {
                     tau
                 } else {
-                    from + (until - from) * ease.invert((tau - from) / (until - from))
+                    start + (until - from) * ease.invert(tau.since_exact(start) / (until - from))
                 }
             }
         }
@@ -306,9 +356,9 @@ impl Cycle {
 /// for a motion with no scene around it (every frame at rest at the origin, unturned).
 pub trait Frames {
     /// The pose of body `body` (an index into the scene's bodies) at `t` seconds.
-    fn pose(&self, body: usize, t: f64) -> Pose;
+    fn pose(&self, body: usize, t: Time) -> Pose;
     /// Adds the times in `[lo, hi]` at which body `body`'s pose has a kink.
-    fn breaks(&self, body: usize, lo: f64, hi: f64, out: &mut Vec<f64>);
+    fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>);
     /// Whether (and how) body `body`'s pose repeats.
     fn cycle(&self, body: usize) -> Cycle;
     /// The quickest oscillation in body `body`'s pose, hertz.
@@ -320,10 +370,10 @@ pub trait Frames {
 pub struct NoFrames;
 
 impl Frames for NoFrames {
-    fn pose(&self, _: usize, _: f64) -> Pose {
+    fn pose(&self, _: usize, _: Time) -> Pose {
         Pose::at(Vec3::ZERO)
     }
-    fn breaks(&self, _: usize, _: f64, _: f64, _: &mut Vec<f64>) {}
+    fn breaks(&self, _: usize, _: Time, _: Time, _: &mut Vec<Time>) {}
     fn cycle(&self, _: usize) -> Cycle {
         Cycle::Still
     }
@@ -585,12 +635,12 @@ impl Node {
     /// at its root, through the combinators that only map time). `gravity` is the site's, metres
     /// per second squared.
     #[must_use]
-    pub fn eval(&self, t: f64, gravity: f64, frames: &dyn Frames) -> Pose {
+    pub fn eval(&self, t: Time, gravity: f64, frames: &dyn Frames) -> Pose {
         match self {
             Self::Plain(motion) => Pose::at(Vec3::from_array(motion.position(t, gravity))),
-            Self::Walk { route, timing, start } => {
-                Pose::at(Vec3::from_array(route.at(timing.distance(t - start))))
-            }
+            Self::Walk { route, timing, start } => Pose::at(Vec3::from_array(
+                route.at(timing.distance(t.since_exact(Time::from_seconds(*start)))),
+            )),
             Self::Keys { keys, between, tangents } => {
                 Pose::at(Vec3::from_array(eval_keys(keys, *between, tangents, t)))
             }
@@ -605,23 +655,22 @@ impl Node {
                 Pose::at(Vec3::from_array(sum))
             }
             Self::Sequence { ends, nodes } => {
-                let k = ends.partition_point(|&end| end < t);
+                let k = ends.partition_point(|&end| Time::from_seconds(end) < t);
                 if k < nodes.len() {
                     nodes[k].eval(t, gravity, frames)
                 } else {
                     // After the last piece: where it ended.
-                    nodes[nodes.len() - 1].eval(ends[ends.len() - 1], gravity, frames)
+                    nodes[nodes.len() - 1].eval(Time::from_seconds(ends[ends.len() - 1]), gravity, frames)
                 }
             }
             Self::Repeat { period, node } => {
-                let mut tau = t - period * (t / period).floor();
-                if tau >= *period {
-                    tau -= period;
-                }
-                node.eval(tau, gravity, frames)
+                // The phase of the repeat, from the exact remainder: no digit lost at a late time.
+                node.eval(Time::from_seconds(t.rem(*period)), gravity, frames)
             }
             Self::Warp { map, node } => node.eval(map.apply(t), gravity, frames),
-            Self::Reverse { about, node } => node.eval(2.0 * about - t, gravity, frames),
+            Self::Reverse { about, node } => {
+                node.eval(Time::from_seconds(2.0 * about).minus(t).add_exact(-t.low()), gravity, frames)
+            }
             Self::Mirror { point, normal, node } => {
                 let mut pose = node.eval(t, gravity, frames);
                 let p = pose.position.to_array();
@@ -658,8 +707,8 @@ impl Node {
     /// of curvature), seconds, unsorted: [`Self::breaks`] sorts. Derived through the tree: a
     /// sequence's joints and its pieces' kinks within their windows, a repeat's seams and its
     /// child's kinks in every copy, a warp's, reverse's and frame's mapped.
-    pub fn breaks_into(&self, lo: f64, hi: f64, frames: &dyn Frames, out: &mut Vec<f64>) {
-        let push = |t: f64, out: &mut Vec<f64>| {
+    pub fn breaks_into(&self, lo: Time, hi: Time, frames: &dyn Frames, out: &mut Vec<Time>) {
+        let push = |t: Time, out: &mut Vec<Time>| {
             if t >= lo && t <= hi {
                 out.push(t);
             }
@@ -671,6 +720,7 @@ impl Node {
                 }
             }
             Self::Walk { route, timing, start } => {
+                let start = Time::from_seconds(*start);
                 for k in timing.kinks() {
                     push(start + k, out);
                 }
@@ -678,62 +728,58 @@ impl Node {
                     push(start + timing.time_at(s), out);
                 }
             }
-            Self::Keys { keys, between, .. } => {
-                match between {
-                    // Every key: a cubic through Catmull–Rom tangents is smooth in velocity there
-                    // but its acceleration jumps at each (a kink, by this module's definition).
-                    Between::Step | Between::Linear | Between::Cubic => {
-                        keys.iter().for_each(|k| push(k.t, out))
-                    }
-                }
-            }
+            // Every key, for every kind: a cubic through Catmull–Rom tangents is smooth in velocity
+            // there but its acceleration jumps at each (a kink, by this module's definition).
+            Self::Keys { keys, .. } => keys.iter().for_each(|k| push(Time::from_seconds(k.t), out)),
             Self::Sum(nodes) => nodes.iter().for_each(|n| n.breaks_into(lo, hi, frames, out)),
             Self::Sequence { ends, nodes } => {
-                let mut from = f64::NEG_INFINITY;
+                let mut from: Option<Time> = None;
                 for (end, node) in ends.iter().zip(nodes) {
-                    push(*end, out);
+                    let end = Time::from_seconds(*end);
+                    push(end, out);
                     // The piece's own kinks, inside its window.
                     let mut inner = Vec::new();
-                    node.breaks_into(lo.max(from), hi.min(*end), frames, &mut inner);
-                    out.extend(inner.into_iter().filter(|t| *t > from && *t <= *end));
-                    from = *end;
+                    let start = from.map_or(lo, |f| if f > lo { f } else { lo });
+                    node.breaks_into(start, if end < hi { end } else { hi }, frames, &mut inner);
+                    out.extend(inner.into_iter().filter(|t| from.is_none_or(|f| *t > f) && *t <= end));
+                    from = Some(end);
                 }
             }
             Self::Repeat { period, node } => {
                 // One seam, and the child's kinks, in every copy that meets the window.
-                let first = (lo / period).floor() as i64;
-                let mut last = (hi / period).floor() as i64;
+                let first = copy_of(lo, *period);
                 // Saturates: more copies than the read can cut at are listed only to one past the
                 // bound, so the count is over it and `Poses::check` refuses, saying the number;
                 // never an empty list that would be accepted.
-                last = last.min(first + MAX_BREAKS as i64 + 2);
+                let last = copy_of(hi, *period).min(first.saturating_add(MAX_BREAKS as i64 + 2));
                 let mut inner = Vec::new();
-                node.breaks_into(0.0, *period, frames, &mut inner);
-                for k in first..=last + 1 {
-                    let base = period * k as f64;
+                node.breaks_into(Time::ZERO, Time::from_seconds(*period), frames, &mut inner);
+                for k in first..=last.saturating_add(1) {
+                    let base = Time::from_periods(k, *period);
                     push(base, out);
                     for t in &inner {
-                        push(base + t, out);
+                        push(base.plus(*t), out);
                     }
                 }
             }
             Self::Warp { map, node } => {
                 let (a, b) = (map.apply(lo), map.apply(hi));
                 let mut inner = Vec::new();
-                node.breaks_into(a.min(b), a.max(b), frames, &mut inner);
+                node.breaks_into(if a < b { a } else { b }, if a < b { b } else { a }, frames, &mut inner);
                 for tau in inner {
                     push(map.invert(tau), out);
                 }
                 if let TimeMap::Eased { from, until, .. } = map {
-                    push(*from, out);
-                    push(*until, out);
+                    push(Time::from_seconds(*from), out);
+                    push(Time::from_seconds(*until), out);
                 }
             }
             Self::Reverse { about, node } => {
+                let turn = Time::from_seconds(2.0 * about);
                 let mut inner = Vec::new();
-                node.breaks_into(2.0 * about - hi, 2.0 * about - lo, frames, &mut inner);
+                node.breaks_into(turn.minus(hi), turn.minus(lo), frames, &mut inner);
                 for tau in inner {
-                    push(2.0 * about - tau, out);
+                    push(turn.minus(tau), out);
                 }
             }
             Self::Mirror { node, .. } | Self::Scale { node, .. } => node.breaks_into(lo, hi, frames, out),
@@ -746,12 +792,13 @@ impl Node {
 
     /// The kinks in `[lo, hi]`, sorted, each once: see [`Self::breaks_into`].
     #[must_use]
-    pub fn breaks(&self, lo: f64, hi: f64, frames: &dyn Frames) -> Vec<f64> {
+    pub fn breaks(&self, lo: Time, hi: Time, frames: &dyn Frames) -> Vec<Time> {
         let mut out = Vec::new();
         self.breaks_into(lo, hi, frames, &mut out);
-        out.sort_by(f64::total_cmp);
-        // Each once: two that differ by rounding alone (a copy's end and the next copy's seam) are one.
-        out.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12 * a.abs().max(1.0));
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Each once: two that differ by rounding alone (a copy's end and the next copy's seam, a
+        // nanosecond at most) are one.
+        out.dedup_by(|a, b| a.since(*b).abs() <= 1.0e-9);
         out
     }
 
@@ -855,7 +902,7 @@ impl Node {
                     node.check_joints(&format!("{at}.Sequence[{k}].motion"), gravity, frames)?;
                 }
                 for k in 0..nodes.len().saturating_sub(1) {
-                    let t = ends[k];
+                    let t = Time::from_seconds(ends[k]);
                     let (a, b) = (
                         nodes[k].eval(t, gravity, frames).position.to_array(),
                         nodes[k + 1].eval(t, gravity, frames).position.to_array(),
@@ -874,8 +921,8 @@ impl Node {
             Self::Repeat { period, node } => {
                 node.check_joints(&format!("{at}.Repeat.motion"), gravity, frames)?;
                 let (a, b) = (
-                    node.eval(0.0, gravity, frames).position.to_array(),
-                    node.eval(*period, gravity, frames).position.to_array(),
+                    node.eval(Time::ZERO, gravity, frames).position.to_array(),
+                    node.eval(Time::from_seconds(*period), gravity, frames).position.to_array(),
                 );
                 let gap = distance(a, b);
                 if gap > JOINT_TOLERANCE {
@@ -895,26 +942,40 @@ impl Node {
     }
 }
 
+/// Which copy of a repeat of `period` seconds `t` is in: `k` with `k · period ≤ t < (k + 1) · period`,
+/// from the exact remainder, so it is right at a late time. Saturated for a time that is not finite.
+fn copy_of(t: Time, period: f64) -> i64 {
+    let rest = t.rem(period);
+    if !rest.is_finite() {
+        return if t > Time::ZERO { i64::MAX / 4 } else { i64::MIN / 4 };
+    }
+    let grid = t.minus(Time::from_seconds(rest));
+    (grid.seconds() / period).round().clamp(-4.0e18, 4.0e18) as i64
+}
+
 /// Where the keys put the body at `t`: the first key's place before it and the last's after it.
-fn eval_keys(keys: &[Key], between: Between, tangents: &[V], t: f64) -> V {
+fn eval_keys(keys: &[Key], between: Between, tangents: &[V], t: Time) -> V {
     let n = keys.len();
-    if t <= keys[0].t {
+    let at = |k: &Key| Time::from_seconds(k.t);
+    if t <= at(&keys[0]) {
         return keys[0].at;
     }
-    if t >= keys[n - 1].t {
+    if t >= at(&keys[n - 1]) {
         return keys[n - 1].at;
     }
-    let i = keys.partition_point(|k| k.t <= t) - 1;
+    let i = keys.partition_point(|k| at(k) <= t) - 1;
     let (a, b) = (keys[i], keys[i + 1]);
+    // Seconds since the key before, exact whatever the date.
+    let since = t.since_exact(at(&a));
     match between {
         Between::Step => a.at,
         Between::Linear => {
-            let u = (t - a.t) / (b.t - a.t);
+            let u = since / (b.t - a.t);
             add(a.at, scaled(sub(b.at, a.at), u))
         }
         Between::Cubic => {
             let h = b.t - a.t;
-            let u = (t - a.t) / h;
+            let u = since / h;
             let (u2, u3) = (u * u, u * u * u);
             let (h00, h10, h01, h11) =
                 (2.0 * u3 - 3.0 * u2 + 1.0, u3 - 2.0 * u2 + u, -2.0 * u3 + 3.0 * u2, u3 - u2);

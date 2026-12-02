@@ -66,7 +66,7 @@ fn render(gpu: &Gpu, renderer: &Renderer, scene: &SceneSpec, view: &ViewSpec) ->
         scene,
         view,
         highlight: None,
-        time: 0.0,
+        time: cav_core::time::Time::ZERO,
         content: cav_sim::PaneContent::Scene,
         span: None,
         voxels: None,
@@ -407,8 +407,12 @@ fn largest_scene() -> SceneSpec {
         .collect();
     let room = scene.room.as_mut().unwrap();
     (room.origin, room.size) = ([corner; 3], [limits::ROOM_SIZE; 3]);
-    scene.floor =
-        Some(cav_sim::FloorSpec { height: corner, kind: cav_sim::FloorKind::HalfSpace, density: 2400.0 });
+    scene.floor = Some(cav_sim::FloorSpec {
+        height: corner,
+        kind: cav_sim::FloorKind::HalfSpace,
+        density: 2400.0,
+        gradient: None,
+    });
     scene.validate().expect("the largest scene is a valid one");
     scene
 }
@@ -426,7 +430,7 @@ fn gpu_the_largest_valid_scene_renders() {
             scene: &scene,
             view: &view,
             highlight: Some(cav_sim::Target::Tower(500)),
-            time: 0.0,
+            time: cav_core::time::Time::ZERO,
             content: cav_sim::PaneContent::Scene,
             span: None,
             voxels: None,
@@ -610,7 +614,7 @@ fn gpu_a_body_appears_at_its_projected_pixel() {
             scene: &scene,
             view: &view,
             highlight: None,
-            time,
+            time: cav_core::time::Time::from_seconds(time),
             content: cav_sim::PaneContent::Scene,
             span: None,
             voxels: None,

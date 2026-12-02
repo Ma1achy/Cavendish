@@ -39,6 +39,7 @@
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, kg/m (`V/G`),
 //! radians.
 
+use cav_core::time::Time;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -300,12 +301,12 @@ impl From<Far> for Local {
     /// Every node of `far` read directly, with no series.
     fn from(far: Far) -> Self {
         let found = LocalAudit { near: far.nodes.len(), ..LocalAudit::default() };
-        Self { near: far, far: Far { nodes: Vec::new(), rule: Rule::Octupole }, series: None, found }
+        Self { near: far, far: Far { nodes: Vec::new(), rule: Rule::Multipole }, series: None, found }
     }
 }
 
 impl Source for Local {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| self.at(tower, height, lower, upper))
     }
 }

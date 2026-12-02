@@ -16,7 +16,17 @@ motion must be a function of `t` alone, cheap, and smooth between the times it s
    `extend("exclusiveMinimum" = 0.0)` when zero itself is not allowed). Only plain fields: RON
    reads nothing else reliably.
 2. **Where it is.** In `Motion::position(t, gravity)`, the closed form: metres, in the world's
-   frame, at `t` seconds on the scene's clock.
+   frame, at `t` on the scene's clock. `t` is a `cav_core::time::Time` (a whole number of
+   2²⁰ s spans and a small offset: a scene may run for decades), never seconds as one `f64`.
+   **A periodic law takes its phase from `turns(frequency, t)`** (`cav_core::time`), the fraction
+   of `frequency · t` in turns with the whole turns removed exactly, adds a phase in degrees divided
+   by 360 once, and places the body with `cos_turns`, `sin_cos_turns` (`cav_core::trig`). Never
+   `TAU * frequency * t.seconds()`: at 30 years that loses seven digits of phase, and the oracle
+   `validation_a_reading_n_periods_on_is_the_reading_now` (`crates/cav-sim/tests/time_without_limit.rs`)
+   fails it. A repeat of a period in seconds is `t.rem(period)`. Add the new law to `measure_dyadic` in
+   that file, so that the reading `N` periods on, `N` up to 10¹⁰, is checked to be the reading now. A `Time` is made from
+   seconds by `Time::from_seconds` (the same bits below one span, 1,048,576 s), and a callable that
+   takes `impl Into<Time>` takes seconds as an `f64` too.
 3. **Where it is not smooth.** In `Motion::breaks()`, the times at which the path has a kink (a
    pass starts and stops). The quadrature cuts its panels there; a kink that is not listed costs
    accuracy silently. Every kind is named in that match, so the compiler asks. It is a list of
@@ -61,6 +71,20 @@ Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-si
 | `Keys` (keys, between) | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic` too: its acceleration jumps at each) |
 | `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` | combinators on the motions inside them | derived: see below |
 | `In` (frame, motion) | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
+
+**Time.** A tree is evaluated at a `cav_core::time::Time`, never seconds as one `f64`
+(`Node::eval(t: Time, …)`, `breaks_into` over `Time`s). Where a combinator makes a time it keeps the
+digits: a `Repeat` takes `Time::rem(period)` (the phase of the copy, exact from the instant); a `Warp`
+by a rate scales the span's part in integers (`Time::from_periods`, the offset and `low` added with
+`add_exact`) and inverts by integer division (`divide_time`); an easing takes its window's seconds
+from `since_exact`; a `Reverse` and the copies of a repeat's kinks are `Time` sums
+(`Time::from_periods(k, period)` is the exact grid). Plain seconds (`f64`) are only ever *short
+lengths*: a distance along a path, an easing's fraction, a time since a key. A new combinator keeps
+to that, and is added to `measure_dyadic` in `crates/cav-sim/tests/time_without_limit.rs` (a repeat
+of keys, of a path, of an eased warp of a path, and a warp by a rate are there: the reading `N`
+periods on, `N` up to 10¹⁰, is the reading now, bit for bit, and the clock held as `f64` seconds is
+the control that misses) and, if its labels should hold in the page, to `periodic_laws()` in
+`crates/cav-engine/tests/web_equivalence.rs`.
 
 **Compiled once.** A path's arc-length tables are built when a tree is compiled (`Node::compile`),
 not at every position. A scene's bodies are compiled by `Poses` (`SceneSpec::poses()`), which

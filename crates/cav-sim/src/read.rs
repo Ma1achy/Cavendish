@@ -10,6 +10,7 @@
 
 use cav_core::Vec3;
 use cav_core::forward::{Channel, Mass, PHASE_TOLERANCE, Reader, Sign, Slab};
+use cav_core::time::Time;
 use cav_core::voxel::kernel::{MAX_KERNEL_WORK, TreeBody};
 
 use crate::exact::{ExactBody, ExactBound};
@@ -608,7 +609,7 @@ fn base(position: [f64; 3]) -> Vec3 {
 }
 
 /// The body as the forward model takes it.
-fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
+fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
     let body = &spec.bodies[n];
     let poses = Poses::of(spec, n);
     let (from, to) = Poses::window(spec.duration);
@@ -853,7 +854,8 @@ fn contribution_with(
             for (at, tower) in towers.iter().enumerate() {
                 let (lower, upper, difference) = match floor.kind {
                     FloorKind::Slab { thickness } => {
-                        let slab = Slab { density: floor.density, thickness };
+                        // A graded slab reads as the uniform slab of the same column mass (TASK-S6-07).
+                        let slab = Slab { density: floor.column_density(), thickness };
                         let reading = readers.of(at).read(base(tower.position), &slab, 0.0);
                         (reading.lower, reading.upper, signed(at, reading.lower, reading.upper))
                     }
@@ -1037,15 +1039,32 @@ fn contribution_with(
                     ));
                 }
                 if let Some((k, estimate)) = unsettled {
+                    let curved = spec.bodies[n].shape.as_ref().is_some_and(|shape| {
+                        shape.materials(&spec.materials, "material").is_ok_and(|palette| {
+                            palette
+                                .first()
+                                .and_then(|m| m.field.as_ref())
+                                .is_some_and(|f| f.core().linear().is_none())
+                        })
+                    });
                     let point = if spec.bodies[n].radius == 0.0 && spec.bodies[n].shape.is_none() {
                         " (a point mass on the atoms' path has no finite phase)"
+                    } else if curved {
+                        // Two things, both of the density's curvature: the read has a small step
+                        // where a graded leaf's residual enters it (two half-diagonals from an arm
+                        // point), which the flight's rules cannot settle to the tolerance; and the
+                        // estimate has the bound on what the read leaves out of it added.
+                        " (its density field has curvature: each graded leaf's residual enters the read \
+                         within two half-diagonals of an arm point, a step the flight does not settle, and \
+                         the estimate includes the bound on what the read leaves out of it; a finer pitch \
+                         or a tower farther from the body lowers both)"
                     } else {
                         ""
                     };
                     out.warnings.push(Warning::about(
                         at,
                         format!(
-                            "`{label}` at {}: shot {} did not settle; its quadrature estimate is \
+                            "`{label}` at {}: shot {} did not settle; its estimate is \
                              {estimate:.1e} rad{point}",
                             tower.label,
                             k + 1
@@ -1163,12 +1182,12 @@ struct VoxelBody<'a> {
 
 /// Where a shaped body is at a time: seconds on the scene's clock in, metres (the world's frame)
 /// out.
-type Place<'a> = Box<dyn Fn(f64) -> Vec3 + Sync + 'a>;
+type Place<'a> = Box<dyn Fn(Time) -> Vec3 + Sync + 'a>;
 
 /// How a shaped body is read: by its voxels, or exactly ([`crate::shape::Representation`]).
 enum Shaped<'a> {
     /// Leaf by leaf, each a uniform cube.
-    Leaves(TreeBody<Place<'a>>),
+    Leaves(Box<TreeBody<Place<'a>>>),
     /// The solid itself ([`crate::exact`]).
     Exact(Box<ExactBody<Place<'a>>>),
 }
@@ -1179,7 +1198,20 @@ impl VoxelBody<'_> {
     fn read(&self, reader: &Reader, tower: Vec3, readout: f64) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
-                reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, self.max_nodes)
+                let mut audited =
+                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
+                // A graded body whose density curves: what the read leaves out of the curvature
+                // (near an arm, and the high orders far), bounded and read through the same flight,
+                // added to the estimate as the exact body's is (TASK-S6-07's review, I1).
+                if let Some(ledger) = source.graded_ledger() {
+                    let bound = reader.read(tower, &ledger, readout);
+                    let bound = bound.lower.abs() + bound.upper.abs();
+                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    }
+                }
+                audited
             }
             Shaped::Exact(source) => {
                 let mut audited =
@@ -1238,12 +1270,11 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     let turned = poses.is_turned(n);
     let place = std::sync::Arc::clone(&poses);
     let position: Place<'a> = Box::new(move |t| place.position(n, t));
-    let turn = move |t: f64| poses.rotation(n, t);
+    let turn = move |t: cav_core::time::Time| poses.rotation(n, t);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
-        let solid = shape.kind.analytic()?;
-        let density = exact_density(spec, n, solid.as_ref())?;
+        let field = shape.materials(&spec.materials, "material")?.first().and_then(|m| m.field.clone());
         // The narrowest of the instruments' widest arm separations: the closed form is held to it.
         let separation = readers
             .readers
@@ -1253,7 +1284,28 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
                 instrument.kick_velocity().abs() * instrument.half_sequence
             })
             .fold(f64::INFINITY, f64::min);
-        let mut source = ExactBody::analytic(solid, density, separation, position);
+        let mut source = match field.map(|f| f.core()) {
+            None => {
+                let solid = shape.kind.analytic()?;
+                let density = exact_density(spec, n, solid.as_ref())?;
+                ExactBody::analytic(solid, density, separation, position)
+            }
+            Some(f) => {
+                let Some((a, b)) = f.linear() else {
+                    return Err(
+                        "an Exact body's density field must be a polynomial of degree at most 1 (read it \
+                         Pieces for any other)"
+                            .into(),
+                    );
+                };
+                // The linear closed form is of a polyhedron or a mesh.
+                let solid = shape.kind.faceted().map_err(|why| {
+                    format!("an Exact body with a density field must be a polyhedron or a mesh: {why}")
+                })?;
+                let density = exact_density(spec, n, &solid)?;
+                ExactBody::linear(solid, density + a, b, separation, position)?
+            }
+        };
         if turned {
             source = source.turned(turn);
         }
@@ -1268,6 +1320,14 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
+        if !tree.graded.is_empty() && body.orientation.is_some() {
+            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
+            return Err(
+                "a turned body whose material has a density field is not read yet (read it Exact with a \
+                 linear field, or leave it unturned)"
+                    .into(),
+            );
+        }
         let mut source = if shape.representation == Representation::Pieces {
             let solid = shape.kind.solid()?;
             let solids = cav_core::voxel::cut::piece_solids(solid.as_ref(), &tree).map_err(|e| e.0)?;
@@ -1281,7 +1341,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         source.exists = body.exists();
         source.breaks = breaks;
         let cubes = source.cubes();
-        (Shaped::Leaves(source), 4 * cubes as u64, format!("{cubes} leaves"))
+        (Shaped::Leaves(Box::new(source)), 4 * cubes as u64, format!("{cubes} leaves"))
     };
     // The longest flight of any tower's instrument sets the work of a read.
     let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
@@ -1324,14 +1384,14 @@ pub(crate) fn exact_density(
 /// The check rides on the read's own nodes, so it is inside the read's budget of work
 /// ([`cav_core::forward::MAX_NODES`]) by construction. (In S1 it was a second pass over the
 /// flight at a quarter of the spacing: up to 480,000 nodes that no budget counted.)
-struct Watched<'a, P: Fn(f64) -> Vec3 + Sync> {
+struct Watched<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a Mass<P>,
     /// How near the atoms' path counts as on it, metres.
     reach: f64,
     crossed: std::sync::atomic::AtomicBool,
 }
 
-impl<'a, P: Fn(f64) -> Vec3 + Sync> Watched<'a, P> {
+impl<'a, P: Fn(Time) -> Vec3 + Sync> Watched<'a, P> {
     fn new(body: &'a Mass<P>) -> Self {
         Self { body, reach: body.radius.max(1e-3), crossed: std::sync::atomic::AtomicBool::new(false) }
     }
@@ -1342,8 +1402,8 @@ impl<'a, P: Fn(f64) -> Vec3 + Sync> Watched<'a, P> {
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         if time >= self.body.exists.0 && time < self.body.exists.1 && !self.crossed() {
             let offset = (self.body.position)(time) - tower;
             let reach = self.reach;
@@ -1359,7 +1419,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
         self.body.difference(tower, heights, lower, upper, time)
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         self.body.breaks(from, to, out);
     }
 }
@@ -1552,8 +1612,8 @@ pub fn signal_at(spec: &SceneSpec, times: Vec<f64>) -> Result<Signal, String> {
 /// What every tower would read from one shot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadingAt {
-    /// When the shot is read out, seconds.
-    pub time: f64,
+    /// When the shot is read out, on the scene's clock.
+    pub time: Time,
     /// Each tower's phases, in the towers' order.
     pub towers: Vec<Phases>,
     /// The largest quadrature estimate of any source at any tower, radians.
@@ -1573,7 +1633,11 @@ pub struct ReadingAt {
 /// playhead, with the audit's estimate and its warnings. `cancelled` is asked as it goes; when it
 /// says yes the work stops and nothing is returned.
 #[must_use]
-pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ReadingAt> {
+pub fn reading(
+    spec: &SceneSpec,
+    time: impl Into<Time>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ReadingAt> {
     reading_in(&one_call(), spec, time, cancelled)
 }
 
@@ -1584,10 +1648,12 @@ pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync
 pub fn reading_in(
     store: &WorldStore,
     spec: &SceneSpec,
-    time: f64,
+    time: impl Into<Time>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<ReadingAt> {
-    let shot = Shots::together(spec, vec![time]);
+    let time = time.into();
+    // A shot's readout is seconds below a span until the schedule is windowed (TASK-S29-03).
+    let shot = Shots::together(spec, vec![time.seconds()]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
         total.add(&contribution_in(store, spec, source, &shot, cancelled)?);
@@ -1720,7 +1786,7 @@ mod tests {
             };
             // The half-space of the dev scene, and a slab under towers standing at different heights.
             let mut slab = dev::infinite_floor();
-            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0 });
+            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
             for (n, tower) in slab.array.towers.iter_mut().enumerate() {
                 tower.position[2] = 0.37 * n as f64;
             }
@@ -1911,6 +1977,7 @@ mod tests {
             let instrument = scene.array.instrument.instrument();
             let [lower, upper] = instrument.arms();
             let (appears, vanishes) = scene.bodies[0].exists();
+            let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
             let middle = 0.5 * (appears + vanishes);
             let tau = middle - 4.0;
             let mut worst = 0.0f64;
@@ -1919,13 +1986,13 @@ mod tests {
                 // Only the shot launched at 4 s sees it.
                 assert!(ours.iter().enumerate().all(|(k, v)| (k == 2) == (*v != 0.0)), "{ours:?}");
                 let mut always = mass(&scene, 0);
-                always.exists = (f64::NEG_INFINITY, f64::INFINITY);
+                always.exists = (Time::MIN, Time::MAX);
                 let integrand = always.difference(
                     base(scene.array.towers[tower].position),
                     [0.0, instrument.ifo_separation],
                     lower.rise(tau),
                     upper.rise(tau),
-                    middle,
+                    Time::from_seconds(middle),
                 )[0];
                 let expected = instrument.phase_scale() * integrand * (vanishes - appears);
                 worst = worst.max((ours[2] / expected - 1.0).abs());
@@ -1994,6 +2061,29 @@ mod tests {
         assert!(quiet.estimate <= PHASE_TOLERANCE);
     }
 
+    /// The comb's signal against the tag's printout (`tower time phase` lines): every readout time
+    /// to the bit, or the line where one differs; then the worst phase difference, the printout's
+    /// peak and how many lines were compared.
+    fn against_the_tag(frozen: &str, ours: &Signal) -> Result<(f64, f64, usize), String> {
+        let mut compared = 0;
+        let (mut worst_phase, mut peak) = (0.0f64, 0.0f64);
+        for line in frozen.lines().filter(|line| !line.starts_with('#')) {
+            let mut words = line.split_whitespace();
+            let tower: usize = words.next().unwrap().parse().unwrap();
+            let (time, phase): (f64, f64) =
+                (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
+            let k = compared % ours.times(0).len();
+            let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
+            if ours.times(0)[k].to_bits() != time.to_bits() {
+                return Err(format!("line {compared}: the schedule is not the tag's"));
+            }
+            worst_phase = worst_phase.max((here - phase).abs());
+            peak = peak.max(phase.abs());
+            compared += 1;
+        }
+        Ok((worst_phase, peak, compared))
+    }
+
     /// How many values of two series differ in any bit.
     fn bits_differing(a: &[f64], b: &[f64]) -> usize {
         assert_eq!(a.len(), b.len());
@@ -2007,9 +2097,20 @@ mod tests {
         slice: "S2",
         reference: Exact,
         against: "the comb's signal against what the engine at the tag s1-point-mass printed (a fixture: 5000 readout times and phases); and the comb and the pass with every tower's offset zero, against each shot read as S1 read it (the audited read at k·cycle + 2T, sources summed in the scene's order); values of any channel that differ in any bit",
-        unit: Count,
-        tolerance: 0.0,
+        unit: Relative,
+        tolerance: 1e-12,
         measure: {
+            // Restated in TASK-S6-12 (`docs/slices/S29.md` §7). Criteria, written before measuring:
+            // (1) the schedule is the old one *exactly*: every readout time against the tag's, and
+            // with every offset zero each channel against S1's own arithmetic by today's reader, to the
+            // bit (the same code on both sides, so no maths library in the difference); (2) the comb's
+            // phases against the tag's: within 1e-12 of the signal's peak. The comb is a `Linear`
+            // oscillator, whose phase is now reduced in turns and placed by the portable cosine
+            // (`cav_core::trig`, 1 ulp) where the tag called the platform's `cos`: its position moves
+            // by a few ulps, not bits-for-bits, on any platform. The bound is the oscillator's own
+            // rounding: 2 ulp of a position of 1 m through the read's sensitivity, 1e-12 of peak is
+            // three orders above it. (3) Controls: one bit of a time still fails; a phase moved by
+            // 1e-9 of the peak leaves the bound.
             let mut differing = 0;
             for scene in [dev::comb(), dev::pass(), dev::superposition()] {
                 let ours = signal(&scene).unwrap();
@@ -2042,31 +2143,31 @@ mod tests {
             // `s1-point-mass` printed it, every readout time and every phase, to the bit.
             let frozen = include_str!("../tests/fixtures/s1-comb-signal.txt");
             let ours = signal(&dev::comb()).unwrap();
-            let mut compared = 0;
-            for line in frozen.lines().filter(|line| !line.starts_with('#')) {
-                let mut words = line.split_whitespace();
-                let tower: usize = words.next().unwrap().parse().unwrap();
-                let (time, phase): (f64, f64) =
-                    (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
-                let k = compared % ours.times(0).len();
-                let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
-                differing += usize::from(ours.times(0)[k].to_bits() != time.to_bits());
-                differing += usize::from(here.to_bits() != phase.to_bits());
-                compared += 1;
-            }
+            let (worst_phase, peak, compared) = against_the_tag(frozen, &ours).unwrap();
+            assert_eq!(differing, 0, "the engine's own arithmetic is the schedule's, to the bit");
+            eprintln!("timing.zero_offsets: worst phase difference to the tag {worst_phase:e} rad = {:e} of the peak {peak:e} rad", worst_phase / peak);
             assert_eq!(compared, 5 * ours.times(0).len(), "the fixture has every shot of every tower");
-            // Control: the fixture is not today's numbers by construction: one bit of one of its
-            // phases changed is one difference.
-            let first = frozen.lines().find(|line| !line.starts_with('#')).unwrap();
-            let phase: f64 = first.split_whitespace().nth(2).unwrap().parse().unwrap();
-            let nudged_phase = f64::from_bits(phase.to_bits() ^ 1);
-            assert_ne!(nudged_phase.to_bits(), ours.channel(0, Channel::Gradiometer)[0].to_bits());
+            // Controls, through the same comparison: the printout with one phase moved by 1e-9 of
+            // the peak is outside the bound; with one readout time's last bit flipped, refused.
+            let edit = |f: &dyn Fn(f64, f64) -> (f64, f64)| -> String {
+                let mut lines: Vec<String> = frozen.lines().map(str::to_owned).collect();
+                let i = lines.iter().position(|line| !line.starts_with('#')).unwrap() + 7;
+                let w: Vec<&str> = lines[i].split_whitespace().collect();
+                let (time, phase) = f(w[1].parse().unwrap(), w[2].parse().unwrap());
+                lines[i] = format!("{} {time:?} {phase:?}", w[0]);
+                lines.join("\n")
+            };
+            let moved = against_the_tag(&edit(&|t, p| (t, p + 1e-9 * peak)), &ours).unwrap();
+            assert!(moved.0 / moved.1 > 1e-12, "a phase moved by 1e-9 of the peak is found");
+            let unmoved = against_the_tag(&edit(&|t, p| (t, p)), &ours).unwrap();
+            assert_eq!(unmoved.0.to_bits(), worst_phase.to_bits(), "the edit alone moves nothing");
+            assert!(against_the_tag(&edit(&|t, p| (f64::from_bits(t.to_bits() ^ 1), p)), &ours).is_err());
             // Control: an offset of a millisecond on one tower changes that tower's bits.
             let mut nudged = dev::comb();
             nudged.array.towers[2].timing.offset = 1e-3;
             let (moved, still) = (signal(&nudged).unwrap(), signal(&dev::comb()).unwrap());
             assert!(bits_differing(moved.channel(2, Channel::Gradiometer), still.channel(2, Channel::Gradiometer)) > 100);
-            Measured::Error(differing as f64)
+            Measured::Error(worst_phase / peak)
         },
     }
 
@@ -2462,7 +2563,7 @@ mod tests {
                 asked.fetch_add(1, Ordering::Relaxed);
                 Vec3::new(0.0, 0.0, 1.0)
             },
-            exists: (f64::NEG_INFINITY, f64::INFINITY),
+            exists: (Time::MIN, Time::MAX),
             breaks: Vec::new(),
         };
         let watched = Watched::new(&ball);

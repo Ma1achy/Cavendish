@@ -4,7 +4,7 @@
 //!
 //! **The target.** A tower's atoms fly on the vertical segment from its base up its height
 //! ([`Aim`]). A node's bound `B` ([`node_bound`]) is the most the orders its expansion leaves out
-//! (`l ≥ 4`) can change `V(upper) − V(lower)` between two points the tower's height apart, at the
+//! (`l > Summary::kept`: `l ≥ 6` for the world's nodes since TASK-S25-16) can change `V(upper) − V(lower)` between two points the tower's height apart, at the
 //! least distance `R` from the node's expansion centre to the segment ([`Summary::bound`]), times
 //! the flight's radians per kg/m summed over the two interferometers ([`Aim::per`]): so it bounds
 //! the node's share of the gradiometer's error, and of each interferometer's. `B = ∞` when the
@@ -32,13 +32,14 @@
 //! be above `τ`, or infinite) says by how much. Nothing is left out silently.
 //!
 //! **What is read** ([`far_field`], [`LedgerSource`]). The accepted nodes are read through their
-//! expansion to the octupole about each node's centre ([`Summary::difference`]); the ledger the
+//! expansion to the order its summary keeps about each node's centre ([`Rule::difference`]); the ledger the
 //! read reports is their bounds read through the flight ([`LedgerSource`], the quadrature's weights
 //! positive), as S4's moments' bound was. The read gathers the far ones into a local expansion
 //! along the tower's line ([`super::local`]).
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, radians.
 
+use cav_core::time::Time;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -60,15 +61,22 @@ pub const Q_MAX: f64 = 0.5;
 /// The most nodes a cut may accept, and so the most its queue holds. Since the walk goes into the
 /// chunks' trees (TASK-S5-27) a cut of `town` at 1e-6 rad accepts 309,558 blocks
 /// (`docs/slices/S5.md` §7.9); 2^19 holds the queue in about 25 MB and the accepted nodes'
-/// summaries in 172 MB.
+/// summaries in about 327 MB (a [`Summary`] is 624 bytes since it carries the fourth and fifth
+/// moments, TASK-S25-16; `the_summary_s_size_is_known`).
 pub const MAX_CUT_NODES: usize = 524_288;
 
 /// How a node's bound and its reading are made: the read's rule, or a control that breaks it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rule {
-    /// The expansion to the octupole about the node's centre, and the bound on the orders from 4
-    /// with the gradient's factor `l + 1`.
+    /// The expansion about the node's centre to the order its summary carries (order 5 since
+    /// TASK-S25-16; [`Summary::kept`]), and the bound on the orders past it
+    /// ([`Summary::bound`]).
     #[default]
+    Multipole,
+    /// S5's rule: the expansion to the octupole whatever the summary carries, and the bound from
+    /// order 4 by the gradient's form alone. Kept for the rings tier ([`super::rings`]), whose
+    /// radii ([`super::rings::RINGS`]) were measured with it (TASK-S25-16: the orders 4 and 5 would
+    /// let them shrink, not measured).
     Octupole,
     /// A control (`the_walk_needs_its_bound`): the octupole dropped from the expansion and the
     /// factor `l + 1` replaced by 1 in the bound, which no longer covers what is left out. Never
@@ -82,8 +90,14 @@ impl Rule {
     #[must_use]
     pub fn bound(self, summary: &Summary, distance: f64, separation: f64) -> f64 {
         match self {
-            Self::Octupole => summary.bound(distance, separation),
-            Self::Broken => summary.bound_by(FIRST_LEFT_OUT, &|_| 1.0, distance, separation),
+            Self::Multipole => summary.bound(distance, separation),
+            Self::Octupole => summary.bound_by(FIRST_LEFT_OUT, &|l| (l + 1) as f64, distance, separation),
+            // The factor `l + 1` of the gradient's form replaced by 1, and the value's form kept
+            // (never above the sound bound's terms: Summary::bound).
+            Self::Broken => {
+                let value = 2.0 * distance / separation.abs();
+                summary.bound_by(FIRST_LEFT_OUT, &|_| value.min(1.0), distance, separation)
+            }
         }
     }
 
@@ -91,6 +105,7 @@ impl Rule {
     #[must_use]
     pub fn difference(self, summary: &Summary, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
         let order = match self {
+            Self::Multipole => summary.kept,
             Self::Octupole => 3,
             Self::Broken => 2,
         };
@@ -120,7 +135,7 @@ pub struct Aim {
     /// The most nodes the cut may accept: [`MAX_CUT_NODES`] for a read (a larger number is taken
     /// as that), fewer to try the cap.
     pub max_nodes: usize,
-    /// The rule: [`Rule::Octupole`] for every read.
+    /// The rule: [`Rule::Multipole`] for every read.
     pub rule: Rule,
 }
 
@@ -538,7 +553,7 @@ impl Far {
 }
 
 impl Source for Far {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| self.at(tower, height, lower, upper))
     }
 }
@@ -555,7 +570,7 @@ pub struct LedgerSource<'a> {
 }
 
 impl Source for LedgerSource<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let (z0, z1) = (tower.z + height + lower.min(upper), (upper - lower).abs());
             let base = Vec3::new(tower.x, tower.y, z0);
