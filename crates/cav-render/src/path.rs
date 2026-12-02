@@ -194,7 +194,8 @@ struct Piece {
 /// module's notes for the rule and its bound.
 #[must_use]
 pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
-    let place = |t: f64| Vec3::from_array(motion.position(t, gravity));
+    let placed = motion.placed(gravity);
+    let place = |t: f64| Vec3::from_array(placed(t));
     path_through(&place, &motion.breaks_within(span.0, span.1), motion.fastest(gravity), span, allowance)
 }
 
@@ -354,6 +355,10 @@ mod tests {
 
     const G: f64 = 9.81;
 
+    fn pts(points: &[[f64; 3]]) -> Vec<cav_sim::Point> {
+        points.iter().map(|p| cav_sim::Point(*p)).collect()
+    }
+
     fn circle(radius: f64, frequency: f64) -> Motion {
         Motion::Circular {
             centre: [1.0, -2.0, 3.0],
@@ -404,6 +409,131 @@ mod tests {
             },
             Motion::Pass { from: [-8.0, 3.0, 1.0], to: [8.0, 3.0, 1.0], start: 2.0, speed: 2.0 },
         ];
+        // TASK-S6-10 (M6): every new primitive and combinator, in the same loop. Appended, so that
+        // the indices used below stay.
+        let swing = circle(1.5, 0.25);
+        let square = [[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 6.0, 0.0], [0.0, 6.0, 0.0]];
+        let trees = vec![
+            Motion::Path {
+                points: pts(&square),
+                curve: cav_sim::CurveKind::Polyline,
+                corners: 1.5,
+                speed: 3.0,
+                ramp: 0.5,
+                start: 1.0,
+            },
+            Motion::Path {
+                points: pts(&square),
+                curve: cav_sim::CurveKind::Polyline,
+                corners: 0.0,
+                speed: 3.0,
+                ramp: 0.0,
+                start: 1.0,
+            },
+            Motion::Path {
+                points: pts(&[
+                    [0.0, 0.0, 0.0],
+                    [3.0, 2.0, 0.0],
+                    [6.0, -1.0, 1.0],
+                    [9.0, 3.0, 2.0],
+                    [12.0, 0.0, 0.0],
+                ]),
+                curve: cav_sim::CurveKind::CatmullRom,
+                corners: 0.0,
+                speed: 2.0,
+                ramp: 0.0,
+                start: 0.5,
+            },
+            Motion::Path {
+                points: pts(&[
+                    [0.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                    [6.0, 4.0, 0.0],
+                    [8.0, 4.0, 1.0],
+                    [10.0, 4.0, 3.0],
+                    [14.0, 2.0, 3.0],
+                    [15.0, 0.0, 2.0],
+                ]),
+                curve: cav_sim::CurveKind::Bezier,
+                corners: 0.0,
+                speed: 2.0,
+                ramp: 0.0,
+                start: 0.0,
+            },
+            Motion::Waypoints {
+                stops: vec![
+                    cav_sim::Stop { at: [0.0; 3], dwell: 1.0 },
+                    cav_sim::Stop { at: [6.0, 0.0, 0.0], dwell: 0.0 },
+                    cav_sim::Stop { at: [6.0, 5.0, 0.0], dwell: 2.0 },
+                    cav_sim::Stop { at: [0.0, 5.0, 0.0], dwell: 0.0 },
+                ],
+                speed: 1.5,
+                corners: 1.0,
+                start: 0.0,
+            },
+            Motion::Keys {
+                keys: vec![
+                    cav_sim::Key { t: 1.0, at: [0.0; 3] },
+                    cav_sim::Key { t: 4.0, at: [4.0, 3.0, 0.0] },
+                    cav_sim::Key { t: 9.0, at: [8.0, -2.0, 1.0] },
+                ],
+                between: cav_sim::Between::Cubic,
+            },
+            Motion::Keys {
+                keys: vec![
+                    cav_sim::Key { t: 1.0, at: [0.0; 3] },
+                    cav_sim::Key { t: 4.0, at: [4.0, 3.0, 0.0] },
+                    cav_sim::Key { t: 9.0, at: [8.0, -2.0, 1.0] },
+                ],
+                between: cav_sim::Between::Linear,
+            },
+            Motion::Sum(vec![
+                Motion::Static { position: [2.0, 0.0, 0.0] },
+                swing.clone(),
+                Motion::Linear { centre: [0.0; 3], amplitude: [0.0, 0.0, 0.3], frequency: 1.5, phase: 0.0 },
+            ]),
+            Motion::Sequence(vec![
+                cav_sim::Piece {
+                    until: 4.0,
+                    motion: Motion::Pass { from: [0.0; 3], to: [6.0, 0.0, 0.0], start: 1.0, speed: 2.0 },
+                },
+                cav_sim::Piece {
+                    until: 9.0,
+                    motion: Motion::Pass {
+                        from: [6.0, 0.0, 0.0],
+                        to: [6.0, 8.0, 0.0],
+                        start: 5.0,
+                        speed: 2.0,
+                    },
+                },
+            ]),
+            Motion::Repeat { period: 4.0, motion: Box::new(swing.clone()) },
+            Motion::Warp {
+                map: cav_sim::TimeMap::Eased { from: 2.0, until: 8.0, ease: cav_sim::Ease::Smoothstep },
+                motion: Box::new(Motion::Pass {
+                    from: [0.0; 3],
+                    to: [6.0, 0.0, 0.0],
+                    start: 3.0,
+                    speed: 1.0,
+                }),
+            },
+            Motion::Warp {
+                map: cav_sim::TimeMap::Rate { rate: 3.0, offset: 0.0 },
+                motion: Box::new(swing.clone()),
+            },
+            Motion::Reverse {
+                about: 6.0,
+                motion: Box::new(Motion::Pass {
+                    from: [0.0; 3],
+                    to: [6.0, 0.0, 0.0],
+                    start: 2.0,
+                    speed: 1.0,
+                }),
+            },
+            Motion::Mirror { point: [0.0; 3], normal: [1.0, 1.0, 0.0], motion: Box::new(swing.clone()) },
+            Motion::Scale { about: [0.0; 3], factor: -2.0, motion: Box::new(swing) },
+        ];
+        let motions: Vec<Motion> = motions.into_iter().chain(trees).collect();
         for motion in &motions {
             let path = path_of(motion, G, (0.0, 12.0), PATH_PIECES);
             assert!(
@@ -437,6 +567,69 @@ mod tests {
         let quick = path_of(&motions[4], G, (0.0, 12.0), 64);
         assert!(quick.capped && quick.pieces() <= 64, "{} pieces", quick.pieces());
         assert!(worst_sag(&motions[4], &quick) > 0.05, "control: capped, it is coarse");
+        // A body in a frame is drawn through it, kinks of the frame's motion included: a train that
+        // sets off at 2 s and stops at 12 s (kinks there), and a walker whose own pass runs 5 to 8.
+        let mut scene = cav_sim::dev::void();
+        scene.duration = 14.0;
+        scene.bodies = vec![
+            cav_sim::BodySpec::moving(
+                "train",
+                1.0,
+                Motion::Pass { from: [0.0; 3], to: [100.0, 0.0, 0.0], start: 2.0, speed: 10.0 },
+            ),
+            cav_sim::BodySpec::moving(
+                "walker",
+                1.0,
+                Motion::In {
+                    frame: "train".into(),
+                    motion: Box::new(Motion::Pass {
+                        from: [0.0; 3],
+                        to: [0.0, 3.0, 0.0],
+                        start: 5.0,
+                        speed: 1.0,
+                    }),
+                },
+            ),
+        ];
+        assert_eq!(scene.validate(), Ok(()));
+        assert!(has_path(&scene, 1));
+        let drawn = path(&scene, 1, PATH_PIECES);
+        assert!(!drawn.capped);
+        let poses = scene.poses();
+        for knot in &drawn.knots {
+            assert_eq!(knot.at, poses.position(1, knot.t), "a vertex off the path");
+        }
+        for kink in [2.0, 5.0, 8.0, 12.0] {
+            assert!(drawn.knots.iter().any(|k| k.t == kink), "no vertex at the kink at {kink} s");
+        }
+        // Control: a vertex at the kink is what cuts it. The sharp-cornered polyline in 8 pieces is
+        // exact with its kinks listed, and coarse (flagged) with them left out.
+        let sharp = &motions[motions.len() - 14];
+        assert!(matches!(sharp, Motion::Path { corners, .. } if *corners == 0.0), "{}", sharp.kind());
+        let placed = sharp.placed(G);
+        let place = |t: f64| Vec3::from_array(placed(t));
+        let listed = path_through(&place, &sharp.breaks_within(0.0, 12.0), sharp.fastest(G), (0.0, 12.0), 8);
+        assert!(!listed.capped && worst_sag(sharp, &listed) <= SAG_FLOOR, "{} pieces", listed.pieces());
+        let unlisted = path_through(&place, &[], 0.0, (0.0, 12.0), 8);
+        assert!(
+            worst_sag(sharp, &unlisted) > 5.0 * SAG_FLOOR,
+            "control: the corner is cut: {} m",
+            worst_sag(sharp, &unlisted)
+        );
+        // Control: a repeat that states half its period is refused, and drawn over its stated period it
+        // is a half circle and the jump back across it (the diameter): not the circle it repeats.
+        let ring = circle(1.5, 0.25);
+        let liar = Motion::Repeat { period: 2.0, motion: Box::new(ring.clone()) };
+        let honest = Motion::Repeat { period: 4.0, motion: Box::new(ring.clone()) };
+        scene.bodies = vec![cav_sim::BodySpec::moving("liar", 1.0, liar.clone())];
+        let why = scene.validate().unwrap_err().to_string();
+        assert!(why.contains("seam"), "{why}");
+        let length = |m: &Motion| {
+            let p = path_of(m, G, (0.0, m.period(G).unwrap()), PATH_PIECES);
+            p.knots.windows(2).map(|w| (w[1].at - w[0].at).length()).sum::<f64>()
+        };
+        // (Chords fall short of the arc by up to a centimetre of sag a piece: a few per cent.)
+        assert!((length(&honest) - TAU * 1.5).abs() < 0.2 && (length(&liar) - (0.5 * TAU + 2.0) * 1.5).abs() < 0.2);
         // And a circle is closed: it ends where it began.
         let ring = path_of(&circle(0.4, 13.0), G, (0.0, 1.0 / 13.0), PATH_PIECES);
         assert!((ring.knots[0].at - ring.knots[ring.pieces()].at).length() < 1e-12);

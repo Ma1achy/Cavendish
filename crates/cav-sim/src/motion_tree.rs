@@ -211,6 +211,12 @@ impl TimeMap {
     }
 }
 
+/// A point on a path: `[x, y, z]` (east, north, up), metres, in the frame of the motion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(extend("x-unit" = "m"))]
+pub struct Point(pub [f64; 3]);
+
 /// A stop on a walk: where, and how long it waits there.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -480,8 +486,8 @@ impl Node {
                     CurveKind::Bezier => Through::Bezier,
                 };
                 let radii = vec![*corners; points.len()];
-                let route =
-                    Route::new(points, through, &radii).map_err(|e| format!("{at}.Path.points: {e}"))?;
+                let route = Route::new(&points.iter().map(|p| p.0).collect::<Vec<V>>(), through, &radii)
+                    .map_err(|e| format!("{at}.Path.points: {e}"))?;
                 let timing = Timing::Profile { speed: *speed, ramp: *ramp, length: route.length() };
                 Self::Walk { route: Box::new(route), timing, start: *start }
             }

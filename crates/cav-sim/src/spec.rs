@@ -1938,8 +1938,12 @@ mod tests {
             seed: 7,
         };
         for (n, kind) in Motion::KINDS.iter().enumerate() {
-            let mut body =
-                BodySpec::moving(&format!("b{n}"), 1.0, Motion::starter(kind, [3.0, 0.0, 1.0]).unwrap());
+            let mut motion = Motion::starter(kind, [3.0, 0.0, 1.0]).unwrap();
+            // The starter of a motion in a frame names a body that is not there: the first body's.
+            if let Motion::In { frame, .. } = &mut motion {
+                *frame = "b0".to_owned();
+            }
+            let mut body = BodySpec::moving(&format!("b{n}"), 1.0, motion);
             (body.appears, body.vanishes) = (Some(1.0), Some(2.0));
             body.radius = 0.1;
             spec.bodies.push(body);

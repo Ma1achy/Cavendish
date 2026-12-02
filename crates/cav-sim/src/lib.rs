@@ -60,7 +60,7 @@ pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use materials::MaterialSpec;
 pub use motion::{ModeSpec, Motion};
-pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Stop, TimeMap};
+pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};

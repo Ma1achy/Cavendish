@@ -20,6 +20,10 @@ fn scene_of(bodies: Vec<BodySpec>) -> SceneSpec {
     scene
 }
 
+fn pts(points: &[[f64; 3]]) -> Vec<cav_sim::Point> {
+    points.iter().map(|p| cav_sim::Point(*p)).collect()
+}
+
 fn body(label: &str, motion: Motion) -> BodySpec {
     BodySpec::moving(label, 1.0, motion)
 }
@@ -342,7 +346,7 @@ fn every_kink_of_a_composed_motion_is_listed() {
         (
             "a path with a ramp",
             Motion::Path {
-                points: vec![a, [4.0, 0.0, 0.0], [4.0, 6.0, 0.0]],
+                points: pts(&[a, [4.0, 0.0, 0.0], [4.0, 6.0, 0.0]]),
                 curve: CurveKind::Polyline,
                 corners: 0.0,
                 speed: 2.0,
@@ -677,7 +681,7 @@ fn paths_go_at_their_speed() {
     // ---- The polyline with corners.
     let (speed, start, r) = (2.0, 3.0, 2.0);
     let path = |corners: f64| Motion::Path {
-        points: vec![[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+        points: pts(&[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]]),
         curve: CurveKind::Polyline,
         corners,
         speed,
@@ -775,7 +779,7 @@ fn paths_go_at_their_speed() {
         };
         let reference_length: f64 = pieces.iter().map(bezier_length).sum();
         let motion =
-            Motion::Path { points: points.clone(), curve, corners: 0.0, speed: 1.0, ramp: 0.0, start: 0.0 };
+            Motion::Path { points: pts(&points), curve, corners: 0.0, speed: 1.0, ramp: 0.0, start: 0.0 };
         let (got, bound) = motion.path_length().unwrap();
         assert!((got - reference_length).abs() <= 1e-12, "{name}: length {got} against {reference_length}");
         println!(
@@ -808,7 +812,7 @@ fn paths_go_at_their_speed() {
     }
     // A path with a ramp: it covers the distance the profile says. 10 m at 2 m/s with a 1 s ramp: 6 s.
     let ramped = Motion::Path {
-        points: vec![[0.0; 3], [10.0, 0.0, 0.0]],
+        points: pts(&[[0.0; 3], [10.0, 0.0, 0.0]]),
         curve: CurveKind::Polyline,
         corners: 0.0,
         speed: 2.0,
@@ -823,7 +827,7 @@ fn paths_go_at_their_speed() {
     // Too short to reach its speed: a triangle (a 0.5 m path at 2 m/s with a 1 s ramp: a = 2 m/s²,
     // half way (0.25 m) at t = √(2·0.25/2) = 0.5 s, all of it at 1 s).
     let short = Motion::Path {
-        points: vec![[0.0; 3], [0.5, 0.0, 0.0]],
+        points: pts(&[[0.0; 3], [0.5, 0.0, 0.0]]),
         curve: CurveKind::Polyline,
         corners: 0.0,
         speed: 2.0,

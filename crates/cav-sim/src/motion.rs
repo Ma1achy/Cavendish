@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::motion_tree::{
     Between, CurveKind, Cycle, Key, MAX_MOTION_DEPTH, MAX_MOTION_NODES, MAX_PATH_POINTS, NoFrames, Node,
-    Piece, Stop, TimeMap,
+    Piece, Point, Stop, TimeMap,
 };
 
 /// Where a body is as a function of time. Every position is `[x, y, z]` (east, north, up) in
@@ -162,8 +162,7 @@ pub enum Motion {
         /// The points the path goes through (a Bézier path's controls too), metres, at least two,
         /// neighbours apart.
         #[schemars(length(min = 2, max = 4096))]
-        #[schemars(extend("x-unit" = "m"))]
-        points: Vec<[f64; 3]>,
+        points: Vec<Point>,
         /// Which curve goes through them.
         curve: CurveKind,
         /// For a polyline: the radius of the arc that rounds each corner, metres; 0 for sharp
@@ -361,7 +360,7 @@ impl Motion {
                 modes: vec![ModeSpec { frequency: 2.3, scale: 1.0, phase: 0.0 }],
             },
             "Path" => Self::Path {
-                points: vec![at, [x + 4.0, y, z], [x + 4.0, y + 4.0, z]],
+                points: vec![Point(at), Point([x + 4.0, y, z]), Point([x + 4.0, y + 4.0, z])],
                 curve: CurveKind::Polyline,
                 corners: 1.0,
                 speed: 1.0,
@@ -560,6 +559,18 @@ impl Motion {
         }
     }
 
+    /// A function of time that gives [`Self::position`], compiled once: the way to place a tree
+    /// many times (a drawn path, a test over 10⁴ times). Frames are at rest at the origin.
+    #[must_use]
+    pub fn placed(&self, gravity: f64) -> impl Fn(f64) -> [f64; 3] + Send + Sync + '_ {
+        let node = if self.is_plain() { None } else { Some(self.compiled()) };
+        move |t| match &node {
+            None => self.position(t, gravity),
+            Some(Some(node)) => node.eval(t, gravity, &NoFrames).position.to_array(),
+            Some(None) => self.anchor().0,
+        }
+    }
+
     /// The times at which the motion is not smooth, seconds on the scene's clock, in rising
     /// order: a pass starts and stops. Empty for a motion that is smooth throughout.
     #[must_use]
@@ -621,7 +632,7 @@ impl Motion {
             Self::Pendulum { pivot, .. } => named(*pivot, "Pendulum.pivot"),
             Self::Sphere { centre, .. } => named(*centre, "Sphere.centre"),
             Self::Modes { centre, .. } => named(*centre, "Modes.centre"),
-            Self::Path { points, .. } => named(points[0], "Path.points[0]"),
+            Self::Path { points, .. } => named(points[0].0, "Path.points[0]"),
             Self::Waypoints { stops, .. } => named(stops[0].at, "Waypoints.stops[0].at"),
             Self::Keys { keys, .. } => named(keys[0].at, "Keys.keys[0].at"),
             Self::Sum(parts) => through(&parts[0], "Sum[0]"),
@@ -682,7 +693,7 @@ impl Motion {
                 *from = add(*from, by);
                 *to = add(*to, by);
             }
-            Self::Path { points, .. } => points.iter_mut().for_each(|p| *p = add(*p, by)),
+            Self::Path { points, .. } => points.iter_mut().for_each(|p| p.0 = add(p.0, by)),
             Self::Waypoints { stops, .. } => stops.iter_mut().for_each(|s| s.at = add(s.at, by)),
             Self::Keys { keys, .. } => keys.iter_mut().for_each(|k| k.at = add(k.at, by)),
             Self::Sum(parts) => parts[0] = parts[0].shifted(by),
@@ -914,7 +925,7 @@ impl Motion {
             Self::Path { ref points, curve, corners, speed, ramp, start } => {
                 count("points", points.len(), 2)?;
                 for (k, p) in points.iter().enumerate() {
-                    point(&format!("points[{k}]"), *p)?;
+                    point(&format!("points[{k}]"), p.0)?;
                     if k > 0 && *p == points[k - 1] {
                         return Err(format!(
                             "{at}.Path.points[{k}]: the same point as points[{}]; neighbours must be apart",
@@ -1130,6 +1141,109 @@ mod tests {
             },
             Motion::Modes { centre: [0.0; 3], amplitude: line, modes: modes(2.5) },
         ];
+        // TASK-S6-10: composed motions, whose periods are worked by hand. A sum repeats when its
+        // parts do together (0.5 Hz and 0.25 Hz: every 4 s; 0.3 Hz and 0.2 Hz, 3⅓ s and 5 s: every
+        // 10 s); a warp divides the period by its rate; a reverse, a mirror and a scale keep it; a
+        // repeat has its child's period when the stated one is a whole number of them (8 s of a
+        // 4 s oscillator), and its own when it is not.
+        let osc = |frequency: f64| Motion::Linear {
+            centre: [1.0; 3],
+            amplitude: [0.0, 0.0, 0.5],
+            frequency,
+            phase: 30.0,
+        };
+        let ring = |frequency: f64| Motion::Circular {
+            centre: [0.0; 3],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            frequency,
+            phase: 0.0,
+        };
+        let composed = [
+            (Motion::Sum(vec![osc(0.5), ring(0.25)]), 4.0),
+            (Motion::Sum(vec![osc(0.3), osc(0.2)]), 10.0),
+            (Motion::Sum(vec![Motion::Static { position: [1.0; 3] }, osc(0.25)]), 4.0),
+            (Motion::Warp { map: TimeMap::Rate { rate: 2.0, offset: 1.5 }, motion: Box::new(osc(0.5)) }, 1.0),
+            (Motion::Reverse { about: 3.0, motion: Box::new(ring(0.125)) }, 8.0),
+            (Motion::Mirror { point: [0.0; 3], normal: [1.0, 2.0, 2.0], motion: Box::new(ring(0.5)) }, 2.0),
+            (Motion::Scale { about: [0.0; 3], factor: 3.0, motion: Box::new(ring(0.5)) }, 2.0),
+            (Motion::Repeat { period: 8.0, motion: Box::new(osc(0.25)) }, 4.0),
+            (Motion::Repeat { period: 5.0, motion: Box::new(osc(0.4)) }, 2.5),
+            (
+                // Out and back along a line in 3 s each, then still until 10 s: closes at 10.
+                Motion::Repeat {
+                    period: 10.0,
+                    motion: Box::new(Motion::Sequence(vec![
+                        Piece {
+                            until: 3.0,
+                            motion: Motion::Pass {
+                                from: [0.0; 3],
+                                to: [3.0, 0.0, 0.0],
+                                start: 0.0,
+                                speed: 1.0,
+                            },
+                        },
+                        Piece {
+                            until: 6.0,
+                            motion: Motion::Pass {
+                                from: [3.0, 0.0, 0.0],
+                                to: [0.0; 3],
+                                start: 3.0,
+                                speed: 1.0,
+                            },
+                        },
+                    ])),
+                },
+                10.0,
+            ),
+        ];
+        for (motion, period) in &composed {
+            assert_eq!(motion.period(G), Some(*period), "{}", motion.kind());
+            assert_eq!(motion.frequency(G), Some(1.0 / period), "{}", motion.kind());
+            assert!(motion.fastest(G) >= 1.0 / period, "{}: its quickest part", motion.kind());
+            let mut moved: f64 = 0.0;
+            for t in [0.0, 0.123, 3.7, 11.9] {
+                let (now, later) = (motion.position(t, G), motion.position(t + period, G));
+                assert!(distance(now, later) < 1e-9, "{}: {now:?} then {later:?}", motion.kind());
+                moved = moved.max(distance(now, motion.position(t + 0.5 * period, G)));
+            }
+            assert!(moved > 1e-3, "{}: half its period is not a period", motion.kind());
+        }
+        // No period: parts that do not fit (1 Hz and √2 Hz), a sequence, a path, keys, an easing.
+        let never_composed = [
+            Motion::Sum(vec![osc(1.0), osc(std::f64::consts::SQRT_2)]),
+            Motion::Sequence(vec![
+                Piece { until: 4.0, motion: Motion::Static { position: [0.0; 3] } },
+                Piece { until: 8.0, motion: Motion::Static { position: [0.0; 3] } },
+            ]),
+            Motion::starter("Path", [0.0; 3]).unwrap(),
+            Motion::starter("Waypoints", [0.0; 3]).unwrap(),
+            Motion::Keys {
+                keys: vec![Key { t: 0.0, at: [0.0; 3] }, Key { t: 1.0, at: [1.0, 0.0, 0.0] }],
+                between: Between::Linear,
+            },
+            Motion::Warp {
+                map: TimeMap::Eased { from: 0.0, until: 4.0, ease: crate::Ease::Smoothstep },
+                motion: Box::new(osc(0.5)),
+            },
+        ];
+        for motion in &never_composed {
+            assert_eq!(motion.period(G), None, "{}", motion.kind());
+        }
+        // Control: a repeat that states half the period of what it repeats does not repeat what
+        // it was given; it repeats half of it, and the seam is a jump a scene refuses.
+        let liar = Motion::Repeat { period: 2.0, motion: Box::new(osc(0.25)) };
+        assert_eq!(liar.period(G), Some(2.0));
+        assert!(
+            distance(liar.position(0.0, G), liar.position(2.0 - 1e-9, G)) > 0.5,
+            "the seam is a jump of a metre"
+        );
+        assert!(liar.validate("motion").unwrap_err().contains("seam"));
+        // A sum with a body at rest is as still as the rest.
+        let rest =
+            Motion::Sum(vec![Motion::Static { position: [0.0; 3] }, Motion::Static { position: [1.0; 3] }]);
+        assert_eq!(rest.period(G), None);
+        assert_eq!(rest.frequency(G), None);
         for motion in &repeating {
             let period = motion.period(G).unwrap_or_else(|| panic!("{} repeats", motion.kind()));
             assert!(motion.fastest(G) >= 1.0 / period, "{}: its quickest part", motion.kind());
@@ -1366,10 +1480,77 @@ mod tests {
             assert_eq!(json[variant][field], serde_json::json!([1.0, 2.0, 3.0]), "{path}");
             assert_eq!(motion.validate("bodies[0].motion"), Ok(()), "{}", motion.kind());
         }
+        // The trees (TASK-S6-10): each places its anchor at (1, 2, 3) as it appears, through whatever
+        // it mirrors or scales; the field it names holds what `anchor_for` says.
+        let leaf = |centre: [f64; 3]| Motion::Linear {
+            centre,
+            amplitude: [0.0, 0.0, 1.0],
+            frequency: 0.1,
+            phase: 0.0,
+        };
+        let here = [1.0, 2.0, 3.0];
+        let trees = [
+            Motion::Path {
+                points: vec![Point(here), Point([4.0, 2.0, 3.0])],
+                curve: CurveKind::Polyline,
+                corners: 0.0,
+                speed: 1.0,
+                ramp: 0.0,
+                start: 0.0,
+            },
+            Motion::Waypoints {
+                stops: vec![Stop { at: here, dwell: 0.0 }, Stop { at: [4.0, 2.0, 3.0], dwell: 1.0 }],
+                speed: 1.0,
+                corners: 0.0,
+                start: 0.0,
+            },
+            Motion::Keys { keys: vec![Key { t: 0.0, at: here }], between: Between::Linear },
+            Motion::Sum(vec![leaf(here), leaf([0.0; 3])]),
+            Motion::Sequence(vec![Piece { until: 5.0, motion: leaf(here) }]),
+            Motion::Repeat { period: 10.0, motion: Box::new(leaf(here)) },
+            Motion::Warp { map: TimeMap::Rate { rate: 2.0, offset: 0.0 }, motion: Box::new(leaf(here)) },
+            Motion::Reverse { about: 0.0, motion: Box::new(leaf(here)) },
+            Motion::In { frame: "other".into(), motion: Box::new(leaf(here)) },
+            // Mirrored in x = 0 and scaled by 2 about the origin: the child's field is where the
+            // anchor appears, undone.
+            Motion::Mirror {
+                point: [0.0; 3],
+                normal: [1.0, 0.0, 0.0],
+                motion: Box::new(leaf([-1.0, 2.0, 3.0])),
+            },
+            Motion::Scale { about: [0.0; 3], factor: 2.0, motion: Box::new(leaf([0.5, 1.0, 1.5])) },
+        ];
+        for motion in &trees {
+            let (anchor, path) = motion.anchor();
+            assert!(distance(anchor, here) < 1e-15, "{}: {anchor:?}", motion.kind());
+            let json = serde_json::to_value(motion).unwrap();
+            let field = crate::paths::get(&json, &path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let stored = motion.anchor_for(here);
+            assert_eq!(field, &serde_json::json!(stored), "{path}");
+            // And what a drag sets puts the anchor where it was asked.
+            let moved = motion.anchor_for([5.0, -1.0, 0.5]);
+            let mut json = json.clone();
+            let slot = crate::paths::parse(&path).unwrap();
+            let _ = slot;
+            crate::paths::set(&mut json, &path, serde_json::json!(moved)).unwrap();
+            let dragged: Motion = serde_json::from_value(json).unwrap();
+            assert!(
+                distance(dragged.anchor().0, [5.0, -1.0, 0.5]) < 1e-12,
+                "{}: dragged to {:?}",
+                motion.kind(),
+                dragged.anchor().0
+            );
+            if !matches!(motion, Motion::In { .. }) {
+                assert_eq!(motion.validate("bodies[0].motion"), Ok(()), "{}", motion.kind());
+            }
+        }
+        // Control: the mirror's field is not the point it appears at.
+        let mirrored = &trees[9];
+        assert!(distance(mirrored.anchor_for(here), here) > 1.0);
         // Control: the kinds are as many different words as there are kinds.
         let mut kinds: Vec<&str> = motions.iter().map(Motion::kind).collect();
         kinds.dedup();
-        assert_eq!(kinds.len(), Motion::KINDS.len());
+        assert_eq!(kinds.len(), 7, "the seven closed forms");
     }
 
     #[test]
