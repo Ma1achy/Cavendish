@@ -652,6 +652,11 @@ fn every_kind_is_exact_on_its_pieces() {
 /// `rho0 + k z`, by product quadrature in spherical coordinates (radial Gauss–Legendre 24, polar
 /// 48, azimuth trapezoid 96: exact for the density's angular content).
 fn ball_by_quadrature(a: f64, rho0: f64, k: f64, p: Vec3) -> (f64, Vec3, f64) {
+    ball_by_quadrature_of(a, &|s: Vec3| rho0 + k * s.z, p)
+}
+
+/// [`ball_by_quadrature`] for any density `rho` (kg/m³ at a point from the centre).
+fn ball_by_quadrature_of(a: f64, rho: &dyn Fn(Vec3) -> f64, p: Vec3) -> (f64, Vec3, f64) {
     let (radial, polar) = (rule(24), crate::forward::gauss_legendre(48));
     let nphi = 96;
     // Summed in double-double, as [D] B5 summed with `fsum`: 110,592 terms.
@@ -664,7 +669,7 @@ fn ball_by_quadrature(a: f64, rho0: f64, k: f64, p: Vec3) -> (f64, Vec3, f64) {
                 let phi = std::f64::consts::TAU * f64::from(ip) / f64::from(nphi);
                 let s = Vec3::new(r * st * phi.cos(), r * st * phi.sin(), r * ct);
                 let dm =
-                    wr * 0.5 * a * wt * (std::f64::consts::TAU / f64::from(nphi)) * r * r * (rho0 + k * s.z);
+                    wr * 0.5 * a * wt * (std::f64::consts::TAU / f64::from(nphi)) * r * r * rho(s);
                 let d = s - p;
                 let d2 = d.dot(d);
                 let dn = d2.sqrt();
@@ -697,6 +702,76 @@ fn ball_closed(a: f64, rho0: f64, k: f64, p: Vec3) -> (f64, Vec3, f64) {
     );
     let gzz = -m * (1.0 / r3 - 3.0 * p.z * p.z / r5) + pz * (-9.0 * p.z / r5 + 15.0 * p.z.powi(3) / r7);
     (u, g, gzz)
+}
+
+/// The attraction over `G` (kg/m²) at `p` inside a ball of radius `a` whose density is `rho(r)`, by
+/// quadrature in spherical coordinates about `p` itself (`g = ∫ ρ n ds dΩ` to the boundary: the
+/// integrand has no singularity there, which a rule about the ball's centre cannot say), in
+/// double-double. Polar 48, azimuth 96, radial 24 Gauss–Legendre.
+fn inside_ball_by_quadrature(a: f64, rho: &dyn Fn(f64) -> f64, p: Vec3) -> Vec3 {
+    let (radial, polar) = (rule(24), crate::forward::gauss_legendre(48));
+    let nphi = 96;
+    let mut g = [Dd::ZERO; 3];
+    for &(ct, wt) in &polar {
+        let st = (1.0 - ct * ct).sqrt();
+        for ip in 0..nphi {
+            let phi = std::f64::consts::TAU * (f64::from(ip) + 0.5) / f64::from(nphi);
+            let n = Vec3::new(st * phi.cos(), st * phi.sin(), ct);
+            // The distance along `n` from `p` to the sphere.
+            let b = p.dot(n);
+            let far = -b + (b * b + a * a - p.dot(p)).sqrt();
+            for &(xs, ws) in radial {
+                let s = 0.5 * far * (xs + 1.0);
+                let w = ws * 0.5 * far * wt * (std::f64::consts::TAU / f64::from(nphi)) * rho((p + n * s).length());
+                for (acc, c) in g.iter_mut().zip(n.to_array()) {
+                    *acc = acc.add(Dd::of(w * c));
+                }
+            }
+        }
+    }
+    Vec3::new(g[0].value(), g[1].value(), g[2].value())
+}
+
+#[test]
+fn d2_a_radial_density_is_a_point_outside_and_its_enclosed_mass_inside() {
+    // D2 (a), the radial half: a ball of density ρ(r) = ρ₀ + k r², radius a. Outside, its
+    // potential and attraction are a point mass's, M = 4π(ρ₀a³/3 + k a⁵/5), at 1.5 to 10 radii
+    // (≤ 1e-13 relative); inside, the attraction is G M(r)/r² towards the centre, M(r) the mass
+    // within r, at 0.1 to 0.9 radii (≤ 1e-13). The quadrature is independent of the closed form
+    // (shells about the centre outside; spheres about the point inside). Controls: the whole
+    // mass used inside, and the mean density's mass outside, each miss by ≥ 1e-3.
+    let (a, rho0, k) = (2.0, 3000.0, 200.0);
+    let pi = std::f64::consts::PI;
+    let mass = |r: f64| 4.0 * pi * (rho0 * r.powi(3) / 3.0 + k * r.powi(5) / 5.0);
+    let rho = |r: f64| rho0 + k * r * r;
+    let (mut worst, mut control) = (0f64, f64::INFINITY);
+    for (n, radii) in [1.5, 2.0, 3.0, 5.0, 10.0].into_iter().enumerate() {
+        let dir = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.2, 0.5), Vec3::new(0.0, 0.8, -0.1)][n % 3]
+            .normalised();
+        let p = dir * (radii * a);
+        let (u, g, _) = ball_by_quadrature_of(a, &|s: Vec3| rho(s.length()), p);
+        let (m, r) = (mass(a), p.length());
+        worst = worst.max((u + m / r).abs() / (m / r)).max((g + p * (m / (r * r * r))).length() / (m / (r * r)));
+        let flat = 4.0 * pi * rho0 * a.powi(3) / 3.0;
+        control = control.min((u + flat / r).abs() / (m / r));
+    }
+    let mut inside_control = f64::INFINITY;
+    for (n, fraction) in [0.1, 0.3, 0.5, 0.7, 0.9].into_iter().enumerate() {
+        let dir = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.2, 0.5), Vec3::new(0.0, 0.8, -0.1)][n % 3]
+            .normalised();
+        let p = dir * (fraction * a);
+        let g = inside_ball_by_quadrature(a, &rho, p);
+        let r = p.length();
+        // The attraction over G is `∫ρ n ds dΩ` (towards the matter): `−M(r) p/r³`, the shells
+        // beyond `r` cancelling.
+        let want = p * (-mass(r) / (r * r * r));
+        let attraction = g;
+        worst = worst.max((attraction - want).length() / want.length());
+        inside_control = inside_control.min((attraction - p * (-mass(a) / (r * r * r))).length() / want.length());
+        eprintln!("D2a radial inside {fraction}: {:.1e}", (attraction - want).length() / want.length());
+    }
+    assert!(worst <= 1e-13, "{worst:e}");
+    assert!(control >= 1e-3 && inside_control >= 1e-3, "{control:e} {inside_control:e}");
 }
 
 /// D2 (a): the closed form against quadrature at 1.5 to 10 radii, the worst relative error of U,

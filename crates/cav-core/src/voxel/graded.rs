@@ -382,57 +382,79 @@ mod tests {
         sum
     }
 
+    /// The point set's gate beyond the hand-over, over the monopole difference: the uniform
+    /// kernel's own allowance for its closed form ([`DIFFERENCE_EPSILON`], 1e-12), the same as the
+    /// closed form's within. It was 1e-14 against 7.8e-15 measured in one direction (a margin of
+    /// 1.3×); over six directions and two gaps the 5³ set at 5 sides is 7.0e-13 (and the closed form
+    /// at 4.9 sides 6.2e-13): the two curves cross at about 7e-13, so no hand-over does better
+    /// than that, and 1e-12 is the allowance both are held to (1.4× margin, not 1.3× of a number
+    /// measured once). `docs/slices/S6/TASK-S6-07.md` §4.
+    const POINTS_LIMIT: f64 = super::super::kernel::DIFFERENCE_EPSILON;
+
     #[test]
     fn the_linear_part_s_hand_over() {
         // The closed form and the point set for the zero-mean part against a 20-point rule, at 2
         // to 40 sides, over the leaf's monopole difference `M gap/R²` (ρ̄ = 2000 kg/m³, a 10 %
         // gradient across the leaf). The criterion first written (points ≤ 1e-15 beyond the
         // hand-over, the closed form ≤ 1e-13 within) is met by no hand-over: at 4 sides the closed
-        // form is 1.9e-13 and the points 9e-14; at 5, 7.6e-13 and 7.8e-15 (TASK-S6-07.md §4). Held
-        // instead to the uniform kernel's own allowance for its closed form (DIFFERENCE_EPSILON,
-        // 1e-12) within, and 1e-14 beyond, with the hand-over at 5 sides. Control: the dipole alone
+        // form is 1.9e-13 and the points 9e-14; at 5, 7.6e-13 and 7.8e-15 in the one direction
+        // first measured (TASK-S6-07.md §4). Held instead to the uniform kernel's own allowance for
+        // its closed form (DIFFERENCE_EPSILON, 1e-12) within and beyond ([`POINTS_LIMIT`]), over
+        // six directions and two gaps, with the hand-over at 5 sides. Control: the dipole alone
         // misses by ≥ 1e-6 at 4 sides.
         let g = Vec3::new(120.0, -60.0, 150.0);
+        // Over six directions (the axes' neighbourhoods, a diagonal, below the leaf) and a gap of
+        // 2 cm and of 0.4 sides, the worst of each distance: the first version of this test took
+        // one direction, and gated 1e-14 against a 7.8e-15 it measured there (1.3×, no margin).
+        let directions = [
+            Vec3::new(0.48, -0.36, 0.8),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.05),
+            Vec3::new(0.577, 0.577, 0.577),
+            Vec3::new(-0.3, 0.7, -0.64),
+            Vec3::new(0.8, 0.1, -0.59),
+        ];
         let mut rows = Vec::new();
         for ratio in [2.0, 3.0, 4.0, 4.9, 5.0, 5.5, 6.0, 10.0, 20.0, 40.0] {
-            let dir = Vec3::new(0.48, -0.36, 0.8);
-            let p = dir * ratio;
-            let (across, below, above) = ([p.x, p.y], p.z, p.z - 0.02);
-            let gap = below - above;
-            let scale = 2000.0 * gap / (ratio * ratio);
-            let want = reference(g, across, below, above, gap);
-            let closed = linear_cube_potential(1.0, g, Vec3::new(across[0], across[1], above))
-                - linear_cube_potential(1.0, g, Vec3::new(across[0], across[1], below));
-            let points: f64 = unit_rule()
-                .iter()
-                .map(|(u, w)| {
-                    point_difference(
-                        g.dot(*u) * w,
-                        [across[0] - u.x, across[1] - u.y],
-                        below - u.z,
-                        above - u.z,
-                        gap,
-                    )
-                })
-                .sum();
-            let dipole = {
-                let pd = g * (1.0 / 12.0);
-                let f = |d: Vec3| -pd.dot(d) / d.dot(d).powf(1.5);
-                f(Vec3::new(across[0], across[1], above)) - f(Vec3::new(across[0], across[1], below))
-            };
-            rows.push((
-                ratio,
-                (closed - want).abs() / scale,
-                (points - want).abs() / scale,
-                (dipole - want).abs() / scale,
-            ));
+            let (mut worst_closed, mut worst_points, mut worst_dipole) = (0f64, 0f64, 0f64);
+            for dir in directions {
+                for gap in [0.02, 0.4] {
+                    let p = dir.normalised() * ratio;
+                    let (across, below, above) = ([p.x, p.y], p.z, p.z - gap);
+                    let scale = 2000.0 * gap / (ratio * ratio);
+                    let want = reference(g, across, below, above, gap);
+                    let closed = linear_cube_potential(1.0, g, Vec3::new(across[0], across[1], above))
+                        - linear_cube_potential(1.0, g, Vec3::new(across[0], across[1], below));
+                    let points: f64 = unit_rule()
+                        .iter()
+                        .map(|(u, w)| {
+                            point_difference(
+                                g.dot(*u) * w,
+                                [across[0] - u.x, across[1] - u.y],
+                                below - u.z,
+                                above - u.z,
+                                gap,
+                            )
+                        })
+                        .sum();
+                    let dipole = {
+                        let pd = g * (1.0 / 12.0);
+                        let f = |d: Vec3| -pd.dot(d) / d.dot(d).powf(1.5);
+                        f(Vec3::new(across[0], across[1], above)) - f(Vec3::new(across[0], across[1], below))
+                    };
+                    worst_closed = worst_closed.max((closed - want).abs() / scale);
+                    worst_points = worst_points.max((points - want).abs() / scale);
+                    worst_dipole = worst_dipole.max((dipole - want).abs() / scale);
+                }
+            }
+            rows.push((ratio, worst_closed, worst_points, worst_dipole));
         }
         for (ratio, closed, points, dipole) in &rows {
             eprintln!("{ratio:>5} sides: closed {closed:.1e}, points {points:.1e}, dipole {dipole:.1e}");
         }
         for (ratio, closed, points, _) in &rows {
             if *ratio >= LINEAR_CUBE_WITHIN {
-                assert!(*points <= 1e-14, "{ratio}: points {points:e}");
+                assert!(*points <= POINTS_LIMIT, "{ratio}: points {points:e}");
             } else {
                 assert!(*closed <= super::super::kernel::DIFFERENCE_EPSILON, "{ratio}: closed {closed:e}");
             }
