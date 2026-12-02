@@ -117,7 +117,7 @@
 # TASK-PY-STYLE (the Python style checked in quick): 1 new quick test (xtask: the quick tier runs the
 # Python style check and pyright).
 # TASK-S6-09 on the GPU PC: quick 889 and gpu 68 counted there before main's one; 890 together.
-quick 917
+quick 918
 gpu 68
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
