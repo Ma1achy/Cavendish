@@ -1,0 +1,91 @@
+# Criteria for the keyed-noise note, written before any number was measured
+
+Committed before `scripts` were run (git history shows the order). A criterion that is missed is
+recorded as missed in the note; none is moved. All sample sizes and seeds below are fixed here.
+
+## C-G: generators (keys to words)
+
+Candidates: S11's existing `cadence::keyed` (four SplitMix64/Stafford-13 rounds, one per key field),
+Philox4x32-10, Threefry2x64-20, and stream splitting (one sequential SplitMix64 or xoshiro256** per
+(seed, tower), seeded from an adjacent key).
+
+- G1 known answers: Philox4x32-10 and Threefry2x64-20 reproduce the published Random123 known-answer
+  vectors, else the generator is reported as "not verified" and takes no part in the comparison of
+  quality.
+- G2 avalanche: flipping any one bit of any one of the four key fields (256 bit positions in all)
+  flips each output bit with probability 1/2 ± 5 standard errors, over 4,096 random keys per
+  position (standard error √(1/4/4096) = 0.0078). Pass: every one of 256 × 64 cells inside the band
+  (the false-failure probability of a good mixer is 16,384 × 5.7e-7 = 0.9 %; the seed is fixed).
+- G3 structured keys: for each of five key lattices (shot 0…N−1; tower × shot; stream × shot;
+  seed × shot with seed = 0…; the diagonal (s+i, shot−i)), 2²⁰ words: lag-1 Pearson correlation of the
+  uniforms within ±4/√N, bit-frequency of each of 64 bits within 1/2 ± 4.5 SE, byte chi-square
+  p > 1e-4, and the correlation between the lattice and its image under key-field exchange
+  within ±4/√N.
+- G4 control: a single-round mixer (`mix(seed ^ tower ^ shot)`, no field separation) and a linear key
+  combiner (`seed + stream·C1 + tower·C2 + shot·C3`, no mixing at all) must each fail G2 or G3, and
+  adjacent-seed xorshift64 streams (stream splitting by seed + 1) must fail the correlation test of
+  streams against each other. If a control passes, the test is too weak and is reported so.
+- G5 cost: ns per word on this machine, from a standalone `rustc -O` program, median of 5 runs of
+  10⁸ words, recorded, not gated.
+
+## C-N: Gaussians
+
+- N1 portability: the sampler uses only + − × ÷ √, integer operations and constants; every function
+  it calls is listed. `ln` and `exp` are written out the same way.
+- N2 accuracy: over 2²⁰ uniform-spaced words plus the 2¹⁶ extremes at each end, the round trip
+  Φ(z(p)) / p − 1 against a 60-digit Decimal Φ is ≤ 2e-15 in the lower tail (p < 0.5) and in the
+  upper tail by symmetry; the portable `ln` is within 2 ulp of a 60-digit Decimal `ln` over 10⁵
+  random arguments in [2⁻⁵³, 1) and the portable `exp` within 2 ulp over 10⁵ arguments in [−40, 0].
+- N3 distribution: over 10⁶ keyed Gaussians, mean within 4 SE of 0, variance within 4 SE of 1, skew
+  and excess kurtosis within 4 SE, the Anderson–Darling statistic of the probability-integral
+  transforms below 3.857 (the 1 % point for a fully specified distribution, Stephens 1974; a correct
+  generator fails it 1 % of the time, the seed is fixed); the largest |z| ≤ 8.4 (the quantile of 2⁻⁵³).
+- N4 control: z drawn as the sum of 12 uniforms minus 6 (Irwin–Hall) fails the excess-kurtosis and
+  tail arms; z from a table of only 4,096 quantiles fails AD.
+
+## C-C: coloured noise by keyed bridge trees (the recommendation) and its competitors
+
+- C1 conditional laws: for an Ornstein–Uhlenbeck (OU) process the bridge midpoint's mean and variance
+  against the direct covariance computation (3 × 3 Gaussian conditioning, exact rationals through
+  `fractions` is not possible with exp, so 60-digit Decimal) agree within 1e-12 relative, for d/τ over
+  10⁻⁶…10.
+- C2 random access: the value at any time is a pure function of the key and the time: the same
+  64-bit patterns when evaluated (a) alone, (b) in an increasing sweep with ancestor caching,
+  (c) in a decreasing sweep, (d) in a shuffled order, (e) from windows of 10 and of 10⁶ shots
+  starting anywhere. Pass: every pattern equal.
+- C3 covariance: over 20,000 seeds the sample covariance of an OU term at 12 lags from 0.1τ to 8τ,
+  at 6 start phases (including across the first-level boundary, a mid-level boundary and the finest
+  boundary), is within 4 SE (SE from the sample's own fourth moment) of σ²e^{−Δ/τ}, for the
+  approximation error (root independence e^{−16}, leaf interpolation) stated first and checked to
+  be below one third of the SE.
+- C4 seam statistic: for a process built on blocks of length L (competitors) or on the root grid of
+  the tree, the variance of x(t_b + δ) − x(t_b − δ) at the block boundary t_b, divided by the same
+  quantity at 12 phases away from a boundary, with δ = 0.2 L/16, is within 4 SE of 1 over 20,000
+  seeds. Controls: independent blocks (ratio far from 1: no covariance across the join), and
+  variance-preserving cross-fade (ratio different from 1 by the analytic cos factor). If the
+  Welch PSD of a competitor passes N3's rule while its seam statistic fails, the case for a seam
+  statistic is made; otherwise this is stated.
+- C5 spectrum: the measured Welch PSD (Hann, 50 % overlap, segments of 2¹² samples, 1 s cycle, 2²⁰
+  samples, 20 log bins) of one realisation of each kind (white; 1/f over 6 decades by 2 and by 4
+  terms per decade; random walk; a Lorentzian; a line on white) is within 3 SE of the closed-form
+  PSD of the sampled model in every bin, where SE = PSD/√K_eff with K_eff the bin's number of
+  independent estimates, K_eff measured on white noise (not taken from a formula). Reported also: the
+  fraction of bins beyond 2 and 3 SE over 40 seeds (expected 4.6 % and 0.27 %), so that the
+  family-wise false-failure probability of the 20-bin rule is measured.
+- C6 target ripple: the model PSD of the term list against its power-law target over the band stays
+  within ±0.15 dB at 4 terms per decade and within ±0.6 dB at 2 per decade (to be measured; the
+  numbers are the budget, a miss is reported).
+- C7 independence: two towers with distinct seeds: over 20 bins and 40 seeds the magnitude-squared
+  coherence of every bin lies below the 1 − 0.001^(1/(K−1)) point of Beta(1, K − 1) (the null
+  distribution), and the mean over bins is within 3 SE of 1/K. With a shared group of fraction f =
+  0.3 and 0.7: the coherence magnitude |γ̂| in every bin within 3 SE of f, SE = (1 − f²)/√(2K) (Carter
+  1973, large-K); the Fisher z-transform variance is measured in the script and replaces the
+  formula if it differs by more than 10 %. Control: f = 0 gives the null result.
+- C8 cost per shot, op-counted in Python and measured with a `rustc -O` program: the Gaussians drawn
+  per shot per term for a 1.46 s cycle with jitter, over a sweep, recorded.
+
+## C-R: report criteria
+
+- R1 every number in the note is printed by a script in this directory; `run_all.sh` regenerates
+  `results/*.txt`; the note quotes them.
+- R2 where a source's equation or page could not be read, the note says so.
