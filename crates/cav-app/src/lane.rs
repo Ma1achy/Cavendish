@@ -400,7 +400,10 @@ mod tests {
         let second = lane.send(job(), 1.0);
         assert_eq!(sent(&lane.pump(1.0, &held)), [(0, vec![])], "worker 0 holds it already");
         lane.answered(0, second, vec![]);
-        let plain = lane.send(wire::reading_request(&cav_sim::dev::point(), cav_core::time::Time::from_seconds(1.0)), 2.0);
+        let plain = lane.send(
+            wire::reading_request(&cav_sim::dev::point(), cav_core::time::Time::from_seconds(1.0)),
+            2.0,
+        );
         assert_eq!(sent(&lane.pump(2.0, &held)), [(0, vec![])], "the control: nothing named, nothing sent");
         lane.answered(0, plain, vec![]);
         // Worker 0 fails and is started again: the new one has nothing.

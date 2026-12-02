@@ -45,8 +45,8 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-use cav_sim::SceneSpec;
 use cav_core::time::Time;
+use cav_sim::SceneSpec;
 use cav_sim::read::{self, Contribution, ReadingAt, Shots, Signal, SourceId};
 
 /// The most bytes of contributions the forward stage keeps: the current scene's, and earlier

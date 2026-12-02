@@ -522,9 +522,17 @@ fn a_reading_does_not_wait_for_the_series() {
     assert_ne!(engine.signal().0, SignalState::Refined, "the series is held: it cannot have arrived");
     // The typed form of the same: `ask` waits for what the query needs and asks the worker for a
     // time that is not the playhead's, which `query` alone never does.
-    let Reply::Reading(direct) = engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap() else { panic!() };
+    let Reply::Reading(direct) =
+        engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap()
+    else {
+        panic!()
+    };
     assert_ne!(direct.state, "refined", "nobody had asked for 7.5 s");
-    let Reply::Reading(asked) = engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap() else { panic!() };
+    let Reply::Reading(asked) =
+        engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap()
+    else {
+        panic!()
+    };
     assert_eq!((asked.state.as_str(), asked.time.seconds()), ("refined", 7.5));
     // Control: a signal is what does wait for the series; with no patience it says where it
     // stands, and once the series is let go it arrives.
@@ -1440,7 +1448,9 @@ fn slow_a_truncated_world_read_reaches_every_reply() {
         else {
             panic!("a signal")
         };
-        let Reply::Reading(reading) = engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0)))).unwrap() else {
+        let Reply::Reading(reading) =
+            engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0)))).unwrap()
+        else {
             panic!("a reading")
         };
         let Reply::Periodogram(periodogram) = engine

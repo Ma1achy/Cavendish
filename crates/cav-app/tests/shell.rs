@@ -477,7 +477,11 @@ fn the_timeline_scrubs_and_playback_moves_the_playhead() {
     let at = pos2(lanes.left() + 0.75 * lanes.width(), timeline.bottom() - 20.0);
     rig.click(at);
     assert!(matches!(rig.last_command(), Some(Command::Seek(_))), "{:?}", rig.last_command());
-    assert!((rig.shell.engine.time().seconds() - 9.0).abs() < 0.05, "scrubbed to {}", rig.shell.engine.time().seconds());
+    assert!(
+        (rig.shell.engine.time().seconds() - 9.0).abs() < 0.05,
+        "scrubbed to {}",
+        rig.shell.engine.time().seconds()
+    );
     // A drag is a run of seeks: one journal entry.
     rig.drag(at, at - vec2(200.0, 0.0), PointerButton::Primary);
     assert!(rig.shell.engine.time().seconds() < 8.0);
@@ -491,7 +495,11 @@ fn the_timeline_scrubs_and_playback_moves_the_playhead() {
     assert!(played > 0.3 && played < 0.7, "30 frames at 60 Hz played {played} s");
     rig.shell.run("seek 11.99").unwrap();
     rig.frames(vec![vec![]; 3]);
-    assert!(rig.shell.engine.time().seconds() < 1.0, "the playhead loops: {}", rig.shell.engine.time().seconds());
+    assert!(
+        rig.shell.engine.time().seconds() < 1.0,
+        "the playhead loops: {}",
+        rig.shell.engine.time().seconds()
+    );
     // Control: paused, frames do not move it.
     rig.shell.run("pause").unwrap();
     let paused = rig.shell.engine.time().seconds();
@@ -913,7 +921,11 @@ fn panes_show_plots_and_the_scene() {
     // Dragging on the signal plot moves the playhead to where the pointer is.
     let point = pos2(signal.area.left() + 0.6 * signal.area.width(), signal.area.center().y);
     rig.click(point);
-    assert!((rig.shell.engine.time().seconds() - 240.0).abs() < 1.0, "the playhead is at {}", rig.shell.engine.time().seconds());
+    assert!(
+        (rig.shell.engine.time().seconds() - 240.0).abs() < 1.0,
+        "the playhead is at {}",
+        rig.shell.engine.time().seconds()
+    );
     // Control: back to the scene, and nothing is plotted in that pane.
     rig.shell.run("show scene @2").unwrap();
     rig.frames(vec![vec![]]);

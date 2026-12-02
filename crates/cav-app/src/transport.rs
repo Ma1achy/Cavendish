@@ -290,7 +290,11 @@ pub fn step(shell: &mut Shell, steps: i64, cycle: bool) -> Result<(), String> {
         at
     };
     shell.playing = false;
-    if shell.apply(Command::Seek(cav_core::time::Time::from_seconds(target))) { Ok(()) } else { Err("the seek was refused".to_owned()) }
+    if shell.apply(Command::Seek(cav_core::time::Time::from_seconds(target))) {
+        Ok(())
+    } else {
+        Err("the seek was refused".to_owned())
+    }
 }
 
 /// The tooltip of the control that runs the action `id`: its name, its key and what it does,

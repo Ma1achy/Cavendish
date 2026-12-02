@@ -1694,8 +1694,11 @@ impl Shell {
                 // The selection (or, with nothing selected, the whole scene) fills the active
                 // pane from the present direction: one camera command.
                 let pane = self.engine.active_pane();
-                let (centre, radius) =
-                    crate::camera::bounds_of(self.engine.spec(), self.engine.selection(), self.engine.time().seconds());
+                let (centre, radius) = crate::camera::bounds_of(
+                    self.engine.spec(),
+                    self.engine.selection(),
+                    self.engine.time().seconds(),
+                );
                 // A voxel body's selection box stays in the pane too.
                 let cage = crate::camera::cage_of(self.engine.spec(), self.engine.selection());
                 let command = crate::camera::frame_caged(

@@ -954,7 +954,9 @@ impl Engine {
                 Ok(Request::Ask(Query::Signal { tower, channel, span, compared }))
             }
             ("reading", []) => Ok(Request::Ask(Query::Reading(None))),
-            ("reading", [t]) => Ok(Request::Ask(Query::Reading(Some(Time::from_seconds(number(t, "seconds", name)?))))),
+            ("reading", [t]) => {
+                Ok(Request::Ask(Query::Reading(Some(Time::from_seconds(number(t, "seconds", name)?)))))
+            }
             ("undo", []) => Ok(Request::Do(Command::Undo)),
             ("redo", []) => Ok(Request::Do(Command::Redo)),
             ("select", ["none"]) => Ok(Request::Do(Command::Select(None))),
@@ -1927,11 +1929,21 @@ mod tests {
         }
         // `seek start` and `seek end` are read against the scene and are the seek to that time
         // (which is what the log and the journal then say: `seek 0`, `seek 12`).
-        assert_eq!(engine.parse("seek start"), Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(0.0)))));
-        assert_eq!(engine.parse("seek end"), Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(engine.spec().duration)))));
+        assert_eq!(
+            engine.parse("seek start"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(0.0))))
+        );
+        assert_eq!(
+            engine.parse("seek end"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(engine.spec().duration))))
+        );
         let mut longer = Engine::new();
         longer.run_line("set duration 20").unwrap();
-        assert_eq!(longer.parse("seek end"), Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(20.0)))), "the scene's own end");
+        assert_eq!(
+            longer.parse("seek end"),
+            Ok(Request::Do(Command::Seek(cav_core::time::Time::from_seconds(20.0)))),
+            "the scene's own end"
+        );
         assert!(engine.parse("seek middle").is_err());
         // Control: lines that differ give commands that differ.
         assert_ne!(engine.parse("view top"), engine.parse("view bottom"));

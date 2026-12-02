@@ -603,8 +603,16 @@ fn paper(
         dirty: build.dirty,
     };
     let view = figure.paper.unwrap_or_default();
-    let (drawing, drawn) =
-        crate::paper::drawing(spec, engine.time().seconds(), view, &style, points, figure.title, &revision, &Outlines);
+    let (drawing, drawn) = crate::paper::drawing(
+        spec,
+        engine.time().seconds(),
+        view,
+        &style,
+        points,
+        figure.title,
+        &revision,
+        &Outlines,
+    );
     let (mut shared, mut provenance) = provenance(engine, figure, file, &style);
     merge(
         &mut provenance,

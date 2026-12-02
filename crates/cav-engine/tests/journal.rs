@@ -264,7 +264,16 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     let answer = engine.run_line("journal restart").unwrap();
     assert!(answer.starts_with("the journal starts again"), "{answer}");
     assert_eq!(state(&engine), kept);
-    assert_eq!(kept.1, (Some("AICE 140 m".to_owned()), 2, 0, cav_core::time::Time::from_seconds(4.25), Some(Target::Tower(3))));
+    assert_eq!(
+        kept.1,
+        (
+            Some("AICE 140 m".to_owned()),
+            2,
+            0,
+            cav_core::time::Time::from_seconds(4.25),
+            Some(Target::Tower(3))
+        )
+    );
     assert_eq!(engine.history(), (true, false));
     assert_eq!(steps(&engine), 1);
     // The journal is whole again and is the session: it replays to this state, from memory and

@@ -45,7 +45,7 @@ fn random_time(rng: &mut Rng, spans: i64) -> (Time, i128) {
     let size = pow2(-30 + (rng.next() % 51) as i32);
     let units = ((rng.unit() * 2.0 - 1.0) * size * pow2(GRID)).trunc();
     let offset = units / pow2(GRID);
-    (Time { span, offset }, exact(Time { span, offset }))
+    (Time::new(span, offset), exact(Time::new(span, offset)))
 }
 
 /// The exact count of 2⁻⁶⁰ s of a time whose offset is on the grid.
@@ -102,16 +102,16 @@ fn a_time_is_exact_to_its_bound() {
 
 #[test]
 fn one_instant_written_two_ways_is_one_instant() {
-    let a = Time { span: 3, offset: -5.0 };
-    let b = Time { span: 2, offset: SPAN - 5.0 };
+    let a = Time::new(3, -5.0);
+    let b = Time::new(2, SPAN - 5.0);
     assert_eq!(a, b);
     assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
-    assert!(Time { span: 3, offset: -5.0 } < Time { span: 2, offset: SPAN - 4.0 });
+    assert!(Time::new(3, -5.0) < Time::new(2, SPAN - 4.0));
     assert!(
         Time::from_seconds(f64::NEG_INFINITY) < Time::MIN + 0.0
             || Time::MIN == Time::from_seconds(f64::NEG_INFINITY)
     );
-    assert!(Time::MAX > Time { span: 1 << 62, offset: 1.0 });
+    assert!(Time::MAX > Time::new(1 << 62, 1.0));
     assert_eq!(Time::from_seconds(f64::NAN).partial_cmp(&Time::ZERO), None);
     assert_eq!(-Time::MAX, Time::MIN);
     assert_eq!(Time::from_seconds(f64::INFINITY), Time::MAX);
@@ -189,7 +189,7 @@ fn a_remainder_is_the_exact_one() {
     let mut worst = 0.0f64;
     for _ in 0..1_000 {
         let (span, offset_units) = (954 + rng.signed(2), (rng.next() % (1u64 << 40)) as i128);
-        let t = Time { span, offset: offset_units as f64 / pow2(40) };
+        let t = Time::new(span, offset_units as f64 / pow2(40));
         let exact = ((i128::from(span) << (20 + GRID)) + (offset_units << 20)).rem_euclid(period_units);
         let naive = (span as f64 * SPAN + t.offset) % period;
         worst = worst.max((naive - nearest(exact)).abs());
@@ -296,4 +296,105 @@ fn a_whole_number_of_periods_on_is_the_same_phase() {
             assert_eq!(turns(f, later).to_bits(), base.to_bits(), "f = {f}, N = {n}");
         }
     }
+}
+
+/// `k · period` exactly, as a count of 2⁻⁶⁰ s (for a period of the form `m 2ᵉ` with `e ≥ −60`).
+fn grid_units(k: i64, period: f64) -> i128 {
+    let (m, e) = decompose(period);
+    (i128::from(k) * i128::from(m)) << (e + GRID)
+}
+
+/// Criteria, written first (row C5's primitives; the windows, gaps and loss are TASK-S29-03's):
+/// - `from_periods(k, cycle)` is the exact grid `k · cycle` within 2⁻³⁴ s at every `k` up to 2⁴⁰,
+///   and below a span the same bits as `k as f64 * cycle`;
+/// - a thirty-year run (30 × 365.25 × 86,400 s) at cycles of 2 s and 1.46 s has the shot count
+///   worked by the test as the smallest `k` with `k · cycle ≥` the duration (a binary search on the
+///   exact integers), `periods_before` gives that count exactly, and the last shot is
+///   `from_periods(count − 1, cycle)`, within 2⁻³⁴ s of the exact `(count − 1) · cycle`;
+/// - control: one `f64` of seconds misses the last shot of 1.46 s by ≥ 1e-8 s.
+#[test]
+fn a_thirty_year_grid_is_exact() {
+    let mut rng = Rng(7);
+    // The grid.
+    for _ in 0..100_000 {
+        let cycle = 0.05 + rng.unit() * 100.0;
+        let k = (rng.next() >> 24) as i64; // under 2⁴⁰
+        let t = Time::from_periods(k, cycle);
+        let want = grid_units(k, cycle);
+        assert!((exact(t) - want).abs() as f64 / pow2(GRID) <= pow2(-34) * 1.0001, "{k} × {cycle}");
+        let direct = k as f64 * cycle;
+        if direct.abs() < SPAN {
+            assert_eq!(t.seconds().to_bits(), direct.to_bits(), "{k} × {cycle}: bits kept below a span");
+        }
+        assert_eq!(Time::from_periods(-k, cycle), -t);
+    }
+    let duration = 30.0 * 365.25 * 86_400.0;
+    let end = Time::from_seconds(duration);
+    for cycle in [2.0, 1.46, 3.0, 0.25] {
+        let (m, e) = decompose(cycle);
+        let d = decompose(duration);
+        // k · m 2ᵉ ≥ D 2^ed over the common exponent: the smallest such k, by bisection.
+        let b = e.min(d.1);
+        let step = u128::from(m) << (e - b);
+        let total = u128::from(d.0) << (d.1 - b);
+        let (mut lo, mut hi) = (0u128, total / step + 2);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if mid * step >= total { hi = mid } else { lo = mid + 1 }
+        }
+        let count = lo as u64;
+        assert_eq!(end.periods_before(cycle), Some(count), "cycle {cycle}");
+        let last = Time::from_periods(count as i64 - 1, cycle);
+        let exact_last = grid_units(count as i64 - 1, cycle);
+        assert!((exact(last) - exact_last).abs() as f64 / pow2(GRID) <= pow2(-34) * 1.0001);
+        assert!(last < end && Time::from_periods(count as i64, cycle) >= end, "the last shot is the last");
+        if cycle == 1.46 {
+            let naive = (count - 1) as f64 * cycle;
+            let miss = (naive * pow2(GRID)) as i128 - exact_last;
+            assert!(
+                miss.unsigned_abs() as f64 / pow2(GRID) >= 1.0e-9,
+                "control: a double of seconds is coarse: {miss}"
+            );
+        }
+    }
+    // A time that is not after zero has no shots; a late time with a fine offset says "not exactly".
+    assert_eq!(Time::ZERO.periods_before(2.0), Some(0));
+    assert_eq!(Time::from_seconds(-3.0).periods_before(2.0), Some(0));
+    assert_eq!(Time::from_seconds(0.5).periods_before(2.0), Some(1));
+    assert_eq!(Time::from_seconds(2.0).periods_before(2.0), Some(1), "k · 2 < 2 only for k = 0");
+    assert_eq!(Time::from_seconds(2.0 + 1.0 / 1024.0).periods_before(2.0), Some(2));
+}
+
+/// Criteria, written first: the phase of a *sum* keeps what the offset's rounding dropped. For
+/// 10⁵ random late times `t` (to 1e12 s), two lengths `d₁` and `d₂` (multiples of 2⁻⁶⁰ s up to
+/// 2,000 s, as a flight's `−2T` and node `τ` are) and `f` of 1e-3 to 1e3 Hz, `turns(f, (t + d₁) + d₂)`
+/// is within 2⁻⁵⁰ turns of the exact fraction of `f · (t + d₁ + d₂)`; control: the same sum with
+/// its `low` dropped (`Time::new` of the sum's offset) misses by ≥ 1e-12 turns somewhere.
+#[test]
+fn a_sum_keeps_its_phase() {
+    let mut rng = Rng(8);
+    let (mut worst, mut dropped) = (0.0f64, 0.0f64);
+    for _ in 0..100_000 {
+        let f = log_uniform(&mut rng, 1.0e-3, 1.0e3);
+        let (t, units) = random_time(&mut rng, 1_000_000);
+        let mut length = || {
+            let u = (rng.signed(1 << 40) as f64 / pow2(40) * 2000.0 * pow2(GRID)).trunc();
+            (u as i128, u / pow2(GRID))
+        };
+        let ((u1, d1), (u2, d2)) = (length(), length());
+        let sum = (t + d1) + d2;
+        let (m, e) = decompose(f);
+        // decompose strips trailing zeros: m is odd, f = m 2ᵉ.
+        let k = (GRID - e) as u32;
+        assert!((1..=250).contains(&k));
+        let exact = fraction_of(mul_mod_2_256(m, units + u1 + u2), k);
+        let circular = |got: f64| {
+            let d = (got - exact).rem_euclid(1.0);
+            d.min(1.0 - d)
+        };
+        worst = worst.max(circular(turns(f, sum)));
+        dropped = dropped.max(circular(turns(f, Time::new(sum.span(), sum.offset()))));
+    }
+    assert!(worst <= pow2(-50), "worst {worst:e} turns");
+    assert!(dropped >= 1.0e-12, "control: dropping `low` must miss, missed by {dropped:e}");
 }

@@ -194,22 +194,25 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                 None => out.byte(NOTHING),
             }
         }
-        READING => match read::reading_in(super::world_store(), &spec, Time::new(span, f64::from_bits(head)), &never) {
-            Some(reading) => {
-                out.byte(READING);
-                out.span(reading.time.span());
-                out.float(reading.time.offset());
-                let phases: Vec<f64> =
-                    reading.towers.iter().flat_map(|p| [p.lower, p.upper, p.gradiometer]).collect();
-                out.floats(&phases);
-                out.float(reading.estimate);
-                out.byte(u8::from(reading.settled));
-                out.maybe(reading.truncated);
-                out.world(reading.world.as_ref());
-                out.warnings(&reading.warnings);
+        READING => {
+            match read::reading_in(super::world_store(), &spec, Time::new(span, f64::from_bits(head)), &never)
+            {
+                Some(reading) => {
+                    out.byte(READING);
+                    out.span(reading.time.span());
+                    out.float(reading.time.offset());
+                    let phases: Vec<f64> =
+                        reading.towers.iter().flat_map(|p| [p.lower, p.upper, p.gradiometer]).collect();
+                    out.floats(&phases);
+                    out.float(reading.estimate);
+                    out.byte(u8::from(reading.settled));
+                    out.maybe(reading.truncated);
+                    out.world(reading.world.as_ref());
+                    out.warnings(&reading.warnings);
+                }
+                None => out.byte(NOTHING),
             }
-            None => out.byte(NOTHING),
-        },
+        }
         _ => out.byte(NOTHING),
     }
     out.0
@@ -653,7 +656,9 @@ mod tests {
                 }
             }
             let direct = read::reading(spec, 1.0, &never).unwrap();
-            let Answer::Reading(sent) = answer(&serve(&reading_request(spec, Time::from_seconds(1.0)))).unwrap() else {
+            let Answer::Reading(sent) =
+                answer(&serve(&reading_request(spec, Time::from_seconds(1.0)))).unwrap()
+            else {
                 panic!("{}: no reading came back", spec.name)
             };
             let phases = |r: &ReadingAt| -> Vec<u64> {

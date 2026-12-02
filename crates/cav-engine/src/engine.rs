@@ -2647,7 +2647,11 @@ mod tests {
         assert_eq!(from_everything.digest(), engine.digest());
         // Control: coalescing is not blanket deduplication. A command that does not merely
         // overwrite (a relative one would not; here, one separated by another command) is kept.
-        let separated = run(&[Command::Seek(cav_core::time::Time::from_seconds(1.0)), Command::Select(None), Command::Seek(cav_core::time::Time::from_seconds(2.0))]);
+        let separated = run(&[
+            Command::Seek(cav_core::time::Time::from_seconds(1.0)),
+            Command::Select(None),
+            Command::Seek(cav_core::time::Time::from_seconds(2.0)),
+        ]);
         assert_eq!(separated.journal().len(), 3);
     }
 
@@ -2719,7 +2723,10 @@ mod tests {
             (Command::load(SceneSpec { duration: -1.0, ..SceneSpec::room() }), "duration"),
             (Command::Redo, "nothing to redo"),
         ];
-        let mut engine = run(&[Command::Seek(cav_core::time::Time::from_seconds(2.0)), Command::Select(Some(Target::Room))]);
+        let mut engine = run(&[
+            Command::Seek(cav_core::time::Time::from_seconds(2.0)),
+            Command::Select(Some(Target::Room)),
+        ]);
         let count = refused.len();
         for (command, expected) in refused {
             let before = (engine.digest(), engine.journal().len(), engine.generation());
