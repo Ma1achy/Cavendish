@@ -91,7 +91,7 @@ as it must.
 | D2a | U and g ≤ 2.2e-16; G_zz ≤ 7.1e-16 of `|g|/r` (and of itself) at 1.5–10 radii | met (§5: G_zz's scale) |
 | D2b | graded 1.32e-7 rad against uniform 1.29e-7 rad: ratio 1.023 ≤ 1.1; control 1.63e-3 rad (12,600× the bound) | met (a polyhedron, §5) |
 | D3a | the floor's gradient equals the slab of its column mass to 1e-15 at each interferometer; gradiometer 0; the top's density misses by 11 % | met |
-| D3b | relative error 0.584, 0.287, 0.149, 0.0755, 0.0378, 0.0189 at 10, 25, 50, 100, 200, 400 m; order 0.999 (200–400 m), 0.993 (50–400 m); against the top's column it stalls at 0.04–0.10 | order 1 within 0.1: met as a case; "≥ 1" literally: missed by 0.001, as an edge term `h/L` approaches order 1 from below (§5) |
+| D3b | relative error 0.584, 0.287, 0.149, 0.0755, 0.0378, 0.0189 at 10, 25, 50, 100, 200, 400 m; order 0.999 (200–400 m), 0.993 (50–400 m), 0.94 fitted over all six (the case); against the top's column it stalls at 0.04–0.10 | order 1 within 0.1: met as a case; "≥ 1" literally: missed by 0.001, as an edge term `h/L` approaches order 1 from below (§5) |
 | D4 | 16 points off the top face: worst 4.3e-11 (40 m cells); 12 on it recorded, 7.2e-4 to 2.9e-3; cubic term dropped misses | met (§4.1) |
 | D5 | SHA-256 = `716059dd…303319e` natively (Windows); the term-by-term fade changes it | met natively; the wasm half and the generator lint not done (§6) |
 | D6 | improved noise 3.6e-17, value noise 5.6e-17 of scale (n = 5 against 7, split); unsplit n = 4 misses by ≥ 1e-3 | met |
@@ -129,6 +129,16 @@ from one `box_moments` call. Each cell's `g_z` is summed to third order with com
 - The 12 points on the top face or its edge are recorded, not gated: 7.2e-4 to 2.9e-3. Cells
   touching the point are read through their moments, which do not converge there.
 - Control: the cubic term dropped misses by ≥ 1e-6.
+
+### 4.2 The validation report
+
+Regenerated against `s5-the-world-octree` after merging main: 161 of 161 pass, held to that tag's
+149. The two new cases are `density.graded_sphere` (1.023 against 1.1) and
+`density.graded_slab_is_its_column` (0.0189 against 2.5e-2, order 0.94 against 1 ± 0.1). The other
+new rows are main's (`trig.sin_cos_turns`, `world.series_order_within_its_ledger`). One value
+moved: `world.departures_on_a_plane`, from 1.078e-13 to 1.064e-13 within its 1e-9. That case reads
+a world whose materials carry no field, so it takes none of this task's code. The change came with
+main (S25's budgeted series order) since the report was last written.
 
 ## 5. Where this differs from the brief
 
