@@ -88,7 +88,8 @@ pub enum TimeFunction {
     /// point and at the last after it. At most 256 points, `τ` strictly rising.
     Keyframes {
         /// The points: `[seconds after the spawn, value]`.
-        points: Vec<[f64; 2]>,
+        #[schemars(length(min = 1, max = 256))]
+        points: Vec<Keyframe>,
     },
     /// `cos(2π·frequency·τ + phase)`, its phase reduced exactly ([`cav_core::time::turns`]).
     Periodic {
@@ -103,6 +104,12 @@ pub enum TimeFunction {
     },
 }
 
+/// One point of a [`TimeFunction::Keyframes`]: `[seconds after the spawn, the value there]`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(extend("x-unit" = "s, 1"))]
+pub struct Keyframe(pub [f64; 2]);
+
 /// The most points in a [`TimeFunction::Keyframes`].
 pub const MAX_KEYFRAMES: usize = 256;
 
@@ -114,15 +121,15 @@ impl TimeFunction {
             Self::Constant => 1.0,
             Self::Keyframes { points } => {
                 let (Some(first), Some(last)) = (points.first(), points.last()) else { return 0.0 };
-                if tau <= first[0] {
-                    return first[1];
+                if tau <= first.0[0] {
+                    return first.0[1];
                 }
-                if tau >= last[0] {
-                    return last[1];
+                if tau >= last.0[0] {
+                    return last.0[1];
                 }
                 // The first point past `tau`; the one before it starts the segment.
-                let next = points.partition_point(|p| p[0] <= tau);
-                let (a, b) = (points[next - 1], points[next]);
+                let next = points.partition_point(|p| p.0[0] <= tau);
+                let (a, b) = (points[next - 1].0, points[next].0);
                 a[1] + (b[1] - a[1]) * ((tau - a[0]) / (b[0] - a[0]))
             }
             Self::Periodic { frequency, phase } => {
@@ -141,13 +148,13 @@ impl TimeFunction {
                         points.len()
                     ));
                 }
-                for (k, p) in points.iter().enumerate() {
+                for (k, p) in points.iter().map(|p| p.0).enumerate() {
                     if !p[0].is_finite() || !p[1].is_finite() || p[1].abs() > 1.0e12 {
                         return Err(format!(
                             "{at}.Keyframes.points[{k}]: {p:?} must be finite (value within ±1e12)"
                         ));
                     }
-                    if k > 0 && p[0] <= points[k - 1][0] {
+                    if k > 0 && p[0] <= points[k - 1].0[0] {
                         return Err(format!(
                             "{at}.Keyframes.points[{k}]: its time must be later than the one before"
                         ));
@@ -317,6 +324,7 @@ pub struct LiveState {
     /// How it is turned, a quaternion `[w, x, y, z]` taking the body's frame to the world's; it
     /// is normalised when used. No turn by default.
     #[serde(default = "no_turn")]
+    #[schemars(extend("x-unit" = "1"))]
     pub orientation: [f64; 4],
     /// How fast it turns, radians per second about the world's axes; not at all by default.
     #[serde(default)]
@@ -484,9 +492,12 @@ impl Live {
         }
         let law = &self.law;
         if let Some(drag) = law.drag {
-            let (Drag::Linear { b: v } | Drag::Quadratic { c: v }) = drag;
+            let (name, v) = match drag {
+                Drag::Linear { b } => ("law.drag.Linear.b", b),
+                Drag::Quadratic { c } => ("law.drag.Quadratic.c", c),
+            };
             if !(v.is_finite() && (0.0..=1.0e9).contains(&v)) {
-                return Err(format!("{}: {v} must be from 0 to 1e9", here("law.drag")));
+                return Err(format!("{}: {v} must be from 0 to 1e9", here(name)));
             }
         }
         for (name, count) in
@@ -501,11 +512,16 @@ impl Live {
         }
         for (k, spring) in law.springs.iter().enumerate() {
             let name = format!("law.springs[{k}]");
-            for (field, v) in
-                [("stiffness", spring.stiffness), ("rest", spring.rest), ("damping", spring.damping)]
-            {
-                if !(v.is_finite() && (0.0..=1.0e9).contains(&v)) {
-                    return Err(format!("{}: {v} must be from 0 to 1e9", here(&format!("{name}.{field}"))));
+            for (field, v, most) in [
+                ("stiffness", spring.stiffness, 1.0e9),
+                ("rest", spring.rest, 1.0e6),
+                ("damping", spring.damping, 1.0e9),
+            ] {
+                if !(v.is_finite() && (0.0..=most).contains(&v)) {
+                    return Err(format!(
+                        "{}: {v} must be from 0 to {most}",
+                        here(&format!("{name}.{field}"))
+                    ));
                 }
             }
             if let SpringEnd::Point { position } = spring.to {

@@ -919,14 +919,18 @@ mod tests {
                 amplitude: [1e-3, 0.0, 0.0],
                 modes: vec![ModeSpec { frequency: 1.0, scale: 1.0, phase: 0.0 }],
             },
+            Motion::Live(crate::live::Live::thrown(
+                Time::ZERO,
+                crate::live::LiveState::at_rest([1.0, 2.0, 3.0]),
+            )),
         ];
         for motion in &motions {
             let (anchor, path) = motion.anchor();
             assert_eq!(anchor, [1.0, 2.0, 3.0], "{}", motion.kind());
             // The path is the field's place in the serialised motion: a drag sets it by that path.
             let json = serde_json::to_value(motion).unwrap();
-            let (variant, field) = path.split_once('.').unwrap();
-            assert_eq!(json[variant][field], serde_json::json!([1.0, 2.0, 3.0]), "{path}");
+            let pointer = format!("/{}", path.replace('.', "/"));
+            assert_eq!(json.pointer(&pointer), Some(&serde_json::json!([1.0, 2.0, 3.0])), "{path}");
             assert_eq!(motion.validate("bodies[0].motion"), Ok(()), "{}", motion.kind());
         }
         // Control: the kinds are as many different words as there are kinds.

@@ -137,7 +137,7 @@ impl RotTrack {
 }
 
 /// The quintic Hermite basis at `s` in `[0, 1]`: weights of `(p₀, h v₀, h² a₀, p₁, h v₁, h² a₁)`.
-fn basis(s: f64) -> [f64; 6] {
+pub(crate) fn basis(s: f64) -> [f64; 6] {
     let (s2, s3) = (s * s, s * s * s);
     let (s4, s5) = (s3 * s, s3 * s2);
     [
@@ -165,7 +165,7 @@ fn basis_rate(s: f64) -> [f64; 6] {
 }
 
 /// The quintic through `(p₀, d₀, dd₀)` and `(p₁, d₁, dd₁)` at `s`, over a step of `h` seconds.
-fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 {
+pub(crate) fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 {
     w[0] * p[0]
         + w[1] * (h * d[0])
         + w[2] * (h * h * dd[0])
@@ -176,7 +176,7 @@ fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 
 
 /// The cubic-to-quintic gap at the step's middle for one component: the interpolation error
 /// estimate, `|(h/32)(d₀ − d₁) + (h²/64)(dd₀ + dd₁)|`.
-fn middle_gap(h: f64, d: [f64; 2], dd: [f64; 2]) -> f64 {
+pub(crate) fn middle_gap(h: f64, d: [f64; 2], dd: [f64; 2]) -> f64 {
     ((h / 32.0) * (d[0] - d[1]) + (h * h / 64.0) * (dd[0] + dd[1])).abs()
 }
 
