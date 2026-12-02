@@ -1,14 +1,12 @@
 # TASK-S12-07 report: Carlton and McCabe's closed form and Fig. 3
 
-Branch `task/TASK-S12-07` (mirrored on `claude/task-s12-07-carlton-eq13-ddavgf`). Full record:
+Branch `task/TASK-S12-07-clean`. Full record:
 `docs/slices/S12.md` §7, "TASK-S12-07".
 
 ## Read this first
 
-- **The first commit on both branches contains `oracle/target/` by mistake** (a build directory, over
-  1,000 files, about 58 MB in its biggest file); the next commit removes and ignores it. I did not
-  rewrite history (the rules forbid it). **Squash-merge this PR**, or the build files enter `main`'s
-  history for ever.
+- This is the clean rebuild (`task/TASK-S12-07-clean`, one commit on main) of PR 346, whose branch carried a
+  build directory by mistake; merge this one, not 346.
 - **Three of the brief's criteria and two of O2's bands miss as written** (O2 cannot close in S12-03 until the
   car and rodent bands are settled) and were not moved; each is an ignored, failing test so the miss stays visible:
   1. C1 at D = 400 m, 1e-3: measured 2.44e-3. It is Eq. 13's truncation (the gap falls as D⁻²).
