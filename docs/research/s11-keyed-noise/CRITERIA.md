@@ -135,3 +135,15 @@ cannot see. The arms below are added so that the failure of a *control* is not t
   measured, not taken from a formula (as C5 requires). The same applies to C5's 12 bins × 24 seeds:
   a correct generator breaks "every bin within 3 SE" in 12 × 0.0027 = 3.2 % of realisations (the S11
   brief's N3 has 20 bins: 5.3 %), reported as measured.
+- A11 (written after the first C7 run, before the second; the first run is kept in the results and
+  the note). First run: with a shared OU term (τ = 20 s) and the towers staggered by a quarter cycle, |γ̂|
+  agreed with the white-pair null for f = 0 and in the bins below 0.1 Hz for f = 0.3 and 0.7, and fell
+  below it above 0.1 Hz (−13 and −56 SE in the top bin). That null was the wrong comparison: a delay δ
+  between two *sampled* copies of one coloured process rotates the aliased copies of the spectrum
+  by e^{−2πi nδ/T}, which lowers |γ| near Nyquist by an amount the model predicts:
+  γ(f) = f·|Σₙ S(f + n/T) e^{−2πi(f + n/T)δ}| / Σₙ S(f + n/T), S the continuous PSD of the shared term.
+  Second criterion (C7b): for f ∈ {0.3, 0.7} and δ ∈ {0, T/4}, 24 replicates (distinct keys) each,
+  per log bin z_b = (mean over replicates of the bin-mean |γ̂| − the bin-mean of γ(f_k)) / (SD over
+  replicates / √24), all 48 cells |z| < 3.5 (family-wise false failure 2.2 %). The replicates' own
+  spread is the SE, so nothing about K_eff is assumed. Control: the f = 0.7 data against γ(f) for
+  f = 0.3 must fail.

@@ -139,6 +139,54 @@ def c3(nseeds: int = 4000) -> None:
     print(f"   SE at {n} seeds = about {1 / math.sqrt(n):.4f}; the deficit is {(1 - math.exp(-h / TAU)) / 3 / (1 / math.sqrt(n)):.3f} SE (criterion < 1/3)")
 
 
+# ---------------------------------------------------------------- C3 control arms
+def broken_value(term: OUTerm, t: float) -> float:
+    """The same descent with the two roots of each interval keyed separately: a jump at every root boundary."""
+    J = term.J
+    N = math.floor(t / term.h)
+    s = t / term.h - N
+    n0 = N >> J
+    left = term.sigma * term.g(0, 2 * n0)  # the interval's own left root
+    right = term.sigma * term.g(0, 2 * n0 + 1)  # the interval's own right root (not the next interval's left root)
+    for j in range(1, J + 1):
+        p = N >> (J - j + 1)
+        mid = term.c[j] * (left + right) + term.v[j] * term.g(j, p)
+        if (N >> (J - j)) & 1:
+            left = mid
+        else:
+            right = mid
+    return (1.0 - s) * left + s * right
+
+
+def control_job(seed: int):
+    out = []
+    ok = OUTerm(1.0, TAU, seed, 0, 0)
+    wrong = OUTerm(1.0, 1.2 * TAU, seed, 0, 0)  # tau off by 20 %
+    tb = 5 * ok.D0  # a root boundary
+    for f in (0.1, 0.5, 1.0, 2.0):
+        lag = TAU * f
+        out.append(broken_value(ok, tb - lag / 2) * broken_value(ok, tb + lag / 2))
+    for f in (0.1, 0.5, 1.0, 2.0):
+        lag = TAU * f
+        out.append(wrong.value(tb + 0.37 * ok.D0 - lag / 2) * wrong.value(tb + 0.37 * ok.D0 + lag / 2))
+    return out
+
+
+def c3_controls(nseeds: int = 4000) -> None:
+    with Pool(4) as p:
+        rows = p.map(control_job, range(1, nseeds + 1), chunksize=50)
+    n = len(rows)
+    print("C3 control arms (z against e^{-lag/tau}, tau = 3 s, lags 0.1, 0.5, 1, 2 tau): must fail")
+    for label, off in (("roots keyed per interval (a jump at the root boundary), straddling it", 0), ("tree built with tau 20 % too long", 4)):
+        zs = []
+        for i, f in enumerate((0.1, 0.5, 1.0, 2.0)):
+            col = [r[off + i] for r in rows]
+            m = sum(col) / n
+            se = math.sqrt(sum((v - m) ** 2 for v in col) / (n - 1)) / math.sqrt(n)
+            zs.append((m - math.exp(-f)) / se)
+        print(f"   {label}: z [{', '.join(f'{z:+.1f}' for z in zs)}] -> {'FAIL (as it must)' if max(abs(z) for z in zs) >= 4 else 'PASSES: control too weak'}")
+
+
 # ---------------------------------------------------------------- C8 cost and leaf trade-off
 def c8() -> None:
     rng = random.Random(3)
@@ -187,11 +235,16 @@ def c4_tree(nseeds: int = 4000) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "controls":
+        c3_controls()
+        sys.exit(0)
     c1()
     print()
     c2()
     print()
     c3()
+    print()
+    c3_controls()
     print()
     c8()
     print()

@@ -190,7 +190,8 @@ def pair_white(args):
 
 
 def pair_tree(args):
-    f, seed = args
+    f, seed = args[0], args[1]
+    stagger = args[2] if len(args) > 2 else 0.25
     own_a, own_b, grp = OUTerm(1.0, 20.0, seed, 0, 1), OUTerm(1.0, 20.0, seed, 0, 2), OUTerm(1.0, 20.0, seed, 0, 1000)
     ca, cb, cg = {}, {}, {}
     a, b = [], []
@@ -198,7 +199,7 @@ def pair_tree(args):
         t = 2e5 + k * DT
         g = grp.value(t, cg)
         a.append(math.sqrt(1 - f) * own_a.value(t, ca) + math.sqrt(f) * g)
-        b.append(math.sqrt(1 - f) * own_b.value(t + 0.25 * DT, cb) + math.sqrt(f) * grp.value(t + 0.25 * DT, cg))  # staggered by a quarter cycle
+        b.append(math.sqrt(1 - f) * own_b.value(t + stagger * DT, cb) + math.sqrt(f) * grp.value(t + stagger * DT, cg))
     return coherence(a, b)
 
 
@@ -251,10 +252,58 @@ def c7(pool: Pool) -> None:
     print(f"worst |z| {max(abs(z) for z in zs):.1f} -> {'FAIL (as it must)' if max(abs(z) for z in zs) >= 3 else 'PASSES: control too weak'}")
 
 
+def gamma_pred(f_share: float, freq: float, stagger: float, tau: float = 20.0, T: float = DT, nmax: int = 20000) -> float:
+    """Predicted |gamma| of two copies of f_share * (OU tau) + own parts, sampled every T, second one delayed by stagger*T."""
+    num = 0j
+    den = 0.0
+    for n in range(-nmax, nmax + 1):
+        fn = freq + n / T
+        s = 4 * tau / (1 + (2 * math.pi * fn * tau) ** 2)
+        num += s * complex(math.cos(2 * math.pi * fn * stagger * T), -math.sin(2 * math.pi * fn * stagger * T))
+        den += s
+    return f_share * abs(num) / den
+
+
+def c7b(pool: Pool) -> None:
+    freqs = [k / (SEG * DT) for k in range(SEG // 2 + 1)]
+    bins = log_bins(freqs, 4.0 / (SEG * DT), 0.5 / DT * 1.0001, 12)
+    R = 24
+    print("C7b coherence of tree pairs against the analytic aliased prediction (A11); 24 replicates per case")
+    worst_all = 0.0
+    for stagger in (0.0, 0.25):
+        for f in (0.3, 0.7):
+            reps = pool.map(pair_tree, [(f, 100 + s, stagger) for s in range(R)])
+            zs = []
+            for b in bins:
+                v = [sum(r[k] for k in b) / len(b) for r in reps]
+                m = sum(v) / R
+                sd = math.sqrt(sum((x - m) ** 2 for x in v) / (R - 1))
+                pred = sum(gamma_pred(f, freqs[k], stagger) for k in b) / len(b)
+                zs.append((m - pred) / (sd / math.sqrt(R)))
+            worst_all = max(worst_all, max(abs(z) for z in zs))
+            print(f"   delay {stagger} cycle, f = {f}: z by bin [{', '.join(f'{z:+.1f}' for z in zs)}]  predicted |gamma| in the top bin {sum(gamma_pred(f, freqs[k], stagger) for k in bins[-1]) / len(bins[-1]):.3f}")
+            if (stagger, f) == (0.25, 0.7):
+                ctl = []
+                for b in bins:
+                    v = [sum(r[k] for k in b) / len(b) for r in reps]
+                    m = sum(v) / R
+                    sd = math.sqrt(sum((x - m) ** 2 for x in v) / (R - 1))
+                    pred = sum(gamma_pred(0.3, freqs[k], stagger) for k in b) / len(b)
+                    ctl.append((m - pred) / (sd / math.sqrt(R)))
+                print(f"   control: the f = 0.7 data against the f = 0.3 prediction: worst |z| {max(abs(z) for z in ctl):.1f} -> {'FAIL (as it must)' if max(abs(z) for z in ctl) >= 3.5 else 'PASSES: control too weak'}")
+    print(f"   worst |z| over the 48 cells {worst_all:.2f} (criterion < 3.5) -> {'PASS' if worst_all < 3.5 else 'FAIL'}")
+
+
 if __name__ == "__main__":
+    import sys as _s
     c6()
     print()
     with Pool(4) as pool:
+        if len(_s.argv) > 1 and _s.argv[1] == "c7b":
+            c7b(pool)
+            _s.exit(0)
         c5(pool)
         print()
         c7(pool)
+        print()
+        c7b(pool)
