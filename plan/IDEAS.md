@@ -509,3 +509,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
   test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
 
+
+## From the S11 brief
+- **Learned heads beyond the first model** (`docs/slices/S11.md` §6): count and multi-body set prediction, the learned denoiser (with the injected-target check), the transient detector against the rolling σ, ULDM sensitivity, and learned fingerprinting. They are Gradar's, on S11's benchmark sets. After S12.
+- **A JAX iterator** beside the torch adapter ([ML] §3). When someone asks for it.
+- **The `fields` table** (voxel and air snapshots at a chosen level of detail) for models that see the world. S8, with air.
+- **The real-data path**: the `shots` table read from the instrument's files, so a model trained on Cavendish runs unchanged on real data. When AION data exists.
+- **Template-bank metrics** for straight tracks (Owen's construction on φ(θ), `docs/research/gradar-inference.md` §10): the bank's size per family at a 0.97 match.
+- **Tower layout by experimental design**: maximise det F for the stairwell's populations (`gradar-inference.md` §10). For George, after S12.
+- **Datasets from the GPU read** (S23), with `verify`'s "within the ledger" verdict in place of bit for bit.
