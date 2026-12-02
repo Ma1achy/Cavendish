@@ -98,7 +98,9 @@ impl Rig {
     fn drag_arrow(&mut self, body: usize, axis: usize, metres: f64) {
         let rect = self.shell.layout().canvases[0];
         let spec = self.shell.engine.spec();
-        let at = spec.bodies[body].motion.position(self.shell.engine.time(), spec.array.instrument.gravity);
+        let at = spec.bodies[body]
+            .motion
+            .position(self.shell.engine.time().seconds(), spec.array.instrument.gravity);
         let g =
             cav_app::tools::gizmo(self.shell.engine.view(0), rect.size(), at).expect("the gizmo is in view");
         let tip = g.tips[axis].expect("the arrow lies across the view");
@@ -689,8 +691,11 @@ fn f_frames_the_selection() {
     rig.shell.run("load point").unwrap();
     rig.shell.run("select body 1").unwrap();
     rig.frames(vec![vec![], vec![]]);
-    let (centre, radius) =
-        cav_app::camera::bounds_of(rig.shell.engine.spec(), Some(Target::Body(1)), rig.shell.engine.time());
+    let (centre, radius) = cav_app::camera::bounds_of(
+        rig.shell.engine.spec(),
+        Some(Target::Body(1)),
+        rig.shell.engine.time().seconds(),
+    );
     // Control: before framing, the small mass is a speck in the room's view.
     let before = spans(&rig, 0, centre, radius);
     assert!(before < 0.4, "{before}");
@@ -1100,7 +1105,7 @@ fn a_drag_or_a_session_while_playing_is_one_undo() {
         rig.shell.playing = playing;
         let (start, depth) = (anchor(&rig, 0), rig.shell.engine.depth());
         rig.drag_arrow(0, 0, 2.0);
-        assert!(rig.shell.engine.time() > 0.0 || !playing, "it played");
+        assert!(rig.shell.engine.time().seconds() > 0.0 || !playing, "it played");
         assert!((anchor(&rig, 0)[0] - start[0] - 2.0).abs() < 1e-12);
         let after_drag = rig.shell.engine.depth();
         rig.shell.run("undo").unwrap();

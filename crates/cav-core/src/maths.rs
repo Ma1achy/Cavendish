@@ -260,6 +260,27 @@ impl Quat {
         Self { w: c, x: n.x * s, y: n.y * s, z: n.z * s }
     }
 
+    /// The turn by `turns` whole turns (one turn is 2π rad), right-handed, about `axis`, through
+    /// the portable sine and cosine ([`crate::trig`]): the same bits on every platform. A phase
+    /// built from [`crate::time::turns`] belongs here, never as radians.
+    #[must_use]
+    pub fn from_axis_turns(axis: Vec3, turns: f64) -> Self {
+        let n = axis.normalised();
+        if n == Vec3::ZERO {
+            return Self::IDENTITY;
+        }
+        let (s, c) = crate::trig::sin_cos_turns(0.5 * turns);
+        Self { w: c, x: n.x * s, y: n.y * s, z: n.z * s }
+    }
+
+    /// [`Self::from_euler_zxz`] with the three angles in turns, through the portable trig.
+    #[must_use]
+    pub fn from_euler_zxz_turns(phi: f64, theta: f64, psi: f64) -> Self {
+        Self::from_axis_turns(Vec3::Z, phi)
+            .mul(Self::from_axis_turns(Vec3::X, theta))
+            .mul(Self::from_axis_turns(Vec3::Z, psi))
+    }
+
     /// The turn `Rz(phi) · Rx(theta) · Rz(psi)` (z–x–z Euler angles, radians): `psi` about the
     /// body's own z first, then `theta` about x, then `phi` about the world's z.
     #[must_use]

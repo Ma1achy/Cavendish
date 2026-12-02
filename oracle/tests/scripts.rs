@@ -130,7 +130,7 @@ impl Series {
         let quadrature = Quadrature::ScriptTrapezoid { step: 0.01, nodes: self.nodes, lag };
         let reader = Reader::new(Instrument { quadrature, ..script_instrument(self.aice) });
         let oscillator = self.oscillator;
-        let source = Mass::point(oscillator.mass, move |t| oscillator.at(t));
+        let source = Mass::point(oscillator.mass, move |t: cav_core::time::Time| oscillator.at(t.seconds()));
         self.times().iter().map(|&t| reader.phase(Vec3::ZERO, &source, t)).collect()
     }
 
@@ -142,7 +142,7 @@ impl Series {
         let quadrature = Quadrature::ScriptTrapezoid { step, nodes, lag: 0 };
         let reader = Reader::new(Instrument { quadrature, ..instrument });
         let oscillator = self.oscillator;
-        let source = Mass::point(oscillator.mass, move |t| oscillator.at(t));
+        let source = Mass::point(oscillator.mass, move |t: cav_core::time::Time| oscillator.at(t.seconds()));
         self.times().iter().map(|&t| reader.phase(Vec3::ZERO, &source, t)).collect()
     }
 
@@ -189,7 +189,7 @@ impl Series {
         let instrument = script_instrument(self.aice);
         let reader = Reader::new(instrument);
         let oscillator = self.oscillator;
-        let source = Mass::point(oscillator.mass, move |t| oscillator.at(t));
+        let source = Mass::point(oscillator.mass, move |t: cav_core::time::Time| oscillator.at(t.seconds()));
         self.times()
             .iter()
             .map(|&t| {
@@ -300,7 +300,7 @@ cav_validate::case! {
         let fine = Quadrature::Gauss { order: 12, panel: 0.1 / 32.0 };
         let reader = Reader::new(Instrument { quadrature: fine, ..script_instrument(true) });
         let oscillator = HUNDRED_M.oscillator;
-        let source = Mass::point(oscillator.mass, move |t| oscillator.at(t));
+        let source = Mass::point(oscillator.mass, move |t: cav_core::time::Time| oscillator.at(t.seconds()));
         let reference: Vec<f64> =
             HUNDRED_M.times().iter().map(|&t| reader.phase(Vec3::ZERO, &source, t)).collect();
         // Control: the engine's fixed rule, without the audit, is not converged this close.

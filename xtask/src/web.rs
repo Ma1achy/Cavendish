@@ -103,7 +103,10 @@ pub fn build(root: &Path) -> Result<(), String> {
     if dist.exists() {
         std::fs::remove_dir_all(&dist).map_err(|e| format!("{}: not emptied: {e}", dist.display()))?;
     }
-    let built = root.join("target").join(TARGET).join("web").join("cav-web.wasm");
+    // Where cargo put it: `CARGO_TARGET_DIR` when set (a relative one is the workspace's), else `target/`.
+    let target_dir =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |d| root.join(d));
+    let built = target_dir.join(TARGET).join("web").join("cav-web.wasm");
     let mut bindgen = crate::gentle("wasm-bindgen");
     bindgen.current_dir(root).args(["--target", "web", "--no-typescript", "--out-dir", DIST, "--out-name"]);
     bindgen.arg("cavendish").arg(&built);

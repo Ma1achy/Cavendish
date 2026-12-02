@@ -13,6 +13,8 @@
 
 use std::f64::consts::TAU;
 
+use cav_core::time::{Time, turns};
+use cav_core::trig::{cos_turns, sin_cos_turns, sin_turns};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -222,11 +224,18 @@ impl Motion {
         })
     }
 
-    /// Where the body is at `t` seconds on the scene's clock: `[x, y, z]` (east, north, up),
-    /// metres, in the world's frame. `gravity` is the site's, metres per second squared; only the
-    /// pendulum uses it.
+    /// Where the body is at `t` on the scene's clock: `[x, y, z]` (east, north, up), metres, in
+    /// the world's frame. `gravity` is the site's, metres per second squared; only the pendulum
+    /// uses it.
+    ///
+    /// Every periodic law takes its phase from the instant exactly ([`cav_core::time::turns`]:
+    /// the fraction of `frequency · t` in turns, with the whole turns removed in integer
+    /// arithmetic) and goes through the portable trig ([`cav_core::trig`]), so the position at
+    /// `t + N` whole periods is the position at `t` to the last bit for a dyadic period, at any
+    /// `t` (`docs/slices/S29.md` §2, row C4). A phase in degrees is turned into turns once.
     #[must_use]
-    pub fn position(&self, t: f64, gravity: f64) -> [f64; 3] {
+    pub fn position(&self, t: impl Into<Time>, gravity: f64) -> [f64; 3] {
+        let t = t.into();
         if let Self::Modes { centre, amplitude, modes } = self {
             return add(*centre, scaled(*amplitude, Self::alpha(modes, t)));
         }
@@ -235,7 +244,7 @@ impl Motion {
             Self::Static { position } => position,
             Self::Pass { from, to, start, speed } => {
                 let length = distance(from, to);
-                let along = ((t - start) * speed).clamp(0.0, length);
+                let along = (t.since(Time::from_seconds(start)) * speed).clamp(0.0, length);
                 // Written so that the ends are exact: `from` before the start, `to` at the stop.
                 if along <= 0.0 {
                     from
@@ -246,35 +255,41 @@ impl Motion {
                 }
             }
             Self::Linear { centre, amplitude, frequency, phase } => {
-                add(centre, scaled(amplitude, (TAU * frequency * t + phase.to_radians()).cos()))
+                add(centre, scaled(amplitude, cos_turns(turns(frequency, t) + phase / 360.0)))
             }
             Self::Circular { centre, u, v, frequency, phase } => {
-                let (sin, cos) = (TAU * frequency * t + phase.to_radians()).sin_cos();
+                let (sin, cos) = sin_cos_turns(turns(frequency, t) + phase / 360.0);
                 add(centre, add(scaled(u, cos), scaled(v, sin)))
             }
             Self::Pendulum { pivot, length, major, minor, azimuth } => {
+                // Both rates are made into frequencies once (hertz), then reduced from the instant.
                 let swing = (gravity / length).sqrt();
                 let precession = 0.375 * swing * major * minor / (length * length);
-                let (x0, y0) = (major * (swing * t).cos(), minor * (swing * t).sin());
-                let (sin, cos) = (precession * t + azimuth.to_radians()).sin_cos();
+                let swing_turns = turns(swing / TAU, t);
+                let (x0, y0) = (major * cos_turns(swing_turns), minor * sin_turns(swing_turns));
+                let (sin, cos) = sin_cos_turns(turns(precession / TAU, t) + azimuth / 360.0);
                 let (x, y) = (x0 * cos - y0 * sin, x0 * sin + y0 * cos);
                 add(pivot, [x, y, -(length * length - x * x - y * y).max(0.0).sqrt()])
             }
             Self::Sphere { centre, radius, tilt, tilt_frequency, spin_frequency } => {
-                let from_down = tilt.to_radians() * (TAU * tilt_frequency * t).cos();
-                let (sin, cos) = (TAU * spin_frequency * t).sin_cos();
-                let across = radius * from_down.sin();
-                add(centre, [across * cos, across * sin, -radius * from_down.cos()])
+                // The angle from straight down, in turns.
+                let from_down = tilt / 360.0 * cos_turns(turns(tilt_frequency, t));
+                let (sin, cos) = sin_cos_turns(turns(spin_frequency, t));
+                let (sin_down, cos_down) = sin_cos_turns(from_down);
+                let across = radius * sin_down;
+                add(centre, [across * cos, across * sin, -radius * cos_down])
             }
         }
     }
 
-    /// The times at which the motion is not smooth, seconds on the scene's clock, in rising
-    /// order: a pass starts and stops. Empty for a motion that is smooth throughout.
+    /// The times at which the motion is not smooth, on the scene's clock, in rising order: a pass
+    /// starts and stops. Empty for a motion that is smooth throughout.
     #[must_use]
-    pub fn breaks(&self) -> Vec<f64> {
+    pub fn breaks(&self) -> Vec<Time> {
         match *self {
-            Self::Pass { from, to, start, speed } => vec![start, start + distance(from, to) / speed],
+            Self::Pass { from, to, start, speed } => {
+                vec![Time::from_seconds(start), Time::from_seconds(start + distance(from, to) / speed)]
+            }
             // Each kind is named, so that a new one is a compile error here until someone has
             // said whether its path has kinks: these are smooth throughout.
             Self::Static { .. }
@@ -287,10 +302,12 @@ impl Motion {
     }
 
     /// `α(t) = Σ scale · cos(2π·frequency·t + phase)` over `modes`: the shared coordinate of
-    /// [`Motion::Modes`], summed in the order given. Dimensionless.
+    /// [`Motion::Modes`], summed in the order given, each phase reduced exactly from `t`.
+    /// Dimensionless.
     #[must_use]
-    pub fn alpha(modes: &[ModeSpec], t: f64) -> f64 {
-        modes.iter().map(|m| m.scale * (TAU * m.frequency * t + m.phase.to_radians()).cos()).sum()
+    pub fn alpha(modes: &[ModeSpec], t: impl Into<Time>) -> f64 {
+        let t = t.into();
+        modes.iter().map(|m| m.scale * cos_turns(turns(m.frequency, t) + m.phase / 360.0)).sum()
     }
 
     /// `(point, field)`: the point a drag moves (`[x, y, z]`, metres, the world's frame), and the
@@ -736,7 +753,7 @@ mod tests {
         assert_eq!(pass.position(12.0, G), [10.0, 0.0, 15.0], "25 m takes 10 s");
         assert_eq!(pass.position(99.0, G), [10.0, 0.0, 15.0], "and there it stays");
         // Its two kinks are what the forward model has to cut a flight at.
-        assert_eq!(pass.breaks(), [2.0, 12.0]);
+        assert_eq!(pass.breaks(), [Time::from_seconds(2.0), Time::from_seconds(12.0)]);
         assert!(pass.frequency(G).is_none());
         // Control: smooth motions have no breaks.
         let still = Motion::Static { position: [0.0; 3] };

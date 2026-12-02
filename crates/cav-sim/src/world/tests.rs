@@ -6,6 +6,7 @@ use super::*;
 use crate::read::{self, SourceId};
 use crate::{BodySpec, SceneSpec, ShapeKind, ShapeSpec};
 use cav_core::forward::Reading;
+use cav_core::time::Time;
 use cav_core::voxel::kernel::prism_potential;
 use cav_core::voxel::summary::Summary;
 use octree::Octree;
@@ -226,7 +227,7 @@ struct Prism {
 }
 
 impl Source for Prism {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         heights.map(|h| {
             let at = |rise: f64| {
                 let p = tower + Vec3::new(0.0, 0.0, h + rise);
@@ -1051,7 +1052,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
                 .flat_map(|&tower| {
                     (0..4).flat_map(move |k| {
                         let h = 2.0 + 2.5 * f64::from(k);
-                        source.difference(tower, [h, h + 1.0], 0.0, 10.0, 0.0)
+                        source.difference(tower, [h, h + 1.0], 0.0, 10.0, Time::ZERO)
                     })
                 })
                 .map(f64::to_bits)
@@ -1140,7 +1141,7 @@ fn the_leaves_by_regime_are_the_leaves_one_by_one() {
             let source = WorldSource::new(&cubes, &orders, walk::Far { nodes: Vec::new(), rule }.into());
             for threads in [1, 8] {
                 let got = crate::pool::on_threads(threads, || {
-                    source.difference(tower, [height, height], lower, upper, 0.0)
+                    source.difference(tower, [height, height], lower, upper, Time::ZERO)
                 });
                 assert_eq!(got.map(f64::to_bits), [whole.to_bits(); 2], "{threads} threads");
             }
