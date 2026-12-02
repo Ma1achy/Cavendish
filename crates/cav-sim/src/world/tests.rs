@@ -833,3 +833,68 @@ fn the_series_order_from_the_budget_needs_its_order() {
     println!("control (each order one lower): {control:.3e} of the bound");
     assert!(control > 1.0, "the control (one order lower) breaks the bound: {control}");
 }
+
+/// The leaves' sum of a [`WorldSource`] with more than one block ([`LEAF_BLOCK`]), at points
+/// along three towers, on `threads` threads, with `fault` planted ([`SumFault`]): every value's
+/// bits.
+fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
+    // 8½ blocks of cubes over a 200 m square, their masses and sides varied, the same every run.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let cubes: Vec<Cube> = (0..LEAF_BLOCK * 8 + LEAF_BLOCK / 2)
+        .map(|_| {
+            let centre = Vec3::new(200.0 * next() - 100.0, 200.0 * next() - 100.0, -30.0 * next());
+            (centre, 1e3 + 1e5 * next(), 0.5 + next())
+        })
+        .collect();
+    let rule = walk::Rule::Octupole;
+    let source = WorldSource { cubes, far: walk::Far { nodes: Vec::new(), rule }.into(), orders: Vec::new() };
+    let source = &source;
+    let towers = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(150.0, -20.0, 1.0), Vec3::new(-40.0, 90.0, 3.0)];
+    crate::pool::with_fault(fault as u8, || {
+        crate::pool::on_threads(threads, || {
+            towers
+                .iter()
+                .flat_map(|&tower| {
+                    (0..4).flat_map(move |k| {
+                        let h = 2.0 + 2.5 * f64::from(k);
+                        source.difference(tower, [h, h + 1.0], 0.0, 10.0, 0.0)
+                    })
+                })
+                .map(f64::to_bits)
+                .collect()
+        })
+    })
+}
+
+#[test]
+fn the_leaves_sum_the_same_on_any_thread_count() {
+    // E4 at the leaves' sums themselves (TASK-S25-28): the read's bits do not see the order the
+    // blocks are added in (an ulp of a leaf sum is below the read's last bit), so the sums are
+    // held here: on 2 and 8 threads, every bit as on one.
+    let one = leaf_sums(1, SumFault::None);
+    for threads in [2, 8] {
+        let got = leaf_sums(threads, SumFault::None);
+        let differ = one.iter().zip(&got).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "on {threads} threads {differ} of {} sums differ from one", one.len());
+    }
+}
+
+#[test]
+fn the_leaves_sum_the_same_on_any_thread_count_control() {
+    // The blocks dealt to the workers in turn and added worker by worker (`SumFault::ByWorker`,
+    // deterministic for a thread count): on 2 and 8 threads some sums differ from one's.
+    let one = leaf_sums(1, SumFault::ByWorker);
+    assert_eq!(one, leaf_sums(1, SumFault::None), "on one thread the fault is the sum in order");
+    for threads in [2, 8] {
+        let got = leaf_sums(threads, SumFault::ByWorker);
+        let differ = one.iter().zip(&got).filter(|(a, b)| a != b).count();
+        println!("by worker on {threads} threads: {differ} of {} sums differ from one", one.len());
+        assert!(differ > 0, "the sum by worker on {threads} threads is caught");
+    }
+}
