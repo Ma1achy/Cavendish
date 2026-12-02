@@ -167,7 +167,9 @@
 # main after TASK-S24-04, measured on the owner's PC: quick 1036 + 13 = 1049.
 # TASK-S11-02 (cav-data fields and roles): 13 new quick tests (cav-data, cav); merged with main
 # after TASK-S24-06, measured on the owner's PC: quick 1049 + 13 = 1062.
-quick 1062
+# TASK-S12-07 (Carlton Eq. 13 and Fig. 3): 5 new quick tests (cav-sim: tests/carlton.rs); merged with
+# main after TASK-S11-02, measured on the owner's PC: quick 1062 + 5 = 1067.
+quick 1067
 gpu 78
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
