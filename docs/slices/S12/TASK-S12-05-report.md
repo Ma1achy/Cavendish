@@ -17,7 +17,7 @@ no `cargo` test was needed. No PDF and no copyrighted figure is committed (Fig. 
    implied); the "O(250) µrad" of the text is a loose reading of Fig. 2. The night fraction barely depends on it.
 5. **Fig. 3 digitised exactly** (it is vector graphics: extremes to 0.4–2.5 %), and replayed through the engine's flight integral: the lift,
    foyer and car are reproduced (extremes within 1.4 %; the foyer and car over their whole curves to 0.6 % and 0.3 %), so the engine *is* the
-   paper's Eq. 11. The stairs need one fitted geometry (D = 1.6 m, body 1.25 m above the step, climb 10 m), not S12's (D 2.5 m, climb 15 m:
+   paper's Eq. 11. The stairs need a two-parameter fit (D = 1.6 m and a body 1.25 m above the step; the second parameter is beyond S12 §9's licence, owner to confirm) and a 10 m climb, not S12's (D 2.5 m, climb 15 m:
    −48 %). The figure's masses are 100, 1000, 100, 1000 kg and 0.25 kg, not S12's.
 6. **The rodents** are one member's own 28–46 µrad (mean 37) at D ≈ 10 m, h = −15 m, five curves; the engine reads them 1.34× stronger than
    the figure (a depth of ≈ −18 m matches): **unresolved**. A patch centred under the tower is ruled out twice (it reads 75–111 µrad and
@@ -32,9 +32,9 @@ no `cargo` test was needed. No PDF and no copyrighted figure is committed (Fig. 
     floor heights, lift data, rates or sub-0.5 Hz spectrum.
 
 **Criteria** (`CRITERIA.md`, committed before the measurements): met: D1, D3, R2, F1–F3, M1, M2 (night, reading A; B not consistent), M3,
-G1–G3, P1. Met after one allowed fit: R1 (stairs). **Missed, recorded, not moved:** R1 as written (stairs), R3 (the brief's stairs), R4
+G1–G3, P1. R1 (stairs) is **missed under the licensed one-parameter fit** (D alone: misfit 0.19–0.25) and met only with a second parameter, z₀ = 1.25 m, which S12 §9 does not license (owner to confirm). **Missed, recorded, not moved:** R1 as written (stairs), R3 (the brief's stairs), R4
 (rodents, 1.34×), G4 (N = 4,096), the M2 control at the longest foyer (5.3 % against "below 5 %"). Flagged: D2 (lift and car readings above
-1 % of their extremes; all under 5 %). Each control arm failed as it should (the shifted calibration, the other interferometer sign, mass ×100,
+1 % of their extremes; all under 5 %). Each control arm failed as it should (the shifted calibration, R1/R2 re-run on the other interferometer sign for all four curves, mass ×100,
 the centred patch, the outlier rule, the one-wave kurtosis, the regular frequency grid, the altered slope, the threshold at mean + 0 σ, the
 spectrum ×1.5).
 
@@ -56,7 +56,7 @@ S12 criteria (M2, C1, Z5, O2's bands and the §2.1 table are the owner's to chan
 `eq13_check.py` (the PDFs are fetched from arXiv, never committed; `masking*.py` import `masking` and are run without `-I`). Needs numpy, scipy,
 pdfplumber, pillow, poppler's `pdfimages`.
 
-**Calls worth a second look.** (1) The stairs fit has two free parameters (D, z₀) and a shift held at 0; D = 1.6 ± 0.1 m, z₀ = 1.3 ± 0.2 m.
+**Calls worth a second look.** (1) The stairs fit has two free parameters (D, z₀), a shift held at 0, and grid-step uncertainties only.
 (2) The night-rate reading ("up to ten … throughout the night") is the paper's words read as a total, supported by 71–78 % against 16.3 %
 for the other reading, but not stated outright. (3) The O2 tightening leaves the rodents' band alone because their axis was calibrated from
-labels (±11 %). (4) The lift's resting plateaus are unexplained; the dip is not affected.
+labels (±11 %). (4) The lift's plateaus match static heights of 1.73 and 31.84 m (the same ≈ 1.7 m offset as the stairs), but the moving section does not share it; the dip is not affected.

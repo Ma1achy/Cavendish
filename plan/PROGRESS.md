@@ -134,6 +134,21 @@ New tasks: TASK-S12-04 to -08 (the brief; the research note; the Rayleigh kernel
 and Fig. 3; the record). TASK-S12-01 to -03 keep their ids with fuller titles. Nothing waits on the
 owner. Questions for George are below ("For George"). The calls worth a second look are the brief's §9.
 
+## S12's research note (2 Dec 2026) — TASK-S12-05, `docs/research/s12-the-site.md`; questions for the owner
+
+The note's findings change stated S12 criteria, so each is a question; none is moved until the owner answers
+(S12 §3.2). Details and measurements: the note's §0 and §9; `docs/slices/S12/TASK-S12-05-report.md`.
+- **M2 and the night table.** The published ~16 % is a *night* figure (8 h, anthropogenic only); by day the rule masks 100 %.
+  Move M2 to the night fraction (gate [8.2, 32.6] %; measured 19–22 %) and set the night foyer and cars to ten a night, not an hour?
+- **Z5/G4.** The long-lag |ρ| ≤ 0.1 is missed at N = 4,096 (worst 0.112). N = 8,192 (twice the ground's cost) or |ρ| ≤ 0.15?
+- **C1.** Eq. 13 is 2.4×10⁻³ off the flight at D = 400 m, and the flight's sign change at h = 12 m is at 9.6 m, not 17.0 m. Use D ≥ 1,000 m
+  (or 3×10⁻³) and the sign change from the flight itself?
+- **Stairs geometry.** The licensed one-parameter fit (D alone) does not reproduce Fig. 3; a second parameter (the body 1.25 m above the
+  plotted step) does. Accept it for `SITE`?
+- **Rodents.** Fig. 3 reads 1.34× weaker than the label h = −15 m (≈ −18 m matches). Ask the paper's authors (outside contact: the owner's call)
+  or keep the label and record the miss?
+- **George:** the lift's seven floor heights, the foyer's and road's lengths, the clock hours of the paper's "night".
+
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
 `docs/slices/S29.md` (TASK-S29-01), written while S6 waits on S25, so that S29's builder can start

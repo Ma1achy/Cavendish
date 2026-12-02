@@ -16,3 +16,6 @@ rodents: one at the figure's mean D for rat 0, depth h scanned; the figure's rat
   h = -18 m: mean 40.7 µrad
   h = -19 m: mean 37.3 µrad
   h = -20 m: mean 34.2 µrad
+lift's resting plateaus: the height at which a STATIC 1000 kg mass at D = 10 m reads the figure's plateau
+  before the move (-1.0201): h = 1.73 m (the plot's resting heights are 0 and 30 m)
+  after the move (+0.1098): h = 31.84 m (the plot's resting heights are 0 and 30 m)

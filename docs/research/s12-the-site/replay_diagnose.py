@@ -50,3 +50,12 @@ pot = lambda h: point_potential(0.25, lambda t: np.stack([np.interp(t, d0[:, 0],
 for h in (-15.0, -16.0, -17.0, -18.0, -19.0, -20.0):
     v = np.array([flight_phase(pot(h), AION10, tower, t) for t in np.arange(0, 60, 2.0)])
     print(f"  h = {h:+.0f} m: mean {1e6 * v.mean():.1f} µrad")
+
+print("lift's resting plateaus: the height at which a STATIC 1000 kg mass at D = 10 m reads the figure's plateau")
+from scipy.optimize import brentq  # noqa: E402
+def static_lift(h):
+    pot = point_potential(1000.0, lambda t: np.tile([10.0, 0.0, h], (len(np.atleast_1d(t)), 1)))
+    return flight_phase(pot, AION10, tower, 0.0)
+for label, target, lo, hi in (("before the move (-1.0201)", -1.0201, 0.0, 4.0), ("after the move (+0.1098)", 0.1098, 28.0, 36.0)):
+    h = brentq(lambda x: static_lift(x) - target, lo, hi)
+    print(f"  {label}: h = {h:.2f} m (the plot's resting heights are 0 and 30 m)")

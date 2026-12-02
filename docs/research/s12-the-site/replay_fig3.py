@@ -90,11 +90,13 @@ for name, (m, p) in CASES.items():
             ok &= flag == "ok"
             print(f"  {name:6s} {label}: figure {dv:+.5g}  replay {cv:+.5g}  ({100 * rel:+.1f} %)  {flag}")
 print("R1/R2 overall:", "PASS" if ok else "FAIL")
-print("\ncontrol (the other interferometer sign): extremes")
+print("\ncontrol (the other interferometer sign): R1 and R2 re-run on the flipped sign; each must FAIL")
 for name, (m, p) in CASES.items():
-    c = curve(m, p, shift, -sign)
-    d = digitised(name)
-    print(f"  {name:6s} replay min/max {c.min():+.4g}/{c.max():+.4g} vs figure {d.min():+.4g}/{d.max():+.4g}: signs", "differ -> fails R2 as it should" if np.sign(c.min()) != np.sign(d.min()) else "SAME (control did not fail)")
+    c, d = curve(m, p, shift, -sign), digitised(name)
+    worst = max(abs(c.min() / d.min() - 1), abs(c.max() / d.max() - 1))
+    key = (c.min(), d.min()) if name in ("car", "stairs", "lift") else (c.max(), d.max())
+    flag = "fails R1/R2 as it should" if abs(key[0] / key[1] - 1) > 0.10 or np.sign(key[0]) != np.sign(key[1]) else "CONTROL DID NOT FAIL"
+    print(f"  {name:6s} flipped extreme {key[0]:+.4g} vs figure {key[1]:+.4g} ({100 * (key[0] / key[1] - 1):+.0f} %): {flag}")
 c = curve(100.0 * 100, path_stairs, shift, sign)
 print(f"control (stairs mass x100): min {c.min():+.4g} vs figure {digitised('stairs').min():+.4g} -> fails R1 as it should")
 

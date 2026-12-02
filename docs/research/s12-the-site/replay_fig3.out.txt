@@ -36,11 +36,11 @@ R1/R2: extremes (replay vs the continuous curve read from the figure)
   car    min: figure -0.1037  replay -0.10513  (+1.4 %)  ok
 R1/R2 overall: FAIL
 
-control (the other interferometer sign): extremes
-  lift   replay min/max -0.3029/+1.365 vs figure -1.358/+0.3018: signs SAME (control did not fail)
-  stairs replay min/max -3.072/+6.662 vs figure -6.051/+2.564: signs SAME (control did not fail)
-  foyer  replay min/max -0.2076/+0.01565 vs figure -0.01557/+0.2065: signs SAME (control did not fail)
-  car    replay min/max +4.235e-05/+0.1051 vs figure -0.1037/-4.94e-05: signs differ -> fails R2 as it should
+control (the other interferometer sign): R1 and R2 re-run on the flipped sign; each must FAIL
+  lift   flipped extreme -0.3029 vs figure -1.358 (-78 %): fails R1/R2 as it should
+  stairs flipped extreme -3.072 vs figure -6.051 (-49 %): fails R1/R2 as it should
+  foyer  flipped extreme +0.01565 vs figure +0.2065 (-92 %): fails R1/R2 as it should
+  car    flipped extreme +4.235e-05 vs figure -0.1037 (-100 %): fails R1/R2 as it should
 control (stairs mass x100): min -666.2 vs figure -6.051 -> fails R1 as it should
 
 R3: the brief's stairs (D = 2.5 m, climb 15 m, 100 kg) vs the figure's -6.0639
