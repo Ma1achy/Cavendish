@@ -85,3 +85,22 @@ are departures from it (S5, TASK-S5-13). A new kind needs:
 4. **The drawing.** A match arm in `drawables_hiding` (`cav-render/src/scene.rs`).
 5. **Tests.** Its closed form against an independent one (B1, B3), departures against prisms
    (B2), `the_merge_is_the_cells_added` with it as a base, and the signed walk test.
+
+## Addressing a surface by tiles
+
+A chunk is always a `ChunkKey`. For something that works over a planet's surface (a generator, an
+elevation tile, a cache page, what to stream next) use the tiles of `cav-core/src/voxel/surface.rs`:
+
+1. A `TileKey` is `(face, level, i, j)` in one `u64`; `Surface::CubeSphere` or `Surface::Plane`
+   maps a chunk to its tile at any level (`tile_of_chunk`), a tile to its chunks in the layers you
+   ask for (`chunks_under`, refused above a limit), and a tile to its four neighbours (`neighbour`),
+   across the cube's face edges too.
+2. Key a cache or a region file by the tile at a coarse level (`TileKey::file_stem`), not by a
+   chunk. Put nothing in a tile's content that depends on which face it is on: two tiles that share
+   an edge share its points exactly (`TileKey::corner`), and a generator must make the same values
+   on both sides from them.
+3. The plane is the one face (`PLANE_FACE`, `u = x`, `v = y`): code written against `Surface` works
+   on a plane and on a planet. Its tile key reaches ±2²⁷ chunks; beyond that use the `ChunkKey`.
+4. Keep it integer: a tile's membership is decided by `i128` comparisons (`tile_of_point`); a `f64`
+   assignment misplaces points one step from a boundary (the test `a_float_assignment_misplaces…`).
+
