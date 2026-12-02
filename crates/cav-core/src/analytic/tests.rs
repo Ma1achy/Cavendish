@@ -19,8 +19,10 @@ use crate::Vec3;
 const PI: f64 = std::f64::consts::PI;
 const FIXTURES: &str = include_str!("fixtures.txt");
 
-/// SHA-256 of `fixtures.txt` as `scripts/analytic_fixtures.py` printed it: a hand edit is a failure.
-const FIXTURES_SHA256: &str = "see the test";
+/// FNV-1a of `fixtures.txt` as `scripts/analytic_fixtures.py` printed it (with its SHA-256): a hand
+/// edit or a regeneration that moved a value fails the test below until the script's output is
+/// read and this number changed with a line in the slice notes.
+const FIXTURES_FNV1A: u64 = 0x47dc_0f82_3c24_b70a;
 
 struct Record {
     kind: String,
@@ -100,10 +102,19 @@ fn trace(t: &[[f64; 3]; 3]) -> f64 {
 
 #[test]
 fn the_fixture_file_is_the_one_the_script_wrote() {
-    // 109 records and the header: a changed number of records is a regenerated file.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in FIXTURES.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    assert_eq!(hash, FIXTURES_FNV1A, "fixtures.txt is not what scripts/analytic_fixtures.py wrote");
     let n = FIXTURES.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
-    assert!(n >= 100, "{n} records");
-    let _ = FIXTURES_SHA256;
+    assert_eq!(n, 116);
+    // Control: one digit changed is another hash.
+    let mut changed = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in FIXTURES.replacen("e-1 ", "e-2 ", 1).bytes() {
+        changed = (changed ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    assert_ne!(changed, hash);
 }
 
 // ---- C1: Carlson's own check values (Carlson 1995 §3 pp. 12–13, 14 digits) ----------------------
