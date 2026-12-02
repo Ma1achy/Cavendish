@@ -5,8 +5,9 @@
 //! the page with its revision stamped. The Pages workflow runs exactly this.
 //!
 //! `cargo xtask web` is the tier: the web code's lints (native clippy does not compile it: every
-//! target of `cav-app` for wasm32, and the equivalence test), the build, and the engine's numbers
-//! in wasm held to the native ones (`web_equivalence`).
+//! target of `cav-app` for wasm32, and the equivalence test), every WGSL module compiled by the
+//! browser's own shader compiler (`scripts/wgsl_tint.mjs`: Tint is stricter than naga), the build,
+//! and the engine's numbers in wasm held to the native ones (`web_equivalence`).
 //!
 //! The tools are pinned: wasm-bindgen must be the version `Cargo.lock` has (the glue and the crate
 //! must agree), wasm-opt is binaryen's `version_133`. Neither is installed by this command.
@@ -43,8 +44,38 @@ pub fn tier(root: &Path) -> Result<(), String> {
             ],
         ),
     )?;
+    wgsl_in_chrome(root)?;
     build(root)?;
     equivalence(root)
+}
+
+/// The renderer's WGSL modules as the page makes them: a module of several files is the files
+/// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
+const WGSL_MODULES: [(&str, &[&str]); 4] = [
+    ("shaders", &["shaders.wgsl"]),
+    ("world_render", &["world_render.wgsl", "world_common.wgsl"]),
+    ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
+    ("world_cull", &["world_cull.wgsl"]),
+];
+
+/// Every WGSL module compiled in headless Chrome (Tint), with a planted module as its control
+/// (S25's second interim review, I1). Every `.wgsl` file of the renderer must be in a module.
+fn wgsl_in_chrome(root: &Path) -> Result<(), String> {
+    let dir = root.join("crates/cav-render/src");
+    let listed: Vec<&str> = WGSL_MODULES.iter().flat_map(|(_, files)| files.iter().copied()).collect();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".wgsl") && !listed.contains(&name.as_str()) {
+            return Err(format!("{name} is in no module of `WGSL_MODULES` (xtask/src/web.rs): add it"));
+        }
+    }
+    let chrome = chrome()?;
+    let mut command = crate::gentle("node");
+    command.current_dir(&dir).arg(root.join("scripts/wgsl_tint.mjs")).arg(chrome);
+    for (name, files) in WGSL_MODULES {
+        command.arg(format!("{name}={}", files.join("+")));
+    }
+    step("WGSL compiled by Chrome (Tint)", command)
 }
 
 /// Builds `target/web/dist`.

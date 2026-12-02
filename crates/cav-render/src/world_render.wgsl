@@ -97,14 +97,15 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
-// For tests (`WorldGpu::tint_by_region`): tag `tag`'s colour in coding `coding` (1 or 2), linear
-// light, so that the sRGB pane holds `world::tag_colour`'s bytes: each octal digit of the tag a
-// channel's level d/7 (coding 2: (7 − d)/7) in sRGB.
+// For tests (`WorldGpu::tint_by_region`): tag `tag`'s colour in coding `coding` (1 to 4), linear
+// light, so that the sRGB pane holds `world::tag_colour`'s bytes: each octal digit of the tag's
+// bits 0-8 (codings 1, 2) or 9-17 (3, 4) a channel's level d/7 (even codings: (7 - d)/7) in sRGB.
 fn region_colour(tag: u32, coding: u32) -> vec3<f32> {
     var c = vec3<f32>(0.0);
+    let bits = select(tag, tag >> 9u, coding > 2u);
     for (var i = 0u; i < 3u; i++) {
-        var d = (tag >> (3u * i)) & 7u;
-        if coding == 2u {
+        var d = (bits >> (3u * i)) & 7u;
+        if coding % 2u == 0u {
             d = 7u - d;
         }
         let v = f32(d) / 7.0;

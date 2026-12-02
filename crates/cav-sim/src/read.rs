@@ -771,21 +771,28 @@ struct Found {
 
 /// How many threads a contribution is read on: what [`crate::pool::on_threads`] asked for on
 /// this thread, else `CAV_THREADS` if it is set to a number from 1 to 64, else one fewer than the
-/// machine's cores (the window keeps one), at least 1 and at most 8. The number changes how long
-/// a read takes and nothing else (`engine.thread_count`,
-/// `the_read_is_the_same_on_any_thread_count`).
+/// machine's cores (the window keeps one), at least 1 and at most 8. While a window draws
+/// ([`crate::pool::share_with_window`]) the answer is at most the cores less two, `CAV_THREADS`
+/// included (§3.1 X3 of `docs/slices/S25.md`). The number changes how long a read takes and
+/// nothing else (`engine.thread_count`, `the_read_is_the_same_on_any_thread_count`).
 #[must_use]
 pub fn threads() -> usize {
     if let Some(asked) = crate::pool::asked() {
         return asked;
     }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let asked = std::env::var("CAV_THREADS").ok().and_then(|text| text.trim().parse::<usize>().ok());
-    match asked {
+    threads_for(cores, crate::pool::window_draws(), asked)
+}
+
+/// [`threads`] on a machine of `cores` cores, with or without a window, `CAV_THREADS` as `asked`.
+#[must_use]
+pub fn threads_for(cores: usize, window: bool, asked: Option<usize>) -> usize {
+    let count = match asked {
         Some(count) if (1..=64).contains(&count) => count,
-        _ => {
-            std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8)
-        }
-    }
+        _ => cores.saturating_sub(1).clamp(1, 8),
+    };
+    if window { count.min(cores.saturating_sub(2).max(1)) } else { count }
 }
 
 /// [`contribution`] on a stated number of threads.
