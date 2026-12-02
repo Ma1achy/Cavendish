@@ -158,6 +158,8 @@ bounds; control, the old cells not subtracted, 4.5e4 and more); **E2b 0.142× (m
 expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** at 0.30×, 0.44×,
 0.42× of the baseline at 1e-2, 1e-4, 1e-6 (load 14–41 %, not quiet); E3b 2.3e-4 of its bound
 (control 1.95). -06 (the split bounded) not built; L1 at 1e-6 still 4.8× (-16 open) (§7.19).
+-24 the seams' flicker by your ruling: (b) changes nothing measured; (a) meets the flicker but
+breaks SE1 (1.37× against ≤ 0.5×). Neither kept; a question below (§7.18).
 
 **Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
 and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
@@ -1314,6 +1316,14 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **The seams' flicker against SE1 (S25, TASK-S25-24, 2 Dec 2026; `docs/slices/S25.md` §7.18).**
+  Your ruling (b) changes nothing measured (2,969 against 5,075, 0.59×): the snapped-box step it
+  removes never acts in the flicker's views. The fallback (a), the fade measured from the snapped
+  ring's middle, meets the flicker (0 against 4,299) but breaks S5's SE1: across a snap the band
+  jumps, and the bands' frame difference is 1.37× the cut rings' (criterion ≤ 0.5×). Nothing is
+  merged. Choose: (a) with SE1 restated (the band may jump at a snap); (c) accept 0.58× and keep
+  SE1; (d) fund a fade centre that follows the snapped middle smoothly (eased over a few frames after
+  each snap), measured against both. Until you say, the rule and both criteria stand.
 - **The seams' fade flickers where a point changes level twice (S25, TASK-S25-20, 1 Dec 2026;
   `docs/slices/S25.md` §7.12).** Criterion (yours, through the coordinator): the fade's flicker at
   most 0.25× a screen-fixed dither's. Measured by level, with the geometry's rounding left out:
