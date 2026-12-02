@@ -199,7 +199,12 @@ fn run_scene(rest: &[String]) -> Result<(), String> {
     let out = args.option("out").ok_or("run needs --out <directory> for the bundle")?;
     let (from, to) = (args.option("from"), args.option("to"));
     let window = (from.is_some() || to.is_some())
-        .then(|| Ok::<_, String>((from.as_deref().map(time_of).transpose()?, to.as_deref().map(time_of).transpose()?)))
+        .then(|| {
+            Ok::<_, String>((
+                from.as_deref().map(time_of).transpose()?,
+                to.as_deref().map(time_of).transpose()?,
+            ))
+        })
         .transpose()?;
     let preset = args.option("preset");
     let exec = args.option("exec");
@@ -259,7 +264,9 @@ fn time_of(text: &str) -> Result<cav_core::time::Time, String> {
         .map(|n| n * unit)
         .filter(|seconds| seconds.is_finite() && seconds.abs() <= 1.0e12)
         .map(cav_core::time::Time::from_seconds)
-        .ok_or_else(|| format!("`{text}` is not a time: seconds, or a number and s, h, d or y (up to 1e12 s)"))
+        .ok_or_else(|| {
+            format!("`{text}` is not a time: seconds, or a number and s, h, d or y (up to 1e12 s)")
+        })
 }
 
 /// A patience as `--patience` gives it: seconds, from 0 to a day; ten minutes if not given.

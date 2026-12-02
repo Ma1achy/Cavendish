@@ -303,27 +303,56 @@ impl TowerClock {
         Ok(first..end.max(first))
     }
 
-    /// Whether the schedule itself fires shot `k`: it is inside the planned pattern and the
-    /// daily window. The same for every tower of this cycle.
+    /// The shots `range` of the run and their launches, in order: `(k, launch(k))`. One seek
+    /// to the first shot, then the walk's sum is carried along, so a window of a walk costs
+    /// its length and not its length times a checkpoint's stretch. The same times as
+    /// [`Self::launch`], bit for bit.
+    pub fn launches(&self, range: Range<u64>) -> impl Iterator<Item = (u64, Time)> + '_ {
+        let mut sum = if self.is_walk() && !range.is_empty() { self.walk_ticks(range.start) } else { 0 };
+        range.map(move |k| {
+            if self.is_walk() {
+                let at = time_of(sum);
+                sum += self.increment(k);
+                (k, at)
+            } else {
+                (k, self.launch(k))
+            }
+        })
+    }
+
+    /// Whether the schedule itself fires shot `k`, which launches at `launch`: it is inside the
+    /// planned pattern and the daily window. The same for every tower of this cycle.
     #[must_use]
-    pub fn planned(&self, k: u64) -> bool {
+    pub fn planned_at(&self, k: u64, launch: Time) -> bool {
         let schedule = &self.schedule;
         let in_pattern = schedule.gaps.is_none_or(|gaps| (k % u64::from(gaps.period)) < u64::from(gaps.on));
         in_pattern
             && schedule.window.is_none_or(|window| {
-                let phase = self.launch(k).rem(window.period) - window.start;
+                let phase = launch.rem(window.period) - window.start;
                 // The window may run past the end of the period into the next.
                 (0.0..window.length).contains(&phase) || phase + window.period < window.length
             })
     }
 
-    /// Whether tower `tower` (from 0) takes shot `k`: [`Self::planned`], and not lost (each tower
-    /// loses its own, keyed by the seed, the tower and the shot).
+    /// [`Self::planned_at`] for shot `k` at its own launch.
     #[must_use]
-    pub fn taken(&self, tower: usize, k: u64) -> bool {
-        self.planned(k)
+    pub fn planned(&self, k: u64) -> bool {
+        self.planned_at(k, self.launch(k))
+    }
+
+    /// Whether tower `tower` (from 0) takes shot `k`, launched at `launch`: [`Self::planned_at`],
+    /// and not lost (each tower loses its own, keyed by the seed, the tower and the shot).
+    #[must_use]
+    pub fn taken_at(&self, tower: usize, k: u64, launch: Time) -> bool {
+        self.planned_at(k, launch)
             && (self.schedule.loss == 0.0
                 || unit(self.schedule.seed, STREAM_LOSS, tower as u64, k) >= self.schedule.loss)
+    }
+
+    /// [`Self::taken_at`] for shot `k` at its own launch.
+    #[must_use]
+    pub fn taken(&self, tower: usize, k: u64) -> bool {
+        self.taken_at(tower, k, self.launch(k))
     }
 }
 
@@ -509,6 +538,28 @@ mod tests {
         let right = clock.range(Time::from_seconds(400.0), Time::from_seconds(1500.0)).unwrap();
         assert_eq!(right, 200..750);
         assert_ne!(right.start, 0);
+    }
+
+    /// Criterion, written before measuring: `launches(range)` yields `(k, launch(k))`, bit for
+    /// bit, for each kind of schedule and for a range that starts past a checkpoint of a walk
+    /// (65,530 to 65,600) and one that starts at 0; an empty range yields nothing. Control: a clock
+    /// that numbered its window from 0 yields other launches at those shots.
+    #[test]
+    fn launches_are_the_launch_of_each_shot() {
+        for schedule in
+            [plain(), walk(0.4, JitterKind::Positive), ScheduleSpec { alternate: Some(2.5), ..plain() }]
+        {
+            let clock = TowerClock::new(&schedule, 2.0, 1.0e12);
+            for range in [0..40u64, 65_530..65_600, 7..7] {
+                let got: Vec<_> = clock.launches(range.clone()).collect();
+                let want: Vec<_> = range.clone().map(|k| (k, clock.launch(k))).collect();
+                assert_eq!(got, want, "{schedule:?} {range:?}");
+            }
+        }
+        let clock = TowerClock::new(&walk(0.4, JitterKind::Positive), 2.0, 1.0e12);
+        let late: Vec<_> = clock.launches(65_530..65_540).map(|(_, t)| t).collect();
+        let from_zero: Vec<_> = clock.launches(0..10).map(|(_, t)| t).collect();
+        assert_ne!(late[0], from_zero[0]);
     }
 
     /// Criterion, written before measuring: the planned pattern and the window go by the global

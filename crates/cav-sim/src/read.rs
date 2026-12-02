@@ -389,9 +389,9 @@ fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
         let (at, range) = &ranges[tower];
         let tower_clock = &clocks[*at].1;
         let flight = 2.0 * instrument.half_sequence;
-        for k in range.clone() {
-            valid.push(tower_clock.taken(tower, k));
-            clock.push(tower_clock.launch(k) + flight);
+        for (k, launch) in tower_clock.launches(range.clone()) {
+            valid.push(tower_clock.taken_at(tower, k, launch));
+            clock.push(launch + flight);
         }
         starts.push(clock.len());
         first.push(range.start);
