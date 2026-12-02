@@ -210,3 +210,248 @@ cav_validate::case! {
     order: (1.0, 0.1),
     measure: cav_validate::Measured::Convergence(graded_slab()),
 }
+
+// ------------------------------------------------------------------------------------------------
+// I1 (the review): a density with curvature is graded on the finest cells and says what it leaves out.
+
+/// The reviewer's quadratic `4000x² − 3000z²` kg/m⁴-ish, as a material's field.
+fn quadratic() -> DensityFieldSpec {
+    use cav_sim::materials::PolynomialTerm;
+    DensityFieldSpec::Polynomial {
+        terms: vec![
+            PolynomialTerm { powers: [2, 0, 0], coefficient: 4000.0 },
+            PolynomialTerm { powers: [0, 0, 2], coefficient: -3000.0 },
+        ],
+    }
+}
+
+/// A 0.5 m cube at pitch 1/16 m of `rock` over 2500 kg/m³ with `field`, at `at`.
+fn cube_scene(field: DensityFieldSpec, pitch: f64, at: [f64; 3]) -> SceneSpec {
+    let kind = ShapeKind::Cuboid { size: [0.5, 0.5, 0.5] };
+    scene_with(vec![material(Some(field))], vec![body(kind, pitch, Representation::Sampled, at)])
+}
+
+#[test]
+fn a_field_with_curvature_is_graded_on_the_finest_cells() {
+    // A linear field keeps its merged leaf (its leaf *is* its best linear density: D8); a field
+    // with curvature is graded cell by cell, since a merged leaf loses what the curvature does
+    // across it near an arm (I1: 2.2e-2 rad at 0.45 m). Control: the linear field's tree is one leaf
+    // and not curved; the quadratic's is 512 and curved.
+    let curved = cube_scene(quadratic(), 1.0 / 16.0, [0.45, 0.0, 1.2]);
+    let linear = cube_scene(DensityFieldSpec::linear([300.0, 0.0, 400.0]), 1.0 / 16.0, [0.45, 0.0, 1.2]);
+    let tree = |s: &SceneSpec| s.bodies[0].shape.as_ref().unwrap().tree(1.0, &s.materials).unwrap();
+    let (c, l) = (tree(&curved), tree(&linear));
+    assert_eq!((c.leaves.len(), c.graded_curved), (512, true));
+    assert!(c.leaves.iter().all(|leaf| leaf.level == 0));
+    assert_eq!((l.leaves.len(), l.graded_curved), (1, false));
+    // The cost of that is refused in words before it is made: a byte budget the finest cells would
+    // pass, which the merged linear tree fits.
+    let shape = curved.bodies[0].shape.as_ref().unwrap();
+    let why = shape.tree_within(1.0, &curved.materials, 20_000).unwrap_err();
+    assert!(why.contains("curvature") && why.contains("coarser pitch"), "{why}");
+    let shape = linear.bodies[0].shape.as_ref().unwrap();
+    assert!(shape.tree_within(1.0, &linear.materials, 20_000).is_ok());
+}
+
+#[test]
+fn a_curved_field_reports_what_it_leaves_out() {
+    // A read of the cube at the reviewer's near tower (0.45, 0, 1.2): the estimate is at least the
+    // read's distance from a read at twice the resolution (which is its error to that order), and
+    // is not zero; a linear field's estimate stays at the quadrature's. Control: the estimate with
+    // the ledger left out would be the quadrature's, below the read's error.
+    let at = [0.45, 0.0, 1.2];
+    let get = |s: &SceneSpec| {
+        let shots = shots(s).unwrap();
+        let c = contribution(s, SourceId::Body(0), &shots, &|| false).unwrap();
+        ([c.lower[0], c.upper[0]], c.estimate)
+    };
+    let (coarse, estimate) = get(&cube_scene(quadratic(), 1.0 / 16.0, at));
+    let (fine, _) = get(&cube_scene(quadratic(), 1.0 / 32.0, at));
+    let error = (coarse[0] - fine[0]).abs().max((coarse[1] - fine[1]).abs());
+    eprintln!("curved cube at {at:?}: read error {error:.2e}, estimate {estimate:.2e}");
+    assert!(estimate >= error, "{estimate:e} < {error:e}");
+    assert!(estimate > 1e-9, "the curvature's bound is in the estimate: {estimate:e}");
+    let (_, linear) = get(&cube_scene(DensityFieldSpec::linear([300.0, 0.0, 400.0]), 1.0 / 16.0, at));
+    assert!(linear <= 1e-9, "a linear field leaves nothing out: {linear:e}");
+}
+
+// ------------------------------------------------------------------------------------------------
+// I3 (the review): the refusals, each with its control.
+
+/// Why `body 0` of `scene` is not read, the warnings' words; empty when it is read.
+fn why_not(scene: &SceneSpec) -> String {
+    let shots = shots(scene).unwrap();
+    let c = contribution(scene, SourceId::Body(0), &shots, &|| false).unwrap();
+    if c.settled { String::new() } else { c.warnings.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join("; ") }
+}
+
+#[test]
+fn a_turned_graded_body_is_refused_in_words() {
+    // TASK-S6-09's turned read has no graded leaves: refused, never read as uniform. Control: the
+    // same body unturned is read; a turned body without a field is read.
+    let linear = DensityFieldSpec::linear([0.0, 0.0, 300.0]);
+    let mut scene = cube_scene(linear.clone(), 0.125, [1.0, 0.0, 2.0]);
+    assert_eq!(why_not(&scene), "");
+    scene.bodies[0].orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 30.0 });
+    let why = why_not(&scene);
+    assert!(why.contains("a turned body whose material has a density field is not read yet"), "{why}");
+    let mut plain = cube_scene(linear, 0.125, [1.0, 0.0, 2.0]);
+    plain.materials[0].field = None;
+    plain.bodies[0].orientation = scene.bodies[0].orientation.clone();
+    assert_eq!(why_not(&plain), "");
+}
+
+#[test]
+fn a_world_material_cannot_carry_a_field() {
+    // `world.materials[n].field` is refused by the scene's validation, naming the path. Control:
+    // the same world without one validates.
+    let mut scene = dev::world_box();
+    assert_eq!(scene.validate(), Ok(()));
+    scene.world.as_mut().unwrap().materials[0].field = Some(DensityFieldSpec::linear([0.0, 0.0, 100.0]));
+    let why = scene.validate().unwrap_err().to_string();
+    assert!(why.contains("world.materials[0].field") && why.contains("cannot carry a density field"), "{why}");
+}
+
+#[test]
+fn a_part_s_material_or_a_body_with_parts_cannot_carry_a_field() {
+    // A part's material with a field, and a body with parts whose own material has one, are refused
+    // in words. Control: the same parts with plain materials are voxelised.
+    use cav_sim::shape::{PartKind, PartMode, PartSpec};
+    let part = |material: Option<&str>| PartSpec {
+        mode: PartMode::Add,
+        material: material.map(str::to_owned),
+        at: [0.3, 0.0, 0.0],
+        kind: PartKind::Solid { shape: ShapeKind::Sphere { radius: 0.15 } },
+    };
+    let field = || Some(DensityFieldSpec::linear([0.0, 0.0, 100.0]));
+    let mut other = MaterialSpec::plain("other", 4000.0, "#404040");
+    let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4, 0.4, 0.4] }, 0.1, 1);
+    shape.material = Some("rock".into());
+    shape.parts = vec![part(Some("other"))];
+    // (a) the part's material carries the field.
+    other.field = field();
+    let with_field = [material(None), other.clone()];
+    let why = shape.tree(1.0, &with_field).unwrap_err();
+    assert!(why.contains("a part's material cannot carry one yet") && why.contains("other"), "{why}");
+    other.field = None;
+    assert!(shape.tree(1.0, &[material(None), other.clone()]).is_ok(), "control: plain materials");
+    // (b) the body's own material carries it, and it has parts.
+    let why = shape.tree(1.0, &[material(field()), other.clone()]).unwrap_err();
+    assert!(why.contains("a body with parts cannot carry one yet"), "{why}");
+    shape.parts.clear();
+    assert!(shape.tree(1.0, &[material(field())]).is_ok(), "control: no parts");
+}
+
+#[test]
+fn an_exact_body_takes_only_a_linear_field() {
+    // An `Exact` body with a polynomial of degree 2 is refused in words (its read is TASK-S6-16's
+    // closed form, which is linear); degree 1 is read. Control: the linear one reads.
+    let kind = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
+    let scene = |field| {
+        scene_with(vec![material(Some(field))], vec![body(kind.clone(), 0.04, Representation::Exact, [1.2, 0.4, 2.5])])
+    };
+    let why = why_not(&scene(quadratic()));
+    assert!(why.contains("must be a polynomial of degree at most 1"), "{why}");
+    assert_eq!(why_not(&scene(DensityFieldSpec::linear([0.0, 300.0, 500.0]))), "");
+}
+
+#[test]
+fn a_curved_solid_s_cut_cells_cannot_be_graded() {
+    // A sphere read by its cut cells (`Second`; `Pieces` is refused for it by the scene's own
+    // validation) has curved pieces: a density field is refused in words, with what to do instead.
+    // Control: a polyhedron (an icosahedron) read `Pieces` is graded, and the sphere read `Sampled`
+    // is graded.
+    let sphere = ShapeKind::Sphere { radius: 0.4 };
+    let field = || Some(DensityFieldSpec::linear([0.0, 0.0, 200.0]));
+    let tree = |kind: &ShapeKind, representation| {
+        let s = scene_with(vec![material(field())], vec![body(kind.clone(), 0.1, representation, [1.0, 0.0, 2.0])]);
+        s.bodies[0].shape.as_ref().unwrap().tree(1.0, &s.materials)
+    };
+    let why = tree(&sphere, Representation::Second).unwrap_err();
+    assert!(why.contains("cut cells are not polyhedra") && why.contains("Sampled"), "{why}");
+    assert!(tree(&sphere, Representation::Sampled).is_ok());
+    let ico = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
+    assert!(tree(&ico, Representation::Pieces).is_ok());
+}
+
+// ------------------------------------------------------------------------------------------------
+// I3 (the review): the Probe inside a graded floor slab, and a turned `Exact` body with a field.
+
+/// The vertical field of a slab 4 m thick under `top` (height) at height `z` inside it, m/s²
+/// upwards, by composite Simpson over the column's density `ρ₀ + γ·depth` (no closed form in it:
+/// the reference is the matter above and below, summed): `−2πG (below − above)`.
+fn slab_field_by_quadrature(rho: f64, gamma: f64, top: f64, thickness: f64, z: f64) -> f64 {
+    let column = |from: f64, to: f64| {
+        let n = 2000;
+        let h = (to - from) / n as f64;
+        let rho_at = |d: f64| rho + gamma * d;
+        let mut sum = rho_at(from) + rho_at(to);
+        for k in 1..n {
+            sum += rho_at(from + h * k as f64) * if k % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        sum * h / 3.0
+    };
+    let depth = top - z.clamp(top - thickness, top);
+    -2.0 * std::f64::consts::PI * cav_core::constants::BIG_G * (column(depth, thickness) - column(0.0, depth))
+}
+
+#[test]
+fn the_probe_inside_a_graded_slab_is_its_column() {
+    // The Probe's field of a graded slab floor (density `ρ₀ + γ·depth`) at heights from its top
+    // to its bottom, and clamped outside it, against the matter above and below summed by
+    // quadrature: ≤ 1e-12 relative. Control: the slab at its top's density (no gradient) misses
+    // at depth by ≥ 1e-3, so the test sees the gradient.
+    let (rho, gamma) = (2400.0, 150.0);
+    let graded = floor_scene(rho, Some(gamma));
+    let plain = floor_scene(rho, None);
+    let mut worst = 0f64;
+    let mut control = 0f64;
+    for z in [-0.2, -0.5, -1.2, -2.5, -3.9, -4.5, -6.0] {
+        let want = slab_field_by_quadrature(rho, gamma, -0.5, 4.0, z);
+        let got = cav_sim::probe::probe(&graded, &[], 0.0, [0.0, 0.0, z]).floor.expect("a slab")[2];
+        worst = worst.max((got - want).abs() / want.abs());
+        let flat = cav_sim::probe::probe(&plain, &[], 0.0, [0.0, 0.0, z]).floor.expect("a slab")[2];
+        if (-4.0..=-1.0).contains(&z) {
+            control = control.max((flat - want).abs() / want.abs());
+        }
+    }
+    assert!(worst <= 1e-12, "{worst:e}");
+    assert!(control >= 1e-3, "{control:e}");
+}
+
+#[test]
+fn a_turned_exact_body_with_a_linear_field_is_the_unturned_one_rotated() {
+    // TASK-S6-09's turned `Exact` read with TASK-S6-16's closed form: a body turned about the
+    // vertical by θ at P, read by a tower at the origin, equals the same body unturned at P turned
+    // about the origin by −θ (the whole scene rotated), at the three channels, to 1e-10 of the
+    // phase (the two take different paths: the closed form along the arm line in the body's frame,
+    // and the vertical code). Controls: the unturned body at P itself reads differently (the
+    // turn matters); and without its gradient the turned body reads differently (the field does).
+    let kind = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
+    let (theta, p) = (35.0_f64, [1.2, 0.4, 2.5]);
+    let (s, c) = (theta.to_radians().sin(), theta.to_radians().cos());
+    // The scene turned by −θ about the vertical through the origin: P ↦ R(−θ) P.
+    let moved = [c * p[0] + s * p[1], -s * p[0] + c * p[1], p[2]];
+    let field = || Some(DensityFieldSpec::linear([200.0, 300.0, 500.0]));
+    let turned_scene = |at: [f64; 3], angle: f64, field| {
+        let mut scene = scene_with(
+            vec![material(field)],
+            vec![body(kind.clone(), 0.04, Representation::Exact, at)],
+        );
+        if angle != 0.0 {
+            scene.bodies[0].orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle });
+        }
+        scene
+    };
+    let turned = read(&turned_scene(p, theta, field()));
+    let rotated = read(&turned_scene(moved, 0.0, field()));
+    let scale = turned[0].abs().max(turned[1].abs());
+    let worst = (0..3).map(|k| (turned[k] - rotated[k]).abs()).fold(0.0, f64::max) / scale;
+    eprintln!("turned against rotated: {worst:.2e}");
+    assert!(worst <= 1e-10, "{worst:e}: {turned:?} {rotated:?}");
+    let unturned = read(&turned_scene(p, 0.0, field()));
+    let no_field = read(&turned_scene(p, theta, None));
+    let miss = |a: &[f64; 3]| (0..3).map(|k| (a[k] - turned[k]).abs()).fold(0.0, f64::max) / scale;
+    assert!(miss(&unturned) >= 1e-4, "the turn matters: {:e}", miss(&unturned));
+    assert!(miss(&no_field) >= 1e-4, "the field matters: {:e}", miss(&no_field));
+}

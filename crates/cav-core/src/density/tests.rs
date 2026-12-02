@@ -891,27 +891,112 @@ fn i1_gradiometer(trees: [&VoxTree; 2], offset: Vec3) -> [f64; 2] {
     })
 }
 
-#[test]
-fn i1_measure() {
-    let quadratic = DensityField::Polynomial(vec![([2, 0, 0], 4000.0), ([0, 0, 2], -3000.0)]);
-    let perlin = DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude: 800.0, seed: 7 };
+/// The bound on what a body's graded residual leaves out of one shot at `offset`, radians, added
+/// over the two interferometers ([`TreeBody::graded_ledger`], read through the same flight).
+fn i1_bound(tree: &VoxTree, offset: Vec3) -> f64 {
     let reader = Reader::new(Instrument::aion10());
-    for (name, field) in [("quadratic", &quadratic), ("perlin", &perlin)] {
-        let (merged, flat) = i1_trees(2500.0, field);
-        eprintln!("{name}: {} leaves merged, {} unmerged", merged.leaves.len(), flat.leaves.len());
-        for offset in [Vec3::new(0.45, 0.0, 1.2), Vec3::new(1.5, 0.5, 2.0), Vec3::new(4.0, 1.0, 3.0)] {
-            let [a, b] = i1_gradiometer([&merged, &flat], offset);
-            let bound = |t: &VoxTree| {
-                let body = TreeBody::new(t, |_| Vec3::ZERO);
-                let r = reader.read(-offset, &body.graded_ledger().unwrap(), 10.0);
-                r.lower.abs() + r.upper.abs()
-            };
+    let body = TreeBody::new(tree, |_| Vec3::ZERO);
+    let r = reader.read(-offset, &body.graded_ledger().expect("a curved field has a ledger"), 10.0);
+    r.lower.abs() + r.upper.abs()
+}
+
+/// The curved fields of I1: the reviewer's quadratic `4000x² − 3000z²` and improved noise of
+/// wavelength 0.2 m, amplitude 800 kg/m³, over 2500 kg/m³.
+fn i1_fields() -> [(&'static str, DensityField); 2] {
+    [
+        ("quadratic", DensityField::Polynomial(vec![([2, 0, 0], 4000.0), ([0, 0, 2], -3000.0)])),
+        ("noise", DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude: 800.0, seed: 7 }),
+    ]
+}
+
+/// The towers' offsets from the cube's centre, metres: near (a few reaches), middle and far.
+const I1_OFFSETS: [Vec3; 3] = [Vec3::new(0.45, 0.0, 1.2), Vec3::new(1.5, 0.5, 2.0), Vec3::new(4.0, 1.0, 3.0)];
+
+#[test]
+fn a_merged_leaf_of_a_curved_field_is_bounded_and_the_unmerged_tree_converges() {
+    // I1 (TASK-S6-07's review). A 0.5 m cube at pitch 1/16 m, merged to one leaf, against the same
+    // cells unmerged, with a quadratic and a noise density: the merged leaf's read differs from
+    // the unmerged by 2.2e-2 and 1.2e-2 rad near (the residual is left out within two reaches), and
+    // the difference is not 1e-12, so a curved field is NOT merged (cav-sim's `ShapeSpec`). What the
+    // read leaves out is bounded, the bound being the estimate (`GradedLedger`).
+    // Criteria, written before the fix was measured:
+    //  (1) at each tower, merged against unmerged ≤ the two bounds added (the bound is a bound);
+    //  (2) the unmerged tree against one twice as fine (pitch 1/32) ≤ its own bound;
+    //  (3) near, the merged leaf is NOT lossless (≥ 1e-3 rad: why it is not built), and its bound
+    //      is ≥ that: it does not claim a precision it has not;
+    //  (4) the control: a ledger that treats the field as linear reports 0, which (3)'s loss
+    //      exceeds: a bound that is missing is seen.
+    for (name, field) in i1_fields() {
+        let (merged, flat) = i1_trees(2500.0, &field);
+        assert_eq!((merged.leaves.len(), flat.leaves.len()), (1, 512), "{name}");
+        // The reference: the same cube at twice the resolution, unmerged.
+        let cube = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.25, 0.25, 0.25) };
+        let grid = Grid::around(cube.bounds(), 1.0 / 32.0, 1).unwrap();
+        let fine = voxelise(&cube, &grid, 1.0, 0).unwrap();
+        let fine = VoxTree::build(grid, crate::voxel::unmerged(&fine), 1.0).unwrap();
+        let fine = {
+            let g = grade(&fine, 2500.0, &field, None).unwrap();
+            fine.with_graded(g.moments).unwrap()
+        };
+        for (k, offset) in I1_OFFSETS.into_iter().enumerate() {
+            let [m, f] = i1_gradiometer([&merged, &flat], offset);
+            let [_, fine_read] = i1_gradiometer([&merged, &fine], offset);
+            let (bound_merged, bound_flat) = (i1_bound(&merged, offset), i1_bound(&flat, offset));
             eprintln!(
-                "  {offset:?}: difference {:e}; bound merged {:e}, unmerged {:e}",
-                (a - b).abs(),
-                bound(&merged),
-                bound(&flat)
+                "I1 {name} {offset:?}: merged − unmerged {:.1e} (bounds {bound_merged:.1e} + {bound_flat:.1e}); \
+                 unmerged − finer {:.1e}",
+                (m - f).abs(),
+                (f - fine_read).abs()
             );
+            assert!((m - f).abs() <= bound_merged + bound_flat, "{name} {offset:?}: (1)");
+            assert!((f - fine_read).abs() <= bound_flat + i1_bound(&fine, offset), "{name} {offset:?}: (2)");
+            if k == 0 {
+                assert!((m - f).abs() >= 1e-3, "{name}: (3) the merged leaf lost {:e}", (m - f).abs());
+                assert!(bound_merged >= (m - f).abs(), "{name}: (3)");
+            }
         }
+        // (4) The control: the same moments declared linear (no residual to bound).
+        let linear = merged.clone().with_graded_linear(merged.graded.clone()).unwrap();
+        assert!(TreeBody::new(&linear, |_| Vec3::ZERO).graded_ledger().is_none());
+        let [m, f] = i1_gradiometer([&merged, &flat], I1_OFFSETS[0]);
+        assert!((m - f).abs() > 0.0, "{name}: (4)");
     }
+}
+
+#[test]
+fn a_linear_field_has_no_residual_to_bound() {
+    // A field of degree ≤ 1 is its leaf's best linear density: its ledger is none (the read is
+    // exact), and the merged leaf equals the unmerged (D8). Control: a curved field has one.
+    let linear = DensityField::Polynomial(vec![([1, 0, 0], 300.0), ([0, 0, 1], 400.0)]);
+    let g = |field: &DensityField, curved: bool| {
+        let (merged, _) = i1_trees(2500.0, field);
+        let m = merged.graded.clone();
+        let t = if curved { merged.with_graded(m) } else { merged.with_graded_linear(m) };
+        TreeBody::new(&t.unwrap(), |_| Vec3::ZERO).graded_ledger().is_some()
+    };
+    assert!(!g(&linear, false));
+    assert!(g(&linear, true), "control: declared curved, the same leaf has a ledger");
+}
+
+#[test]
+fn a_curved_solid_s_cut_cells_are_refused_without_pieces() {
+    // I3: a sphere's cut cells have no polyhedral pieces to grade: `grade` with none is refused in
+    // words (the cut cells are named as not polyhedra). Controls: the same tree with its cut cells'
+    // pieces given by the wrong count is refused too; a polyhedron's cut cells with theirs are graded.
+    let sphere = crate::voxel::shape::Sphere { centre: Vec3::ZERO, radius: 0.4 };
+    let grid = Grid::around(sphere.bounds(), 0.1, 1).unwrap();
+    let tree = voxelise_cut(&sphere, &grid, Weight::Density(2000.0), 0, crate::voxel::Budget::DEFAULT).unwrap();
+    assert!(!tree.cuts.is_empty());
+    let field = DensityField::Polynomial(vec![([0, 0, 1], 100.0)]);
+    let why = grade(&tree, 2000.0, &field, None).unwrap_err().0;
+    assert!(why.contains("cut cells are not polyhedra") && why.contains("Sampled"), "{why}");
+    let wrong: Vec<Vec<(f64, Convex)>> = Vec::new();
+    assert!(grade(&tree, 2000.0, &field, Some(&wrong)).is_err());
+    // Control: a polyhedron's cut cells, with their pieces, are graded.
+    let ball = Polyhedron::hull(&geodesic(0.3)).unwrap();
+    let grid = Grid::around(ball.bounds(), 0.1, 1).unwrap();
+    let tree = voxelise_cut(&ball, &grid, Weight::Density(2000.0), 0, crate::voxel::Budget::DEFAULT).unwrap();
+    assert!(!tree.cuts.is_empty());
+    let parts = piece_parts(&ball, &tree).unwrap();
+    assert!(grade(&tree, 2000.0, &field, Some(&parts)).is_ok());
 }
