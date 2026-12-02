@@ -834,6 +834,207 @@ fn the_series_order_from_the_budget_needs_its_order() {
     assert!(control > 1.0, "the control (one order lower) breaks the bound: {control}");
 }
 
+/// E3c (TASK-S25-06): every near leaf of the terrain world (one [`budgeted_orders`] leaves to
+/// the kernel) read as [`split_near`]'s pieces against the same leaf the kernel's own way, at
+/// five pairs of points along the atoms' path, at three tower bases and budgets of 1e-2, 1e-4
+/// and 1e-6 rad. Returns `(worst error over the leaf's bound, worst bound over the budget, the
+/// share of near leaves split, near leaves)`. The error is allowed the kernel's own rounding
+/// beside the bound: `1e-12` of the difference's scale `|m| min(|gap|/ρ², 1/ρ)`, `ρ` the nearer
+/// point's distance or the side if larger ([`cav_core::voxel::kernel::DIFFERENCE_EPSILON`]'s
+/// scale). With `below` each piece on a series is read by its monopole alone (the control: the
+/// series bound is loose, about `3^{L/2}` at order `L`, so one order lower stays within it).
+fn split_within_its_budget(below: bool) -> (f64, f64, f64, usize) {
+    let world_spec = walk::tests::terrain_world();
+    let spec = scene(world_spec.clone());
+    let world = World::new(&world_spec);
+    let tree = Octree::build(&world, &|| false).unwrap().unwrap();
+    let cubes = all_leaves(&world, &tree);
+    let (mut worst, mut used, mut split, mut near) = (0f64, 0f64, 0usize, 0usize);
+    for base in [Vec3::new(0.0, 0.0, 12.0), Vec3::new(30.0, -20.0, 2.0), Vec3::new(-60.0, 40.0, 1.0)] {
+        for budget in [1e-2, 1e-4, 1e-6] {
+            let aim = aim(&spec, 0, base, budget, Rule::Octupole);
+            let (orders, _) = budgeted_orders(&cubes, &aim, budget);
+            let found = split_near(&cubes, &orders, &aim, budget, MAX_BUDGET_SPLIT);
+            assert!(found.bound <= budget, "the split's bound {} within {budget}", found.bound);
+            used = used.max(found.bound / budget);
+            let h = aim.height;
+            let pairs = [(0.0, 0.1 * h), (0.0, h), (0.3 * h, 0.4 * h), (0.5 * h, 0.9 * h), (0.95 * h, h)];
+            for (i, &leaf) in cubes.iter().enumerate() {
+                if orders.get(i).is_some_and(|&o| o != EXACT_ORDER) {
+                    continue;
+                }
+                near += 1;
+                let mut pieces = Vec::new();
+                near_pieces(leaf, found.epsilon, &aim, MAX_BUDGET_SPLIT, &mut |c, o, b| {
+                    pieces.push((c, o, b))
+                });
+                if pieces.len() > 1 {
+                    split += 1;
+                }
+                let bound: f64 = pieces.iter().map(|p| p.2).sum();
+                let (cs, mut os): (Vec<Cube>, Vec<u8>) = pieces.iter().map(|p| (p.0, p.1)).unzip();
+                if below {
+                    for o in &mut os {
+                        if *o != EXACT_ORDER {
+                            *o = 0;
+                        }
+                    }
+                }
+                for (lower, upper) in pairs {
+                    let exact = leaves_at(&[leaf], &[], base, 0.0, lower, upper);
+                    let got = leaves_at(&cs, &os, base, 0.0, lower, upper);
+                    let (c, mass, side) = leaf;
+                    let rho = to_segment(c, base + Vec3::new(0.0, 0.0, lower), upper - lower).max(side);
+                    let scale = mass.abs() * ((upper - lower) / (rho * rho)).min(1.0 / rho);
+                    worst = worst.max((got - exact).abs() / (bound + 1e-12 * scale));
+                }
+            }
+        }
+    }
+    (worst, used, split as f64 / near.max(1) as f64, near)
+}
+
+cav_validate::case! {
+    test: validation_the_split_is_within_its_budget,
+    name: "world.near_split_within_its_budget",
+    subsystem: "world",
+    slice: "S25",
+    reference: Exact,
+    against: "every near leaf of the terrain world read as its budgeted split's pieces against the same leaf by the kernel's own split (to the rounding of one f64), at five point pairs on the atoms' path, three tower bases and budgets of 1e-2, 1e-4 and 1e-6 rad: the worst error over the leaf's bound (control: each piece by its monopole alone)",
+    unit: Relative,
+    tolerance: 1.0,
+    measure: cav_validate::Measured::Error(split_within_its_budget(false).0),
+}
+
+#[test]
+fn the_split_stops_within_its_budget() {
+    let (worst, used, share, near) = split_within_its_budget(false);
+    println!(
+        "split: worst error {worst:.3e} of the leaf's bound, the bound {used:.3e} of the budget, {share:.3} of {near} near leaves split"
+    );
+    // Not vacuous: a quarter of the near leaves at least are split (measured 30 of 61).
+    assert!(worst <= 1.0 && used <= 1.0 && share >= 0.25, "{worst} {used} {share}");
+    let (control, _, _, _) = split_within_its_budget(true);
+    println!("control (each piece by its monopole alone): {control:.3e} of the bound");
+    assert!(control > 1.0, "the control (the monopole alone) breaks the bound: {control}");
+}
+
+/// TASK-S25-06's measurement (`docs/slices/S25.md` §7.24): town's tower 1 at 1e-2, 1e-4 and
+/// 1e-6 rad, as the forward model reads it: the near leaves (those [`budgeted_orders`] leaves to
+/// the kernel), by their distance from the path in sides, and the time a near leaf costs at five
+/// point pairs read the kernel's own way and split by [`split_near`] to each depth 0 to 4, with
+/// the pieces and the bound at each; then the read's time and ledger. Release, ignored.
+#[test]
+#[ignore = "a measurement (release, about a minute)"]
+fn near_leaves_measured() {
+    // One leaf of side 1 m beside a 10 m path, its centre level with the path's middle, `d`
+    // sides from it, and the read's ε as the town's three tolerances found it (below): the time
+    // a point pair (the arms 1 m apart, about the leaf's level) the kernel's own way and split.
+    let path = Aim {
+        base: Vec3::ZERO,
+        height: 10.0,
+        per: 1.0,
+        ..aim(&scene(walk::tests::terrain_world()), 0, Vec3::ZERO, 1.0, Rule::Octupole)
+    };
+    for d in [1.0, 1.5, 2.0, 3.0, 5.0] {
+        let leaf: Cube = (Vec3::new(d, 0.0, 5.0), 1.0, 1.0);
+        let pair = |cs: &[Cube], os: &[u8]| {
+            let start = std::time::Instant::now();
+            let mut sum = 0.0;
+            for k in 0..2000 {
+                let z = 4.0 + 1e-3 * f64::from(k % 1000);
+                sum += leaves_at(cs, os, Vec3::ZERO, 0.0, z, z + 1.0);
+            }
+            (start.elapsed().as_secs_f64() / 2000.0, sum)
+        };
+        let (own, exact) = pair(&[leaf], &[]);
+        let mut line = format!("leaf {d} sides from the path: own {:.2} us;", 1e6 * own);
+        for epsilon in [3e-7, 2e-9, 1e-11] {
+            for depth in 0..=4 {
+                let mut pieces = Vec::new();
+                near_pieces(leaf, epsilon, &path, depth, &mut |c, o, b| pieces.push((c, o, b)));
+                let (cs, os): (Vec<Cube>, Vec<u8>) = pieces.iter().map(|p| (p.0, p.1)).unzip();
+                let (t, got) = pair(&cs, &os);
+                line += &format!(
+                    " eps {epsilon:.0e} depth {depth}: {:.2} us, {} pieces, error {:.1e};",
+                    1e6 * t,
+                    pieces.len(),
+                    ((got - exact) / exact).abs()
+                );
+            }
+        }
+        println!("{line}");
+    }
+    let spec = crate::dev::town();
+    let world_spec = spec.world.as_ref().unwrap();
+    let world = World::new(world_spec);
+    let tree = Octree::build(&world, &|| false).unwrap().unwrap();
+    let readers = read::Readers::new(&spec);
+    let share = work_share(&spec);
+    let base = Vec3::from_array(spec.array.towers[0].position);
+    for tolerance in [1e-2, 1e-4, 1e-6] {
+        let mut aim = aim(&spec, 0, base, (1.0 - local::LOCAL_SHARE) * tolerance, Rule::Octupole);
+        aim.bubble = world_spec.read.radius;
+        aim.max_work = max_work(readers.of(0), share);
+        let mut trees = Vec::new();
+        let cut = walk::walk_into(&tree, &aim, &world, &mut trees, &|| false).unwrap().unwrap();
+        let cubes = cut_cubes(&trees, &cut).unwrap();
+        let start = std::time::Instant::now();
+        let read = read_tower(&tree, &trees, readers.of(0), &aim, 0.0, tolerance, cut, share).unwrap();
+        let wall = start.elapsed().as_secs_f64();
+        let ledger = read.ledger[0] + read.ledger[1];
+        let left = tolerance - (ledger - 2.0 * (read.series + read.split)) - read.local.audit;
+        let (orders, _) = budgeted_orders(&cubes, &aim, SERIES_SHARE * left);
+        let near: Vec<Cube> =
+            cubes.iter().zip(&orders).filter(|(_, o)| **o == EXACT_ORDER).map(|(c, _)| *c).collect();
+        let mut bands = [0usize; 5];
+        for &(c, _, side) in &near {
+            let r = to_segment(c, aim.base, aim.height) / side;
+            bands[[0.87, 3.0, 6.7, 20.0].iter().filter(|&&b| r >= b).count()] += 1;
+        }
+        println!(
+            "{tolerance:.0e}: {} leaves, {} near (by distance in sides: <0.87 {}, 0.87-3 {}, 3-6.7 {}, 6.7-20 {}, >20 {});              read {wall:.3} s, ledger {ledger:.3e} (series {:.2e}, split {:.2e} each), left {left:.3e}",
+            cubes.len(),
+            near.len(),
+            bands[0],
+            bands[1],
+            bands[2],
+            bands[3],
+            bands[4],
+            read.series,
+            read.split,
+        );
+        let h = aim.height;
+        let pairs = [(0.0, 0.1 * h), (0.0, h), (0.3 * h, 0.4 * h), (0.5 * h, 0.9 * h), (0.95 * h, h)];
+        let time = |cs: &[Cube], os: &[u8]| {
+            let start = std::time::Instant::now();
+            let mut sum = 0.0;
+            for _ in 0..4 {
+                for (lower, upper) in pairs {
+                    sum += leaves_at(cs, os, base, 0.0, lower, upper);
+                }
+            }
+            (start.elapsed().as_secs_f64() / (4.0 * pairs.len() as f64 * near.len().max(1) as f64), sum)
+        };
+        let (own, _) = time(&near, &[]);
+        println!("  the kernel's own way: {:.2} us a near leaf a point pair", 1e6 * own);
+        for depth in 0..=4 {
+            let found = split_near(&near, &[], &aim, SPLIT_SHARE * left, depth);
+            let (t, _) = time(&found.cubes, &found.orders);
+            println!(
+                "  split to depth {depth}: {:.2} us a near leaf ({:.2}x), {} pieces, {} split, {} left to the kernel, bound {:.2e} rad, eps {:.1e}",
+                1e6 * t,
+                own / t,
+                found.cubes.len(),
+                found.split,
+                found.exact,
+                found.bound,
+                found.epsilon
+            );
+        }
+    }
+}
+
 /// The leaves' sum of a [`WorldSource`] with more than one block ([`LEAF_BLOCK`]), at points
 /// along three towers, on `threads` threads, with `fault` planted ([`SumFault`]): every value's
 /// bits.
