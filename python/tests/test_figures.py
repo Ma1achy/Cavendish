@@ -72,7 +72,7 @@ from cavendish_figures.redraw import envelope  # noqa: E402
 
 def close(a: object, b: object, rtol: float, atol: float) -> bool:
     """Whether ``a`` and ``b`` agree within ``rtol`` and ``atol`` (``numpy.allclose``, typed)."""
-    return bool(np.allclose(a, b, rtol = rtol, atol = atol))  # pyright: ignore[reportUnknownMemberType]
+    return bool(np.allclose(a, b, rtol = rtol, atol = atol))  # pyright: ignore[reportUnknownMemberType, reportArgumentType]
 
 
 def ydata(line: Line2D) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
