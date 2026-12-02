@@ -287,6 +287,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "a measurement (the second interim review's M4, docs/slices/S25.md 7.20): run by hand"]
+    fn measure_a_short_step_beside_a_long_one() {
+        // A playhead reading (a short step) started while a series read (a long one: five towers
+        // of nested steps) runs on the same pool: its wall time alone and beside the long one.
+        let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let short = || {
+            let started = std::time::Instant::now();
+            map(4, 16, &|_| sleep(5));
+            started.elapsed().as_secs_f64() * 1e3
+        };
+        let alone: Vec<f64> = (0..5).map(|_| short()).collect();
+        let beside = std::thread::scope(|scope| {
+            let long = scope.spawn(|| map(8, 5, &|_| map(8, 200, &|_| sleep(10)).len()));
+            sleep(50);
+            let beside: Vec<f64> = (0..5).map(|_| short()).collect();
+            long.join().unwrap();
+            beside
+        });
+        println!(
+            "MEASURE a short step (16 x 5 ms on 4): alone {alone:.1?} ms, beside a long step {beside:.1?} ms"
+        );
+    }
+
+    #[test]
     fn a_window_keeps_two_cores() {
         // X3: while a window draws, the workers are the cores less two, whatever is asked.
         for (cores, wanted) in [(12, 10), (8, 6), (4, 2), (3, 1), (2, 1), (1, 1)] {

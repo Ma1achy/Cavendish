@@ -1327,6 +1327,12 @@ mutation). Left, all minor:
   merged. Choose: (a) with SE1 restated (the band may jump at a snap); (c) accept 0.58× and keep
   SE1; (d) fund a fade centre that follows the snapped middle smoothly (eased over a few frames after
   each snap), measured against both. Until you say, the rule and both criteria stand.
+  **Answered 2 Dec 2026** (through the coordinator): "Fix the dither thing in the best way u think
+  and is measured to be best and looks best." TASK-S25-27, after TASK-S25-26: (d) and other
+  candidates (a blue-noise threshold per world cell, hysteresis on each point's level, a fade from
+  the snapped ring blended over frames) beside the current state, (a) and (c), each measured for the
+  flicker (≤ 0.25×), SE1 (≤ 0.5×), G1, the overlap detector and E7; the best that meets them is
+  kept, else the closest with its misses recorded and no criterion moved; pictures side by side.
 - **The seams' fade flickers where a point changes level twice (S25, TASK-S25-20, 1 Dec 2026;
   `docs/slices/S25.md` §7.12).** Criterion (yours, through the coordinator): the fade's flicker at
   most 0.25× a screen-fixed dither's. Measured by level, with the geometry's rounding left out:

@@ -1315,6 +1315,10 @@ pub struct WorldGpu {
     /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
     /// otherwise.
     pub buried_faces_drawn: bool,
+    /// True to walk a buried face back at most `MAX_BURIED_STEPS` (16) cells whatever the ray's
+    /// elevation, as TASK-S25-22 had it: the control of `gpu_no_lines_at_the_bricks_edges_grazing`.
+    /// Never set it otherwise.
+    pub buried_walk_unscaled: bool,
     /// True to leave the stand-ins out of the frame's drawn bricks: what the detector of
     /// `gpu_no_stand_in_over_what_is_ready` compares a frame with. Never set it otherwise.
     pub stand_ins_hidden: bool,
@@ -1332,6 +1336,20 @@ pub struct WorldGpu {
     /// level inverted, so that a pixel blended from two items is told by the codings disagreeing).
     /// 0, the default, draws the world. Never set it otherwise.
     pub tint_by_region: u32,
+    /// For tests: with [`WorldGpu::tint_by_region`] at 1 to 4, each item is tagged by its index in
+    /// [`WorldGpu::items`] instead of its region (codings 1 and 2 the index's low nine bits, 3 and
+    /// 4 the next nine; [`tag_colour`]), so that a test can judge the stand-in rule by the items'
+    /// own boxes rather than the regions this renderer gave them (S25's second interim review,
+    /// I3). Never set it otherwise.
+    pub tint_by_item: bool,
+    /// For tests: the far bricks left out of the stand-in regions ([`stand_in_groups`] given only
+    /// the near chunks as ready), a wiring fault that lets a coarse stand-in draw over a finer
+    /// ready brick of its region: the control of `gpu_no_stand_in_over_what_is_ready`'s judging
+    /// by boxes. Never set it otherwise.
+    pub far_left_out_of_regions: bool,
+    /// The last prepared frame's drawn items, in the order [`WorldGpu::tint_by_item`] numbers
+    /// them: each item's level, key, and whether it stands in. For tests.
+    pub items: Vec<(u8, ChunkKey, bool)>,
     /// For tests that draw one frame several ways: true to leave the retired copies' ages as they
     /// are, so that the extra prepares do not age them faster than the application would. Never
     /// set it otherwise.
@@ -1403,20 +1421,23 @@ pub const fn region_tag(region: u8, stand_in: bool) -> u32 {
     region as u32 * 2 + stand_in as u32
 }
 
-/// The sRGB bytes of `tag` drawn under [`WorldGpu::tint_by_region`] = `coding` (1 or 2): its three
-/// octal digits, low first, as red, green and blue at the levels `round(d × 255 / 7)`; coding 2
-/// inverts each digit (`7 − d`). The shader's `region_colour` draws the same.
+/// The sRGB bytes of `tag` drawn under [`WorldGpu::tint_by_region`] = `coding` (1 to 4): three
+/// octal digits of it, low first, as red, green and blue at the levels `round(d × 255 / 7)`; the
+/// tag's bits 0–8 in codings 1 and 2, bits 9–17 in 3 and 4; the even codings invert each digit
+/// (`7 − d`). The shader's `region_colour` draws the same.
 #[must_use]
 pub fn tag_colour(tag: u32, coding: u32) -> [u8; 3] {
+    let tag = if coding > 2 { tag >> 9 } else { tag };
     std::array::from_fn(|i| {
         let d = (tag >> (3 * i)) & 7;
-        let d = if coding == 2 { 7 - d } else { d };
+        let d = if coding.is_multiple_of(2) { 7 - d } else { d };
         (f64::from(d) * 255.0 / 7.0).round() as u8
     })
 }
 
-/// The tag of a pixel's sRGB bytes drawn under `tint_by_region` = `coding`, when each channel is
-/// within 3 of a level ([`tag_colour`]); `None` otherwise (the background, or a blend).
+/// The nine bits of a tag a pixel's sRGB bytes say, drawn under `tint_by_region` = `coding` (bits
+/// 0–8 in codings 1 and 2, 9–17 in 3 and 4), when each channel is within 3 of a level
+/// ([`tag_colour`]); `None` otherwise (the background, or a blend).
 #[must_use]
 pub fn colour_tag(rgb: [u8; 3], coding: u32) -> Option<u32> {
     let mut tag = 0;
@@ -1425,7 +1446,7 @@ pub fn colour_tag(rgb: [u8; 3], coding: u32) -> Option<u32> {
         if (f64::from(c) - f64::from(d) * 255.0 / 7.0).abs() > 3.0 {
             return None;
         }
-        tag |= (if coding == 2 { 7 - d } else { d }) << (3 * i);
+        tag |= (if coding.is_multiple_of(2) { 7 - d } else { d }) << (3 * i);
     }
     Some(tag)
 }
@@ -1617,10 +1638,13 @@ impl WorldGpu {
                 dither_in_the_screen: self.dither_in_the_screen,
                 band_dithered_without_finer: self.band_dithered_without_finer,
                 buried_faces_drawn: self.buried_faces_drawn,
+                buried_walk_unscaled: self.buried_walk_unscaled,
                 stand_ins_hidden: self.stand_ins_hidden,
                 stand_ins_over_the_ready: self.stand_ins_over_the_ready,
                 one_stencil_value: self.one_stencil_value,
                 tint_by_region: self.tint_by_region,
+                tint_by_item: self.tint_by_item,
+                far_left_out_of_regions: self.far_left_out_of_regions,
                 retired_held: self.retired_held,
                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
                 ..Self::default()
@@ -2190,10 +2214,9 @@ impl WorldGpu {
         self.drawn.clear();
         // The stand-in regions (TASK-S25-23): a stand-in draws only where the stencil is not its
         // own region, so never over a ready item inside it, and in front of any other.
-        let regions = stand_in_groups(
-            &standing,
-            near.iter().map(|(k, _)| (0u8, *k)).chain(far.iter().map(|(k, _)| **k)),
-        );
+        let far_ready = far.iter().map(|(k, _)| **k).filter(|_| !self.far_left_out_of_regions);
+        let regions = stand_in_groups(&standing, near.iter().map(|(k, _)| (0u8, *k)).chain(far_ready));
+        self.items.clear();
         self.regions = (regions.regions, regions.shared);
         if regions.shared > 0 {
             self.notes.push(format!(
@@ -2222,7 +2245,12 @@ impl WorldGpu {
             chunk_marks.push((chunks.len(), total_quads));
             if let Some(mesh) = self.meshes.get(&key) {
                 let lo = grid.chunk_box(key).lo - origin;
-                let tag = region_tag(region, stand_in) as f32;
+                let tag = if self.tint_by_item {
+                    self.items.len() as f32
+                } else {
+                    region_tag(region, stand_in) as f32
+                };
+                self.items.push((0, key, stand_in));
                 origins[mesh.slot as usize] = [lo.x as f32, lo.y as f32, lo.z as f32, tag];
                 // (The control's fault: every draw reading its quads one quad on in the buffer.)
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -2343,6 +2371,8 @@ impl WorldGpu {
         let mut instances: Vec<BrickInstance> = Vec::new();
         for (i, (key, slot)) in order.iter().enumerate() {
             let (region, stand_in) = brick_region(i, key);
+            let tag = if self.tint_by_item { self.items.len() as u32 } else { region_tag(region, stand_in) };
+            self.items.push((key.0, key.1, stand_in));
             let b = grid.brick_box(key.0, key.1);
             let lo = b.lo - origin;
             let cell = b.size().x / f64::from(BRICK_SIDE);
@@ -2352,7 +2382,7 @@ impl WorldGpu {
                     *slot,
                     u32::from(key.0),
                     // Bit 0: drawn whole; above it, its tag for `tint_by_region`.
-                    u32::from(whole_set.contains(key)) | (region_tag(region, stand_in) << 1),
+                    u32::from(whole_set.contains(key)) | (tag << 1),
                     // The brick's own number for the seams' dither (stable as it moves slots).
                     (key.1.x as u32).wrapping_mul(0x9E37_79B9)
                         ^ (key.1.y as u32).wrapping_mul(0x85EB_CA6B)
@@ -2397,7 +2427,7 @@ impl WorldGpu {
             draws: [
                 draws.len() as u32,
                 u32::from(self.dither_in_the_screen),
-                u32::from(self.buried_faces_drawn),
+                u32::from(self.buried_faces_drawn) | (u32::from(self.buried_walk_unscaled) << 1),
                 self.tint_by_region,
             ],
         };

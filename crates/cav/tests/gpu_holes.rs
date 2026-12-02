@@ -565,11 +565,14 @@ struct Overlap {
     in_front_own: usize,
     /// Pixels the stand-ins filled: the background without them, the world with them.
     filled: usize,
-    /// Pixels not judged: a blend of two items or of an item and the background in one of the
-    /// pictures (4× MSAA), told by the two colour codings disagreeing.
+    /// Pixels not judged because the colour codings disagree in one of the pictures. At one
+    /// sample a pixel (since TASK-S25-26) no pixel is a blend, so none is expected.
     edges: usize,
-    /// The most stand-in regions in a frame.
+    /// The most stand-in regions in a frame (the renderer's count).
     regions: usize,
+    /// Frames where the renderer's regions passed its stencil's 255 values, so that some share
+    /// one: `missing` is not judged there (stated, `MAX_STAND_IN_GROUPS`).
+    shared_frames: usize,
 }
 
 /// A fault for [`stand_in_overlap`]'s controls.
@@ -583,23 +586,70 @@ enum Fault {
     /// One stencil value for every region, as from TASK-S25-21 to -23
     /// (`WorldGpu::one_stencil_value`): `missing` finds the stand-ins left out.
     OneStencilValue,
+    /// The far bricks left out of the regions (`WorldGpu::far_left_out_of_regions`), a wiring
+    /// fault the renderer's own region labels cannot show: `over` finds it, since the detector
+    /// makes its regions from the drawn items' boxes (the second interim review's I3).
+    FarLeftOutOfRegions,
+}
+
+/// A drawn item: its level, key, and whether it stands in (`WorldGpu::items`).
+type Item = (u8, cav_core::voxel::world::ChunkKey, bool);
+
+/// The stand-in regions of a frame's drawn items, made here from their boxes and nothing the
+/// renderer decided (the rule of `clipmap::stand_in_groups`, with no cap): two items overlap when
+/// one's box holds the other's (`clipmap::ancestor`); a region is the stand-ins connected under
+/// overlap, joined also through a ready item that overlaps stand-ins of both. A ready item that
+/// overlaps no stand-in has no region (`None`).
+fn regions_by_boxes(items: &[Item]) -> Vec<Option<usize>> {
+    use cav_sim::world::clipmap::{MAX_LEVELS, ancestor};
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let at: std::collections::HashMap<(u8, cav_core::voxel::world::ChunkKey), usize> =
+        items.iter().enumerate().map(|(i, (level, key, _))| ((*level, *key), i)).collect();
+    let mut parent: Vec<usize> = (0..items.len()).collect();
+    let mut touched = vec![false; items.len()];
+    for (i, &(level, key, standing)) in items.iter().enumerate() {
+        touched[i] |= standing;
+        for to in level + 1..MAX_LEVELS {
+            if let Some(&j) = at.get(&(to, ancestor(level, key, to)))
+                && (standing || items[j].2)
+            {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                parent[a.max(b)] = a.min(b);
+                touched[i] = true;
+                touched[j] = true;
+            }
+        }
+    }
+    (0..items.len()).map(|i| touched[i].then(|| find(&mut parent, i))).collect()
 }
 
 /// The detector of stand-ins drawn wrong against what is ready, over a flight at a page's rate
-/// (TASK-S25-20, -21, -23). Each frame is drawn as it is, then, with nothing meshed and nothing
-/// aged between, flat in the colour of each item's region and kind (`tint_by_region`, two
-/// codings) three ways: as drawn (F), without the stand-ins (R) and with every item tested by
-/// depth alone (Z). A pixel is judged where the codings agree in all three. There, with `r` the
-/// ready item R shows: a stand-in of `r`'s region in F is drawn over its own region (`over`); a
-/// stand-in of another region nearest of all in Z must be what F shows (`missing`). The extra
-/// prepares leave the retired copies' ages alone (`retired_held`).
+/// (TASK-S25-20, -21, -23, -26). Each frame is drawn as it is, then, with nothing meshed and
+/// nothing aged between, flat in a colour that numbers each drawn item (`tint_by_item`, four
+/// codings: the number's low and high nine bits, each in two codings, which must agree) three
+/// ways, at one sample a pixel so that no pixel is a blend (`edges` counts any that is not one
+/// item's, and must be none): as drawn (F), without the stand-ins (R) and with every item tested by
+/// depth alone (Z). Each number is an item `(level, key, standing)` of that picture's own list
+/// (`WorldGpu::items`), and the regions are made here from the items' boxes
+/// ([`regions_by_boxes`]), not taken from the renderer. With `r` the ready item R shows: a
+/// stand-in in F of `r`'s region is drawn over its own region (`over`); a stand-in nearest of all
+/// in Z, of another region than `r`, must be what F shows (`missing`). The extra prepares leave
+/// the retired copies' ages alone (`retired_held`).
 fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> Overlap {
     use cav_render::world::colour_tag;
     let gpu = Gpu::new().expect("a GPU");
     let gpu = &gpu;
-    let renderer = Renderer::new(gpu);
+    // One sample a pixel, so that no pixel is a blend of two items (the second interim review's
+    // M8): every pixel is judged, `edges` must be none.
+    let renderer = Renderer::with_samples(gpu, 1);
     let size = [480u32, 270];
-    let target = PaneTarget::new(gpu, size);
+    let target = PaneTarget::with_samples(gpu, size, 1);
     let template = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     let mut bare = spec.clone();
     bare.array.towers.clear();
@@ -609,6 +659,7 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
         world.meshes_a_frame = Some(PAGE_MESHES);
         world.stand_ins_over_the_ready = fault == Fault::OverTheReady;
         world.one_stencil_value = fault == Fault::OneStencilValue;
+        world.far_left_out_of_regions = fault == Fault::FarLeftOutOfRegions;
     }
     let contents = [PaneContent::Scene];
     let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
@@ -630,26 +681,34 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
         }
         gpu.read_rgba8(target.texture()).unwrap()
     };
-    // One frame again, held: (hidden, over the ready, coding).
-    let again =
-        |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, hidden, over, coding| {
-            {
-                let mut w = renderer.world_parts().1.lock().unwrap();
-                w.meshes_a_frame = Some(0);
-                w.retired_held = true;
-                w.stand_ins_hidden = hidden;
-                w.stand_ins_over_the_ready = over || fault == Fault::OverTheReady;
-                w.tint_by_region = coding;
-            }
-            let rgba = draw(view, world, false);
+    // One frame again, held: stand-ins hidden, drawn over the ready, the coding (0 to draw it as
+    // it is), and by region rather than by item; the picture and the items it numbers.
+    let again = |view: &ViewSpec,
+                 world: Option<&cav_sim::world::clipmap::WorldFrame>,
+                 hidden: bool,
+                 over: bool,
+                 coding: u32,
+                 by_region: bool| {
+        {
             let mut w = renderer.world_parts().1.lock().unwrap();
-            w.meshes_a_frame = Some(PAGE_MESHES);
-            w.retired_held = false;
-            w.stand_ins_hidden = false;
-            w.stand_ins_over_the_ready = fault == Fault::OverTheReady;
-            w.tint_by_region = 0;
-            rgba
-        };
+            w.meshes_a_frame = Some(0);
+            w.retired_held = true;
+            w.stand_ins_hidden = hidden;
+            w.stand_ins_over_the_ready = over || fault == Fault::OverTheReady;
+            w.tint_by_region = coding;
+            w.tint_by_item = !by_region;
+        }
+        let rgba = draw(view, world, false);
+        let mut w = renderer.world_parts().1.lock().unwrap();
+        let items: Vec<Item> = w.items.clone();
+        w.meshes_a_frame = Some(PAGE_MESHES);
+        w.retired_held = false;
+        w.stand_ins_hidden = false;
+        w.stand_ins_over_the_ready = fault == Fault::OverTheReady;
+        w.tint_by_region = 0;
+        w.tint_by_item = false;
+        (rgba, items)
+    };
     let first = camera_at(&template, path, 0.0, 0.0);
     let empty = draw(&first, None, true);
     let sky = [empty[0], empty[1], empty[2]];
@@ -660,9 +719,17 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
     draw(&first, streaming.frame(), true);
     let mut found = Overlap::default();
     let mut previous = first.clone();
-    let tag = |a: &[u8], b: &[u8]| {
-        let one = colour_tag([a[0], a[1], a[2]], 1)?;
-        (colour_tag([b[0], b[1], b[2]], 2)? == one).then_some(one)
+    // The item a pixel shows in a picture drawn in the four codings, if the codings agree.
+    let item_at = |pictures: &[(Vec<u8>, Vec<Item>)], at: &std::ops::Range<usize>| -> Option<usize> {
+        let rgb = |k: usize| -> [u8; 3] {
+            [pictures[k].0[at.start], pictures[k].0[at.start + 1], pictures[k].0[at.start + 2]]
+        };
+        let nine = |a: usize, b: usize| {
+            let one = colour_tag(rgb(a), a as u32 + 1)?;
+            (colour_tag(rgb(b), b as u32 + 1)? == one).then_some(one)
+        };
+        let index = (nine(0, 1)? | (nine(2, 3)? << 9)) as usize;
+        (index < pictures[0].1.len()).then_some(index)
     };
     for f in 1..=240 {
         let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
@@ -673,40 +740,49 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
         previous = view.clone();
         streaming.step(PAGE, f64::INFINITY);
         let shown = draw(&view, streaming.frame(), false);
-        found.regions = found.regions.max(renderer.world_parts().1.lock().unwrap().regions.0);
+        let (regions, shared) = renderer.world_parts().1.lock().unwrap().regions;
+        found.regions = found.regions.max(regions);
+        found.shared_frames += usize::from(shared > 0);
         let world = streaming.frame();
-        let pictures: Vec<Vec<u8>> = [(false, false), (true, false), (false, true)]
-            .into_iter()
-            .flat_map(|(hidden, over)| [1, 2].map(|coding| again(&view, world, hidden, over, coding)))
-            .collect();
-        let [f1, f2, r1, r2, z1, z2] = &pictures[..] else { unreachable!() };
+        let pictures = |hidden: bool, over: bool| -> Vec<(Vec<u8>, Vec<Item>)> {
+            (1..=4).map(|coding| again(&view, world, hidden, over, coding, false)).collect()
+        };
+        let (fp, rp, zp) = (pictures(false, false), pictures(true, false), pictures(false, true));
+        assert!(
+            fp.iter().chain(&rp).chain(&zp).all(|(_, items)| items.len() < 1 << 18),
+            "frame {f}: too many items to number"
+        );
+        assert_eq!(fp[0].1, zp[0].1, "frame {f}: F and Z draw the same items");
+        let region = regions_by_boxes(&fp[0].1);
+        let region_of: std::collections::HashMap<Item, Option<usize>> =
+            fp[0].1.iter().copied().zip(region.iter().copied()).collect();
         let (mut over, mut missing) = (0, 0);
         let mut marked = shown.clone();
         for p in 0..(size[0] * size[1]) as usize {
             let at = 4 * p..4 * p + 4;
-            if r1[at.clone()][..3] == sky && r2[at.clone()][..3] == sky {
-                found.filled += usize::from(f1[at.clone()][..3] != sky);
+            if rp[0].0[at.clone()][..3] == sky && rp[1].0[at.clone()][..3] == sky {
+                found.filled += usize::from(fp[0].0[at.clone()][..3] != sky);
                 continue;
             }
-            let (Some(fs), Some(rs), Some(zs)) = (
-                tag(&f1[at.clone()], &f2[at.clone()]),
-                tag(&r1[at.clone()], &r2[at.clone()]),
-                tag(&z1[at.clone()], &z2[at.clone()]),
-            ) else {
+            let (Some(fi), Some(ri), Some(zi)) = (item_at(&fp, &at), item_at(&rp, &at), item_at(&zp, &at))
+            else {
                 found.edges += 1;
                 continue;
             };
-            assert!(rs % 2 == 0, "frame {f}: a stand-in drawn with the stand-ins hidden");
-            let region = rs / 2;
-            let bad = if fs % 2 == 1 && fs / 2 == region {
+            let (fs, r, zs) = (fp[0].1[fi], rp[0].1[ri], zp[0].1[zi]);
+            assert!(!r.2, "frame {f}: a stand-in drawn with the stand-ins hidden");
+            // The ready item's region, from the boxes of what F drew (R draws a part of it).
+            let r_region = region_of.get(&r).copied().flatten();
+            let bad = if fs.2 && r_region.is_some() && region_of[&fs] == r_region {
                 over += 1;
                 true
-            } else if zs % 2 == 1 && zs / 2 != region {
+            } else if zs.2 && region_of[&zs] != r_region {
                 found.in_front += 1;
-                missing += usize::from(fs != zs);
-                fs != zs
+                let left_out = shared == 0 && fs != zs;
+                missing += usize::from(left_out);
+                left_out
             } else {
-                found.in_front_own += usize::from(zs % 2 == 1);
+                found.in_front_own += usize::from(zs.2);
                 false
             };
             if bad {
@@ -717,9 +793,10 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
             && std::env::var("CAV_OVERLAP_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120) == f
         {
             let tag = format!("overlap-p{}-{fault:?}", path.pitch);
-            let without = again(&view, world, true, false, 0);
+            let (without, _) = again(&view, world, true, false, 0, true);
+            let (by_region, _) = again(&view, world, false, false, 1, true);
             for (name, rgba) in
-                [("shown", &shown), ("without", &without), ("marked", &marked), ("regions", f1)]
+                [("shown", &shown), ("without", &without), ("marked", &marked), ("regions", &by_region)]
             {
                 let png = cav_render::encode_png(rgba, size).unwrap();
                 std::fs::write(format!("{dir}/{tag}-{name}.png"), png).unwrap();
@@ -753,6 +830,7 @@ fn gpu_no_stand_in_over_what_is_ready() {
         assert!(fixed.filled > 0, "{name}: the stand-ins fill something, or the flight tests nothing");
         found.push((name, fixed));
     }
+    assert!(found.iter().all(|(_, f)| f.edges == 0), "pixels left unjudged: {found:?}");
     assert!(found.iter().all(|(_, f)| f.over == 0), "stand-ins drawn over what is ready: {found:?}");
     assert!(found.iter().any(|(_, f)| f.in_front > 0), "no stand-in in front of another region: {found:?}");
     assert!(found.iter().all(|(_, f)| f.missing == 0), "stand-ins in front left out: {found:?}");
@@ -766,6 +844,37 @@ fn gpu_no_stand_in_over_what_is_ready_control() {
     let control = stand_in_overlap(&town, HIGH, 160.0, Fault::OverTheReady);
     println!("stand-ins over the ready, the control: {control:?}");
     assert!(control.over > 10_000, "the control finds the overlap: {control:?}");
+}
+
+#[test]
+#[ignore = "a measurement (the second interim review's M7, docs/slices/S25.md 7.20): run by hand"]
+fn gpu_stand_in_regions_at_speed() {
+    // How many stand-in regions a frame has on the fast flights, where more regions wait at once,
+    // against the stencil's 255 (past which regions share one value); and the detector's counts
+    // there, beside the 160 m/s flights the tier judges.
+    let town = cav_sim::load("town").expect("town");
+    for speed in [1_000.0, 3_000.0] {
+        for (name, path) in [("dive", DIVE), ("high", HIGH)] {
+            let found = stand_in_overlap(&town, path, speed, Fault::None);
+            println!("regions at speed, {name} at {speed} m/s: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn gpu_stand_in_regions_from_the_boxes_control() {
+    // The control of the detector's own regions (the second interim review's I3): the far bricks
+    // left out of the renderer's regions, so that every ready brick is its region 0 and a coarse
+    // stand-in draws over a finer ready brick of its region. Judged by the renderer's own labels
+    // (before TASK-S25-26) this passed; judged by the items' boxes, `over` finds it.
+    let town = cav_sim::load("town").expect("town");
+    let mut found = Vec::new();
+    for (name, path) in [("dive", DIVE), ("high", HIGH)] {
+        let control = stand_in_overlap(&town, path, 160.0, Fault::FarLeftOutOfRegions);
+        println!("the regions' wiring fault, the control, {name}: {control:?}");
+        found.push(control);
+    }
+    assert!(found.iter().map(|c| c.over).sum::<usize>() > 1_000, "the control finds it: {found:?}");
 }
 
 #[test]
