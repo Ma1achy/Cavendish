@@ -147,3 +147,14 @@ cannot see. The arms below are added so that the failure of a *control* is not t
   replicates / √24), all 48 cells |z| < 3.5 (family-wise false failure 2.2 %). The replicates' own
   spread is the SE, so nothing about K_eff is assumed. Control: the f = 0.7 data against γ(f) for
   f = 0.3 must fail.
+
+## Outcome log (added at the end; nothing above was edited after its first commit except where labelled)
+
+- A3 was carried out as: Python at 2¹⁵ samples for every kind (24 seeds white, 6 each coloured), and a Rust run at 2²⁰ shots
+  (`lab.rs psd`, segments 2¹⁷, 20 bins from 7.8×10⁻⁶ Hz, 40 calibration seeds, 100 test seeds) with the same arithmetic as
+  the Python reference, **held to it bit for bit over 10⁵ words, 10⁵ Gaussians and 24,000 tree values** (FNV-1a digests,
+  `07_cross_check.py`) and by SHA-256 fixtures (`09_fixture.py`). A3 promised exactly this.
+- N2 (round trip) missed as written; C6 at 4 terms per decade and margin 1 decade missed (0.211 dB against 0.15); C4's
+  seam statistic did not discriminate the block competitors; the first C7 was the wrong comparison and was replaced (A11); the 20-bin
+  3-SE rule's family-wise rate is 6–18 % on this evidence. These are in the note's §7, not hidden here.
+- Not run: the wasm digest (no wasm toolchain in this session); a Hann-windowed model for the lowest bins; the ziggurat.

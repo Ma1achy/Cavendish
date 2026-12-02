@@ -1,0 +1,3 @@
+Cost of a 1/f noise (2 terms/decade, margin 1.5 decades, band 1e-6..0.3 Hz), one thread, 1.46 s cycle, 262144 shots:
+  leaf tau/256, no cap     18 terms:    2488 ns/shot in a long sweep;   89.4 us per 31-shot tower-window including building the terms (sink 4.91e5)
+  leaf capped at 2^-9 s    18 terms:    5580 ns/shot in a long sweep;  186.8 us per 31-shot tower-window including building the terms (sink 4.92e5)

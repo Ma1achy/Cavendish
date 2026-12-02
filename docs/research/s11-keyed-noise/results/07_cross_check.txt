@@ -6,4 +6,9 @@
   ou1e5   :   300 values, 0 differ
   ou times: 0 differ from Python's 12 + 1.46 k + jitter
   Rust: ['sweep_equals_alone true']
+  digest keyed  : python 964a24bf3e4b3de1 rust 964a24bf3e4b3de1 equal
+  digest gauss  : python cbca866d17d08350 rust cbca866d17d08350 equal
+  digest ou3    : python 4ada6b4f3317d011 rust 4ada6b4f3317d011 equal
+  digest ou1e5  : python fa42b53299b70456 rust fa42b53299b70456 equal
+  digest wiener : python d08075f6d95cc90e rust d08075f6d95cc90e equal
 VERDICT: bit-identical

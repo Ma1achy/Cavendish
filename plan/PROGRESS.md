@@ -1334,6 +1334,16 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **Keyed noise (TASK-S11-10, 2 Dec 2026; `docs/research/s11-keyed-noise.md` §8).** The note recommends a keyed
+  bridge tree per Ornstein–Uhlenbeck term (no blocks, no joins; 5.6 µs per shot for a whole 1/f). Four calls for you:
+  (1) **licence**: it embeds Wichura's AS241 quantile (Applied Statistics, statlib) for the exact Gaussian; I did not
+  establish its terms; if unwanted the alternatives are a ziggurat with generated tables or a lower-accuracy rational
+  approximation. (2) **S11 §2 "σ per shot = white/√cycle"** is √2 larger than `paper-error-budget.md`'s
+  5×10⁻⁵ rad at 10⁻⁴ rad/√Hz and 2 s (σ = ASD/√(2T), one-sided); the note uses the latter: say if the brief's
+  line was meant. (3) **N3's "every one of 20 bins within 3 SE"** fails a correct generator in 6–18 % of runs on the red
+  kinds (measured); the note proposes the same 3-SE false-alarm level evaluated with the gamma law of the bin's
+  measured degrees of freedom: your word before any change to a criterion. (4) **T2** (≥ 10⁵ windows/s "with noise at
+  batch time") holds for white noise only; coloured noise costs ≈ 0.9 ms per five-tower window. Say whether T2 means white.
 - **The seams' flicker against SE1 (S25, TASK-S25-24, 2 Dec 2026; `docs/slices/S25.md` §7.18).**
   Your ruling (b) changes nothing measured (2,969 against 5,075, 0.59×): the snapped-box step it
   removes never acts in the flicker's views. The fallback (a), the fade measured from the snapped

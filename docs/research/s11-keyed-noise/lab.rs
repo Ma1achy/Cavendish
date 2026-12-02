@@ -245,7 +245,46 @@ fn hex(x: f64) -> String {
     format!("{:016x}", x.to_bits())
 }
 
+fn fnv(h: &mut u64, bytes: u64) {
+    for i in 0..8 {
+        *h ^= (bytes >> (8 * i)) & 0xff;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// FNV-1a 64 over little-endian words: 10^5 keyed words, their Gaussian bits, and tree sequences.
+fn digests() {
+    let (mut hw, mut hz) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
+    for k in 0..100_000u64 {
+        let w = keyed(2026, 16, k % 5, k);
+        fnv(&mut hw, w);
+        fnv(&mut hz, gauss_from_word(w).to_bits());
+    }
+    println!("digest keyed {hw:016x}");
+    println!("digest gauss {hz:016x}");
+    let mut t = OuTerm::new(1.0, 3.0, 2026, 1, 7, 1.0 / 512.0);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for k in 0..20_000u64 {
+        let jitter = 0.1 * ((keyed(9, 1, 0, k) >> 11) as f64 / 9007199254740992.0 - 0.5);
+        fnv(&mut h, t.value_sweep(1.0e5 + 1.46 * k as f64 + jitter).to_bits());
+    }
+    println!("digest ou3 {h:016x}");
+    let mut t = OuTerm::new(2.5, 1e5, 2026, 2, 7, 1.0 / 512.0);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for k in 0..2_000u64 {
+        fnv(&mut h, t.value_sweep(9.15e8 + 1.46 * k as f64).to_bits());
+    }
+    println!("digest ou1e5 {h:016x}");
+    let w = Wiener::new(1e-3, 2026, 3, 7);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for k in 0..2_000u64 {
+        fnv(&mut h, w.value(9.15e8 + 1.46 * k as f64).to_bits());
+    }
+    println!("digest wiener {h:016x}");
+}
+
 fn check() {
+    digests();
     for i in 0..2000u64 {
         println!("keyed {i} {:016x}", keyed(i * 7 + 1, i % 5 + 1, i * 3, i * i + 5));
     }
@@ -350,8 +389,347 @@ fn bench() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// psd: the note's N3 at full scale (2^20 shots), Welch, 20 log bins, calibration and test seeds.
+// Uses libm (sin, cos, exp, powf) for the *design and the model only*, never inside the sampler.
+// ---------------------------------------------------------------------------------------------
+use std::f64::consts::PI;
+
+struct Wiener {
+    q: f64,
+    seed: u64,
+    stream: u64,
+    who: u64,
+    j: usize,
+    v: Vec<f64>,
+    d0: f64,
+    h: f64,
+}
+impl Wiener {
+    fn new(q: f64, seed: u64, term: u64, who: u64) -> Self {
+        let d0 = pow2(40);
+        let h = pow2(-10);
+        let j = 50usize;
+        let mut v = vec![0.0];
+        for jj in 1..=j {
+            v.push((q * (d0 / pow2(jj as i32)) / 2.0).sqrt());
+        }
+        Wiener { q, seed, stream: STREAM_NOISE_TREE + (term << 8), who, j, v, d0, h }
+    }
+    fn value(&self, t: f64) -> f64 {
+        let g = |level: u64, index: i64| gauss_from_word(keyed(self.seed, self.stream, self.who, (level << 56) | zigzag(index)));
+        let nn = (t / self.h).floor() as i64;
+        let s = t / self.h - nn as f64;
+        let (mut left, mut right) = (0.0, (self.q * self.d0).sqrt() * g(0, 0));
+        for j in 1..=self.j {
+            let p = nn >> (self.j - j + 1);
+            let mid = 0.5 * (left + right) + self.v[j] * g(j as u64, p);
+            if (nn >> (self.j - j)) & 1 == 1 { left = mid } else { right = mid }
+        }
+        (1.0 - s) * left + s * right
+    }
+}
+
+fn design(alpha: f64, f_lo: f64, f_hi: f64, ppd: f64, margin: f64) -> Vec<(f64, f64)> {
+    let tmin = 1.0 / (2.0 * PI * f_hi) / 10f64.powf(margin);
+    let tmax = 10f64.powf(margin) / (2.0 * PI * f_lo);
+    let n = ((tmax / tmin).log10() * ppd).ceil() as usize + 1;
+    let r = (tmax / tmin).powf(1.0 / (n as f64 - 1.0));
+    let c = (2.0 * PI).powf(alpha) * (PI * alpha / 2.0).sin() * r.ln() / (2.0 * PI);
+    (0..n).map(|i| { let tau = tmin * r.powi(i as i32); (tau, c * tau.powf(alpha - 1.0)) }).collect()
+}
+
+fn fft(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        if i < j { re.swap(i, j); im.swap(i, j); }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -2.0 * PI / len as f64;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for i in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0, 0.0);
+            for k in 0..len / 2 {
+                let (ur, ui) = (re[i + k], im[i + k]);
+                let (xr, xi) = (re[i + k + len / 2], im[i + k + len / 2]);
+                let (vr, vi) = (xr * cr - xi * ci, xr * ci + xi * cr);
+                re[i + k] = ur + vr; im[i + k] = ui + vi;
+                re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+                let ncr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = ncr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// One-sided Welch PSD, Hann (centred), 50 % overlap, mean removed per segment; bins k = 0..=seg/2.
+fn welch(x: &[f64], seg: usize, dt: f64) -> Vec<f64> {
+    let w: Vec<f64> = (0..seg).map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64 + 0.5) / seg as f64).cos()).collect();
+    let u: f64 = w.iter().map(|v| v * v).sum();
+    let mut p = vec![0.0; seg / 2 + 1];
+    let mut count = 0usize;
+    let mut s = 0;
+    while s + seg <= x.len() {
+        let mean = x[s..s + seg].iter().sum::<f64>() / seg as f64;
+        let mut re: Vec<f64> = (0..seg).map(|i| (x[s + i] - mean) * w[i]).collect();
+        let mut im = vec![0.0; seg];
+        fft(&mut re, &mut im);
+        for k in 0..=seg / 2 { p[k] += re[k] * re[k] + im[k] * im[k]; }
+        count += 1;
+        s += seg / 2;
+    }
+    let scale = 2.0 * dt / (u * count as f64);
+    for v in p.iter_mut() { *v *= scale; }
+    p[0] /= 2.0;
+    p[seg / 2] /= 2.0;
+    p
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { White, Lorentz, Walk, OneOverF2, OneOverF4 }
+
+const CYCLE: f64 = 1.46;
+fn terms_of(kind: Kind) -> Vec<(f64, f64)> {
+    match kind {
+        Kind::Lorentz => vec![(20.0, 1.0)],
+        Kind::OneOverF2 => design(1.0, 1e-6, 0.3, 2.0, 1.5),
+        Kind::OneOverF4 => design(1.0, 1e-6, 0.3, 4.0, 1.5),
+        _ => vec![],
+    }
+}
+fn series(kind: Kind, seed: u64, n: usize) -> Vec<f64> {
+    series_leaf(kind, seed, n, 1.0 / 256.0)
+}
+fn series_leaf(kind: Kind, seed: u64, n: usize, leaf: f64) -> Vec<f64> {
+    series_cap(kind, seed, n, leaf, f64::INFINITY)
+}
+/// `leaf` is the leaf spacing over tau; `hmax` caps the leaf spacing in seconds (the rule h <= 0.0015 T of the note).
+fn series_cap(kind: Kind, seed: u64, n: usize, leaf: f64, hmax: f64) -> Vec<f64> {
+    match kind {
+        Kind::White => (0..n as u64).map(|k| gauss_from_word(keyed(seed, 16, 0, k))).collect(),
+        Kind::Walk => { let w = Wiener::new(0.01, seed, 0, 0); (0..n).map(|k| w.value(1e5 + CYCLE * k as f64)).collect() }
+        _ => {
+            let mut ts: Vec<OuTerm> = terms_of(kind).iter().enumerate().map(|(i, &(tau, s2))| OuTerm::new(s2, tau, seed, i as u64, 0, leaf.min(hmax / tau))).collect();
+            (0..n).map(|k| { let t = 3e5 + CYCLE * k as f64; ts.iter_mut().map(|o| o.value_sweep(t)).sum() }).collect()
+        }
+    }
+}
+fn model(kind: Kind, f: f64) -> f64 {
+    let sampled = |tau: f64, s2: f64| { let a = (-CYCLE / tau).exp(); s2 * 2.0 * CYCLE * (1.0 - a * a) / (1.0 - 2.0 * a * (2.0 * PI * f * CYCLE).cos() + a * a) };
+    match kind {
+        Kind::White => 2.0 * CYCLE,
+        Kind::Walk => 0.01 * CYCLE * CYCLE / (2.0 * (PI * f * CYCLE).sin().powi(2)),
+        _ => terms_of(kind).iter().map(|&(tau, s2)| sampled(tau, s2)).sum(),
+    }
+}
+
+fn psd_mode(hmax: f64) {
+    let n = 1usize << 20;
+    let seg = 1usize << 17;
+    let nbins = 20;
+    let f1 = 1.5 / (seg as f64 * CYCLE);
+    let fny = 0.5 / CYCLE;
+    let edges: Vec<f64> = (0..=nbins).map(|i| f1 * (fny / f1).powf(i as f64 / nbins as f64)).collect();
+    let freqs: Vec<f64> = (0..=seg / 2).map(|k| k as f64 / (seg as f64 * CYCLE)).collect();
+    let bins: Vec<Vec<usize>> = (0..nbins).map(|b| (1..=seg / 2).filter(|&k| freqs[k] >= edges[b] && freqs[k] < edges[b + 1] * (if b + 1 == nbins { 1.0001 } else { 1.0 })).collect()).collect();
+    println!("leaf cap h_max = {hmax} s (infinity: none)");
+    println!("N3 at full scale: {n} shots at {CYCLE} s, Welch segments {seg} (Hann, 50 % overlap, {} segments), {nbins} log bins {:.2e}..{:.3} Hz; 10/T_run = {:.2e} Hz", 2 * n / seg - 1, f1, fny, 10.0 / (n as f64 * CYCLE));
+    for kind in [Kind::White, Kind::Lorentz, Kind::Walk, Kind::OneOverF2, Kind::OneOverF4] {
+        let name = match kind { Kind::White => "white", Kind::Lorentz => "lorentzian tau 20 s", Kind::Walk => "random walk q 0.01", Kind::OneOverF2 => "1/f, 2 terms/decade", Kind::OneOverF4 => "1/f, 4 terms/decade" };
+        let (ncal, ntest) = (40usize, 100usize);
+        let run = |seeds: Vec<u64>| -> Vec<Vec<f64>> {
+            // relative bin averages est/model, one vector per seed
+            let chunks: Vec<Vec<u64>> = seeds.chunks(seeds.len().div_ceil(4)).map(|c| c.to_vec()).collect();
+            let mut out: Vec<Vec<f64>> = Vec::new();
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = chunks.iter().map(|c| { let (bins, freqs, kind) = (&bins, &freqs, kind); sc.spawn(move || c.iter().map(|&sd| {
+                    let x = series_cap(kind, sd, n, 1.0 / 256.0, hmax);
+                    let p = welch(&x, seg, CYCLE);
+                    bins.iter().map(|b| if b.is_empty() { f64::NAN } else { (b.iter().map(|&k| p[k]).sum::<f64>() / b.len() as f64) / (b.iter().map(|&k| model(kind, freqs[k])).sum::<f64>() / b.len() as f64) }).collect::<Vec<f64>>()
+                }).collect::<Vec<_>>()) }).collect();
+                for h in hs { out.extend(h.join().unwrap()); }
+            });
+            out
+        };
+        let cal = run((1000..1000 + ncal as u64).collect());
+        let test = run((5000..5000 + ntest as u64).collect());
+        let mut sd = vec![f64::NAN; nbins];
+        let mut mean_z = vec![f64::NAN; nbins];
+        let mut sd_z = vec![f64::NAN; nbins];
+        let (mut c2, mut c3, mut cells, mut any3) = (0, 0, 0, 0);
+        for b in 0..nbins {
+            if bins[b].is_empty() { continue; }
+            let m = cal.iter().map(|r| r[b]).sum::<f64>() / ncal as f64;
+            sd[b] = (cal.iter().map(|r| (r[b] - m).powi(2)).sum::<f64>() / (ncal as f64 - 1.0)).sqrt();
+        }
+        for r in &test {
+            let mut flag = false;
+            for b in 0..nbins {
+                if bins[b].is_empty() { continue; }
+                let z = (r[b] - 1.0) / sd[b];
+                cells += 1;
+                if z.abs() > 2.0 { c2 += 1; }
+                if z.abs() > 3.0 { c3 += 1; flag = true; }
+            }
+            if flag { any3 += 1; }
+        }
+        for b in 0..nbins {
+            if bins[b].is_empty() { continue; }
+            let zs: Vec<f64> = test.iter().map(|r| (r[b] - 1.0) / sd[b]).collect();
+            let m = zs.iter().sum::<f64>() / zs.len() as f64;
+            mean_z[b] = m;
+            sd_z[b] = (zs.iter().map(|z| (z - m).powi(2)).sum::<f64>() / (zs.len() as f64 - 1.0)).sqrt();
+        }
+        let first: Vec<String> = (0..nbins).filter(|&b| !bins[b].is_empty()).map(|b| format!("{:+.1}", (test[0][b] - 1.0) / sd[b])).collect();
+        let first_ok = (0..nbins).filter(|&b| !bins[b].is_empty()).all(|b| ((test[0][b] - 1.0) / sd[b]).abs() < 3.0);
+        println!("  {name:22} bins used {}; seed 5000 z [{}] -> {}", bins.iter().filter(|b| !b.is_empty()).count(), first.join(", "), if first_ok { "PASS" } else { "FAIL" });
+        println!("  {:22} over {ntest} seeds: cells beyond 2 SE {:.3} (expect 0.046), beyond 3 SE {:.4} (expect 0.0027), realisations with any bin beyond 3 SE {}/{ntest}", "", c2 as f64 / cells as f64, c3 as f64 / cells as f64, any3);
+        println!("  {:22} mean z by bin (bias; SE of the mean 0.1): [{}]", "", (0..nbins).filter(|&b| !bins[b].is_empty()).map(|b| format!("{:+.2}", mean_z[b])).collect::<Vec<_>>().join(", "));
+        println!("  {:22} SD of z by bin (1 expected): [{}]", "", (0..nbins).filter(|&b| !bins[b].is_empty()).map(|b| format!("{:.2}", sd_z[b])).collect::<Vec<_>>().join(", "));
+        println!("  {:22} first-bin / last-bin relative SD of the estimate: {:.3} / {:.3}", "", sd[(0..nbins).find(|&b| !bins[b].is_empty()).unwrap()], sd[nbins - 1]);
+    }
+    // control: the 1/f series judged against the exponent-1.2 design (amplitude matched at 0.02 Hz)
+    let x = series_cap(Kind::OneOverF4, 5000, n, 1.0 / 256.0, hmax);
+    let p = welch(&x, seg, CYCLE);
+    let wrong = design(1.2, 1e-6, 0.3, 4.0, 1.5);
+    let msum = |terms: &Vec<(f64, f64)>, f: f64| -> f64 { terms.iter().map(|&(tau, s2)| { let a = (-CYCLE / tau).exp(); s2 * 2.0 * CYCLE * (1.0 - a * a) / (1.0 - 2.0 * a * (2.0 * PI * f * CYCLE).cos() + a * a) }).sum() };
+    let right = terms_of(Kind::OneOverF4);
+    let scale = msum(&right, 0.02) / msum(&wrong, 0.02);
+    let mut worst: f64 = 0.0;
+    for b in 0..nbins {
+        if bins[b].is_empty() { continue; }
+        let est = bins[b].iter().map(|&k| p[k]).sum::<f64>() / bins[b].len() as f64;
+        let mo = scale * bins[b].iter().map(|&k| msum(&wrong, freqs[k])).sum::<f64>() / bins[b].len() as f64;
+        let rel = est / mo - 1.0;
+        worst = worst.max(rel.abs());
+    }
+    println!("  control: 1/f series against the exponent-1.2 model (amplitude matched at 0.02 Hz): worst relative bin error {worst:.2} (the bin SEs are 0.01 to 0.3) -> {}", if worst > 0.5 { "FAIL (as it must)" } else { "PASSES: control too weak" });
+}
+
+/// How the leaf spacing biases the sampled PSD near Nyquist (the finding of the first full-scale run).
+fn leaf_mode() {
+    let n = 1usize << 18;
+    let seg = 1usize << 13;
+    let freqs: Vec<f64> = (0..=seg / 2).map(|k| k as f64 / (seg as f64 * CYCLE)).collect();
+    let fny = 0.5 / CYCLE;
+    println!("Leaf spacing against the bias of the sampled PSD, {n} shots, segments {seg}, 24 seeds; bias = mean over the band of est/model - 1");
+    println!("  kind                 leaf h (s)   band 0.5-0.75 Nyq   0.75-1 Nyq   top 3 % of the band   ns/shot");
+    for (kind, name) in [(Kind::Lorentz, "lorentzian tau 20 s"), (Kind::OneOverF2, "1/f, 2 terms/decade")] {
+        for &leaf in &[1.0 / 64.0, 1.0 / 256.0, 1.0 / 1024.0, 1.0 / 4096.0, 1.0 / 16384.0] {
+            if kind == Kind::OneOverF2 && leaf < 1.0 / 1024.0 { continue; }
+            let hs: Vec<(usize, usize)> = vec![(0, 0)];
+            let _ = hs;
+            let mut acc = [0.0f64; 3];
+            let mut cnt = [0usize; 3];
+            let t0 = Instant::now();
+            let runs: Vec<Vec<f64>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..4u64).map(|w| sc.spawn(move || (0..6u64).map(|i| { let x = series_leaf(kind, 7000 + w * 6 + i, n, leaf); welch(&x, seg, CYCLE) }).collect::<Vec<_>>())).collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            });
+            let dt = t0.elapsed().as_secs_f64() * 4.0 / (24.0 * n as f64) * 1e9;
+            for p in &runs {
+                for (band, (lo, hi)) in [(0.5, 0.75), (0.75, 1.0), (0.97, 1.0)].iter().enumerate() {
+                    for k in 1..=seg / 2 {
+                        let x = freqs[k] / fny;
+                        if x >= *lo && x < *hi + if band > 0 { 0.0001 } else { 0.0 } {
+                            acc[band] += p[k] / model(kind, freqs[k]) - 1.0;
+                            cnt[band] += 1;
+                        }
+                    }
+                }
+            }
+            let h = { let t = OuTerm::new(1.0, 20.0, 1, 0, 0, leaf); t.h };
+            println!("  {name:20} {h:10.5}     {:+.4}              {:+.4}       {:+.4}              {:6.0}", acc[0] / cnt[0] as f64, acc[1] / cnt[1] as f64, acc[2] / cnt[2] as f64, dt);
+        }
+    }
+}
+
+/// The sweep cache against the plain descent, over long jittered sweeps and many tau.
+fn verify_sweep() {
+    let mut bad = 0u64;
+    let mut total = 0u64;
+    for &tau in &[0.017, 0.1, 1.0, 20.0, 1e3, 1e5, 5e6] {
+        for &leaf in &[1.0 / 64.0, 1.0 / 256.0, 1.0 / 1024.0] {
+            let mut a = OuTerm::new(1.3, tau, 17, 3, 5, leaf);
+            let mut b = OuTerm::new(1.3, tau, 17, 3, 5, leaf);
+            for k in 0..200_000u64 {
+                let t = 3e5 + CYCLE * k as f64 + ((keyed(4, 1, 0, k) >> 11) as f64 / 9007199254740992.0 - 0.5) * 0.2;
+                total += 1;
+                if a.value(t).to_bits() != b.value_sweep(t).to_bits() { bad += 1; }
+            }
+        }
+    }
+    println!("sweep cache vs plain descent: {bad} differences in {total} values (7 tau x 3 leaf ratios x 200000 jittered shots)");
+}
+
+/// Does the segment length bias the Welch estimate of a steep red spectrum near Nyquist?
+fn seglen_mode() {
+    let n = 1usize << 20;
+    println!("Welch segment length against the bias near Nyquist, 1/f 2 terms/decade, leaf 1/1024, {n} shots, 8 seeds; bias of est/model - 1 in 0.75-1 Nyq");
+    let kind = Kind::OneOverF2;
+    let series_all: Vec<Vec<f64>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..8u64).map(|i| sc.spawn(move || series_leaf(kind, 9000 + i, n, 1.0 / 1024.0))).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for &seg in &[1usize << 9, 1 << 11, 1 << 13, 1 << 15, 1 << 17] {
+        let fny = 0.5 / CYCLE;
+        let mut acc = 0.0;
+        let mut cnt = 0usize;
+        for x in &series_all {
+            let p = welch(x, seg, CYCLE);
+            for k in 1..=seg / 2 {
+                let f = k as f64 / (seg as f64 * CYCLE);
+                if f / fny >= 0.75 { acc += p[k] / model(kind, f) - 1.0; cnt += 1; }
+            }
+        }
+        println!("  segment 2^{:2}: bias {:+.4}", seg.trailing_zeros(), acc / cnt as f64);
+    }
+}
+
+/// ns per shot of a whole 1/f (2 terms per decade), with and without the leaf cap, and per 31-shot window start.
+fn cost_mode() {
+    let n = 1usize << 18;
+    println!("Cost of a 1/f noise (2 terms/decade, margin 1.5 decades, band 1e-6..0.3 Hz), one thread, 1.46 s cycle, {n} shots:");
+    for (label, hmax) in [("leaf tau/256, no cap", f64::INFINITY), ("leaf capped at 2^-9 s", pow2(-9))] {
+        let terms = terms_of(Kind::OneOverF2);
+        let mut ts: Vec<OuTerm> = terms.iter().enumerate().map(|(i, &(tau, s2))| OuTerm::new(s2, tau, 5, i as u64, 0, (1.0f64 / 256.0).min(hmax / tau))).collect();
+        let t0 = Instant::now();
+        let mut acc = 0.0;
+        for k in 0..n {
+            let t = 3e5 + CYCLE * k as f64;
+            for o in ts.iter_mut() { acc += o.value_sweep(t); }
+        }
+        let sweep = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+        // window starts: 31 shots from a random start, fresh evaluators (no cache) per tower-window
+        let windows = 2000usize;
+        let t1 = Instant::now();
+        for wi in 0..windows {
+            let start = 1e3 + 7.3e5 * (keyed(77, 1, 0, wi as u64) >> 11) as f64 / 9007199254740992.0 * 1e3;
+            let mut ts: Vec<OuTerm> = terms.iter().enumerate().map(|(i, &(tau, s2))| OuTerm::new(s2, tau, 5, i as u64, 0, (1.0f64 / 256.0).min(hmax / tau))).collect();
+            for k in 0..31 {
+                let t = start + CYCLE * k as f64;
+                for o in ts.iter_mut() { acc += o.value_sweep(t); }
+            }
+        }
+        let win = t1.elapsed().as_secs_f64() * 1e6 / windows as f64;
+        println!("  {label:24} {} terms: {sweep:7.0} ns/shot in a long sweep; {win:6.1} us per 31-shot tower-window including building the terms (sink {acc:.2e})", terms.len());
+    }
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("cost") => cost_mode(),
+        Some("seglen") => seglen_mode(),
+        Some("verify_sweep") => verify_sweep(),
+        Some("leaf") => leaf_mode(),
+        Some("psd") => psd_mode(std::env::args().nth(2).map(|v| v.parse().unwrap()).unwrap_or(f64::INFINITY)),
         Some("check") => check(),
         Some("bench") => bench(),
         _ => eprintln!("usage: lab check | lab bench"),
