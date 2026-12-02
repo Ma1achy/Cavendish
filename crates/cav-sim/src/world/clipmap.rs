@@ -381,9 +381,11 @@ impl std::hash::Hasher for KeyHasher {
 /// A map hashed by [`KeyHasher`].
 pub type KeyMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
 
-/// The most regions [`stand_in_groups`] tells apart: one stencil value each (an 8-bit stencil, 0
-/// for what stands near no stand-in). Regions past this share the last value.
-pub const MAX_STAND_IN_GROUPS: usize = 255;
+/// The most regions [`stand_in_groups`] tells apart: one stencil value each, 1 to 254, of an
+/// 8-bit stencil whose 0 is a sample nothing ready drew and whose 255 is what is ready near no
+/// stand-in (`cav_render::world`: the seams' band is drawn only where something ready drew,
+/// TASK-S25-27). Regions past this share the last value.
+pub const MAX_STAND_IN_GROUPS: usize = 254;
 
 /// Which stand-in region each stand-in and each ready item belongs to: what lets a stand-in draw
 /// in front of a ready item farther away while never over a ready item inside its own region
@@ -889,9 +891,10 @@ mod tests {
         // Past the last number, the rest share it.
         let many: Vec<(u8, ChunkKey)> = (0..300).map(|i| (0, ChunkKey::new(2 * i, 0, 0))).collect();
         let g = stand_in_groups(&many, []);
+        let last = MAX_STAND_IN_GROUPS;
         assert_eq!(
-            (g.regions, g.shared, g.standing[253], g.standing[254], g.standing[299]),
-            (300, 46, 254, 255, 255)
+            (g.regions, g.shared, g.standing[last - 2], g.standing[last - 1], g.standing[299]),
+            (300, 300 - last + 1, (last - 1) as u8, last as u8, last as u8)
         );
     }
 }
