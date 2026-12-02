@@ -13,8 +13,8 @@
 //! A sweep is refused, in words, where it would fold or overlap itself: a bend sharper than a
 //! right angle, two neighbouring mitres that meet inside the segment (the profile too big for the
 //! bend), a segment of no length, or two parts of the path that are not neighbours coming within
-//! 2√2 times the profile's reach of each other (when they are more than π times the reach apart
-//! along the path: neighbouring chords of one smooth bend are not that).
+//! 2√2 times the profile's reach of each other (unless they are the same gentle bend: within π
+//! times the reach of each other along the path and turning through at most a right angle).
 
 use super::super::shape::{Cover, Shape};
 use super::super::{Aabb, Vec3};
@@ -135,8 +135,9 @@ impl Swept {
     /// # Errors
     /// In words, naming the point: fewer than two points; a segment with no length; a bend of
     /// more than a right angle; a profile too big for the bend (neighbouring mitres meeting inside
-    /// a segment); two parts of the path closer than 2√2 times the profile's reach (when far apart along the path); more than
-    /// [`MAX_SWEEP_SEGMENTS`] segments; a coordinate that is not finite.
+    /// a segment); two parts of the path closer than 2√2 times the profile's reach (unless the
+    /// same gentle bend: within π times the reach along the path and turning through at most a
+    /// right angle); more than [`MAX_SWEEP_SEGMENTS`] segments; a coordinate that is not finite.
     pub fn new(profile: Profile, points: &[Vec3]) -> Result<Self, ProfileError> {
         let n = points.len();
         if n < 2 {
