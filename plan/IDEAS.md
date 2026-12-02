@@ -563,3 +563,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A portable `exp`** for the ground's amplitudes, if the page's `THROUGH_LIBM` check names it (S12 §6).
 - **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
+
+## From TASK-S6-06 (shapes from profiles)
+- **Triangulate a profile with holes** (ear clipping with bridged holes): it gives `draw mesh` for `Extrude`, `Revolve` and `Sweep`, and an extruded polygon as a `Faceted` solid, so `Pieces`, the cut-cell skins and `Exact` for it (`docs/slices/S29.md` §7, TASK-S6-06 items 3 and 4).
+- **A twisting sweep** (`twist`, a total turn of the profile along the path): each segment is then a screw, not a prism; the closed forms would be integrals over the turn. Needs its own oracle (a twisted square bar).
+- **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
+- **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
+- **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.

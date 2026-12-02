@@ -166,7 +166,7 @@ fn a_lathe_of_a_rectangle_is_the_cylinder_but_for_the_surface_cells_listed() {
             // leaves apart from a cell whose sample lies exactly on the cylinder's wall. List them.
             let differing: Vec<_> = a.leaves.iter().filter(|l| !b.leaves.contains(l)).collect();
             assert!(differing.len() <= 4, "axis {axis}, pitch {pitch}: {differing:?}");
-            assert_eq!(a.leaves.len().abs_diff(b.leaves.len()) <= 4, true);
+            assert!(a.leaves.len().abs_diff(b.leaves.len()) <= 4);
         }
     }
 }

@@ -269,9 +269,9 @@ fn green(m: &mut [[f64; 5]; 5], rule: &[(f64, f64)], at: impl Fn(f64) -> [f64; 2
     for &(node, weight) in rule {
         let t = 0.5 * (node + 1.0);
         let [x, y] = at(t);
-        for i in 0..5 {
-            for j in 0..(5 - i) {
-                m[i][j] += 0.5 * weight * dy * x.powi(i as i32 + 1) * y.powi(j as i32) / (i as f64 + 1.0);
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate().take(5 - i) {
+                *cell += 0.5 * weight * dy * x.powi(i as i32 + 1) * y.powi(j as i32) / (i as f64 + 1.0);
             }
         }
     }
@@ -285,9 +285,9 @@ fn green_arc(m: &mut [[f64; 5]; 5], rule: &[(f64, f64)], c: [f64; 2], r: f64, st
         let (x, y) = (c[0] + r * cos, c[1] + r * sin);
         // dy = r cos(φ) dφ, φ = 2π·turn, and `turn` runs over a quarter: dφ = 2π · 0.125 dnode.
         let dy = r * cos * 2.0 * std::f64::consts::PI * 0.125;
-        for i in 0..5 {
-            for j in 0..(5 - i) {
-                m[i][j] += weight * dy * x.powi(i as i32 + 1) * y.powi(j as i32) / (i as f64 + 1.0);
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate().take(5 - i) {
+                *cell += weight * dy * x.powi(i as i32 + 1) * y.powi(j as i32) / (i as f64 + 1.0);
             }
         }
     }
@@ -541,7 +541,7 @@ impl Profile {
             }
         }
         let size = (bounds.1[0] - bounds.0[0]).max(bounds.1[1] - bounds.0[1]);
-        if !(moments[0][0] > 1e-12 * size * size) {
+        if moments[0][0].is_nan() || moments[0][0] <= 1e-12 * size * size {
             return Err(ProfileError(format!(
                 "the profile has no area ({:e} m² in a box {size} m across): its holes fill it",
                 moments[0][0]
@@ -653,7 +653,7 @@ fn check(o: &Outline, name: &str) -> Result<(), ProfileError> {
             }
             let (lo, hi) = o.bounds();
             let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-            if !(signed_area(p).abs() > 1e-12 * size * size) {
+            if signed_area(p).abs().is_nan() || signed_area(p).abs() <= 1e-12 * size * size {
                 return bad(format!("zero area: its {} corners are in a line", p.len()));
             }
             Ok(())

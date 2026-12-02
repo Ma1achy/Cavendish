@@ -108,6 +108,33 @@ and every conservativeness and volume test runs on it. A **thin** body (no volum
 its exact read is a `cav_core::analytic::Analytic`
 ([a source](a-source.md#an-analytic-body-a-closed-form-or-an-exact-1-d-integral-task-s5-07)).
 
+## A shape from a 2-D profile (extrude, revolve, sweep)
+
+Often a new kind is a plane figure made into a solid, and needs no new type: write it as a profile.
+`ShapeKind::Extrude { profile, height, axis }` pushes it along an axis, `Revolve { profile, axis,
+angle }` turns it (the profile's x is the distance from the axis, its y the position along it; a
+circle off the axis is a torus, a rectangle against it a cylinder; `angle` is in turns), and
+`Sweep { profile, path }` carries it along a polyline or Catmull–Rom path with a mitre at each bend
+and no twist. A `ProfileSpec` (`cav-sim/src/profile.rs`) is an `outline` (`Polygon`, `Circle`,
+`RoundedRect`, closed `CatmullRom`) and up to 64 `holes`. Example scene:
+`docs/slices/S29/scenes/profiles.ron`; example test: `cav-sim/tests/profiles.rs`.
+
+The geometry is `cav_core::voxel::profiled`: `Profile::new(outline, holes)` checks it and refuses in
+words (open, zero area, self-crossing, a hole outside or touching: the edges are named), then
+`Extruded`, `Lathe` and `Swept` are [`Shape`]s with the same `contains`/`cover`/closed-form contract as
+any solid (above). They are built from the profile's moments `∫xⁱyʲ dA` (`Profile::moments`, i + j ≤ 4,
+exact for polygons by Gauss–Legendre on each edge, and for arcs to far below rounding), so a new
+solid made of a profile is a new `Shape` whose volume and second moments are polynomials in those
+moments (`Swept::raw` is the longest example, `Extruded::raw` the shortest). To add a *kind of
+outline* (an ellipse, a spline): a variant of `Outline` with its `contains_closed`/`contains_open`
+(the boundary is inside), its `rect` (conservative: `In` only if the whole rectangle is inside by more than the slack),
+its `moments` and its flattening for the checks, and one of `OutlineSpec` with its range checks.
+
+What it does not do yet: exact skins for the cut-cell representations and `Exact` (they are refused in
+words for these three kinds: the extruded polygon is a polyhedron and would need a triangulation
+with holes, the same one that `draw mesh` lacks), a twisting sweep, and a path that is an S6 motion
+`Path`. See `docs/slices/S29.md` §7, TASK-S6-06.
+
 ## A mesh rather than a new kind
 
 Often a new kind is not needed: an OBJ or STL file is imported as a body (`import <file> fit

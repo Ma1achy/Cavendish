@@ -156,7 +156,7 @@ impl Swept {
         for (i, w) in points.windows(2).enumerate() {
             let d = w[1] - w[0];
             let len = d.length();
-            if !(len > 1e-9 * total) {
+            if len.is_nan() || len <= 1e-9 * total {
                 return Err(ProfileError(format!(
                     "path points {i} and {} are the same point (no segment)",
                     i + 1

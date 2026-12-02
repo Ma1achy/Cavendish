@@ -11,7 +11,7 @@
 //! 5. controls: a unit's wrong size, and a revolve about the wrong axis, each fail their arm.
 
 use cav_core::Vec3;
-use cav_core::voxel::{Aabb, Grid, Shape, VoxTree, voxelise};
+use cav_core::voxel::{Aabb, Grid, VoxTree, voxelise};
 use cav_sim::{Axis, OutlineSpec, ProfileSpec, Representation, ShapeKind, ShapeSpec, SweepPath};
 
 fn spec(kind: ShapeKind, pitch: f64, k: u8) -> ShapeSpec {
