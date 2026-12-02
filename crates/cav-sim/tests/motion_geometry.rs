@@ -230,7 +230,7 @@ fn ratio_symmetries() {
 /// uses θ = 30° against 150°, which differ by the mirror and agree, and 30° against 60°, which
 /// does not.
 #[test]
-#[ignore = "waits for TASK-S6-09 (Orientation on a body); the coordinator enables it after that merges"]
+#[ignore = "TASK-S6-09 has merged, but `Orientation::Fixed` has no pivot, so a turned point mass does not move: to be written with `Spin { axis, pivot }` (its centre goes round a circle across `axis`), not yet done"]
 fn a_turned_orbit_has_the_ratio_of_the_tilted_one() {
     unreachable!("no `Orientation` yet: see the doc above for what to write here");
 }
