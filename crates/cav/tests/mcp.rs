@@ -97,6 +97,46 @@ fn mcp_answers_scene_schema() {
     client.finish();
 }
 
+/// G3 (`fields`). Criterion: the tool's pages are the reference, every page at most 16 fields and
+/// the whole reference more than one page (paged, not truncated); a named field comes back whole;
+/// a wrong name is an error whose text is the typed JSON of F4 (`unknown_field`, `phase` nearest).
+/// Control: the first page alone is not the whole reference.
+#[test]
+fn mcp_fields_pages_the_reference_and_types_its_errors() {
+    let (mut client, _) = Client::start();
+    let first: Value = serde_json::from_str(&client.text("fields", json!({}))).unwrap();
+    let pages = first["pages"].as_u64().unwrap();
+    assert!(pages > 1, "the control: one page would hold the whole reference");
+    let mut names = Vec::new();
+    for page in 1..=pages {
+        let answer: Value = serde_json::from_str(&client.text("fields", json!({ "page": page }))).unwrap();
+        assert!(answer["fields"].as_array().unwrap().len() <= 16);
+        names.extend(
+            answer["fields"].as_array().unwrap().iter().map(|f| f["qualified"].as_str().unwrap().to_owned()),
+        );
+    }
+    let expected: Vec<String> =
+        cav_data::fields::REFERENCE.iter().map(cav_data::fields::Field::qualified).collect();
+    assert_eq!(names, expected);
+    assert!(first["fields"].as_array().unwrap().len() < expected.len(), "the first page is not everything");
+
+    let named: Value =
+        serde_json::from_str(&client.text("fields", json!({ "names": ["phase", "tracks.position@ref"] })))
+            .unwrap();
+    assert_eq!(named["fields"][0]["role"], "observable");
+    assert_eq!(named["fields"][1]["unit"], "m");
+
+    let (is_error, content) = client.call("fields", json!({ "names": ["phse"] }));
+    assert!(is_error);
+    let error: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "unknown_field");
+    assert_eq!(error["error"]["evidence"]["nearest"], "phase");
+    assert_eq!(error["error"]["evidence"]["table"], "shots");
+    let (is_error, _) = client.call("fields", json!({ "table": "shot" }));
+    assert!(is_error);
+    client.finish();
+}
+
 #[test]
 fn mcp_lists_its_tools_with_their_arguments() {
     let (mut client, _) = Client::start();
@@ -108,6 +148,7 @@ fn mcp_lists_its_tools_with_their_arguments() {
         names,
         [
             "command",
+            "fields",
             "figure",
             "log",
             "render_view",

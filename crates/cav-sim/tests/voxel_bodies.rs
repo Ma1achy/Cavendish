@@ -2,6 +2,7 @@
 
 use cav_core::Vec3;
 use cav_core::forward::Mass;
+use cav_core::time::Time;
 use cav_sim::read::{SourceId, contribution, shots};
 use cav_sim::{BodySpec, Motion, SceneSpec, ShapeKind, ShapeSpec, TowerSpec, dev, paths};
 
@@ -135,7 +136,7 @@ struct Prism {
 }
 
 impl cav_core::forward::Source for Prism {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         use cav_core::voxel::kernel::prism_potential;
         heights.map(|h| {
             let at = |rise: f64| tower + Vec3::new(0.0, 0.0, h + rise);
@@ -421,7 +422,7 @@ struct Cube {
 }
 
 impl cav_core::forward::Source for Cube {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         let d = self.at - tower;
         heights.map(|h| {
             cav_core::voxel::kernel::cube_difference(

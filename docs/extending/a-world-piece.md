@@ -37,7 +37,12 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
 6. **The cache.** A new kind makes no old chunk differ, so the region cache needs nothing. But a
    change to how an existing kind (or the voxeliser, or the precedence of pieces) makes its
    chunks must bump `VOXELISER_VERSION` in `crates/cav-core/src/voxel/world.rs`: cached chunks
-   are keyed by it, and a warm cache would otherwise serve the old ones with no warning.
+   are keyed by it, and a warm cache would otherwise serve the old ones with no warning. The
+   same holds for saved chunks in the packed format (`cav_core::voxel::packed`, sealed by
+   `cav_engine::sealed`): they are the voxeliser's bytes, so a change to the voxeliser's output
+   changes what a saved world holds. A change to the *format* (a column, a mode, a cap) is a new
+   `PACKED_VERSION`, never an edit of version 1: its test (`compressed_chunks_round_trip`) and
+   the fuzz (`cav-memtest`'s `packed_memory`) say what must still hold.
 7. **The world store** (S25, `crates/cav-sim/src/world/store.rs`). A piece is in the store's keys
    by its kind's JSON and its material (`WorldKeys`): a new kind needs nothing there, but its
    solid's `bounds` must hold every cell it fills, since a chunk's tree is keyed by the pieces
@@ -85,3 +90,23 @@ are departures from it (S5, TASK-S5-13). A new kind needs:
 4. **The drawing.** A match arm in `drawables_hiding` (`cav-render/src/scene.rs`).
 5. **Tests.** Its closed form against an independent one (B1, B3), departures against prisms
    (B2), `the_merge_is_the_cells_added` with it as a base, and the signed walk test.
+
+## Addressing a surface by tiles
+
+A chunk is always a `ChunkKey`. For something that works over a planet's surface (a generator, an
+elevation tile, a cache page, what to stream next) use the tiles of `cav-core/src/voxel/surface.rs`:
+
+1. A `TileKey` is `(face, level, i, j)` in one `u64`; `Surface::CubeSphere` or `Surface::Plane`
+   maps a chunk to its tile at any level (`tile_of_chunk`), a tile to its chunks in the layers you
+   ask for (`chunks_under`, refused above a limit), and a tile to its four neighbours (`neighbour`),
+   across the cube's face edges too.
+2. Key a cache or a region file by the tile at a coarse level (`TileKey::file_stem`), not by a
+   chunk. The stem's hex sorts as the `u64` does (face, level, i, j), which is not contiguous in
+   space: it names a page, it does not order a scan (that would need a Morton or Hilbert order). Put nothing in a tile's content that depends on which face it is on: two tiles that share
+   an edge share its points exactly (`TileKey::corner`), and a generator must make the same values
+   on both sides from them.
+3. The plane is the one face (`PLANE_FACE`, `u = x`, `v = y`): code written against `Surface` works
+   on a plane and on a planet. Its tile key reaches ±2²⁷ chunks; beyond that use the `ChunkKey`.
+4. Keep it integer: a tile's membership is decided by `i128` comparisons (`tile_of_point`); a `f64`
+   assignment misplaces points one step from a boundary (the test `a_float_assignment_misplaces…`).
+

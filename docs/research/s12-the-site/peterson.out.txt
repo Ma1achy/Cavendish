@@ -1,0 +1,15 @@
+P1 continuity (largest jump at a join): NLNM 0.013 dB, NHNM 0.009 dB (criterion <= 0.5 dB): PASS
+  control, one NLNM slope x 1.01: 0.665 dB -> breaks continuity as it should
+NLNM displacement ASD at 0.2 Hz (5 s): 5.582e-08 m/sqrt(Hz); acceleration -141.10 dB
+NHNM displacement ASD at 0.2 Hz (5 s): 8.261e-06 m/sqrt(Hz); acceleration -97.69 dB
+P1 hand value, NLNM at 5 s: A + B log10 P = -71.36 - 99.77*0.69897 = -141.10 dB; displacement -141.10 - 3.97 = -145.07 dB -> ASD 5.578e-08
+NLNM, NHNM displacement ASD (m/sqrt(Hz)) by frequency:
+   0.02 Hz: NLNM 2.67e-08   NHNM 1.19e-05   placeholder 2.60e-17
+   0.05 Hz: NLNM 2.17e-08   NHNM 1.20e-06   placeholder 3.35e-11
+   0.10 Hz: NLNM 1.64e-08   NHNM 4.11e-06   placeholder 1.35e-08
+   0.15 Hz: NLNM 2.81e-08   NHNM 7.00e-06   placeholder 7.09e-08
+   0.20 Hz: NLNM 5.58e-08   NHNM 8.26e-06   placeholder 1.00e-07
+   0.30 Hz: NLNM 1.70e-08   NHNM 2.86e-06   placeholder 5.04e-08
+   0.50 Hz: NLNM 2.32e-09   NHNM 4.49e-07   placeholder 3.03e-09
+   1.00 Hz: NLNM 1.21e-10   NHNM 3.64e-08   placeholder 2.08e-12
+P2: placeholder peak 1e-7 m/sqrt(Hz) at 0.2 Hz is 1.79 x the NLNM and 0.0121 x the NHNM there

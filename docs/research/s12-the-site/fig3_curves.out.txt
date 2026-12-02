@@ -1,0 +1,37 @@
+D1 calibration: tick spacing uniform to 0.05 pt
+  lift: spacings [10.4  10.4  10.41], spread 0.010 pt ok
+  stairs: spacings [9.6 9.6 9.6], spread 0.000 pt ok
+  foyer: spacings [13.87 13.87], spread 0.000 pt ok
+  car: spacings [14.86 14.86], spread 0.000 pt ok
+  lift min: -1.3615 at t = 21.25 s; reading error <= 0.033 (2.46 % of it)
+  lift max: +0.30196 at t = 26.25 s; reading error <= 0.0045 (1.48 % of it)
+  stairs min: -6.0639 at t = 25.75 s; reading error <= 0.023 (0.38 % of it)
+  stairs max: +2.564 at t = 35.50 s; reading error <= 0.016 (0.61 % of it)
+  foyer min: -0.015572 at t = 16.25 s; reading error <= 0.00036 (2.31 % of it)
+  foyer max: +0.20711 at t = 29.25 s; reading error <= 0.0008 (0.39 % of it)
+  car min: -0.10485 at t = 29.25 s; reading error <= 0.0016 (1.54 % of it)
+  car max: -4.9399e-05 at t = 61.50 s; reading error <= 0.00017 (340.57 % of it)
+  D1 lift: markers vs curve, largest gap 0.00 % of the panel span ok
+     control (calibration shifted by 0.3 of the span): 30 % -> fails D1 as it should
+  D1 stairs: markers vs curve, largest gap 0.00 % of the panel span ok
+     control (calibration shifted by 0.3 of the span): 30 % -> fails D1 as it should
+  D1 foyer: markers vs curve, largest gap 0.00 % of the panel span ok
+     control (calibration shifted by 0.3 of the span): 30 % -> fails D1 as it should
+  D1 car: markers vs curve, largest gap 0.00 % of the panel span ok
+     control (calibration shifted by 0.3 of the span): 30 % -> fails D1 as it should
+D3 traces
+  lift h: values at t=0,20,30,40,62 s: -0.001, -0.001, 25.000, 30.000, 30.000
+  stairs h: values at t=0,20,30,40,62 s: 0.000, 0.000, 5.000, 10.000, 10.000
+  stairs D: values at t=0,20,30,40,62 s: 21.496, 1.497, 1.496, 1.496, 23.497
+  foyer D: values at t=0,20,30,40,62 s: 28.001, 11.180, 4.998, 11.180, 28.001
+  car D: values at t=0,20,30,40,62 s: 301.341, 102.246, 20.084, 102.236, 313.845
+  rat phase_0: min 3.422e-05 max 4.412e-05 mean 3.937e-05
+  rat phase_1: min 3.151e-05 max 4.579e-05 mean 3.882e-05
+  rat phase_2: min 3.691e-05 max 4.444e-05 mean 4.044e-05
+  rat phase_3: min 2.832e-05 max 3.569e-05 mean 3.123e-05
+  rat phase_4: min 3.036e-05 max 4.041e-05 mean 3.572e-05
+  rat D_0: min 9.152 max 10.78 mean 9.911
+  rat D_1: min 9.101 max 10.31 mean 9.74
+  rat D_2: min 9.73 max 11.51 mean 10.54
+  rat D_3: min 10.52 max 11.91 mean 11.32
+  rat D_4: min 8.899 max 11.28 mean 10.03

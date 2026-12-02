@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 cav-core.workspace = true
 cav-sim.workspace = true
+miniz_oxide.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,9 @@
+best (shift 0): D = 1.60 m, z0 = 1.25 m, relative squared misfit 0.0133
+  extremes: replay -6.061 / +2.346; figure -6.041 / +2.527
+  ratios: 1.003, 0.928
+neighbours (D, z0 -> misfit):  [(np.float64(1.5), np.float64(1.25), 0.022), (np.float64(1.7), np.float64(1.25), 0.0173), (np.float64(1.6), np.float64(1.0), 0.0534), (np.float64(1.6), np.float64(1.5), 0.0135)]
+time shift scan at the fitted (D, z0): [(-1.0, 0.1062), (-0.5, 0.0414), (0.0, 0.0133), (0.5, 0.0209), (1.0, 0.0616)]
+R1 on the stairs at the fit: PASS
+lift: largest |replay - figure| / extreme by time shift: -0.50 s: 31.2 %, +0.00 s: 31.2 %, +0.50 s: 31.2 %, +0.73 s: 31.2 %, +1.00 s: 41.2 %
+foyer: largest |replay - figure| / extreme by time shift: -0.50 s: 9.4 %, +0.00 s: 0.6 %, +0.50 s: 9.6 %, +0.73 s: 13.9 %, +1.00 s: 18.8 %
+car: largest |replay - figure| / extreme by time shift: -0.50 s: 17.0 %, +0.00 s: 0.3 %, +0.50 s: 16.2 %, +0.73 s: 23.3 %, +1.00 s: 32.2 %
