@@ -223,6 +223,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "cav-core",
+ "cav-data",
  "cav-engine",
  "cav-gpu",
  "cav-plot",
@@ -263,6 +264,13 @@ name = "cav-core"
 version = "0.0.0"
 dependencies = [
  "cav-validate",
+]
+
+[[package]]
+name = "cav-data"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
