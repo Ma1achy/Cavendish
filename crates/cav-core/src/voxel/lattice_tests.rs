@@ -286,6 +286,13 @@ fn slow_lattice_moments_of_a_million_leaves() {
     let tree = voxelise(&shell, &grid, 9.0, 0).unwrap();
     assert!(tree.leaves.len() > 800_000 && tree.leaves.len() < MAX_LEAVES, "{}", tree.leaves.len());
     check_tree("shell 500", &tree, &mut Rng(5));
+    // Recorded, not asserted (§5 of the brief): the build time of the sums per million leaves.
+    for threads in [1, 8] {
+        let start = std::time::Instant::now();
+        let sums = threaded(&tree.leaves, threads, false);
+        let per_million = start.elapsed().as_secs_f64() * 1e6 / tree.leaves.len() as f64;
+        println!("lattice sums, {threads} thread(s): {per_million:.3} s per million leaves (N = {})", sums.n);
+    }
 }
 
 #[test]
