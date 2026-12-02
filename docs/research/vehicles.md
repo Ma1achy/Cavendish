@@ -58,7 +58,7 @@ check it first.
   **live** motion (TASK-S6-13). Tyre forces, skidding, joints and collisions wait for full rigid dynamics, and S7 as briefed does not
   include joints or wheel contact patches, so they wait for a slice after it (§6). **The laid-out articulated lorry does not meet
   Directive 96/53/EC's 12.5 / 5.3 m swept ring** (§4.1), so K4 no longer asserts it.
-- **Eight tasks** (§7; ids are placeholders, the coordinator assigns the real `TASK-S6-xx` numbers; the progress row is `RESEARCH-VEH-1`
+- **Eight tasks** (§7; ids are placeholders, the coordinator assigns the real `TASK-S6-xx` numbers; the progress row is `TASK-S6-21`
   in `plan/tasks.yaml`) with oracles and controls measured, margins stated: the class table and mass-property checker, the profile part
   library, wheels and steering, road kinematics, body attitude, loading, the vehicle-effects ledger test and the far read of vehicle members.
 - **For the coordinator**: S6 L2's "car 1.5 t at 20 m = 44 mrad" row looks like the quasi-static estimate (the engine reads 10 mrad for
