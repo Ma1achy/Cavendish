@@ -32,7 +32,7 @@ fn mesh_of(p: &Polyhedron) -> Mesh {
 }
 
 /// Every kind of shape, each about a metre across, centred at `at`.
-fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
+pub(super) fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
     let mut out: Vec<(String, Box<dyn Shape>)> = vec![
         ("sphere".into(), Box::new(Sphere { centre: at, radius: 0.5 })),
         ("shell".into(), Box::new(Shell { centre: at, outer: 0.5, inner: 0.3 })),

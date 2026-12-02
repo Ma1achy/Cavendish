@@ -17,6 +17,8 @@
 //! - [`tree`]: the tree, its moments, its cuts.
 //! - [`cut`]: cut cells: each boundary cell clipped exactly and its piece's moments kept beside
 //!   the tree (S5), for the representations that read them.
+//! - [`lattice`]: a sampled tree's mass moments as exact integer sums, and the mass properties and
+//!   principal frame of a rigid body made from them (S7).
 //! - [`kernel`]: the potential of a uniform cube, exact to rounding (series or prism).
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
@@ -30,6 +32,7 @@
 
 pub mod cut;
 pub mod kernel;
+pub mod lattice;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
@@ -42,6 +45,8 @@ pub mod turn;
 mod voxeliser;
 pub mod world;
 
+#[cfg(test)]
+mod lattice_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
