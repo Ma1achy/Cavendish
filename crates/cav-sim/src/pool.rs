@@ -179,9 +179,12 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
     let here = CONTEXT.with(|c| c.borrow().clone());
     #[cfg(test)]
     let here = if unbudgeted() { Context { budget: None, ..here } } else { here };
-    // A top step's budget is its own threads less the caller's lane; a nested step's, its top's.
+    // A top step's budget is the read's threads (`read::threads`, at least this step's) less the
+    // caller's lane, so that a small outer step leaves the rest to the steps nested in it; a
+    // nested step's budget is its top's.
     let budget = here.budget.clone().unwrap_or_else(|| {
-        Arc::new(Budget { free: AtomicUsize::new(threads.min(MAX_WORKERS).saturating_sub(1)) })
+        let all = crate::read::threads().max(threads).min(MAX_WORKERS);
+        Arc::new(Budget { free: AtomicUsize::new(all.saturating_sub(1)) })
     });
     let context = Context { asked: here.asked, budget: Some(budget.clone()) };
     let lane = || {
