@@ -564,3 +564,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
 - **The seams' band pass cheaper (TASK-S25-29)**: decide before marching, from the ray's segment in the brick (its distances across from the camera at both ends, less a margin for a hit followed back from a buried face), whether any sample can be in the band (the ready pass) or outside it (the band's pass), and skip the march when not; or hand the band's pass the ready pass's hit (its entry and cell, in a small per-sample buffer) instead of marching again; or mark the band's bricks' in-band pixels in the ready pass and march the second time only there.
+
+- **Portable FFT twiddles (from TASK-S6-12's review).** `cav_core::spectrum`'s `Complex::unit` takes the
+  platform's `f64::sin_cos`, so a periodogram's power differs between native and the page in the last bits
+  (C8's two `THROUGH_LIBM` labels). Twiddles as `trig::sin_cos_turns(k / n)` would be portable and at
+  least as accurate; it moves every spectrum's bits, so it wants its own task and fixture review.

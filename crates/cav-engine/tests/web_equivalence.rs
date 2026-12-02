@@ -191,15 +191,18 @@ impl Found {
 }
 
 /// The labels whose numbers go through `sin`, `cos`, `exp` or `log`, and so may differ in their
-/// last bits (wasm takes Rust's own maths library, native the platform's). **Empty since
-/// TASK-S6-12 / TASK-S29-04** (`docs/slices/S29.md` §3, row C8): `comb`'s oscillator was the one
-/// label placed by a platform `cos`; every motion's phase is now reduced in turns
-/// (`cav_core::time::turns`) and placed by the portable sine (`cav_core::trig`), which uses `+ − ×`
-/// only, so `comb`'s signal channels, the reading under the playhead and, through those values, its
-/// periodogram's power are the same bits natively and in wasm (the FFT's own twiddles always were).
-/// Every label is held to the bit. A label is added here only with a line in the slice notes saying
-/// which function it goes through.
-const THROUGH_LIBM: [&str; 0] = [];
+/// last bits (wasm takes Rust's own maths library, native the platform's). Since TASK-S6-12 /
+/// TASK-S29-04 (`docs/slices/S29.md` §3, row C8) every motion's phase is reduced in turns
+/// (`cav_core::time::turns`) and placed by the portable sine (`cav_core::trig`, `+ − ×` only), so
+/// `comb`'s signal channels and the reading under the playhead are held to the bit, as is every
+/// label of the new scenes but one kind. **What is left:** a periodogram's power, whose FFT
+/// takes its twiddles from `Complex::unit` (`cav_core::spectrum`), the platform's `f64::sin_cos`:
+/// measured on Windows in TASK-S6-12's review, 500 of `comb`'s and 3 of `periodic-laws`' powers
+/// differ (bins whose power is at the rounding level, e.g. `comb`'s bin 0: 1.13e-34 natively,
+/// 1.23e-34 in wasm), so they are held to [`TOLERANCE`] of the largest power. (The task had taken the twiddles
+/// to be portable; on Windows they are not.) A label is added here only with a line in the slice
+/// notes saying which function it goes through.
+const THROUGH_LIBM: [&str; 2] = ["comb/periodogram.power", "periodic-laws/periodogram.power"];
 
 /// Holds `ours` to `theirs` (as [`as_text`] writes them).
 fn compare(ours: &[(String, Vec<f64>)], theirs: &str) -> Found {
@@ -272,11 +275,15 @@ fn the_comparison_finds_a_changed_bit() {
     let same = compare(&ours, &as_text(&ours));
     assert_eq!((same.numbers, same.same_bits, same.worst, same.faults.len()), (5, 5, 0.0, 0));
     assert!(same.holds());
-    // One number moved by its last bit: found, named, and the comparison FAILS, under any label.
-    // `comb`'s labels were exempt until the oscillator went through the portable sine: now a last
-    // bit under them fails too (the control the row C8 asks for: put one oscillator back through
-    // `f64::cos` and its labels are on this list again).
-    for (label, index) in [("a/x", 1), ("comb/periodogram.power", 1)] {
+    // One number moved by its last bit: found, named, and the comparison FAILS, under any label
+    // outside THROUGH_LIBM. `comb`'s signal was exempt until the oscillator went through the
+    // portable sine: now a last bit under it fails too (the control the row C8 asks for: put one
+    // oscillator back through `f64::cos` and its labels are on this list again).
+    let ours = vec![
+        ("a/x".to_owned(), vec![1.0, -2.5, 3.25e-9]),
+        ("comb/signal.gradiometer".to_owned(), vec![0.0_f64, 7.0]),
+    ];
+    for (label, index) in [("a/x", 1), ("comb/signal.gradiometer", 1)] {
         let mut moved = ours.clone();
         let slot = moved.iter().position(|(l, _)| l == label).unwrap();
         let bits = moved[slot].1[index].to_bits();
@@ -290,7 +297,16 @@ fn the_comparison_finds_a_changed_bit() {
         );
         assert!(!found.holds(), "a last-bit change must fail under {label}: {found:?}");
     }
-    assert!(THROUGH_LIBM.is_empty(), "no label is exempt");
+    // Only periodograms are exempt (their FFT's twiddles), and under them a last bit holds while
+    // a difference of 1e-9 of the largest power does not.
+    assert!(THROUGH_LIBM.iter().all(|l| l.ends_with("/periodogram.power")), "{THROUGH_LIBM:?}");
+    let power = vec![("comb/periodogram.power".to_owned(), vec![1e-34_f64, 7.0])];
+    let mut last_bit = power.clone();
+    last_bit[0].1[0] = f64::from_bits(last_bit[0].1[0].to_bits() + 1);
+    assert!(compare(&power, &as_text(&last_bit)).holds(), "a last bit under an exempt label holds");
+    let mut far = power.clone();
+    far[0].1[0] += 1e-9 * 7.0;
+    assert!(!compare(&power, &as_text(&far)).holds(), "1e-9 of the peak under an exempt label fails");
     // A shorter list is a fault.
     let shorter = vec![ours[0].clone()];
     assert!(!compare(&ours, &as_text(&shorter)).holds());
