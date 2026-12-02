@@ -30,8 +30,8 @@
 //! halves (exact) and takes each the same way, so the parts near the arms get small and the rest
 //! go to the series. Measured in `docs/slices/S5.md` §7.4.
 
-use crate::Vec3;
 use crate::forward::Source;
+use crate::{Quat, Vec3};
 
 use super::tree::VoxTree;
 
@@ -609,6 +609,165 @@ pub fn octupole_difference(third: &[f64; 10], across: [f64; 2], below: f64, abov
     term([across[0], across[1], above]) - term([across[0], across[1], below])
 }
 
+// ---------------------------------------------------------------------------------------------
+// The kernels along any line (TASK-S6-09; `docs/slices/S6.md` §2 "The read of a turned body").
+//
+// A body that is turned is read in its own frame: the arm points and the line between them are
+// taken into it (`Rᵀ(p − x)`, `Rᵀẑ`), where the cube is axis-aligned and the line is no longer
+// vertical. The functions below are the vertical ones of this module with the line given by a
+// point, a unit direction and a signed gap. An unturned body never reaches them: it takes the
+// vertical code above, which is what keeps it bit for bit as it was.
+// ---------------------------------------------------------------------------------------------
+
+/// The upper arm point of one interferometer in the body's frame, metres from the body's origin:
+/// `Rᵀ(p − x)` for the world-frame point `p` at `height + upper` over the tower's base, `turn` the
+/// body's turn `R` and `offset` the body's origin `x` less the tower's base (metres, world frame).
+/// The arm line's direction in the same frame is `turn.rotate_inverse(Vec3::Z)` and the lower
+/// point is `lower − upper` along it. The one place the turned reads and the tests form it.
+#[must_use]
+pub fn upper_point_in_body(turn: Quat, offset: Vec3, height: f64, upper: f64) -> Vec3 {
+    turn.rotate_inverse(Vec3::new(0.0, 0.0, height + upper) - offset)
+}
+
+/// `(V(upper) − V(lower))/G` (kg/m) for a uniform cube of `mass` kg and side `side` m whose
+/// centre is the origin, the two points on a line along the unit vector `direction`: the upper
+/// at `d` (metres, from the cube's centre, the cube's own axes) and the lower at
+/// `d + gap · direction`. `gap` is the lower point's distance from the upper along `direction`, as
+/// the caller knows it exactly (for the vertical arm line, `lower − upper` with `direction` ẑ), so
+/// the monopole's difference is formed without cancellation, as [`cube_difference`] forms it, with
+/// the same split and [`DIFFERENCE_EPSILON`] rule. With `direction` ẑ it is [`cube_difference`]
+/// to about 1e-15 of its scale (the lower point is rebuilt as `d + gap ẑ`).
+#[must_use]
+pub fn cube_difference_along(mass: f64, side: f64, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    difference_along_within(mass, side, d, direction, gap, DIFFERENCE_EPSILON, 0)
+}
+
+/// [`cube_difference_along`] with the closed form's allowance `epsilon` and `depth` halvings so
+/// far (as `difference_within`).
+fn difference_along_within(
+    mass: f64,
+    side: f64,
+    upper: Vec3,
+    direction: Vec3,
+    gap: f64,
+    epsilon: f64,
+    depth: u32,
+) -> f64 {
+    let lower = upper + direction * gap;
+    let (a, b) = (upper.length(), lower.length());
+    let nearer = a.min(b);
+    let halves = || -> f64 {
+        octants(side)
+            .iter()
+            .map(|c| {
+                difference_along_within(0.125 * mass, 0.5 * side, upper - *c, direction, gap, epsilon, depth + 1)
+            })
+            .sum()
+    };
+    match order_needed(side, nearer) {
+        Some(order) => {
+            // 1/a − 1/b = (b² − a²)/(ab(a + b)), b² − a² = gap · direction·(upper + lower).
+            let monopole = -mass * gap * direction.dot(upper + lower) / (a * b * (a + b));
+            monopole - mass * (correction(order, side, upper, a) - correction(order, side, lower, b))
+        }
+        None if nearer >= PRISM_WITHIN * side => halves(),
+        None => {
+            let (u, u_size) = potential_and_size(mass, side, upper);
+            let (l, l_size) = potential_and_size(mass, side, lower);
+            let rho = nearer.max(side);
+            let scale = mass.abs() * (gap.abs() / (rho * rho)).min(1.0 / rho);
+            let rounding = CLOSED_FORM_ROUNDING * f64::EPSILON * (u_size + l_size);
+            if epsilon.is_infinite() || gap == 0.0 || depth >= MAX_SPLIT_DEPTH || rounding <= epsilon * scale
+            {
+                u - l
+            } else {
+                halves()
+            }
+        }
+    }
+}
+
+/// [`quadrupole_difference`] on a line along the unit vector `direction`: the upper point at `d`
+/// metres from the point mass, the lower at `d + gap · direction`. `second` is in the same axes as
+/// `d` and `direction` (the matter's own frame), kg m².
+#[must_use]
+pub fn quadrupole_difference_along(mass: f64, second: &[f64; 6], d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    if gap == 0.0 {
+        return 0.0;
+    }
+    let lower = d + direction * gap;
+    let (a2, b2) = (d.dot(d), lower.dot(lower));
+    let (a, b) = (a2.sqrt(), b2.sqrt());
+    let monopole = -mass * gap * direction.dot(d + lower) / (a * b * (a + b));
+    let trace = second[0] + second[1] + second[2];
+    let quadrupole = |p: Vec3, r2: f64| {
+        let s = second;
+        let dsd = s[0] * p.x * p.x
+            + s[1] * p.y * p.y
+            + s[2] * p.z * p.z
+            + 2.0 * (s[3] * p.x * p.y + s[4] * p.x * p.z + s[5] * p.y * p.z);
+        (3.0 * dsd - r2 * trace) / (2.0 * r2 * r2 * r2.sqrt())
+    };
+    monopole - (quadrupole(d, a2) - quadrupole(lower, b2))
+}
+
+/// [`octupole_difference`] on a line along the unit vector `direction`: the upper point at `d`
+/// metres from the matter's centre of mass, the lower at `d + gap · direction`; `third` in the
+/// same axes (the matter's own frame), kg m³.
+#[must_use]
+pub fn octupole_difference_along(third: &[f64; 10], d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    use super::tree::third_index;
+    let term = |p: Vec3| {
+        let d = p.to_array();
+        let r2 = p.dot(p);
+        let (mut cubic, mut trace) = (0.0, 0.0);
+        for a in 0..3 {
+            for b in 0..3 {
+                for c in 0..3 {
+                    cubic += third[third_index(a, b, c)] * d[a] * d[b] * d[c];
+                }
+            }
+            for c in 0..3 {
+                trace += third[third_index(a, a, c)] * d[c];
+            }
+        }
+        -(5.0 * cubic - 3.0 * r2 * trace) / (2.0 * r2.powi(3) * r2.sqrt())
+    };
+    term(d) - term(d + direction * gap)
+}
+
+/// [`moments_bound`] for a line along the unit vector `direction`: matter of `mass` kg within
+/// `reach` metres of the expansion centre, read at the upper point `d` (metres from the centre)
+/// and the lower at `d + gap · direction`. Frames and the bound as [`moments_bound`]: the bound
+/// depends on distances only, so it is the same however the pair is turned.
+#[must_use]
+pub fn moments_bound_along(mass: f64, reach: f64, first: usize, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    let mass = mass.abs();
+    if mass == 0.0 {
+        return 0.0;
+    }
+    let order = i32::try_from(first).unwrap_or(i32::MAX);
+    let lower = d + direction * gap;
+    let point = |r: f64| {
+        let q = reach / r;
+        if q < 1.0 { mass / r * q.powi(order) / (1.0 - q) } else { f64::INFINITY }
+    };
+    let ends = point(d.length()) + point(lower.length());
+    // The segment's least distance from the centre: the foot of the perpendicular, kept on it.
+    let foot = (-d.dot(direction)).clamp(gap.min(0.0), gap.max(0.0));
+    let nearest = (d + direction * foot).length();
+    let q = reach / nearest;
+    let path = if q < 1.0 {
+        let l = first as f64;
+        gap.abs() * mass / (nearest * nearest)
+            * q.powi(order)
+            * ((l + 1.0) / (1.0 - q) + q / ((1.0 - q) * (1.0 - q)))
+    } else {
+        f64::INFINITY
+    };
+    ends.min(path)
+}
+
 /// A cut cell read as a point with its piece's quadrupole ([`super::cut::Representation::Second`]).
 #[derive(Clone, Copy, Debug)]
 struct Quad {
@@ -692,15 +851,35 @@ pub struct TreeBody<P: Fn(f64) -> Vec3 + Sync> {
     /// Whether a solid beyond `within` adds its piece's octupole to `Second`'s read.
     octupole: bool,
     /// Where the body's frame is at a time: seconds on the scene's clock in, metres in the world's
-    /// frame out. The body does not turn.
+    /// frame out. Whether and how it turns is [`Self::turn`].
     pub position: P,
+    /// How the body is turned at a time (seconds on the scene's clock in; body frame to world
+    /// frame out), or `None` (the default) for a body that does not turn. A body with none, or
+    /// whose turn is exactly [`Quat::IDENTITY`] at the time asked, is read by the vertical code
+    /// above, bit for bit as before turning existed; otherwise the arm points and the arm line
+    /// are taken into the body's frame (`Rᵀ(p − x)`, `Rᵀẑ`) and read by the `_along` kernels.
+    /// Set it with [`Self::turned`].
+    turn: Option<Turn>,
     /// `(from, until)`, seconds on the scene's clock: it exists from the first up to the second.
     pub exists: (f64, f64),
     /// Times at which its motion is not smooth, seconds on the scene's clock.
     pub breaks: Vec<f64>,
 }
 
+/// How a body is turned as a function of time: seconds on the scene's clock in, the turn from the
+/// body's frame to the world's out.
+pub type Turn = Box<dyn Fn(f64) -> Quat + Send + Sync>;
+
 impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
+    /// The same body, turned as `turn` says at each time (see [`Self::turn`]'s documentation).
+    /// `position` is then the position of the body's origin, the point the body turns about
+    /// (for a spin about an offset pivot, the pose's position, not the pivot).
+    #[must_use]
+    pub fn turned(mut self, turn: impl Fn(f64) -> Quat + Send + Sync + 'static) -> Self {
+        self.turn = Some(Box::new(turn));
+        self
+    }
+
     /// The body of `tree` (its leaves are copied: the tree need not outlive it), at `position`,
     /// always there.
     pub fn new(tree: &VoxTree, position: P) -> Self {
@@ -719,6 +898,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             within: 0.0,
             octupole: false,
             position,
+            turn: None,
             exists: (f64::NEG_INFINITY, f64::INFINITY),
             breaks: Vec::new(),
         }
@@ -825,6 +1005,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             within: 0.0,
             octupole: false,
             position,
+            turn: None,
             exists: (f64::NEG_INFINITY, f64::INFINITY),
             breaks: Vec::new(),
         }
@@ -956,6 +1137,90 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     }
 }
 
+impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
+    /// The turn at `time` if there is one that is not exactly none: the case that is read in the
+    /// body's frame. `None` takes the vertical code.
+    fn turn_at(&self, time: f64) -> Option<Quat> {
+        self.turn.as_ref().map(|f| f(time)).filter(|q| !q.is_identity())
+    }
+
+    /// The nearer of the two arm points' distances from `from`, metres: `top` and
+    /// `top + direction · gap` are the points, both relative to the matter's frame.
+    fn nearer_along(top: Vec3, direction: Vec3, gap: f64) -> f64 {
+        top.length().min((top + direction * gap).length())
+    }
+
+    /// [`Self::is_near`] with the arm points in the body's frame.
+    fn is_near_along(&self, solid: &super::cut::PieceSolid, q: &Quad, top: Vec3, direction: Vec3, gap: f64) -> bool {
+        Self::nearer_along(top - solid.centre, direction, gap) < self.within * q.side
+    }
+
+    /// [`Self::piece_exact`] with the arm points in the body's frame.
+    fn piece_exact_along(&self, solid: &super::cut::PieceSolid, top: Vec3, direction: Vec3, gap: f64) -> f64 {
+        solid
+            .parts
+            .iter()
+            .map(|(sign, part)| part.difference_along(sign * self.density, top - solid.centre, direction, gap))
+            .sum()
+    }
+
+    /// [`Self::piece_by_moments`] with the arm points in the body's frame.
+    fn piece_by_moments_along(&self, q: &Quad, top: Vec3, direction: Vec3, gap: f64) -> f64 {
+        let d = top - q.centre;
+        let mut sum = quadrupole_difference_along(q.mass, &q.second, d, direction, gap);
+        if self.octupole {
+            sum += octupole_difference_along(&q.third, d, direction, gap);
+        }
+        sum
+    }
+
+    /// [`Self::piece_bound`] with the arm points in the body's frame.
+    fn piece_bound_along(&self, q: &Quad, top: Vec3, direction: Vec3, gap: f64) -> f64 {
+        let first = if self.octupole { 4 } else { 3 };
+        moments_bound_along(q.mass, q.reach, first, top - q.centre, direction, gap)
+    }
+
+    /// The read of a turned body (`turn` not the identity), as [`Source::difference`] takes its
+    /// arguments: each arm point and the arm line taken into the body's frame once, then every
+    /// leaf by the `_along` kernels.
+    fn difference_turned(
+        &self,
+        turn: Quat,
+        tower: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        time: f64,
+    ) -> [f64; 2] {
+        let offset = (self.position)(time) - tower;
+        let direction = turn.rotate_inverse(Vec3::Z);
+        let gap = lower - upper;
+        heights.map(|height| {
+            let top = upper_point_in_body(turn, offset, height, upper);
+            let mut sum = 0.0;
+            for &(centre, mass, side) in &self.cubes {
+                sum += cube_difference_along(mass, side, top - centre, direction, gap);
+            }
+            for q in &self.quads {
+                let d = top - q.centre;
+                sum += if Self::nearer_along(d, direction, gap) < PRISM_WITHIN * q.side {
+                    cube_difference_along(q.mass, q.side, d, direction, gap)
+                } else {
+                    quadrupole_difference_along(q.mass, &q.second, d, direction, gap)
+                };
+            }
+            for (solid, q) in &self.solids {
+                sum += if self.is_near_along(solid, q, top, direction, gap) {
+                    self.piece_exact_along(solid, top, direction, gap)
+                } else {
+                    self.piece_by_moments_along(q, top, direction, gap)
+                };
+            }
+            sum
+        })
+    }
+}
+
 /// The ledger of a `Pieces` read ([`TreeBody::ledger`]): what the cut cells read through their
 /// moments may leave out, as a [`Source`] (kg/m at each interferometer, never negative).
 pub struct PiecesLedger<'a, P: Fn(f64) -> Vec3 + Sync> {
@@ -982,6 +1247,21 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
             return [0.0; 2];
         }
         let offset = (body.position)(time) - tower;
+        if let Some(turn) = body.turn_at(time) {
+            let direction = turn.rotate_inverse(Vec3::Z);
+            let gap = lower - upper;
+            return heights.map(|height| {
+                let top = upper_point_in_body(turn, offset, height, upper);
+                body.solids
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, (solid, q))| {
+                        Some(*k) != self.leave_out && !body.is_near_along(solid, q, top, direction, gap)
+                    })
+                    .map(|(_, (_, q))| body.piece_bound_along(q, top, direction, gap))
+                    .sum()
+            });
+        }
         heights.map(|height| {
             body.solids
                 .iter()
@@ -1003,6 +1283,9 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for TreeBody<P> {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
         if !(time >= self.exists.0 && time < self.exists.1) {
             return [0.0; 2];
+        }
+        if let Some(turn) = self.turn_at(time) {
+            return self.difference_turned(turn, tower, heights, lower, upper, time);
         }
         // The local frame first: the body's frame relative to the tower's base, then each leaf.
         let offset = (self.position)(time) - tower;

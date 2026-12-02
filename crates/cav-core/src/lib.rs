@@ -38,4 +38,4 @@ pub mod polyhedral;
 pub mod spectrum;
 pub mod voxel;
 
-pub use maths::{Mat4, Vec3};
+pub use maths::{Mat4, Pose, Quat, Vec3};
