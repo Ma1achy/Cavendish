@@ -418,16 +418,25 @@ fn s6_journal_write() {
     engine.apply(Command::Select(Some(Target::Body(1)))).unwrap();
     engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0 / 3.0))).unwrap();
     std::fs::write(dir.join("s6-journal.json"), cav_engine::journal::write(engine.journal())).unwrap();
+    // One line of the digest fixture: `<std::env::consts::OS> <digest>`.
     std::fs::write(dir.join("s6-journal.digest"), engine.digest()).unwrap();
 }
 
 /// Criterion (row C1), written first: the journal an S6 build wrote (bare-number seeks, below a
-/// span) is read by this build and replays to the digest S6's engine had, to the bit; control: the
-/// same journal with one seek moved by a microsecond replays to another digest.
+/// span) is read by this build and replays to the digest S6's engine had on this platform, to the
+/// bit; control: the same journal with one seek moved by a microsecond replays to another digest.
+/// The digest is per platform because a view's framing goes through the platform's `tan`, `sin`
+/// and `cos` (`ViewSpec::frame`), at S6 as now: S6's build on Windows gives Windows' digest.
 #[test]
 fn an_s6_journal_replays() {
     let text = include_str!("fixtures/s6-journal.json");
-    let want = include_str!("fixtures/s6-journal.digest");
+    let digests = include_str!("fixtures/s6-journal.digest");
+    let os = std::env::consts::OS;
+    let want = digests
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix(os).map(str::trim))
+        .unwrap_or_else(|| panic!("no S6 digest for {os}: make one at a61bf93 (`s6_journal_write`)"));
     let journal = cav_engine::journal::parse(text).unwrap();
     assert!(journal.iter().any(|c| matches!(c, Command::Seek(_))), "the journal seeks");
     assert_eq!(Engine::replay(&journal).unwrap().digest(), want.trim());

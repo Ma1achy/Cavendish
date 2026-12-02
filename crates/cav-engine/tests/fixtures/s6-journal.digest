@@ -1,1 +1,5 @@
-c6d30714c9177cc3
+# The engine digest of s6-journal.json replayed at S6's build (a61bf93), by platform: the views' framing
+# goes through the platform's tan, sin and cos, so the digest is the platform's. linux: made with the
+# journal; windows: made in TASK-S6-12's review at a61bf93 on Windows (the same journal bytes).
+linux c6d30714c9177cc3
+windows f2f425e59dbb9b47
