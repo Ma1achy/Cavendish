@@ -219,6 +219,15 @@ pub(crate) const THIRD: [(usize, usize, usize); 10] = [
     (0, 1, 2),
 ];
 
+/// What a builder is given to weigh the tree by.
+#[derive(Clone, Copy)]
+enum Weigh {
+    /// The body's mass, kilograms, shared over the tree's samples.
+    Mass(f64),
+    /// Kilograms a sample point.
+    Unit(f64),
+}
+
 /// A body's voxel tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoxTree {
@@ -294,8 +303,57 @@ impl VoxTree {
     /// `budget.bytes`.
     pub fn build_within(
         grid: Grid,
-        mut leaves: Vec<Leaf>,
+        leaves: Vec<Leaf>,
         mass: f64,
+        budget: super::Budget,
+    ) -> Result<Self, VoxelError> {
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(VoxelError(format!("mass: {mass} kg must be a positive number")));
+        }
+        Self::build_inner(grid, leaves, Weigh::Mass(mass), budget)
+    }
+
+    /// The tree of `leaves` on `grid` with every sample point weighing `unit` kilograms, in place
+    /// of a body mass to share out: the tree of a **subset** of a parent's leaves (a piece cut from
+    /// a body) takes the parent's `unit` bit for bit, so its mass is `samples × unit` and the pieces'
+    /// masses add up to the parent's with no `M_c/Σ samples` rounding of its own
+    /// (`docs/slices/S7.md` §2; `docs/research/rigid-bodies.md` §3). `build(grid, leaves, m)` is the
+    /// same tree as `build_with_unit(grid, leaves, m / samples)` for the `samples` of those leaves.
+    ///
+    /// # Errors
+    /// As [`Self::build`], with `unit` in place of the mass: when it is not a positive number, or
+    /// its product with the samples is not finite.
+    ///
+    /// The tree made is a **one-weight** tree (every sample weighs `unit`, [`Self::units`] empty):
+    /// the parent's `unit` bit for bit holds for a parent of one weight. A piece of a layered body
+    /// (per-material units) needs a `build_layered`-style variant, which S7-09 or S7-10 adds when
+    /// something cuts one.
+    pub fn build_with_unit(grid: Grid, leaves: Vec<Leaf>, unit: f64) -> Result<Self, VoxelError> {
+        Self::build_with_unit_within(grid, leaves, unit, super::Budget::DEFAULT)
+    }
+
+    /// [`Self::build_with_unit`] within `budget`'s caps on nodes and bytes in place of the engine's.
+    ///
+    /// # Errors
+    /// As [`Self::build_within`], with `unit` in place of the mass.
+    pub fn build_with_unit_within(
+        grid: Grid,
+        leaves: Vec<Leaf>,
+        unit: f64,
+        budget: super::Budget,
+    ) -> Result<Self, VoxelError> {
+        if !(unit.is_finite() && unit > 0.0) {
+            return Err(VoxelError(format!("unit: {unit} kg a sample point must be a positive number")));
+        }
+        Self::build_inner(grid, leaves, Weigh::Unit(unit), budget)
+    }
+
+    /// The shared body of the builders: the leaves checked and sorted, the nodes linked, the moments
+    /// made, the unit from `weigh`.
+    fn build_inner(
+        grid: Grid,
+        mut leaves: Vec<Leaf>,
+        weigh: Weigh,
         budget: super::Budget,
     ) -> Result<Self, VoxelError> {
         if leaves.is_empty() {
@@ -308,9 +366,6 @@ impl VoxTree {
                 "{} leaves is more than a tree holds, {MAX_LEAVES}",
                 leaves.len()
             )));
-        }
-        if !(mass.is_finite() && mass > 0.0) {
-            return Err(VoxelError(format!("mass: {mass} kg must be a positive number")));
         }
         leaves.sort_unstable_by_key(|leaf| leaf.key);
         let full = grid.samples_per_cell();
@@ -330,7 +385,17 @@ impl VoxTree {
             previous_end = leaf.end();
             samples += leaf.samples();
         }
-        let unit = mass / samples as f64;
+        let unit = match weigh {
+            Weigh::Mass(mass) => mass / samples as f64,
+            Weigh::Unit(unit) => {
+                if !(unit * samples as f64).is_finite() {
+                    return Err(VoxelError(format!(
+                        "unit: {unit} kg a sample point over {samples} samples is not a finite mass"
+                    )));
+                }
+                unit
+            }
+        };
         let (nodes, children) = Self::link(&grid, &leaves, budget)?;
         let mut tree = Self {
             grid,
