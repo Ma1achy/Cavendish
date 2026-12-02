@@ -57,7 +57,13 @@ impl Rng {
 /// The 40 trees, from the 25 shapes at a coarse pitch up to a shape at 1/96 of a metre.
 fn trees() -> Vec<(String, VoxTree)> {
     let mut out = Vec::new();
-    let all = shapes(Vec3::ZERO);
+    // The 25 shapes M1a was written for: TASK-S6-06 later added its profile solids (extruded, lathe,
+    // swept) to the shared list, which are left out here so the criterion stays as written.
+    let all: Vec<_> = shapes(Vec3::ZERO)
+        .into_iter()
+        .filter(|(n, _)| !["extruded", "lathe", "swept"].iter().any(|p| n.starts_with(p)))
+        .collect();
+    assert_eq!(all.len(), 25);
     for (name, shape) in &all {
         let grid = Grid::around(shape.bounds(), 1.05 / 20.0, 2).unwrap();
         out.push((format!("{name} 20"), voxelise(shape.as_ref(), &grid, 37.5, 0).unwrap()));
