@@ -564,3 +564,25 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
 - **The seams' band pass cheaper (TASK-S25-29)**: decide before marching, from the ray's segment in the brick (its distances across from the camera at both ends, less a margin for a hit followed back from a buried face), whether any sample can be in the band (the ready pass) or outside it (the band's pass), and skip the march when not; or hand the band's pass the ready pass's hit (its entry and cell, in a small per-sample buffer) instead of marching again; or mark the band's bricks' in-band pixels in the ready pass and march the second time only there.
+
+- **The rings' radii for the fifth order** (TASK-S25-16, `docs/slices/S25.md` §7.25): the rings tier
+  still reads S5's octupole, because its `RINGS` radii were measured with it. Re-measured with the
+  summaries' fourth and fifth orders and exact even absolute moments, the radii would shrink. The control at half the radii then needs its
+  second arm checked again.
+
+- **A leaf's summary cheaper** (TASK-S25-16, `docs/slices/S25.md` §7.25.1): `add_cube` is about 5.5×
+  `main`'s since it makes the fifth moments and every even absolute moment exactly. The exact even
+  moments could stop where the bound's terms stop mattering (past `A_10`, say, the far corner's),
+  or be made once per leaf about its chunk's centre and carried to the blocks (looser), measured
+  against W3.
+
+## From TASK-S6-07's review fixes (2 Dec 2026)
+- **A tighter residual bound for a curved graded leaf.** `GradedLedger` takes the residual's
+  absolute mass as at most `2m + (Σ|g|) s V/4`, loose by about 6 orders near a smooth curved body
+  (1e-2 rad against 1e-8 measured). `Field::range` (M3) bounds `|ρ − ρ_lin|` over a leaf's cell, so
+  its abs mass is at most `V × (range of the residual)`: use it where the field gives one.
+- **Graded leaves in the turned read** (`GradedCube::difference_along`, and the pieces' linear form
+  along the line): a turned voxel body with a density field is refused in words until then.
+- **Merged leaves for a curved field where they are safe**: far from every tower a merged leaf of a
+  curved field loses 1e-12 or less (the bound says where); the finest cells cost the leaf count.
+- **D3b against `Faceted::field_linear`** on a finite graded prism, as a second reference.
