@@ -1204,6 +1204,12 @@
 - id: TASK-S25-27
   milestone: S25
   title: "The seams' flicker, the owner's ruling of 2 Dec 2026 (the best measured and best looking): candidates (d) an eased fade centre, a per-cell blue-noise threshold, hysteresis on a point's level, a snapped fade blended over frames, beside the current state, (a) and (c); each measured for the flicker (0.25x), SE1 (0.5x), G1, the overlap detector and E7; pictures side by side under docs/slices/S25/dither/"
+- id: TASK-S25-28
+  milestone: S25
+  title: "E4's control made deterministic: the read's bits do not see the leaves' block order (an ulp of a leaf sum, 456 of 1,152 sums, is below the read's last bit), so the order is held at the leaves' sums themselves (a fault dealt by worker, deterministic), and the read's own control a block lost on more threads (branch and draft in .claude/wt-s25-28)"
+- id: TASK-S25-29
+  milestone: S25
+  title: "The seams' band pass's GPU cost (E7 bricks p50 1.59 ms against -26's 0.97 on the 1660 SUPER: 0.34 ms the band's second march, 0.28 ms the level count): skip the march before it where the ray's segment in the brick cannot reach the band (ready pass) or cannot leave it (band pass), or a narrower margin in choosing the band's bricks; G1, the band test and the flicker held; measured on a faster GPU"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

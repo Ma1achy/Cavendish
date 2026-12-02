@@ -261,14 +261,38 @@ pub fn levels(grid: &WorldGrid, centre: Vec3, n: i64, count: u8) -> Vec<Level> {
 
 /// How many levels reach from `centre` over the whole of `extent`, at least 1, at most
 /// [`MAX_LEVELS`].
+///
+/// With a seams' band ([`seam_band`]) the last level covers the world only if, across (x and y),
+/// the world also lies within the start of that level's band seen from `centre`: where the band
+/// would reach the world, the next coarser level, which the band fades to, must exist. Else it came
+/// into being only at a snap, with the band already over the world, and every point of the band
+/// changed level twice (the flicker of TASK-S25-20, found in TASK-S25-27 to be this:
+/// `docs/slices/S25.md` §7.21). Measured from the camera's own place, the coarser level comes as
+/// the band's start meets the world, where its share is still 0, so its coming changes nothing
+/// seen.
 #[must_use]
 pub fn level_count(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> u8 {
+    level_count_with(grid, extent, centre, n, true)
+}
+
+/// [`level_count`], with `band` false counting as before TASK-S25-27: the last level covering the
+/// world to its box's edge (the control arm of the seams' flicker test).
+#[must_use]
+pub fn level_count_with(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64, band: bool) -> u8 {
+    let start = if band { seam_band(n).map(|(d0, _)| d0) } else { None };
     for count in 1..=MAX_LEVELS {
         let last = levels(grid, centre, n, count)[usize::from(count - 1)];
         let (lo, hi) = grid.bricks_of(last.level, extent);
-        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| *a >= b)
+        let in_box = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| *a >= b)
             && [hi.x, hi.y, hi.z].iter().zip(last.hi).all(|(a, b)| *a < b);
-        if covers {
+        let short_of_band = start.is_none_or(|d0| {
+            let reach = d0 * grid.brick_side(last.level);
+            extent.lo.x >= centre.x - reach
+                && extent.hi.x <= centre.x + reach
+                && extent.lo.y >= centre.y - reach
+                && extent.hi.y <= centre.y + reach
+        });
+        if in_box && short_of_band {
             return count;
         }
     }
@@ -357,9 +381,11 @@ impl std::hash::Hasher for KeyHasher {
 /// A map hashed by [`KeyHasher`].
 pub type KeyMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
 
-/// The most regions [`stand_in_groups`] tells apart: one stencil value each (an 8-bit stencil, 0
-/// for what stands near no stand-in). Regions past this share the last value.
-pub const MAX_STAND_IN_GROUPS: usize = 255;
+/// The most regions [`stand_in_groups`] tells apart: one stencil value each, 1 to 254, of an
+/// 8-bit stencil whose 0 is a sample nothing ready drew and whose 255 is what is ready near no
+/// stand-in (`cav_render::world`: the seams' band is drawn only where something ready drew,
+/// TASK-S25-27). Regions past this share the last value.
+pub const MAX_STAND_IN_GROUPS: usize = 254;
 
 /// Which stand-in region each stand-in and each ready item belongs to: what lets a stand-in draw
 /// in front of a ready item farther away while never over a ready item inside its own region
@@ -762,12 +788,16 @@ mod tests {
         // The levels reach over a kilometre from its middle, and not with fewer.
         let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.05, supersample: 2 };
         let extent = Aabb::new(Vec3::new(-500.0, -500.0, -2.0), Vec3::new(500.0, 500.0, 25.0));
+        // Since TASK-S25-27 the last level must reach it short of its seams' band (its start,
+        // `seam_band`'s d0 of its bricks from the camera, across), so that the band never lies
+        // over the world without the coarser level it fades to.
         let count = level_count(&grid, &extent, Vec3::new(0.0, 0.0, 5.0), 16);
         let last = levels(&grid, Vec3::new(0.0, 0.0, 5.0), 16, count)[usize::from(count) - 1];
-        let reach = grid.brick_side(last.level) * 16.0;
+        let clear = seam_band(16).unwrap().0;
+        let reach = grid.brick_side(last.level) * clear;
         assert!(reach >= 500.0, "{count} levels reach {reach}");
         // Control: one level fewer does not reach.
-        assert!(grid.brick_side(last.level - 1) * 16.0 < 500.0, "{count} levels: one fewer would do");
+        assert!(grid.brick_side(last.level - 1) * clear < 500.0, "{count} levels: one fewer would do");
     }
 
     /// [`stand_in_groups`] against a brute force: boxes compared cell by cell in level-0 cells,
@@ -861,9 +891,10 @@ mod tests {
         // Past the last number, the rest share it.
         let many: Vec<(u8, ChunkKey)> = (0..300).map(|i| (0, ChunkKey::new(2 * i, 0, 0))).collect();
         let g = stand_in_groups(&many, []);
+        let last = MAX_STAND_IN_GROUPS;
         assert_eq!(
-            (g.regions, g.shared, g.standing[253], g.standing[254], g.standing[299]),
-            (300, 46, 254, 255, 255)
+            (g.regions, g.shared, g.standing[last - 2], g.standing[last - 1], g.standing[299]),
+            (300, 300 - last + 1, (last - 1) as u8, last as u8, last as u8)
         );
     }
 }

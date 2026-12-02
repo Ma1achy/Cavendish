@@ -161,6 +161,58 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
+## S6, TASK-S6-07 density as a function of position (2 Dec 2026) — reviewed, fixes in `docs/slices/S6/TASK-S6-07-fix-report.md`, to be re-checked
+
+**Done** (branch `task/TASK-S6-07`, pushed, no PR; notes and results
+`docs/slices/S6/TASK-S6-07.md`, rows D1–D8 and D10). What it adds:
+- **The field.** A material's `field` (`DensityFieldSpec`) adds a polynomial, improved Perlin or
+  value noise, an integer hash, piecewise values, a sampled texture, or sums and products of these
+  to its density, in the body's frame. `cav_core::density` integrates it once into each leaf's
+  exact moments: split at the field's planes, Gauss–Legendre of the right order, and cut cells
+  through tetrahedra. A field with no structure is integrated `n` against `n + 2`, and its estimate
+  goes into the bundle's new `density` line.
+- **The read.** `cav_core::voxel::graded` reads a graded leaf's best linear density exactly (the
+  cube kernel, then the zero-mean part by Holstein's closed form within 5 sides and by point sets
+  or its dipole and octupole beyond), and the rest as a quadrupole and an octupole.
+- **Graded cut cells** (`Pieces`) and **`Exact` bodies with a linear field** use TASK-S6-16 near.
+- **Also:** `floor.gradient` (kg/m⁴), colour by density, and refusals in words (density below 0
+  naming the body and the cell; a curved solid's cut cells; parts; world materials).
+- **The exit holds:** a material without a field takes the old path to the bit.
+
+**Met:** D1, D2a, D2b (on a polyhedron), D3a, D4 (4.3e-11 against 1e-9 at the 16 points off the
+top face), D5 natively, D6, D8 (3.7e-16), D10, and the exit.
+
+**Missed, recorded, not moved:**
+- D3b's "order ≥ 1": the measured order is 0.999. An edge term approaches order 1 from below, so
+  the case holds order 1 ± 0.1.
+- D7's lower edge 0.5: the ratio is 0.42 and 0.47 at h/λ = 1, n = 1 and 2. [D]'s "0.6–0.985" misread
+  its own B6 output.
+
+**The review's fixes** (fix report): a field with curvature is graded on the finest cells (no
+merged leaf: a merged leaf lost 2.2e-2 rad near an arm), and what a graded leaf's read leaves out
+of its residual is bounded and added to the read's estimate (`GradedLedger`; loose, 1e-2 rad near
+where the error is 1e-8); the negative-density check is an interval bound; the refusals and the
+Probe in a graded slab are tested; D2a's radial half added; the hand-over's gate moved from 1e-14
+to 1e-12 (the first was from one direction). **For the coordinator:** regenerate the validation
+report on the owner's PC against `s5-the-world-octree` (this box merged main's, unregenerated),
+and run the gpu tier.
+
+**Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). A turned graded voxel
+body (TASK-S6-09 merged meanwhile) is refused in words: its graded leaves have no read along a
+turned line yet. A turned `Exact` body with a linear field is read.
+
+**Improved on the way:** the Gauss–Legendre rules are now symmetric to the bit, with weights that
+sum to 2. That took a constant density's cell mass from about 3 ulps off to exact, and is why D1
+and D6 meet their 1e-15 and 1e-16.
+
+**Calls worth a second look:**
+- the graded read differs from the brief's "cube plus departure", which could not meet D8;
+- D2a measures G_zz against `|g|/r`;
+- D2b uses a geodesic polyhedron;
+- D3b's error tolerance (2.5e-2) was set after measuring;
+- D8 is at 16 cells, not 32;
+- the D3b case and the Exact-body test are in the slow tier.
+
 ## S7's brief (2 Dec 2026) — written ahead, waiting for S29
 
 `docs/slices/S7.md` (TASK-S7-07), written while S6 and S29 wait on S25, so that S7's builder can
@@ -272,20 +324,43 @@ each item and makes the regions from the items' boxes (control: the far bricks l
 the docs. M1 found real (721 line pixels at a 3°/5° grazing view) and fixable (0 with the walk
 scaled by elevation) but the fix doubles the terrain flight's GPU time, so it is not shipped: a
 recorded measurement, open. E7/E4b/E1b re-measured quiet: see §7.20.
-**Next (from the S25 builder after -26, 2 Dec 2026):** TASK-S25-27 (the owner's ruling on the
-seams' flicker), not started in code. A drafted, untested patch for candidate (d) is at
-`docs/slices/S25/dither/candidate_d_patch.py.txt`, a draft kept as text (run from the repository's root). Each level's fade
-centre eases toward its finer ring's snapped middle by 1/k of what is left each frame, held within
-`SEAM_EASE_REACH` = 2 finer bricks of it across (inside `SEAM_SNAP`'s 3-brick margin, so the band
-stays in the finer box). Its height is the camera's, `reaches_band` is asked with the eased centre,
-the shader gets a mode 3 with an `eased` uniform array, and it does not advance on `retired_held`
-draws. k = 0 is today's (c) and k = 1 is (a), so one knob runs the family: (c), (a), (d) at k = 4, 8
-and 16. Measure each with `gpu_the_seams_dither_does_not_crawl` (≤ 0.25×), `gpu_ring_seams_are_hidden`
-(SE1 ≤ 0.5×; it renders the frames just before and after each snap, which suits easing), G1's
-flights, the overlap detector and E7. Make `seam_ease_frames` default to the winner (it derives
-Default, so it needs an `Option` or a constructor), and ask for a quiet window for E7. Also open
-from -26: M1's grazing lines, a cheaper "slipped under" test (the 4³ summary mask above the hit);
-M4 and M7's ignored measurements, to run.
+-27 the seams' flicker, by the owner's ruling of 2 Dec 2026 (§7.21): the fade-centre candidates
+((a), (d) eased over 4, 8 and 16 frames, a stateless ramp) were all measured and none met both
+criteria; the detector's frames showed the cause was elsewhere: the levels were counted to the
+last level's box edge, so the coarser level (and its band) came into being at a snap already over
+the world. `clipmap::level_count` now stops short of the band's start seen from the camera, and the
+band's dither threshold is a cell column's (else a coarse wall's silhouette in the band left a
+1-pixel G1 hole): flicker 2,969 → **20**
+against the screen's 4,090 (criterion ≤ 0.25× met; `gpu_the_seams_dither_does_not_crawl` now in the
+gpu tier, gpu floor 70, with a second control, `Streaming::levels_to_the_edge`); SE1 unchanged
+(0.067×). The camera-centred fade stays (the least per-frame peak of changes, 2,362; the
+candidates kept as `docs/slices/S25/dither/candidates.patch`). Pictures `docs/slices/S25/dither/`.
+-27 finished (2 Dec 2026, §7.21, third build): the band is drawn in a pass of its own after
+everything ready, only where something drew (the stencil's 0 means nothing drawn: `READY_STENCIL`
+255, stand-in regions 1–254, the ground and bodies mark it; where nothing drew the depth is made the
+nearest around the pass), its samples marking their region; the fade measured at the hit cell's
+column. G1 0 on every flight (frame 66's and a new frame-151 notch gone), the overlap detector 0,
+flicker **15** against 4,881, SE1 0.066×; new `gpu_the_band_is_drawn_only_over_what_is_drawn`
+(control `WorldGpu::band_in_one_pass`, 184 pixels); gpu floor 72. **E7 missed** (bricks p50 1.59 ms
+against -26's 0.97 in a quiet window: 0.28 the level count, 0.34 the band's second march); merged by
+the coordinator's ruling under the owner's correctness-only rule for this GPU; to be measured on a
+faster GPU (TASK-S25-29).
+-28 E4's controls made deterministic (§7.22): the order held at the leaves' sums themselves
+(`the_leaves_sum_the_same_on_any_thread_count`, its control the sums dealt by worker, 8 of 24
+changed), the read's own control a block lost on more than one thread (caught 3 runs of 3); the
+fault asked per thread (`pool::with_fault`), the global switch gone. The flaky control is closed.
+-29 the band's pass made cheaper (§7.23): each pass marches only what it can draw
+(`band_march_limit`: the hit's stretch on the ray known before the march, a buried entry's within
+20 cells back), no pixel changed (`gpu_the_band_skip_changes_no_pixel`, three planted faults as
+control); E7 **missed** (bricks p50 1.240 ms against `main`'s 1.538, 0.81×; -26's 0.972 needs ≤ 1.07; quiet
+window), to be measured on a faster GPU. Band and flicker tests one at a time in the gpu tier (watchdog 5 min);
+gpu floor 74. `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` met its 5-minute watchdog
+alone under the PC's load on origin/main as on the branch (every flight 0 holes before the kill).
+Note for builders: never build a second worktree into the shared target (`s25`); the two builds
+overwrite each other's `xtask.exe` and rlibs (`cargo clean -p cav-render` mended it).
+**Next (from the S25 builder after -29, 2 Dec 2026):** TASK-S25-06, -16 (L1 at 1e-6 still 4.8×), -09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+Also open: M1's grazing lines (a cheaper "slipped under" test, e.g. the brick's 4³ summary mask
+above the hit); M4 and M7's ignored measurements, to run.
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the

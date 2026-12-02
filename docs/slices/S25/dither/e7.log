@@ -1,0 +1,13 @@
+# TASK-S25-27 E7, quiet window 2 Dec 2026: cav bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off, CAV_GPU_TIMING=1; p50 p99 ms
+q-after26-1: # gpu_cull_ms 0.008 0.009|# gpu_bodies_ms 0.023 0.041|# gpu_chunks_ms 0.109 0.192|# gpu_bricks_ms 0.977 2.644|# gpu_lines_ms 0.001 0.002|
+q-after26-2: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.033|# gpu_chunks_ms 0.111 0.192|# gpu_bricks_ms 0.970 2.108|# gpu_lines_ms 0.001 0.002|
+q-after26-3: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.033|# gpu_chunks_ms 0.111 0.190|# gpu_bricks_ms 0.972 2.120|# gpu_lines_ms 0.001 0.002|
+q-after27-1: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.036|# gpu_chunks_ms 0.092 0.144|# gpu_bricks_ms 1.649 2.922|# gpu_lines_ms 0.001 0.002|
+q-after27-2: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.036|# gpu_chunks_ms 0.102 0.174|# gpu_bricks_ms 1.591 2.972|# gpu_lines_ms 0.001 0.002|
+q-after27-3: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.035|# gpu_chunks_ms 0.109 0.190|# gpu_bricks_ms 1.477 2.935|# gpu_lines_ms 0.001 0.002|
+q-baseline-1: # gpu_cull_ms 0.024 0.029|# gpu_bodies_ms 0.104 0.161|# gpu_chunks_ms 0.665 1.784|# gpu_bricks_ms 2.432 7.718|# gpu_lines_ms 0.002 0.024|
+q-baseline-2: # gpu_cull_ms 0.011 0.016|# gpu_bodies_ms 0.035 0.043|# gpu_chunks_ms 0.119 0.853|# gpu_bricks_ms 1.412 2.069|# gpu_lines_ms 0.001 0.002|
+q-baseline-3: # gpu_cull_ms 0.011 0.016|# gpu_bodies_ms 0.034 0.043|# gpu_chunks_ms 0.130 0.774|# gpu_bricks_ms 1.317 2.073|# gpu_lines_ms 0.001 0.002|
+q-pre27b-1: # gpu_cull_ms 0.008 0.009|# gpu_bodies_ms 0.023 0.040|# gpu_chunks_ms 0.094 0.146|# gpu_bricks_ms 1.395 2.650|# gpu_lines_ms 0.001 0.002|
+q-pre27b-2: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.033|# gpu_chunks_ms 0.098 0.156|# gpu_bricks_ms 1.252 2.117|# gpu_lines_ms 0.001 0.002|
+q-pre27b-3: # gpu_cull_ms 0.008 0.008|# gpu_bodies_ms 0.023 0.033|# gpu_chunks_ms 0.106 0.190|# gpu_bricks_ms 1.026 2.125|# gpu_lines_ms 0.001 0.002|

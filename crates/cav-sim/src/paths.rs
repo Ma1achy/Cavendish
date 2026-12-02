@@ -835,7 +835,14 @@ pub fn fields_without_a_unit(root: &Value) -> Vec<String> {
                 }
             }
             Kind::List => {
-                if let Some(items) = body.get("items") {
+                // A list of numbers that states its unit gives it to its items (a density field's
+                // breaks and values, TASK-S6-07).
+                let numbers = body
+                    .get("items")
+                    .is_some_and(|items| matches!(kind_of(look(root, items).body), Kind::Number));
+                if let Some(items) = body.get("items")
+                    && !(unit.is_some() && numbers)
+                {
                     walk(root, items, &format!("{at}[]"), out, depth + 1);
                 }
             }
@@ -991,8 +998,12 @@ mod tests {
             spec.bodies[at].orientation = crate::Orientation::starter(kind);
         }
         spec.room = SceneSpec::room().room;
-        spec.floor =
-            Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 0.5 }, density: 2400.0 });
+        spec.floor = Some(FloorSpec {
+            height: -1.0,
+            kind: FloorKind::Slab { thickness: 0.5 },
+            density: 2400.0,
+            gradient: None,
+        });
         assert_eq!(spec.validate(), Ok(()));
         spec
     }

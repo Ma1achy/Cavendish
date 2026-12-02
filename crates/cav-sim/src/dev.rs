@@ -30,7 +30,7 @@ pub fn infinite_floor() -> SceneSpec {
                       uniform slab gives uniform g and no gradient, so its differenced phase is zero."
             .into(),
         room: None,
-        floor: Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0 }),
+        floor: Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None }),
         ..SceneSpec::room()
     }
 }
