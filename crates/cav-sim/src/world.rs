@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::Vec3;
 use cav_core::forward::{Audited, PHASE_TOLERANCE, Reader, Source};
-use cav_core::voxel::kernel::{MAX_KERNEL_WORK, cube_difference};
+use cav_core::voxel::kernel::MAX_KERNEL_WORK;
 use cav_core::voxel::shape::Cuboid;
 #[cfg(doc)]
 use cav_core::voxel::summary::Summary;
@@ -569,15 +569,23 @@ pub struct ReadLeaves {
 
 /// The world as one tower reads it: the opened chunks leaf by leaf, and the far field of its cut.
 pub struct WorldSource {
-    /// The opened chunks' leaves.
-    pub cubes: Vec<Cube>,
+    /// The opened chunks' leaves, each at its series order from the read's budget
+    /// ([`budgeted_orders`], TASK-S25-07) or the kernel's own way ([`EXACT_ORDER`]), held by
+    /// regime ([`leaves::Leaves`], TASK-S25-09).
+    pub leaves: leaves::Leaves,
     /// The accepted nodes: near ones directly, the rest through the tower's local expansion
     /// ([`local::Local`]).
     pub far: local::Local,
-    /// Each leaf's series order from the read's budget ([`budgeted_orders`], TASK-S25-07), in the
-    /// order of `cubes`, [`EXACT_ORDER`] for a leaf the kernel takes its own way; empty for every
-    /// leaf the kernel's own way (to the rounding of one `f64`).
-    pub orders: Vec<u8>,
+}
+
+impl WorldSource {
+    /// The source of `cubes` (centre m in the world's frame, mass kg, side m), each at its order
+    /// of `orders` (the same length, or empty: every leaf the kernel's own way, to the rounding of
+    /// one `f64`), and the far field `far`.
+    #[must_use]
+    pub fn new(cubes: &[Cube], orders: &[u8], far: local::Local) -> Self {
+        Self { leaves: leaves::Leaves::new(cubes, orders), far }
+    }
 }
 
 /// The order a leaf is read at when the kernel chooses its own ([`cube_difference`]: the series
@@ -831,7 +839,10 @@ pub fn near_pieces(
 pub const LEAF_BLOCK: usize = 1 << 12;
 
 /// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
-/// order of `orders` (the same length, or empty: every one the kernel's own way).
+/// order of `orders` (the same length, or empty: every one the kernel's own way): the leaves one
+/// by one, as the read summed them before they were held by regime, and the reference
+/// [`leaves::Leaves`] is held to bit for bit.
+#[cfg(test)]
 fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
     let mut sum = 0.0;
     for (i, &(centre, mass, side)) in cubes.iter().enumerate() {
@@ -847,7 +858,14 @@ fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64
                 lower - upper,
                 usize::from(order),
             ),
-            _ => cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper),
+            _ => cav_core::voxel::kernel::cube_difference(
+                mass,
+                side,
+                [-at.x, -at.y],
+                below,
+                above,
+                lower - upper,
+            ),
         };
     }
     sum
@@ -884,23 +902,24 @@ impl SumFault {
 impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
         heights.map(|height| {
-            let leaves = if self.cubes.len() <= LEAF_BLOCK {
-                leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
+            let leaves = &self.leaves;
+            let blocks = leaves.blocks();
+            let leaves = if blocks <= 1 {
+                if blocks == 0 { 0.0 } else { leaves.block_sum(0, tower, height, lower, upper) }
             } else {
-                let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
                 let next = AtomicUsize::new(0);
-                let sums: Vec<Mutex<f64>> = blocks.iter().map(|_| Mutex::new(0.0)).collect();
+                let sums: Vec<Mutex<f64>> = (0..blocks).map(|_| Mutex::new(0.0)).collect();
                 let work = || {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
-                        let Some(block) = blocks.get(at) else { break };
-                        let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
-                        let orders = &orders[..orders.len().min(block.len())];
-                        let sum = leaves_at(block, orders, tower, height, lower, upper);
+                        if at >= blocks {
+                            break;
+                        }
+                        let sum = leaves.block_sum(at, tower, height, lower, upper);
                         *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
                     }
                 };
-                let workers = crate::read::threads().clamp(1, blocks.len());
+                let workers = crate::read::threads().clamp(1, blocks);
                 // Each block runs the queue's loop; a block that starts late finds it empty.
                 crate::pool::run(workers, workers, &|_| work());
                 let sums: Vec<f64> = sums
@@ -1043,6 +1062,10 @@ pub struct TowerRead {
     /// (TASK-S25-25, [`patch_tower`]); 0 for a read made afresh. A patched read's `cut`,
     /// `ledger` and `local` are those of the read it was patched from.
     pub patched: usize,
+    /// How many leaves the read took at each series order and the kernel's own way (TASK-S25-09,
+    /// [`leaves::Leaves::regimes`]); a patched read keeps the regimes of the read it was patched
+    /// from.
+    pub regimes: leaves::Regimes,
 }
 
 impl TowerRead {
@@ -1057,6 +1080,7 @@ impl TowerRead {
             + cut.runs.capacity() * size_of::<(ChunkKey, std::ops::Range<u32>)>()
             + (cut.per_level.capacity() + cut.bounds.capacity()) * size_of::<f64>()
             + cut.stopped.as_ref().map_or(0, String::capacity)
+            + self.regimes.series.capacity() * size_of::<(u8, usize)>()
     }
 }
 
@@ -1124,12 +1148,11 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         most: local::MAX_LOCAL_DEGREE,
         forced: None,
     };
-    let mut source =
-        WorldSource { cubes, far: local::Local::gather(nodes, rule, &along), orders: Vec::new() };
+    let far = local::Local::gather(nodes, rule, &along);
     // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
     // (each reading is of positive bounds through positive weights, so the two add).
     let mut ledger = [0.0; 2];
-    for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
+    for nodes in [&far.near.nodes, &far.far.nodes] {
         if !nodes.is_empty() {
             let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
             ledger[0] += b.lower.abs();
@@ -1138,27 +1161,27 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     }
     // The leaves' series orders from what the walk and the local expansion leave of the
     // tolerance (TASK-S25-07); their bound goes in both interferometers' ledgers.
-    let left = tolerance - ledger[0] - ledger[1] - source.far.found.audit;
-    let (orders, series) = budgeted_orders(&source.cubes, aim, SERIES_SHARE * left.max(0.0));
+    let left = tolerance - ledger[0] - ledger[1] - far.found.audit;
+    let (orders, series) = budgeted_orders(&cubes, aim, SERIES_SHARE * left.max(0.0));
     // The near leaves split once for the flight as far as the budget allows (TASK-S25-06); the
     // split's bound in both ledgers too.
-    let near = split_near(&source.cubes, &orders, aim, SPLIT_SHARE * left.max(0.0), MAX_BUDGET_SPLIT);
+    let near = split_near(&cubes, &orders, aim, SPLIT_SHARE * left.max(0.0), MAX_BUDGET_SPLIT);
     let split = near.bound;
-    source.cubes = near.cubes;
-    source.orders = near.orders;
+    // The leaves held by regime for the flight's passes (TASK-S25-09).
+    let source = WorldSource::new(&near.cubes, &near.orders, far);
     ledger[0] += series + split;
     ledger[1] += series + split;
     // Each flight node evaluates every cube, and the far field (an accepted node read directly
     // counted as four cubes, the series by its terms), at two points for each of two
     // interferometers.
-    let per_node = 4 * (source.cubes.len() as u64 + source.far.work());
+    let per_node = 4 * (source.leaves.len() as u64 + source.far.work());
     let first = reader.instrument().node_count(&[]);
     if per_node > 0 && first * per_node > share {
         return Err(format!(
             "{} cubes and {} nodes by their moments × {first} flight nodes is more than the {share} evaluations \
              one read of the world may make; use a smaller world.read.radius, a coarser pitch or a larger \
              world.read.tolerance",
-            source.cubes.len(),
+            source.leaves.len(),
             source.far.near.nodes.len() + source.far.far.nodes.len()
         ));
     }
@@ -1180,6 +1203,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         series,
         split,
         patched: 0,
+        regimes: source.leaves.regimes(),
     })
 }
 
@@ -1291,15 +1315,14 @@ pub fn patch_tower(
             cubes.extend_from_slice(leaves);
         }
     }
-    let source =
-        WorldSource { cubes, far: local::Local::gather(nodes, aim.rule, &along), orders: Vec::new() };
-    let per_node = 4 * (source.cubes.len() as u64 + source.far.work());
+    let source = WorldSource::new(&cubes, &[], local::Local::gather(nodes, aim.rule, &along));
+    let per_node = 4 * (source.leaves.len() as u64 + source.far.work());
     let first = reader.instrument().node_count(&[]);
     if per_node > 0 && first * per_node > share {
         return Err(format!(
             "an edit's {} changed cubes × {first} flight nodes is more than the {share} evaluations one read \
              of the world may make",
-            source.cubes.len()
+            source.leaves.len()
         ));
     }
     let max_nodes = share.checked_div(per_node).unwrap_or(u64::MAX);
@@ -1566,6 +1589,7 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 pub mod base;
 pub mod clipmap;
 pub mod inner;
+pub mod leaves;
 pub mod local;
 pub mod lod_view;
 pub mod octree;

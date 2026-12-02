@@ -148,7 +148,9 @@
 # and its control of three planted faults); gpu 72 + 2 = 74.
 # Merged with main (TASK-S25-06/29): quick 962 + 2 = 964; gpu 74.
 # Merged with main (TASK-S25-16's 4 above): quick 964 + 4 = 968.
-quick 968
+# TASK-S25-09 (the leaves by regime): 2 new quick tests (cav-core: the constant rows are the
+# invariant table's, bit for bit; cav-sim: the leaves by regime are the leaves one by one); 968 + 2 = 970.
+quick 970
 # TASK-S25-30 (main's gpu tier red: the twelve fast flights over the terrain at a page's rate past
 # their 5-minute watchdog under load, G1 held): each of the four fast-flight tests split into its
 # circles and its dives, the same flights; gpu 74 + 4 = 78.
