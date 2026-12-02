@@ -140,6 +140,9 @@ moved: `world.departures_on_a_plane`, from 1.078e-13 to 1.064e-13 within its 1e-
 a world whose materials carry no field, so it takes none of this task's code. The change came with
 main (S25's budgeted series order) since the report was last written.
 
+Regenerated again after merging TASK-S6-09 from main: 164 of 164 pass, held to the same 149.
+Against main's report the only change is the two density cases, added; no other value moved.
+
 ## 5. Where this differs from the brief
 
 - **The graded leaf's read** (§2): the best linear density read exactly instead of a cube and its
