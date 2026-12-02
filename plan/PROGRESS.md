@@ -42,6 +42,28 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
+## S12's brief (2 Dec 2026) — written ahead, waiting for S6, S29 and S11
+
+`docs/slices/S12.md` (TASK-S12-04), a cloud planning session with no GPU and no access to arXiv.
+The slice: the Beecroft stairwell as a scene made from one table of numbers (`cav-sim::site`, each
+marked Published, StandIn or Derived), five populations on S6's machinery, seismic Newtonian noise
+as a kinematic Rayleigh field on a new ambient channel (placeholder spectrum, labelled), the
+published ordering (stairs > lift > foyer > cars > animals) and the daytime masked fraction within
+×2 of ~16 %. Tasks: TASK-S12-01 to -03 (kept, sharpened) and -04 to -12 (new: two research notes,
+the lift and leg motions, the structure, the Eq. (13) and Fig. 3 cases, the voxel-ground check, the
+week and array scenes, the record).
+- **Not first-hand.** The paper (arXiv:2308.10731) could not be fetched. Every number credited to
+  it comes from `reference/milestones/M17-site-and-baseline.md` and
+  `docs/research/gradiometer-environment.md`. TASK-S12-05 reads it first, **before anything is
+  measured**; O3's ranges and O5's 16 % wait on that. If the paper differs, the criteria are not
+  moved by the builder; the question comes here.
+- **Needs the owner:** the paper's PDF, or arXiv made reachable to the cloud session that runs
+  TASK-S12-05 (the environment's network allow-list). Nothing else waits.
+- **Calls worth a second look:** the brief's §9 (the mask's centred window, the masked fraction as
+  the exit rather than the paper's sensitivity, the counterweight default, `by_weekday` in S6's
+  population, the placeholder spectrum).
+- `plan/tasks.yaml` has one duplicate id from before this change, `TASK-S3-20`; not touched.
+
 ## S6, TASK-S6-16 the linear-density polyhedron (1 Dec 2026) — built, not reviewed
 
 **Done** (branch `task/TASK-S6-16`, not yet a PR; notes and results
@@ -1351,6 +1373,29 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   tag>`; for S1 that is `s0-shell`.
 
 ## For George
+
+**Added 2 Dec 2026 (`docs/slices/S12.md`): the Beecroft site.** The scene is built from a table of
+numbers (`cav-sim::site`); these are the ones that are not in the TDR or Carlton & McCabe, with the
+default used until you answer (all in metres, the tower's base at the origin on B2, z up):
+- Floors: B2 at 0, B1 at +6, the ground-floor foyer at +12 (default). The true floor heights?
+- The stairs: where the flights and landings are, and the nearest horizontal distance to the tower
+  axis (default 2 m; the signal falls as the inverse cube, so this sets the stairs' size).
+- The lift: the shaft's distance and bearing from the axis (default 10 m), the stops (B2 and G),
+  the car's and the counterweight's masses (default: a counterweight equal to the car).
+- The road: its bearing and distance (default along x, 20 m).
+- The foyer: how far from the axis (default 5 m horizontally).
+- The shot cycle in the paper's model (default 2 s; the engine's flight is 2T = 1.46 s) and whether
+  the real shots are one a cycle or gated.
+- Hourly shape of the rates: the paper gives peaks, midday and night rates; the default is a
+  morning, lunch and evening peak with the midday figures between. And weekends: the default is a
+  quarter of a weekday's stairs and foyer traffic. Is there a real occupancy record?
+- The animals: how long a path lasts and how fast they go (defaults 10 s, 0.3 m/s), and whether they
+  are active by day.
+- The seismic ground: is there any seismometer record from the Beecroft stairwell, and the ground's
+  density, Poisson ratio and Rayleigh speed (defaults 2670 kg/m³, 0.25, 1500 m/s)? Until one exists
+  the spectrum is a **placeholder** (10⁻⁷ m/√Hz at 0.2 Hz) and is labelled so everywhere.
+- Is Carlton & McCabe's 250 µrad per shot the number you would use for AION-10's noise at a 2 s
+  cycle? (Default: yes. The proof of concept used 1 mrad; the goal is 5×10⁻⁵ rad per shot.)
 
 **Added 1 Dec 2026 (`docs/slices/S29.md`): the towers' clocks.**
 - Do the real towers fire from one shared trigger, or does each run on its own clock? The default

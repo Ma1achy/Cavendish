@@ -441,13 +441,40 @@
   title: "Each tower its own noise (the owner, 28 Nov 2026): a per-tower noise model as data - white phase noise per shot, coloured noise from a PSD, correlated noise shared between towers, drifts - seeded and keyed by shot index so any shot's noise is reproducible without generating the ones before it, over any length of run; oracles: the measured PSD of a long run matches the model, two runs with one seed are bit-identical, changing one tower's noise leaves the others' bits unchanged"
 - id: TASK-S12-01
   milestone: S12
-  title: Beecroft stairwell scene and populations
+  title: "Beecroft stairwell scene and populations (docs/slices/S12.md 2): cav-sim::site with the SITE table (every number Published, StandIn or Derived, source named), the five populations (stairs, foyer, lift, cars, animals) at the published rates, the library scenes beecroft-stairwell and the two dev scenes, thumbnails; built on S6's populations, motions and ledger"
 - id: TASK-S12-02
   milestone: S12
-  title: Seismic Newtonian noise (placeholder spectrum)
+  title: "Seismic Newtonian noise (placeholder spectrum): cav_core::seismic as a Source (a sum of Rayleigh plane waves, Harms 2019 Eqs. 96-100 with the traction-free sign), the ambient channel (SourceId::Ambient, ambient.npy, signal = targets + ambient), the spectrum as data with its provenance label (Placeholder, Peterson, Measured) carried to the bundle, manifest and panel; oracles: one wave against the 40-digit fixture, superposition, the gradiometer null at k = 0, the spectrum is the input, S14's size estimate"
 - id: TASK-S12-03
   milestone: S12
-  title: Published ordering and masked fraction reproduced
+  title: "Published ordering and masked fraction reproduced: cav-sim::transient (the rolling-sigma rule, 101 shots, mean + 5 sigma of a shot-noise run; once, shared with TASK-S11-05), the ordering stairs > lift > foyer > cars > animals with its ranges, the daytime masked fraction within x2 of the published ~16 per cent, the inverse-cube check, the sensitivity proxy (recorded)"
+- id: TASK-S12-04
+  milestone: S12
+  title: "S12's brief (the site): docs/slices/S12.md, the tasks split, the stand-ins for George in plan/PROGRESS.md"
+- id: TASK-S12-05
+  milestone: S12
+  title: "Research note docs/research/s12-the-published-site.md: Carlton & McCabe 2023 (arXiv:2308.10731) read first-hand (needs the PDF or network): site geometry, every population's mass, speed, path, rate by hour, the cycle, shot noise, Fig. 3's extremes with pages, the masking rule's eqs. 14-15 and the masked fractions; where it differs from the S12 brief's second-hand numbers it says so, and the owner is asked in plan/PROGRESS.md before anything is measured"
+- id: TASK-S12-06
+  milestone: S12
+  title: "Research note docs/research/s12-the-ground.md: the placeholder microseism spectrum (Peterson's models, the 0.1-0.3 Hz band, a quiet and a storm level), the ground parameters, depth attenuation at the Beecroft stairwell, which Oxford seismic data exist, how the placeholder is labelled, and what to ask for"
+- id: TASK-S12-07
+  milestone: S12
+  title: "Paths that buildings need: Route::Legs (a speed per leg, rounded corners, S6 Sequence of Paths), Motion::Lift (closed-form trapezoid, breaks listed), the counterweight, Poisson by_weekday and the scene calendar; oracles: speeds and joints, the profile by hand, mirrored counterweight, a week's counts"
+- id: TASK-S12-08
+  milestone: S12
+  title: "The structure as world pieces (cloud): floor slabs, shaft walls and stair flights as Box pieces in concrete, a constant offset per tower that leaves the moving sources' reads unchanged within the ledger"
+- id: TASK-S12-09
+  milestone: S12
+  title: "Carlton Eq. (13) and Fig. 3 as cases: validation_carlton_eq13_far_field (1e-3 at D = 200 m, the sign change at sqrt 2 h) and oracle.carlton_fig3_replay with its fixture from TASK-S12-05's note (within 10 per cent where the paper states the geometry), each with its control"
+- id: TASK-S12-10
+  milestone: S12
+  title: "The ground moved voxel by voxel (cloud): a voxel half-space displaced by the traction-free Rayleigh field and summed in the test against the closed form (0.2 per cent at kh = 0.5, 1, 3; the surface jump to 12 figures), and the shaft cavity's (ka)^2 bound in the ledger line seismic_model"
+- id: TASK-S12-11
+  milestone: S12
+  title: "The week and the array: beecroft-week (weekdays and weekend, read in windows, memory bounded), beecroft-array (five towers, correlated people, independent shot noise, one ground)"
+- id: TASK-S12-12
+  milestone: S12
+  title: "S12's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (a body or a motion, a source, new a-site.md), PROGRESS"
 - id: TASK-S13-01
   milestone: S13
   title: 'Temperature on the voxels: material thermal properties, sources and sinks as data (held temperature, power, heated once, sunlight; time laws; switched by events), the energy ledger with source and sink lines'
