@@ -174,7 +174,67 @@ pub trait Field: Sync {
         let _ = (lo, hi);
         None
     }
+    /// Bounds on the field and its first and second derivatives over the box `lo..hi` ([`Jet`]):
+    /// what a graded leaf's residual is bounded by ([`Graded::residual`]). `None` (the default)
+    /// where the field gives none (a step across the box has no second derivative); the residual is
+    /// then bounded by the leaf's mass alone, which does not shrink with the curvature.
+    fn jet(&self, lo: Vec3, hi: Vec3) -> Option<Jet> {
+        let _ = (lo, hi);
+        None
+    }
 }
+
+/// Bounds over a box on a field and its derivatives, in the field's own units and metres: the
+/// largest `|f|` (kg/m³), each `|∂f/∂x_a|` (kg/m⁴) and each `|∂²f/∂x_a∂x_b|` (kg/m⁵).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Jet {
+    /// `max |f|`, kg/m³.
+    pub value: f64,
+    /// `max |∂_a f|` for each axis `a`, kg/m⁴.
+    pub gradient: [f64; 3],
+    /// `max |∂_a ∂_b f|` for each pair of axes, kg/m⁵ (symmetric).
+    pub hessian: [[f64; 3]; 3],
+}
+
+impl Jet {
+    /// A jet with the same bound on every derivative of each order.
+    fn uniform(value: f64, gradient: f64, hessian: f64) -> Self {
+        Self { value, gradient: [gradient; 3], hessian: [[hessian; 3]; 3] }
+    }
+
+    /// The jet of a sum.
+    fn plus(self, o: Self) -> Self {
+        Self {
+            value: self.value + o.value,
+            gradient: std::array::from_fn(|a| self.gradient[a] + o.gradient[a]),
+            hessian: std::array::from_fn(|a| std::array::from_fn(|b| self.hessian[a][b] + o.hessian[a][b])),
+        }
+    }
+
+    /// The jet of a product (Leibniz's rule, entry by entry).
+    fn times(self, o: Self) -> Self {
+        Self {
+            value: self.value * o.value,
+            gradient: std::array::from_fn(|a| self.gradient[a] * o.value + self.value * o.gradient[a]),
+            hessian: std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    self.hessian[a][b] * o.value
+                        + self.gradient[a] * o.gradient[b]
+                        + self.gradient[b] * o.gradient[a]
+                        + self.value * o.hessian[a][b]
+                })
+            }),
+        }
+    }
+}
+
+/// Bounds on improved noise `n(x/λ)` in lattice units: `|n|`, each `|∂n|` and each `|∂²n|`, the
+/// worst gradient assignment's supremum over a cell on a 61-point grid, rounded up by 5 %
+/// (`docs/slices/S6/TASK-S6-07-fix-report.md`, I-1: 4.886, 22.06). Value noise: 3.75 and 14.06
+/// from the weights' derivatives alone (`|v| ≤ 1`).
+const PERLIN_JET: (f64, f64, f64) = (PERLIN_RANGE, 5.13, 23.2);
+/// See [`PERLIN_JET`].
+const VALUE_JET: (f64, f64, f64) = (1.0, 3.94, 14.8);
 
 impl DensityField {
     /// How many terms it has, counting the sums and products.
@@ -645,6 +705,97 @@ impl Field for DensityField {
         }
     }
 
+    fn jet(&self, lo: Vec3, hi: Vec3) -> Option<Jet> {
+        let (l, h) = (lo.to_array(), hi.to_array());
+        match self {
+            Self::Polynomial(terms) => {
+                let amax: [f64; 3] = std::array::from_fn(|a| l[a].abs().max(h[a].abs()));
+                let entry = |d: &[usize]| -> f64 {
+                    terms
+                        .iter()
+                        .map(|(e, c)| {
+                            let mut e = *e;
+                            let mut f = c.abs();
+                            for &i in d {
+                                if e[i] == 0 {
+                                    return 0.0;
+                                }
+                                f *= f64::from(e[i]);
+                                e[i] -= 1;
+                            }
+                            (0..3).fold(f, |f, a| f * power(amax[a], e[a]))
+                        })
+                        .sum()
+                };
+                Some(Jet {
+                    value: entry(&[]),
+                    gradient: std::array::from_fn(|a| entry(&[a])),
+                    hessian: std::array::from_fn(|a| std::array::from_fn(|b| entry(&[a, b]))),
+                })
+            }
+            Self::Noise { kind, wavelength, amplitude, .. } => {
+                let (v, g, q) = match kind {
+                    NoiseKind::Perlin => PERLIN_JET,
+                    NoiseKind::Value => VALUE_JET,
+                };
+                let a = amplitude.abs();
+                Some(Jet::uniform(a * v, a * g / wavelength, a * q / (wavelength * wavelength)))
+            }
+            Self::Hash { cell, amplitude, .. } => {
+                // Constant inside one lattice cell; across a boundary it jumps.
+                (0..3).all(|a| lattice(l[a] / cell) == lattice(h[a] / cell)).then_some(Jet::uniform(
+                    amplitude.abs(),
+                    0.0,
+                    0.0,
+                ))
+            }
+            Self::Piecewise { axis, breaks, values } => {
+                let a = usize::from(*axis);
+                let (first, last) =
+                    (breaks.partition_point(|b| *b <= l[a]), breaks.partition_point(|b| *b <= h[a]));
+                (first == last).then(|| Jet::uniform(values[first].abs(), 0.0, 0.0))
+            }
+            Self::Sampled { origin, pitch, dims, values } => {
+                // Inside one texel (its eight samples), where the blend is trilinear.
+                let (o, inv) = (origin.to_array(), 1.0 / pitch);
+                let mut at = [0usize; 3];
+                for a in 0..3 {
+                    let top = f64::from(dims[a] - 1);
+                    let (q0, q1) = ((l[a] - o[a]) * inv, (h[a] - o[a]) * inv);
+                    let first = q0.floor().min(top - 1.0);
+                    if !(q0 >= 0.0 && q1 <= top && q1 <= first + 1.0) {
+                        return None;
+                    }
+                    at[a] = first as usize;
+                }
+                let (nx, ny) = (dims[0] as usize, dims[1] as usize);
+                let (mut least, mut greatest) = (f64::INFINITY, f64::NEG_INFINITY);
+                for c in 0..8usize {
+                    let v = values
+                        [(at[0] + (c & 1)) + nx * ((at[1] + (c >> 1 & 1)) + ny * (at[2] + (c >> 2 & 1)))];
+                    least = least.min(v);
+                    greatest = greatest.max(v);
+                }
+                let spread = greatest - least;
+                Some(Jet::uniform(least.abs().max(greatest.abs()), spread * inv, 2.0 * spread * inv * inv))
+            }
+            Self::Sum(terms) => {
+                let mut sum = Jet::uniform(0.0, 0.0, 0.0);
+                for t in terms {
+                    sum = sum.plus(t.jet(lo, hi)?);
+                }
+                Some(sum)
+            }
+            Self::Product(terms) => {
+                let mut product = Jet { value: 1.0, ..Jet::uniform(1.0, 0.0, 0.0) };
+                for t in terms {
+                    product = product.times(t.jet(lo, hi)?);
+                }
+                Some(product)
+            }
+        }
+    }
+
     fn range(&self, lo: Vec3, hi: Vec3) -> Option<(f64, f64)> {
         let (l, h) = (lo.to_array(), hi.to_array());
         match self {
@@ -731,10 +882,6 @@ impl Field for DensityField {
                     first[a] = q0.max(0.0).floor() as usize;
                     end[a] = (q1.min(top).ceil() as usize).min(dims[a] as usize - 1);
                 }
-                let count: u64 = (0..3).map(|a| (end[a] - first[a] + 1) as u64).product();
-                if count > MAX_RANGE_LATTICE {
-                    return None;
-                }
                 let (nx, ny) = (dims[0] as usize, dims[1] as usize);
                 let (mut least, mut greatest) =
                     if outside { (0.0, 0.0) } else { (f64::INFINITY, f64::NEG_INFINITY) };
@@ -775,8 +922,9 @@ impl Field for DensityField {
 /// the noise reaches for its own gradients.
 pub const PERLIN_RANGE: f64 = 1.05;
 
-/// The most lattice points [`Field::range`] looks at for a box before it gives the field's whole
-/// range (noise, hash) or none (a texture).
+/// The most lattice points [`Field::range`] looks at for a box of noise or hash before it gives the
+/// field's whole range. (A texture's samples under the box are all looked at: the cost over all
+/// the leaves is the texture's size, as each sample is under about one leaf.)
 const MAX_RANGE_LATTICE: u64 = 4096;
 
 /// `[lo, hi]^p`, an interval.
@@ -1324,8 +1472,33 @@ impl DensityLedger {
 pub struct Graded {
     /// One for each leaf of the tree, in its order.
     pub moments: Vec<Moments>,
+    /// For each leaf, a bound on the absolute mass of its residual, `∫|ρ − ρ_lin| dV` (kg), `ρ_lin`
+    /// the leaf's best linear density (the one with its mass and first moment): the least that
+    /// [`Field::jet`] gives (infinity where it gives none, and for a field of no curvature the
+    /// residual is 0 and this is tiny). See [`residual_mass`].
+    pub residual: Vec<f64>,
     /// How well they were found.
     pub ledger: DensityLedger,
+}
+
+/// A bound on `∫|ρ − ρ_lin| dV` (kg) over the leaf of block `block`, `ρ = base + field` and `ρ_lin`
+/// its best linear density (the L² projection of `ρ` on `1, x, y, z` over the leaf's matter), from
+/// the field's second derivatives ([`Field::jet`]); infinity where the field has none.
+///
+/// With `T` the Taylor polynomial of `ρ` of degree 1 at the block's centre and `H_ab` the bounds on
+/// the second derivatives, `|ρ − T| ≤ ½ Σ_ab H_ab h_a h_b =: E` over the block (`h_a` the half
+/// sides). `T` is affine, so `ρ_lin = Pρ` gives `ρ − ρ_lin = (I − P)(ρ − T)`, and a projection does
+/// not lengthen: `‖ρ − ρ_lin‖₂ ≤ ‖ρ − T‖₂ ≤ E √W` over the matter of volume `W`, so, by Cauchy–Schwarz,
+/// `∫|ρ − ρ_lin| ≤ √W ‖ρ − ρ_lin‖₂ ≤ W E`. The same for a cut cell (its piece is the matter, of
+/// volume `piece.volume`) and for a sampled leaf, whose fill scales `ρ` and `ρ_lin` alike.
+#[must_use]
+pub fn residual_mass(field: &dyn Field, block: &Aabb, volume: Option<f64>) -> f64 {
+    let Some(jet) = field.jet(block.lo, block.hi) else { return f64::INFINITY };
+    let half = (block.size() * 0.5).to_array();
+    let e =
+        0.5 * (0..3).map(|a| (0..3).map(|b| jet.hessian[a][b] * half[a] * half[b]).sum::<f64>()).sum::<f64>();
+    let size = block.size();
+    volume.unwrap_or(size.x * size.y * size.z) * e
 }
 
 /// The moments of `ρ = base + field` over the box `b` (the body's frame): its mass, centre of mass
@@ -1442,6 +1615,7 @@ pub fn grade(
     let mut it = Integrator { base, field, work: 0, least: f64::INFINITY };
     let full = f64::from(tree.grid.samples_per_cell());
     let mut moments = Vec::with_capacity(tree.leaves.len());
+    let mut residual = Vec::with_capacity(tree.leaves.len());
     let mut ledger =
         DensityLedger { worst: 0.0, at: None, capped: 0, estimated: 0, cells: tree.leaves.len() };
     for leaf in &tree.leaves {
@@ -1476,6 +1650,7 @@ pub fn grade(
         }
         ledger.capped += usize::from(integral.capped);
         moments.push(m);
+        residual.push(residual_mass(field, &block, cut.map(|i| tree.cuts[i].piece.volume)));
     }
-    Ok(Graded { moments, ledger })
+    Ok(Graded { moments, residual, ledger })
 }

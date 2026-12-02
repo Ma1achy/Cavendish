@@ -262,6 +262,10 @@ pub struct VoxTree {
     /// density *is* its best linear one) and for a body without graded leaves. Set by
     /// [`Self::with_graded`] (true, the safe side) and [`Self::with_graded_linear`] (false).
     pub graded_curved: bool,
+    /// For each graded leaf, a bound on the absolute mass of its residual, kg
+    /// ([`crate::density::Graded::residual`]); empty where it is not known (the read then takes
+    /// the leaf's mass alone: [`super::graded::GradedCube::of`]).
+    pub graded_residual: Vec<f64>,
     /// How well the graded moments were integrated ([`crate::density::grade`]'s ledger), kept from
     /// the one grading so that a bundle's manifest need not grade again ([`Self::with_density_ledger`]);
     /// `None` for a tree that was not graded, or graded by a caller that did not keep it.
@@ -342,6 +346,7 @@ impl VoxTree {
             density: 0.0,
             graded: Vec::new(),
             graded_curved: false,
+            graded_residual: Vec::new(),
             density_ledger: None,
         };
         tree.moments = tree.bottom_up();
@@ -372,6 +377,22 @@ impl VoxTree {
         Ok(self)
     }
 
+    /// The same tree with each graded leaf's residual bound kept on it.
+    ///
+    /// # Errors
+    /// When there is not one for each leaf.
+    pub fn with_graded_residual(mut self, residual: Vec<f64>) -> Result<Self, VoxelError> {
+        if residual.len() != self.leaves.len() {
+            return Err(VoxelError(format!(
+                "{} residual bounds for a tree of {} leaves",
+                residual.len(),
+                self.leaves.len()
+            )));
+        }
+        self.graded_residual = residual;
+        Ok(self)
+    }
+
     /// The same tree with the ledger of the grading that made [`Self::graded`] kept on it.
     #[must_use]
     pub fn with_density_ledger(mut self, ledger: crate::density::DensityLedger) -> Self {
@@ -396,6 +417,10 @@ impl VoxTree {
     /// leaf's residual is read as a quadrupole and an octupole only, and a leaf of many cells
     /// loses what its curvature does within them).
     /// A tree already of the finest leaves is returned as it is. Not for a graded tree.
+    ///
+    /// # Panics
+    /// When the tree is graded ([`Self::graded`] not empty): grade the unmerged tree, not the other
+    /// way about (a graded leaf's moments are of its whole block).
     ///
     /// # Errors
     /// When the finest cells would be more than [`MAX_LEAVES`] or their tree more than `budget`

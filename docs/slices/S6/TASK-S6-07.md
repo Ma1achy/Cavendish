@@ -106,7 +106,12 @@ over the leaf's monopole difference). The closed form: 3.1e-15, 6.6e-14, 1.9e-13
 set: 1.0e-9, 6.3e-12, 9.0e-14, 7.8e-15, 3.4e-15, 6.8e-17 at the same. The criterion first written
 (closed ≤ 1e-13 within, points ≤ 1e-15 beyond) is met by no hand-over; it is held instead to
 `DIFFERENCE_EPSILON` (1e-12, the uniform kernel's own allowance for its closed form) within and
-1e-14 beyond, at 5 sides.
+beyond, at 5 sides. (First written as 1e-14 beyond, from the one direction above, 7.8e-15 and so
+1.3× inside it: no margin. The second review (M-c) and the first one's fix (M2) measured six
+directions and two gaps: the 5³ set at 5 sides is **7.0e-13**, 1.3e-13 at 6 sides, 1.3e-15 at 10;
+the closed form 6.2e-13 at 4.9 sides and 9.3e-13 at 5. The two curves cross at about 7e-13, so no
+hand-over does better than that, and the gate beyond is the same 1e-12 as within, `POINTS_LIMIT`
+in `graded.rs`: 1.4× over the worst measured, not 1.3× over a number measured once.)
 
 **An improvement on the way.** The Gauss–Legendre rules are now symmetric to the bit and their
 weights sum to 2. A constant density's mass came out about 3 ulps off a cell (D1 6e-16 at degree 0,

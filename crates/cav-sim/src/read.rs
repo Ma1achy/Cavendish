@@ -1037,15 +1037,32 @@ fn contribution_with(
                     ));
                 }
                 if let Some((k, estimate)) = unsettled {
+                    let curved = spec.bodies[n].shape.as_ref().is_some_and(|shape| {
+                        shape.materials(&spec.materials, "material").is_ok_and(|palette| {
+                            palette
+                                .first()
+                                .and_then(|m| m.field.as_ref())
+                                .is_some_and(|f| f.core().linear().is_none())
+                        })
+                    });
                     let point = if spec.bodies[n].radius == 0.0 && spec.bodies[n].shape.is_none() {
                         " (a point mass on the atoms' path has no finite phase)"
+                    } else if curved {
+                        // Two things, both of the density's curvature: the read has a small step
+                        // where a graded leaf's residual enters it (two half-diagonals from an arm
+                        // point), which the flight's rules cannot settle to the tolerance; and the
+                        // estimate has the bound on what the read leaves out of it added.
+                        " (its density field has curvature: each graded leaf's residual enters the read \
+                         within two half-diagonals of an arm point, a step the flight does not settle, and \
+                         the estimate includes the bound on what the read leaves out of it; a finer pitch \
+                         or a tower farther from the body lowers both)"
                     } else {
                         ""
                     };
                     out.warnings.push(Warning::about(
                         at,
                         format!(
-                            "`{label}` at {}: shot {} did not settle; its quadrature estimate is \
+                            "`{label}` at {}: shot {} did not settle; its estimate is \
                              {estimate:.1e} rad{point}",
                             tower.label,
                             k + 1

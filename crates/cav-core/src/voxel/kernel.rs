@@ -943,12 +943,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             .leaves
             .iter()
             .zip(&tree.graded)
-            .map(|(leaf, m)| {
+            .enumerate()
+            .map(|(n, (leaf, m))| {
                 super::graded::GradedCube::of(
                     m,
                     tree.block_centre(leaf.key, leaf.level),
                     tree.side(leaf.level),
                     tree.graded_curved,
+                    tree.graded_residual.get(n).copied().unwrap_or(f64::INFINITY),
                 )
             })
             .collect::<Vec<_>>();
@@ -1093,7 +1095,15 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
                     let leaf = super::Leaf { key: cut.key, level: 0, count: 1, material: 0 };
                     let linear =
                         (a.abs() + (b.x.abs() + b.y.abs() + b.z.abs()) * 0.5 * side) * cut.piece.volume;
-                    tree.leaf_mass(&leaf) + linear
+                    // Never more than the grading's own bound, where it has one.
+                    let own = tree
+                        .leaves
+                        .binary_search_by_key(&cut.key, |l| l.key)
+                        .ok()
+                        .and_then(|n| tree.graded_residual.get(n))
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
+                    (tree.leaf_mass(&leaf) + linear).min(own)
                 })
                 .collect();
         }
@@ -1126,7 +1136,11 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         let (mass, side) = (tree.leaf_mass(leaf), tree.side(leaf.level));
         let graded = tree
             .graded_of(leaf)
-            .map(|m| super::graded::GradedCube::of(m, centre, side, tree.graded_curved))
+            .map(|m| {
+                let at = tree.leaves.binary_search_by_key(&leaf.key, |l| l.key).ok();
+                let residual = at.and_then(|n| tree.graded_residual.get(n)).copied().unwrap_or(f64::INFINITY);
+                super::graded::GradedCube::of(m, centre, side, tree.graded_curved, residual)
+            })
             .into_iter()
             .collect::<Vec<_>>();
         let cubes = if graded.is_empty() { vec![(centre, mass, side)] } else { Vec::new() };

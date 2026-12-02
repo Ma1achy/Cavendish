@@ -260,26 +260,37 @@ fn a_field_with_curvature_is_graded_on_the_finest_cells() {
     assert!(shape.tree_within(1.0, &linear.materials, 20_000).is_ok());
 }
 
-#[test]
-fn a_curved_field_reports_what_it_leaves_out() {
-    // A read of the cube at the reviewer's near tower (0.45, 0, 1.2): the estimate is at least the
-    // read's distance from a read at twice the resolution (which is its error to that order), and
-    // is not zero; a linear field's estimate stays at the quadrature's. Control: the estimate with
-    // the ledger left out would be the quadrature's, below the read's error.
+/// The estimate of a read of the reviewer's curved cube at their near tower (0.45, 0, 1.2), against
+/// its read's distance from the same body at twice the resolution (its error to that order): the
+/// estimate must cover it and be above 1e-9 (the curvature's bound is in it); a linear field's stays
+/// under 1e-9, the quadrature's own (the control: where nothing is left out, nothing is added).
+fn curved_estimate_covers(pitch: f64) {
     let at = [0.45, 0.0, 1.2];
     let get = |s: &SceneSpec| {
         let shots = shots(s).unwrap();
         let c = contribution(s, SourceId::Body(0), &shots, &|| false).unwrap();
         ([c.lower[0], c.upper[0]], c.estimate)
     };
-    let (coarse, estimate) = get(&cube_scene(quadratic(), 1.0 / 16.0, at));
-    let (fine, _) = get(&cube_scene(quadratic(), 1.0 / 32.0, at));
+    let (coarse, estimate) = get(&cube_scene(quadratic(), pitch, at));
+    let (fine, _) = get(&cube_scene(quadratic(), 0.5 * pitch, at));
     let error = (coarse[0] - fine[0]).abs().max((coarse[1] - fine[1]).abs());
-    eprintln!("curved cube at {at:?}: read error {error:.2e}, estimate {estimate:.2e}");
+    eprintln!("curved cube at {at:?}, pitch {pitch}: read error {error:.2e}, estimate {estimate:.2e}");
     assert!(estimate >= error, "{estimate:e} < {error:e}");
     assert!(estimate > 1e-9, "the curvature's bound is in the estimate: {estimate:e}");
-    let (_, linear) = get(&cube_scene(DensityFieldSpec::linear([300.0, 0.0, 400.0]), 1.0 / 16.0, at));
+    let (_, linear) = get(&cube_scene(DensityFieldSpec::linear([300.0, 0.0, 400.0]), pitch, at));
     assert!(linear <= 1e-9, "a linear field leaves nothing out: {linear:e}");
+}
+
+#[test]
+fn a_curved_field_reports_what_it_leaves_out() {
+    // Quick: pitch 1/8 against 1/16 (64 and 512 leaves).
+    curved_estimate_covers(1.0 / 8.0);
+}
+
+#[test]
+fn slow_a_curved_field_reports_what_it_leaves_out_at_the_reviewers_pitch() {
+    // Slow: pitch 1/16 against 1/32 (512 and 4,096 leaves), the review's.
+    curved_estimate_covers(1.0 / 16.0);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -516,4 +527,92 @@ fn the_probe_adds_a_graded_leaf_s_dipole_beyond_three_sides() {
     eprintln!("probe: graded {with:.2e}, mean-density {without:.2e}");
     assert!(with <= 3e-4, "{with:e}");
     assert!(without >= 2e-3, "{without:e}");
+}
+
+/// An icosahedron of edge 0.6 m, `quadratic()` over 2500 kg/m³, read `Pieces` at `pitch`: its tree,
+/// at (0.45, 0, 0.9) from the tower.
+fn pieces_tree(pitch: f64) -> (cav_core::voxel::VoxTree, Vec<cav_core::voxel::cut::PieceSolid>) {
+    let kind = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
+    let s = scene_with(
+        vec![material(Some(quadratic()))],
+        vec![body(kind, pitch, Representation::Pieces, [0.0; 3])],
+    );
+    let shape = s.bodies[0].shape.as_ref().unwrap();
+    let tree = shape.tree(1.0, &s.materials).unwrap();
+    let solids =
+        cav_core::voxel::cut::piece_solids(shape.kind.solid_drawn(pitch).unwrap().as_ref(), &tree).unwrap();
+    (tree, solids)
+}
+
+#[test]
+fn a_graded_pieces_body_s_cut_cells_are_in_the_ledger() {
+    // M-a (the second review): the cut-cell part of `GradedLedger` (a graded `Pieces` cell read near
+    // by its best linear density leaves its residual out, bounded by the piece's residual mass over
+    // the distance from its cell). A graded icosahedron (edge 0.6 m, the quadratic) read `Pieces`
+    // at 0.3 m and at 0.15 m, one shot at a coarse rule, the tower 0.45 m to the side and 0.9 m
+    // below its centre: (1) the two trees' difference is within the two bounds added; (2) control:
+    // with the cut cells' residual bounds set to 0 the coarse bound is below that difference (and
+    // 100× lower than the whole), so it is the cut-cell part that covers it.
+    use cav_core::Vec3;
+    use cav_core::forward::{Instrument, Quadrature, Reader};
+    use cav_core::voxel::kernel::TreeBody;
+    let coarse =
+        Instrument { quadrature: Quadrature::Gauss { order: 6, panel: 0.4 }, ..Instrument::aion10() };
+    let reader = Reader::new(coarse);
+    let tower = Vec3::new(-1.1, 0.0, -1.0);
+    let body = |pitch: f64, cut_residual: bool| {
+        let (mut tree, solids) = pieces_tree(pitch);
+        if !cut_residual {
+            for cut in tree.cuts.clone() {
+                let n = tree.leaves.binary_search_by_key(&cut.key, |l| l.key).unwrap();
+                tree.graded_residual[n] = 0.0;
+            }
+        }
+        (TreeBody::with_pieces(&tree, solids, |_| Vec3::ZERO), tree.cuts.len())
+    };
+    let read = |b: &TreeBody<_>| {
+        let r = reader.read(tower, b, 10.0);
+        [r.lower, r.upper, r.lower - r.upper]
+    };
+    let bound = |b: &TreeBody<_>| {
+        let r = reader.read(tower, &b.graded_ledger().unwrap(), 10.0);
+        r.lower.abs() + r.upper.abs()
+    };
+    let ((c, cuts), (f, _), (c0, _)) = (body(0.3, true), body(0.15, true), body(0.3, false));
+    assert!(cuts > 10, "{cuts} cut cells");
+    let error = (0..3).map(|k| (read(&c)[k] - read(&f)[k]).abs()).fold(0.0, f64::max);
+    let (bc, bf, bc0) = (bound(&c), bound(&f), bound(&c0));
+    eprintln!(
+        "cut cells: error {error:.2e}, bounds {bc:.2e} + {bf:.2e}; without the cut cells' term {bc0:.2e}"
+    );
+    assert!(error <= bc + bf, "(1)");
+    assert!(bc0 * 100.0 <= bc, "(2) the cut cells are most of the bound: {bc0:e} of {bc:e}");
+}
+
+#[test]
+fn slow_a_curved_field_near_a_tower_says_why_it_did_not_settle() {
+    // M-b (the second review): a curved field on a body 0.6 m from a tower (an icosahedron of edge
+    // 0.6 m at 0.2 m, read `Sampled`, at (0.6, 0, 1.2)) comes back not settled, with an estimate
+    // dominated by the bound. Why: each graded leaf's residual enters the read within two
+    // half-diagonals of an arm point, a step of order 1e-6 rad that the flight's rules cannot settle
+    // to 1e-10, and the estimate has the bound on what the read leaves out added to it. The warning
+    // now says so. Control: the same body with a linear field settles, and its warning (none) has
+    // not those words.
+    let kind = ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.6 };
+    let words = |field: DensityFieldSpec| {
+        let s = scene_with(
+            vec![material(Some(field))],
+            vec![body(kind.clone(), 0.2, Representation::Sampled, [0.6, 0.0, 1.2])],
+        );
+        let shots = shots(&s).unwrap();
+        let c = contribution(&s, SourceId::Body(0), &shots, &|| false).unwrap();
+        (c.settled, c.warnings.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join("; "))
+    };
+    let (settled, why) = words(quadratic());
+    assert!(
+        !settled && why.contains("did not settle") && why.contains("its density field has curvature"),
+        "{why}"
+    );
+    let (settled, why) = words(DensityFieldSpec::linear([0.0, 300.0, 500.0]));
+    assert!(settled && !why.contains("curvature"), "{why}");
 }

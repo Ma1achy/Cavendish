@@ -98,9 +98,11 @@ fn linear_third(g: Vec3, s: f64, v: f64) -> [f64; 10] {
 impl GradedCube {
     /// The leaf of side `side` centred at `centre` (metres, the body's frame) whose density has the
     /// moments `m`; `curved` whether the density has curvature across it (false: it is its best
-    /// linear density, and its residual is zero).
+    /// linear density, and its residual is zero); `residual` a bound on the residual's absolute
+    /// mass from the field's second derivatives ([`crate::density::residual_mass`]; infinity where
+    /// it is not known: the leaf's mass alone then bounds it).
     #[must_use]
-    pub fn of(m: &Moments, centre: Vec3, side: f64, curved: bool) -> Self {
+    pub fn of(m: &Moments, centre: Vec3, side: f64, curved: bool, residual: f64) -> Self {
         let v = side * side * side;
         let d = m.centre - centre;
         let f = d * m.mass; // the first moment about the centre
@@ -131,7 +133,9 @@ impl GradedCube {
             *t -= l;
         }
         let residual_mass = if curved {
-            2.0 * m.mass + (gradient.x.abs() + gradient.y.abs() + gradient.z.abs()) * 0.25 * side * v
+            let crude =
+                2.0 * m.mass + (gradient.x.abs() + gradient.y.abs() + gradient.z.abs()) * 0.25 * side * v;
+            crude.min(residual)
         } else {
             0.0
         };
@@ -497,7 +501,7 @@ mod tests {
         let field = DensityField::Polynomial(vec![([1, 0, 0], g.x), ([0, 1, 0], g.y), ([0, 0, 1], g.z)]);
         let half = Vec3::new(0.5 * s, 0.5 * s, 0.5 * s);
         let (m, _) = box_moments(rho0, &field, &Aabb::new(-half, half)).unwrap();
-        let leaf = GradedCube::of(&m, Vec3::ZERO, s, false);
+        let leaf = GradedCube::of(&m, Vec3::ZERO, s, false, f64::INFINITY);
         assert!((leaf.gradient - g).length() <= 1e-12 * g.length(), "{:?}", leaf.gradient);
         assert!(leaf.second.iter().chain(&leaf.third).all(|r| r.abs() <= 1e-13 * m.mass * s * s), "{leaf:?}");
         let mut worst = 0f64;

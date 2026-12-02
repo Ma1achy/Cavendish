@@ -52,8 +52,12 @@ build time, not read time, and the GPU never sees it.
 
 1. Add a variant to `cav_core::density::DensityField` with its numbers' units in its
    documentation, its checks in `DensityField::check` (every count capped, every spacing at least
-   1e-9 m), and its arms in `Field::at`, `Field::degree` and `Field::planes`. If it is not a
-   polynomial between planes, `degree` returns `None` and it is integrated adaptively: say so.
+   1e-9 m), and its arms in `Field::at`, `Field::degree`, `Field::planes`, `Field::range` (a sound
+   enclosure of its values over a box: the negative-density check) and `Field::jet` (bounds on its
+   value and first and second derivatives over a box: what shrinks a curved body's ledger with its
+   curvature; `None` where it has none, and the ledger then falls back to the leaf's mass, 1e3 to 1e6
+   times looser). If it is not a polynomial between planes, `degree` returns `None` and it is
+   integrated adaptively: say so.
 2. Add the matching variant to `cav_sim::materials::DensityFieldSpec`, with `x-unit`s, and to its
    `core()`.
 3. Add it to `every_kind_is_exact_on_its_pieces` (its exact rule against two more points an axis),
@@ -74,5 +78,7 @@ build time, not read time, and the GPU never sees it.
 - Be read without a cost to its curvature near a tower: a graded leaf's residual (all but its
   best linear density) is left out within two half-diagonals of an arm point, and its high orders
   beyond. Both are bounded (`GradedLedger`) and the bound is added to the read's estimate; it is
-  loose (it takes the residual's absolute mass as 2 × the leaf's mass at most), so an estimate of
-  1e-2 rad near a curved body is a bound, not an error (measured 1e-8). A linear field has none.
+  loose by 1e3 or so (it takes the residual's absolute mass from the field's second derivatives
+  and adds absolute values over the leaves, which cannot see their signs): measured 2e-5 rad against
+  1e-8 near a curved cube, and it scales with the curvature. A field with no `jet` falls back to the
+  leaf's mass alone, which does not. A linear field has none.
