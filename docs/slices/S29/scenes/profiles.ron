@@ -1,0 +1,143 @@
+(
+    version: 1,
+    name: "profiles",
+    description: "TASK-S6-06: an extruded L, a revolved vase and a swept pipe, 100 kg each.",
+    duration: 6.0,
+    array: (
+        instrument: (
+            tower_height: 10.1,
+            ifo_separation: 5.0,
+            half_sequence: 0.73,
+            launch_velocity: 3.86,
+            cycle: 2.0,
+            atom_mass: 1.4431558652473234e-25,
+            gravity: 9.81,
+            kicks: 1000,
+            launch_floor: true,
+            sign: LowerMinusUpper,
+        ),
+        towers: [
+            (
+                label: "tower 1",
+                position: (0.0, 0.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+        ],
+        schedule: (
+            jitter: None,
+            alternate: None,
+            gaps: None,
+            window: None,
+            loss: 0.0,
+            seed: 0,
+        ),
+    ),
+    room: None,
+    floor: None,
+    bodies: [
+        (
+            label: "profile 0",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Extrude(
+                    profile: (
+                        outline: Polygon(
+                            points: [
+                                (-0.3, -0.3),
+                                (0.3, -0.3),
+                                (0.3, 0.0),
+                                (0.0, 0.0),
+                                (0.0, 0.3),
+                                (-0.3, 0.3),
+                            ],
+                        ),
+                        holes: [],
+                    ),
+                    height: 0.6,
+                    axis: Z,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+            )),
+            motion: Static(
+                position: (4.0, 0.0, 0.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "profile 1",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Revolve(
+                    profile: (
+                        outline: Polygon(
+                            points: [
+                                (0.0, -0.5),
+                                (0.3, -0.5),
+                                (0.3, 0.0),
+                                (0.15, 0.3),
+                                (0.2, 0.5),
+                                (0.0, 0.5),
+                            ],
+                        ),
+                        holes: [],
+                    ),
+                    axis: Z,
+                    angle: 1.0,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+            )),
+            motion: Static(
+                position: (5.0, 0.0, 0.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "profile 2",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Sweep(
+                    profile: (
+                        outline: Circle(
+                            centre: (0.0, 0.0),
+                            radius: 0.12,
+                        ),
+                        holes: [],
+                    ),
+                    path: (
+                        points: [
+                            (-0.5, 0.0, 0.0),
+                            (0.0, 0.0, 0.0),
+                            (0.3, 0.0, 0.3),
+                            (0.3, 0.5, 0.6),
+                        ],
+                        curve: Polyline,
+                        per_span: 16,
+                    ),
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+            )),
+            motion: Static(
+                position: (6.0, 0.0, 0.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+    ],
+)

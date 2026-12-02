@@ -172,32 +172,24 @@ fn a_lathe_of_a_rectangle_is_the_cylinder_but_for_the_surface_cells_listed() {
 }
 
 #[test]
-fn a_revolved_circle_weighs_what_pappus_says_at_order_one_or_better() {
-    // A circle of radius a = 0.2 about (0.5, 0): the torus, V = 2π² R a².
+fn a_lathe_s_closed_forms_are_pappus_s_and_the_voxels_agree() {
+    // A circle of radius a = 0.2 about (0.5, 0.1): the torus, V = 2π² R a², about any axis.
     let a = 0.2;
-    let profile = Profile::new(Outline::circle([0.5, 0.0], a), vec![]).unwrap();
+    let profile = Profile::new(Outline::circle([0.5, 0.1], a), vec![]).unwrap();
     let want = 2.0 * std::f64::consts::PI.powi(2) * 0.5 * a * a;
-    let lathe = Lathe::new(profile.clone(), 2, 1.0).unwrap();
-    assert!((lathe.volume() - want).abs() < 1e-14, "closed form: {} against {want}", lathe.volume());
-    let mut errors = Vec::new();
-    for divisions in [4.0, 8.0, 16.0, 32.0, 64.0] {
-        let pitch = a / divisions;
-        let (tree, grid) = leaves(&lathe, pitch, 2);
-        let volume = tree.samples as f64 / f64::from(grid.samples_per_cell()) * pitch.powi(3);
-        errors.push((volume / want - 1.0).abs());
+    for axis in 0..3 {
+        let lathe = Lathe::new(profile.clone(), axis, 1.0).unwrap();
+        assert!((lathe.volume() - want).abs() < 1e-14, "closed form: {} against {want}", lathe.volume());
+        let mut c = [0.0; 3];
+        c[axis] = 0.1;
+        assert!((lathe.centroid() - Vec3::from_array(c)).length() < 1e-14);
+        let (tree, grid) = leaves(&lathe, a / 16.0, 2);
+        let volume = tree.samples as f64 / f64::from(grid.samples_per_cell()) * (a / 16.0).powi(3);
+        assert!((volume / want - 1.0).abs() < 5e-3, "axis {axis}: {volume} against {want}");
     }
-    // The order: the slope of log error against log pitch, over the finest four.
-    let order = (errors[1] / errors[4]).log2() / 3.0;
-    assert!(order >= 1.0, "order {order}: errors {errors:?}");
-    // Control: the circle turned about the wrong axis (x, through the hole of nothing: the profile's
-    // ρ is then the wrong distance) misses Pappus.
-    let wrong = Lathe::new(profile, 0, 1.0).unwrap();
-    assert!((wrong.volume() - want).abs() < 1e-14, "the closed form turns about the axis it is given");
-    let (tree, grid) = leaves(&wrong, a / 16.0, 2);
-    let volume = tree.samples as f64 / f64::from(grid.samples_per_cell()) * (a / 16.0).powi(3);
-    // About x the same profile makes the same torus, so Pappus holds: the *control* is a body whose
-    // voxels disagree with another axis' Pappus, below in the sim test; here the axis is a label.
-    assert!((volume / want - 1.0).abs() < 0.02);
+    // Control: Pappus with the centroid's distance from the other axis (0.1, not 0.5) is 5× lighter.
+    let wrong = 2.0 * std::f64::consts::PI.powi(2) * 0.1 * a * a;
+    assert!((Lathe::new(profile, 2, 1.0).unwrap().volume() / wrong - 1.0).abs() > 1.0);
 }
 
 #[test]

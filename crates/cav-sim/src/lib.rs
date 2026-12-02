@@ -44,6 +44,7 @@ pub mod pool;
 pub mod pose;
 pub mod presets;
 pub mod probe;
+pub mod profile;
 pub mod read;
 pub mod schedule;
 pub mod shape;
@@ -59,6 +60,7 @@ pub use materials::MaterialSpec;
 pub use motion::{ModeSpec, Motion};
 pub use orientation::Orientation;
 pub use pose::Poses;
+pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,
