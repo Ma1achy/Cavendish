@@ -114,7 +114,10 @@ pub fn starter(painter: &Painter, rect: Rect, body: Option<&cav_sim::BodySpec>, 
         Some(
             cav_sim::ShapeKind::Sphere { .. }
             | cav_sim::ShapeKind::Shell { .. }
-            | cav_sim::ShapeKind::Ellipsoid { .. },
+            | cav_sim::ShapeKind::Ellipsoid { .. }
+            | cav_sim::ShapeKind::Torus { .. }
+            | cav_sim::ShapeKind::Ring { .. }
+            | cav_sim::ShapeKind::Disc { .. },
         ) => {
             painter.circle_stroke(c, r, stroke);
         }

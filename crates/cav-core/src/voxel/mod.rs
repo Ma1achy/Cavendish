@@ -34,6 +34,7 @@ pub mod layers;
 pub mod mesh;
 pub mod morton;
 pub mod region;
+pub mod revolved;
 pub mod shape;
 pub mod summary;
 pub mod tree;
