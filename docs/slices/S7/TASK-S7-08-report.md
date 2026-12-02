@@ -31,5 +31,18 @@ No gpu test and no picture. Run `cargo xtask quick` and, for the slow tier,
 `cargo test -p cav-core --lib slow_lattice`. `cargo xtask validate`/`oracle` were not run (no
 validation case was added or changed; this task changes no read).
 
+## Tiers run here
+- `cargo clippy -p cav-core -p cav-sim --all-targets -- -D warnings`: clean; `cargo fmt`: clean.
+- `cargo nextest` on cav-core and cav-sim (no `slow_`/`gpu_`): 434 of 440 pass. The 6 failures
+  fail identically on `origin/main` (checked in a worktree), so they are pre-existing (Linux
+  platform sin/cos or scene-file differences): `the_linear_kernel_s_far_slope`,
+  `validation_c3b_s_far_cells_are_within_their_terms`, `validation_c3b_s_ledger_is_not_vacuous`,
+  `folders_save_and_cost_nothing_unused`, `the_s1_scene_files_are_their_builders`,
+  `validation_zero_offsets_are_the_old_schedule`. Not changed.
+- `cargo xtask quick` as a whole did not finish here: workspace clippy fails compiling `winit`
+  on this box (no X11/Wayland dev packages in the apt index: `libudev-dev`, `libasound2-dev`
+  not found), and pyright reports 4 errors in `python/tests/test_figures.py` (numpy typing; file
+  untouched). Both are environment, not this change.
+
 ## Open
 Nothing blocks. S7-01 and S7-02 can use `MassProperties::of_tree`, `Principal::rotation`.
