@@ -117,7 +117,7 @@
 # TASK-PY-STYLE (the Python style checked in quick): 1 new quick test (xtask: the quick tier runs the
 # Python style check and pyright).
 # TASK-S6-09 on the GPU PC: quick 889 and gpu 68 counted there before main's one; 890 together.
-quick 917
+quick 918
 gpu 68
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
@@ -128,7 +128,7 @@ slow 70
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
-oracle 65
+oracle 68
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
 # TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.
 # TASK-S29-04 (portable trig): 7 new quick tests (cav-core: trig, the case trig.sin_cos_turns among them), quick 859 -> 866 after the merge with TASK-S25-07's 3.
