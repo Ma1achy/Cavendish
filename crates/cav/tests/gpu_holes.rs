@@ -528,6 +528,125 @@ fn gpu_no_holes_flying_fast_control() {
     assert!(flight.holes > flight.cut_holes, "the band dithered over nothing finds no hole: {flight:?}");
 }
 
+/// What [`band_over_nothing`] found over a flight: the pixels the band drew where nothing else is
+/// drawn (sky without the band's pass, world with it), and the pixels its pass changed at all.
+#[derive(Debug, Default)]
+struct BandFlight {
+    frames: usize,
+    over_nothing: usize,
+    worst: usize,
+    worst_frame: usize,
+    changed: usize,
+}
+
+/// Flies `path` at `speed` m/s over `scene` at a page's rate (the same on every run) and draws
+/// each frame twice: as built (or with the band in one pass, `one_pass`), and with the seams'
+/// band pass left out (`WorldGpu::band_pass_skipped`, no mesh made between the two). Counts the
+/// pixels that are the background without the band and the world with it: the band drawn over
+/// nothing, a coarse silhouette's surplus dithered against the sky (TASK-S25-27; what left G1's
+/// one hole pixel at the world's far edge).
+fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> BandFlight {
+    let spec = cav_sim::load(scene).expect("a dev scene");
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(gpu, size);
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    renderer.world_parts().1.lock().unwrap().meshes_a_frame = Some(PAGE_MESHES);
+    let contents = [PaneContent::Scene];
+    let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view,
+            highlight: None,
+            time: 0.0,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world,
+            lod: None,
+        };
+        if complete {
+            renderer.draw_complete(gpu, &target, frame).unwrap();
+        } else {
+            renderer.draw(gpu, &target, frame).unwrap();
+        }
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let set = |one: bool, skipped: bool, meshes: usize| {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        world.band_in_one_pass = one;
+        world.band_pass_skipped = skipped;
+        world.meshes_a_frame = Some(meshes);
+    };
+    let first = camera_at(&template, path, 0.0, 0.0);
+    let empty = draw(&first, None, true);
+    let sky = [empty[0], empty[1], empty[2]];
+    streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    draw(&first, streaming.frame(), true);
+    let mut found = BandFlight::default();
+    let mut previous = first.clone();
+    for f in 1..=240 {
+        let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
+        let mut panned = previous.clone();
+        panned.target = view.target;
+        streaming.refresh(&bare, std::slice::from_ref(&panned), &contents);
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        previous = view.clone();
+        streaming.step(PAGE, f64::INFINITY);
+        set(one_pass, false, PAGE_MESHES);
+        let with = draw(&view, streaming.frame(), false);
+        set(false, true, 0);
+        let without = draw(&view, streaming.frame(), false);
+        let mut over = 0;
+        for (a, b) in with.chunks(4).zip(without.chunks(4)) {
+            over += usize::from(a[..3] != sky && b[..3] == sky);
+            found.changed += usize::from(a != b);
+        }
+        found.frames += 1;
+        found.over_nothing += over;
+        if over > found.worst {
+            found.worst = over;
+            found.worst_frame = f;
+        }
+    }
+    found
+}
+
+/// The seams' band is drawn only over what is drawn (TASK-S25-27): over the dives with a turn
+/// and the plain dive at a page's rate, where the band meets the world's edge against the sky,
+/// no pixel is the world with the band's pass and the background without it, and the pass draws
+/// something (else the property holds of nothing).
+#[test]
+fn gpu_the_band_is_drawn_only_over_what_is_drawn() {
+    let mut drawn = 0;
+    for (name, path, speed) in
+        [("dive-turn", DIVE_TURN, 160.0), ("dive-turn", DIVE_TURN, 1000.0), ("dive", DIVE, 160.0)]
+    {
+        let flight = band_over_nothing("town", path, speed, false);
+        println!("band {name} {speed}: {flight:?}");
+        assert_eq!(flight.over_nothing, 0, "the band drawn over nothing, {name} at {speed} m/s: {flight:?}");
+        drawn += flight.changed;
+    }
+    assert!(drawn > 0, "the band's pass drew nothing");
+}
+
+/// Its control: the band dithered in the ready pass, as before TASK-S25-27
+/// (`WorldGpu::band_in_one_pass`), draws coarse samples where nothing else is drawn.
+#[test]
+fn gpu_the_band_is_drawn_only_over_what_is_drawn_control() {
+    let flight = band_over_nothing("town", DIVE_TURN, 160.0, true);
+    println!("band control: {flight:?}");
+    assert!(flight.over_nothing > 0, "the band in one pass is drawn only over what is drawn: {flight:?}");
+}
+
 #[test]
 #[ignore = "pictures for the record of TASK-S25-19: CAV_HOLES_OUT and CAV_HOLES_SHOTS"]
 fn pictures_of_the_fast_flights() {

@@ -666,11 +666,33 @@ fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64
     sum
 }
 
-/// A test's fault (the control of `the_read_is_the_same_on_any_thread_count`, the second interim
-/// review's M5): the leaves' blocks added into one sum as they finish, in whatever order the
-/// threads finish them, rather than kept apart and added in block order.
+/// A test's fault in how the leaves' blocks are added (TASK-S25-28), asked for with
+/// [`crate::pool::with_fault`] (so a test running beside it is not touched).
 #[cfg(test)]
-pub(crate) static SUM_AS_FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SumFault {
+    /// As built: each block's sum kept apart and the sums added in block order.
+    None = 0,
+    /// The blocks dealt to the workers in turn (block `i` to worker `i mod workers`), each
+    /// worker's added in order, and the workers' sums added: the same bits for one thread count,
+    /// other bits for another (the control of `the_leaves_sum_the_same_on_any_thread_count`).
+    ByWorker,
+    /// The last block's sum left out whenever more than one thread reads: the control of
+    /// `the_read_is_the_same_on_any_thread_count`, a fault the read's bits must show.
+    LastLost,
+}
+
+#[cfg(test)]
+impl SumFault {
+    /// The fault asked for on this thread ([`crate::pool::fault`]).
+    fn asked() -> Self {
+        [Self::None, Self::ByWorker, Self::LastLost]
+            .into_iter()
+            .find(|f| *f as u8 == crate::pool::fault())
+            .unwrap_or(Self::None)
+    }
+}
 
 impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
@@ -681,8 +703,6 @@ impl Source for WorldSource {
                 let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
                 let next = AtomicUsize::new(0);
                 let sums: Vec<Mutex<f64>> = blocks.iter().map(|_| Mutex::new(0.0)).collect();
-                #[cfg(test)]
-                let as_finished = (SUM_AS_FINISHED.load(AtomicOrdering::Relaxed), Mutex::new(0.0f64));
                 let work = || {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
@@ -690,23 +710,31 @@ impl Source for WorldSource {
                         let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
                         let orders = &orders[..orders.len().min(block.len())];
                         let sum = leaves_at(block, orders, tower, height, lower, upper);
-                        #[cfg(test)]
-                        if as_finished.0 {
-                            *as_finished.1.lock().unwrap_or_else(PoisonError::into_inner) += sum;
-                            continue;
-                        }
                         *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
                     }
                 };
                 let workers = crate::read::threads().clamp(1, blocks.len());
                 // Each block runs the queue's loop; a block that starts late finds it empty.
                 crate::pool::run(workers, workers, &|_| work());
+                let sums: Vec<f64> = sums
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner))
+                    .collect();
                 #[cfg(test)]
-                if as_finished.0 {
-                    let finished = as_finished.1.into_inner().unwrap_or_else(PoisonError::into_inner);
-                    return finished + self.far.at(tower, height, lower, upper);
+                match SumFault::asked() {
+                    SumFault::None => {}
+                    SumFault::ByWorker => {
+                        let by_worker =
+                            (0..workers).map(|w| sums.iter().skip(w).step_by(workers).sum::<f64>());
+                        return by_worker.sum::<f64>() + self.far.at(tower, height, lower, upper);
+                    }
+                    SumFault::LastLost if workers > 1 => {
+                        let kept = sums[..sums.len() - 1].iter().sum::<f64>();
+                        return kept + self.far.at(tower, height, lower, upper);
+                    }
+                    SumFault::LastLost => {}
                 }
-                sums.into_iter().map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).sum()
+                sums.iter().sum()
             };
             leaves + self.far.at(tower, height, lower, upper)
         })

@@ -238,7 +238,20 @@ impl Renderer {
                     } else {
                         wgpu::CompareFunction::LessEqual
                     }),
-                    stencil: wgpu::StencilState::default(),
+                    // What writes depth marks the stencil as drawn (`world::READY_STENCIL`, the
+                    // reference set at the pass's start): the world's seams' band pass tells the
+                    // samples nothing drew by a stencil of 0 (TASK-S25-27).
+                    stencil: if xray {
+                        wgpu::StencilState::default()
+                    } else {
+                        let f = wgpu::StencilFaceState {
+                            compare: wgpu::CompareFunction::Always,
+                            fail_op: wgpu::StencilOperation::Keep,
+                            depth_fail_op: wgpu::StencilOperation::Keep,
+                            pass_op: wgpu::StencilOperation::Replace,
+                        };
+                        wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
+                    },
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -509,6 +522,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_stencil_reference(crate::world::READY_STENCIL);
             if ground.is_some() {
                 pass.set_pipeline(&self.ground);
                 pass.draw(0..6, 0..1);
