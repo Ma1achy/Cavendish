@@ -26,6 +26,9 @@ struct World {
     // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`); w: for
     // tests, 1 or 2 to draw each item flat in its region's colour (`region_colour`), else 0.
     draws: vec4<u32>,
+    // x: for tests, the seams' band's limit on the march (`band_march_limit`): 0 as built, 1 never
+    // limited, 2 to 4 planted faults (`WorldGpu::band_skip`).
+    tests: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> w: World;
@@ -300,6 +303,88 @@ struct FragOut {
     @builtin(frag_depth) depth: f32,
 };
 
+// The t (metres) at which ray `origin` + `dir` t enters and leaves the box centred on `centre`
+// with half-sides `half`; enter > leave when it misses.
+fn box_span(origin: vec3<f32>, dir: vec3<f32>, centre: vec3<f32>, half: vec3<f32>) -> vec2<f32> {
+    let inv = vec3<f32>(1.0) / dir;
+    let t0 = (centre - half - origin) * inv;
+    let t1 = (centre + half - origin) * inv;
+    let lo = min(t0, t1);
+    let hi = max(t0, t1);
+    return vec2<f32>(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
+}
+
+// How far (metres from the entry point `entry`, along `dir`) this fragment's march must go, the
+// seams' band considered (TASK-S25-29): a negative number when every sample the ray can draw in
+// the brick would be discarded by the band, so the march is skipped. `length` is the ray's
+// length in the brick, `start` the entry in cells.
+//
+// The hit lies on the ray at t in [0, `length`]; or, when the entry cell is solid, at t in
+// [−20 cells, 0]: the march meets it at once and it may be followed back from a buried face
+// across at most `MAX_BURIED_STEPS` cell faces, which a ray crosses within 19 cells of travel.
+// The column where the fade is measured is within a cell of the hit across, so the bounds across
+// are widened by a cell and a sixteenth.
+//
+// - In the band's pass a sample is drawn only where its column is in the band across
+//   (`begin` < d < `end`) and it is not past the band's end up or down. Skipped when the ray's
+//   stretch never meets that box, or stays inside the band's start; else marched only until it
+//   leaves the box (a later hit is not drawn; a hit before it is found as before).
+// - In the ready pass, with the band split off, a sample is discarded wherever α < 1: skipped
+//   when the ray's stretch stays inside the band's end across and up and down.
+//
+// Conservative: no pixel changes (`gpu_the_band_skip_changes_no_pixel`). `w.tests.x`: 1 never
+// limits (what that test compares with); 2, 3 and 4 plant its controls' faults
+// (`WorldGpu::band_skip`).
+fn band_march_limit(in: BrickOut, band_pass: bool, entry: vec3<f32>, dir: vec3<f32>, length: f32, start: vec3<f32>) -> f32 {
+    let everything = 3.0e38;
+    let level = u32(in.params.y);
+    let dithered = w.seams.w > 0.5 && level >= 1u && in.params.z < 0.5;
+    if !dithered {
+        // Outside the band's rule the band's pass draws nothing and the ready pass discards nothing.
+        return select(everything, -1.0, band_pass && w.tests.x != 1u);
+    }
+    if w.tests.x == 1u || w.seams.w > 1.5 || (!band_pass && w.band.w < 0.5) {
+        return everything;
+    }
+    let cell = in.params.x;
+    let finer = w.params.w * exp2(f32(level - 1u));
+    let centre = w.seams.xyz;
+    let margin = cell * 1.0625;
+    let buried = cell_set(in.slot * BRICK_WORDS, vec3<i32>(clamp(floor(start), vec3<f32>(0.0), vec3<f32>(31.0))));
+    let first = select(0.0, -20.0 * cell, buried);
+    let last = select(length, 0.0, buried);
+    let reach = vec3<f32>(margin, margin, 1.0e-3 * cell);
+    let a = entry + dir * first - centre;
+    let b = entry + dir * last - centre;
+    let far = max(max(abs(a), abs(b)) + reach, vec3<f32>(0.0));
+    var begin = w.band.x;
+    var end = w.band.x + w.band.y;
+    if band_pass {
+        if w.tests.x == 2u {
+            begin = begin + 0.5 * w.band.y;
+        }
+        if w.tests.x == 4u {
+            end = end - 0.5 * w.band.y;
+        }
+        // Inside the band's start across all along: α 0, nothing drawn.
+        if max(far.x, far.y) <= begin * finer {
+            return -1.0;
+        }
+        // The box of the band's end, widened as the hit's bounds are.
+        let half = vec3<f32>(end * finer) + reach;
+        let span = box_span(entry, dir, centre, half);
+        if span.x > span.y || span.y < first || span.x > last + 1.0e-3 * cell {
+            return -1.0;
+        }
+        return select(span.y, everything, buried);
+    }
+    if w.tests.x == 3u {
+        end = end + 0.5 * w.band.y;
+    }
+    // The ready pass discards wherever α < 1: across within the band's end, and up and down too.
+    return select(everything, -1.0, max(far.x, far.y) < end * finer && far.z < end * finer);
+}
+
 // `band_pass`: drawing only the samples in the seams' band (`fs_brick_band`).
 fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
     let cell = in.params.x;
@@ -334,7 +419,11 @@ fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
     }
     let start = (ray_from + dir * enter - in.origin) / cell;
     var base = in.slot * BRICK_WORDS;
-    var hit = march(base, start, dir / cell, entry_face);
+    let limit = band_march_limit(in, band_pass, ray_from + dir * enter, dir, leave - enter, start);
+    if limit < 0.0 {
+        discard;
+    }
+    var hit = march_until(base, start, dir / cell, entry_face, limit);
     if hit.hit == 0u {
         discard;
     }
