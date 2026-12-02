@@ -1172,7 +1172,20 @@ impl VoxelBody<'_> {
     fn read(&self, reader: &Reader, tower: Vec3, readout: f64) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
-                reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes)
+                let mut audited =
+                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
+                // A graded body whose density curves: what the read leaves out of the curvature
+                // (near an arm, and the high orders far), bounded and read through the same flight,
+                // added to the estimate as the exact body's is (TASK-S6-07's review, I1).
+                if let Some(ledger) = source.graded_ledger() {
+                    let bound = reader.read(tower, &ledger, readout);
+                    let bound = bound.lower.abs() + bound.upper.abs();
+                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    }
+                }
+                audited
             }
             Shaped::Exact(source) => {
                 let mut audited =

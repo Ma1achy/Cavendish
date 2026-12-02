@@ -893,6 +893,12 @@ pub struct TreeBody<P: Fn(f64) -> Vec3 + Sync> {
     /// For a graded `Pieces` body: each solid's best linear density `(a, b)` in the frame of its
     /// cell's centre (kg/m³, kg/m⁴), read near by the linear closed form; empty otherwise.
     linear: Vec<(f64, Vec3)>,
+    /// For a graded `Pieces` body: a bound on each solid's residual's absolute mass, kg
+    /// (`m + (|a| + Σ|b_i| s/2) V`, the piece's mass and its best linear density's); empty otherwise.
+    residual: Vec<f64>,
+    /// Whether the graded density has curvature across a leaf ([`VoxTree::graded_curved`]): its
+    /// residual is then left out near and bounded by [`GradedLedger`].
+    curved: bool,
     /// Within this many cells of an arm point a solid is read exactly.
     within: f64,
     /// Whether a solid beyond `within` adds its piece's octupole to `Second`'s read.
@@ -942,6 +948,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
                     m,
                     tree.block_centre(leaf.key, leaf.level),
                     tree.side(leaf.level),
+                    tree.graded_curved,
                 )
             })
             .collect::<Vec<_>>();
@@ -962,6 +969,8 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             density: 0.0,
             graded,
             linear: Vec::new(),
+            residual: Vec::new(),
+            curved: tree.graded_curved,
             within: 0.0,
             octupole: false,
             position,
@@ -1075,6 +1084,17 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
                     super::graded::best_linear(&cut.piece, &tree.leaf_moments(&leaf), cell)
                 })
                 .collect();
+            let side = tree.side(0);
+            body.residual = tree
+                .cuts
+                .iter()
+                .zip(&body.linear)
+                .map(|(cut, &(a, b))| {
+                    let leaf = super::Leaf { key: cut.key, level: 0, count: 1, material: 0 };
+                    let linear = (a.abs() + (b.x.abs() + b.y.abs() + b.z.abs()) * 0.5 * side) * cut.piece.volume;
+                    tree.leaf_mass(&leaf) + linear
+                })
+                .collect();
         }
         // Each far cell's reach from its piece's own vertices, where that is nearer than the
         // centroid's distance from the cell's centre plus the half-diagonal: every point of a
@@ -1096,16 +1116,28 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         body
     }
 
-    /// One leaf of `tree` alone, at `position`, always there: what that leaf adds.
+    /// One leaf of `tree` alone, at `position`, always there: what that leaf adds. A graded tree's
+    /// leaf is read as the graded cube it is ([`super::graded::GradedCube`]), so that the leaves'
+    /// reads sum to the body's; a cut cell of a graded tree is read as its cell's cube of its
+    /// graded moments (its pieces are the body's).
     pub fn single(tree: &VoxTree, leaf: &super::Leaf, position: P) -> Self {
-        let cube = (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level));
+        let centre = tree.block_centre(leaf.key, leaf.level);
+        let (mass, side) = (tree.leaf_mass(leaf), tree.side(leaf.level));
+        let graded = tree
+            .graded_of(leaf)
+            .map(|m| super::graded::GradedCube::of(m, centre, side, tree.graded_curved))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let cubes = if graded.is_empty() { vec![(centre, mass, side)] } else { Vec::new() };
         Self {
-            cubes: vec![cube],
+            cubes,
             quads: Vec::new(),
             solids: Vec::new(),
             density: 0.0,
-            graded: Vec::new(),
+            graded,
             linear: Vec::new(),
+            residual: Vec::new(),
+            curved: tree.graded_curved,
             within: 0.0,
             octupole: false,
             position,
@@ -1134,6 +1166,16 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     #[must_use]
     pub fn ledger(&self) -> Option<PiecesLedger<'_, P>> {
         self.quads.is_empty().then_some(PiecesLedger { body: self, leave_out: None })
+    }
+
+    /// The ledger of a graded body's residual ([`GradedLedger`]): a [`Source`] whose "difference" at
+    /// each interferometer is the most that the graded leaves' residuals, which the read leaves out
+    /// near and in its high orders far, can change it (kg/m, never negative). Read through the
+    /// flight like the body it bounds the read's error in radians at each interferometer. `None`
+    /// for a body that is not graded or whose density has no curvature across a leaf.
+    #[must_use]
+    pub fn graded_ledger(&self) -> Option<GradedLedger<'_, P>> {
+        (self.curved && (!self.graded.is_empty() || !self.linear.is_empty())).then_some(GradedLedger { body: self })
     }
 
     /// Whether a cut cell is read as its exact piece at this interferometer: its cell's centre
@@ -1393,6 +1435,53 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
                 })
                 .map(|(_, (_, q))| body.piece_bound(q, offset, height, lower, upper))
                 .sum()
+        })
+    }
+
+    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+        self.body.breaks(from, to, out);
+    }
+}
+
+/// The ledger of a graded body's residual ([`TreeBody::graded_ledger`]): what the graded leaves
+/// leave out of their density's curvature, as a [`Source`] (kg/m at each interferometer, never
+/// negative). A graded cube: [`super::graded::GradedCube::residual_bound`]. A graded cut cell read
+/// by its exact piece (`Pieces`, near): its best linear density is all the closed form takes, so
+/// its whole residual is left out, bounded by its absolute mass over the arm points' distances
+/// from its cell; far, the cell's moments are [`PiecesLedger`]'s (to the third order, the rest
+/// bounded there).
+pub struct GradedLedger<'a, P: Fn(f64) -> Vec3 + Sync> {
+    body: &'a TreeBody<P>,
+}
+
+impl<P: Fn(f64) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+        let body = self.body;
+        if !(time >= body.exists.0 && time < body.exists.1) {
+            return [0.0; 2];
+        }
+        let offset = (body.position)(time) - tower;
+        heights.map(|height| {
+            let mut sum = 0.0;
+            for g in &body.graded {
+                let at = offset + g.centre;
+                sum += g.residual_bound([-at.x, -at.y], height + lower - at.z, height + upper - at.z);
+            }
+            for (k, (solid, q)) in body.solids.iter().enumerate() {
+                if !body.is_near(solid, q, offset, height, lower, upper) {
+                    continue;
+                }
+                let Some(&residual) = body.residual.get(k) else { continue };
+                let at = offset + solid.centre;
+                sum += super::graded::whole_residual_bound(
+                    residual,
+                    q.side,
+                    [-at.x, -at.y],
+                    height + lower - at.z,
+                    height + upper - at.z,
+                );
+            }
+            sum
         })
     }
 

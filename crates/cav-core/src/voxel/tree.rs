@@ -256,6 +256,12 @@ pub struct VoxTree {
     /// as before. When not empty they are what each leaf weighs and where its mass is, in place of
     /// its count, its material's unit or its cut cell's piece ([`Self::with_graded`]).
     pub graded: Vec<Moments>,
+    /// Whether the density has curvature across a leaf (a field of degree above 1): the leaf's
+    /// best linear density then leaves a residual, which the read bounds
+    /// ([`super::graded::GradedCube::residual_bound`]). False for a linear field (the leaf's
+    /// density *is* its best linear one) and for a body without graded leaves. Set by
+    /// [`Self::with_graded`] (true, the safe side) and [`Self::with_graded_linear`] (false).
+    pub graded_curved: bool,
 }
 
 impl VoxTree {
@@ -331,6 +337,7 @@ impl VoxTree {
             cuts: Vec::new(),
             density: 0.0,
             graded: Vec::new(),
+            graded_curved: false,
         };
         tree.moments = tree.bottom_up();
         Ok(tree)
@@ -354,9 +361,69 @@ impl VoxTree {
             return Err(VoxelError(format!("graded leaf {n} weighs {} kg: it must weigh something", m.mass)));
         }
         self.graded = graded;
+        self.graded_curved = true;
         self.moments = self.bottom_up();
         self.unit = self.body().mass / self.samples as f64;
         Ok(self)
+    }
+
+    /// [`Self::with_graded`] for a density that is linear across every leaf (a polynomial of
+    /// degree at most 1): its leaves have no residual to bound ([`Self::graded_curved`] false).
+    ///
+    /// # Errors
+    /// As [`Self::with_graded`].
+    pub fn with_graded_linear(self, graded: Vec<Moments>) -> Result<Self, VoxelError> {
+        let mut tree = self.with_graded(graded)?;
+        tree.graded_curved = false;
+        Ok(tree)
+    }
+
+    /// The same body with every leaf split to the finest level (the cut cells, the sampled
+    /// counts, each material's unit and the shared cells as they are): what a field with
+    /// curvature is graded on, so that no leaf spans more than a cell of the pitch (a merged
+    /// leaf's residual is read as a quadrupole and an octupole only, and a leaf of many cells
+    /// loses what its curvature does within them).
+    /// A tree already of the finest leaves is returned as it is. Not for a graded tree.
+    ///
+    /// # Errors
+    /// When the finest cells would be more than [`MAX_LEAVES`] or their tree more than `budget`
+    /// allows (named with the numbers, before anything is made), or the tree cannot be built.
+    pub fn unmerged(&self, budget: super::Budget) -> Result<Self, VoxelError> {
+        assert!(self.graded.is_empty(), "grade the unmerged tree, not the other way about");
+        let cells: u64 = self.leaves.iter().map(|l| u64::from(span(l.level))).sum();
+        if cells == self.leaves.len() as u64 {
+            return Ok(self.clone());
+        }
+        let limit = MAX_LEAVES.min(budget.leaves);
+        if cells > limit as u64 {
+            return Err(VoxelError(format!(
+                "{cells} cells at this pitch is more than a tree holds, {limit}: a density that curves is \
+                 graded cell by cell (no leaf is merged): use a coarser pitch or a linear field"
+            )));
+        }
+        let leaves = super::voxeliser::unmerged(self);
+        // The finest tree weighs the leaves and their moments (graded), and its nodes.
+        let leaf_bytes = leaves.len() * (size_of::<super::Leaf>() + size_of::<Moments>());
+        if leaf_bytes > budget.bytes {
+            return Err(VoxelError(format!(
+                "the {cells} finest cells and their graded moments would weigh {leaf_bytes} bytes, more than \
+                 the {} left: a density that curves is graded cell by cell: use a coarser pitch or a linear \
+                 field",
+                budget.bytes
+            )));
+        }
+        let rest = super::Budget { bytes: budget.bytes - leaf_bytes, ..budget };
+        let mut tree = if self.cuts.is_empty() {
+            if self.units.is_empty() {
+                Self::build_within(self.grid, leaves, self.unit * self.samples as f64, rest)?
+            } else {
+                Self::build_layered(self.grid, leaves, self.units.clone(), self.mixed.clone(), rest)?
+            }
+        } else {
+            Self::build_cut(self.grid, leaves, self.cuts.clone(), self.density, rest)?
+        };
+        tree.unit = self.unit;
+        Ok(tree)
     }
 
     /// Leaf `leaf`'s graded moments, when the tree is graded ([`Self::graded`]).

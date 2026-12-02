@@ -870,6 +870,18 @@ impl ShapeSpec {
         field: &cav_core::density::DensityField,
         bytes: usize,
     ) -> Result<VoxTree, String> {
+        // A density with curvature is graded on the finest cells: a merged leaf's residual (what
+        // the curvature does across it) is read as a quadrupole and an octupole only, which loses
+        // it near (TASK-S6-07's review, I1). A linear field keeps its merged leaves: its residual
+        // is zero, and a merged leaf reads as its cells to rounding.
+        let linear = field.linear().is_some();
+        let tree = if linear {
+            tree
+        } else {
+            tree.unmerged(Budget::with_bytes(bytes)).map_err(|e| {
+                format!("material `{}`'s density field has curvature: {}", material.label, e.0)
+            })?
+        };
         let extra = tree.leaves.len() * size_of::<cav_core::voxel::Moments>();
         if tree.bytes().saturating_add(extra) > bytes {
             return Err(format!(
@@ -891,7 +903,12 @@ impl ShapeSpec {
         };
         let graded = cav_core::density::grade(&tree, material.density, field, parts.as_deref())
             .map_err(|e| format!("material `{}`'s density field: {}", material.label, e.0))?;
-        tree.with_graded(graded.moments).map_err(|e| e.0)
+        if linear {
+            tree.with_graded_linear(graded.moments)
+        } else {
+            tree.with_graded(graded.moments)
+        }
+        .map_err(|e| e.0)
     }
 
     /// The tree at its materials' uniform densities: [`Self::tree_within`] before any density

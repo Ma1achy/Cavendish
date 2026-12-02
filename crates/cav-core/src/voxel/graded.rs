@@ -17,9 +17,13 @@
 //! - **the residual**, the leaf's second and third moments less the linear density's: zero for a
 //!   linear field, otherwise the curvature of the field across the leaf. It is read as a
 //!   quadrupole and an octupole about `c`; within [`RESIDUAL_WITHIN`] reaches of an arm point
-//!   (where that expansion does not converge) it is left out. **That is not bounded yet**: a field
-//!   of degree ≤ 1 has no residual, but noise or a texture read within two reaches of an arm
-//!   loses its curvature across the nearest leaves (`docs/slices/S6/TASK-S6-07.md`, open).
+//!   (where that expansion does not converge) it is left out. What it leaves out is **bounded**
+//!   ([`GradedCube::residual_bound`], summed by [`super::kernel::GradedLedger`] and added to the
+//!   read's estimate): the residual's whole absolute mass over the distance within, the orders
+//!   from the fourth ([`super::kernel::moments_bound`]) beyond. A field of degree ≤ 1 has no
+//!   residual (its bound is 0). A field with curvature is graded on the finest cells only
+//!   (`cav_sim`'s `ShapeSpec`, [`crate::voxel::VoxTree::unmerged`]): a merged leaf of a curved
+//!   field would span many cells, and its bound would not be small.
 //!
 //! Frames and units: offsets are the point less the leaf's centre, metres; masses kg; the results
 //! `(V(upper) − V(lower))/G`, kg/m, as `cube_difference` gives them.
@@ -59,6 +63,10 @@ pub struct GradedCube {
     pub second: [f64; 6],
     /// The residual's third moments about `centre`, kg m³ ([`Moments::third`]'s order).
     pub third: [f64; 10],
+    /// A bound on the residual's absolute mass `∫|ρ − ρ_lin| dV`, kg: `2m + (Σ|g_a|) s V / 4` (the
+    /// density is never negative, so `∫|ρ| = m`, and `∫|ρ_lin| ≤ m + Σ|g_a| ∫|x_a|`). 0 for a
+    /// leaf with no curvature ([`Self::of`]'s `curved` false).
+    pub residual_mass: f64,
 }
 
 /// `∫ x_a x_b x_c x_d dV` over a cube of side `s` about its centre, over `V`: `s⁴/80` when all four
@@ -89,9 +97,10 @@ fn linear_third(g: Vec3, s: f64, v: f64) -> [f64; 10] {
 
 impl GradedCube {
     /// The leaf of side `side` centred at `centre` (metres, the body's frame) whose density has the
-    /// moments `m`.
+    /// moments `m`; `curved` whether the density has curvature across it (false: it is its best
+    /// linear density, and its residual is zero).
     #[must_use]
-    pub fn of(m: &Moments, centre: Vec3, side: f64) -> Self {
+    pub fn of(m: &Moments, centre: Vec3, side: f64, curved: bool) -> Self {
         let v = side * side * side;
         let d = m.centre - centre;
         let f = d * m.mass; // the first moment about the centre
@@ -121,7 +130,33 @@ impl GradedCube {
         for (t, l) in third.iter_mut().zip(lin) {
             *t -= l;
         }
-        Self { centre, side, mass: m.mass, gradient, second, third }
+        let residual_mass = if curved {
+            2.0 * m.mass + (gradient.x.abs() + gradient.y.abs() + gradient.z.abs()) * 0.25 * side * v
+        } else {
+            0.0
+        };
+        Self { centre, side, mass: m.mass, gradient, second, third, residual_mass }
+    }
+
+    /// The most that what [`Self::difference`] leaves out of the residual can change it, kg/m
+    /// (same arguments; never negative): within [`RESIDUAL_WITHIN`] reaches of the nearer arm point
+    /// the whole residual is left out, and its absolute mass over each point's distance from the
+    /// cube bounds it (`|∫r/|p − x|| ≤ ∫|r| / d`, or, along the line, `gap ∫|r| / d²` for the
+    /// least distance `d`); beyond, the orders from the fourth are
+    /// ([`super::kernel::moments_bound`] of the residual's absolute mass). Infinite where an arm
+    /// point is in the cube and the residual is left out. The rounding is not in it.
+    #[must_use]
+    pub fn residual_bound(&self, across: [f64; 2], below: f64, above: f64) -> f64 {
+        if self.residual_mass == 0.0 {
+            return 0.0;
+        }
+        let reach = 0.5 * self.side * 3f64.sqrt();
+        let horizontal = across[0] * across[0] + across[1] * across[1];
+        let nearer = (horizontal + below * below).min(horizontal + above * above).sqrt();
+        if nearer >= RESIDUAL_WITHIN * reach {
+            return moments_bound(self.residual_mass, reach, 4, across, below, above);
+        }
+        whole_residual_bound(self.residual_mass, self.side, across, below, above)
     }
 
     /// `(V(upper) − V(lower))/G`, kg/m, at two points on a vertical line `across` (offset from the
@@ -144,6 +179,26 @@ impl GradedCube {
         };
         uniform + linear + residual
     }
+}
+
+/// The most that leaving out all of a density of absolute mass `mass` kg (never negative) inside a
+/// cube of side `side` centred at the origin can change `(V(upper) − V(lower))/G`, kg/m, at two
+/// points on a vertical line `across` (offset from the centre) at heights `below` and `above`
+/// over it: the smaller of the two points' `mass/d` added and the line's `gap · mass/d²`, `d` the
+/// distance from the cube (infinite where an arm point is in it).
+#[must_use]
+pub fn whole_residual_bound(mass: f64, side: f64, across: [f64; 2], below: f64, above: f64) -> f64 {
+    let h = 0.5 * side;
+    let outside = |x: f64| (x.abs() - h).max(0.0);
+    let (ex, ey) = (outside(across[0]), outside(across[1]));
+    let from = |z: f64| (ex * ex + ey * ey + outside(z) * outside(z)).sqrt();
+    let (low, high) = (below.min(above), below.max(above));
+    let along = (low - h).max(-h - high).max(0.0);
+    let least = (ex * ex + ey * ey + along * along).sqrt();
+    let ends = mass / from(below) + mass / from(above);
+    let path = (above - below).abs() * mass / (least * least);
+    let bound = ends.min(path);
+    if bound.is_nan() { f64::INFINITY } else { bound }
 }
 
 /// A cut cell's best linear density in the frame of its cell's centre `cell` (metres, the body's
@@ -396,7 +451,7 @@ mod tests {
         let field = DensityField::Polynomial(vec![([1, 0, 0], g.x), ([0, 1, 0], g.y), ([0, 0, 1], g.z)]);
         let half = Vec3::new(0.5 * s, 0.5 * s, 0.5 * s);
         let (m, _) = box_moments(rho0, &field, &Aabb::new(-half, half)).unwrap();
-        let leaf = GradedCube::of(&m, Vec3::ZERO, s);
+        let leaf = GradedCube::of(&m, Vec3::ZERO, s, false);
         assert!((leaf.gradient - g).length() <= 1e-12 * g.length(), "{:?}", leaf.gradient);
         assert!(leaf.second.iter().chain(&leaf.third).all(|r| r.abs() <= 1e-13 * m.mass * s * s), "{leaf:?}");
         let mut worst = 0f64;

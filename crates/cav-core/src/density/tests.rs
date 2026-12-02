@@ -862,3 +862,56 @@ cav_validate::case! {
         cav_validate::Measured::Error(graded / uniform)
     },
 }
+
+// ------------------------------------------------------------------------------------------------
+// I1: a nonlinear field's merged leaf against the same body unmerged.
+
+/// A 0.5 m cube at pitch 1/16 m (a power-of-two grid, so a full cube is one merged leaf) graded by
+/// `field` over `base` kg/m³, merged (as `voxelise` makes it) and unmerged (the same cells split to
+/// the finest level, graded apart).
+fn i1_trees(base: f64, field: &dyn Field) -> (VoxTree, VoxTree) {
+    let cube = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.25, 0.25, 0.25) };
+    let grid = Grid::around(cube.bounds(), 1.0 / 16.0, 1).unwrap();
+    let merged = voxelise(&cube, &grid, 1.0, 0).unwrap();
+    let flat = VoxTree::build(grid, crate::voxel::unmerged(&merged), 1.0).unwrap();
+    let graded = |tree: VoxTree| {
+        let g = grade(&tree, base, field, None).unwrap();
+        tree.with_graded(g.moments).unwrap()
+    };
+    (graded(merged), graded(flat))
+}
+
+/// The gradiometer channel (lower less upper interferometer, radians) of one AION-10 shot at the
+/// tower `offset` metres from the body's origin (the tower at `−offset`), for each tree.
+fn i1_gradiometer(trees: [&VoxTree; 2], offset: Vec3) -> [f64; 2] {
+    let reader = Reader::new(Instrument::aion10());
+    trees.map(|t| {
+        let r = reader.read(-offset, &TreeBody::new(t, |_| Vec3::ZERO), 10.0);
+        r.lower - r.upper
+    })
+}
+
+#[test]
+fn i1_measure() {
+    let quadratic = DensityField::Polynomial(vec![([2, 0, 0], 4000.0), ([0, 0, 2], -3000.0)]);
+    let perlin = DensityField::Noise { kind: NoiseKind::Perlin, wavelength: 0.2, amplitude: 800.0, seed: 7 };
+    let reader = Reader::new(Instrument::aion10());
+    for (name, field) in [("quadratic", &quadratic), ("perlin", &perlin)] {
+        let (merged, flat) = i1_trees(2500.0, field);
+        eprintln!("{name}: {} leaves merged, {} unmerged", merged.leaves.len(), flat.leaves.len());
+        for offset in [Vec3::new(0.45, 0.0, 1.2), Vec3::new(1.5, 0.5, 2.0), Vec3::new(4.0, 1.0, 3.0)] {
+            let [a, b] = i1_gradiometer([&merged, &flat], offset);
+            let bound = |t: &VoxTree| {
+                let body = TreeBody::new(t, |_| Vec3::ZERO);
+                let r = reader.read(-offset, &body.graded_ledger().unwrap(), 10.0);
+                r.lower.abs() + r.upper.abs()
+            };
+            eprintln!(
+                "  {offset:?}: difference {:e}; bound merged {:e}, unmerged {:e}",
+                (a - b).abs(),
+                bound(&merged),
+                bound(&flat)
+            );
+        }
+    }
+}
