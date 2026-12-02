@@ -17,6 +17,7 @@ use crate::exact::{ExactBody, ExactBound};
 use crate::shape::Representation;
 use crate::world::store::WorldStore;
 
+use crate::SourceChannel;
 use crate::{FloorKind, SceneSpec};
 
 /// The most shots a signal is computed for. A scene with more is refused, with the count.
@@ -50,6 +51,16 @@ pub enum SourceId {
     World,
     /// Body `n` of the scene, from 0.
     Body(usize),
+}
+
+/// Which channel a source's phase is part of: a body's own (`Target` unless the scene says
+/// `Ambient`); the floor and the world are always `Target` (see [`crate::channels::Channel`]).
+#[must_use]
+pub fn channel_of(spec: &SceneSpec, source: SourceId) -> SourceChannel {
+    match source {
+        SourceId::Floor | SourceId::World => SourceChannel::Target,
+        SourceId::Body(n) => spec.bodies[n].channel,
+    }
 }
 
 /// The sources of a scene, in the order their contributions are summed.
@@ -1444,8 +1455,21 @@ pub struct Signal {
     pub lower: Vec<f64>,
     /// δφ₂ likewise.
     pub upper: Vec<f64>,
-    /// ΔΦ likewise, with each tower's sign.
+    /// ΔΦ likewise, with each tower's sign: **the sum of the four channels below, in their
+    /// order**, `((targets + ambient) + uldm) + noise` ([`crate::channels::add4`]), bit for bit.
+    /// Written only through [`Self::add_in`], [`Self::inject`] and [`Self::add_noise`], which
+    /// keep it so.
     pub gradiometer: Vec<f64>,
+    /// ΔΦ of the sources whose channel is `Target` (the floor, the world and the bodies not
+    /// declared ambient), summed in the order of [`sources`], laid out as `clock`.
+    pub targets: Vec<f64>,
+    /// ΔΦ of the bodies declared `Ambient`, summed in the order of [`sources`].
+    pub ambient: Vec<f64>,
+    /// What the scene's injections put on ΔΦ: its tones, summed in their order (zero for a shot
+    /// not taken).
+    pub uldm: Vec<f64>,
+    /// The readout's noise on ΔΦ (TASK-S11-08); zero until the scene has any.
+    pub noise: Vec<f64>,
     /// The largest quadrature estimate of any source's any shot, radians.
     pub estimate: f64,
     /// The same for each tower on its own, radians, in the towers' order: the largest estimate
@@ -1479,7 +1503,11 @@ impl Signal {
             valid: shots.valid.clone(),
             lower: zeros.clone(),
             upper: zeros.clone(),
-            gradiometer: zeros,
+            gradiometer: zeros.clone(),
+            targets: zeros.clone(),
+            ambient: zeros.clone(),
+            uldm: zeros.clone(),
+            noise: zeros,
             estimate: 0.0,
             estimates: vec![0.0; towers],
             settled: true,
@@ -1489,19 +1517,40 @@ impl Signal {
         }
     }
 
-    /// Adds a source's contribution. The order of the additions is the order of the calls.
+    /// Adds a source's contribution to the `Target` channel. The order of the additions is the
+    /// order of the calls. Use [`Self::add_for`] when the scene is to hand: it puts the source in
+    /// the channel the scene declares.
     ///
     /// # Panics
     /// When the contribution is for another number of towers or shots.
     pub fn add(&mut self, contribution: &Contribution) {
+        self.add_in(contribution, SourceChannel::Target);
+    }
+
+    /// Adds `source`'s contribution to the channel `spec` declares for it ([`channel_of`]).
+    ///
+    /// # Panics
+    /// When the contribution is for another number of towers or shots.
+    pub fn add_for(&mut self, spec: &SceneSpec, source: SourceId, contribution: &Contribution) {
+        self.add_in(contribution, channel_of(spec, source));
+    }
+
+    /// Adds a contribution to the given channel: its two interferometers' phases to the totals, its
+    /// ΔΦ to the channel, and the observed ΔΦ re-formed from the four channels.
+    ///
+    /// # Panics
+    /// When the contribution is for another number of towers or shots.
+    pub fn add_in(&mut self, contribution: &Contribution, channel: SourceChannel) {
         assert_eq!(contribution.gradiometer.len(), self.gradiometer.len(), "another scene's contribution");
-        for (sum, part) in [
-            (&mut self.lower, &contribution.lower),
-            (&mut self.upper, &contribution.upper),
-            (&mut self.gradiometer, &contribution.gradiometer),
-        ] {
+        for (sum, part) in [(&mut self.lower, &contribution.lower), (&mut self.upper, &contribution.upper)] {
             sum.iter_mut().zip(part).for_each(|(s, p)| *s += p);
         }
+        let own = match channel {
+            SourceChannel::Target => &mut self.targets,
+            SourceChannel::Ambient => &mut self.ambient,
+        };
+        own.iter_mut().zip(&contribution.gradiometer).for_each(|(s, p)| *s += p);
+        self.resum();
         self.estimate = self.estimate.max(contribution.estimate);
         for (own, part) in self.estimates.iter_mut().zip(&contribution.estimates) {
             *own = own.max(*part);
@@ -1512,6 +1561,51 @@ impl Signal {
             self.world.clone_from(&contribution.world);
         }
         self.warnings.extend(contribution.warnings.iter().cloned());
+    }
+
+    /// Forms the observed ΔΦ from the four channels: the one place that does.
+    fn resum(&mut self) {
+        for (i, phase) in self.gradiometer.iter_mut().enumerate() {
+            *phase = crate::channels::add4(self.targets[i], self.ambient[i], self.uldm[i], self.noise[i]);
+        }
+    }
+
+    /// Puts the scene's injections on the signal: the `uldm` channel is made again from them (so
+    /// calling it twice is the same as once), each tone evaluated at each taken shot's readout
+    /// ([`crate::channels::Injection::phase`]), a shot not taken holding 0.
+    pub fn inject(&mut self, spec: &SceneSpec) {
+        self.inject_all(&spec.injections);
+    }
+
+    /// [`Self::inject`] for the injections alone (a caller that holds them and not the scene).
+    pub fn inject_all(&mut self, injections: &[crate::Injection]) {
+        for tower in 0..self.towers {
+            for k in 0..self.count(tower) {
+                let at = self.starts[tower] + k;
+                self.uldm[at] = if self.valid[at] {
+                    let readout = Time::from_seconds(self.readout(tower, k));
+                    injections.iter().fold(0.0, |sum, injection| sum + injection.phase(tower, readout))
+                } else {
+                    0.0
+                };
+            }
+        }
+        self.resum();
+    }
+
+    /// Adds `values` (radians, laid out as `clock`) to the `noise` channel: how the noise model
+    /// (TASK-S11-08) puts its draws on the signal, a shot not taken staying 0.
+    ///
+    /// # Panics
+    /// When `values` is not one number for each shot.
+    pub fn add_noise(&mut self, values: &[f64]) {
+        assert_eq!(values.len(), self.noise.len(), "one noise value for each shot");
+        for (at, value) in values.iter().enumerate() {
+            if self.valid[at] {
+                self.noise[at] += value;
+            }
+        }
+        self.resum();
     }
 
     /// How many shots tower `tower` (from 0) has, taken or not.
@@ -1588,8 +1682,9 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     let mut total = Signal::silent(shots);
     for source in sources(spec) {
         let part = contribution(spec, source, shots, &|| false).expect("not cancelled");
-        total.add(&part);
+        total.add_for(spec, source, &part);
     }
+    total.inject(spec);
     Ok(total)
 }
 
@@ -1650,8 +1745,9 @@ pub fn reading_in(
     let shot = Shots::together(spec, vec![time.seconds()]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
-        total.add(&contribution_in(store, spec, source, &shot, cancelled)?);
+        total.add_for(spec, source, &contribution_in(store, spec, source, &shot, cancelled)?);
     }
+    total.inject(spec);
     let towers = (0..total.towers)
         .map(|t| Phases { lower: total.lower[t], upper: total.upper[t], gradiometer: total.gradiometer[t] })
         .collect();
@@ -2436,7 +2532,7 @@ mod tests {
                 let shots = shots(scene).unwrap();
                 let mut total = Signal::silent(&shots);
                 for source in sources(scene) {
-                    total.add(&contribution_on(threads, scene, source, &shots, &|| false).unwrap());
+                    total.add_for(scene, source, &contribution_on(threads, scene, source, &shots, &|| false).unwrap());
                 }
                 total
             };
@@ -2835,7 +2931,7 @@ mod tests {
         let shots = shots(scene).unwrap();
         let mut total = Signal::silent(&shots);
         for source in sources(scene) {
-            total.add(&contribution_on(threads, scene, source, &shots, &|| false).unwrap());
+            total.add_for(scene, source, &contribution_on(threads, scene, source, &shots, &|| false).unwrap());
         }
         total
     }

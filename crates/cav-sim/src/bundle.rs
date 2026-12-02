@@ -19,6 +19,7 @@
 //! | `valid.npy` | `(T_max, D)` | whether the tower took the shot (false in the padding) |
 //! | `signal.npy` | `(T_max, D)` | the gradiometer's ΔΦ, radians: the sum over sources of each source's own difference, so it is `signal_per_ifo`'s difference to rounding, not to the bit; 0 in the padding |
 //! | `signal_per_ifo.npy` | `(T_max, D, 2)` | δφ₁ (the lower interferometer), δφ₂ (the upper), radians |
+//! | `channel.npy` | `(T_max, D, 4)` | the gradiometer's ΔΦ split into its channels, radians, in the order of [`crate::channels::NAMES`]: `targets`, `ambient`, `uldm`, `noise`; `signal` is their sum, `((targets + ambient) + uldm) + noise`, bit for bit; 0 in the padding (bundle version 6) |
 //! | `tower_offsets.npy` | `(D + 1,)` | where each tower's shots begin in the `_flat` arrays, and the end |
 //! | `t_flat.npy`, `valid_flat.npy`, `phase_flat.npy` | `(N,)` | each tower's own readout times, taken flags and ΔΦ, tower after tower |
 //! | `phase_per_ifo_flat.npy` | `(N, 2)` | δφ₁, δφ₂, tower after tower |
@@ -36,7 +37,10 @@
 //! `world`: how the world was read at each tower (its walk's ledger, its cut's nodes by level,
 //! chunks opened, blocks by level, leaves read, its local expansion's degree, nodes and audit;
 //! [`crate::read::WorldLedger`]), null for a scene with no world or a world not read.
-//! 4 (S6, TASK-S6-09) adds `source_orientation.npy`.
+//! 4 (S6, TASK-S6-09) adds `source_orientation.npy`. 6 (S11, TASK-S11-11) adds `channel.npy` and the
+//! manifest's `channels` (and keeps the scene's `injections` in the `spec`). Version 5 is S29's
+//! (TASK-S29-03), which merges beside this one: whichever merges second takes the next free number
+//! and this line is made true by it.
 //!
 //! **Sign.** ΔΦ is lower minus upper (δφ₁ − δφ₂) unless the scene's instrument says otherwise;
 //! v1's bundles were upper minus lower. The manifest says which this one is.
@@ -70,8 +74,9 @@ use crate::{SceneSpec, SignSpec};
 /// The version of the bundle's layout this build writes. 2 (S4's second review, minor 8): the
 /// manifest says `truncated` (and what it means), and `sources` counts every source (the floor,
 /// the world and the bodies), with `bodies` the bodies alone. 3 (S5): the manifest says `world`,
-/// each tower's ledger of the world's read (and what it means).
-pub const BUNDLE_VERSION: u32 = 4;
+/// each tower's ledger of the world's read (and what it means). 4 adds the bodies' orientations;
+/// 6 (S11): the channels, `channel.npy`.
+pub const BUNDLE_VERSION: u32 = 6;
 
 /// Who made a bundle: the engine's version and the revision of its source. These are the
 /// build's, fixed when the engine was compiled (`cav_engine::build`); nothing here is found out
@@ -339,6 +344,22 @@ pub fn write_with(
         "the two interferometers' own phases: [..., 0] the lower (δφ₁), [..., 1] the upper (δφ₂)",
     );
 
+    // The four channels of ΔΦ (TASK-S11-11): the sum of which, in this order, is `signal`.
+    let mut file = create(dir, "channel.npy")?;
+    let parts = |d: usize, k: usize| {
+        let at = signal.starts[d] + k;
+        [signal.targets[at], signal.ambient[at], signal.uldm[at], signal.noise[at]]
+    };
+    let written = npy::write_f64(&mut file, &[most, towers, 4], padded(signal, parts, [0.0; 4]).flatten());
+    finish(dir, "channel.npy", written, file)?;
+    list(
+        "channel",
+        &[most, towers, 4],
+        npy::F64,
+        "rad",
+        "the gradiometer's ΔΦ by channel: [..., 0] targets, [..., 1] ambient, [..., 2] uldm (the scene's injected tones), [..., 3] noise; `signal` is ((targets + ambient) + uldm) + noise, bit for bit; 0 where `valid` is false",
+    );
+
     let mut file = create(dir, "tower_offsets.npy")?;
     let written = npy::write_f64(&mut file, &[towers + 1], signal.starts.iter().map(|s| *s as f64));
     finish(dir, "tower_offsets.npy", written, file)?;
@@ -571,6 +592,10 @@ fn manifest_of(
         "instruments": table,
         "tower_instrument": column,
         "towers": signal.towers,
+        "channels": crate::channels::NAMES,
+        "channels_means": "the last axis of channel.npy, in order; `signal` is their sum in that order. A body is in `targets` \
+                           unless its `channel` says `Ambient`; the floor and the world are targets; `uldm` is the scene's \
+                           `injections`; `noise` is the readout's noise (zero until the scene has any)",
         "sources": crate::read::sources(spec).len(),
         "bodies": spec.bodies.len(),
         "sign": sign,
@@ -681,7 +706,7 @@ mod tests {
             let dir = scratch("round trip");
             let files = write(&dir, &scene, &signal, &build(), None).unwrap();
             // S2's eleven, and since S3 the mask, the counts and the four flat arrays with their offsets.
-            assert_eq!(files.len(), 19);
+            assert_eq!(files.len(), 20);
             let (shots, towers) = (signal.times(0).len(), 5);
             let mut wrong = 0usize;
             let mut check = |name: &str, shape: &[usize], expected: Vec<f64>| {
@@ -1125,6 +1150,49 @@ mod tests {
         assert!(ledger.estimated > 0 && ledger.worst > 0.0 && ledger.at.is_some(), "{ledger:?}");
     }
 
+    /// Criterion, written first (TASK-S11-11): a bundle of the staggered scene with one body ambient
+    /// and a tone on towers 1 and 3 has `channel.npy` of shape (T_max, D, 4), whose four channels
+    /// summed as ((targets + ambient) + uldm) + noise are `signal.npy` bit for bit in every cell
+    /// (the padding included, which is 0); the manifest says version 6 and names the channels; the
+    /// tone is in `uldm` of the two towers and nowhere else. Control: the sum in another order
+    /// (targets + (ambient + uldm)) differs from `signal` in some cell, so the check can see a
+    /// wrong order.
+    #[test]
+    fn a_bundle_holds_the_channels() {
+        let mut scene = scene();
+        scene.bodies[0].channel = crate::SourceChannel::Ambient;
+        scene.injections = vec![crate::Injection::Tone {
+            amplitude: 1.0e-2,
+            frequency: 0.0213,
+            phase: 0.2,
+            towers: crate::Towers::List(vec![0, 2]),
+        }];
+        assert_eq!(scene.validate(), Ok(()));
+        let signal = read::signal(&scene).unwrap();
+        let dir = scratch("channels");
+        write(&dir, &scene, &signal, &build(), None).unwrap();
+        let (shape, parts) = array(&dir, "channel").into_f64().unwrap();
+        let (shape_signal, whole) = array(&dir, "signal").into_f64().unwrap();
+        let (most, towers) = (shape_signal[0], shape_signal[1]);
+        assert_eq!(shape, [most, towers, 4]);
+        let (mut reordered, mut tone_towers) = (false, [false; 5]);
+        for cell in 0..most * towers {
+            let [t, a, u, n] = [0, 1, 2, 3].map(|c| parts[cell * 4 + c]);
+            assert_eq!((((t + a) + u) + n).to_bits(), whole[cell].to_bits(), "cell {cell}");
+            reordered |= (t + (a + u) + n).to_bits() != whole[cell].to_bits();
+            tone_towers[cell % towers] |= u != 0.0;
+        }
+        assert!(reordered, "the control: another order of summing is another number somewhere");
+        assert_eq!(tone_towers, [true, false, true, false, false], "the tone is on the towers named");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["cavendish_bundle"], 6);
+        assert_eq!(manifest["channels"], serde_json::json!(["targets", "ambient", "uldm", "noise"]));
+        assert!(
+            manifest["arrays"].as_array().unwrap().iter().any(|a| a["name"] == "channel" && a["shape"] == serde_json::json!([most, towers, 4]))
+        );
+    }
+
     #[test]
     fn a_bundle_of_no_towers_is_written() {
         let mut scene = dev::no_towers();
@@ -1132,7 +1200,7 @@ mod tests {
         let signal = read::signal(&scene).unwrap();
         let dir = scratch("no towers");
         let files = write(&dir, &scene, &signal, &build(), None).unwrap();
-        assert_eq!(files.len(), 19);
+        assert_eq!(files.len(), 20);
         let (shape, _) = array(&dir, "signal").into_f64().unwrap();
         assert_eq!(shape, [0, 0]);
         let (shape, offsets) = array(&dir, "tower_offsets").into_f64().unwrap();
