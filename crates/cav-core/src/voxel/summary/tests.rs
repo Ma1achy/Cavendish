@@ -197,6 +197,7 @@ fn the_expansion_is_the_cubes_within_its_bound() {
     let summary = Summary::of_cubes(centre, some.iter().copied());
     let mut s = Scatter(99);
     let (mut checked, mut without_octupole_fails, mut worst_ratio) = (0, 0, 0.0f64);
+    let mut without_hexadecapole_fails = 0;
     for _ in 0..400 {
         let distance = size * (1.5 + 58.5 * s.next().powi(2));
         let theta = std::f64::consts::PI * s.next();
@@ -227,6 +228,11 @@ fn the_expansion_is_the_cubes_within_its_bound() {
         assert!(bound < exact.abs() || distance < 4.0 * size, "a vacuous bound at {distance} m");
         worst_ratio = worst_ratio.max(error / bound);
         checked += 1;
+        // Control (TASK-S25-16): with the hexadecapole left out the bound from order 5 no longer
+        // holds somewhere.
+        if (summary.difference_to(3, across, below, above, -gap) - exact).abs() > bound {
+            without_hexadecapole_fails += 1;
+        }
         // Control: with the octupole left out the bound on the rest no longer holds.
         let short = summary.difference_to(2, across, below, above, -gap);
         if (short - exact).abs() > bound {
@@ -235,7 +241,53 @@ fn the_expansion_is_the_cubes_within_its_bound() {
     }
     assert!(checked > 300, "{checked}");
     assert!(without_octupole_fails > checked / 2, "{without_octupole_fails} of {checked}");
+    assert!(without_hexadecapole_fails > checked / 4, "{without_hexadecapole_fails} of {checked}");
     assert!(worst_ratio > 1e-4, "the bound is never approached: {worst_ratio:e}");
+}
+
+/// TASK-S25-16: a cube's fourth moments ([`Summary::add_cube`], its own `h⁴/80` and `h⁴/144`
+/// with the spread of the second) against a 6-point Gauss–Legendre product rule over the cube
+/// (exact for a polynomial of degree 4 in each axis), about a centre off the cube's; moved
+/// ([`Summary::shifted`]) and turned ([`Summary::turned`]) against the summary made afresh. To
+/// 1e-14 of `m e⁴`. Control: the cube's own `h⁴/80` left out is caught.
+#[test]
+fn the_fourth_moments_are_the_cube_s() {
+    let (at, mass, side) = (Vec3::new(0.3, -0.7, 1.1), 2.5, 0.8);
+    let centre = Vec3::new(-0.2, 0.4, 0.1);
+    let summary = Summary::of_cubes(centre, [(at, mass, side)]);
+    let rule = gauss_legendre(6);
+    let scale = mass * (at - centre).length().max(side).powi(4);
+    let mut own_only = 0.0f64;
+    for (slot, &(a, b, c, d)) in FOURTH.iter().enumerate() {
+        let mut want = 0.0;
+        for &(xi, wi) in &rule {
+            for &(yj, wj) in &rule {
+                for &(zk, wk) in &rule {
+                    let p = at + Vec3::new(xi, yj, zk) * (0.5 * side) - centre;
+                    let u = [p.x, p.y, p.z];
+                    want += wi * wj * wk / 8.0 * u[a] * u[b] * u[c] * u[d];
+                }
+            }
+        }
+        want *= mass;
+        let got = summary.fourth[slot];
+        assert!((got - want).abs() <= 1e-14 * scale, "{slot}: {got} {want}");
+        if a == d {
+            own_only = own_only.max((got - mass * side.powi(4) / 80.0 - want).abs() / scale);
+        }
+    }
+    assert!(own_only > 1e-6, "the control (h⁴/80 left out) is caught: {own_only}");
+    let moved = summary.shifted(Vec3::new(0.1, 0.0, -0.3));
+    let fresh = Summary::of_cubes(moved.centre, [(at, mass, side)]);
+    for (m, f) in moved.fourth.iter().zip(fresh.fourth) {
+        assert!((m - f).abs() <= 1e-14 * scale, "moved {m} {f}");
+    }
+    let turn = crate::maths::Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalised(), 0.7);
+    let turned = Summary::of_cubes(Vec3::ZERO, [(at, mass, 0.0)]).turned(turn);
+    let fresh = Summary::of_cubes(Vec3::ZERO, [(turn.rotate(at), mass, 0.0)]);
+    for (t, f) in turned.fourth.iter().zip(fresh.fourth) {
+        assert!((t - f).abs() <= 1e-14 * scale, "turned {t} {f}");
+    }
 }
 
 /// TASK-S25-16: the bound where its value form is the smaller (gaps of 5 to 40 node sides, a tall

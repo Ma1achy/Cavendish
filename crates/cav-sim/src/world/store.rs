@@ -197,7 +197,7 @@ impl WorldKeys {
         }
         hash.float(height).float(per).float(tolerance).float(bubble).word(max_work).word(max_nodes as u64);
         hash.word(match rule {
-            walk::Rule::Octupole => 0,
+            walk::Rule::Multipole => 0,
             walk::Rule::Broken => 1,
         });
         for word in crate::read::instrument_key(reader.instrument()) {

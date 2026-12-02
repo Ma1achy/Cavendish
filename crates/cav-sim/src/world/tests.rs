@@ -67,7 +67,7 @@ pub(crate) fn leaf_exact(reader: &Reader, base: Vec3, leaves: &[Cube]) -> Readin
             .chunks(per)
             .map(|share| {
                 scope.spawn(move || {
-                    let far = Far { nodes: Vec::new(), rule: Rule::Octupole }.into();
+                    let far = Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
                     reader.read(base, &WorldSource { cubes: share.to_vec(), far, orders: Vec::new() }, 0.0)
                 })
             })
@@ -212,7 +212,7 @@ cav_validate::case! {
             .collect();
         let short_tree = Octree::from_chunks(w.grid, chunks).unwrap();
         let base = Vec3::from_array(spec.array.towers[0].position);
-        let short = read_tree(&spec, &w, &short_tree, 0, base, PHASE_TOLERANCE, Rule::Octupole);
+        let short = read_tree(&spec, &w, &short_tree, 0, base, PHASE_TOLERANCE, Rule::Multipole);
         let r = short.audited.reading;
         assert!(worst(&[[r.lower, r.upper, r.lower - r.upper]], &as_world[..1]) > 1e-3);
         cav_validate::Measured::Error(worst(&as_world, &as_body))
@@ -383,7 +383,7 @@ fn moments_against_bound() -> &'static (f64, f64) {
         let multipole = s4::Multipole::of(&chunk, &w.grid, &w.densities);
         let leaves = WorldSource {
             cubes: chunk.cubes(&w.grid, &w.densities),
-            far: Far { nodes: Vec::new(), rule: Rule::Octupole }.into(),
+            far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
             orders: Vec::new(),
         };
         let readers = read::Readers::new(&spec);
@@ -669,7 +669,7 @@ fn the_world_read_is_bounded() {
     let w = World::new(&world);
     let tree = Octree::build(&w, &|| false).unwrap().unwrap();
     let readers = read::Readers::new(&spec);
-    let probe = aim(&spec, 0, Vec3::ZERO, 0.0, Rule::Octupole);
+    let probe = aim(&spec, 0, Vec3::ZERO, 0.0, Rule::Multipole);
     let cut = walk::walk(&tree, &probe);
     let opened = open(&w, &cut.opened, &|| false).unwrap().unwrap();
     let why = read_tower(&tree, &opened, readers.of(0), &probe, 0.0, 0.0, cut, 1000).err().unwrap();
@@ -714,7 +714,7 @@ fn r7_looseness_by_q() {
     let reader = readers.of(0);
     let leaves = WorldSource {
         cubes: cubes.clone(),
-        far: Far { nodes: Vec::new(), rule: Rule::Octupole }.into(),
+        far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
         orders: Vec::new(),
     };
     println!("centre {centre:?}, centre of mass {com:?}");
@@ -726,11 +726,11 @@ fn r7_looseness_by_q() {
         let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
         let far = WorldSource {
             cubes: Vec::new(),
-            far: Far { nodes: vec![s], rule: Rule::Octupole }.into(),
+            far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
             orders: Vec::new(),
         };
         let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
-        let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Octupole }, 0.0);
+        let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
         println!(
             "  fine q {q:.3}: signed error {:+.3e} {:+.3e}, bound/error {:.0} {:.0}",
             got.lower - truth.lower,
@@ -749,11 +749,11 @@ fn r7_looseness_by_q() {
             let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
             let far = WorldSource {
                 cubes: Vec::new(),
-                far: Far { nodes: vec![s], rule: Rule::Octupole }.into(),
+                far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
                 orders: Vec::new(),
             };
             let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
-            let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Octupole }, 0.0);
+            let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
             let (el, eu) = ((truth.lower - got.lower).abs(), (truth.upper - got.upper).abs());
             println!(
                 "  q {q:.3}: error {el:.2e} {eu:.2e}, bound {:.2e} {:.2e}, bound/error {:.0} {:.0}, error/phase {:.1e}",
@@ -785,7 +785,7 @@ fn series_within_its_ledger(below: bool) -> (f64, f64, f64) {
     let (mut worst, mut used, mut budgeted, mut all) = (0f64, 0f64, 0usize, 0usize);
     for base in [Vec3::new(0.0, 0.0, 12.0), Vec3::new(30.0, -20.0, 2.0), Vec3::new(-60.0, 40.0, 1.0)] {
         for budget in [1e-2, 1e-4, 1e-6] {
-            let aim = aim(&spec, 0, base, budget, Rule::Octupole);
+            let aim = aim(&spec, 0, base, budget, Rule::Multipole);
             let (mut orders, bound) = budgeted_orders(&cubes, &aim, budget);
             assert!(bound <= budget * (1.0 + 1e-12), "the orders' bound {bound} within {budget}");
             if below {
@@ -797,7 +797,7 @@ fn series_within_its_ledger(below: bool) -> (f64, f64, f64) {
             }
             budgeted += orders.iter().filter(|o| **o != EXACT_ORDER).count();
             all += cubes.len();
-            let far = || Far { nodes: Vec::new(), rule: Rule::Octupole }.into();
+            let far = || Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
             let exact =
                 reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders: Vec::new() }, 0.0);
             let got = reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders }, 0.0);
@@ -852,7 +852,7 @@ fn split_within_its_budget(below: bool) -> (f64, f64, f64, usize) {
     let (mut worst, mut used, mut split, mut near) = (0f64, 0f64, 0usize, 0usize);
     for base in [Vec3::new(0.0, 0.0, 12.0), Vec3::new(30.0, -20.0, 2.0), Vec3::new(-60.0, 40.0, 1.0)] {
         for budget in [1e-2, 1e-4, 1e-6] {
-            let aim = aim(&spec, 0, base, budget, Rule::Octupole);
+            let aim = aim(&spec, 0, base, budget, Rule::Multipole);
             let (orders, _) = budgeted_orders(&cubes, &aim, budget);
             let found = split_near(&cubes, &orders, &aim, budget, MAX_BUDGET_SPLIT);
             assert!(found.bound <= budget, "the split's bound {} within {budget}", found.bound);
@@ -934,7 +934,7 @@ fn near_leaves_measured() {
         base: Vec3::ZERO,
         height: 10.0,
         per: 1.0,
-        ..aim(&scene(walk::tests::terrain_world()), 0, Vec3::ZERO, 1.0, Rule::Octupole)
+        ..aim(&scene(walk::tests::terrain_world()), 0, Vec3::ZERO, 1.0, Rule::Multipole)
     };
     for d in [1.0, 1.5, 2.0, 3.0, 5.0] {
         let leaf: Cube = (Vec3::new(d, 0.0, 5.0), 1.0, 1.0);
@@ -973,7 +973,7 @@ fn near_leaves_measured() {
     let share = work_share(&spec);
     let base = Vec3::from_array(spec.array.towers[0].position);
     for tolerance in [1e-2, 1e-4, 1e-6] {
-        let mut aim = aim(&spec, 0, base, (1.0 - local::LOCAL_SHARE) * tolerance, Rule::Octupole);
+        let mut aim = aim(&spec, 0, base, (1.0 - local::LOCAL_SHARE) * tolerance, Rule::Multipole);
         aim.bubble = world_spec.read.radius;
         aim.max_work = max_work(readers.of(0), share);
         let mut trees = Vec::new();
@@ -1053,7 +1053,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
             (centre, 1e3 + 1e5 * next(), 0.5 + next())
         })
         .collect();
-    let rule = walk::Rule::Octupole;
+    let rule = walk::Rule::Multipole;
     let source = WorldSource { cubes, far: walk::Far { nodes: Vec::new(), rule }.into(), orders: Vec::new() };
     let source = &source;
     let towers = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(150.0, -20.0, 1.0), Vec3::new(-40.0, 90.0, 3.0)];

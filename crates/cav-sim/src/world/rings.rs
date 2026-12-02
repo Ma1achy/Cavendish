@@ -300,7 +300,7 @@ pub fn cut_error(
         let r = &t.node(t.find(*key).expect("a block of the tree")).leaves;
         cubes.extend_from_slice(&t.cubes[r.start as usize..r.end as usize]);
     }
-    let rule = super::walk::Rule::Octupole;
+    let rule = super::walk::Rule::Multipole;
     let leaves = super::WorldSource {
         cubes,
         far: super::walk::Far { nodes: Vec::new(), rule }.into(),

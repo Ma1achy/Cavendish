@@ -141,7 +141,7 @@ fn the_cut_is_a_partition() {
         for (b, &base) in case.bases.iter().enumerate() {
             for tolerance in [1e-1, 1e-4, 1e-8] {
                 for bubble in [0.0, 5.0] {
-                    let mut aim = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+                    let mut aim = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
                     aim.bubble = bubble;
                     let cut = walk(&case.tree, &aim);
                     assert!(cut.settled, "{} base {b} at {tolerance}: {:?}", case.name, cut.stopped);
@@ -194,7 +194,7 @@ fn the_cut_grows_as_the_tolerance_falls() {
             let sizes: Vec<usize> = (1..=10)
                 .map(|k| {
                     let tolerance = 10f64.powi(-k);
-                    let cut = walk(&case.tree, &aim(&case.spec, 0, base, tolerance, Rule::Octupole));
+                    let cut = walk(&case.tree, &aim(&case.spec, 0, base, tolerance, Rule::Multipole));
                     assert!(cut.settled && cut.ledger <= tolerance);
                     cut.nodes()
                 })
@@ -204,7 +204,7 @@ fn the_cut_grows_as_the_tolerance_falls() {
     }
     // Control: the tolerance changes the cut (the property is not true of a walk that ignores it).
     let case = terrain();
-    let at = |tolerance| walk(&case.tree, &aim(&case.spec, 0, case.bases[4], tolerance, Rule::Octupole));
+    let at = |tolerance| walk(&case.tree, &aim(&case.spec, 0, case.bases[4], tolerance, Rule::Multipole));
     let (loose, tight) = (at(1e-1), at(1e-10));
     assert!(
         loose.nodes() < tight.nodes(),
@@ -229,14 +229,14 @@ fn the_walk_is_bounded() {
         .iter()
         .flat_map(|&base| (2..=9).map(move |k| (base, 10f64.powi(-k))))
         .map(|(base, tolerance)| {
-            (base, tolerance, walk(&case.tree, &aim(&case.spec, 0, base, tolerance, Rule::Octupole)))
+            (base, tolerance, walk(&case.tree, &aim(&case.spec, 0, base, tolerance, Rule::Multipole)))
         })
         .find(|(_, _, cut)| cut.leaves > 1000 && cut.accepted.len() > 10)
         .expect("a walk that opens and accepts");
     assert!(free.settled && free.stopped.is_none());
-    let mut work = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+    let mut work = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
     work.max_work = free.leaves / 2;
-    let mut nodes = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+    let mut nodes = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
     nodes.max_nodes = free.accepted.len() / 2;
     for (capped, words) in [(work, "work"), (nodes, "nodes")] {
         let cut = walk(&case.tree, &capped);
@@ -249,7 +249,7 @@ fn the_walk_is_bounded() {
         assert!(cut.leaves + 4 * cut.accepted.len() as u64 <= capped.max_work);
     }
     // The cap is never past MAX_CUT_NODES, whatever is asked.
-    let mut more = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+    let mut more = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
     more.max_nodes = usize::MAX;
     assert_eq!(walk(&case.tree, &more), free);
     // And the read says it: a walk stopped by the work cap is not settled, and its words say by
@@ -298,7 +298,7 @@ fn the_walk_needs_its_bound() {
             let exact = leaf_exact(readers.of(0), base, &leaves);
             for tolerance in [1e-3, 1e-6] {
                 let (got, ledger, _) =
-                    walked(&case.spec, &case.world, &case.tree, 0, base, tolerance, Rule::Octupole);
+                    walked(&case.spec, &case.world, &case.tree, 0, base, tolerance, Rule::Multipole);
                 sound = sound.max(over(exact, got, ledger));
                 let (got, ledger, _) =
                     walked(&case.spec, &case.world, &case.tree, 0, base, tolerance, Rule::Broken);
@@ -317,7 +317,7 @@ fn a_node_too_near_is_never_accepted() {
     let case = terrain();
     let mut near = 0;
     for &base in &case.bases {
-        let probe = aim(&case.spec, 0, base, 1.0, Rule::Octupole);
+        let probe = aim(&case.spec, 0, base, 1.0, Rule::Multipole);
         let cut = walk(&case.tree, &probe);
         for key in &cut.accepted {
             let id = case.tree.find(*key).unwrap();
@@ -406,12 +406,12 @@ fn measure_ledgers(cases: Vec<Case>) -> Ledgers {
                         bubble: 0.0,
                         max_work: u64::MAX,
                         max_nodes: MAX_CUT_NODES,
-                        rule: Rule::Octupole,
+                        rule: Rule::Multipole,
                     };
                     // The read's walk: into the trees of the chunks it opens (every chunk's is made).
                     let cut = walk_with(&case.tree, &probe, &made);
                     assert!(cut.settled, "{} base {b}: {:?}", case.name, cut.stopped);
-                    let far = far_field(&case.tree, &made, &cut, Rule::Octupole);
+                    let far = far_field(&case.tree, &made, &cut, Rule::Multipole);
                     let mut under = Vec::new();
                     for key in &cut.accepted {
                         chunks_under(&case.tree, case.tree.find(*key).unwrap(), &mut under);
@@ -427,7 +427,7 @@ fn measure_ledgers(cases: Vec<Case>) -> Ledgers {
                     let exact = leaf_exact(&reader, base, &leaves);
                     let got = reader.read(base, &far, 0.0);
                     let bound =
-                        reader.read(base, &LedgerSource { nodes: &far.nodes, rule: Rule::Octupole }, 0.0);
+                        reader.read(base, &LedgerSource { nodes: &far.nodes, rule: Rule::Multipole }, 0.0);
                     let ledger = [bound.lower.abs(), bound.upper.abs()];
                     // Each with an allowance of 1e-13 of the accepted part's phase for the order
                     // its leaves are added in.
@@ -566,7 +566,7 @@ fn slow_the_whole_town_is_read() {
         // As `read_world` aims it: the walk takes what the local expansion leaves of the tolerance.
         let tolerance =
             (1.0 - crate::world::local::LOCAL_SHARE) * spec.world.as_ref().unwrap().read.tolerance;
-        let mut probe = aim(&spec, n, base, tolerance, Rule::Octupole);
+        let mut probe = aim(&spec, n, base, tolerance, Rule::Multipole);
         probe.bubble = spec.world.as_ref().unwrap().read.radius;
         // The read's walk, into the trees of the chunks it opens.
         let cut = walk_into(&tree, &probe, &w, &mut Vec::new(), &|| false).unwrap().unwrap();
@@ -605,7 +605,7 @@ fn town_s_walk_measured() {
             let reader = readers.of(n);
             // As `read_world` aims it: the walk takes what the local expansion leaves of τ.
             let mut probe =
-                aim(&spec, n, base, (1.0 - crate::world::local::LOCAL_SHARE) * tolerance, Rule::Octupole);
+                aim(&spec, n, base, (1.0 - crate::world::local::LOCAL_SHARE) * tolerance, Rule::Multipole);
             probe.bubble = world_spec.read.radius;
             probe.max_work = crate::world::max_work(reader, share);
             let chunked = walk(&tree, &probe).leaves;
@@ -636,7 +636,7 @@ fn town_s_walk_measured() {
     }
     // What the bubble costs: tower 1 at 1e-2 with no bubble.
     let base = Vec3::from_array(spec.array.towers[0].position);
-    let mut probe = aim(&spec, 0, base, (1.0 - crate::world::local::LOCAL_SHARE) * 1e-2, Rule::Octupole);
+    let mut probe = aim(&spec, 0, base, (1.0 - crate::world::local::LOCAL_SHARE) * 1e-2, Rule::Multipole);
     probe.max_work = crate::world::max_work(readers.of(0), share);
     let mut trees = Vec::new();
     let cut = walk_into(&tree, &probe, &w, &mut trees, &|| false).unwrap().unwrap();
@@ -680,7 +680,7 @@ fn town_s_blocks_tightened() {
         let trees: Vec<ChunkTree> = chunks.iter().map(|c| ChunkTree::of_with(&w, c, tight)).collect();
         for tolerance in [1e-2, 1e-4, 1e-6] {
             let mut probe =
-                aim(&spec, 0, base, (1.0 - crate::world::local::LOCAL_SHARE) * tolerance, Rule::Octupole);
+                aim(&spec, 0, base, (1.0 - crate::world::local::LOCAL_SHARE) * tolerance, Rule::Multipole);
             probe.bubble = world_spec.read.radius;
             probe.max_work = crate::world::max_work(readers.of(0), share);
             let cut = walk_with(&tree, &probe, &trees);
@@ -733,7 +733,7 @@ fn the_cut_into_the_chunks_trees_is_a_partition() {
         for (b, &base) in case.bases.iter().enumerate() {
             for tolerance in [1e-1, 1e-4, 1e-8] {
                 for bubble in [0.0, 5.0] {
-                    let mut probe = aim(&case.spec, 0, base, tolerance, Rule::Octupole);
+                    let mut probe = aim(&case.spec, 0, base, tolerance, Rule::Multipole);
                     probe.bubble = bubble;
                     let cut = walk_with(&case.tree, &probe, &trees);
                     assert!(cut.settled && cut.whole.is_empty(), "{} base {b}: {:?}", case.name, cut.stopped);
@@ -777,4 +777,45 @@ fn the_cut_into_the_chunks_trees_is_a_partition() {
     let (name, trees, cut, parent) = doubled.expect("some cut accepts a block whose parent is a node");
     let (leaves, _) = leaf_coverage(&trees, &cut, &[parent]);
     assert!(leaves.iter().flatten().any(|&c| c == 2), "{name}");
+}
+
+/// TASK-S25-16's measurement (`docs/slices/S25.md` §7.25): where the leaves town's tower 1 reads
+/// one by one at 1e-6 rad lie (their least distance from the atoms' path, metres) and how large
+/// they are (side, mm), with its bubble and with none. Release, ignored.
+#[test]
+#[ignore = "a measurement (release, about ten seconds)"]
+fn town_s_leaves_at_1e_6_measured() {
+    let spec = crate::dev::town();
+    let world_spec = spec.world.as_ref().unwrap();
+    let w = World::new(world_spec);
+    let tree = Octree::build(&w, &|| false).unwrap().unwrap();
+    let readers = read::Readers::new(&spec);
+    let share = crate::world::work_share(&spec);
+    let base = Vec3::from_array(spec.array.towers[0].position);
+    for bubble in [world_spec.read.radius, 0.0] {
+        let mut probe = aim(&spec, 0, base, (1.0 - crate::world::local::LOCAL_SHARE) * 1e-6, Rule::Multipole);
+        probe.bubble = bubble;
+        probe.max_work = crate::world::max_work(readers.of(0), share);
+        let mut trees = Vec::new();
+        let cut = walk_into(&tree, &probe, &w, &mut trees, &|| false).unwrap().unwrap();
+        let cubes = crate::world::cut_cubes(&trees, &cut).unwrap();
+        let mut bands = [0usize; 7];
+        let edges = [0.2, 0.5, 1.0, 2.0, 4.0, 8.0];
+        let mut sides = std::collections::BTreeMap::new();
+        for &(c, _, side) in &cubes {
+            let r = to_segment(c, probe.base, probe.height);
+            bands[edges.iter().filter(|&&e| r >= e).count()] += 1;
+            *sides.entry((side * 1000.0) as i64).or_insert(0usize) += 1;
+        }
+        let in_runs: u32 = cut.runs.iter().map(|(_, r)| r.end - r.start).sum();
+        println!(
+            "bubble {bubble}: {} leaves ({} in runs, {} whole chunks), by distance m <0.2 0.5 1 2 4 8 >8: {bands:?}; sides mm {sides:?}; height {} per {:.3e}; blocks {:?}",
+            cubes.len(),
+            in_runs,
+            cut.whole.len(),
+            probe.height,
+            probe.per,
+            cut.inner_per_level
+        );
+    }
 }

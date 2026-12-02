@@ -1515,7 +1515,7 @@ pub(crate) fn aim_of(
         bubble: world_spec.read.radius,
         max_work: max_work(reader, share),
         max_nodes: walk::MAX_CUT_NODES,
-        rule: walk::Rule::Octupole,
+        rule: walk::Rule::Multipole,
     }
 }
 

@@ -10,7 +10,7 @@
 
 use crate::maths::Quat;
 
-use super::summary::Summary;
+use super::summary::{FOURTH, Summary, fourth_slot};
 use super::tree::{Moments, THIRD, second_index, third_index};
 
 /// The second moments `S` (order xx, yy, zz, xy, xz, yz) turned: `R S Rᵀ`.
@@ -42,6 +42,28 @@ pub fn turn_third(third: &[f64; 10], turn: Quat) -> [f64; 10] {
             for j in 0..3 {
                 for k in 0..3 {
                     sum += r[a][i] * r[b][j] * r[c][k] * third[third_index(i, j, k)];
+                }
+            }
+        }
+        out[slot] = sum;
+    }
+    out
+}
+
+/// The fourth moments (in [`FOURTH`]'s order) turned: `H'_abcd = Σ R_ai R_bj R_ck R_dl H_ijkl`.
+#[must_use]
+pub fn turn_fourth(fourth: &[f64; 15], turn: Quat) -> [f64; 15] {
+    let r = turn.to_matrix();
+    let full = |i: usize, j: usize, k: usize, l: usize| fourth[fourth_slot(i, j, k, l)];
+    let mut out = [0.0; 15];
+    for (slot, (a, b, c, d)) in FOURTH.into_iter().enumerate() {
+        let mut sum = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                for k in 0..3 {
+                    for l in 0..3 {
+                        sum += r[a][i] * r[b][j] * r[c][k] * r[d][l] * full(i, j, k, l);
+                    }
                 }
             }
         }
@@ -83,6 +105,7 @@ impl Summary {
             first,
             second: turn_second(&self.second, turn),
             third: turn_third(&self.third, turn),
+            fourth: turn_fourth(&self.fourth, turn),
             ..*self
         }
     }

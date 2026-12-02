@@ -66,10 +66,11 @@ pub const MAX_CUT_NODES: usize = 524_288;
 /// How a node's bound and its reading are made: the read's rule, or a control that breaks it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rule {
-    /// The expansion to the octupole about the node's centre, and the bound on the orders from 4
-    /// with the gradient's factor `l + 1`.
+    /// The expansion about the node's centre to the order its summary carries (the hexadecapole
+    /// since TASK-S25-16; [`Summary::kept`]), and the bound on the orders past it
+    /// ([`Summary::bound`]).
     #[default]
-    Octupole,
+    Multipole,
     /// A control (`the_walk_needs_its_bound`): the octupole dropped from the expansion and the
     /// factor `l + 1` replaced by 1 in the bound, which no longer covers what is left out. Never
     /// for a read.
@@ -82,7 +83,7 @@ impl Rule {
     #[must_use]
     pub fn bound(self, summary: &Summary, distance: f64, separation: f64) -> f64 {
         match self {
-            Self::Octupole => summary.bound(distance, separation),
+            Self::Multipole => summary.bound(distance, separation),
             // The factor `l + 1` of the gradient's form replaced by 1, and the value's form kept
             // (never above the sound bound's terms: Summary::bound).
             Self::Broken => {
@@ -96,7 +97,7 @@ impl Rule {
     #[must_use]
     pub fn difference(self, summary: &Summary, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
         let order = match self {
-            Self::Octupole => 3,
+            Self::Multipole => summary.kept,
             Self::Broken => 2,
         };
         summary.difference_to(order, across, below, above, gap)
@@ -125,7 +126,7 @@ pub struct Aim {
     /// The most nodes the cut may accept: [`MAX_CUT_NODES`] for a read (a larger number is taken
     /// as that), fewer to try the cap.
     pub max_nodes: usize,
-    /// The rule: [`Rule::Octupole`] for every read.
+    /// The rule: [`Rule::Multipole`] for every read.
     pub rule: Rule,
 }
 

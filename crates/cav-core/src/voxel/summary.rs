@@ -7,15 +7,17 @@
 //! **expansion centre** `c` (for a node, its geometric centre, never its centre of mass):
 //!
 //! - raw moments about `c`, `M = Σ m`, `F_a = Σ m u_a`, `S_ab = Σ m u_a u_b`,
-//!   `T_abc = Σ m u_a u_b u_c` with `u = x − c`. They are **additive**: the summary of two sets is
+//!   `T_abc = Σ m u_a u_b u_c`, `H_abcd = Σ m u_a u_b u_c u_d` with `u = x − c` (the fourth since
+//!   TASK-S25-16, where the summary carries it: [`Summary::kept`]). They are **additive**: the summary of two sets is
 //!   the sum of their summaries about the same centre, whatever the signs of the masses, so a
 //!   negative departure (a ditch carved from a plane, TASK-S5-13) adds as a building does;
 //! - absolute moments `A_k = Σ |m| s^k`, `s = |u|`, `k = 0 … 16`: upper bounds (exact for points,
 //!   for a cube exact at `k = 0, 2, 4` and taken at its far corner otherwise);
 //! - the reach `e`: every bit of matter is within `e` of `c`.
 //!
-//! The expansion of the potential about `c` to the octupole ([`Summary::difference`]) leaves out
-//! the orders `l ≥ 4`; their gradient is at most `Σ_{l≥4} (l+1) A_l / R^{l+2}` at a distance `R > e`
+//! The expansion of the potential about `c` to the hexadecapole ([`Summary::difference`]; to the
+//! octupole for an analytic body's summary) leaves out the orders `l ≥ 5` (`l ≥ 4`); their
+//! gradient is at most `Σ_{l≥5} (l+1) A_l / R^{l+2}` at a distance `R > e`
 //! from `c` ([`Summary::bound`], S4's `Multipole::bound` about a geometric centre: the dipole is
 //! kept, so nothing needs the centre of mass).
 //!
@@ -37,7 +39,9 @@ use super::tree::{THIRD, second_index, third_index};
 pub const ABSOLUTE_ORDERS: usize = 17;
 
 /// The first order the expansion of [`Summary::difference`] leaves out (it keeps the monopole,
-/// dipole, quadrupole and octupole).
+/// dipole, quadrupole and octupole). Since TASK-S25-16 a summary of cubes also carries the
+/// hexadecapole, and its bound starts one order later ([`Summary::kept`]); this is the first order
+/// left out by one that carries the octupole only, and what the controls take.
 pub const FIRST_LEFT_OUT: usize = 4;
 
 /// The mass moments and the bounds of a set of signed masses about a fixed centre. See the
@@ -55,6 +59,16 @@ pub struct Summary {
     /// `Σ m u_a u_b u_c`, kg m³, in the order xxx, yyy, zzz, xxy, xxz, xyy, yyz, xzz, yzz, xyz
     /// (raw, about `c`).
     pub third: [f64; 10],
+    /// `Σ m u_a u_b u_c u_d`, kg m⁴, raw, about `c`, one entry for each set of axes in the order of
+    /// [`FOURTH`] (xxxx, yyyy, zzzz, xxxy, xxxz, xyyy, yyyz, xzzz, yzzz, xxyy, xxzz, yyzz, xxyz,
+    /// xyyz, xyzz); read through [`Self::fourth_at`]. TASK-S25-16.
+    pub fourth: [f64; 15],
+    /// The highest order whose moments are carried and read: 4 (the hexadecapole) for a summary
+    /// of cubes or points and for sums and moves of such; 3 for one made from moments to the
+    /// octupole only (an analytic body's), whose `fourth` is not its own and is never read. The
+    /// expansion is read to this order ([`Self::difference`]) and the bound starts past it
+    /// ([`Self::bound`]).
+    pub kept: usize,
     /// `absolute[k]` bounds `Σ |m| s^k` from above, kg m^k, `s` the distance from `c`;
     /// `absolute[0]` is `Σ |m|` exactly.
     pub absolute: [f64; ABSOLUTE_ORDERS],
@@ -81,6 +95,8 @@ impl Summary {
             first: [0.0; 3],
             second: [0.0; 6],
             third: [0.0; 10],
+            fourth: [0.0; 15],
+            kept: 4,
             absolute: [0.0; ABSOLUTE_ORDERS],
             reach: 0.0,
         }
@@ -129,6 +145,25 @@ impl Summary {
             self.third[third_index(a, b, c)] +=
                 mass * u[a] * u[b] * u[c] + spread(a, b, c) + spread(a, c, b) + spread(b, c, a);
         }
+        // The cube's own fourth moments about its centre: `h⁴/80` on one axis, `h⁴/144` on two.
+        let h4 = side * side * side * side;
+        for (slot, &(a, b, c, d)) in FOURTH.iter().enumerate() {
+            let pair = |p: usize, q: usize, r: usize, t: usize| if p == q { own * u[r] * u[t] } else { 0.0 };
+            let spread = pair(a, b, c, d)
+                + pair(a, c, b, d)
+                + pair(a, d, b, c)
+                + pair(b, c, a, d)
+                + pair(b, d, a, c)
+                + pair(c, d, a, b);
+            let itself = if a == d {
+                mass * h4 / 80.0
+            } else if a == b && c == d {
+                mass * h4 / 144.0
+            } else {
+                0.0
+            };
+            self.fourth[slot] += mass * u[a] * u[b] * u[c] * u[d] + spread + itself;
+        }
         let weight = mass.abs();
         let d2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
         let far = d2.sqrt() + 0.5 * side * 3f64.sqrt();
@@ -157,6 +192,12 @@ impl Summary {
         self.third[third_index(a, b, c)]
     }
 
+    /// The fourth moment `abcd`, raw, about the centre.
+    #[must_use]
+    pub const fn fourth_at(&self, a: usize, b: usize, c: usize, d: usize) -> f64 {
+        self.fourth[fourth_slot(a, b, c, d)]
+    }
+
     /// The same matter about `to`: the raw moments moved by the binomial rules (exact algebra:
     /// with `δ = to − c`, `F' = F − Mδ`, `S'_ab = S_ab − F_a δ_b − F_b δ_a + M δ_a δ_b`, and the
     /// third moments likewise); the reach `e + |δ|`; each `A_l` the smaller of the triangle
@@ -182,6 +223,25 @@ impl Summary {
                 + (self.first[a] * d[b] * d[c] + self.first[b] * d[a] * d[c] + self.first[c] * d[a] * d[b])
                 - m * d[a] * d[b] * d[c];
         }
+        // The fourth: Π(u_i − δ_i) expanded, each term once for each choice of its axes.
+        for (slot, &(a, b, c, e)) in FOURTH.iter().enumerate() {
+            let x = [a, b, c, e];
+            let mut v = self.fourth_at(a, b, c, e);
+            for skip in 0..4 {
+                let [p, q, r] = others3(x, skip);
+                v -= self.third_at(p, q, r) * d[x[skip]];
+            }
+            for (i, j) in PAIRS {
+                let [p, q] = others2(x, i, j);
+                v += self.second_at(p, q) * d[x[i]] * d[x[j]];
+            }
+            for keep in 0..4 {
+                let [p, q, r] = others3(x, keep);
+                v -= self.first[x[keep]] * d[p] * d[q] * d[r];
+            }
+            out.fourth[slot] = v + m * d[a] * d[b] * d[c] * d[e];
+        }
+        out.kept = self.kept;
         if self.is_empty() {
             return out;
         }
@@ -228,6 +288,10 @@ impl Summary {
             for (o, p) in out.third.iter_mut().zip(moved.third) {
                 *o += p;
             }
+            for (o, p) in out.fourth.iter_mut().zip(moved.fourth) {
+                *o += p;
+            }
+            out.kept = out.kept.min(moved.kept);
             for (o, p) in out.absolute.iter_mut().zip(moved.absolute) {
                 *o += p;
             }
@@ -242,7 +306,7 @@ impl Summary {
     }
 
     /// `(V(upper) − V(lower))/G`, kg/m, at two points on a vertical line, by the expansion about
-    /// the centre to the octupole: `across` is the line's horizontal offset from the centre,
+    /// the centre to [`Self::kept`] (the hexadecapole, or the octupole for an analytic body's): `across` is the line's horizontal offset from the centre,
     /// `below` and `above` the two points' heights over it, metres, and `gap = below − above` as
     /// the caller knows it exactly (as [`super::kernel::cube_difference`] takes them). The
     /// monopole's and the dipole's differences are formed without cancellation (`1/a − 1/b =
@@ -251,14 +315,15 @@ impl Summary {
     /// farther than the reach.
     #[must_use]
     pub fn difference(&self, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
-        self.difference_to(3, across, below, above, gap)
+        self.difference_to(self.kept, across, below, above, gap)
     }
 
-    /// [`Self::difference`] with the expansion kept to `order` (0 the monopole … 3 the octupole;
-    /// more is the octupole): for controls that leave orders out, and for measuring what each
-    /// order is worth.
+    /// [`Self::difference`] with the expansion kept to `order` (0 the monopole … 3 the octupole, 4
+    /// the hexadecapole; never past [`Self::kept`]): for controls that leave orders out, and for
+    /// measuring what each order is worth.
     #[must_use]
     pub fn difference_to(&self, order: usize, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
+        let order = order.min(self.kept);
         let horizontal = across[0] * across[0] + across[1] * across[1];
         let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
         // 1/a − 1/b, from b² − a² = (below − above)(below + above).
@@ -279,8 +344,10 @@ impl Summary {
         -sum
     }
 
-    /// `−V/G`'s quadrupole and (for `order` 3) octupole terms at offset `d` from the centre, kg/m:
-    /// `Σ S_ab (3 d_a d_b − δ_ab R²)/(2R⁵) + [5 Σ T_abc d_a d_b d_c − 3R² Σ T_aac d_c]/(2R⁷)`.
+    /// `−V/G`'s quadrupole, (for `order` 3) octupole and (for 4) hexadecapole terms at offset `d`
+    /// from the centre, kg/m: `Σ S_ab (3 d_a d_b − δ_ab R²)/(2R⁵) + [5 Σ T_abc d_a d_b d_c − 3R²
+    /// Σ T_aac d_c]/(2R⁷) + [35 Σ H_abcd d_a d_b d_c d_d − 30 R² Σ H_aacd d_c d_d + 3 R⁴ Σ
+    /// H_aacc]/(8R⁹)`.
     fn higher(&self, order: usize, d: [f64; 3]) -> f64 {
         let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         let r = r2.sqrt();
@@ -299,10 +366,30 @@ impl Summary {
         if order >= 3 {
             out += (5.0 * cube - 3.0 * r2 * trace) / (2.0 * r2 * r2 * r2 * r);
         }
+        if order >= 4 {
+            // (1/24) Σ H_abcd ∂_abcd(1/R) = (35 H·dddd − 30 R² Σ H_aacd d_c d_d + 3 R⁴ Σ H_aacc)/(8R⁹).
+            let (mut four, mut two, mut zero) = (0.0, 0.0, 0.0);
+            for (slot, &(a, b, c, e)) in FOURTH.iter().enumerate() {
+                let times =
+                    [1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 6.0, 6.0, 12.0, 12.0, 12.0][slot];
+                four += times * self.fourth[slot] * d[a] * d[b] * d[c] * d[e];
+            }
+            for a in 0..3 {
+                for c in 0..3 {
+                    for e in 0..3 {
+                        two += self.fourth_at(a, a, c, e) * d[c] * d[e];
+                    }
+                    zero += self.fourth_at(a, a, c, c);
+                }
+            }
+            let r4 = r2 * r2;
+            out += (35.0 * four - 30.0 * r2 * two + 3.0 * r4 * zero) / (8.0 * r4 * r4 * r);
+        }
         out
     }
 
-    /// The most the orders the expansion leaves out (`l ≥ 4`) can change `V/G` between two points
+    /// The most the orders the expansion leaves out (`l ≥ 5`, or `l ≥ 4` when [`Self::kept`] is 3:
+    /// written below for 4) can change `V/G` between two points
     /// `separation` metres apart on a line every point of which is at least `distance` (`R`)
     /// metres from the centre, kg/m: `Σ_{l≥4} A_l min((l+1) separation / R^{l+2}, 2 / R^{l+1})`,
     /// the `A_l` to `l = 16` and past it `A_16 e^{l−16}` (since `s ≤ e`), summed until its terms are
@@ -316,7 +403,7 @@ impl Summary {
     #[must_use]
     pub fn bound(&self, distance: f64, separation: f64) -> f64 {
         let value = 2.0 * distance / separation.abs();
-        self.bound_by(FIRST_LEFT_OUT, &|l| ((l + 1) as f64).min(value), distance, separation)
+        self.bound_by(self.kept + 1, &|l| ((l + 1) as f64).min(value), distance, separation)
     }
 
     /// [`Self::bound`] for the orders from `first` on, with `factor(l)` in place of the gradient's
@@ -352,6 +439,84 @@ impl Summary {
             l += 1;
         }
         separation.abs() * sum
+    }
+}
+
+/// The fourth moments' sets of axes, each sorted, in the order [`Summary::fourth`] holds them.
+pub const FOURTH: [(usize, usize, usize, usize); 15] = [
+    (0, 0, 0, 0),
+    (1, 1, 1, 1),
+    (2, 2, 2, 2),
+    (0, 0, 0, 1),
+    (0, 0, 0, 2),
+    (0, 1, 1, 1),
+    (1, 1, 1, 2),
+    (0, 2, 2, 2),
+    (1, 2, 2, 2),
+    (0, 0, 1, 1),
+    (0, 0, 2, 2),
+    (1, 1, 2, 2),
+    (0, 0, 1, 2),
+    (0, 1, 1, 2),
+    (0, 1, 2, 2),
+];
+
+/// [`FOURTH`]'s slot of the axes `(a, b, c, d)` in any order, at `27a + 9b + 3c + d`.
+const FOURTH_AT: [usize; 81] = {
+    let mut out = [0; 81];
+    let mut i = 0;
+    while i < 81 {
+        let mut counts = [0; 3];
+        counts[i / 27] += 1;
+        counts[i / 9 % 3] += 1;
+        counts[i / 3 % 3] += 1;
+        counts[i % 3] += 1;
+        let mut slot = 0;
+        while slot < 15 {
+            let (a, b, c, d) = FOURTH[slot];
+            let mut want = [0; 3];
+            want[a] += 1;
+            want[b] += 1;
+            want[c] += 1;
+            want[d] += 1;
+            if want[0] == counts[0] && want[1] == counts[1] && want[2] == counts[2] {
+                out[i] = slot;
+            }
+            slot += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+/// [`FOURTH`]'s slot (and [`Summary::fourth`]'s) of the axes `(a, b, c, d)` in any order.
+#[must_use]
+pub const fn fourth_slot(a: usize, b: usize, c: usize, d: usize) -> usize {
+    FOURTH_AT[a * 27 + b * 9 + c * 3 + d]
+}
+
+/// The six pairs of four places.
+const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+/// The three axes of `x` other than the one at place `skip`.
+const fn others3(x: [usize; 4], skip: usize) -> [usize; 3] {
+    match skip {
+        0 => [x[1], x[2], x[3]],
+        1 => [x[0], x[2], x[3]],
+        2 => [x[0], x[1], x[3]],
+        _ => [x[0], x[1], x[2]],
+    }
+}
+
+/// The two axes of `x` other than those at places `i` and `j` (`i < j`).
+const fn others2(x: [usize; 4], i: usize, j: usize) -> [usize; 2] {
+    match (i, j) {
+        (0, 1) => [x[2], x[3]],
+        (0, 2) => [x[1], x[3]],
+        (0, 3) => [x[1], x[2]],
+        (1, 2) => [x[0], x[3]],
+        (1, 3) => [x[0], x[2]],
+        _ => [x[0], x[1]],
     }
 }
 

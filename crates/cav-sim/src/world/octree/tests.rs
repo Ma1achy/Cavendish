@@ -73,8 +73,12 @@ fn under(tree: &Octree, id: usize, leaves: &[Vec<Cube>]) -> Vec<Cube> {
 fn raw_error(a: &Summary, b: &Summary, side: f64) -> f64 {
     let scale = a.absolute[0].max(b.absolute[0]);
     let mut worst = (a.mass - b.mass).abs() / scale;
-    let orders: [(&[f64], &[f64], i32); 3] =
-        [(&a.first, &b.first, 1), (&a.second, &b.second, 2), (&a.third, &b.third, 3)];
+    let orders: [(&[f64], &[f64], i32); 4] = [
+        (&a.first, &b.first, 1),
+        (&a.second, &b.second, 2),
+        (&a.third, &b.third, 3),
+        (&a.fourth, &b.fourth, 4),
+    ];
     for (x, y, k) in orders {
         for (p, q) in x.iter().zip(y) {
             worst = worst.max((p - q).abs() / (scale * side.powi(k)));
@@ -83,7 +87,7 @@ fn raw_error(a: &Summary, b: &Summary, side: f64) -> f64 {
     worst
 }
 
-/// The raw moments (mass to third, and `Σ|m|`) of `cubes` about `centre`, each component summed
+/// The raw moments (mass to fourth, and `Σ|m|`) of `cubes` about `centre`, each component summed
 /// with Neumaier's compensation: the reference O1 holds the octree to. Summed plainly, a node of
 /// 10⁵ cubes is itself off by 2.9e-13 of `m side^k` (measured: §7.2), more than the octree.
 fn direct_sum(centre: Vec3, cubes: &[Cube]) -> Summary {
@@ -103,6 +107,7 @@ fn direct_sum(centre: Vec3, cubes: &[Cube]) -> Summary {
     out.first = std::array::from_fn(|i| field(&|p| p.first[i]));
     out.second = std::array::from_fn(|i| field(&|p| p.second[i]));
     out.third = std::array::from_fn(|i| field(&|p| p.third[i]));
+    out.fourth = std::array::from_fn(|i| field(&|p| p.fourth[i]));
     out.absolute[0] = field(&|p| p.absolute[0]);
     out
 }
@@ -124,7 +129,7 @@ cav_validate::case! {
     subsystem: "world",
     slice: "S5",
     reference: Exact,
-    against: "every node's mass, first, second and third raw moments about its centre, carried up the octree, against the direct sum over its chunks' cubes about the same centre (world-box and a small terrain world), each order relative to the node's mass times its side to that power",
+    against: "every node's mass, first, second, third and (since TASK-S25-16) fourth raw moments about its centre, carried up the octree, against the direct sum over its chunks' cubes about the same centre (world-box and a small terrain world), each order relative to the node's mass times its side to that power",
     unit: Relative,
     tolerance: 1e-13,
     measure: {

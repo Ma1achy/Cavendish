@@ -20,7 +20,7 @@ fn the_rings_cut_is_a_partition() {
     for case in [world_box(), terrain()] {
         let trees = trees_of(&case);
         let aims: Vec<Aim> =
-            case.bases.iter().map(|&b| aim(&case.spec, 0, b, 1e-4, Rule::Octupole)).collect();
+            case.bases.iter().map(|&b| aim(&case.spec, 0, b, 1e-4, Rule::Multipole)).collect();
         let radii = measured(&case.tree, &trees, &aims, 1e-4);
         assert!(radii.sides.iter().any(|r| r.is_finite()), "{}: some level is accepted", case.name);
         let total: f64 = case.tree.roots().map(|id| case.tree.summary(id).mass).sum();
@@ -69,7 +69,7 @@ fn r1(factor: f64) -> f64 {
         let reader =
             Reader::new(cav_core::forward::Instrument { quadrature: coarse, ..*readers.of(0).instrument() });
         for (b, &base) in case.bases.iter().enumerate() {
-            let mut probe = aim(&case.spec, 0, base, 1.0, Rule::Octupole);
+            let mut probe = aim(&case.spec, 0, base, 1.0, Rule::Multipole);
             probe.per = crate::world::radians_per_kg_m(&reader, base, 0.0);
             for row in &RINGS {
                 let cut = rings_with(&case.tree, &probe, &trees, &row.scaled(factor));
@@ -139,7 +139,7 @@ fn town_s_radii_measured() {
     // bases (bubble 0, no work cap) at 1e-2, 1e-4, 1e-6 rad.
     let town = case("town", crate::dev::town(), TOWN_BASES.to_vec());
     let trees = trees_of(&town);
-    let aims: Vec<Aim> = town.bases.iter().map(|&b| aim(&town.spec, 0, b, 1.0, Rule::Octupole)).collect();
+    let aims: Vec<Aim> = town.bases.iter().map(|&b| aim(&town.spec, 0, b, 1.0, Rule::Multipole)).collect();
     for tolerance in [1e-2, 1e-4, 1e-6] {
         let radii = measured(&town.tree, &trees, &aims, tolerance);
         println!("{tolerance:.0e}: {:?}", radii.sides);
