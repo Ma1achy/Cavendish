@@ -670,7 +670,7 @@ fn skip_differences(skip: cav_render::world::BandSkip) -> (usize, usize) {
     (differ, worst)
 }
 
-/// The seams' band's skip of the march (TASK-S25-29) changes no pixel: over the band's flights
+/// The seams' band's limit on the march (TASK-S25-29) changes no pixel: over the band's flights
 /// (the dives with a turn at 160 and 1,000 m/s and the dive at 160, town, a page's rate), every
 /// frame drawn with the skip is the frame drawn marching every fragment, byte for byte.
 #[test]
@@ -680,12 +680,12 @@ fn gpu_the_band_skip_changes_no_pixel() {
     assert_eq!(differ, 0, "the band's skip changed {differ} pixels");
 }
 
-/// Its controls: a skip that loses the band's first half (in the band's pass) or the samples
-/// just past the band's end (in the ready pass) is seen.
+/// Its controls: a limit that loses the band's first half or its last (in the band's pass), or
+/// the samples just past the band's end (in the ready pass), is seen.
 #[test]
 fn gpu_the_band_skip_changes_no_pixel_control() {
     use cav_render::world::BandSkip;
-    for fault in [BandSkip::FaultInTheBand, BandSkip::FaultInTheReady] {
+    for fault in [BandSkip::FaultInTheBand, BandSkip::FaultInTheReady, BandSkip::FaultAtTheBandEnd] {
         let (differ, worst) = skip_differences(fault);
         println!("band skip {fault:?}: {differ} pixels differ, at most {worst} in a frame");
         assert!(differ > 0, "the fault {fault:?} is not seen");
