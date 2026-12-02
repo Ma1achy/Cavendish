@@ -391,7 +391,7 @@ fn brick_fragment(in: BrickOut) -> FragOut {
         // cell, so a cell keeps its threshold as the camera moves and the fade does not crawl
         // across the world; S5's was the screen's 4×4 pattern, which the world slid under.
         let c = vec3<u32>(hit.cell);
-        var threshold = hash_unit(in.brick ^ (c.x + 32u * (c.y + 32u * c.z)) * 2654435761u);
+        var threshold = hash_unit(in.brick ^ ((c.x + 32u * (c.y + 32u * c.z)) * 2654435761u));
         if w.draws.y == 1u {
             threshold = bayer(in.clip.xy);
         }

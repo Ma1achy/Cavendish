@@ -6,10 +6,15 @@ Legendre's coefficients) in exact rationals; homogenised by sigma_1 = X + Y + Z 
 coefficients of sigma_2^i sigma_3^j printed below: `kernel.rs`' `INVARIANT`. Run with Python 3:
 `python derive.py` (prints the table, checks it numerically, writes table.json beside it).
 """
+
+from __future__ import annotations
+
+import itertools
+import math
+import random
+from collections import defaultdict
 from fractions import Fraction as F
 from math import factorial
-from collections import defaultdict
-import itertools, random, math
 
 def mean_power(e):
     return F(0) if e % 2 else F(1, e+1)
@@ -17,7 +22,9 @@ def mean_power(e):
 def q_terms(l):
     terms = defaultdict(F)
     for j in range(l//2+1):
-        c = (1 if j%2==0 else -1) * F(factorial(2*l-2*j), 2**l * factorial(j)*factorial(l-j)*factorial(l-2*j))
+        c = (1 if j%2==0 else -1) * F(
+            factorial(2*l-2*j), 2**l * factorial(j)*factorial(l-j)*factorial(l-2*j)
+        )
         m = l-2*j
         for a in range(m+1):
             for b in range(m-a+1):
@@ -106,4 +113,7 @@ for _ in range(2000):
         worst = max(worst, abs(a-b))
 print('worst abs diff', worst)
 import json
-json.dump({str(l):[[i,j,str(c)] for (i,j),c in sorted(t.items())] for l,t in table.items()}, open('table.json','w'))
+json.dump(
+    {str(l):[[i,j,str(c)] for (i,j),c in sorted(t.items())] for l,t in table.items()},
+    open('table.json','w'),
+)

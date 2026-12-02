@@ -345,25 +345,49 @@
   title: 'Motion-geometry tests: harmonic ratio vs tilt and symmetries'
 - id: TASK-S6-05
   milestone: S11
-  title: "Source fingerprinting from combs (moved to S11 by the S6 brief: inference beside S11's non-learned baselines)"
+  title: "Source fingerprinting from combs (moved to S11 by the S6 brief: inference beside S11's non-learned baselines): cav-infer's comb search with folds, f0 above Nyquist resolved by jitter or reported ambiguous, tilt from the harmonic ratio as a pair (S11 brief: C1-C5)"
 - id: TASK-S7-01
   milestone: S7
-  title: Rigid solver with sub-stepping and exact rest
+  title: "Rigid solver with sub-stepping and exact rest: the soft step on the analytic colliders first (flight into contact, time of impact, restitution, Coulomb friction, the energy and momentum budgets); S7's brief docs/slices/S7.md 2 (islands and sleeping split to TASK-S7-10, the exact island solve to TASK-S7-11)"
 - id: TASK-S7-02
   milestone: S7
-  title: Voxel contact from distance sidecars
+  title: "Voxel contact from distance sidecars: a normal and signed distance per boundary leaf, the dual-tree midphase, reduction to four points, warm-start features, the floor, the world chunks, kinematic colliders, tunnelling, the rolling-sphere decision (docs/slices/S7.md 2, 3.2)"
 - id: TASK-S7-03
-  milestone: S7
-  title: 'Destruction: split into new bodies, mass conserved'
+  milestone: S30
+  title: "Destruction: split into new bodies, mass conserved (moved to S30 by the S7 brief, docs/slices/S7.md 6: the flood fill by face adjacency, children with the parent's unit and exact integer moments, velocities through the split)"
 - id: TASK-S7-04
-  milestone: S7
-  title: Structural support pass
+  milestone: S30
+  title: "Structural support pass (moved to S30 by the S7 brief, docs/slices/S7.md 6: what nothing holds up falls)"
 - id: TASK-S7-05
   milestone: S28
   title: 'Voxel FE modal analysis: cantilever and plate modes - the elastic mesh and operator (Q1 with incompatible modes, selective integration for nu >= 0.4, hanging nodes, sparse f64 on the CPU), patch test, cantilever and plate against the CPU shift-invert oracle, MacNeal-Harder beams (docs/research/elastic-solids.md 8, its S7-05a; moved to S28 by the owner''s ruling of 28 Nov 2026)'
 - id: TASK-S7-06
   milestone: S7
-  title: contact-gallery and million-bodies scenes
+  title: "contact-gallery and the S7 dev and library scenes (dev-drop, dev-stack, dev-heavy, dev-cradle, dev-incline, dev-pile, toppling-tower); million-bodies moved out by the S7 brief (docs/slices/S7.md 6): it needs its own research note first and is in plan/IDEAS.md"
+- id: TASK-S7-07
+  milestone: S7
+  title: "The S7 brief (docs/slices/S7.md): rigid dynamics and voxel contact, split from the plan's row; S30 takes destruction; the tasks split"
+- id: TASK-S7-08
+  milestone: S7
+  title: "Lattice moments: exact integer sums of a Sampled tree's mass moments per material, order- and thread-free; VoxTree::build_with_unit; mass, centre and inertia from them; the principal frame by a fixed-order Jacobi (docs/slices/S7.md 2, rows M1-M3)"
+- id: TASK-S7-09
+  milestone: S7
+  title: "The spec and the surfaces: BodySpec.contact, SceneSpec.dynamics and its tiers, friction and restitution on materials and the floor, the dynamics stage and its cache key, spawn ... contact, push, Subsystem::Dynamics, schema and widgets (docs/slices/S7.md 2, rows U1-U3)"
+- id: TASK-S7-10
+  milestone: S7
+  title: "Islands and sleeping: union-find islands, per-island sleep and wake, the island-parallel solve merged in sorted order, determinism on any thread count and in the page, the checkpoint (docs/slices/S7.md 2, rows Z1-Z3, Z5, D1-D4, K1-K3)"
+- id: TASK-S7-11
+  milestone: S7
+  title: "The exact island solve for heavy-on-light stacks in 3-D with friction (staggered exact solves, Fischer-Burmeister Newton as the fallback), the measured trigger ratio (docs/research/rigid-bodies.md 9 item 7; docs/slices/S7.md rows K4-K6)"
+- id: TASK-S7-12
+  milestone: S7
+  title: "Tracks and the read: DynTracks as S29 tracks in flight, contact and asleep segments, breaks at impacts, the contact ledger line, the bundle's track and event tables (version 6), store keys per body track (docs/slices/S7.md 2, rows T1-T4, Z4)"
+- id: TASK-S7-13
+  milestone: S7
+  title: "The app: the contacts overlay, island colours and sleeper tint, impact and sleep marks on the lane, the inspector card, the Dynamics panel (docs/slices/S7.md, rows U4, U5)"
+- id: TASK-S7-14
+  milestone: S7
+  title: "S7's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (new a-contact-body.md; a-body-or-a-motion.md and a-material.md updated), PROGRESS"
 - id: TASK-S8-01
   milestone: S8
   title: Uniform GPU fluid on the world volume
@@ -417,28 +441,55 @@
   title: 'Adaptive water proved as adaptive air was: refined equals uniform, at rest, no step on regrid'
 - id: TASK-S11-01
   milestone: S11
-  title: Python package cavendish in Four's style
+  title: "Python package cavendish in Four's style: crates/cav-py (pyo3, maturin, unsafe_code deny with no hand-written unsafe), Source, fields, split, windows, batches, align, manifest, verify, Result and the error catalogue mirrored from Rust (split by the S11 brief, docs/slices/S11.md 8: the torch adapter to TASK-S11-14)"
 - id: TASK-S11-02
   milestone: S11
-  title: Typed tables with roles; leak-proof batching
+  title: "Typed tables with roles; leak-proof batching: cav-data's field REFERENCE, the generated docs/datasets/fields.md, stubs and MCP fields, LeakingField and UnknownField (S11 brief: F1, F2, F4)"
 - id: TASK-S11-03
   milestone: S11
-  title: Splits, manifests, ledger, run cache, verify
+  title: "Splits, manifests, ledger, verify: shards of .npy with SHA-256 digests, a manifest that regenerates the dataset bit for bit, splits that never leak, cav verify for datasets and bundles (split by the S11 brief, docs/slices/S11.md 8: the run cache to TASK-S11-12)"
 - id: TASK-S11-04
   milestone: S11
-  title: Dataset builder in GUI and CLI
+  title: "Dataset builder in GUI and CLI: the dataset panel (vary from the inspector, role chips, split, estimate, preview), cav batch, cav fields, MCP dataset_build, dataset_status, fields and verify, one engine call"
 - id: TASK-S11-05
   milestone: S11
-  title: Baseline trackers and the CRB table
+  title: "Baseline trackers and the CRB table: cav-infer's likelihood (f64 central differences, Fisher, CRB, log r), the matched-filter bank with Gauss-Newton; exit: RMSE/sqrt(CRB) in [0.8, 1.25], bias under 0.1 sigma, 68 % coverage where log r <= 0.1, the sigma/2 control failing (split by the S11 brief, docs/slices/S11.md 8: grid inversion, rolling sigma, notch and excision to TASK-S11-15)"
 - id: TASK-S11-06
   milestone: S11
-  title: Benchmark sets with null scenes
+  title: "Benchmark sets with null scenes, written once with manifests and verified; docs/ml/benchmarks.md; the Stray et al. tunnel as a field anchor"
 - id: TASK-S11-07
   milestone: S11
-  title: 'Sampling studies: jitter, alias ratio, lost shots, lift excision'
+  title: "Sampling studies through datasets on AION-10 and AICE (VALIDATION 2.4): jitter floor, alias ratio, alternating sidebands, lost shots, zero-filling, lift excision, a week of nights, against new fixtures from the cadence scripts"
 - id: TASK-S11-08
   milestone: S11
-  title: "Each tower its own noise (the owner, 28 Nov 2026): a per-tower noise model as data - white phase noise per shot, coloured noise from a PSD, correlated noise shared between towers, drifts - seeded and keyed by shot index so any shot's noise is reproducible without generating the ones before it, over any length of run; oracles: the measured PSD of a long run matches the model, two runs with one seed are bit-identical, changing one tower's noise leaves the others' bits unchanged"
+  title: "Each tower its own noise (the owner, 28 Nov 2026): a per-tower noise model as data - white phase noise per shot, coloured noise from a PSD, correlated noise shared between towers, drifts - seeded and keyed by shot index so any shot's noise is reproducible without generating the ones before it, over any length of run; oracles: the measured PSD of a long run matches the model, two runs with one seed are bit-identical, changing one tower's noise leaves the others' bits unchanged (method from the note TASK-S11-10, by the S11 brief; S29's Noise action wired here)"
+- id: TASK-S11-09
+  milestone: S11
+  title: "S11's brief (docs/slices/S11.md): datasets, manifests and verify, Python and torch, per-tower noise and channels, the baselines and the bound, comb fingerprinting, the sampling studies; the task split and the S11 row of REBUILD 9"
+- id: TASK-S11-10
+  milestone: S11
+  title: "Research note docs/research/s11-keyed-noise.md (by the S11 brief): per-tower noise with random access at any readout Time (white, coloured from a PSD, shared between towers, drifts), blocked spectral synthesis against a random-frequency spectral sum, the error bound, and the covariance it gives the likelihood"
+- id: TASK-S11-11
+  milestone: S11
+  title: "Channels and the ULDM tone (by the S11 brief): a channel per body and population (target or ambient), Injection::Tone through S29's exact phase reduction, channel.npy and bundle version 6; oracles: the channels sum to the phase bit for bit, a tone has no comb"
+- id: TASK-S11-12
+  milestone: S11
+  title: "The run cache (split from TASK-S11-03 by the S11 brief): read-through, keyed by the scene's SHA-256, the window, the build and the platform; bit-identical to a fresh read, corruption found by digest, bounded and LRU"
+- id: TASK-S11-13
+  milestone: S11
+  title: "The dataset spec and its sources (by the S11 brief): DatasetSpec, vary laws on any path keyed per scene, scenes, recorded runs and S29's long runs in windows with block splits and guard gaps, events and marks as rows, unit-mass storage, the ledger of failed scenes; a window equal to cav run, bit for bit"
+- id: TASK-S11-14
+  milestone: S11
+  title: "The torch adapter (split from TASK-S11-01 by the S11 brief): python/examples/torch_dataset.py, an IterableDataset sharding windows by worker, with its test"
+- id: TASK-S11-15
+  milestone: S11
+  title: "The other baselines (split from TASK-S11-05 by the S11 brief): positivity-constrained grid inversion, the rolling-sigma transient mask, notch and excision, d_min from the Lomb-Scargle floor"
+- id: TASK-S11-16
+  milestone: S11
+  title: "The first trained model beside the baseline (by the S11 brief): amortised NPE for one body on a straight track (set encoder, spline flow, ensemble of five), judged by SBC, coverage, RMSE against the CRB and the baseline, and the exact posterior; cargo xtask model"
+- id: TASK-S11-17
+  milestone: S11
+  title: "S11's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (a dataset field, a baseline, a source's channel), PROGRESS"
 - id: TASK-S12-01
   milestone: S12
   title: "Beecroft stairwell scene and populations (docs/slices/S12.md 2.1-2.2): cav_sim::site::SITE, every number tagged paper, report or default and every default asked of George; the five populations (stairs, lift, foyer, cars, rodents) on S6's population machinery with the 24-hour rate tables, per-segment route speeds where S6 lacks them, SiteOptions (counterweight), the scenes beecroft-stairwell and beecroft-array, the floor slabs as static mass"
@@ -619,6 +670,9 @@
 - id: TASK-S6-19
   milestone: S6
   title: "S6's record: the demo, the tiers, the validation report against S25's tag, ARCHITECTURE, the recipes (a body or a motion, a population, a density function), PROGRESS"
+- id: TASK-S6-20
+  milestone: S6
+  title: "The camera's body (the owner, 2 Dec 2026): the walk camera can wear a body, off by default. A walker from TASK-S6-02 (per-bone trees, the skinned cage of TASK-S6-08), sized and weighted as set (default 1.75 m, 70 kg), its gait made procedurally from the camera's velocity (stride and cadence from speed, feet planted on the ground by the shared ray query of TASK-S25-13, turning and stopping blended), the eye at its head. The body is voxelised and read like any body, so the towers hear you walk about; it has a recorded track like any live body. Off, S20's exit holds (the camera never enters the scene or the read, bit for bit); on, the read equals the same walker placed by hand on the camera's recorded path. Pushing things over comes with S7's contact. Tests: the off-arm bit for bit; the on-arm against the hand-placed walker; feet within a cell of the ground on stairs and slopes; mass conserved by the cage to the bit"
 - id: TASK-S29-01
   milestone: S29
   title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
@@ -1054,6 +1108,21 @@
 - id: TASK-S28-05
   milestone: S28
   title: "S28's record: the demo, the validation report against the previous tag, ARCHITECTURE, PROGRESS"
+- id: TASK-S7-15
+  milestone: S7
+  title: "The camera's body pushes things (the coordinator, 2 Dec 2026): TASK-S6-20's walker as a kinematic collider with contact, its bones prescribed by the camera's recorded track and never pushed off its path; the contact impulse log; walking into a light box moves it by exactly the contact impulse (docs/slices/S7.md 2, row C8)"
+- id: TASK-S30-01
+  milestone: S30
+  title: "The S30 brief (docs/slices/S30.md): Things that break, from docs/research/rigid-bodies.md 3 and the rows drafted in docs/slices/S7.md 6"
+- id: TASK-S30-02
+  milestone: S30
+  title: "Carve and blast: removing voxels from a body as commands from every surface (shape, ray, blast), logged and undoable"
+- id: TASK-S30-03
+  milestone: S30
+  title: "Small fragments as debris below a leaf-count threshold, and the demolition scenes"
+- id: TASK-S30-04
+  milestone: S30
+  title: "S30's record: the demo, the validation report against S7's tag, ARCHITECTURE, PROGRESS"
 - id: TASK-S25-01
   milestone: S25
   title: "S25's brief from docs/research/performance-plan.md: the exits as speed-ups on the build PC against the S5 tag, web budgets, the read unchanged within its ledger"
@@ -1129,6 +1198,9 @@
 - id: TASK-S25-25
   milestone: S25
   title: "The patchable read (E2b, the owner's ruling of 1 Dec 2026): after an edit the changed cells read as new minus old through the same walk and kernels and added to each tower's kept read, within the ledger of a fresh read (town, world-box; control: the old cells not subtracted); E2b measured at 0.2x"
+- id: TASK-S25-26
+  milestone: S25
+  title: "The second interim review's fixes (docs/slices/S25-review-interim-2.md): a spec-grammar check of every WGSL module with a planted control (I1); nested pool steps held to the asked count or I2 withdrawn by the probe, X3 held; the stand-in detector's own region from the items' boxes, its control the far items dropped (I3); E7 re-measured quiet and alternated (I4); M1-M8"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

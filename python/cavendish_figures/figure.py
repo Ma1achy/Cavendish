@@ -37,7 +37,7 @@ FIGURE_VERSION: int = 2
 Column = npt.NDArray[np.float64]
 Flags  = npt.NDArray[np.bool_]
 
-# ========================================= THE FIGURE =========================================
+# ======================================= THE FIGURE =======================================
 
 
 @dataclass(frozen = True)
@@ -163,7 +163,7 @@ class Figure:
     provenance: dict[str, object]
 
 
-# ========================================== READING ==========================================
+# ======================================== READING =========================================
 
 
 def _colours(node: object) -> Colours | None:
@@ -201,12 +201,18 @@ def _axis(node: object) -> Axis | None:
     fields = table(node)
     name, unit, scale = fields.get("name"), fields.get("unit"), fields.get("scale")
     ends              = pair(fields.get("range"))
-    if not isinstance(name, str) or not isinstance(unit, str) or scale not in ("linear", "log") or ends is None:
+    if (
+        not isinstance(name, str) or not isinstance(unit, str)
+        or scale not in ("linear", "log") or ends is None
+    ):
         return None
     label        = fields.get("label")
     ticks, minor = _numbers(fields.get("ticks")), _numbers(fields.get("minor_ticks"))
     written      = rows_of(fields.get("tick_labels"))
-    if "label" not in fields or not (label is None or isinstance(label, str)) or ticks is None or minor is None:
+    if (
+        "label" not in fields or not (label is None or isinstance(label, str))
+        or ticks is None or minor is None
+    ):
         return None
     if len(written) != len(ticks) or not all(isinstance(text, str) for text in written):
         return None
@@ -311,7 +317,9 @@ def load(path: str | Path) -> Result[Figure, FigureError]:
     top     = table(raw)
     version = top.get("cavendish_figure")
     if not isinstance(version, int):
-        return Err(NotAFigure(path = source, why = "no `cavendish_figure` version: not a figure's .json"))
+        return Err(NotAFigure(
+            path = source, why = "no `cavendish_figure` version: not a figure's .json"
+        ))
     if version != FIGURE_VERSION:
         return Err(UnsupportedVersion(path = source, found = version, supported = FIGURE_VERSION))
     what = top.get("what")
@@ -322,30 +330,44 @@ def load(path: str | Path) -> Result[Figure, FigureError]:
     entries = [table(entry) for entry in rows_of(top.get("files"))]
     listed  = tuple(name for entry in entries if isinstance(name := entry.get("file"), str))
     if not listed or len(listed) != len(entries):
-        return Err(NotAFigure(path = source, why = "`files` is missing, empty or has an entry with no `file`"))
+        return Err(NotAFigure(
+            path = source, why = "`files` is missing, empty or has an entry with no `file`"
+        ))
     pictures = {".svg", ".pdf", ".png"}
     wanted   = named.name if named.suffix.lower() in pictures else listed[0]
     if wanted not in listed:
-        return Err(NotAFigure(path = source, why = f"the record lists no `{wanted}`: it lists {', '.join(listed)}"))
+        return Err(NotAFigure(
+            path = source, why = f"the record lists no `{wanted}`: it lists {', '.join(listed)}"
+        ))
     picture = entries[listed.index(wanted)]
     title, preset = picture.get("title"), picture.get("preset")
     size          = pair(picture.get("size_mm"))
     titled        = "title" in picture and (title is None or isinstance(title, str))
     if not titled or not isinstance(preset, str) or size is None:
-        return Err(NotAFigure(path = source, why = f"`title`, `preset` or `size_mm` of `{wanted}` is missing"))
+        return Err(NotAFigure(
+            path = source, why = f"`title`, `preset` or `size_mm` of `{wanted}` is missing"
+        ))
     axes = table(picture.get("axes"))
     x, y = _axis(axes.get("x")), _axis(axes.get("y"))
     if x is None or y is None:
-        why = f"`axes.x` or `axes.y` of `{wanted}` is missing or incomplete (name, unit, scale, range, label, marks)"
+        why = (
+            f"`axes.x` or `axes.y` of `{wanted}` is missing or incomplete "
+            "(name, unit, scale, range, label, marks)"
+        )
         return Err(NotAFigure(path = source, why = why))
     colours = _colours(picture.get("colours"))
     if colours is None:
         return Err(NotAFigure(path = source, why = f"`colours` of `{wanted}` is missing or incomplete"))
     data  = table(top.get("data"))
-    names = [name for column in rows_of(data.get("columns")) if isinstance(name := table(column).get("name"), str)]
+    names = [
+        name for column in rows_of(data.get("columns"))
+        if isinstance(name := table(column).get("name"), str)
+    ]
     file, layout = data.get("file"), data.get("format")
     if not isinstance(file, str) or layout not in ("csv", "npy") or not names:
-        return Err(NotAFigure(path = source, why = "`data.file`, `data.format` or `data.columns` is missing"))
+        return Err(NotAFigure(
+            path = source, why = "`data.file`, `data.format` or `data.columns` is missing"
+        ))
     beside = source.with_name(file)
     if not beside.is_file():
         return Err(Missing(path = beside))
@@ -365,14 +387,28 @@ def load(path: str | Path) -> Result[Figure, FigureError]:
         if not isinstance(across, str) or not isinstance(up, str):
             continue
         if across not in columns.value or up not in columns.value:
-            return Err(NotAFigure(path = source, why = f"series `{name}` names columns the data does not have"))
+            return Err(NotAFigure(
+                path = source, why = f"series `{name}` names columns the data does not have"
+            ))
         # A signal's series names the column that says which shots were taken (figures written
         # before it did have the column all the same, under the tower's name).
         at    = entry.get("taken_column")
-        flags = names[at] if isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(names) else f"shot taken by {name}"
-        taken = columns.value[flags] != 0.0 if flags in columns.value else np.ones(held, dtype = np.bool_)
-        series.append(Series(name = name, colour = colour, x = columns.value[across], y = columns.value[up], taken = taken,
-                             dash = _dash(entry)))
+        flags = (
+            names[at] if isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(names)
+            else f"shot taken by {name}"
+        )
+        taken = (
+            columns.value[flags] != 0.0 if flags in columns.value
+            else np.ones(held, dtype = np.bool_)
+        )
+        series.append(Series(
+            name   = name,
+            colour = colour,
+            x      = columns.value[across],
+            y      = columns.value[up],
+            taken  = taken,
+            dash   = _dash(entry),
+        ))
     return Ok(Figure(
         path       = source,
         file       = wanted,

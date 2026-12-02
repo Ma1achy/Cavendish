@@ -30,7 +30,7 @@ from pathlib import Path
 from .errors import FigureError, UnknownPreset
 from .result import Err, Ok, Result
 
-# ======================================== THE PALETTE ========================================
+# ====================================== THE PALETTE =======================================
 
 SERIES: tuple[str, ...] = ("#0b0dff", "#c01850", "#1086a6", "#e76f11", "#703088")
 """The series colours, in order: blue, crimson, teal, orange, purple (Cavendish's ``PAPER_SERIES``)."""
@@ -52,7 +52,7 @@ RULE:      str = "#cfcfcf"
 SPECTRUM:  str = "#6e6e6e"
 REFERENCE: str = "#8c8c8c"
 
-# ======================================== THE PRESETS ========================================
+# ====================================== THE PRESETS =======================================
 
 PRESETS: dict[str, tuple[float, float]] = {
     "paper-column": (85.0, 60.0),
