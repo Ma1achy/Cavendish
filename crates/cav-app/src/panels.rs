@@ -324,7 +324,17 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         Some(Target::Body(n)) => (spec.bodies[n - 1].label.clone(), theme::STRONG),
         Some(Target::Room) => ("room".to_owned(), theme::STRONG),
         Some(Target::Floor) => ("floor".to_owned(), theme::STRONG),
-        Some(Target::World) => ("world".to_owned(), theme::STRONG),
+        // The world: the piece and cell a click picked, when one did (TASK-S25-13).
+        Some(Target::World) => match (shell.world_pick, spec.world.as_ref()) {
+            (Some((cell, Some(p))), Some(w)) if p < w.pieces.len() => (
+                format!("world: {} · cell {} {} {}", w.pieces[p].label, cell[0], cell[1], cell[2]),
+                theme::STRONG,
+            ),
+            (Some((cell, _)), _) => {
+                (format!("world · cell {} {} {}", cell[0], cell[1], cell[2]), theme::STRONG)
+            }
+            _ => ("world".to_owned(), theme::STRONG),
+        },
         None => ("nothing selected".to_owned(), theme::WEAK),
     };
     let mut instrument =
@@ -1769,9 +1779,26 @@ fn canvas(
     }
     if response.clicked()
         && let Some(point) = response.interact_pointer_pos()
-        && let Some(n) = shell.body_under(pane, within(point), rect.size())
     {
-        asked.commands.push(Command::Select(Some(Target::Body(n + 1))));
+        if let Some(n) = shell.body_under(pane, within(point), rect.size()) {
+            asked.commands.push(Command::Select(Some(Target::Body(n + 1))));
+        } else {
+            // The world under the pointer, through the shared ray query (TASK-S25-13): the
+            // world is selected and the cell and its piece kept for the status bar.
+            let at = within(point);
+            let size = [f64::from(rect.width()), f64::from(rect.height())];
+            let picked = crate::tools::pick(
+                shell.engine.view(pane),
+                size,
+                [f64::from(at.x), f64::from(at.y)],
+                &shell.engine,
+                shell.ground(),
+            );
+            if picked.world.is_some() {
+                asked.commands.push(Command::Select(Some(Target::World)));
+            }
+            shell.world_pick = picked.world;
+        }
     }
     if response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
