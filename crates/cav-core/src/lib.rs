@@ -21,7 +21,7 @@
 //! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); the
 //! ellipsoid, ring, rod, sheet, disc and solids of revolution as exact potentials, `g` and `T` from
 //! jets, with their exact moments (`analytic`); sine and cosine of turns, the same bits on every
-//! platform (`trig`, S29).
+//! platform (`trig`, S29); time as whole spans and an offset, with phases reduced exactly (`time`, S29).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -41,6 +41,7 @@ pub mod maths;
 pub mod npy;
 pub mod polyhedral;
 pub mod spectrum;
+pub mod time;
 pub mod trig;
 pub mod voxel;
 
