@@ -27,6 +27,7 @@
 
 #![warn(missing_docs)]
 
+pub mod analytic;
 pub mod anchors;
 pub mod cadence;
 pub mod constants;
