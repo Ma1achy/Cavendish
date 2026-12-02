@@ -14,9 +14,6 @@ use crate::{cargo, step};
 /// The step's name, in every message it gives.
 pub const STEP: &str = "python_is_typed_and_its_tests_pass";
 
-/// The quick tier's name for the style check and pyright, in every message they give.
-pub const QUICK_STEP: &str = "python_keeps_the_owners_style";
-
 /// The checker of the owner's Python style (`.claude/skills/python-style`): spacing, banners,
 /// aligned columns, private methods, the future import and the line length.
 pub const CHECKER: &str = "scripts/style_check.py";
@@ -159,6 +156,5 @@ mod tests {
             let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
             assert_eq!(names, ["python style", "python style (control)", "pyright"]);
         }
-        assert_eq!(QUICK_STEP, "python_keeps_the_owners_style");
     }
 }
