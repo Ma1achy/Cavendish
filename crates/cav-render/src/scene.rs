@@ -559,7 +559,7 @@ pub fn drawables_hiding(
             continue;
         }
         let selected = highlight == Some(Target::Body(n + 1));
-        let at = Vec3::from_array(body.motion.position(time, gravity));
+        let at = Vec3::from_array(body.position(time, gravity));
         let radius = body.radius.max(BODY_RADIUS);
         let (from, until) = body.exists();
         let colour = linear(if selected { palette.selection } else { palette.body }, 1.0);

@@ -392,7 +392,7 @@ pub fn write_with(
     let positions = spec
         .bodies
         .iter()
-        .flat_map(|body| time.iter().flat_map(move |time| body.motion.position(*time, gravity)));
+        .flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
     let written = npy::write_f64(&mut file, &[bodies, nominal, 3], positions);
     finish(dir, "source_position.npy", written, file)?;
     list(
@@ -655,7 +655,7 @@ mod tests {
             check("source_mass", &[2], vec![scene.bodies[0].mass, 3.0]);
             let placement: Vec<f64> = scene.array.towers.iter().flat_map(|t| [t.position[0], t.position[1], t.position[2], 1.0, 0.0, 0.0, 0.0]).collect();
             check("detector_placement", &[towers, 7], placement);
-            let positions: Vec<f64> = scene.bodies.iter().flat_map(|body| signal.times(0).iter().flat_map(|t| body.motion.position(*t, 9.81))).collect();
+            let positions: Vec<f64> = scene.bodies.iter().flat_map(|body| signal.times(0).iter().flat_map(|t| body.position(*t, 9.81))).collect();
             check("source_position", &[2, shots, 3], positions);
             wrong += masked;
             let (shape, taken) = array(&dir, "valid").into_bool().unwrap();

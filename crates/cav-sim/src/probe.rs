@@ -155,7 +155,7 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
         if time < from || time >= until {
             continue;
         }
-        let at = Vec3::from_array(body.motion.position(time, gravity));
+        let at = Vec3::from_array(body.position(time, gravity));
         let Some(shape) = &body.shape else {
             let d = p - at;
             let r = d.length();
@@ -241,7 +241,7 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
         .map(|(t, tower)| {
             let distance = (point[0] - tower.position[0]).hypot(point[1] - tower.position[1]);
             let read = cell.as_ref().map(|(c, tree)| {
-                let at = Vec3::from_array(scene.bodies[c.body].motion.position(time, gravity));
+                let at = Vec3::from_array(scene.bodies[c.body].position(time, gravity));
                 crate::voxel_view::leaf_phase(scene, tree, &c.leaf, at, t, time)
             });
             let (phase, why) = match read {

@@ -423,6 +423,12 @@ pub struct BodySpec {
     pub shape: Option<crate::shape::ShapeSpec>,
     /// How it moves.
     pub motion: Motion,
+    /// How it is turned, as a closed form in time (TASK-S6-09): none (the default) for a body
+    /// that is not turned, which is read as it always was. A voxel or exact body is read turned,
+    /// exactly, with no re-voxelising; a point or a sphere ignores it except through a `Spin`'s
+    /// `pivot`, which moves its centre. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<crate::orientation::Orientation>,
     /// When it comes into being, seconds; from the start if absent.
     #[serde(default)]
     #[schemars(range(min = -1.0e6, max = 1.0e6))]
@@ -742,10 +748,32 @@ impl BodySpec {
             radius: 0.0,
             shape: None,
             motion,
+            orientation: None,
             appears: None,
             vanishes: None,
             folder: None,
         }
+    }
+
+    /// Where the body is and how it is turned at `t` seconds on the scene's clock: its motion's
+    /// position and its orientation's turn (TASK-S6-09). `gravity` is the site's, metres per
+    /// second squared (only the pendulum uses it). A body with no orientation is its motion's
+    /// position, the same bits, with no turn. Every place that put a body by `motion.position`
+    /// asks this (or [`crate::Poses`], which asks it for each body of a scene).
+    #[must_use]
+    pub fn pose(&self, t: f64, gravity: f64) -> cav_core::Pose {
+        let anchor = cav_core::Vec3::from_array(self.motion.position(t, gravity));
+        match &self.orientation {
+            None => cav_core::Pose::at(anchor),
+            Some(orientation) => orientation.pose_at(anchor, t),
+        }
+    }
+
+    /// Where the body's centre is at `t` (metres, the world's frame): [`Self::pose`]'s position,
+    /// as `[x, y, z]`.
+    #[must_use]
+    pub fn position(&self, t: f64, gravity: f64) -> [f64; 3] {
+        self.pose(t, gravity).position.to_array()
     }
 
     /// A body of `mass` kilograms that is `shape`, voxelised, on `motion`, there for the whole
@@ -1036,6 +1064,9 @@ impl SceneSpec {
                 shape.materials(&self.materials, &format!("{at}.shape.material")).map_err(SpecError)?;
             }
             body.motion.validate(&format!("{at}.motion")).map_err(SpecError)?;
+            if let Some(orientation) = &body.orientation {
+                orientation.validate(&format!("{at}.orientation")).map_err(SpecError)?;
+            }
             for (name, time) in [("appears", body.appears), ("vanishes", body.vanishes)] {
                 if let Some(time) = time {
                     within(&format!("{at}.{name}"), time, (-limits::DURATION, limits::DURATION))?;
@@ -1154,7 +1185,7 @@ impl SceneSpec {
         for body in &self.bodies {
             for step in 0..=8 {
                 let time = self.duration * f64::from(step) / 8.0;
-                include(body.motion.position(time, self.array.instrument.gravity));
+                include(body.position(time, self.array.instrument.gravity));
             }
         }
         // A scene that places nothing (no towers, no room, no bodies) is a box about the origin,
