@@ -15,6 +15,34 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
+
+Results, measurements and the places it parts from the research note: `docs/slices/S29.md` §7
+(TASK-S5-07). In short: the ellipsoid, ring, rod, sheets, disc, annulus, cylinder, cone, torus and
+any revolved profile are read exactly by closed forms and graded Gauss integrals of Carlson's
+integrals (`+ − × ÷ √` only), `g` and `T` by jets; they are `ShapeKind`s (`Cone`, `Torus`, `Ring`,
+`Rod`, `Sheet`, `Disc`; `Sphere`, `Ellipsoid`, `Cylinder` now read `Exact` too), drawn by the
+existing voxel path, read far by their exact moments. 116 fixtures at 50 digits; every oracle has
+its control arm. Not run here: the GPU tier, the demo, `validate --report` (two new cases).
+
+**Questions for the owner (the criterion is not moved; carried on with the measured one):**
+- *B2's "the cylinder's thin-rod limit equal theirs within 1e-14" cannot hold* for a solid read by
+  its surface: the thin cylinder differs from the rod by `a²` (4e-8 at 1 mm) and its sum cancels to
+  `a²` with rounding `ε/a`, so the closest agreement is about 1e-10 near `a = 1e-5`. The test holds
+  the `a²` law instead (a halving of `a` quarters the difference). Say if a different criterion
+  was meant (e.g. against the rod's own `a²` correction).
+- *The hand-over's rounding law is blind to direction* (also for S5's `Faceted`): an arm level
+  with a body far away has `U(upper) ≈ U(lower)` to second order, so the difference's rounding is
+  `ε R²/G²`, 1e-9 of the difference for a sphere 3 km away level with the arms. The ledger bounds the
+  far read, not the near one's rounding. A direction-aware law would move S5's measured switch, so
+  it is not changed here.
+
+**Calls worth a second look:** a thin body is drawn one pitch thick (a non-convex sheet as its convex
+hull) and refuses a material and any representation but `Exact`; `Shell` is not read exactly;
+`Revolved`'s rounding law is held to power 1 (the note fits 0.7); the narrowest panel is `2⁻⁴⁰`
+of its piece (a point on a body's own surface is held to about 1e-11); the oriented rod loses
+`ε|r|/d` within 1e-7 of its line.
+
 ## The owner's Python style (2 Dec 2026) — TASK-PY-STYLE
 
 The owner asked (2 Dec 2026) that the Python API, examples and scripts follow their style
@@ -81,6 +109,30 @@ Cavendish, as `python/examples/npe/` (the default: one small model that proves t
 table), or should Gradar's own code be the model that S11 judges against the baseline? And are any
 of the benchmark sets to be published (Zenodo, Hugging Face)? The default is that they are built
 locally and never published.
+## S12's brief (2 Dec 2026) — written ahead, waiting for S6, S29 and S11
+
+`docs/slices/S12.md` (TASK-S12-04), written in a cloud session so that S12's builder can start when
+S6, S29 and S11 are tagged. Settled in the brief:
+- **the site is one table** (`cav_sim::site::SITE`), every number tagged paper, report or default, and
+  a test holds every default to a line under "For George" below;
+- **five populations** on S6's machinery with the paper's rates by the hour; the ordering (stairs >
+  lift > foyer > cars > rodents) is the median member's peak, with bands; the masked fraction is the
+  paper's rolling-σ rule over seeded days, within ×2 of the published ~16 %;
+- **the ground** is a kinematic half-space shaken by N keyed Rayleigh plane waves (frequencies random in
+  strata so the field never recurs), read through the same flight, in the `ambient` channel; the
+  spectrum is **a labelled placeholder** until George has a site spectrum.
+
+Two things found while writing it, for the next look:
+- **[M17]'s far-field test is wrong at h = 12 m.** Eq. 13's factor has a zero at D = √2 h = 17 m, so
+  the exponent over 20–80 m runs from +3.5 to −2.8 and reaches −3 only from about 150 m. The brief's
+  C2 replaces it (the plan wins; one line there).
+- **The masked fraction is decided by how many shots a crossing masks.** About 2,450 far-above-noise
+  events a day at the paper's rates would mask nearly everything if each took a 101-shot window; ~16 %
+  needs about 3 shots an event. The note (TASK-S12-05) must read the paper's rule before anyone measures.
+
+New tasks: TASK-S12-04 to -08 (the brief; the research note; the Rayleigh kernel; Carlton's closed form
+and Fig. 3; the record). TASK-S12-01 to -03 keep their ids with fuller titles. Nothing waits on the
+owner. Questions for George are below ("For George"). The calls worth a second look are the brief's §9.
 
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
@@ -255,7 +307,30 @@ expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** a
 -24 the seams' flicker by your ruling: (b) changes nothing measured; (a) meets the flicker but
 breaks SE1 (1.37× against ≤ 0.5×). Neither kept; a question below (§7.18).
 
-**Next (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
+-26 the second interim review's fixes (§7.20): I1 every WGSL module held to the spec's operator
+grammar (quick) and compiled by Chrome's Tint (web tier), each with a planted control; I2 confirmed by
+the probe (4 at once on 2 threads, 8 on 3) and fixed by a lane budget shared by nested steps
+(exactly 2, 3, 5; control more); X3 built (a window keeps two cores); I3 the stand-in detector numbers
+each item and makes the regions from the items' boxes (control: the far bricks left out, 18.2 million
+`over`); M8 the detector at one sample a pixel (`edges` 0); M5 E4's control; M2, M6 the record and
+the docs. M1 found real (721 line pixels at a 3°/5° grazing view) and fixable (0 with the walk
+scaled by elevation) but the fix doubles the terrain flight's GPU time, so it is not shipped: a
+recorded measurement, open. E7/E4b/E1b re-measured quiet: see §7.20.
+**Next (from the S25 builder after -26, 2 Dec 2026):** TASK-S25-27 (the owner's ruling on the
+seams' flicker), not started in code. A drafted, untested patch for candidate (d) is at
+`docs/slices/S25/dither/candidate_d_patch.py.txt`, a draft kept as text (run from the repository's root). Each level's fade
+centre eases toward its finer ring's snapped middle by 1/k of what is left each frame, held within
+`SEAM_EASE_REACH` = 2 finer bricks of it across (inside `SEAM_SNAP`'s 3-brick margin, so the band
+stays in the finer box). Its height is the camera's, `reaches_band` is asked with the eased centre,
+the shader gets a mode 3 with an `eased` uniform array, and it does not advance on `retired_held`
+draws. k = 0 is today's (c) and k = 1 is (a), so one knob runs the family: (c), (a), (d) at k = 4, 8
+and 16. Measure each with `gpu_the_seams_dither_does_not_crawl` (≤ 0.25×), `gpu_ring_seams_are_hidden`
+(SE1 ≤ 0.5×; it renders the frames just before and after each snap, which suits easing), G1's
+flights, the overlap detector and E7. Make `seam_ease_frames` default to the winner (it derives
+Default, so it needs an `Option` or a constructor), and ask for a quiet window for E7. Also open
+from -26: M1's grazing lines, a cheaper "slipped under" test (the 4³ summary mask above the hit);
+M4 and M7's ignored measurements, to run.
+**Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
 reviewer's probe on nested pool steps first, then bound them or withdraw I2, and hold X3; I3 the
@@ -1413,6 +1488,16 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **Keyed noise (TASK-S11-10, 2 Dec 2026; `docs/research/s11-keyed-noise.md` §8).** The note recommends a keyed
+  bridge tree per Ornstein–Uhlenbeck term (no blocks, no joins; 5.6 µs per shot for a whole 1/f). Four calls for you:
+  (1) **licence**: it embeds Wichura's AS241 quantile (Applied Statistics, statlib) for the exact Gaussian; I did not
+  establish its terms; if unwanted the alternatives are a ziggurat with generated tables or a lower-accuracy rational
+  approximation. (2) **S11 §2 "σ per shot = white/√cycle"** is √2 larger than `paper-error-budget.md`'s
+  5×10⁻⁵ rad at 10⁻⁴ rad/√Hz and 2 s (σ = ASD/√(2T), one-sided); the note uses the latter: say if the brief's
+  line was meant. (3) **N3's "every one of 20 bins within 3 SE"** fails a correct generator in 6–18 % of runs on the red
+  kinds (measured); the note proposes the same 3-SE false-alarm level evaluated with the gamma law of the bin's
+  measured degrees of freedom: your word before any change to a criterion. (4) **T2** (≥ 10⁵ windows/s "with noise at
+  batch time") holds for white noise only; coloured noise costs ≈ 0.9 ms per five-tower window. Say whether T2 means white.
 - **The seams' flicker against SE1 (S25, TASK-S25-24, 2 Dec 2026; `docs/slices/S25.md` §7.18).**
   Your ruling (b) changes nothing measured (2,969 against 5,075, 0.59×): the snapped-box step it
   removes never acts in the flicker's views. The fallback (a), the fade measured from the snapped
@@ -1421,6 +1506,12 @@ mutation). Left, all minor:
   merged. Choose: (a) with SE1 restated (the band may jump at a snap); (c) accept 0.58× and keep
   SE1; (d) fund a fade centre that follows the snapped middle smoothly (eased over a few frames after
   each snap), measured against both. Until you say, the rule and both criteria stand.
+  **Answered 2 Dec 2026** (through the coordinator): "Fix the dither thing in the best way u think
+  and is measured to be best and looks best." TASK-S25-27, after TASK-S25-26: (d) and other
+  candidates (a blue-noise threshold per world cell, hysteresis on each point's level, a fade from
+  the snapped ring blended over frames) beside the current state, (a) and (c), each measured for the
+  flicker (≤ 0.25×), SE1 (≤ 0.5×), G1, the overlap detector and E7; the best that meets them is
+  kept, else the closest with its misses recorded and no criterion moved; pictures side by side.
 - **The seams' fade flickers where a point changes level twice (S25, TASK-S25-20, 1 Dec 2026;
   `docs/slices/S25.md` §7.12).** Criterion (yours, through the coordinator): the fade's flicker at
   most 0.25× a screen-fixed dither's. Measured by level, with the geometry's rounding left out:
@@ -1517,6 +1608,40 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   straight track (mass, position, velocity), then oscillator fingerprinting.
 - Is there a data format the real instrument will write? The `shots` table is ready to be read
   from one, so that a model trained on Cavendish runs unchanged on real data.
+**Added 2 Dec 2026 (`docs/slices/S12.md`): the Beecroft site.** None of this is in the paper or the
+design report as far as `reference/milestones/M17-site-and-baseline.md` records it, so each has a default
+(the brief's §2.1 table), and `every_site_default_is_asked_of_george` fails if a default is missing here.
+The frame is metres, x east, y north, z up, with the origin at tower 1's base (B2's floor).
+- **Stairs.** How far from the tower axis are the stairs, how many flights and landings, and is
+  "climbs at 0.5 m/s" the vertical rate or the rate along the stair? Default: a column 2.5 m from the
+  axis, the person walks 8 m at 1.0 m/s, climbs 15 m vertically at 0.5 m/s, leaves 8 m at 1.0 m/s. The 2.5
+  m is to be fitted once to Carlton & McCabe's Fig. 3 (~6 rad for a 75 kg walker) in the research note.
+- **The lift.** Shaft position (default 10 m from the axis, the "1000 kg at 10 m" of the paper's
+  summary), how far it travels (default z = 0 to 15 m), whether it ramps (default: no, 2.5 m/s from
+  rest), whether it goes down as well as up (default: up only, as the paper), and its counterweight
+  (default: none, as the paper; an option in the scene).
+- **The foyer and the road.** Heights above the base (default 12 m both), the foyer's line (default along
+  x at y = 5 m, 20 m long) and the road's bearing, length and lanes (default along x at y = 20 m, ±100
+  m, two ways).
+- **The rodents.** Do they live there, and is "about 300 paths each, a night" 96 s paths in a 10 × 10 m
+  patch 15 m below the launch point (default: yes, a flock route with a 4 m wavelength)?
+- **Rates by the hour.** Which hours are peak, midday and night (default: night 22–06, peaks 07–09 and
+  16–18, midday 11–14, other day hours the mean of peak and midday), whether weekends differ (default:
+  no), and whether the stairs are closed at night only (default: yes, as the paper) or during runs
+  (the same question as under "Added 25 Nov 2026").
+- **The array.** AION-10 is one tower. Where would the others stand if there were more (default: a 4 m
+  cross about tower 1, as `room`)?
+- **The structure.** Floor slabs (default: three, 6 × 5 × 0.3 m, concrete at 2400 kg/m³, at z = 5, 10 and
+  15 m, with a 1.2 m square shaft cut), and whether there are drawings.
+- **The ground.** Any measured seismic spectrum at the stairwell (a seismometer, a nearby station)?
+  Until there is: the placeholder (1e-7 m/√Hz vertical at 0.2 Hz, 0.5 octave wide), the half-space ν =
+  0.33, ρ = 2670 kg/m³, shear speed 1,600 m/s (Rayleigh speed about 1.5 km/s), the tower base 15 m
+  below the surface, and the stairwell's radius 5 m for the cavity bound. What is the ground under
+  Beecroft (Oxford clay near the surface, rock beneath)? It sets the Rayleigh speed, and the
+  gravity-gradient noise goes as 1/c_R.
+- **The shot noise for the masking study.** Carlton & McCabe use 250 µrad per shot; the goal is
+  1e-4 rad/√Hz (50 µrad at a 2 s cycle). Default: 250 µrad for the masking study, the scenes' own default
+  elsewhere.
 
 **Added 1 Dec 2026 (`docs/slices/S29.md`): the towers' clocks.**
 - Do the real towers fire from one shared trigger, or does each run on its own clock? The default

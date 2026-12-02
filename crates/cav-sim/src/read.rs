@@ -771,21 +771,28 @@ struct Found {
 
 /// How many threads a contribution is read on: what [`crate::pool::on_threads`] asked for on
 /// this thread, else `CAV_THREADS` if it is set to a number from 1 to 64, else one fewer than the
-/// machine's cores (the window keeps one), at least 1 and at most 8. The number changes how long
-/// a read takes and nothing else (`engine.thread_count`,
-/// `the_read_is_the_same_on_any_thread_count`).
+/// machine's cores (the window keeps one), at least 1 and at most 8. While a window draws
+/// ([`crate::pool::share_with_window`]) the answer is at most the cores less two, `CAV_THREADS`
+/// included (§3.1 X3 of `docs/slices/S25.md`). The number changes how long a read takes and
+/// nothing else (`engine.thread_count`, `the_read_is_the_same_on_any_thread_count`).
 #[must_use]
 pub fn threads() -> usize {
     if let Some(asked) = crate::pool::asked() {
         return asked;
     }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let asked = std::env::var("CAV_THREADS").ok().and_then(|text| text.trim().parse::<usize>().ok());
-    match asked {
+    threads_for(cores, crate::pool::window_draws(), asked)
+}
+
+/// [`threads`] on a machine of `cores` cores, with or without a window, `CAV_THREADS` as `asked`.
+#[must_use]
+pub fn threads_for(cores: usize, window: bool, asked: Option<usize>) -> usize {
+    let count = match asked {
         Some(count) if (1..=64).contains(&count) => count,
-        _ => {
-            std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8)
-        }
-    }
+        _ => cores.saturating_sub(1).clamp(1, 8),
+    };
+    if window { count.min(cores.saturating_sub(2).max(1)) } else { count }
 }
 
 /// [`contribution`] on a stated number of threads.
@@ -1243,8 +1250,6 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
-        let solid = shape.kind.faceted()?;
-        let density = exact_density(spec, n, &solid)?;
         let field = shape.materials(&spec.materials, "material")?.first().and_then(|m| m.field.clone());
         // The narrowest of the instruments' widest arm separations: the closed form is held to it.
         let separation = readers
@@ -1256,15 +1261,24 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
             })
             .fold(f64::INFINITY, f64::min);
         let mut source = match field.map(|f| f.core()) {
-            None => ExactBody::new(solid, density, separation, position),
+            None => {
+                let solid = shape.kind.analytic()?;
+                let density = exact_density(spec, n, solid.as_ref())?;
+                ExactBody::analytic(solid, density, separation, position)
+            }
             Some(f) => {
                 let Some((a, b)) = f.linear() else {
                     return Err(
                         "an Exact body's density field must be a polynomial of degree at most 1 (read it \
-                                Pieces for any other)"
+                         Pieces for any other)"
                             .into(),
                     );
                 };
+                // The linear closed form is of a polyhedron or a mesh.
+                let solid = shape.kind.faceted().map_err(|why| {
+                    format!("an Exact body with a density field must be a polyhedron or a mesh: {why}")
+                })?;
+                let density = exact_density(spec, n, &solid)?;
                 ExactBody::linear(solid, density + a, b, separation, position)?
             }
         };
@@ -1274,7 +1288,12 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let faces = source.faces();
-        (Shaped::Exact(Box::new(source)), 4 * faces as u64, format!("{faces} triangles"))
+        let what = if shape.kind.is_polyhedral() {
+            format!("{faces} triangles")
+        } else {
+            format!("{faces} kernel evaluations a point")
+        };
+        (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
         if !tree.graded.is_empty() && body.orientation.is_some() {
@@ -1317,21 +1336,21 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     Ok(Some(VoxelBody { source, max_nodes: share / per_node.max(1), still }))
 }
 
-/// The uniform density of `Exact` body `n` whose solid is `solid`, kg/m³: its material's, or its
-/// `mass` over the solid's volume when it has none.
+/// The uniform density of `Exact` body `n` whose solid is `solid`: its material's (kg/m³), or its
+/// `mass` over the solid's volume, area or length when it has none (kg/m³, kg/m² or kg/m).
 ///
 /// # Errors
 /// When its material is found neither in the scene nor in the library.
 pub(crate) fn exact_density(
     spec: &SceneSpec,
     n: usize,
-    solid: &cav_core::polyhedral::Faceted,
+    solid: &dyn cav_core::analytic::Analytic,
 ) -> Result<f64, String> {
     let body = &spec.bodies[n];
     let shape = body.shape.as_ref().ok_or("not a shaped body")?;
     match shape.materials(&spec.materials, "material")?.first() {
         Some(material) => Ok(material.density),
-        None => Ok(body.mass / solid.volume()),
+        None => Ok(body.mass / solid.measure()),
     }
 }
 /// A body watched while it is read: it is the body as a [`Source`], and it notes whether its

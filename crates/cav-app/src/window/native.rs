@@ -440,6 +440,10 @@ fn window(mut shell: Shell, options: &Options) -> Result<(), String> {
         queue: gpu.queue.clone(),
     });
     let minimise = options.minimised;
+    // A read never takes the window's core (S25 §3.1 X3): the read's pool keeps two cores free.
+    if !cav_sim::pool::share_with_window() {
+        eprintln!("cav-app: the read's workers were made before the window; they keep their number");
+    }
     eframe::run_native(
         "Cavendish",
         native,

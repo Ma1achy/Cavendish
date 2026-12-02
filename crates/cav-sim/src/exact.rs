@@ -33,6 +33,7 @@
 //! Frames: the solid's own frame is the body's, centred on the body's position (the world's axes:
 //! bodies do not turn), metres; masses kg; densities kg/m³; the source's results kg/m (`V/G`).
 
+use cav_core::analytic::{Analytic, Rounding};
 use cav_core::forward::Source;
 use cav_core::polyhedral::Faceted;
 use cav_core::voxel::kernel::upper_point_in_body;
@@ -49,16 +50,18 @@ pub const CLOSED_WITHIN: f64 = 1e-9 / (100.0 * f64::EPSILON);
 /// A solid of uniform density read exactly as a source of the forward model: the closed form
 /// near, the moments far (the module's documentation).
 pub struct ExactBody<P: Fn(f64) -> Vec3 + Sync> {
-    solid: Faceted,
+    solid: Box<dyn Analytic>,
     /// kg/m³: the uniform density, or a graded solid's density at its frame's origin.
     density: f64,
-    /// A graded solid's density gradient, kg/m⁴, the solid's frame (TASK-S6-07); `None` for a
-    /// uniform one, whose read is then what it was.
-    gradient: Option<Vec3>,
+    /// A graded solid's density gradient, kg/m⁴, the solid's frame, and the solid itself for its
+    /// linear closed form (TASK-S6-07); `None` for a uniform one, whose read is then what it was.
+    graded: Option<(Vec3, Faceted)>,
     /// The moments about the centroid, with `A_l = M r^l` and reach `r`.
     summary: Summary,
-    /// The solid's size `s`, metres ([`Faceted::size`]).
+    /// The solid's size `s`, metres ([`Analytic::size`]).
     size: f64,
+    /// How its closed form's rounding grows with distance ([`Analytic::rounding`]).
+    rounding: Rounding,
     /// The arm separation `G` the closed form's rounding is held to, metres.
     separation: f64,
     /// Where the body's frame is at a time: seconds on the scene's clock in, metres in the world's
@@ -79,6 +82,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
     /// instruments that read it), at `position`, always there.
     #[must_use]
     pub fn new(solid: Faceted, density: f64, separation: f64, position: P) -> Self {
+        Self::analytic(Box::new(solid), density, separation, position)
+    }
+
+    /// Any body of [`cav_core::analytic`] (or a [`Faceted`] solid) at uniform `density` (kg/m³ for
+    /// a solid, kg/m² for a sheet or disc, kg/m for a rod or ring), its closed form held to arms
+    /// `separation` metres apart, at `position`, always there.
+    #[must_use]
+    pub fn analytic(solid: Box<dyn Analytic>, density: f64, separation: f64, position: P) -> Self {
         let moments = solid.moments(density);
         Self::with_moments(solid, density, None, moments, separation, position)
     }
@@ -106,18 +117,19 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
         ]);
         let (moments, _) =
             cav_core::density::convex_moments(a, &field, &[(1.0, whole)], Vec3::ZERO).map_err(|e| e.0)?;
-        Ok(Self::with_moments(solid, a, Some(b), moments, separation, position))
+        let graded = Some((b, solid.clone()));
+        Ok(Self::with_moments(Box::new(solid), a, graded, moments, separation, position))
     }
 
     fn with_moments(
-        solid: Faceted,
+        solid: Box<dyn Analytic>,
         density: f64,
-        gradient: Option<Vec3>,
+        graded: Option<(Vec3, Faceted)>,
         moments: cav_core::voxel::Moments,
         separation: f64,
         position: P,
     ) -> Self {
-        let reach = 0.5 * solid.size();
+        let reach = solid.reach();
         let mut summary = Summary::empty(moments.centre);
         summary.mass = moments.mass;
         summary.second = moments.second;
@@ -129,13 +141,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
             power *= reach;
         }
         summary.reach = reach;
-        let size = solid.size();
+        let (size, rounding) = (solid.size(), solid.rounding());
         Self {
             solid,
             density,
-            gradient,
+            graded,
             summary,
             size,
+            rounding,
             separation,
             position,
             turn: None,
@@ -158,10 +171,17 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
         self.turn.as_ref().map(|f| f(time)).filter(|q| !q.is_identity())
     }
 
-    /// How many triangles each arm point costs: the read's work per point.
+    /// How many kernel evaluations (triangles, rings) each arm point costs: the read's work per
+    /// point ([`Analytic::cost`]).
     #[must_use]
     pub fn faces(&self) -> usize {
-        self.solid.faces().len()
+        self.solid.cost()
+    }
+
+    /// The body read, as the source takes it.
+    #[must_use]
+    pub fn solid(&self) -> &dyn Analytic {
+        self.solid.as_ref()
     }
 
     /// The solid's mass, kg.
@@ -172,17 +192,26 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
 
     /// Whether the closed form is the read at `distance` metres from the centroid.
     fn closed(&self, distance: f64) -> bool {
-        let ratio = distance / self.size;
-        if self.gradient.is_some() && distance >= 2.0 * self.summary.reach {
+        if self.graded.is_some() && distance >= 2.0 * self.summary.reach {
             // The linear form's rounding grows one order faster: within its range only.
+            let ratio = distance / self.size;
             let linear = ratio <= cav_core::polyhedral::linear::LINEAR_EXACT_WITHIN;
             return linear
                 && (self.separation <= 0.0 || ratio * ratio * distance / self.separation <= CLOSED_WITHIN);
         }
         // With no arm separation (no kick) the arms are at one point and nothing cancels.
-        self.separation <= 0.0
-            || distance < 2.0 * self.summary.reach
-            || ratio * ratio * distance / self.separation <= CLOSED_WITHIN
+        if self.separation <= 0.0 || distance < 2.0 * self.summary.reach {
+            return true;
+        }
+        // Rule (b): the moments are as exact as the form where the octupole's bound, `5 (e/R)⁴`,
+        // is under 1e-12 of the monopole's difference (about 1500 reaches).
+        let reach2 = self.summary.reach * self.summary.reach;
+        let d2 = distance * distance;
+        if d2 * d2 >= 5.0e12 * reach2 * reach2 {
+            return false;
+        }
+        // Rule (a): the form's own rounding in the arm difference is within 1e-9.
+        self.rounding.within(distance / self.size, distance / self.separation)
     }
 
     /// The arm points of one interferometer relative to the centroid: `(across, below, above)` as
@@ -253,11 +282,11 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
             let from_centroid = top - self.summary.centre;
             let nearer = from_centroid.length().min((from_centroid + direction * gap).length());
             if self.closed(nearer) {
-                match self.gradient {
+                match &self.graded {
                     // A graded solid (TASK-S6-07): its linear closed form at the two points, in
                     // the body's frame, where the gradient is.
-                    Some(b) if gap != 0.0 => {
-                        let at = |p: Vec3| self.solid.field_linear(self.density, b, p).potential;
+                    Some((b, faceted)) if gap != 0.0 => {
+                        let at = |p: Vec3| faceted.field_linear(self.density, *b, p).potential;
                         at(top) - at(top + direction * gap)
                     }
                     Some(_) => 0.0,
@@ -287,17 +316,13 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for ExactBody<P> {
             if self.closed(nearer) {
                 // The solid's own frame: its origin is the body's position, not the centroid.
                 let c = self.summary.centre;
-                if let Some(b) = self.gradient {
+                if let Some((b, faceted)) = &self.graded {
                     if gap == 0.0 {
                         return 0.0;
                     }
                     let at = |h: f64| {
-                        self.solid
-                            .field_linear(
-                                self.density,
-                                b,
-                                Vec3::new(across[0] + c.x, across[1] + c.y, h + c.z),
-                            )
+                        faceted
+                            .field_linear(self.density, *b, Vec3::new(across[0] + c.x, across[1] + c.y, h + c.z))
                             .potential
                     };
                     return at(above) - at(below);

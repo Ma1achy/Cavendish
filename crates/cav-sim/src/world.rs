@@ -666,6 +666,12 @@ fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64
     sum
 }
 
+/// A test's fault (the control of `the_read_is_the_same_on_any_thread_count`, the second interim
+/// review's M5): the leaves' blocks added into one sum as they finish, in whatever order the
+/// threads finish them, rather than kept apart and added in block order.
+#[cfg(test)]
+pub(crate) static SUM_AS_FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
         heights.map(|height| {
@@ -675,19 +681,31 @@ impl Source for WorldSource {
                 let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
                 let next = AtomicUsize::new(0);
                 let sums: Vec<Mutex<f64>> = blocks.iter().map(|_| Mutex::new(0.0)).collect();
+                #[cfg(test)]
+                let as_finished = (SUM_AS_FINISHED.load(AtomicOrdering::Relaxed), Mutex::new(0.0f64));
                 let work = || {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
                         let Some(block) = blocks.get(at) else { break };
                         let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
                         let orders = &orders[..orders.len().min(block.len())];
-                        *sums[at].lock().unwrap_or_else(PoisonError::into_inner) =
-                            leaves_at(block, orders, tower, height, lower, upper);
+                        let sum = leaves_at(block, orders, tower, height, lower, upper);
+                        #[cfg(test)]
+                        if as_finished.0 {
+                            *as_finished.1.lock().unwrap_or_else(PoisonError::into_inner) += sum;
+                            continue;
+                        }
+                        *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
                     }
                 };
                 let workers = crate::read::threads().clamp(1, blocks.len());
                 // Each block runs the queue's loop; a block that starts late finds it empty.
                 crate::pool::run(workers, workers, &|_| work());
+                #[cfg(test)]
+                if as_finished.0 {
+                    let finished = as_finished.1.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    return finished + self.far.at(tower, height, lower, upper);
+                }
                 sums.into_iter().map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).sum()
             };
             leaves + self.far.at(tower, height, lower, upper)

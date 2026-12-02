@@ -202,8 +202,8 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
         let exact = if shape.representation == crate::Representation::Exact {
             match shape
                 .kind
-                .faceted()
-                .and_then(|solid| Ok((crate::read::exact_density(scene, n, &solid)?, solid)))
+                .analytic()
+                .and_then(|solid| Ok((crate::read::exact_density(scene, n, solid.as_ref())?, solid)))
             {
                 Ok((density, solid)) => {
                     g = g + solid.attraction(density, p - at) * G;

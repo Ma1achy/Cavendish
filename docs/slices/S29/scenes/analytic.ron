@@ -1,0 +1,269 @@
+(
+    version: 1,
+    name: "analytic-bodies",
+    description: "TASK-S5-07: the nine analytic kinds read Exact (sphere, ellipsoid, cylinder; cone, torus, ring; rod, sheet, disc), 100 kg each, 1.6 m apart.",
+    duration: 12.0,
+    array: (
+        instrument: (
+            tower_height: 10.1,
+            ifo_separation: 5.0,
+            half_sequence: 0.73,
+            launch_velocity: 3.86,
+            cycle: 2.0,
+            atom_mass: 1.4431558652473234e-25,
+            gravity: 9.81,
+            kicks: 1000,
+            launch_floor: true,
+            sign: LowerMinusUpper,
+        ),
+        towers: [
+            (
+                label: "tower 1",
+                position: (0.0, 0.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+            (
+                label: "tower 2",
+                position: (4.0, 0.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+            (
+                label: "tower 3",
+                position: (-4.0, 0.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+            (
+                label: "tower 4",
+                position: (0.0, 4.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+            (
+                label: "tower 5",
+                position: (0.0, -4.0, 0.0),
+                timing: (
+                    offset: 0.0,
+                ),
+                instrument: None,
+            ),
+        ],
+        schedule: (
+            jitter: None,
+            alternate: None,
+            gaps: None,
+            window: None,
+            loss: 0.0,
+            seed: 0,
+        ),
+    ),
+    room: None,
+    floor: None,
+    bodies: [
+        (
+            label: "sphere",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Sphere(
+                    radius: 0.4,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (8.0, 1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "ellipsoid",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Ellipsoid(
+                    radii: (0.5, 0.35, 0.25),
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (9.6, 1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "cylinder",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Cylinder(
+                    radius: 0.3,
+                    length: 0.9,
+                    axis: X,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (11.2, 1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "cone",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Cone(
+                    radius: 0.4,
+                    height: 0.9,
+                    axis: Z,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (8.0, 0.0, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "torus",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Torus(
+                    major: 0.5,
+                    minor: 0.2,
+                    axis: Y,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (9.6, 0.0, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "ring",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Ring(
+                    radius: 0.5,
+                    axis: Z,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (11.2, 0.0, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "rod",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Rod(
+                    from: (-0.4, 0.1, 0.0),
+                    to: (0.5, -0.2, 0.3),
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (8.0, -1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "sheet",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Sheet(
+                    corners: [
+                        (-0.5, -0.4, 0.0),
+                        (0.5, -0.4, 0.0),
+                        (0.5, 0.4, 0.0),
+                        (-0.5, 0.4, 0.0),
+                    ],
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (9.6, -1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+        (
+            label: "disc",
+            mass: 100.0,
+            radius: 0.0,
+            shape: Some((
+                kind: Disc(
+                    outer: 0.5,
+                    inner: 0.2,
+                    axis: Z,
+                ),
+                pitch: 0.05,
+                supersample: 2,
+                material: None,
+                parts: [],
+                representation: Exact,
+            )),
+            motion: Static(
+                position: (11.2, -1.6, 2.0),
+            ),
+            appears: None,
+            vanishes: None,
+        ),
+    ],
+)
