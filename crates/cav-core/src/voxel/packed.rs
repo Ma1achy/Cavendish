@@ -134,7 +134,8 @@ fn encode(key: ChunkKey, supersample: u8, leaves: &[Leaf], palette: &[u8]) -> Re
     for leaf in leaves {
         let span = u64::from(morton::span(leaf.level.min(CHUNK_DEPTH)));
         let at = u64::from(leaf.key);
-        if leaf.level > CHUNK_DEPTH || at % span != 0 || at < end || at + span > CHUNK_CELLS as u64 {
+        if leaf.level > CHUNK_DEPTH || !at.is_multiple_of(span) || at < end || at + span > CHUNK_CELLS as u64
+        {
             return Err(bad(format!(
                 "a leaf at {at}, level {}, is out of order, unaligned or outside",
                 leaf.level
@@ -381,8 +382,11 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// A record read: its palette and its leaves.
+type Parsed = (Vec<u8>, Vec<Leaf>);
+
 /// Reads a record: the palette and the leaves, in Morton order, or `None` for an empty chunk.
-fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>, Vec<Leaf>)>, VoxelError> {
+fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<Parsed>, VoxelError> {
     let bad = |what: &str| VoxelError(format!("chunk {:?}: {what}", key.to_array()));
     if bytes.len() > MAX_PACKED_BYTES {
         return Err(bad(&format!(
@@ -391,7 +395,7 @@ fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>
         )));
     }
     let mut cur = Cursor { bytes };
-    let all = (|| -> Result<Option<(Vec<u8>, Vec<Leaf>)>, String> {
+    let all = (|| -> Result<Option<Parsed>, String> {
         let version = cur.byte()?;
         if version == SEALED_VERSION {
             return Err("a sealed (deflated) record: unseal it first (cav-engine's sealed::unseal)".into());
@@ -454,7 +458,7 @@ fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<(Vec<u8>
             let level = levels[i] as u8;
             let span = u64::from(morton::span(level));
             let at = end + u64::from(gaps[i]);
-            if at % span != 0 || at + span > CHUNK_CELLS as u64 {
+            if !at.is_multiple_of(span) || at + span > CHUNK_CELLS as u64 {
                 return Err(format!("a leaf at {at}, level {level}, is unaligned or outside the chunk"));
             }
             let count = if flags[i] == 1 { full } else { partial.next().map_or(0, |&c| c + 1) };

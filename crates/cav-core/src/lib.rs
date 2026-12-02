@@ -16,7 +16,7 @@
 //! schedule (keyed random numbers, spectral windows) and `.npy` files; the voxel tree, its shapes
 //! and the cube kernel; the boundary cells clipped exactly and their moments and pieces
 //! (`voxel::cut`), and the `Pieces` read with its ledger (`voxel::kernel`); the world volume's
-//! chunks, bricks and region-file bytes (`voxel::world`, `voxel::region`) and a node's summary of
+//! chunks, bricks and region-file bytes (`voxel::world`, `voxel::region`) and a chunk as packed columns (`voxel::packed`) and a node's summary of
 //! its matter (`voxel::summary`); the gravity of a uniform or linearly graded polyhedron in closed
 //! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); the
 //! ellipsoid, ring, rod, sheet, disc and solids of revolution as exact potentials, `g` and `T` from
