@@ -131,7 +131,7 @@
 # same on any thread count, and its control, the sums dealt by worker); quick 924 + 2 = 926.
 # TASK-S25-06 (the near leaves' split): 2 new quick tests (cav-sim: E3c's validation case and
 # the split within its budget with its control); quick 926 + 2 = 928.
-quick 928
+quick 932
 # TASK-S25-29 (the band's limit on the march): 2 new gpu tests (cav: the limit changes no pixel,
 # and its control of three planted faults); gpu 72 + 2 = 74.
 gpu 74
@@ -144,7 +144,8 @@ slow 70
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
-oracle 68
+# TASK-S12-07 (Carlton Eq. 13 and Fig. 3): 1 new oracle test (the case oracle.carlton_eq13_far_field) and 4 new quick tests (cav-sim: tests/carlton.rs).
+oracle 69
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
 # TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.
 # TASK-S29-04 (portable trig): 7 new quick tests (cav-core: trig, the case trig.sin_cos_turns among them), quick 859 -> 866 after the merge with TASK-S25-07's 3.
