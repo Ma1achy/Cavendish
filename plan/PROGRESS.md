@@ -161,17 +161,20 @@ expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** a
 -24 the seams' flicker by your ruling: (b) changes nothing measured; (a) meets the flicker but
 breaks SE1 (1.37× against ≤ 0.5×). Neither kept; a question below (§7.18).
 
-**Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
-and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
-a leaf whose series converges at a relaxed threshold `ε_s` (`order_needed` with `ε_s` instead of
-`SERIES_EPSILON`) takes that lower order, its truncation bounded by `ε_s·|M|(1/a + 1/b)` across the
-two arm points; a leaf that does not keeps today's exact path (split, prism), so no new bound is
-needed there. `ε_s` from the slack left after the walk and the local expansion
-(`τ − ledger − local`, per interferometer), and the `series` term `ε_s × read(Σ |M|(1/a + 1/b))`
-through the flight added to the ledger. The risk to check first: W3 (ledger ≤ 1000× the error)
-on `town`, since this term is a bound much looser than the truncation it covers.
-**Open, in the brief's order:** -06/-07/-16
-the budgeted order and L1, -09 leaves by regime, -13 the ray query, TASK-S24-03 … -07, -14 saving,
+**Next (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
+interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
+WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
+reviewer's probe on nested pool steps first, then bound them or withdraw I2, and hold X3; I3 the
+stand-in detector's "own region" from the items' boxes (tag each item by its index in the frame's
+list, judge `over` by `clipmap::ancestor` overlap), its control the far items dropped from
+`stand_in_groups`; I4 E7 re-measured quiet and alternated with the baseline (ask the coordinator
+for the window; the record already says missed: 0.603×, 0.504×); M1–M8, M1, M5 and M6 first.
+Then, in §8's order: -06 (the near leaves' split bounded by the budget: a leaf within reach still
+takes the kernel's exact split and prism; `budgeted_orders` in `world.rs` is where a split depth
+would be chosen), -16 (L1 at 1e-6 is the walk's cut, 688,799 leaves; not the kernel's), -09,
+-13, TASK-S24-03 … -07, -14, X3, and -15 the record. The seams' flicker waits on the owner's
+answer (below).
+**Open, in the brief's order:** -26, -06, -16, -09, -13, TASK-S24-03 … -07, -14, X3,
 -15 the record (demo, tiers, validation against `s5-the-world-octree`).
 
 **Decided, worth a second look.** `rayon` added (TASK-S25-08) for the read's pool, natively only,
