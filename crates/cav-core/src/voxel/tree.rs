@@ -251,6 +251,11 @@ pub struct VoxTree {
     /// Kilograms per cubic metre of a tree with [`Self::cuts`]: what its full cells and its pieces
     /// weigh by volume. 0 for a tree of sampled counts.
     pub density: f64,
+    /// Each leaf's moments under a density that varies (TASK-S6-07, [`crate::density`]), in the
+    /// order of [`Self::leaves`]; empty for a body of uniform materials, which then reads exactly
+    /// as before. When not empty they are what each leaf weighs and where its mass is, in place of
+    /// its count, its material's unit or its cut cell's piece ([`Self::with_graded`]).
+    pub graded: Vec<Moments>,
 }
 
 impl VoxTree {
@@ -325,9 +330,42 @@ impl VoxTree {
             mixed: Vec::new(),
             cuts: Vec::new(),
             density: 0.0,
+            graded: Vec::new(),
         };
         tree.moments = tree.bottom_up();
         Ok(tree)
+    }
+
+    /// The same tree with each leaf's moments `graded` (one for each leaf, in their order: what
+    /// [`crate::density::grade`] gives), the nodes' moments made again from them and
+    /// [`Self::unit`] the body's mass over its samples (its mean, for the picture).
+    ///
+    /// # Errors
+    /// When there is not one for each leaf, or one's mass is not a positive number.
+    pub fn with_graded(mut self, graded: Vec<Moments>) -> Result<Self, VoxelError> {
+        if graded.len() != self.leaves.len() {
+            return Err(VoxelError(format!(
+                "{} graded leaves for a tree of {} leaves",
+                graded.len(),
+                self.leaves.len()
+            )));
+        }
+        if let Some((n, m)) = graded.iter().enumerate().find(|(_, m)| !(m.mass.is_finite() && m.mass > 0.0)) {
+            return Err(VoxelError(format!("graded leaf {n} weighs {} kg: it must weigh something", m.mass)));
+        }
+        self.graded = graded;
+        self.moments = self.bottom_up();
+        self.unit = self.body().mass / self.samples as f64;
+        Ok(self)
+    }
+
+    /// Leaf `leaf`'s graded moments, when the tree is graded ([`Self::graded`]).
+    #[must_use]
+    pub fn graded_of(&self, leaf: &Leaf) -> Option<&Moments> {
+        if self.graded.is_empty() {
+            return None;
+        }
+        self.leaves.binary_search_by_key(&leaf.key, |l| l.key).ok().map(|i| &self.graded[i])
     }
 
     /// The tree of a body whose boundary cells carry their exact pieces
@@ -569,11 +607,14 @@ impl VoxTree {
         )
     }
 
-    /// A leaf's mass, kilograms: `count × 8^level × unit`, the unit its material's when the body
-    /// has several ([`Self::units`]); a cell several materials share weighs what
-    /// [`Self::mixed`] says.
+    /// A leaf's mass, kilograms: its graded mass when the tree is graded ([`Self::graded`]); else
+    /// `count × 8^level × unit`, the unit its material's when the body has several
+    /// ([`Self::units`]); a cell several materials share weighs what [`Self::mixed`] says.
     #[must_use]
     pub fn leaf_mass(&self, leaf: &Leaf) -> f64 {
+        if let Some(graded) = self.graded_of(leaf) {
+            return graded.mass;
+        }
         if let Some(cut) = self.cut_of(leaf) {
             return self.density * cut.piece.volume;
         }
@@ -588,10 +629,13 @@ impl VoxTree {
         leaf.samples() as f64 * self.units[usize::from(leaf.material)]
     }
 
-    /// A leaf's moments: a uniform cube, or a cut cell's piece ([`Self::cuts`]) at the tree's
-    /// density.
+    /// A leaf's moments: its graded moments when the tree is graded ([`Self::graded`]), else a
+    /// uniform cube, or a cut cell's piece ([`Self::cuts`]) at the tree's density.
     #[must_use]
     pub fn leaf_moments(&self, leaf: &Leaf) -> Moments {
+        if let Some(graded) = self.graded_of(leaf) {
+            return *graded;
+        }
         if let Some(cut) = self.cut_of(leaf) {
             let (rho, p) = (self.density, &cut.piece);
             return Moments {
@@ -698,6 +742,7 @@ impl VoxTree {
             + self.units.len() * size_of::<f64>()
             + self.mixed.len() * size_of::<MixedCell>()
             + self.cuts.len() * size_of::<super::cut::CutCell>()
+            + self.graded.len() * size_of::<Moments>()
     }
 }
 

@@ -687,6 +687,13 @@ pub struct TreeBody<P: Fn(f64) -> Vec3 + Sync> {
     solids: Vec<(super::cut::PieceSolid, Quad)>,
     /// Kilograms per cubic metre of the solids.
     density: f64,
+    /// The graded leaves (TASK-S6-07), after the solids, when the tree is graded
+    /// ([`VoxTree::graded`]): each read by [`super::graded::GradedCube::difference`]. Empty for a
+    /// uniform body, whose read is then what it was.
+    graded: Vec<super::graded::GradedCube>,
+    /// For a graded `Pieces` body: each solid's best linear density `(a, b)` in the frame of its
+    /// cell's centre (kg/m³, kg/m⁴), read near by the linear closed form; empty otherwise.
+    linear: Vec<(f64, Vec3)>,
     /// Within this many cells of an arm point a solid is read exactly.
     within: f64,
     /// Whether a solid beyond `within` adds its piece's octupole to `Second`'s read.
@@ -704,18 +711,35 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     /// The body of `tree` (its leaves are copied: the tree need not outlive it), at `position`,
     /// always there.
     pub fn new(tree: &VoxTree, position: P) -> Self {
-        let cubes = tree
+        let graded = tree
             .leaves
             .iter()
-            .map(|leaf| {
-                (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level))
+            .zip(&tree.graded)
+            .map(|(leaf, m)| {
+                super::graded::GradedCube::of(
+                    m,
+                    tree.block_centre(leaf.key, leaf.level),
+                    tree.side(leaf.level),
+                )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let cubes = if graded.is_empty() {
+            tree.leaves
+                .iter()
+                .map(|leaf| {
+                    (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             cubes,
             quads: Vec::new(),
             solids: Vec::new(),
             density: 0.0,
+            graded,
+            linear: Vec::new(),
             within: 0.0,
             octupole: false,
             position,
@@ -735,6 +759,30 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         use super::cut::Representation;
         let mut body = Self::new(tree, position);
         if tree.cuts.is_empty() || matches!(representation, Representation::Sampled | Representation::Fill) {
+            return body;
+        }
+        if !body.graded.is_empty() {
+            // A graded body: its cut cells as points with their graded moments (`Second`,
+            // `Pieces`); its other leaves graded cubes. `Centroid` keeps every leaf a graded cube.
+            if matches!(representation, Representation::Second | Representation::Pieces) {
+                let graded = std::mem::take(&mut body.graded);
+                for (leaf, g) in tree.leaves.iter().zip(graded) {
+                    if tree.cut_of(leaf).is_some() {
+                        let m = tree.leaf_moments(leaf);
+                        let side = tree.side(0);
+                        body.quads.push(Quad {
+                            centre: m.centre,
+                            mass: m.mass,
+                            second: m.second,
+                            third: m.third,
+                            side,
+                            reach: (m.centre - g.centre).length() + 0.5 * side * 3f64.sqrt(),
+                        });
+                    } else {
+                        body.graded.push(g);
+                    }
+                }
+            }
             return body;
         }
         let mut cubes = Vec::with_capacity(body.cubes.len());
@@ -794,6 +842,17 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         body.octupole = octupole;
         assert_eq!(solids.len(), body.quads.len(), "one solid a cut cell");
         body.density = tree.density;
+        if !tree.graded.is_empty() {
+            body.linear = tree
+                .cuts
+                .iter()
+                .map(|cut| {
+                    let leaf = super::Leaf { key: cut.key, level: 0, count: 1, material: 0 };
+                    let cell = tree.block_centre(cut.key, 0);
+                    super::graded::best_linear(&cut.piece, &tree.leaf_moments(&leaf), cell)
+                })
+                .collect();
+        }
         // Each far cell's reach from its piece's own vertices, where that is nearer than the
         // centroid's distance from the cell's centre plus the half-diagonal: every point of a
         // polyhedron is within its farthest vertex of any point (the distance is convex), and the
@@ -822,6 +881,8 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
             quads: Vec::new(),
             solids: Vec::new(),
             density: 0.0,
+            graded: Vec::new(),
+            linear: Vec::new(),
             within: 0.0,
             octupole: false,
             position,
@@ -833,7 +894,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     /// How many cubes and points are summed at each point asked about.
     #[must_use]
     pub fn cubes(&self) -> usize {
-        self.cubes.len() + self.quads.len() + self.solids.len()
+        self.cubes.len() + self.quads.len() + self.solids.len() + self.graded.len()
     }
 
     /// The ledger of a `Pieces` read ([`Self::with_pieces`]): a [`Source`] whose "difference" at
@@ -870,16 +931,22 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// A cut cell's piece by the polyhedral closed form, kg/m.
-    fn piece_exact(
-        &self,
-        solid: &super::cut::PieceSolid,
-        offset: Vec3,
-        height: f64,
-        lower: f64,
-        upper: f64,
-    ) -> f64 {
+    fn piece_exact(&self, k: usize, offset: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
+        let solid = &self.solids[k].0;
         let at = offset + solid.centre;
         let (below, above) = (height + lower - at.z, height + upper - at.z);
+        if let Some(&(a, b)) = self.linear.get(k) {
+            // A graded piece: its best linear density by the linear closed form, part by part.
+            return solid
+                .parts
+                .iter()
+                .map(|(sign, part)| {
+                    let at_point =
+                        |h: f64| part.field_linear(sign * a, b * *sign, Vec3::new(-at.x, -at.y, h)).potential;
+                    if lower == upper { 0.0 } else { at_point(above) - at_point(below) }
+                })
+                .sum();
+        }
         solid
             .parts
             .iter()
@@ -923,7 +990,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     ) -> (f64, f64, Option<f64>) {
         let offset = (self.position)(time) - tower;
         let (solid, q) = &self.solids[k];
-        let exact = self.piece_exact(solid, offset, height, lower, upper);
+        let exact = self.piece_exact(k, offset, height, lower, upper);
         if self.is_near(solid, q, offset, height, lower, upper) {
             (exact, exact, None)
         } else {
@@ -1025,12 +1092,17 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for TreeBody<P> {
                     quadrupole_difference(q.mass, &q.second, across, below, above, lower - upper)
                 };
             }
-            for (solid, q) in &self.solids {
+            for (k, (solid, q)) in self.solids.iter().enumerate() {
                 sum += if self.is_near(solid, q, offset, height, lower, upper) {
-                    self.piece_exact(solid, offset, height, lower, upper)
+                    self.piece_exact(k, offset, height, lower, upper)
                 } else {
                     self.piece_by_moments(q, offset, height, lower, upper)
                 };
+            }
+            for g in &self.graded {
+                let at = offset + g.centre;
+                let (below, above) = (height + lower - at.z, height + upper - at.z);
+                sum += g.difference([-at.x, -at.y], below, above, lower - upper);
             }
             sum
         })

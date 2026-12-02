@@ -845,7 +845,8 @@ fn contribution_with(
             for (at, tower) in towers.iter().enumerate() {
                 let (lower, upper, difference) = match floor.kind {
                     FloorKind::Slab { thickness } => {
-                        let slab = Slab { density: floor.density, thickness };
+                        // A graded slab reads as the uniform slab of the same column mass (TASK-S6-07).
+                        let slab = Slab { density: floor.column_density(), thickness };
                         let reading = readers.of(at).read(base(tower.position), &slab, 0.0);
                         (reading.lower, reading.upper, signed(at, reading.lower, reading.upper))
                     }
@@ -1231,6 +1232,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     let (source, per_node, what) = if shape.representation == Representation::Exact {
         let solid = shape.kind.faceted()?;
         let density = exact_density(spec, n, &solid)?;
+        let field = shape.materials(&spec.materials, "material")?.first().and_then(|m| m.field.clone());
         // The narrowest of the instruments' widest arm separations: the closed form is held to it.
         let separation = readers
             .readers
@@ -1240,7 +1242,19 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
                 instrument.kick_velocity().abs() * instrument.half_sequence
             })
             .fold(f64::INFINITY, f64::min);
-        let mut source = ExactBody::new(solid, density, separation, position);
+        let mut source = match field.map(|f| f.core()) {
+            None => ExactBody::new(solid, density, separation, position),
+            Some(f) => {
+                let Some((a, b)) = f.linear() else {
+                    return Err(
+                        "an Exact body's density field must be a polynomial of degree at most 1 (read it \
+                                Pieces for any other)"
+                            .into(),
+                    );
+                };
+                ExactBody::linear(solid, density + a, b, separation, position)?
+            }
+        };
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let faces = source.faces();
@@ -1695,7 +1709,7 @@ mod tests {
             };
             // The half-space of the dev scene, and a slab under towers standing at different heights.
             let mut slab = dev::infinite_floor();
-            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0 });
+            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
             for (n, tower) in slab.array.towers.iter_mut().enumerate() {
                 tower.position[2] = 0.37 * n as f64;
             }

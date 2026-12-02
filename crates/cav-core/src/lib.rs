@@ -6,7 +6,8 @@
 //! forms of a cadence's spectral window with keyed random numbers, and `.npy` files; the voxel
 //! tree, its shapes, the voxeliser, cut cells and their clippers, the cube kernel and the read of
 //! a voxel body (S3, S5); the world volume's chunks and bricks (S4) and the summaries of its
-//! octree's nodes (S5); the polyhedral closed form (S5), and for a linear density (S6).
+//! octree's nodes (S5); the polyhedral closed form (S5), and for a linear density (S6); density as
+//! a function of position and its exact cell moments (S6).
 //!
 //! ## What this crate is for
 //! The numbers and the physics every other crate shares: `f64` vectors and matrices, the physical
@@ -17,7 +18,9 @@
 //! (`voxel::cut`), and the `Pieces` read with its ledger (`voxel::kernel`); the world volume's
 //! chunks, bricks and region-file bytes (`voxel::world`, `voxel::region`) and a node's summary of
 //! its matter (`voxel::summary`); the gravity of a uniform or linearly graded polyhedron in closed
-//! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`).
+//! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); a
+//! material's density field, its noise and hashes, and the exact moments of each leaf under it
+//! (`density`), read by `voxel::graded`.
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -31,6 +34,7 @@ pub mod anchors;
 pub mod cadence;
 pub mod constants;
 pub mod defaults;
+pub mod density;
 pub mod forward;
 pub mod maths;
 pub mod npy;

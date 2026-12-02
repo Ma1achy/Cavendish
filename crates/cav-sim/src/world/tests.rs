@@ -537,6 +537,7 @@ fn the_world_is_a_source_like_any_other() {
         height: -1.0,
         kind: crate::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
+        gradient: None,
     });
     // Floor, world, then bodies: the order contributions are summed in.
     assert_eq!(read::sources(&spec), [SourceId::Floor, SourceId::World, SourceId::Body(0)]);

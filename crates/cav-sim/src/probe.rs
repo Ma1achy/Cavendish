@@ -133,8 +133,12 @@ fn floor_field(scene: &SceneSpec, z: f64) -> Option<f64> {
     let FloorKind::Slab { thickness } = floor.kind else { return None };
     let (top, bottom) = (floor.height, floor.height - thickness);
     let z = z.clamp(bottom, top);
-    // The matter below the point pulls it down, the matter above pulls it up.
-    Some(-2.0 * std::f64::consts::PI * G * floor.density * ((z - bottom) - (top - z)))
+    // The matter below the point pulls it down, the matter above pulls it up: each its column
+    // mass, the density `density + gradient·d` at depth `d` (TASK-S6-07).
+    let g = floor.gradient.unwrap_or(0.0);
+    let column = |from: f64, to: f64| floor.density * (to - from) + 0.5 * g * (to * to - from * from);
+    let (above, below) = (column(0.0, top - z), column(top - z, thickness));
+    Some(-2.0 * std::f64::consts::PI * G * (below - above))
 }
 
 /// The probe's reading at `point` (metres, the world's frame) of `scene` at `time`, with
@@ -433,14 +437,19 @@ mod tests {
         empty.bodies.clear();
         assert_ne!(probe(&empty, &[], 0.0, point).g, with.g, "the control: the ball is counted");
         // A slab floor, 0.5 m thick, under the point.
-        scene.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::Slab { thickness: 0.5 }, density: 2400.0 });
+        scene.floor = Some(FloorSpec {
+            height: 0.0,
+            kind: FloorKind::Slab { thickness: 0.5 },
+            density: 2400.0,
+            gradient: None,
+        });
         let floored = probe(&scene, &trees, 0.0, point);
         let slab = -2.0 * std::f64::consts::PI * G * 2400.0 * 0.5;
         assert!((floored.floor.unwrap()[2] - slab).abs() < 1e-15, "{:?}", floored.floor);
         assert!((floored.g[2] - with.g[2] - slab).abs() < 1e-15);
         assert_eq!(floored.counted(), "the bodies and the floor");
-        scene.floor = Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0 });
+        scene.floor =
+            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
         let half = probe(&scene, &trees, 0.0, point);
         assert!(half.floor.is_none() && half.not_counted.iter().any(|w| w.starts_with("the floor")));
         assert!(half.words(&scene).contains("not counted: the floor"));

@@ -816,6 +816,87 @@ impl ShapeSpec {
         materials: &[MaterialSpec],
         bytes: usize,
     ) -> Result<VoxTree, String> {
+        let tree = self.uniform_tree(mass, materials, bytes)?;
+        let palette = self.materials(materials, "material")?;
+        let Some(field) = palette.first().and_then(|m| m.field.as_ref()) else {
+            if let Some(m) = palette.iter().find(|m| m.field.is_some()) {
+                return Err(format!(
+                    "material `{}` has a density field: a part's material cannot carry one yet",
+                    m.label
+                ));
+            }
+            return Ok(tree);
+        };
+        let own = palette[0];
+        if !self.parts.is_empty() {
+            return Err(format!(
+                "material `{}` has a density field: a body with parts cannot carry one yet",
+                own.label
+            ));
+        }
+        self.graded(tree, own, &field.core(), bytes)
+    }
+
+    /// The density line of this body's ledger: how its voxels' moments were integrated under its
+    /// material's density field (TASK-S6-07), `None` when it has none. Grades the tree again (a
+    /// body without a field costs nothing here).
+    ///
+    /// # Errors
+    /// As [`Self::tree`].
+    pub fn density_ledger(
+        &self,
+        materials: &[MaterialSpec],
+    ) -> Result<Option<cav_core::density::DensityLedger>, String> {
+        let palette = self.materials(materials, "material")?;
+        let Some(field) = palette.first().and_then(|m| m.field.as_ref()) else { return Ok(None) };
+        let tree = self.uniform_tree(0.0, materials, usize::MAX)?;
+        let parts = if tree.cuts.is_empty() {
+            None
+        } else {
+            let solid = self.kind.solid()?;
+            Some(cut::piece_parts(solid.as_ref(), &tree).map_err(|e| e.0)?)
+        };
+        cav_core::density::grade(&tree, palette[0].density, &field.core(), parts.as_deref())
+            .map(|g| Some(g.ledger))
+            .map_err(|e| e.0)
+    }
+
+    /// `tree` graded by `material`'s density field `field` (its density plus the field, in the
+    /// body's frame): each leaf's exact moments ([`cav_core::density::grade`]).
+    fn graded(
+        &self,
+        tree: VoxTree,
+        material: &MaterialSpec,
+        field: &cav_core::density::DensityField,
+        bytes: usize,
+    ) -> Result<VoxTree, String> {
+        let extra = tree.leaves.len() * size_of::<cav_core::voxel::Moments>();
+        if tree.bytes().saturating_add(extra) > bytes {
+            return Err(format!(
+                "the tree and its graded leaves would weigh {} bytes, more than the {bytes} left it: use a \
+                 coarser pitch",
+                tree.bytes() + extra
+            ));
+        }
+        let parts = if tree.cuts.is_empty() {
+            None
+        } else {
+            let solid = self.kind.solid()?;
+            Some(cut::piece_parts(solid.as_ref(), &tree).map_err(|e| {
+                format!(
+                    "material `{}` has a density field: {}; read it Sampled, or use a polyhedron or a mesh",
+                    material.label, e.0
+                )
+            })?)
+        };
+        let graded = cav_core::density::grade(&tree, material.density, field, parts.as_deref())
+            .map_err(|e| format!("material `{}`'s density field: {}", material.label, e.0))?;
+        tree.with_graded(graded.moments).map_err(|e| e.0)
+    }
+
+    /// The tree at its materials' uniform densities: [`Self::tree_within`] before any density
+    /// field.
+    fn uniform_tree(&self, mass: f64, materials: &[MaterialSpec], bytes: usize) -> Result<VoxTree, String> {
         let solid = self.kind.solid()?;
         let budget = Budget::with_bytes(bytes);
         if self.representation.is_cut() {

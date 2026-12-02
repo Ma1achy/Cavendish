@@ -272,6 +272,11 @@ impl WorldSpec {
         }
         for (n, m) in self.materials.iter().enumerate() {
             m.validate(&format!("world.materials[{n}]"))?;
+            if m.field.is_some() {
+                return fail(format!(
+                    "world.materials[{n}].field: a world's materials cannot carry a density field yet (bodies can)"
+                ));
+            }
         }
         if self.pieces.len() > MAX_PIECES {
             return fail(format!("world.pieces: {} pieces is more than {MAX_PIECES}", self.pieces.len()));

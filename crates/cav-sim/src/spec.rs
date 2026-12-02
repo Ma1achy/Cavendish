@@ -642,6 +642,26 @@ pub struct FloorSpec {
     #[schemars(range(max = 1.0e5), extend("exclusiveMinimum" = 0.0))]
     #[schemars(extend("x-unit" = "kg/m³"))]
     pub density: f64,
+    /// How fast the density grows with depth below the surface, kg/m⁴ (TASK-S6-07): the density
+    /// at depth `d` is `density + gradient·d`, so positive is denser downward. Read in closed form
+    /// as the slab of the same column mass (a half-space's gradiometer reads none of it either
+    /// way). Not written when there is none, so files made before it keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "kg/m^4"))]
+    pub gradient: Option<f64>,
+}
+
+impl FloorSpec {
+    /// The uniform density of the slab of the same column mass, kg/m³: `density + gradient·t/2`
+    /// for a slab `t` thick; the surface density for a half-space (its difference does not depend
+    /// on the depth of matter).
+    #[must_use]
+    pub fn column_density(&self) -> f64 {
+        match (self.kind.clone(), self.gradient) {
+            (FloorKind::Slab { thickness }, Some(g)) => self.density + 0.5 * g * thickness,
+            _ => self.density,
+        }
+    }
 }
 
 /// What an infinite floor is made of, in depth.
@@ -974,6 +994,23 @@ impl SceneSpec {
             positive("floor.density", floor.density, limits::DENSITY)?;
             if let FloorKind::Slab { thickness } = floor.kind {
                 positive("floor.kind.Slab.thickness", thickness, limits::POSITION)?;
+                // The density at the slab's bottom: matter never weighs less than nothing.
+                if let Some(g) = floor.gradient {
+                    finite("floor.gradient", &[g])?;
+                    let bottom = floor.density + g * thickness;
+                    if bottom < 0.0 {
+                        return fail(format!(
+                            "floor.gradient: {g} kg/m⁴ makes the density {bottom} kg/m³ at the slab's bottom: below 0"
+                        ));
+                    }
+                }
+            } else if let Some(g) = floor.gradient {
+                finite("floor.gradient", &[g])?;
+                if g < 0.0 {
+                    return fail(format!(
+                        "floor.gradient: {g} kg/m⁴ makes a half-space's density fall below 0 at depth"
+                    ));
+                }
             }
             // The floor is an analytic slab whose field is uniform above it and only there.
             if let Some(tower) = self.array.towers.iter().find(|t| t.position[2] < floor.height) {
@@ -1270,8 +1307,12 @@ mod tests {
         spec.duration = 0.1 + 0.2; // 0.30000000000000004
         spec.array.towers[1].position = [std::f64::consts::PI, -1.0 / 3.0, 5e-324];
         spec.array.instrument.launch_velocity = 3.86 * (1.0 + f64::EPSILON);
-        spec.floor =
-            Some(FloorSpec { height: -1e-17, kind: FloorKind::Slab { thickness: 0.7 }, density: 2.4e3 });
+        spec.floor = Some(FloorSpec {
+            height: -1e-17,
+            kind: FloorKind::Slab { thickness: 0.7 },
+            density: 2.4e3,
+            gradient: None,
+        });
         spec.room = Some(RoomSpec {
             origin: [-5.0, -5.0, 0.0],
             size: [9_999.999_999_999_9, 10.0, 2.999_999_999_999_999_6],
@@ -1450,7 +1491,12 @@ mod tests {
             }),
             ("array.instrument.atom_mass", |s| s.array.instrument.atom_mass = 1.0),
             ("floor.height", |s| {
-                s.floor = Some(FloorSpec { height: 0.5, kind: FloorKind::HalfSpace, density: 2400.0 });
+                s.floor = Some(FloorSpec {
+                    height: 0.5,
+                    kind: FloorKind::HalfSpace,
+                    density: 2400.0,
+                    gradient: None,
+                });
             }),
         ];
         for (field, break_it) in cases {
@@ -1588,7 +1634,8 @@ mod tests {
             ("floor.density", |s| s.floor.as_mut().unwrap().density = f64::INFINITY),
         ];
         let mut base = SceneSpec::room();
-        base.floor = Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0 });
+        base.floor =
+            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
         assert_eq!(base.validate(), Ok(()), "the control: the unbroken spec is valid");
         for (field, break_it) in cases {
             let mut spec = base.clone();
@@ -1619,7 +1666,12 @@ mod tests {
         }
         let mut names = Vec::new();
         let mut spec = SceneSpec::room();
-        spec.floor = Some(FloorSpec { height: 0.0, kind: FloorKind::Slab { thickness: 1.0 }, density: 1.0 });
+        spec.floor = Some(FloorSpec {
+            height: 0.0,
+            kind: FloorKind::Slab { thickness: 1.0 },
+            density: 1.0,
+            gradient: None,
+        });
         fields(&serde_json::to_value(&spec).unwrap(), &mut names);
         names.sort();
         names.dedup();
@@ -1786,7 +1838,8 @@ mod tests {
             }),
         ];
         let mut base = SceneSpec::room();
-        base.floor = Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0 });
+        base.floor =
+            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
         base.bodies.push(BodySpec::point("mass", 1.0, [3.0, 0.0, 1.0]));
         for (field, break_it) in cases {
             let mut spec = base.clone();
@@ -1868,8 +1921,12 @@ mod tests {
     /// that every field with a range has a value to set.
     fn every_field() -> SceneSpec {
         let mut spec = SceneSpec::room();
-        spec.floor =
-            Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0 });
+        spec.floor = Some(FloorSpec {
+            height: -1.0,
+            kind: FloorKind::Slab { thickness: 1.0 },
+            density: 2400.0,
+            gradient: None,
+        });
         spec.array.schedule = ScheduleSpec {
             jitter: Some(JitterSpec { model: JitterModel::Walk, kind: JitterKind::Positive, delta: 0.1 }),
             alternate: Some(2.5),
@@ -2030,8 +2087,12 @@ mod tests {
     fn the_schema_states_the_ranges_validate_enforces() {
         let schema = SceneSpec::schema();
         let mut base = SceneSpec::room();
-        base.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0 });
+        base.floor = Some(FloorSpec {
+            height: 0.0,
+            kind: FloorKind::Slab { thickness: 1.0 },
+            density: 2400.0,
+            gradient: None,
+        });
         assert_eq!(base.validate(), Ok(()));
         // Control: a bound that is inclusive is stated as inclusive, and validate accepts it.
         let half = field_schema(&schema, &["InstrumentSpec", "half_sequence"]);
