@@ -1585,47 +1585,47 @@ fn each_transport_button_issues_its_command() {
         rig.click(drawn.rect.center());
     }
     assert!(transport(&rig, "end").enabled && transport(&rig, "step-forward").enabled);
-    assert_eq!((rig.shell.engine.time(), rig.shell.engine.journal().len()), (0.0, journal));
+    assert_eq!((rig.shell.engine.time().seconds(), rig.shell.engine.journal().len()), (0.0, journal));
     assert!(!rig.shell.playing && !rig.shell.console_open);
 
     // End, then start: one seek each, to the bit.
     rig.click_button("seek end");
-    assert_eq!(rig.shell.engine.time().to_bits(), duration.to_bits());
-    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(duration)));
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), duration.to_bits());
+    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(cav_core::time::Time::from_seconds(duration))));
     rig.frames(vec![vec![]]);
     let end = transport(&rig, "end");
     assert!(!end.enabled && end.tooltip.contains("the playhead is at the end"), "{}", end.tooltip);
     assert!(!transport(&rig, "step-forward").enabled);
     rig.click_button("seek start");
-    assert_eq!(rig.shell.engine.time(), 0.0);
-    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(0.0)));
+    assert_eq!(rig.shell.engine.time().seconds(), 0.0);
+    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(cav_core::time::Time::from_seconds(0.0))));
     // Play toggles, and the playhead moves while it plays.
     rig.click_button("play");
     assert!(rig.shell.playing);
     rig.frames(vec![vec![]; 6]);
-    assert!(rig.shell.engine.time() > 0.05);
+    assert!(rig.shell.engine.time().seconds() > 0.05);
     rig.click_button("play");
     assert!(!rig.shell.playing);
-    let paused = rig.shell.engine.time();
+    let paused = rig.shell.engine.time().seconds();
     rig.frames(vec![vec![]; 6]);
-    assert_eq!(rig.shell.engine.time(), paused);
+    assert_eq!(rig.shell.engine.time().seconds(), paused);
     // The step buttons: on to the first readout and back to the start's side of it.
     let first = rig.shell.engine.shots().unwrap().readout(0, 0);
     rig.click_button("step 1");
-    assert_eq!(rig.shell.engine.time().to_bits(), first.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), first.to_bits());
     rig.click_button("step 1");
     rig.click_button("step -1");
-    assert_eq!(rig.shell.engine.time().to_bits(), first.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), first.to_bits());
 
     // The keys, in the timeline: Alt+] and Alt+[ the ends, ] and [ a shot, Space plays.
     timeline_key(&mut rig, Key::CloseBracket, Modifiers::ALT);
-    assert_eq!(rig.shell.engine.time(), duration);
+    assert_eq!(rig.shell.engine.time().seconds(), duration);
     timeline_key(&mut rig, Key::OpenBracket, Modifiers::ALT);
-    assert_eq!(rig.shell.engine.time(), 0.0);
+    assert_eq!(rig.shell.engine.time().seconds(), 0.0);
     timeline_key(&mut rig, Key::CloseBracket, Modifiers::NONE);
-    assert_eq!(rig.shell.engine.time().to_bits(), first.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), first.to_bits());
     timeline_key(&mut rig, Key::OpenBracket, Modifiers::NONE);
-    assert_eq!(rig.shell.engine.time(), first, "control: no shot before the first, so [ does nothing");
+    assert_eq!(rig.shell.engine.time().seconds(), first, "control: no shot before the first, so [ does nothing");
     timeline_key(&mut rig, Key::Space, Modifiers::NONE);
     assert!(rig.shell.playing);
     timeline_key(&mut rig, Key::Space, Modifiers::NONE);
@@ -1634,7 +1634,7 @@ fn each_transport_button_issues_its_command() {
     rig.shell.keyboard.focus = vec!["timeline".into(), "timeline/end".into()];
     rig.shell.keyboard.nav_on = true;
     rig.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(rig.shell.engine.time(), duration);
+    assert_eq!(rig.shell.engine.time().seconds(), duration);
 
     // The time is typed where it is read: Enter on the field, a time, Enter.
     let typed = |rig: &mut Rig, field: &str, text: &str| {
@@ -1648,8 +1648,8 @@ fn each_transport_button_issues_its_command() {
     };
     assert_eq!(transport(&rig, "time").text, "12.00");
     typed(&mut rig, "time", "3.2");
-    assert_eq!(rig.shell.engine.time(), 3.2);
-    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(3.2)));
+    assert_eq!(rig.shell.engine.time().seconds(), 3.2);
+    assert_eq!(rig.shell.engine.journal().last(), Some(&Command::Seek(cav_core::time::Time::from_seconds(3.2))));
     assert_eq!(transport(&rig, "time").text, "3.20");
     // (S20's review, minor 11: the field shows the shot in flight, the one whose bar is lit; it
     // was "1", the shots read out by 3.2 s, beside the second shot's lit bar.)
@@ -1657,17 +1657,17 @@ fn each_transport_button_issues_its_command() {
     // The shot's number goes to that shot's readout.
     typed(&mut rig, "shot", "3");
     let third = rig.shell.engine.shots().unwrap().readout(0, 2);
-    assert_eq!(rig.shell.engine.time().to_bits(), third.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     assert_eq!(transport(&rig, "shot").text, "3");
     // Control: letters are no time and 9 is no shot of six; each is refused in words.
     assert!(!rig.shell.console_open);
     typed(&mut rig, "time", "soon");
-    assert_eq!(rig.shell.engine.time().to_bits(), third.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     assert!(rig.shell.console_open, "the refusal is said");
     let said = last_said;
     assert!(said(&rig).contains("`soon` is not a time in seconds"), "{}", said(&rig));
     typed(&mut rig, "shot", "9");
-    assert_eq!(rig.shell.engine.time().to_bits(), third.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     assert!(said(&rig).contains("shots 1 to 6"), "{}", said(&rig));
     // Esc leaves a field as it was.
     rig.shell.keyboard.focus = vec!["timeline".into(), "timeline/time".into()];
@@ -1676,7 +1676,7 @@ fn each_transport_button_issues_its_command() {
     rig.typed("7");
     rig.key(Key::Escape, Modifiers::NONE);
     rig.frames(vec![vec![]]);
-    assert_eq!(rig.shell.engine.time().to_bits(), third.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     // None of it is an edit of the scene.
     assert_eq!(rig.shell.engine.depth(), (1, 0), "the load alone");
 }
@@ -1697,7 +1697,7 @@ fn a_step_lands_on_a_shot_time() {
         (0..shots.count(0)).map(|k| shots.readout(0, k)).collect()
     };
     assert_eq!(readouts.len(), 6);
-    let bits = |rig: &Rig| rig.shell.engine.time().to_bits();
+    let bits = |rig: &Rig| rig.shell.engine.time().seconds().to_bits();
     rig.shell.run("step 1").unwrap();
     assert_eq!(bits(&rig), readouts[0].to_bits());
     rig.shell.run("step 1").unwrap();
@@ -1715,16 +1715,16 @@ fn a_step_lands_on_a_shot_time() {
     rig.shell.run("seek 4").unwrap();
     rig.shell.run("step -1").unwrap();
     assert_eq!(bits(&rig), readouts[1].to_bits());
-    assert!((rig.shell.engine.time() - (4.0 - cycle)).abs() > 1.0, "control: not one cycle back");
+    assert!((rig.shell.engine.time().seconds() - (4.0 - cycle)).abs() > 1.0, "control: not one cycle back");
     rig.shell.run("seek 4").unwrap();
     rig.shell.run("step 1").unwrap();
     assert_eq!(bits(&rig), readouts[2].to_bits());
     // A cycle step is the mean cycle, from wherever the playhead is.
     rig.shell.run("seek 4").unwrap();
     rig.shell.run("step -1 cycle").unwrap();
-    assert!((rig.shell.engine.time() - (4.0 - cycle)).abs() <= 1e-12);
+    assert!((rig.shell.engine.time().seconds() - (4.0 - cycle)).abs() <= 1e-12);
     rig.shell.run("step 2 cycle").unwrap();
-    assert!((rig.shell.engine.time() - (4.0 + cycle)).abs() <= 1e-12);
+    assert!((rig.shell.engine.time().seconds() - (4.0 + cycle)).abs() <= 1e-12);
     // Shift with the button, and with the key, is the cycle step.
     rig.frames(vec![vec![]]);
     let back = transport(&rig, "step-back").rect.center();
@@ -1735,17 +1735,17 @@ fn a_step_lands_on_a_shot_time() {
         modifiers: Modifiers::SHIFT,
     };
     rig.frames(vec![vec![Event::PointerMoved(back)], vec![shift(true)], vec![shift(false)], vec![]]);
-    assert!((rig.shell.engine.time() - 4.0).abs() <= 1e-12, "Shift+click: {}", rig.shell.engine.time());
+    assert!((rig.shell.engine.time().seconds() - 4.0).abs() <= 1e-12, "Shift+click: {}", rig.shell.engine.time().seconds());
     timeline_key(&mut rig, Key::CloseBracket, Modifiers::SHIFT);
-    assert!((rig.shell.engine.time() - (4.0 + cycle)).abs() <= 1e-12);
+    assert!((rig.shell.engine.time().seconds() - (4.0 + cycle)).abs() <= 1e-12);
     // (A US keyboard sends `{` for Shift+[: the same step.)
     timeline_key(&mut rig, Key::OpenCurlyBracket, Modifiers::SHIFT);
-    assert!((rig.shell.engine.time() - 4.0).abs() <= 1e-12);
+    assert!((rig.shell.engine.time().seconds() - 4.0).abs() <= 1e-12);
 
     // The ends: no shot after the last, and the refusal says so; the playhead stays.
     rig.shell.run("seek end").unwrap();
     assert!(rig.shell.run("step 1").unwrap_err().contains("no shot after the playhead"));
-    assert_eq!(rig.shell.engine.time(), 12.0);
+    assert_eq!(rig.shell.engine.time().seconds(), 12.0);
     assert!(rig.shell.run("step 1 cycle").unwrap_err().contains("at the end"));
     assert!(rig.shell.run("step 0").is_err() && rig.shell.run("step").is_err());
     rig.shell.run("step -1").unwrap();
@@ -1806,7 +1806,7 @@ fn speed_scales_playback() {
         rig.shell.run(&format!("speed {speed}")).unwrap();
         rig.shell.run("play").unwrap();
         rig.frames(vec![vec![]; N]);
-        rig.shell.engine.time()
+        rig.shell.engine.time().seconds()
     };
     let once = played("1");
     assert!((once - N as f64 / 60.0).abs() < 1e-6, "control: 1× is N·dt, {once}");
@@ -2075,7 +2075,7 @@ fn duration_is_typed_at_the_transport() {
     // A duration shorter than where the playhead is brings the playhead in with it.
     rig.shell.run("seek 10").unwrap();
     type_at_transport(&mut rig, "duration", "5");
-    assert_eq!((rig.shell.engine.spec().duration, rig.shell.engine.time()), (5.0, 5.0));
+    assert_eq!((rig.shell.engine.spec().duration, rig.shell.engine.time().seconds()), (5.0, 5.0));
     assert_eq!(
         (transport(&rig, "time").text.as_str(), transport(&rig, "duration").text.as_str()),
         ("5.00", "5.00")
@@ -2123,16 +2123,16 @@ fn the_end_loops_stops_or_runs_on() {
     rig.shell.run("load point").unwrap();
     let depth = rig.shell.engine.depth();
     near_end(&mut rig);
-    assert!(rig.shell.playing && rig.shell.engine.time() < 0.1, "wrapped: {}", rig.shell.engine.time());
+    assert!(rig.shell.playing && rig.shell.engine.time().seconds() < 0.1, "wrapped: {}", rig.shell.engine.time().seconds());
     assert_eq!((rig.shell.engine.spec().duration, edits(&rig), rig.shell.engine.depth()), (12.0, 0, depth));
 
     // Stop: exactly the end, and playing stops there.
     let mut rig = fresh("stop");
     near_end(&mut rig);
-    assert_eq!(rig.shell.engine.time().to_bits(), 12.0f64.to_bits());
+    assert_eq!(rig.shell.engine.time().seconds().to_bits(), 12.0f64.to_bits());
     assert!(!rig.shell.playing);
     rig.frames(vec![vec![]; 3]);
-    assert_eq!(rig.shell.engine.time(), 12.0, "and stays");
+    assert_eq!(rig.shell.engine.time().seconds(), 12.0, "and stays");
     assert_eq!(
         (rig.shell.engine.spec().duration, edits(&rig), rig.shell.engine.depth()),
         (12.0, 0, depth),
@@ -2141,17 +2141,17 @@ fn the_end_loops_stops_or_runs_on() {
     // Play from the end, stopped there: it stops again at once rather than run past it.
     rig.shell.run("play").unwrap();
     rig.frames(vec![vec![]; 2]);
-    assert!(!rig.shell.playing && rig.shell.engine.time() == 12.0);
+    assert!(!rig.shell.playing && rig.shell.engine.time().seconds() == 12.0);
 
     // Run on: the duration grows by the length it had when the run began.
     let mut rig = fresh("run-on");
     near_end(&mut rig);
     assert_eq!(rig.shell.engine.spec().duration.to_bits(), 24.0f64.to_bits(), "12 and its own length");
-    let time = rig.shell.engine.time();
+    let time = rig.shell.engine.time().seconds();
     assert!(rig.shell.playing && time > 12.0 && time < 12.1, "the playhead ran on: {time}");
     assert_eq!(rig.shell.engine.depth(), (depth.0 + 1, 0));
     rig.frames(vec![vec![]; 30]);
-    assert!(rig.shell.engine.time() > time + 0.4 && rig.shell.engine.spec().duration == 24.0);
+    assert!(rig.shell.engine.time().seconds() > time + 0.4 && rig.shell.engine.spec().duration == 24.0);
     near_end(&mut rig);
     assert_eq!(rig.shell.engine.spec().duration, 36.0, "by the starting length again, not doubled");
     near_end(&mut rig);
@@ -2182,7 +2182,7 @@ fn the_end_loops_stops_or_runs_on() {
     let depth = rig.shell.engine.depth();
     rig.shell.playing = true;
     rig.frames(vec![vec![]; 6]);
-    let (time, duration) = (rig.shell.engine.time(), rig.shell.engine.spec().duration);
+    let (time, duration) = (rig.shell.engine.time().seconds(), rig.shell.engine.spec().duration);
     assert!((time - 1.0).abs() < 1e-6, "six frames at 10×: {time}");
     assert!(duration >= time, "{duration} holds {time}");
     assert!(((duration / 0.1).round() * 0.1 - duration).abs() < 1e-9, "whole blocks: {duration}");
@@ -2197,7 +2197,7 @@ fn the_end_loops_stops_or_runs_on() {
     assert_eq!(rig.shell.engine.spec().duration, limit, "600 000 and its length would pass the limit");
     assert!(rig.shell.playing);
     near_end(&mut rig);
-    assert_eq!((rig.shell.engine.time(), rig.shell.engine.spec().duration), (limit, limit));
+    assert_eq!((rig.shell.engine.time().seconds(), rig.shell.engine.spec().duration), (limit, limit));
     assert!(!rig.shell.playing, "at the limit playing stops");
     let log: Vec<String> = rig.shell.engine.log().iter().map(|e| e.message.clone()).collect();
     assert!(log.iter().any(|m| m.contains("run on stopped at 1000000 s")), "{log:?}");
@@ -3237,8 +3237,8 @@ fn slow_task_transport_and_folders() {
     // Step forward three times: shot 3's readout, bit for bit. Control: after two it is not.
     for clicks in 1..=3 {
         rig.click_button("step 1");
-        let there = rig.shell.engine.time().to_bits() == third.to_bits();
-        assert_eq!(there, clicks == 3, "after {clicks} steps t = {}", rig.shell.engine.time());
+        let there = rig.shell.engine.time().seconds().to_bits() == third.to_bits();
+        assert_eq!(there, clicks == 3, "after {clicks} steps t = {}", rig.shell.engine.time().seconds());
     }
     rig.frames(vec![vec![]]);
     assert_eq!(transport(&rig, "shot").text, "3");

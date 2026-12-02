@@ -39,7 +39,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         let name = scene.name.clone();
         let mut engine = Engine::new();
         engine.apply(Command::load(scene)).expect("a dev scene loads");
-        engine.apply(Command::Seek(1.0)).expect("a seek");
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0))).expect("a seek");
         assert!(engine.settle(PATIENCE), "{name}: not settled in {PATIENCE:?}");
         let (_, signal) = engine.signal();
         let signal = signal.expect("a settled scene has a signal");
@@ -47,7 +47,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         out.push((format!("{name}/signal.upper"), signal.upper.clone()));
         out.push((format!("{name}/signal.gradiometer"), signal.gradiometer.clone()));
         out.push((format!("{name}/signal.clock"), signal.clock.clone()));
-        let Ok(Reply::Reading(reading)) = engine.query(&Query::Reading(Some(1.0))) else {
+        let Ok(Reply::Reading(reading)) = engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0)))) else {
             panic!("{name}: no reading")
         };
         let phases = reading.towers.iter().flat_map(|t| [t.lower, t.upper, t.gradiometer]).collect();

@@ -206,7 +206,7 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     let long = "x".repeat(3000);
     let mut n = 0;
     while engine.held().2 {
-        engine.apply(Command::Seek(1.0 + f64::from(n))).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1.0 + f64::from(n)))).unwrap();
         engine.apply(Command::set("description", json!(format!("{long} {n}")))).unwrap();
         n += 1;
     }
@@ -233,8 +233,8 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     // Commands after the stop are compared with the command before them, not with the journal's
     // last entry, which no longer moves. A seek now is not a step of the scrub that the journal
     // happens to end with: the journal is left exactly as it stopped.
-    engine.apply(Command::Seek(2.5)).unwrap();
-    engine.apply(Command::Seek(3.5)).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(2.5))).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(3.5))).unwrap();
     assert_eq!(engine.journal(), frozen.as_slice(), "the stopped journal was rewritten");
     // And a drag after the stop is still one step of undo: its steps continue one another.
     let steps = |engine: &Engine| {
@@ -248,7 +248,7 @@ fn a_journal_that_has_stopped_can_be_started_again() {
             .unwrap();
     }
     assert_eq!(steps(&engine), before + 1, "a drag after the journal stopped is one undo step");
-    engine.apply(Command::Seek(4.25)).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(4.25))).unwrap();
 
     // The way on. The state is kept: scene, comparison, panes, what each shows, cameras,
     // playhead, selection. The undo history starts again.
@@ -264,7 +264,7 @@ fn a_journal_that_has_stopped_can_be_started_again() {
     let answer = engine.run_line("journal restart").unwrap();
     assert!(answer.starts_with("the journal starts again"), "{answer}");
     assert_eq!(state(&engine), kept);
-    assert_eq!(kept.1, (Some("AICE 140 m".to_owned()), 2, 0, 4.25, Some(Target::Tower(3))));
+    assert_eq!(kept.1, (Some("AICE 140 m".to_owned()), 2, 0, cav_core::time::Time::from_seconds(4.25), Some(Target::Tower(3))));
     assert_eq!(engine.history(), (true, false));
     assert_eq!(steps(&engine), 1);
     // The journal is whole again and is the session: it replays to this state, from memory and

@@ -799,7 +799,7 @@ mod tests {
         forward.settle_reading(Duration::from_secs(60));
         assert_eq!(forward.readings_finished, 2);
         let (state, reading) = forward.reading();
-        assert_eq!((state, reading.unwrap().time), (SignalState::Refined, 4.0));
+        assert_eq!((state, reading.unwrap().time), (SignalState::Refined, Time::from_seconds(4.0)));
         // A reading for an earlier request than the one wanted is shown, as stale: asked of the
         // logic directly, since which of two arrivals a poll sees first is a matter of timing.
         let made = (*forward.reading.clone().unwrap()).clone();
@@ -824,7 +824,7 @@ mod tests {
         forward.hold(false);
         forward.settle_reading(Duration::from_secs(60));
         let (state, reading) = forward.reading();
-        assert_eq!((state, reading.unwrap().time), (SignalState::Refined, 6.0));
+        assert_eq!((state, reading.unwrap().time), (SignalState::Refined, Time::from_seconds(6.0)));
         assert_eq!(reading.unwrap().towers.len(), 5);
     }
 }

@@ -178,7 +178,7 @@ fn a_query_never_waits_for_the_worker() {
     // a call that waited for a result would never return.
     engine.hold_workers(true);
     set(&mut engine, "bodies[0].mass", json!(20.0)).unwrap();
-    engine.apply(Command::Seek(3.0)).unwrap();
+    engine.apply(Command::Seek(cav_core::time::Time::from_seconds(3.0))).unwrap();
     let Reply::Signal(signal) = engine.query(&query).unwrap() else { panic!("a signal") };
     let Reply::Reading(reading) = engine.query(&Query::Reading(None)).unwrap() else { panic!("a reading") };
     engine.query(&Query::Stats).unwrap();
@@ -186,7 +186,7 @@ fn a_query_never_waits_for_the_worker() {
     // Every call came back, and with what there was: the last whole signal and reading, marked
     // stale, and nothing new.
     assert_eq!((signal.state.as_str(), signal.times.len()), ("stale", 6));
-    assert_eq!((reading.state.as_str(), reading.towers.len(), reading.time), ("stale", 5, 0.0));
+    assert_eq!((reading.state.as_str(), reading.towers.len(), reading.time.seconds()), ("stale", 5, 0.0));
     assert_eq!(engine.signal().0, SignalState::Stale);
     assert_eq!(engine.contributions_finished(), finished, "nothing was computed on this thread");
     // A load is another scene altogether: its predecessor's results are not shown under its name.
@@ -201,7 +201,7 @@ fn a_query_never_waits_for_the_worker() {
     let Reply::Signal(whole) = engine.query(&query).unwrap() else { panic!("a signal") };
     let Reply::Reading(read) = engine.query(&Query::Reading(None)).unwrap() else { panic!("a reading") };
     assert_eq!((whole.state.as_str(), whole.times.len()), ("refined", 20));
-    assert_eq!((read.state.as_str(), read.towers.len(), read.time), ("refined", 5, 0.0));
+    assert_eq!((read.state.as_str(), read.towers.len(), read.time.seconds()), ("refined", 5, 0.0));
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn the_reading_follows_a_drag_and_the_console_speaks_of_it() {
     // After a reading away from the playhead, the reading held is the playhead's again.
     assert!(engine.settle(LONG));
     let Reply::Reading(back) = engine.query(&Query::Reading(None)).unwrap() else { panic!("readings") };
-    assert_eq!((back.state.as_str(), back.time), ("refined", 0.0));
+    assert_eq!((back.state.as_str(), back.time.seconds()), ("refined", 0.0));
     let signal = engine.run_line("signal 2").unwrap();
     assert!(signal.starts_with("# tower 2 · gradiometer · refined · 6 shots"), "{signal}");
     assert_eq!(signal.lines().count(), 7);
@@ -382,7 +382,7 @@ fn the_new_commands_and_queries_round_trip_through_json() {
     for query in [
         Query::Signal { tower: 3, channel: ChannelName::Upper, span: None, compared: false },
         Query::Reading(None),
-        Query::Reading(Some(2.5)),
+        Query::Reading(Some(cav_core::time::Time::from_seconds(2.5))),
     ] {
         let text = serde_json::to_string(&query).unwrap();
         assert_eq!(serde_json::from_str::<Query>(&text).unwrap(), query, "{text}");
@@ -445,7 +445,7 @@ fn a_value_with_strings_in_it_can_be_set_from_the_console() {
     assert_eq!(engine.spec().bodies[0].label, "the oscillator; number one");
     // In a script too: a `;` inside the JSON's quotes does not end the line.
     engine.run_script(r#"set name "two; words"; seek 2"#).unwrap();
-    assert_eq!((engine.spec().name.as_str(), engine.time()), ("two; words", 2.0));
+    assert_eq!((engine.spec().name.as_str(), engine.time().seconds()), ("two; words", 2.0));
     // A bare word is still a string, and a number a number.
     engine.run_line("set name comb").unwrap();
     engine.run_line("set duration 30").unwrap();
@@ -522,10 +522,10 @@ fn a_reading_does_not_wait_for_the_series() {
     assert_ne!(engine.signal().0, SignalState::Refined, "the series is held: it cannot have arrived");
     // The typed form of the same: `ask` waits for what the query needs and asks the worker for a
     // time that is not the playhead's, which `query` alone never does.
-    let Reply::Reading(direct) = engine.query(&Query::Reading(Some(7.5))).unwrap() else { panic!() };
+    let Reply::Reading(direct) = engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap() else { panic!() };
     assert_ne!(direct.state, "refined", "nobody had asked for 7.5 s");
-    let Reply::Reading(asked) = engine.ask(&Query::Reading(Some(7.5))).unwrap() else { panic!() };
-    assert_eq!((asked.state.as_str(), asked.time), ("refined", 7.5));
+    let Reply::Reading(asked) = engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(7.5)))).unwrap() else { panic!() };
+    assert_eq!((asked.state.as_str(), asked.time.seconds()), ("refined", 7.5));
     // Control: a signal is what does wait for the series; with no patience it says where it
     // stands, and once the series is let go it arrives.
     engine.set_patience(Duration::ZERO);
@@ -1440,7 +1440,7 @@ fn slow_a_truncated_world_read_reaches_every_reply() {
         else {
             panic!("a signal")
         };
-        let Reply::Reading(reading) = engine.ask(&Query::Reading(Some(1.0))).unwrap() else {
+        let Reply::Reading(reading) = engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0)))).unwrap() else {
             panic!("a reading")
         };
         let Reply::Periodogram(periodogram) = engine

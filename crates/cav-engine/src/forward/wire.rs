@@ -653,7 +653,7 @@ mod tests {
                 }
             }
             let direct = read::reading(spec, 1.0, &never).unwrap();
-            let Answer::Reading(sent) = answer(&serve(&reading_request(spec, 1.0))).unwrap() else {
+            let Answer::Reading(sent) = answer(&serve(&reading_request(spec, Time::from_seconds(1.0)))).unwrap() else {
                 panic!("{}: no reading came back", spec.name)
             };
             let phases = |r: &ReadingAt| -> Vec<u64> {
@@ -661,8 +661,8 @@ mod tests {
             };
             assert_eq!(phases(&direct), phases(&sent), "{}", spec.name);
             assert_eq!(
-                (direct.time.to_bits(), direct.estimate.to_bits()),
-                (sent.time.to_bits(), sent.estimate.to_bits())
+                (direct.time.span(), direct.time.offset().to_bits(), direct.estimate.to_bits()),
+                (sent.time.span(), sent.time.offset().to_bits(), sent.estimate.to_bits())
             );
             assert_eq!(
                 (direct.settled, direct.truncated, &direct.warnings, &direct.world),

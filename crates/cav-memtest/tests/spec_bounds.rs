@@ -273,7 +273,7 @@ fn the_journal_is_bounded_and_says_when_it_is_no_longer_whole() {
     assert!(roomy.held().2 && roomy.journal().len() == 3);
     let mut short = Engine::new();
     short.apply(Command::load(dev::point())).unwrap();
-    short.apply(Command::Seek(2.0)).unwrap();
+    short.apply(Command::Seek(cav_core::time::Time::from_seconds(2.0))).unwrap();
     assert!(short.held().2);
     let Ok(cav_engine::Reply::Journal(journal)) = short.query(&Query::Journal) else { panic!("a journal") };
     assert_eq!(Engine::replay(&journal).unwrap().digest(), short.digest());
