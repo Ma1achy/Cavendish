@@ -70,6 +70,26 @@ from cavendish_figures.redraw import envelope  # noqa: E402
 # ======================================== HELPERS =========================================
 
 
+def close(a: object, b: object, rtol: float, atol: float) -> bool:
+    """Whether ``a`` and ``b`` agree within ``rtol`` and ``atol`` (``numpy.allclose``, typed)."""
+    return bool(np.allclose(a, b, rtol = rtol, atol = atol))  # pyright: ignore[reportUnknownMemberType]
+
+
+def ydata(line: Line2D) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """A line's y values as floats (matplotlib's stubs leave their type open)."""
+    return np.asarray(cast("object", line.get_ydata()), dtype = np.float64)  # pyright: ignore
+
+
+def xdata(line: Line2D) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """A line's x values as floats (matplotlib's stubs leave their type open)."""
+    return np.asarray(cast("object", line.get_xdata()), dtype = np.float64)  # pyright: ignore
+
+
+def font_path(properties: object) -> str:
+    """The file matplotlib would draw ``properties`` in."""
+    return str(font_manager.findfont(properties))  # pyright: ignore
+
+
 def scratch() -> Path:
     """A fresh directory for one test's files."""
     return Path(tempfile.mkdtemp(prefix = "cavendish-figures-"))
@@ -173,14 +193,14 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
             ("y", axes.yaxis, figure.y, multiple, axes.get_ylim(), axes.get_yscale(), axes.get_ylabel())
         )
     for name, ruler, axis, scale, ends, kind, label in rulers:
-        if not np.allclose(np.asarray(ends) / scale, axis.range, rtol = 1e-12, atol = 0.0):
+        if not close(np.asarray(ends) / scale, axis.range, 1e-12, 0.0):
             found.append(f"{name}: limits {ends}, the record's are {axis.range}")
         if kind != ("log" if axis.log else "linear"):
             found.append(f"{name}: a {kind} scale")
         ticks = np.asarray(ruler.get_majorticklocs(), dtype = np.float64) / scale
         if (
             ticks.shape != (len(axis.ticks),)
-            or not np.allclose(ticks, axis.ticks, rtol = 1e-12, atol = 1e-300)
+            or not close(ticks, axis.ticks, 1e-12, 1e-300)
         ):
             found.append(f"{name}: major marks at {ticks.tolist()}, the record's are {list(axis.ticks)}")
         written = [
@@ -192,7 +212,7 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
         minor = np.asarray(ruler.get_minorticklocs(), dtype = np.float64) / scale
         if (
             minor.shape != (len(axis.minor_ticks),)
-            or not np.allclose(minor, axis.minor_ticks, rtol = 1e-12, atol = 1e-300)
+            or not close(minor, axis.minor_ticks, 1e-12, 1e-300)
         ):
             found.append(
                 f"{name}: minor marks at {minor.tolist()}, the record's are {list(axis.minor_ticks)}"
@@ -399,8 +419,9 @@ def test_dots_are_counted_over_the_span() -> None:
     narrow = replace(wide, x = replace(wide.x, range = (0.0, 99.0)))
     assert marked(narrow) == [True, True]
     # Control: the whole file in the span is more than 200 shots, and has no dots.
-    everything = replace(wide.x, range = (0.0, float(many)), ticks = (), tick_labels = ())
-    assert marked(replace(wide, x = everything)) == [False, False]
+    assert marked(
+        replace(wide, x = replace(wide.x, range = (0.0, float(many)), ticks = (), tick_labels = ()))
+    ) == [False, False]
 
 
 def test_a_dense_series_is_drawn_as_its_envelope() -> None:
@@ -413,7 +434,9 @@ def test_a_dense_series_is_drawn_as_its_envelope() -> None:
     y[8:12], taken[8:12] = -1e9, False
     runs = envelope(x, y, taken, 4)
     assert len(runs) == 2
-    assert all(float(np.max(np.abs(np.concatenate([most, least])))) <= 2.0 for _, most, least in runs)
+    assert all(
+        max(float(np.abs(most).max()), float(np.abs(least).max())) <= 2.0 for _, most, least in runs
+    )
     assert float(runs[0][0][1]) == (4.0 + 7.0) / 2.0
     # Control: every shot taken, the huge values are on it and the run is whole.
     whole = envelope(x, y, np.ones(16, dtype = np.bool_), 4)
@@ -430,7 +453,7 @@ def test_a_dense_series_is_drawn_as_its_envelope() -> None:
     _, axes = draw(edited(directory, "signal", told)).unwrap()
     lines   = [line for line in axes.get_lines() if line.get_gid() == "series"]
     assert len(lines) == 2 and lines[0].get_marker() != "o"
-    upper = np.asarray(lines[0].get_ydata(), dtype = np.float64)
+    upper = ydata(lines[0])
     assert bool(np.isnan(upper).any()) and len(upper) == 2 * (3 + 1), upper
 
 
@@ -660,8 +683,9 @@ def test_redraw_draws_the_house_style() -> None:
     assert axes.get_ylabel() == "ΔΦ, mrad" and abs(ys(drawn[1])[0] - (-1.0)) < 1e-12
     # The other kinds draw too.
     for what in ("cadence", "flight"):
-        written = redraw(loaded(directory, what), directory / f"{what}.png").unwrap()
-        assert png_size(written)[0] in (2007, 2008)
+        assert png_size(
+            redraw(loaded(directory, what), directory / f"{what}.png").unwrap()
+        )[0] in (2007, 2008)
 
 
 def test_a_shot_not_taken_is_not_plotted() -> None:
@@ -674,7 +698,7 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
     assert float(signal.series[1].y[2]) == 0.0 and bool(signal.series[0].taken.all())
     _, axes = draw(signal).unwrap()
     lines   = [line for line in axes.get_lines() if line.get_marker() != "s"]
-    second  = np.asarray(lines[1].get_ydata(), dtype = np.float64)
+    second  = ydata(lines[1])
     # The value is masked: matplotlib breaks the line there and draws no marker.
     assert [bool(np.isnan(value)) for value in second] == [False, False, True, False, False, False]
     kept = signal.series[1].y[signal.series[1].taken] * 1e3
@@ -683,9 +707,9 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
     hollow = [line for line in axes.get_lines() if line.get_marker() == "s"]
     assert len(hollow) == 1 and hollow[0].get_color() == synthetic.PALETTE[1]
     assert str(hollow[0].get_markerfacecolor()) == "none" and hollow[0].get_linestyle() == "None"
-    assert [float(value) for value in np.asarray(hollow[0].get_xdata(), dtype = np.float64)] == [5.75]
+    assert [float(value) for value in xdata(hollow[0])] == [5.75]
     assert [
-        float(value) for value in np.asarray(hollow[0].get_ydata(), dtype = np.float64)
+        float(value) for value in ydata(hollow[0])
     ] == [signal.y.range[0] * 1e3]
     # A figure written before the series named the column is read by the column's own name.
     source   = synthetic.write(directory / "older", "signal")
@@ -698,7 +722,7 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
         True, True, False, True, True, True
     ]
     # Control: tower 1 takes every shot: nothing of its line is masked, and it has no hollow marker.
-    first = np.asarray(lines[0].get_ydata(), dtype = np.float64)
+    first = ydata(lines[0])
     assert not np.isnan(first).any() and len(first) == 6
     # Control: drawn as it was before (every slot joined), the lost shot is a point at 0 rad.
     assert float((signal.series[1].y * 1e3)[2]) == 0.0 and not np.isnan(signal.series[1].y).any()
@@ -790,7 +814,7 @@ def test_the_redraw_is_in_cavendishs_faces_when_given_them() -> None:
     # Without a folder of fonts the face is matplotlib's own, whatever the machine has.
     canvas, _ = draw(figure).unwrap()
     title     = canvas.get_suptitle()
-    assert title and "DejaVuSans" in font_manager.findfont(headline(canvas).get_fontproperties())
+    assert title and "DejaVuSans" in font_path(headline(canvas).get_fontproperties())
     # A folder as `cav fonts --out` writes it. The test has only the monospace face to hand (the
     # proportional one is egui's), so it stands in for both: what is tested is that the folder's
     # faces are registered and used, the text in one and the marks' numbers in the other.
@@ -803,13 +827,14 @@ def test_the_redraw_is_in_cavendishs_faces_when_given_them() -> None:
     for name in ("Ubuntu-Light.ttf", "UbuntuMono-Regular.ttf"):
         shutil.copy(mono, fonts / name)
     canvas, axes = draw(figure, fonts = fonts).unwrap()
-    face         = Path(font_manager.findfont(headline(canvas).get_fontproperties()))
+    face         = Path(font_path(headline(canvas).get_fontproperties()))
     assert face.parent == fonts.resolve(), face
     label = axes.yaxis.get_major_ticks()[0].label1
-    assert Path(font_manager.findfont(label.get_fontproperties())).parent == fonts.resolve()
+    assert Path(font_path(label.get_fontproperties())).parent == fonts.resolve()
     assert disagreements(canvas, axes, figure) == [], "the faces change nothing else"
-    written = redraw(figure, directory / "faces.pdf", fonts = fonts).unwrap()
-    assert written.read_bytes().startswith(b"%PDF")
+    assert redraw(
+        figure, directory / "faces.pdf", fonts = fonts
+    ).unwrap().read_bytes().startswith(b"%PDF")
     # Control: a folder that is not there, one with no fonts, and one without the text face are refused.
     empty = directory / "empty"
     empty.mkdir()

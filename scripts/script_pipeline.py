@@ -75,7 +75,13 @@ GAUSS = np.polynomial.legendre.leggauss(8)
 
 # ======================================== THE ARMS ========================================
 
-def _atom_path(z_0: float, u: float, t_start: float, t_end: float, floor: float) -> tuple[Array, float]:
+def _atom_path(
+    z_0:     float,
+    u:       float,
+    t_start: float,
+    t_end:   float,
+    floor:   float,
+) -> tuple[Array, float]:
     """The scripts' ``atom_path``: positions after each step (stored under its start), and the
     velocity at the end."""
     steps     = np.arange(t_start, t_end, DT)
@@ -120,7 +126,9 @@ def arms(cycles: int) -> Arms:
     def table(z_0: float, first: float, kick: float) -> Callable[[Array], Array]:
         values = np.concatenate([_arm(z_0, first, kick)] * cycles)
         times  = np.arange(0, cycles * CYCLE, DT)[: len(values)]
-        f      = interp1d(times, values, bounds_error = False, fill_value = (values[0], values[-1]))  # pyright: ignore[reportUnknownVariableType]
+        f      = interp1d(  # pyright: ignore[reportUnknownVariableType]
+            times, values, bounds_error = False, fill_value = (values[0], values[-1])
+        )
         return lambda t: np.asarray(f(t), dtype = np.float64)  # pyright: ignore[reportUnknownLambdaType]
     return Arms(table(0, U_INITIAL, KICK), table(0, U_INITIAL + KICK, -KICK),
                 table(5, U_INITIAL, KICK), table(5, U_INITIAL + KICK, -KICK))
@@ -148,9 +156,15 @@ def series(
         Array: One phase a shot.
     """
     def v(t: Array, z: Array) -> Array:
-        return np.asarray(spline(source(t), z, grid = False), dtype = np.float64)  # pyright: ignore[reportUnknownMemberType]
+        return np.asarray(  # pyright: ignore[reportUnknownMemberType]
+            spline(source(t), z, grid = False), dtype = np.float64
+        )
 
-    def integrand(t: Array, lower: Callable[[Array], Array], upper: Callable[[Array], Array]) -> Array:
+    def integrand(
+        t:     Array,
+        lower: Callable[[Array], Array],
+        upper: Callable[[Array], Array],
+    ) -> Array:
         return v(t, upper(t)) - v(t, lower(t))
 
     out = np.empty(len(starts))
@@ -163,12 +177,23 @@ def series(
             one  = float(np.sum(w * integrand(t, arms.lower1, arms.upper1)))
             two  = float(np.sum(w * integrand(t, arms.lower2, arms.upper2)))
         else:
-            def f(lower: Callable[[Array], Array], upper: Callable[[Array], Array]) -> Callable[[float], float]:
+            def f(
+                lower: Callable[[Array], Array],
+                upper: Callable[[Array], Array],
+            ) -> Callable[[float], float]:
                 return lambda t: float(integrand(np.array([t]), lower, upper)[0])
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", IntegrationWarning)
-                one = float(quad(f(arms.lower1, arms.upper1), start, start + 2 * T, limit = 100)[0])  # pyright: ignore[reportUnknownArgumentType]
-                two = float(quad(f(arms.lower2, arms.upper2), start, start + 2 * T, limit = 100)[0])  # pyright: ignore[reportUnknownArgumentType]
+                one = float(
+                    quad(  # pyright: ignore[reportUnknownArgumentType]
+                        f(arms.lower1, arms.upper1), start, start + 2 * T, limit = 100
+                    )[0]
+                )
+                two = float(
+                    quad(  # pyright: ignore[reportUnknownArgumentType]
+                        f(arms.lower2, arms.upper2), start, start + 2 * T, limit = 100
+                    )[0]
+                )
         out[k] = M_ATOM / HBAR * (one - two)
     return out
 
@@ -181,8 +206,11 @@ def _tie(published: Array, ours: Array, what: str) -> None:
     """Refuses to go on unless the rewrite gives the published series to rounding."""
     gap = float(np.max(np.abs(published - ours)))
     off = gap / float(np.max(np.abs(published)))
-    print(f"{what}: the rewrite with quad against the published series: {off:.2e} of its peak "
-          f"({gap:.1e} rad, {gap / float(np.max(np.abs(published - published.mean()))):.1e} of its AC peak)")
+    print(
+        f"{what}: the rewrite with quad against the published series: {off:.2e} of its peak "
+        f"({gap:.1e} rad, {gap / float(np.max(np.abs(published - published.mean()))):.1e} "
+        f"of its AC peak)"
+    )
     if off > 1e-9:
         raise SystemExit(f"{what}: the rewrite is not the script ({off:e})")
 
@@ -231,7 +259,13 @@ def _asinh_difference(x: Array, y: Array) -> Array:
     return np.arcsinh(x * np.sqrt(1 + y * y) - y * np.sqrt(1 + x * x))
 
 
-def tight_potential(members: Members, alpha: float, z: float, radial: int = 24, angular: int = 64) -> float:
+def tight_potential(
+    members: Members,
+    alpha:   float,
+    z:       float,
+    radial:  int   = 24,
+    angular: int   = 64,
+) -> float:
     """The scaffold's potential at height ``z`` on the axis with every member moved by its
     amplitude times ``alpha`` in x, J/kg: each tube integrated along its axis in closed form, and
     over its cross-section by Gauss-Legendre (``radial``) and the trapezoid rule (``angular``)."""
@@ -263,17 +297,27 @@ def _table(members: Members, alphas: Array, heights: Array) -> Array:
 def scaffold(directory: Path, modes: list[float]) -> None:
     """One scaffold case: the tight table checked, the tie, and the pipeline on the tight tables."""
     load    = lambda name: np.load(directory / f"{name}.npy").astype(np.float64)  # noqa: E731
-    members = Members(load("member_centre").reshape(-1, 3), load("member_mass"), load("member_radius"),
-                      load("member_length"), load("member_axis"), load("amplitudes"))
+    members = Members(
+        load("member_centre").reshape(-1, 3),
+        load("member_mass"),
+        load("member_radius"),
+        load("member_length"),
+        load("member_axis"),
+        load("amplitudes"),
+    )
     # The tight potential against nquad at epsrel 1e-12, and its changes with alpha.
     reference                   = load("tight_V")
     ref_alpha, ref_z            = load("tight_alpha"), load("tight_z")
     ours                        = _table(members, ref_alpha, ref_z)
     value_off                   = float(np.max(np.abs(ours / reference - 1)))
     change_ref, change_ours     = reference[1:] - reference[0], ours[1:] - ours[0]
-    change_off                  = float(np.max(np.abs(change_ours - change_ref)) / np.max(np.abs(change_ref)))
-    print(f"{directory.name}: tight potential against nquad (epsrel 1e-12): {value_off:.2e} of V, "
-          f"{change_off:.2e} of the largest change")
+    change_off                  = float(
+        np.max(np.abs(change_ours - change_ref)) / np.max(np.abs(change_ref))
+    )
+    print(
+        f"{directory.name}: tight potential against nquad (epsrel 1e-12): {value_off:.2e} of V, "
+        f"{change_off:.2e} of the largest change"
+    )
     if value_off > 1e-11 or change_off > 1e-3:
         raise SystemExit(f"{directory.name}: the tight potential is not the scripts' integrand")
     alpha_grid, z_grid = load("alpha_grid"), load("z_grid")
@@ -281,14 +325,19 @@ def scaffold(directory: Path, modes: list[float]) -> None:
     starts             = times - 2 * T
     a                  = arms(int(times[-1] // CYCLE) + 2)
     source             = lambda t: sum(np.cos(2 * np.pi * f * t) for f in modes) + 0 * t  # noqa: E731
-    _tie(load("phase"), series(_spline(alpha_grid, z_grid, load("V_grid")), source, a, starts, exact = False),
-         directory.name)
+    _tie(
+        load("phase"),
+        series(_spline(alpha_grid, z_grid, load("V_grid")), source, a, starts, exact = False),
+        directory.name,
+    )
     ac = lambda s: s - s.mean()  # noqa: E731
 
     def pipeline(n_alpha: int, n_z: int, exact: bool = True) -> Array:
         alphas  = np.linspace(alpha_grid[0], alpha_grid[-1], n_alpha)
         heights = np.linspace(z_grid[0], z_grid[-1], n_z)
-        return ac(series(_spline(alphas, heights, _table(members, alphas, heights)), source, a, starts, exact))
+        return ac(
+            series(_spline(alphas, heights, _table(members, alphas, heights)), source, a, starts, exact)
+        )
 
     started = time.monotonic()
     # On the script's own grid, by its quad and exactly; then the grid refined in height (where
@@ -302,12 +351,20 @@ def scaffold(directory: Path, modes: list[float]) -> None:
     alpha2  = pipeline(4 * len(alpha_grid), heights[-1])
     peak    = float(np.max(np.abs(finest)))
     change  = lambda x, y: float(np.max(np.abs(x - y))) / peak  # noqa: E731
-    print(f"{directory.name}: the pipeline on tight tables ({time.monotonic() - started:.0f} s); AC peak {peak:.4e} rad")
-    print(f"  on the script's grid: {change(own, finest):.3e} of the peak from the finest; its quad against exact "
-          f"{change(by_quad, own):.3e}")
+    print(
+        f"{directory.name}: the pipeline on tight tables ({time.monotonic() - started:.0f} s); "
+        f"AC peak {peak:.4e} rad"
+    )
+    print(
+        f"  on the script's grid: {change(own, finest):.3e} of the peak from the finest; its quad "
+        f"against exact {change(by_quad, own):.3e}"
+    )
     for n, (x, y) in zip(heights[1:], zip(refined[1:], refined[:-1])):
         print(f"  heights {n // 2} -> {n}: changes by {change(x, y):.3e}")
-    print(f"  alphas {2 * len(alpha_grid)} -> {4 * len(alpha_grid)} at {heights[-1]} heights: {change(alpha2, finest):.3e}")
+    print(
+        f"  alphas {2 * len(alpha_grid)} -> {4 * len(alpha_grid)} at {heights[-1]} heights: "
+        f"{change(alpha2, finest):.3e}"
+    )
     np.save(directory / "phase_ac_pipeline.npy", finest)
     np.save(directory / "phase_ac_pipeline_half.npy", refined[-2])
     np.save(directory / "phase_ac_pipeline_alpha_doubled.npy", alpha2)
