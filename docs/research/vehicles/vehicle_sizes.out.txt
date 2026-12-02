@@ -1,0 +1,89 @@
+C_PHASE k_eff T^2 = 4.7970e+09 rad per m/s^2; IFO separation 5.0 m; IFO mid 12.0 m
+
+== 0. The signal itself: |reading| of the full layout, broadside, rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback (VW Golf VIII 1.5 TSI)                2.74e+00   2.54e+00   2.25e+00   1.55e+00   3.69e-01   4.42e-02   3.71e-02   1.25e-02   1.87e-03  mass 1240 kg
+saloon (Toyota Camry XV70 2.5)                  3.33e+00   3.09e+00   2.73e+00   1.89e+00   4.49e-01   5.41e-02   4.54e-02   1.53e-02   2.29e-03  mass 1517 kg
+SUV (Toyota RAV4 2.0 FWD)                       3.66e+00   3.38e+00   2.97e+00   2.04e+00   4.66e-01   5.97e-02   4.82e-02   1.60e-02   2.39e-03  mass 1585 kg
+battery-electric hatchback (VW ID.3 Pro 62 kWh  3.80e+00   3.52e+00   3.12e+00   2.16e+00   5.16e-01   6.12e-02   5.18e-02   1.75e-02   2.62e-03  mass 1737 kg
+van (empty)                                     5.28e+00   4.87e+00   4.26e+00   2.88e+00   6.32e-01   8.88e-02   6.84e-02   2.24e-02   3.33e-03  mass 2203 kg
+bus (empty)                                     3.13e+01   2.86e+01   2.47e+01   1.62e+01   3.10e+00   6.45e-01   4.34e-01   1.37e-01   2.01e-02  mass 13243 kg
+bus (60 passengers)                             4.17e+01   3.81e+01   3.29e+01   2.15e+01   4.05e+00   8.64e-01   5.72e-01   1.80e-01   2.63e-02  mass 17323 kg
+rigid lorry (laden 18 t)                        5.04e+01   4.57e+01   3.91e+01   2.48e+01   4.18e+00   9.85e-01   6.16e-01   1.89e-01   2.74e-02  mass 17952 kg
+artic lorry (44 t)                              8.92e+01   8.12e+01   6.99e+01   4.49e+01   7.46e+00   2.40e+00   1.48e+00   4.59e-01   6.68e-02  mass 43975 kg
+motorbike + rider                               6.10e-01   5.63e-01   4.95e-01   3.38e-01   7.71e-02   9.64e-03   7.83e-03   2.61e-03   3.89e-04  mass 258 kg
+bicycle + rider                                 2.34e-01   2.15e-01   1.87e-01   1.25e-01   2.62e-02   3.81e-03   2.84e-03   9.22e-04   1.36e-04  mass 90 kg
+
+== 1. Shape against a point mass at the centre of mass: |layout - point|, worst of broadside and end-on, rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback (VW Golf VIII 1.5 TSI)                9.81e-02   8.69e-02   7.18e-02   4.14e-02   2.27e-02   1.38e-03   3.71e-05   2.57e-05   1.31e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+saloon (Toyota Camry XV70 2.5)                  1.43e-01   1.27e-01   1.05e-01   6.10e-02   3.35e-02   2.08e-03   5.55e-05   3.75e-05   1.93e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+SUV (Toyota RAV4 2.0 FWD)                       1.08e-01   9.72e-02   8.20e-02   5.02e-02   2.88e-02   1.26e-03   1.02e-04   3.49e-05   1.61e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+battery-electric hatchback (VW ID.3 Pro 62 kWh  1.46e-01   1.30e-01   1.09e-01   6.40e-02   3.49e-02   1.99e-03   6.00e-05   4.04e-05   2.02e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+van (empty)                                     2.07e-01   1.88e-01   1.61e-01   1.03e-01   5.52e-02   3.02e-03   1.01e-04   5.78e-05   2.88e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+bus (empty)                                     7.06e+00   6.39e+00   5.44e+00   3.39e+00   1.84e+00   9.00e-02   3.62e-03   1.81e-03   9.01e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+bus (60 passengers)                             9.66e+00   8.68e+00   7.31e+00   4.44e+00   2.42e+00   1.13e-01   4.63e-03   2.34e-03   1.15e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+rigid lorry (laden 18 t)                        8.12e+00   7.22e+00   5.99e+00   3.52e+00   1.88e+00   5.64e-02   7.29e-03   1.90e-03   8.48e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+artic lorry (44 t)                              5.39e+01   4.82e+01   4.04e+01   2.43e+01   2.03e+01   7.42e-01   7.40e-02   2.04e-02   9.13e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=100] 
+motorbike + rider                               1.54e-03   1.43e-03   1.23e-03   7.89e-04   3.64e-04   1.97e-05   9.99e-07   3.89e-07   1.98e-08  [MATTERS; >=1e-6 to D=20, >=250u to D=10] 
+bicycle + rider                                 1.21e-03   1.21e-03   1.06e-03   5.83e-04   1.16e-04   1.04e-05   1.75e-06   1.24e-07   6.43e-09  [MATTERS; >=1e-6 to D=30, >=250u to D=5] 
+
+== 2. A box of the same mass and outer size, centred on the true centre of mass, against the layout, rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback (VW Golf VIII 1.5 TSI)                1.33e-02   1.10e-02   8.30e-03   3.84e-03   3.49e-03   2.05e-04   1.02e-05   4.46e-06   2.00e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] 
+SUV (Toyota RAV4 2.0 FWD)                       3.67e-02   3.18e-02   2.54e-02   1.59e-02   1.02e-02   2.41e-04   7.81e-05   1.50e-05   5.89e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] 
+rigid lorry (laden 18 t)                        6.92e-01   5.84e-01   4.49e-01   5.16e-01   2.59e-01   1.67e-03   2.55e-03   4.13e-04   1.61e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+artic lorry (44 t)                              4.55e+00   6.04e+00   6.41e+00   4.18e+00   9.27e-01   6.61e-02   2.74e-02   3.36e-03   1.31e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+bus (60 passengers)                             2.86e+00   2.55e+00   2.13e+00   1.24e+00   7.77e-01   4.77e-02   1.45e-03   7.76e-04   4.07e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+
+== 3. The centre of mass wrong by 5 cm and by 20 cm (vertical, lateral, along): worst, rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback (VW Golf VIII 1.5 TS shifted 5 cm     3.70e-02   3.24e-02   2.60e-02   1.70e-02   6.50e-03   9.17e-04   2.32e-04   3.13e-05   2.69e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+hatchback (VW Golf VIII 1.5 TS shifted 20 cm    1.52e-01   1.33e-01   1.06e-01   6.77e-02   2.55e-02   3.70e-03   9.29e-04   1.25e-04   1.07e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=30] 
+rigid lorry (laden 18 t) shifted 5 cm           7.11e-01   5.96e-01   4.45e-01   3.33e-01   9.56e-02   1.46e-02   3.31e-03   4.92e-04   3.97e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+rigid lorry (laden 18 t) shifted 20 cm          2.92e+00   2.44e+00   1.81e+00   1.32e+00   3.74e-01   5.86e-02   1.32e-02   1.96e-03   1.58e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+
+== 4. Layout against the published inertia: the hatchback's shell stretched 10 % about its centre (centre held), rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+  Iyy 1903 -> 2122 kg m^2 (+11.5 %); centre moves 1.8 cm
+hatchback, +10 % shell length                   1.12e-02   1.02e-02   8.67e-03   5.45e-03   3.05e-03   1.89e-04   5.39e-06   3.28e-06   1.69e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] (includes the centre's small move)
+
+== 5. Wheel spin
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+car wheel, 60 g imbalance, peak-to-peak         1.91e-05   1.58e-05   1.20e-05   5.50e-06   8.67e-07   4.82e-07   1.26e-07   1.48e-08   5.68e-10  [AUDIT; >=1e-6 to D=5, >=250u to D=0] 
+lorry wheel, 400 g imbalance, peak-to-peak      1.59e-04   1.32e-04   1.03e-04   5.19e-05   1.43e-05   4.90e-06   1.28e-06   1.53e-07   5.94e-09  [AUDIT; >=1e-6 to D=30, >=250u to D=0] 
+  voxel wheel, pitch 5.00 cm, turned a quarter turn: peak-to-peak 2.49e-10 rad at D=3, 2.20e-12 at D=10 (spurious)
+  voxel wheel, pitch 1.25 cm, turned a quarter turn: peak-to-peak 1.05e-10 rad at D=3, 9.23e-13 at D=10 (spurious)
+  axisymmetric wheel, analytic cylinder: 0 by construction (density is unchanged by the turn)
+  gravitomagnetic acceleration, J = 120 kg m^2/s, r = 2 m, atom speed 4 m/s: 4.5e-26 m/s^2 -> phase 2.1e-16 rad (order of magnitude)
+  gravitomagnetic acceleration, J = 120 kg m^2/s, r = 10 m, atom speed 4 m/s: 3.6e-28 m/s^2 -> phase 1.7e-18 rad (order of magnitude)
+
+== 6. Pitch and roll: the sprung parts turned about the roll/pitch axis, rad (|tilted - level|)
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback, roll 1.5 deg (0.4 g)                 1.53e-03   2.67e-03   3.39e-03   3.54e-03   1.38e-03   4.39e-05   2.09e-05   6.76e-06   5.78e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] 
+hatchback, pitch 1.0 deg (0.5 g braking)        3.03e-04   2.51e-04   1.99e-04   1.06e-04   4.37e-06   8.88e-06   2.51e-06   3.06e-07   1.19e-08  [MATTERS; >=1e-6 to D=30, >=250u to D=2] 
+SUV, roll 3 deg                                 6.46e-03   1.06e-02   1.30e-02   1.28e-02   4.49e-03   1.07e-04   7.57e-05   2.19e-05   1.82e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=10] 
+bus (60 pass.), roll 2 deg                      1.15e-01   1.94e-01   2.34e-01   2.18e-01   6.58e-02   2.34e-04   1.36e-03   3.44e-04   2.77e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+rigid lorry (laden), roll 4 deg                 3.77e-01   6.02e-01   7.09e-01   6.34e-01   1.80e-01   1.86e-03   3.76e-03   8.99e-04   7.08e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+artic lorry, roll 3 deg                         4.33e-01   7.17e-01   8.62e-01   8.00e-01   2.44e-01   3.30e-03   6.13e-03   1.50e-03   1.19e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+motorbike + rider, lean 30 deg                  2.74e-02   3.32e-02   3.48e-02   2.89e-02   9.86e-03   5.69e-04   2.14e-04   5.00e-05   3.83e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+
+== 7. Sprung bounce, 1 cm amplitude at 1.2 Hz (instantaneous peak, no averaging over the 1.46 s flight), rad
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+hatchback (VW Golf VIII 1.5 TS bounce 1 cm      6.00e-03   5.25e-03   4.21e-03   2.08e-03   1.91e-04   1.46e-04   3.69e-05   4.14e-06   1.53e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=5] 
+rigid lorry (laden 18 t) bounce 1 cm            1.34e-01   1.12e-01   8.33e-02   3.18e-02   8.19e-03   2.65e-03   5.96e-04   6.27e-05   2.24e-06  [MATTERS; >=1e-6 to D=100, >=250u to D=30] 
+
+== 8. Fuel and occupants
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+fuel 33 kg moved 5 cm along (slosh/ fill level)  1.73e-04   1.57e-04   1.34e-04   8.56e-05   1.72e-05   2.90e-07   7.99e-08   1.66e-08   7.24e-10  [AUDIT; >=1e-6 to D=10, >=250u to D=0] 
+rigid lorry: 10.65 t of liquid payload moved 10 cm  5.94e-02   5.35e-02   4.51e-02   2.75e-02   4.77e-03   5.80e-06   3.67e-05   5.87e-06   2.41e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] (a part-filled tanker; the factor is 10.65 t x 10 cm)
+one more 75 kg passenger on the rear seat       1.80e-01   1.65e-01   1.45e-01   9.84e-02   2.20e-02   2.94e-03   2.31e-03   7.62e-04   1.13e-04  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+adult mass 68 vs 75 kg (7 kg driver)            1.67e-02   1.54e-02   1.35e-02   9.17e-03   2.05e-03   2.74e-04   2.16e-04   7.12e-05   1.06e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=20] 
+driver's trunk (33 kg) leans 5 cm sideways      4.12e-05   5.56e-06   2.54e-05   5.38e-05   2.30e-05   4.82e-07   1.41e-07   2.76e-08   1.10e-09  [AUDIT; >=1e-6 to D=10, >=250u to D=0] 
+
+== 9. The path: the passing car's centre of mass, hatchback 1,240 kg
+D (m) ->                                               1          2          3          5         10         20         30         50        100
+lane position wrong by 1 m                      2.12e-01   3.10e-01   3.59e-01   3.37e-01   1.17e-01   2.71e-03   1.92e-03   6.09e-04   5.28e-05  [MATTERS; >=1e-6 to D=100, >=250u to D=50] 
+along-road position wrong by 1 m, at closest approach  7.32e-02   6.61e-02   5.62e-02   3.50e-02   6.61e-03   9.10e-05   3.23e-05   6.28e-06   2.69e-07  [MATTERS; >=1e-6 to D=50, >=250u to D=10] 
+  D= 10 m: constant 13 m/s vs braking to rest at x = -5 m at 3 m/s^2: largest difference 2.89e-01 rad (peak reading 3.75e-01)
+  D= 20 m: constant 13 m/s vs braking to rest at x = -5 m at 3 m/s^2: largest difference 4.26e-02 rad (peak reading 4.82e-02)
