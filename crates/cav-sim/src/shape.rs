@@ -838,8 +838,9 @@ impl ShapeSpec {
     }
 
     /// The density line of this body's ledger: how its voxels' moments were integrated under its
-    /// material's density field (TASK-S6-07), `None` when it has none. Grades the tree again (a
-    /// body without a field costs nothing here).
+    /// material's density field (TASK-S6-07), `None` when it has none. It is the one grading's
+    /// ([`VoxTree::density_ledger`]): where a caller has the tree it reads it there and does not
+    /// come here, which makes the tree (and grades it) once.
     ///
     /// # Errors
     /// As [`Self::tree`].
@@ -848,17 +849,10 @@ impl ShapeSpec {
         materials: &[MaterialSpec],
     ) -> Result<Option<cav_core::density::DensityLedger>, String> {
         let palette = self.materials(materials, "material")?;
-        let Some(field) = palette.first().and_then(|m| m.field.as_ref()) else { return Ok(None) };
-        let tree = self.uniform_tree(0.0, materials, usize::MAX)?;
-        let parts = if tree.cuts.is_empty() {
-            None
-        } else {
-            let solid = self.kind.solid()?;
-            Some(cut::piece_parts(solid.as_ref(), &tree).map_err(|e| e.0)?)
-        };
-        cav_core::density::grade(&tree, palette[0].density, &field.core(), parts.as_deref())
-            .map(|g| Some(g.ledger))
-            .map_err(|e| e.0)
+        if palette.first().is_none_or(|m| m.field.is_none()) {
+            return Ok(None);
+        }
+        Ok(self.tree(0.0, materials)?.density_ledger)
     }
 
     /// `tree` graded by `material`'s density field `field` (its density plus the field, in the
@@ -903,12 +897,13 @@ impl ShapeSpec {
         };
         let graded = cav_core::density::grade(&tree, material.density, field, parts.as_deref())
             .map_err(|e| format!("material `{}`'s density field: {}", material.label, e.0))?;
-        if linear {
+        let tree = if linear {
             tree.with_graded_linear(graded.moments)
         } else {
             tree.with_graded(graded.moments)
         }
-        .map_err(|e| e.0)
+        .map_err(|e| e.0)?;
+        Ok(tree.with_density_ledger(graded.ledger))
     }
 
     /// The tree at its materials' uniform densities: [`Self::tree_within`] before any density

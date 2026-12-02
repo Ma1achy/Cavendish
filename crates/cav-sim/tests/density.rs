@@ -45,8 +45,11 @@ fn read(scene: &SceneSpec) -> [f64; 3] {
 #[test]
 fn a_material_without_a_field_reads_as_before() {
     // The exit: a material with no field is read bit for bit as before (its tree has no graded
-    // leaves, and so takes the uniform path), and its file has no `field`. Control: a zero field
-    // grades every leaf, so its tree differs, though its mass agrees to rounding.
+    // leaves, and so takes the uniform path), and its file has no `field`. The read is pinned to
+    // the three channels the same scene gave at the merge-base of this task (7dad963, before any
+    // of its code), read there to the last bit: -13.77342490356126, 11.406214141124751 and
+    // -25.179639044686013 rad (to 1e-9 here, against the platform's own sin and cos). Control: a
+    // zero field grades every leaf, so its tree differs, though its mass agrees to rounding.
     let kind = ShapeKind::Sphere { radius: 0.4 };
     let plain = scene_with(
         vec![material(None)],
@@ -64,6 +67,10 @@ fn a_material_without_a_field_reads_as_before() {
     // And the zero field reads as the uniform body to rounding.
     let with_zero = scene_with(vec![zero], plain.bodies.clone());
     let (a, b) = (read(&plain), read(&with_zero));
+    let before = [-13.773_424_903_561_26, 11.406_214_141_124_751, -25.179_639_044_686_013];
+    for k in 0..3 {
+        assert!((a[k] - before[k]).abs() <= 1e-9 * before[k].abs(), "{a:?} against {before:?}");
+    }
     for k in 0..3 {
         assert!((a[k] - b[k]).abs() <= 1e-12 * a[0].abs().max(a[1].abs()), "{a:?} {b:?}");
     }
@@ -454,4 +461,44 @@ fn a_turned_exact_body_with_a_linear_field_is_the_unturned_one_rotated() {
     let miss = |a: &[f64; 3]| (0..3).map(|k| (a[k] - turned[k]).abs()).fold(0.0, f64::max) / scale;
     assert!(miss(&unturned) >= 1e-4, "the turn matters: {:e}", miss(&unturned));
     assert!(miss(&no_field) >= 1e-4, "the field matters: {:e}", miss(&no_field));
+}
+
+#[test]
+fn the_probe_adds_a_graded_leaf_s_dipole_beyond_three_sides() {
+    // M8 (the review): the Probe took every leaf for a uniform cube of its mass. A 0.5 m cube of
+    // density `2500 + 2000 z` is one leaf (merged), and 3.5 m from it the field is its mass's plus
+    // its dipole's: against the linear closed form (Holstein, TASK-S6-16) of the whole cube, the
+    // probe is within 3e-4 relative (the octupole is left out) where the mean-density cube alone is
+    // 5e-3 off. Control: that mean-density body (no field) misses by ≥ 2e-3.
+    let rho = 2500.0;
+    let scene = |field: Option<DensityFieldSpec>| {
+        let mut m = MaterialSpec::plain("rock", rho, "#806040");
+        m.field = field;
+        let shape = {
+            let mut s = ShapeSpec::new(ShapeKind::Cuboid { size: [0.5, 0.5, 0.5] }, 1.0 / 16.0, 1);
+            s.material = Some("rock".into());
+            s
+        };
+        scene_with(vec![m], vec![BodySpec::shaped("cube", 1.0, shape, Motion::Static { position: [0.0, 0.0, 0.0] })])
+    };
+    let graded = scene(Some(DensityFieldSpec::linear([0.0, 0.0, 2000.0])));
+    let plain = scene(None);
+    let point = [3.0, 1.0, 1.5];
+    let want = {
+        let cube = cav_core::polyhedral::Faceted::from_cuboid(&cav_core::voxel::shape::Cuboid {
+            centre: cav_core::Vec3::ZERO,
+            half: cav_core::Vec3::new(0.25, 0.25, 0.25),
+        })
+        .unwrap();
+        let p = cav_core::Vec3::from_array(point);
+        cube.field_linear(rho, cav_core::Vec3::new(0.0, 0.0, 2000.0), p).attraction * cav_core::constants::BIG_G
+    };
+    let got = |s: &SceneSpec| cav_sim::probe::probe(s, &[], 0.0, point).g;
+    let miss = |g: [f64; 3]| (cav_core::Vec3::from_array(g) - want).length() / want.length();
+    let tree = graded.bodies[0].shape.as_ref().unwrap().tree(1.0, &graded.materials).unwrap();
+    assert_eq!(tree.leaves.len(), 1, "one merged graded leaf");
+    let (with, without) = (miss(got(&graded)), miss(got(&plain)));
+    eprintln!("probe: graded {with:.2e}, mean-density {without:.2e}");
+    assert!(with <= 3e-4, "{with:e}");
+    assert!(without >= 2e-3, "{without:e}");
 }

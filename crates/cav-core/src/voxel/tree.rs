@@ -262,6 +262,10 @@ pub struct VoxTree {
     /// density *is* its best linear one) and for a body without graded leaves. Set by
     /// [`Self::with_graded`] (true, the safe side) and [`Self::with_graded_linear`] (false).
     pub graded_curved: bool,
+    /// How well the graded moments were integrated ([`crate::density::grade`]'s ledger), kept from
+    /// the one grading so that a bundle's manifest need not grade again ([`Self::with_density_ledger`]);
+    /// `None` for a tree that was not graded, or graded by a caller that did not keep it.
+    pub density_ledger: Option<crate::density::DensityLedger>,
 }
 
 impl VoxTree {
@@ -338,6 +342,7 @@ impl VoxTree {
             density: 0.0,
             graded: Vec::new(),
             graded_curved: false,
+            density_ledger: None,
         };
         tree.moments = tree.bottom_up();
         Ok(tree)
@@ -365,6 +370,13 @@ impl VoxTree {
         self.moments = self.bottom_up();
         self.unit = self.body().mass / self.samples as f64;
         Ok(self)
+    }
+
+    /// The same tree with the ledger of the grading that made [`Self::graded`] kept on it.
+    #[must_use]
+    pub fn with_density_ledger(mut self, ledger: crate::density::DensityLedger) -> Self {
+        self.density_ledger = Some(ledger);
+        self
     }
 
     /// [`Self::with_graded`] for a density that is linear across every leaf (a polynomial of

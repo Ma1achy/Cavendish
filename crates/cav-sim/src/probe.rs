@@ -108,6 +108,21 @@ fn cube_field(mass: f64, side: f64, d: Vec3) -> Vec3 {
     Vec3::from_array(out)
 }
 
+/// The dipole's field at `d` metres from the centre of a leaf of side `side` whose mass sits
+/// `first / mass` off its centre (`first` the first moment about the centre, kg m), m/s²: the
+/// zero-mean linear part of a graded leaf's density, which a uniform cube of the leaf's mass leaves
+/// out. Only beyond three sides (the field is then a display value); nearer, the leaf is read as
+/// its mean density's cube and this part is not in the probe's `g` (the leaf phases are another
+/// thing: they take the graded cube whole, `TreeBody::single`). `g = G (p/r³ − 3 (p·d) d/r⁵)`.
+fn dipole_field(first: Vec3, side: f64, d: Vec3) -> Vec3 {
+    let r2 = d.dot(d);
+    if r2 <= 9.0 * side * side {
+        return Vec3::ZERO;
+    }
+    let r = r2.sqrt();
+    (first * (1.0 / (r2 * r)) - d * (3.0 * first.dot(d) / (r2 * r2 * r))) * G
+}
+
 /// The finest cell of `leaf` that holds `p` (metres, the body's frame, inside or on the leaf's
 /// box): a leaf of level 0 with the leaf's count and material.
 fn finest_cell(tree: &VoxTree, leaf: &Leaf, p: Vec3) -> Leaf {
@@ -208,6 +223,10 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
             let side = tree.side(leaf.level);
             if !exact {
                 g = g + cube_field(tree.leaf_mass(leaf), side, p - centre);
+                if let Some(m) = tree.graded_of(leaf) {
+                    let first = (m.centre - tree.block_centre(leaf.key, leaf.level)) * m.mass;
+                    g = g + dipole_field(first, side, p - centre);
+                }
             }
             let off = p - centre;
             let reach = 0.5 * side * (1.0 + 1e-6);

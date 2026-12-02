@@ -921,7 +921,7 @@ fn d2_the_graded_sphere_s_closed_form_is_its_quadrature() {
 }
 
 cav_validate::case! {
-    test: validation_slow_a_graded_sphere_is_a_point_and_a_dipole,
+    test: validation_a_graded_sphere_is_a_point_and_a_dipole,
     name: "density.graded_sphere",
     subsystem: "density",
     slice: "S6",
@@ -1160,4 +1160,23 @@ fn the_range_of_each_field_encloses_it() {
     // information: in at least a quarter of the cases (the polynomial's and the noise's bounds are
     // loose by nature; measured 14 of 32).
     assert!(tight >= fields.len() * boxes.len() / 4, "{tight}");
+}
+
+#[test]
+fn a_cell_the_adaptive_rule_integrated_is_counted_whatever_its_estimate() {
+    // The ledger's `estimated` counts the cells the adaptive rule integrated, also where its
+    // estimate is exactly 0 (the two rules agree to the bit: rare, since their weights sum with
+    // different rounding, as here: 1e-16). It once counted only cells with an error above 0, and
+    // `at` was then none. Control: an exact field counts none.
+    let cuboid = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.25, 0.25, 0.25) };
+    let grid = Grid::around(cuboid.bounds(), 0.125, 1).unwrap();
+    let tree = voxelise(&cuboid, &grid, 1.0, 0).unwrap();
+    let quiet = Sinusoid { amplitude: 0.0, wavelength: 0.3 };
+    let graded = grade(&tree, 1024.0, &quiet, None).unwrap();
+    assert_eq!(graded.ledger.estimated, tree.leaves.len());
+    assert!(graded.ledger.worst <= 1e-15, "{:e}", graded.ledger.worst);
+    assert!(graded.ledger.at.is_some() && graded.ledger.exactness() == Exactness::Estimated);
+    let exact = grade(&tree, 2000.0, &DensityField::Polynomial(vec![]), None).unwrap();
+    assert_eq!(exact.ledger.estimated, 0);
+    assert!(exact.ledger.at.is_none() && exact.ledger.exactness() == Exactness::Exact);
 }

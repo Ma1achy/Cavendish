@@ -148,6 +148,15 @@ Against main's report the only change is the two density cases, added; no other 
 - **The graded leaf's read** (§2): the best linear density read exactly instead of a cube and its
   departure, which could not meet D8.
 - **The side table** is parallel to the leaves, not keyed as `cut_of` is.
+- **D1's cut-cell half** is not the brief's "a sphere at pitch a/8 against 40-digit face integrals":
+  it is a graded tetrahedron (its cut cells), against double-double exact moments of the tetrahedron
+  per monomial (`tetra_raw`, about 32 digits), which tests the same collapsed rule on the same kind
+  of piece without a face-integral generator for a curved solid (a sphere's cut cells cannot be
+  graded yet). Recorded in the review (M5).
+- **D2b** had been put in the slow tier (`validation_slow_…`) with no reason written. Measured:
+  2.5 s (`cav-core` is optimised in every profile), so the review (M4) put it back in the quick
+  tier the brief names, as `validation_a_graded_sphere_is_a_point_and_a_dipole`. D3b stays slow
+  (34 s, below).
 - **D2b** reads a geodesic polyhedron (42 vertices), not a sphere: `Pieces` takes polyhedra only,
   and a curved solid's cut cells cannot be graded yet. Its reference is the linear closed form of
   the same polyhedron (TASK-S6-16), not the sphere's point and dipole, which D2a checks.
@@ -176,9 +185,12 @@ Against main's report the only change is the two density cases, added; no other 
 - **D5's wasm half and the generator lint.** No wasm test was run here. S25's `Expression`
   (TASK-S24-05) does not exist yet, so there is no `Expression` kind and no lint to refuse
   `f64::sin`. The `Field` trait is where an expression plugs in.
-- **The residual near a tower.** A field of degree ≥ 2 read within two half-diagonals of an arm
-  has its residual left out, and that is not bounded. A linear field has none.
-- **Refused in words:** curved solids' cut cells, parts, a part's material, a world's material.
+- **The residual near a tower** is bounded since the review (§7, I1) but the bound is loose: it
+  takes the residual's absolute mass as at most `2m + (Σ|g|) s V/4`, so near a curved body it is
+  1e-2 rad where the measured error is 1e-8. Tightening it with the field's own range is in
+  `plan/IDEAS.md`.
+- **Refused in words:** curved solids' cut cells, parts, a part's material, a world's material, a
+  turned graded voxel body, an `Exact` body with a field of degree above 1 (each tested, §7 I3).
 - **A turned graded voxel body** (TASK-S6-09 merged meanwhile) is refused in words: its graded
   leaves have no read along a turned line yet (`GradedCube::difference_along`, and the graded
   pieces' linear form along the line). A turned `Exact` body with a linear field is read: its
@@ -189,3 +201,19 @@ Against main's report the only change is the two density cases, added; no other 
   brief's §5) is not measured yet: TASK-S6-19.
 - **The bundle** carries the `density` line without a version bump, since it is an added key. S6's
   planned version 4 (with `source_orientation.npy`) can take it.
+
+## 7. The review's fixes (this PR)
+
+The fresh review of this task (I1 to I4, M1 to M10 and the nits) is answered in
+`docs/slices/S6/TASK-S6-07-fix-report.md`: what was measured, what was chosen and why, what
+moved. In short:
+
+- **I1.** A field with curvature is graded on the finest cells (`VoxTree::unmerged`, called by
+  `ShapeSpec`), a linear one keeps its merged leaves. What a leaf's read leaves out of the
+  residual is bounded (`GradedCube::residual_bound`, summed by `GradedLedger`) and added to the
+  audited estimate, as `ExactBound` is. Measured: merged against unmerged, the reviewer's cube,
+  2.2e-2 rad (quadratic) and 1.2e-2 (noise) at (0.45, 0, 1.2) m, 9.0e-6 and 3.6e-5 at (1.5, 0.5,
+  2), 3.6e-7 and 1.2e-6 at (4, 1, 3); the unmerged tree against twice as fine 1.1e-8 and 2.6e-9,
+  3e-11 and 5e-11, 1e-12 and 1e-12. The bound holds at each.
+- **I2, I3, I4.** The tests, each with its control (fix report §3).
+- **M1 to M10 and the nits.** The fix report, §4.

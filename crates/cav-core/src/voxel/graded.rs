@@ -206,7 +206,10 @@ pub fn whole_residual_bound(mass: f64, side: f64, across: [f64; 2], below: f64, 
 /// the graded moments `m` over the piece `piece` (filled at unit density). With `V`, `c` and `J`
 /// the piece's volume, centroid and central second moments, `b = J⁻¹ m (c_m − c)` and
 /// `a = m/V + b·(cell − c)`. A piece too thin to give `J⁻¹` (its determinant under 1e-30 of
-/// `|J|³`) gets no gradient: its mean density.
+/// `|J|³`) gets no gradient: its mean density. That is a departure from the piece's best linear
+/// density, left out of the read like any residual: the bound ([`GradedCube::residual_bound`]'s
+/// cut-cell counterpart, `TreeBody::graded_ledger`) takes the piece's whole absolute mass over
+/// the distance, so it covers the dropped gradient (`docs/slices/S6/TASK-S6-07.md` §4).
 #[must_use]
 pub fn best_linear(piece: &super::cut::Piece, m: &Moments, cell: Vec3) -> (f64, Vec3) {
     let j = |a: usize, b: usize| piece.second[second_index(a, b)];
@@ -460,6 +463,31 @@ mod tests {
             }
         }
         assert!(rows[2].3 >= 1e-6, "{rows:?}");
+    }
+
+    #[test]
+    fn a_sliver_s_gradient_is_dropped_and_a_thick_piece_s_is_not() {
+        // A flat piece (no thickness: its second moment about z is 0) cannot give a best linear
+        // density: its mean, no gradient (recorded, bounded: see `best_linear`). Control: the same
+        // piece with thickness, and its mass centred off its centroid, has a gradient along z.
+        use crate::voxel::cut::Piece;
+        let flat = Piece {
+            volume: 0.01,
+            centroid: Vec3::ZERO,
+            second: [1e-4, 1e-4, 0.0, 0.0, 0.0, 0.0],
+            third: [0.0; 10],
+        };
+        let thick = Piece { second: [1e-4, 1e-4, 1e-6, 0.0, 0.0, 0.0], ..flat };
+        let m = Moments {
+            mass: 20.0,
+            centre: Vec3::new(0.0, 0.0, 0.002),
+            second: [0.0; 6],
+            third: [0.0; 10],
+        };
+        let (a, b) = best_linear(&flat, &m, Vec3::ZERO);
+        assert_eq!((a, b), (2000.0, Vec3::ZERO));
+        let (_, b) = best_linear(&thick, &m, Vec3::ZERO);
+        assert!(b.z > 1e3 && b.x == 0.0, "{b:?}");
     }
 
     #[test]

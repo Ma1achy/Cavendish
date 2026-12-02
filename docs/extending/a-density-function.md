@@ -34,7 +34,16 @@ build time, not read time, and the GPU never sees it.
 - A field finer than the cell (more than `MAX_CELL_PIECES` parts) is estimated once, `n` against
   `n + 2`; a field with no structure (`degree() == None`) is bisected until they agree. Either way
   the cell's estimate goes into the ledger's `density` line (the bundle's manifest), never silently.
-- A cell whose density falls below 0 at any node is refused, naming the body and the cell.
+- A cell whose density cannot be shown to stay above 0 is refused, naming the body and the cell:
+  the nodes and corners first (a density found below 0), then an interval bound over the cell
+  (`Field::range`, bisected three times): a polynomial by interval arithmetic, noise by its range
+  (improved noise 1.05 × its amplitude, `PERLIN_RANGE`), a hash, piecewise or texture by the values
+  it takes in the box, sums and products by theirs. A new kind gives its `range`; without one the
+  check is of the nodes and corners only, which cannot see a dip between them.
+- A field with curvature (anything but a polynomial of degree ≤ 1) is graded on the finest cells
+  only: a merged leaf would read its curvature as a quadrupole and an octupole and lose it near
+  an arm (2.2e-2 rad measured at 0.45 m). A body of such a field needs its cells to fit the leaf
+  and byte caps, and is refused in words, before it is made, where they do not.
 - Determinism: integer hashes, `floor`, `+`, `−`, `×` only, and rules made without the platform's
   cosine, so a body weighs the same bits everywhere. Never call `sin`, `exp`, `powf` or the like in
   a kind's `at`; the golden digest (`noise_is_the_golden_digest`) pins the noise.
@@ -55,9 +64,15 @@ build time, not read time, and the GPU never sees it.
 
 - Live in a world's materials (refused: the world's chunks read uniform leaves), or in a part's
   material, or in a body with parts.
+- Be turned (a voxel body with a field and an `orientation`): the turned read has no graded leaves
+  yet, and refuses it in words ("a turned body whose material has a density field is not read
+  yet"). An `Exact` body with a linear field may be turned.
 - Ride on a curved solid read by exact cut cells (`Second`): its pieces are not polyhedra. Read it
   `Sampled`, or make it a polyhedron or a mesh (`Pieces`).
-- Be read `Exact` unless it is a polynomial of degree ≤ 1 (TASK-S6-16's closed form); read other
-  fields as `Pieces`.
-- Near a tower, a graded leaf's curvature (all but its best linear density) is left out within two
-  half-diagonals of an arm point, unbounded: a linear field has none.
+- Be read `Exact` unless it is a polynomial of degree ≤ 1 (TASK-S6-07's review: refused in words
+  otherwise; TASK-S6-16's closed form is linear); read other fields as `Pieces`.
+- Be read without a cost to its curvature near a tower: a graded leaf's residual (all but its
+  best linear density) is left out within two half-diagonals of an arm point, and its high orders
+  beyond. Both are bounded (`GradedLedger`) and the bound is added to the read's estimate; it is
+  loose (it takes the residual's absolute mass as 2 × the leaf's mass at most), so an estimate of
+  1e-2 rad near a curved body is a bound, not an error (measured 1e-8). A linear field has none.

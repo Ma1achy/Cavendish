@@ -961,6 +961,9 @@ struct Integral {
     raw: Raw,
     error: f64,
     capped: bool,
+    /// Whether the adaptive rule (not an exact one) integrated some of it: its `error` is then an
+    /// estimate, even where it is exactly 0.
+    estimated: bool,
 }
 
 impl Integrator<'_> {
@@ -1075,7 +1078,7 @@ impl Integrator<'_> {
                             }
                         }
                     }
-                    return Ok(Integral { raw: table_raw(&t), error: 0.0, capped: false });
+                    return Ok(Integral { raw: table_raw(&t), error: 0.0, capped: false, estimated: false });
                 }
             }
         }
@@ -1108,16 +1111,16 @@ impl Integrator<'_> {
             }
         }
         if error <= ADAPTIVE_SHARE * scale_mass {
-            return Ok(Integral { raw: table_raw(&high), error, capped: false });
+            return Ok(Integral { raw: table_raw(&high), error, capped: false, estimated: true });
         }
         if !bisect {
-            return Ok(Integral { raw: table_raw(&high), error, capped: false });
+            return Ok(Integral { raw: table_raw(&high), error, capped: false, estimated: true });
         }
         if depth >= MAX_DENSITY_BISECTIONS {
-            return Ok(Integral { raw: table_raw(&high), error, capped: true });
+            return Ok(Integral { raw: table_raw(&high), error, capped: true, estimated: true });
         }
         let mid = b.centre();
-        let mut out = Integral { raw: Raw::default(), error: 0.0, capped: false };
+        let mut out = Integral { raw: Raw::default(), error: 0.0, capped: false, estimated: true };
         for octant in 0..8u32 {
             let pick = |bit: u32, lo: f64, m: f64, hi: f64| if octant & bit == 0 { (lo, m) } else { (m, hi) };
             let (x0, x1) = pick(1, b.lo.x, mid.x, b.hi.x);
@@ -1139,6 +1142,7 @@ impl Integrator<'_> {
     fn convex(&mut self, parts: &[(f64, Convex)], centre: Vec3) -> Result<Integral, DensityError> {
         let mut t = Table::ZERO;
         let mut error = 0.0;
+        let mut estimated = false;
         for (sign, part) in parts {
             if part.is_empty() {
                 continue;
@@ -1212,6 +1216,7 @@ impl Integrator<'_> {
                                 let mut high = Table::ZERO;
                                 self.tetrahedra(&piece, centre, *sign, 10, &mut high)?;
                                 error += (high.value(0) - low.value(0)).abs();
+                                estimated = true;
                                 t.merge(&high);
                             }
                         }
@@ -1219,7 +1224,7 @@ impl Integrator<'_> {
                 }
             }
         }
-        Ok(Integral { raw: table_raw(&t), error, capped: false })
+        Ok(Integral { raw: table_raw(&t), error, capped: false, estimated })
     }
 
     /// The convex `piece` (frame of `centre`) as a fan of tetrahedra from the mean of its corners,
@@ -1450,10 +1455,10 @@ pub fn grade(
         negative(it.least, &what)?;
         not_shown(it.guaranteed_least(&block), &what)?;
         let m = moments_of(&integral.raw, block.centre(), &what)?;
-        if integral.error > 0.0 {
+        if integral.estimated {
             ledger.estimated += 1;
             let relative = integral.error / m.mass;
-            if relative > ledger.worst {
+            if relative > ledger.worst || ledger.at.is_none() {
                 ledger.worst = relative;
                 ledger.at = Some((leaf.key, leaf.level));
             }
