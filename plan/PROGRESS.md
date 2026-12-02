@@ -109,6 +109,30 @@ Cavendish, as `python/examples/npe/` (the default: one small model that proves t
 table), or should Gradar's own code be the model that S11 judges against the baseline? And are any
 of the benchmark sets to be published (Zenodo, Hugging Face)? The default is that they are built
 locally and never published.
+## S12's brief (2 Dec 2026) — written ahead, waiting for S6, S29 and S11
+
+`docs/slices/S12.md` (TASK-S12-04), written in a cloud session so that S12's builder can start when
+S6, S29 and S11 are tagged. Settled in the brief:
+- **the site is one table** (`cav_sim::site::SITE`), every number tagged paper, report or default, and
+  a test holds every default to a line under "For George" below;
+- **five populations** on S6's machinery with the paper's rates by the hour; the ordering (stairs >
+  lift > foyer > cars > rodents) is the median member's peak, with bands; the masked fraction is the
+  paper's rolling-σ rule over seeded days, within ×2 of the published ~16 %;
+- **the ground** is a kinematic half-space shaken by N keyed Rayleigh plane waves (frequencies random in
+  strata so the field never recurs), read through the same flight, in the `ambient` channel; the
+  spectrum is **a labelled placeholder** until George has a site spectrum.
+
+Two things found while writing it, for the next look:
+- **[M17]'s far-field test is wrong at h = 12 m.** Eq. 13's factor has a zero at D = √2 h = 17 m, so
+  the exponent over 20–80 m runs from +3.5 to −2.8 and reaches −3 only from about 150 m. The brief's
+  C2 replaces it (the plan wins; one line there).
+- **The masked fraction is decided by how many shots a crossing masks.** About 2,450 far-above-noise
+  events a day at the paper's rates would mask nearly everything if each took a 101-shot window; ~16 %
+  needs about 3 shots an event. The note (TASK-S12-05) must read the paper's rule before anyone measures.
+
+New tasks: TASK-S12-04 to -08 (the brief; the research note; the Rayleigh kernel; Carlton's closed form
+and Fig. 3; the record). TASK-S12-01 to -03 keep their ids with fuller titles. Nothing waits on the
+owner. Questions for George are below ("For George"). The calls worth a second look are the brief's §9.
 
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
@@ -1501,6 +1525,40 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   straight track (mass, position, velocity), then oscillator fingerprinting.
 - Is there a data format the real instrument will write? The `shots` table is ready to be read
   from one, so that a model trained on Cavendish runs unchanged on real data.
+**Added 2 Dec 2026 (`docs/slices/S12.md`): the Beecroft site.** None of this is in the paper or the
+design report as far as `reference/milestones/M17-site-and-baseline.md` records it, so each has a default
+(the brief's §2.1 table), and `every_site_default_is_asked_of_george` fails if a default is missing here.
+The frame is metres, x east, y north, z up, with the origin at tower 1's base (B2's floor).
+- **Stairs.** How far from the tower axis are the stairs, how many flights and landings, and is
+  "climbs at 0.5 m/s" the vertical rate or the rate along the stair? Default: a column 2.5 m from the
+  axis, the person walks 8 m at 1.0 m/s, climbs 15 m vertically at 0.5 m/s, leaves 8 m at 1.0 m/s. The 2.5
+  m is to be fitted once to Carlton & McCabe's Fig. 3 (~6 rad for a 75 kg walker) in the research note.
+- **The lift.** Shaft position (default 10 m from the axis, the "1000 kg at 10 m" of the paper's
+  summary), how far it travels (default z = 0 to 15 m), whether it ramps (default: no, 2.5 m/s from
+  rest), whether it goes down as well as up (default: up only, as the paper), and its counterweight
+  (default: none, as the paper; an option in the scene).
+- **The foyer and the road.** Heights above the base (default 12 m both), the foyer's line (default along
+  x at y = 5 m, 20 m long) and the road's bearing, length and lanes (default along x at y = 20 m, ±100
+  m, two ways).
+- **The rodents.** Do they live there, and is "about 300 paths each, a night" 96 s paths in a 10 × 10 m
+  patch 15 m below the launch point (default: yes, a flock route with a 4 m wavelength)?
+- **Rates by the hour.** Which hours are peak, midday and night (default: night 22–06, peaks 07–09 and
+  16–18, midday 11–14, other day hours the mean of peak and midday), whether weekends differ (default:
+  no), and whether the stairs are closed at night only (default: yes, as the paper) or during runs
+  (the same question as under "Added 25 Nov 2026").
+- **The array.** AION-10 is one tower. Where would the others stand if there were more (default: a 4 m
+  cross about tower 1, as `room`)?
+- **The structure.** Floor slabs (default: three, 6 × 5 × 0.3 m, concrete at 2400 kg/m³, at z = 5, 10 and
+  15 m, with a 1.2 m square shaft cut), and whether there are drawings.
+- **The ground.** Any measured seismic spectrum at the stairwell (a seismometer, a nearby station)?
+  Until there is: the placeholder (1e-7 m/√Hz vertical at 0.2 Hz, 0.5 octave wide), the half-space ν =
+  0.33, ρ = 2670 kg/m³, shear speed 1,600 m/s (Rayleigh speed about 1.5 km/s), the tower base 15 m
+  below the surface, and the stairwell's radius 5 m for the cavity bound. What is the ground under
+  Beecroft (Oxford clay near the surface, rock beneath)? It sets the Rayleigh speed, and the
+  gravity-gradient noise goes as 1/c_R.
+- **The shot noise for the masking study.** Carlton & McCabe use 250 µrad per shot; the goal is
+  1e-4 rad/√Hz (50 µrad at a 2 s cycle). Default: 250 µrad for the masking study, the scenes' own default
+  elsewhere.
 
 **Added 1 Dec 2026 (`docs/slices/S29.md`): the towers' clocks.**
 - Do the real towers fire from one shared trigger, or does each run on its own clock? The default
