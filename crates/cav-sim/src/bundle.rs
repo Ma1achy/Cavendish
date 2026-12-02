@@ -871,7 +871,7 @@ mod tests {
         write(&dir, &scene, &signal, &build(), None).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["cavendish_bundle"], 4);
+        assert_eq!(manifest["cavendish_bundle"], 6);
         assert_eq!(
             (&manifest["scene"], &manifest["towers"], &manifest["bodies"]),
             (&"staggered".into(), &5.into(), &2.into())
