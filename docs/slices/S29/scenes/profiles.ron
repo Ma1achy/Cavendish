@@ -1,7 +1,7 @@
 (
     version: 1,
     name: "profiles",
-    description: "TASK-S6-06: an extruded L, a revolved vase and a swept pipe, 100 kg each.",
+    description: "TASK-S6-06: an extruded L, a revolved vase and a swept pipe, 100 kg each, 1 m apart from x = 2 m, so a close view about (3, 0, 0.3) frames all three (the tower is 10 m tall; a default view makes them small).",
     duration: 6.0,
     array: (
         instrument: (
@@ -66,7 +66,7 @@
                 parts: [],
             )),
             motion: Static(
-                position: (4.0, 0.0, 0.0),
+                position: (2.0, 0.0, 0.0),
             ),
             appears: None,
             vanishes: None,
@@ -99,7 +99,7 @@
                 parts: [],
             )),
             motion: Static(
-                position: (5.0, 0.0, 0.0),
+                position: (3.0, 0.0, 0.0),
             ),
             appears: None,
             vanishes: None,
@@ -134,7 +134,7 @@
                 parts: [],
             )),
             motion: Static(
-                position: (6.0, 0.0, 0.0),
+                position: (4.0, 0.0, 0.0),
             ),
             appears: None,
             vanishes: None,

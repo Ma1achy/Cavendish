@@ -13,7 +13,8 @@
 //! A sweep is refused, in words, where it would fold or overlap itself: a bend sharper than a
 //! right angle, two neighbouring mitres that meet inside the segment (the profile too big for the
 //! bend), a segment of no length, or two parts of the path that are not neighbours coming within
-//! twice the profile's reach of each other.
+//! 2√2 times the profile's reach of each other (when they are more than π times the reach apart
+//! along the path: neighbouring chords of one smooth bend are not that).
 
 use super::super::shape::{Cover, Shape};
 use super::super::{Aabb, Vec3};
@@ -134,7 +135,7 @@ impl Swept {
     /// # Errors
     /// In words, naming the point: fewer than two points; a segment with no length; a bend of
     /// more than a right angle; a profile too big for the bend (neighbouring mitres meeting inside
-    /// a segment); two parts of the path closer than twice the profile's reach; more than
+    /// a segment); two parts of the path closer than 2√2 times the profile's reach (when far apart along the path); more than
     /// [`MAX_SWEEP_SEGMENTS`] segments; a coordinate that is not finite.
     pub fn new(profile: Profile, points: &[Vec3]) -> Result<Self, ProfileError> {
         let n = points.len();
@@ -237,14 +238,28 @@ impl Swept {
             seg.hi = hi + Vec3::new(pad, pad, pad);
             segments.push(seg);
         }
-        // Parts of the path that are not neighbours must keep apart.
+        // Parts of the path far apart *along* it must keep apart in space. A mitred piece reaches
+        // up to √2 × the profile's reach from its segment (at a right angle: `reach √(1 + tan²)`),
+        // so two pieces cannot meet while their segments are more than 2√2 × reach apart. Pieces
+        // within π × reach of each other along the path are the same bend's, whose own overlap the
+        // fold check above has bounded (a chord of a smooth curve is that close to its neighbours).
+        let apart = 2.0 * std::f64::consts::SQRT_2 * reach;
+        let gap = std::f64::consts::PI * reach;
+        let mut before = vec![0.0; n];
+        for i in 1..n {
+            before[i] = before[i - 1] + lengths[i - 1];
+        }
         for i in 0..n - 1 {
             for j in i + 2..n - 1 {
+                // Along the path from the end of segment i to the start of segment j.
+                if before[j] - before[i + 1] < gap {
+                    continue;
+                }
                 let d = segment_distance(points[i], points[i + 1], points[j], points[j + 1]);
-                if d < 2.0 * reach {
+                if d < apart {
                     return Err(ProfileError(format!(
-                        "the sweep overlaps itself: path segments {i} and {j} are {d} m apart, less than twice the \
-                         profile's reach ({reach} m)"
+                        "the sweep overlaps itself: path segments {i} and {j} are {d} m apart, less than \
+                         2√2 × the profile's reach ({apart} m; the reach is {reach} m)"
                     )));
                 }
             }

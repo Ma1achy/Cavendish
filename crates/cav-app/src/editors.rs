@@ -80,6 +80,13 @@ pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&st
     {
         return serde_json::to_value(orientation).ok();
     }
+    // A body's shape changed to a profile kind: its starter (the schema's template is an empty
+    // polygon, which is refused).
+    if path.ends_with(".shape.kind")
+        && let Some(kind) = variant.and_then(cav_sim::ShapeKind::starter)
+    {
+        return serde_json::to_value(kind).ok();
+    }
     // A body's first part: a ball of its own material on its surface, two cells across.
     if let Some(shape) = path.strip_suffix(".parts[]") {
         let pitch = paths::get(&spec.to_value(), &format!("{shape}.pitch")).ok()?.as_f64()?;

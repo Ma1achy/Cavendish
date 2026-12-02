@@ -516,7 +516,7 @@ pub enum ShapeKind {
     /// A 2-D profile swept along a path (S29, TASK-S6-06): the profile's origin rides the path,
     /// its plane across it, carried by parallel transport (no twist) and mitred at each bend. A
     /// bend of more than a right angle, a profile too big for a bend, and a path that comes within
-    /// twice the profile's reach of itself are refused in words. Read by its voxels (`Sampled`).
+    /// 2√2 times the profile's reach of itself are refused in words. Read by its voxels (`Sampled`).
     Sweep {
         /// The cross-section, metres, from the path.
         profile: ProfileSpec,
@@ -997,6 +997,30 @@ impl ShapeKind {
         }
     }
 
+    /// A profile kind of the named kind that is valid as it stands (the schema's template of one is
+    /// an empty polygon, which is refused): what a body's shape is given when it is changed to
+    /// `Extrude`, `Revolve` or `Sweep`, to be edited from there. `None` for another name.
+    #[must_use]
+    pub fn starter(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "Extrude" => Self::Extrude {
+                profile: ProfileSpec::polygon(&[[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]]),
+                height: 0.4,
+                axis: Axis::Z,
+            },
+            "Revolve" => Self::Revolve {
+                profile: ProfileSpec::polygon(&[[0.0, -0.2], [0.2, -0.2], [0.2, 0.2], [0.0, 0.2]]),
+                axis: Axis::Z,
+                angle: 1.0,
+            },
+            "Sweep" => Self::Sweep {
+                profile: ProfileSpec::circle(0.05),
+                path: crate::SweepPath::polyline(&[[-0.3, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.3]]),
+            },
+            _ => return None,
+        })
+    }
+
     /// Whether it is made from a 2-D profile (`Extrude`, `Revolve`, `Sweep`): read by its voxels
     /// only (`Sampled`) for now.
     #[must_use]
@@ -1288,6 +1312,12 @@ mod tests {
         ];
         let mut kinds = kinds.to_vec();
         // The three made from a profile (S29, TASK-S6-06).
+        for name in ["Extrude", "Revolve", "Sweep"] {
+            let starter = ShapeKind::starter(name).unwrap();
+            assert_eq!(starter.name(), name);
+            assert_eq!(starter.validate("k"), Ok(()), "{name}");
+        }
+        assert!(ShapeKind::starter("Sphere").is_none());
         kinds.push(ShapeKind::Extrude {
             profile: crate::ProfileSpec::polygon(&[[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]]),
             height: 0.4,

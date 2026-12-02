@@ -346,16 +346,105 @@ fn a_swept_path_that_folds_or_overlaps_is_refused_in_words() {
     assert!(coincident.contains("same point"), "{coincident}");
     let one = Swept::new(circle(0.1), &[Vec3::ZERO]).unwrap_err().0;
     assert!(one.contains("at least 2"), "{one}");
-    // A U whose arms come within twice the reach.
-    let u = [
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(1.0, 0.1, 0.0),
-        Vec3::new(1.0, 0.2, 0.0),
-        Vec3::new(0.0, 0.2, 0.0),
-    ];
-    let m = Swept::new(circle(0.01), &u);
-    assert!(m.is_ok(), "arms 0.2 m apart with a 0.01 m profile are fine");
-    let m = Swept::new(circle(0.15), &u).unwrap_err().0;
-    assert!(m.contains("overlaps itself") || m.contains("folds"), "{m}");
+    // A loop whose last segment comes back within 2√2 reach of the first: refused as an overlap
+    // (not a fold), naming both segments; the same loop ending farther off is accepted.
+    let loop_to = |y: f64| {
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, y, 0.0),
+        ]
+    };
+    let m = Swept::new(circle(0.05), &loop_to(0.12)).unwrap_err().0;
+    assert!(m.contains("overlaps itself") && !m.contains("folds") && m.contains("segments 0 and 3"), "{m}");
+    assert!(Swept::new(circle(0.05), &loop_to(0.5)).is_ok(), "0.5 m clear of a 0.05 m tube");
+    // The reviewer's path: the last tube passes 0.09 m from the mitre's outer point (1.1, −0.1, 0), a
+    // distance a plain 2 × reach test (0.2 m) would have missed; refused here.
+    let m = Swept::new(
+        circle(0.1),
+        &[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.164, -0.164, 1.0),
+            Vec3::new(1.164, -0.164, -1.0),
+        ],
+    )
+    .unwrap_err()
+    .0;
+    assert!(m.contains("overlaps itself"), "{m}");
+}
+
+#[test]
+fn a_catmull_rom_quarter_bend_is_accepted_at_the_default_chords_and_its_forms_are_its_voxels() {
+    // A quarter circle of radius 1 m through four points, flattened at the scene's default 16 chords
+    // a span, swept with a 0.05 m circle: neighbouring chords are 0.03 m apart, far under 2 reach,
+    // and it is one smooth bend, not an overlap.
+    let arc: Vec<[f64; 3]> = (0..4)
+        .map(|k| {
+            let t = std::f64::consts::FRAC_PI_2 * f64::from(k) / 3.0;
+            [t.sin(), 1.0 - t.cos(), 0.0]
+        })
+        .collect();
+    let path: Vec<Vec3> = catmull_rom(&arc, 16, false).into_iter().map(Vec3::from_array).collect();
+    let circle = Profile::new(Outline::circle([0.0, 0.0], 0.05), vec![]).unwrap();
+    let swept = Swept::new(circle.clone(), &path).expect("a smooth bend is accepted");
+    // A straight Catmull–Rom tube of radius 0.1 m at 16 chords is accepted too (it was refused).
+    let line: Vec<Vec3> = catmull_rom(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], 16, false)
+        .into_iter()
+        .map(Vec3::from_array)
+        .collect();
+    assert!(Swept::new(Profile::new(Outline::circle([0.0, 0.0], 0.1), vec![]).unwrap(), &line).is_ok());
+    // Its volume is the circle's area times the flattened path's length (a centred profile), and
+    // its voxels weigh it.
+    let length: f64 = path.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    assert!((swept.volume() / (circle.area() * length) - 1.0).abs() < 1e-12);
+    let (tree, grid) = leaves(&swept, 0.01, 3);
+    let volume = tree.samples as f64 / f64::from(grid.samples_per_cell()) * 0.01f64.powi(3);
+    assert!((volume / swept.volume() - 1.0).abs() < 5e-3, "{volume} against {}", swept.volume());
+    assert!((tree.body().centre - swept.centroid()).length() < 1e-3);
+    // Control: the chords of a bend this tight for its tube (radius 0.1 m, a 0.05 m tube is 0.5 of it
+    // while 0.4 m is not) are refused by the fold check, in words.
+    let tight: Vec<Vec3> =
+        catmull_rom(&arc.iter().map(|p| p.map(|c| 0.3 * c)).collect::<Vec<_>>(), 16, false)
+            .into_iter()
+            .map(Vec3::from_array)
+            .collect();
+    let big = Profile::new(Outline::circle([0.0, 0.0], 0.4), vec![]).unwrap();
+    assert!(Swept::new(big, &tight).is_err());
+}
+
+#[test]
+fn a_profile_s_moments_have_their_closed_forms_at_rounding() {
+    // A rectangle [x0, x1] × [y0, y1]: ∫xⁱyʲ = (x1^{i+1} − x0^{i+1})(y1^{j+1} − y0^{j+1}) / ((i+1)(j+1)).
+    let (x0, x1, y0, y1) = (0.1, 0.7, -0.2, 0.4);
+    let rect = Profile::new(Outline::Polygon(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]), vec![]).unwrap();
+    for (i, j) in
+        [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3), (4, 0), (2, 2)]
+    {
+        let want = (x1.powi(i + 1) - x0.powi(i + 1)) * (y1.powi(j + 1) - y0.powi(j + 1))
+            / (f64::from(i + 1) * f64::from(j + 1));
+        let got = rect.moments()[i as usize][j as usize];
+        assert!((got - want).abs() < 1e-15 * (1.0 + want.abs()), "m{i}{j}: {got} against {want}");
+    }
+    // A rounded rectangle about the origin, half sides (0.5, 0.3), corner 0.1: area 4ab − (4 − π) r²
+    // with a, b the half sides, and m20 = a³b·4/3 less the corners' share, by the pieces' own sum:
+    // inner rectangle, four strips and four quarter discs.
+    let (a, b, r) = (0.5f64, 0.3f64, 0.1f64);
+    let rounded = Profile::new(Outline::rectangle([0.0, 0.0], [a, b], r), vec![]).unwrap();
+    let pi = std::f64::consts::PI;
+    let area = 4.0 * a * b - (4.0 - pi) * r * r;
+    assert!((rounded.area() - area).abs() < 1e-15, "{} against {area}", rounded.area());
+    let (ia, ib) = (a - r, b - r);
+    let m20 = 4.0 * ia.powi(3) * ib / 3.0
+        + 2.0 * 2.0 * ib * ((ia + r).powi(3) - ia.powi(3)) / 3.0
+        + 2.0 * r * 2.0 * ia.powi(3) / 3.0
+        + 4.0 * (ia * ia * pi * r * r / 4.0 + 2.0 * ia * r.powi(3) / 3.0 + pi * r.powi(4) / 16.0);
+    assert!((rounded.moments()[2][0] - m20).abs() < 1e-15, "{} against {m20}", rounded.moments()[2][0]);
+    // Control: the sharp rectangle of the same half sides has the area the corners would add.
+    let sharp = Profile::new(Outline::rectangle([0.0, 0.0], [a, b], 0.0), vec![]).unwrap();
+    assert!((sharp.area() - rounded.area() - (4.0 - pi) * r * r).abs() < 1e-15);
 }

@@ -31,7 +31,6 @@ fn mesh_of(p: &Polyhedron) -> Mesh {
     Mesh::new(p.vertices.clone(), triangles).unwrap()
 }
 
-/// Every kind of shape, each about a metre across, centred at `at`.
 /// An L (a 0.6 m square without a 0.3 m corner), a vase (ρ, z) and a bent pipe's radius and path:
 /// the profile shapes of `shapes`, their surface areas in `surface`.
 const ELL: [[f64; 2]; 6] = [[-0.3, -0.3], [0.3, -0.3], [0.3, 0.0], [0.0, 0.0], [0.0, 0.3], [-0.3, 0.3]];
@@ -39,6 +38,7 @@ const VASE: [[f64; 2]; 6] = [[0.0, -0.5], [0.3, -0.5], [0.3, 0.0], [0.15, 0.3], 
 const PIPE: (f64, [[f64; 3]; 4]) =
     (0.12, [[-0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.3], [0.3, 0.5, 0.6]]);
 
+/// Every kind of shape, each about a metre across, centred at `at`.
 fn shapes(at: Vec3) -> Vec<(String, Box<dyn Shape>)> {
     let mut out: Vec<(String, Box<dyn Shape>)> = vec![
         ("sphere".into(), Box::new(Sphere { centre: at, radius: 0.5 })),

@@ -123,7 +123,8 @@
 # (cav-sim: E4's control, a sum in the threads' order caught, M5) and 1 new gpu test (cav: the
 # stand-in regions' wiring control, I3; M1's grazing view is an ignored measurement, missed).
 # Together after merging main: quick 918 + 6 = 924; gpu 68 + 1 = 69.
-quick 924
+# TASK-S6-06 (profile shapes): 3 more quick tests after the review (cav-core: a Catmull–Rom bend accepted at the default chords, the profile moments in closed form; cav-sim: a Catmull–Rom sweep validates), on the PC's 934 with ac25daf merged.
+quick 937
 gpu 69
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).

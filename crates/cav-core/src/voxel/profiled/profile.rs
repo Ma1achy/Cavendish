@@ -570,7 +570,7 @@ impl Profile {
 
     /// `∫ x^i y^j dA` over the profile for `i + j ≤ 4`, in metres to the `2 + i + j`: exact to
     /// rounding for polygons (Gauss–Legendre on each edge), and for arcs to far below it (16 nodes
-    /// a quarter turn, the integrand a trigonometric polynomial of degree 5).
+    /// a quarter turn, the integrand a trigonometric polynomial of degree 6).
     #[must_use]
     pub const fn moments(&self) -> &[[f64; 5]; 5] {
         &self.moments
