@@ -680,7 +680,7 @@ fn shell_layers_slack_is_measured() {
 
 /// The most layers the range may reach past the exact shell, below and above, in the test above:
 /// the one-layer widening each way plus the cone's own looseness (the nearest and farthest points
-/// of a tile are not both occupied). Written after measuring (3 below and 8 above at worst, over 198 tiles; one layer of headroom; §7.26), so it guards against
+/// of a tile are not both occupied). Written after measuring (3 below and 8 above at worst, over 198 tiles; one layer of headroom; S25 §7.28), so it guards against
 /// loosening, not against the widening being removed.
 const SLACK_BELOW: i64 = 4;
 const SLACK_ABOVE: i64 = 9;

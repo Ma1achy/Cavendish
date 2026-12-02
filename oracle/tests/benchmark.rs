@@ -100,7 +100,14 @@ fn towers() -> Vec<Vec3> {
 struct Exact<'a>(&'a Faceted);
 
 impl Source for Exact<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(
+        &self,
+        tower: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        _time: cav_core::time::Time,
+    ) -> [f64; 2] {
         let at = Vec3::ZERO - tower;
         heights.map(|h| {
             self.0.difference(DENSITY, [-at.x, -at.y], h + lower - at.z, h + upper - at.z, lower - upper)

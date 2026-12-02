@@ -100,7 +100,7 @@ mod tests {
     /// a fraction of the reference's peak.
     fn against(instrument: Instrument, anchor: &Anchor, tower: Vec3, reference: &[f64]) -> f64 {
         let reader = Reader::new(instrument);
-        let source = Mass::point(anchor.mass, anchor.path);
+        let source = Mass::point(anchor.mass, move |t: crate::time::Time| (anchor.path)(t.seconds()));
         let ours: Vec<f64> = anchor.times().map(|t| reader.phase(tower, &source, t)).collect();
         assert_eq!(ours.len(), reference.len(), "{}: the fixture has another length", anchor.name);
         let peak = reference.iter().fold(0.0f64, |m, v| m.max(v.abs()));

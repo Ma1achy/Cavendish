@@ -9,7 +9,7 @@ Branch `task/TASK-S24-04` (also pushed to `claude/cube-sphere-chunk-addressing-x
 Key round trip (control: one bit short); boundaries exact and nested (control: the `f64` closed form misplaces 20,000 of 20,000 points one step below a level-28 boundary, the integers 0); partition of the cube's chunks (controls: tie rule left out; index off by one); wrap at every tile of levels 0 to 5 and the edges and corners to level 28 (controls: 6 faces × 3 flaws, 18 of 18 fail); plane; far keys to ±2⁴⁷; shell layers.
 
 ## Honest notes
-- My first float control (exact boundary points) passed the float code, so it was not a control; measured, then replaced by the one-step-below form (recorded in §7.26). No tolerance or oracle was weakened.
+- My first float control (exact boundary points) passed the float code, so it was not a control; measured, then replaced by the one-step-below form (recorded in S25 §7.28). No tolerance or oracle was weakened.
 - Not wired: generation (TASK-S24-05, unmerged), store, streaming and cache are interfaces only (`chunks_under`, `neighbour`, `file_stem`); `cav-sim`, `cav-engine`, `cav-render` untouched to stay out of the S25 world-read work. TASK-S24-11 wires them.
 - The plane's tile key reaches ±2²⁷ chunks (28 bits); further out only the `ChunkKey`.
 - Decisions: tiles are an index over Cartesian chunks, not a second chunk type.

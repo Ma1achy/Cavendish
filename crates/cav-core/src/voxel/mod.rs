@@ -11,12 +11,16 @@
 //! - [`morton`]: 30-bit keys, so a tree is at most 1024 cells across.
 //! - [`shape`]: what can be voxelised, and the conservative `cover` of a box.
 //! - [`mesh`]: closed triangle meshes, read from OBJ and STL.
+//! - [`profiled`]: solids made from a 2-D profile: extruded, turned about an axis, or swept along a
+//!   path (S29, TASK-S6-06).
 //! - [`voxelise`](voxelise()): the top-down voxeliser, and [`raster`], the oracle it must equal.
 //! - [`layers`]: bodies of several materials: solids added, painted and erased in order, each
 //!   material at its density, a cell two share keeping both masses (S19).
 //! - [`tree`]: the tree, its moments, its cuts.
 //! - [`cut`]: cut cells: each boundary cell clipped exactly and its piece's moments kept beside
 //!   the tree (S5), for the representations that read them.
+//! - [`lattice`]: a sampled tree's mass moments as exact integer sums, and the mass properties and
+//!   principal frame of a rigid body made from them (S7).
 //! - [`kernel`]: the potential of a uniform cube, exact to rounding (series or prism).
 //! - [`graded`]: the read of a leaf whose density varies (S6): its best linear density exactly,
 //!   and the rest as a quadrupole and an octupole.
@@ -36,9 +40,11 @@
 pub mod cut;
 pub mod graded;
 pub mod kernel;
+pub mod lattice;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
+pub mod profiled;
 pub mod region;
 pub mod revolved;
 pub mod shape;
@@ -49,6 +55,8 @@ pub mod turn;
 mod voxeliser;
 pub mod world;
 
+#[cfg(test)]
+mod lattice_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -1,0 +1,5 @@
+night, sigma 70.7 µrad, anthropogenic reading A (paper: 16.3 %) plus rodents (paper: 45.7 %)
+  brief: 187.5 an hour x 96 s (5 present on average), level 38 µrad     : with rodents  52.6 % (without 21.6 %)
+  same, centred patch level 100 µrad                                    : with rodents  98.9 % (without 21.6 %)
+  5 present on average, but 30 s paths                                  : with rodents  78.4 % (without 21.6 %)
+  control: five rodents always present (no steps)                       : with rodents  21.6 % (without 21.6 %)

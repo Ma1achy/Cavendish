@@ -134,6 +134,21 @@ New tasks: TASK-S12-04 to -08 (the brief; the research note; the Rayleigh kernel
 and Fig. 3; the record). TASK-S12-01 to -03 keep their ids with fuller titles. Nothing waits on the
 owner. Questions for George are below ("For George"). The calls worth a second look are the brief's §9.
 
+## S12's research note (2 Dec 2026) — TASK-S12-05, `docs/research/s12-the-site.md`; questions for the owner
+
+The note's findings change stated S12 criteria, so each is a question; none is moved until the owner answers
+(S12 §3.2). Details and measurements: the note's §0 and §9; `docs/slices/S12/TASK-S12-05-report.md`.
+- **M2 and the night table.** The published ~16 % is a *night* figure (8 h, anthropogenic only); by day the rule masks 100 %.
+  Move M2 to the night fraction (gate [8.2, 32.6] %; measured 19–22 %) and set the night foyer and cars to ten a night, not an hour?
+- **Z5/G4.** The long-lag |ρ| ≤ 0.1 is missed at N = 4,096 (worst 0.112). N = 8,192 (twice the ground's cost) or |ρ| ≤ 0.15?
+- **C1.** Eq. 13 is 2.4×10⁻³ off the flight at D = 400 m, and the flight's sign change at h = 12 m is at 9.6 m, not 17.0 m. Use D ≥ 1,000 m
+  (or 3×10⁻³) and the sign change from the flight itself?
+- **Stairs geometry.** The licensed one-parameter fit (D alone) does not reproduce Fig. 3; a second parameter (the body 1.25 m above the
+  plotted step) does. Accept it for `SITE`?
+- **Rodents.** Fig. 3 reads 1.34× weaker than the label h = −15 m (≈ −18 m matches). Ask the paper's authors (outside contact: the owner's call)
+  or keep the label and record the miss?
+- **George:** the lift's seven floor heights, the foyer's and road's lengths, the clock hours of the paper's "night".
+
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
 `docs/slices/S29.md` (TASK-S29-01), written while S6 waits on S25, so that S29's builder can start
@@ -367,7 +382,9 @@ even absolute moments are exact (odd ones by its own Cauchy–Schwarz): town's t
 **40,922 leaves** (from 688,801; 80× fewer than the opened chunks, criterion 10×), W3 held out
 **321** (≤ 1000; the hexadecapole alone had 6,817, the fifth order alone 2,764), W2 0.069. A summary
 is 624 bytes (2^19 of them 327 MB). E3 (read, alternated, the coordinator's window): **0.08×, 0.081×, 0.089×** of the baseline at 1e-2, 1e-4, 1e-6 (`main` 0.31×, 0.40×, 0.43×). The cost: a leaf's summary is about 5.5× `main`'s to make (470 against 87 ns), so the town's octree takes about 1.5 s against 0.9 (§7.25.1); the whole read of a tower is still no slower than `main`'s.
-**Next (from the S25 builder after -16, 2 Dec 2026):** TASK-S25-09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+-30 main's gpu tier red after -06/-29 merged: `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` past its 5-minute watchdog under load. Not a G1 regression: alone in the tier's debug build it passed in 214 s, and its only holes (279 and 79 on the two high circles) are all in frames whose far field met its budget (`cut_holes`, the stated bound). Each of the four fast-flight tests is now two (its six circles, its six dives), the same flights and assertion; gpu floor 78.
+-09 the read's leaves by regime and Morton order (§7.27): **neither kept**, by the rules written before measuring. The regime arrays read the same bits but town's tower 1 read only 5 % faster at 1e-4 and 9 % slower at 1e-6 (rule: 10 % faster at both), so the leaves stay one by one; the walk alone is 2–2.7 % of the read (rule: 10 %), so Morton order was not built. Kept: `cav bench tower` prints the walk alone.
+**Next (from the S25 builder after -09, 2 Dec 2026):** -13, TASK-S24-03 … -07, -14, then -15 (the record).
 Open from -16: the rings tier keeps S5's octupole rule (its radii were measured with it; re-measured
 for order 5 they would shrink, `plan/IDEAS.md`).
 Also open: M1's grazing lines (a cheaper "slipped under" test, e.g. the brick's 4³ summary mask

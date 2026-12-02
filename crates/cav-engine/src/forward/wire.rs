@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use cav_core::time::Time;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 use cav_sim::SceneSpec;
 use cav_sim::read::{self, Contribution, Phases, ReadingAt, SourceId, TowerLedger, Warning, WorldLedger};
@@ -67,9 +68,10 @@ const HASH: usize = 16;
 
 /// A job's request: its kind, its head (a source's index, or a time's bits), the hashes of the
 /// held meshes its scene names (at most 255: a byte of count), then the scene.
-fn request(kind: u8, head: u64, spec: &SceneSpec) -> Vec<u8> {
+fn request(kind: u8, head: u64, span: i64, spec: &SceneSpec) -> Vec<u8> {
     let mut out = vec![kind];
     out.extend(head.to_le_bytes());
+    out.extend(span.to_le_bytes());
     let named = cav_sim::assets::named(spec);
     out.push(u8::try_from(named.len()).unwrap_or(u8::MAX));
     for hash in named.iter().take(usize::from(u8::MAX)) {
@@ -88,21 +90,21 @@ pub fn contribution_request(spec: &SceneSpec, source: SourceId) -> Vec<u8> {
         SourceId::World => WORLD,
         SourceId::Body(n) => n as u64,
     };
-    request(CONTRIBUTION, index, spec)
+    request(CONTRIBUTION, index, 0, spec)
 }
 
 /// The request for what every tower of `spec` reads from a shot read out at `time`.
 #[must_use]
-pub fn reading_request(spec: &SceneSpec, time: f64) -> Vec<u8> {
-    request(READING, time.to_bits(), spec)
+pub fn reading_request(spec: &SceneSpec, time: Time) -> Vec<u8> {
+    request(READING, time.offset().to_bits(), time.span(), spec)
 }
 
 /// The hashes of the held meshes a request's scene names, read from its head (not its scene):
 /// what a worker must hold before it runs the job. None for bytes that are not a request.
 #[must_use]
 pub fn needs(request: &[u8]) -> Vec<String> {
-    let Some(&count) = request.get(9) else { return Vec::new() };
-    let hashes = request.get(10..10 + HASH * usize::from(count)).unwrap_or_default();
+    let Some(&count) = request.get(17) else { return Vec::new() };
+    let hashes = request.get(18..18 + HASH * usize::from(count)).unwrap_or_default();
     hashes
         .as_chunks::<HASH>()
         .0
@@ -153,10 +155,12 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
         return serve(&rest[reader.at..]);
     }
     let Some((head, rest)) = rest.split_first_chunk::<8>() else { return vec![NOTHING] };
+    let Some((span, rest)) = rest.split_first_chunk::<8>() else { return vec![NOTHING] };
     let Some((&count, rest)) = rest.split_first() else { return vec![NOTHING] };
     let Some(json) = rest.get(HASH * usize::from(count)..) else { return vec![NOTHING] };
     let Ok(spec) = serde_json::from_slice::<SceneSpec>(json) else { return vec![NOTHING] };
     let head = u64::from_le_bytes(*head);
+    let span = i64::from_le_bytes(*span);
     let mut out = Writer::default();
     match kind {
         CONTRIBUTION => {
@@ -190,21 +194,25 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                 None => out.byte(NOTHING),
             }
         }
-        READING => match read::reading_in(super::world_store(), &spec, f64::from_bits(head), &never) {
-            Some(reading) => {
-                out.byte(READING);
-                out.float(reading.time);
-                let phases: Vec<f64> =
-                    reading.towers.iter().flat_map(|p| [p.lower, p.upper, p.gradiometer]).collect();
-                out.floats(&phases);
-                out.float(reading.estimate);
-                out.byte(u8::from(reading.settled));
-                out.maybe(reading.truncated);
-                out.world(reading.world.as_ref());
-                out.warnings(&reading.warnings);
+        READING => {
+            match read::reading_in(super::world_store(), &spec, Time::new(span, f64::from_bits(head)), &never)
+            {
+                Some(reading) => {
+                    out.byte(READING);
+                    out.span(reading.time.span());
+                    out.float(reading.time.offset());
+                    let phases: Vec<f64> =
+                        reading.towers.iter().flat_map(|p| [p.lower, p.upper, p.gradiometer]).collect();
+                    out.floats(&phases);
+                    out.float(reading.estimate);
+                    out.byte(u8::from(reading.settled));
+                    out.maybe(reading.truncated);
+                    out.world(reading.world.as_ref());
+                    out.warnings(&reading.warnings);
+                }
+                None => out.byte(NOTHING),
             }
-            None => out.byte(NOTHING),
-        },
+        }
         _ => out.byte(NOTHING),
     }
     out.0
@@ -241,7 +249,8 @@ pub fn answer(bytes: &[u8]) -> Result<Answer, String> {
             view: reader.view()?.map(std::sync::Arc::new),
         }),
         READING => {
-            let time = reader.float()?;
+            let (span, offset) = (reader.span()?, reader.float()?);
+            let time = Time::new(span, offset);
             let phases = reader.floats()?;
             if phases.len() % 3 != 0 {
                 return Err("a reading's phases are not in threes".into());
@@ -290,6 +299,11 @@ impl Writer {
 
     fn float(&mut self, value: f64) {
         self.0.extend(value.to_bits().to_le_bytes());
+    }
+
+    /// A time's whole spans.
+    fn span(&mut self, span: i64) {
+        self.0.extend(span.to_le_bytes());
     }
 
     fn floats(&mut self, values: &[f64]) {
@@ -414,6 +428,11 @@ impl Reader<'_> {
             1 => self.float().map(Some),
             other => Err(format!("a flag of {other}")),
         }
+    }
+
+    fn span(&mut self) -> Result<i64, String> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| "a time's span")?;
+        Ok(i64::from_le_bytes(bytes))
     }
 
     fn float(&mut self) -> Result<f64, String> {
@@ -637,7 +656,9 @@ mod tests {
                 }
             }
             let direct = read::reading(spec, 1.0, &never).unwrap();
-            let Answer::Reading(sent) = answer(&serve(&reading_request(spec, 1.0))).unwrap() else {
+            let Answer::Reading(sent) =
+                answer(&serve(&reading_request(spec, Time::from_seconds(1.0)))).unwrap()
+            else {
                 panic!("{}: no reading came back", spec.name)
             };
             let phases = |r: &ReadingAt| -> Vec<u64> {
@@ -645,8 +666,8 @@ mod tests {
             };
             assert_eq!(phases(&direct), phases(&sent), "{}", spec.name);
             assert_eq!(
-                (direct.time.to_bits(), direct.estimate.to_bits()),
-                (sent.time.to_bits(), sent.estimate.to_bits())
+                (direct.time.span(), direct.time.offset().to_bits(), direct.estimate.to_bits()),
+                (sent.time.span(), sent.time.offset().to_bits(), sent.estimate.to_bits())
             );
             assert_eq!(
                 (direct.settled, direct.truncated, &direct.warnings, &direct.world),
