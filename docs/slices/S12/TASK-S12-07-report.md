@@ -43,3 +43,13 @@ Branch `task/TASK-S12-07` (mirrored on `claude/task-s12-07-carlton-eq13-ddavgf`)
   `oracle.carlton_eq13_far_field` (I did not run either).
 - This task needs no S6: the five trajectories are `Pass` chains of today's `Motion`; when S6-12 changes
   `Motion` to use a `Time` type, `walk()` in `tests/carlton.rs` is the one place to adapt.
+
+## Tiers run here
+
+- `cargo test -p cav-sim --test carlton`, `cd oracle && cargo test --test carlton`: pass (ignored ones fail as designed
+  with `--include-ignored`). `cargo fmt --all --check` clean; `cargo clippy -p cav-sim -p cav-core --all-targets -- -D warnings` clean;
+  oracle clippy on the new test clean.
+- `cargo xtask quick` **did not complete here, for reasons outside this task**: `winit` 0.30 reports "platform not
+  supported" on this Linux box (workspace clippy stops at it, with the system libraries installed), and pyright
+  reports 4 errors in `python/tests/test_figures.py` (`ArrayLike` partially unknown), a file this task does not touch.
+  The coordinator should run `quick` and `oracle` on the owner's PC.
