@@ -161,6 +161,58 @@ TASK-S6-12, -13, -14 and TASK-S5-07 keep their titles with a note of what was sp
 waits on the owner. Two questions for George are below ("For George"). The calls worth a second
 look are the brief's §9.
 
+## S6, TASK-S6-07 density as a function of position (2 Dec 2026) — reviewed, fixes in `docs/slices/S6/TASK-S6-07-fix-report.md`, to be re-checked
+
+**Done** (branch `task/TASK-S6-07`, pushed, no PR; notes and results
+`docs/slices/S6/TASK-S6-07.md`, rows D1–D8 and D10). What it adds:
+- **The field.** A material's `field` (`DensityFieldSpec`) adds a polynomial, improved Perlin or
+  value noise, an integer hash, piecewise values, a sampled texture, or sums and products of these
+  to its density, in the body's frame. `cav_core::density` integrates it once into each leaf's
+  exact moments: split at the field's planes, Gauss–Legendre of the right order, and cut cells
+  through tetrahedra. A field with no structure is integrated `n` against `n + 2`, and its estimate
+  goes into the bundle's new `density` line.
+- **The read.** `cav_core::voxel::graded` reads a graded leaf's best linear density exactly (the
+  cube kernel, then the zero-mean part by Holstein's closed form within 5 sides and by point sets
+  or its dipole and octupole beyond), and the rest as a quadrupole and an octupole.
+- **Graded cut cells** (`Pieces`) and **`Exact` bodies with a linear field** use TASK-S6-16 near.
+- **Also:** `floor.gradient` (kg/m⁴), colour by density, and refusals in words (density below 0
+  naming the body and the cell; a curved solid's cut cells; parts; world materials).
+- **The exit holds:** a material without a field takes the old path to the bit.
+
+**Met:** D1, D2a, D2b (on a polyhedron), D3a, D4 (4.3e-11 against 1e-9 at the 16 points off the
+top face), D5 natively, D6, D8 (3.7e-16), D10, and the exit.
+
+**Missed, recorded, not moved:**
+- D3b's "order ≥ 1": the measured order is 0.999. An edge term approaches order 1 from below, so
+  the case holds order 1 ± 0.1.
+- D7's lower edge 0.5: the ratio is 0.42 and 0.47 at h/λ = 1, n = 1 and 2. [D]'s "0.6–0.985" misread
+  its own B6 output.
+
+**The review's fixes** (fix report): a field with curvature is graded on the finest cells (no
+merged leaf: a merged leaf lost 2.2e-2 rad near an arm), and what a graded leaf's read leaves out
+of its residual is bounded and added to the read's estimate (`GradedLedger`; loose, 1e-2 rad near
+where the error is 1e-8); the negative-density check is an interval bound; the refusals and the
+Probe in a graded slab are tested; D2a's radial half added; the hand-over's gate moved from 1e-14
+to 1e-12 (the first was from one direction). **For the coordinator:** regenerate the validation
+report on the owner's PC against `s5-the-world-octree` (this box merged main's, unregenerated),
+and run the gpu tier.
+
+**Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). A turned graded voxel
+body (TASK-S6-09 merged meanwhile) is refused in words: its graded leaves have no read along a
+turned line yet. A turned `Exact` body with a linear field is read.
+
+**Improved on the way:** the Gauss–Legendre rules are now symmetric to the bit, with weights that
+sum to 2. That took a constant density's cell mass from about 3 ulps off to exact, and is why D1
+and D6 meet their 1e-15 and 1e-16.
+
+**Calls worth a second look:**
+- the graded read differs from the brief's "cube plus departure", which could not meet D8;
+- D2a measures G_zz against `|g|/r`;
+- D2b uses a geodesic polyhedron;
+- D3b's error tolerance (2.5e-2) was set after measuring;
+- D8 is at 16 cells, not 32;
+- the D3b case and the Exact-body test are in the slow tier.
+
 ## S7's brief (2 Dec 2026) — written ahead, waiting for S29
 
 `docs/slices/S7.md` (TASK-S7-07), written while S6 and S29 wait on S25, so that S7's builder can

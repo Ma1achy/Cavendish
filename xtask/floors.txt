@@ -117,6 +117,10 @@
 # TASK-PY-STYLE (the Python style checked in quick): 1 new quick test (xtask: the quick tier runs the
 # Python style check and pyright).
 # TASK-S6-09 on the GPU PC: quick 889 and gpu 68 counted there before main's one; 890 together.
+# TASK-S6-07 (density as a function of position): 13 new quick tests (cav-core: D1, D2a, D5, D6,
+# D7, D8, every kind exact, the core's refusal, the graded leaf's two; cav-sim: D10's two, the
+# exit); 3 new slow tests (cav-core: D2b; cav-sim: D3b, the Exact body); 2 new oracle tests (D4
+# and its fixture's check). Quick 890 + 13 after the merge with TASK-S6-09.
 # TASK-S25-26 (the second interim review's fixes): 5 new quick tests (cav-render: every WGSL
 # module to the spec's operator grammar, its planted control, its allowed arm; cav-sim: nested
 # steps on at most the asked threads with its control, a window keeps two cores); then 1 more
@@ -129,26 +133,35 @@
 # control the band in one pass); gpu 70 + 2 = 72.
 # TASK-S25-28 (E4's controls made deterministic): 2 new quick tests (cav-sim: the leaves' sums the
 # same on any thread count, and its control, the sums dealt by worker); quick 924 + 2 = 926.
+# TASK-S6-07 after its review's fixes and the merge with main, measured on the owner's PC: quick
+# 956 (main's 924 + 32: the task's 13, D2b moved here from slow, and the fixes' tests).
+# TASK-S6-07 after the second review's fixes, measured on the owner's PC by its reviewer: quick 960
+# (+5 new: I1's quadratic half, the curvature-following bound, the noise bound, the jet, M-a's cut cells; -1: I1 moved to slow).
+# Merged with main (TASK-S25-27/28): quick 960 + 2 = 962; gpu 72.
 # TASK-S25-06 (the near leaves' split): 2 new quick tests (cav-sim: E3c's validation case and
 # the split within its budget with its control); quick 926 + 2 = 928.
 # TASK-S25-16 (L1: the hexadecapole carried): 2 new quick tests (cav-core: the bound beside a tall
 # tower, a cube's fourth moments moved and turned); quick 928 + 2 = 930. Then the fifth order
 # carried: 2 more (cav-core: a cube's fifth moments moved and turned; cav-sim: a summary's size);
 # quick 930 + 2 = 932.
-quick 932
 # TASK-S25-29 (the band's limit on the march): 2 new gpu tests (cav: the limit changes no pixel,
 # and its control of three planted faults); gpu 72 + 2 = 74.
+# Merged with main (TASK-S25-06/29): quick 962 + 2 = 964; gpu 74.
+# Merged with main (TASK-S25-16's 4 above): quick 964 + 4 = 968.
+quick 968
 gpu 74
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
 # TASK-S25-18: 1 more slow test (cav-sim: every input of a read is in its keys, 30 s).
-slow 70
+# TASK-S6-07: slow 72 measured (main's 70 + D3b and the Exact body; D2b moved to quick, M4).
+# TASK-S6-07 second review's fixes: slow 75 measured (+3: I1 and the curved estimate at the review's pitch, M-b).
+slow 75
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
-oracle 68
+oracle 70
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
 # TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.
 # TASK-S29-04 (portable trig): 7 new quick tests (cav-core: trig, the case trig.sin_cos_turns among them), quick 859 -> 866 after the merge with TASK-S25-07's 3.
