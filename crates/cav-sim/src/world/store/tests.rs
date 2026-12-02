@@ -314,7 +314,9 @@ fn the_read_is_the_same_on_any_thread_count_control() {
     let spec = terrain(1e-4);
     let on = |threads| {
         crate::pool::with_fault(crate::world::SumFault::LastLost as u8, || {
-            crate::pool::on_threads(threads, || bits(&read(&WorldStore::new(MAX_WORLD_STORE_BYTES), &spec, 0.0)))
+            crate::pool::on_threads(threads, || {
+                bits(&read(&WorldStore::new(MAX_WORLD_STORE_BYTES), &spec, 0.0))
+            })
         })
     };
     let one = on(1);

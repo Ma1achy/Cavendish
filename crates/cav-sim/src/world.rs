@@ -711,13 +711,16 @@ impl Source for WorldSource {
                 let workers = crate::read::threads().clamp(1, blocks.len());
                 // Each block runs the queue's loop; a block that starts late finds it empty.
                 crate::pool::run(workers, workers, &|_| work());
-                let sums: Vec<f64> =
-                    sums.into_iter().map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
+                let sums: Vec<f64> = sums
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner))
+                    .collect();
                 #[cfg(test)]
                 match SumFault::asked() {
                     SumFault::None => {}
                     SumFault::ByWorker => {
-                        let by_worker = (0..workers).map(|w| sums.iter().skip(w).step_by(workers).sum::<f64>());
+                        let by_worker =
+                            (0..workers).map(|w| sums.iter().skip(w).step_by(workers).sum::<f64>());
                         return by_worker.sum::<f64>() + self.far.at(tower, height, lower, upper);
                     }
                     SumFault::LastLost if workers > 1 => {

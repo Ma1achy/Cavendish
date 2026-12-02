@@ -107,9 +107,9 @@ pub fn asked() -> Option<usize> {
 /// thread and on every worker that helps a step it starts: how a test reads the same world on 1,
 /// 2 and 8 threads in one process (`the_read_is_the_same_on_any_thread_count`).
 pub fn on_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
-    let budget = CONTEXT.with(|c| c.borrow().budget.clone());
-    let here = CONTEXT.with(|c| c.borrow().clone());
-    within(Context { asked: Some(threads.clamp(1, 64)), budget, ..here }, f)
+    let mut context = CONTEXT.with(|c| c.borrow().clone());
+    context.asked = Some(threads.clamp(1, 64));
+    within(context, f)
 }
 
 /// For tests: runs `f` with [`fault`] answering `fault` on this thread and on every worker that
@@ -204,7 +204,8 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
         let all = crate::read::threads().max(threads).min(MAX_WORKERS);
         Arc::new(Budget { free: AtomicUsize::new(all.saturating_sub(1)) })
     });
-    let context = Context { budget: Some(budget.clone()), ..here };
+    let mut context = here;
+    context.budget = Some(budget.clone());
     let lane = || {
         within(context.clone(), || {
             loop {

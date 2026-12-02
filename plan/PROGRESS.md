@@ -293,19 +293,14 @@ flicker **15** against 4,881, SE1 0.066×; new `gpu_the_band_is_drawn_only_over_
 against -26's 0.97 in a quiet window: 0.28 the level count, 0.34 the band's second march); merged by
 the coordinator's ruling under the owner's correctness-only rule for this GPU; to be measured on a
 faster GPU (TASK-S25-29).
-**Next (from the S25 builder after -27, 2 Dec 2026):** TASK-S25-28 (E4's control, see below: a draft in `.claude/wt-s25-28`, branch `task/TASK-S25-28`, not yet built or run), TASK-S25-29 (the band pass's cost); then TASK-S25-06, -16 (L1 at 1e-6 still 4.8×),
--09, -13, TASK-S24-03 … -07, -14, then -15 (the record). Also open: M1's grazing lines (a cheaper
-"slipped under" test, e.g. the brick's 4³ summary mask above the hit); M4 and M7's ignored
-measurements, to run; **a flaky control**: `the_read_is_the_same_on_any_thread_count_control`
-(-26's M5) failed once in quick under load and 1 run in 3 alone. Tried in -27 and not kept: a
-deterministic fault (the leaves' blocks summed in reverse, or grouped by worker, whenever more than
-one thread reads) changed **no bit** of the read, though the blocks' sums differ in magnitude, so
-E4's bit comparison may not see the leaves' sums at all (a cache, or the reading not built from
-them at bit level): to be found before E4 is trusted. **Found (TASK-S25-27's builder, measured):** with the blocks summed in reverse, 456 of the read's
-1,152 leaf sums change, by an ulp of the sum (≈1e-13 of ~500 kg/m), and no bit of the read: the
-quadrature's last bit is coarser than those changes. The draft of -28 holds the order at the leaf
-sums themselves (a fault dealt by worker, deterministic for a thread count) and gives the read's
-own test a control it must see (a block of leaves lost on more than one thread).
+-28 E4's controls made deterministic (§7.22): the order held at the leaves' sums themselves
+(`the_leaves_sum_the_same_on_any_thread_count`, its control the sums dealt by worker, 8 of 24
+changed), the read's own control a block lost on more than one thread (caught 3 runs of 3); the
+fault asked per thread (`pool::with_fault`), the global switch gone. The flaky control is closed.
+**Next (from the S25 builder after -28, 2 Dec 2026):** TASK-S25-29 (the band pass's cost); then
+TASK-S25-06, -16 (L1 at 1e-6 still 4.8×), -09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+Also open: M1's grazing lines (a cheaper "slipped under" test, e.g. the brick's 4³ summary mask
+above the hit); M4 and M7's ignored measurements, to run.
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the

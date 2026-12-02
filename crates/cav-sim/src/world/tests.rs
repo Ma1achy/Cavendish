@@ -854,6 +854,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
         .collect();
     let rule = walk::Rule::Octupole;
     let source = WorldSource { cubes, far: walk::Far { nodes: Vec::new(), rule }.into(), orders: Vec::new() };
+    let source = &source;
     let towers = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(150.0, -20.0, 1.0), Vec3::new(-40.0, 90.0, 3.0)];
     crate::pool::with_fault(fault as u8, || {
         crate::pool::on_threads(threads, || {
