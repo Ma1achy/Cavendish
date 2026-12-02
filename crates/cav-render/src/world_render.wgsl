@@ -470,6 +470,14 @@ fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
         out.colour = vec4<f32>(region_colour(u32(in.params.w), w.draws.w), 1.0);
     }
     out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    if band_pass {
+        // Kept off 0, the depth `fs_depth_near` gives where nothing drew (TASK-S25-27).
+        out.depth = max(out.depth, MIN_BAND_DEPTH);
+    }
     return out;
 }
+
+// The least depth a sample of the seams' band pass has: above `fs_depth_near`'s 0, so that the
+// pass, tested less or equal, never draws where nothing else drew.
+const MIN_BAND_DEPTH: f32 = 1.0e-7;
 

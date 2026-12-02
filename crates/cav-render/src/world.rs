@@ -1212,7 +1212,8 @@ impl WorldPipelines {
             less_equal,
             all,
         );
-        // Less, not less or equal: never over the nearest depth `depth_near` leaves.
+        // Less or equal, as the ready pass (a coarse level's flat ground at the finer one's depth
+        // is dithered over it); never over `depth_near`'s 0, as the band's samples are kept off 0.
         let brick_band = pipeline(
             "world bricks, the seams' band",
             "vs_brick",
@@ -1220,7 +1221,7 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &marks,
-            wgpu::CompareFunction::Less,
+            less_equal,
             all,
         );
         let (none, always) = (wgpu::ColorWrites::empty(), wgpu::CompareFunction::Always);
