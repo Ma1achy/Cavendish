@@ -565,6 +565,17 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
 - **The seams' band pass cheaper (TASK-S25-29)**: decide before marching, from the ray's segment in the brick (its distances across from the camera at both ends, less a margin for a hit followed back from a buried face), whether any sample can be in the band (the ready pass) or outside it (the band's pass), and skip the march when not; or hand the band's pass the ready pass's hit (its entry and cell, in a small per-sample buffer) instead of marching again; or mark the band's bricks' in-band pixels in the ready pass and march the second time only there.
 
+## From TASK-S6-07's review fixes (2 Dec 2026)
+- **A tighter residual bound for a curved graded leaf.** `GradedLedger` takes the residual's
+  absolute mass as at most `2m + (Σ|g|) s V/4`, loose by about 6 orders near a smooth curved body
+  (1e-2 rad against 1e-8 measured). `Field::range` (M3) bounds `|ρ − ρ_lin|` over a leaf's cell, so
+  its abs mass is at most `V × (range of the residual)`: use it where the field gives one.
+- **Graded leaves in the turned read** (`GradedCube::difference_along`, and the pieces' linear form
+  along the line): a turned voxel body with a density field is refused in words until then.
+- **Merged leaves for a curved field where they are safe**: far from every tower a merged leaf of a
+  curved field loses 1e-12 or less (the bound says where); the finest cells cost the leaf count.
+- **D3b against `Faceted::field_linear`** on a finite graded prism, as a second reference.
+
 - **Portable FFT twiddles (from TASK-S6-12's review).** `cav_core::spectrum`'s `Complex::unit` takes the
   platform's `f64::sin_cos`, so a periodogram's power differs between native and the page in the last bits
   (C8's two `THROUGH_LIBM` labels). Twiddles as `trig::sin_cos_turns(k / n)` would be portable and at

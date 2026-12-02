@@ -63,6 +63,9 @@ pub enum LeafField {
     /// What the leaf is made of: each in its material's own colour (S19); a uniform body in
     /// [`UNIFORM_COLOUR`]. Its value is the material's place in the body's palette.
     Material,
+    /// The leaf's mean density, kg/m³: its mass over the volume of its matter (its block's
+    /// volume times its fill). Shows a material's density field (TASK-S6-07).
+    Density,
 }
 
 /// The colour of a body with no material when the view colours by material: a neutral grey,
@@ -71,7 +74,7 @@ pub const UNIFORM_COLOUR: [u8; 3] = [0x9a, 0x9a, 0x9a];
 
 impl LeafField {
     /// Every field, in the order menus list them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Level,
         Self::Depth,
         Self::Mass,
@@ -80,6 +83,7 @@ impl LeafField {
         Self::Distance,
         Self::Phase,
         Self::Material,
+        Self::Density,
     ];
 
     /// The word commands use.
@@ -94,6 +98,7 @@ impl LeafField {
             Self::Phase => "phase",
             Self::Depth => "depth",
             Self::Material => "material",
+            Self::Density => "density",
         }
     }
 
@@ -114,6 +119,7 @@ impl LeafField {
             Self::Height | Self::Distance => "m",
             Self::Phase => "rad",
             Self::Material => "material",
+            Self::Density => "kg/m³",
         }
     }
 
@@ -871,6 +877,11 @@ pub fn voxel_frame_drawn(
                 }
                 LeafField::Fill => mass / full,
                 LeafField::Material => f64::from(material),
+                LeafField::Density => {
+                    let samples = tree.leaves[leaves.clone()].iter().map(|l| l.samples() as f64).sum::<f64>();
+                    let fill = samples / (k3 * f64::from(1u32 << (3 * u32::from(lvl))));
+                    mass / (side * side * side * fill)
+                }
                 LeafField::Height => centre.z,
                 LeafField::Distance => towers
                     .iter()

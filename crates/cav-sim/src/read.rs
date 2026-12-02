@@ -853,7 +853,8 @@ fn contribution_with(
             for (at, tower) in towers.iter().enumerate() {
                 let (lower, upper, difference) = match floor.kind {
                     FloorKind::Slab { thickness } => {
-                        let slab = Slab { density: floor.density, thickness };
+                        // A graded slab reads as the uniform slab of the same column mass (TASK-S6-07).
+                        let slab = Slab { density: floor.column_density(), thickness };
                         let reading = readers.of(at).read(base(tower.position), &slab, 0.0);
                         (reading.lower, reading.upper, signed(at, reading.lower, reading.upper))
                     }
@@ -1037,15 +1038,32 @@ fn contribution_with(
                     ));
                 }
                 if let Some((k, estimate)) = unsettled {
+                    let curved = spec.bodies[n].shape.as_ref().is_some_and(|shape| {
+                        shape.materials(&spec.materials, "material").is_ok_and(|palette| {
+                            palette
+                                .first()
+                                .and_then(|m| m.field.as_ref())
+                                .is_some_and(|f| f.core().linear().is_none())
+                        })
+                    });
                     let point = if spec.bodies[n].radius == 0.0 && spec.bodies[n].shape.is_none() {
                         " (a point mass on the atoms' path has no finite phase)"
+                    } else if curved {
+                        // Two things, both of the density's curvature: the read has a small step
+                        // where a graded leaf's residual enters it (two half-diagonals from an arm
+                        // point), which the flight's rules cannot settle to the tolerance; and the
+                        // estimate has the bound on what the read leaves out of it added.
+                        " (its density field has curvature: each graded leaf's residual enters the read \
+                         within two half-diagonals of an arm point, a step the flight does not settle, and \
+                         the estimate includes the bound on what the read leaves out of it; a finer pitch \
+                         or a tower farther from the body lowers both)"
                     } else {
                         ""
                     };
                     out.warnings.push(Warning::about(
                         at,
                         format!(
-                            "`{label}` at {}: shot {} did not settle; its quadrature estimate is \
+                            "`{label}` at {}: shot {} did not settle; its estimate is \
                              {estimate:.1e} rad{point}",
                             tower.label,
                             k + 1
@@ -1168,7 +1186,7 @@ type Place<'a> = Box<dyn Fn(Time) -> Vec3 + Sync + 'a>;
 /// How a shaped body is read: by its voxels, or exactly ([`crate::shape::Representation`]).
 enum Shaped<'a> {
     /// Leaf by leaf, each a uniform cube.
-    Leaves(TreeBody<Place<'a>>),
+    Leaves(Box<TreeBody<Place<'a>>>),
     /// The solid itself ([`crate::exact`]).
     Exact(Box<ExactBody<Place<'a>>>),
 }
@@ -1179,7 +1197,20 @@ impl VoxelBody<'_> {
     fn read(&self, reader: &Reader, tower: Vec3, readout: f64) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
-                reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, self.max_nodes)
+                let mut audited =
+                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
+                // A graded body whose density curves: what the read leaves out of the curvature
+                // (near an arm, and the high orders far), bounded and read through the same flight,
+                // added to the estimate as the exact body's is (TASK-S6-07's review, I1).
+                if let Some(ledger) = source.graded_ledger() {
+                    let bound = reader.read(tower, &ledger, readout);
+                    let bound = bound.lower.abs() + bound.upper.abs();
+                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    }
+                }
+                audited
             }
             Shaped::Exact(source) => {
                 let mut audited =
@@ -1237,8 +1268,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
-        let solid = shape.kind.analytic()?;
-        let density = exact_density(spec, n, solid.as_ref())?;
+        let field = shape.materials(&spec.materials, "material")?.first().and_then(|m| m.field.clone());
         // The narrowest of the instruments' widest arm separations: the closed form is held to it.
         let separation = readers
             .readers
@@ -1248,7 +1278,28 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
                 instrument.kick_velocity().abs() * instrument.half_sequence
             })
             .fold(f64::INFINITY, f64::min);
-        let mut source = ExactBody::analytic(solid, density, separation, position);
+        let mut source = match field.map(|f| f.core()) {
+            None => {
+                let solid = shape.kind.analytic()?;
+                let density = exact_density(spec, n, solid.as_ref())?;
+                ExactBody::analytic(solid, density, separation, position)
+            }
+            Some(f) => {
+                let Some((a, b)) = f.linear() else {
+                    return Err(
+                        "an Exact body's density field must be a polynomial of degree at most 1 (read it \
+                         Pieces for any other)"
+                            .into(),
+                    );
+                };
+                // The linear closed form is of a polyhedron or a mesh.
+                let solid = shape.kind.faceted().map_err(|why| {
+                    format!("an Exact body with a density field must be a polyhedron or a mesh: {why}")
+                })?;
+                let density = exact_density(spec, n, &solid)?;
+                ExactBody::linear(solid, density + a, b, separation, position)?
+            }
+        };
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
         }
@@ -1263,6 +1314,14 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
+        if !tree.graded.is_empty() && body.orientation.is_some() {
+            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
+            return Err(
+                "a turned body whose material has a density field is not read yet (read it Exact with a \
+                 linear field, or leave it unturned)"
+                    .into(),
+            );
+        }
         let mut source = if shape.representation == Representation::Pieces {
             let solid = shape.kind.solid()?;
             let solids = cav_core::voxel::cut::piece_solids(solid.as_ref(), &tree).map_err(|e| e.0)?;
@@ -1276,7 +1335,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let cubes = source.cubes();
-        (Shaped::Leaves(source), 4 * cubes as u64, format!("{cubes} leaves"))
+        (Shaped::Leaves(Box::new(source)), 4 * cubes as u64, format!("{cubes} leaves"))
     };
     // The longest flight of any tower's instrument sets the work of a read.
     let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
@@ -1721,7 +1780,7 @@ mod tests {
             };
             // The half-space of the dev scene, and a slab under towers standing at different heights.
             let mut slab = dev::infinite_floor();
-            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0 });
+            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
             for (n, tower) in slab.array.towers.iter_mut().enumerate() {
                 tower.position[2] = 0.37 * n as f64;
             }

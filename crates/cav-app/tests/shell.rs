@@ -948,6 +948,7 @@ fn every_schema_field_has_a_widget() {
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
+        gradient: None,
     });
     let leaves = paths::leaves(&spec, "", 10_000).unwrap();
     assert!(leaves.len() > 80, "{} fields", leaves.len());
