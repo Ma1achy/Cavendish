@@ -388,11 +388,14 @@ fn brick_fragment(in: BrickOut) -> FragOut {
             let m = abs(at - w.rings[min(level, 11u)].xyz) / finer;
             alpha = select(1.0, 0.0, max(max(m.x, m.y), m.z) < w.band.z);
         }
-        // The threshold is the hit cell's own (TASK-S25-19): a hash of the brick's key and the
-        // cell, so a cell keeps its threshold as the camera moves and the fade does not crawl
-        // across the world; S5's was the screen's 4×4 pattern, which the world slid under.
+        // The threshold is the hit cell's column's own (TASK-S25-19, TASK-S25-27): a hash of the
+        // brick's key and the cell's x and y, so a cell keeps its threshold as the camera moves
+        // and the fade does not crawl across the world (S5's was the screen's 4×4 pattern, which
+        // the world slid under); one threshold a column, so that a coarse wall in the band is kept
+        // or given way a whole column at a time and its silhouette against the sky is not
+        // speckled with gaps under kept cells (G1's holes at a band over a building).
         let c = vec3<u32>(hit.cell);
-        var threshold = hash_unit(in.brick ^ ((c.x + 32u * (c.y + 32u * c.z)) * 2654435761u));
+        var threshold = hash_unit(in.brick ^ ((c.x + 32u * c.y) * 2654435761u));
         if w.draws.y == 1u {
             threshold = bayer(in.clip.xy);
         }

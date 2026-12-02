@@ -36,9 +36,7 @@ use std::sync::Arc;
 use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_sim::world::World;
-use cav_sim::world::clipmap::{
-    WorldFrame, level_count_inset, levels, lod_centre, ring, seam_margin, stand_ins,
-};
+use cav_sim::world::clipmap::{WorldFrame, level_count_with, levels, lod_centre, ring, stand_ins};
 use cav_sim::{PaneContent, SceneSpec, ViewSpec};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -283,9 +281,8 @@ impl Streaming {
             .filter(|(_, c)| **c == PaneContent::Scene)
             .map(|(v, _)| lod_centre(v))
             .collect();
-        let inset = if self.levels_to_the_edge { 0 } else { seam_margin(n) };
-        let count =
-            centres.iter().map(|c| level_count_inset(&grid, &extent, *c, n, inset)).max().unwrap_or(1);
+        let band = !self.levels_to_the_edge;
+        let count = centres.iter().map(|c| level_count_with(&grid, &extent, *c, n, band)).max().unwrap_or(1);
         // The same boxes and towers as last time: nothing to do (a camera moving inside its
         // chunk, or a command that is not about the world).
         let mut asked = vec![hash, n as u64, u64::from(count)];

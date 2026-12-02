@@ -272,20 +272,31 @@ each item and makes the regions from the items' boxes (control: the far bricks l
 the docs. M1 found real (721 line pixels at a 3°/5° grazing view) and fixable (0 with the walk
 scaled by elevation) but the fix doubles the terrain flight's GPU time, so it is not shipped: a
 recorded measurement, open. E7/E4b/E1b re-measured quiet: see §7.20.
-**Next (from the S25 builder after -26, 2 Dec 2026):** TASK-S25-27 (the owner's ruling on the
-seams' flicker), not started in code. A drafted, untested patch for candidate (d) is at
-`docs/slices/S25/dither/candidate_d_patch.py.txt`, a draft kept as text (run from the repository's root). Each level's fade
-centre eases toward its finer ring's snapped middle by 1/k of what is left each frame, held within
-`SEAM_EASE_REACH` = 2 finer bricks of it across (inside `SEAM_SNAP`'s 3-brick margin, so the band
-stays in the finer box). Its height is the camera's, `reaches_band` is asked with the eased centre,
-the shader gets a mode 3 with an `eased` uniform array, and it does not advance on `retired_held`
-draws. k = 0 is today's (c) and k = 1 is (a), so one knob runs the family: (c), (a), (d) at k = 4, 8
-and 16. Measure each with `gpu_the_seams_dither_does_not_crawl` (≤ 0.25×), `gpu_ring_seams_are_hidden`
-(SE1 ≤ 0.5×; it renders the frames just before and after each snap, which suits easing), G1's
-flights, the overlap detector and E7. Make `seam_ease_frames` default to the winner (it derives
-Default, so it needs an `Option` or a constructor), and ask for a quiet window for E7. Also open
-from -26: M1's grazing lines, a cheaper "slipped under" test (the 4³ summary mask above the hit);
-M4 and M7's ignored measurements, to run.
+-27 the seams' flicker, by the owner's ruling of 2 Dec 2026 (§7.21): the fade-centre candidates
+((a), (d) eased over 4, 8 and 16 frames, a stateless ramp) were all measured and none met both
+criteria; the detector's frames showed the cause was elsewhere: the levels were counted to the
+last level's box edge, so the coarser level (and its band) came into being at a snap already over
+the world. `clipmap::level_count` now stops short of the band's start seen from the camera, and the
+band's dither threshold is a cell column's (else a coarse wall's silhouette in the band left a
+1-pixel G1 hole): flicker 2,969 → **20**
+against the screen's 4,090 (criterion ≤ 0.25× met; `gpu_the_seams_dither_does_not_crawl` now in the
+gpu tier, gpu floor 70, with a second control, `Streaming::levels_to_the_edge`); SE1 unchanged
+(0.067×). The camera-centred fade stays (the least per-frame peak of changes, 2,362; the
+candidates kept as `docs/slices/S25/dither/candidates.patch`). Pictures `docs/slices/S25/dither/`.
+**-27 is NOT merged** (branch `task/TASK-S25-27`, draft PR): quick passes, the flicker test passes,
+but G1 fails by 1 pixel on `town-dive-turn-160-off-frame` (frame 66): the band now reaches
+silhouettes it never did, and its dither leaves a sky pixel inside a ragged silhouette (§7.21,
+"Not merged"). To finish: dither the coarse level in the band only where the finer level drew (per
+sample), then the gpu tier, E7's GPU time, and merge. The owner has the before/after pictures.
+**Next (from the S25 builder after -27, 2 Dec 2026):** finish -27 as above; then TASK-S25-06, -16 (L1 at 1e-6 still 4.8×),
+-09, -13, TASK-S24-03 … -07, -14, then -15 (the record). Also open: M1's grazing lines (a cheaper
+"slipped under" test, e.g. the brick's 4³ summary mask above the hit); M4 and M7's ignored
+measurements, to run; **a flaky control**: `the_read_is_the_same_on_any_thread_count_control`
+(-26's M5) failed once in quick under load and 1 run in 3 alone. Tried in -27 and not kept: a
+deterministic fault (the leaves' blocks summed in reverse, or grouped by worker, whenever more than
+one thread reads) changed **no bit** of the read, though the blocks' sums differ in magnitude, so
+E4's bit comparison may not see the leaves' sums at all (a cache, or the reading not built from
+them at bit level): to be found before E4 is trusted.
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
