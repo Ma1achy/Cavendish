@@ -109,9 +109,9 @@ impl LatticeSums {
         sums
     }
 
-    /// The sums with every position moved to be measured from the half-cell point `origin`
-    /// instead of the grid's corner: exact. The third moments are not moved (nothing here needs
-    /// them about another point) and are left as they were.
+    /// The sums with every position measured from the half-cell point `origin` instead of the
+    /// grid's corner, all of first, second and third moments, exact (the shift is a polynomial in
+    /// integers).
     #[must_use]
     pub fn about(&self, origin: [i128; 3]) -> Self {
         let mut out = *self;
@@ -121,6 +121,17 @@ impl LatticeSums {
         for (i, &(a, b)) in PAIRS.iter().enumerate() {
             out.second3[i] = self.second3[i] - 3 * origin[b] * self.first[a] - 3 * origin[a] * self.first[b]
                 + 3 * self.n * origin[a] * origin[b];
+        }
+        // Σ n Π(x_i − o_i) = xyz − o_a·x_b x_c − o_b·x_a x_c − o_c·x_a x_b + o_a o_b x_c + o_a o_c x_b
+        // + o_b o_c x_a − o_a o_b o_c, all times three, from the unshifted sums.
+        for (i, &(a, b, c)) in super::tree::THIRD.iter().enumerate() {
+            let pair = |p: usize, q: usize| self.second3[super::tree::second_index(p, q)];
+            out.third3[i] =
+                self.third3[i] - origin[a] * pair(b, c) - origin[b] * pair(a, c) - origin[c] * pair(a, b)
+                    + 3 * (origin[a] * origin[b] * self.first[c]
+                        + origin[a] * origin[c] * self.first[b]
+                        + origin[b] * origin[c] * self.first[a])
+                    - 3 * self.n * origin[a] * origin[b] * origin[c];
         }
         out
     }
@@ -355,7 +366,7 @@ impl Principal {
     ///
     /// Each sweep rotates away the entries `(0,1)`, `(0,2)`, `(1,2)` in that order, with the
     /// smaller angle of the two that do it. It stops when the off-diagonal entries are zero or
-    /// negligible against the diagonal (a quarter of an ulp of the entry they would join), or after
+    /// negligible against both diagonal entries it joins (`|a_pq| × 100` adds nothing to either, Numerical Recipes' test), or after
     /// [`MAX_SWEEPS`]. Basic operations and `√` only.
     #[must_use]
     pub fn of(tensor: [f64; 6]) -> Self {
@@ -437,7 +448,9 @@ impl Principal {
         }
         // The third completes a right-handed frame.
         let (x, y) = (axes[0], axes[1]);
-        axes[2] = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        let length = (z[0] * z[0] + z[1] * z[1] + z[2] * z[2]).sqrt();
+        axes[2] = z.map(|c| c / length);
         Self { moments, axes }
     }
 

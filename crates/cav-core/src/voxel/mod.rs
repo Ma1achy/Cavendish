@@ -20,6 +20,8 @@
 //! - [`lattice`]: a sampled tree's mass moments as exact integer sums, and the mass properties and
 //!   principal frame of a rigid body made from them (S7).
 //! - [`kernel`]: the potential of a uniform cube, exact to rounding (series or prism).
+//! - [`graded`]: the read of a leaf whose density varies (S6): its best linear density exactly,
+//!   and the rest as a quadrupole and an octupole.
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
 //! - [`region`]: chunks as bytes, eight cubed to a region file (S4).
@@ -31,6 +33,7 @@
 //! cap here, checked before anything is reserved.
 
 pub mod cut;
+pub mod graded;
 pub mod kernel;
 pub mod lattice;
 pub mod layers;

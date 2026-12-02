@@ -13,11 +13,13 @@
 //!   `QΛQᵀ` equals the tensor within 1e-14, and a second run gives the same bits. Control: the
 //!   closed form without the parallel-axis term (inertia about the shape's centre instead of the
 //!   centre of mass) misses the lattice tensor by 1e-3 relative or more.
-//! - **M3a.** 40 trees (13 kinds of solid at three pitches and supersamplings, and an L): the
+//! - **M3a.** 41 trees (13 kinds of solid at three pitches and supersamplings, an L and a body of
+//!   three materials of 1000, 2700 and 7800 kg/m³, which takes the several-weights path): the
 //!   lattice mass, centre and inertia equal `VoxTree::body()`'s `f64` moments within 1e-13
 //!   relative (the centre against the tree's size).
 //! - **M3b.** A tree with cut cells takes `body()`'s `f64` moments and says so
-//!   (`MassSource::Moments`), bit for bit. Control: weighing solid cells only (`count·2 ≥ k³`, a
+//!   (`MassSource::Moments`), bit for bit. Control: weighing every material at material 0's unit misses the three-material body's mass by
+//!   1e-3 relative or more; weighing solid cells only (`count·2 ≥ k³`, a
 //!   full cell each) changes a boundary-heavy body's mass by 1e-3 relative or more.
 
 use cav_core::Vec3;
@@ -32,21 +34,21 @@ fn tree_of(kind: ShapeKind, pitch: f64, supersample: u8, mass: f64) -> VoxTree {
 }
 
 /// Cell-aligned cuboids on a 1/16 m grid, added in order: `(first cell, cells across)`.
-fn cuboids(boxes: &[([i32; 3], [i32; 3])]) -> VoxTree {
+fn cuboids(boxes: &[([i32; 3], [i32; 3], u8)]) -> VoxTree {
     let metres = |c: [i32; 3]| Vec3::new(f64::from(c[0]), f64::from(c[1]), f64::from(c[2])) * (1.0 / 16.0);
     let solids: Vec<Cuboid> = boxes
         .iter()
-        .map(|&(lo, size)| Cuboid { centre: metres(lo) + metres(size) * 0.5, half: metres(size) * 0.5 })
+        .map(|&(lo, size, _)| Cuboid { centre: metres(lo) + metres(size) * 0.5, half: metres(size) * 0.5 })
         .collect();
     let wholes: Vec<Whole> = solids.iter().map(|s| Whole(s as &dyn Shape)).collect();
     let layers: Vec<Layer> =
-        wholes.iter().map(|w| Layer { region: w, material: 0, mode: Mode::Add }).collect();
+        wholes.iter().zip(boxes).map(|(w, b)| Layer { region: w, material: b.2, mode: Mode::Add }).collect();
     let mut bounds = solids[0].bounds();
     for s in &solids[1..] {
         bounds = bounds.union(&s.bounds());
     }
     let grid = Grid::around(bounds, 1.0 / 16.0, 1).unwrap();
-    voxelise_layers(&layers, &grid, &[1000.0], Budget::DEFAULT).unwrap()
+    voxelise_layers(&layers, &grid, &[1000.0, 2700.0, 7800.0], Budget::DEFAULT).unwrap()
 }
 
 fn relative(got: f64, want: f64) -> f64 {
@@ -107,13 +109,13 @@ fn rigid_mass_properties_are_the_closed_forms() {
     }
 
     // M2c: an L with an offset in every axis.
-    let boxes = [([0, 0, 0], [16, 8, 4]), ([2, 6, 4], [5, 9, 10])];
+    let boxes = [([0, 0, 0], [16, 8, 4], 0), ([2, 6, 4], [5, 9, 10], 0)];
     let l = cuboids(&boxes);
     let props = MassProperties::of_tree(&l);
     let unit = l.unit;
     let parts: Vec<(f64, Vec3, Vec3)> = boxes
         .iter()
-        .map(|&(lo, size)| {
+        .map(|&(lo, size, _)| {
             let cells = f64::from(size[0] * size[1] * size[2]);
             let m = cells * unit; // k = 1: a sample a cell
             let h = 1.0 / 16.0;
@@ -176,7 +178,7 @@ fn fitted_slope(points: &[(f64, f64)]) -> f64 {
     (n * sxy - sx * sy) / (n * sxx - sx * sx)
 }
 
-/// The 40 trees: 13 kinds of solid at three pitches and supersamplings, and an L.
+/// The 40 trees and a body of three materials: 13 kinds of solid at three pitches and supersamplings, and an L.
 fn forty() -> Vec<(String, VoxTree)> {
     let kinds = [
         ("sphere", ShapeKind::Sphere { radius: 0.5 }),
@@ -202,8 +204,13 @@ fn forty() -> Vec<(String, VoxTree)> {
             ));
         }
     }
-    out.push(("L".into(), cuboids(&[([0, 0, 0], [16, 8, 4]), ([2, 6, 4], [5, 9, 10])])));
-    assert_eq!(out.len(), 40);
+    out.push(("L".into(), cuboids(&[([0, 0, 0], [16, 8, 4], 0), ([2, 6, 4], [5, 9, 10], 0)])));
+    // The reviewer's point: a body of three materials too, so the several-weights path is held.
+    out.push((
+        "three materials".into(),
+        cuboids(&[([0, 0, 0], [16, 8, 4], 0), ([16, 0, 0], [7, 8, 4], 1), ([0, 8, 0], [9, 5, 4], 2)]),
+    ));
+    assert_eq!(out.len(), 41);
     out
 }
 
@@ -213,6 +220,13 @@ fn a_body_weighs_what_it_is_read_as() {
     for (name, tree) in forty() {
         let lattice = MassProperties::of_tree(&tree);
         assert_eq!(lattice.source, MassSource::Lattice, "{name}");
+        if name == "three materials" {
+            // Control: the body weighed at material 0's unit alone is another body, by far.
+            let sums = LatticeMoments::of(&tree).unwrap();
+            assert_eq!(sums.materials.len(), 3);
+            let flat = sums.samples() as f64 * sums.materials[0].unit;
+            assert!(relative(flat, lattice.mass) >= 1e-3, "the control is not live");
+        }
         let read = tree.body();
         let size = tree.grid.pitch * f64::from(1u32 << tree.grid.depth);
         let mass = relative(lattice.mass, read.mass);
@@ -227,7 +241,7 @@ fn a_body_weighs_what_it_is_read_as() {
         let sums = LatticeMoments::of(&tree).unwrap();
         assert_eq!(lattice.mass.to_bits(), (sums.samples() as f64 * tree.unit).to_bits(), "{name}");
     }
-    println!("M3a: worst relative difference over 40 trees {worst:e}");
+    println!("M3a: worst relative difference over 41 trees {worst:e}");
 
     // M3b: a cut tree takes the f64 moments.
     let mut cut = ShapeSpec::new(ShapeKind::Cuboid { size: [1.0, 0.6, 0.4] }, 0.07, 2);

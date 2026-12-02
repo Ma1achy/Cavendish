@@ -21,7 +21,7 @@
 
 use super::lattice::{LatticeMoments, LatticeSums, MassProperties, MassSource, Principal};
 use super::layers::{Layer, Mode, Whole, voxelise_layers};
-use super::shape::{Cuboid, Shape, Shell};
+use super::shape::{Cuboid, Shape, Shell, Sphere};
 use super::tests::shapes;
 use super::tree::{Leaf, VoxTree};
 use super::{Budget, Grid, MAX_LEAVES, voxelise};
@@ -385,4 +385,61 @@ fn the_principal_frame_is_a_right_handed_ascending_eigenbasis() {
         Principal::of([2.0, 2.0, 2.0, 0.0, 0.0, 0.0]).axes,
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     );
+}
+
+/// Exact sums about another point, against a brute-force sum over every cell with the point
+/// subtracted first: first, second and third moments.
+#[test]
+fn the_sums_about_a_point_are_the_sums_of_the_shifted_cells() {
+    let sphere = Sphere { centre: Vec3::ZERO, radius: 0.5 };
+    let grid = Grid::around(sphere.bounds(), 1.0 / 12.0, 2).unwrap();
+    let tree = voxelise(&sphere, &grid, 5.0, 0).unwrap();
+    let sums = LatticeSums::of_leaves(&tree.leaves);
+    let origin = [7i128, -3, 12];
+    let mut want = LatticeSums::ZERO;
+    for leaf in &tree.leaves {
+        let [x0, y0, z0] = tree.leaf_corner(leaf);
+        let side = 1u32 << leaf.level;
+        let n = i128::from(leaf.count);
+        for x in x0..x0 + side {
+            for y in y0..y0 + side {
+                for z in z0..z0 + side {
+                    let c = [0, 1, 2].map(|a| 2 * i128::from([x, y, z][a]) + 1 - origin[a]);
+                    want.n += n;
+                    for a in 0..3 {
+                        want.first[a] += n * c[a];
+                    }
+                    for (i, (a, b)) in
+                        [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)].into_iter().enumerate()
+                    {
+                        want.second3[i] += 3 * n * c[a] * c[b] + if a == b { n } else { 0 };
+                    }
+                    for (i, (a, b, d)) in super::tree::THIRD.iter().copied().enumerate() {
+                        let same = |p: usize, q: usize| i128::from(p == q);
+                        want.third3[i] += 3 * n * c[a] * c[b] * c[d]
+                            + n * (same(a, b) * c[d] + same(a, d) * c[b] + same(b, d) * c[a]);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(sums.about(origin), want);
+    // Controls: another point, or none, is another set of sums; moving there and back is the identity.
+    assert_ne!(sums.about([7, -3, 13]), want);
+    assert_ne!(sums, want);
+    assert_eq!(sums.about(origin).about([-7, 3, -12]), sums);
+}
+
+#[test]
+fn build_with_unit_refuses_a_mass_that_overflows() {
+    let grid = Grid::around(Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.5, 0.5, 0.5) }.bounds(), 0.25, 1)
+        .unwrap();
+    let leaves = vec![
+        Leaf { key: 0, level: 0, count: 1, material: 0 },
+        Leaf { key: 8, level: 0, count: 1, material: 0 },
+    ];
+    let refused = VoxTree::build_with_unit(grid, leaves.clone(), 1e308).unwrap_err();
+    assert!(refused.0.contains("not a finite mass"), "{refused}");
+    // Control: a unit that does not overflow is taken.
+    assert!(VoxTree::build_with_unit(grid, leaves, 1e300).is_ok());
 }
