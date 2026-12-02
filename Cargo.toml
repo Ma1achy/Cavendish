@@ -14,6 +14,7 @@ publish = false
 # A dependency is listed here when the first crate needs it, not before.
 [workspace.dependencies]
 cav-core = { path = "crates/cav-core" }
+cav-data = { path = "crates/cav-data" }
 cav-engine = { path = "crates/cav-engine" }
 cav-gpu = { path = "crates/cav-gpu" }
 cav-memtest = { path = "crates/cav-memtest" }
