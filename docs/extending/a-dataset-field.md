@@ -1,0 +1,34 @@
+# Adding a dataset field: a column with a role
+
+**Example to read:** `shots.phase` and `tracks.position@ref` in `REFERENCE`
+(`crates/cav-data/src/fields.rs`), beside `select`.
+
+A dataset column exists once, in `REFERENCE`. The page `docs/datasets/fields.md`, the Python stub
+`python/cavendish/_fields.pyi` and MCP's `fields` tool are generated from it, and a builder that
+writes a column that is not in it is refused (`check_columns`). The role decides whether a model may
+be shown the column, so choosing it is the one real decision.
+
+1. **Choose the role** (`plan/ML-AND-API.md` §2). Ask what a real instrument would have recorded:
+   - `Observable`: it would have (a phase, a readout time, the shot mask). A model may take it as input.
+   - `Target`: it is ground truth (a position, a mass). A model may be asked for it, and is shown it
+     only with `allow_leak` and a reason.
+   - `Nuisance`: it is part of the signal that a denoiser removes (a channel, a noise draw). A target
+     for denoising, never an input.
+   - `Internal`: numerics and debugging (a ledger, a Fisher matrix, a seed).
+   When unsure, choose the stricter role: a field that is wrongly `Target` costs a reason in a call,
+   a field that is wrongly `Observable` fools a model without a word.
+2. **Add the row** to `REFERENCE` in `crates/cav-data/src/fields.rs`, in the table it belongs to.
+   Give the dtype a shard stores, the shape **in one window** (`T` shots, `D` towers, `S` sources,
+   `E` events, `P` parameters), the unit (`1` for a dimensionless number, `text` for text) and a
+   description that states the frame and the edge cases (padding, absent sources). No `|` in it. The
+   name must be new in its table; a bare name already held by another table makes both need
+   qualifying, so prefer a name that is new everywhere.
+3. **Regenerate**: `CAV_BLESS=1 cargo test -p cav-data` rewrites `docs/datasets/fields.md` and
+   `python/cavendish/_fields.pyi`. Commit both. Without it `the_field_docs_and_stubs_are_generated`
+   fails and says so.
+4. **Write the column**: the builder's code (later tasks of S11) calls `check_columns` before it
+   writes, so a column without a row fails the build naming it.
+5. **Tests that hold it**: `every_field_has_a_role_unit_and_shape` (the row is complete),
+   `a_target_among_inputs_is_refused` (every non-observable is refused as an input, by loop over the
+   reference, so your row is checked without a new test), `a_column_outside_the_reference_is_refused`
+   and `mcp_fields_pages_the_reference_and_types_its_errors`.
