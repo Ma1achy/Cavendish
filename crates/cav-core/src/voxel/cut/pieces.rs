@@ -90,6 +90,29 @@ pub fn piece_solids(shape: &dyn Shape, tree: &VoxTree) -> Result<Vec<PieceSolid>
         .collect()
 }
 
+/// The pieces of every cut cell of `tree` (in the order of [`VoxTree::cuts`]) as the clipper's
+/// signed convex parts, in the frame of each cell's centre (metres): what a density field is
+/// integrated over (`crate::density::grade`, TASK-S6-07).
+///
+/// # Errors
+/// As [`piece_solids`]: no clipper, or a clipper that gives no polyhedra (a curved solid).
+pub fn piece_parts(shape: &dyn Shape, tree: &VoxTree) -> Result<Vec<Vec<(f64, Convex)>>, VoxelError> {
+    let Some(clip) = shape.clip() else {
+        return Err(VoxelError("this shape has no cut-cell clipper".into()));
+    };
+    let grid: &Grid = &tree.grid;
+    let clipper = clip.prepare(grid)?;
+    tree.cuts
+        .iter()
+        .map(|cut| {
+            let corner = morton::decode(cut.key);
+            clipper
+                .convex(corner, &grid.block_box(corner, 1))
+                .ok_or_else(|| VoxelError("this shape's cut cells are not polyhedra (a curved solid)".into()))
+        })
+        .collect()
+}
+
 /// One cut cell's piece as the triangles of its boundary, for drawing (`draw pieces`): closed,
 /// anticlockwise seen from outside the piece, in the frame of the cell's centre (metres).
 #[derive(Clone, Debug, PartialEq)]

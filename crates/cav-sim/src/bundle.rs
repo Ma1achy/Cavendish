@@ -454,7 +454,7 @@ pub fn write_with(
              override). The session was also reading the scene on {name}: none of that reading is in this bundle"
         )
     });
-    let text = serde_json::to_string_pretty(&manifest_of(spec, signal, build, &listed, comparison))
+    let text = serde_json::to_string_pretty(&manifest_of(spec, signal, build, &listed, comparison, trees))
         .expect("a manifest is JSON");
     std::fs::write(&manifest, text + "\n").map_err(|e| format!("{}: {e}", manifest.display()))?;
 
@@ -525,6 +525,7 @@ fn manifest_of(
     build: &Build,
     listed: &[Listed],
     comparison: Option<String>,
+    trees: &[Option<std::sync::Arc<cav_core::voxel::VoxTree>>],
 ) -> serde_json::Value {
     let arrays: Vec<serde_json::Value> = listed
         .iter()
@@ -587,12 +588,48 @@ fn manifest_of(
                         local expansion along the tower's line (degree 0: none) and the accepted nodes in it and \
                         beside it; audit, the expansion's audit (radians, not a bound); settled, whether the walk \
                         reached the tolerance. The tower's estimate (error_estimate.npy) includes ledger and audit",
+        "density": density_ledgers(spec, trees),
+        "density_means": "one entry for each body, in order: null for a body whose material has no density field; else how its voxels' moments were integrated (TASK-S6-07): worst, the worst cell's estimated error over its mass (0 when every cell is exact); at, that cell's Morton key and level; estimated, the cells read by the adaptive rule; capped, those that hit its bisection cap; cells, every graded cell; or error, why it was not graded",
         "warnings": signal.warnings.iter().map(|warning| warning.text.clone()).collect::<Vec<_>>(),
         "comparison": comparison,
         "numerics": numerics(spec, build),
         "arrays": arrays,
         "spec": spec,
     })
+}
+
+/// The density line of each body's ledger (the manifest's `density`): `null` for a body without a
+/// density field.
+fn density_ledgers(
+    spec: &SceneSpec,
+    trees: &[Option<std::sync::Arc<cav_core::voxel::VoxTree>>],
+) -> serde_json::Value {
+    spec.bodies
+        .iter()
+        .enumerate()
+        .map(|(n, body)| {
+            let Some(shape) = &body.shape else { return serde_json::Value::Null };
+            // The grading that made the tree the caller lent, kept on it; a body with no lent tree
+            // is made (and graded) here.
+            let ledger = match trees.get(n).and_then(Option::as_ref) {
+                Some(tree) if tree.graded.is_empty() || tree.density_ledger.is_some() => {
+                    Ok(tree.density_ledger)
+                }
+                _ => shape.density_ledger(&spec.materials),
+            };
+            match ledger {
+                Ok(None) => serde_json::Value::Null,
+                Ok(Some(l)) => serde_json::json!({
+                    "worst": l.worst,
+                    "at": l.at.map(|(key, level)| [u64::from(key), u64::from(level)]),
+                    "estimated": l.estimated,
+                    "capped": l.capped,
+                    "cells": l.cells,
+                }),
+                Err(why) => serde_json::json!({ "error": why }),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1025,6 +1062,66 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert!(manifest["world"].is_null());
         assert!(manifest["world_means"].as_str().unwrap().starts_with("null when the scene has no world"));
+    }
+
+    #[test]
+    fn bundles_carry_the_density_line() {
+        // D10 (TASK-S6-07): the manifest's `density` has one entry a body: null for a body whose
+        // material has no density field, else how its cells were integrated (here every one
+        // exactly), and `density_means` says so. Control: a field the cells cannot all be
+        // integrated exactly on (value noise far finer than the pitch) is estimated, and says it.
+        let mut scene = dev::void();
+        scene.array.towers = vec![crate::TowerSpec::at("tower 1", [0.0, 0.0, 0.0])];
+        scene.duration = 3.0;
+        let mut graded = crate::MaterialSpec::plain("graded", 2000.0, "#887766");
+        graded.field = Some(crate::materials::DensityFieldSpec::linear([0.0, 0.0, 300.0]));
+        scene.materials = vec![graded];
+        let mut shape = crate::ShapeSpec::new(crate::ShapeKind::Cuboid { size: [0.4, 0.4, 0.4] }, 0.1, 2);
+        shape.material = Some("graded".into());
+        scene.bodies = vec![
+            crate::BodySpec::point("plain", 10.0, [1.0, 0.0, 2.0]),
+            crate::BodySpec::shaped("block", 1.0, shape, crate::Motion::Static { position: [2.0, 0.0, 3.0] }),
+        ];
+        assert_eq!(scene.validate(), Ok(()));
+        let signal = read::signal(&scene).unwrap();
+        let dir = scratch("density");
+        write(&dir, &scene, &signal, &build(), None).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        let density = manifest["density"].as_array().unwrap();
+        assert_eq!(density.len(), 2);
+        assert!(density[0].is_null());
+        assert_eq!(density[1]["worst"], 0.0);
+        assert_eq!(density[1]["estimated"], 0);
+        assert!(density[1]["cells"].as_u64().unwrap() >= 1);
+        assert!(manifest["density_means"].as_str().unwrap().contains("worst"));
+        // M9: lent the body's tree, the manifest takes the ledger of that tree's own grading (kept
+        // on it), the same line. Control: a tree whose grading kept none is graded again here.
+        let tree = scene.bodies[1].shape.as_ref().unwrap().tree(1.0, &scene.materials).unwrap();
+        assert!(tree.density_ledger.is_some());
+        let lent = [None, Some(std::sync::Arc::new(tree.clone()))];
+        let dir2 = scratch("density lent");
+        write_with(&dir2, &scene, &signal, &build(), None, &lent).unwrap();
+        let again: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir2.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(again["density"], manifest["density"]);
+        let mut forgot = tree;
+        forgot.density_ledger = None;
+        let lent = [None, Some(std::sync::Arc::new(forgot))];
+        write_with(&dir2, &scene, &signal, &build(), None, &lent).unwrap();
+        let regraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir2.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(regraded["density"], manifest["density"]);
+        // Control: an estimated field is reported, with the cell.
+        scene.materials[0].field = Some(crate::materials::DensityFieldSpec::Noise {
+            kind: crate::materials::NoiseKindSpec::Value,
+            wavelength: 0.0015,
+            amplitude: 100.0,
+            seed: 1,
+        });
+        let ledger =
+            scene.bodies[1].shape.as_ref().unwrap().density_ledger(&scene.materials).unwrap().unwrap();
+        assert!(ledger.estimated > 0 && ledger.worst > 0.0 && ledger.at.is_some(), "{ledger:?}");
     }
 
     #[test]
