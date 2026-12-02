@@ -56,11 +56,11 @@ Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-si
 
 | Kind | What it is | Where it is not smooth |
 |---|---|---|
-| `Path { points, curve, corners, speed, ramp, start }` | a walk along a polyline (corners rounded by arcs of `corners` metres), a Catmull–Rom curve or cubic Bézier pieces, parametrised by arc length, with a speed and a ramp up and down | its start, the end of each ramp, its end, and where its pieces meet (a line and an arc, two cubics) |
-| `Waypoints { stops, speed, corners, start }` | a walk through stops, standing at each for its `dwell` | as `Path`, and the start and end of every dwell |
-| `Keys { keys, between }` | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic`: the first and last) |
+| `Path` (points, curve, corners, speed, ramp, start) | a walk along a polyline (corners rounded by arcs of `corners` metres), a Catmull–Rom curve or cubic Bézier pieces, parametrised by arc length, with a speed and a ramp up and down | its start, the end of each ramp, its end, and where its pieces meet (a line and an arc, two cubics) |
+| `Waypoints` (stops, speed, corners, start) | a walk through stops, standing at each for its `dwell` | as `Path`, and the start and end of every dwell |
+| `Keys` (keys, between) | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic`: the first and last) |
 | `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` | combinators on the motions inside them | derived: see below |
-| `In { frame, motion }` | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
+| `In` (frame, motion) | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
 
 **Compiled once.** A path's arc-length tables are built when a tree is compiled (`Node::compile`),
 not at every position. A scene's bodies are compiled by `Poses` (`SceneSpec::poses()`), which

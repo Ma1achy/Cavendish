@@ -1213,6 +1213,10 @@ mod tests {
         assert_eq!(scene.validate(), Ok(()));
         for kind in cav_sim::Motion::KINDS {
             for path in ["bodies[1].motion", "bodies[0].motion.Sum[1]"] {
+                // A frame cannot be inside a sum: that refusal is the scene's, tested in cav-sim.
+                if kind == "In" && path.contains("Sum[") {
+                    continue;
+                }
                 let value = starter(&scene, path, Some(kind)).unwrap_or_else(|| panic!("{kind} at {path}"));
                 // A Sum part must be the same variant the schema reads back.
                 assert!(value.get(kind).is_some(), "{kind}: {value}");
@@ -1222,7 +1226,7 @@ mod tests {
             }
         }
         // In another body's frame: the other's.
-        let value = starter(&scene, "bodies[0].motion.Sum[1]", Some("In")).unwrap();
+        let value = starter(&scene, "bodies[0].motion", Some("In")).unwrap();
         assert_eq!(value["In"]["frame"], "other");
         // Control: a body's own label is not what it is given.
         let value = starter(&scene, "bodies[1].motion", Some("In")).unwrap();
