@@ -98,7 +98,7 @@ cav_validate::case! {
         session(&dirs[1], 2, &format!("{mass:?}"));
         let files = files_of(&dirs[0]);
         // Six figures, each with its data and its provenance.
-        assert_eq!(files.len(), 18, "{:?}", files.keys().collect::<Vec<_>>());
+        assert_eq!(files.len(), 19, "{:?}", files.keys().collect::<Vec<_>>());
         for name in ["periodogram.svg", "periodogram.csv", "periodogram.json", "periodogram-full.pdf", "one.csv", "flight.json"] {
             assert!(files.contains_key(name), "no {name}");
         }
