@@ -1315,10 +1315,6 @@ pub struct WorldGpu {
     /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
     /// otherwise.
     pub buried_faces_drawn: bool,
-    /// True to walk a buried face back at most `MAX_BURIED_STEPS` (16) cells whatever the ray's
-    /// elevation, as TASK-S25-22 had it: the control of `gpu_no_lines_at_the_bricks_edges_grazing`.
-    /// Never set it otherwise.
-    pub buried_walk_unscaled: bool,
     /// True to leave the stand-ins out of the frame's drawn bricks: what the detector of
     /// `gpu_no_stand_in_over_what_is_ready` compares a frame with. Never set it otherwise.
     pub stand_ins_hidden: bool,
@@ -1638,7 +1634,6 @@ impl WorldGpu {
                 dither_in_the_screen: self.dither_in_the_screen,
                 band_dithered_without_finer: self.band_dithered_without_finer,
                 buried_faces_drawn: self.buried_faces_drawn,
-                buried_walk_unscaled: self.buried_walk_unscaled,
                 stand_ins_hidden: self.stand_ins_hidden,
                 stand_ins_over_the_ready: self.stand_ins_over_the_ready,
                 one_stencil_value: self.one_stencil_value,
@@ -2427,7 +2422,7 @@ impl WorldGpu {
             draws: [
                 draws.len() as u32,
                 u32::from(self.dither_in_the_screen),
-                u32::from(self.buried_faces_drawn) | (u32::from(self.buried_walk_unscaled) << 1),
+                u32::from(self.buried_faces_drawn),
                 self.tint_by_region,
             ],
         };

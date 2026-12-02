@@ -20,9 +20,8 @@ struct World {
     // For level k from 1: the snapped middle of level k − 1's box (xyz).
     rings: array<vec4<f32>, 12>,
     // x: how many chunk draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the
-    // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: bit 0 to draw a
-    // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`), bit 1
-    // to walk it back at most 16 cells at any elevation (the grazing test's control); w: for
+    // control of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: 1 to draw a
+    // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`); w: for
     // tests, 1 or 2 to draw each item flat in its region's colour (`region_colour`), else 0.
     draws: vec4<u32>,
 };
@@ -35,8 +34,6 @@ const NO_NEIGHBOUR: u32 = 0xFFFFu;
 // How many cells a hit on a face a neighbour buries is followed back before the entry face is
 // kept instead (TASK-S25-22; `brick_fragment`).
 const MAX_BURIED_STEPS: u32 = 16u;
-// The most cells a grazing ray walks back (M1 of S25's second interim review).
-const MAX_BURIED_STEPS_GRAZING: u32 = 128u;
 
 // The slot of brick `slot`'s neighbour across `face` (as `axis_normal`), or `NO_NEIGHBOUR`.
 fn neighbour(slot: u32, face: u32) -> u32 {
@@ -310,7 +307,7 @@ fn brick_fragment(in: BrickOut) -> FragOut {
     // the samples the brick covers in a pixel; drawn, it was a thin dark line along the bricks'
     // edges. The ray is followed back, from brick to brick (`around`), to the first empty cell,
     // and meets the ground on the face between that cell and the solid one after it.
-    if hit.t == 0.0 && enter > 0.0 && hit.face == entry_face && (w.draws.z & 1u) == 0u {
+    if hit.t == 0.0 && enter > 0.0 && hit.face == entry_face && w.draws.z == 0u {
         let axis = entry_face / 2u;
         var cur = neighbour(in.slot, entry_face);
         var c = hit.cell;
@@ -331,20 +328,10 @@ fn brick_fragment(in: BrickOut) -> FragOut {
             // it. There the entry face is kept (hidden by that nearer surface, as before
             // TASK-S25-20): walked back cell by cell, every buried brick's every fragment had
             // doubled the bricks' GPU time.
-            // A ray grazing the ground must go back about 1/tan(elevation) cells to leave it (the
-            // second interim review's M1; z is the world's up): the cap is twice the cells the
-            // ray crosses per cell it rises, at least `MAX_BURIED_STEPS`, at most
-            // `MAX_BURIED_STEPS_GRAZING`, so a steep ray keeps TASK-S25-22's bound.
-            let rise = max(abs(d.z), 1e-6);
-            let crossed = 2.0 * (abs(d.x) + abs(d.y) + abs(d.z)) / rise;
-            var steps = u32(clamp(crossed, f32(MAX_BURIED_STEPS), f32(MAX_BURIED_STEPS_GRAZING)));
-            if (w.draws.z & 2u) != 0u {
-                steps = MAX_BURIED_STEPS;
-            }
             let first = hit;
             let first_base = base;
             var out_found = false;
-            for (var k = 0u; k < steps; k = k + 1u) {
+            for (var k = 0u; k < MAX_BURIED_STEPS; k = k + 1u) {
                 // The latest boundary behind: where the ray came into the solid cell `c`.
                 var a = 0u;
                 if behind.y > behind[a] { a = 1u; }

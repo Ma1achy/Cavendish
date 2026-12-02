@@ -753,9 +753,12 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
             "frame {f}: too many items to number"
         );
         assert_eq!(fp[0].1, zp[0].1, "frame {f}: F and Z draw the same items");
+        // Each item's region by its index in F's list (Z's is the same list) and in R's.
         let region = regions_by_boxes(&fp[0].1);
-        let region_of: std::collections::HashMap<Item, Option<usize>> =
-            fp[0].1.iter().copied().zip(region.iter().copied()).collect();
+        let in_f: std::collections::HashMap<Item, usize> =
+            fp[0].1.iter().enumerate().map(|(i, item)| (*item, i)).collect();
+        let r_region: Vec<Option<usize>> =
+            rp[0].1.iter().map(|item| in_f.get(item).and_then(|&i| region[i])).collect();
         let (mut over, mut missing) = (0, 0);
         let mut marked = shown.clone();
         for p in 0..(size[0] * size[1]) as usize {
@@ -769,14 +772,14 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
                 found.edges += 1;
                 continue;
             };
-            let (fs, r, zs) = (fp[0].1[fi], rp[0].1[ri], zp[0].1[zi]);
-            assert!(!r.2, "frame {f}: a stand-in drawn with the stand-ins hidden");
+            let (fs, zs) = (fp[0].1[fi], zp[0].1[zi]);
+            assert!(!rp[0].1[ri].2, "frame {f}: a stand-in drawn with the stand-ins hidden");
             // The ready item's region, from the boxes of what F drew (R draws a part of it).
-            let r_region = region_of.get(&r).copied().flatten();
-            let bad = if fs.2 && r_region.is_some() && region_of[&fs] == r_region {
+            let r_region = r_region[ri];
+            let bad = if fs.2 && r_region.is_some() && region[fi] == r_region {
                 over += 1;
                 true
-            } else if zs.2 && region_of[&zs] != r_region {
+            } else if zs.2 && region[zi] != r_region {
                 found.in_front += 1;
                 let left_out = shared == 0 && fs != zs;
                 missing += usize::from(left_out);

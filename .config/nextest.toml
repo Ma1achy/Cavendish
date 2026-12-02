@@ -70,3 +70,11 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'test(gpu_no_holes_while_flying) | test(gpu_no_holes_flying_fast)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 5 }
+# The stand-in detector (TASK-S25-21, -23, -26): each test flies two 240-frame flights, every frame
+# drawn thirteen times (as it is, and three ways in four codings since the second interim review's
+# I3) and read back: about a minute each in release, more in the tier's debug build. One at a time,
+# up to five minutes each (a watchdog, not a criterion).
+[[profile.default.overrides]]
+filter = 'test(gpu_no_stand_in_over_what_is_ready) | test(gpu_a_stand_in_in_front_of_the_ready_is_drawn_control) | test(gpu_stand_in_regions_from_the_boxes_control) | test(gpu_stand_in_regions_at_speed)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 5 }
