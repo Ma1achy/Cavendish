@@ -364,12 +364,17 @@ pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String
     let cut = walk::walk_into(&octree, &aim, &w, &mut trees, &|| false)?.ok_or("cancelled")?;
     let walked = started.elapsed().as_secs_f64();
     let (opened, leaves, cut_settled) = (cut.opened.len(), cut.leaves, cut.settled);
+    // The walk alone, its chunks' trees made (what the walk's own order and layout can buy).
+    let started = Instant::now();
+    let again = walk::walk_with(&octree, &aim, &trees);
+    let walk_alone = started.elapsed().as_secs_f64();
+    debug_assert_eq!(again.leaves, cut.leaves);
     let started = Instant::now();
     let read = world::read_tower(&octree, &trees, reader, &aim, 0.0, tolerance, cut, share)?;
     let reading = started.elapsed().as_secs_f64();
     Ok(format!(
         "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
-         octree {built:.3} s; walk and chunks made {walked:.3} s; read {reading:.3} s; {opened} chunks opened; \
+         octree {built:.3} s; walk and chunks made {walked:.3} s (the walk alone {walk_alone:.3} s); read {reading:.3} s; {opened} chunks opened; \
          {leaves} leaves read; walk settled {cut_settled}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
         cav_sim::read::threads(),
         read.audited.settled,
