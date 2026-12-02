@@ -44,12 +44,12 @@ fn measured(forced: Option<usize>) -> Vec<Measured> {
         let reader = readers.of(0);
         for &base in &case.bases {
             for tolerance in [1e-2, 1e-4, 1e-6] {
-                let probe = aim(&case.spec, 0, base, (1.0 - LOCAL_SHARE) * tolerance, Rule::Octupole);
+                let probe = aim(&case.spec, 0, base, (1.0 - LOCAL_SHARE) * tolerance, Rule::Multipole);
                 let cut = walk(&case.tree, &probe);
                 if cut.accepted.is_empty() {
                     continue;
                 }
-                let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Octupole).nodes;
+                let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Multipole).nodes;
                 let along = Along {
                     base,
                     height: probe.height,
@@ -58,8 +58,8 @@ fn measured(forced: Option<usize>) -> Vec<Measured> {
                     most: MAX_LOCAL_DEGREE,
                     forced,
                 };
-                let local = Local::gather(nodes.clone(), Rule::Octupole, &along);
-                let direct = reader.read(base, &Far { nodes, rule: Rule::Octupole }, 0.0);
+                let local = Local::gather(nodes.clone(), Rule::Multipole, &along);
+                let direct = reader.read(base, &Far { nodes, rule: Rule::Multipole }, 0.0);
                 let through = reader.read(base, &local, 0.0);
                 out.push(Measured {
                     audit: local.found.audit,
@@ -174,9 +174,9 @@ fn a_point_off_the_line_is_read_directly() {
     // answer is the same (to rounding) wherever it is asked.
     let case = near();
     let base = case.bases[0];
-    let probe = aim(&case.spec, 0, base, 1e-4, Rule::Octupole);
+    let probe = aim(&case.spec, 0, base, 1e-4, Rule::Multipole);
     let cut = walk(&case.tree, &probe);
-    let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Octupole).nodes;
+    let nodes = far_field::<ChunkTree>(&case.tree, &[], &cut, Rule::Multipole).nodes;
     assert!(!nodes.is_empty());
     let along = Along {
         base,
@@ -186,9 +186,9 @@ fn a_point_off_the_line_is_read_directly() {
         most: MAX_LOCAL_DEGREE,
         forced: None,
     };
-    let local = Local::gather(nodes.clone(), Rule::Octupole, &along);
+    let local = Local::gather(nodes.clone(), Rule::Multipole, &along);
     assert!(local.series.is_some());
-    let far = Far { nodes, rule: Rule::Octupole };
+    let far = Far { nodes, rule: Rule::Multipole };
     let off = base + Vec3::new(0.25, 0.0, 0.0);
     assert_eq!(
         local.at(off, 2.0, 0.0, 1.0),

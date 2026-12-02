@@ -6,7 +6,10 @@
 //! library one for itself. The world volume (S4) indexes its own list of the same kind; a voxel
 //! body names its material, and its parts' materials, by label ([`crate::shape::ShapeSpec`]).
 //!
-//! Only the density is read by the forward model today; the elastic properties are for rigid
+//! A material may carry a density field ([`DensityFieldSpec`], TASK-S6-07): its density then
+//! varies with position in the body's frame, and each voxel weighs its exact integral.
+//!
+//! Only the density (and its field) is read by the forward model today; the elastic properties are for rigid
 //! dynamics (S7) and the thermal ones for heat (S13). Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
 
 use std::sync::OnceLock;
@@ -59,6 +62,165 @@ pub struct MaterialSpec {
     /// Where the numbers come from. At most 200 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// A density that varies with position (TASK-S6-07): what is added to `density`, kg/m³, at a
+    /// point of the frame of the body the material is in (metres from the body's centre). A
+    /// material without one is read exactly as before. Bodies only: a world's materials refuse it
+    /// (not read yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<DensityFieldSpec>,
+}
+
+/// A density field as a scene writes it ([`cav_core::density::DensityField`], which says how each
+/// is integrated): added to the material's density, kg/m³, at a point of the body's frame
+/// (metres). Every kind is read exactly through each voxel's moments (a polynomial on each piece
+/// between known planes); the noises and the hash are integer-hashed, so a body weighs the same
+/// bits on every platform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub enum DensityFieldSpec {
+    /// `Σ coefficient · x^a y^b z^c`, each term of total degree at most 3.
+    Polynomial {
+        /// The terms.
+        terms: Vec<PolynomialTerm>,
+    },
+    /// Lattice noise: `amplitude × noise(x / wavelength)`.
+    Noise {
+        /// Which noise.
+        kind: NoiseKindSpec,
+        /// The lattice's spacing, metres (at least 1e-9).
+        #[schemars(extend("x-unit" = "m"))]
+        wavelength: f64,
+        /// kg/m³.
+        #[schemars(extend("x-unit" = "kg/m^3"))]
+        amplitude: f64,
+        /// Keys the lattice's values.
+        #[serde(default)]
+        #[schemars(extend("x-unit" = "1"))]
+        seed: u64,
+    },
+    /// A value from `−amplitude` to `amplitude` for each cube of side `cell` of a lattice through
+    /// the body's centre, from an integer hash.
+    Hash {
+        /// The cube's side, metres (at least 1e-9).
+        #[schemars(extend("x-unit" = "m"))]
+        cell: f64,
+        /// kg/m³.
+        #[schemars(extend("x-unit" = "kg/m^3"))]
+        amplitude: f64,
+        /// Keys the values.
+        #[serde(default)]
+        #[schemars(extend("x-unit" = "1"))]
+        seed: u64,
+    },
+    /// Constant pieces along an axis: `values[0]` below `breaks[0]`, and so on, the last above the
+    /// last break (one more value than breaks; breaks rising, metres; values kg/m³).
+    Piecewise {
+        /// Along which axis.
+        axis: crate::shape::Axis,
+        /// Metres, strictly rising.
+        #[schemars(extend("x-unit" = "m"))]
+        breaks: Vec<f64>,
+        /// kg/m³.
+        #[schemars(extend("x-unit" = "kg/m^3"))]
+        values: Vec<f64>,
+    },
+    /// A sampled 3-D texture, blended trilinearly, 0 outside its samples: `values` x fastest,
+    /// at `origin + pitch (i, j, k)`.
+    Sampled {
+        /// The first sample's place, metres.
+        #[schemars(extend("x-unit" = "m"))]
+        origin: [f64; 3],
+        /// Metres between samples (at least 1e-9).
+        #[schemars(extend("x-unit" = "m"))]
+        pitch: f64,
+        /// Samples along x, y and z, at least 2 each; at most 2^24 in all.
+        #[schemars(extend("x-unit" = "1"))]
+        dims: [u32; 3],
+        /// kg/m³.
+        #[schemars(extend("x-unit" = "kg/m^3"))]
+        values: Vec<f64>,
+    },
+    /// The terms added.
+    Sum(Vec<DensityFieldSpec>),
+    /// The terms multiplied.
+    Product(Vec<DensityFieldSpec>),
+}
+
+/// One term of a [`DensityFieldSpec::Polynomial`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolynomialTerm {
+    /// The powers of x, y and z; their sum at most 3.
+    #[schemars(extend("x-unit" = "1"))]
+    pub powers: [u8; 3],
+    /// kg/m^(3 + the powers' sum).
+    #[schemars(extend("x-unit" = "kg/m^(3+n)"))]
+    pub coefficient: f64,
+}
+
+/// Which lattice noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum NoiseKindSpec {
+    /// Perlin's improved noise.
+    Perlin,
+    /// Value noise.
+    Value,
+}
+
+impl DensityFieldSpec {
+    /// The core's field.
+    #[must_use]
+    pub fn core(&self) -> cav_core::density::DensityField {
+        use cav_core::density::{DensityField as F, NoiseKind};
+        match self {
+            Self::Polynomial { terms } => {
+                F::Polynomial(terms.iter().map(|t| (t.powers, t.coefficient)).collect())
+            }
+            Self::Noise { kind, wavelength, amplitude, seed } => F::Noise {
+                kind: match kind {
+                    NoiseKindSpec::Perlin => NoiseKind::Perlin,
+                    NoiseKindSpec::Value => NoiseKind::Value,
+                },
+                wavelength: *wavelength,
+                amplitude: *amplitude,
+                seed: *seed,
+            },
+            Self::Hash { cell, amplitude, seed } => {
+                F::Hash { cell: *cell, amplitude: *amplitude, seed: *seed }
+            }
+            Self::Piecewise { axis, breaks, values } => F::Piecewise {
+                axis: match axis {
+                    crate::shape::Axis::X => 0,
+                    crate::shape::Axis::Y => 1,
+                    crate::shape::Axis::Z => 2,
+                },
+                breaks: breaks.clone(),
+                values: values.clone(),
+            },
+            Self::Sampled { origin, pitch, dims, values } => F::Sampled {
+                origin: cav_core::Vec3::from_array(*origin),
+                pitch: *pitch,
+                dims: *dims,
+                values: values.clone(),
+            },
+            Self::Sum(terms) => F::Sum(terms.iter().map(Self::core).collect()),
+            Self::Product(terms) => F::Product(terms.iter().map(Self::core).collect()),
+        }
+    }
+
+    /// A linear field, `gradient · x` (kg/m⁴, the body's frame): a convenience for scenes and tests.
+    #[must_use]
+    pub fn linear(gradient: [f64; 3]) -> Self {
+        let terms = (0..3)
+            .filter(|a| gradient[*a] != 0.0)
+            .map(|a| {
+                let mut powers = [0u8; 3];
+                powers[a] = 1;
+                PolynomialTerm { powers, coefficient: gradient[a] }
+            })
+            .collect();
+        Self::Polynomial { terms }
+    }
 }
 
 impl MaterialSpec {
@@ -76,6 +238,7 @@ impl MaterialSpec {
             heat_capacity: None,
             expansion: None,
             source: None,
+            field: None,
         }
     }
 
@@ -109,6 +272,9 @@ impl MaterialSpec {
         }
         if let Some(source) = &self.source {
             crate::spec::short(&format!("{at}.source"), source, limits::LABEL)?;
+        }
+        if let Some(field) = &self.field {
+            field.core().validate(&format!("{at}.field")).map_err(|e| SpecError(e.0))?;
         }
         Ok(())
     }

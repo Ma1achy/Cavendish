@@ -1,0 +1,65 @@
+# Source: D'Urso M. G. and Trotta S. (2017), "Gravity anomaly of polyhedral bodies having a polynomial
+#   density contrast", Surveys in Geophysics 38:781-832, Table 1, printed page 816 (PDF page 36), Sect. 5.
+#   Benchmark after Garcia-Abdeslem (2005).
+# Table 1 caption (as printed): "Gravity anomaly (mGal) associated with prism Omega = [10, 20] x [10, 20] x
+#   [0, 8] (dimensions in kilometers and density contrast (162)) at several locations; a) analytical
+#   values; b) numerical values. Computing Time (CT) in seconds"
+# Column kept: a) analytical values only. Dropped: b) numerical (adaptive quadrature; NaN at x = 15 km)
+#   and CT (computing time, s).
+# Prism (km): x in [10, 20], y in [10, 20], z in [0, 8]. p. 814: "a prism extending along x and y between
+#   10 and 20 km and delimited by the planes z = 0 and z = 8 km".
+# z direction: not stated in words by D'Urso & Trotta; z is positive DOWN by implication. The top face is
+#   z = 0 and the Fig. 3 observation points at z = -0.15 m (z0 = -15 cm) are "-15 cm of the top of the
+#   prism", i.e. above it; Zhang & Jiang (2017) state for the same benchmark "The vertical axes Z and zeta
+#   are taken to be positive downward".
+# Observation points of this table: z = 0 exactly (on the plane of the top face), y = 10, 11, 12.5, 15 km
+#   (printed "12,5"), x = 0, 5, 10, 15, 20, 25, 30 km.
+# g_z units: mGal (as printed in the caption).
+# Sign convention (Eq. (2), p. 785): Delta g_z(O) = G * integral over Omega of Delta rho(r) r.k / (r.r)^(3/2) dV,
+#   "k being the unit vector directed along the vertical axis", r the source point relative to the
+#   observation point O. So g_z > 0 means a pull along +z (downward, toward the prism) for positive
+#   density; the printed values are negative because Delta rho of Eq. (162) is negative over [0, 8] km.
+# G (p. 813): 6.67259 10^-11 m^3 kg^-1 s^-2.
+# Eq. (162), p. 814, exactly as printed:
+#   Delta rho(z) = -747.7 + 203.435z - 26.764z^2 + 1.4247z^3 = p + qz + rz^2 + sz^3        (162)
+#   "where the density is expressed in kg/m^3 and z in kilometers."
+#   (p. 813 says "the density contrast is expressed in units of kilometers per cubic meter" - a misprint
+#   for kg/m^3 per p. 814.)
+# Zhang J. and Jiang L. (2017), Geophys. J. Int. 210:1176, Sect. 3.1, Eq. (54), p. 1184, exactly as printed:
+#   Delta rho(zeta) = -0.7477 + 2.03435 x 10^-4 zeta - 2.6764 x 10^-8 zeta^2 + 1.4247 x 10^-12 zeta^3,   (54)
+#   "where zeta is in metres and density contrast is in g cm^-3"; zeta (body depth) positive downward.
+#   This is the same law as Eq. (162): -0.7477 g/cm^3 = -747.7 kg/m^3, 2.03435e-4 g/cm^3/m = 203.435
+#   kg/m^3/km, 2.6764e-8 g/cm^3/m^2 = 26.764 kg/m^3/km^2, 1.4247e-12 g/cm^3/m^3 = 1.4247 kg/m^3/km^3.
+# Columns: x_km y_km z_km gz_mGal top
+#   gz copied digit for digit from the printed a) row (all printed digits; digit counts vary as printed).
+#   top = 1 when the point lies on the prism's top face (z = 0 and 10 <= x <= 20 and 10 <= y <= 20 km,
+#   edges included); 0 otherwise. Points with y = 10 and x in {10, 15, 20} are on the face's edge.
+# Transcribed from the PDF text layer and checked twice against a 400 dpi render of the page image.
+0 10 0 -1.22163576397609 0
+5 10 0 -3.46372618679431 0
+10 10 0 -20.7412785817980 1
+15 10 0 -36.2650788733413 1
+20 10 0 -20.7412785817980 1
+25 10 0 -3.46372618679432 0
+30 10 0 -1.22163576397614 0
+0 11 0 -1.28698607331256 0
+5 11 0 -3.82357120782405 0
+10 11 0 -29.72909079760424 1
+15 11 0 -53.62521739346171 1
+20 11 0 -29.72909079760428 1
+25 11 0 -3.82357120782429 0
+30 11 0 -1.28698607331263 0
+0 12.5 0 -1.36376684444623 0
+5 12.5 0 -4.25957137389371 0
+10 12.5 0 -34.23229607059629 1
+15 12.5 0 -61.88280073665107 1
+20 12.5 0 -34.23229607059632 1
+25 12.5 0 -4.25957137389369 0
+30 12.5 0 -1.36376684444629 0
+0 15 0 -1.41650677516557 0
+5 15 0 -4.56182411878455 0
+10 15 0 -36.2650788733413 1
+15 15 0 -65.4288804280923 1
+20 15 0 -36.2650788733413 1
+25 15 0 -4.56182411878455 0
+30 15 0 -1.41650677516557 0
