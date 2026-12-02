@@ -1093,6 +1093,9 @@
 - id: TASK-S28-05
   milestone: S28
   title: "S28's record: the demo, the validation report against the previous tag, ARCHITECTURE, PROGRESS"
+- id: TASK-S7-15
+  milestone: S7
+  title: "The camera's body pushes things (the coordinator, 2 Dec 2026): TASK-S6-20's walker as a kinematic collider with contact, its bones prescribed by the camera's recorded track and never pushed off its path; the contact impulse log; walking into a light box moves it by exactly the contact impulse (docs/slices/S7.md 2, row C8)"
 - id: TASK-S30-01
   milestone: S30
   title: "The S30 brief (docs/slices/S30.md): Things that break, from docs/research/rigid-bodies.md 3 and the rows drafted in docs/slices/S7.md 6"

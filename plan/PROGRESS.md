@@ -124,7 +124,7 @@ the new **S30 "Things that break"** takes destruction, the support pass and debr
 - **the track** is S29's, in flight, contact and asleep segments, with a `contact` ledger line
   that K6 tests against the reference tier.
 
-New tasks: TASK-S7-07 to -14 (the brief, lattice moments, the spec and surfaces, islands and
+New tasks: TASK-S7-07 to -15 (-15, added 2 Dec 2026 on the coordinator's word: TASK-S6-20's camera body pushes things, row C8) (the brief, lattice moments, the spec and surfaces, islands and
 sleeping, the exact island solve, tracks and the read, the app, the record) and TASK-S30-01 to -04.
 TASK-S7-06 is narrowed (`million-bodies` goes to `plan/IDEAS.md`). Nothing waits on the owner. The
 calls worth a second look are the brief's §9. The one that touches the order: **the split itself**.
