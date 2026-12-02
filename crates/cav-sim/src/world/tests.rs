@@ -864,7 +864,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
                 .flat_map(|&tower| {
                     (0..4).flat_map(move |k| {
                         let h = 2.0 + 2.5 * f64::from(k);
-                        source.difference(tower, [h, h + 1.0], 0.0, 10.0, 0.0)
+                        source.difference(tower, [h, h + 1.0], 0.0, 10.0, Time::ZERO)
                     })
                 })
                 .map(f64::to_bits)

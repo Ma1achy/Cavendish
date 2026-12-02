@@ -563,7 +563,7 @@ fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> Ban
             scene: &bare,
             view,
             highlight: None,
-            time: 0.0,
+            time: cav_core::time::Time::ZERO,
             content: PaneContent::Scene,
             span: None,
             voxels: None,
