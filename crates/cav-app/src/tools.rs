@@ -320,7 +320,7 @@ pub fn pick(
     let mut best: Option<(f64, usize)> = None;
     for (n, body) in spec.bodies.iter().enumerate() {
         let Some(tree) = engine.body_tree(n) else { continue };
-        let at = body.motion.position(engine.time(), gravity);
+        let at = body.position(engine.time(), gravity);
         for leaf in &tree.leaves {
             let c = tree.block_centre(leaf.key, leaf.level).to_array();
             let h = 0.5 * tree.side(leaf.level);

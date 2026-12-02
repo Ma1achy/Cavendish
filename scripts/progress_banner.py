@@ -3,23 +3,23 @@
 
 Adapted from Principia's scripts/progress_banner.py (Ma1achy/Principia).
 
-It is drawn in the README's style (docs/readme/: the title's neo-grotesque lettering and its inks on a transparent
-ground), in two themes: `light`, dark ink for a light page, and `dark`, pale ink for a dark page, which the README
-picks between with a <picture> as it does the title and signature. A merged task is a square of ink, one in review a
-square of ochre wash, one not started a pencil outline.
+It is drawn in the README's style (docs/readme/: the title's neo-grotesque lettering and its inks on a
+transparent ground), in two themes: `light`, dark ink for a light page, and `dark`, pale ink for a dark
+page, which the README picks between with a <picture> as it does the title and signature. A merged task
+is a square of ink, one in review a square of ochre wash, one not started a pencil outline.
 
 Each task in plan/tasks.yaml is in one of three states:
   done         its status is `done` in tasks.yaml, or main's history has the merge commit
-               "Merge pull request #N from <owner>/task/<TASK-id>": the subject GitHub gives the merge of the PR
-               whose head is that task's branch. A branch that only starts with the task id
+               "Merge pull request #N from <owner>/task/<TASK-id>": the subject GitHub gives the merge
+               of the PR whose head is that task's branch. A branch that only starts with the task id
                (`task/TASK-C1-01-retry`) and a merge of main into a task branch do not count;
   in review    an open PR from this repository (not a fork) has head branch `task/<TASK-id>` (only with
-               --open-prs, the JSON `gh pr list --state open --json headRefName,isCrossRepository` prints; a PR
-               without `"isCrossRepository": false` is skipped, since anyone can open one from a fork's
-               `task/...` branch);
+               --open-prs, the JSON `gh pr list --state open --json headRefName,isCrossRepository`
+               prints; a PR without `"isCrossRepository": false` is skipped, since anyone can open one
+               from a fork's `task/...` branch);
   not started  otherwise.
-A task whose status is `open` is never done, whatever main's history says: for a task whose branch name was
-used by a PR that merged other work. The PR that does the task removes the line.
+A task whose status is `open` is never done, whatever main's history says: for a task whose branch name
+was used by a PR that merged other work. The PR that does the task removes the line.
 
 Progress is counted by task, not by size: each task weighs the same.
 
@@ -27,10 +27,13 @@ Usage:
   python3 scripts/progress_banner.py -o progress.svg [--open-prs open.json]
       [--merges subjects.txt] [--commit SHA] [--generated-at TEXT] [--theme light|dark]
 
---merges reads the merge-commit subjects from a file (one per line) instead of `git log --merges --format=%s`; a
-shallow clone has no history to read. --commit and --generated-at fix the footer's commit and time (the defaults are
-`git rev-parse --short HEAD` and the current UTC time). Needs Python 3 and PyYAML only.
+--merges reads the merge-commit subjects from a file (one per line) instead of
+`git log --merges --format=%s`; a shallow clone has no history to read. --commit and --generated-at fix
+the footer's commit and time (the defaults are `git rev-parse --short HEAD` and the current UTC time).
+Needs Python 3 and PyYAML only.
 """
+
+from __future__ import annotations
 
 import argparse
 import datetime
@@ -53,8 +56,9 @@ TASK_ID_RE = re.compile(r"^TASK-S(\d+)-(\d+)$")
 
 DONE, REVIEW, TODO = "done", "in review", "not started"
 
-# Layout, in px: one ledger line per milestone across the README's width. The width is the title's (1600, as
-# docs/readme/title-*.svg draws it), so the grid lines up with the title above it at width="100%".
+# Layout, in px: one ledger line per milestone across the README's width. The width is the title's
+# (1600, as docs/readme/title-*.svg draws it), so the grid lines up with the title above it at
+# width="100%".
 WIDTH = 1600
 PAD = 2  # side margin; the title's lettering starts at x = 2
 CELL = 22  # task square
@@ -64,17 +68,20 @@ LINE_H = 40  # a milestone's text line, above its squares
 BLOCK_GAP = 30  # between milestones
 FOOTER_H = 64
 
-# The README's inks (docs/readme/title-*.svg, signature-*.svg) on a transparent ground, as the title and signature
-# are drawn: `ink` the title's lettering, `ink2` its subtitle, `pencil` the signature's. `ochre` is a watercolour
-# yellow ochre, the one wash, for tasks in review. A task merged is a square of ink; one not started, a pencil outline.
+# The README's inks (docs/readme/title-*.svg, signature-*.svg) on a transparent ground, as the title
+# and signature are drawn: `ink` the title's lettering, `ink2` its subtitle, `pencil` the signature's.
+# `ochre` is a watercolour yellow ochre, the one wash, for tasks in review. A task merged is a square
+# of ink; one not started, a pencil outline.
 THEMES = {
     "light": {"ink": "#1d1b19", "ink2": "#3d3a34", "pencil": "#4f4a42", "ochre": "#b5822e"},
     "dark": {"ink": "#efe9dc", "ink2": "#c8c1b2", "pencil": "#c8c1b2", "ochre": "#d9a84e"},
 }
 
-# The title's lettering is a neo-grotesque; the runner (Ubuntu) has Liberation Sans or DejaVu Sans, and `sans-serif`
-# ends the list.
-FONTS = "'Helvetica Neue',Helvetica,Arial,'Liberation Sans',Arimo,'Nimbus Sans','DejaVu Sans',sans-serif"
+# The title's lettering is a neo-grotesque; the runner (Ubuntu) has Liberation Sans or DejaVu Sans, and
+# `sans-serif` ends the list.
+FONTS = (
+    "'Helvetica Neue',Helvetica,Arial,'Liberation Sans',Arimo,'Nimbus Sans','DejaVu Sans',sans-serif"
+)
 
 
 def style(theme):
@@ -97,18 +104,18 @@ def task_key(task_id):
 
 
 def load_tasks(path):
-    tasks = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    tasks = yaml.safe_load(Path(path).read_text(encoding = "utf-8"))
     if not isinstance(tasks, list):
         raise ValueError(f"{path}: expected a list of tasks")
     # The PC's own work (`machine: pc`) is not a checkpoint, so the grid leaves it out.
     tasks = [t for t in tasks if t.get("machine") != "pc"]
-    return sorted(tasks, key=lambda t: task_key(t["id"]))
+    return sorted(tasks, key = lambda t: task_key(t["id"]))
 
 
 def milestone_names(path):
     names = {}
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_text(encoding = "utf-8")
     except OSError:
         return names
     for line in text.splitlines():
@@ -125,15 +132,15 @@ def merged_ids(subjects):
 
 def git(*args):
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(ROOT), *args], check = True, capture_output = True, text = True
     ).stdout
 
 
 def open_pr_ids(path):
     """The task ids of open PRs from this repository, from `gh pr list --state open --json
-    headRefName,isCrossRepository` output. A PR from a fork, or one the list doesn't mark as from this repository,
-    is skipped."""
-    prs = json.loads(Path(path).read_text(encoding="utf-8"))
+    headRefName,isCrossRepository` output. A PR from a fork, or one the list doesn't mark as from this
+    repository, is skipped."""
+    prs = json.loads(Path(path).read_text(encoding = "utf-8"))
     return {
         m.group(1)
         for pr in prs
@@ -168,8 +175,8 @@ def clip(text, n):
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
-def svg(tasks, state, names, commit, generated_at, theme="light"):
-    milestones = sorted({t["milestone"] for t in tasks}, key=lambda m: int(m[1:]))
+def svg(tasks, state, names, commit, generated_at, theme = "light"):
+    milestones = sorted({t["milestone"] for t in tasks}, key = lambda m: int(m[1:]))
     by_m = {m: [t for t in tasks if t["milestone"] == m] for m in milestones}
     total = len(tasks)
     done = sum(1 for s in state.values() if s == DONE)
@@ -182,7 +189,9 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
         rows = -(-len(by_m[m]) // per_row)
         return LINE_H + rows * PITCH - (PITCH - CELL)
 
-    height = HEADER_H + sum(block_h(m) for m in milestones) + BLOCK_GAP * (len(milestones) - 1) + FOOTER_H
+    height = (
+        HEADER_H + sum(block_h(m) for m in milestones) + BLOCK_GAP * (len(milestones) - 1) + FOOTER_H
+    )
     right = WIDTH - PAD
 
     o = []
@@ -194,8 +203,12 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
     o.append(f"<title>Cavendish build progress: {done} of {total} tasks done</title>")
     o.append(f"<style>{style(theme)}</style>")
 
-    # Header: title and overall % in the title's weight, a ruled line filled in ink as tasks merge, then the counts.
-    o.append(f'<g data-part="header" data-done="{done}" data-total="{total}" data-pct="{pct(done, total)}">')
+    # Header: title and overall % in the title's weight, a ruled line filled in ink as tasks merge, then
+    # the counts.
+    o.append(
+        f'<g data-part="header" data-done="{done}" data-total="{total}" '
+        f'data-pct="{pct(done, total)}">'
+    )
     o.append(
         f'<text class="t" x="{PAD}" y="56" font-size="56" font-weight="700" letter-spacing="-1.5">'
         f"Build progress</text>"
@@ -210,9 +223,14 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
         dw = inner * done / total
         rw = inner * review / total
         if rw:
-            o.append(f'<rect class="review" x="{PAD + dw:.1f}" y="{rule_y - 3}" width="{rw:.1f}" height="6"/>')
+            o.append(
+                f'<rect class="review" x="{PAD + dw:.1f}" y="{rule_y - 3}" width="{rw:.1f}" '
+                f'height="6"/>'
+            )
         if dw:
-            o.append(f'<rect class="done" x="{PAD}" y="{rule_y - 3}" width="{dw:.1f}" height="6"/>')
+            o.append(
+                f'<rect class="done" x="{PAD}" y="{rule_y - 3}" width="{dw:.1f}" height="6"/>'
+            )
     o.append(
         f'<text class="t m" x="{PAD}" y="124" font-size="26">{done} done · {review} in review · '
         f"{total - done - review} not started · {total} tasks in {len(milestones)} slices</text>"
@@ -230,7 +248,9 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
             f'data-pct="{pct(md, len(ts))}">'
         )
         base = y + 26
-        o.append(f'<text class="t" x="{PAD}" y="{base}" font-size="30" font-weight="700">{m}</text>')
+        o.append(
+            f'<text class="t" x="{PAD}" y="{base}" font-size="30" font-weight="700">{m}</text>'
+        )
         name = names.get(m, "")
         if name:
             o.append(
@@ -266,7 +286,11 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
     # Footer: legend, then provenance.
     fy = y - BLOCK_GAP + FOOTER_H - 14
     lx = PAD
-    for cls, label in (("done", "done (merged)"), ("review", "in review (open PR)"), ("todo", "not started")):
+    for cls, label in (
+        ("done", "done (merged)"),
+        ("review", "in review (open PR)"),
+        ("todo", "not started"),
+    ):
         inset = 0.75 if cls == "todo" else 0
         o.append(
             f'<rect class="{cls}" x="{lx + inset}" y="{fy - 17 + inset}" width="{18 - 2 * inset}" '
@@ -282,41 +306,48 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
     return "\n".join(o) + "\n"
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("-o", "--output", required=True, help="the SVG to write ('-' for stdout)")
-    p.add_argument("--tasks", default=str(ROOT / "plan/tasks.yaml"))
-    p.add_argument("--milestones", default=str(ROOT / "plan/REBUILD.md"))
-    p.add_argument("--open-prs", help="JSON from `gh pr list --state open --json headRefName`")
-    p.add_argument("--merges", help="merge-commit subjects, one per line, in place of git log")
-    p.add_argument("--commit", help="the commit the banner reflects (default: git rev-parse --short HEAD)")
-    p.add_argument("--generated-at", help="the footer's time (default: now, UTC)")
+def main(argv = None):
+    p = argparse.ArgumentParser(description = __doc__.split("\n\n")[0])
+    p.add_argument("-o", "--output", required = True, help = "the SVG to write ('-' for stdout)")
+    p.add_argument("--tasks", default = str(ROOT / "plan/tasks.yaml"))
+    p.add_argument("--milestones", default = str(ROOT / "plan/REBUILD.md"))
+    p.add_argument("--open-prs", help = "JSON from `gh pr list --state open --json headRefName`")
+    p.add_argument("--merges", help = "merge-commit subjects, one per line, in place of git log")
+    p.add_argument(
+        "--commit", help = "the commit the banner reflects (default: git rev-parse --short HEAD)"
+    )
+    p.add_argument("--generated-at", help = "the footer's time (default: now, UTC)")
     p.add_argument(
         "--theme",
-        choices=sorted(THEMES),
-        default="light",
-        help="the inks: light (dark ink, for a light page) or dark (pale ink, for a dark page); default light",
+        choices = sorted(THEMES),
+        default = "light",
+        help = (
+            "the inks: light (dark ink, for a light page) or dark (pale ink, for a dark page); "
+            "default light"
+        ),
     )
     a = p.parse_args(argv)
 
     tasks = load_tasks(a.tasks)
     if a.merges:
-        subjects = Path(a.merges).read_text(encoding="utf-8").splitlines()
+        subjects = Path(a.merges).read_text(encoding = "utf-8").splitlines()
     else:
         subjects = git("log", "--merges", "--format=%s").splitlines()
     in_review = open_pr_ids(a.open_prs) if a.open_prs else set()
     state = states(tasks, merged_ids(subjects), in_review)
     commit = a.commit or git("rev-parse", "--short", "HEAD").strip()
-    generated_at = a.generated_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    generated_at = a.generated_at or datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC"
+    )
 
     out = svg(tasks, state, milestone_names(a.milestones), commit, generated_at, a.theme)
     if a.output == "-":
         sys.stdout.write(out)
     else:
-        Path(a.output).write_text(out, encoding="utf-8")
+        Path(a.output).write_text(out, encoding = "utf-8")
     done = sum(1 for s in state.values() if s == DONE)
     review = sum(1 for s in state.values() if s == REVIEW)
-    print(f"progress_banner: {done}/{len(tasks)} done, {review} in review", file=sys.stderr)
+    print(f"progress_banner: {done}/{len(tasks)} done, {review} in review", file = sys.stderr)
     return 0
 
 

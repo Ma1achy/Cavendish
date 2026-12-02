@@ -384,6 +384,33 @@ fn cli_get_set_ls_edit_a_file() {
     let room = cav(&["set", path, "room", r#"{"origin": [-5, -5, 0], "size": [10, 10, 3]}"#]);
     assert!(room.status.success(), "{}", stderr(&room));
     assert!(cav_sim::load(path).unwrap().room.is_some());
+    // An orientation is set from the command line like any field (TASK-S6-09, P9): one more key
+    // in the file, the same value as the console's `set`; a non-unit axis is refused naming it.
+    let orient = r#"{"Spin": {"axis": [0, 0, 1], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0]}}"#;
+    let turned = scratch("turned.ron");
+    let set = cav(&["set", path, "bodies[0].orientation", orient, "--out", turned.to_str().unwrap()]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let mut by_console = cav_engine::Engine::new();
+    by_console.apply(cav_engine::Command::Load(Box::new(cav_sim::load(path).unwrap()))).unwrap();
+    by_console.run_line(&format!("set bodies[0].orientation {orient}")).unwrap();
+    assert_eq!(
+        cav_sim::load(turned.to_str().unwrap()).unwrap(),
+        *by_console.spec(),
+        "the same spec as the console"
+    );
+    let bad = cav(&[
+        "set",
+        path,
+        "bodies[0].orientation",
+        r#"{"Spin": {"axis": [0, 0, 2], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0]}}"#,
+        "--out",
+        turned.to_str().unwrap(),
+    ]);
+    assert!(
+        !bad.status.success() && stderr(&bad).contains("bodies[0].orientation.Spin.axis"),
+        "{}",
+        stderr(&bad)
+    );
     // The schema at a path, with no scene at all.
     let schema: serde_json::Value =
         serde_json::from_str(&stdout(&cav(&["schema", "bodies[0].mass"]))).unwrap();
@@ -519,7 +546,7 @@ fn cli_run_writes_a_bundle_twice_the_same() {
     let said = run(&a);
     assert!(said.contains("scene `staggered`, 5 tower(s), 150 shot(s) in all, quadrature within"), "{said}");
     run(&b);
-    // The same command twice: the same eighteen files, byte for byte.
+    // The same command twice: the same nineteen files, byte for byte.
     let names = |dir: &PathBuf| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -528,7 +555,7 @@ fn cli_run_writes_a_bundle_twice_the_same() {
         names.sort();
         names
     };
-    assert_eq!(names(&a).len(), 18);
+    assert_eq!(names(&a).len(), 19);
     assert_eq!(names(&a), names(&b));
     for name in names(&a) {
         assert_eq!(std::fs::read(a.join(&name)).unwrap(), std::fs::read(b.join(&name)).unwrap(), "{name}");
@@ -667,8 +694,8 @@ fn slow_cli_provenance_is_the_builds_whatever_the_tree_or_the_directory() {
     // would now write `unknown`.
     let fourth = write("fourth", None, Some(&nowhere));
 
-    // A bundle of eighteen files and a figure of three, each time; every byte the same.
-    assert_eq!(first.len(), 21, "{:?}", first.keys().collect::<Vec<_>>());
+    // A bundle of nineteen files and a figure of three, each time; every byte the same.
+    assert_eq!(first.len(), 22, "{:?}", first.keys().collect::<Vec<_>>());
     for (name, files) in [
         ("after an untracked file appeared", &second),
         ("from another directory", &third),

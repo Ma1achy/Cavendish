@@ -25,6 +25,7 @@ from typing import Callable, cast
 
 import matplotlib.style
 import numpy as np
+import numpy.typing as npt
 from matplotlib import font_manager
 from matplotlib.axes import Axes
 from matplotlib.axis import Axis as Ruler
@@ -67,7 +68,27 @@ from cavendish_figures import (  # noqa: E402
 from cavendish_figures.errors import FigureError  # noqa: E402
 from cavendish_figures.redraw import envelope  # noqa: E402
 
-# ========================================== HELPERS ==========================================
+# ======================================== HELPERS =========================================
+
+
+def close(a: npt.ArrayLike, b: npt.ArrayLike, rtol: float, atol: float) -> bool:
+    """Whether ``a`` and ``b`` agree within ``rtol`` and ``atol`` (``numpy.allclose``, typed)."""
+    return bool(np.allclose(a, b, rtol = rtol, atol = atol))  # pyright: ignore[reportUnknownMemberType]
+
+
+def ydata(line: Line2D) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """A line's y values as floats (matplotlib's stubs leave their type open)."""
+    return np.asarray(cast("object", line.get_ydata()), dtype = np.float64)  # pyright: ignore
+
+
+def xdata(line: Line2D) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """A line's x values as floats (matplotlib's stubs leave their type open)."""
+    return np.asarray(cast("object", line.get_xdata()), dtype = np.float64)  # pyright: ignore
+
+
+def font_path(properties: object) -> str:
+    """The file matplotlib would draw ``properties`` in."""
+    return str(font_manager.findfont(properties))  # pyright: ignore
 
 
 def scratch() -> Path:
@@ -124,7 +145,11 @@ def entry(node: object) -> dict[str, object]:
 
 def named(figure: Figure) -> list[str]:
     """Every text the record says the figure wrote by a mark: harmonics, the benchmark, lines."""
-    texts = [stem.get("label") for comb in entries(figure.marks.get("combs")) for stem in entries(comb.get("stems"))]
+    texts = [
+        stem.get("label")
+        for comb in entries(figure.marks.get("combs"))
+        for stem in entries(comb.get("stems"))
+    ]
     texts.append(entry(entry(figure.marks.get("reference")).get("uldm_benchmark")).get("label"))
     texts.extend(line.get("label") for line in entries(figure.marks.get("predicted_lines")))
     return sorted(text for text in texts if isinstance(text, str))
@@ -151,8 +176,13 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
             if isinstance(artist, Line2D):
                 colour = to_hex(artist.get_color())
             else:
-                colour = to_hex(tuple(np.asarray(getattr(artist, "get_edgecolor")(), dtype = np.float64)[0]))
-            wanted = figure.colours.spectrum if figure.what in ("periodogram", "cadence") else figure.series[n].colour
+                colour = to_hex(
+                    tuple(np.asarray(getattr(artist, "get_edgecolor")(), dtype = np.float64)[0])
+                )
+            wanted = (
+                figure.colours.spectrum if figure.what in ("periodogram", "cadence")
+                else figure.series[n].colour
+            )
             if colour != wanted:
                 found.append(f"series {n} is drawn in {colour}, the record's colour is {wanted}")
     multiple = WRITTEN_IN.get(str(figure.marks.get("vertical_axis_written_in")), 1.0)
@@ -160,21 +190,34 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
         ("x", axes.xaxis, figure.x, 1.0, axes.get_xlim(), axes.get_xscale(), axes.get_xlabel()),
     ]
     if figure.what != "flight":
-        rulers.append(("y", axes.yaxis, figure.y, multiple, axes.get_ylim(), axes.get_yscale(), axes.get_ylabel()))
+        rulers.append(
+            ("y", axes.yaxis, figure.y, multiple, axes.get_ylim(), axes.get_yscale(), axes.get_ylabel())
+        )
     for name, ruler, axis, scale, ends, kind, label in rulers:
-        if not np.allclose(np.asarray(ends) / scale, axis.range, rtol = 1e-12, atol = 0.0):
+        if not close(np.asarray(ends) / scale, axis.range, 1e-12, 0.0):
             found.append(f"{name}: limits {ends}, the record's are {axis.range}")
         if kind != ("log" if axis.log else "linear"):
             found.append(f"{name}: a {kind} scale")
         ticks = np.asarray(ruler.get_majorticklocs(), dtype = np.float64) / scale
-        if ticks.shape != (len(axis.ticks),) or not np.allclose(ticks, axis.ticks, rtol = 1e-12, atol = 1e-300):
+        if (
+            ticks.shape != (len(axis.ticks),)
+            or not close(ticks, axis.ticks, 1e-12, 1e-300)
+        ):
             found.append(f"{name}: major marks at {ticks.tolist()}, the record's are {list(axis.ticks)}")
-        written = [plain(text) for text in ruler.get_major_formatter().format_ticks(list(ruler.get_majorticklocs()))]
+        written = [
+            plain(text)
+            for text in ruler.get_major_formatter().format_ticks(list(ruler.get_majorticklocs()))
+        ]
         if written != [text.replace("−", "-") for text in axis.tick_labels]:
             found.append(f"{name}: marks written {written}, the record wrote {list(axis.tick_labels)}")
         minor = np.asarray(ruler.get_minorticklocs(), dtype = np.float64) / scale
-        if minor.shape != (len(axis.minor_ticks),) or not np.allclose(minor, axis.minor_ticks, rtol = 1e-12, atol = 1e-300):
-            found.append(f"{name}: minor marks at {minor.tolist()}, the record's are {list(axis.minor_ticks)}")
+        if (
+            minor.shape != (len(axis.minor_ticks),)
+            or not close(minor, axis.minor_ticks, 1e-12, 1e-300)
+        ):
+            found.append(
+                f"{name}: minor marks at {minor.tolist()}, the record's are {list(axis.minor_ticks)}"
+            )
         if label != (axis.label or ""):
             found.append(f"{name}: labelled {label!r}, the record's label is {axis.label!r}")
     title = canvas.get_suptitle()
@@ -186,7 +229,7 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
     return found
 
 
-# =========================================== RESULT ===========================================
+# ========================================= RESULT =========================================
 
 
 def test_result_has_rusts_methods() -> None:
@@ -230,7 +273,8 @@ def test_the_error_catalogue_is_whole() -> None:
     catalogue = error_catalog()
     assert sorted(catalogue) == [
         "figure.data_mismatch", "figure.missing", "figure.no_fonts", "figure.not_a_figure",
-        "figure.not_drawable", "figure.not_written", "figure.unknown_preset", "figure.unsupported_version",
+        "figure.not_drawable", "figure.not_written", "figure.unknown_preset",
+        "figure.unsupported_version",
     ]
     for code, variant in catalogue.items():
         assert variant.code == code and issubclass(variant, FigureError) and variant is not FigureError
@@ -245,7 +289,7 @@ def test_the_error_catalogue_is_whole() -> None:
         raise AssertionError("an error was changed in place")
 
 
-# =========================================== STYLE ===========================================
+# ========================================= STYLE ==========================================
 
 
 def test_the_style_sheets_load_and_are_the_house_style() -> None:
@@ -255,7 +299,9 @@ def test_the_style_sheets_load_and_are_the_house_style() -> None:
         with matplotlib.style.context([str(sheet) for sheet in found]):
             params = matplotlib.rcParams
             size   = [float(side) for side in params["figure.figsize"]]
-            assert abs(size[0] * 25.4 - width) < 0.01 and abs(size[1] * 25.4 - height) < 0.01, (preset, size)
+            assert (
+                abs(size[0] * 25.4 - width) < 0.01 and abs(size[1] * 25.4 - height) < 0.01
+            ), (preset, size)
             cycle  = list(params["axes.prop_cycle"])
             # The first eight series as Cavendish draws them: colour n mod 5, dash n mod 8.
             colours = tuple("#" + str(entry["color"]).lstrip("#") for entry in cycle)
@@ -273,17 +319,27 @@ def test_the_style_sheets_load_and_are_the_house_style() -> None:
 def test_the_palette_is_cavendishs() -> None:
     # The constants are a copy of `PAPER_SERIES` and `PAPER_DASHES` in crates/cav-plot/src/style.rs;
     # this holds the copy to the Rust (S2's review, finding 28: nothing held them together).
-    source  = (Path(__file__).resolve().parents[2] / "crates" / "cav-plot" / "src" / "style.rs").read_text(encoding = "utf-8")
+    source  = (
+        Path(__file__).resolve().parents[2] / "crates" / "cav-plot" / "src" / "style.rs"
+    ).read_text(encoding = "utf-8")
 
     def block(name: str) -> str:
         return source.split(f"pub const {name}")[1].split("= [", 1)[1].split("];")[0]
 
-    colours = tuple("#" + hexes.replace("_", "") for hexes in re.findall(r"Colour::hex\(0x([0-9a-f_]+)\)", block("PAPER_SERIES")))
-    dashes  = tuple(tuple(float(n) for n in re.findall(r"[0-9.]+", entry)) for entry in re.findall(r"&\[([^\]]*)\]", block("PAPER_DASHES")))
+    colours = tuple(
+        "#" + hexes.replace("_", "")
+        for hexes in re.findall(r"Colour::hex\(0x([0-9a-f_]+)\)", block("PAPER_SERIES"))
+    )
+    dashes  = tuple(
+        tuple(float(n) for n in re.findall(r"[0-9.]+", entry))
+        for entry in re.findall(r"&\[([^\]]*)\]", block("PAPER_DASHES"))
+    )
     assert colours == SERIES, colours
     assert dashes == DASHES, dashes
     # Control: the palette this replaced is not what the Rust holds.
-    assert colours != ("#900c60", "#2c84b2", "#846000", "#a878fc", "#3a469e", "#8200f2", "#ca4076", "#c08400")
+    assert colours != (
+        "#900c60", "#2c84b2", "#846000", "#a878fc", "#3a469e", "#8200f2", "#ca4076", "#c08400"
+    )
     # Control: a name that is no preset is refused with the nearest one that is.
     refused = sheets("paper-colum")
     assert isinstance(refused, Err) and isinstance(refused.error, UnknownPreset)
@@ -291,7 +347,7 @@ def test_the_palette_is_cavendishs() -> None:
     assert isinstance(sheets("screen"), Err), "the dark theme has no sheet"
 
 
-# ====================================== S2'S SECOND REVIEW ======================================
+# =================================== S2'S SECOND REVIEW ===================================
 
 
 def edited(directory: Path, what: str, change: Callable[[dict[str, object]], None]) -> Figure:
@@ -348,19 +404,25 @@ def test_dots_are_counted_over_the_span() -> None:
 
     def told(picture: dict[str, object]) -> None:
         marks = cast(dict[str, object], picture["marks"])
-        marks["towers"] = {"drawn_as": [{"envelope_stretch": None, "dots": False}, {"envelope_stretch": None, "dots": True}]}
+        marks["towers"] = {"drawn_as": [
+            {"envelope_stretch": None, "dots": False}, {"envelope_stretch": None, "dots": True},
+        ]}
 
     assert marked(edited(directory / "b", "signal", told)) == [False, True]
     # Over the span, not the file: 300 shots of which 100 are shown.
     many = 300
     span = np.arange(many, dtype = np.float64)
     figure = loaded(directory / "c", "signal")
-    wide   = replace(figure, series = tuple(replace(series, x = span, y = np.zeros(many), taken = np.ones(many, dtype = np.bool_))
-                                            for series in figure.series))
+    wide   = replace(figure, series = tuple(
+        replace(series, x = span, y = np.zeros(many), taken = np.ones(many, dtype = np.bool_))
+        for series in figure.series
+    ))
     narrow = replace(wide, x = replace(wide.x, range = (0.0, 99.0)))
     assert marked(narrow) == [True, True]
     # Control: the whole file in the span is more than 200 shots, and has no dots.
-    assert marked(replace(wide, x = replace(wide.x, range = (0.0, float(many)), ticks = (), tick_labels = ()))) == [False, False]
+    assert marked(
+        replace(wide, x = replace(wide.x, range = (0.0, float(many)), ticks = (), tick_labels = ()))
+    ) == [False, False]
 
 
 def test_a_dense_series_is_drawn_as_its_envelope() -> None:
@@ -373,7 +435,9 @@ def test_a_dense_series_is_drawn_as_its_envelope() -> None:
     y[8:12], taken[8:12] = -1e9, False
     runs = envelope(x, y, taken, 4)
     assert len(runs) == 2
-    assert all(float(np.max(np.abs(np.concatenate([most, least])))) <= 2.0 for _, most, least in runs)
+    assert all(
+        max(float(np.abs(most).max()), float(np.abs(least).max())) <= 2.0 for _, most, least in runs
+    )
     assert float(runs[0][0][1]) == (4.0 + 7.0) / 2.0
     # Control: every shot taken, the huge values are on it and the run is whole.
     whole = envelope(x, y, np.ones(16, dtype = np.bool_), 4)
@@ -383,12 +447,14 @@ def test_a_dense_series_is_drawn_as_its_envelope() -> None:
 
     def told(picture: dict[str, object]) -> None:
         marks = cast(dict[str, object], picture["marks"])
-        marks["towers"] = {"drawn_as": [{"envelope_stretch": 2, "dots": False}, {"envelope_stretch": None, "dots": True}]}
+        marks["towers"] = {"drawn_as": [
+            {"envelope_stretch": 2, "dots": False}, {"envelope_stretch": None, "dots": True},
+        ]}
 
     _, axes = draw(edited(directory, "signal", told)).unwrap()
     lines   = [line for line in axes.get_lines() if line.get_gid() == "series"]
     assert len(lines) == 2 and lines[0].get_marker() != "o"
-    upper = np.asarray(lines[0].get_ydata(), dtype = np.float64)
+    upper = ydata(lines[0])
     assert bool(np.isnan(upper).any()) and len(upper) == 2 * (3 + 1), upper
 
 
@@ -400,7 +466,12 @@ def test_every_preset_lays_out() -> None:
     for preset, (width, height) in PRESETS.items():
         for what in ("signal", "periodogram", "cadence"):
 
-            def sized(picture: dict[str, object], preset: str = preset, width: float = width, height: float = height) -> None:
+            def sized(
+                picture: dict[str, object],
+                preset:  str   = preset,
+                width:   float = width,
+                height:  float = height,
+            ) -> None:
                 picture["preset"], picture["size_mm"] = preset, [width, height]
                 names = [f"a tower with a long name, number {n}" for n in (1, 2)]
                 for entry, name in zip(cast(list[dict[str, object]], picture["series"]), names):
@@ -418,12 +489,19 @@ def test_every_preset_lays_out() -> None:
             title = cast(Text, getattr(canvas, "_suptitle"))
             for text in [*axes.texts, title]:
                 if text.get_text():
-                    assert not box.overlaps(text.get_window_extent(renderer)), (preset, what, text.get_text())
+                    assert not box.overlaps(text.get_window_extent(renderer)), (
+                        preset, what, text.get_text()
+                    )
     # Control: the key in as many columns as there are series, as it was drawn before, is wider
     # than a column of a paper with long names.
-    canvas, axes = draw(edited(directory / "control", "signal", lambda picture: cast(list[dict[str, object]], picture["series"])[0].update({"name": "x" * 90}))).unwrap()
+    canvas, axes = draw(edited(
+        directory / "control", "signal",
+        lambda picture: cast(list[dict[str, object]], picture["series"])[0].update({"name": "x" * 90}),
+    )).unwrap()
     renderer = FigureCanvasAgg(canvas).get_renderer()
-    before   = axes.legend(loc = "lower left", bbox_to_anchor = (0.0, 1.0), ncols = 2, fontsize = "small")  # pyright: ignore[reportUnknownMemberType]
+    before   = axes.legend(  # pyright: ignore[reportUnknownMemberType]
+        loc = "lower left", bbox_to_anchor = (0.0, 1.0), ncols = 2, fontsize = "small"
+    )
     assert before.get_window_extent(renderer).width > canvas.get_window_extent(renderer).width
 
 
@@ -443,7 +521,7 @@ def test_the_floors_are_named_as_the_figure_named_them() -> None:
     assert "the floors, as written" in [str(line.get_label()) for line in axes.get_lines()]
 
 
-# ============================================ LOAD ============================================
+# ========================================== LOAD ==========================================
 
 
 def test_load_reads_every_value_to_the_bit() -> None:
@@ -455,22 +533,36 @@ def test_load_reads_every_value_to_the_bit() -> None:
         for n, (name, _) in enumerate(columns):
             read = figure.columns[name]
             assert read.dtype == np.float64 and read.shape == (len(rows),)
-            assert [bits(float(value)) for value in read] == [bits(row[n]) for row in rows], (layout, name)
-        assert (figure.what, figure.preset, figure.size_mm) == ("periodogram", "paper-column", (85.0, 60.0))
-        assert (figure.x.unit, figure.y.unit, figure.y.log, figure.x.log) == ("Hz", "rad/√Hz", True, False)
+            assert (
+                [bits(float(value)) for value in read] == [bits(row[n]) for row in rows]
+            ), (layout, name)
+        assert (figure.what, figure.preset, figure.size_mm) == (
+            "periodogram", "paper-column", (85.0, 60.0)
+        )
+        assert (figure.x.unit, figure.y.unit, figure.y.log, figure.x.log) == (
+            "Hz", "rad/√Hz", True, False
+        )
         assert figure.y.range == (1e-9, 1.0)
         assert len(figure.series) == 1 and figure.series[0].y is figure.columns["√S"]
     # The awkward numbers are in there: a subnormal, the largest double, a sum that is not 0.3.
     values = loaded(directory / "again", "periodogram").columns["√S"]
-    assert float(values[1]) == 5e-324 and float(values[2]) == 1.7976931348623157e308 and float(values[0]) != 0.3
+    assert (
+        float(values[1]) == 5e-324
+        and float(values[2]) == 1.7976931348623157e308
+        and float(values[0]) != 0.3
+    )
     # Any file of the figure names it. A picture's name reads that picture's entry of the record;
     # the record's own name or the data's reads the first picture listed.
     by_picture = load(directory / "csv" / "periodogram.pdf").unwrap()
     assert by_picture.path == directory / "csv" / "periodogram.json"
-    assert (by_picture.file, by_picture.files) == ("periodogram.pdf", ("periodogram.pdf", "periodogram.svg"))
+    assert (by_picture.file, by_picture.files) == (
+        "periodogram.pdf", ("periodogram.pdf", "periodogram.svg")
+    )
     other = load(directory / "csv" / "periodogram.svg").unwrap()
     assert (other.file, other.preset, other.size_mm) == ("periodogram.svg", "slide", (254.0, 143.0))
-    assert other.columns["√S"].tolist() == by_picture.columns["√S"].tolist(), "one data file for both"
+    assert (
+        other.columns["√S"].tolist() == by_picture.columns["√S"].tolist()
+    ), "one data file for both"
     for name in ("periodogram.json", "periodogram.csv"):
         assert load(directory / "csv" / name).unwrap().file == "periodogram.pdf"
     # Control: a picture the record does not list is refused by name, not read as another.
@@ -504,18 +596,26 @@ def test_load_refuses_what_is_not_a_figure() -> None:
 
     assert isinstance(load(directory / "nothing.json").unwrap_err(), Missing)
     assert isinstance(refusal(lambda: source.write_text("not json", encoding = "utf-8")), NotAFigure)
-    assert isinstance(refusal(lambda: source.write_text("{\"what\": \"signal\"}", encoding = "utf-8")), NotAFigure)
-    later = refusal(lambda: source.write_text(original.replace('"cavendish_figure": 2', '"cavendish_figure": 3'),
-                                              encoding = "utf-8"))
+    assert isinstance(
+        refusal(lambda: source.write_text("{\"what\": \"signal\"}", encoding = "utf-8")), NotAFigure
+    )
+    later = refusal(lambda: source.write_text(
+        original.replace('"cavendish_figure": 2', '"cavendish_figure": 3'), encoding = "utf-8"
+    ))
     assert isinstance(later, UnsupportedVersion) and (later.found, later.supported) == (3, 2)
-    no_axis = refusal(lambda: source.write_text(original.replace('"scale": "log"', '"scale": "cubic"'),
-                                                encoding = "utf-8"))
+    no_axis = refusal(lambda: source.write_text(
+        original.replace('"scale": "log"', '"scale": "cubic"'), encoding = "utf-8"
+    ))
     assert isinstance(no_axis, NotAFigure) and "axes" in no_axis.why
     gone = refusal(data.unlink)
     assert isinstance(gone, Missing) and gone.path == data
-    other = refusal(lambda: data.write_text(table.replace("frequency [Hz]", "period [s]"), encoding = "utf-8"))
+    other = refusal(
+        lambda: data.write_text(table.replace("frequency [Hz]", "period [s]"), encoding = "utf-8")
+    )
     assert isinstance(other, DataMismatch) and "frequency" in other.expected and "period" in other.found
-    short = refusal(lambda: data.write_text("\n".join(table.splitlines()[:-1]) + "\n", encoding = "utf-8"))
+    short = refusal(
+        lambda: data.write_text("\n".join(table.splitlines()[:-1]) + "\n", encoding = "utf-8")
+    )
     assert isinstance(short, DataMismatch) and short.expected == "10 rows" and short.found == "9 rows"
     words = refusal(lambda: data.write_text(table.replace("0.025,", "soon,", 1), encoding = "utf-8"))
     assert isinstance(words, DataMismatch) and "soon" in words.found
@@ -528,7 +628,7 @@ def test_load_refuses_what_is_not_a_figure() -> None:
     assert load(source).is_ok()
 
 
-# =========================================== REDRAW ===========================================
+# ========================================= REDRAW =========================================
 
 
 def test_redraw_draws_the_house_style() -> None:
@@ -567,7 +667,8 @@ def test_redraw_draws_the_house_style() -> None:
     size = canvas.get_size_inches()
     assert abs(float(size[0]) * 25.4 - 85.0) < 0.01 and abs(float(size[1]) * 25.4 - 60.0) < 0.01
     out = redraw(figure, directory / "again.png").unwrap()
-    # (85 mm at 600 pixels per inch is 2007.9 pixels: matplotlib cuts it to 2007, Cavendish rounds to 2008.)
+    # (85 mm at 600 pixels per inch is 2007.9 pixels: matplotlib cuts it to 2007, Cavendish rounds to
+    # 2008.)
     assert png_size(out) in ((2007, 1417), (2008, 1417)), png_size(out)
     for extension, start in (("pdf", b"%PDF"), ("svg", b"<?xml")):
         assert redraw(figure, directory / f"again.{extension}").unwrap().read_bytes().startswith(start)
@@ -583,7 +684,9 @@ def test_redraw_draws_the_house_style() -> None:
     assert axes.get_ylabel() == "ΔΦ, mrad" and abs(ys(drawn[1])[0] - (-1.0)) < 1e-12
     # The other kinds draw too.
     for what in ("cadence", "flight"):
-        assert png_size(redraw(loaded(directory, what), directory / f"{what}.png").unwrap())[0] in (2007, 2008)
+        assert png_size(
+            redraw(loaded(directory, what), directory / f"{what}.png").unwrap()
+        )[0] in (2007, 2008)
 
 
 def test_a_shot_not_taken_is_not_plotted() -> None:
@@ -596,7 +699,7 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
     assert float(signal.series[1].y[2]) == 0.0 and bool(signal.series[0].taken.all())
     _, axes = draw(signal).unwrap()
     lines   = [line for line in axes.get_lines() if line.get_marker() != "s"]
-    second  = np.asarray(lines[1].get_ydata(), dtype = np.float64)
+    second  = ydata(lines[1])
     # The value is masked: matplotlib breaks the line there and draws no marker.
     assert [bool(np.isnan(value)) for value in second] == [False, False, True, False, False, False]
     kept = signal.series[1].y[signal.series[1].taken] * 1e3
@@ -605,8 +708,10 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
     hollow = [line for line in axes.get_lines() if line.get_marker() == "s"]
     assert len(hollow) == 1 and hollow[0].get_color() == synthetic.PALETTE[1]
     assert str(hollow[0].get_markerfacecolor()) == "none" and hollow[0].get_linestyle() == "None"
-    assert [float(value) for value in np.asarray(hollow[0].get_xdata(), dtype = np.float64)] == [5.75]
-    assert [float(value) for value in np.asarray(hollow[0].get_ydata(), dtype = np.float64)] == [signal.y.range[0] * 1e3]
+    assert [float(value) for value in xdata(hollow[0])] == [5.75]
+    assert [
+        float(value) for value in ydata(hollow[0])
+    ] == [signal.y.range[0] * 1e3]
     # A figure written before the series named the column is read by the column's own name.
     source   = synthetic.write(directory / "older", "signal")
     document = json.loads(source.read_text(encoding = "utf-8"))
@@ -614,9 +719,11 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
         for entry in picture["series"]:
             del entry["taken_column"]
     source.write_text(json.dumps(document, ensure_ascii = False), encoding = "utf-8")
-    assert [bool(flag) for flag in load(source).unwrap().series[1].taken] == [True, True, False, True, True, True]
+    assert [bool(flag) for flag in load(source).unwrap().series[1].taken] == [
+        True, True, False, True, True, True
+    ]
     # Control: tower 1 takes every shot: nothing of its line is masked, and it has no hollow marker.
-    first = np.asarray(lines[0].get_ydata(), dtype = np.float64)
+    first = ydata(lines[0])
     assert not np.isnan(first).any() and len(first) == 6
     # Control: drawn as it was before (every slot joined), the lost shot is a point at 0 rad.
     assert float((signal.series[1].y * 1e3)[2]) == 0.0 and not np.isnan(signal.series[1].y).any()
@@ -624,7 +731,9 @@ def test_a_shot_not_taken_is_not_plotted() -> None:
     flight  = loaded(directory, "flight")
     _, axes = draw(flight).unwrap()
     # (Each tower's filled bars are one collection; a collection with no face colour is outlines.)
-    bars    = [(len(group.get_paths()), len(np.asarray(group.get_facecolor()))) for group in axes.collections]
+    bars    = [
+        (len(group.get_paths()), len(np.asarray(group.get_facecolor()))) for group in axes.collections
+    ]
     assert sorted(bars) == [(1, 0), (3, 1), (4, 1), (4, 1)], bars
     # Control: a spectrum has no flags, and every value of it is a measurement.
     assert bool(loaded(directory, "periodogram").series[0].taken.all())
@@ -639,7 +748,9 @@ def test_the_redraw_is_the_same_figure() -> None:
         for picture in (f"{what}.pdf", f"{what}.svg"):
             figure       = load(source.with_name(picture)).unwrap()
             canvas, axes = draw(figure).unwrap()
-            assert disagreements(canvas, axes, figure) == [], (picture, disagreements(canvas, axes, figure))
+            assert disagreements(canvas, axes, figure) == [], (
+                picture, disagreements(canvas, axes, figure)
+            )
     # The untitled picture has no title, the titled one its own; a log axis is written in powers.
     titled   = load(directory / "periodogram.pdf").unwrap()
     untitled = load(directory / "periodogram.svg").unwrap()
@@ -658,14 +769,18 @@ def test_the_redraw_is_the_same_figure() -> None:
         edit(document["files"][0])
         other = scratch()
         shutil.copy(directory / "periodogram.csv", other / "periodogram.csv")
-        (other / "periodogram.json").write_text(json.dumps(document, ensure_ascii = False), encoding = "utf-8")
+        (other / "periodogram.json").write_text(
+            json.dumps(document, ensure_ascii = False), encoding = "utf-8"
+        )
         return disagreements(canvas, axes, load(other / "periodogram.pdf").unwrap())
 
     def tick(picture: dict[str, object]) -> None:
         entry(entry(picture["axes"])["y"])["ticks"] = [1e-8, 1e-5, 1e-4, 1e-2, 1.0]
 
     def written_as(picture: dict[str, object]) -> None:
-        entry(entry(picture["axes"])["x"])["tick_labels"] = ["0.00", "0.05", "0.10", "0.15", "0.20", "¼"]
+        entry(entry(picture["axes"])["x"])["tick_labels"] = [
+            "0.00", "0.05", "0.10", "0.15", "0.20", "¼"
+        ]
 
     def harmonic(picture: dict[str, object]) -> None:
         entries(entries(entry(picture["marks"])["combs"])[0]["stems"])[1]["label"] = "2f₀"
@@ -673,8 +788,10 @@ def test_the_redraw_is_the_same_figure() -> None:
     def untitle(picture: dict[str, object]) -> None:
         picture["title"] = None
 
-    for edit, says in ((tick, "y: major marks"), (written_as, "x: marks written"), (harmonic, "texts by the marks"),
-                       (untitle, "titled")):
+    for edit, says in (
+        (tick, "y: major marks"), (written_as, "x: marks written"), (harmonic, "texts by the marks"),
+        (untitle, "titled"),
+    ):
         found = changed(edit)
         assert len(found) == 1 and found[0].startswith(says), (edit.__name__, found)
 
@@ -685,7 +802,9 @@ def test_the_redraw_is_the_same_figure() -> None:
     assert len(changed(both)) == 2
     # A record that lacks the marks is not a figure this package can redraw as it was.
     del entry(entry(record["files"][0]["axes"])["y"])["ticks"]
-    (directory / "periodogram.json").write_text(json.dumps(record, ensure_ascii = False), encoding = "utf-8")
+    (directory / "periodogram.json").write_text(
+        json.dumps(record, ensure_ascii = False), encoding = "utf-8"
+    )
     bare = load(directory / "periodogram.pdf")
     assert isinstance(bare, Err) and isinstance(bare.error, NotAFigure) and "axes" in bare.error.why
 
@@ -696,29 +815,36 @@ def test_the_redraw_is_in_cavendishs_faces_when_given_them() -> None:
     # Without a folder of fonts the face is matplotlib's own, whatever the machine has.
     canvas, _ = draw(figure).unwrap()
     title     = canvas.get_suptitle()
-    assert title and "DejaVuSans" in font_manager.findfont(headline(canvas).get_fontproperties())
+    assert title and "DejaVuSans" in font_path(headline(canvas).get_fontproperties())
     # A folder as `cav fonts --out` writes it. The test has only the monospace face to hand (the
     # proportional one is egui's), so it stands in for both: what is tested is that the folder's
     # faces are registered and used, the text in one and the marks' numbers in the other.
     fonts = directory / "fonts"
     fonts.mkdir()
-    mono  = Path(__file__).resolve().parents[2] / "crates" / "cav-plot" / "assets" / "fonts" / "UbuntuMono-Regular.ttf"
+    mono  = (
+        Path(__file__).resolve().parents[2]
+        / "crates" / "cav-plot" / "assets" / "fonts" / "UbuntuMono-Regular.ttf"
+    )
     for name in ("Ubuntu-Light.ttf", "UbuntuMono-Regular.ttf"):
         shutil.copy(mono, fonts / name)
     canvas, axes = draw(figure, fonts = fonts).unwrap()
-    face         = Path(font_manager.findfont(headline(canvas).get_fontproperties()))
+    face         = Path(font_path(headline(canvas).get_fontproperties()))
     assert face.parent == fonts.resolve(), face
     label = axes.yaxis.get_major_ticks()[0].label1
-    assert Path(font_manager.findfont(label.get_fontproperties())).parent == fonts.resolve()
+    assert Path(font_path(label.get_fontproperties())).parent == fonts.resolve()
     assert disagreements(canvas, axes, figure) == [], "the faces change nothing else"
-    assert redraw(figure, directory / "faces.pdf", fonts = fonts).unwrap().read_bytes().startswith(b"%PDF")
+    assert redraw(
+        figure, directory / "faces.pdf", fonts = fonts
+    ).unwrap().read_bytes().startswith(b"%PDF")
     # Control: a folder that is not there, one with no fonts, and one without the text face are refused.
     empty = directory / "empty"
     empty.mkdir()
     only  = directory / "only mono"
     only.mkdir()
     shutil.copy(mono, only / "UbuntuMono-Regular.ttf")
-    for folder, says in ((directory / "nowhere", "not a folder"), (empty, "no .ttf"), (only, "Ubuntu-Light.ttf")):
+    for folder, says in (
+        (directory / "nowhere", "not a folder"), (empty, "no .ttf"), (only, "Ubuntu-Light.ttf"),
+    ):
         refused = draw(figure, fonts = folder)
         assert isinstance(refused, Err) and isinstance(refused.error, NoFonts), refused
         assert refused.error.code == "figure.no_fonts" and says in refused.error.why, refused.error
@@ -737,7 +863,10 @@ def test_redraw_refuses_what_it_cannot_do() -> None:
     # A kind this package does not draw.
     unknown = replace(figure, what = "hologram")
     refused = redraw(unknown, directory / "x.png")
-    assert isinstance(refused, Err) and isinstance(refused.error, NotDrawable) and refused.error.what == "hologram"
+    assert (
+        isinstance(refused, Err) and isinstance(refused.error, NotDrawable)
+        and refused.error.what == "hologram"
+    )
     # Control: the same figure, a good name, is written.
     assert redraw(figure, directory / "x.png").is_ok()
 
@@ -745,7 +874,10 @@ def test_redraw_refuses_what_it_cannot_do() -> None:
 def test_real_figures_are_read_and_redrawn() -> None:
     where = os.environ.get("CAVENDISH_FIGURES")
     if where is None:
-        print("    (CAVENDISH_FIGURES is not set: no figures written by cav to read; `cargo xtask oracle` sets it)")
+        print(
+            "    (CAVENDISH_FIGURES is not set: no figures written by cav to read; "
+            "`cargo xtask oracle` sets it)"
+        )
         return
     found = sorted(Path(where).glob("*.json"))
     assert len(found) >= 3, f"{where} holds {len(found)} figures: expected the ones xtask writes"
@@ -773,14 +905,19 @@ def test_real_figures_are_read_and_redrawn() -> None:
             found        = disagreements(canvas, axes, each)
             assert found == [], f"{picture}: {found}"
             if each.what == "periodogram":
-                assert any(line.get_marker() == "D" for line in axes.get_lines()), "no diamond at the benchmark"
+                assert any(
+                    line.get_marker() == "D" for line in axes.get_lines()
+                ), "no diamond at the benchmark"
     assert {"periodogram", "signal", "cadence"} <= kinds, kinds
 
 
-# =========================================== RUNNING ===========================================
+# ======================================== RUNNING =========================================
 
 if __name__ == "__main__":
-    tests = [(name, test) for name, test in sorted(globals().items()) if name.startswith("test_") and callable(test)]
+    tests = [
+        (name, test) for name, test in sorted(globals().items())
+        if name.startswith("test_") and callable(test)
+    ]
     for name, test in tests:
         test()
         print(f"ok  {name}")

@@ -1,0 +1,1 @@
+sweep cache vs plain descent: 0 differences in 4200000 values (7 tau x 3 leaf ratios x 200000 jittered shots)

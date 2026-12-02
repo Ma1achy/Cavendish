@@ -12,7 +12,8 @@ against it, and writes the fixture the quick tier checks the moments reads again
     python scripts/c3b_cells_at_40_digits.py cells.jsonl oracle/fixtures/c3b/far_cells.txt
 
 A fixture line: geometry, cell, then as hexadecimal f64 bits the launch height, the two arm
-rises, the piece's hash (FNV-1a over its centre, signs and vertices), and the 40-digit value as a double-double (hi, lo).
+rises, the piece's hash (FNV-1a over its centre, signs and vertices), and the 40-digit value as a
+double-double (hi, lo).
 """
 
 from __future__ import annotations
@@ -84,11 +85,15 @@ def difference(cell: Cell, point: Point) -> mp.mpf:
 
 def main() -> None:
     cells: list[Cell] = [
-        json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text(encoding = "utf-8").splitlines() if line
+        json.loads(line)
+        for line in pathlib.Path(sys.argv[1]).read_text(encoding = "utf-8").splitlines()
+        if line
     ]
     lines = [
-        "# C3b's far cells at 40 digits (docs/slices/S5.md 7.22, I2), by scripts/c3b_cells_at_40_digits.py:",
-        "# geometry cell height lower upper (f64 bits) shape (the piece's FNV-1a) reference_hi reference_lo, in hex.",
+        "# C3b's far cells at 40 digits (docs/slices/S5.md 7.22, I2), by "
+        "scripts/c3b_cells_at_40_digits.py:",
+        "# geometry cell height lower upper (f64 bits) shape (the piece's FNV-1a) reference_hi "
+        "reference_lo, in hex.",
     ]
     worst: dict[str, float] = {}
     for cell in cells:

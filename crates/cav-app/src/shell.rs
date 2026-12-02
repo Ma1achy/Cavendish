@@ -1948,7 +1948,7 @@ impl Shell {
     pub fn body_point(&self, pane: usize, n: usize, size: egui::Vec2) -> Option<egui::Pos2> {
         let spec = self.engine.spec();
         let body = spec.bodies.get(n)?;
-        let at = body.motion.position(self.engine.time(), spec.array.instrument.gravity);
+        let at = body.position(self.engine.time(), spec.array.instrument.gravity);
         self.point_on_screen(pane, at, size)
     }
 
@@ -1981,9 +1981,7 @@ impl Shell {
         let Some(body) = spec.bodies.get(n) else { return };
         let view = self.engine.view(pane);
         let camera = cav_render::Camera::new(view, f64::from(pane_size.x / pane_size.y));
-        let at = cav_core::Vec3::from_array(
-            body.motion.position(self.engine.time(), spec.array.instrument.gravity),
-        );
+        let at = cav_core::Vec3::from_array(body.position(self.engine.time(), spec.array.instrument.gravity));
         // Metres per point at the body's own depth: in perspective that grows with the distance
         // from the eye; in an orthographic view it is the same everywhere.
         let at_target = 2.0 * camera.half_height / f64::from(pane_size.y);

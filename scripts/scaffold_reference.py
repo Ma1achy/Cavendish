@@ -68,7 +68,13 @@ def tube(point: Array, centre: Array, mass: float, radius: float, length: float,
         return -G * density * rp / r
 
     bounds = [[-length / 2, length / 2], [0.0, radius], [0.0, 2 * np.pi]]
-    value: float = integrate.nquad(integrand, bounds, opts = {"limit": 200, "epsabs": 0.0, "epsrel": EPS_REL})[0]  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    value: float = (
+        integrate.nquad(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            integrand,
+            bounds,
+            opts = {"limit": 200, "epsabs": 0.0, "epsrel": EPS_REL},
+        )[0]
+    )
     return value
 
 
@@ -83,7 +89,10 @@ def main(arguments: list[str]) -> int:
         load      = lambda name: np.load(directory / f"{name}.npy").astype(np.float64)  # noqa: E731
         alphas, zs = load("alpha_grid"), load("z_grid")
         centres    = load("member_centre").reshape(-1, 3)
-        masses, radii, lengths, axes, amplitudes = (load(n) for n in ("member_mass", "member_radius", "member_length", "member_axis", "amplitudes"))
+        masses, radii, lengths, axes, amplitudes = (
+            load(n)
+            for n in ("member_mass", "member_radius", "member_length", "member_axis", "amplitudes")
+        )
         reference  = int(np.argmin(np.abs(alphas)))
         rows       = np.array([alphas[reference], alphas[0], alphas[3]])
         heights    = zs[::5]
@@ -93,7 +102,14 @@ def main(arguments: list[str]) -> int:
             for j, z in enumerate(heights):
                 point = np.array([0.0, 0.0, z])
                 table[i, j] = sum(
-                    tube(point, centres[m] + np.array([amplitudes[m] * alpha, 0.0, 0.0]), masses[m], radii[m], lengths[m], int(axes[m]))
+                    tube(
+                        point,
+                        centres[m] + np.array([amplitudes[m] * alpha, 0.0, 0.0]),
+                        masses[m],
+                        radii[m],
+                        lengths[m],
+                        int(axes[m]),
+                    )
                     for m in range(len(masses))
                 )
         np.save(directory / "tight_alpha.npy", rows)

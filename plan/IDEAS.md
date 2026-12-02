@@ -494,6 +494,57 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The linear kernel's far field past 20 sizes** (TASK-S6-07): its error grows as `ε(R/s)³`
   (`docs/slices/S6/TASK-S6-16.md` §4), and expanding the density about the body's centroid
   instead of `p` might take back the split's extra order for the potential. Unmeasured ([D] §1.2's last bullet).
+- **Compensated cross product for the rod and a sheet's edges** (TASK-S5-07): `(P−A) × û` by Dekker's
+  two-product (`+ − ×` only) would keep the oriented rod's digits to 1e-10 of its line (now `ε|r|/d`).
+- **A direction-aware hand-over** (TASK-S5-07): the arm difference's relative rounding is
+  `ε R/(G cos θ)` for a body at angle θ from the vertical, `ε R²/G²` level with the arms; `Faceted`'s
+  switch and the analytic bodies' could use `cos θ`, with S5's measured laws re-fitted.
+- **Partial revolve and extruded curves by 1-D integrals** (the note's §3.7), **a hollow `Shell` and
+  a body minus another as a difference of two analytic bodies**, **linear density in an ellipsoid**
+  (the homoeoid structure, Kellogg §VII.6) and **a rigorous per-panel bound for the revolve rule**
+  so the ledger can carry the quadrature's share.
+- **A dev scene of the analytic bodies beside their voxel versions** for the S29 demo
+  (`analytic.png`): the nine kinds of `cav-sim/tests/analytic_bodies.rs::kinds`.
+
+
+- **A million bodies (S7's `million-bodies` scene, moved out by `docs/slices/S7.md` §6).** Loose
+  particles, granular matter (MPM or cellular) or ballistic bodies, with no exact rest, on the
+  GPU, read through a population-style source with its own ledger. It needs its own research note
+  first ([`docs/research/rigid-bodies.md`](../docs/research/rigid-bodies.md) §5, §10) and a GPU
+  that is not correctness-only.
+- **Joints and ragdolls** (S7's "not in"): hinge, ball and fixed joints between rigid bodies, with
+  the exact island solve extended to them; S6's walkers stay kinematic until then.
+- **A grab tool** for live bodies: a spring from the picked body to the pointer ray (S29's spring
+  law with a moving anchor), after S22's tools.
+- **Rolling resistance and contact patches** for wheels, and continuous collision for thin fast
+  bodies beyond S7's time of impact and speculative contacts.
+- **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
+  not build.
+
+
+## From TASK-S6-09 (the pose)
+
+- **Normalise an axis on drag** in the panel (or edit it as two angles): today one component of an
+  orientation's axis cannot be changed alone, because the axis must be a unit vector (P9). The spec
+  keeps the rule, so the file never holds a vector that is not a direction.
+- **Turn the voxel view's overlays and sections with a turned body**: section planes, the tree and
+  level overlays and the Probe's click-to-leaf pick are in the world's axes today. A section of a
+  turned body wants the plane taken into the body's frame; the pick wants the ray taken in.
+- **The cost of a turned body**: measure ns per leaf of the `_along` kernels against the vertical
+  ones, and whether a turned body's far leaves should be read through turned moments (`Summary::turned`)
+  once per node rather than leaf by leaf.
+- **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
+  test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
+
+
+## From S29
+- **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
+  cube, cut cells) stay the platform's while `THROUGH_LIBM` shows them agreeing on the page's
+  scenes. If that check ever fails, they go the way of `cav_core::trig`: an exact reduction (the
+  exponent off for `ln`, octants and `y/x` with one division for `atan2`), a fixed polynomial with
+  `+ − ×` only, a 40-digit fixture. `trig` takes turns, not radians, for the same reason.
+- **Radians through `trig`** (TASK-S29-04): only if a caller cannot carry its phase in turns; it
+  would need Payne–Hanek or a three-part Cody–Waite reduction by `π/2`, which turns never do.
 
 ## From the S11 brief
 - **Learned heads beyond the first model** (`docs/slices/S11.md` §6): count and multi-body set prediction, the learned denoiser (with the injected-target check), the transient detector against the rolling σ, ULDM sensitivity, and learned fingerprinting. They are Gradar's, on S11's benchmark sets. After S12.
@@ -503,3 +554,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Template-bank metrics** for straight tracks (Owen's construction on φ(θ), `docs/research/gradar-inference.md` §10): the bank's size per family at a 0.97 match.
 - **Tower layout by experimental design**: maximise det F for the stairwell's populations (`gradar-inference.md` §10). For George, after S12.
 - **Datasets from the GPU read** (S23), with `verify`'s "within the ledger" verdict in place of bit for bit.
+
+## From S12's brief (2 Dec 2026)
+- **Body waves and local sources in the ground**: P and SV plane waves, and a pump or the lift's own vibration as a radiated field, which dominate near a source at depth (Beker et al., `docs/research/elastic-solids.md` §5.1). The Rayleigh-only ledger names the omission. S14 or later.
+- **Layered ground and topography** in the kinematic field (Hughes & Thorne's multilayer β′; `docs/research/elastic-solids.md` §10 Q9), and the stairwell's cavity beyond the (ka)² bound by the voxel sum in a cut-out shaft (`rayleigh_shaft_cavity`). When a site model exists.
+- **Machinery lines at 30–100 Hz aliased into 0–0.25 Hz**: the flight's sinc² suppresses them, and the factor is worth a number for the site. S12's record, or S15's systematics.
+- **A lift that ramps and goes down, a counterweight as the default, weekday and weekend rate profiles, a stairs-closed regime**: the site table's defaults, once George answers.
+- **A portable `exp`** for the ground's amplitudes, if the page's `THROUGH_LIBM` check names it (S12 §6).
+- **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
+- **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
