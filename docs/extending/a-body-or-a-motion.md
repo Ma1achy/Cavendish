@@ -7,6 +7,16 @@ A body is data (`BodySpec`: a label, a mass, a radius, a `Motion`, an optional `
 closed form in time: the forward model asks where the body is at any instant of a flight, so a
 motion must be a function of `t` alone, cheap, and smooth between the times it says it is not.
 
+## A path of several legs, today
+
+`Motion::Pass` is one straight leg. A walker, a lift that waits, or a car with a turn is a chain of
+bodies, one `Pass` a leg, each with `appears` at the leg's start and `vanishes` at its end (the
+first with no `appears` and the last with no `vanishes` for a mass that waits before and after).
+The forward model cuts its quadrature at every `appears` and `vanishes`, so the join is exact.
+`crates/cav-sim/tests/carlton.rs` (`walk`) builds the five trajectories of Carlton and McCabe's
+Fig. 3 this way, and checks them against Eq. 13 (`oracle/tests/carlton.rs`). Until S6's `Path`
+and `Walk` routes land, this is how a multi-leg path is made.
+
 ## A new kind of motion
 
 1. **The variant.** In `crates/cav-sim/src/motion.rs`, add a variant to `enum Motion` with its

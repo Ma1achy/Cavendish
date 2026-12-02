@@ -148,7 +148,8 @@
 # and its control of three planted faults); gpu 72 + 2 = 74.
 # Merged with main (TASK-S25-06/29): quick 962 + 2 = 964; gpu 74.
 # Merged with main (TASK-S25-16's 4 above): quick 964 + 4 = 968.
-quick 968
+# TASK-S12-07 (Carlton Eq. 13 and Fig. 3): 5 new quick tests (cav-sim: tests/carlton.rs); quick 968 + 5 = 973.
+quick 973
 # TASK-S25-30 (main's gpu tier red: the twelve fast flights over the terrain at a page's rate past
 # their 5-minute watchdog under load, G1 held): each of the four fast-flight tests split into its
 # circles and its dives, the same flights; gpu 74 + 4 = 78.
@@ -164,7 +165,9 @@ slow 75
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
 # within its ledger).
-oracle 70
+# TASK-S12-07: 2 new oracle tests (the cases oracle.carlton_eq13_far_field and
+# oracle.carlton_eq13_atoms_height); oracle 70 + 2 = 72.
+oracle 72
 # TASK-S6-16 (the linear-density polyhedron): 18 new quick tests (cav-core: polyhedral::linear), quick 825 -> 843 as measured.
 # TASK-S6-16 review: the_linear_kernel_s_far_slope (D9) runs now, its fit over 24 distances: quick 843 -> 844.
 # TASK-S29-04 (portable trig): 7 new quick tests (cav-core: trig, the case trig.sin_cos_turns among them), quick 859 -> 866 after the merge with TASK-S25-07's 3.
