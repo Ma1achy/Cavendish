@@ -719,3 +719,104 @@ fn rounding_classes_hold_their_laws() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+#[test]
+#[ignore = "a diagnostic: ns a point of each body's potential (run with --release; S29 §5)"]
+fn kernel_costs() {
+    use std::time::Instant;
+    let bodies: Vec<(&str, Box<dyn Analytic>)> = vec![
+        ("ellipsoid", Box::new(Ellipsoid { radii: [3.0, 2.0, 1.0] })),
+        ("ring", Box::new(Ring { radius: 1.0 })),
+        ("rod", Box::new(Rod { from: Vec3::new(0.0, 0.0, -0.5), to: Vec3::new(0.0, 0.0, 0.5) })),
+        (
+            "square sheet",
+            Box::new(
+                Sheet::new(&[
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                    Vec3::new(-1.0, 1.0, 0.0),
+                ])
+                .unwrap(),
+            ),
+        ),
+        ("disc", Box::new(Disc::new(0.0, 1.0))),
+        ("cylinder", Box::new(Revolved::cylinder(1.0, 1.0))),
+        ("cone", Box::new(Revolved::cone(1.0, 2.0))),
+        ("torus", Box::new(Revolved::torus(2.0, 0.8))),
+    ];
+    for (name, body) in &bodies {
+        for (label, r) in [("R=10", 10.0), ("0.1 m past the reach", body.reach() + 0.1)] {
+            // A point at distance `r` along (0.48, 0.6, 0.64).
+            let p = Vec3::new(0.48 * r, 0.6 * r, 0.64 * r);
+            let n = 2000;
+            let start = Instant::now();
+            let mut sum = 0.0;
+            for k in 0..n {
+                sum += body.potential(1.0, p + Vec3::new(1e-9 * f64::from(k), 0.0, 0.0));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / f64::from(n);
+            eprintln!("cost {name:12} {label:22} {ns:10.0} ns a point ({sum:e})");
+        }
+    }
+}
+
+/// The worst relative error of `U` over every fixture record within ten sizes of its body (the
+/// closed forms and the 1-D integrals at order 12), as the validation case reports it.
+fn worst_near_error() -> f64 {
+    let ell = Ellipsoid { radii: [3.0, 2.0, 1.0] };
+    let along_x = Rod { from: Vec3::new(-0.5, 0.0, 0.0), to: Vec3::new(0.5, 0.0, 0.0) };
+    let mut worst = 0.0_f64;
+    let mut note = |e: f64| worst = worst.max(e);
+    for r in records("ring") {
+        note(rel(ring_potential(r.scalar("a"), r.scalar("rho"), r.scalar("z")), r.outputs["U"]));
+    }
+    for r in records("ellipsoid") {
+        note(rel(-ell.potential(1.0, r.point()), r.outputs["U"]));
+    }
+    for r in records("rod_axis") {
+        note(rel(-along_x.potential(1.0, r.point()), r.outputs["U"]));
+    }
+    for r in records("sheet") {
+        if !(r.label.ends_with("r100") || r.label.ends_with("r1e3")) {
+            note(rel(rod::sheet_potential(&polygon_of(&r), r.point().to_array()), r.outputs["U"]));
+        }
+    }
+    for r in records("disc") {
+        let disc = Disc::new(r.scalar("inner"), r.scalar("outer"));
+        note(rel(-disc.potential(1.0, r.meridian()), r.outputs["U"]));
+    }
+    for kind in ["cylinder", "cone", "torus"] {
+        for r in records(kind) {
+            if !r.label.contains("far") {
+                note(rel(-revolved_of(&r).potential(1.0, r.meridian()), r.outputs["U"]));
+            }
+        }
+    }
+    worst
+}
+
+cav_validate::case! {
+    test: validation_analytic_bodies_are_their_closed_forms,
+    name: "analytic.bodies_are_their_50_digit_references",
+    subsystem: "voxel",
+    slice: "S5",
+    reference: ClosedForm,
+    against: "every analytic body (ellipsoid by Kellogg's integral in R_F, R_D; ring by the AGM; axis-aligned rod by R_C; square and pentagon sheets by Werner & Scheeres eq. 8; disc and annulus by rings; cylinder, cone and torus by the divergence theorem, order 12) against 50-digit references (quadrature, closed forms on the axis, ring area sums), 116 points within ten sizes of the body, near it to 1e-9 of its surface; the worst relative error of U",
+    unit: Relative,
+    tolerance: 1e-13,
+    measure: {
+        // Control: the same bodies at half the order (6) miss the bound.
+        let mut half = 0.0_f64;
+        for kind in ["cylinder", "cone", "torus"] {
+            for r in records(kind) {
+                if !r.label.contains("far") {
+                    let body = revolved_of(&r).with_quadrature(Quadrature::HALF_ORDER);
+                    half = half.max(rel(-body.potential(1.0, r.meridian()), r.outputs["U"]));
+                }
+            }
+        }
+        assert!(half > 1e-12, "order 6 passes: {half:e}");
+        cav_validate::Measured::Error(worst_near_error())
+    },
+}

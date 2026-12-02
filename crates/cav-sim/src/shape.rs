@@ -1163,6 +1163,16 @@ mod tests {
             ShapeKind::Cuboid { size: [0.4, 0.3, 0.2] },
             ShapeKind::Cylinder { radius: 0.2, length: 0.6, axis: Axis::Y },
             ShapeKind::Ellipsoid { radii: [0.3, 0.2, 0.1] },
+            ShapeKind::Cone { radius: 0.2, height: 0.5, axis: Axis::X },
+            ShapeKind::Torus { major: 0.3, minor: 0.1, axis: Axis::Z },
+            ShapeKind::Ring { radius: 0.3, axis: Axis::Y },
+            ShapeKind::Rod { from: Vertex([-0.3, 0.0, 0.1]), to: Vertex([0.3, 0.2, 0.0]) },
+            ShapeKind::Sheet {
+                corners: [[-0.3, -0.2, 0.0], [0.3, -0.2, 0.0], [0.3, 0.2, 0.0], [-0.3, 0.2, 0.0]]
+                    .map(Vertex)
+                    .to_vec(),
+            },
+            ShapeKind::Disc { outer: 0.3, inner: 0.1, axis: Axis::Z },
             ShapeKind::Platonic { solid: PlatonicSolid::Dodecahedron, edge: 0.2 },
             ShapeKind::Polyhedron {
                 vertices: [[0.0; 3], [0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.3]].map(Vertex).to_vec(),
@@ -1178,7 +1188,11 @@ mod tests {
         ];
         assert_eq!(kinds.len() + 1, ShapeKind::KINDS.len(), "every kind but the mesh, which needs a file");
         for kind in kinds {
-            let spec = ShapeSpec::new(kind, 0.05, 2);
+            let mut spec = ShapeSpec::new(kind, 0.05, 2);
+            // A thin body has no volume to voxelise: it is read Exact, and drawn as voxels.
+            if spec.kind.is_thin() {
+                spec.representation = Representation::Exact;
+            }
             assert_eq!(spec.validate("shape"), Ok(()));
             let tree = spec.tree(12.0, &[]).unwrap();
             assert!((tree.body().mass - 12.0).abs() < 1e-12, "{:?}", spec.kind);

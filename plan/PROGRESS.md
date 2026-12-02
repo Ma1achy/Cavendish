@@ -15,6 +15,34 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
+
+Results, measurements and the places it parts from the research note: `docs/slices/S29.md` §7
+(TASK-S5-07). In short: the ellipsoid, ring, rod, sheets, disc, annulus, cylinder, cone, torus and
+any revolved profile are read exactly by closed forms and graded Gauss integrals of Carlson's
+integrals (`+ − × ÷ √` only), `g` and `T` by jets; they are `ShapeKind`s (`Cone`, `Torus`, `Ring`,
+`Rod`, `Sheet`, `Disc`; `Sphere`, `Ellipsoid`, `Cylinder` now read `Exact` too), drawn by the
+existing voxel path, read far by their exact moments. 116 fixtures at 50 digits; every oracle has
+its control arm. Not run here: the GPU tier, the demo, `validate --report` (two new cases).
+
+**Questions for the owner (the criterion is not moved; carried on with the measured one):**
+- *B2's "the cylinder's thin-rod limit equal theirs within 1e-14" cannot hold* for a solid read by
+  its surface: the thin cylinder differs from the rod by `a²` (4e-8 at 1 mm) and its sum cancels to
+  `a²` with rounding `ε/a`, so the closest agreement is about 1e-10 near `a = 1e-5`. The test holds
+  the `a²` law instead (a halving of `a` quarters the difference). Say if a different criterion
+  was meant (e.g. against the rod's own `a²` correction).
+- *The hand-over's rounding law is blind to direction* (also for S5's `Faceted`): an arm level
+  with a body far away has `U(upper) ≈ U(lower)` to second order, so the difference's rounding is
+  `ε R²/G²`, 1e-9 of the difference for a sphere 3 km away level with the arms. The ledger bounds the
+  far read, not the near one's rounding. A direction-aware law would move S5's measured switch, so
+  it is not changed here.
+
+**Calls worth a second look:** a thin body is drawn one pitch thick (a non-convex sheet as its convex
+hull) and refuses a material and any representation but `Exact`; `Shell` is not read exactly;
+`Revolved`'s rounding law is held to power 1 (the note fits 0.7); the narrowest panel is `2⁻⁴⁰`
+of its piece (a point on a body's own surface is held to about 1e-11); the oriented rod loses
+`ε|r|/d` within 1e-7 of its line.
+
 ## S29's brief (1 Dec 2026) — written ahead, waiting for S6
 
 `docs/slices/S29.md` (TASK-S29-01), written while S6 waits on S25, so that S29's builder can start

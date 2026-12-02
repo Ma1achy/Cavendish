@@ -494,3 +494,15 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The linear kernel's far field past 20 sizes** (TASK-S6-07): its error grows as `ε(R/s)³`
   (`docs/slices/S6/TASK-S6-16.md` §4), and expanding the density about the body's centroid
   instead of `p` might take back the split's extra order for the potential. Unmeasured ([D] §1.2's last bullet).
+- **Compensated cross product for the rod and a sheet's edges** (TASK-S5-07): `(P−A) × û` by Dekker's
+  two-product (`+ − ×` only) would keep the oriented rod's digits to 1e-10 of its line (now `ε|r|/d`).
+- **A direction-aware hand-over** (TASK-S5-07): the arm difference's relative rounding is
+  `ε R/(G cos θ)` for a body at angle θ from the vertical, `ε R²/G²` level with the arms; `Faceted`'s
+  switch and the analytic bodies' could use `cos θ`, with S5's measured laws re-fitted.
+- **Partial revolve and extruded curves by 1-D integrals** (the note's §3.7), **a hollow `Shell` and
+  a body minus another as a difference of two analytic bodies**, **linear density in an ellipsoid**
+  (the homoeoid structure, Kellogg §VII.6) and **a rigorous per-panel bound for the revolve rule**
+  so the ledger can carry the quadrature's share.
+- **A dev scene of the analytic bodies beside their voxel versions** for the S29 demo
+  (`analytic.png`): the nine kinds of `cav-sim/tests/analytic_bodies.rs::kinds`.
+
