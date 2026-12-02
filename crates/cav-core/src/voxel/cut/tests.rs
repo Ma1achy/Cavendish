@@ -3,8 +3,8 @@
 
 use super::convex::box_raw;
 use super::*;
-use crate::time::Time;
 use crate::polyhedral::Faceted;
+use crate::time::Time;
 use crate::voxel::mesh::{Mesh, box_mesh, torus_mesh};
 use crate::voxel::shape::{Cuboid, Cylinder, Ellipsoid, Platonic, Polyhedron, Shell, Sphere};
 use crate::voxel::tree::Moments;
@@ -1209,7 +1209,8 @@ fn c3b_s_far_cells_written_for_the_40_digit_reference() {
                 .map(|p| {
                     let arm = |rise: f64| [-centre.x, -centre.y, p.height + rise - centre.z];
                     let (piece_lower, piece_upper) = (arm(p.lower), arm(p.upper));
-                    let (_, piece, _) = body.piece_terms(k, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
+                    let (_, piece, _) =
+                        body.piece_terms(k, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
                     format!(
                         "{{\"bits\": [{}, {}, {}], \"lower\": {piece_lower:?}, \"upper\": {piece_upper:?}, \
                          \"closed\": {}, \"shape\": {}}}",
@@ -1308,7 +1309,8 @@ fn far_cells_at_40_digits(octupole: bool) -> (f64, usize) {
         let body = TreeBody::with_pieces(&tree, solids.clone(), |_| Vec3::ZERO);
         let plain = TreeBody::with_pieces_within(&tree, solids.clone(), PIECE_WITHIN, false, |_| Vec3::ZERO);
         for p in fixture.iter().filter(|p| p.geometry == name) {
-            let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
+            let (by_moments, _, term) =
+                body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
             // The fixture is of these very pieces: a changed clipper is seen, not hidden.
             assert_eq!(piece_hash(&solids[p.cell]), p.shape, "{name} cell {}: the fixture is stale", p.cell);
             let term = term.expect("a far cell");
@@ -1370,7 +1372,8 @@ fn c3b_ledger_over_cell_errors(scale: f64) -> Vec<(&'static str, [f64; 2], [usiz
                     5.0 => 1,
                     h => panic!("{name} cell {}: a height {h} that is neither interferometer's", p.cell),
                 };
-                let (by_moments, _, term) = body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
+                let (by_moments, _, term) =
+                    body.piece_terms(p.cell, tower, p.height, p.lower, p.upper, Time::from_seconds(10.0));
                 let term = term.expect("a far cell");
                 terms[i] += if term == 0.0 { 0.0 } else { scale * term };
                 errors[i] += ((by_moments - p.reference.0) - p.reference.1).abs();

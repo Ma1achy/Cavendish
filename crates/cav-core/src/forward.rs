@@ -1189,7 +1189,16 @@ mod tests {
         let always = reader.read(ORIGIN, &fixed(20.0, at), 3.0).lower;
         // Present for the whole flight, the first half, the second half.
         let window = |from: f64, until: f64| {
-            reader.read(ORIGIN, &Mass { exists: (Time::from_seconds(from), Time::from_seconds(until)), ..fixed(20.0, at) }, 3.0).lower
+            reader
+                .read(
+                    ORIGIN,
+                    &Mass {
+                        exists: (Time::from_seconds(from), Time::from_seconds(until)),
+                        ..fixed(20.0, at)
+                    },
+                    3.0,
+                )
+                .lower
         };
         let (first, second) = (window(0.0, 2.0), window(2.0, 10.0));
         assert_eq!(window(0.0, 10.0), always);
@@ -1244,7 +1253,8 @@ mod tests {
                 // On the axis a ring is one point at its radius.
                 let mass = 1000.0 * TAU * rho * (3.0 / f64::from(rings)) * (0.5 / f64::from(layers))
                     / f64::from(spokes);
-                let d = fixed(mass, Vec3::new(rho, 0.0, z)).difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, Time::ZERO);
+                let d =
+                    fixed(mass, Vec3::new(rho, 0.0, z)).difference(ORIGIN, [0.0, 5.0], 0.5, 2.5, Time::ZERO);
                 summed[0] += d[0];
                 summed[1] += d[1];
             }

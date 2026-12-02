@@ -33,6 +33,7 @@
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres, kilograms, kg/m³, radians.
 
+use cav_core::time::Time;
 use std::borrow::Borrow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -662,7 +663,7 @@ fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64
 }
 
 impl Source for WorldSource {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let leaves = if self.cubes.len() <= LEAF_BLOCK {
                 leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
@@ -694,7 +695,7 @@ impl Source for WorldSource {
 struct Unit;
 
 impl Source for Unit {
-    fn difference(&self, _: Vec3, _: [f64; 2], _: f64, _: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, _: Vec3, _: [f64; 2], _: f64, _: f64, _: Time) -> [f64; 2] {
         [1.0; 2]
     }
 }

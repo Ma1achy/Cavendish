@@ -249,7 +249,10 @@ impl Time {
     /// For a `period` over 2⁹⁰ s (3.9e19 years) the result is `self` itself, or `period + self` if
     /// that is negative. Not a number for a period that is not positive and finite.
     #[must_use]
-    #[allow(clippy::should_implement_trait, reason = "the S29 brief's name; the result is seconds, not a Time")]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "the S29 brief's name; the result is seconds, not a Time"
+    )]
     pub fn rem(self, period: f64) -> f64 {
         if !(period > 0.0 && period.is_finite() && self.is_finite()) {
             return f64::NAN;
@@ -385,6 +388,20 @@ impl PartialOrd for Time {
         let (s, e) = two_sum(self.offset, -other.offset);
         let (hi, err) = two_sum(d as f64 * SPAN, s);
         sign_of(hi, err + e)
+    }
+}
+
+impl PartialEq<f64> for Time {
+    /// Whether this is exactly `seconds` (a time under a span, or exactly that many seconds).
+    fn eq(&self, seconds: &f64) -> bool {
+        *self == Self::from_seconds(*seconds)
+    }
+}
+
+impl PartialOrd<f64> for Time {
+    /// By the exact value, as against a time of `seconds`.
+    fn partial_cmp(&self, seconds: &f64) -> Option<Ordering> {
+        self.partial_cmp(&Self::from_seconds(*seconds))
     }
 }
 
