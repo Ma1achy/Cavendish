@@ -510,6 +510,15 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
 
 
+## From S29
+- **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
+  cube, cut cells) stay the platform's while `THROUGH_LIBM` shows them agreeing on the page's
+  scenes. If that check ever fails, they go the way of `cav_core::trig`: an exact reduction (the
+  exponent off for `ln`, octants and `y/x` with one division for `atan2`), a fixed polynomial with
+  `+ − ×` only, a 40-digit fixture. `trig` takes turns, not radians, for the same reason.
+- **Radians through `trig`** (TASK-S29-04): only if a caller cannot carry its phase in turns; it
+  would need Payne–Hanek or a three-part Cody–Waite reduction by `π/2`, which turns never do.
+
 ## From the S11 brief
 - **Learned heads beyond the first model** (`docs/slices/S11.md` §6): count and multi-body set prediction, the learned denoiser (with the injected-target check), the transient detector against the rolling σ, ULDM sensitivity, and learned fingerprinting. They are Gradar's, on S11's benchmark sets. After S12.
 - **A JAX iterator** beside the torch adapter ([ML] §3). When someone asks for it.
