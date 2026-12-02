@@ -783,8 +783,10 @@ mod tests {
         refuse(&good, &grid, ChunkKey::new(key.x + 1, key.y, key.z), "the record is of chunk");
         refuse(&good, &WorldGrid { supersample: 2, ..grid }, *key, "sampled");
         let mut v = good.clone();
-        v[0] = 2;
+        v[0] = 3;
         refuse(&v, &grid, *key, "packed version");
+        v[0] = SEALED_VERSION;
+        refuse(&v, &grid, *key, "unseal it first");
         // Every prefix is a cut-short record; one more byte is a record with bytes left over.
         for cut in 0..good.len() {
             assert!(decode_chunk(&good[..cut], &grid, *key).is_err(), "cut at {cut}");
