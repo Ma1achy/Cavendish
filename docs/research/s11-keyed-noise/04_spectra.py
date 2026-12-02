@@ -56,9 +56,23 @@ def c6() -> None:
     # normalisation: the sampled closed form integrates to the sum of variances
     terms = design(1.0, 1e-4, 0.4, 2, 1.0)
     T = 1.0
-    n = 20000
-    integ = sum(psd_sampled(terms, 0.5 / T * (k + 0.5) / n, T) for k in range(n)) * 0.5 / T / n
-    print(f"   sampled PSD integrates to {integ:.6f} vs sum of variances {sum(s for _, s in terms):.6f}")
+    # log-spaced trapezoid (a midpoint rule on a linear grid misses the narrow low-frequency Lorentzians)
+    n = 40000
+    f0, f1 = 1e-9, 0.5 / T
+    grid = [f0 * (f1 / f0) ** (i / n) for i in range(n + 1)]
+    vals = [psd_sampled(terms, f, T) for f in grid]
+    integ = sum(0.5 * (vals[i] + vals[i + 1]) * (grid[i + 1] - grid[i]) for i in range(n))
+    print(f"   sampled PSD integrates (log trapezoid, 1e-9 Hz to Nyquist) to {integ:.6f} vs sum of variances {sum(s for _, s in terms):.6f}")
+    print()
+    print("C6 supplement (added after the first table; not pre-registered): interior ripple vs edge error, 4 terms/decade, band [1e-6, 0.2] Hz")
+    print("   alpha  margin   interior max |dB| (one decade in from each edge)   edge max |dB|   terms")
+    fs_in = [1e-5 * (0.02 / 1e-5) ** (i / 1999) for i in range(2000)]
+    for alpha in (0.5, 1.0, 1.5):
+        for margin in (1.0, 1.5, 2.0, 2.5, 3.0, 4.0):
+            terms = design(alpha, 1e-6, 0.2, 4, margin)
+            inner = max(abs(10 * math.log10(psd_cont(terms, f) / (f ** -alpha))) for f in fs_in)
+            edge = max(abs(10 * math.log10(psd_cont(terms, f) / (f ** -alpha))) for f in (1e-6, 0.2))
+            print(f"   {alpha:4.1f}   {margin:5.1f}      {inner:8.4f}                                       {edge:8.4f}      {len(terms)}")
 
 
 # ------------------------------------------------------------ one realisation per kind

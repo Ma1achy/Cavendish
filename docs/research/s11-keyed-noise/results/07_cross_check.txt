@@ -1,0 +1,9 @@
+  keyed   :  2000 values, 0 differ
+  gauss   :  2000 values, 0 differ
+  ln      :  2000 values, 0 differ
+  exp     :  2000 values, 0 differ
+  ou3     :   300 values, 0 differ
+  ou1e5   :   300 values, 0 differ
+  ou times: 0 differ from Python's 12 + 1.46 k + jitter
+  Rust: ['sweep_equals_alone true']
+VERDICT: bit-identical
