@@ -614,7 +614,7 @@ fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
     Mass {
         mass: body.mass,
         radius: body.radius,
-        position: move |t| Vec3::from_array(body.motion.position(t, gravity)),
+        position: move |t| body.pose(t, gravity).position,
         exists: body.exists(),
         breaks: body.motion.breaks(),
     }
@@ -1225,7 +1225,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
     let gravity = spec.array.instrument.gravity;
-    let position: Place<'a> = Box::new(move |t| Vec3::from_array(body.motion.position(t, gravity)));
+    let position: Place<'a> = Box::new(move |t| body.pose(t, gravity).position);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1241,6 +1241,9 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
             })
             .fold(f64::INFINITY, f64::min);
         let mut source = ExactBody::analytic(solid, density, separation, position);
+        if let Some(orientation) = body.orientation.clone() {
+            source = source.turned(move |t| orientation.rotation(t));
+        }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let faces = source.faces();
@@ -1259,6 +1262,9 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         } else {
             TreeBody::read_as(&tree, shape.representation.core(), position)
         };
+        if let Some(orientation) = body.orientation.clone() {
+            source = source.turned(move |t| orientation.rotation(t));
+        }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let cubes = source.cubes();
@@ -1274,6 +1280,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         ));
     }
     let still = (matches!(body.motion, crate::Motion::Static { .. })
+        && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant)
         && body.appears.is_none()
         && body.vanishes.is_none())
     .then(|| std::sync::Mutex::new(Vec::new()));

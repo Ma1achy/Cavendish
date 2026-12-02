@@ -38,11 +38,14 @@ pub mod revolved;
 pub mod shape;
 pub mod summary;
 pub mod tree;
+pub mod turn;
 mod voxeliser;
 pub mod world;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;
 
 use crate::Vec3;
 

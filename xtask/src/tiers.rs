@@ -53,6 +53,10 @@ pub fn quick(root: &Path, enforce_budget: bool) -> Result<(), String> {
             cargo(root, &["clippy", "--workspace", "--all-targets", "--quiet", "--", "-D", "warnings"]),
         ),
     ];
+    // The Python's style and types run beside them (a few seconds, mostly pyright): the owner's
+    // style is kept by a checker, not by a reviewer's eye (TASK-PY-STYLE).
+    let mut steps = steps;
+    steps.extend(crate::python::quick_steps(root)?);
     together(steps)?;
     // The oracle crate's lints, when this branch touches it (S3's review: a clippy fault in
     // `george.rs` reached main because only `cargo xtask oracle` linted it). Its own target

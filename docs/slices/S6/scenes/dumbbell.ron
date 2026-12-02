@@ -1,0 +1,30 @@
+(
+    version: 1,
+    name: "dumbbell",
+    description: "TASK-S6-09: a spinning dumbbell (0.05 Hz), an offset rotor (0.05 Hz) and a voxel cylinder (0.025 Hz), each 2 m or less from its own tower, the towers 100 m apart.",
+    duration: 210.0,
+    array: (
+        instrument: (
+            tower_height: 10.1,
+            ifo_separation: 5.0,
+            half_sequence: 0.73,
+            launch_velocity: 3.86,
+            cycle: 2.0,
+            atom_mass: 1.4431558652473234e-25,
+            gravity: 9.81,
+            kicks: 1000,
+            launch_floor: true,
+            sign: LowerMinusUpper,
+        ),
+        towers: [
+            (label: "tower 1", position: (0.0, 0.0, 0.0), timing: (offset: 0.0), instrument: None),
+        ],
+        schedule: (jitter: None, alternate: None, gaps: None, window: None, loss: 0.0, seed: 0),
+    ),
+    room: None,
+    floor: None,
+    bodies: [
+        (label: "dumbbell", mass: 1.0, radius: 0.0, shape: Some((kind: Cuboid(size: (1.0, 0.1, 0.1)), pitch: 0.05, supersample: 2, material: Some("steel"), parts: [], representation: Sampled)),
+         motion: Static(position: (2.0, 0.0, 2.5)), orientation: Some(Spin(axis: (0.0, 0.0, 1.0), frequency: 0.05, phase: 0.0, pivot: (0.0, 0.0, 0.0))), appears: None, vanishes: None),
+    ],
+)

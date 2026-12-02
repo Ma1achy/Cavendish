@@ -134,6 +134,19 @@ pub trait Analytic: Sync + Send {
         let lower = self.potential(density, Vec3::new(across[0], across[1], below));
         upper - lower
     }
+
+    /// `(V(upper) − V(lower))/G`, kg/m, for the upper arm point `upper` (metres, the body's own
+    /// frame) and the lower at `upper + gap · direction`, `direction` a unit vector in the same
+    /// frame and `gap` as the caller knows it exactly (zero gives exactly zero). A turned body is
+    /// read so (TASK-S6-09): the arm line taken into its frame is no longer vertical. The two
+    /// potentials are formed and subtracted as [`Analytic::difference`] does, so its rounding is
+    /// the same law ([`Analytic::rounding`]).
+    fn difference_along(&self, density: f64, upper: Vec3, direction: Vec3, gap: f64) -> f64 {
+        if gap == 0.0 {
+            return 0.0;
+        }
+        self.potential(density, upper) - self.potential(density, upper + direction * gap)
+    }
 }
 
 impl Analytic for Faceted {
@@ -171,6 +184,10 @@ impl Analytic for Faceted {
 
     fn difference(&self, density: f64, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
         Self::difference(self, density, across, below, above, gap)
+    }
+
+    fn difference_along(&self, density: f64, upper: Vec3, direction: Vec3, gap: f64) -> f64 {
+        Self::difference_along(self, density, upper, direction, gap)
     }
 }
 

@@ -507,6 +507,45 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   (`analytic.png`): the nine kinds of `cav-sim/tests/analytic_bodies.rs::kinds`.
 
 
+- **A million bodies (S7's `million-bodies` scene, moved out by `docs/slices/S7.md` §6).** Loose
+  particles, granular matter (MPM or cellular) or ballistic bodies, with no exact rest, on the
+  GPU, read through a population-style source with its own ledger. It needs its own research note
+  first ([`docs/research/rigid-bodies.md`](../docs/research/rigid-bodies.md) §5, §10) and a GPU
+  that is not correctness-only.
+- **Joints and ragdolls** (S7's "not in"): hinge, ball and fixed joints between rigid bodies, with
+  the exact island solve extended to them; S6's walkers stay kinematic until then.
+- **A grab tool** for live bodies: a spring from the picked body to the pointer ray (S29's spring
+  law with a moving anchor), after S22's tools.
+- **Rolling resistance and contact patches** for wheels, and continuous collision for thin fast
+  bodies beyond S7's time of impact and speculative contacts.
+- **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
+  not build.
+
+
+## From TASK-S6-09 (the pose)
+
+- **Normalise an axis on drag** in the panel (or edit it as two angles): today one component of an
+  orientation's axis cannot be changed alone, because the axis must be a unit vector (P9). The spec
+  keeps the rule, so the file never holds a vector that is not a direction.
+- **Turn the voxel view's overlays and sections with a turned body**: section planes, the tree and
+  level overlays and the Probe's click-to-leaf pick are in the world's axes today. A section of a
+  turned body wants the plane taken into the body's frame; the pick wants the ray taken in.
+- **The cost of a turned body**: measure ns per leaf of the `_along` kernels against the vertical
+  ones, and whether a turned body's far leaves should be read through turned moments (`Summary::turned`)
+  once per node rather than leaf by leaf.
+- **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
+  test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
+
+
+## From S29
+- **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
+  cube, cut cells) stay the platform's while `THROUGH_LIBM` shows them agreeing on the page's
+  scenes. If that check ever fails, they go the way of `cav_core::trig`: an exact reduction (the
+  exponent off for `ln`, octants and `y/x` with one division for `atan2`), a fixed polynomial with
+  `+ − ×` only, a 40-digit fixture. `trig` takes turns, not radians, for the same reason.
+- **Radians through `trig`** (TASK-S29-04): only if a caller cannot carry its phase in turns; it
+  would need Payne–Hanek or a three-part Cody–Waite reduction by `π/2`, which turns never do.
+
 ## From the S11 brief
 - **Learned heads beyond the first model** (`docs/slices/S11.md` §6): count and multi-body set prediction, the learned denoiser (with the injected-target check), the transient detector against the rolling σ, ULDM sensitivity, and learned fingerprinting. They are Gradar's, on S11's benchmark sets. After S12.
 - **A JAX iterator** beside the torch adapter ([ML] §3). When someone asks for it.
