@@ -439,3 +439,21 @@ fn the_bound_is_infinite_within_the_reach() {
     assert!(summary.bound(2.0 * summary.reach, 1.0).is_finite());
     assert_eq!(Summary::empty(Vec3::ZERO).bound(1.0, 1.0), 0.0);
 }
+
+#[test]
+#[ignore = "a measurement: run in release"]
+fn add_cube_measured() {
+    let some = cubes(1000, Vec3::ZERO, 2.0, 5);
+    let start = std::time::Instant::now();
+    let mut total = 0.0;
+    for _ in 0..1000 {
+        let s = Summary::of_cubes(Vec3::new(0.1, 0.0, 0.0), some.iter().copied());
+        total += s.absolute[6];
+    }
+    println!("add_cube {:.1} ns ({total:e})", start.elapsed().as_secs_f64() * 1e9 / 1e6);
+    let start = std::time::Instant::now();
+    for &(at, _, side) in some.iter().cycle().take(1_000_000) {
+        total += cube_even_powers(at, side)[3];
+    }
+    println!("cube_even_powers {:.1} ns ({total:e})", start.elapsed().as_secs_f64() * 1e9 / 1e6);
+}

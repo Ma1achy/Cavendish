@@ -565,7 +565,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
 - **The seams' band pass cheaper (TASK-S25-29)**: decide before marching, from the ray's segment in the brick (its distances across from the camera at both ends, less a margin for a hit followed back from a buried face), whether any sample can be in the band (the ready pass) or outside it (the band's pass), and skip the march when not; or hand the band's pass the ready pass's hit (its entry and cell, in a small per-sample buffer) instead of marching again; or mark the band's bricks' in-band pixels in the ready pass and march the second time only there.
 
-- **The rings' radii for the hexadecapole** (TASK-S25-16, `docs/slices/S25.md` §7.25): the rings tier
+- **The rings' radii for the fifth order** (TASK-S25-16, `docs/slices/S25.md` §7.25): the rings tier
   still reads S5's octupole, because its `RINGS` radii were measured with it. Re-measured with the
-  summaries' hexadecapole, the radii would shrink. The control at half the radii then needs its
+  summaries' fourth and fifth orders and exact even absolute moments, the radii would shrink. The control at half the radii then needs its
   second arm checked again.

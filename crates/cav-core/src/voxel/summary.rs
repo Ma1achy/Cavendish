@@ -131,7 +131,8 @@ impl Summary {
 
     /// Adds a uniform cube of `mass` kg (signed) and side `side` m centred at `at`: its raw
     /// moments exactly (`S_ab = m(u_a u_b + δ_ab h²/12)`, `T_abc = m u_a u_b u_c + m h²/12 (δ_ab
-    /// u_c + δ_ac u_b + δ_bc u_a)`), `A_2 = |m|(d² + h²/4)` and `A_4 = |m|(d⁴ + 5d²h²/6 +
+    /// u_c + δ_ac u_b + δ_bc u_a)`; the fourth and fifth as `m Π_a E(u_a + v_a)^{n_a}` over the
+    /// cube's own offset `v`, its axes being independent), `A_2 = |m|(d² + h²/4)` and `A_4 = |m|(d⁴ + 5d²h²/6 +
     /// 19h⁴/240)` exactly, the other even `A_k` exactly ([`cube_even_powers`]) and each odd one
     /// the smaller of all its mass at its far corner, `d + h√3/2`, and `√(A_{k−1} A_{k+1})`.
     /// Nothing is added for a mass of 0.
@@ -155,47 +156,16 @@ impl Summary {
             self.third[third_index(a, b, c)] +=
                 mass * u[a] * u[b] * u[c] + spread(a, b, c) + spread(a, c, b) + spread(b, c, a);
         }
-        // The cube's own fourth moments about its centre: `h⁴/80` on one axis, `h⁴/144` on two.
-        let h4 = side * side * side * side;
-        for (slot, &(a, b, c, d)) in FOURTH.iter().enumerate() {
-            let pair = |p: usize, q: usize, r: usize, t: usize| if p == q { own * u[r] * u[t] } else { 0.0 };
-            let spread = pair(a, b, c, d)
-                + pair(a, c, b, d)
-                + pair(a, d, b, c)
-                + pair(b, c, a, d)
-                + pair(b, d, a, c)
-                + pair(c, d, a, b);
-            let itself = if a == d {
-                mass * h4 / 80.0
-            } else if a == b && c == d {
-                mass * h4 / 144.0
-            } else {
-                0.0
-            };
-            self.fourth[slot] += mass * u[a] * u[b] * u[c] * u[d] + spread + itself;
+        // The fourth and fifth, and the even absolute moments below, from each axis's means `E(u_a + v_a)^n`
+        // over the cube (`v` the offset within it): its three axes are independent, so a moment
+        // with `n_a` places on axis `a` is `m Π_a E(u_a + v_a)^{n_a}` (TASK-S25-16: one product
+        // a slot, as this is made for every leaf).
+        let means = axis_means(u, side);
+        for (o, n) in self.fourth.iter_mut().zip(FOURTH_COUNTS) {
+            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
         }
-        // The fifth: Π(u_i + v_i) averaged over the cube (`v` the offset within it): odd powers
-        // of `v` average to 0, so the terms are those with no `v`, with a pair of places (`own`)
-        // and with four places (the cube's own fourth moments, as above) times the `u` left.
-        for (slot, x) in FIFTH.iter().enumerate() {
-            let mut v = mass * u[x[0]] * u[x[1]] * u[x[2]] * u[x[3]] * u[x[4]];
-            for i in 0..5 {
-                for j in i + 1..5 {
-                    if x[i] == x[j] {
-                        let mut rest = own;
-                        for (k, &axis) in x.iter().enumerate() {
-                            if k != i && k != j {
-                                rest *= u[axis];
-                            }
-                        }
-                        v += rest;
-                    }
-                }
-            }
-            for (k, &axis) in x.iter().enumerate() {
-                v += mass * h4 * cube_fourth(others4(*x, k)) * u[axis];
-            }
-            self.fifth[slot] += v;
+        for (o, n) in self.fifth.iter_mut().zip(FIFTH_COUNTS) {
+            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
         }
         let weight = mass.abs();
         let d2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
@@ -205,7 +175,7 @@ impl Summary {
         // the smaller of the far corner's and Cauchy–Schwarz's `√(A_{k−1} A_{k+1})` of the exact
         // even ones: both hold for the cube alone, so their sum over cubes holds (TASK-S25-16: the
         // far corner's `A_6` of a cell in a block of two cells a side is about 15 times the truth).
-        let even = if side > 0.0 { cube_even_powers(at - self.centre, side) } else { [0.0; EVEN_POWERS] };
+        let even = if side > 0.0 { even_powers(&means) } else { [0.0; EVEN_POWERS] };
         let mut power = weight;
         for (k, a) in self.absolute.iter_mut().enumerate() {
             *a += match k {
@@ -631,6 +601,29 @@ const FIFTH_TIMES: [f64; 21] = {
     out
 };
 
+/// How many places each axis holds in each of [`FOURTH`]'s sets.
+const FOURTH_COUNTS: [[usize; 3]; 15] = {
+    let mut out = [[0; 3]; 15];
+    let mut slot = 0;
+    while slot < 15 {
+        let (a, b, c, d) = FOURTH[slot];
+        out[slot] = axis_counts(&[a, b, c, d]);
+        slot += 1;
+    }
+    out
+};
+
+/// How many places each axis holds in each of [`FIFTH`]'s sets.
+const FIFTH_COUNTS: [[usize; 3]; 21] = {
+    let mut out = [[0; 3]; 21];
+    let mut slot = 0;
+    while slot < 21 {
+        out[slot] = axis_counts(&FIFTH[slot]);
+        slot += 1;
+    }
+    out
+};
+
 /// How many of `x`'s places hold each axis.
 const fn axis_counts(x: &[usize]) -> [usize; 3] {
     let mut counts = [0; 3];
@@ -665,33 +658,6 @@ const FIFTH_AT: [usize; 243] = {
 #[must_use]
 pub const fn fifth_slot(x: [usize; 5]) -> usize {
     FIFTH_AT[x[0] * 81 + x[1] * 27 + x[2] * 9 + x[3] * 3 + x[4]]
-}
-
-/// A uniform cube's own `E(v_a v_b v_c v_d)/h⁴` about its centre: `1/80` with one axis four
-/// times, `1/144` with two axes twice each, and 0 when an axis is held an odd number of times.
-const fn cube_fourth(x: [usize; 4]) -> f64 {
-    let c = axis_counts(&x);
-    if c[0] == 4 || c[1] == 4 || c[2] == 4 {
-        1.0 / 80.0
-    } else if c[0].is_multiple_of(2) && c[1].is_multiple_of(2) && c[2].is_multiple_of(2) {
-        1.0 / 144.0
-    } else {
-        0.0
-    }
-}
-
-/// The four axes of `x` other than the one at place `skip`.
-const fn others4(x: [usize; 5], skip: usize) -> [usize; 4] {
-    let mut out = [0; 4];
-    let (mut k, mut n) = (0, 0);
-    while k < 5 {
-        if k != skip {
-            out[n] = x[k];
-            n += 1;
-        }
-        k += 1;
-    }
-    out
 }
 
 /// The six pairs of four places.
@@ -730,36 +696,90 @@ pub const EVEN_POWERS: usize = ABSOLUTE_ORDERS / 2 + 1;
 /// moments' bounds (and for tightening them: `plan/IDEAS.md`).
 #[must_use]
 pub fn cube_even_powers(u: Vec3, side: f64) -> [f64; EVEN_POWERS] {
-    const TOP: usize = 2 * (EVEN_POWERS - 1);
-    let mut spread = [0.0f64; TOP + 1];
-    let mut power = 1.0;
-    for (m, s) in spread.iter_mut().enumerate() {
-        *s = power / (m + 1) as f64;
-        power *= 0.5 * side;
-    }
-    // Each axis's `X_i/i!`, so that the multinomial sum is two convolutions (TASK-S25-16: this is
-    // made for every leaf, [`Summary::add_cube`]).
-    let axis = |x: f64| -> [f64; EVEN_POWERS] {
-        let mut powers = [1.0f64; TOP + 1];
-        for k in 1..=TOP {
-            powers[k] = powers[k - 1] * x;
+    even_powers(&axis_means([u.x, u.y, u.z], side))
+}
+
+/// For each axis `a`, `E(x + v)^n` with `x = u[a]` for `n = 0 … 16`, `v` uniform on `[−h/2, h/2]`,
+/// `h = side`: `Σ_{j even} C(n, j) x^{n−j} (h/2)^j/(j + 1)`. Every even `n`, and the odd ones to
+/// 5 (all that [`Summary::add_cube`] reads); the odd ones past 5 are left 0.
+fn axis_means(u: [f64; 3], side: f64) -> [[f64; 17]; 3] {
+    // The three axes side by side in the inner loops, and `j` outside `n`, so that no sum waits
+    // on another (TASK-S25-16: made for every leaf; the odd `n` past 5 have no terms).
+    let mut powers = [[1.0f64; 3]; 17];
+    let mut halves = [1.0f64; 17];
+    for k in 1..17 {
+        for a in 0..3 {
+            powers[k][a] = powers[k - 1][a] * u[a];
         }
-        std::array::from_fn(|i| {
-            let p = 2 * i;
-            let sum: f64 = (0..=p).step_by(2).map(|m| CHOOSE[p][m] * powers[p - m] * spread[m]).sum();
-            sum / FACTORIAL[i]
-        })
-    };
-    let (xs, ys, zs) = (axis(u.x), axis(u.y), axis(u.z));
-    let mut xy = [0.0f64; EVEN_POWERS];
-    for (n, out) in xy.iter_mut().enumerate() {
-        *out = (0..=n).map(|i| xs[i] * ys[n - i]).sum();
+        halves[k] = halves[k - 1] * 0.5 * side;
     }
-    std::array::from_fn(|n| FACTORIAL[n] * (0..=n).map(|k| xy[n - k] * zs[k]).sum::<f64>())
+    let mut out = [[0.0f64; 3]; 17];
+    for j in (0..17).step_by(2) {
+        for n in j..17 {
+            let w = MEAN_TERMS[n][j] * halves[j];
+            for a in 0..3 {
+                out[n][a] += w * powers[n - j][a];
+            }
+        }
+    }
+    std::array::from_fn(|a| std::array::from_fn(|n| out[n][a]))
+}
+
+/// `C(n, j)/(j + 1)`: the weight of `x^{n−j} (h/2)^j` in [`axis_means`].
+const MEAN_TERMS: [[f64; 17]; 17] = {
+    let mut out = [[0.0f64; 17]; 17];
+    let mut n: usize = 0;
+    while n < 17 {
+        let mut j: usize = 0;
+        while j <= n {
+            // Even `j` only; and for odd `n` past 5 nothing (no caller reads them).
+            if j.is_multiple_of(2) && (n.is_multiple_of(2) || n <= 5) {
+                out[n][j] = CHOOSE[n][j] / (j + 1) as f64;
+            }
+            j += 1;
+        }
+        n += 1;
+    }
+    out
+};
+
+/// The means of `s^{2n}` from each axis's [`axis_means`]: by the multinomial theorem and the
+/// axes' independence, `Σ_{i+j+k=n} n!/(i!j!k!) X_i Y_j Z_k` with `X_i` the x axis's mean of its
+/// `2i`-th power, as two convolutions of `X_i/i!`.
+fn even_powers(means: &[[f64; 17]; 3]) -> [f64; EVEN_POWERS] {
+    let scaled =
+        |a: usize| -> [f64; EVEN_POWERS] { std::array::from_fn(|i| means[a][2 * i] * INVERSE_FACTORIAL[i]) };
+    let (xs, ys, zs) = (scaled(0), scaled(1), scaled(2));
+    let (mut xy, mut out) = ([0.0f64; EVEN_POWERS], [0.0f64; EVEN_POWERS]);
+    for i in 0..EVEN_POWERS {
+        for n in i..EVEN_POWERS {
+            xy[n] += xs[i] * ys[n - i];
+        }
+    }
+    for k in 0..EVEN_POWERS {
+        for n in k..EVEN_POWERS {
+            out[n] += xy[n - k] * zs[k];
+        }
+    }
+    for (o, f) in out.iter_mut().zip(FACTORIAL) {
+        *o *= f;
+    }
+    out
 }
 
 /// `n!` for `n = 0 … 8`, exact in `f64`.
 const FACTORIAL: [f64; EVEN_POWERS] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
+
+/// `1/n!` for `n = 0 … 8`.
+const INVERSE_FACTORIAL: [f64; EVEN_POWERS] = {
+    let mut out = [1.0; EVEN_POWERS];
+    let mut n = 0;
+    while n < EVEN_POWERS {
+        out[n] = 1.0 / FACTORIAL[n];
+        n += 1;
+    }
+    out
+};
 
 /// Pascal's triangle to row 16, exact in `f64`.
 const CHOOSE: [[f64; 17]; 17] = {
