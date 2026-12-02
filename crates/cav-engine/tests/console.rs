@@ -98,3 +98,50 @@ fn a_hidden_body_stays_hidden_when_renamed_and_a_new_scene_shows_all() {
     assert!(engine.view(0).hidden.is_empty(), "a new scene shows every body");
     assert_eq!(engine.loads(), loads + 1);
 }
+
+#[test]
+fn orientation_from_every_surface() {
+    // TASK-S6-09, P9. Criterion, written first: `set bodies[0].orientation …` typed at the console
+    // and the same `Command::Set` (what `cav set` and MCP's `scene_set` both send) give the same
+    // spec bytes; each is one step, which one undo takes back; `ls` lists the orientation's fields
+    // with their units (° and Hz); control: an axis that is not a unit vector is refused naming
+    // the field, and nothing changes.
+    let value = serde_json::json!({ "Spin": { "axis": [0.0, 0.0, 1.0], "frequency": 0.05, "phase": 30.0, "pivot": [0.5, 0.0, 0.0] } });
+    let mut by_line = Engine::new();
+    by_line.run_line("load comb").unwrap();
+    let before = by_line.spec().clone();
+    let depth = by_line.depth().0;
+    by_line
+        .run_line(&format!("set bodies[0].orientation {value}"))
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(by_line.depth().0, depth + 1, "one step");
+    let mut by_command = Engine::new();
+    by_command.run_line("load comb").unwrap();
+    by_command
+        .apply(Command::Set { path: "bodies[0].orientation".into(), value: value.clone(), continues: false })
+        .unwrap();
+    assert_eq!(by_command.spec().to_ron(), by_line.spec().to_ron(), "the same spec bytes");
+    assert_eq!(by_command.spec().to_json(), by_line.spec().to_json());
+    assert!(by_line.spec().to_ron().contains("orientation"));
+    // The same edit through a replay of the journal.
+    assert_eq!(Engine::replay(by_line.journal()).unwrap().spec(), by_line.spec());
+    // One undo takes each back, to the bytes it was.
+    by_line.run_line("undo").unwrap();
+    assert_eq!(by_line.spec().to_ron(), before.to_ron());
+    // `ls` lists the fields with their units.
+    by_command.run_line("get bodies[0].orientation").unwrap();
+    let listing = cav_sim::paths::ls(by_command.spec(), "bodies[0].orientation.Spin").unwrap();
+    let text = format!("{listing:?}");
+    assert!(text.contains("frequency") && text.contains("Hz") && text.contains("phase") && text.contains('°'), "{text}");
+    // Control: a non-unit axis is refused, naming the field, and nothing changes.
+    let bad = serde_json::json!({ "Spin": { "axis": [0.0, 0.0, 2.0], "frequency": 0.05, "phase": 0.0, "pivot": [0.0, 0.0, 0.0] } });
+    let spec = by_line.spec().clone();
+    let why = by_line.run_line(&format!("set bodies[0].orientation {bad}")).unwrap_err();
+    assert!(why.contains("bodies[0].orientation.Spin.axis"), "{why}");
+    assert_eq!(by_line.spec(), &spec);
+    // The same refusal from Command::Set.
+    let why = by_command
+        .apply(Command::Set { path: "bodies[0].orientation".into(), value: bad, continues: false })
+        .unwrap_err();
+    assert!(why.contains("bodies[0].orientation.Spin.axis"), "{why}");
+}
