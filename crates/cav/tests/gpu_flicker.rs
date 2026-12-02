@@ -5,14 +5,14 @@
 //! The world is drawn tinted by level (`overlay level`), so a pixel's colour says which level
 //! drew it. **Z-fighting:** with the camera still, every frame after the world is whole must be
 //! the same picture (two levels' surfaces fighting over a pixel would make it change).
-//! **Dither stability:** with the camera moving 5 mm a frame, the pixels in the seams' band whose
-//! level changes from one frame to the next, as a share of the band's pixels, against the same
-//! with the dither fixed in the screen (the control: S5's screen-space pattern, which the world
-//! slides under).
+//! **Dither stability:** with the camera sliding 2 pixels a frame, the world points whose level
+//! changes twice or more, against the same with the dither fixed in the screen (the control: S5's
+//! screen-space pattern, which the world slides under).
 //!
-//! Criteria (written before measuring, `docs/slices/S25.md` §7.11): still, zero changed pixels
-//! in every frame, with the seams cut and dithered; moving 5 mm a frame, the band's changed share
-//! at most a quarter of the screen-fixed dither's, which must itself show change (the control).
+//! Criteria (written before measuring, `docs/slices/S25.md` §7.11, §7.12): still, zero changed
+//! pixels in every frame, with the seams cut and dithered; sliding, the flickering points at most
+//! a quarter of the screen-fixed dither's, which must itself flicker (the control). Met since
+//! TASK-S25-27 (§7.21), with a second control: the levels counted to the box's edge as before.
 
 use cav_engine::world::Streaming;
 use cav_gpu::Gpu;
@@ -21,9 +21,11 @@ use cav_sim::world::clipmap::Seams;
 use cav_sim::world::lod_view::WorldOverlay;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
-/// `town`'s world made whole for `view`.
-fn streamed(spec: &SceneSpec, view: &ViewSpec) -> Streaming {
+/// `town`'s world made whole for `view`; `to_the_edge`, the levels counted as before TASK-S25-27
+/// (`Streaming::levels_to_the_edge`, the flicker test's control).
+fn streamed(spec: &SceneSpec, view: &ViewSpec, to_the_edge: bool) -> Streaming {
     let mut streaming = Streaming::default();
+    streaming.levels_to_the_edge = to_the_edge;
     streaming.refresh(spec, std::slice::from_ref(view), &[PaneContent::Scene]);
     while streaming.pending() > 0 {
         streaming.step(usize::MAX, f64::INFINITY);
@@ -51,7 +53,7 @@ fn frames(
     views: &dyn Fn(usize) -> ViewSpec,
     n: usize,
 ) -> Vec<Vec<u8>> {
-    frames_with(gpu, spec, &|w| w.dither_in_the_screen = screen_dither, views, n)
+    frames_with(gpu, spec, &|w| w.dither_in_the_screen = screen_dither, views, n, false)
 }
 
 /// [`frames`], the renderer's world set by `set` first (its controls).
@@ -61,12 +63,13 @@ fn frames_with(
     set: &dyn Fn(&mut cav_render::world::WorldGpu),
     views: &dyn Fn(usize) -> ViewSpec,
     n: usize,
+    to_the_edge: bool,
 ) -> Vec<Vec<u8>> {
     let renderer = Renderer::new(gpu);
     set(&mut renderer.world_parts().1.lock().unwrap());
     let size = [480u32, 270];
     let target = PaneTarget::new(gpu, size);
-    let mut streaming = streamed(spec, &views(0));
+    let mut streaming = streamed(spec, &views(0), to_the_edge);
     let draw = |view: &ViewSpec, world: &Streaming, complete: bool| {
         let frame = cav_render::Frame {
             scene: spec,
@@ -163,85 +166,130 @@ fn shifted_changes(a: &[u8], b: &[u8], size: [usize; 2], dx: i64) -> usize {
     n
 }
 
-#[test]
-#[ignore = "a measurement (TASK-S25-19, docs/slices/S25.md 7.11): its criterion is missed, recorded"]
-fn gpu_the_seams_dither_does_not_crawl() {
-    // Dither stability: an orthographic camera looking straight down slides 2 pixels a frame, so
-    // the world in the picture moves exactly 2 pixels; each frame is compared with the one before
-    // moved by those 2 pixels. A dither on the world moves with it (the pictures agree but for the
-    // band's fade itself creeping as the camera's place does); one fixed in the screen does not
-    // (the control). Criterion: the world points that flicker (their level changes twice or more
-    // over 12 frames), with the world's dither at most a quarter of the screen's.
-    let gpu = Gpu::new().expect("a GPU");
-    let mut spec = cav_sim::load("town").expect("town");
-    spec.array.towers.clear();
-    let mut base = ViewSpec::framing(&spec, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+/// What [`seams_flicker`] measures for one arm: the world points whose level changes twice or
+/// more, and how many change at each frame.
+struct Flicker {
+    points: usize,
+    per_frame: Vec<usize>,
+}
+
+/// The seams' flicker of `town` seen straight down from 160 m by an orthographic camera sliding 2
+/// pixels a frame over 12 frames, the world tinted by level: each world point (a pixel of frame 0,
+/// followed as the world moves) is counted when its level changes twice or more. `screen`: the
+/// dither fixed in the screen (S5's); `to_the_edge`: the levels counted as before TASK-S25-27.
+/// With `CAV_FLICKER_OUT` set, the frames and a map of the flickering points (magenta) are written
+/// there, named by the arm.
+fn seams_flicker(gpu: &Gpu, spec: &SceneSpec, screen: bool, seams: Seams, to_the_edge: bool) -> Flicker {
+    let mut base = ViewSpec::framing(spec, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
     base.distance = 160.0;
-    base.seams = Seams::Dither;
+    base.seams = seams;
     base.overlay.world = WorldOverlay::Level;
     let camera = cav_render::Camera::new(&base, 480.0 / 270.0);
     let pixel = 2.0 * camera.half_height / 270.0;
-    let moving = |f: usize| {
+    let views = |f: usize| {
         let mut v = base.clone();
         v.target = [10.0 + 2.0 * pixel * f as f64, 0.0, 0.0];
         v
     };
-    // Each world point (a pixel of frame 0, followed 2 pixels a frame): how many times its colour
-    // changes over the frames. The fade passing over a point changes it once, a ring's snap once;
-    // a dither that crawls flips it back and forth. Flicker: the points that change twice or more.
-    let flicker_with = |screen: bool, seams: Seams| {
-        let views = |f: usize| {
-            let mut v = moving(f);
-            v.seams = seams;
-            v
-        };
-        let pictures = frames(&gpu, &spec, screen, &views, 12);
-        if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
-            for (k, p) in pictures.iter().enumerate().take(3) {
-                let name = format!("{dir}/slide-{}-{k}.png", if screen { "screen" } else { "world" });
-                std::fs::write(name, cav_render::encode_png(p, [480, 270]).unwrap()).unwrap();
-            }
-        }
-        // Which way the world moves in the picture: the shift that matches frames 0 and 1 best.
-        let dir: i64 = if shifted_changes(&pictures[0], &pictures[1], [480, 270], 2)
-            <= shifted_changes(&pictures[0], &pictures[1], [480, 270], -2)
-        {
-            2
-        } else {
-            -2
-        };
-        let (w, h, n) = (480i64, 270i64, pictures.len() as i64);
-        let mut flickering = 0;
-        for y in 4..h - 4 {
-            for x in 8..w - 8 {
-                let at = |k: i64| x - dir * k;
-                if at(n - 1) < 8 || at(n - 1) >= w - 8 {
-                    continue;
-                }
-                let colour = |k: i64| {
-                    let i = ((y * w + at(k)) * 4) as usize;
-                    level_of([
-                        pictures[k as usize][i],
-                        pictures[k as usize][i + 1],
-                        pictures[k as usize][i + 2],
-                    ])
-                };
-                let changes = (1..n).filter(|&k| colour(k) != colour(k - 1)).count();
-                flickering += usize::from(changes >= 2);
-            }
-        }
-        flickering
+    let pictures = frames_with(gpu, spec, &|w| w.dither_in_the_screen = screen, &views, 12, to_the_edge);
+    // Which way the world moves in the picture: the shift that matches frames 0 and 1 best.
+    let dir: i64 = if shifted_changes(&pictures[0], &pictures[1], [480, 270], 2)
+        <= shifted_changes(&pictures[0], &pictures[1], [480, 270], -2)
+    {
+        2
+    } else {
+        -2
     };
-    let flicker = |screen: bool| flicker_with(screen, Seams::Dither);
-    let (world, screen) = (flicker(false), flicker(true));
-    // The seams cut (no fade, the rings snapping alone): measured 0 (§7.12).
-    let cut = flicker_with(false, Seams::Off);
-    println!("cut seams: {cut} world points flicker");
+    let (w, h, n) = (480i64, 270i64, pictures.len() as i64);
+    let mut flicker = Flicker { points: 0, per_frame: vec![0; pictures.len()] };
+    let mut map = pictures[0].clone();
+    for y in 4..h - 4 {
+        for x in 8..w - 8 {
+            let at = |k: i64| x - dir * k;
+            if at(n - 1) < 8 || at(n - 1) >= w - 8 {
+                continue;
+            }
+            let colour = |k: i64| {
+                let i = ((y * w + at(k)) * 4) as usize;
+                level_of([pictures[k as usize][i], pictures[k as usize][i + 1], pictures[k as usize][i + 2]])
+            };
+            let mut changes = 0;
+            for k in 1..n {
+                if colour(k) != colour(k - 1) {
+                    changes += 1;
+                    flicker.per_frame[k as usize] += 1;
+                }
+            }
+            if changes >= 2 {
+                flicker.points += 1;
+                let i = ((y * w + x) * 4) as usize;
+                map[i..i + 3].copy_from_slice(&[255, 0, 255]);
+            }
+        }
+    }
+    if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
+        let arm = format!(
+            "{}-{}{}",
+            if screen { "screen" } else { "world" },
+            if seams == Seams::Dither { "dither" } else { "cut" },
+            if to_the_edge { "-before" } else { "" }
+        );
+        for (k, p) in pictures.iter().enumerate() {
+            std::fs::write(
+                format!("{dir}/slide-{arm}-{k:02}.png"),
+                cav_render::encode_png(p, [480, 270]).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(format!("{dir}/flicker-{arm}.png"), cav_render::encode_png(&map, [480, 270]).unwrap())
+            .unwrap();
+    }
+    flicker
+}
+
+#[test]
+fn gpu_the_seams_dither_does_not_crawl() {
+    // Dither stability (`docs/slices/S25.md` §7.11, §7.21): an orthographic camera looking
+    // straight down slides 2 pixels a frame, so the world in the picture moves exactly 2 pixels. A
+    // point the fade passes changes level once; one that flickers changes twice or more.
+    // Criterion: the world points that flicker with the world's dither at most a quarter of those
+    // with the dither fixed in the screen, which must flicker (its control). The second control
+    // (TASK-S25-27): the levels counted to the box's edge, as before, so that the coarser level,
+    // and the band fading to it, came into being at a snap over the world: then the criterion is
+    // missed (measured 2,969 against 5,075 before this task).
+    let gpu = Gpu::new().expect("a GPU");
+    let mut spec = cav_sim::load("town").expect("town");
+    spec.array.towers.clear();
+    let world = seams_flicker(&gpu, &spec, false, Seams::Dither, false);
+    let screen = seams_flicker(&gpu, &spec, true, Seams::Dither, false);
+    let cut = seams_flicker(&gpu, &spec, false, Seams::Off, false);
+    let before = seams_flicker(&gpu, &spec, false, Seams::Dither, true);
+    let before_screen = seams_flicker(&gpu, &spec, true, Seams::Dither, true);
+    println!("cut seams: {} world points flicker; changes by frame {:?}", cut.points, cut.per_frame);
     println!(
-        "sliding 2 pixels a frame: {world} world points flicker (their level changes twice or more) with the dither on the world, {screen} in the screen"
+        "sliding 2 pixels a frame: {} world points flicker with the dither on the world, {} in the screen; changes by frame {:?} (the most {})",
+        world.points,
+        screen.points,
+        world.per_frame,
+        world.per_frame.iter().max().unwrap_or(&0)
     );
-    assert!(screen > 0, "the control: the screen's dither crawls");
-    assert!(4 * world <= screen, "the dither crawls: {world} against {screen}");
+    println!(
+        "the control, the levels to the box's edge: {} against {} in the screen; changes by frame {:?}",
+        before.points, before_screen.points, before.per_frame
+    );
+    assert!(screen.points > 0, "the control: the screen's dither crawls");
+    assert!(
+        4 * world.points <= screen.points,
+        "the dither crawls: {} against {}",
+        world.points,
+        screen.points
+    );
+    assert!(
+        4 * before.points > before_screen.points,
+        "the control: with the levels to the box's edge the band appears at a snap ({} against {})",
+        before.points,
+        before_screen.points
+    );
 }
 
 /// `town`'s ground alone, made flat: no buildings, no road, no towers, no relief.
@@ -279,7 +327,7 @@ fn off_the_top_at(gpu: &Gpu, buried: bool, views: &[(f64, f64)]) -> Vec<Vec<bool
             v.yaw = 90.0;
             v.pitch = pitch;
             v.distance = distance;
-            let p = frames_with(gpu, &spec, &|w| w.buried_faces_drawn = buried, &|_| v.clone(), 1);
+            let p = frames_with(gpu, &spec, &|w| w.buried_faces_drawn = buried, &|_| v.clone(), 1, false);
             if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
                 let name = format!("{dir}/edges-{pitch}-{buried}.png");
                 std::fs::write(name, cav_render::encode_png(&p[0], [480, 270]).unwrap()).unwrap();
