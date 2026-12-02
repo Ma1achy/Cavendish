@@ -629,7 +629,10 @@ mod tests {
             p.knots.windows(2).map(|w| (w[1].at - w[0].at).length()).sum::<f64>()
         };
         // (Chords fall short of the arc by up to a centimetre of sag a piece: a few per cent.)
-        assert!((length(&honest) - TAU * 1.5).abs() < 0.2 && (length(&liar) - (0.5 * TAU + 2.0) * 1.5).abs() < 0.2);
+        assert!(
+            (length(&honest) - TAU * 1.5).abs() < 0.2
+                && (length(&liar) - (0.5 * TAU + 2.0) * 1.5).abs() < 0.2
+        );
         // And a circle is closed: it ends where it began.
         let ring = path_of(&circle(0.4, 13.0), G, (0.0, 1.0 / 13.0), PATH_PIECES);
         assert!((ring.knots[0].at - ring.knots[ring.pieces()].at).length() < 1e-12);

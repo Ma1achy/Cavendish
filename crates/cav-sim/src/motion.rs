@@ -561,7 +561,6 @@ impl Motion {
 
     /// A function of time that gives [`Self::position`], compiled once: the way to place a tree
     /// many times (a drawn path, a test over 10⁴ times). Frames are at rest at the origin.
-    #[must_use]
     pub fn placed(&self, gravity: f64) -> impl Fn(f64) -> [f64; 3] + Send + Sync + '_ {
         let node = if self.is_plain() { None } else { Some(self.compiled()) };
         move |t| match &node {
@@ -601,7 +600,7 @@ impl Motion {
         if self.is_plain() {
             return self.breaks().into_iter().filter(|t| *t >= from && *t <= to).collect();
         }
-        self.compiled().map_or_else(Vec::new, |node| node.breaks(from, to, 9.81, &NoFrames))
+        self.compiled().map_or_else(Vec::new, |node| node.breaks(from, to, &NoFrames))
     }
     /// `α(t) = Σ scale · cos(2π·frequency·t + phase)` over `modes`: the shared coordinate of
     /// [`Motion::Modes`], summed in the order given. Dimensionless.

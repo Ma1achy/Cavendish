@@ -411,6 +411,31 @@ fn cli_get_set_ls_edit_a_file() {
         "{}",
         stderr(&bad)
     );
+    // A motion tree is set from the command line like any field (TASK-S6-10, M7): the same value as
+    // the console's `set`; pieces that do not meet are refused in words naming the joint.
+    let tree = r#"{"Sequence": [
+        {"until": 5.0, "motion": {"Static": {"position": [1, 0, 1]}}},
+        {"until": 9.0, "motion": {"Static": {"position": [1, 0, 1]}}}]}"#;
+    let treed = scratch("treed.ron");
+    let set = cav(&["set", path, "bodies[0].motion", tree, "--out", treed.to_str().unwrap()]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let mut by_console = cav_engine::Engine::new();
+    by_console.apply(cav_engine::Command::Load(Box::new(cav_sim::load(path).unwrap()))).unwrap();
+    by_console.run_line(&format!("set bodies[0].motion {tree}")).unwrap();
+    assert_eq!(
+        cav_sim::load(treed.to_str().unwrap()).unwrap(),
+        *by_console.spec(),
+        "the same spec as the console"
+    );
+    let jump = tree.replace("[1, 0, 1]}}}]}", "[1.001, 0, 1]}}}]}");
+    let bad = cav(&["set", path, "bodies[0].motion", &jump, "--out", treed.to_str().unwrap()]);
+    assert!(
+        !bad.status.success()
+            && stderr(&bad).contains("bodies[0].motion.Sequence[0]")
+            && stderr(&bad).contains("jump of"),
+        "{}",
+        stderr(&bad)
+    );
     // The schema at a path, with no scene at all.
     let schema: serde_json::Value =
         serde_json::from_str(&stdout(&cav(&["schema", "bodies[0].mass"]))).unwrap();

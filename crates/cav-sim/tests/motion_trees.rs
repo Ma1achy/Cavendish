@@ -227,7 +227,9 @@ fn every_kink_of_a_composed_motion_is_listed() {
     let a = [0.0; 3];
     let boxed = Box::new;
     let pi = std::f64::consts::PI;
-    let cases: Vec<(&str, Motion, (f64, f64), Vec<f64>)> = vec![
+    /// A tree, the stretch of time looked at, and the kinks worked by hand.
+    type Case = (&'static str, Motion, (f64, f64), Vec<f64>);
+    let cases: Vec<Case> = vec![
         // A pass starts at 2 and ends 10 m / 2 m/s = 5 s later.
         ("a pass", pass(a, [10.0, 0.0, 0.0], 2.0, 2.0), (-100.0, 100.0), vec![2.0, 7.0]),
         // Joint at 3 (the pass starts there too); the pass ends at 3 + 4/2 = 5; the sequence ends at 8.

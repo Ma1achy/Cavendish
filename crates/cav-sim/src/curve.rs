@@ -275,7 +275,7 @@ impl Route {
                 }
             }
             Through::Bezier => {
-                if (points.len() - 1) % 3 != 0 {
+                if !(points.len() - 1).is_multiple_of(3) {
                     return Err(format!(
                         "{} points; Bézier pieces need 3n + 1 (4, 7, 10, …): each piece has its two ends and two controls",
                         points.len()

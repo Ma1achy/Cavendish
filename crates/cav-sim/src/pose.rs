@@ -49,7 +49,7 @@ impl Poses {
             .iter()
             .map(|b| {
                 Node::compile(&b.motion, &|_| None)
-                    .unwrap_or_else(|_| Node::Plain(crate::Motion::Static { position: [0.0; 3] }))
+                    .unwrap_or(Node::Plain(crate::Motion::Static { position: [0.0; 3] }))
             })
             .collect();
         Self::made(scene, nodes)
@@ -241,7 +241,7 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn breaks(&self, n: usize, from: f64, to: f64) -> Vec<f64> {
-        self.nodes[n].breaks(from, to, self.gravity, self)
+        self.nodes[n].breaks(from, to, self)
     }
 
     /// Whether body `n`'s position repeats: its motion's [`Cycle`], with its frames'.
@@ -294,7 +294,7 @@ impl Frames for Poses {
     }
 
     fn breaks(&self, body: usize, lo: f64, hi: f64, out: &mut Vec<f64>) {
-        self.nodes[body].breaks_into(lo, hi, self.gravity, self, out);
+        self.nodes[body].breaks_into(lo, hi, self, out);
     }
 
     fn cycle(&self, body: usize) -> Cycle {

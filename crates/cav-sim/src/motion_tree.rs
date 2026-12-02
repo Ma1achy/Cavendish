@@ -658,7 +658,7 @@ impl Node {
     /// of curvature), seconds, unsorted: [`Self::breaks`] sorts. Derived through the tree: a
     /// sequence's joints and its pieces' kinks within their windows, a repeat's seams and its
     /// child's kinks in every copy, a warp's, reverse's and frame's mapped.
-    pub fn breaks_into(&self, lo: f64, hi: f64, gravity: f64, frames: &dyn Frames, out: &mut Vec<f64>) {
+    pub fn breaks_into(&self, lo: f64, hi: f64, frames: &dyn Frames, out: &mut Vec<f64>) {
         let push = |t: f64, out: &mut Vec<f64>| {
             if t >= lo && t <= hi {
                 out.push(t);
@@ -688,14 +688,14 @@ impl Node {
                     }
                 }
             }
-            Self::Sum(nodes) => nodes.iter().for_each(|n| n.breaks_into(lo, hi, gravity, frames, out)),
+            Self::Sum(nodes) => nodes.iter().for_each(|n| n.breaks_into(lo, hi, frames, out)),
             Self::Sequence { ends, nodes } => {
                 let mut from = f64::NEG_INFINITY;
                 for (end, node) in ends.iter().zip(nodes) {
                     push(*end, out);
                     // The piece's own kinks, inside its window.
                     let mut inner = Vec::new();
-                    node.breaks_into(lo.max(from), hi.min(*end), gravity, frames, &mut inner);
+                    node.breaks_into(lo.max(from), hi.min(*end), frames, &mut inner);
                     out.extend(inner.into_iter().filter(|t| *t > from && *t <= *end));
                     from = *end;
                 }
@@ -710,7 +710,7 @@ impl Node {
                     return;
                 }
                 let mut inner = Vec::new();
-                node.breaks_into(0.0, *period, gravity, frames, &mut inner);
+                node.breaks_into(0.0, *period, frames, &mut inner);
                 for k in first..=last + 1 {
                     let base = period * k as f64;
                     push(base, out);
@@ -722,7 +722,7 @@ impl Node {
             Self::Warp { map, node } => {
                 let (a, b) = (map.apply(lo), map.apply(hi));
                 let mut inner = Vec::new();
-                node.breaks_into(a.min(b), a.max(b), gravity, frames, &mut inner);
+                node.breaks_into(a.min(b), a.max(b), frames, &mut inner);
                 for tau in inner {
                     push(map.invert(tau), out);
                 }
@@ -733,26 +733,24 @@ impl Node {
             }
             Self::Reverse { about, node } => {
                 let mut inner = Vec::new();
-                node.breaks_into(2.0 * about - hi, 2.0 * about - lo, gravity, frames, &mut inner);
+                node.breaks_into(2.0 * about - hi, 2.0 * about - lo, frames, &mut inner);
                 for tau in inner {
                     push(2.0 * about - tau, out);
                 }
             }
-            Self::Mirror { node, .. } | Self::Scale { node, .. } => {
-                node.breaks_into(lo, hi, gravity, frames, out)
-            }
+            Self::Mirror { node, .. } | Self::Scale { node, .. } => node.breaks_into(lo, hi, frames, out),
             Self::In { frame, node } => {
                 frames.breaks(*frame, lo, hi, out);
-                node.breaks_into(lo, hi, gravity, frames, out);
+                node.breaks_into(lo, hi, frames, out);
             }
         }
     }
 
     /// The kinks in `[lo, hi]`, sorted, each once: see [`Self::breaks_into`].
     #[must_use]
-    pub fn breaks(&self, lo: f64, hi: f64, gravity: f64, frames: &dyn Frames) -> Vec<f64> {
+    pub fn breaks(&self, lo: f64, hi: f64, frames: &dyn Frames) -> Vec<f64> {
         let mut out = Vec::new();
-        self.breaks_into(lo, hi, gravity, frames, &mut out);
+        self.breaks_into(lo, hi, frames, &mut out);
         out.sort_by(f64::total_cmp);
         out.dedup();
         out

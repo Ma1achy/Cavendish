@@ -397,6 +397,22 @@ fn mcp_sets_lists_and_loads_inline() {
         client.call("scene_set", json!({ "path": "array.instrument.kicks", "value": 1000.5 }));
     let said = content[0]["text"].as_str().unwrap_or_default().to_owned();
     assert!(is_error && said.contains("array.instrument.kicks") && said.contains("whole number"), "{said}");
+    // A motion tree is set like any field (TASK-S6-10, M7); pieces that do not meet are refused in
+    // words naming the joint and the gap.
+    let piece =
+        |until: f64, x: f64| json!({ "until": until, "motion": { "Static": { "position": [x, 0, 1] } } });
+    let said = client.text(
+        "scene_set",
+        json!({ "path": "bodies[0].motion", "value": { "Sequence": [piece(5.0, 1.0), piece(9.0, 1.0)] } }),
+    );
+    assert!(said.starts_with("set bodies[0].motion"), "{said}");
+    let (is_error, content) = client.call(
+        "scene_set",
+        json!({ "path": "bodies[0].motion", "value": { "Sequence": [piece(5.0, 1.0), piece(9.0, 1.001)] } }),
+    );
+    let said = content[0]["text"].as_str().unwrap_or_default().to_owned();
+    assert!(is_error && said.contains("bodies[0].motion.Sequence[0]") && said.contains("jump of"), "{said}");
+    client.text("command", json!({ "line": "undo" }));
     // An orientation is set like any field (TASK-S6-09, P9); a non-unit axis is refused naming it.
     let spin = json!({ "Spin": { "axis": [0, 0, 1], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0] } });
     let said = client.text("scene_set", json!({ "path": "bodies[0].orientation", "value": spin }));
