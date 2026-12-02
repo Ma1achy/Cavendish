@@ -582,7 +582,7 @@ pub fn drawables_hiding(
     }
 
     let poses = cav_sim::Poses::new(scene);
-    let path_pieces = crate::path::allowance(scene);
+    let path_pieces = crate::path::allowance_with(scene, &poses);
     for (n, body) in scene.bodies.iter().enumerate() {
         if hidden.contains(&body.label) {
             continue;

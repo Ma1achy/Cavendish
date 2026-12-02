@@ -81,7 +81,7 @@ impl Path {
 /// Builds the scene's [`Poses`]; [`has_path_with`] takes them.
 #[must_use]
 pub fn has_path(scene: &SceneSpec, n: usize) -> bool {
-    has_path_with(scene, &Poses::new(scene), n)
+    has_path_with(scene, &Poses::of(scene, n), n)
 }
 
 /// [`has_path`] with the scene's poses given (made once for every body).
@@ -124,8 +124,13 @@ pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
 /// [`SCENE_PATH_PIECES`] when the scene has so many paths that that is less.
 #[must_use]
 pub fn allowance(scene: &SceneSpec) -> usize {
-    let poses = Poses::new(scene);
-    let paths = (0..scene.bodies.len()).filter(|&n| has_path_with(scene, &poses, n)).count().max(1);
+    allowance_with(scene, &Poses::new(scene))
+}
+
+/// [`allowance`] with the scene's poses given (made once for every body).
+#[must_use]
+pub fn allowance_with(scene: &SceneSpec, poses: &Poses) -> usize {
+    let paths = (0..scene.bodies.len()).filter(|&n| has_path_with(scene, poses, n)).count().max(1);
     PATH_PIECES.min(SCENE_PATH_PIECES / paths)
 }
 
@@ -300,7 +305,7 @@ pub fn path_through(
 /// takes them.
 #[must_use]
 pub fn path(scene: &SceneSpec, n: usize, allowance: usize) -> Path {
-    path_with(scene, &Poses::new(scene), n, allowance)
+    path_with(scene, &Poses::of(scene, n), n, allowance)
 }
 
 /// [`path`] with the scene's poses given (made once for every body).
@@ -331,7 +336,7 @@ fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), al
 #[must_use]
 pub fn capped(scene: &SceneSpec) -> Vec<String> {
     let poses = Poses::new(scene);
-    let allowance = allowance(scene);
+    let allowance = allowance_with(scene, &poses);
     let mut labels = Vec::new();
     for (n, body) in scene.bodies.iter().enumerate().filter(|(n, _)| has_path_with(scene, &poses, *n)) {
         let Some((from, to)) = span(scene, &poses, n) else { continue };

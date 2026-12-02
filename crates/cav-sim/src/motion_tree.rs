@@ -105,7 +105,7 @@ impl Ease {
             Self::Linear => u,
             Self::Smoothstep => u * u * (3.0 - 2.0 * u),
             Self::Smootherstep => u * u * u * (u * (6.0 * u - 15.0) + 10.0),
-            Self::SineInOut => 0.5 * (1.0 - (std::f64::consts::PI * u).cos()),
+            Self::SineInOut => 0.5 * (1.0 - cav_core::trig::cos_turns(0.5 * u)),
             Self::QuadIn => u * u,
             Self::QuadOut => 1.0 - (1.0 - u) * (1.0 - u),
         }
@@ -679,12 +679,11 @@ impl Node {
                 }
             }
             Self::Keys { keys, between, .. } => {
-                let (first, last) = (keys[0].t, keys[keys.len() - 1].t);
                 match between {
-                    Between::Step | Between::Linear => keys.iter().for_each(|k| push(k.t, out)),
-                    Between::Cubic => {
-                        push(first, out);
-                        push(last, out);
+                    // Every key: a cubic through Catmull–Rom tangents is smooth in velocity there
+                    // but its acceleration jumps at each (a kink, by this module's definition).
+                    Between::Step | Between::Linear | Between::Cubic => {
+                        keys.iter().for_each(|k| push(k.t, out))
                     }
                 }
             }
@@ -703,12 +702,11 @@ impl Node {
             Self::Repeat { period, node } => {
                 // One seam, and the child's kinks, in every copy that meets the window.
                 let first = (lo / period).floor() as i64;
-                let last = (hi / period).floor() as i64;
-                if last - first > MAX_BREAKS as i64 {
-                    // Too many to list: the scene's check refuses a repeat this fine (see
-                    // `Poses::check`), so this is only a guard against building a vast list.
-                    return;
-                }
+                let mut last = (hi / period).floor() as i64;
+                // Saturates: more copies than the read can cut at are listed only to one past the
+                // bound, so the count is over it and `Poses::check` refuses, saying the number;
+                // never an empty list that would be accepted.
+                last = last.min(first + MAX_BREAKS as i64 + 2);
                 let mut inner = Vec::new();
                 node.breaks_into(0.0, *period, frames, &mut inner);
                 for k in first..=last + 1 {
@@ -752,7 +750,8 @@ impl Node {
         let mut out = Vec::new();
         self.breaks_into(lo, hi, frames, &mut out);
         out.sort_by(f64::total_cmp);
-        out.dedup();
+        // Each once: two that differ by rounding alone (a copy's end and the next copy's seam) are one.
+        out.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12 * a.abs().max(1.0));
         out
     }
 
@@ -778,9 +777,10 @@ impl Node {
                 }
             }
             Self::Sum(nodes) => nodes.iter().fold(Cycle::Still, |c, n| c.together(n.cycle(gravity, frames))),
+            // A sequence stops after its last piece: it repeats only if it never moves.
             Self::Sequence { nodes, .. } => {
-                if nodes.len() == 1 {
-                    nodes[0].cycle(gravity, frames)
+                if nodes.iter().all(|n| n.cycle(gravity, frames) == Cycle::Still) {
+                    Cycle::Still
                 } else {
                     Cycle::Never
                 }

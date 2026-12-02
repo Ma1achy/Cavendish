@@ -610,7 +610,7 @@ fn base(position: [f64; 3]) -> Vec3 {
 /// The body as the forward model takes it.
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
     let body = &spec.bodies[n];
-    let poses = Poses::new(spec);
+    let poses = Poses::of(spec, n);
     let (from, to) = Poses::window(spec.duration);
     Mass {
         mass: body.mass,
@@ -1232,7 +1232,7 @@ pub fn kernel_share(spec: &SceneSpec) -> u64 {
 fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
-    let poses = std::sync::Arc::new(Poses::new(spec));
+    let poses = std::sync::Arc::new(Poses::of(spec, n));
     let (from, to) = Poses::window(spec.duration);
     let breaks = poses.breaks(n, from, to);
     let turned = poses.is_turned(n);

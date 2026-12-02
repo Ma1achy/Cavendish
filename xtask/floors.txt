@@ -129,7 +129,12 @@
 # control the band in one pass); gpu 70 + 2 = 72.
 # TASK-S25-28 (E4's controls made deterministic): 2 new quick tests (cav-sim: the leaves' sums the
 # same on any thread count, and its control, the sums dealt by worker); quick 924 + 2 = 926.
-quick 926
+# TASK-S6-10 (motion trees): 10 new quick tests as built, quick 926 -> 936 as the build PC counted
+# them; the PR's review found three faults and added 7 more (cav-sim tests/motion_trees.rs: cubic keys
+# cut at every key, a too-short repeat always refused, a long chain of frames in time, a frame read at
+# the scene clock, only the broken body loses its frame, the poses of one body; curve: the portable
+# atan): quick 936 + 7 = 943.
+quick 943
 gpu 72
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).

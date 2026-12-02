@@ -40,6 +40,28 @@ fn unit(a: V) -> V {
     mul(a, 1.0 / norm(a))
 }
 
+/// `atan x` for `x ≥ 0` by `+ − × ÷ √` alone: the argument is halved three times
+/// (`atan x = 2 atan(x / (1 + √(1 + x²)))`, after `atan x = π/2 − atan(1/x)` for `x > 1`) to below
+/// 0.2, and a Taylor series of 14 terms is summed. Within 1e-15 of the platform's `atan`, and the
+/// same bits on every platform.
+pub(crate) fn portable_atan(x: f64) -> f64 {
+    if x > 1.0 {
+        return std::f64::consts::FRAC_PI_2 - portable_atan(1.0 / x);
+    }
+    let mut y = x;
+    for _ in 0..3 {
+        y /= 1.0 + (1.0 + y * y).sqrt();
+    }
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0;
+    for k in 0..14 {
+        sum += term / f64::from(2 * k + 1);
+        term = -term * y2;
+    }
+    8.0 * sum
+}
+
 /// Steps of a cubic's parameter its length table has.
 const TABLE_STEPS: usize = 32;
 
@@ -200,7 +222,7 @@ impl Piece {
         match self {
             Self::Line { from, direction, .. } => add(*from, mul(*direction, distance)),
             Self::Arc { centre, radial, tangent, radius, .. } => {
-                let (sin, cos) = (distance / radius).sin_cos();
+                let (sin, cos) = cav_core::trig::sin_cos_turns(distance / radius / std::f64::consts::TAU);
                 add(*centre, add(mul(*radial, cos), mul(*tangent, radius * sin)))
             }
             Self::Cubic(c) => c.at(distance),
@@ -310,18 +332,27 @@ impl Route {
         let lengths: Vec<f64> = points.windows(2).map(|w| norm(sub(w[1], w[0]))).collect();
         // The corner at point i (0 < i < n − 1): how much of each leg its arc takes, and its angle.
         let radius = |i: usize| if i == 0 || i == n - 1 { 0.0 } else { radii.get(i).copied().unwrap_or(0.0) };
-        let angle = |i: usize| dot(directions[i - 1], directions[i]).clamp(-1.0, 1.0).acos();
+        // The turn at corner i: `(θ, tan θ/2, cos θ/2)` from the two directions by `+ − × ÷ √` and
+        // `portable_atan` alone, so that the page and the desktop build the same arcs.
+        let turn = |i: usize| {
+            let (a, b) = (directions[i - 1], directions[i]);
+            let c = dot(a, b).clamp(-1.0, 1.0);
+            let cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let half_tan = norm(cross) / (1.0 + c);
+            (2.0 * portable_atan(half_tan), half_tan, ((1.0 + c) * 0.5).sqrt())
+        };
         let mut cut = vec![0.0_f64; n];
         for (i, c) in cut.iter_mut().enumerate().take(n - 1).skip(1) {
             let r = radius(i);
             if r > 0.0 {
-                let theta = angle(i);
-                if theta > std::f64::consts::PI - 1.0e-9 {
+                let (theta, half_tan, _) = turn(i);
+                // (A turn within a nanoradian of a half turn is a reversal.)
+                if !(half_tan < 2.0e9) {
                     return Err(format!(
                         "points[{i}] turns the path back on itself; a reversal cannot be rounded (use a corner radius of 0)"
                     ));
                 }
-                *c = if theta < 1.0e-12 { 0.0 } else { r * (0.5 * theta).tan() };
+                *c = if theta < 1.0e-12 { 0.0 } else { r * half_tan };
             }
         }
         for leg in 0..n - 1 {
@@ -347,9 +378,9 @@ impl Route {
             let corner = leg + 1;
             if corner < n - 1 && cut[corner] > 0.0 {
                 let (d1, d2) = (directions[leg], directions[corner]);
-                let (theta, r) = (angle(corner), radius(corner));
+                let ((theta, _, half_cos), r) = (turn(corner), radius(corner));
                 let inward = unit(sub(d2, d1));
-                let centre = add(points[corner], mul(inward, r / (0.5 * theta).cos()));
+                let centre = add(points[corner], mul(inward, r / half_cos));
                 let a = sub(add(points[corner], mul(d1, -cut[corner])), centre);
                 pieces.push(Piece::Arc { centre, radial: a, tangent: d1, radius: r, angle: theta });
                 vertices.push(walked + 0.5 * r * theta);
@@ -572,6 +603,23 @@ mod tests {
         }
         // Control: one degree past what a rule holds, it is not exact.
         assert!((gauss(&GL6_FULL, 0.0, 1.0, |x| x.powi(12)) - 1.0 / 13.0).abs() > 1e-9);
+    }
+
+    #[test]
+    fn the_portable_atan_is_the_platforms_to_a_few_ulps() {
+        let mut worst: f64 = 0.0;
+        for k in 0..2000 {
+            let x = f64::from(k) * 0.0137;
+            worst = worst.max((portable_atan(x) - x.atan()).abs());
+        }
+        for x in [1e-12, 1e-6, 1.0, 1e3, 2e9] {
+            worst = worst.max((portable_atan(x) - x.atan()).abs());
+        }
+        assert!(worst < 1e-15, "{worst:e}");
+        // Control: a series cut short (three terms) is far off.
+        let y: f64 = 0.19;
+        let short = 8.0 * (y - y.powi(3) / 3.0);
+        assert!((short - (8.0 * y).atan()).abs() > 1e-6, "control: two terms are not enough");
     }
 
     #[test]

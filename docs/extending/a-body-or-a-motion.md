@@ -58,7 +58,7 @@ Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-si
 |---|---|---|
 | `Path` (points, curve, corners, speed, ramp, start) | a walk along a polyline (corners rounded by arcs of `corners` metres), a Catmull–Rom curve or cubic Bézier pieces, parametrised by arc length, with a speed and a ramp up and down | its start, the end of each ramp, its end, and where its pieces meet (a line and an arc, two cubics) |
 | `Waypoints` (stops, speed, corners, start) | a walk through stops, standing at each for its `dwell` | as `Path`, and the start and end of every dwell |
-| `Keys` (keys, between) | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic`: the first and last) |
+| `Keys` (keys, between) | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic` too: its acceleration jumps at each) |
 | `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` | combinators on the motions inside them | derived: see below |
 | `In` (frame, motion) | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
 
@@ -91,14 +91,22 @@ in `Motion::anchor`, `anchor_for`, `shifted`, `kind`, `variant`, `starter`, `val
 
 **Limits** (`docs/slices/S6.md` §3.1): the tree is at most `MAX_MOTION_DEPTH` 16 deep and
 `MAX_MOTION_NODES` 256 nodes; a path, a walk, a key list or a sequence at most `MAX_PATH_POINTS`
-4096; a body at most `MAX_BREAKS` 100 000 kinks in the timeline. `Motion::validate` refuses each
-saying the number.
+4096; a body at most `MAX_BREAKS` 100 000 kinks in the read's window. `Motion::validate` refuses the
+first three saying the number; the kinks are counted by `Poses::check` (called by `SceneSpec::validate`,
+not by `Motion::validate`, which has no timeline): a repeat whose copies would give more lists
+`MAX_BREAKS` + 2 of them and no more (it saturates), so the count is always over the bound and refused,
+saying so, however short its period or fast the warp over it.
 
 **`In` frames.** The frame body's pose is composed with the local motion's (its position plus its
 turn applied to the local position; its turn composed with the body's own orientation). `In`
-belongs at the root of a motion or under `Sequence`, `Repeat`, `Warp` and `Reverse`: a body's turn
-is the frame's turn only through those. Frames nest (a person in a train in a ship), never in a
-circle. A tree's refusals end with the body's label, since a path's index moves.
+belongs at the root of a motion or under `Sequence` (which does not map the clock) and `In`: a body's
+turn is the frame's turn only through those. A frame is the frame body's pose at each instant of the
+**scene's** clock, so an `In` under a `Warp`, `Repeat` or `Reverse` (which would read the frame at the
+mapped clock), or under a `Sum`, `Mirror` or `Scale`, is refused in words, saying to put the combinator
+inside the `In`. Frames nest (a person in a train in a ship), never in a circle; finding one is a
+three-colour walk and what is derived through a frame is kept, so a chain of 1000 is checked in
+milliseconds. `Poses::of(scene, n)` is one body's poses and its frames'; `Poses::new` is the scene's
+(each is built once for a loop, not once a body). A tree's refusals end with the body's label, since a path's index moves.
 
 **Tests that hold a tree**: `tests/motion_trees.rs` in `cav-sim` (M1 to M5: composed against
 closed forms bit for bit, every kink listed and cut at in a read, jumps and frames refused in

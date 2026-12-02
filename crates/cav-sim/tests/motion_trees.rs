@@ -219,9 +219,14 @@ fn sorted_close(got: &[f64], want: &[f64]) -> bool {
     got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-12)
 }
 
-/// **M2, the list.** Criterion, written before measuring. For 15 trees whose kinks are worked out
-/// by hand (below, each with its working), the breaks through the tree are those exactly (to
-/// 1e-12 s), in rising order, each once. Control: a list with one of them left out is not equal.
+/// **M2, the list.** Criterion, written before measuring. For 16 trees whose kinks are worked out
+/// by hand (below, each with its working), the breaks through the tree are those, in rising order,
+/// each once: bit for bit where the hand working is whole numbers and sums of them, to 1e-12 s
+/// where it takes a square root, π or an inverse easing (the two cases that say so). A cubic
+/// through keys has a kink at every key (its acceleration jumps there). Controls, that test the
+/// property and not the comparator: a list moved by 1e-6 s is not equal; and where a combinator
+/// maps its child's clock or repeats it (a warp, a reverse, a repeat) the child's own list, the
+/// one a combinator that dropped its mapping would give, is not equal.
 #[test]
 fn every_kink_of_a_composed_motion_is_listed() {
     let a = [0.0; 3];
@@ -382,7 +387,7 @@ fn every_kink_of_a_composed_motion_is_listed() {
                 between: Between::Cubic,
             },
             (-100.0, 100.0),
-            vec![1.0, 4.0],
+            vec![1.0, 3.0, 4.0],
         ),
         (
             "keys, step",
@@ -403,10 +408,31 @@ fn every_kink_of_a_composed_motion_is_listed() {
     ];
     for (name, motion, (lo, hi), want) in &cases {
         let got = motion.breaks_within(*lo, *hi);
-        assert!(sorted_close(&got, want), "{name}: {got:?}, worked by hand: {want:?}");
-        // Control: with one left out it is not the same list.
+        let loose = name.contains("easing") || name.contains("rounded");
+        let tolerance = if loose { 1e-12 } else { 0.0 };
+        let equal = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tolerance)
+        };
+        assert!(equal(&got, want), "{name}: {got:?}, worked by hand: {want:?}");
+        // Control: one of them moved by a microsecond is not the same list.
         if !want.is_empty() {
-            assert!(!sorted_close(&got, &want[1..]), "{name}: the comparison cannot fail");
+            let mut moved = want.clone();
+            moved[0] += 1e-6;
+            assert!(!equal(&got, &moved), "{name}: the comparison cannot fail");
+        }
+        // Control: the list a combinator would give if it did not map its child's clock.
+        let (Motion::Warp { motion: inner, .. }
+        | Motion::Reverse { motion: inner, .. }
+        | Motion::Repeat { motion: inner, .. }) = motion
+        else {
+            continue;
+        };
+        if !want.is_empty() {
+            let unmapped = inner.breaks_within(*lo, *hi);
+            assert!(
+                !equal(&unmapped, want),
+                "{name}: the child's own list is the answer, so nothing is mapped"
+            );
         }
     }
     // A body in a frame has its frame's kinks too: a train that sets off at 2 and stops at 12, and
@@ -982,4 +1008,218 @@ fn a_walker_on_a_train_is_read_where_it_is() {
     let alone = scene_of(vec![body("walker", walk)]);
     let wrong = read_with(&alone, 0, readout, vec![]);
     assert!((wrong[0] - through[0]).abs() > 1e-6 || (wrong[1] - through[1]).abs() > 1e-6);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The review of PR 334: what it found, each with a control that fails when it is put back.
+
+/// **I1.** Criterion, written before measuring. 100 kg on cubic keys every 0.25 s from 6 s, read at
+/// 10 s (its flight spans a dozen interior keys): the read with the breaks derived through the
+/// tree equals the read cut at every key to `PHASE_TOLERANCE`; the read cut at the first and last
+/// key only (what the tree listed before) misses it by more than that.
+#[test]
+fn a_cubic_through_keys_is_cut_at_every_key() {
+    use cav_core::forward::PHASE_TOLERANCE;
+    let keys: Vec<Key> = (0..40)
+        .map(|i| Key {
+            t: 6.0 + 0.25 * f64::from(i),
+            at: [if i % 2 == 0 { 1.0 } else { 1.3 }, -2.0 + 0.1 * f64::from(i), 1.0],
+        })
+        .collect();
+    let times: Vec<f64> = keys.iter().map(|k| k.t).collect();
+    let mut mover = body("mover", Motion::Keys { keys, between: Between::Cubic });
+    mover.mass = 100.0;
+    let scene = scene_of(vec![mover]);
+    assert_eq!(scene.validate(), Ok(()));
+    let derived = scene.poses().breaks(0, -2000.0, 2100.0);
+    assert_eq!(derived, times, "a kink at every key");
+    let every = read_with(&scene, 0, 10.0, times.clone());
+    let read = read_with(&scene, 0, 10.0, derived);
+    let miss = (read[0] - every[0]).abs().max((read[1] - every[1]).abs());
+    println!("I1 derived against every key: {miss:e} rad");
+    assert!(miss <= PHASE_TOLERANCE, "{miss:e}");
+    let ends = read_with(&scene, 0, 10.0, vec![times[0], times[times.len() - 1]]);
+    let miss = (ends[0] - every[0]).abs();
+    println!("I1 control, the ends only: {miss:e} rad");
+    assert!(miss > PHASE_TOLERANCE, "control: {miss:e}");
+}
+
+/// A repeat of a triangle out and back in `period` seconds, in a scene of 100 s.
+fn repeating(period: f64) -> SceneSpec {
+    let keys = vec![
+        Key { t: 0.0, at: [1.0, 0.0, 1.0] },
+        Key { t: 0.5 * period, at: [1.1, 0.0, 1.0] },
+        Key { t: period, at: [1.0, 0.0, 1.0] },
+    ];
+    let triangle = Motion::Keys { keys, between: Between::Linear };
+    scene_of(vec![body("ticker", Motion::Repeat { period, motion: Box::new(triangle) })])
+}
+
+/// **I2.** Criterion, written before measuring. The read can cut at 100 000 kinks a body in its
+/// window (4100 s for 100 s of timeline); a repeat whose copies would give more is refused saying
+/// so, however many more: at periods of 0.075 s (about 109 000 kinks), 0.03, 0.001 s and a
+/// vanishing 1e-6 s, and under a warp that speeds a 1 s repeat by 100. Control: a repeat of 0.09 s
+/// (about 91 000 kinks) is accepted, and lists them.
+#[test]
+fn a_repeat_of_too_short_a_period_is_always_refused() {
+    for period in [0.075, 0.05, 0.03, 0.001, 1e-6] {
+        let why = repeating(period).validate().unwrap_err().to_string();
+        assert!(why.contains("more than 100000 kinks") && why.contains("ticker"), "{period} s: {why}");
+    }
+    let mut warped = repeating(1.0);
+    let inner = warped.bodies[0].motion.clone();
+    warped.bodies[0].motion =
+        Motion::Warp { map: TimeMap::Rate { rate: 100.0, offset: 0.0 }, motion: Box::new(inner) };
+    let why = warped.validate().unwrap_err().to_string();
+    assert!(why.contains("more than 100000 kinks"), "{why}");
+    // Control: just under the bound it is accepted, with its kinks (a seam and the middle each copy).
+    let fine = repeating(0.09);
+    assert_eq!(fine.validate(), Ok(()));
+    let listed = fine.poses().breaks(0, -2000.0, 2100.0).len();
+    assert!((90_000..100_000).contains(&listed), "{listed} kinks");
+}
+
+/// A chain of `n` bodies, each in the frame of the next, and of the one after it at another time
+/// (the shape in which finding a circle by walking every path takes 7× longer for every 4 bodies).
+fn chain(n: usize) -> SceneSpec {
+    let inside = |frame: usize| Motion::In {
+        frame: format!("b{frame}"),
+        motion: Box::new(Motion::Static { position: [0.0; 3] }),
+    };
+    let bodies = (0..n)
+        .map(|i| {
+            let motion = if i + 2 < n {
+                Motion::Sequence(vec![
+                    Piece { until: 1.0, motion: inside(i + 1) },
+                    Piece { until: 2.0, motion: inside(i + 2) },
+                ])
+            } else {
+                Motion::Static { position: [0.0; 3] }
+            };
+            body(&format!("b{i}"), motion)
+        })
+        .collect();
+    scene_of(bodies)
+}
+
+/// **I3.** Criterion, written before measuring. A chain of frames of 200 bodies validates and
+/// lists the kinks of its first body in under 1 s (debug build), and a chain of 1000 (the most a
+/// scene may have) in under 10 s; closing the chain into a circle is refused, naming it, as quickly.
+/// A walk of every path takes 7× longer for each 4 bodies (5.5 ms at 20, 246 ms at 28): hours at
+/// 60, so a bound of seconds at 1000 cannot be met by it.
+#[test]
+fn a_long_chain_of_frames_is_checked_in_time() {
+    for (n, seconds) in [(200, 1.0), (1000, 10.0)] {
+        let scene = chain(n);
+        let started = std::time::Instant::now();
+        assert_eq!(scene.validate(), Ok(()), "{n} bodies");
+        let kinks = scene.poses().breaks(0, -2000.0, 2100.0);
+        let took = started.elapsed().as_secs_f64();
+        println!("I3 {n} bodies: validate and breaks in {took:.3} s ({} kinks)", kinks.len());
+        assert!(took < seconds, "{n} bodies took {took} s");
+        assert_eq!(kinks, [1.0, 2.0], "the joints, once each, however many frames they are in");
+        // Control: a circle through the chain is found, quickly, and named.
+        let mut circle = chain(n);
+        circle.bodies[n - 1].motion =
+            Motion::In { frame: "b0".into(), motion: Box::new(Motion::Static { position: [0.0; 3] }) };
+        let started = std::time::Instant::now();
+        let why = circle.validate().unwrap_err().to_string();
+        assert!(why.contains("circle") && why.contains("`b0`"), "{why}");
+        assert!(started.elapsed().as_secs_f64() < seconds, "the circle took {:?}", started.elapsed());
+    }
+}
+
+/// **Minor 4.** Criterion, written before measuring. A frame is the frame body's pose at each
+/// instant of the scene's clock: a motion in a frame inside a `Warp`, a `Repeat` or a `Reverse`
+/// (which would read the frame at the mapped clock) is refused saying to put the combinator inside
+/// the `In`; the way that is meant, `In { Warp { … } }`, puts the walker at the train's place at
+/// `t` plus the warped walk: at 10 s a train at 10 m/s is 100 m along and the walker's walk at
+/// the warped 5 s is added to that. Control: the refused way would have put the train at 50 m.
+#[test]
+fn a_frame_is_read_at_the_scene_clock() {
+    let train = body("train", pass([0.0; 3], [1000.0, 0.0, 0.0], 0.0, 10.0));
+    let walk = pass([0.0; 3], [0.0, 100.0, 0.0], 0.0, 1.0);
+    for outer in ["Warp", "Repeat", "Reverse"] {
+        let inner = Motion::In { frame: "train".into(), motion: Box::new(walk.clone()) };
+        let wrapped = match outer {
+            "Warp" => Motion::Warp { map: TimeMap::Rate { rate: 0.5, offset: 0.0 }, motion: Box::new(inner) },
+            "Repeat" => Motion::Repeat { period: 10.0, motion: Box::new(inner) },
+            _ => Motion::Reverse { about: 0.0, motion: Box::new(inner) },
+        };
+        let why = scene_of(vec![train.clone(), body("walker", wrapped)]).validate().unwrap_err().to_string();
+        assert!(
+            why.contains("`train`") && why.contains(outer) && why.contains("inside the `In` instead"),
+            "{outer}: {why}"
+        );
+    }
+    let meant = Motion::In {
+        frame: "train".into(),
+        motion: Box::new(Motion::Warp {
+            map: TimeMap::Rate { rate: 0.5, offset: 0.0 },
+            motion: Box::new(walk.clone()),
+        }),
+    };
+    let scene = scene_of(vec![train.clone(), body("walker", meant)]);
+    assert_eq!(scene.validate(), Ok(()));
+    let at = scene.poses().position(1, 10.0).to_array();
+    assert!(gap(at, [100.0, 5.0, 0.0]) < 1e-12, "{at:?}");
+    assert!(gap(at, [50.0, 5.0, 0.0]) > 40.0, "control: the train at the mapped clock is 50 m along");
+}
+
+/// **Minor 7 (g).** Criterion, written before measuring. In a scene with one broken frame (a body
+/// in the frame of nothing) the other bodies in frames keep them: a walker on a train is where the
+/// train and its walk put it, and only the broken body is placed with its frame at the origin.
+#[test]
+fn only_the_broken_body_loses_its_frame() {
+    let train = body("train", pass([0.0; 3], [100.0, 0.0, 0.0], 0.0, 1.0));
+    let local = Motion::Static { position: [0.0, 0.0, 1.0] };
+    let on = |frame: &str| Motion::In { frame: frame.into(), motion: Box::new(local.clone()) };
+    let scene = scene_of(vec![train, body("walker", on("train")), body("ghost", on("nothing"))]);
+    assert!(scene.validate().is_err());
+    let poses = cav_sim::Poses::new(&scene);
+    assert!(gap(poses.position(1, 10.0).to_array(), [10.0, 0.0, 1.0]) < 1e-12, "the walker is on the train");
+    assert_eq!(poses.position(2, 10.0).to_array(), [0.0, 0.0, 1.0], "the ghost is at the origin");
+    // Control: the walker alone, with its train taken away, would be where the ghost is.
+    let alone = scene_of(vec![body("walker", on("train"))]);
+    assert_eq!(cav_sim::Poses::new(&alone).position(0, 10.0).to_array(), [0.0, 0.0, 1.0]);
+}
+
+/// **Minor 6.** One body's poses (`Poses::of`) are those of the whole scene's, bit for bit, for the
+/// body and for the frames it is in, and the other bodies are at rest at the origin.
+#[test]
+fn the_poses_of_one_body_are_those_of_the_scene() {
+    let scene = chain(30);
+    let all = cav_sim::Poses::new(&scene);
+    let one = cav_sim::Poses::of(&scene, 3);
+    for t in [0.0, 0.5, 1.5, 2.5] {
+        assert_eq!(bits(one.position(3, t).to_array()), bits(all.position(3, t).to_array()));
+    }
+    assert_eq!(one.breaks(3, -10.0, 10.0), all.breaks(3, -10.0, 10.0));
+    let train = scene_of(vec![
+        body("train", pass([0.0; 3], [100.0, 0.0, 0.0], 0.0, 1.0)),
+        body(
+            "walker",
+            Motion::In { frame: "train".into(), motion: Box::new(pass([0.0; 3], [0.0, 5.0, 0.0], 1.0, 1.0)) },
+        ),
+    ]);
+    let of = cav_sim::Poses::of(&train, 1);
+    let all = cav_sim::Poses::new(&train);
+    for t in [0.0, 2.0, 7.0] {
+        assert_eq!(bits(of.position(1, t).to_array()), bits(all.position(1, t).to_array()));
+    }
+    // Control: the train's own place is the origin's in a poses of the walker alone only for bodies
+    // outside its frames: ask for body 0 of a poses of body 1 and it is there, as its frame is.
+    assert!(gap(of.position(0, 50.0).to_array(), [50.0, 0.0, 0.0]) < 1e-12);
+    let lone = cav_sim::Poses::of(
+        &scene_of(vec![
+            body("a", pass([0.0; 3], [9.0, 0.0, 0.0], 0.0, 1.0)),
+            body("b", Motion::Static { position: [1.0; 3] }),
+        ]),
+        1,
+    );
+    assert_eq!(
+        lone.position(0, 5.0).to_array(),
+        [0.0; 3],
+        "a body that is not a frame of it is at rest at the origin"
+    );
 }

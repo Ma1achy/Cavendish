@@ -1105,7 +1105,7 @@ impl SceneSpec {
     /// When there is no body `n`.
     #[must_use]
     pub fn body_position(&self, n: usize, time: f64) -> [f64; 3] {
-        self.poses().position(n, time).to_array()
+        crate::Poses::of(self, n).position(n, time).to_array()
     }
 
     /// The schedule's own checks: every number in its range, and no shot begun before the one

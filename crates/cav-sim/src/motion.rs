@@ -304,15 +304,17 @@ fn scaled(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
-/// A `Sum`, `Mirror` or `Scale` acts on positions in the world's frame: a part that is in another
-/// body's frame would be added, reflected or scaled with the frame's position in it, and its turn
-/// would not follow. Refused in words, with what to write instead (the combinator inside the `In`).
+/// A `Sum`, `Mirror`, `Scale`, `Warp`, `Repeat` or `Reverse` acts on positions in the world's frame
+/// or maps the clock: a part that is in another body's frame would be added, reflected or scaled
+/// with the frame's position in it, or see the frame at the mapped clock, and its turn would not
+/// follow. Refused in words, with what to write instead (the combinator inside the `In`: the frame
+/// is the frame body's pose at each instant of the scene's clock).
 fn refuse_frames_below(at: &str, combinator: &str, field: &str, below: &Motion) -> Result<(), String> {
     match below.frame_labels().first() {
         None => Ok(()),
         Some(frame) => Err(format!(
-            "{at}.{field}: a motion in the frame of `{frame}` cannot be inside a `{combinator}`, which would act on the \
-             frame's position too; put the `{combinator}` inside the `In` instead"
+            "{at}.{field}: a motion in the frame of `{frame}` cannot be inside a `{combinator}`, which would act on \
+the frame's position or clock too; put the `{combinator}` inside the `In` instead"
         )),
     }
 }
@@ -1014,6 +1016,7 @@ impl Motion {
             }
             Self::Repeat { period, ref motion } => {
                 number("period", period, 0.0, limits::DURATION, true)?;
+                refuse_frames_below(at, "Repeat", "Repeat.motion", motion)?;
                 motion.validate(&format!("{at}.Repeat.motion"))?;
                 self.check_joints(at)
             }
@@ -1033,10 +1036,12 @@ impl Motion {
                         }
                     }
                 }
+                refuse_frames_below(at, "Warp", "Warp.motion", motion)?;
                 motion.validate(&format!("{at}.Warp.motion"))
             }
             Self::Reverse { about, ref motion } => {
                 number("about", about, -limits::DURATION, limits::DURATION, false)?;
+                refuse_frames_below(at, "Reverse", "Reverse.motion", motion)?;
                 motion.validate(&format!("{at}.Reverse.motion"))
             }
             Self::Mirror { point: on, normal, ref motion } => {
@@ -1231,6 +1236,8 @@ mod tests {
                 Piece { until: 4.0, motion: Motion::Static { position: [0.0; 3] } },
                 Piece { until: 8.0, motion: Motion::Static { position: [0.0; 3] } },
             ]),
+            // One piece stops after its `until`: it does not repeat though its piece does (1 Hz).
+            Motion::Sequence(vec![Piece { until: 10.0, motion: ring(1.0) }]),
             Motion::starter("Path", [0.0; 3]).unwrap(),
             Motion::starter("Waypoints", [0.0; 3]).unwrap(),
             Motion::Keys {
