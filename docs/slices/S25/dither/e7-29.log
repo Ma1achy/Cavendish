@@ -1,0 +1,14 @@
+# TASK-S25-29 E7, 2 Dec 2026, NOT a quiet window (other agents building): cav bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off, CAV_GPU_TIMING=1, alternated; p50 p99 ms. main = origin/main 7e5de4d, s2529 = this branch
+q-main-1: # ms 4.024 7.531|# gpu_chunks_ms 0.078 0.125|# gpu_bricks_ms 1.683 2.910|
+q-s2529-1: # ms 3.681 8.771|# gpu_chunks_ms 0.096 0.140|# gpu_bricks_ms 1.492 2.565|
+q-main-2: # ms 3.574 7.528|# gpu_chunks_ms 0.106 0.185|# gpu_bricks_ms 1.538 2.922|
+q-s2529-2: # ms 3.076 7.324|# gpu_chunks_ms 0.110 0.193|# gpu_bricks_ms 1.240 2.571|
+q-main-3: # ms 3.336 7.303|# gpu_chunks_ms 0.112 0.191|# gpu_bricks_ms 1.469 2.942|
+q-s2529-3: # ms 3.033 8.514|# gpu_chunks_ms 0.113 0.192|# gpu_bricks_ms 1.239 2.568|
+# The same in the coordinator's quiet window (reviewers paused), after the gpu tier:
+q-main-1: # ms 4.232 8.727|# gpu_chunks_ms 0.078 0.132|# gpu_bricks_ms 1.689 2.933|
+q-s2529-1: # ms 3.483 7.620|# gpu_chunks_ms 0.095 0.134|# gpu_bricks_ms 1.475 2.578|
+q-main-2: # ms 3.541 7.298|# gpu_chunks_ms 0.106 0.186|# gpu_bricks_ms 1.537 2.910|
+q-s2529-2: # ms 3.125 7.199|# gpu_chunks_ms 0.110 0.192|# gpu_bricks_ms 1.237 2.574|
+q-main-3: # ms 3.481 9.663|# gpu_chunks_ms 0.112 0.192|# gpu_bricks_ms 1.477 2.927|
+q-s2529-3: # ms 2.919 7.362|# gpu_chunks_ms 0.111 0.190|# gpu_bricks_ms 1.241 2.577|

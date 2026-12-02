@@ -76,6 +76,12 @@ fn nonzero(v: vec3<f32>) -> vec3<f32> {
 // sub-block by sub-block over the 4³ mask, cell by cell inside an occupied sub-block. The CPU
 // twin is `world::march`, the same steps in f32.
 fn march(base: u32, start: vec3<f32>, toward: vec3<f32>, entry_face: u32) -> Hit {
+    return march_until(base, start, toward, entry_face, 3.0e38);
+}
+
+// As `march`, but no hit past `until` (in t): the march stops there (TASK-S25-29, the seams'
+// band's pass, whose samples past the band are not drawn).
+fn march_until(base: u32, start: vec3<f32>, toward: vec3<f32>, entry_face: u32, until: f32) -> Hit {
     let dir = nonzero(toward);
     var out = Hit(0u, 0.0, vec3<i32>(0), entry_face, 0u);
     let step = vec3<i32>(select(vec3<i32>(-1), vec3<i32>(1), dir > vec3<f32>(0.0)));
@@ -99,6 +105,9 @@ fn march(base: u32, start: vec3<f32>, toward: vec3<f32>, entry_face: u32) -> Hit
             var ff = face;
             for (var m = 0u; m < 24u; m = m + 1u) {
                 out.steps = out.steps + 1u;
+                if tf > until {
+                    return out;
+                }
                 if cell_set(base, c) {
                     out.hit = 1u;
                     out.t = tf;
@@ -118,6 +127,9 @@ fn march(base: u32, start: vec3<f32>, toward: vec3<f32>, entry_face: u32) -> Hit
         }
         let a = least(coarse_next);
         t = coarse_next[a];
+        if t > until {
+            return out;
+        }
         coarse_next[a] = coarse_next[a] + coarse_delta[a];
         s[a] = s[a] + step[a];
         face = face_of(a, step[a]);

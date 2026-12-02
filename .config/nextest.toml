@@ -78,3 +78,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(gpu_no_stand_in_over_what_is_ready) | test(gpu_a_stand_in_in_front_of_the_ready_is_drawn_control) | test(gpu_stand_in_regions_from_the_boxes_control) | test(gpu_stand_in_regions_at_speed)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 5 }
+# The seams' band and flicker tests (TASK-S25-27, -29): each flies 240-frame flights over town,
+# every frame drawn two or more times and read back; beside each other in the gpu tier they met
+# the two-minute watchdog. One at a time, up to five minutes each (a watchdog, not a criterion).
+[[profile.default.overrides]]
+filter = 'test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 5 }

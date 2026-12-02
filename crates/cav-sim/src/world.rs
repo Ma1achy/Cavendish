@@ -638,6 +638,193 @@ pub fn budgeted_orders(cubes: &[Cube], aim: &walk::Aim, budget: f64) -> (Vec<u8>
     (orders, aim.per * bound)
 }
 
+/// The share of what the walk's ledger and the local expansion's audit leave of the read's
+/// tolerance that the near leaves' budgeted split may spend (TASK-S25-06): its truncation bound,
+/// added to both interferometers' ledgers, is at most this of it. With [`SERIES_SHARE`] the two
+/// spend at most `2 × (SERIES_SHARE + SPLIT_SHARE)` of what was left, which is all of it.
+pub const SPLIT_SHARE: f64 = 0.25;
+
+/// The most times a near leaf is halved by [`split_near`] (TASK-S25-06): a leaf that is not read
+/// by series alone within this many halvings is left to the kernel's own way whole. One: the
+/// kernel reads a leaf within three sides of a point by its closed form in about 1 µs, and the
+/// 36 to 64 pieces of a second halving cost more than that; one halving's 8 pieces cost 0.5 to
+/// 0.8 µs (`near_leaves_measured`, `docs/slices/S25.md` §7.24).
+pub const MAX_BUDGET_SPLIT: u32 = 1;
+
+/// The most rounds [`split_near`] takes to find its `ε`: each round that overshoots the budget
+/// tries a smaller one; past this many the near leaves are left to the kernel's own way.
+const MAX_SPLIT_ROUNDS: usize = 16;
+
+/// The near leaves of a read split as its budget allows ([`split_near`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearSplit {
+    /// The leaves as they are read: each far leaf as it was, each near one as the pieces it was
+    /// split into (exact: eight uniform halves of a uniform cube are the cube), in the order of
+    /// the leaves they came from, a split leaf's pieces in octant order.
+    pub cubes: Vec<Cube>,
+    /// Each of `cubes`' series order ([`EXACT_ORDER`]: the kernel's own way), as
+    /// [`WorldSource::orders`].
+    pub orders: Vec<u8>,
+    /// The bound on what the split's series leave out, radians, on each interferometer: at most
+    /// the budget given.
+    pub bound: f64,
+    /// How many near leaves were split.
+    pub split: usize,
+    /// How many pieces, near leaves whole or their pieces, are left to the kernel's own way.
+    pub exact: usize,
+    /// The `ε` (a fraction of each piece's monopole) the pieces' orders were chosen by; 0 when
+    /// nothing was split.
+    pub epsilon: f64,
+}
+
+/// The near leaves' error-bounded split, stopped where the read's budget allows (TASK-S25-06,
+/// `docs/slices/S25.md` §7.24). A leaf whose series does not converge within the read's budget
+/// at the atoms' path ([`EXACT_ORDER`] in `orders`, from [`budgeted_orders`]) was read by the
+/// kernel's own split, which halves it at every point of the flight until each half's series
+/// converges to the rounding of one `f64` (the near leaves' 17 to 68 µs a call). Here it is
+/// halved once for the whole flight, against the atoms' path (the vertical segment from
+/// `aim.base` up `aim.height`, which holds every arm point), each piece taking the lowest series
+/// order whose bound ([`cav_core::voxel::kernel::series_bound`]) is at most `ε` of its monopole at
+/// its distance from the path, as [`budgeted_orders`] does for whole leaves. A piece within reach
+/// of the path, or still not converging after [`MAX_BUDGET_SPLIT`] halvings, is left to the
+/// kernel's own way.
+///
+/// The bound (the pieces' own, `2|m| series_bound(L)/R` summed, through the flight by `per`, as
+/// [`budgeted_orders`]'s) is at most `budget`: `ε` is found by trying the budget over the near
+/// leaves' monopoles and halving (by the overshoot) until the bound fits, never below the
+/// kernel's own [`cav_core::voxel::kernel::SERIES_EPSILON`]; failing that nothing is split.
+/// `max_depth` is [`MAX_BUDGET_SPLIT`] for a read, other depths only to measure.
+#[must_use]
+pub fn split_near(cubes: &[Cube], orders: &[u8], aim: &walk::Aim, budget: f64, max_depth: u32) -> NearSplit {
+    use cav_core::voxel::kernel::SERIES_EPSILON;
+    let reach = |side: f64| side * 3f64.sqrt() / 2.0;
+    let near = |i: usize| orders.get(i).is_none_or(|&o| o == EXACT_ORDER);
+    let unsplit = || NearSplit {
+        cubes: cubes.to_vec(),
+        orders: if orders.is_empty() { Vec::new() } else { orders.to_vec() },
+        bound: 0.0,
+        split: 0,
+        exact: (0..cubes.len()).filter(|&i| near(i)).count(),
+        epsilon: 0.0,
+    };
+    let positive = |v: f64| v > 0.0 && v.is_finite();
+    // The near leaves' monopoles at the path: the first try at `ε`.
+    let weight: f64 = (0..cubes.len())
+        .filter(|&i| near(i))
+        .map(|i| {
+            let (c, mass, side) = cubes[i];
+            let r = to_segment(c, aim.base, aim.height);
+            if r > reach(side) { 2.0 * mass.abs() / r } else { 0.0 }
+        })
+        .sum();
+    if !positive(budget) || !positive(weight) || !positive(aim.per) {
+        return unsplit();
+    }
+    let mut epsilon = (budget / (aim.per * weight)).max(SERIES_EPSILON);
+    for _ in 0..MAX_SPLIT_ROUNDS {
+        let mut bound = 0.0;
+        for i in (0..cubes.len()).filter(|&i| near(i)) {
+            near_pieces(cubes[i], epsilon, aim, max_depth, &mut |_, _, b| bound += b);
+        }
+        let bound = aim.per * bound;
+        if bound <= budget {
+            let mut out = NearSplit {
+                cubes: Vec::with_capacity(cubes.len()),
+                orders: Vec::with_capacity(cubes.len()),
+                bound,
+                split: 0,
+                exact: 0,
+                epsilon,
+            };
+            for (i, &cube) in cubes.iter().enumerate() {
+                if !near(i) {
+                    out.cubes.push(cube);
+                    out.orders.push(orders[i]);
+                    continue;
+                }
+                let before = out.cubes.len();
+                near_pieces(cube, epsilon, aim, max_depth, &mut |piece, order, _| {
+                    out.cubes.push(piece);
+                    out.orders.push(order);
+                    if order == EXACT_ORDER {
+                        out.exact += 1;
+                    }
+                });
+                if out.cubes.len() > before + 1 {
+                    out.split += 1;
+                }
+            }
+            return out;
+        }
+        if epsilon <= SERIES_EPSILON {
+            break;
+        }
+        epsilon = (0.5 * epsilon * budget / bound).max(SERIES_EPSILON);
+    }
+    unsplit()
+}
+
+/// One near leaf's plan ([`split_near`]): each piece it is read as, in octant order, to `visit`
+/// with its series order ([`EXACT_ORDER`] for the kernel's own way) and the bound on what that
+/// order leaves out of `(V(upper) − V(lower))/G` at any two points of the atoms' path, kg/m
+/// (`2|m| series_bound(L, s, R)/R`, `R` the piece's distance from the path; 0 for the kernel's
+/// own way). A piece clear of the path (farther than its circumradius) whose series converges at
+/// `epsilon` there takes it; otherwise it is halved, but only when every one of its pieces, at
+/// most `max_depth` halvings down, then takes a series: a split that leaves any piece to the
+/// kernel's own way is not made, and the leaf is read the kernel's own way whole (a piece by the
+/// path costs the kernel as much as the leaf did, so such a split is slower: measured in §7.24).
+pub fn near_pieces(
+    cube: Cube,
+    epsilon: f64,
+    aim: &walk::Aim,
+    max_depth: u32,
+    visit: &mut dyn FnMut(Cube, u8, f64),
+) {
+    use cav_core::voxel::kernel::{order_within, series_bound};
+    let order = |(c, _, side): Cube| {
+        let r = to_segment(c, aim.base, aim.height);
+        if r > side * 3f64.sqrt() / 2.0 { order_within(side, r, epsilon).map(|o| (o, r)) } else { None }
+    };
+    let halves = |(c, mass, side): Cube| {
+        let q = 0.25 * side;
+        std::array::from_fn::<Cube, 8, _>(|i| {
+            let o = Vec3::new(
+                if i & 1 == 0 { -q } else { q },
+                if i & 2 == 0 { -q } else { q },
+                if i & 4 == 0 { -q } else { q },
+            );
+            (c + o, 0.125 * mass, 0.5 * side)
+        })
+    };
+    // Whether `cube` is read by series alone within `depth` more halvings.
+    fn by_series(
+        cube: Cube,
+        depth: u32,
+        order: &dyn Fn(Cube) -> Option<(usize, f64)>,
+        halves: &dyn Fn(Cube) -> [Cube; 8],
+    ) -> bool {
+        order(cube).is_some()
+            || (depth > 0 && halves(cube).into_iter().all(|h| by_series(h, depth - 1, order, halves)))
+    }
+    // `cube` read by series (`by_series` said it can be): its pieces to `visit`.
+    fn go(
+        cube: Cube,
+        order: &dyn Fn(Cube) -> Option<(usize, f64)>,
+        halves: &dyn Fn(Cube) -> [Cube; 8],
+        visit: &mut dyn FnMut(Cube, u8, f64),
+    ) {
+        match order(cube) {
+            Some((l, r)) => visit(cube, l as u8, 2.0 * cube.1.abs() * series_bound(l, cube.2, r) / r),
+            None => halves(cube).into_iter().for_each(|h| go(h, order, halves, visit)),
+        }
+    }
+    if by_series(cube, max_depth, &order, &halves) {
+        go(cube, &order, &halves, visit);
+    } else {
+        visit(cube, EXACT_ORDER, 0.0);
+    }
+}
+
 /// Leaves a [`WorldSource`] sums on one thread: past this, its leaves are summed in blocks of
 /// this many on [`crate::read::threads`] threads and the blocks' sums added in order, so the bits
 /// do not depend on the number of threads.
@@ -849,6 +1036,9 @@ pub struct TowerRead {
     /// The bound on what the leaves' budgeted series orders leave out, radians, on each
     /// interferometer ([`budgeted_orders`], TASK-S25-07): already in `ledger`, both entries.
     pub series: f64,
+    /// The bound on what the near leaves' budgeted split leaves out, radians, on each
+    /// interferometer ([`split_near`], TASK-S25-06): already in `ledger`, both entries.
+    pub split: f64,
     /// How many chunks' changes have been patched into this read since it was made by a walk
     /// (TASK-S25-25, [`patch_tower`]); 0 for a read made afresh. A patched read's `cut`,
     /// `ledger` and `local` are those of the read it was patched from.
@@ -878,6 +1068,30 @@ pub fn max_work(reader: &Reader, share: u64) -> u64 {
     share.checked_div(4 * reader.instrument().node_count(&[])).unwrap_or(u64::MAX)
 }
 
+/// The leaves `cut` reads one by one, from `trees` (as [`read_tower`] takes them), in the order
+/// the read sums them: the chunks opened whole, then the runs.
+///
+/// # Errors
+/// When a chunk the cut opened is not among `trees`.
+pub(crate) fn cut_cubes<T: Borrow<inner::ChunkTree>>(
+    trees: &[T],
+    cut: &walk::Cut,
+) -> Result<Vec<Cube>, String> {
+    let mut cubes = Vec::with_capacity(usize::try_from(cut.leaves).unwrap_or(0));
+    let tree = |key: &ChunkKey| {
+        walk::find_tree(trees, key)
+            .map(|at| walk::tree_at(trees, at))
+            .map_err(|_| format!("chunk {:?} was opened but not made", key.to_array()))
+    };
+    for key in &cut.whole {
+        cubes.extend_from_slice(&tree(key)?.cubes);
+    }
+    for (key, run) in &cut.runs {
+        cubes.extend_from_slice(&tree(key)?.cubes[run.start as usize..run.end as usize]);
+    }
+    Ok(cubes)
+}
+
 /// Reads the world at the tower `aim` describes (its base, height and flight's scale), with
 /// `reader`, at `readout`: the leaves `cut` reads one by one (from `trees`, which hold at least
 /// its opened chunks', sorted by key, directly or shared) with the exact kernel, and its accepted nodes by `aim.rule`, the
@@ -899,18 +1113,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     cut: walk::Cut,
     share: u64,
 ) -> Result<TowerRead, String> {
-    let mut cubes = Vec::with_capacity(usize::try_from(cut.leaves).unwrap_or(0));
-    let tree = |key: &ChunkKey| {
-        walk::find_tree(trees, key)
-            .map(|at| walk::tree_at(trees, at))
-            .map_err(|_| format!("chunk {:?} was opened but not made", key.to_array()))
-    };
-    for key in &cut.whole {
-        cubes.extend_from_slice(&tree(key)?.cubes);
-    }
-    for (key, run) in &cut.runs {
-        cubes.extend_from_slice(&tree(key)?.cubes[run.start as usize..run.end as usize]);
-    }
+    let cubes = cut_cubes(trees, &cut)?;
     let rule = aim.rule;
     let nodes = walk::far_field(octree, trees, &cut, rule).nodes;
     let along = local::Along {
@@ -937,9 +1140,14 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     // tolerance (TASK-S25-07); their bound goes in both interferometers' ledgers.
     let left = tolerance - ledger[0] - ledger[1] - source.far.found.audit;
     let (orders, series) = budgeted_orders(&source.cubes, aim, SERIES_SHARE * left.max(0.0));
-    source.orders = orders;
-    ledger[0] += series;
-    ledger[1] += series;
+    // The near leaves split once for the flight as far as the budget allows (TASK-S25-06); the
+    // split's bound in both ledgers too.
+    let near = split_near(&source.cubes, &orders, aim, SPLIT_SHARE * left.max(0.0), MAX_BUDGET_SPLIT);
+    let split = near.bound;
+    source.cubes = near.cubes;
+    source.orders = near.orders;
+    ledger[0] += series + split;
+    ledger[1] += series + split;
     // Each flight node evaluates every cube, and the far field (an accepted node read directly
     // counted as four cubes, the series by its terms), at two points for each of two
     // interferometers.
@@ -970,6 +1178,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
         cut,
         local: source.far.found,
         series,
+        split,
         patched: 0,
     })
 }

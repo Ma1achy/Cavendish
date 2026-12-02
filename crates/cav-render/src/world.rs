@@ -73,6 +73,12 @@
 //! middle of the hit cell's column, so that a column, one dither threshold, is kept or given way
 //! whole. Held by `gpu_the_band_is_drawn_only_over_what_is_drawn` (control
 //! [`WorldGpu::band_in_one_pass`]) and by G1.
+//!
+//! **The band's limit on the march** (TASK-S25-29). Each pass marches only what it can draw: from
+//! the ray's stretch in the brick, where its hit can lie, the band's pass skips a ray that never
+//! meets the band and stops one where it leaves the band's end, and the ready pass skips a ray
+//! that stays inside the band's end ([`BandSkip`]). Conservative, so no pixel changes:
+//! `gpu_the_band_skip_changes_no_pixel`, with three planted faults as its control.
 
 use std::collections::HashMap as StdHashMap;
 use std::hash::BuildHasherDefault;
@@ -937,6 +943,33 @@ struct WorldUniform {
     rings: [[f32; 4]; 12],
     /// x: how many chunk draws this frame (the quad buffer's draw list).
     draws: [u32; 4],
+    /// x: the band's limit on the march ([`BandSkip`] as a number); y, z, w unused.
+    tests: [u32; 4],
+}
+
+/// How the bricks' shader limits the march of a fragment by the seams' band (TASK-S25-29,
+/// `band_march_limit` in `world_render.wgsl`): in the band's pass, a ray whose samples in the
+/// brick are all outside the band is not marched, and one that leaves the band's end is marched
+/// only until it does; in the ready pass, a ray whose samples are all inside the band's end is
+/// not marched. Only tests choose other than [`BandSkip::AsBuilt`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BandSkip {
+    /// Limited where the ray's stretch in the brick (widened for the hit cell's column, and for
+    /// a hit followed back from a buried face) cannot be drawn: changes no pixel.
+    #[default]
+    AsBuilt = 0,
+    /// Never limited (every fragment marched to the brick's far side, as before TASK-S25-29):
+    /// what the test compares with.
+    Never = 1,
+    /// A planted fault, a control of the test: in the band's pass, the band's start moved out by
+    /// half its width in the skip, so samples with α in (0, ½) are lost.
+    FaultInTheBand = 2,
+    /// A planted fault: in the ready pass, the band's end moved out by half its width, so samples
+    /// just past the band's end (α 1, drawn whole) are lost.
+    FaultInTheReady = 3,
+    /// A planted fault: in the band's pass, the band's end moved in by half its width in the
+    /// march's limit, so samples with α in (½, 1) are lost.
+    FaultAtTheBandEnd = 4,
 }
 
 /// What the cull shader reads.
@@ -1391,6 +1424,10 @@ pub struct WorldGpu {
     /// `gpu_the_band_is_drawn_only_over_what_is_drawn` compares a frame with. Never set it
     /// otherwise.
     pub band_pass_skipped: bool,
+    /// How the bricks' shader limits a fragment's march by the seams' band (TASK-S25-29,
+    /// `band_march_limit` in `world_render.wgsl`). [`BandSkip::AsBuilt`] but in the test
+    /// that holds the skip changes no pixel (`gpu_the_band_skip_changes_no_pixel`) and its control.
+    pub band_skip: BandSkip,
     /// True to draw a face a neighbouring brick buries, as before TASK-S25-20: the control of
     /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
     /// otherwise.
@@ -1719,6 +1756,7 @@ impl WorldGpu {
                 band_dithered_without_finer: self.band_dithered_without_finer,
                 band_in_one_pass: self.band_in_one_pass,
                 band_pass_skipped: self.band_pass_skipped,
+                band_skip: self.band_skip,
                 buried_faces_drawn: self.buried_faces_drawn,
                 stand_ins_hidden: self.stand_ins_hidden,
                 stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -2547,6 +2585,7 @@ impl WorldGpu {
                 u32::from(self.buried_faces_drawn),
                 self.tint_by_region,
             ],
+            tests: [self.band_skip as u32, 0, 0, 0],
         };
         let mut palette = [[0f32; 4]; 256];
         for (i, c) in frame.colours.iter().enumerate().take(256) {
