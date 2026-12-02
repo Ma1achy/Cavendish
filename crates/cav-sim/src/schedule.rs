@@ -229,8 +229,10 @@ pub fn window(spec: &SceneSpec, tower: usize, to: f64, count: usize) -> Result<(
         return Err(format!("there is no tower {}; the scene has towers 1 to {}", tower + 1, shots.towers()));
     }
     let count = count.clamp(2, MAX_FREQUENCIES);
-    let times: Vec<f64> =
-        (0..shots.count(tower)).filter(|&k| shots.taken(tower, k)).map(|k| shots.readout(tower, k)).collect();
+    let times: Vec<f64> = (0..shots.count(tower))
+        .filter(|&k| shots.taken(tower, k))
+        .map(|k| shots.readout(tower, k).seconds())
+        .collect();
     let df = to / (count - 1) as f64;
     let frequencies: Vec<f64> = (0..count).map(|k| k as f64 * df).collect();
     let power = if times.len().saturating_mul(count) <= cav_core::cadence::DIRECT_SUM_STEPS {
@@ -257,8 +259,10 @@ mod tests {
     /// The realised window's height at `frequency`, by direct sum over tower 1's shots.
     fn realised(scene: &SceneSpec, frequency: f64) -> f64 {
         let shots = crate::read::shots(scene).unwrap();
-        let times: Vec<f64> =
-            (0..shots.times(0).len()).filter(|&k| shots.taken(0, k)).map(|k| shots.times(0)[k]).collect();
+        let times: Vec<f64> = (0..shots.times(0).len())
+            .filter(|&k| shots.taken(0, k))
+            .map(|k| shots.times(0)[k].seconds())
+            .collect();
         cadence::window(&times, &[frequency])[0].sqrt()
     }
 
@@ -414,8 +418,10 @@ mod threshold {
         // threshold (summed directly), 4001 is over it (the non-uniform FFT).
         let spec = dev::cadence_lab();
         let shots = crate::read::shots(&spec).unwrap();
-        let times: Vec<f64> =
-            (0..shots.times(0).len()).filter(|&k| shots.taken(0, k)).map(|k| shots.launch(0, k)).collect();
+        let times: Vec<f64> = (0..shots.times(0).len())
+            .filter(|&k| shots.taken(0, k))
+            .map(|k| shots.launch(0, k).seconds())
+            .collect();
         let steps = |count: usize| times.len() * count;
         assert!(
             steps(2001) <= cav_core::cadence::DIRECT_SUM_STEPS

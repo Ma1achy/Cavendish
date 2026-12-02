@@ -77,6 +77,19 @@ fn fnv(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
+/// The signal's clock as seconds: a short scene's times are all under a span (so `Time` is its
+/// bare `f64`, which the fixtures hash), and the test says so.
+fn seconds(signal: &read::Signal) -> Vec<f64> {
+    signal
+        .clock
+        .iter()
+        .map(|t| {
+            assert_eq!(t.span(), 0, "a short scene's clock is under a span");
+            t.seconds()
+        })
+        .collect()
+}
+
 /// One line: `name kind hash [gradiometer values]`.
 fn line(name: &str) -> String {
     let scene = cav_sim::load(name).unwrap();
@@ -89,7 +102,7 @@ fn line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     // The `ron` crate's pretty printer ends a line with "\r\n" on Windows and "\n" elsewhere
     // (`PrettyConfig::new`); the fixture was made on Linux, so the text is hashed with "\n".
     let mut h = fnv(scene.to_ron().replace("\r\n", "\n").as_bytes(), 0xcbf2_9ce4_8422_2325);
-    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer).chain(&signal.clock) {
+    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer).chain(&seconds(signal)) {
         h = fnv(&v.to_bits().to_le_bytes(), h);
     }
     h = fnv(&signal.estimate.to_bits().to_le_bytes(), h);
@@ -122,7 +135,7 @@ fn schedule_line(name: &str) -> String {
 /// [`schedule_line`] for a given signal of the scene.
 fn schedule_line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     let mut h = fnv(scene.to_ron().replace("\r\n", "\n").as_bytes(), 0xcbf2_9ce4_8422_2325);
-    for v in signal.clock.iter().chain(&signal.offsets).chain(&signal.flights) {
+    for v in seconds(signal).iter().chain(&signal.offsets).chain(&signal.flights) {
         h = fnv(&v.to_bits().to_le_bytes(), h);
     }
     for taken in &signal.valid {
@@ -240,11 +253,11 @@ fn short_scenes_keep_their_bits() {
         let name = frozen.split(' ').next().unwrap();
         let (scene, signal) = &read[name];
         let mut signal = signal.clone();
-        let before = signal.clock.clone();
+        let before = seconds(&signal);
         for t in &mut signal.clock {
-            *t = (*t * 1e9).round() / 1e9;
+            *t = cav_core::time::Time::from_seconds((t.seconds() * 1e9).round() / 1e9);
         }
-        let moved = before.iter().zip(&signal.clock).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let moved = before.iter().zip(seconds(&signal)).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         if moved > 0 {
             assert_ne!(schedule_line_of(name, scene, &signal), frozen, "{name}: a moved shot is caught");
             caught.push(format!("{name} ({moved} of {} shots)", before.len()));
