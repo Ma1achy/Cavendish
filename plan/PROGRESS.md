@@ -104,11 +104,15 @@ threads (met; `main` 2.73×); E1b the fresh read of town 0.17× the baseline (me
 each stand-in region its own stencil value (`clipmap::stand_in_groups`); the detector judges by
 region (flat region colours, two codings), `missing` 0 from 1,411,996 (high circle) and 5,023
 (dive), the overlap still 0 (control 18.6 million), G1 and E7's same pixels unchanged, the frame
-within main's spread (§7.16; pictures `docs/slices/S25/overlap/`).
+within main's spread; E7 against the baseline is **missed** (frame p99 0.603×, CPU p99 0.504×, the second interim review's I4: a quiet, alternated run is owed) (§7.16; pictures `docs/slices/S25/overlap/`).
 -25 the patchable read (the owner's ruling on E2b): after an edit each tower's read is the read
 before plus the changed chunks, after less before (unchanged leaves cancelled, far chunks by their
 expansion with the bound in the ledger), within the ledgers of a fresh read (worst 1.9e-2 of the
 bounds; control, the old cells not subtracted, 4.5e4 and more); **E2b 0.142× (met)** (§7.17).
+-07 each leaf's series order from the read's budget (a quarter of what the walk and the local
+expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** at 0.30×, 0.44×,
+0.42× of the baseline at 1e-2, 1e-4, 1e-6 (load 14–41 %, not quiet); E3b 2.3e-4 of its bound
+(control 1.95). -06 (the split bounded) not built; L1 at 1e-6 still 4.8× (-16 open) (§7.19).
 
 **Next, -06/-07 (notes from the S25 builder who stopped before it):** E3 is now 0.39× at 1e-2
 and 0.60× at 1e-4 (§7.15), so a 15–20 % gain in the read meets both. A sound, small first cut:
