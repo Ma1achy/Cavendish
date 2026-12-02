@@ -263,7 +263,30 @@ expansion leave of τ; the orders' a-priori bound in both ledgers): **E3 met** a
 -24 the seams' flicker by your ruling: (b) changes nothing measured; (a) meets the flicker but
 breaks SE1 (1.37× against ≤ 0.5×). Neither kept; a question below (§7.18).
 
-**Next (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
+-26 the second interim review's fixes (§7.20): I1 every WGSL module held to the spec's operator
+grammar (quick) and compiled by Chrome's Tint (web tier), each with a planted control; I2 confirmed by
+the probe (4 at once on 2 threads, 8 on 3) and fixed by a lane budget shared by nested steps
+(exactly 2, 3, 5; control more); X3 built (a window keeps two cores); I3 the stand-in detector numbers
+each item and makes the regions from the items' boxes (control: the far bricks left out, 18.2 million
+`over`); M8 the detector at one sample a pixel (`edges` 0); M5 E4's control; M2, M6 the record and
+the docs. M1 found real (721 line pixels at a 3°/5° grazing view) and fixable (0 with the walk
+scaled by elevation) but the fix doubles the terrain flight's GPU time, so it is not shipped: a
+recorded measurement, open. E7/E4b/E1b re-measured quiet: see §7.20.
+**Next (from the S25 builder after -26, 2 Dec 2026):** TASK-S25-27 (the owner's ruling on the
+seams' flicker), not started in code. A drafted, untested patch for candidate (d) is at
+`docs/slices/S25/dither/candidate_d_patch.py.txt`, a draft kept as text (run from the repository's root). Each level's fade
+centre eases toward its finer ring's snapped middle by 1/k of what is left each frame, held within
+`SEAM_EASE_REACH` = 2 finer bricks of it across (inside `SEAM_SNAP`'s 3-brick margin, so the band
+stays in the finer box). Its height is the camera's, `reaches_band` is asked with the eased centre,
+the shader gets a mode 3 with an `eased` uniform array, and it does not advance on `retired_held`
+draws. k = 0 is today's (c) and k = 1 is (a), so one knob runs the family: (c), (a), (d) at k = 4, 8
+and 16. Measure each with `gpu_the_seams_dither_does_not_crawl` (≤ 0.25×), `gpu_ring_seams_are_hidden`
+(SE1 ≤ 0.5×; it renders the frames just before and after each snap, which suits easing), G1's
+flights, the overlap detector and E7. Make `seam_ease_frames` default to the winner (it derives
+Default, so it needs an `Option` or a constructor), and ask for a quiet window for E7. Also open
+from -26: M1's grazing lines, a cheaper "slipped under" test (the 4³ summary mask above the hit);
+M4 and M7's ignored measurements, to run.
+**Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
 reviewer's probe on nested pool steps first, then bound them or withdraw I2, and hold X3; I3 the
@@ -1439,6 +1462,12 @@ mutation). Left, all minor:
   merged. Choose: (a) with SE1 restated (the band may jump at a snap); (c) accept 0.58× and keep
   SE1; (d) fund a fade centre that follows the snapped middle smoothly (eased over a few frames after
   each snap), measured against both. Until you say, the rule and both criteria stand.
+  **Answered 2 Dec 2026** (through the coordinator): "Fix the dither thing in the best way u think
+  and is measured to be best and looks best." TASK-S25-27, after TASK-S25-26: (d) and other
+  candidates (a blue-noise threshold per world cell, hysteresis on each point's level, a fade from
+  the snapped ring blended over frames) beside the current state, (a) and (c), each measured for the
+  flicker (≤ 0.25×), SE1 (≤ 0.5×), G1, the overlap detector and E7; the best that meets them is
+  kept, else the closest with its misses recorded and no criterion moved; pictures side by side.
 - **The seams' fade flickers where a point changes level twice (S25, TASK-S25-20, 1 Dec 2026;
   `docs/slices/S25.md` §7.12).** Criterion (yours, through the coordinator): the fade's flicker at
   most 0.25× a screen-fixed dither's. Measured by level, with the geometry's rounding left out:

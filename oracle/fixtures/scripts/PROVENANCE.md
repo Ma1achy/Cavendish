@@ -227,3 +227,70 @@ The tight potential of a tube here is the scripts' integrand integrated along th
 form (`asinh`) and over its section by Gauss–Legendre (24) in radius and the trapezoid rule (64)
 in angle; against `tight_V.npy` (`nquad` at `epsrel = 1e-12`) it is within 7.8e-16 of V and
 2.1e-8 of the largest change, checked by the harness before it writes.
+
+## Motion geometry (S6, G1, TASK-S6-04)
+
+Four more scripts, for `docs/slices/S6.md` §3 G1: `fig2_final.py`, `fig2_circle_summary.py`,
+`fig2_directions_1d.py` and `fig2_multi_directional.py`, at the same commit (`d7d360a`). None was
+found on the build PC; the clone was made afresh from the public repository at that commit, into a
+scratch directory, and treated as above (read first, run with `-I` from a throwaway environment,
+the harness outside the clone). Run on 2 Dec 2026 on the build PC (Windows 10), Python 3.14.3,
+numpy 2.5.5, matplotlib 3.11.2 (Agg), in about twelve seconds for the four:
+
+```
+<venv>/Scripts/python -I scripts/reference_fixtures.py <clone> oracle/fixtures/scripts --only fig2_final,fig2_circle_summary,fig2_directions_1d,fig2_multi_directional
+```
+
+The four scripts' sweeps are in their `__main__` blocks, which do not run under the harness, so the
+harness runs each sweep itself with the script's own functions: `compute_phases` with the script's
+own source dictionaries and trajectories (`traj_inclined_circle`, `traj_linear_angle`,
+`traj_pendulum`, …), `periodogram`, `fold_frequency` and `peak_at` (`peak_near` with
+`±3·k·Ω/2π` for the pendulum, as its `harmonic_table` does). The series are **clean**: no ULDM tone
+and no noise, so a ratio is the geometry's alone (the scripts plot them with both added, from a
+noise stream whose draws depend on the order the whole `__main__` runs in). Only the published
+series is kept: the one-step offset between the arm and the source is the S1 cases' business, and
+the oracle tests hold these to the rule that copies it (`ScriptTrapezoid { lag: 1 }`).
+
+All four are the 100 m instrument (AICE: T = 2.5 s, u₀ = gT − v_kick/2, IFOs at 0 and 70 m, cycle
+5 s, f_N = 0.1 Hz) with the source of `src_common`: 1 kg, 0.5 m amplitude, 3 m along D, 1 m up.
+
+| Case | Script | Override | Shots | What is swept |
+|---|---|---|---|---|
+| `fig2_final/` | `fig2_final.py` | `T_total = 5e3` (published 10⁶) | 1000 | panel (d): the circle tilted **about D** (`incline_deg` 0, 5, …, 360), `F_CIRC` = 0.092 Hz |
+| `fig2_circle_summary/` | `fig2_circle_summary.py` | `T_total = 1e4` (published 3×10⁷) | 2000 | panel (d): the circle tilted **across D** (its own `traj_inclined_circle`) at `THETA_DEG` (0, 30, 45, 60, 90, 120, 135, 150, 180), 0.131 Hz |
+| `fig2_directions_1d/` | `fig2_directions_1d.py` | `T_total = 1e4` (published 3×10⁷) | 2000 | panel (d): a line oscillator at `BETA_DEG` from vertical (the same nine), 0.131 Hz |
+| `fig2_multi_directional/` | `fig2_multi_directional.py` | `T_total = 1e4` (published 3×10⁶) | 2000 | panels b to f: a vertical line (0.02 Hz), a horizontal, a vertical and a 45° circle (0.131 Hz), the precessing spherical pendulum (L = 14.5 m, f₀ = 0.13091 Hz, Ω/2π = 1.17×10⁻⁵ Hz) |
+
+The two `traj_inclined_circle`s differ: `fig2_final.py` tilts its circle about D (the height and the
+across-D component share `sin ωt`), `fig2_circle_summary.py` and `fig2_multi_directional.py` tilt
+theirs about the horizontal axis across D (the height and the along-D component share `cos ωt`).
+5×10³ s and 10⁴ s are whole numbers of periods of every fundamental swept but the pendulum's, so
+those peaks sit on bins.
+
+| Directory | Arrays (all float64) |
+|---|---|
+| `fig2_final/`, `fig2_circle_summary/`, `fig2_directions_1d/` | `t` (`t_meas`); `angle_deg [A]`; `phase_published [A, shots]`: `compute_phases` at each angle, rad; `peaks_urad [A, 2]`: √ of the script's `periodogram` at the bin nearest `fold_frequency(k·f₀)` for k = 1, 2, times 10⁶ (µrad/√Hz); `ratio [A]`: the second over the first |
+| `fig2_multi_directional/` | `t`; `phase_<p>_published [shots]` and `peaks_<p>_urad [5]` (k = 1 … 5) for p = b, c, d, e, f |
+
+### Sanity numbers (this run)
+
+The ratio √S(2f₀)/√S(f₀), clean:
+
+| `fig2_final` (about D, 0.092 Hz) | 0° | 30° | 60° | 90° | 120° | 180° | 270° |
+|---|---|---|---|---|---|---|---|
+| ratio | 0.24565 | 0.18096 | 0.12835 | 0.11452 | 0.12835 | 0.24565 | 0.11446 |
+
+| angle | 0° | 30° | 45° | 60° | 90° | 120° | 135° | 150° | 180° |
+|---|---|---|---|---|---|---|---|---|---|
+| `fig2_circle_summary` (across D) | 0.3094 | 0.1077 | 0.0639 | 0.0497 | 0.1250 | 0.5698 | 2.804 | 1.363 | 0.3094 |
+| `fig2_directions_1d` (line, from vertical) | 3.32×10⁻³ | 0.0506 | 0.0351 | 2.99×10⁻³ | 0.1572 | 0.7940 | 1.750 | 0.2866 | 3.32×10⁻³ |
+
+`fig2_multi_directional`, √S at the first five folded harmonics (µrad/√Hz):
+
+| panel | f₀ | 2f₀ | 3f₀ | 4f₀ | 5f₀ |
+|---|---|---|---|---|---|
+| b, vertical line, 0.02 Hz | 2.412×10⁴ | 25.28 | 6.350 | 0.2127 | 2.3×10⁻⁵ |
+| c, horizontal circle | 5599 | 1732 | 239.3 | 0.5045 | 4.327 |
+| d, vertical circle | 8593 | 1717 | 178.7 | 8.701 | 1.287 |
+| e, 45° circle (across D) | 8490 | 542.6 | 68.81 | 1.361 | 0.6509 |
+| f, spherical pendulum | 3148 | 923.0 | 91.55 | 19.11 | 5.851 |

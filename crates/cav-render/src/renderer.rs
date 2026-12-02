@@ -50,17 +50,29 @@ struct Globals {
 #[derive(Debug)]
 pub struct PaneTarget {
     size: [u32; 2],
+    samples: u32,
     colour: wgpu::Texture,
     colour_view: wgpu::TextureView,
     encoded_view: wgpu::TextureView,
-    multisampled: wgpu::TextureView,
+    /// The multisampled colour, resolved into `colour`; `None` at one sample a pixel, drawn
+    /// straight into `colour`.
+    multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
 }
 
 impl PaneTarget {
-    /// Textures for a pane of `size` pixels, `[width, height]` (each at least 1).
+    /// Textures for a pane of `size` pixels, `[width, height]` (each at least 1), at the renderer's
+    /// 4 samples a pixel.
     #[must_use]
     pub fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+        Self::with_samples(gpu, size, SAMPLES)
+    }
+
+    /// [`PaneTarget::new`] at `samples` a pixel (1 or 4), for a [`Renderer::with_samples`] of the
+    /// same count. One sample a pixel is for tests that read each pixel as one item's (no pixel a
+    /// blend); never for showing.
+    #[must_use]
+    pub fn with_samples(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = |label, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -86,11 +98,14 @@ impl PaneTarget {
         let view = wgpu::TextureViewDescriptor::default();
         Self {
             size,
+            samples,
             colour_view: colour.create_view(&view),
             encoded_view: colour.create_view(&encoded),
-            multisampled: texture("pane, multisampled", COLOUR_FORMAT, SAMPLES, U::RENDER_ATTACHMENT, &[])
-                .create_view(&view),
-            depth: texture("pane, depth", depth_format(&gpu.device), SAMPLES, U::RENDER_ATTACHMENT, &[])
+            multisampled: (samples > 1).then(|| {
+                texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[])
+                    .create_view(&view)
+            }),
+            depth: texture("pane, depth", depth_format(&gpu.device), samples, U::RENDER_ATTACHMENT, &[])
                 .create_view(&view),
             colour,
         }
@@ -141,12 +156,22 @@ pub struct Renderer {
     /// For tests: the background drawn in this colour instead of the style's
     /// ([`Self::set_background_colour`]).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
+    /// Samples a pixel the pipelines draw (the targets must match).
+    samples: u32,
 }
 
 impl Renderer {
-    /// Compiles the shaders and builds the pipelines.
+    /// Compiles the shaders and builds the pipelines, at 4 samples a pixel.
     #[must_use]
     pub fn new(gpu: &Gpu) -> Self {
+        Self::with_samples(gpu, SAMPLES)
+    }
+
+    /// [`Renderer::new`] at `samples` a pixel (1 or 4), drawing into targets of the same count
+    /// ([`PaneTarget::with_samples`]). One sample a pixel is for tests that read each pixel as one
+    /// item's (S25's second interim review, M8); never for showing.
+    #[must_use]
+    pub fn with_samples(gpu: &Gpu, samples: u32) -> Self {
         let device = &gpu.device;
         let depth = depth_format(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -216,7 +241,7 @@ impl Renderer {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(fragment),
@@ -237,11 +262,12 @@ impl Renderer {
             line: pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false),
             line_xray: pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true),
             ground: pipeline("ground", "vs_ground", "fs_ground", None, false),
-            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, SAMPLES, depth),
+            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             gpu_times: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
             globals_layout,
+            samples,
         }
     }
 
@@ -299,6 +325,12 @@ impl Renderer {
         frame: &Frame<'_>,
         complete: bool,
     ) -> Result<(), String> {
+        if target.samples != self.samples {
+            return Err(format!(
+                "a target of {} samples a pixel given to a renderer of {}",
+                target.samples, self.samples
+            ));
+        }
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         gpu.checked(|| {
@@ -446,9 +478,9 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.multisampled,
+                    view: target.multisampled.as_ref().unwrap_or(&target.colour_view),
                     depth_slice: None,
-                    resolve_target: Some(&target.colour_view),
+                    resolve_target: target.multisampled.as_ref().map(|_| &target.colour_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: r.into(),
@@ -456,7 +488,11 @@ impl Renderer {
                             b: b.into(),
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Discard,
+                        store: if target.multisampled.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

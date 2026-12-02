@@ -262,9 +262,17 @@ fn flat_ground() -> SceneSpec {
 /// bricks) and from 60 m at 75°, with the bricks' buried faces drawn when `buried`: for each view,
 /// a mask of the pixels not the ground's top (the picture's commonest colour).
 fn off_the_top(gpu: &Gpu, buried: bool) -> Vec<Vec<bool>> {
+    off_the_top_at(gpu, buried, &[(89.0, 113.7), (75.0, 60.0)])
+}
+
+/// [`off_the_top`] from the views `(pitch°, distance m)`, looking at a point 30 m east of the
+/// middle. In a grazing view (pitch under 30°) the sky shows above the horizon: a pixel the sky's
+/// colour (the top row's middle) is not counted as off the top (holes are G1's, not this test's).
+fn off_the_top_at(gpu: &Gpu, buried: bool, views: &[(f64, f64)]) -> Vec<Vec<bool>> {
     let spec = flat_ground();
-    [(89.0, 113.7), (75.0, 60.0)]
-        .into_iter()
+    views
+        .iter()
+        .copied()
         .map(|(pitch, distance)| {
             let mut v = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
             v.target = [30.0, 0.0, 0.0];
@@ -281,8 +289,24 @@ fn off_the_top(gpu: &Gpu, buried: bool) -> Vec<Vec<bool>> {
                 *counts.entry([c[0], c[1], c[2]]).or_insert(0usize) += 1;
             }
             let (top, n) = counts.iter().max_by_key(|(_, n)| **n).map(|(c, n)| (*c, *n)).unwrap();
-            assert!(n > 480 * 270 / 2, "the ground fills the picture");
-            p[0].chunks(4).map(|c| c[..3] != top).collect()
+            // The sky only in a grazing view; a steep one is all ground (and judged as before).
+            let sky = (pitch < 30.0).then(|| [p[0][4 * 240], p[0][4 * 240 + 1], p[0][4 * 240 + 2]]);
+            assert!(sky != Some(top), "the sky is not the ground");
+            let share = if sky.is_some() { 3 } else { 2 };
+            assert!(n > 480 * 270 / share, "the ground fills the picture (a third when grazing)");
+            // A pixel beside the sky is the ground's silhouette, its samples part sky (4× MSAA):
+            // left out with the sky (found after measuring the grazing views: 3 pixels on the
+            // horizon's row; docs/slices/S25.md 7.20).
+            let is_sky = |i: usize| Some([p[0][4 * i], p[0][4 * i + 1], p[0][4 * i + 2]]) == sky;
+            let (w, h) = (480usize, 270usize);
+            let beside_sky = |i: usize| {
+                let (x, y) = (i % w, i / w);
+                (x > 0 && is_sky(i - 1))
+                    || (x + 1 < w && is_sky(i + 1))
+                    || (y > 0 && is_sky(i - w))
+                    || (y + 1 < h && is_sky(i + w))
+            };
+            (0..w * h).map(|i| p[0][4 * i..4 * i + 3] != top && !is_sky(i) && !beside_sky(i)).collect()
         })
         .collect()
 }
@@ -324,6 +348,32 @@ fn gpu_no_lines_at_the_bricks_edges() {
     let (fixed, control) = (lines(false), lines(true));
     println!("bricks' edges: {fixed} pixels in lines, {control} with the buried faces drawn");
     assert_eq!(fixed, 0, "lines at the bricks' edges");
+    assert!(control > 0, "the control: the buried faces drawn draw lines");
+}
+
+#[test]
+#[ignore = "a measurement (the second interim review's M1, docs/slices/S25.md 7.20): missed, recorded"]
+fn gpu_no_lines_at_the_bricks_edges_grazing() {
+    // The second interim review's M1, the criterion written before flying it: the same as
+    // `gpu_no_lines_at_the_bricks_edges` (no line of any colour but the ground's top or the sky)
+    // where the ground is seen at a grazing angle, as the walk camera sees the street: pitch 3°
+    // and 5° from 30 m (the eye 1.6 and 2.6 m up). A ray that slips under the ground at a shared
+    // face must go back about 1/tan(elevation) cells to leave it, past `MAX_BURIED_STEPS` (16)
+    // under 3.6°. Control: the buried faces drawn draw lines there.
+    let gpu = Gpu::new().expect("a GPU");
+    let views = [(3.0, 30.0), (5.0, 30.0)];
+    let lines =
+        |buried: bool| off_the_top_at(&gpu, buried, &views).iter().map(|m| in_lines(m)).sum::<usize>();
+    let (fixed, control) = (lines(false), lines(true));
+    println!("bricks' edges, grazing: {fixed} pixels in lines, {control} with the buried faces drawn");
+    if fixed > 0 {
+        for (v, mask) in off_the_top_at(&gpu, false, &views).iter().enumerate() {
+            let at: Vec<(usize, usize)> =
+                (0..mask.len()).filter(|i| mask[*i]).map(|i| (i % 480, i / 480)).collect();
+            println!("view {v}: off the top at {:?}", &at[..at.len().min(40)]);
+        }
+    }
+    assert_eq!(fixed, 0, "lines at the bricks' edges, grazing");
     assert!(control > 0, "the control: the buried faces drawn draw lines");
 }
 
