@@ -3,7 +3,7 @@
 //!
 //! [`cav_core::voxel::packed`] writes a chunk as columns (version 1, no dependency). The columns'
 //! bytes still compress (deflate took them to 0.26 to 0.57 of their length on the measured worlds,
-//! `docs/slices/S25.md` §7.25), so a record may be **sealed**:
+//! `docs/slices/S25.md` §7.26), so a record may be **sealed**:
 //!
 //! ```text
 //! sealed:  version u8 (2) · packed length varint · deflate stream of the packed record
@@ -20,7 +20,7 @@
 //! wrong with the packed record is [`cav_core::voxel::packed::decode_chunk`]'s to say.
 //!
 //! Deflate is `miniz_oxide`, level 6: pure Rust, which compiles to the page. Why a dependency
-//! and not more columns: the measurement is in §7.25 (C6).
+//! and not more columns: the measurement is in §7.26 (C6).
 
 use std::borrow::Cow;
 

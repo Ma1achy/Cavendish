@@ -32,7 +32,8 @@ fn slab_scene(towers: usize, shots: usize, density: f64) -> SceneSpec {
     scene.array.instrument.half_sequence = 0.2;
     scene.array.instrument.cycle = 0.5;
     scene.duration = 0.5 * shots as f64;
-    scene.floor = Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 1.0 }, density });
+    scene.floor =
+        Some(FloorSpec { height: -1.0, kind: FloorKind::Slab { thickness: 1.0 }, density, gradient: None });
     assert_eq!(scene.validate(), Ok(()));
     scene
 }

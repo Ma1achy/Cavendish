@@ -1,6 +1,6 @@
 # TASK-S24-06: compressed chunks: report
 
-Branch `task/TASK-S24-06`. Record: `docs/slices/S25.md` §7.25 (criteria C1 to C6 written before any
+Branch `task/TASK-S24-06`. Record: `docs/slices/S25.md` §7.26 (criteria C1 to C6 written before any
 measurement, then the results). Row K5.
 
 ## What was built
@@ -45,7 +45,7 @@ decoder holds over 100 MiB). Measurements, ignored, release: `packed_measured`, 
   MB s⁻¹, the same as S5's reader**, since both build the tree. Criterion not moved.
 - zstd not measured (no crate or tool here); the criterion was met by deflate.
 - The plan's "exact-skin side tables": a chunk here has no cut cells; its exact skin is the leaf
-  `count`, which is the side table. Said in §7.25.
+  `count`, which is the side table. Said in §7.26.
 - A sealed stream's padding bits mean nothing: a flip there reads as the same chunk.
 - Wall times are from a shared machine and are indicative.
 
@@ -55,3 +55,10 @@ sealed` and `--test compressed_chunks`, `cargo test -p cav-memtest --test packed
 owner's PC (release, ignored): `cargo test -p cav-core --release --lib packed_measured -- --ignored
 --nocapture` and `cargo test -p cav-engine --release --test compressed_chunks town_measured -- --ignored
 --nocapture`.
+
+## After the review (PR 344)
+Fixed: a sealed stream must end at the record's last byte; the inflater's buffer is exactly the stated
+length (`a_bomb_inflates_no_further_than_its_stated_length`, `a_decode_reserves_in_proportion_to_its_claim`);
+zero padding bits in bit-packed columns (every bit of every byte flipped in the test); the fuzz bound
+512 KiB (worst 275,002 B); the sealed decode measured (50 MB s⁻¹ against 51 packed and S5's 52);
+`miniz_oxide` pinned `=0.9.1`; nits. The record is now §7.26 (main took §7.25). See §7.26 "The review's fixes".
