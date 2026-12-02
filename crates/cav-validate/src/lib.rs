@@ -70,6 +70,9 @@ pub enum Unit {
     Count,
     /// A slope of ln against ln (an order of convergence or of fall-off), dimensionless.
     Slope,
+    /// Units in the last place of an `f64` result: the spacing of doubles in the binade of the
+    /// exact value (S29, the portable trigonometry).
+    Ulps,
 }
 
 impl Reference {
@@ -98,6 +101,7 @@ impl Unit {
             Self::Pixels => "pixels",
             Self::Count => "count",
             Self::Slope => "slope",
+            Self::Ulps => "ulps",
         }
     }
 }
@@ -289,7 +293,7 @@ pub fn run(case: &Case, measured: &Measured) {
 ///     slice: "S0",
 ///     reference: ClosedForm,            // or V1Oracle, Script, Paper, Recording, Exact
 ///     against: "what exactly it is compared with",
-///     unit: Metres,                     // or Radians, Relative, Pixels, Count, Slope
+///     unit: Metres,                     // or Radians, Relative, Pixels, Count, Slope, Ulps
 ///     tolerance: 1e-5,
 ///     order: (2.0, 0.2),                // convergence cases only: expected order, ± allowed
 ///     measure: <an expression of type cav_validate::Measured>,
