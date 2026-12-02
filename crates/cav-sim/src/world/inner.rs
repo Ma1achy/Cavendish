@@ -6,8 +6,8 @@
 //! order, as the voxeliser makes them) and, over them, the aligned **blocks** of its tree: a block
 //! of level `k` (`1 ≤ k ≤ 4`) is `2^k` cells a side, its leaves one run of the chunk's. A block
 //! with at least [`MIN_INNER_LEAVES`] leaves is a [`InnerNode`], with its [`Summary`] made
-//! directly from its leaves about the block's geometric centre (so `A_2` and `A_4` exact, the rest
-//! at each leaf's far corner, and the reach the leaves' own); a smaller block is not a node: its
+//! directly from its leaves about the block's geometric centre (so its even `A_k` exact, each odd
+//! one bounded leaf by leaf, [`Summary::add_cube`], and the reach the leaves' own); a smaller block is not a node: its
 //! leaves are read one by one, as a node of a few leaves would cost as much as they do. The chunk
 //! (level 5) is the octree's own node; [`ChunkTree::parts`] gives what is under it, and
 //! [`ChunkTree::children`] what is under a node.

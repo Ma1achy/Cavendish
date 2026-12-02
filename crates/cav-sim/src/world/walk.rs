@@ -4,7 +4,7 @@
 //!
 //! **The target.** A tower's atoms fly on the vertical segment from its base up its height
 //! ([`Aim`]). A node's bound `B` ([`node_bound`]) is the most the orders its expansion leaves out
-//! (`l ≥ 4`) can change `V(upper) − V(lower)` between two points the tower's height apart, at the
+//! (`l > Summary::kept`: `l ≥ 6` for the world's nodes since TASK-S25-16) can change `V(upper) − V(lower)` between two points the tower's height apart, at the
 //! least distance `R` from the node's expansion centre to the segment ([`Summary::bound`]), times
 //! the flight's radians per kg/m summed over the two interferometers ([`Aim::per`]): so it bounds
 //! the node's share of the gradiometer's error, and of each interferometer's. `B = ∞` when the
@@ -32,7 +32,7 @@
 //! be above `τ`, or infinite) says by how much. Nothing is left out silently.
 //!
 //! **What is read** ([`far_field`], [`LedgerSource`]). The accepted nodes are read through their
-//! expansion to the octupole about each node's centre ([`Summary::difference`]); the ledger the
+//! expansion to the order its summary keeps about each node's centre ([`Rule::difference`]); the ledger the
 //! read reports is their bounds read through the flight ([`LedgerSource`], the quadrature's weights
 //! positive), as S4's moments' bound was. The read gathers the far ones into a local expansion
 //! along the tower's line ([`super::local`]).
@@ -60,20 +60,21 @@ pub const Q_MAX: f64 = 0.5;
 /// The most nodes a cut may accept, and so the most its queue holds. Since the walk goes into the
 /// chunks' trees (TASK-S5-27) a cut of `town` at 1e-6 rad accepts 309,558 blocks
 /// (`docs/slices/S5.md` §7.9); 2^19 holds the queue in about 25 MB and the accepted nodes'
-/// summaries in 172 MB.
+/// summaries in about 327 MB (a [`Summary`] is 624 bytes since it carries the fourth and fifth
+/// moments, TASK-S25-16; `the_summary_s_size_is_known`).
 pub const MAX_CUT_NODES: usize = 524_288;
 
 /// How a node's bound and its reading are made: the read's rule, or a control that breaks it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rule {
-    /// The expansion about the node's centre to the order its summary carries (the hexadecapole
-    /// since TASK-S25-16; [`Summary::kept`]), and the bound on the orders past it
+    /// The expansion about the node's centre to the order its summary carries (order 5 since
+    /// TASK-S25-16; [`Summary::kept`]), and the bound on the orders past it
     /// ([`Summary::bound`]).
     #[default]
     Multipole,
     /// S5's rule: the expansion to the octupole whatever the summary carries, and the bound from
     /// order 4 by the gradient's form alone. Kept for the rings tier ([`super::rings`]), whose
-    /// radii ([`super::rings::RINGS`]) were measured with it (TASK-S25-16: the hexadecapole would
+    /// radii ([`super::rings::RINGS`]) were measured with it (TASK-S25-16: the orders 4 and 5 would
     /// let them shrink, not measured).
     Octupole,
     /// A control (`the_walk_needs_its_bound`): the octupole dropped from the expansion and the

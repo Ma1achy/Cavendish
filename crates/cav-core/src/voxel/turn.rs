@@ -10,7 +10,7 @@
 
 use crate::maths::Quat;
 
-use super::summary::{FOURTH, Summary, fourth_slot};
+use super::summary::{FIFTH, FOURTH, Summary, fifth_slot, fourth_slot};
 use super::tree::{Moments, THIRD, second_index, third_index};
 
 /// The second moments `S` (order xx, yy, zz, xy, xz, yz) turned: `R S Rᵀ`.
@@ -72,6 +72,24 @@ pub fn turn_fourth(fourth: &[f64; 15], turn: Quat) -> [f64; 15] {
     out
 }
 
+/// The fifth moments (in [`FIFTH`]'s order) turned: `F'_abcde = Σ R_ai R_bj R_ck R_dl R_em F_ijklm`.
+#[must_use]
+pub fn turn_fifth(fifth: &[f64; 21], turn: Quat) -> [f64; 21] {
+    let r = turn.to_matrix();
+    let mut out = [0.0; 21];
+    for (slot, x) in FIFTH.into_iter().enumerate() {
+        let mut sum = 0.0;
+        // Every ordered `[i, j, k, l, m]`, counted through `3^5`.
+        for n in 0..243 {
+            let y = [n / 81, n / 27 % 3, n / 9 % 3, n / 3 % 3, n % 3];
+            let weight = r[x[0]][y[0]] * r[x[1]][y[1]] * r[x[2]][y[2]] * r[x[3]][y[3]] * r[x[4]][y[4]];
+            sum += weight * fifth[fifth_slot(y)];
+        }
+        out[slot] = sum;
+    }
+    out
+}
+
 impl Moments {
     /// These moments of a body turned by `turn` about its origin: the centre of mass rotated, the
     /// second and third moments turned as tensors, the mass the same bits. A turn of
@@ -92,7 +110,7 @@ impl Moments {
 
 impl Summary {
     /// This summary of a body turned by `turn` about its origin: the expansion centre rotated, the
-    /// raw first, second and third moments turned as tensors; the mass, the absolute moments and
+    /// raw first to fifth moments turned as tensors; the mass, the absolute moments and
     /// the reach (distances from the centre, which a turn does not change) the same.
     #[must_use]
     pub fn turned(&self, turn: Quat) -> Self {
@@ -106,6 +124,7 @@ impl Summary {
             second: turn_second(&self.second, turn),
             third: turn_third(&self.third, turn),
             fourth: turn_fourth(&self.fourth, turn),
+            fifth: turn_fifth(&self.fifth, turn),
             ..*self
         }
     }

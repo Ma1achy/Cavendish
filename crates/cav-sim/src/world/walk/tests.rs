@@ -819,3 +819,12 @@ fn town_s_leaves_at_1e_6_measured() {
         );
     }
 }
+
+/// What `MAX_CUT_NODES`' documentation says a summary costs: 624 bytes since it carries the
+/// fourth and fifth moments (TASK-S25-16), so 2^19 accepted nodes hold about 327 MB of summaries.
+#[test]
+fn the_summary_s_size_is_known() {
+    assert_eq!(std::mem::size_of::<Summary>(), 624);
+    let megabytes = (MAX_CUT_NODES * std::mem::size_of::<Summary>()) as f64 / 1e6;
+    assert!((megabytes - 327.0).abs() < 1.0, "{megabytes}");
+}

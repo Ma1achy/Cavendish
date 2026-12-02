@@ -85,16 +85,33 @@ fn a_cube_s_moments_are_those_of_its_gauss_points() {
         let e = (summary.absolute[k] - fine.absolute[k]).abs() / summary.absolute[k];
         assert!(e <= 1e-14, "A_{k} {e:e}");
     }
-    // And for every order the cube's bound is no smaller than the truth, and the reach holds it.
-    let truth = true_absolute(centre, &some);
-    for k in 0..ABSOLUTE_ORDERS {
-        assert!(
-            summary.absolute[k] >= truth[k] * (1.0 - 1e-14),
-            "A_{k}: {} < {}",
-            summary.absolute[k],
-            truth[k]
-        );
+    // Every even order is exact for a cube since TASK-S25-16: nine points a side integrate
+    // `s^16` exactly.
+    let nine = Summary::of_cubes(centre, as_points(&some, 9));
+    for k in (0..ABSOLUTE_ORDERS).step_by(2) {
+        let e = (summary.absolute[k] - nine.absolute[k]).abs() / summary.absolute[k];
+        assert!(e <= 1e-13, "A_{k} {e:e}");
     }
+    // And for every order the cube's bound is no smaller than the truth (the odd orders' truth
+    // by sixteen points a side, 1e-9 allowed for that rule's error), and the reach holds it. Control: the cubes' near corners, `d − h√3/2`, give A_k
+    // below the truth, and are caught.
+    let fine = Summary::of_cubes(centre, as_points(&some, 16));
+    let truth = true_absolute(centre, &some);
+    let mut near_caught = 0;
+    for k in 0..ABSOLUTE_ORDERS {
+        let want = if k % 2 == 0 { truth[k] } else { fine.absolute[k] };
+        assert!(summary.absolute[k] >= want * (1.0 - 1e-9), "A_{k}: {} < {want}", summary.absolute[k]);
+        let near: f64 = some
+            .iter()
+            .map(|&(at, m, side)| {
+                m.abs() * ((at - centre).length() - 0.5 * side * 3f64.sqrt()).max(0.0).powi(k as i32)
+            })
+            .sum();
+        if near < want * (1.0 - 1e-9) {
+            near_caught += 1;
+        }
+    }
+    assert_eq!(near_caught, ABSOLUTE_ORDERS - 1, "the control (near corners) is caught from A_1 on");
     let far = some
         .iter()
         .map(|&(at, _, side)| (at - centre).length() + 0.5 * side * 3f64.sqrt())
@@ -197,7 +214,7 @@ fn the_expansion_is_the_cubes_within_its_bound() {
     let summary = Summary::of_cubes(centre, some.iter().copied());
     let mut s = Scatter(99);
     let (mut checked, mut without_octupole_fails, mut worst_ratio) = (0, 0, 0.0f64);
-    let mut without_hexadecapole_fails = 0;
+    let (mut without_hexadecapole_fails, mut without_fifth_fails) = (0, 0);
     for _ in 0..400 {
         let distance = size * (1.5 + 58.5 * s.next().powi(2));
         let theta = std::f64::consts::PI * s.next();
@@ -228,8 +245,11 @@ fn the_expansion_is_the_cubes_within_its_bound() {
         assert!(bound < exact.abs() || distance < 4.0 * size, "a vacuous bound at {distance} m");
         worst_ratio = worst_ratio.max(error / bound);
         checked += 1;
-        // Control (TASK-S25-16): with the hexadecapole left out the bound from order 5 no longer
-        // holds somewhere.
+        // Controls (TASK-S25-16): with the fifth order, or the hexadecapole, left out the bound
+        // from order 6 no longer holds somewhere.
+        if (summary.difference_to(4, across, below, above, -gap) - exact).abs() > bound {
+            without_fifth_fails += 1;
+        }
         if (summary.difference_to(3, across, below, above, -gap) - exact).abs() > bound {
             without_hexadecapole_fails += 1;
         }
@@ -242,6 +262,9 @@ fn the_expansion_is_the_cubes_within_its_bound() {
     assert!(checked > 300, "{checked}");
     assert!(without_octupole_fails > checked / 2, "{without_octupole_fails} of {checked}");
     assert!(without_hexadecapole_fails > checked / 4, "{without_hexadecapole_fails} of {checked}");
+    // Written first as "a quarter"; measured 88 of 395 (the fifth order's share is small far out),
+    // so a tenth (`docs/slices/S25.md` §7.25).
+    assert!(without_fifth_fails > checked / 10, "{without_fifth_fails} of {checked}");
     assert!(worst_ratio > 1e-4, "the bound is never approached: {worst_ratio:e}");
 }
 
@@ -286,6 +309,64 @@ fn the_fourth_moments_are_the_cube_s() {
     let turned = Summary::of_cubes(Vec3::ZERO, [(at, mass, 0.0)]).turned(turn);
     let fresh = Summary::of_cubes(Vec3::ZERO, [(turn.rotate(at), mass, 0.0)]);
     for (t, f) in turned.fourth.iter().zip(fresh.fourth) {
+        assert!((t - f).abs() <= 1e-14 * scale, "turned {t} {f}");
+    }
+}
+
+/// TASK-S25-16: a cube's fifth moments ([`Summary::add_cube`]: its own second and fourth
+/// moments spread over the offset) against the same 6-point Gauss–Legendre product rule (exact to
+/// degree 11 in each axis), about a centre off the cube's; moved and turned against the summary
+/// made afresh. To 1e-14 of `m e⁵`. Control: the cube's own fourth moments left out of the
+/// fifth are caught.
+#[test]
+fn the_fifth_moments_are_the_cube_s() {
+    let (at, mass, side) = (Vec3::new(0.3, -0.7, 1.1), 2.5, 0.8);
+    let centre = Vec3::new(-0.2, 0.4, 0.1);
+    let summary = Summary::of_cubes(centre, [(at, mass, side)]);
+    let rule = gauss_legendre(6);
+    let scale = mass * (at - centre).length().max(side).powi(5);
+    let mut without_own_fourth = 0.0f64;
+    for (slot, x) in FIFTH.iter().enumerate() {
+        let (mut want, mut no_fourth) = (0.0, 0.0);
+        for &(xi, wi) in &rule {
+            for &(yj, wj) in &rule {
+                for &(zk, wk) in &rule {
+                    let v = Vec3::new(xi, yj, zk) * (0.5 * side);
+                    let p = at + v - centre;
+                    let (u, o) = ([p.x, p.y, p.z], [v.x, v.y, v.z]);
+                    let w = wi * wj * wk / 8.0;
+                    want += w * x.iter().map(|&a| u[a]).product::<f64>();
+                    // The control: the product with every term of degree 4 in the cube's own
+                    // offset taken out.
+                    let quartic: f64 = (0..5)
+                        .map(|k| {
+                            let mut t = u[x[k]] - o[x[k]];
+                            for (j, &a) in x.iter().enumerate() {
+                                if j != k {
+                                    t *= o[a];
+                                }
+                            }
+                            t
+                        })
+                        .sum();
+                    no_fourth += w * (x.iter().map(|&a| u[a]).product::<f64>() - quartic);
+                }
+            }
+        }
+        let got = summary.fifth[slot];
+        assert!((got - mass * want).abs() <= 1e-14 * scale, "{slot}: {got} {}", mass * want);
+        without_own_fourth = without_own_fourth.max((mass * no_fourth - got).abs() / scale);
+    }
+    assert!(without_own_fourth > 1e-6, "the control (own fourth left out) is caught: {without_own_fourth}");
+    let moved = summary.shifted(Vec3::new(0.1, 0.0, -0.3));
+    let fresh = Summary::of_cubes(moved.centre, [(at, mass, side)]);
+    for (m, f) in moved.fifth.iter().zip(fresh.fifth) {
+        assert!((m - f).abs() <= 1e-14 * scale, "moved {m} {f}");
+    }
+    let turn = crate::maths::Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalised(), 0.7);
+    let turned = Summary::of_cubes(Vec3::ZERO, [(at, mass, 0.0)]).turned(turn);
+    let fresh = Summary::of_cubes(Vec3::ZERO, [(turn.rotate(at), mass, 0.0)]);
+    for (t, f) in turned.fifth.iter().zip(fresh.fifth) {
         assert!((t - f).abs() <= 1e-14 * scale, "turned {t} {f}");
     }
 }

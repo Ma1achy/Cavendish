@@ -73,11 +73,12 @@ fn under(tree: &Octree, id: usize, leaves: &[Vec<Cube>]) -> Vec<Cube> {
 fn raw_error(a: &Summary, b: &Summary, side: f64) -> f64 {
     let scale = a.absolute[0].max(b.absolute[0]);
     let mut worst = (a.mass - b.mass).abs() / scale;
-    let orders: [(&[f64], &[f64], i32); 4] = [
+    let orders: [(&[f64], &[f64], i32); 5] = [
         (&a.first, &b.first, 1),
         (&a.second, &b.second, 2),
         (&a.third, &b.third, 3),
         (&a.fourth, &b.fourth, 4),
+        (&a.fifth, &b.fifth, 5),
     ];
     for (x, y, k) in orders {
         for (p, q) in x.iter().zip(y) {
@@ -108,6 +109,7 @@ fn direct_sum(centre: Vec3, cubes: &[Cube]) -> Summary {
     out.second = std::array::from_fn(|i| field(&|p| p.second[i]));
     out.third = std::array::from_fn(|i| field(&|p| p.third[i]));
     out.fourth = std::array::from_fn(|i| field(&|p| p.fourth[i]));
+    out.fifth = std::array::from_fn(|i| field(&|p| p.fifth[i]));
     out.absolute[0] = field(&|p| p.absolute[0]);
     out
 }
@@ -158,6 +160,28 @@ cav_validate::case! {
     },
 }
 
+/// `Σ |m| s^l` of `cubes` about `centre` for every `l`, each cube by the 6-point Gauss–Legendre
+/// product rule: for the odd orders, which no closed form gives.
+fn odd_absolute(centre: Vec3, cubes: &[Cube]) -> [f64; ABSOLUTE_ORDERS] {
+    let rule = cav_core::forward::gauss_legendre(6);
+    let mut out = [0.0; ABSOLUTE_ORDERS];
+    for &(at, mass, side) in cubes {
+        for &(x, wx) in &rule {
+            for &(y, wy) in &rule {
+                for &(z, wz) in &rule {
+                    let s = (at + Vec3::new(x, y, z) * (0.5 * side) - centre).length();
+                    let mut power = mass.abs() * wx * wy * wz / 8.0;
+                    for o in &mut out {
+                        *o += power;
+                        power *= s;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `x`'s median.
 fn median(mut x: Vec<f64>) -> f64 {
     x.sort_by(f64::total_cmp);
@@ -167,9 +191,12 @@ fn median(mut x: Vec<f64>) -> f64 {
 #[test]
 fn carried_absolute_moments_bound_the_leaves() {
     // At every node and every order, the carried A_l is no smaller than its leaves' true
-    // Σ|m|s^l about the node's centre (even orders exact; odd ones by Cauchy–Schwarz, which is
-    // never below the truth). Orders 2 and 4 of a chunk are the truth itself, so they are allowed
-    // their rounding (1e-12).
+    // Σ|m|s^l about the node's centre: even orders exact (`cubes_absolute`), allowed their
+    // rounding (1e-12) since a chunk's are the truth itself; odd ones by a 6-point Gauss rule on
+    // each cube, allowed 1e-6 for that rule's error. (Until TASK-S25-16 the odd orders' reference
+    // was Cauchy–Schwarz over the whole node, which is a bound, not the truth: a leaf's odd A_l is
+    // now the smaller of its far corner's and its own Cauchy–Schwarz, which can be below the
+    // node's.)
     for (name, world) in worlds() {
         let tree = build(&world);
         let leaves = leaves(&tree, &world);
@@ -178,10 +205,16 @@ fn carried_absolute_moments_bound_the_leaves() {
         for (level, kept) in ratios.iter_mut().enumerate() {
             for id in tree.level(level) {
                 let s = tree.summary(id);
-                let truth = cubes_absolute(s.centre, under(&tree, id, &leaves));
+                let cubes = under(&tree, id, &leaves);
+                let mut truth = cubes_absolute(s.centre, cubes.iter().copied());
+                let odd = odd_absolute(s.centre, &cubes);
+                for l in (1..ABSOLUTE_ORDERS).step_by(2) {
+                    truth[l] = odd[l];
+                }
                 for l in 0..ABSOLUTE_ORDERS {
+                    let allowed = if l % 2 == 0 { 1e-12 } else { 1e-6 };
                     assert!(
-                        s.absolute[l] >= truth[l] * (1.0 - 1e-12),
+                        s.absolute[l] >= truth[l] * (1.0 - allowed),
                         "{name}: node {:?} A_{l} carried {:e} below its leaves' {:e}",
                         tree.node(id).key,
                         s.absolute[l],
