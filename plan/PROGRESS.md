@@ -283,12 +283,17 @@ against the screen's 4,090 (criterion ≤ 0.25× met; `gpu_the_seams_dither_does
 gpu tier, gpu floor 70, with a second control, `Streaming::levels_to_the_edge`); SE1 unchanged
 (0.067×). The camera-centred fade stays (the least per-frame peak of changes, 2,362; the
 candidates kept as `docs/slices/S25/dither/candidates.patch`). Pictures `docs/slices/S25/dither/`.
-**-27 is NOT merged** (branch `task/TASK-S25-27`, draft PR): quick passes, the flicker test passes,
-but G1 fails by 1 pixel on `town-dive-turn-160-off-frame` (frame 66): the band now reaches
-silhouettes it never did, and its dither leaves a sky pixel inside a ragged silhouette (§7.21,
-"Not merged"). To finish: dither the coarse level in the band only where the finer level drew (per
-sample), then the gpu tier, E7's GPU time, and merge. The owner has the before/after pictures.
-**Next (from the S25 builder after -27, 2 Dec 2026):** finish -27 as above; then TASK-S25-06, -16 (L1 at 1e-6 still 4.8×),
+-27 finished (2 Dec 2026, §7.21, third build): the band is drawn in a pass of its own after
+everything ready, only where something drew (the stencil's 0 means nothing drawn: `READY_STENCIL`
+255, stand-in regions 1–254, the ground and bodies mark it; where nothing drew the depth is made the
+nearest around the pass), its samples marking their region; the fade measured at the hit cell's
+column. G1 0 on every flight (frame 66's and a new frame-151 notch gone), the overlap detector 0,
+flicker **15** against 4,881, SE1 0.066×; new `gpu_the_band_is_drawn_only_over_what_is_drawn`
+(control `WorldGpu::band_in_one_pass`, 184 pixels); gpu floor 72. **E7 missed** (bricks p50 1.59 ms
+against -26's 0.97 in a quiet window: 0.28 the level count, 0.34 the band's second march); merged by
+the coordinator's ruling under the owner's correctness-only rule for this GPU; to be measured on a
+faster GPU (TASK-S25-29).
+**Next (from the S25 builder after -27, 2 Dec 2026):** TASK-S25-28 (E4's control, see below: a draft in `.claude/wt-s25-28`, branch `task/TASK-S25-28`, not yet built or run), TASK-S25-29 (the band pass's cost); then TASK-S25-06, -16 (L1 at 1e-6 still 4.8×),
 -09, -13, TASK-S24-03 … -07, -14, then -15 (the record). Also open: M1's grazing lines (a cheaper
 "slipped under" test, e.g. the brick's 4³ summary mask above the hit); M4 and M7's ignored
 measurements, to run; **a flaky control**: `the_read_is_the_same_on_any_thread_count_control`
@@ -296,7 +301,11 @@ measurements, to run; **a flaky control**: `the_read_is_the_same_on_any_thread_c
 deterministic fault (the leaves' blocks summed in reverse, or grouped by worker, whenever more than
 one thread reads) changed **no bit** of the read, though the blocks' sums differ in magnitude, so
 E4's bit comparison may not see the leaves' sums at all (a cache, or the reading not built from
-them at bit level): to be found before E4 is trusted.
+them at bit level): to be found before E4 is trusted. **Found (TASK-S25-27's builder, measured):** with the blocks summed in reverse, 456 of the read's
+1,152 leaf sums change, by an ulp of the sum (≈1e-13 of ~500 kg/m), and no bit of the read: the
+quadrature's last bit is coarser than those changes. The draft of -28 holds the order at the leaf
+sums themselves (a fault dealt by worker, deterministic for a thread count) and gives the read's
+own test a control it must see (a block of leaves lost on more than one thread).
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
 interim review's fixes (`docs/slices/S25-review-interim-2.md`): I1 a spec-grammar check of every
 WGSL module with a planted control (the one-line hotfix is the coordinator's); I2 run the
