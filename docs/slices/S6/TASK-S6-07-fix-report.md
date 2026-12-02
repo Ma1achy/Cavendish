@@ -187,3 +187,72 @@ use the platform's sin and cos; not touched.
   (main's was taken in the merge conflict, not regenerated). `density.graded_sphere` is now in the
   quick tier.
 - No gpu-tier test or picture was added by these fixes.
+
+## 8. The second review (I-1 and the minors)
+
+**I-1, the bound did not depend on the curvature.** Right: `residual_mass = 2m + Σ|g| s V/4` is the
+same for a field scaled by 1e-6. The review's remedy (the field's range plus the linear part's
+spread) would not have shrunk either: the range of ρ over a leaf includes the linear variation, so
+`range − linear spread` does not cancel. What does: bound the residual through *second derivatives*.
+
+- `Field::jet(lo, hi)` (new, default `None`): bounds on `|f|`, each `|∂_a f|`, each `|∂_a∂_b f|`
+  over a box: a polynomial by differentiating its terms and bounding the powers, improved and value
+  noise by constants (worst gradient assignment's supremum over a cell on a 61-point grid, rounded
+  up 5 %: 4.886 and 22.06 for improved noise, 3.75 and 14.06 for value noise, in lattice units),
+  hash, piecewise and texture inside one piece or texel (else `None`), sums and products by Leibniz.
+- `density::residual_mass`: with `T` the Taylor polynomial of degree 1 at the block's centre,
+  `|ρ − T| ≤ ½ Σ H_ab h_a h_b =: E` over the block. `ρ_lin` is the L² projection `Pρ` and `PT = T`,
+  so `ρ − ρ_lin = (I − P)(ρ − T)`, which a projection does not lengthen: `‖ρ − ρ_lin‖₂ ≤ E √W`
+  and `∫|ρ − ρ_lin| ≤ W E` over the matter of volume `W` (the block, or a cut cell's piece: no
+  sliver condition is needed). `grade` returns it for each leaf (`Graded::residual`, kept on the
+  tree as `graded_residual`), and the leaf's bound is the smaller of it and the old mass-only one.
+  (My first version took the sup through `√10` and the piece's least eigenvalue: 4e4 over the
+  error; the L² route above is 2e3.)
+
+*Measured* (`the_curved_field_s_bound_follows_the_curvature`; the 1/16 tree against the 1/32 one,
+largest of the two phases and the gradiometer):
+
+| Offset | error | bound before | bound now | now over error |
+|---|---|---|---|---|
+| (0.45, 0, 1.2) | 1.06e-8 | 1.55e-2 | 2.06e-5 | 1.9e3 |
+| (4, 1, 3) | 1.34e-12 | not measured | 1.32e-9 | 9.8e2 |
+| (20, 0, 3) | 3.4e-16 | 2.7e-10 | 3.59e-13 | 1.1e3 |
+| the field × 1e-6, near | 7e-15 (rounding) | 1.55e-2 | 2.06e-11 | — |
+
+The bound now scales with the curvature (the 1e-6 field's is 1.0e-6 of the field's, asserted within
+a factor of 2); the control is the leaf's mass alone, 1e3 or more above it. The review suggested a
+factor of 1e3 between bound and error; the test uses **5e3**, set after the first version's
+measurement (4e4) and the second's (2e3): what is left is a sum of absolute values over 512 leaves,
+which cannot see their signs. The estimate of the scene near the reviewer's cube is 2.06e-5 rad
+(error 1.06e-8). For improved noise of wavelength 0.2 m the bound is 6e-3 near (error 2.7e-9) and
+is only 2.5× under the mass alone there (a leaf is 0.3 of a wavelength): it covers every error
+(`a_noise_field_s_bound_covers_its_error_and_beats_the_mass_alone`, and
+`the_jet_of_each_field_bounds_its_differences` checks every kind's jet against differences, with a
+control that a Hessian 100× smaller is violated).
+
+**M-a.** `a_graded_pieces_body_s_cut_cells_are_in_the_ledger`: a graded `Pieces` icosahedron of edge
+0.6 m at 0.3 m and 0.15 m, the quadratic, a coarse rule: the two trees' difference (1.05e-3) is
+within the bounds added (1.87), and with the cut cells' residual bounds set to 0 the coarse bound is
+0 (the cut cells are all of it), so it is the cut-cell part that covers the error.
+
+**M-b.** Reproduced (an icosahedron of edge 0.6 m, `Sampled`, 0.2 m pitch, at (0.6, 0, 1.2)):
+`settled == false`. It is *not* the node budget (328 leaves against a share of 2e9). Each graded
+leaf's residual enters the read at two half-diagonals from an arm point, a step of order 1e-6 rad
+that the flight's rules cannot settle to 1e-10 (the same kind of step as `Pieces`' switch from the
+exact piece to the moments: a uniform `Pieces` body at 1/8 m at this place is unsettled too, 1.6e-8).
+The 0.39 rad estimate is the bound. Documented, not removed: the warning for a body with a curved
+field now says so ("its density field has curvature: …") and the word "quadrature" is gone from
+"its estimate is", since it includes the bound. `slow_a_curved_field_near_a_tower_says_why_it_did_not_settle`
+(the control: the linear field settles, and its words have none of that).
+
+**M-c.** The notes' §4 on the hand-over: the 1e-14 beyond is now 1e-12 with the measured reason.
+**M-d.** `Field::range` of a texture scans every sample under the box (no cap, no fallback needed:
+the total over the leaves is the texture's size) so a coarse cell over a fine texture keeps its sound
+check; noise and hash over many lattice cells still fall back to their whole range.
+**M-e.** `a_merged_leaf_of_a_curved_field_…` is `slow_…` (both fields, the finer tree), with a quick
+`a_merged_leaf_of_a_quadratic_is_bounded`; `a_curved_field_reports_what_it_leaves_out` is quick at
+pitch 1/8 against 1/16 and `slow_…_at_the_reviewers_pitch` is the 1/16 against 1/32. The quick tier
+gains tests, so `xtask/floors.txt` should be raised to the counts measured.
+**Nits.** `VoxTree::unmerged` has its `# Panics`; the recipe lists the `Field::range` and
+`Field::jet` arms; D2(a)'s radial gate is 1e-14 (measured 9.3e-16); the comment of
+`a_curved_field_reports_what_it_leaves_out` says what its control is (the linear field's estimate).
