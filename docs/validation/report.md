@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**170 of 170 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**171 of 171 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -32,7 +32,7 @@ is shown as **missing**, never left out.
 | `cadence.window_uniform` (S2) | closed form: the spectral window /W/ of 200 shots every 5 s by direct sum against the Dirichlet kernel /sin(N pi nu T0)/(N sin(pi nu T0))/ at 257 frequencies from 0 to 0.8 Hz, the five lines among them; largest absolute difference of /W/ (the peak is 1) | 4.121e-14 | 1.000e-12 | relative | 4% |  | pass |
 | `cadence.window_grid_jitter` (S2) | closed form: jitter about a grid, shot times n T0 + U(-0.3, 0.3) s, T0 = 5 s, 500 shots: the mean of /W/^2 over 2000 keyed seeds at the first alias 1/T0 against /psi/^2 /D_N/^2 + (1 - /psi/^2)/N; /measured/predicted - 1/ (also held to 3 standard errors of the mean, and the line's height at N and 10 N to 3%) | 6.658e-5 | 0.08 | relative | 0% |  | pass |
 | `cadence.window_gapped` (S2) | closed form: planned gaps, L of every P slots of 5 s taken, L/P = 0.4 as 4 of 10 and as 40 of 100, fifty whole periods: the window's height at k/(P T0), k = 1..4, by direct sum against /sin(pi k L/P)/(L sin(pi k/P))/; largest absolute difference of heights (the peak is 1) | 6.078e-15 | 1.000e-9 | relative | 0% |  | pass |
-| `cadence.periodogram_on_uneven_shots` (S2) | exact self-consistency: the cadence-lab scene (each cycle up to 0.3 s late, 2% of shots lost): the engine's periodogram of tower 2, by non-uniform FFT, against the exact Lomb–Scargle of the same shots; largest difference as a fraction of the peak | 2.493e-15 | 1.000e-9 | relative | 0% |  | pass |
+| `cadence.periodogram_on_uneven_shots` (S2) | exact self-consistency: the cadence-lab scene (each cycle up to 0.3 s late, 2% of shots lost): the engine's periodogram of tower 2, by non-uniform FFT, against the exact Lomb–Scargle of the same shots; largest difference as a fraction of the peak | 3.186e-15 | 1.000e-9 | relative | 0% |  | pass |
 | `cadence.window_alternating` (S2) | closed form: cycles of 5.5 s and 6.0 s in turn: the window's height at k/T_s, k = 1..4, by direct sum at 2000 shots against /cos(pi k T_A/T_s)/, and against the same at 20 000 shots; the larger absolute difference of heights (the peak is 1) | 1.089e-12 | 0.001 | relative | 0% |  | pass |
 
 ## density
@@ -173,9 +173,9 @@ is shown as **missing**, never left out.
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
 |---|---|---|---|---|---|---|---|
-| `pose.spinning_cylinder_shows_only_lattice_lines` (S6) | closed form: a steel voxel cylinder (radius 0.3 m, 0.6 m long, twelve cells across) spinning about its axis at 0.025 Hz beside tower 1: the largest line among f … 9f other than 4f and 8f over the largest line (the lattice's, at 4f) | 2.902e-11 | 1.000e-9 | relative | 3% |  | pass |
-| `pose.offset_rotor_reads_at_f` (S6) | closed form: a point mass of 100 kg on Spin with a pivot 0.5 m from its centre, against the same mass on Circular with the same frequency and radius, every one of 100 shots beside tower 1; the voxel cube on the arm has a line at f and the centred cube none | 2.896e-16 | 1.000e-13 | relative | 0% |  | pass |
-| `pose.spinning_dumbbell_reads_at_2f` (S6) | closed form: a steel bar 1.0 × 0.1 × 0.1 m of voxels spinning at 0.05 Hz about the vertical through its centre, 2 m from tower 1 (100 shots, whole periods): the larger of the lines at f and 3f over the line at 2f (a dumbbell has only even harmonics) | 3.129e-15 | 1.000e-9 | relative | 0% |  | pass |
+| `pose.spinning_cylinder_shows_only_lattice_lines` (S6) | closed form: a steel voxel cylinder (radius 0.3 m, 0.6 m long, twelve cells across) spinning about its axis at 0.025 Hz beside tower 1: the largest line among f … 9f other than 4f and 8f over the largest line (the lattice's, at 4f) | 2.870e-11 | 1.000e-9 | relative | 3% |  | pass |
+| `pose.offset_rotor_reads_at_f` (S6) | closed form: a point mass of 100 kg on Spin with a pivot 0.5 m from its centre, against the same mass on Circular with the same frequency and radius, every one of 100 shots beside tower 1; the voxel cube on the arm has a line at f and the centred cube none | 2.654e-16 | 1.000e-13 | relative | 0% |  | pass |
+| `pose.spinning_dumbbell_reads_at_2f` (S6) | closed form: a steel bar 1.0 × 0.1 × 0.1 m of voxels spinning at 0.05 Hz about the vertical through its centre, 2 m from tower 1 (100 shots, whole periods): the larger of the lines at f and 3f over the line at 2f (a dumbbell has only even harmonics) | 3.037e-15 | 1.000e-9 | relative | 0% |  | pass |
 
 ## presets
 
@@ -223,12 +223,18 @@ is shown as **missing**, never left out.
 | `spectrum.nufft_lomb_scargle_long` (S1) | exact self-consistency: the NUFFT Lomb-Scargle on 100 000 jittered shots, 50 000 frequencies to 0.25 Hz, against the exact sum at 48 of them (the peak's bin, its neighbours, the rest spread evenly); largest difference as a fraction of the peak; the rounding floor is predicted near N*eps = 2e-11 | 4.717e-15 | 1.000e-9 | relative | 0% |  | pass |
 | `spectrum.nufft_lomb_scargle_equals_exact` (S1) | exact self-consistency: the NUFFT Lomb-Scargle (two type-1 transforms, exponential-of-semicircle kernel 14 points wide, upsampling 2) against the exact N*M sum: 2000 shots at 2 s with up to 0.3 s of jitter, 1001 frequencies from 0 to 0.25 Hz; largest difference as a fraction of the peak | 3.111e-15 | 1.000e-9 | relative | 0% |  | pass |
 
+## time
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `time.reading_n_periods_on` (S29) | exact self-consistency: the reading at t, for Linear, Circular, Modes and Spin at dyadic frequencies read N = 1 to 1e10 periods later (the closed forms bit for bit) | 0 | 1.000e-12 | radians | 0% |  | pass |
+
 ## timing
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
 |---|---|---|---|---|---|---|---|
+| `timing.zero_offsets` (S2) | exact self-consistency: the comb's signal against what the engine at the tag s1-point-mass printed (a fixture: 5000 readout times and phases); and the comb and the pass with every tower's offset zero, against each shot read as S1 read it (the audited read at k·cycle + 2T, sources summed in the scene's order); values of any channel that differ in any bit | 3.469e-14 | 1.000e-12 | relative | 3% |  | pass |
 | `timing.offset_shifts_one_tower` (S2) | exact self-consistency: the comb with tower 3 fired 0.292 s late: that tower reads what the synchronous scene reads at t + 0.292 s; largest difference as a fraction of the peak (the other towers must be unchanged to the bit) | 0 | 1.000e-12 | relative | 0% |  | pass |
-| `timing.zero_offsets` (S2) | exact self-consistency: the comb's signal against what the engine at the tag s1-point-mass printed (a fixture: 5000 readout times and phases); and the comb and the pass with every tower's offset zero, against each shot read as S1 read it (the audited read at k·cycle + 2T, sources summed in the scene's order); values of any channel that differ in any bit | 0 | 0 | count | 0% |  | pass |
 
 ## trig
 
@@ -293,6 +299,10 @@ is shown as **missing**, never left out.
 | `world.local_expansion_within_its_share` (S5) | exact self-consistency: the same reads: each expansion's audit over its share of the tolerance (LOCAL_SHARE of it), the worst | 2.635e-8 | 1 | relative | 0% |  | pass |
 | `world.empty_plane_reads_no_gradient` (S5) | closed form: an infinite plane (2000 kg/m3, 8 m thick) with no pieces, at the five towers: the worst gradiometer, radians (control: the same slab as a 200 m patch reads at least 1 rad) | 0 | 1.000e-12 | radians | 0% |  | pass |
 | `world.local_expansion_is_the_far_field` (S5) | exact self-consistency: each cut's accepted nodes read through the flight by the tower's local expansion (near nodes directly, the rest by the Chebyshev series on the arm span) against the same nodes read directly, on world-box, the terrain world and a 40 m slab at 5 cm with two blocks, at every base that accepts a node and 1e-2, 1e-4, 1e-6 rad: the worst error over the expansion's audit, each interferometer and the gradiometer, less 1e-13 of the phase (control: degree 4 misses its share) | 0 | 1 | relative | 0% |  | pass |
+
+## Changes against the earlier report, each with its reason
+
+- `timing.zero_offsets`: tolerance 0.0 → 1e-12: the comb's oscillator is now placed by the portable cosine of a phase reduced in turns, where the tag's printout used the platform's cos; its phases move by a few ulps (measured 2.1e-15 rad, 3.5e-14 of the 6.1e-2 rad peak, on Linux and on Windows), so the phases are held within 1e-12 of the peak (unit Count -> Relative); every readout time and the engine against S1's own arithmetic stay exact to the bit
 
 ## Convergence
 
