@@ -176,6 +176,10 @@ main (S25's budgeted series order) since the report was last written.
 - **The residual near a tower.** A field of degree ≥ 2 read within two half-diagonals of an arm
   has its residual left out, and that is not bounded. A linear field has none.
 - **Refused in words:** curved solids' cut cells, parts, a part's material, a world's material.
+- **A turned graded voxel body** (TASK-S6-09 merged meanwhile) is refused in words: its graded
+  leaves have no read along a turned line yet (`GradedCube::difference_along`, and the graded
+  pieces' linear form along the line). A turned `Exact` body with a linear field is read: its
+  closed form takes the two points in the body's frame, and its moments are turned as any.
 - **Speed.** A graded leaf costs a cube and, nearer than about 140 sides, a 64- or 125-point set:
   some 5 to 40 times a uniform leaf. The build costs 27 to 64 nodes a cell for a polynomial, and up
   to 125 nodes times the lattice cells in a cell for noise. The time per million cells (the

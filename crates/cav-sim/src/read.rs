@@ -614,7 +614,7 @@ fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
     Mass {
         mass: body.mass,
         radius: body.radius,
-        position: move |t| Vec3::from_array(body.motion.position(t, gravity)),
+        position: move |t| body.pose(t, gravity).position,
         exists: body.exists(),
         breaks: body.motion.breaks(),
     }
@@ -1161,7 +1161,7 @@ type Place<'a> = Box<dyn Fn(f64) -> Vec3 + Sync + 'a>;
 /// How a shaped body is read: by its voxels, or exactly ([`crate::shape::Representation`]).
 enum Shaped<'a> {
     /// Leaf by leaf, each a uniform cube.
-    Leaves(TreeBody<Place<'a>>),
+    Leaves(Box<TreeBody<Place<'a>>>),
     /// The solid itself ([`crate::exact`]).
     Exact(Box<ExactBody<Place<'a>>>),
 }
@@ -1172,7 +1172,7 @@ impl VoxelBody<'_> {
     fn read(&self, reader: &Reader, tower: Vec3, readout: f64) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
-                reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, self.max_nodes)
+                reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes)
             }
             Shaped::Exact(source) => {
                 let mut audited =
@@ -1226,7 +1226,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
     let gravity = spec.array.instrument.gravity;
-    let position: Place<'a> = Box::new(move |t| Vec3::from_array(body.motion.position(t, gravity)));
+    let position: Place<'a> = Box::new(move |t| body.pose(t, gravity).position);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1255,12 +1255,23 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
                 ExactBody::linear(solid, density + a, b, separation, position)?
             }
         };
+        if let Some(orientation) = body.orientation.clone() {
+            source = source.turned(move |t| orientation.rotation(t));
+        }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let faces = source.faces();
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, format!("{faces} triangles"))
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
+        if !tree.graded.is_empty() && body.orientation.is_some() {
+            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
+            return Err(
+                "a turned body whose material has a density field is not read yet (read it Exact with a \
+                 linear field, or leave it unturned)"
+                    .into(),
+            );
+        }
         let mut source = if shape.representation == Representation::Pieces {
             let solid = shape.kind.solid()?;
             let solids = cav_core::voxel::cut::piece_solids(solid.as_ref(), &tree).map_err(|e| e.0)?;
@@ -1268,10 +1279,13 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         } else {
             TreeBody::read_as(&tree, shape.representation.core(), position)
         };
+        if let Some(orientation) = body.orientation.clone() {
+            source = source.turned(move |t| orientation.rotation(t));
+        }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
         let cubes = source.cubes();
-        (Shaped::Leaves(source), 4 * cubes as u64, format!("{cubes} leaves"))
+        (Shaped::Leaves(Box::new(source)), 4 * cubes as u64, format!("{cubes} leaves"))
     };
     // The longest flight of any tower's instrument sets the work of a read.
     let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
@@ -1283,6 +1297,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         ));
     }
     let still = (matches!(body.motion, crate::Motion::Static { .. })
+        && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant)
         && body.appears.is_none()
         && body.vanishes.is_none())
     .then(|| std::sync::Mutex::new(Vec::new()));

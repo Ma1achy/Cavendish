@@ -33,10 +33,11 @@
 //! Frames: the solid's own frame is the body's, centred on the body's position (the world's axes:
 //! bodies do not turn), metres; masses kg; densities kg/m³; the source's results kg/m (`V/G`).
 
-use cav_core::Vec3;
 use cav_core::forward::Source;
 use cav_core::polyhedral::Faceted;
+use cav_core::voxel::kernel::upper_point_in_body;
 use cav_core::voxel::summary::{ABSOLUTE_ORDERS, Summary};
+use cav_core::{Quat, Vec3};
 
 pub use crate::shape::MAX_EXACT_FACES;
 
@@ -61,8 +62,11 @@ pub struct ExactBody<P: Fn(f64) -> Vec3 + Sync> {
     /// The arm separation `G` the closed form's rounding is held to, metres.
     separation: f64,
     /// Where the body's frame is at a time: seconds on the scene's clock in, metres in the world's
-    /// frame out. The body does not turn.
+    /// frame out. Whether it turns is `turn`.
     pub position: P,
+    /// How the body is turned at a time (body frame to world frame), or `None` for a body that
+    /// does not turn, which takes today's vertical code (TASK-S6-09). Set by [`Self::turned`].
+    turn: Option<cav_core::voxel::kernel::Turn>,
     /// `(from, until)`, seconds on the scene's clock: it exists from the first up to the second.
     pub exists: (f64, f64),
     /// Times at which its motion is not smooth, seconds on the scene's clock.
@@ -134,9 +138,24 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
             size,
             separation,
             position,
+            turn: None,
             exists: (f64::NEG_INFINITY, f64::INFINITY),
             breaks: Vec::new(),
         }
+    }
+
+    /// The same body turned as `turn` says at each time (body frame to world frame, about the
+    /// body's origin, `position`). Near, the solid is read in its own frame along the turned arm
+    /// line; far, its moments are turned as tensors ([`Summary::turned`]).
+    #[must_use]
+    pub fn turned(mut self, turn: impl Fn(f64) -> Quat + Send + Sync + 'static) -> Self {
+        self.turn = Some(Box::new(turn));
+        self
+    }
+
+    /// The turn at `time` if it is not exactly none.
+    fn turn_at(&self, time: f64) -> Option<Quat> {
+        self.turn.as_ref().map(|f| f(time)).filter(|q| !q.is_identity())
     }
 
     /// How many triangles each arm point costs: the read's work per point.
@@ -168,8 +187,15 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
 
     /// The arm points of one interferometer relative to the centroid: `(across, below, above)` as
     /// `cube_difference` takes them, and the nearer point's distance.
-    fn points(&self, offset: Vec3, height: f64, lower: f64, upper: f64) -> ([f64; 2], f64, f64, f64) {
-        let at = offset + self.summary.centre;
+    fn points(
+        &self,
+        summary: &Summary,
+        offset: Vec3,
+        height: f64,
+        lower: f64,
+        upper: f64,
+    ) -> ([f64; 2], f64, f64, f64) {
+        let at = offset + summary.centre;
         let across = [-at.x, -at.y];
         let (below, above) = (height + lower - at.z, height + upper - at.z);
         let horizontal = across[0] * across[0] + across[1] * across[1];
@@ -185,8 +211,10 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
             return [0.0; 2];
         }
         let offset = (self.position)(time) - tower;
+        // A turned body's far summary is its moments turned (the distances are the same).
+        let summary = self.turn_at(time).map_or(self.summary, |turn| self.summary.turned(turn));
         heights.map(|height| {
-            let (across, below, above, nearer) = self.points(offset, height, lower, upper);
+            let (across, below, above, nearer) = self.points(&summary, offset, height, lower, upper);
             if self.closed(nearer) {
                 return 0.0;
             }
@@ -205,6 +233,44 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
     }
 }
 
+impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
+    /// The read of a turned body at one instant (`offset` the body's origin from the tower's
+    /// base): near, the closed form along the arm line taken into the body's frame; far, the
+    /// vertical expansion of the moments turned into the world's axes.
+    fn difference_turned(
+        &self,
+        turn: Quat,
+        offset: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+    ) -> [f64; 2] {
+        let gap = lower - upper;
+        let direction = turn.rotate_inverse(Vec3::Z);
+        let summary = self.summary.turned(turn);
+        heights.map(|height| {
+            let top = upper_point_in_body(turn, offset, height, upper);
+            let from_centroid = top - self.summary.centre;
+            let nearer = from_centroid.length().min((from_centroid + direction * gap).length());
+            if self.closed(nearer) {
+                match self.gradient {
+                    // A graded solid (TASK-S6-07): its linear closed form at the two points, in
+                    // the body's frame, where the gradient is.
+                    Some(b) if gap != 0.0 => {
+                        let at = |p: Vec3| self.solid.field_linear(self.density, b, p).potential;
+                        at(top) - at(top + direction * gap)
+                    }
+                    Some(_) => 0.0,
+                    None => self.solid.difference_along(self.density, top, direction, gap),
+                }
+            } else {
+                let (across, below, above, _) = self.points(&summary, offset, height, lower, upper);
+                summary.difference(across, below, above, gap)
+            }
+        })
+    }
+}
+
 impl<P: Fn(f64) -> Vec3 + Sync> Source for ExactBody<P> {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
         if !(time >= self.exists.0 && time < self.exists.1) {
@@ -213,8 +279,11 @@ impl<P: Fn(f64) -> Vec3 + Sync> Source for ExactBody<P> {
         // The local frame first: the body's frame relative to the tower's base.
         let offset = (self.position)(time) - tower;
         let gap = lower - upper;
+        if let Some(turn) = self.turn_at(time) {
+            return self.difference_turned(turn, offset, heights, lower, upper);
+        }
         heights.map(|height| {
-            let (across, below, above, nearer) = self.points(offset, height, lower, upper);
+            let (across, below, above, nearer) = self.points(&self.summary, offset, height, lower, upper);
             if self.closed(nearer) {
                 // The solid's own frame: its origin is the body's position, not the centroid.
                 let c = self.summary.centre;

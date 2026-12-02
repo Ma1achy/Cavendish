@@ -3,7 +3,7 @@
 **Example to read:** `Motion::Linear` in `crates/cav-sim/src/motion.rs`, and the field `radius`
 of `BodySpec` in `crates/cav-sim/src/spec.rs`.
 
-A body is data (`BodySpec`: a label, a mass, a radius, a `Motion`, when it exists). A motion is a
+A body is data (`BodySpec`: a label, a mass, a radius, a `Motion`, an optional `Orientation`, when it exists). A motion is a
 closed form in time: the forward model asks where the body is at any instant of a flight, so a
 motion must be a function of `t` alone, cheap, and smooth between the times it says it is not.
 
@@ -48,6 +48,41 @@ motion must be a function of `t` alone, cheap, and smooth between the times it s
 Nothing else needs touching: paths, `ls`, the schema, the editors, the console's `set`, MCP's
 `scene_set`, saving and loading all follow from the type.
 
+## A new kind of orientation
+
+A body's orientation (`BodySpec.orientation`, `crates/cav-sim/src/orientation.rs`) is a closed form
+in `t` like a motion, and a recipe like it. **Example to read:** `Orientation::Spin`.
+
+1. **The variant** of `enum Orientation`, with a doc comment, a unit on every field
+   (`x-unit`: `°` for an angle in the file, `Hz`, `m`, `1` for an axis) and a range. An axis is a
+   world-frame unit vector; the file writes angles in degrees and the quaternion is formed once, in
+   `rotation`.
+2. **The turn** in `Orientation::rotation(t)`: body frame to world frame, a `Quat`. It must be
+   *exactly* `Quat::IDENTITY` when it turns nothing (the read takes that as no turn, and a scene with
+   a turn of nothing then reads the same bits as one with none: `turning_nothing_changes_nothing`).
+3. **Where it turns about**, if not the centre, in `Orientation::pivot()` (a body-frame point; the
+   motion then says where the pivot is, and the centre is `anchor − R·pivot`, `pose_at`).
+4. **Its rate**, in `frequency()` (hertz; for the periodogram's comb), whether it is the same at
+   every time in `is_constant()` (a read of a still body may be kept only then), its name in `kind()`
+   and `KINDS`, what it starts as in `starter()` (valid as it stands), what is refused in
+   `validate()` (each check names `{at}.Kind.field`; an axis that is not a unit vector is refused,
+   so an axis is set whole, `set bodies[0].orientation.Spin.axis [0,1,0]`, never one component).
+5. **Its path.** A turn about a pivot moves the centre: `cav-render/src/path.rs` (`orbit_rate`)
+   draws that. A turn about the centre moves no path; the drawing carries the body's axes.
+
+Nothing else needs touching: the read (`TreeBody::turned`, `ExactBody::turned`), the bundle, the
+views, the paths, `ls`, the schema, the editors, `set`, MCP's `scene_set`, saving and loading all
+follow from the type. Tests that then hold it: `orientation::tests` (the closed forms, by hand),
+`paths::tests::the_walked_scene_has_every_kind_of_orientation` (add a body of the new kind to
+`everything()`), `cav-sim/tests/turning.rs` (what a turned body reads, with control arms), and for a
+turn that is a rigid body's own motion, a conservation check like
+`a_free_top_conserves_its_angular_momentum`.
+
+**Where the plumbing is, once, for a new kind of body.** A body that is read by something other than
+`TreeBody` or `ExactBody` must take its turn as they do (`turned(f)`: `Rᵀ(p − x)` for the arm
+points, `Rᵀẑ` for the line, the `_along` kernels) or say in its documentation that it ignores
+turning (a point and a sphere do, except through a pivot).
+
 ## A new field of a body
 
 1. Add it to `BodySpec` in `crates/cav-sim/src/spec.rs` with its doc, unit and range, and
@@ -55,7 +90,8 @@ Nothing else needs touching: paths, `ls`, the schema, the editors, the console's
    still load.
 2. Check it in `SceneSpec::validate` and add its limit to `spec::limits`.
 3. Use it where it matters: `mass()` in `crates/cav-sim/src/read.rs` builds what the forward model
-   sees of a body.
+   sees of a body. Where a body is *put*, ask `BodySpec::pose` (or `position`), never
+   `motion.position`: the pose is the motion's place and the orientation's turn.
 4. If the dev scene files now differ from their builders' text, rewrite them once:
    `CAV_REWRITE_SCENES=1 cargo nextest run -p cav-sim -E "test(the_s1_scene_files_are_their_builders)"`,
    and read the diff before committing it (it should be additions of the new field only).

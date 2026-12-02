@@ -244,13 +244,40 @@ pub fn local(world: Vec3, origin: Vec3) -> [f32; 3] {
     (world - origin).to_f32()
 }
 
+/// How long the axes drawn on a turning body are, metres.
+const AXES_LENGTH: f64 = 0.3;
+
+/// The most knots of a turning body's path that carry its axes.
+const AXES_AT_KNOTS: usize = 24;
+
 struct Builder {
     origin: Vec3,
     out: Drawables,
+    /// While a turned body is drawn (TASK-S6-09): the point it turns about (its position, metres,
+    /// the world's frame) and how it is turned. Every vertex and normal drawn is turned by it
+    /// about that point; `None` draws as given.
+    turn: Option<(Vec3, cav_core::Quat)>,
 }
 
 impl Builder {
+    /// `p` turned about the turned body's position, when a body is being drawn turned.
+    fn turned(&self, p: Vec3) -> Vec3 {
+        match self.turn {
+            Some((about, turn)) => about + turn.rotate(p - about),
+            None => p,
+        }
+    }
+
+    /// A direction turned by the turned body's turn.
+    fn turned_direction(&self, d: Vec3) -> Vec3 {
+        match self.turn {
+            Some((_, turn)) => turn.rotate(d),
+            None => d,
+        }
+    }
+
     fn line(&mut self, a: Vec3, b: Vec3, width: f32, colour: [f32; 4]) {
+        let (a, b) = (self.turned(a), self.turned(b));
         self.out.lines.push(Line {
             a: local(a, self.origin),
             width,
@@ -262,6 +289,7 @@ impl Builder {
 
     fn triangle(&mut self, corners: [Vec3; 3], normals: [Vec3; 3], colour: [f32; 4]) {
         for (corner, normal) in corners.into_iter().zip(normals) {
+            let (corner, normal) = (self.turned(corner), self.turned_direction(normal));
             self.out.triangles.push(Vertex {
                 position: local(corner, self.origin),
                 normal: normal.to_f32(),
@@ -355,6 +383,7 @@ impl Builder {
     }
 
     fn end_part(&mut self, part: Part) {
+        self.turn = None;
         self.out.parts.push((part, self.out.lines.len(), self.out.triangles.len()));
     }
 }
@@ -456,7 +485,7 @@ pub fn drawables_hiding(
     let palette = if paper { &PAPER } else { &DARK };
     // Wireframe and paper draw edges; the other styles also fill surfaces.
     let filled = !matches!(style, DrawStyle::Wireframe);
-    let mut b = Builder { origin, out: Drawables::default() };
+    let mut b = Builder { origin, out: Drawables::default(), turn: None };
     let [r, g, bl, _] = linear(palette.background, 1.0);
     b.out.background = [r, g, bl];
 
@@ -559,19 +588,41 @@ pub fn drawables_hiding(
             continue;
         }
         let selected = highlight == Some(Target::Body(n + 1));
-        let at = Vec3::from_array(body.motion.position(time, gravity));
+        let pose = body.pose(time, gravity);
+        let at = pose.position;
         let radius = body.radius.max(BODY_RADIUS);
         let (from, until) = body.exists();
         let colour = linear(if selected { palette.selection } else { palette.body }, 1.0);
         // Its path, if it has one: cut by its curvature while the body exists, a repeating
         // motion over one period, within a cap of pieces (`crate::path`; S20: it was 96 pieces
         // across the timeline, which drew a quick circle as a square).
+        let mut knots = Vec::new();
         if crate::path::has_path(body, gravity) {
             let trail = linear(palette.trail, 1.0);
             let path = crate::path::path(body, gravity, scene.duration, path_pieces);
             for piece in path.knots.windows(2) {
                 b.line(piece[0].at, piece[1].at, 1.0, trail);
             }
+            knots = path.knots;
+        }
+        // A body that turns carries its own axes (x red, y green, z blue) where it stands and at
+        // up to AXES_AT_KNOTS knots of its path, so that its turning is seen on the path
+        // (TASK-S6-09).
+        if body.orientation.is_some() {
+            let axes = |b: &mut Builder, centre: Vec3, turn: cav_core::Quat| {
+                for (axis, rgb) in [(Vec3::X, 0xE05050), (Vec3::Y, 0x50C050), (Vec3::Z, 0x5080E0)] {
+                    b.line(centre, centre + turn.rotate(axis) * AXES_LENGTH, 1.5, linear(rgb, 1.0));
+                }
+            };
+            let every = knots.len().div_ceil(AXES_AT_KNOTS).max(1);
+            for knot in knots.iter().step_by(every) {
+                axes(&mut b, knot.at, body.pose(knot.t, gravity).rotation);
+            }
+            axes(&mut b, at, pose.rotation);
+        }
+        // Everything of the body from here is drawn turned, about its position.
+        if !pose.rotation.is_identity() {
+            b.turn = Some((at, pose.rotation));
         }
         // A body that does not exist at this moment is an outline of where it will be.
         let present = time >= from && time < until;
@@ -901,7 +952,7 @@ pub fn with_lod(
         .map(|b| b.share)
         .filter(|s| *s > 0.0)
         .fold((f64::INFINITY, 0f64), |(a, b), s| (a.min(s), b.max(s)));
-    let mut b = Builder { origin, out: std::mem::take(&mut things) };
+    let mut b = Builder { origin, out: std::mem::take(&mut things), turn: None };
     for item in &lod.boxes {
         let colour = lod_box_colour(item, lod.overlay, levels, shares, dark);
         b.box_edges(item.boxed.lo, item.boxed.hi, 1.0, colour);

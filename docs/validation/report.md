@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**161 of 161 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**162 of 162 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -34,13 +34,6 @@ is shown as **missing**, never left out.
 | `cadence.window_gapped` (S2) | closed form: planned gaps, L of every P slots of 5 s taken, L/P = 0.4 as 4 of 10 and as 40 of 100, fifty whole periods: the window's height at k/(P T0), k = 1..4, by direct sum against /sin(pi k L/P)/(L sin(pi k/P))/; largest absolute difference of heights (the peak is 1) | 6.078e-15 | 1.000e-9 | relative | 0% |  | pass |
 | `cadence.periodogram_on_uneven_shots` (S2) | exact self-consistency: the cadence-lab scene (each cycle up to 0.3 s late, 2% of shots lost): the engine's periodogram of tower 2, by non-uniform FFT, against the exact Lomb–Scargle of the same shots; largest difference as a fraction of the peak | 2.493e-15 | 1.000e-9 | relative | 0% |  | pass |
 | `cadence.window_alternating` (S2) | closed form: cycles of 5.5 s and 6.0 s in turn: the window's height at k/T_s, k = 1..4, by direct sum at 2000 shots against /cos(pi k T_A/T_s)/, and against the same at 20 000 shots; the larger absolute difference of heights (the peak is 1) | 1.089e-12 | 0.001 | relative | 0% |  | pass |
-
-## density
-
-| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
-|---|---|---|---|---|---|---|---|
-| `density.graded_sphere` (S6) | closed form: a Pieces voxel geodesic ball (radius 1 m, pitch 1/16 m) graded rho0 + kz, ka = 0.1 rho0, read by one AION-10 shot at towers 2 to 10 radii away, against the linear closed form of the same polyhedron (Holstein 2003): its worst error over the uniform ball's against its own closed form | 1.0227 | 1.1 | relative | 93% |  | pass |
-| `density.graded_slab_is_its_column` (S6) | closed form: a voxel slab 2 m thick, 10 to 400 m square, 1 m under a tower, 2400 kg/m3 at its top growing 300 kg/m4 with depth, against the infinite slab of its column mass: the lower interferometer's phase, relative, by 1/width (after the floor's gradient is checked as that slab to 1e-15) | 0.0189 | 0.025 | relative | 76% | 0.94 (expected 1 ± 0.1) | pass |
 
 ## engine
 
@@ -165,6 +158,14 @@ is shown as **missing**, never left out.
 | `polyhedral.linear_holstein_2003_derivatives` (S6) | published paper: Holstein 2003 Tables 2-3: his exact field (3) and tensor (6) at the origin and at the centroid of Holstein 1999's target with the linear density, 11 printed figures: how many of the 18 miss half a unit in their last figure | 0 | 0 | count | 0% |  | pass |
 | `polyhedral.linear_holstein_2003_potentials` (S6) | published paper: Holstein 2003 Tables 2-3: the 54 ten-figure potentials V/alpha^2 of Holstein 1999's target with the linear density of eq. (C-5), on grids of step 0.001 alpha about the origin (outside) and the centroid (inside): how many miss half a unit in their last printed figure | 0 | 0 | count | 0% |  | pass |
 | `polyhedral.linear_uniform_limit` (S6) | exact self-consistency: the linear kernel with no gradient against the uniform kernel on Holstein's target at 44 points outside, inside and far: the number of points where V, g or the solid-angle sum differ in any bit | 0 | 0 | count | 0% |  | pass |
+
+## pose
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `pose.spinning_cylinder_shows_only_lattice_lines` (S6) | closed form: a steel voxel cylinder (radius 0.3 m, 0.6 m long, twelve cells across) spinning about its axis at 0.025 Hz beside tower 1: the largest line among f … 9f other than 4f and 8f over the largest line (the lattice's, at 4f) | 2.902e-11 | 1.000e-9 | relative | 3% |  | pass |
+| `pose.offset_rotor_reads_at_f` (S6) | closed form: a point mass of 100 kg on Spin with a pivot 0.5 m from its centre, against the same mass on Circular with the same frequency and radius, every one of 100 shots beside tower 1; the voxel cube on the arm has a line at f and the centred cube none | 2.896e-16 | 1.000e-13 | relative | 0% |  | pass |
+| `pose.spinning_dumbbell_reads_at_2f` (S6) | closed form: a steel bar 1.0 × 0.1 × 0.1 m of voxels spinning at 0.05 Hz about the vertical through its centre, 2 m from tower 1 (100 shots, whole periods): the larger of the lines at f and 3f over the line at 2f (a dumbbell has only even harmonics) | 3.129e-15 | 1.000e-9 | relative | 0% |  | pass |
 
 ## presets
 

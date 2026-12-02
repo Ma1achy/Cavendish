@@ -881,14 +881,18 @@ impl SceneSpec {
         // template says, which is that default.
         let segs = parse(path)?;
         if let Some((Seg::Field(name), parent)) = segs.split_last()
-            && site_at(Self::schema_ref(), &segs).is_ok()
+            && let Ok(site) = site_at(Self::schema_ref(), &segs)
             && let Ok(Value::Object(map)) = get_mut(&mut whole, parent)
             && !map.contains_key(name.as_str())
         {
-            map.insert(
-                name.clone(),
-                template(path).ok_or_else(|| format!("`{path}` has no default to start from"))?,
-            );
+            // An option left out while absent (a body's `orientation`) holds `null`: what an undo
+            // sets it back to. Any other holds its default.
+            let held = if look(Self::schema_ref(), site).optional {
+                Value::Null
+            } else {
+                template(path).ok_or_else(|| format!("`{path}` has no default to start from"))?
+            };
+            map.insert(name.clone(), held);
         }
         let before = set(&mut whole, path, value.clone())?;
         let spec = Self::from_edited(whole).map_err(|why| match why {
@@ -987,6 +991,12 @@ mod tests {
             hull,
             crate::Motion::Static { position: [3.0, 3.0, 1.0] },
         ));
+        // Every kind of orientation (TASK-S6-09), on bodies that already have a place in the
+        // scene, so that no index the other tests use moves.
+        for (n, kind) in crate::Orientation::KINDS.into_iter().enumerate() {
+            let at = [0, 1, spec.bodies.len() - 2, spec.bodies.len() - 1][n];
+            spec.bodies[at].orientation = crate::Orientation::starter(kind);
+        }
         spec.room = SceneSpec::room().room;
         spec.floor = Some(FloorSpec {
             height: -1.0,
@@ -996,6 +1006,32 @@ mod tests {
         });
         assert_eq!(spec.validate(), Ok(()));
         spec
+    }
+
+    #[test]
+    fn the_walked_scene_has_every_kind_of_orientation() {
+        // As for motions: a kind of orientation that is not in `everything()` is one whose fields
+        // no test sets, lists or draws an editor for.
+        let spec = everything();
+        for kind in crate::Orientation::KINDS {
+            let has = spec.bodies.iter().any(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == kind));
+            assert!(has, "no body of `everything()` is oriented as `{kind}`: add one");
+        }
+        // Control: a body with no orientation is not one, and a kind that is not one is not found.
+        assert!(spec.bodies.iter().any(|b| b.orientation.is_none()));
+        assert!(!spec.bodies.iter().any(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == "Wobble")));
+        // Its fields are listed with their units: degrees and hertz.
+        let spin = spec
+            .bodies
+            .iter()
+            .position(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == "Spin"))
+            .unwrap();
+        let listed = ls(&spec, &format!("bodies[{spin}].orientation.Spin")).unwrap();
+        let unit = |name: &str| listed.iter().find(|e| e.name == name).and_then(|e| e.unit.clone());
+        assert_eq!(
+            (unit("frequency").as_deref(), unit("phase").as_deref(), unit("pivot").as_deref()),
+            (Some("Hz"), Some("°"), Some("m"))
+        );
     }
 
     #[test]
@@ -1135,7 +1171,7 @@ mod tests {
             assert!(numbers.iter().any(|entry| entry.path.ends_with(under)), "the walk has no {under}");
         }
         assert!(numbers.len() > 100, "{} numbers", numbers.len());
-        let (mut taken, mut refused) = (0, Vec::new());
+        let (mut taken, mut refused, mut axes) = (0, Vec::new(), 0);
         for entry in &numbers {
             let old = entry.value.as_f64().unwrap();
             // Another value of the same kind, close by: one more for a count, a part in a
@@ -1164,12 +1200,21 @@ mod tests {
                 // A neighbouring value that another field forbids is refused, saying where.
                 Err(why) => {
                     assert!(why.contains('.') || why.contains(&entry.name), "{}: {why}", entry.path);
-                    refused.push(entry.path.clone());
+                    // An orientation's axis is a unit vector (TASK-S6-09): one component changed
+                    // alone is not, and is refused naming the axis (it is set whole).
+                    if entry.path.contains("orientation.") && entry.path.contains(".axis[") {
+                        let axis = entry.path.rsplit_once('[').unwrap().0;
+                        assert!(why.contains(axis) && why.contains("unit vector"), "{}: {why}", entry.path);
+                        axes += 1;
+                    } else {
+                        refused.push(entry.path.clone());
+                    }
                 }
             }
         }
         assert!(refused.len() <= 4, "refused: {refused:?}");
-        assert!(taken >= numbers.len() - 4);
+        assert_eq!(axes, 12, "every component of the four orientations' axes is refused alone");
+        assert!(taken >= numbers.len() - 4 - axes);
         // Control: the comparison sees a field that is not put back.
         let (changed, _) = spec.edited("array.schedule.gaps.on", &json!(5)).unwrap();
         assert_ne!(changed, spec);

@@ -992,7 +992,7 @@ mod tests {
 
     /// Where body `n` of a scene is at a time.
     fn at(scene: &SceneSpec, n: usize, t: f64) -> [f64; 3] {
-        scene.bodies[n].motion.position(t, scene.array.instrument.gravity)
+        scene.bodies[n].position(t, scene.array.instrument.gravity)
     }
 
     #[test]

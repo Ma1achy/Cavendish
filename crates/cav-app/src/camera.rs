@@ -55,7 +55,7 @@ pub fn bounds_of(spec: &SceneSpec, target: Option<Target>, t: f64) -> ([f64; 3],
     match target {
         Some(Target::Body(n)) if n >= 1 && n <= spec.bodies.len() => {
             let body = &spec.bodies[n - 1];
-            (body.motion.position(t, spec.array.instrument.gravity), cav_sim::starters::reach(body))
+            (body.position(t, spec.array.instrument.gravity), cav_sim::starters::reach(body))
         }
         Some(Target::Tower(n)) if n >= 1 && n <= spec.array.towers.len() => {
             let height = spec.array.instrument_of(n - 1).tower_height;

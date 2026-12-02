@@ -38,8 +38,10 @@ pub mod library;
 pub mod materials;
 pub mod mosaic;
 pub mod motion;
+pub mod orientation;
 pub mod paths;
 pub mod pool;
+pub mod pose;
 pub mod presets;
 pub mod probe;
 pub mod read;
@@ -55,6 +57,8 @@ pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use materials::MaterialSpec;
 pub use motion::{ModeSpec, Motion};
+pub use orientation::Orientation;
+pub use pose::Poses;
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,
