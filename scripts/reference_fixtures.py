@@ -14,6 +14,11 @@
     <clone>/scaffold             ──>  <out>/scaffold/           48 members, one mode: potential
                                                                 table, phase, doubled grid
     <clone>/scaffold_multimode   ──>  <out>/scaffold_multimode/ the same, eight modes
+    <clone>/fig2_final.py        ──>  <out>/fig2_final/         a circle tilted about D, 0 to 360°:
+                                                                f0 and 2f0 peaks, clean
+    <clone>/fig2_circle_summary.py, fig2_directions_1d.py, fig2_multi_directional.py
+                                 ──>  <out>/<the same name>/    the circle across D, the line, the
+                                                                circles and the spherical pendulum
 
 The S3 cases take minutes to an hour each: ``--only cuboid,cylinder`` runs some of them alone.
 
@@ -23,7 +28,7 @@ them, with ``__name__`` set to ``"ref"`` so that ``__main__`` blocks do not run,
 ``Figure.savefig`` turned into no-ops, with what the script prints thrown away, and after
 ``np.random.seed(0)``. Nothing of the scripts' text is in this file or in what it writes.
 
-Every phase series is saved twice:
+Every phase series of the S1 cases is saved twice (the S6 sweeps keep only the published one):
 
     published   the script exactly as published: each arm table holds the arm at (j + 1)·dt and is
                 paired with the source at j·dt.
@@ -36,7 +41,7 @@ has numpy and matplotlib and nothing else.
 
 Usage:
     python -I scripts/reference_fixtures.py <clone-dir> <out-dir> \
-        [--only cuboid,cylinder,scaffold,scaffold_multimode]
+        [--only cuboid,cylinder,scaffold,scaffold_multimode,fig2_final,...]
 
 Needs Python 3.10, numpy 2 and matplotlib.
 """
@@ -658,6 +663,170 @@ BODIES: dict[str, Callable[[Path, Path], None]] = {
 """The S3 cases, by name: each can be run on its own (``--only``), since together they take hours."""
 
 
+
+# ================================ MOTION GEOMETRY (S6, G1) ================================
+#
+# ``fig2_final.py``, ``fig2_circle_summary.py``, ``fig2_directions_1d.py`` and
+# ``fig2_multi_directional.py`` (``docs/slices/S6.md`` §3 G1). Their sweeps are in ``__main__``
+# blocks, which do not run here, so the harness runs each sweep itself with the script's own
+# ``compute_phases``, ``periodogram``, ``fold_frequency`` and ``peak_at`` (``peak_near`` for the
+# pendulum). Every series is clean: no ULDM tone and no noise, so a ratio is the geometry's alone
+# (the scripts plot it with both added). Only the published series is kept (the arm one step ahead
+# of the source, as the scripts run): the ratios are a parity check of the geometry, and the
+# one-step offset is covered by the S1 cases.
+
+_AICE = (*_INSTRUMENT, "u0", "v_kick", "T_cyc", "delta_r", "f_N")
+
+
+def _sweep_tables(
+    ns: Namespace, series: Array, fundamental: float, harmonics: int, split: float = 0.0
+) -> tuple[Array, Array]:
+    """The script's periodogram of each row of ``series`` and the peaks at the folded harmonics.
+
+    Args:
+        ns          (Namespace): The script's namespace.
+        series      (Array):     ``[angles, shots]`` phase series, rad.
+        fundamental (float):     f0, Hz.
+        harmonics   (int):       How many harmonics, from f0 up.
+        split       (float):     ``peak_near``'s half-width per harmonic number, Hz; 0 for ``peak_at``.
+
+    Returns:
+        tuple[Array, Array]: ``[angles, harmonics]`` peak heights in µrad/√Hz, as the scripts read
+        them, and the ``[harmonics]`` bin frequencies of the last row, Hz.
+    """
+    periodogram = cast(Callable[[Array], tuple[Array, Array]], ns["periodogram"])
+    fold        = cast(Callable[[float, float], float], ns["fold_frequency"])
+    peak_at     = cast(Callable[[Array, Array, float], tuple[float, float]], ns["peak_at"])
+    nyquist     = _number(ns, "f_N")
+    peaks: list[list[float]] = []
+    bins:  list[float]       = []
+    for row in series:
+        frequencies, power = periodogram(row)
+        urad = np.sqrt(power) * 1e6
+        line: list[float] = []
+        bins = []
+        for k in range(1, harmonics + 1):
+            target = fold(k * fundamental, nyquist)
+            if split > 0.0:
+                near = cast(Callable[[Array, Array, float, float], tuple[float, float]], ns["peak_near"])
+                at, peak = near(frequencies, urad, target, 3 * k * split)
+            else:
+                at, peak = peak_at(frequencies, urad, target)
+            line.append(float(peak))
+            bins.append(float(at))
+        peaks.append(line)
+    return np.array(peaks, dtype = np.float64), np.array(bins, dtype = np.float64)
+
+
+def _sweep(
+    clone: Path, out: Path, case: Case, angles: Array,
+    source: Callable[[Namespace, float], dict[str, object]],
+) -> None:
+    """One script's sweep of the source's direction: the clean series at each angle and its
+    folded f0 and 2f0 peaks."""
+    ns      = _load(clone, case)
+    compute = cast(Callable[[dict[str, object]], Array], ns["compute_phases"])
+    f0      = _number(ns, "F_CIRC")
+    with contextlib.redirect_stdout(io.StringIO()):
+        series      = np.array([_array(compute(source(ns, float(angle)))) for angle in angles])
+        peaks, bins = _sweep_tables(ns, series, f0, 2)
+    arrays = {
+        "t": _array(ns["t_meas"]), "angle_deg": angles, "phase_published": series,
+        "peaks_urad": peaks, "ratio": peaks[:, 1] / peaks[:, 0],
+    }
+    _write(out, case, arrays, {
+        "instrument": {**_constants(ns, _AICE), "ifo_heights": [0.0, _number(ns, "delta_r")]},
+        "source":     _plain(cast(dict[str, object], ns["src_common"])),
+        "f0":         f0,
+        "bins_hz":    [float(b) for b in bins],
+        "series":     "phase_published[i]: the script's compute_phases at angle_deg[i] (arm one step "
+                      "ahead, as published), no ULDM, no noise",
+        "peaks":      "peaks_urad[i, k-1]: sqrt of the script's periodogram at the bin nearest "
+                      "fold_frequency(k·f0), times 1e6; ratio = 2f0 over f0",
+    })
+
+
+def _circle(ns: Namespace, angle: float) -> dict[str, object]:
+    """The script's ``traj_inclined_circle`` tilted by ``angle`` degrees, at F_CIRC."""
+    common = cast(dict[str, object], ns["src_common"])
+    return dict(
+        name = f"theta{angle:g}", f = _number(ns, "F_CIRC"), traj = ns["traj_inclined_circle"],
+        incline_deg = angle, **common,
+    )
+
+
+def _line(ns: Namespace, angle: float) -> dict[str, object]:
+    """``fig2_directions_1d.py``'s line oscillator ``angle`` degrees from vertical, at F_CIRC."""
+    common = cast(dict[str, object], ns["src_common"])
+    return dict(
+        name = f"beta{angle:g}", f = _number(ns, "F_CIRC"), traj = ns["traj_linear_angle"],
+        beta_deg = angle, **common,
+    )
+
+
+def fig2_final(clone: Path, out: Path) -> None:
+    """``fig2_final.py`` panel (d): the circle tilted about D, every 5° from 0 to 360; 1000 shots."""
+    case = Case("fig2_final.py", "fig2_final", {"T_total": "5e3"}, 5.0)
+    _sweep(clone, out, case, np.arange(0.0, 360.0 + 1e-9, 5.0), _circle)
+
+
+def fig2_circle_summary(clone: Path, out: Path) -> None:
+    """``fig2_circle_summary.py`` panel (d): its circle (tilted across D) at nine angles; 2000 shots."""
+    case   = Case("fig2_circle_summary.py", "fig2_circle_summary", {"T_total": "1e4"}, 5.0)
+    angles = _array(cast(list[float], _load(clone, case)["THETA_DEG"]))
+    _sweep(clone, out, case, angles, _circle)
+
+
+def fig2_directions_1d(clone: Path, out: Path) -> None:
+    """``fig2_directions_1d.py`` panel (d): a line oscillator at nine directions; 2000 shots."""
+    case   = Case("fig2_directions_1d.py", "fig2_directions_1d", {"T_total": "1e4"}, 5.0)
+    angles = _array(cast(list[float], _load(clone, case)["BETA_DEG"]))
+    _sweep(clone, out, case, angles, _line)
+
+
+def fig2_multi_directional(clone: Path, out: Path) -> None:
+    """``fig2_multi_directional.py`` panels b to f: a vertical line, a horizontal, a vertical and a
+    45° circle (tilted about the axis across D, not about D), and the precessing spherical
+    pendulum; clean series and each panel's five folded harmonics as its ``harmonic_table`` reads
+    them; 2000 shots."""
+    case       = Case("fig2_multi_directional.py", "fig2_multi_directional", {"T_total": "1e4"}, 5.0)
+    ns         = _load(clone, case)
+    compute    = cast(Callable[[dict[str, object]], Array], ns["compute_phases"])
+    g, length  = _number(ns, "g"), _number(ns, "L_PEND")
+    a, b       = _number(ns, "A_PEND"), _number(ns, "B_PEND")
+    precession = 0.375 * float(np.sqrt(g / length)) * a * b / length**2 / (2 * np.pi)
+    arrays: dict[str, Array]            = {"t": _array(ns["t_meas"])}
+    panels: dict[str, dict[str, object]] = {}
+    for panel in ("b", "c", "d", "e", "f"):
+        source = cast(dict[str, object], ns[f"src_{panel}"])
+        f0     = float(cast(float, source["f"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            series      = _array(compute(source))
+            peaks, bins = _sweep_tables(ns, series[None, :], f0, 5, precession if panel == "f" else 0.0)
+        arrays[f"phase_{panel}_published"] = series
+        arrays[f"peaks_{panel}_urad"]      = peaks[0]
+        panels[panel] = {
+            **_plain(source), "traj": str(getattr(source["traj"], "__name__")),
+            "bins_hz": [float(x) for x in bins],
+        }
+    _write(out, case, arrays, {
+        "instrument": {**_constants(ns, _AICE), "ifo_heights": [0.0, _number(ns, "delta_r")]},
+        "panels":     panels,
+        "pendulum":   {"L": length, "A": a, "B": b, "precession_hz": precession},
+        "peaks":      "peaks_<p>_urad[k-1]: as the script's harmonic_table reads it (peak_near, "
+                      "±3·k·precession for the pendulum), clean",
+    })
+
+
+SWEEPS: dict[str, Callable[[Path, Path], None]] = {
+    "fig2_final":             fig2_final,
+    "fig2_circle_summary":    fig2_circle_summary,
+    "fig2_directions_1d":     fig2_directions_1d,
+    "fig2_multi_directional": fig2_multi_directional,
+}
+"""The S6 cases (G1), by name: each can be run on its own (``--only``)."""
+
+
 # ========================================== MAIN ==========================================
 
 
@@ -666,8 +835,8 @@ def main(arguments: list[str]) -> int:
     only: list[str] = []
     if len(arguments) == 4 and arguments[2] == "--only":
         only = arguments[3].split(",")
-        if not all(name in BODIES for name in only):
-            raise SystemExit(f"--only takes some of {', '.join(BODIES)}")
+        if not all(name in BODIES or name in SWEEPS for name in only):
+            raise SystemExit(f"--only takes some of {', '.join([*BODIES, *SWEEPS])}")
     elif len(arguments) != 2:
         print(__doc__)
         return 2
@@ -681,14 +850,14 @@ def main(arguments: list[str]) -> int:
     _silence()
     if only:
         for name in only:
-            BODIES[name](clone, out)
+            {**BODIES, **SWEEPS}[name](clone, out)
         return 0
     one_d_oscillator(clone, out)
     hundred_metre_oscillators(clone, out)
     figure_two(clone, out, Case("fig2_10m", "fig2_10m", {"T_total": "2e4"}, 2.0))
     figure_two(clone, out, Case("fig2_uldm_folding", "fig2_uldm_folding", {"T_total": "2e4"}, 5.0))
     folding_map(clone, out)
-    for case in BODIES.values():
+    for case in (*BODIES.values(), *SWEEPS.values()):
         case(clone, out)
     total = sum(
         f.stat().st_size for f in out.rglob("*") if f.is_file() and f.suffix in {".npy", ".json"}

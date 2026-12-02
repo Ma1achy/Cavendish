@@ -4,7 +4,8 @@
 //! compiled from source; `scripts.rs` holds it to arrays made by running George's reference
 //! scripts (`fixtures/scripts/PROVENANCE.md`); `polyhedral.rs` holds the polyhedral closed form to
 //! the paper's 40-digit reference and `benchmark.rs` reads the paper's benchmark bodies
-//! (`fixtures/paper/PROVENANCE.md`, `docs/papers/polyhedral-gravity`).
+//! (`fixtures/paper/PROVENANCE.md`, `docs/papers/polyhedral-gravity`); `motion_geometry.rs` holds
+//! the engine to the scripts' sweeps of the source's direction (S6, G1).
 
 use std::path::PathBuf;
 
