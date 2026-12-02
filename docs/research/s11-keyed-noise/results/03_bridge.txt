@@ -1,0 +1,65 @@
+C1 bridge midpoint law against 3x3 Gaussian conditioning (60 digits), d = child spacing, tau = 1, sigma = 1
+  d/tau  0.000977: mean-coefficient rel. error 3.71e-17, variance rel. error 2.65e-14
+  d/tau  0.003906: mean-coefficient rel. error 1.16e-16, variance rel. error 3.19e-16
+  d/tau  0.015625: mean-coefficient rel. error 6.07e-18, variance rel. error 1.62e-15
+  d/tau  0.010000: mean-coefficient rel. error 7.56e-17, variance rel. error 3.15e-15
+  d/tau  0.100000: mean-coefficient rel. error 7.30e-17, variance rel. error 8.00e-16
+  d/tau  0.500000: mean-coefficient rel. error 4.15e-18, variance rel. error 4.74e-17
+  d/tau  1.000000: mean-coefficient rel. error 7.71e-17, variance rel. error 4.87e-17
+  d/tau  4.000000: mean-coefficient rel. error 7.68e-17, variance rel. error 1.01e-16
+  d/tau 16.000000: mean-coefficient rel. error 2.01e-17, variance rel. error 1.52e-17
+  d/tau 32.000000: mean-coefficient rel. error 1.47e-17, variance rel. error 3.21e-28
+  worst: mean 1.16e-16, variance 2.65e-14  (criterion 1e-12 over d/tau in [2^-10, 32]; the leaf is d/tau = 2^-10 at leaf_over_tau 1/512)
+  sqrt chain a_j = exp(-D0/(tau 2^j)), j = 0..14: worst relative error 1.18e-15
+
+C2 random access: bit patterns of x(t) by five routes
+  OU tau = 3 s, t ~ 12 s                      : alone = increasing sweep = decreasing sweep = shuffled = 10-shot window: True
+  OU tau = 1e5 s, t ~ 9.15e8 s (29 years)     : alone = increasing sweep = decreasing sweep = shuffled = 10-shot window: True
+  Wiener q = 1e-3, t ~ 9.15e8 s               : alone = increasing sweep = decreasing sweep = shuffled = 10-shot window: True
+  control: a generator drawn sequentially per window gives shot 100 the same value from windows starting at 0 and at 50: False
+
+C3 covariance of x(t_b - lag/2), x(t_b + lag/2) for OU tau = 3.0 s, sigma^2 = 1: root spacing 64.0 s, leaf 0.00391 s, 4000 seeds
+   (z = (sample mean - e^{-lag/tau}) / SE; SE from the sample's own variance of the product)
+   root boundary          z by lag [-0.8, -1.5, -1.7, -2.8, -2.7, -1.6, +0.2, +0.2, -1.4, -2.4, -1.9, -0.1]
+   first-level boundary   z by lag [-0.8, -0.5, +0.7, +2.2, +1.5, +1.9, +0.4, +0.9, +0.1, +1.3, -0.0, -0.1]
+   mid-level (D0/64)      z by lag [+1.3, +1.1, +0.4, -0.4, +0.1, -0.4, -0.5, -0.8, +0.9, +0.8, +0.1, -1.8]
+   leaf boundary          z by lag [-1.3, -1.5, -1.9, -1.1, -0.9, -0.5, -0.7, -0.6, +0.0, -0.8, -0.4, +0.1]
+   generic                z by lag [-0.8, -0.4, +0.5, +1.2, -0.4, +0.1, +0.1, -0.0, -0.2, +0.2, -0.4, -0.0]
+   far (t ~ 9.15e8 s)     z by lag [-0.7, -0.1, -0.6, -0.2, -0.1, +0.8, +0.3, -0.4, +1.0, +0.4, +0.7, -0.2]
+   worst |z| = 2.76 over 72 cells (criterion < 4); sum z^2 = 75.7 for 72 dof (expected 72 +- 12.0)
+   approximation 1: root independence, correlation of adjacent roots 5.43e-10 (D0/tau = 21.3)
+   approximation 2: linear leaf interpolation, h/tau = 0.00130: variance deficit averaged over the leaf (1 - rho)/3 = 4.34e-04, at its midpoint (1 - rho)/2 = 6.51e-04
+   SE at 4000 seeds = about 0.0158; the deficit is 0.027 SE (criterion < 1/3)
+
+C3 control arms (z against e^{-lag/tau}, tau = 3 s, lags 0.1, 0.5, 1, 2 tau): must fail
+   roots keyed per interval (a jump at the root boundary), straddling it: z [-58.7, -40.2, -24.8, -9.9] -> FAIL (as it must)
+   tree built with tau 20 % too long: z [-0.2, +2.9, +4.7, +3.4] -> FAIL (as it must)
+
+C8 Gaussians drawn per shot, 1.46 s cycle with +-0.1 s symmetric jitter, 4000 shots in an increasing sweep with ancestor cache
+   tau (s)   leaf/tau   levels J   leaf h (s)   draws/shot   variance deficit (1-rho)/3
+      1e+00  1/64         10        0.01562        7.46   5.17e-03
+      3e+00  1/64         11        0.03125        6.46   3.45e-03
+      1e+01  1/64         11        0.12500        4.46   4.14e-03
+      1e+02  1/64         11        1.00000        1.46   3.32e-03
+      1e+03  1/64         11        8.00000        0.18   2.66e-03
+      1e+04  1/64         11      128.00000        0.01   4.24e-03
+      1e+05  1/64         11     1024.00000        0.00   3.40e-03
+      1e+06  1/64         11     8192.00000        0.00   2.72e-03
+      1e+00  1/256        12        0.00391        9.46   1.30e-03
+      3e+00  1/256        13        0.00781        8.46   8.67e-04
+      1e+01  1/256        13        0.03125        6.46   1.04e-03
+      1e+02  1/256        13        0.25000        3.46   8.32e-04
+      1e+03  1/256        13        2.00000        0.73   6.66e-04
+      1e+04  1/256        13       32.00000        0.05   1.06e-03
+      1e+05  1/256        13      256.00000        0.01   8.52e-04
+      1e+06  1/256        13     2048.00000        0.00   6.82e-04
+      1e+00  1/512        13        0.00195       10.46   6.50e-04
+      3e+00  1/512        14        0.00391        9.46   4.34e-04
+      1e+01  1/512        14        0.01562        7.46   5.20e-04
+      1e+02  1/512        14        0.12500        4.46   4.16e-04
+      1e+03  1/512        14        1.00000        1.46   3.33e-04
+      1e+04  1/512        14       16.00000        0.09   5.33e-04
+      1e+05  1/512        14      128.00000        0.01   4.26e-04
+      1e+06  1/512        14     1024.00000        0.01   3.41e-04
+
+C4 tree arm: seam statistic (variance of x(t_b+d) - x(t_b-d) at a root boundary over the same away from boundaries, d = 0.0125 L): 0.9980 +- 0.0232  (z = -0.09; criterion |z| < 4)

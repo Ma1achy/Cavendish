@@ -1,0 +1,46 @@
+Competitor 1: independent TK blocks (L = 256), 1/f target, 1500 seeds
+  seam statistic (increment variance across a block boundary / inside a block, delta = L/16): 1.105 +- 0.042  z = +2.5   (a correct process gives 1)
+  Welch PSD (segments 2048 = 8 blocks, 24 seeds) relative to ideal 1/f, normalised at 0.05-0.1 cycles/sample:
+     f in [0.0005, 0.0010): measured/ideal = 0.029   (block rate 1/L = 0.0039)
+     f in [0.0010, 0.0020): measured/ideal = 0.149   (block rate 1/L = 0.0039)
+     f in [0.0020, 0.0040): measured/ideal = 0.613   (block rate 1/L = 0.0039)
+     f in [0.0040, 0.0080): measured/ideal = 1.000   (block rate 1/L = 0.0039)
+     f in [0.0080, 0.0160): measured/ideal = 1.058   (block rate 1/L = 0.0039)
+     f in [0.0160, 0.0320): measured/ideal = 1.012   (block rate 1/L = 0.0039)
+
+Competitor 2: variance-preserving cross-fade of 50 %-overlapping TK blocks (hop 128), 1500 seeds
+  seam statistic (increment variance at a fade centre / at a fade edge, delta = hop/16): 0.991 +- 0.052  z = -0.2
+  analytic: covariance at lag 2 delta is attenuated by cos(2 delta pi / (2 hop)) = 0.9808 at the fade centre (the cross-fade identity cos(t1 - t2))
+  the same Welch measurement on the cross-faded blocks (24 seeds):
+     f in [0.0005, 0.0010): measured/ideal = 0.053
+     f in [0.0010, 0.0020): measured/ideal = 0.166
+     f in [0.0020, 0.0040): measured/ideal = 0.557
+     f in [0.0040, 0.0080): measured/ideal = 1.069
+     f in [0.0080, 0.0160): measured/ideal = 1.055
+     f in [0.0160, 0.0320): measured/ideal = 1.014
+
+  seam statistic at other delta (added after the first run, not pre-registered): 1500 seeds
+     independent blocks, boundary/inside, delta = L/16       : 1.082 +- 0.043  (z = +1.9)
+     independent, delta = L/8                                : 0.915 +- 0.038  (z = -2.3)
+     independent, delta = L/4                                : 0.958 +- 0.039  (z = -1.1)
+     independent, delta = L/2                                : 1.000 +- 0.040  (z = -0.0)
+     cross-fade, centre/edge, delta = hop/16                 : 0.991 +- 0.052  (z = -0.2)
+     cross-fade, delta = hop/8                               : 0.975 +- 0.050  (z = -0.5)
+     cross-fade, delta = hop/4                               : 0.975 +- 0.043  (z = -0.6)
+     cross-fade, delta = hop/2                               : 0.941 +- 0.050  (z = -1.2)
+
+Kasdin's fractional differencing as an FIR on keyed white noise: h_0 = 1, h_k = h_{k-1} (k - 1 + alpha/2)/k, truncated at W taps
+  |H_W(f)|^2 / (2 sin(pi f))^(-alpha) at fractions of 1/W (alpha = 1; the ideal filter has infinite memory)
+   W        f=1/(100W)   1/(10W)    1/W      10/W
+      16       0.0787    0.7612    0.6830   0.8056
+     256       0.0799    0.7716    0.7107   0.8975
+    4096       0.0800    0.7723    0.7125   0.9032
+  variance of the truncated filter output per W (sum h_k^2), ideal infinite: W=16: 1.944, W=256: 2.831, W=4096: 3.714
+
+Random-frequency spectral sums: lines needed so that a Welch bin of width 1/L_seg holds >= 20 lines up to f_max, and the cost per sample
+   f_max (Hz)   L_seg (s)    lines M     sin+cos per sample (M)   at 25 ns per portable sin_cos_turns call (an assumption, S29 will measure)
+      0.200       1e+03        4000             4000                    100.0 us/sample
+      0.200       1e+04       40000            40000                   1000.0 us/sample
+      0.200       1e+05      400000           400000                  10000.0 us/sample
+      0.010       1e+05       20000            20000                    500.0 us/sample
+   excess kurtosis of a sum of M equal-amplitude random-phase cosines: -3/(2M); with Gaussian amplitudes: 0 exactly but the spectrum is a line spectrum of M lines

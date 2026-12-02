@@ -1,0 +1,5 @@
+Sigma = sum_i sigma_i^2 exp(-|dt|/tau_i) + white I at irregular times (jittered 1.46 s cycle); dense Cholesky vs Kalman innovations
+  N =   30: y' Sigma^-1 y dense 66.5311683686 Kalman 66.5311683686 (rel. diff 8.5e-16); log det dense -0.6417675576 Kalman -0.6417675576 (diff 7.8e-16); time dense 0.001 s, Kalman 0.000 s (pure Python)
+  N =  120: y' Sigma^-1 y dense 381.5485764913 Kalman 381.5485764913 (rel. diff 1.5e-16); log det dense -8.7442412279 Kalman -8.7442412279 (diff 5.3e-15); time dense 0.022 s, Kalman 0.001 s (pure Python)
+  N =  300: y' Sigma^-1 y dense 900.6582772748 Kalman 900.6582772748 (rel. diff 0.0e+00); log det dense -25.1414537263 Kalman -25.1414537263 (diff 1.1e-14); time dense 0.249 s, Kalman 0.002 s (pure Python)
+  Cholesky is O(N^3), the Kalman form O(N m^2): at N = 10^4 shots and m = 16 terms that is 3e11 vs 3e6 multiply-adds (arithmetic, not a measurement)
