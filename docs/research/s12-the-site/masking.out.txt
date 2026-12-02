@@ -1,0 +1,27 @@
+M1: noise only, one night (14,400 shots), threshold from a second seed
+  sigma  70.7 µrad: threshold   95.4 µrad (1.349 sigma); masked 0.0000 % (criterion <= 0.1 %); control mean + 0 std: 49.4 % (criterion >= 10 %)
+  sigma 250.0 µrad: threshold  337.4 µrad (1.349 sigma); masked 0.0000 % (criterion <= 0.1 %); control mean + 0 std: 49.4 % (criterion >= 10 %)
+
+M2/M3: an 8 h night, anthropogenic only (stairs closed); foyer path 55 m, road 600 m; 120 nights
+  sigma  70.7 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  20.7 % (sd  3.9, range 13.2- 32.8); outlier rule  3.68 %
+  sigma  70.7 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  75.6 % (sd  2.9, range 70.0- 82.7); outlier rule 25.62 %
+  sigma 250.0 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  20.3 % (sd  3.8, range 12.8- 32.4)
+  sigma 250.0 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  74.6 % (sd  3.0, range 69.0- 81.7)
+
+M2/M3: an 8 h night, anthropogenic only (stairs closed); foyer path 20 m, road 200 m; 120 nights
+  sigma  70.7 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  19.1 % (sd  3.6, range 12.0- 30.3); outlier rule  1.60 %
+  sigma  70.7 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  71.5 % (sd  3.1, range 65.8- 79.5); outlier rule 11.12 %
+  sigma 250.0 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  19.1 % (sd  3.6, range 11.9- 30.2)
+  sigma 250.0 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  71.4 % (sd  3.1, range 65.7- 79.3)
+
+M2/M3: an 8 h night, anthropogenic only (stairs closed); foyer path 100 m, road 600 m; 120 nights
+  sigma  70.7 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  21.9 % (sd  4.1, range 14.1- 35.3); outlier rule  5.25 %
+  sigma  70.7 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  78.3 % (sd  2.8, range 72.4- 84.6); outlier rule 35.50 %
+  sigma 250.0 µrad, reading A: 10 foyer + 10 cars in the night, lift 1/h window rule  21.1 % (sd  3.9, range 13.5- 34.0)
+  sigma 250.0 µrad, reading B: 10 foyer + 10 cars an hour, lift 1/h window rule  76.5 % (sd  2.9, range 70.8- 83.0)
+
+M4: the paper's busy daytime window 09:00-14:00 (5 h, 9,000 shots): lift 20/h, 5/h, 20/h; foyer 100, 25, 100/h; cars 60/h; stairs 5/h
+  sigma  70.7 µrad, the paper's day rates                  window rule 100.0 % (sd  0.0, range 100.0-100.0)
+
+the brief's own 16 h daytime (28,800 shots) at its tables' day totals (S12.md 2.1: 80 + 215.5 + 1117.5 + 1040 events a day, 2,285 in 16 h)
+  sigma  70.7 µrad, whole-window rule                      window rule 100.0 % (sd  0.0, range 99.9-100.0)
