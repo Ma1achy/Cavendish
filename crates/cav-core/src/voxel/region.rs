@@ -159,13 +159,27 @@ pub fn decode_chunk(bytes: &[u8], grid: &WorldGrid, key: ChunkKey) -> Result<Opt
         }
         leaves.push(leaf);
     }
+    build_chunk(grid, key, palette, leaves).map(Some)
+}
+
+/// The chunk of `leaves` (each already checked to lie inside the chunk and to name a palette
+/// entry) on `grid`, by [`VoxTree::build_within`]'s checks: aligned, not overlapping, counts in
+/// range. What [`decode_chunk`] and the packed format ([`super::packed`]) both end with.
+pub(super) fn build_chunk(
+    grid: &WorldGrid,
+    key: ChunkKey,
+    palette: Vec<u8>,
+    leaves: Vec<Leaf>,
+) -> Result<Chunk, VoxelError> {
+    let bad = |what: &str| VoxelError(format!("chunk {:?}: {what}", key.to_array()));
+    let count = leaves.len();
     let samples: u64 = leaves.iter().map(Leaf::samples).sum();
     let tree = VoxTree::build_within(grid.chunk_grid(key), leaves, samples as f64, Budget::DEFAULT)
         .map_err(|e| bad(&e.0))?;
     if tree.leaves.len() != count {
         return Err(bad("the leaves are not a tree"));
     }
-    Ok(Some(Chunk { key, tree, palette }))
+    Ok(Chunk { key, tree, palette })
 }
 
 /// Bytes read from the front.

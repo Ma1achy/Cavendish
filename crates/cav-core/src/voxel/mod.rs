@@ -21,6 +21,7 @@
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
 //! - [`region`]: chunks as bytes, eight cubed to a region file (S4).
+//! - [`packed`]: a chunk as packed bytes, palette, leaves and partial-fill counts in columns (S25).
 //! - [`summary`]: a node of the world's octree: raw moments about its own centre, the absolute
 //!   moments that bound what the octupole leaves out, and its reach (S5).
 //!
@@ -33,6 +34,7 @@ pub mod kernel;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
+pub mod packed;
 pub mod region;
 pub mod revolved;
 pub mod shape;
