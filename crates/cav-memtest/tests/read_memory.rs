@@ -19,7 +19,8 @@ fn instrument(t: f64, floor: bool) -> Instrument {
 #[test]
 fn memory_per_read_is_flat_in_the_length_of_the_flight() {
     // A mass that moves, 5 m from the tower: a smooth source, read until it settles.
-    let source = Mass::point(10.0, |t: f64| Vec3::new(5.0, 0.0, 1.0 + (0.3 * t).cos()));
+    let source =
+        Mass::point(10.0, |t: cav_core::time::Time| Vec3::new(5.0, 0.0, 1.0 + (0.3 * t.seconds()).cos()));
     let mut peaks = Vec::new();
     for floor in [true, false] {
         for t in [0.73, 30.0, 1000.0] {

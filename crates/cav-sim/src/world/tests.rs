@@ -6,6 +6,7 @@ use super::*;
 use crate::read::{self, SourceId};
 use crate::{BodySpec, SceneSpec, ShapeKind, ShapeSpec};
 use cav_core::forward::Reading;
+use cav_core::time::Time;
 use cav_core::voxel::kernel::prism_potential;
 use cav_core::voxel::summary::Summary;
 use octree::Octree;
@@ -227,7 +228,7 @@ struct Prism {
 }
 
 impl Source for Prism {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: f64) -> [f64; 2] {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
         heights.map(|h| {
             let at = |rise: f64| {
                 let p = tower + Vec3::new(0.0, 0.0, h + rise);

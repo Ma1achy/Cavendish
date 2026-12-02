@@ -484,7 +484,7 @@ fn cli_replay_with_nowhere_to_write_computes_no_series() {
         Edit::load(cav_sim::load("comb").unwrap()),
         Edit::set("duration", serde_json::json!(400_000.0)),
         Edit::Export { what: ExportKind::Bundle, to: "bundle".into() },
-        Edit::Seek(12.5),
+        Edit::Seek(cav_core::time::Time::from_seconds(12.5)),
     ];
     let file = scratch("a long series.json");
     std::fs::write(&file, cav_engine::journal::write(&journal)).unwrap();

@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use cav_core::Vec3;
+use cav_core::time::Time;
 use cav_core::voxel::kernel::cube_potential;
 use cav_core::voxel::{Leaf, VoxTree, morton};
 
@@ -143,7 +144,13 @@ fn floor_field(scene: &SceneSpec, z: f64) -> Option<f64> {
 /// body whose leaf's box holds the point, or is within a millionth of its side of it (a point
 /// picked on a face).
 #[must_use]
-pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point: [f64; 3]) -> Probe {
+pub fn probe(
+    scene: &SceneSpec,
+    trees: &[Option<Arc<VoxTree>>],
+    time: impl Into<Time>,
+    point: [f64; 3],
+) -> Probe {
+    let time = time.into();
     let p = Vec3::from_array(point);
     let gravity = scene.array.instrument.gravity;
     let mut g = Vec3::ZERO;

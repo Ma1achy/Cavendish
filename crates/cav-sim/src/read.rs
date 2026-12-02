@@ -10,6 +10,7 @@
 
 use cav_core::Vec3;
 use cav_core::forward::{Channel, Mass, PHASE_TOLERANCE, Reader, Sign, Slab};
+use cav_core::time::Time;
 use cav_core::voxel::kernel::{MAX_KERNEL_WORK, TreeBody};
 
 use crate::exact::{ExactBody, ExactBound};
@@ -608,7 +609,7 @@ fn base(position: [f64; 3]) -> Vec3 {
 }
 
 /// The body as the forward model takes it.
-fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
+fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
     let body = &spec.bodies[n];
     let gravity = spec.array.instrument.gravity;
     Mass {
@@ -1162,7 +1163,7 @@ struct VoxelBody<'a> {
 
 /// Where a shaped body is at a time: seconds on the scene's clock in, metres (the world's frame)
 /// out.
-type Place<'a> = Box<dyn Fn(f64) -> Vec3 + Sync + 'a>;
+type Place<'a> = Box<dyn Fn(Time) -> Vec3 + Sync + 'a>;
 
 /// How a shaped body is read: by its voxels, or exactly ([`crate::shape::Representation`]).
 enum Shaped<'a> {
@@ -1318,14 +1319,14 @@ pub(crate) fn exact_density(
 /// The check rides on the read's own nodes, so it is inside the read's budget of work
 /// ([`cav_core::forward::MAX_NODES`]) by construction. (In S1 it was a second pass over the
 /// flight at a quarter of the spacing: up to 480,000 nodes that no budget counted.)
-struct Watched<'a, P: Fn(f64) -> Vec3 + Sync> {
+struct Watched<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a Mass<P>,
     /// How near the atoms' path counts as on it, metres.
     reach: f64,
     crossed: std::sync::atomic::AtomicBool,
 }
 
-impl<'a, P: Fn(f64) -> Vec3 + Sync> Watched<'a, P> {
+impl<'a, P: Fn(Time) -> Vec3 + Sync> Watched<'a, P> {
     fn new(body: &'a Mass<P>) -> Self {
         Self { body, reach: body.radius.max(1e-3), crossed: std::sync::atomic::AtomicBool::new(false) }
     }
@@ -1336,8 +1337,8 @@ impl<'a, P: Fn(f64) -> Vec3 + Sync> Watched<'a, P> {
     }
 }
 
-impl<P: Fn(f64) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: f64) -> [f64; 2] {
+impl<P: Fn(Time) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         if time >= self.body.exists.0 && time < self.body.exists.1 && !self.crossed() {
             let offset = (self.body.position)(time) - tower;
             let reach = self.reach;
@@ -1353,7 +1354,7 @@ impl<P: Fn(f64) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
         self.body.difference(tower, heights, lower, upper, time)
     }
 
-    fn breaks(&self, from: f64, to: f64, out: &mut Vec<f64>) {
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
         self.body.breaks(from, to, out);
     }
 }
@@ -1546,8 +1547,8 @@ pub fn signal_at(spec: &SceneSpec, times: Vec<f64>) -> Result<Signal, String> {
 /// What every tower would read from one shot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadingAt {
-    /// When the shot is read out, seconds.
-    pub time: f64,
+    /// When the shot is read out, on the scene's clock.
+    pub time: Time,
     /// Each tower's phases, in the towers' order.
     pub towers: Vec<Phases>,
     /// The largest quadrature estimate of any source at any tower, radians.
@@ -1567,7 +1568,11 @@ pub struct ReadingAt {
 /// playhead, with the audit's estimate and its warnings. `cancelled` is asked as it goes; when it
 /// says yes the work stops and nothing is returned.
 #[must_use]
-pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<ReadingAt> {
+pub fn reading(
+    spec: &SceneSpec,
+    time: impl Into<Time>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ReadingAt> {
     reading_in(&one_call(), spec, time, cancelled)
 }
 
@@ -1578,10 +1583,12 @@ pub fn reading(spec: &SceneSpec, time: f64, cancelled: &(dyn Fn() -> bool + Sync
 pub fn reading_in(
     store: &WorldStore,
     spec: &SceneSpec,
-    time: f64,
+    time: impl Into<Time>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<ReadingAt> {
-    let shot = Shots::together(spec, vec![time]);
+    let time = time.into();
+    // A shot's readout is seconds below a span until the schedule is windowed (TASK-S29-03).
+    let shot = Shots::together(spec, vec![time.seconds()]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
         total.add(&contribution_in(store, spec, source, &shot, cancelled)?);
@@ -1905,6 +1912,7 @@ mod tests {
             let instrument = scene.array.instrument.instrument();
             let [lower, upper] = instrument.arms();
             let (appears, vanishes) = scene.bodies[0].exists();
+            let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
             let middle = 0.5 * (appears + vanishes);
             let tau = middle - 4.0;
             let mut worst = 0.0f64;
@@ -1913,13 +1921,13 @@ mod tests {
                 // Only the shot launched at 4 s sees it.
                 assert!(ours.iter().enumerate().all(|(k, v)| (k == 2) == (*v != 0.0)), "{ours:?}");
                 let mut always = mass(&scene, 0);
-                always.exists = (f64::NEG_INFINITY, f64::INFINITY);
+                always.exists = (Time::MIN, Time::MAX);
                 let integrand = always.difference(
                     base(scene.array.towers[tower].position),
                     [0.0, instrument.ifo_separation],
                     lower.rise(tau),
                     upper.rise(tau),
-                    middle,
+                    Time::from_seconds(middle),
                 )[0];
                 let expected = instrument.phase_scale() * integrand * (vanishes - appears);
                 worst = worst.max((ours[2] / expected - 1.0).abs());
@@ -2456,7 +2464,7 @@ mod tests {
                 asked.fetch_add(1, Ordering::Relaxed);
                 Vec3::new(0.0, 0.0, 1.0)
             },
-            exists: (f64::NEG_INFINITY, f64::INFINITY),
+            exists: (Time::MIN, Time::MAX),
             breaks: Vec::new(),
         };
         let watched = Watched::new(&ball);

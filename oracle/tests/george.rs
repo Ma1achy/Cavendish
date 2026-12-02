@@ -154,7 +154,7 @@ fn wall_engine() -> &'static [f64] {
         let reader = Reader::new(script_instrument());
         let two_t = reader.instrument().flight_time();
         parallel(times.len(), |k| {
-            let body = TreeBody::new(&tree, wall_at);
+            let body = TreeBody::new(&tree, |t: cav_core::time::Time| wall_at(t.seconds()));
             // The script integrates shot k over [t_k − 1, t_k − 1 + 2T]: read out at its end.
             let reading = reader.read_to(Vec3::ZERO, &body, times[k] - 1.0 + two_t, PHASE_TOLERANCE).reading;
             reading.lower - reading.upper
@@ -359,8 +359,8 @@ fn cylinder_and_point(h: f64, h0: f64) -> (f64, f64) {
         });
         ac(&series).iter().fold(0f64, |m, v| m.max(v.abs()))
     };
-    let body = TreeBody::new(&tree, |t| Vec3::new(x0(t), 0.0, h0));
-    let point = cav_core::forward::Mass::point(100.0, |t| Vec3::new(x0(t), 0.0, h0));
+    let body = TreeBody::new(&tree, |t: cav_core::time::Time| Vec3::new(x0(t.seconds()), 0.0, h0));
+    let point = cav_core::forward::Mass::point(100.0, |t: cav_core::time::Time| Vec3::new(x0(t.seconds()), 0.0, h0));
     (largest(&body), largest(&point))
 }
 
