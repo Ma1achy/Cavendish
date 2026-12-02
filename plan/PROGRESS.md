@@ -137,7 +137,9 @@ top face), D5 natively, D6, D8 (3.7e-16), D10, and the exit.
   its own B6 output.
 
 **Not done:** D5's wasm half, and the generator lint (`Expression` waits on TASK-S24-05). The
-residual of a degree ≥ 2 field near a tower is left out and not bounded.
+residual of a degree ≥ 2 field near a tower is left out and not bounded. A turned graded voxel
+body (TASK-S6-09 merged meanwhile) is refused in words: its graded leaves have no read along a
+turned line yet. A turned `Exact` body with a linear field is read.
 
 **Improved on the way:** the Gauss–Legendre rules are now symmetric to the bit, with weights that
 sum to 2. That took a constant density's cell mass from about 3 ulps off to exact, and is why D1
