@@ -5,6 +5,7 @@
 //! What is fixed already is the shape: state changes only through [`Engine::apply`], every applied
 //! command is journalled, and the journal replayed on a fresh engine gives the same state.
 
+use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, SceneView, Target, ViewSpec};
 use serde::Serialize;
@@ -197,7 +198,7 @@ const DISTANCE_RANGE: (f64, f64) = (0.05, 1.0e5);
 #[derive(Debug)]
 pub struct Engine {
     spec: SceneSpec,
-    time: f64,
+    time: Time,
     selection: Option<Target>,
     /// How the figure is divided into viewports. A pane's number is its label's rank in it.
     mosaic: Mosaic,
@@ -274,7 +275,8 @@ pub const MAX_DROPPED_BYTES: usize = 64 << 20;
 #[derive(Serialize)]
 struct State<'a> {
     spec: &'a SceneSpec,
-    time: f64,
+    #[serde(with = "cav_sim::time_serde")]
+    time: Time,
     selection: Option<Target>,
     mosaic: &'a Mosaic,
     panes: usize,
@@ -309,7 +311,7 @@ impl Engine {
         forward.request_reading(&spec, 0.0);
         Self {
             spec,
-            time: 0.0,
+            time: Time::ZERO,
             selection: None,
             mosaic: Mosaic::single(),
             panes: 1,
@@ -1142,7 +1144,7 @@ impl Engine {
                     view.hidden.clear();
                 }
                 self.history.edited(step);
-                self.time = 0.0;
+                self.time = Time::ZERO;
                 self.selection = None;
                 // Every pane keeps its direction, projection and style and re-frames the new scene.
                 for view in &mut self.views {
@@ -1197,7 +1199,7 @@ impl Engine {
                 self.compare = Some((instrument.clone(), Forward::new()));
                 self.schedule(false);
             }
-            (Command::Seek(t), _) => self.time = t.clamp(0.0, self.spec.duration),
+            (Command::Seek(t), _) => self.time = t.clamp(Time::ZERO, Time::from_seconds(self.spec.duration)),
             (Command::Select(target), _) => self.selection = *target,
             (Command::View(view), _) => self.perform_view(view),
             // What is left changes nothing here, and is named so that a new command is a
@@ -1281,7 +1283,7 @@ impl Engine {
     /// After undo or redo the cameras stay where they are; the playhead and the selection are kept
     /// only as far as the restored scene allows.
     fn settle_after_history(&mut self) {
-        self.time = self.time.clamp(0.0, self.spec.duration);
+        self.time = self.time.clamp(Time::ZERO, Time::from_seconds(self.spec.duration));
         if self.selection.is_some_and(|target| self.check_target(target).is_err()) {
             self.selection = None;
         }
@@ -1814,8 +1816,8 @@ impl Engine {
     /// Asks the reading worker for the reading of a shot read out at `time`, which need not be the
     /// playhead. The answer arrives by [`Self::poll`] or [`Self::settle`]; the next command that
     /// moves the playhead or edits the scene asks for the playhead's again.
-    pub fn ask_reading(&mut self, time: f64) {
-        self.forward.request_reading(&self.spec, time);
+    pub fn ask_reading(&mut self, time: impl Into<Time>) {
+        self.forward.request_reading(&self.spec, time.into());
     }
 
     /// How long `run_line` waits for the numbers a line asks for ([`TYPED_LINE_PATIENCE`] unless
@@ -1957,9 +1959,9 @@ impl Engine {
         &self.spec
     }
 
-    /// The playhead, seconds.
+    /// The playhead, on the scene's clock.
     #[must_use]
-    pub const fn time(&self) -> f64 {
+    pub const fn time(&self) -> Time {
         self.time
     }
 
@@ -2214,7 +2216,7 @@ mod tests {
         let start = engine.depth();
         for (n, step) in [0.5, 1.0, 1.5, 2.0].into_iter().enumerate() {
             engine.apply(set(x0 + step, n > 0)).unwrap();
-            engine.apply(Command::Seek(0.1 * (n + 1) as f64)).unwrap();
+            engine.apply(Command::Seek(cav_core::time::Time::from_seconds(0.1 * (n + 1) as f64))).unwrap();
             engine.apply(Command::View(ViewCommand::Orbit { pane: 0, yaw: n as f64, pitch: 20.0 })).unwrap();
         }
         assert_eq!(engine.depth(), (start.0 + 1, 0), "one step for the run");
@@ -2228,7 +2230,7 @@ mod tests {
         engine.apply(Command::Undo).unwrap();
         let before = engine.depth();
         engine.apply(set(x0 + 1.0, false)).unwrap();
-        engine.apply(Command::Seek(0.5)).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(0.5))).unwrap();
         engine.apply(set(x0, true)).unwrap();
         assert_eq!(engine.depth().0, before.0, "a cancelled run leaves nothing to undo");
         // Control: an edit between ends the run, so the next set is a step of its own.
@@ -2365,7 +2367,7 @@ mod tests {
             Command::View(ViewCommand::Style { pane: 3, style: DrawStyle::Paper }),
             Command::load(dev::void()),
             Command::Undo,
-            Command::Seek(7.0),
+            Command::Seek(cav_core::time::Time::from_seconds(7.0)),
             Command::Undo,
             Command::Redo,
             Command::View(ViewCommand::Orbit { pane: 0, yaw: 200.0, pitch: 17.5 }),
@@ -2623,7 +2625,7 @@ mod tests {
         };
         apply(&mut engine, Command::View(ViewCommand::Panes(2)));
         for step in 0..50 {
-            apply(&mut engine, Command::Seek(f64::from(step) * 0.1));
+            apply(&mut engine, Command::Seek(cav_core::time::Time::from_seconds(f64::from(step) * 0.1)));
         }
         for step in 0..50 {
             apply(
@@ -2633,7 +2635,7 @@ mod tests {
         }
         // A different pane does not coalesce with the run before it.
         apply(&mut engine, Command::View(ViewCommand::Orbit { pane: 1, yaw: 5.0, pitch: 5.0 }));
-        apply(&mut engine, Command::Seek(1.0));
+        apply(&mut engine, Command::Seek(cav_core::time::Time::from_seconds(1.0)));
         assert_eq!(every_command.len(), 103);
         assert_eq!(engine.journal().len(), 5, "panes, one seek, one orbit per pane, one seek");
         assert_eq!(engine.generation(), 103, "every command still counted as a change");
@@ -2645,7 +2647,11 @@ mod tests {
         assert_eq!(from_everything.digest(), engine.digest());
         // Control: coalescing is not blanket deduplication. A command that does not merely
         // overwrite (a relative one would not; here, one separated by another command) is kept.
-        let separated = run(&[Command::Seek(1.0), Command::Select(None), Command::Seek(2.0)]);
+        let separated = run(&[
+            Command::Seek(cav_core::time::Time::from_seconds(1.0)),
+            Command::Select(None),
+            Command::Seek(cav_core::time::Time::from_seconds(2.0)),
+        ]);
         assert_eq!(separated.journal().len(), 3);
     }
 
@@ -2684,7 +2690,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.apply(Command::load(dev::void())).unwrap();
         engine.apply(Command::View(ViewCommand::Look { pane: 0, view: NamedView::Top })).unwrap();
-        engine.apply(Command::Seek(3.0)).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(3.0))).unwrap();
         engine.apply(Command::Select(Some(Target::Tower(2)))).unwrap();
         let looked = engine.view(0).clone();
         // Undo takes back the load, not the look, the seek or the selection.
@@ -2703,7 +2709,7 @@ mod tests {
             (Command::Select(Some(Target::Tower(0))), "there is no tower 0"),
             (Command::Select(Some(Target::Floor)), "the scene has no floor"),
             (Command::Select(Some(Target::Body(1))), "the scene has no bodies"),
-            (Command::Seek(f64::NAN), "must be finite"),
+            (Command::Seek(cav_core::time::Time::from_seconds(f64::NAN)), "must be finite"),
             (Command::View(ViewCommand::Panes(3)), "1, 2 or 4"),
             (Command::View(ViewCommand::Activate(1)), "not shown"),
             // (Pane 5 was the first not to exist while a figure held four; S20's mosaic holds twelve.)
@@ -2717,7 +2723,10 @@ mod tests {
             (Command::load(SceneSpec { duration: -1.0, ..SceneSpec::room() }), "duration"),
             (Command::Redo, "nothing to redo"),
         ];
-        let mut engine = run(&[Command::Seek(2.0), Command::Select(Some(Target::Room))]);
+        let mut engine = run(&[
+            Command::Seek(cav_core::time::Time::from_seconds(2.0)),
+            Command::Select(Some(Target::Room)),
+        ]);
         let count = refused.len();
         for (command, expected) in refused {
             let before = (engine.digest(), engine.journal().len(), engine.generation());
@@ -2740,9 +2749,9 @@ mod tests {
     #[test]
     fn values_are_clamped_where_the_command_says_so() {
         let mut engine = Engine::new();
-        engine.apply(Command::Seek(1e9)).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(1e9))).unwrap();
         assert_eq!(engine.time(), engine.spec().duration);
-        engine.apply(Command::Seek(-3.0)).unwrap();
+        engine.apply(Command::Seek(cav_core::time::Time::from_seconds(-3.0))).unwrap();
         assert_eq!(engine.time(), 0.0);
         engine.apply(Command::View(ViewCommand::Orbit { pane: 0, yaw: 270.0, pitch: 120.0 })).unwrap();
         assert_eq!((engine.view(0).yaw, engine.view(0).pitch), (-90.0, 90.0));
@@ -2831,7 +2840,7 @@ mod tests {
         assert_eq!(frame.scene, engine.spec());
         assert_eq!(frame.view, engine.view(1));
         assert_eq!(frame.view.named(), Some(NamedView::West));
-        assert_eq!((frame.highlight, frame.time), (Some(Target::Tower(4)), 3.25));
+        assert_eq!((frame.highlight, frame.time), (Some(Target::Tower(4)), Time::from_seconds(3.25)));
         // The other pane has the same scene, selection and time, and its own camera.
         let other = engine.frame(0).unwrap();
         assert_eq!((other.scene, other.highlight, other.time), (frame.scene, frame.highlight, frame.time));
@@ -2839,7 +2848,7 @@ mod tests {
         // Control: it follows the engine. Change each part and the frame changes with it.
         engine.run_script("select none; seek 1; load void").unwrap();
         let after = engine.frame(1).unwrap();
-        assert_eq!((after.scene.name.as_str(), after.highlight, after.time), ("void", None, 0.0));
+        assert_eq!((after.scene.name.as_str(), after.highlight, after.time), ("void", None, Time::ZERO));
         // (S20: the cap is twelve, so the first pane there is not is the thirteenth.)
         assert!(engine.frame(MAX_PANES).unwrap_err().contains("no pane 13"));
     }

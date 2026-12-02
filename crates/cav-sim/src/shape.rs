@@ -15,11 +15,13 @@ use cav_core::analytic::{self, Analytic};
 use cav_core::polyhedral::Faceted;
 use cav_core::voxel::cut::{self, Weight, voxelise_cut};
 use cav_core::voxel::layers::{self, Layer, Mode, Moved, Region, Stroke, Whole};
+use cav_core::voxel::profiled::{Extruded, Lathe, Swept};
 use cav_core::voxel::revolved::{Revolved, Section};
 use cav_core::voxel::shape::{Cuboid, Cylinder, Ellipsoid, Platonic, Polyhedron, Shape, Shell, Sphere};
 use cav_core::voxel::{Aabb, Budget, Grid, VoxTree, mesh::Mesh, voxelise_within};
 
 use crate::materials::MaterialSpec;
+use crate::profile::{ProfileSpec, SweepPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -279,6 +281,11 @@ const fn axis_z() -> Axis {
     Axis::Z
 }
 
+/// The default angle of a revolve: a whole turn.
+const fn whole_turn() -> f64 {
+    1.0
+}
+
 /// Which axis something lies along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Axis {
@@ -475,6 +482,47 @@ pub enum ShapeKind {
         #[schemars(extend("x-whole" = true))]
         triangles: Vec<Corners>,
     },
+    /// A 2-D profile pushed along an axis (S29, TASK-S6-06): the profile's x and y are the two
+    /// axes across `axis` in cyclic order (axis `Z`: x and y; `X`: y and z; `Y`: z and x), the
+    /// solid runs `height / 2` either side of the body's position. Read by its voxels (`Sampled`).
+    Extrude {
+        /// The cross-section, metres, from the body's position.
+        profile: ProfileSpec,
+        /// Its length along `axis`, metres.
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        height: f64,
+        /// The axis it is pushed along (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
+    },
+    /// A 2-D profile turned about an axis through the body's position (S29, TASK-S6-06): the
+    /// profile's x is the distance from the axis (so at least 0: a profile that crosses the axis
+    /// is refused) and its y the position along it. A circle off the axis is a torus, a rectangle
+    /// against it a cylinder. Read by its voxels (`Sampled`).
+    Revolve {
+        /// The half-section, metres, from the body's position.
+        profile: ProfileSpec,
+        /// The axis it is turned about (up is `Z`).
+        #[serde(default = "axis_z")]
+        axis: Axis,
+        /// How far it is turned, in turns: above 0 and at most 1 (a whole turn, the default), from
+        /// the direction of the first axis across `axis` towards the second.
+        #[serde(default = "whole_turn")]
+        #[schemars(range(max = 1.0), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "turn"))]
+        angle: f64,
+    },
+    /// A 2-D profile swept along a path (S29, TASK-S6-06): the profile's origin rides the path,
+    /// its plane across it, carried by parallel transport (no twist) and mitred at each bend. A
+    /// bend of more than a right angle, a profile too big for a bend, and a path that comes within
+    /// 2√2 times the profile's reach of itself are refused in words. Read by its voxels (`Sampled`).
+    Sweep {
+        /// The cross-section, metres, from the path.
+        profile: ProfileSpec,
+        /// The path, metres from the body's position.
+        path: SweepPath,
+    },
 }
 
 /// The most triangles a mesh held in a scene may have ([`ShapeKind::Triangles`]): about half a
@@ -506,7 +554,7 @@ pub const MAX_SIZE: f64 = 1.0e3;
 
 impl ShapeKind {
     /// The names of the kinds, as the spec writes them.
-    pub const KINDS: [&'static str; 15] = [
+    pub const KINDS: [&'static str; 18] = [
         "Sphere",
         "Shell",
         "Cuboid",
@@ -522,6 +570,9 @@ impl ShapeKind {
         "Polyhedron",
         "Mesh",
         "Triangles",
+        "Extrude",
+        "Revolve",
+        "Sweep",
     ];
 
     /// The kind's name as written in a scene file.
@@ -543,6 +594,9 @@ impl ShapeKind {
             Self::Polyhedron { .. } => "Polyhedron",
             Self::Mesh { .. } => "Mesh",
             Self::Triangles { .. } => "Triangles",
+            Self::Extrude { .. } => "Extrude",
+            Self::Revolve { .. } => "Revolve",
+            Self::Sweep { .. } => "Sweep",
         }
     }
 
@@ -611,6 +665,19 @@ impl ShapeKind {
             Self::Mesh { file, scale, hash } => {
                 Box::new(crate::assets::mesh(file, hash.as_deref())?.scaled(*scale))
             }
+            Self::Extrude { profile, height, axis } => Box::new(Extruded {
+                profile: profile.build("kind.Extrude.profile")?,
+                axis: *axis as usize,
+                half_height: 0.5 * height,
+            }),
+            Self::Revolve { profile, axis, angle } => Box::new(
+                Lathe::new(profile.build("kind.Revolve.profile")?, *axis as usize, *angle)
+                    .map_err(|e| e.0)?,
+            ),
+            Self::Sweep { profile, path } => Box::new(
+                Swept::new(profile.build("kind.Sweep.profile")?, &path.vertices("kind.Sweep.path")?)
+                    .map_err(|e| format!("kind.Sweep.path: {}", e.0))?,
+            ),
             Self::Triangles { vertices, triangles } => Box::new(
                 Mesh::new(
                     vertices.iter().map(|v| Vec3::from_array(v.0)).collect(),
@@ -913,7 +980,52 @@ impl ShapeKind {
                     None => Ok(()),
                 }
             }
+            // The profile and the solid it makes are checked whole: the refusals name the field.
+            Self::Extrude { height, profile, .. } => {
+                size("height", *height)?;
+                profile.build(&format!("{at}.profile")).map(|_| ())
+            }
+            Self::Revolve { profile, axis, angle } => {
+                let profile = profile.build(&format!("{at}.profile"))?;
+                Lathe::new(profile, *axis as usize, *angle).map(|_| ()).map_err(|e| format!("{at}: {}", e.0))
+            }
+            Self::Sweep { profile, path } => {
+                let profile = profile.build(&format!("{at}.profile"))?;
+                let points = path.vertices(&format!("{at}.path"))?;
+                Swept::new(profile, &points).map(|_| ()).map_err(|e| format!("{at}.path: {}", e.0))
+            }
         }
+    }
+
+    /// A profile kind of the named kind that is valid as it stands (the schema's template of one is
+    /// an empty polygon, which is refused): what a body's shape is given when it is changed to
+    /// `Extrude`, `Revolve` or `Sweep`, to be edited from there. `None` for another name.
+    #[must_use]
+    pub fn starter(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "Extrude" => Self::Extrude {
+                profile: ProfileSpec::polygon(&[[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]]),
+                height: 0.4,
+                axis: Axis::Z,
+            },
+            "Revolve" => Self::Revolve {
+                profile: ProfileSpec::polygon(&[[0.0, -0.2], [0.2, -0.2], [0.2, 0.2], [0.0, 0.2]]),
+                axis: Axis::Z,
+                angle: 1.0,
+            },
+            "Sweep" => Self::Sweep {
+                profile: ProfileSpec::circle(0.05),
+                path: crate::SweepPath::polyline(&[[-0.3, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.3]]),
+            },
+            _ => return None,
+        })
+    }
+
+    /// Whether it is made from a 2-D profile (`Extrude`, `Revolve`, `Sweep`): read by its voxels
+    /// only (`Sampled`) for now.
+    #[must_use]
+    pub const fn is_profiled(&self) -> bool {
+        matches!(self, Self::Extrude { .. } | Self::Revolve { .. } | Self::Sweep { .. })
     }
 }
 
@@ -973,6 +1085,14 @@ impl ShapeSpec {
         }
         // Not a list of the curved kinds: a kind is a polyhedron or it is refused, so a new curved
         // kind is refused here without a line of its own (S5's review, I6).
+        if self.representation.is_cut() && self.kind.is_profiled() {
+            return Err(format!(
+                "{at}.representation: {:?} clips each boundary cell exactly, which a {} (made from a 2-D profile) \
+                 does not offer yet: read it Sampled",
+                self.representation,
+                self.kind.name()
+            ));
+        }
         if self.representation == Representation::Pieces && !self.kind.is_polyhedral() {
             return Err(format!(
                 "{at}.representation: Pieces reads a polyhedron or a mesh exactly; a {}'s pieces are not \
@@ -1009,7 +1129,8 @@ impl ShapeSpec {
             if !self.kind.is_exact() {
                 return Err(format!(
                     "{at}.representation: Exact reads a polyhedron or a mesh (Cuboid, Platonic, Polyhedron, Mesh, \
-                     Triangles) or a Sphere, Ellipsoid, Cylinder, Cone, Torus, Ring, Rod, Sheet or Disc, not a {}; \
+                     Triangles) or a Sphere, Ellipsoid, Cylinder, Cone, Torus, Ring, Rod, Sheet or Disc, not a {} \
+                     (a solid made from a profile is not one of them); \
                      read it by its voxels (Sampled)",
                     self.kind.name()
                 ));
@@ -1280,6 +1401,28 @@ mod tests {
                 }
             },
         ];
+        let mut kinds = kinds.to_vec();
+        // The three made from a profile (S29, TASK-S6-06).
+        for name in ["Extrude", "Revolve", "Sweep"] {
+            let starter = ShapeKind::starter(name).unwrap();
+            assert_eq!(starter.name(), name);
+            assert_eq!(starter.validate("k"), Ok(()), "{name}");
+        }
+        assert!(ShapeKind::starter("Sphere").is_none());
+        kinds.push(ShapeKind::Extrude {
+            profile: crate::ProfileSpec::polygon(&[[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]]),
+            height: 0.4,
+            axis: Axis::Z,
+        });
+        kinds.push(ShapeKind::Revolve {
+            profile: crate::ProfileSpec::polygon(&[[0.0, -0.2], [0.2, -0.2], [0.2, 0.2], [0.0, 0.2]]),
+            axis: Axis::X,
+            angle: 0.75,
+        });
+        kinds.push(ShapeKind::Sweep {
+            profile: crate::ProfileSpec::circle(0.05),
+            path: crate::SweepPath::polyline(&[[-0.2, 0.0, 0.0], [0.0, 0.0, 0.0], [0.2, 0.0, 0.2]]),
+        });
         assert_eq!(kinds.len() + 1, ShapeKind::KINDS.len(), "every kind but the mesh, which needs a file");
         for kind in kinds {
             let mut spec = ShapeSpec::new(kind, 0.05, 2);

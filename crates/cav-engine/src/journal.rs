@@ -97,7 +97,7 @@ mod tests {
         let commands = vec![
             Command::load(cav_sim::dev::comb()),
             Command::set("bodies[0].mass", serde_json::json!(0.1 + 0.2)),
-            Command::Seek(1.0 / 3.0),
+            Command::Seek(cav_core::time::Time::from_seconds(1.0 / 3.0)),
             Command::Undo,
         ];
         let text = write(&commands);

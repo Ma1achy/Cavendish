@@ -1,0 +1,7 @@
+threshold 95.4 µrad; one member per run, mean masked shots and the farthest masked shot from the member's presence (shots)
+  foyer      75 kg: present  28 shots; masked  127.8 shots (range 127-128); farthest masked shot 50 shots from its presence
+  foyer     100 kg: present  28 shots; masked  127.9 shots (range 127-128); farthest masked shot 50 shots from its presence
+  car      1000 kg: present  31 shots; masked  115.2 shots (range 114-117); farthest masked shot 43 shots from its presence
+  car      3000 kg: present  31 shots; masked  122.5 shots (range 121-124); farthest masked shot 47 shots from its presence
+  stairs     75 kg: present  32 shots; masked  131.4 shots (range 131-132); farthest masked shot 50 shots from its presence
+control: no member: 0 shots masked

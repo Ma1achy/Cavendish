@@ -347,6 +347,12 @@ pub fn surface(kind: &ShapeKind) -> Result<Surface, String> {
                 tessellated: false,
             }
         }
+        ShapeKind::Extrude { .. } | ShapeKind::Revolve { .. } | ShapeKind::Sweep { .. } => {
+            return Err(format!(
+                "a {} has no drawn mesh yet (its profile would need triangulating): draw it as voxels",
+                kind.name()
+            ));
+        }
         ShapeKind::Cuboid { .. } | ShapeKind::Platonic { .. } | ShapeKind::Polyhedron { .. } => {
             let solid = kind.faceted()?;
             let v = solid.vertices();

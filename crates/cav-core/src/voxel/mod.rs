@@ -11,6 +11,8 @@
 //! - [`morton`]: 30-bit keys, so a tree is at most 1024 cells across.
 //! - [`shape`]: what can be voxelised, and the conservative `cover` of a box.
 //! - [`mesh`]: closed triangle meshes, read from OBJ and STL.
+//! - [`profiled`]: solids made from a 2-D profile: extruded, turned about an axis, or swept along a
+//!   path (S29, TASK-S6-06).
 //! - [`voxelise`](voxelise()): the top-down voxeliser, and [`raster`], the oracle it must equal.
 //! - [`layers`]: bodies of several materials: solids added, painted and erased in order, each
 //!   material at its density, a cell two share keeping both masses (S19).
@@ -39,6 +41,7 @@ pub mod lattice;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
+pub mod profiled;
 pub mod region;
 pub mod revolved;
 pub mod shape;
