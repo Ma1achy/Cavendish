@@ -147,6 +147,10 @@ pub enum Motion {
         #[schemars(length(min = 1, max = 64))]
         modes: Vec<ModeSpec>,
     },
+    /// A body thrown at an instant and moved by a law on the fly (TASK-S6-13, `crate::live`):
+    /// gravity, drag, springs, forces and torques as data, integrated at a fixed step and read
+    /// through its recorded track. It takes its whole pose, so the body has no `orientation`.
+    Live(crate::live::Live),
 }
 
 /// One mode of [`Motion::Modes`]: `scale · cos(2π·frequency·t + phase)`.
@@ -184,8 +188,8 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 impl Motion {
     /// The names of the kinds of motion, as the spec writes them.
-    pub const KINDS: [&'static str; 7] =
-        ["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes"];
+    pub const KINDS: [&'static str; 8] =
+        ["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes", "Live"];
 
     /// A motion of the named kind that passes through or about `at` (`[x, y, z]`, metres, the
     /// world's frame) and is valid as it
@@ -220,8 +224,21 @@ impl Motion {
                 amplitude: [1e-3, 0.0, 0.0],
                 modes: vec![ModeSpec { frequency: 2.3, scale: 1.0, phase: 0.0 }],
             },
+            "Live" => Self::Live(crate::live::Live::thrown(
+                Time::ZERO,
+                crate::live::LiveState { velocity: [1.0, 0.0, 3.0], ..crate::live::LiveState::at_rest(at) },
+            )),
             _ => return None,
         })
+    }
+
+    /// The live law, if this is a [`Self::Live`] motion.
+    #[must_use]
+    pub const fn as_live(&self) -> Option<&crate::live::Live> {
+        match self {
+            Self::Live(live) => Some(live),
+            _ => None,
+        }
     }
 
     /// Where the body is at `t` on the scene's clock: `[x, y, z]` (east, north, up), metres, in
@@ -239,8 +256,13 @@ impl Motion {
         if let Self::Modes { centre, amplitude, modes } = self {
             return add(*centre, scaled(*amplitude, Self::alpha(modes, t)));
         }
+        if let Self::Live(live) = self {
+            // A motion alone has no mass: a stepped law is read here for one kilogram. A body's
+            // own pose (`BodySpec::pose`, `Poses`) uses its mass.
+            return live.solo(t, gravity, 1.0).position.to_array();
+        }
         match *self {
-            Self::Modes { .. } => unreachable!("taken above"),
+            Self::Modes { .. } | Self::Live(_) => unreachable!("taken above"),
             Self::Static { position } => position,
             Self::Pass { from, to, start, speed } => {
                 let length = distance(from, to);
@@ -290,6 +312,7 @@ impl Motion {
             Self::Pass { from, to, start, speed } => {
                 vec![Time::from_seconds(start), Time::from_seconds(start + distance(from, to) / speed)]
             }
+            Self::Live(ref live) => live.breaks(),
             // Each kind is named, so that a new one is a compile error here until someone has
             // said whether its path has kinks: these are smooth throughout.
             Self::Static { .. }
@@ -324,6 +347,7 @@ impl Motion {
             Self::Pendulum { pivot, .. } => (pivot, "Pendulum.pivot"),
             Self::Sphere { centre, .. } => (centre, "Sphere.centre"),
             Self::Modes { centre, .. } => (centre, "Modes.centre"),
+            Self::Live(ref live) => (live.state.position, "Live.state.position"),
         }
     }
 
@@ -344,6 +368,14 @@ impl Motion {
                 *from = add(*from, by);
                 *to = add(*to, by);
             }
+            Self::Live(live) => {
+                live.state.position = add(live.state.position, by);
+                for spring in &mut live.law.springs {
+                    if let crate::live::SpringEnd::Point { position } = &mut spring.to {
+                        *position = add(*position, by);
+                    }
+                }
+            }
         }
         moved
     }
@@ -353,7 +385,7 @@ impl Motion {
     #[must_use]
     pub fn frequency(&self, gravity: f64) -> Option<f64> {
         let frequency = match *self {
-            Self::Static { .. } | Self::Pass { .. } => return None,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             Self::Pendulum { length, .. } => (gravity / length).sqrt() / TAU,
             Self::Sphere { tilt_frequency, .. } => tilt_frequency,
@@ -379,7 +411,7 @@ impl Motion {
     #[must_use]
     pub fn period(&self, gravity: f64) -> Option<f64> {
         let frequency = match *self {
-            Self::Static { .. } | Self::Pass { .. } => return None,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             // A plane pendulum (or one that does not swing) does not precess; an ellipse does.
             Self::Pendulum { length, major, minor, .. } if major * minor == 0.0 => {
@@ -411,7 +443,7 @@ impl Motion {
     #[must_use]
     pub fn fastest(&self, gravity: f64) -> f64 {
         match *self {
-            Self::Static { .. } | Self::Pass { .. } => 0.0,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => 0.0,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             // The bob's height moves at twice the frequency of its swing; the precession is slow.
             Self::Pendulum { length, major, minor, .. } => {
@@ -438,6 +470,7 @@ impl Motion {
             Self::Pendulum { .. } => "pendulum",
             Self::Sphere { .. } => "sphere",
             Self::Modes { .. } => "modes",
+            Self::Live(_) => "live",
         }
     }
 
@@ -519,6 +552,7 @@ impl Motion {
                 }
                 Ok(())
             }
+            Self::Live(ref live) => live.validate(at),
         }
     }
 
@@ -532,6 +566,7 @@ impl Motion {
             Self::Pendulum { .. } => "Pendulum",
             Self::Sphere { .. } => "Sphere",
             Self::Modes { .. } => "Modes",
+            Self::Live(_) => "Live",
         }
     }
 }

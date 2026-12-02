@@ -15,18 +15,44 @@ use cav_core::{Pose, Quat, Vec3};
 use crate::spec::{BodySpec, SceneSpec};
 
 /// The poses of a scene's bodies, by index, as functions of time (instants on the scene's clock).
-#[derive(Clone, Copy, Debug)]
+///
+/// A scene with live bodies ([`crate::live`]) makes their tracks once, here, and shares them
+/// (`Arc`) between clones, so a read, a drawing and a bundle that ask the same `Poses` run each
+/// body's law once.
+#[derive(Clone, Debug)]
 pub struct Poses<'a> {
     bodies: &'a [BodySpec],
-    /// The site's gravity, metres per second squared (only a pendulum's motion reads it).
+    /// The site's gravity, metres per second squared (a pendulum's motion and a live body read it).
     gravity: f64,
+    /// The live bodies' tracks; `None` when no body is live.
+    live: Option<std::sync::Arc<crate::live::Tracks>>,
 }
 
 impl<'a> Poses<'a> {
     /// The poses of `scene`'s bodies.
     #[must_use]
     pub fn new(scene: &'a SceneSpec) -> Self {
-        Self { bodies: &scene.bodies, gravity: scene.array.instrument.gravity }
+        let gravity = scene.array.instrument.gravity;
+        let live = crate::live::Tracks::new(
+            &scene.bodies,
+            gravity,
+            // The mass a law acts on: the body's materials' weight when it has them, else its
+            // field. Only a stepped law needs it, so a voxel body is made only for those.
+            &|n| {
+                let body = &scene.bodies[n];
+                if body.weighs_its_materials() { body.mass_in(scene).unwrap_or(body.mass) } else { body.mass }
+            },
+            &|n| crate::starters::reach(&scene.bodies[n]).max(scene.bodies[n].radius),
+        )
+        .map(std::sync::Arc::new);
+        Self { bodies: &scene.bodies, gravity, live }
+    }
+
+    /// The tracks of the scene's live bodies, if there are any: what the read's ledger asks for
+    /// each one's error.
+    #[must_use]
+    pub fn tracks(&self) -> Option<&std::sync::Arc<crate::live::Tracks>> {
+        self.live.as_ref()
     }
 
     /// How many bodies there are.
@@ -47,6 +73,10 @@ impl<'a> Poses<'a> {
     /// When there is no body `n`.
     #[must_use]
     pub fn pose(&self, n: usize, t: impl Into<Time>) -> Pose {
+        let t = t.into();
+        if let Some(sample) = self.live.as_ref().and_then(|tracks| tracks.sample(n, t)) {
+            return Pose { position: sample.position, rotation: sample.rotation };
+        }
         self.bodies[n].pose(t, self.gravity)
     }
 
@@ -75,7 +105,7 @@ impl<'a> Poses<'a> {
     /// When there is no body `n`.
     #[must_use]
     pub fn is_turned(&self, n: usize) -> bool {
-        self.bodies[n].orientation.is_some()
+        self.bodies[n].orientation.is_some() || self.live.as_ref().is_some_and(|t| t.is_live(n))
     }
 }
 

@@ -610,12 +610,16 @@ fn base(position: [f64; 3]) -> Vec3 {
 
 /// The body as the forward model takes it.
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
+    mass_with(spec, n, crate::Poses::new(spec))
+}
+
+/// [`mass`] with the scene's poses already made (a live body's tracks are made once, there).
+fn mass_with<'a>(spec: &'a SceneSpec, n: usize, poses: crate::Poses<'a>) -> Mass<impl Fn(Time) -> Vec3 + Sync + 'a> {
     let body = &spec.bodies[n];
-    let gravity = spec.array.instrument.gravity;
     Mass {
         mass: body.mass,
         radius: body.radius,
-        position: move |t| body.pose(t, gravity).position,
+        position: move |t| poses.position(n, t),
         exists: body.exists(),
         breaks: body.motion.breaks(),
     }
@@ -889,10 +893,11 @@ fn contribution_with(
             world_contribution(store, spec, shots, &readers, &mut out, &signed, cancelled)?;
         }
         SourceId::Body(n) => {
-            let body = mass(spec, n);
+            let poses = crate::Poses::new(spec);
+            let body = mass_with(spec, n, poses.clone());
             let label = &spec.bodies[n].label;
             // A body made of voxels: its tree, built here and dropped with the contribution.
-            let voxels = match voxel_body(spec, n, &readers) {
+            let voxels = match voxel_body(spec, n, &readers, &poses) {
                 Ok(voxels) => voxels,
                 Err(why) => {
                     for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
@@ -904,9 +909,28 @@ fn contribution_with(
                 }
             };
             // What one shot of one tower reads, and whether the body crossed the atoms' path.
+            // A live body on a stepped law carries its track's error in the ledger, read through
+            // the flight as a source (`crate::live`'s point-mass bound), added to the estimate.
+            let live_mass = spec.bodies[n].mass_in(spec).unwrap_or(spec.bodies[n].mass);
+            let live_bound = |reader: &Reader, tower: Vec3, readout: f64| -> f64 {
+                let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
+                let place = |t: Time| poses.position(n, t);
+                let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+                let source = crate::live::LiveBound {
+                    mass: live_mass,
+                    reach: tracks.reach(n),
+                    position: &place,
+                    error: &error,
+                    exists: spec.bodies[n].exists(),
+                    breaks: spec.bodies[n].motion.breaks(),
+                };
+                let bound = reader.read(tower, &source, readout);
+                let bound = bound.lower.abs() + bound.upper.abs();
+                if bound.is_nan() { f64::INFINITY } else { bound }
+            };
             let read_one =
                 |reader: &Reader, tower: Vec3, readout: f64| -> (cav_core::forward::Audited, bool) {
-                    match &voxels {
+                    let (mut audited, crossed) = match &voxels {
                         Some(voxels) => (voxels.read(reader, tower, readout), false),
                         None => {
                             // The body is watched as it is read: the crossing check costs no node of its own.
@@ -914,7 +938,12 @@ fn contribution_with(
                             let audited = reader.read_to(tower, &watched, readout, PHASE_TOLERANCE);
                             (audited, watched.crossed())
                         }
+                    };
+                    let bound = live_bound(reader, tower, readout);
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
                     }
+                    (audited, crossed)
                 };
             // Every value has its place before any is computed: the three channels are cut into
             // pieces of one tower's consecutive shots, and each piece is filled by whichever
@@ -1260,11 +1289,18 @@ pub fn kernel_share(spec: &SceneSpec) -> u64 {
 /// When the shape cannot be voxelised (or its solid made), or when even the first rule of one read
 /// would cost more than the body's share of [`MAX_KERNEL_WORK`] ([`kernel_share`]), with the
 /// numbers.
-fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Option<VoxelBody<'a>>, String> {
+fn voxel_body<'a>(
+    spec: &'a SceneSpec,
+    n: usize,
+    readers: &Readers,
+    poses: &crate::Poses<'a>,
+) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
-    let gravity = spec.array.instrument.gravity;
-    let position: Place<'a> = Box::new(move |t| body.pose(t, gravity).position);
+    let place = poses.clone();
+    let position: Place<'a> = Box::new(move |t| place.position(n, t));
+    // A live body is turned by its track; any other by its orientation's closed form.
+    let live_turn = poses.tracks().filter(|t| t.is_live(n)).cloned();
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1302,6 +1338,8 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         };
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
+        } else if let Some(turn) = live_turn.clone() {
+            source = source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
         }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();
@@ -1314,7 +1352,7 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
-        if !tree.graded.is_empty() && body.orientation.is_some() {
+        if !tree.graded.is_empty() && (body.orientation.is_some() || live_turn.is_some()) {
             // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
             return Err(
                 "a turned body whose material has a density field is not read yet (read it Exact with a \
@@ -1331,6 +1369,8 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         };
         if let Some(orientation) = body.orientation.clone() {
             source = source.turned(move |t| orientation.rotation(t));
+        } else if let Some(turn) = live_turn {
+            source = source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
         }
         source.exists = body.exists();
         source.breaks = body.motion.breaks();

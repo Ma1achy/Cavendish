@@ -1,0 +1,637 @@
+//! Live motion (TASK-S6-13; `docs/slices/S29.md` §2 "Live motion"): a body spawned at any time with
+//! a position, a velocity, an orientation and a spin, moved on the fly by a law given as data.
+//!
+//! **What it is.** [`Motion::Live`](crate::Motion::Live) holds a [`Live`]: the instant of the
+//! spawn, the state then ([`LiveState`]), the law that moves it ([`Law`]: gravity, drag, springs,
+//! forces and torques as [`TimeFunction`]s) and a fixed step. The pose at any later instant is
+//! found by the integrators of `docs/research/rigid-bodies.md` §1.1 and recorded in a
+//! [`Tracks`], never stepped twice.
+//!
+//! **How it is integrated** (every one with `+ − × ÷ √` and no `mul_add`, so the bits are the
+//! same on every machine and thread count):
+//! - gravity alone is a **flight segment**, `x₀ + v₀τ + ½gτ²`, evaluated at the asked instant
+//!   ([`flight`]); no stepping and no error but one rounding;
+//! - any other law is classical **RK4** at the step, all the bodies a spring joins as one system
+//!   in body order ([`integrate::Group`]);
+//! - a turning body with an `inertia` or a torque is the Strang splitting of the free rigid body
+//!   with Cayley rotations, the torque as half kicks ([`integrate::Rotor`], second order; the
+//!   fourth-order Yoshida composition is TASK-S29-05); one without is a constant spin, in closed
+//!   form ([`closed_rotation`]).
+//!
+//! **How the read sees it.** A [`Track`](track) records `(x, v, a, q, ω, α)` at each step's end
+//! and the pose between steps is a quintic Hermite in time (C², so a Gauss panel needs no cut at
+//! a step). The error is carried in the ledger ([`LiveBound`]): the integration error by step
+//! doubling (the track run at `step` and `step/2`, the largest difference at a node) plus the
+//! interpolation error (the quintic's distance from the cubic Hermite at the step's middle), each
+//! turned into radians by the point-mass bound (below).
+//!
+//! **The point-mass bound.** A source of mass `m` moved by `δx` changes the potential at a point
+//! `r` away by at most `G m δx / r²`; so the radians the flight reads from a live body are
+//! wrong by at most `phase_scale · m · δx · Σ w (1/r_l² + 1/r_u²)` over its nodes, with `r` the
+//! arm point's distance to the body's bounding sphere and `δx` the position error plus the
+//! bounding radius times the rotation error. [`LiveBound`] is that sum as a source, read through
+//! the same flight as the body (as the exact body's bound is).
+//!
+//! **Where it parts from the brief** (recorded in `docs/slices/S29/TASK-S6-13-report.md`): the
+//! inertia is a field of the law, not taken from the body's tree; a force or torque's time
+//! function is a constant, keyframes or a periodic law (S25 has no expression language to reuse);
+//! a track is held whole (to [`MAX_TRACK_STEPS`] a body) rather than windowed with checkpoints;
+//! and a spring pulls the body that lists it only (list it on both ends for a pair).
+//!
+//! Frames: metres, x east, y north, z up, the world's; seconds on the scene's clock; the body's
+//! orientation is a unit quaternion `[w, x, y, z]`, body frame to world frame; its spin is in the
+//! world frame, radians per second; a torque is in N m, the world frame.
+
+use cav_core::forward::Source;
+use cav_core::time::{Time, turns};
+use cav_core::trig::sin_cos_turns;
+use cav_core::{Pose, Quat, Vec3};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub mod integrate;
+pub mod track;
+
+#[cfg(test)]
+mod tests;
+
+pub use track::Tracks;
+
+/// The most live bodies in a scene.
+pub const MAX_LIVE_BODIES: usize = 256;
+/// The most forces (and, separately, torques, springs) one law may list.
+pub const MAX_FORCES: usize = 64;
+/// The shortest step, seconds: 2⁻¹⁶.
+pub const STEP_MIN: f64 = 1.0 / 65_536.0;
+/// The longest step, seconds: 2⁻².
+pub const STEP_MAX: f64 = 0.25;
+/// The default step, seconds: 2⁻⁸.
+pub const STEP_DEFAULT: f64 = 1.0 / 256.0;
+/// The most steps one body's track holds, 2²⁰. A scene whose stepped law would need more is
+/// refused in words (a coarser step, or a `vanishes`). (The brief said 2²²; this is the memory:
+/// a node is 19 numbers and two errors, so 2²⁰ nodes are 176 MB.)
+pub const MAX_TRACK_STEPS: usize = 1 << 20;
+
+/// How a time function varies: a pure number of one, from 0, or a number from a table or a wave.
+///
+/// Times are seconds **after the body's spawn** (`τ = t − at`); the value is dimensionless and
+/// multiplies the [`Force`]'s vector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub enum TimeFunction {
+    /// Always one.
+    Constant,
+    /// Straight lines between `[τ, value]` points, held at the first value before the first
+    /// point and at the last after it. At most 256 points, `τ` strictly rising.
+    Keyframes {
+        /// The points: `[seconds after the spawn, value]`.
+        points: Vec<[f64; 2]>,
+    },
+    /// `cos(2π·frequency·τ + phase)`, its phase reduced exactly ([`cav_core::time::turns`]).
+    Periodic {
+        /// Hertz.
+        #[schemars(range(min = 0.0, max = 1.0e3))]
+        #[schemars(extend("x-unit" = "Hz"))]
+        frequency: f64,
+        /// Degrees.
+        #[schemars(range(min = -3.6e5, max = 3.6e5))]
+        #[schemars(extend("x-unit" = "°"))]
+        phase: f64,
+    },
+}
+
+/// The most points in a [`TimeFunction::Keyframes`].
+pub const MAX_KEYFRAMES: usize = 256;
+
+impl TimeFunction {
+    /// The value at `tau` seconds after the spawn.
+    #[must_use]
+    pub fn at(&self, tau: f64) -> f64 {
+        match self {
+            Self::Constant => 1.0,
+            Self::Keyframes { points } => {
+                let (Some(first), Some(last)) = (points.first(), points.last()) else { return 0.0 };
+                if tau <= first[0] {
+                    return first[1];
+                }
+                if tau >= last[0] {
+                    return last[1];
+                }
+                // The first point past `tau`; the one before it starts the segment.
+                let next = points.partition_point(|p| p[0] <= tau);
+                let (a, b) = (points[next - 1], points[next]);
+                a[1] + (b[1] - a[1]) * ((tau - a[0]) / (b[0] - a[0]))
+            }
+            Self::Periodic { frequency, phase } => {
+                cav_core::trig::cos_turns(turns(*frequency, Time::from_seconds(tau)) + phase / 360.0)
+            }
+        }
+    }
+
+    fn validate(&self, at: &str) -> Result<(), String> {
+        match self {
+            Self::Constant => Ok(()),
+            Self::Keyframes { points } => {
+                if points.is_empty() || points.len() > MAX_KEYFRAMES {
+                    return Err(format!("{at}.Keyframes.points: {} points; from 1 to {MAX_KEYFRAMES}", points.len()));
+                }
+                for (k, p) in points.iter().enumerate() {
+                    if !p[0].is_finite() || !p[1].is_finite() || p[1].abs() > 1.0e12 {
+                        return Err(format!("{at}.Keyframes.points[{k}]: {p:?} must be finite (value within ±1e12)"));
+                    }
+                    if k > 0 && p[0] <= points[k - 1][0] {
+                        return Err(format!("{at}.Keyframes.points[{k}]: its time must be later than the one before"));
+                    }
+                }
+                Ok(())
+            }
+            Self::Periodic { frequency, phase } => {
+                if !(frequency.is_finite() && (0.0..=1.0e3).contains(frequency)) {
+                    return Err(format!("{at}.Periodic.frequency: {frequency} must be from 0 to 1000 Hz"));
+                }
+                if !(phase.is_finite() && phase.abs() <= 3.6e5) {
+                    return Err(format!("{at}.Periodic.phase: {phase} must be within ±360000°"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A force (N) or a torque (N m) as data: a vector in the world's frame times a time function.
+/// It acts at the centre of the body, so a force makes no torque.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Force {
+    /// The vector at a time-function value of one: newtons for a force, newton metres for a
+    /// torque, the world's frame (east, north, up).
+    #[schemars(extend("x-unit" = "N"))]
+    pub vector: [f64; 3],
+    /// How it varies after the spawn; always one if absent.
+    #[serde(default = "constant")]
+    pub law: TimeFunction,
+}
+
+fn constant() -> TimeFunction {
+    TimeFunction::Constant
+}
+
+/// The sum of `forces` at `tau` seconds after the spawn, in the order listed.
+#[must_use]
+pub fn total(forces: &[Force], tau: f64) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    for force in forces {
+        let s = force.law.at(tau);
+        sum[0] += force.vector[0] * s;
+        sum[1] += force.vector[1] * s;
+        sum[2] += force.vector[2] * s;
+    }
+    sum
+}
+
+/// Drag, opposing the velocity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub enum Drag {
+    /// `−b·v`.
+    Linear {
+        /// Newton seconds per metre.
+        #[schemars(range(min = 0.0, max = 1.0e9))]
+        #[schemars(extend("x-unit" = "N s/m"))]
+        b: f64,
+    },
+    /// `−c·|v|·v`.
+    Quadratic {
+        /// Newton seconds squared per metre squared.
+        #[schemars(range(min = 0.0, max = 1.0e9))]
+        #[schemars(extend("x-unit" = "N s²/m²"))]
+        c: f64,
+    },
+}
+
+/// What a spring's far end is fixed to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub enum SpringEnd {
+    /// A point of the world, at rest.
+    Point {
+        /// Metres, the world's frame.
+        #[schemars(extend("x-unit" = "m"))]
+        position: [f64; 3],
+    },
+    /// The centre of another live body of the scene (its index in `bodies`), which must spawn at
+    /// the same instant and step at the same step.
+    Body {
+        /// The body's index.
+        body: usize,
+    },
+}
+
+/// A spring from the body's centre to a point or to another live body's centre. It pulls the body
+/// that lists it only: list one on both bodies for a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Spring {
+    /// The far end.
+    pub to: SpringEnd,
+    /// Newtons per metre.
+    #[schemars(range(min = 0.0, max = 1.0e9))]
+    #[schemars(extend("x-unit" = "N/m"))]
+    pub stiffness: f64,
+    /// The length at which it pulls nothing, metres.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0e6))]
+    #[schemars(extend("x-unit" = "m"))]
+    pub rest: f64,
+    /// Damping along the spring, newton seconds per metre.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0e9))]
+    #[schemars(extend("x-unit" = "N s/m"))]
+    pub damping: f64,
+}
+
+/// The law that moves a live body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Law {
+    /// Whether the site's gravity pulls it (down, the instrument's `gravity`). On by default.
+    #[serde(default = "yes")]
+    pub gravity: bool,
+    /// Drag, or none (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<Drag>,
+    /// Springs, at most 64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub springs: Vec<Spring>,
+    /// Forces, N, the world's frame; at most 64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forces: Vec<Force>,
+    /// Torques, N m, the world's frame; at most 64. They need an `inertia`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub torques: Vec<Force>,
+    /// The principal moments of inertia about the body's own axes, kg m² (x, y, z of the body's
+    /// frame); none (the default) for a body that turns at a constant spin and takes no torque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "kg m²"))]
+    pub inertia: Option<[f64; 3]>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Law {
+    fn default() -> Self {
+        Self { gravity: true, drag: None, springs: Vec::new(), forces: Vec::new(), torques: Vec::new(), inertia: None }
+    }
+}
+
+/// The state of a live body when it is spawned.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LiveState {
+    /// Where its centre is, metres, the world's frame.
+    #[schemars(extend("x-unit" = "m"))]
+    pub position: [f64; 3],
+    /// How fast it moves, metres per second, the world's frame; at rest by default.
+    #[serde(default)]
+    #[schemars(extend("x-unit" = "m/s"))]
+    pub velocity: [f64; 3],
+    /// How it is turned, a quaternion `[w, x, y, z]` taking the body's frame to the world's; it
+    /// is normalised when used. No turn by default.
+    #[serde(default = "no_turn")]
+    pub orientation: [f64; 4],
+    /// How fast it turns, radians per second about the world's axes; not at all by default.
+    #[serde(default)]
+    #[schemars(extend("x-unit" = "rad/s"))]
+    pub spin: [f64; 3],
+}
+
+fn no_turn() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
+}
+
+impl LiveState {
+    /// A state at rest at `position`.
+    #[must_use]
+    pub const fn at_rest(position: [f64; 3]) -> Self {
+        Self { position, velocity: [0.0; 3], orientation: [1.0, 0.0, 0.0, 0.0], spin: [0.0; 3] }
+    }
+
+    /// The orientation as a unit quaternion.
+    #[must_use]
+    pub fn quat(&self) -> Quat {
+        let [w, x, y, z] = self.orientation;
+        Quat { w, x, y, z }.normalised()
+    }
+}
+
+/// A body that is thrown and then moves under its law: the primitive of
+/// [`Motion::Live`](crate::Motion::Live).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Live {
+    /// When it is spawned, seconds on the scene's clock. Before this it waits where it was thrown
+    /// from, and the quadrature is cut here.
+    #[serde(with = "crate::time_serde")]
+    #[schemars(with = "crate::time_serde::TimeRepr")]
+    pub at: Time,
+    /// Where it is then, and its velocity, orientation and spin.
+    pub state: LiveState,
+    /// What moves it afterwards.
+    #[serde(default)]
+    pub law: Law,
+    /// The fixed step the law is integrated at, seconds: a power of two from 2⁻¹⁶ to 2⁻² (2⁻⁸
+    /// by default), so that `at + n·step` is exact.
+    #[serde(default = "default_step")]
+    #[schemars(extend("x-unit" = "s"))]
+    pub step: f64,
+}
+
+fn default_step() -> f64 {
+    STEP_DEFAULT
+}
+
+/// What a body at an instant is, by what the law can say of it: the position, the velocity and
+/// the turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    /// Metres, the world's frame.
+    pub position: Vec3,
+    /// Metres per second.
+    pub velocity: Vec3,
+    /// Body frame to world frame.
+    pub rotation: Quat,
+}
+
+impl Live {
+    /// A body thrown at `at` with `state`, under gravity alone, at the default step.
+    #[must_use]
+    pub fn thrown(at: Time, state: LiveState) -> Self {
+        Self { at, state, law: Law::default(), step: STEP_DEFAULT }
+    }
+
+    /// Whether the translation is a closed-form flight: gravity alone.
+    #[must_use]
+    pub fn is_flight(&self) -> bool {
+        self.law.drag.is_none() && self.law.springs.is_empty() && self.law.forces.is_empty()
+    }
+
+    /// Whether the rotation is a constant spin in closed form: no inertia and no torque.
+    #[must_use]
+    pub fn is_constant_spin(&self) -> bool {
+        self.law.inertia.is_none() && self.law.torques.is_empty()
+    }
+
+    /// Whether the body's pose needs a recorded track at all (anything stepped).
+    #[must_use]
+    pub fn is_stepped(&self) -> bool {
+        !self.is_flight() || !self.is_constant_spin()
+    }
+
+    /// The times at which the motion is not smooth: the spawn.
+    #[must_use]
+    pub fn breaks(&self) -> Vec<Time> {
+        vec![self.at]
+    }
+
+    /// The pose of the body alone at `t` (`gravity`, m/s², the site's; `mass`, kg): its state at
+    /// the spawn before the spawn, the closed form or a track made here and dropped after.
+    ///
+    /// A spring to another body's centre is **left out**: one body does not know its partner (a
+    /// scene's bodies are given by [`Tracks`], through [`crate::Poses`]). A stepped law is
+    /// integrated from the spawn at every call, `O(steps)`: for the read, build [`Tracks`].
+    #[must_use]
+    pub fn solo(&self, t: Time, gravity: f64, mass: f64) -> Sample {
+        match Tracks::solo(self, gravity, mass) {
+            Some(tracks) => tracks.sample(0, t).unwrap_or_else(|| self.sample_closed(t, gravity)),
+            None => self.sample_closed(t, gravity),
+        }
+    }
+
+    /// The closed-form sample (a flight and a constant spin); a stepped part is its state at the
+    /// spawn.
+    pub(crate) fn sample_closed(&self, t: Time, gravity: f64) -> Sample {
+        let tau = t.since(self.at).max(0.0);
+        let (position, velocity) = flight(&self.state, gravity, tau);
+        Sample { position: Vec3::from_array(position), velocity: Vec3::from_array(velocity), rotation: closed_rotation(&self.state, tau) }
+    }
+
+    /// The pose of [`Self::solo`].
+    #[must_use]
+    pub fn pose(&self, t: Time, gravity: f64, mass: f64) -> Pose {
+        let s = self.solo(t, gravity, mass);
+        Pose { position: s.position, rotation: s.rotation }
+    }
+
+    /// Checks the numbers.
+    ///
+    /// # Errors
+    /// The first field that fails, by its path under `at` (such as `bodies[0].motion`).
+    pub fn validate(&self, at: &str) -> Result<(), String> {
+        use crate::spec::limits;
+        let here = |name: &str| format!("{at}.Live.{name}");
+        let point = |name: &str, p: [f64; 3], most: f64| {
+            p.iter()
+                .all(|c| c.is_finite() && c.abs() <= most)
+                .then_some(())
+                .ok_or_else(|| format!("{}: {p:?} must be within ±{most}", here(name)))
+        };
+        if !self.at.is_finite() || self.at.seconds().abs() > limits::DURATION {
+            return Err(format!("{}: must be within ±{} s", here("at"), limits::DURATION));
+        }
+        point("state.position", self.state.position, limits::POSITION)?;
+        point("state.velocity", self.state.velocity, limits::SPEED)?;
+        point("state.spin", self.state.spin, 1.0e4)?;
+        let q = self.state.orientation;
+        let length = q.iter().map(|c| c * c).sum::<f64>().sqrt();
+        if !q.iter().all(|c| c.is_finite()) || !(length > 1.0e-6) || length > 1.0e6 {
+            return Err(format!("{}: {q:?} must be a quaternion of some length, not zero", here("state.orientation")));
+        }
+        let power_of_two = self.step.is_finite() && self.step > 0.0 && self.step.to_bits() & ((1 << 52) - 1) == 0;
+        if !power_of_two || !(STEP_MIN..=STEP_MAX).contains(&self.step) {
+            return Err(format!(
+                "{}: {} must be a power of two from 2^-16 ({STEP_MIN}) to 2^-2 ({STEP_MAX}) seconds, so that \
+                 times at + n·step are exact",
+                here("step"),
+                self.step
+            ));
+        }
+        let law = &self.law;
+        if let Some(drag) = law.drag {
+            let (Drag::Linear { b: v } | Drag::Quadratic { c: v }) = drag;
+            if !(v.is_finite() && (0.0..=1.0e9).contains(&v)) {
+                return Err(format!("{}: {v} must be from 0 to 1e9", here("law.drag")));
+            }
+        }
+        for (name, count) in [("springs", law.springs.len()), ("forces", law.forces.len()), ("torques", law.torques.len())] {
+            if count > MAX_FORCES {
+                return Err(format!("{}: {count} listed; at most {MAX_FORCES}", here(&format!("law.{name}"))));
+            }
+        }
+        for (k, spring) in law.springs.iter().enumerate() {
+            let name = format!("law.springs[{k}]");
+            for (field, v) in [("stiffness", spring.stiffness), ("rest", spring.rest), ("damping", spring.damping)] {
+                if !(v.is_finite() && (0.0..=1.0e9).contains(&v)) {
+                    return Err(format!("{}: {v} must be from 0 to 1e9", here(&format!("{name}.{field}"))));
+                }
+            }
+            if let SpringEnd::Point { position } = spring.to {
+                point(&format!("{name}.to.Point.position"), position, limits::POSITION)?;
+            }
+        }
+        for (what, list) in [("forces", &law.forces), ("torques", &law.torques)] {
+            for (k, force) in list.iter().enumerate() {
+                let name = format!("law.{what}[{k}]");
+                point(&format!("{name}.vector"), force.vector, 1.0e12)?;
+                force.law.validate(&here(&format!("{name}.law")))?;
+            }
+        }
+        if let Some(inertia) = law.inertia {
+            if !inertia.iter().all(|i| i.is_finite() && *i > 0.0 && *i <= 1.0e15) {
+                return Err(format!("{}: {inertia:?} must be above 0 and at most 1e15", here("law.inertia")));
+            }
+            // A body can be no more spread on one axis than the other two together allow.
+            let [a, b, c] = inertia;
+            if a > b + c || b > a + c || c > a + b {
+                return Err(format!(
+                    "{}: {inertia:?} breaks the triangle inequality: no body has principal moments so",
+                    here("law.inertia")
+                ));
+            }
+        } else if !law.torques.is_empty() {
+            return Err(format!("{}: torques need the body's inertia", here("law.torques")));
+        }
+        Ok(())
+    }
+
+    /// The velocity of the body, m/s, at `t`: [`Self::solo`]'s.
+    #[must_use]
+    pub fn velocity(&self, t: Time, gravity: f64, mass: f64) -> Vec3 {
+        self.solo(t, gravity, mass).velocity
+    }
+}
+
+/// The scene-level checks of live bodies: how many, where a spring to another body goes, and
+/// whether a stepped body's track fits.
+///
+/// # Errors
+/// The first problem, in words naming the body.
+pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
+    let live: Vec<(usize, &Live)> =
+        spec.bodies.iter().enumerate().filter_map(|(n, b)| b.motion.as_live().map(|l| (n, l))).collect();
+    if live.len() > MAX_LIVE_BODIES {
+        return Err(format!("bodies: {} live bodies; at most {MAX_LIVE_BODIES}", live.len()));
+    }
+    for &(n, l) in &live {
+        let at = format!("bodies[{n}].motion.Live");
+        for (k, spring) in l.law.springs.iter().enumerate() {
+            let SpringEnd::Body { body } = spring.to else { continue };
+            let name = format!("{at}.law.springs[{k}].to.Body.body");
+            let Some(other) = spec.bodies.get(body).and_then(|b| b.motion.as_live()) else {
+                return Err(format!("{name}: body {body} is not a live body of the scene"));
+            };
+            if body == n {
+                return Err(format!("{name}: a spring cannot join a body to itself"));
+            }
+            if other.at != l.at || other.step != l.step {
+                return Err(format!(
+                    "{name}: bodies joined by a spring must spawn at the same instant and step alike; body \
+                     {n} spawns at {} s with step {} and body {body} at {} s with step {}",
+                    l.at.seconds(),
+                    l.step,
+                    other.at.seconds(),
+                    other.step
+                ));
+            }
+        }
+        if l.is_stepped() {
+            let body = &spec.bodies[n];
+            let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
+            let steps = (end - l.at.seconds()) / l.step;
+            if steps > MAX_TRACK_STEPS as f64 {
+                return Err(format!(
+                    "{at}.step: {steps:.0} steps from the spawn to {end} s; a stepped body holds at most \
+                     {MAX_TRACK_STEPS} (a coarser step, a `vanishes`, or gravity alone, which is a closed form \
+                     with no steps)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gravity alone, written out so that a test can write the same: with `τ` seconds after the
+/// spawn, `x = x₀ + v₀·τ + ½·g·τ·τ` (that order) and `v = v₀ + g·τ`, `g` pointing down. One
+/// rounding of the expression whatever the duration. Returns `(position, velocity)`.
+#[must_use]
+pub fn flight(state: &LiveState, gravity: f64, tau: f64) -> ([f64; 3], [f64; 3]) {
+    let [x, y, z] = state.position;
+    let [vx, vy, vz] = state.velocity;
+    let position = [x + vx * tau, y + vy * tau, z + vz * tau + 0.5 * -gravity * tau * tau];
+    let velocity = [vx, vy, vz + -gravity * tau];
+    (position, velocity)
+}
+
+/// The turn of a body at a constant spin: `exp(½ω·τ)` applied to the orientation at the spawn,
+/// the angle reduced exactly (in turns, [`cav_core::time::turns`]) and the sine and cosine
+/// portable ([`cav_core::trig`]).
+#[must_use]
+pub fn closed_rotation(state: &LiveState, tau: f64) -> Quat {
+    let q0 = state.quat();
+    let w = state.spin;
+    let rate = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+    if rate == 0.0 || tau == 0.0 {
+        return q0;
+    }
+    // Half the angle |ω|·τ, in turns: frequency |ω|/4π hertz for τ seconds.
+    let half = turns(rate / (2.0 * std::f64::consts::TAU), Time::from_seconds(tau));
+    let (s, c) = sin_cos_turns(half);
+    let r = Quat { w: c, x: s * w[0] / rate, y: s * w[1] / rate, z: s * w[2] / rate };
+    r.mul(q0).normalised()
+}
+
+/// The bound on what a live body's stepped track leaves wrong in the read, as a source: read
+/// through the flight (the quadrature's weights are positive), it gives radians (the module's
+/// point-mass bound).
+pub struct LiveBound<'a, P: Fn(Time) -> Vec3 + Sync, E: Fn(Time) -> f64 + Sync> {
+    /// Kilograms.
+    pub mass: f64,
+    /// The bounding sphere's radius of the body, metres.
+    pub reach: f64,
+    /// Where its centre is, as the read has it.
+    pub position: &'a P,
+    /// The error of the pose at a time, metres: the position's plus `reach` times the rotation's.
+    pub error: &'a E,
+    /// When the body exists, as [`cav_core::forward::Mass`]'s field.
+    pub exists: (Time, Time),
+    /// Times at which the body's motion is not smooth.
+    pub breaks: Vec<Time>,
+}
+
+impl<P: Fn(Time) -> Vec3 + Sync, E: Fn(Time) -> f64 + Sync> Source for LiveBound<'_, P, E> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
+        if !(time >= self.exists.0 && time < self.exists.1) {
+            return [0.0; 2];
+        }
+        let delta = (self.error)(time);
+        if delta == 0.0 {
+            return [0.0; 2];
+        }
+        let offset = (self.position)(time) - tower;
+        let across = offset.x * offset.x + offset.y * offset.y;
+        heights.map(|height| {
+            let r = |arm: f64| {
+                let above = height + arm - offset.z;
+                // The distance to the bounding sphere, never less than a millimetre.
+                ((across + above * above).sqrt() - self.reach).max(1.0e-3)
+            };
+            let (rl, ru) = (r(lower), r(upper));
+            self.mass * delta * (1.0 / (rl * rl) + 1.0 / (ru * ru))
+        })
+    }
+
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
+        out.extend(self.breaks.iter().copied().filter(|b| *b > from && *b < to));
+    }
+}

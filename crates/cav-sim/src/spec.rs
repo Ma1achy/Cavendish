@@ -783,6 +783,11 @@ impl BodySpec {
     #[must_use]
     pub fn pose(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> cav_core::Pose {
         let t = t.into();
+        // A live body takes its whole pose from its law (alone: a scene's `Poses` solves the
+        // springs between live bodies).
+        if let Some(live) = self.motion.as_live() {
+            return live.pose(t, gravity, self.mass);
+        }
         let anchor = cav_core::Vec3::from_array(self.motion.position(t, gravity));
         match &self.orientation {
             None => cav_core::Pose::at(anchor),
@@ -1105,6 +1110,12 @@ impl SceneSpec {
                 shape.materials(&self.materials, &format!("{at}.shape.material")).map_err(SpecError)?;
             }
             body.motion.validate(&format!("{at}.motion")).map_err(SpecError)?;
+            if body.motion.as_live().is_some() && body.orientation.is_some() {
+                return fail(format!(
+                    "{at}.orientation: a live body takes its whole pose from its law; set its turn in \
+                     `motion.Live.state.orientation` and `spin`, and leave `orientation` out"
+                ));
+            }
             if let Some(orientation) = &body.orientation {
                 orientation.validate(&format!("{at}.orientation")).map_err(SpecError)?;
             }
@@ -1119,6 +1130,7 @@ impl SceneSpec {
                 return fail(format!("{at}.vanishes: {vanishes} s is not later than `appears`, {appears} s"));
             }
         }
+        crate::live::validate_scene(self).map_err(SpecError)?;
         crate::folders::validate(self)
     }
 
