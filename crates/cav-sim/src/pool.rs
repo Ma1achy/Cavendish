@@ -19,40 +19,93 @@
 //! [`crate::read::threads`]) and runs at most that many loops. In a page, where no thread can be
 //! made, every step runs on its caller.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The lanes a step and every step nested in it may still take: made by a step started on a
+/// thread that is in no step (a *top* step) with its `threads` less the caller's own lane, and
+/// handed to every lane it runs, so that a step inside a step takes only lanes that are free.
+/// Without it a nested step took lanes of its own, and two threads asked for ran four
+/// (S25's second interim review, I2: `nested_steps_run_on_at_most_the_asked_threads`).
+#[derive(Debug)]
+struct Budget {
+    free: AtomicUsize,
+}
+
+impl Budget {
+    /// Takes up to `wanted` lanes; how many were taken.
+    fn take(&self, wanted: usize) -> usize {
+        let mut free = self.free.load(Ordering::Acquire);
+        loop {
+            let taken = wanted.min(free);
+            if taken == 0 {
+                return 0;
+            }
+            match self.free.compare_exchange_weak(free, free - taken, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return taken,
+                Err(now) => free = now,
+            }
+        }
+    }
+
+    fn give(&self, lanes: usize) {
+        self.free.fetch_add(lanes, Ordering::AcqRel);
+    }
+}
+
+/// What a thread carries into the steps it starts.
+#[derive(Clone, Debug, Default)]
+struct Context {
+    /// The thread count asked for ([`on_threads`]), or on a worker helping a step, its caller's.
+    asked: Option<usize>,
+    /// The budget of the step this thread is a lane of, if it is one.
+    budget: Option<Arc<Budget>>,
+}
 
 thread_local! {
-    /// The thread count asked for on this thread ([`on_threads`]), and on a worker while it helps
-    /// a step, the count its caller had: so a step nested in another asks for what the outer
-    /// one was asked for.
-    static ASKED: Cell<Option<usize>> = const { Cell::new(None) };
+    static CONTEXT: RefCell<Context> = RefCell::new(Context::default());
+}
+
+/// Puts the thread's context back when dropped, a panic included.
+struct Restore(Option<Context>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            CONTEXT.with(|c| *c.borrow_mut() = before);
+        }
+    }
+}
+
+/// Runs `f` with this thread's context `context`, the old one put back after (a panic included).
+fn within<T>(context: Context, f: impl FnOnce() -> T) -> T {
+    let _restore = Restore(Some(CONTEXT.with(|c| std::mem::replace(&mut *c.borrow_mut(), context))));
+    f()
+}
+
+/// Gives a lane back to its budget when dropped, a panic included.
+struct Lane<'a>(&'a Budget);
+
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        self.0.give(1);
+    }
 }
 
 /// The thread count asked for on this thread by [`on_threads`] (or, on a worker helping a step,
 /// by its caller), if any: what [`crate::read::threads`] answers before `CAV_THREADS`.
 #[must_use]
 pub fn asked() -> Option<usize> {
-    ASKED.with(Cell::get)
+    CONTEXT.with(|c| c.borrow().asked)
 }
 
 /// Runs `f` with [`crate::read::threads`] answering `threads` (at least 1, at most 64) on this
 /// thread and on every worker that helps a step it starts: how a test reads the same world on 1,
 /// 2 and 8 threads in one process (`the_read_is_the_same_on_any_thread_count`).
 pub fn on_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
-    let before = ASKED.with(|a| a.replace(Some(threads.clamp(1, 64))));
-    let out = f();
-    ASKED.with(|a| a.set(before));
-    out
-}
-
-/// Runs `f` with [`asked`] answering `value` on this thread.
-fn with_asked<T>(value: Option<usize>, f: impl FnOnce() -> T) -> T {
-    let before = ASKED.with(|a| a.replace(value));
-    let out = f();
-    ASKED.with(|a| a.set(before));
-    out
+    let budget = CONTEXT.with(|c| c.borrow().budget.clone());
+    within(Context { asked: Some(threads.clamp(1, 64)), budget }, f)
 }
 
 /// The most worker threads the pool makes.
@@ -66,18 +119,73 @@ mod workers;
 #[path = "pool/workers_web.rs"]
 mod workers;
 
+/// Set once a window draws in this process ([`share_with_window`]).
+static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that a window draws in this process (§3.1 X3 of `docs/slices/S25.md`): from now on
+/// [`crate::read::threads`] answers at most the machine's cores less two (one for the window's
+/// frame, one for the rest of the desktop), and the workers, when they are made, are that many.
+/// The application calls it before its window opens and before any read. `false` when the
+/// workers were already made, whose number then stays as it was.
+pub fn share_with_window() -> bool {
+    WINDOW.store(true, Ordering::Relaxed);
+    !workers::made()
+}
+
+/// Whether a window draws in this process ([`share_with_window`]).
+#[must_use]
+pub fn window_draws() -> bool {
+    WINDOW.load(Ordering::Relaxed)
+}
+
+/// How many workers the pool has, once made (`None` before, and in a page).
+#[must_use]
+pub fn worker_threads() -> Option<usize> {
+    workers::count()
+}
+
+/// How many workers to make on a machine of `cores` cores: while a window draws, the cores less
+/// two (at least one: X3, a read never takes the window's core); otherwise `threads` and at
+/// least 8, so that a test asking for 8 has them; at most [`MAX_WORKERS`].
+#[must_use]
+pub fn worker_count(cores: usize, window: bool, threads: usize) -> usize {
+    if window { cores.saturating_sub(2).clamp(1, MAX_WORKERS) } else { threads.clamp(8, MAX_WORKERS) }
+}
+
+#[cfg(test)]
+static UNBUDGETED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test's fault, for this process: every step takes lanes of its own, as before the budget
+/// (the control of `nested_steps_run_on_at_most_the_asked_threads`).
+#[cfg(test)]
+fn unbudgeted() -> bool {
+    UNBUDGETED.load(Ordering::Relaxed)
+}
+
 /// Runs `work(0)`, …, `work(blocks − 1)`, each once, on at most `threads` threads, and returns
 /// when all are done. The order and the threads are not fixed: a caller combining the blocks'
 /// results keeps them apart and combines them in block order ([`map`]).
+///
+/// **Nested steps share the outer step's threads.** A step started inside another takes only
+/// lanes its outermost step has left free (the [`Budget`]), and a lane gives its place back as
+/// soon as it runs out of blocks: however steps nest, at most the outermost step's `threads`
+/// lanes run blocks at once.
 ///
 /// # Panics
 /// When `work` panics: the panic, on the caller's thread, once every block taken has finished.
 pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
     let lanes = threads.min(blocks).min(MAX_WORKERS);
     let next = AtomicUsize::new(0);
-    let asked = asked();
+    let here = CONTEXT.with(|c| c.borrow().clone());
+    #[cfg(test)]
+    let here = if unbudgeted() { Context { budget: None, ..here } } else { here };
+    // A top step's budget is its own threads less the caller's lane; a nested step's, its top's.
+    let budget = here.budget.clone().unwrap_or_else(|| {
+        Arc::new(Budget { free: AtomicUsize::new(threads.min(MAX_WORKERS).saturating_sub(1)) })
+    });
+    let context = Context { asked: here.asked, budget: Some(budget.clone()) };
     let lane = || {
-        with_asked(asked, || {
+        within(context.clone(), || {
             loop {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 if at >= blocks {
@@ -87,8 +195,15 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
             }
         });
     };
-    // `lanes` loops over one counter: a loop that starts late finds the blocks taken and ends.
-    if lanes < 2 || !workers::lanes(lanes, &lane) {
+    // A lane taken from the budget gives its place back as soon as it has run out of blocks.
+    let helper = || {
+        let _lane = Lane(&budget);
+        lane();
+    };
+    // The lanes loop over one counter: a loop that starts late finds the blocks taken and ends.
+    let taken = budget.take(lanes.saturating_sub(1));
+    if taken == 0 || !workers::lanes(taken, &helper, &lane) {
+        budget.give(taken);
         lane();
     }
 }
@@ -137,6 +252,60 @@ mod tests {
         // work their own blocks, so nothing waits on a worker that never comes.
         let sums = map(8, 16, &|i| map(8, 16, &|j| (i * 16 + j) as u64).iter().sum::<u64>());
         assert_eq!(sums.iter().sum::<u64>(), (0..256).sum::<u64>());
+    }
+
+    /// The most blocks running at once in an outer step of 8 blocks on `n` threads whose blocks
+    /// each run an inner step of 8 sleeps of 20 ms (the second interim review's probe, I2).
+    fn most_at_once_nested(n: usize) -> usize {
+        let now = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        on_threads(n, || {
+            map(crate::read::threads(), 8, &|_| {
+                map(crate::read::threads(), 8, &|_| {
+                    let at = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(at, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+        });
+        most.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn nested_steps_run_on_at_most_the_asked_threads() {
+        // Criterion: never more blocks at once than threads asked for, and (that the threads are
+        // used) exactly that many at some time. Before the budget: 4 on 2, 8 on 3 (measured).
+        for n in [2, 3, 5] {
+            assert_eq!(most_at_once_nested(n), n, "on {n} threads");
+        }
+        // Control: nested steps taking lanes of their own, as before, run more than asked.
+        UNBUDGETED.store(true, Ordering::Relaxed);
+        let unbounded = most_at_once_nested(2);
+        UNBUDGETED.store(false, Ordering::Relaxed);
+        assert!(unbounded > 2, "the control ran {unbounded} at once on 2 threads");
+    }
+
+    #[test]
+    fn a_window_keeps_two_cores() {
+        // X3: while a window draws, the workers are the cores less two, whatever is asked.
+        for (cores, wanted) in [(12, 10), (8, 6), (4, 2), (3, 1), (2, 1), (1, 1)] {
+            assert_eq!(worker_count(cores, true, 64), wanted, "{cores} cores");
+            assert_eq!(worker_count(cores, true, 1), wanted, "{cores} cores");
+        }
+        // Control: without a window the pool is made for the read's count, 8 at least, which on
+        // twelve cores takes all but one of them.
+        assert_eq!(worker_count(12, false, 11), 11);
+        assert!(worker_count(12, false, 11) > 12 - 2);
+        // The read's own count the same: the window's cores kept, `CAV_THREADS` included.
+        use crate::read::threads_for;
+        assert_eq!(threads_for(12, true, None), 8);
+        assert_eq!(threads_for(4, true, None), 2);
+        assert_eq!(threads_for(12, true, Some(12)), 10);
+        assert_eq!(threads_for(2, true, Some(4)), 1);
+        // Control: without a window, the cores less one, and `CAV_THREADS` as asked.
+        assert_eq!(threads_for(4, false, None), 3);
+        assert_eq!(threads_for(12, false, Some(12)), 12);
     }
 
     #[test]
