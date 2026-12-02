@@ -125,3 +125,57 @@ fn a_spawn_that_cannot_be_is_refused_in_words() {
     // Control: a step that is a power of two is accepted.
     engine.run_line(&format!("set bodies[{n}].motion.Live.step 0.0625")).unwrap();
 }
+
+/// **L5, replay from the log.** Criterion (written before it was measured): two live bodies thrown
+/// from the console (one a closed-form flight, one on a spring with drag and a periodic force),
+/// the playhead moved, an edit made and undone: the journal replayed in a fresh engine gives the
+/// same digest, writes the same journal bytes, and the scene's signal (every channel and
+/// estimate) is the same bits. Control: replaying the journal with one velocity changed by one
+/// unit in the last place gives other bits.
+#[test]
+fn a_live_scene_replays_bit_for_bit() {
+    let mut engine = Engine::new();
+    engine.run_line("load void").unwrap();
+    engine.apply(Edit::Seek(Time::from_seconds(1.0))).unwrap();
+    engine.run_line("spawn sphere at 2 0 3 v 0.3 0 4").unwrap();
+    engine.apply(Edit::Seek(Time::from_seconds(2.0))).unwrap();
+    engine.run_line("spawn sphere at 2.5 0 2 v 0 0.2 0").unwrap();
+    let n = engine.spec().bodies.len() - 1;
+    engine
+        .run_line(&format!(
+            "set bodies[{n}].motion.Live.law {{\"drag\": {{\"Linear\": {{\"b\": 0.05}}}}, \"springs\": [{{\"to\": {{\"Point\": {{\"position\": [2.0, 0.0, 4.0]}}}}, \"stiffness\": 12.0, \"rest\": 1.0, \"damping\": 0.1}}], \"forces\": [{{\"vector\": [0.0, 0.0, 0.5], \"law\": {{\"Periodic\": {{\"frequency\": 0.4, \"phase\": 10.0}}}}}}]}}"
+        ))
+        .unwrap();
+    engine.run_line("set duration 30").unwrap();
+    engine.run_line("set duration 40").unwrap();
+    engine.run_line("undo").unwrap();
+    let signal_of = |engine: &Engine| {
+        let signal = cav_sim::read::signal(engine.spec()).unwrap();
+        let mut bits: Vec<u64> = Vec::new();
+        for channel in [&signal.lower, &signal.upper, &signal.gradiometer] {
+            bits.extend(channel.iter().map(|x| x.to_bits()));
+        }
+        bits.push(signal.estimate.to_bits());
+        bits
+    };
+    let (digest, bits) = (engine.digest(), signal_of(&engine));
+    assert!(bits.len() > 30 && signal_has_a_live_line(&engine), "a signal with a live body in it");
+    let replayed = Engine::replay(engine.journal()).unwrap();
+    assert_eq!(replayed.digest(), digest);
+    assert_eq!(cav_engine::journal::write(replayed.journal()), cav_engine::journal::write(engine.journal()));
+    assert_eq!(signal_of(&replayed), bits, "the signal, bit for bit");
+    // Control: one bit of one velocity.
+    let mut other = engine.journal().to_vec();
+    let nudged = other.iter_mut().find_map(|c| match c {
+        Edit::Insert { value, .. } if value["motion"]["Live"]["state"]["velocity"][2] == 4.0 => Some(value),
+        _ => None,
+    });
+    let value = nudged.expect("the first spawn is in the journal");
+    value["motion"]["Live"]["state"]["velocity"][2] = serde_json::json!(f64::from_bits(4.0_f64.to_bits() + 1));
+    let changed = Engine::replay(&other).unwrap();
+    assert_ne!(signal_of(&changed), bits, "a one-bit change of a throw shows in the signal");
+}
+
+fn signal_has_a_live_line(engine: &Engine) -> bool {
+    engine.spec().bodies.iter().filter(|b| b.motion.as_live().is_some()).count() == 2
+}

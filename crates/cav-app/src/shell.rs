@@ -825,6 +825,27 @@ impl Shell {
         Ok(outcome)
     }
 
+    /// The Place tool's throw (TASK-S6-13): the starter in hand put at `ground` (as
+    /// [`Self::place_at`]) and thrown from the playhead with `velocity` (metres per second, the
+    /// world's frame) under the site's gravity: the console's `spawn`, so one edit and one undo,
+    /// the same body as `spawn` from the console, `cav spawn` and MCP. A tower is not thrown.
+    ///
+    /// # Errors
+    /// Why it was refused.
+    pub fn throw_at(&mut self, ground: [f64; 3], velocity: [f64; 3]) -> Result<String, String> {
+        let name = self.place_starter.clone();
+        let lift = match cav_sim::starters::find(&name).and_then(|s| s.body.as_ref()) {
+            Some(body) if body.shape.is_none() && body.radius == 0.0 => 1.0,
+            Some(body) => cav_sim::starters::lift(body),
+            None => 0.0,
+        };
+        let [x, y, z] = ground;
+        let [vx, vy, vz] = velocity;
+        let outcome = self.run(&format!("spawn {name} at {x} {y} {} v {vx} {vy} {vz}", z + lift))?;
+        let _ = self.run(&format!("select body {}", self.engine.spec().bodies.len()));
+        Ok(outcome)
+    }
+
     /// A key for the transform session (`docs/slices/S18.md` K10): starts it on the selected
     /// body, moves it by the snap step (or 0.25 m) along an axis, types a distance, locks an axis,
     /// keeps it (Enter) or cancels it (Esc: the move is undone, as if it had not been made).
