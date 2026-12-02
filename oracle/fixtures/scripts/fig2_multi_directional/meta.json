@@ -1,0 +1,158 @@
+{
+  "script": "fig2_multi_directional.py",
+  "upstream": "https://github.com/Thranduil02/atom-interferometry",
+  "commit": "d7d360ad92837bec929b85091b2bdd9af81d285c",
+  "overrides": {
+    "T_total": "1e4"
+  },
+  "seed": 0,
+  "numpy": "2.5.5",
+  "matplotlib": "3.11.2",
+  "python": "3.14.3",
+  "instrument": {
+    "m_atom": 1.46e-25,
+    "hbar": 1.055e-34,
+    "G": 6.67e-11,
+    "g": 9.81,
+    "n": 1000.0,
+    "T": 2.5,
+    "dt": 0.01,
+    "u0": 21.27267412809865,
+    "v_kick": 6.504651743802706,
+    "T_cyc": 5.0,
+    "delta_r": 70.0,
+    "f_N": 0.1,
+    "ifo_heights": [
+      0.0,
+      70.0
+    ]
+  },
+  "panels": {
+    "b": {
+      "name": "b",
+      "f": 0.02,
+      "amp": 0.5,
+      "M": 1.0,
+      "D": 3.0,
+      "h0": 1.0,
+      "traj": "traj_linear",
+      "bins_hz": [
+        0.02,
+        0.04,
+        0.060000000000000005,
+        0.08,
+        0.1
+      ]
+    },
+    "c": {
+      "name": "c",
+      "f": 0.131,
+      "amp": 0.5,
+      "M": 1.0,
+      "D": 3.0,
+      "h0": 1.0,
+      "traj": "traj_horizontal_circle",
+      "bins_hz": [
+        0.069,
+        0.062,
+        0.007,
+        0.076,
+        0.055
+      ]
+    },
+    "d": {
+      "name": "d",
+      "f": 0.131,
+      "amp": 0.5,
+      "M": 1.0,
+      "D": 3.0,
+      "h0": 1.0,
+      "traj": "traj_vertical_circle",
+      "bins_hz": [
+        0.069,
+        0.062,
+        0.007,
+        0.076,
+        0.055
+      ]
+    },
+    "e": {
+      "name": "e",
+      "f": 0.131,
+      "incline_deg": 45.0,
+      "amp": 0.5,
+      "M": 1.0,
+      "D": 3.0,
+      "h0": 1.0,
+      "traj": "traj_inclined_circle",
+      "bins_hz": [
+        0.069,
+        0.062,
+        0.007,
+        0.076,
+        0.055
+      ]
+    },
+    "f": {
+      "name": "f",
+      "f": 0.13090934027497766,
+      "L": 14.5,
+      "A": 0.5,
+      "B": 0.25,
+      "amp": 0.5,
+      "M": 1.0,
+      "D": 3.0,
+      "h0": 1.0,
+      "traj": "traj_pendulum",
+      "bins_hz": [
+        0.06910000000000001,
+        0.061900000000000004,
+        0.007200000000000001,
+        0.0761,
+        0.0546
+      ]
+    }
+  },
+  "pendulum": {
+    "L": 14.5,
+    "A": 0.5,
+    "B": 0.25,
+    "precession_hz": 2.9186089538119277e-05
+  },
+  "peaks": "peaks_<p>_urad[k-1]: as the script's harmonic_table reads it (peak_near, \u00b13\u00b7k\u00b7precession for the pendulum), clean",
+  "arrays": {
+    "t": [
+      2000
+    ],
+    "phase_b_published": [
+      2000
+    ],
+    "peaks_b_urad": [
+      5
+    ],
+    "phase_c_published": [
+      2000
+    ],
+    "peaks_c_urad": [
+      5
+    ],
+    "phase_d_published": [
+      2000
+    ],
+    "peaks_d_urad": [
+      5
+    ],
+    "phase_e_published": [
+      2000
+    ],
+    "peaks_e_urad": [
+      5
+    ],
+    "phase_f_published": [
+      2000
+    ],
+    "peaks_f_urad": [
+      5
+    ]
+  }
+}

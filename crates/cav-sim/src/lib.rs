@@ -21,8 +21,9 @@
 //! Of the workspace, `cav-core` only (`cav-validate` in its tests). Outside it, `rayon` for the
 //! read's one pool of threads ([`pool`], the only place it is used).
 //! It must not hold commands, queries, history or caching (those are the engine's), nor anything
-//! that draws or touches a GPU. Its one piece of state is [`assets`]: the large mesh files this
-//! session was given, by the hash of their bytes (input, not a cache of anything computed).
+//! that draws or touches a GPU. Its state is two things: [`assets`], the large mesh files this
+//! session was given, by the hash of their bytes (input, not a cache of anything computed); and
+//! [`pool`]'s workers, made once and kept for the process, which hold nothing between steps.
 
 #![warn(missing_docs)]
 

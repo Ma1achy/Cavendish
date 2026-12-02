@@ -67,8 +67,14 @@ Most code needs nothing for the web. A change needs care when it does something 
 
 ## What then holds it
 
+- WGSL: the page's shaders are compiled by the browser (Tint in Chrome and Edge), which holds
+  them to the WGSL specification where naga, natively, does not (`a ^ b * c` passes naga and is
+  refused by Tint: S25's second interim review, I1). `cargo xtask quick` holds every
+  `crates/*/src/*.wgsl` to the spec's operator grammar (`cav-render/tests/wgsl_grammar.rs`), and
+  `cargo xtask web` compiles every module in headless Chrome (`scripts/wgsl_tint.mjs`, the
+  modules listed in `xtask/src/web.rs`'s `WGSL_MODULES`; a new `.wgsl` file must be added there).
 - `cargo xtask web`: clippy for wasm32 (every target of `cav-app`, and the equivalence test;
-  native clippy never compiles the web modules), the build, and the engine's numbers in wasm in
+  native clippy never compiles the web modules), the WGSL compiled by Chrome, the build, and the engine's numbers in wasm in
   the shipped `web` profile held to native (`wasm_equals_native`: every number the same bits but
   the listed `THROUGH_LIBM` labels, with its control `the_comparison_finds_a_changed_bit`). Run
   it before merging any change to the engine, the read, the seams or the app's entry.
