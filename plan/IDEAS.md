@@ -563,3 +563,11 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A portable `exp`** for the ground's amplitudes, if the page's `THROUGH_LIBM` check names it (S12 §6).
 - **The ground by an FIR filter on keyed white noise** (a cheaper single-site series, no plane-wave structure across a baseline). If a long single-tower series is ever the bottleneck.
 - **Wind-advected temperature and rain on the roof** as noise channels (`docs/research/gradiometer-environment.md` §5): S11-08's noise as data, and S10.
+
+## From TASK-S6-10 (motion trees, 2 Dec 2026)
+- **A compiled `Poses` held by the engine**, not rebuilt at each ask. `SceneSpec::poses()` compiles every body's tree (cheap for closed forms, a few tables for paths), and `read::mass` and `voxel_body` build one per body source: O(bodies²) clones in a scene of a thousand bodies (milliseconds, not measured against a read). A `Poses` for one body and its frames only, or one held in the forward store beside the world's keys, removes it.
+- **Slerp-style rotation through `Sequence`.** A sequence joins positions (checked to 1 nm); the turn of a frame (`In` at a sequence's root) is not checked or blended at a joint. Worth a `Quat` continuity check once a rotating frame is common (S6-02's walkers turn their bones, not their frames).
+- **A speed profile per leg of a walk**, not one ramp for a `Path` and constant speed with instant stops for `Waypoints`: a person accelerates out of a dwell. A per-stop `ramp` would do it; the closed form is the `Timing::Profile` formula applied per leg.
+- **Arc-length tables from the Chebyshev series of the speed**, instead of 32 steps of 8-point Gauss–Legendre per cubic: the same bound with a sixth of the table, if a path of 4096 points is ever the cost of compiling.
+- **Drag a point of a path in the viewport**: `anchor` moves the first point (and with it a whole `Path`, `Waypoints` or `Keys`); the other points are edited by number. Handles on each point of the drawn path, as the tower gizmo has, would make a route something one draws.
+- **`In` under a `Sum`, `Mirror` or `Scale`** is refused in words (the combinator would act on the frame's position too). A frame-aware `Sum` (add local motions in one frame) is `In { Sum }`; if a person wants a mirrored person on a train, `In { Mirror }` is it.

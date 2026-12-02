@@ -304,6 +304,19 @@ fn scaled(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
+/// A `Sum`, `Mirror` or `Scale` acts on positions in the world's frame: a part that is in another
+/// body's frame would be added, reflected or scaled with the frame's position in it, and its turn
+/// would not follow. Refused in words, with what to write instead (the combinator inside the `In`).
+fn refuse_frames_below(at: &str, combinator: &str, field: &str, below: &Motion) -> Result<(), String> {
+    match below.frame_labels().first() {
+        None => Ok(()),
+        Some(frame) => Err(format!(
+            "{at}.{field}: a motion in the frame of `{frame}` cannot be inside a `{combinator}`, which would act on the \
+             frame's position too; put the `{combinator}` inside the `In` instead"
+        )),
+    }
+}
+
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -977,6 +990,7 @@ impl Motion {
             Self::Sum(ref parts) => {
                 count("parts", parts.len(), 1).map_err(|e| e.replace(".Sum.parts", ".Sum"))?;
                 for (k, part) in parts.iter().enumerate() {
+                    refuse_frames_below(at, "Sum", &format!("Sum[{k}]"), part)?;
                     part.validate(&format!("{at}.Sum[{k}]"))?;
                 }
                 self.check_joints(at)
@@ -1033,6 +1047,7 @@ impl Motion {
                         "{at}.Mirror.normal: {normal:?} has no direction; the plane needs a normal"
                     ));
                 }
+                refuse_frames_below(at, "Mirror", "Mirror.motion", motion)?;
                 motion.validate(&format!("{at}.Mirror.motion"))
             }
             Self::Scale { about, factor, ref motion } => {
@@ -1041,6 +1056,7 @@ impl Motion {
                 if factor == 0.0 {
                     return Err(format!("{at}.Scale.factor: 0 would put the whole motion at one point"));
                 }
+                refuse_frames_below(at, "Scale", "Scale.motion", motion)?;
                 motion.validate(&format!("{at}.Scale.motion"))
             }
             Self::In { ref frame, ref motion } => {

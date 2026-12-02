@@ -474,6 +474,10 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
             && (derived[1] - by_hand[1]).abs() <= PHASE_TOLERANCE,
         "derived {derived:?} against by hand {by_hand:?}"
     );
+    println!(
+        "M2 warp: derived against by hand {:e} rad",
+        (derived[0] - by_hand[0]).abs().max((derived[1] - by_hand[1]).abs())
+    );
     // Control: the warp that does not map its child's breaks lists nothing (the child's own are at 18.6).
     let dropped = read_with(
         &scene,
@@ -481,6 +485,7 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
         readout,
         scene.bodies[0].motion.breaks_within(-2000.0, 2000.0).into_iter().filter(|t| *t > 18.0).collect(),
     );
+    println!("M2 warp control: dropped breaks miss by {:e} rad", (dropped[0] - by_hand[0]).abs());
     assert!(
         (dropped[0] - by_hand[0]).abs() > PHASE_TOLERANCE,
         "the control misses by {:e}",
@@ -497,7 +502,15 @@ fn the_read_of_a_shot_spanning_a_kink_is_cut_at_it() {
             && (derived[1] - by_hand[1]).abs() <= PHASE_TOLERANCE,
         "derived {derived:?} against by hand {by_hand:?}"
     );
+    println!(
+        "M2 sum: derived against by hand {:e} rad",
+        (derived[0] - by_hand[0]).abs().max((derived[1] - by_hand[1]).abs())
+    );
     let first_only = read_with(&scene, 0, readout, vec![9.3, 9.3 + 8.0 / 3.0]);
+    println!(
+        "M2 sum control: the first part's breaks alone miss by {:e} rad",
+        (first_only[0] - by_hand[0]).abs()
+    );
     assert!(
         (first_only[0] - by_hand[0]).abs() > PHASE_TOLERANCE,
         "the control misses by {:e}",
@@ -570,6 +583,22 @@ fn a_discontinuous_motion_is_refused_in_words() {
     assert!(why.contains("`a`") && why.contains("`b`") && why.contains("circle"), "{why}");
     let why = scene_of(vec![body("self", inside("self"))]).validate().unwrap_err().to_string();
     assert!(why.contains("`self`") && why.contains("circle"), "{why}");
+    // A frame inside a sum, a mirror or a scale is refused, saying what to write instead.
+    for outer in ["Sum", "Mirror", "Scale"] {
+        let inner = inside("ship");
+        let wrapped = match outer {
+            "Sum" => Motion::Sum(vec![Motion::Static { position: [0.0; 3] }, inner]),
+            "Mirror" => Motion::Mirror { point: [0.0; 3], normal: [1.0, 0.0, 0.0], motion: Box::new(inner) },
+            _ => Motion::Scale { about: [0.0; 3], factor: 2.0, motion: Box::new(inner) },
+        };
+        let scene =
+            scene_of(vec![body("ship", Motion::Static { position: [0.0; 3] }), body("rider", wrapped)]);
+        let why = scene.validate().unwrap_err().to_string();
+        assert!(
+            why.contains("`ship`") && why.contains(outer) && why.contains("inside the `In` instead"),
+            "{outer}: {why}"
+        );
+    }
     // Control: frames that do not go round are fine, however long the chain.
     let chain = scene_of(vec![
         body("ship", Motion::Static { position: [0.0; 3] }),
@@ -810,6 +839,7 @@ fn paths_go_at_their_speed() {
             .iter()
             .map(|&t| (gap(naive(t + h), naive(t)) / h - 1.0).abs())
             .fold(0.0, f64::max);
+        println!("M4 {name}: control, the parameter's speed is off by {worst:e}");
         assert!(worst >= 1e-3, "{name}: control: the parameter's speed is off by only {worst:e}");
     }
     // A path with a ramp: it covers the distance the profile says. 10 m at 2 m/s with a 1 s ramp: 6 s.
