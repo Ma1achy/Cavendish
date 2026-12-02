@@ -1,7 +1,7 @@
 # S7 brief: report (2 Dec 2026, cloud planning session, no GPU)
 
 **What was written.** `docs/slices/S7.md`, in the shape of S6.md: what the owner can newly do, design
-on a page, 56 requirement rows each with a named test, tier, criterion and control arm (§3), the
+on a page, 52 requirement rows each with a named test, tier, criterion and control arm (§3), the
 bounds table (§3.1), six open points with their decision rules fixed first (§3.2), demo, budget, what
 moves out (§6), task order (§8), calls worth a second look (§9).
 
