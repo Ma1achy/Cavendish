@@ -13,6 +13,7 @@ use cav_core::voxel::world::{
 };
 use cav_engine::sealed;
 use cav_memtest::{Counting, peak_during};
+use miniz_oxide as _;
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -20,10 +21,11 @@ static ALLOCATOR: Counting = Counting;
 /// The counters of the allocator are the process's: one measuring test at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Bytes a decode of a hostile record may hold at once: the leaves (8 bytes each), the columns
-/// (4 bytes a value, five of them) of a whole chunk of one-cell leaves, a little over 800 KB at
-/// the very most, and room for the allocator's rounding and the record's own copy.
-const BOUND: usize = 1 << 20;
+/// Bytes a decode of a fuzzed record may hold at once: measured at 275 KB at the worst over the
+/// 200,000 records, and bounded here at 512 KiB. (A record that claims a whole chunk of one-cell
+/// leaves may legitimately hold up to 28 bytes a leaf, 917 KB: `a_decode_reserves_in_proportion_to_its_claim`
+/// holds that, claim by claim; the fuzz holds that nothing it makes comes near it.)
+const BOUND: usize = 512 << 10;
 
 fn world() -> (WorldGrid, Vec<(ChunkKey, Option<Chunk>)>) {
     let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.1, supersample: 3 };
@@ -164,10 +166,11 @@ fn a_hostile_packed_chunk_reserves_no_more_than_a_chunk() {
     assert!(ok > 200 && refused > 100_000, "{ok} read, {refused} refused");
 }
 
-/// Control: a decoder that reserves its leaf count before checking it holds a hundred megabytes
-/// for a record of a few bytes; ours refuses the same bytes holding under the bound.
+/// Control of the measure (not of the decoder: the fuzz above is what guards that, and a reserve
+/// of the leaf count before its check turns it red): a reserve of a planted count holds over a
+/// hundred megabytes where the decoder refuses the same bytes holding under the bound.
 #[test]
-fn the_control_a_reserve_before_the_check_is_caught() {
+fn the_counter_sees_a_reserve_made_before_its_check() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (grid, chunks) = world();
     let (key, chunk) = chunks.iter().find(|(_, c)| c.is_some()).unwrap();
@@ -201,4 +204,78 @@ fn the_control_a_reserve_before_the_check_is_caught() {
     let (read, held) = peak_during(|| packed::decode_cells(&good, grid.supersample, *key));
     let cells: ChunkCells = read.unwrap().unwrap();
     assert!(!cells.leaves.is_empty() && held > 0);
+}
+
+/// A stream that inflates to 8 MiB of zeros, 8 KB deflated.
+fn bomb() -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec(&vec![0u8; 8 << 20], 9)
+}
+
+fn sealed_with(length: usize, stream: &[u8]) -> Vec<u8> {
+    let mut v = vec![sealed::SEALED_VERSION];
+    let mut n = length;
+    while n >= 0x80 {
+        v.push((n & 0x7F) as u8 | 0x80);
+        n >>= 7;
+    }
+    v.push(n as u8);
+    v.extend(stream);
+    v
+}
+
+/// The inflater is held to the length the record states: a bomb under a length of 100 holds a few
+/// kilobytes, not its 8 MiB (and not the cap's 328 KB), and a length past the cap is refused
+/// before anything is reserved. Control: the same stream, inflated without a limit, holds 8 MiB.
+#[test]
+fn a_bomb_inflates_no_further_than_its_stated_length() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bomb = bomb();
+    assert!(bomb.len() < 20_000);
+    let record = sealed_with(100, &bomb);
+    let (r, peak) = peak_during(|| sealed::unseal(&record).map(|p| p.len()));
+    assert!(r.is_err());
+    assert!(peak <= 16 << 10, "{peak} bytes for a stated length of 100");
+    for length in [packed::MAX_PACKED_BYTES + 1, 1 << 21, 1 << 40] {
+        let record = sealed_with(length, &bomb);
+        let (r, peak) = peak_during(|| sealed::unseal(&record).map(|p| p.len()));
+        assert!(r.is_err(), "a stated length of {length}");
+        assert!(peak <= 4 << 10, "{peak} bytes for a stated length of {length}");
+    }
+    let (full, free) = peak_during(|| miniz_oxide::inflate::decompress_to_vec(&bomb));
+    assert_eq!(full.unwrap().len(), 8 << 20);
+    assert!(free >= 8 << 20, "{free}");
+}
+
+/// What a decode reserves follows the count the record claims, not the cap: a record claiming
+/// `n` leaves (every column a constant, the last cut short so it is refused) holds at most
+/// 28 bytes a leaf (8 for the leaf, 4 for each of the five columns' values, less) and a little
+/// over. Control: the bound at a claim of 32,768 is not met by a claim of 100, so it is the claim
+/// that is measured, and a doubled reserve passes none of them.
+#[test]
+fn a_decode_reserves_in_proportion_to_its_claim() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (grid, chunks) = world();
+    let (key, _) = &chunks[0];
+    let mut peaks = Vec::new();
+    for n in [1usize, 100, 4096, CHUNK_CELLS] {
+        let mut v = vec![packed::PACKED_VERSION];
+        for c in key.to_array() {
+            v.push(((c << 1) ^ (c >> 63)) as u8);
+        }
+        v.extend([grid.supersample, 1, 0]);
+        let mut m = n as u64;
+        while m >= 0x80 {
+            v.push((m & 0x7F) as u8 | 0x80);
+            m >>= 7;
+        }
+        v.push(m as u8);
+        // gaps, levels, materials, flags: constants 0 (every leaf partly filled), so that the
+        // partial counts are n values, and there are none: cut short after four columns.
+        v.extend([0, 0, 0, 0, 0, 0, 0, 0]);
+        let (r, peak) = peak_during(|| packed::decode_cells(&v, grid.supersample, *key));
+        assert!(r.is_err());
+        assert!(peak <= 28 * n + 4096, "n = {n}: {peak} bytes");
+        peaks.push(peak);
+    }
+    assert!(peaks[3] > 4 * peaks[1], "the reserve follows the claim: {peaks:?}");
 }

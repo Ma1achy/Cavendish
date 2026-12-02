@@ -125,6 +125,11 @@ fn town_measured() {
             std::hint::black_box(sealed::unseal(s).unwrap());
         }
     });
+    let sealed_decode = rate(old, &mut || {
+        for ((key, _), s) in chunks.iter().zip(&seals) {
+            std::hint::black_box(sealed::decode_chunk(s, grid, *key).unwrap());
+        }
+    });
     let s5 = rate(old, &mut || {
         for ((key, _), r) in chunks.iter().zip(&records) {
             std::hint::black_box(region::decode_chunk(r, grid, *key).unwrap());
@@ -132,7 +137,7 @@ fn town_measured() {
     });
     eprintln!(
         "town: {} chunks, {solid} with matter; S5 {old} B, packed {new} B ({:.4}), sealed {sealed} B ({:.4})\n\
-         MB/s of S5's bytes: pack {pack:.0}, seal {seal:.0}, decode_cells {unpack_cells:.0}, decode_chunk {unpack:.0}, unseal {unseal:.0}; S5's decode_chunk {s5:.0}",
+         MB/s of S5's bytes: pack {pack:.0}, seal {seal:.0}, decode_cells {unpack_cells:.0}, decode_chunk {unpack:.0}, unseal {unseal:.0}, sealed decode_chunk {sealed_decode:.0}; S5's decode_chunk {s5:.0}",
         chunks.len(),
         new as f64 / old as f64,
         sealed as f64 / old as f64

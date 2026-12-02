@@ -62,7 +62,9 @@ pub const PACKED_VERSION: u8 = 1;
 pub const SEALED_VERSION: u8 = 2;
 
 /// The longest packed record that is read at all, bytes: the key, the counts and the palette,
-/// and five columns at their longest (a mode byte and at most two bytes a leaf).
+/// and five columns at their longest. A column is never longer than its bit-packed form, at most
+/// a mode byte and `⌈15 n / 8⌉` bytes (the gaps, 15 bits a value), which the writer's choice of the
+/// shortest mode guarantees (a run-length column of long gaps would need more, and is not chosen).
 pub const MAX_PACKED_BYTES: usize = 64 + MAX_MATERIALS + 5 * (1 + 2 * CHUNK_CELLS);
 
 const MODE_CONSTANT: u8 = 0;
@@ -335,6 +337,11 @@ impl<'a> Cursor<'a> {
             MODE_PACKED => {
                 let bits = width(max);
                 let body = self.take(packed_bytes(n, bits)).map_err(|_| why("cut short"))?;
+                // The padding of the last byte is zero: one record, one set of bytes.
+                let padding = body.len() * 8 - n * bits as usize;
+                if padding > 0 && body[body.len() - 1] >> (8 - padding) != 0 {
+                    return Err(why("the padding bits are not zero"));
+                }
                 let mut values = Vec::with_capacity(n);
                 let (mut acc, mut held, mut at) = (0u64, 0u32, 0usize);
                 let mask = (1u64 << bits) - 1;
@@ -728,20 +735,17 @@ mod tests {
             assert_ne!(bytes, original);
             assert_ne!(decode_chunk(&bytes, &grid, *key).unwrap().as_ref(), Some(chunk));
         }
-        // A byte of the record changed is refused or another chunk, never the same one.
-        let mut changed = 0;
+        // Every bit of every byte of the record, flipped: refused or another chunk, never the same
+        // one (the padding of a bit-packed column is refused unless zero).
         for i in 0..original.len() {
-            let mut v = original.clone();
-            v[i] ^= 0x04;
-            match decode_chunk(&v, &grid, *key) {
-                Ok(c) => {
-                    assert_ne!(c.as_ref(), Some(chunk), "byte {i}");
-                    changed += 1;
+            for bit in 0..8 {
+                let mut v = original.clone();
+                v[i] ^= 1 << bit;
+                if let Ok(c) = decode_chunk(&v, &grid, *key) {
+                    assert_ne!(c.as_ref(), Some(chunk), "byte {i} bit {bit}");
                 }
-                Err(_) => changed += 1,
             }
         }
-        assert_eq!(changed, original.len());
     }
 
     #[test]
@@ -850,8 +854,13 @@ mod tests {
         v.extend([MODE_CONSTANT, 0, MODE_PACKED, 0xFF]);
         refuse(&v, &grid, *key, "cut short");
         let mut v = leaf_head(4);
-        v.extend([MODE_CONSTANT, 0, MODE_PACKED, 0xFF, 0xFF]);
+        v.extend([MODE_CONSTANT, 0, MODE_PACKED, 0x07, 0x00]);
         refuse(&v, &grid, *key, "passes its maximum");
+        // Padding bits that are not zero (4 values at 3 bits leave 4 in the last byte); control:
+        // the same column with them zero reads.
+        let padded = |last: u8| Cursor { bytes: &[MODE_PACKED, 0x00, last] }.column(4, 5, "levels");
+        assert!(padded(0x10).unwrap_err().contains("padding"));
+        assert_eq!(padded(0x00).unwrap(), [0, 0, 0, 0]);
         // A leaf off its alignment: a level-1 leaf (8 cells) at gap 1.
         let mut v = leaf_head(1);
         v.extend([MODE_CONSTANT, 1, MODE_CONSTANT, 1, MODE_CONSTANT, 0, MODE_CONSTANT, 1]);

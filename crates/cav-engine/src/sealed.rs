@@ -13,9 +13,10 @@
 //! (a region slot, a world file's chunk table) and [`unseal`] gives the packed bytes of either.
 //!
 //! **Checked before it is reserved**: the packed length against
-//! [`MAX_PACKED_BYTES`]; the inflater is given that length as its limit, so a stream that would
-//! expand past it (a bomb) stops there, having reserved at most that; the stream must give
-//! exactly that many bytes, and a packed record's first byte (its version, 1). Whatever is then
+//! [`MAX_PACKED_BYTES`]; the inflater's output buffer is exactly that length, so a stream that
+//! would expand past it (a bomb) stops there, having reserved no more; the stream must end, give
+//! exactly that many bytes, end at the record's last byte (nothing after it), and begin with a
+//! packed record's version byte (1). Whatever is then
 //! wrong with the packed record is [`cav_core::voxel::packed::decode_chunk`]'s to say.
 //!
 //! Deflate is `miniz_oxide`, level 6: pure Rust, which compiles to the page. Why a dependency
@@ -28,12 +29,19 @@ pub use cav_core::voxel::packed::SEALED_VERSION;
 use cav_core::voxel::packed::{self, MAX_PACKED_BYTES, PACKED_VERSION};
 use cav_core::voxel::world::{Chunk, ChunkKey, WorldGrid};
 use miniz_oxide::deflate::compress_to_vec;
-use miniz_oxide::inflate::decompress_to_vec_with_limit;
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{
+    DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+};
 
 /// Deflate's level: 6, zlib's default (level 9 saved under 2 % more, at several times the time).
 pub const LEVEL: u8 = 6;
 
-/// `packed` (from [`packed::encode_chunk`]) sealed, if that is shorter; else as it is.
+/// `packed` (from [`packed::encode_chunk`]) sealed, if that is shorter; else as it is. A record
+/// under 32 bytes is never sealed (deflate's own bytes would not shorten it).
+///
+/// The sealed bytes depend on `miniz_oxide`'s version (the decoder does not): `Cargo.toml` pins
+/// it, and a world file's hash should be of the packed record, not of these bytes.
 #[must_use]
 pub fn seal(packed: &[u8]) -> Vec<u8> {
     if packed.len() < 32 || packed.len() > MAX_PACKED_BYTES {
@@ -77,11 +85,27 @@ pub fn unseal(bytes: &[u8]) -> Result<Cow<'_, [u8]>, VoxelError> {
             "{length} bytes is not a packed chunk's length (at most {MAX_PACKED_BYTES})"
         )));
     }
-    let out = decompress_to_vec_with_limit(&bytes[at..], length).map_err(|e| {
-        bad(&format!("the stream is damaged or longer than its {length} bytes ({:?})", e.status))
-    })?;
-    if out.len() != length {
-        return Err(bad(&format!("the stream gives {} bytes, not {length}", out.len())));
+    // The output buffer is exactly the stated length, and is all that is ever reserved: a stream
+    // that would give more stops there. The stream must end, and end at the record's last byte.
+    let mut out = vec![0u8; length];
+    let stream = &bytes[at..];
+    let (status, used, wrote) = decompress(
+        &mut DecompressorOxide::new(),
+        stream,
+        &mut out,
+        0,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if status != TINFLStatus::Done {
+        return Err(bad(&format!(
+            "the stream is damaged or does not end within its {length} bytes ({status:?})"
+        )));
+    }
+    if wrote != length {
+        return Err(bad(&format!("the stream gives {wrote} bytes, not {length}")));
+    }
+    if used != stream.len() {
+        return Err(bad(&format!("{} bytes are left after the stream", stream.len() - used)));
     }
     if out[0] != PACKED_VERSION {
         return Err(bad("the stream is not a packed chunk"));
@@ -186,12 +210,19 @@ mod tests {
         let stream = &good[stream_at..];
         // Control: the length as it is.
         assert!(unseal(&with_length(plain.len(), stream)).is_ok());
+        // Bytes after the stream: refused (control: the record without them is read).
+        assert!(decode_chunk(&good, &grid, *key).is_ok());
+        for extra in [&[0u8][..], &[0u8; 5], &[0xFF; 3]] {
+            let mut v = good.clone();
+            v.extend(extra);
+            assert!(unseal(&v).unwrap_err().0.contains("left after the stream"), "{extra:?}");
+        }
         // A length one short or one over, nought, past the cap, a number of ten bytes: refused.
         for n in [plain.len() - 1, plain.len() + 1, 0, MAX_PACKED_BYTES + 1, usize::MAX >> 8] {
             assert!(unseal(&with_length(n, stream)).is_err(), "length {n}");
         }
         assert!(unseal(&[SEALED_VERSION, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]).is_err());
-        // A bomb: a megabyte of zeros deflated, under a length that says 100 bytes, and under the
+        // A bomb: 8 MiB of zeros deflated, under a length that says 100 bytes, and under the
         // cap's own length: refused, having inflated no more than the length said.
         let bomb = compress_to_vec(&vec![0u8; 8 << 20], 9);
         assert!(bomb.len() < 20_000);
@@ -215,7 +246,7 @@ mod tests {
                 decode_chunk(&v, &grid, *key).is_ok_and(|c| c.as_ref() == chunk.as_ref())
             })
             .count();
-        assert!(same * 20 < good.len(), "{same} of {} flips left the chunk as it was", good.len());
+        assert!(same <= 2, "{same} of {} flips left the chunk as it was", good.len());
         // A short record is kept as it is: sealing it would not shorten it.
         let empty = packed::encode_chunk(*key, grid.supersample, None).unwrap();
         assert_eq!(seal(&empty), empty);
