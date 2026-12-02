@@ -316,11 +316,11 @@ pub fn pick(
 ) -> Picked {
     let (origin, direction, _) = ray(view, size, pointer);
     let spec = engine.spec();
-    let gravity = spec.array.instrument.gravity;
+    let poses = spec.poses();
     let mut best: Option<(f64, usize)> = None;
-    for (n, body) in spec.bodies.iter().enumerate() {
+    for n in 0..spec.bodies.len() {
         let Some(tree) = engine.body_tree(n) else { continue };
-        let at = body.position(engine.time(), gravity);
+        let at = poses.position(n, engine.time()).to_array();
         for leaf in &tree.leaves {
             let c = tree.block_centre(leaf.key, leaf.level).to_array();
             let h = 0.5 * tree.side(leaf.level);

@@ -16,7 +16,7 @@ use crate::exact::{ExactBody, ExactBound};
 use crate::shape::Representation;
 use crate::world::store::WorldStore;
 
-use crate::{FloorKind, SceneSpec};
+use crate::{FloorKind, Poses, SceneSpec};
 
 /// The most shots a signal is computed for. A scene with more is refused, with the count.
 pub const MAX_SHOTS: usize = 2_000_000;
@@ -610,13 +610,14 @@ fn base(position: [f64; 3]) -> Vec3 {
 /// The body as the forward model takes it.
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(f64) -> Vec3 + Sync + '_> {
     let body = &spec.bodies[n];
-    let gravity = spec.array.instrument.gravity;
+    let poses = Poses::new(spec);
+    let (from, to) = Poses::window(spec.duration);
     Mass {
         mass: body.mass,
         radius: body.radius,
-        position: move |t| body.pose(t, gravity).position,
+        breaks: poses.breaks(n, from, to),
+        position: move |t| poses.position(n, t),
         exists: body.exists(),
-        breaks: body.motion.breaks(),
     }
 }
 
@@ -1231,8 +1232,13 @@ pub fn kernel_share(spec: &SceneSpec) -> u64 {
 fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
-    let gravity = spec.array.instrument.gravity;
-    let position: Place<'a> = Box::new(move |t| body.pose(t, gravity).position);
+    let poses = std::sync::Arc::new(Poses::new(spec));
+    let (from, to) = Poses::window(spec.duration);
+    let breaks = poses.breaks(n, from, to);
+    let turned = poses.is_turned(n);
+    let place = std::sync::Arc::clone(&poses);
+    let position: Place<'a> = Box::new(move |t| place.position(n, t));
+    let turn = move |t: f64| poses.rotation(n, t);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1248,11 +1254,11 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
             })
             .fold(f64::INFINITY, f64::min);
         let mut source = ExactBody::analytic(solid, density, separation, position);
-        if let Some(orientation) = body.orientation.clone() {
-            source = source.turned(move |t| orientation.rotation(t));
+        if turned {
+            source = source.turned(turn);
         }
         source.exists = body.exists();
-        source.breaks = body.motion.breaks();
+        source.breaks = breaks;
         let faces = source.faces();
         let what = if shape.kind.is_polyhedral() {
             format!("{faces} triangles")
@@ -1269,11 +1275,11 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         } else {
             TreeBody::read_as(&tree, shape.representation.core(), position)
         };
-        if let Some(orientation) = body.orientation.clone() {
-            source = source.turned(move |t| orientation.rotation(t));
+        if turned {
+            source = source.turned(turn);
         }
         source.exists = body.exists();
-        source.breaks = body.motion.breaks();
+        source.breaks = breaks;
         let cubes = source.cubes();
         (Shaped::Leaves(source), 4 * cubes as u64, format!("{cubes} leaves"))
     };

@@ -472,6 +472,18 @@ impl Motion {
         )
     }
 
+    /// For a `Path` or a `Waypoints`: the length of its route and the bound on the error of that
+    /// length, metres. Exact for a polyline (the bound is 0); for Catmull–Rom and Bézier curves
+    /// the bound is the quadrature's own estimate (`crate::curve`'s notes). `None` for every
+    /// other motion, and for a path that cannot be built.
+    #[must_use]
+    pub fn path_length(&self) -> Option<(f64, f64)> {
+        match self.compiled()? {
+            Node::Walk { route, .. } => Some((route.length(), route.length_error())),
+            _ => None,
+        }
+    }
+
     /// Whether a closed form stays where it is at every time (`false` for every tree kind: ask
     /// the tree's [`Cycle`]).
     #[must_use]

@@ -662,18 +662,19 @@ pub fn drawing_within(
         (Some(_), None) => notes.push("the scene's world holds no matter".to_owned()),
         _ => {}
     }
-    let gravity = scene.array.instrument.gravity;
     let towers: Vec<([f64; 3], f64, &str)> = (0..scene.array.towers.len())
         .map(|n| {
             let t = &scene.array.towers[n];
             (t.position, scene.array.instrument_of(n).tower_height, t.label.as_str())
         })
         .collect();
+    let poses = scene.poses();
     let bodies: Vec<[f64; 3]> = scene
         .bodies
         .iter()
-        .filter(|b| b.appears.is_none_or(|t| time >= t) && b.vanishes.is_none_or(|t| time < t))
-        .map(|b| b.position(time, gravity))
+        .enumerate()
+        .filter(|(_, b)| b.appears.is_none_or(|t| time >= t) && b.vanishes.is_none_or(|t| time < t))
+        .map(|(n, _)| poses.position(n, time).to_array())
         .collect();
 
     // What the drawing must hold, in (u, v) metres.

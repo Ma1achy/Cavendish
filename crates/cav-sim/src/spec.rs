@@ -1063,7 +1063,10 @@ impl SceneSpec {
                 shape.validate(&format!("{at}.shape")).map_err(SpecError)?;
                 shape.materials(&self.materials, &format!("{at}.shape.material")).map_err(SpecError)?;
             }
-            body.motion.validate(&format!("{at}.motion")).map_err(SpecError)?;
+            body.motion.validate(&format!("{at}.motion")).map_err(|why| {
+                // A tree's refusals name the body too: the path alone is an index that moves.
+                SpecError(if body.motion.is_plain() { why } else { format!("{why} (body `{}`)", body.label) })
+            })?;
             if let Some(orientation) = &body.orientation {
                 orientation.validate(&format!("{at}.orientation")).map_err(SpecError)?;
             }
@@ -1078,7 +1081,31 @@ impl SceneSpec {
                 return fail(format!("{at}.vanishes: {vanishes} s is not later than `appears`, {appears} s"));
             }
         }
+        // What only the whole scene can say: frames that name bodies, that do not go in a circle,
+        // and sequences and repeats that meet with the frames in place (TASK-S6-10).
+        if self.bodies.iter().any(|b| !b.motion.is_plain()) {
+            let poses = crate::Poses::try_new(self).map_err(SpecError)?;
+            poses.check(self.duration).map_err(SpecError)?;
+        }
         crate::folders::validate(self)
+    }
+
+    /// The poses of the scene's bodies, compiled once ([`crate::Poses`]): ask this for every body
+    /// in a loop.
+    #[must_use]
+    pub fn poses(&self) -> crate::Poses {
+        crate::Poses::new(self)
+    }
+
+    /// Where body `n`'s centre is at `time` seconds, `[x, y, z]` metres, the world's frame:
+    /// through the scene, so that a body in another body's frame (`In`) is placed by it. Builds
+    /// the scene's poses each call; use [`Self::poses`] in a loop.
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn body_position(&self, n: usize, time: f64) -> [f64; 3] {
+        self.poses().position(n, time).to_array()
     }
 
     /// The schedule's own checks: every number in its range, and no shot begun before the one
@@ -1182,10 +1209,11 @@ impl SceneSpec {
             ]);
         }
         // Each body where it is at nine times along the timeline: enough to hold a pass or an orbit.
-        for body in &self.bodies {
+        let poses = crate::Poses::new(self);
+        for n in 0..self.bodies.len() {
             for step in 0..=8 {
                 let time = self.duration * f64::from(step) / 8.0;
-                include(body.position(time, self.array.instrument.gravity));
+                include(poses.position(n, time).to_array());
             }
         }
         // A scene that places nothing (no towers, no room, no bodies) is a box about the origin,

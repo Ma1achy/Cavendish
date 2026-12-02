@@ -24,7 +24,7 @@
 //! coarse.
 
 use cav_core::Vec3;
-use cav_sim::{BodySpec, Motion, SceneSpec};
+use cav_sim::{BodySpec, Cycle, Motion, Poses, SceneSpec};
 
 /// The most straight pieces one body's path is drawn in.
 pub const PATH_PIECES: usize = 4096;
@@ -76,11 +76,33 @@ impl Path {
     }
 }
 
-/// Whether a body has a path to draw: its motion goes somewhere (it repeats, or it has a pass's
-/// start and stop). A body at rest has none.
+/// Whether body `n` of `scene` has a path to draw: its motion goes somewhere (it repeats, or it
+/// has a pass's start and stop, or it is a tree that is not at rest). A body at rest has none.
+/// Builds the scene's [`Poses`]; [`has_path_with`] takes them.
 #[must_use]
-pub fn has_path(body: &BodySpec, gravity: f64) -> bool {
-    body.motion.frequency(gravity).is_some() || !body.motion.breaks().is_empty() || orbit_rate(body).is_some()
+pub fn has_path(scene: &SceneSpec, n: usize) -> bool {
+    has_path_with(scene, &Poses::new(scene), n)
+}
+
+/// [`has_path`] with the scene's poses given (made once for every body).
+#[must_use]
+pub fn has_path_with(scene: &SceneSpec, poses: &Poses, n: usize) -> bool {
+    let body = &scene.bodies[n];
+    if orbit_rate(body).is_some() {
+        return true;
+    }
+    if body.motion.is_plain() && !is_in_a_frame(poses, n) {
+        let (from, to) = Poses::window(scene.duration);
+        poses.frequency(n).is_some() || !poses.breaks(n, from, to).is_empty()
+    } else {
+        // A tree: it goes somewhere unless it stays where it is.
+        poses.cycle(n) != Cycle::Still
+    }
+}
+
+/// Whether body `n` is in another body's frame (so that its path is not its motion's alone).
+fn is_in_a_frame(poses: &Poses, n: usize) -> bool {
+    poses.frames_of(n) > 0
 }
 
 /// How often a body's centre goes round the pivot it turns about, hertz: `Some` for a body on a
@@ -102,8 +124,8 @@ pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
 /// [`SCENE_PATH_PIECES`] when the scene has so many paths that that is less.
 #[must_use]
 pub fn allowance(scene: &SceneSpec) -> usize {
-    let gravity = scene.array.instrument.gravity;
-    let paths = scene.bodies.iter().filter(|b| has_path(b, gravity)).count().max(1);
+    let poses = Poses::new(scene);
+    let paths = (0..scene.bodies.len()).filter(|&n| has_path_with(scene, &poses, n)).count().max(1);
     PATH_PIECES.min(SCENE_PATH_PIECES / paths)
 }
 
@@ -111,7 +133,8 @@ pub fn allowance(scene: &SceneSpec) -> usize {
 /// the timeline of `duration` seconds, at most [`PATH_SPAN`] long, and one period of a motion
 /// that repeats in less. `None` when the body is never there within the timeline.
 #[must_use]
-pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> {
+pub fn span(scene: &SceneSpec, poses: &Poses, n: usize) -> Option<(f64, f64)> {
+    let (body, duration) = (&scene.bodies[n], scene.duration);
     let (appears, vanishes) = body.exists();
     let from = appears.max(0.0);
     let mut to = vanishes.min(duration).min(from + PATH_SPAN);
@@ -120,7 +143,7 @@ pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> 
     let period = match (orbit_rate(body), &body.motion) {
         (Some(rate), Motion::Static { .. }) => Some(1.0 / rate),
         (Some(_), _) => None,
-        (None, motion) => motion.period(gravity),
+        (None, _) => poses.period(n),
     };
     if let Some(period) = period
         && period < to - from
@@ -172,7 +195,7 @@ struct Piece {
 #[must_use]
 pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
     let place = |t: f64| Vec3::from_array(motion.position(t, gravity));
-    path_through(&place, &motion.breaks(), motion.fastest(gravity), span, allowance)
+    path_through(&place, &motion.breaks_within(span.0, span.1), motion.fastest(gravity), span, allowance)
 }
 
 /// The path of a point that is at `place(t)` at `t` seconds, from `from` to `to` (`span`), in at
@@ -271,31 +294,34 @@ pub fn path_through(
     Path { knots, capped }
 }
 
-/// The path of body `body` of a scene with this `gravity` (metres per second squared) and
-/// `duration` (seconds), in at most `allowance` pieces ([`allowance`]). Empty for a body with no
-/// path, or one that is never there.
+/// The path of body `n` of `scene`, in at most `allowance` pieces ([`allowance`]). Empty for a
+/// body with no path, or one that is never there. Builds the scene's [`Poses`]; [`path_with`]
+/// takes them.
 #[must_use]
-pub fn path(body: &BodySpec, gravity: f64, duration: f64, allowance: usize) -> Path {
-    if !has_path(body, gravity) {
+pub fn path(scene: &SceneSpec, n: usize, allowance: usize) -> Path {
+    path_with(scene, &Poses::new(scene), n, allowance)
+}
+
+/// [`path`] with the scene's poses given (made once for every body).
+#[must_use]
+pub fn path_with(scene: &SceneSpec, poses: &Poses, n: usize, allowance: usize) -> Path {
+    if !has_path_with(scene, poses, n) {
         return Path::default();
     }
-    match span(body, gravity, duration) {
-        Some(stretch) => path_of_body(body, gravity, stretch, allowance),
+    match span(scene, poses, n) {
+        Some(stretch) => path_of_body(scene, poses, n, stretch, allowance),
         None => Path::default(),
     }
 }
 
-/// The path of body's centre over `span`: its motion's, or, for a body going round a pivot, where
-/// its pose puts it ([`BodySpec::position`]).
-fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
-    match orbit_rate(body) {
-        None => path_of(&body.motion, gravity, span, allowance),
-        Some(rate) => {
-            let place = |t: f64| Vec3::from_array(body.position(t, gravity));
-            let fastest = body.motion.fastest(gravity).max(rate);
-            path_through(&place, &body.motion.breaks(), fastest, span, allowance)
-        }
-    }
+/// The path of body `n`'s centre over `span`: where its pose puts it, through its motion's kinks
+/// (and those of every frame it is in), at the quickest part of its motion and of its turn about a
+/// pivot.
+fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), allowance: usize) -> Path {
+    let place = |t: f64| poses.position(n, t);
+    let rate = orbit_rate(&scene.bodies[n]).unwrap_or(0.0);
+    let fastest = poses.fastest(n).max(rate);
+    path_through(&place, &poses.breaks(n, span.0, span.1), fastest, span, allowance)
 }
 
 /// The labels of the bodies whose paths meet their cap in `scene` and are drawn coarser than
@@ -303,18 +329,18 @@ fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usiz
 /// [`MAX_DEPTH`] times, still fit its allowance cannot meet it, and is not cut to find out.
 #[must_use]
 pub fn capped(scene: &SceneSpec) -> Vec<String> {
-    let gravity = scene.array.instrument.gravity;
+    let poses = Poses::new(scene);
     let allowance = allowance(scene);
     let mut labels = Vec::new();
-    for body in scene.bodies.iter().filter(|b| has_path(b, gravity)) {
-        let Some((from, to)) = span(body, gravity, scene.duration) else { continue };
-        let stretches = 1.0 + body.motion.breaks().len() as f64;
-        let fastest = body.motion.fastest(gravity).max(orbit_rate(body).unwrap_or(0.0));
+    for (n, body) in scene.bodies.iter().enumerate().filter(|(n, _)| has_path_with(scene, &poses, *n)) {
+        let Some((from, to)) = span(scene, &poses, n) else { continue };
+        let stretches = 1.0 + poses.breaks(n, from, to).len() as f64;
+        let fastest = poses.fastest(n).max(orbit_rate(body).unwrap_or(0.0));
         let seeds = (to - from) * fastest.max(0.0) * SEEDS_PER_PERIOD + stretches;
         if seeds * f64::from(1_u32 << MAX_DEPTH) <= allowance as f64 {
             continue;
         }
-        if path_of_body(body, gravity, (from, to), allowance).capped {
+        if path_of_body(scene, &poses, n, (from, to), allowance).capped {
             labels.push(body.label.clone());
         }
     }

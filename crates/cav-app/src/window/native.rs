@@ -219,8 +219,10 @@ fn measure(size: [u32; 2]) -> Result<(), String> {
             spin_frequency: 0.37,
         };
         for (name, motion) in [("a 1000 Hz circle over 10 s", ring), ("a forced sphere at its cap", buzz)] {
-            let body = cav_sim::BodySpec::moving("b", 1.0, motion);
-            let build = || path::path(&body, 9.81, 10.0, path::PATH_PIECES);
+            let mut one = cav_sim::dev::void();
+            one.duration = 10.0;
+            one.bodies = vec![cav_sim::BodySpec::moving("b", 1.0, motion)];
+            let build = || path::path(&one, 0, path::PATH_PIECES);
             let drawn = build();
             let times: Vec<f64> = (0..201)
                 .map(|_| {

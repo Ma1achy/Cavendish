@@ -145,7 +145,7 @@ fn floor_field(scene: &SceneSpec, z: f64) -> Option<f64> {
 #[must_use]
 pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point: [f64; 3]) -> Probe {
     let p = Vec3::from_array(point);
-    let gravity = scene.array.instrument.gravity;
+    let poses = crate::Poses::new(scene);
     let mut g = Vec3::ZERO;
     let mut cell: Option<(CellProbe, Arc<VoxTree>)> = None;
     let mut not_counted = Vec::new();
@@ -155,7 +155,7 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
         if time < from || time >= until {
             continue;
         }
-        let at = Vec3::from_array(body.position(time, gravity));
+        let at = poses.position(n, time);
         let Some(shape) = &body.shape else {
             let d = p - at;
             let r = d.length();
@@ -241,7 +241,7 @@ pub fn probe(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>], time: f64, point
         .map(|(t, tower)| {
             let distance = (point[0] - tower.position[0]).hypot(point[1] - tower.position[1]);
             let read = cell.as_ref().map(|(c, tree)| {
-                let at = Vec3::from_array(scene.bodies[c.body].position(time, gravity));
+                let at = poses.position(c.body, time);
                 crate::voxel_view::leaf_phase_of(scene, c.body, tree, &c.leaf, at, t, time)
             });
             let (phase, why) = match read {

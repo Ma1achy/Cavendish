@@ -26,7 +26,7 @@
 //! body the motion belongs to (the world's, unless the motion is under `In`); times seconds;
 //! speeds metres per second; angles degrees.
 
-use cav_core::{Pose, Quat, Vec3};
+use cav_core::{Pose, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -653,7 +653,7 @@ impl Node {
     /// sequence's joints and its pieces' kinks within their windows, a repeat's seams and its
     /// child's kinks in every copy, a warp's, reverse's and frame's mapped.
     pub fn breaks_into(&self, lo: f64, hi: f64, gravity: f64, frames: &dyn Frames, out: &mut Vec<f64>) {
-        let mut push = |t: f64, out: &mut Vec<f64>| {
+        let push = |t: f64, out: &mut Vec<f64>| {
             if t >= lo && t <= hi {
                 out.push(t);
             }
@@ -832,19 +832,6 @@ impl Node {
         }
     }
 
-    /// The rotation the motion carries (that of its frame): identity unless it is `In`.
-    #[must_use]
-    pub fn carries_a_frame(&self) -> bool {
-        match self {
-            Self::In { .. } => true,
-            Self::Repeat { node, .. } | Self::Warp { node, .. } | Self::Reverse { node, .. } => {
-                node.carries_a_frame()
-            }
-            Self::Sequence { nodes, .. } => nodes.iter().any(Self::carries_a_frame),
-            _ => false,
-        }
-    }
-
     /// Checks that the pieces of every sequence meet, and every repeat closes, to
     /// [`JOINT_TOLERANCE`], at the times they are given: the first place two pieces differ is
     /// named in words, with the gap. `at` is the path of the motion in the spec (such as
@@ -901,12 +888,6 @@ impl Node {
             Self::Scale { node, .. } => node.check_joints(&format!("{at}.Scale.motion"), gravity, frames),
             Self::In { node, .. } => node.check_joints(&format!("{at}.In.motion"), gravity, frames),
         }
-    }
-
-    /// The rotation of the frame the motion is in, at `t` (identity when it is in none).
-    #[must_use]
-    pub fn frame_rotation(&self, t: f64, gravity: f64, frames: &dyn Frames) -> Quat {
-        if self.carries_a_frame() { self.eval(t, gravity, frames).rotation } else { Quat::IDENTITY }
     }
 }
 

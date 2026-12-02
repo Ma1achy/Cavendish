@@ -18,29 +18,32 @@
 
 use cav_core::{Pose, Quat, Vec3};
 
+use crate::Orientation;
 use crate::motion_tree::{Cycle, Frames, Node};
-use crate::spec::{BodySpec, SceneSpec};
+use crate::spec::SceneSpec;
 
 /// The poses of a scene's bodies, by index, as functions of time (seconds on the scene's clock).
 #[derive(Clone, Debug)]
-pub struct Poses<'a> {
-    bodies: &'a [BodySpec],
+pub struct Poses {
+    /// Each body's label and orientation (for the words of a refusal, and the turn).
+    labels: Vec<String>,
+    orientations: Vec<Option<Orientation>>,
     nodes: Vec<Node>,
     /// The site's gravity, metres per second squared (only a pendulum's motion reads it).
     gravity: f64,
 }
 
-impl<'a> Poses<'a> {
+impl Poses {
     /// The poses of `scene`'s bodies. A scene that is valid has them all; for one that is not
     /// (a frame that is no body, a circle of frames: [`Self::try_new`] says which) every body is
     /// taken on its own, with each frame at rest at the origin, so that nothing panics while a
     /// scene is being mended.
     #[must_use]
-    pub fn new(scene: &'a SceneSpec) -> Self {
+    pub fn new(scene: &SceneSpec) -> Self {
         Self::try_new(scene).unwrap_or_else(|_| Self::alone(scene))
     }
 
-    fn alone(scene: &'a SceneSpec) -> Self {
+    fn alone(scene: &SceneSpec) -> Self {
         let nodes = scene
             .bodies
             .iter()
@@ -49,7 +52,16 @@ impl<'a> Poses<'a> {
                     .unwrap_or_else(|_| Node::Plain(crate::Motion::Static { position: [0.0; 3] }))
             })
             .collect();
-        Self { bodies: &scene.bodies, nodes, gravity: scene.array.instrument.gravity }
+        Self::made(scene, nodes)
+    }
+
+    fn made(scene: &SceneSpec, nodes: Vec<Node>) -> Self {
+        Self {
+            labels: scene.bodies.iter().map(|b| b.label.clone()).collect(),
+            orientations: scene.bodies.iter().map(|b| b.orientation.clone()).collect(),
+            nodes,
+            gravity: scene.array.instrument.gravity,
+        }
     }
 
     /// The poses of `scene`'s bodies, with every `In` frame resolved.
@@ -58,7 +70,7 @@ impl<'a> Poses<'a> {
     /// In words, naming the body and the field: an `In` that names no body, frames that make a
     /// circle (a body in its own frame included), and a motion that does not compile (a path
     /// whose corners do not fit).
-    pub fn try_new(scene: &'a SceneSpec) -> Result<Self, String> {
+    pub fn try_new(scene: &SceneSpec) -> Result<Self, String> {
         let bodies = &scene.bodies[..];
         let resolve = |label: &str| bodies.iter().position(|b| b.label == label);
         let mut nodes = Vec::with_capacity(bodies.len());
@@ -88,7 +100,7 @@ impl<'a> Poses<'a> {
                 ));
             }
         }
-        Ok(Self { bodies, nodes, gravity: scene.array.instrument.gravity })
+        Ok(Self::made(scene, nodes))
     }
 
     /// The first circle of frames found by following `way` on, as the bodies in it.
@@ -119,8 +131,9 @@ impl<'a> Poses<'a> {
         for (n, node) in self.nodes.iter().enumerate() {
             let at = format!("bodies[{n}].motion");
             node.check_joints(&at, self.gravity, self)
-                .map_err(|why| format!("{why} (body `{}`)", self.bodies[n].label))?;
-            let kinks = self.breaks(n, 0.0, duration).len();
+                .map_err(|why| format!("{why} (body `{}`)", self.labels[n]))?;
+            let (from, to) = Self::window(duration);
+            let kinks = self.breaks(n, from, to).len();
             if kinks > crate::motion_tree::MAX_BREAKS {
                 return Err(format!(
                     "{at}: {kinks} kinks in the {duration} s timeline; at most {} (a repeat of a very short period?)",
@@ -131,16 +144,27 @@ impl<'a> Poses<'a> {
         Ok(())
     }
 
+    /// The stretch of time a read of a scene of `duration` seconds looks at, `(from, to)`: the
+    /// shots' flights reach past the ends of the timeline by at most the longest half-sequence.
+    /// The kinks the read cuts at are those inside it.
+    #[must_use]
+    pub fn window(duration: f64) -> (f64, f64) {
+        (
+            -2.0 * crate::spec::limits::HALF_SEQUENCE_MAX,
+            duration + 2.0 * crate::spec::limits::HALF_SEQUENCE_MAX,
+        )
+    }
+
     /// How many bodies there are.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.bodies.len()
+        self.nodes.len()
     }
 
     /// Whether the scene has no bodies.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty()
+        self.nodes.is_empty()
     }
 
     /// Body `n`'s pose at `t` seconds.
@@ -149,10 +173,9 @@ impl<'a> Poses<'a> {
     /// When there is no body `n`.
     #[must_use]
     pub fn pose(&self, n: usize, t: f64) -> Pose {
-        let body = &self.bodies[n];
         // Where the motion puts the body, and the turn of the frame it is in (none, unless `In`).
         let at = self.nodes[n].eval(t, self.gravity, self);
-        match &body.orientation {
+        match &self.orientations[n] {
             None => at,
             Some(orientation) => {
                 let own = orientation.rotation(t);
@@ -191,12 +214,23 @@ impl<'a> Poses<'a> {
     /// When there is no body `n`.
     #[must_use]
     pub fn is_turned(&self, n: usize) -> bool {
-        if self.bodies[n].orientation.is_some() {
+        if self.orientations[n].is_some() {
             return true;
         }
         let mut used = Vec::new();
         self.nodes[n].frames_used(&mut used);
         used.into_iter().any(|frame| self.is_turned(frame))
+    }
+
+    /// How many frames body `n`'s motion is in (the `In`s of its tree, with repeats).
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn frames_of(&self, n: usize) -> usize {
+        let mut used = Vec::new();
+        self.nodes[n].frames_used(&mut used);
+        used.len()
     }
 
     /// The times in `[from, to]` at which body `n`'s position has a kink, seconds, rising, each
@@ -254,7 +288,7 @@ impl<'a> Poses<'a> {
     }
 }
 
-impl Frames for Poses<'_> {
+impl Frames for Poses {
     fn pose(&self, body: usize, t: f64) -> Pose {
         Poses::pose(self, body, t)
     }
@@ -265,15 +299,14 @@ impl Frames for Poses<'_> {
 
     fn cycle(&self, body: usize) -> Cycle {
         let own = Poses::cycle(self, body);
-        match &self.bodies[body].orientation {
+        match &self.orientations[body] {
             Some(orientation) if !orientation.is_constant() => Cycle::Never,
             _ => own,
         }
     }
 
     fn fastest(&self, body: usize) -> f64 {
-        let turning =
-            self.bodies[body].orientation.as_ref().and_then(crate::Orientation::frequency).unwrap_or(0.0);
+        let turning = self.orientations[body].as_ref().and_then(Orientation::frequency).unwrap_or(0.0);
         Poses::fastest(self, body) + turning
     }
 }
@@ -281,7 +314,7 @@ impl Frames for Poses<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Motion, Orientation};
+    use crate::{BodySpec, Motion, Orientation};
 
     fn scene() -> SceneSpec {
         let mut scene = crate::dev::point();

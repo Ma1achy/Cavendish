@@ -59,14 +59,11 @@ const GL6: [(f64, f64); 3] = [
     (0.932_469_514_203_152, 0.171_324_492_379_170_35),
 ];
 
-/// `∫ f` over `[a, b]` by a symmetric Gauss–Legendre rule given as `(node, weight)` pairs.
+/// `∫ f` over `[a, b]` by a Gauss–Legendre rule given as `(node, weight)` pairs on [−1, 1], both
+/// signs of every node listed.
 fn gauss(rule: &[(f64, f64)], a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
     let (middle, half) = (0.5 * (a + b), 0.5 * (b - a));
-    let mut sum = 0.0;
-    for &(x, w) in rule {
-        sum += w * (f(middle - half * x) + f(middle + half * x));
-    }
-    sum * half
+    rule.iter().map(|&(x, w)| w * f(middle + half * x)).sum::<f64>() * half
 }
 
 /// One cubic Bézier piece with its length table.

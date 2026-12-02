@@ -389,10 +389,11 @@ pub fn write_with(
         "each tower's base x, y, z, then the quaternion w, x, y, z of its axis (upright)",
     );
 
-    let gravity = spec.array.instrument.gravity;
+    let poses = crate::Poses::new(spec);
     let mut file = create(dir, "source_position.npy")?;
-    let positions =
-        spec.bodies.iter().flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
+    let positions = (0..spec.bodies.len())
+        .flat_map(|n| time.iter().map(move |time| (n, *time)))
+        .flat_map(|(n, time)| poses.position(n, time).to_array());
     let written = npy::write_f64(&mut file, &[bodies, nominal, 3], positions);
     finish(dir, "source_position.npy", written, file)?;
     list(
@@ -406,9 +407,10 @@ pub fn write_with(
     // How each body is turned at each of those times, a unit quaternion w, x, y, z (body frame to
     // world frame): the identity for a body that does not turn (TASK-S6-09).
     let mut file = create(dir, "source_orientation.npy")?;
-    let rotations = spec.bodies.iter().flat_map(|body| {
+    let rotations = (0..spec.bodies.len()).flat_map(|n| {
+        let poses = &poses;
         time.iter().flat_map(move |time| {
-            let q = body.pose(*time, gravity).rotation;
+            let q = poses.rotation(n, *time);
             [q.w, q.x, q.y, q.z]
         })
     });

@@ -530,7 +530,7 @@ pub struct Look {
 
 /// The world position of body `n` at `time` (its tree's origin), metres.
 fn body_at(scene: &SceneSpec, n: usize, time: f64) -> Vec3 {
-    Vec3::from_array(scene.bodies[n].position(time, scene.array.instrument.gravity))
+    crate::Poses::new(scene).position(n, time)
 }
 
 /// The leaves' share of tower `tower`'s ΔΦ, radians, each leaf alone, the body held at `at`
