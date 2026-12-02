@@ -448,6 +448,22 @@ impl Faceted {
         upper - lower
     }
 
+    /// [`Self::difference`] on a line along the unit vector `direction`: the upper point at
+    /// `upper` metres from the solid's origin (the solid's own axes) and the lower at
+    /// `upper + gap · direction`, `gap` as the caller knows it exactly (zero gives exactly zero).
+    /// A turned body is read by taking the arm points and the line into its frame, where the line
+    /// is no longer vertical. The two potentials are formed and subtracted as `difference` does,
+    /// so its error law is the same (`docs/slices/S5.md` §7.1: about `100 ε (R/s)² R/gap` of the
+    /// difference), and with `direction` ẑ it is `difference` to the rounding of rebuilding the
+    /// lower point.
+    #[must_use]
+    pub fn difference_along(&self, density: f64, upper: Vec3, direction: Vec3, gap: f64) -> f64 {
+        if gap == 0.0 {
+            return 0.0;
+        }
+        self.potential(density, upper) - self.potential(density, upper + direction * gap)
+    }
+
     /// The volume, m³, and the centroid, metres (the solid's frame), by tetrahedra on the vertices'
     /// mean.
     fn volume_and_centroid(&self) -> (f64, Vec3) {

@@ -509,6 +509,21 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   not build.
 
 
+## From TASK-S6-09 (the pose)
+
+- **Normalise an axis on drag** in the panel (or edit it as two angles): today one component of an
+  orientation's axis cannot be changed alone, because the axis must be a unit vector (P9). The spec
+  keeps the rule, so the file never holds a vector that is not a direction.
+- **Turn the voxel view's overlays and sections with a turned body**: section planes, the tree and
+  level overlays and the Probe's click-to-leaf pick are in the world's axes today. A section of a
+  turned body wants the plane taken into the body's frame; the pick wants the ray taken in.
+- **The cost of a turned body**: measure ns per leaf of the `_along` kernels against the vertical
+  ones, and whether a turned body's far leaves should be read through turned moments (`Summary::turned`)
+  once per node rather than leaf by leaf.
+- **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
+  test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
+
+
 ## From S29
 - **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
   cube, cut cells) stay the platform's while `THROUGH_LIBM` shows them agreeing on the page's

@@ -101,7 +101,7 @@ impl<'a> SceneOccupancy<'a> {
             .filter_map(|(n, body)| {
                 let tree = engine.body_tree(n).map(|tree| &**tree);
                 (tree.is_some() || body.radius > 0.0).then(|| Body {
-                    at: body.motion.position(time, gravity),
+                    at: body.position(time, gravity),
                     tree,
                     radius: if body.shape.is_some() { 0.0 } else { body.radius },
                 })

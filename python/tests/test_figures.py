@@ -25,6 +25,7 @@ from typing import Callable, cast
 
 import matplotlib.style
 import numpy as np
+import numpy.typing as npt
 from matplotlib import font_manager
 from matplotlib.axes import Axes
 from matplotlib.axis import Axis as Ruler
@@ -70,7 +71,7 @@ from cavendish_figures.redraw import envelope  # noqa: E402
 # ======================================== HELPERS =========================================
 
 
-def close(a: object, b: object, rtol: float, atol: float) -> bool:
+def close(a: npt.ArrayLike, b: npt.ArrayLike, rtol: float, atol: float) -> bool:
     """Whether ``a`` and ``b`` agree within ``rtol`` and ``atol`` (``numpy.allclose``, typed)."""
     return bool(np.allclose(a, b, rtol = rtol, atol = atol))  # pyright: ignore[reportUnknownMemberType]
 

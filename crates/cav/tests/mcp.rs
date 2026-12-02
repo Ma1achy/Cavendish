@@ -397,6 +397,17 @@ fn mcp_sets_lists_and_loads_inline() {
         client.call("scene_set", json!({ "path": "array.instrument.kicks", "value": 1000.5 }));
     let said = content[0]["text"].as_str().unwrap_or_default().to_owned();
     assert!(is_error && said.contains("array.instrument.kicks") && said.contains("whole number"), "{said}");
+    // An orientation is set like any field (TASK-S6-09, P9); a non-unit axis is refused naming it.
+    let spin = json!({ "Spin": { "axis": [0, 0, 1], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0] } });
+    let said = client.text("scene_set", json!({ "path": "bodies[0].orientation", "value": spin }));
+    assert!(said.starts_with("set bodies[0].orientation"), "{said}");
+    let (is_error, content) = client.call(
+        "scene_set",
+        json!({ "path": "bodies[0].orientation", "value": { "Spin": { "axis": [0, 0, 2], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0] } } }),
+    );
+    let said = content[0]["text"].as_str().unwrap_or_default().to_owned();
+    assert!(is_error && said.contains("bodies[0].orientation.Spin.axis"), "{said}");
+    client.text("command", json!({ "line": "undo" }));
     let renamed = client.text("scene_set", json!({ "path": "name", "value": "mine" }));
     assert!(renamed.ends_with("invalidates: nothing"), "{renamed}");
     let journal: Value = serde_json::from_str(&client.text("command", json!({ "line": "journal" }))).unwrap();

@@ -24,6 +24,7 @@
 //! | `phase_per_ifo_flat.npy` | `(N, 2)` | δφ₁, δφ₂, tower after tower |
 //! | `detector_placement.npy` | `(D, 7)` | each tower's base x, y, z (metres), then the quaternion w, x, y, z of its axis (upright: 1, 0, 0, 0) |
 //! | `source_position.npy` | `(S, T, 3)` | each body's position at `time`, metres; `S` is the manifest's `bodies` (the floor and the world have no position) |
+//! | `source_orientation.npy` | `(S, T, 4)` | each body's turn at `time`, the unit quaternion `w, x, y, z` from its frame to the world's; `1, 0, 0, 0` for a body that does not turn (bundle version 4) |
 //! | `source_mass.npy` | `(S,)` | each body's mass, kilograms |
 //! | `error_estimate.npy` | `(D,)` | the largest quadrature estimate of any shot of the tower, radians |
 //! | `scene.ron` | | the scene, as `load` reads it |
@@ -35,6 +36,7 @@
 //! `world`: how the world was read at each tower (its walk's ledger, its cut's nodes by level,
 //! chunks opened, blocks by level, leaves read, its local expansion's degree, nodes and audit;
 //! [`crate::read::WorldLedger`]), null for a scene with no world or a world not read.
+//! 4 (S6, TASK-S6-09) adds `source_orientation.npy`.
 //!
 //! **Sign.** ΔΦ is lower minus upper (δφ₁ − δφ₂) unless the scene's instrument says otherwise;
 //! v1's bundles were upper minus lower. The manifest says which this one is.
@@ -69,7 +71,7 @@ use crate::{SceneSpec, SignSpec};
 /// manifest says `truncated` (and what it means), and `sources` counts every source (the floor,
 /// the world and the bodies), with `bodies` the bodies alone. 3 (S5): the manifest says `world`,
 /// each tower's ledger of the world's read (and what it means).
-pub const BUNDLE_VERSION: u32 = 3;
+pub const BUNDLE_VERSION: u32 = 4;
 
 /// Who made a bundle: the engine's version and the revision of its source. These are the
 /// build's, fixed when the engine was compiled (`cav_engine::build`); nothing here is found out
@@ -389,10 +391,8 @@ pub fn write_with(
 
     let gravity = spec.array.instrument.gravity;
     let mut file = create(dir, "source_position.npy")?;
-    let positions = spec
-        .bodies
-        .iter()
-        .flat_map(|body| time.iter().flat_map(move |time| body.motion.position(*time, gravity)));
+    let positions =
+        spec.bodies.iter().flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
     let written = npy::write_f64(&mut file, &[bodies, nominal, 3], positions);
     finish(dir, "source_position.npy", written, file)?;
     list(
@@ -401,6 +401,25 @@ pub fn write_with(
         npy::F64,
         "m",
         "each body's position at `time` (the array's nominal clock), whether or not it exists then",
+    );
+
+    // How each body is turned at each of those times, a unit quaternion w, x, y, z (body frame to
+    // world frame): the identity for a body that does not turn (TASK-S6-09).
+    let mut file = create(dir, "source_orientation.npy")?;
+    let rotations = spec.bodies.iter().flat_map(|body| {
+        time.iter().flat_map(move |time| {
+            let q = body.pose(*time, gravity).rotation;
+            [q.w, q.x, q.y, q.z]
+        })
+    });
+    let written = npy::write_f64(&mut file, &[bodies, nominal, 4], rotations);
+    finish(dir, "source_orientation.npy", written, file)?;
+    list(
+        "source_orientation",
+        &[bodies, nominal, 4],
+        npy::F64,
+        "1",
+        "each body's turn at `time`, the unit quaternion w, x, y, z that takes its own frame to the world's (1, 0, 0, 0 for a body that does not turn), whether or not it exists then",
     );
 
     let mut file = create(dir, "source_mass.npy")?;
@@ -624,7 +643,7 @@ mod tests {
             let dir = scratch("round trip");
             let files = write(&dir, &scene, &signal, &build(), None).unwrap();
             // S2's eleven, and since S3 the mask, the counts and the four flat arrays with their offsets.
-            assert_eq!(files.len(), 18);
+            assert_eq!(files.len(), 19);
             let (shots, towers) = (signal.times(0).len(), 5);
             let mut wrong = 0usize;
             let mut check = |name: &str, shape: &[usize], expected: Vec<f64>| {
@@ -655,8 +674,10 @@ mod tests {
             check("source_mass", &[2], vec![scene.bodies[0].mass, 3.0]);
             let placement: Vec<f64> = scene.array.towers.iter().flat_map(|t| [t.position[0], t.position[1], t.position[2], 1.0, 0.0, 0.0, 0.0]).collect();
             check("detector_placement", &[towers, 7], placement);
-            let positions: Vec<f64> = scene.bodies.iter().flat_map(|body| signal.times(0).iter().flat_map(|t| body.motion.position(*t, 9.81))).collect();
+            let positions: Vec<f64> = scene.bodies.iter().flat_map(|body| signal.times(0).iter().flat_map(|t| body.position(*t, 9.81))).collect();
             check("source_position", &[2, shots, 3], positions);
+            // Neither body turns: every orientation is the identity quaternion.
+            check("source_orientation", &[2, shots, 4], (0..2 * shots).flat_map(|_| [1.0, 0.0, 0.0, 0.0]).collect());
             wrong += masked;
             let (shape, taken) = array(&dir, "valid").into_bool().unwrap();
             let expected: Vec<bool> = (0..shots).flat_map(|k| (0..towers).map(move |d| (d, k))).map(|(d, k)| signal.valid[d * shots + k]).collect();
@@ -787,7 +808,7 @@ mod tests {
         write(&dir, &scene, &signal, &build(), None).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["cavendish_bundle"], 3);
+        assert_eq!(manifest["cavendish_bundle"], 4);
         assert_eq!(
             (&manifest["scene"], &manifest["towers"], &manifest["bodies"]),
             (&"staggered".into(), &5.into(), &2.into())
@@ -821,7 +842,7 @@ mod tests {
         assert!(numerics["replay"].as_str().unwrap().contains("same platform"));
         // Every array is listed with its shape, dtype and unit, and the file is there.
         let arrays = manifest["arrays"].as_array().unwrap();
-        assert_eq!(arrays.len(), 16);
+        assert_eq!(arrays.len(), 17);
         for listed in arrays {
             let found = array(&dir, listed["name"].as_str().unwrap());
             let shape: Vec<usize> =
@@ -1013,7 +1034,7 @@ mod tests {
         let signal = read::signal(&scene).unwrap();
         let dir = scratch("no towers");
         let files = write(&dir, &scene, &signal, &build(), None).unwrap();
-        assert_eq!(files.len(), 18);
+        assert_eq!(files.len(), 19);
         let (shape, _) = array(&dir, "signal").into_f64().unwrap();
         assert_eq!(shape, [0, 0]);
         let (shape, offsets) = array(&dir, "tower_offsets").into_f64().unwrap();

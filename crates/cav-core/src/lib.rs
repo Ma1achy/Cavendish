@@ -40,4 +40,4 @@ pub mod spectrum;
 pub mod trig;
 pub mod voxel;
 
-pub use maths::{Mat4, Vec3};
+pub use maths::{Mat4, Pose, Quat, Vec3};
