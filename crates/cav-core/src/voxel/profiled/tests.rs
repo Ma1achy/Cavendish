@@ -360,7 +360,48 @@ fn a_swept_path_that_folds_or_overlaps_is_refused_in_words() {
     let m = Swept::new(circle(0.05), &loop_to(0.12)).unwrap_err().0;
     assert!(m.contains("overlaps itself") && !m.contains("folds") && m.contains("segments 0 and 3"), "{m}");
     assert!(Swept::new(circle(0.05), &loop_to(0.5)).is_ok(), "0.5 m clear of a 0.05 m tube");
-    // The reviewer's path: the last tube passes 0.09 m from the mitre's outer point (1.1, −0.1, 0), a
+    // The second review's path (N1): three bends of 90°, 53° and 90° inside a window under π × reach
+    // (the along-path gap between segments 0 and 3 is 0.31 m, π × 0.1 = 0.314 m), each segment just
+    // over its fold limit. The last segment's axis crosses the first at (−0.31, 0, 0). A rule that skipped
+    // pairs on along-path length alone accepted it, and `volume()` then double-counted 10 % of the set
+    // `contains` defines. Refused now; and the volume and the sampled union agree for what is accepted.
+    let crossing = [
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.155, 0.0),
+        Vec3::new(-0.124, 0.248, 0.0),
+        Vec3::new(-0.724, -0.548, 0.0),
+    ];
+    let m = Swept::new(circle(0.1), &crossing).unwrap_err().0;
+    assert!(m.contains("overlaps itself"), "{m}");
+    // The same path with the last bend opened out (so its turning is under a right angle, and nothing
+    // crosses) is accepted, and its closed-form volume is the union's.
+    let open = [
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.4, 0.0),
+        Vec3::new(0.3, 0.7, 0.0),
+    ];
+    let ok = Swept::new(circle(0.1), &open).expect("a gentler bend is accepted");
+    let b = ok.bounds();
+    let h = 0.01;
+    let mut inside = 0u64;
+    let n = |lo: f64, hi: f64| ((hi - lo) / h).ceil() as i64;
+    for i in 0..n(b.lo.x, b.hi.x) {
+        for j in 0..n(b.lo.y, b.hi.y) {
+            for k in 0..n(b.lo.z, b.hi.z) {
+                let p = Vec3::new(
+                    b.lo.x + (i as f64 + 0.5) * h,
+                    b.lo.y + (j as f64 + 0.5) * h,
+                    b.lo.z + (k as f64 + 0.5) * h,
+                );
+                inside += u64::from(ok.contains(p));
+            }
+        }
+    }
+    let union = inside as f64 * h * h * h;
+    assert!((union / ok.volume() - 1.0).abs() < 2e-2, "union {union} against volume {}", ok.volume());
+    // The reviewer's earlier path: the last tube passes 0.09 m from the mitre's outer point (1.1, −0.1, 0), a
     // distance a plain 2 × reach test (0.2 m) would have missed; refused here.
     let m = Swept::new(
         circle(0.1),
@@ -414,7 +455,8 @@ fn a_catmull_rom_quarter_bend_is_accepted_at_the_default_chords_and_its_forms_ar
             .map(Vec3::from_array)
             .collect();
     let big = Profile::new(Outline::circle([0.0, 0.0], 0.4), vec![]).unwrap();
-    assert!(Swept::new(big, &tight).is_err());
+    let m = Swept::new(big, &tight).unwrap_err().0;
+    assert!(m.contains("folds on itself"), "{m}");
 }
 
 #[test]

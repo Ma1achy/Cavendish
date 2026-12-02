@@ -238,21 +238,32 @@ impl Swept {
             seg.hi = hi + Vec3::new(pad, pad, pad);
             segments.push(seg);
         }
-        // Parts of the path far apart *along* it must keep apart in space. A mitred piece reaches
-        // up to √2 × the profile's reach from its segment (at a right angle: `reach √(1 + tan²)`),
-        // so two pieces cannot meet while their segments are more than 2√2 × reach apart. Pieces
-        // within π × reach of each other along the path are the same bend's, whose own overlap the
-        // fold check above has bounded (a chord of a smooth curve is that close to its neighbours).
+        // Two pieces cannot meet while their segments are more than 2√2 × reach apart (a mitred
+        // piece reaches up to √2 × reach from its segment). Pairs are tested unless they are the
+        // same gentle bend: within π × reach of each other along the path *and* turning through at
+        // most a right angle between them. The fold check alone does not bound a pair that close:
+        // it lets three bends of 90°, 53° and 90° (233° in all) sit in a window under π × reach,
+        // whose first and last pieces then cross (TASK-S6-06's second review, N1). Where this is
+        // conservative, it refuses a legal bend: a circular-arc tube of bend radius under 2 × reach
+        // is refused once the arc passes about 120°.
         let apart = 2.0 * std::f64::consts::SQRT_2 * reach;
         let gap = std::f64::consts::PI * reach;
         let mut before = vec![0.0; n];
+        let mut turned = vec![0.0; n];
         for i in 1..n {
             before[i] = before[i - 1] + lengths[i - 1];
+            if i < n - 1 {
+                let c = dirs[i - 1].dot(dirs[i]);
+                turned[i] = turned[i - 1] + dirs[i - 1].cross(dirs[i]).length().atan2(c);
+            }
         }
         for i in 0..n - 1 {
             for j in i + 2..n - 1 {
-                // Along the path from the end of segment i to the start of segment j.
-                if before[j] - before[i + 1] < gap {
+                // From the end of segment i to the start of segment j: the length of path between
+                // them, and the turning at the joints between (joints i + 1 to j).
+                let same_bend =
+                    before[j] - before[i + 1] < gap && turned[j] - turned[i] <= std::f64::consts::FRAC_PI_2;
+                if same_bend {
                     continue;
                 }
                 let d = segment_distance(points[i], points[i + 1], points[j], points[j + 1]);
