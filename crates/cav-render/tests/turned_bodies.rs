@@ -56,17 +56,28 @@ fn a_turned_body_is_drawn_as_its_unturned_self_turned() {
     assert!(plain.len() >= 36, "{} corners", plain.len());
     assert_eq!(plain.len(), turned.len());
     let about = Vec3::from_array(AT);
-    let by = |q: Quat, p: [f32; 3]| about + q.rotate(Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) - about);
+    let by = |q: Quat, p: [f32; 3]| {
+        about + q.rotate(Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) - about)
+    };
     let (mut worst, mut moved, mut wrong_way) = (0.0f64, 0.0f64, 0.0f64);
     for ((p, pn), (t, tn)) in plain.iter().zip(&turned) {
         let want = by(turn, *p);
         worst = worst.max((Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2])) - want).length());
         let normal = turn.rotate(Vec3::new(f64::from(pn[0]), f64::from(pn[1]), f64::from(pn[2])));
         assert!(near(*tn, normal, 1e-6), "a normal {tn:?} against {normal:?}");
-        moved = moved.max((Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2])) - Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))).length());
-        wrong_way = wrong_way.max((Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2])) - by(turn.conjugate(), *p)).length());
+        moved = moved.max(
+            (Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2]))
+                - Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+            .length(),
+        );
+        wrong_way = wrong_way.max(
+            (Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2])) - by(turn.conjugate(), *p))
+                .length(),
+        );
     }
-    eprintln!("P8 (CPU): the worst corner {worst:.2e} m from the unturned box turned; the turn moved a corner {moved:.3} m");
+    eprintln!(
+        "P8 (CPU): the worst corner {worst:.2e} m from the unturned box turned; the turn moved a corner {moved:.3} m"
+    );
     assert!(worst <= 1e-5, "{worst}");
     assert!(moved > 0.1, "the control: turning must move the drawing: {moved}");
     assert!(wrong_way > 0.1, "the control: Rᵀ for R draws elsewhere: {wrong_way}");
@@ -85,7 +96,8 @@ fn a_turning_body_carries_its_axes() {
     // The x axis (the red line), turned a quarter about z, points north (+y) from the position.
     let at = Vec3::from_array(AT).to_f32();
     let red = |lines: &[cav_render::scene::Line]| {
-        let l = lines.iter().find(|l| l.a == at && l.colour[0] > 0.5 && l.colour[1] < 0.2).expect("the x axis");
+        let l =
+            lines.iter().find(|l| l.a == at && l.colour[0] > 0.5 && l.colour[1] < 0.2).expect("the x axis");
         [l.b[0] - at[0], l.b[1] - at[1], l.b[2] - at[2]]
     };
     let [x, y, z] = red(&turned);

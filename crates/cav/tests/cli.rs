@@ -393,9 +393,24 @@ fn cli_get_set_ls_edit_a_file() {
     let mut by_console = cav_engine::Engine::new();
     by_console.apply(cav_engine::Command::Load(Box::new(cav_sim::load(path).unwrap()))).unwrap();
     by_console.run_line(&format!("set bodies[0].orientation {orient}")).unwrap();
-    assert_eq!(cav_sim::load(turned.to_str().unwrap()).unwrap(), *by_console.spec(), "the same spec as the console");
-    let bad = cav(&["set", path, "bodies[0].orientation", r#"{"Spin": {"axis": [0, 0, 2], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0]}}"#, "--out", turned.to_str().unwrap()]);
-    assert!(!bad.status.success() && stderr(&bad).contains("bodies[0].orientation.Spin.axis"), "{}", stderr(&bad));
+    assert_eq!(
+        cav_sim::load(turned.to_str().unwrap()).unwrap(),
+        *by_console.spec(),
+        "the same spec as the console"
+    );
+    let bad = cav(&[
+        "set",
+        path,
+        "bodies[0].orientation",
+        r#"{"Spin": {"axis": [0, 0, 2], "frequency": 0.05, "phase": 0, "pivot": [0, 0, 0]}}"#,
+        "--out",
+        turned.to_str().unwrap(),
+    ]);
+    assert!(
+        !bad.status.success() && stderr(&bad).contains("bodies[0].orientation.Spin.axis"),
+        "{}",
+        stderr(&bad)
+    );
     // The schema at a path, with no scene at all.
     let schema: serde_json::Value =
         serde_json::from_str(&stdout(&cav(&["schema", "bodies[0].mass"]))).unwrap();

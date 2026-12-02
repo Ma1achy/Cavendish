@@ -111,9 +111,7 @@ fn orientation_from_every_surface() {
     by_line.run_line("load comb").unwrap();
     let before = by_line.spec().clone();
     let depth = by_line.depth().0;
-    by_line
-        .run_line(&format!("set bodies[0].orientation {value}"))
-        .unwrap_or_else(|why| panic!("{why}"));
+    by_line.run_line(&format!("set bodies[0].orientation {value}")).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(by_line.depth().0, depth + 1, "one step");
     let mut by_command = Engine::new();
     by_command.run_line("load comb").unwrap();
@@ -132,7 +130,10 @@ fn orientation_from_every_surface() {
     by_command.run_line("get bodies[0].orientation").unwrap();
     let listing = cav_sim::paths::ls(by_command.spec(), "bodies[0].orientation.Spin").unwrap();
     let text = format!("{listing:?}");
-    assert!(text.contains("frequency") && text.contains("Hz") && text.contains("phase") && text.contains('°'), "{text}");
+    assert!(
+        text.contains("frequency") && text.contains("Hz") && text.contains("phase") && text.contains('°'),
+        "{text}"
+    );
     // Control: a non-unit axis is refused, naming the field, and nothing changes.
     let bad = serde_json::json!({ "Spin": { "axis": [0.0, 0.0, 2.0], "frequency": 0.05, "phase": 0.0, "pivot": [0.0, 0.0, 0.0] } });
     let spec = by_line.spec().clone();

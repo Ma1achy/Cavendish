@@ -7,10 +7,10 @@ use cav_core::voxel::kernel::{TreeBody, cube_difference_along, upper_point_in_bo
 use cav_core::voxel::tree::{Leaf, VoxTree};
 use cav_core::voxel::{Grid, morton};
 use cav_core::{Quat, Vec3};
-use cav_sim::read::{self, Signal};
-use cav_sim::{BodySpec, Motion, Orientation, SceneSpec, ShapeKind, ShapeSpec, TowerSpec, dev};
 #[allow(unused_imports)]
 use cav_sim::paths;
+use cav_sim::read::{self, Signal};
+use cav_sim::{BodySpec, Motion, Orientation, SceneSpec, ShapeKind, ShapeSpec, TowerSpec, dev};
 
 /// One AION-10 tower at the origin firing every 2 s, a timeline of `duration` seconds, and `bodies`.
 fn scene_with(duration: f64, bodies: Vec<BodySpec>) -> SceneSpec {
@@ -102,7 +102,11 @@ fn turning_nothing_changes_nothing() {
         if plain.world.is_some() || SLOW.contains(&entry.name) {
             continue;
         }
-        assert!(!plain.to_ron().contains("orientation"), "{}: an absent orientation is not written", entry.name);
+        assert!(
+            !plain.to_ron().contains("orientation"),
+            "{}: an absent orientation is not written",
+            entry.name
+        );
         let before = read::signal(&plain).unwrap();
         let after = read::signal(&library_scene(entry.name, Some(nothing.clone()))).unwrap();
         assert!(same_bits(&before, &after), "{}: a turn of nothing changed the read", entry.name);
@@ -148,25 +152,38 @@ fn slow_turning_nothing_changes_nothing_in_a_world() {
 /// centred on the body's origin (so a quarter turn about z maps the lattice to itself).
 fn l_tree(cells: &[[u32; 3]]) -> VoxTree {
     let pitch = 0.1;
-    let grid = Grid { origin: Vec3::new(-2.0, -2.0, -2.0) * pitch, pitch, depth: 2, cells: [4, 4, 4], supersample: 1 };
-    let leaves = cells
-        .iter()
-        .map(|c| Leaf { key: morton::encode(*c), level: 0, count: 1, material: 0 })
-        .collect();
+    let grid = Grid {
+        origin: Vec3::new(-2.0, -2.0, -2.0) * pitch,
+        pitch,
+        depth: 2,
+        cells: [4, 4, 4],
+        supersample: 1,
+    };
+    let leaves =
+        cells.iter().map(|c| Leaf { key: morton::encode(*c), level: 0, count: 1, material: 0 }).collect();
     VoxTree::build(grid, leaves, 50.0).unwrap()
 }
 
 const L: [[u32; 3]; 5] = [[0, 0, 1], [1, 0, 1], [2, 0, 1], [0, 1, 1], [0, 2, 1]];
 
 /// Each leaf's kernel in the body's frame, summed in the tree's order: the test's own reference.
-fn reference(tree: &VoxTree, turn: Quat, position: Vec3, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64) -> [f64; 2] {
+fn reference(
+    tree: &VoxTree,
+    turn: Quat,
+    position: Vec3,
+    tower: Vec3,
+    heights: [f64; 2],
+    lower: f64,
+    upper: f64,
+) -> [f64; 2] {
     let offset = position - tower;
     let direction = turn.rotate_inverse(Vec3::Z);
     heights.map(|height| {
         let top = upper_point_in_body(turn, offset, height, upper);
         let mut sum = 0.0;
         for leaf in &tree.leaves {
-            let (centre, mass, side) = (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level));
+            let (centre, mass, side) =
+                (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level));
             sum += cube_difference_along(mass, side, top - centre, direction, lower - upper);
         }
         sum
@@ -207,14 +224,19 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
             let got = body.difference(Vec3::ZERO, heights, lower, upper, t);
             let want = reference(&tree, turn, position, Vec3::ZERO, heights, lower, upper);
             assert_eq!(bits(&got), bits(&want), "{} at t = {t}", orientation.kind());
-            let plain = TreeBody::new(&tree, move |_| position).difference(Vec3::ZERO, heights, lower, upper, t);
+            let plain =
+                TreeBody::new(&tree, move |_| position).difference(Vec3::ZERO, heights, lower, upper, t);
             differs = differs.max((got[0] - plain[0]).abs() / plain[0].abs());
             // Control: the pose applied twice.
             let twice = reference(&tree, turn.mul(turn), position, Vec3::ZERO, heights, lower, upper);
             twice_differs = twice_differs.max((twice[0] - want[0]).abs() / want[0].abs());
         }
         assert!(differs > 1e-6, "{}: turning the body must change its read: {differs:e}", orientation.kind());
-        assert!(twice_differs > 1e-6, "{}: the control, a pose applied twice, must differ: {twice_differs:e}", orientation.kind());
+        assert!(
+            twice_differs > 1e-6,
+            "{}: the control, a pose applied twice, must differ: {twice_differs:e}",
+            orientation.kind()
+        );
     }
     // The physical check: a quarter turn about z of the L is the L built on the turned lattice
     // (cell (i, j) of the 4 × 4 lattice centred on the origin goes to (3 − j, i)).
@@ -223,7 +245,10 @@ fn a_turned_body_reads_as_its_arm_points_turned() {
     let on_lattice = TreeBody::new(&l_tree(&turned_cells), move |_| position);
     let o = quarter.clone();
     let by_turning = TreeBody::new(&tree, move |_| position).turned(move |t| o.rotation(t));
-    let (a, b) = (on_lattice.difference(Vec3::ZERO, heights, lower, upper, 1.0), by_turning.difference(Vec3::ZERO, heights, lower, upper, 1.0));
+    let (a, b) = (
+        on_lattice.difference(Vec3::ZERO, heights, lower, upper, 1.0),
+        by_turning.difference(Vec3::ZERO, heights, lower, upper, 1.0),
+    );
     for k in 0..2 {
         assert!((a[k] - b[k]).abs() <= 1e-11 * a[k].abs(), "{a:?} against {b:?}");
     }
@@ -245,7 +270,10 @@ fn first(series: (Vec<f64>, Vec<f64>), n: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// A 1.0 × 0.1 × 0.1 m bar of voxels (pitch 0.05 m, 2 samples a side), of `material`.
 fn bar(material: Option<&str>) -> ShapeSpec {
-    ShapeSpec { material: material.map(str::to_owned), ..ShapeSpec::new(ShapeKind::Cuboid { size: [1.0, 0.1, 0.1] }, 0.05, 2) }
+    ShapeSpec {
+        material: material.map(str::to_owned),
+        ..ShapeSpec::new(ShapeKind::Cuboid { size: [1.0, 0.1, 0.1] }, 0.05, 2)
+    }
 }
 
 /// A scene of one bar, 2 m from tower 1 at the height of its atoms, spinning at `f` about the
@@ -265,7 +293,10 @@ fn spinning_bar(f: f64, heavier_end: bool) -> (Vec<f64>, Vec<f64>) {
             kind: PartKind::Solid { shape: ShapeKind::Cuboid { size: [0.1, 0.1, 0.1] } },
         });
     }
-    let body = turned(BodySpec::shaped("bar", 1.0, shape, Motion::Static { position: [2.0, 0.0, 2.5] }), spin(f, [0.0; 3]));
+    let body = turned(
+        BodySpec::shaped("bar", 1.0, shape, Motion::Static { position: [2.0, 0.0, 2.5] }),
+        spin(f, [0.0; 3]),
+    );
     scene.bodies = vec![body];
     assert_eq!(scene.validate(), Ok(()));
     first(gradiometer(&scene), 100)
@@ -311,7 +342,12 @@ fn rotor_body(point: bool, motion: Motion, orientation: Option<Orientation>) -> 
     let mut body = if point {
         BodySpec::moving("rotor", 100.0, motion)
     } else {
-        BodySpec::shaped("rotor", 100.0, ShapeSpec::new(ShapeKind::Cuboid { size: [0.2; 3] }, 0.05, 2), motion)
+        BodySpec::shaped(
+            "rotor",
+            100.0,
+            ShapeSpec::new(ShapeKind::Cuboid { size: [0.2; 3] }, 0.05, 2),
+            motion,
+        )
     };
     body.orientation = orientation;
     body
@@ -326,12 +362,15 @@ fn rotor_agreement() -> f64 {
     let (f, r, at) = (0.05, 0.5, [2.0, 0.0, 2.5]);
     let spun = alone(rotor_body(true, Motion::Static { position: at }, Some(spin(f, [r, 0.0, 0.0]))));
     // centre − R(t)·pivot = at − r (cos θ, sin θ, 0): a circle with u = −r x̂ and v = −r ŷ.
-    let orbit = Motion::Circular { centre: at, u: [-r, 0.0, 0.0], v: [0.0, -r, 0.0], frequency: f, phase: 0.0 };
+    let orbit =
+        Motion::Circular { centre: at, u: [-r, 0.0, 0.0], v: [0.0, -r, 0.0], frequency: f, phase: 0.0 };
     let circled = alone(rotor_body(true, orbit, None));
-    let worst = spun.1.iter().zip(&circled.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
+    let worst =
+        spun.1.iter().zip(&circled.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
     // Control: the pivot on the other side is another orbit.
     let other = alone(rotor_body(true, Motion::Static { position: at }, Some(spin(f, [-r, 0.0, 0.0]))));
-    let miss = spun.1.iter().zip(&other.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
+    let miss =
+        spun.1.iter().zip(&other.1).map(|(a, b)| (a - b).abs() / a.abs().max(b.abs())).fold(0.0, f64::max);
     assert!(miss > 1e-3, "an orbit on the other side must differ: {miss:e}");
 
     // (b) the cube on the arm: a line at f; (c) at the centre none.
@@ -346,7 +385,10 @@ fn rotor_agreement() -> f64 {
          point on Spin against Circular {worst:.2e}; centred cube's line at f {centred_f:.2e} against its static signal {static_signal:.3e}"
     );
     assert!(at_f > 1e-6, "the orbiting cube has a line at f: {at_f:e}");
-    assert!(centred_f <= 1e-12 * static_signal.abs(), "a cube turning about its centre has no line at f: {centred_f:e}");
+    assert!(
+        centred_f <= 1e-12 * static_signal.abs(),
+        "a cube turning about its centre has no line at f: {centred_f:e}"
+    );
     worst
 }
 
@@ -379,7 +421,10 @@ fn spinning_cylinder(f: f64, extra: bool) -> (Vec<f64>, Vec<f64>) {
             kind: PartKind::Solid { shape: ShapeKind::Cuboid { size: [0.05; 3] } },
         });
     }
-    alone(turned(BodySpec::shaped("cylinder", 1.0, shape, Motion::Static { position: [1.6, 0.0, 2.5] }), spin(f, [0.0; 3])))
+    alone(turned(
+        BodySpec::shaped("cylinder", 1.0, shape, Motion::Static { position: [1.6, 0.0, 2.5] }),
+        spin(f, [0.0; 3]),
+    ))
 }
 
 /// P6. Criterion, written first: a voxel cylinder spinning about its axis at f = 0.025 Hz: every
@@ -394,8 +439,12 @@ fn lattice_only_lines() -> f64 {
     let lines: Vec<f64> = (1..=9).map(|k| line(&times, &values, f64::from(k) * f)).collect();
     let largest = lines.iter().fold(0.0f64, |m, v| m.max(*v));
     eprintln!("P6 the cylinder's lines at f … 9f (rad): {lines:?}");
-    assert!(lines[3] > 0.0 && lines[3] == largest || lines[7] == largest, "the largest is a lattice line: {lines:?}");
-    let off_lattice = lines.iter().enumerate().filter(|(k, _)| (k + 1) % 4 != 0).map(|(_, v)| *v).fold(0.0f64, f64::max);
+    assert!(
+        lines[3] > 0.0 && lines[3] == largest || lines[7] == largest,
+        "the largest is a lattice line: {lines:?}"
+    );
+    let off_lattice =
+        lines.iter().enumerate().filter(|(k, _)| (k + 1) % 4 != 0).map(|(_, v)| *v).fold(0.0f64, f64::max);
     let (times, values) = spinning_cylinder(f, true);
     let broken = line(&times, &values, f);
     eprintln!("P6 control, a cell added on one side: the line at f is {broken:e} rad");
@@ -413,4 +462,38 @@ cav_validate::case! {
     unit: Relative,
     tolerance: 1e-9,
     measure: cav_validate::Measured::Error(lattice_only_lines()),
+}
+
+// ---------------------------------------------------------------------------------------------
+// The leaf view of a turned body (the Phase colouring and the Probe tool).
+
+/// Criterion, written first: for a box turned 33° about an axis, the leaves' shares of tower 1's
+/// phase at a shot (`leaf_phases_of`) sum to the body's own read of the shot within 1e-6 of it
+/// (each leaf is read to the tolerance of the read, 1e-10 rad, so the sum is good to about that
+/// many times the leaves' number: 1e-6 of a signal of 1e-2 rad is 1e-8, a hundred times that for
+/// 80 leaves); control: the same leaves read as if the body were not turned
+/// (`leaf_phases`) sum to a value at least a part in a thousand away (a thousand times the
+/// match; it measured 9e-3, the turn of a 0.8 m box being a small matter at 1.5 m).
+#[test]
+fn the_leaf_shares_of_a_turned_body_sum_to_its_read() {
+    let shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.8, 0.3, 0.2] }, 0.1, 2);
+    let orientation = Orientation::Fixed { axis: [0.0, 0.6, 0.8], angle: 33.0 };
+    let body = turned(
+        BodySpec::shaped("box", 40.0, shape.clone(), Motion::Static { position: [1.5, 0.3, 2.4] }),
+        orientation,
+    );
+    let scene = scene_with(10.0, vec![body.clone()]);
+    let signal = read::signal(&scene).unwrap();
+    let k = 2;
+    let (time, whole) = (signal.readout(0, k), signal.gradiometer[signal.starts[0] + k]);
+    let tree = shape.tree(40.0, &[]).unwrap();
+    let at = Vec3::new(1.5, 0.3, 2.4);
+    let sum = |phases: Vec<f64>| phases.iter().sum::<f64>();
+    let turned_sum = sum(cav_sim::voxel_view::leaf_phases_of(&scene, 0, &tree, at, 0, time).unwrap());
+    assert!((turned_sum - whole).abs() <= 1e-6 * whole.abs(), "{turned_sum} against {whole}");
+    let unturned_sum = sum(cav_sim::voxel_view::leaf_phases(&scene, &tree, at, 0, time).unwrap());
+    assert!(
+        (unturned_sum - whole).abs() >= 1e-3 * whole.abs(),
+        "the control: {unturned_sum} against {whole}"
+    );
 }

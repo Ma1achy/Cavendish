@@ -100,7 +100,8 @@ fn the_cube_difference_along_any_line() {
     let (mass, side) = (3.7, 0.4);
     let mut numbers = Numbers(11);
     let potential = |p: Vec3| cube_potential(mass, side, p);
-    let (mut far, mut quadrature, mut symmetry, mut swapped, mut vertical_kernel) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut far, mut quadrature, mut symmetry, mut swapped, mut vertical_kernel) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut control = 0.0f64;
     let symmetries = cube_symmetries();
     for k in 0..100_000 {
@@ -120,7 +121,8 @@ fn the_cube_difference_along_any_line() {
         let s = scale(mass, side, upper.length().min(lower.length()), gap);
         let along = cube_difference_along(mass, side, upper, direction, gap);
         let image = &symmetries[k % 48];
-        let mirrored = cube_difference_along(mass, side, symmetric(upper, image), symmetric(direction, image), gap);
+        let mirrored =
+            cube_difference_along(mass, side, symmetric(upper, image), symmetric(direction, image), gap);
         symmetry = symmetry.max((along - mirrored).abs() / (2.0 * DIFFERENCE_EPSILON * s));
         let back = cube_difference_along(mass, side, lower, -direction, gap);
         swapped = swapped.max((along + back).abs() / (2.0 * DIFFERENCE_EPSILON * s));
@@ -146,8 +148,11 @@ fn the_cube_difference_along_any_line() {
         let below = above + gap;
         let vertical = cube_difference(mass, side, across, below, above, gap);
         let along = cube_difference_along(mass, side, Vec3::new(-across[0], -across[1], above), Vec3::Z, gap);
-        let r = Vec3::new(across[0], across[1], above).length().min(Vec3::new(across[0], across[1], below).length());
-        vertical_kernel = vertical_kernel.max((along - vertical).abs() / (DIFFERENCE_EPSILON * scale(mass, side, r, gap)));
+        let r = Vec3::new(across[0], across[1], above)
+            .length()
+            .min(Vec3::new(across[0], across[1], below).length());
+        vertical_kernel =
+            vertical_kernel.max((along - vertical).abs() / (DIFFERENCE_EPSILON * scale(mass, side, r, gap)));
     }
     eprintln!(
         "P2 cube (error over its allowance): series zone {far:.3}, quadrature {quadrature:.3}, symmetry {symmetry:.3}, \
@@ -194,13 +199,18 @@ fn the_faceted_difference_along_any_line() {
         if nearer > EXACT_WITHIN * side {
             continue;
         }
-        let allowed = 200.0 * f64::EPSILON * (nearer / side).max(1.0).powi(2) * (nearer / gap.abs()).max(1.0)
+        let allowed = 200.0
+            * f64::EPSILON
+            * (nearer / side).max(1.0).powi(2)
+            * (nearer / gap.abs()).max(1.0)
             * scale(mass, side, nearer, gap);
         worst = worst.max((along - reference).abs() / allowed);
         let vertical_assumed = plain.difference_along(density, upper, Vec3::Z, gap);
         controlled = controlled.max((vertical_assumed - reference).abs() / allowed);
     }
-    eprintln!("P2 faceted: worst error over P8's allowance {worst:.3}; the vertical-assumed control {controlled:.1e}");
+    eprintln!(
+        "P2 faceted: worst error over P8's allowance {worst:.3}; the vertical-assumed control {controlled:.1e}"
+    );
     assert!(worst <= 1.0, "{worst}");
     assert!(controlled > 100.0, "the control must miss by far more than the law allows: {controlled}");
 }
@@ -222,7 +232,9 @@ fn the_cube_and_the_faceted_cuboid_agree_along_any_line() {
         let gap = numbers.log(0.1, 2.0) * side;
         let a = cube_difference_along(mass, side, upper, direction, gap);
         let b = cube.difference_along(density, upper, direction, gap);
-        worst = worst.max((a - b).abs() / scale(mass, side, upper.length().min((upper + direction * gap).length()), gap));
+        worst = worst.max(
+            (a - b).abs() / scale(mass, side, upper.length().min((upper + direction * gap).length()), gap),
+        );
     }
     eprintln!("P2: the cube kernel against the faceted cuboid along random lines: {worst:.2e} of the scale");
     assert!(worst <= 1e-9, "{worst}");
@@ -243,15 +255,21 @@ fn the_moments_are_read_along_any_line_as_they_are_read_turned() {
         let gap = numbers.log(0.05, 1.0);
         let (below, above) = (upper_world.z + gap, upper_world.z);
         let across = [upper_world.x, upper_world.y];
-        let vertical = quadrupole_difference(2.0, &turn_second_world(&second, turn), across, below, above, gap)
-            + octupole_difference(&turn_third_world(&third, turn), across, below, above);
+        let vertical =
+            quadrupole_difference(2.0, &turn_second_world(&second, turn), across, below, above, gap)
+                + octupole_difference(&turn_third_world(&third, turn), across, below, above);
         let along = quadrupole_difference_along(
             2.0,
             &second,
             turn.rotate_inverse(upper_world),
             turn.rotate_inverse(Vec3::Z),
             gap,
-        ) + octupole_difference_along(&third, turn.rotate_inverse(upper_world), turn.rotate_inverse(Vec3::Z), gap);
+        ) + octupole_difference_along(
+            &third,
+            turn.rotate_inverse(upper_world),
+            turn.rotate_inverse(Vec3::Z),
+            gap,
+        );
         worst = worst.max((along - vertical).abs() / vertical.abs().max(1e-300).max(1e-12));
         // The bound depends on distances only.
         let bound_v = moments_bound(2.0, 0.3, 4, across, below, above);
@@ -320,8 +338,8 @@ fn moments_turn_as_tensors() {
         worst_mass = worst_mass.max((combined.mass - turned.mass).abs() / turned.mass);
         worst_second = worst_second.max(relative_difference(&turned.second, &combined.second));
         worst_third = worst_third.max(relative_difference(&turned.third, &combined.third));
-        worst_centre = worst_centre
-            .max((turned.centre - combined.centre).length() / (combined.centre.length() + 0.01));
+        worst_centre =
+            worst_centre.max((turned.centre - combined.centre).length() / (combined.centre.length() + 0.01));
         // Control: the opposite turn.
         let wrong = root.turned(turn.conjugate());
         control = control.max(relative_difference(&wrong.second, &combined.second));
@@ -329,7 +347,10 @@ fn moments_turn_as_tensors() {
     eprintln!(
         "P3: second {worst_second:.2e}, third {worst_third:.2e}, centre {worst_centre:.2e}, mass {worst_mass:.2e}; Rᵀ control {control:.2e}"
     );
-    assert!(worst_second <= 1e-14 && worst_third <= 1e-14 && worst_centre <= 1e-14, "{worst_second} {worst_third} {worst_centre}");
+    assert!(
+        worst_second <= 1e-14 && worst_third <= 1e-14 && worst_centre <= 1e-14,
+        "{worst_second} {worst_third} {worst_centre}"
+    );
     assert!(worst_mass <= 4.0 * f64::EPSILON, "{worst_mass}");
     assert!(control > 1e-3, "Rᵀ for R must fail: {control}");
     // The identity turn is exactly the moments.

@@ -89,8 +89,12 @@ mod tests {
         let motion = Motion::Static { position: [1.0, 2.0, 3.0] };
         scene.bodies.push(BodySpec::moving("plain", 1.0, motion.clone()));
         let mut turned = BodySpec::moving("turned", 1.0, motion);
-        turned.orientation =
-            Some(Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.25, phase: 0.0, pivot: [0.5, 0.0, 0.0] });
+        turned.orientation = Some(Orientation::Spin {
+            axis: [0.0, 0.0, 1.0],
+            frequency: 0.25,
+            phase: 0.0,
+            pivot: [0.5, 0.0, 0.0],
+        });
         scene.bodies.push(turned);
         scene
     }
@@ -102,7 +106,10 @@ mod tests {
         let g = scene.array.instrument.gravity;
         for t in [0.0, 0.7, 5.3] {
             let plain = poses.pose(0, t);
-            assert_eq!(plain.position.to_array().map(f64::to_bits), scene.bodies[0].motion.position(t, g).map(f64::to_bits));
+            assert_eq!(
+                plain.position.to_array().map(f64::to_bits),
+                scene.bodies[0].motion.position(t, g).map(f64::to_bits)
+            );
             assert!(plain.rotation.is_identity() && !poses.is_turned(0));
         }
         // The turned body's pivot stays where its motion says; its centre does not.

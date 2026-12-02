@@ -308,7 +308,11 @@ impl Quat {
     #[must_use]
     pub fn normalised(self) -> Self {
         let l = (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
-        if l > 0.0 { Self { w: self.w / l, x: self.x / l, y: self.y / l, z: self.z / l } } else { Self::IDENTITY }
+        if l > 0.0 {
+            Self { w: self.w / l, x: self.x / l, y: self.y / l, z: self.z / l }
+        } else {
+            Self::IDENTITY
+        }
     }
 
     /// Whether this is exactly no turn (`w = 1`, the vector part zero, a negative zero counting

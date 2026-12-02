@@ -152,9 +152,13 @@ impl Orientation {
                 nutation_frequency: 0.0,
                 spin_frequency: 0.05,
             },
-            "FreeTop" => {
-                Self::FreeTop { axis: z, tilt: 20.0, precession_frequency: 0.02, inertia_ratio: 0.5, phase: 0.0 }
-            }
+            "FreeTop" => Self::FreeTop {
+                axis: z,
+                tilt: 20.0,
+                precession_frequency: 0.02,
+                inertia_ratio: 0.5,
+                phase: 0.0,
+            },
             _ => return None,
         })
     }
@@ -237,7 +241,8 @@ impl Orientation {
                 Some(precession_frequency.max(spin_frequency))
             }
             Self::FreeTop { precession_frequency, tilt, inertia_ratio, .. } => {
-                let spin = precession_frequency * radians(tilt).cos().abs() * (1.0 / inertia_ratio - 1.0).abs();
+                let spin =
+                    precession_frequency * radians(tilt).cos().abs() * (1.0 / inertia_ratio - 1.0).abs();
                 Some(precession_frequency.max(spin))
             }
         }
@@ -344,7 +349,8 @@ mod tests {
         let spin = Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.25, phase: 0.0, pivot: [0.0; 3] };
         assert!(close(spin.rotation(1.0).rotate(Vec3::X), Vec3::Y, 1e-15));
         // A phase of 90° is the same turn at t = 0.
-        let phased = Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.25, phase: 90.0, pivot: [0.0; 3] };
+        let phased =
+            Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.25, phase: 90.0, pivot: [0.0; 3] };
         assert!(close(phased.rotation(0.0).rotate(Vec3::X), Vec3::Y, 1e-15));
         // Control: the opposite axis turns the other way.
         let back = Orientation::Spin { axis: [0.0, 0.0, -1.0], frequency: 0.25, phase: 0.0, pivot: [0.0; 3] };
@@ -357,7 +363,8 @@ mod tests {
         for axis in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.6, 0.0, -0.8]] {
             assert!(Orientation::Fixed { axis, angle: 0.0 }.rotation(3.0).is_identity(), "{axis:?}");
         }
-        let at_rest = Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.3, phase: 0.0, pivot: [0.0; 3] };
+        let at_rest =
+            Orientation::Spin { axis: [0.0, 0.0, 1.0], frequency: 0.3, phase: 0.0, pivot: [0.0; 3] };
         assert!(at_rest.rotation(0.0).is_identity());
         // Control: a turn of a billionth of a radian is not.
         let tiny = Orientation::Fixed { axis: [1.0, 0.0, 0.0], angle: 1e-9_f64.to_degrees() };

@@ -25,11 +25,11 @@
 //! Frames: the solid's own frame is the body's, centred on the body's position (the world's axes:
 //! bodies do not turn), metres; masses kg; densities kg/m³; the source's results kg/m (`V/G`).
 
-use cav_core::voxel::kernel::upper_point_in_body;
-use cav_core::{Quat, Vec3};
 use cav_core::forward::Source;
 use cav_core::polyhedral::Faceted;
+use cav_core::voxel::kernel::upper_point_in_body;
 use cav_core::voxel::summary::{ABSOLUTE_ORDERS, Summary};
+use cav_core::{Quat, Vec3};
 
 pub use crate::shape::MAX_EXACT_FACES;
 
@@ -182,7 +182,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> ExactBody<P> {
     /// The read of a turned body at one instant (`offset` the body's origin from the tower's
     /// base): near, the closed form along the arm line taken into the body's frame; far, the
     /// vertical expansion of the moments turned into the world's axes.
-    fn difference_turned(&self, turn: Quat, offset: Vec3, heights: [f64; 2], lower: f64, upper: f64) -> [f64; 2] {
+    fn difference_turned(
+        &self,
+        turn: Quat,
+        offset: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+    ) -> [f64; 2] {
         let gap = lower - upper;
         let direction = turn.rotate_inverse(Vec3::Z);
         let summary = self.summary.turned(turn);

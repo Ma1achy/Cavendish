@@ -547,6 +547,33 @@ pub fn leaf_phases(
     tower: usize,
     time: f64,
 ) -> Result<Vec<f64>, String> {
+    leaf_phases_turned(scene, None, tree, at, tower, time)
+}
+
+/// [`leaf_phases`] for body `n` of the scene, turned as its orientation says (TASK-S6-09): each
+/// leaf alone is read in the body's frame, as the body is.
+///
+/// # Errors
+/// As [`leaf_phases`].
+pub fn leaf_phases_of(
+    scene: &SceneSpec,
+    n: usize,
+    tree: &VoxTree,
+    at: Vec3,
+    tower: usize,
+    time: f64,
+) -> Result<Vec<f64>, String> {
+    leaf_phases_turned(scene, scene.bodies.get(n).and_then(|b| b.orientation.as_ref()), tree, at, tower, time)
+}
+
+fn leaf_phases_turned(
+    scene: &SceneSpec,
+    orientation: Option<&crate::Orientation>,
+    tree: &VoxTree,
+    at: Vec3,
+    tower: usize,
+    time: f64,
+) -> Result<Vec<f64>, String> {
     let base =
         scene.array.towers.get(tower).ok_or_else(|| format!("there is no tower {}", tower + 1))?.position;
     // The tower's own instrument: a tower may override the array's (TASK-S3-08).
@@ -564,12 +591,18 @@ pub fn leaf_phases(
             tree.leaves.len()
         ));
     }
-    Ok(tree.leaves.iter().map(|leaf| one_leaf(&reader, tree, leaf, at, base, time, most_nodes)).collect())
+    Ok(tree
+        .leaves
+        .iter()
+        .map(|leaf| one_leaf(&reader, orientation, tree, leaf, at, base, time, most_nodes))
+        .collect())
 }
 
 /// The leaf on its own, read with the rule of the instrument: one rule, and its check.
+#[allow(clippy::too_many_arguments)]
 fn one_leaf(
     reader: &Reader,
+    orientation: Option<&crate::Orientation>,
     tree: &VoxTree,
     leaf: &cav_core::voxel::Leaf,
     at: Vec3,
@@ -577,7 +610,10 @@ fn one_leaf(
     time: f64,
     most_nodes: u64,
 ) -> f64 {
-    let body = TreeBody::single(tree, leaf, |_| at);
+    let mut body = TreeBody::single(tree, leaf, |_| at);
+    if let Some(orientation) = orientation.cloned() {
+        body = body.turned(move |t| orientation.rotation(t));
+    }
     reader
         .read_to_within(Vec3::from_array(base), &body, time, PHASE_TOLERANCE, most_nodes)
         .reading
@@ -598,11 +634,40 @@ pub fn leaf_phase(
     tower: usize,
     time: f64,
 ) -> Result<f64, String> {
+    leaf_phase_turned(scene, None, tree, leaf, at, tower, time)
+}
+
+/// [`leaf_phase`] for body `n` of the scene, turned as its orientation says (TASK-S6-09).
+///
+/// # Errors
+/// As [`leaf_phase`].
+pub fn leaf_phase_of(
+    scene: &SceneSpec,
+    n: usize,
+    tree: &VoxTree,
+    leaf: &cav_core::voxel::Leaf,
+    at: Vec3,
+    tower: usize,
+    time: f64,
+) -> Result<f64, String> {
+    let orientation = scene.bodies.get(n).and_then(|b| b.orientation.as_ref());
+    leaf_phase_turned(scene, orientation, tree, leaf, at, tower, time)
+}
+
+fn leaf_phase_turned(
+    scene: &SceneSpec,
+    orientation: Option<&crate::Orientation>,
+    tree: &VoxTree,
+    leaf: &cav_core::voxel::Leaf,
+    at: Vec3,
+    tower: usize,
+    time: f64,
+) -> Result<f64, String> {
     let base =
         scene.array.towers.get(tower).ok_or_else(|| format!("there is no tower {}", tower + 1))?.position;
     let reader = Reader::new(scene.array.instrument_of(tower).instrument());
     let most_nodes = LEAF_REFINEMENT * reader.instrument().node_count(&[]);
-    Ok(one_leaf(&reader, tree, leaf, at, base, time, most_nodes))
+    Ok(one_leaf(&reader, orientation, tree, leaf, at, base, time, most_nodes))
 }
 
 /// The voxel frame of `scene` at `time`, with `trees[n]` body `n`'s tree (None for a body that is
@@ -695,7 +760,7 @@ pub fn voxel_frame_drawn(
     for (n, tree) in present {
         let at = body_at(scene, n, time);
         let phases = if colouring.field == LeafField::Phase {
-            match leaf_phases(scene, tree, at, colouring.tower, time) {
+            match leaf_phases_of(scene, n, tree, at, colouring.tower, time) {
                 Ok(phases) => Some(phases),
                 Err(why) => {
                     frame.notes.push(format!("`{}` is not coloured by phase: {why}", scene.bodies[n].label));

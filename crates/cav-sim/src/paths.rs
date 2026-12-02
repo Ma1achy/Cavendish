@@ -1010,10 +1010,17 @@ mod tests {
         assert!(spec.bodies.iter().any(|b| b.orientation.is_none()));
         assert!(!spec.bodies.iter().any(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == "Wobble")));
         // Its fields are listed with their units: degrees and hertz.
-        let spin = spec.bodies.iter().position(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == "Spin")).unwrap();
+        let spin = spec
+            .bodies
+            .iter()
+            .position(|b| b.orientation.as_ref().is_some_and(|o| o.kind() == "Spin"))
+            .unwrap();
         let listed = ls(&spec, &format!("bodies[{spin}].orientation.Spin")).unwrap();
         let unit = |name: &str| listed.iter().find(|e| e.name == name).and_then(|e| e.unit.clone());
-        assert_eq!((unit("frequency").as_deref(), unit("phase").as_deref(), unit("pivot").as_deref()), (Some("Hz"), Some("°"), Some("m")));
+        assert_eq!(
+            (unit("frequency").as_deref(), unit("phase").as_deref(), unit("pivot").as_deref()),
+            (Some("Hz"), Some("°"), Some("m"))
+        );
     }
 
     #[test]

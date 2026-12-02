@@ -391,10 +391,8 @@ pub fn write_with(
 
     let gravity = spec.array.instrument.gravity;
     let mut file = create(dir, "source_position.npy")?;
-    let positions = spec
-        .bodies
-        .iter()
-        .flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
+    let positions =
+        spec.bodies.iter().flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
     let written = npy::write_f64(&mut file, &[bodies, nominal, 3], positions);
     finish(dir, "source_position.npy", written, file)?;
     list(

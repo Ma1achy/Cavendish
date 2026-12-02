@@ -8,7 +8,10 @@ use cav_core::{Quat, Vec3};
 use cav_gpu::Gpu;
 use cav_render::{BACKGROUND_SRGB, Camera, Frame, Renderer};
 use cav_sim::voxel_view::{Colouring, Overlay, voxel_frame};
-use cav_sim::{BodySpec, DrawStyle, Motion, NamedView, Orientation, Projection, SceneSpec, ShapeKind, ShapeSpec, ViewSpec, dev};
+use cav_sim::{
+    BodySpec, DrawStyle, Motion, NamedView, Orientation, Projection, SceneSpec, ShapeKind, ShapeSpec,
+    ViewSpec, dev,
+};
 
 const SIZE: [u32; 2] = [800, 600];
 const AT: [f64; 3] = [3.0, 0.0, 1.0];
@@ -16,7 +19,8 @@ const HALF: Vec3 = Vec3::new(0.8, 0.3, 0.2);
 
 fn scene(orientation: Option<Orientation>) -> SceneSpec {
     let mut scene = dev::void();
-    let shape = ShapeSpec::new(ShapeKind::Cuboid { size: [2.0 * HALF.x, 2.0 * HALF.y, 2.0 * HALF.z] }, 0.05, 2);
+    let shape =
+        ShapeSpec::new(ShapeKind::Cuboid { size: [2.0 * HALF.x, 2.0 * HALF.y, 2.0 * HALF.z] }, 0.05, 2);
     let mut body = BodySpec::shaped("box", 50.0, shape, Motion::Static { position: AT });
     body.orientation = orientation;
     scene.bodies = vec![body];

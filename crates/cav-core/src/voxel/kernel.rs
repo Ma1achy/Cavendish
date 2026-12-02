@@ -660,7 +660,15 @@ fn difference_along_within(
         octants(side)
             .iter()
             .map(|c| {
-                difference_along_within(0.125 * mass, 0.5 * side, upper - *c, direction, gap, epsilon, depth + 1)
+                difference_along_within(
+                    0.125 * mass,
+                    0.5 * side,
+                    upper - *c,
+                    direction,
+                    gap,
+                    epsilon,
+                    depth + 1,
+                )
             })
             .sum()
     };
@@ -1151,7 +1159,14 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// [`Self::is_near`] with the arm points in the body's frame.
-    fn is_near_along(&self, solid: &super::cut::PieceSolid, q: &Quad, top: Vec3, direction: Vec3, gap: f64) -> bool {
+    fn is_near_along(
+        &self,
+        solid: &super::cut::PieceSolid,
+        q: &Quad,
+        top: Vec3,
+        direction: Vec3,
+        gap: f64,
+    ) -> bool {
         Self::nearer_along(top - solid.centre, direction, gap) < self.within * q.side
     }
 
@@ -1160,7 +1175,9 @@ impl<P: Fn(f64) -> Vec3 + Sync> TreeBody<P> {
         solid
             .parts
             .iter()
-            .map(|(sign, part)| part.difference_along(sign * self.density, top - solid.centre, direction, gap))
+            .map(|(sign, part)| {
+                part.difference_along(sign * self.density, top - solid.centre, direction, gap)
+            })
             .sum()
     }
 
