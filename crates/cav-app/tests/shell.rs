@@ -937,8 +937,21 @@ fn every_schema_field_has_a_widget() {
         kind: cav_sim::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
     });
+    // Every primitive and combinator of the motion trees (TASK-S6-10), each as a body's motion,
+    // and a tree nested four deep: the widget test covers every field of every one of them.
+    let first = spec.bodies[0].label.clone();
+    for kind in cav_sim::Motion::KINDS.into_iter().skip(7) {
+        let mut motion = cav_sim::Motion::starter(kind, [1.0, 2.0, 3.0]).unwrap();
+        if let cav_sim::Motion::In { frame, .. } = &mut motion {
+            frame.clone_from(&first);
+        }
+        spec.bodies.push(cav_sim::BodySpec::moving(&format!("tree {}", kind.to_lowercase()), 1.0, motion));
+    }
+    assert_eq!(spec.validate(), Ok(()));
     let leaves = paths::leaves(&spec, "", 10_000).unwrap();
-    assert!(leaves.len() > 80, "{} fields", leaves.len());
+    assert!(leaves.len() > 150, "{} fields", leaves.len());
+    // Control: without the trees there are far fewer, and none under a combinator.
+    assert!(!leaves.is_empty() && leaves.iter().any(|e| e.path.contains(".Sequence[1].motion.Pass.")));
     let mut seen = std::collections::BTreeSet::new();
     for entry in &leaves {
         let widget = widget_for(entry);
@@ -1006,6 +1019,36 @@ fn every_schema_field_has_a_widget() {
                 assert!(shown.contains(&entry.path), "{selection}: no editor for {}: {shown:?}", entry.path);
             }
         }
+    }
+    // A body with a nested motion on screen: an editor for every field of every part of its tree,
+    // and the part-menu's choice of the kind of each part (a `Warp` inside a `Sequence`).
+    let nested = serde_json::to_string(&cav_sim::Motion::Sequence(vec![
+        cav_sim::Piece {
+            until: 10.0,
+            motion: cav_sim::Motion::Pass { from: [0.0; 3], to: [4.0, 0.0, 0.0], start: 0.0, speed: 1.0 },
+        },
+        cav_sim::Piece {
+            until: 30.0,
+            motion: cav_sim::Motion::Warp {
+                map: cav_sim::TimeMap::Rate { rate: 1.0, offset: 0.0 },
+                motion: Box::new(cav_sim::Motion::Static { position: [4.0, 0.0, 0.0] }),
+            },
+        },
+    ]))
+    .unwrap();
+    rig.shell.run(&format!("set bodies[1].motion {nested}")).unwrap();
+    rig.shell.run("select body 2").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    if let Some(header) = rig.shell.layout().button("fold inspector/lifetime") {
+        rig.click(header.center());
+        rig.frames(vec![vec![], vec![]]);
+    }
+    let spec = rig.shell.engine.spec().clone();
+    let shown: Vec<String> = rig.shell.layout().editors.iter().map(|(path, _)| path.clone()).collect();
+    let tree = paths::leaves(&spec, "bodies[1].motion", 1000).unwrap();
+    assert!(tree.len() >= 10, "{} fields in the tree", tree.len());
+    for entry in &tree {
+        assert!(shown.contains(&entry.path), "no editor for {} of the tree: {shown:?}", entry.path);
     }
     rig.shell.run("select body 1").unwrap();
     rig.frames(vec![vec![], vec![]]);

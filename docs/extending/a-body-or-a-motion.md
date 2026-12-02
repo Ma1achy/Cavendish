@@ -20,10 +20,11 @@ motion must be a function of `t` alone, cheap, and smooth between the times it s
 3. **Where it is not smooth.** In `Motion::breaks()`, the times at which the path has a kink (a
    pass starts and stops). The quadrature cuts its panels there; a kink that is not listed costs
    accuracy silently. Every kind is named in that match, so the compiler asks. It is a list of
-   instants: a motion with a kink in every period (a bounce) cannot be said this way, and is not
-   a motion to add until `breaks` can answer for a span of time.
-4. **What a drag moves.** In `Motion::anchor()`, the point a drag in a pane moves and the name of
-   the field that holds it.
+   instants: a motion with a kink in every period (a bounce) is built as a `Repeat` of a
+   `Sequence` instead (the repeat lists a kink in every copy: `Motion::breaks_within(from, to)`
+   and `Poses::breaks(n, from, to)` answer for a span of time).
+4. **What a drag moves.** In `Motion::anchor()`, the point a drag in a pane moves and the path of
+   the field that holds it (a `String`: a tree's is nested).
 5. **Its frequency**, if it is periodic, in `Motion::frequency()`: the periodogram draws a comb
    at its harmonics.
 6. **How its path is drawn** (`crates/cav-render/src/path.rs`): state its **period** in
@@ -47,6 +48,67 @@ motion must be a function of `t` alone, cheap, and smooth between the times it s
 
 Nothing else needs touching: paths, `ls`, the schema, the editors, the console's `set`, MCP's
 `scene_set`, saving and loading all follow from the type.
+
+## A motion tree: a new primitive, a new combinator, or a motion in a frame
+
+Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-sim/src/motion_tree.rs`,
+`curve.rs`). The seven closed forms above are leaves and keep their bytes. The other kinds:
+
+| Kind | What it is | Where it is not smooth |
+|---|---|---|
+| `Path { points, curve, corners, speed, ramp, start }` | a walk along a polyline (corners rounded by arcs of `corners` metres), a Catmull–Rom curve or cubic Bézier pieces, parametrised by arc length, with a speed and a ramp up and down | its start, the end of each ramp, its end, and where its pieces meet (a line and an arc, two cubics) |
+| `Waypoints { stops, speed, corners, start }` | a walk through stops, standing at each for its `dwell` | as `Path`, and the start and end of every dwell |
+| `Keys { keys, between }` | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic`: the first and last) |
+| `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` | combinators on the motions inside them | derived: see below |
+| `In { frame, motion }` | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
+
+**Compiled once.** A path's arc-length tables are built when a tree is compiled (`Node::compile`),
+not at every position. A scene's bodies are compiled by `Poses` (`SceneSpec::poses()`), which
+resolves `In` frames, refuses a frame that is no body and a circle of frames, and checks the joints.
+**Ask `Poses`, not `motion.position`, wherever a scene is at hand**: `poses.position(n, t)`,
+`pose`, `breaks(n, from, to)`, `period(n)`, `frequency(n)`, `fastest(n)`; `SceneSpec::body_position`
+for a single ask. `Motion::position` on a tree compiles on every call (fine for a test; `Motion::placed`
+compiles once for a loop) and puts an `In` frame at the origin, at rest.
+
+**Adding a combinator** (the pattern, in `motion_tree.rs` unless said): a variant of `Motion` in
+`motion.rs` (docs, units, ranges); an arm in `Node::compile_at`, `Node::eval`, `breaks_into`,
+`cycle`, `fastest` and `check_joints` (the compiler asks, as every `match` names every node), and
+in `Motion::anchor`, `anchor_for`, `shifted`, `kind`, `variant`, `starter`, `validate`, `nodes`,
+`depth` and `collect_frames`. The rules for each:
+
+- **`eval`**: a child sees the same `t` unless the combinator maps time; a combinator that does
+  not change a position's bits where it should not (a warp by the identity, a sum with a static
+  body) must not reach for `mul_add` or reorder the arithmetic (M1 compares bit for bit).
+- **`breaks_into(lo, hi)`**: the kinks inside the window, mapped through the combinator's clock
+  (a repeat puts one in every copy; a warp inverts its map; a reverse reflects them; a frame adds
+  its body's). A combinator that drops its child's is caught by M2's read test.
+- **`cycle`**: `Still`, `Every(period)` or `Never`; a sum repeats when its parts' periods fit
+  (up to 64 of the longer in a whole number of the shorter, to 1e-9); anything that changes the
+  motion over time without a clock of its own (a sequence, an easing) is `Never`.
+- **`fastest`**: an upper estimate in hertz; scaled by what the combinator does to time.
+- **`check_joints`**: a join (a sequence's pieces, a repeat's seam) that is a jump is refused in
+  words naming the path, the time and the gap in metres (`JOINT_TOLERANCE`, 1e-9 m).
+
+**Limits** (`docs/slices/S6.md` §3.1): the tree is at most `MAX_MOTION_DEPTH` 16 deep and
+`MAX_MOTION_NODES` 256 nodes; a path, a walk, a key list or a sequence at most `MAX_PATH_POINTS`
+4096; a body at most `MAX_BREAKS` 100 000 kinks in the timeline. `Motion::validate` refuses each
+saying the number.
+
+**`In` frames.** The frame body's pose is composed with the local motion's (its position plus its
+turn applied to the local position; its turn composed with the body's own orientation). `In`
+belongs at the root of a motion or under `Sequence`, `Repeat`, `Warp` and `Reverse`: a body's turn
+is the frame's turn only through those. Frames nest (a person in a train in a ship), never in a
+circle. A tree's refusals end with the body's label, since a path's index moves.
+
+**Tests that hold a tree**: `tests/motion_trees.rs` in `cav-sim` (M1 to M5: composed against
+closed forms bit for bit, every kink listed and cut at in a read, jumps and frames refused in
+words, paths at their speed against a reference made in the test, a walk on a moving train);
+`a_period_is_when_the_motion_repeats`; `cav-render`'s
+`path::tests::every_kind_of_motion_is_drawn_within_the_bound_or_flagged`;
+`paths::tests::a_nested_motion_gets_and_sets_and_a_tree_past_its_caps_is_refused`; and the app's
+`every_schema_field_has_a_widget` (a body with a nested tree on screen has an editor for every
+field). A new kind is added to `everything()` in `paths.rs`, to the widget test's scene, and to
+those lists.
 
 ## A new kind of orientation
 
