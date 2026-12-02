@@ -50,7 +50,10 @@ New tasks: TASK-S11-09 to -17:
 The S11 row of `plan/REBUILD.md` §9 states the restated exit. The calls worth a second look are the
 brief's §9.
 
-**For the owner (nothing waits on it):** Gradar already exists outside this repository (S1's note
+**Answered by the owner, 2 Dec 2026: the model lives in Cavendish** (the default,
+`python/examples/npe/`). Plugging in Gradar's own model through the same Python loader can come
+later. Publishing benchmark sets is still open; the default (local only) holds.
+**For the owner (as it was asked):** Gradar already exists outside this repository (S1's note
 on the sign change "matters to Gradar's existing data"). Should S11's trained model live in
 Cavendish, as `python/examples/npe/` (the default: one small model that proves the path to the CRB
 table), or should Gradar's own code be the model that S11 judges against the baseline? And are any
