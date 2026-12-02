@@ -37,7 +37,12 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
 6. **The cache.** A new kind makes no old chunk differ, so the region cache needs nothing. But a
    change to how an existing kind (or the voxeliser, or the precedence of pieces) makes its
    chunks must bump `VOXELISER_VERSION` in `crates/cav-core/src/voxel/world.rs`: cached chunks
-   are keyed by it, and a warm cache would otherwise serve the old ones with no warning.
+   are keyed by it, and a warm cache would otherwise serve the old ones with no warning. The
+   same holds for saved chunks in the packed format (`cav_core::voxel::packed`, sealed by
+   `cav_engine::sealed`): they are the voxeliser's bytes, so a change to the voxeliser's output
+   changes what a saved world holds. A change to the *format* (a column, a mode, a cap) is a new
+   `PACKED_VERSION`, never an edit of version 1: its test (`compressed_chunks_round_trip`) and
+   the fuzz (`cav-memtest`'s `packed_memory`) say what must still hold.
 7. **The world store** (S25, `crates/cav-sim/src/world/store.rs`). A piece is in the store's keys
    by its kind's JSON and its material (`WorldKeys`): a new kind needs nothing there, but its
    solid's `bounds` must hold every cell it fills, since a chunk's tree is keyed by the pieces

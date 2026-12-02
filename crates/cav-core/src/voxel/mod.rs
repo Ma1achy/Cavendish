@@ -27,6 +27,7 @@
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
 //! - [`region`]: chunks as bytes, eight cubed to a region file (S4).
+//! - [`packed`]: a chunk as packed bytes, palette, leaves and partial-fill counts in columns (S25).
 //! - [`surface`]: a 64-bit surface tile key (face, level, i, j) beside the chunk key, the map from a
 //!   tile to the chunks under it and back, and neighbours across a cube's face edges; the plane is
 //!   its one-face case (S25).
@@ -44,6 +45,7 @@ pub mod lattice;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
+pub mod packed;
 pub mod profiled;
 pub mod region;
 pub mod revolved;
