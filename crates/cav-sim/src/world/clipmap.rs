@@ -179,6 +179,15 @@ impl Seams {
 /// own, so the camera is within three of its bricks of it, on one side ([`levels`]).
 pub const SEAM_SNAP: f64 = 3.0;
 
+/// How many of a level's own bricks inside its box's edge, across, its seams' band can reach
+/// ([`seam_band`]) wherever the camera is in its snapped brick: the box's half-width `n` less the
+/// band's start, less [`SEAM_SNAP`], rounded up; 0 when the rings have no band. A world wholly
+/// further inside than this never meets the band ([`level_count`]).
+#[must_use]
+pub fn seam_margin(n: i64) -> i64 {
+    seam_band(n).map_or(0, |(d0, _)| (n as f64 - (d0 - SEAM_SNAP)).ceil() as i64)
+}
+
 /// The band over which a level and the next coarser one are cross-faded at the finer level's outer
 /// edge (`docs/slices/S5.md` §2 "Seams", `docs/research/s5-world-octree.md` §7b): `(d₀, w)` in the
 /// finer level's bricks, measured as the largest of the three axes' distances from the camera's
@@ -261,13 +270,28 @@ pub fn levels(grid: &WorldGrid, centre: Vec3, n: i64, count: u8) -> Vec<Level> {
 
 /// How many levels reach from `centre` over the whole of `extent`, at least 1, at most
 /// [`MAX_LEVELS`].
+///
+/// With a seams' band ([`seam_band`]) the last level covers the world only if no point of it can
+/// lie in that level's band, wherever the camera is in its snapped brick: across (x and y), the
+/// world within [`seam_margin`] bricks less than the box's half-width of its middle. Else the next
+/// coarser level, which the band fades to, would come into being at a snap with the band already
+/// over the world, and every point of the band would change level twice (the flicker of
+/// TASK-S25-20, found in TASK-S25-27 to be this: `docs/slices/S25.md` §7.21).
 #[must_use]
 pub fn level_count(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> u8 {
+    level_count_inset(grid, extent, centre, n, seam_margin(n))
+}
+
+/// [`level_count`] with the last level's box taken `m` of its bricks in across: `seam_margin(n)`
+/// there, 0 for the count before TASK-S25-27 (the control arm of the seams' flicker test).
+#[must_use]
+pub fn level_count_inset(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64, m: i64) -> u8 {
     for count in 1..=MAX_LEVELS {
         let last = levels(grid, centre, n, count)[usize::from(count - 1)];
         let (lo, hi) = grid.bricks_of(last.level, extent);
-        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| *a >= b)
-            && [hi.x, hi.y, hi.z].iter().zip(last.hi).all(|(a, b)| *a < b);
+        let inset = [m, m, 0];
+        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).zip(inset).all(|((a, b), i)| *a >= b + i)
+            && [hi.x, hi.y, hi.z].iter().zip(last.hi).zip(inset).all(|((a, b), i)| *a < b - i);
         if covers {
             return count;
         }
@@ -762,12 +786,15 @@ mod tests {
         // The levels reach over a kilometre from its middle, and not with fewer.
         let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.05, supersample: 2 };
         let extent = Aabb::new(Vec3::new(-500.0, -500.0, -2.0), Vec3::new(500.0, 500.0, 25.0));
+        // Since TASK-S25-27 the last level must reach it short of its seams' band (`seam_margin`
+        // of its bricks inside its edge, across), so that the band never lies over the world.
         let count = level_count(&grid, &extent, Vec3::new(0.0, 0.0, 5.0), 16);
         let last = levels(&grid, Vec3::new(0.0, 0.0, 5.0), 16, count)[usize::from(count) - 1];
-        let reach = grid.brick_side(last.level) * 16.0;
+        let clear = (16 - seam_margin(16)) as f64;
+        let reach = grid.brick_side(last.level) * clear;
         assert!(reach >= 500.0, "{count} levels reach {reach}");
         // Control: one level fewer does not reach.
-        assert!(grid.brick_side(last.level - 1) * 16.0 < 500.0, "{count} levels: one fewer would do");
+        assert!(grid.brick_side(last.level - 1) * clear < 500.0, "{count} levels: one fewer would do");
     }
 
     /// [`stand_in_groups`] against a brute force: boxes compared cell by cell in level-0 cells,

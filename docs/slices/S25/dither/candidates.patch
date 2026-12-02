@@ -1,0 +1,490 @@
+diff --git a/crates/cav-render/src/world.rs b/crates/cav-render/src/world.rs
+index 433fd096..29234e68 100644
+--- a/crates/cav-render/src/world.rs
++++ b/crates/cav-render/src/world.rs
+@@ -916,7 +916,8 @@ struct WorldUniform {
+     forward: [f32; 4],
+     params: [f32; 4],
+     /// The camera's continuous place for the clipmap relative to the target (xyz, metres); w: the
+-    /// seams' mode (0 cut, 1 dithered, 2 the control's band on the snapped edge).
++    /// seams' mode (0 cut, 1 dithered, 2 the control's band on the snapped edge, 3 dithered from
++    /// the eased centres, `eased`).
+     seams: [f32; 4],
+     /// The band (`seam_band`): x its start and y its width, in the finer level's bricks; z the
+     /// ring's half-width `n`.
+@@ -926,6 +927,9 @@ struct WorldUniform {
+     rings: [[f32; 4]; 12],
+     /// x: how many chunk draws this frame (the quad buffer's draw list).
+     draws: [u32; 4],
++    /// For each level k from 1, the seams' fade centre in mode 3 relative to the target (xyz,
++    /// metres; `WorldGpu::seam_centre`).
++    eased: [[f32; 4]; 12],
+ }
+ 
+ /// What the cull shader reads.
+@@ -1214,6 +1218,66 @@ impl WorldPipelines {
+     }
+ }
+ 
++/// Where the seams' fade between a level and the next finer one is measured from across
++/// (TASK-S25-27; `docs/slices/S25.md` §7.21 has each measured). Up and down it is always the
++/// camera's height. The fade lies a set distance inside the finer ring's snapped box; the box
++/// moves in steps (a snap, two finer bricks) as the camera moves, so a fade measured from the
++/// camera's continuous place passes a world point once and the box's snap changes it again (the
++/// flicker), while one measured from the snapped middle jumps at each snap (the pop S5's SE1
++/// guards). The candidates between: for a renderer's seams only, never for which bricks stream.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum SeamCentre {
++    /// The camera's continuous place (S5 to TASK-S25-26, option (c)).
++    Camera,
++    /// The finer ring's snapped middle, jumping at each snap (option (a)).
++    Snapped,
++    /// A centre eased toward the snapped middle by `1/frames` of what is left at each drawn frame,
++    /// held within [`cav_sim::world::clipmap::SEAM_EASE_REACH`] finer bricks of it (option (d)).
++    /// It carries state from frame to frame, so a renderer drawing several panes steps it for each.
++    Eased {
++        /// Frames over which most of a snap is eased (the step is 1/frames of the gap), from 1.
++        frames: u32,
++    },
++    /// The snapped middle smoothed over the camera's own travel: a linear ramp `width` finer
++    /// bricks wide centred on each snap ([`cav_sim::world::clipmap::ramped_middle`]). Stateless: the
++    /// same camera place always gives the same fade, in any pane, at any frame rate.
++    Ramped {
++        /// The ramp's width in the finer level's bricks of camera travel, in (0, 2]; 2 is the
++        /// camera's place less one brick, towards 0 the snapped middle.
++        width: f64,
++    },
++}
++
++impl Default for SeamCentre {
++    fn default() -> Self {
++        Self::Camera
++    }
++}
++
++impl std::str::FromStr for SeamCentre {
++    type Err = String;
++
++    /// `camera`, `snapped`, `eased:<frames>` or `ramped:<width>` (finer bricks): the names the
++    /// measurements use (`CAV_SEAM_CENTRE` in the seams' gpu tests).
++    fn from_str(text: &str) -> Result<Self, Self::Err> {
++        let (name, value) = text.split_once(':').unwrap_or((text, ""));
++        let bad = || format!("not a seam centre: {text:?} (camera, snapped, eased:<frames>, ramped:<width>)");
++        match name.trim() {
++            "camera" => Ok(Self::Camera),
++            "snapped" => Ok(Self::Snapped),
++            "eased" => value.trim().parse().ok().filter(|f| *f >= 1).map(|frames| Self::Eased { frames }).ok_or_else(bad),
++            "ramped" => value
++                .trim()
++                .parse()
++                .ok()
++                .filter(|w: &f64| *w > 0.0 && *w <= 2.0)
++                .map(|width| Self::Ramped { width })
++                .ok_or_else(bad),
++            _ => Err(bad()),
++        }
++    }
++}
++
+ /// The world's GPU copies: chunk meshes and the brick store, keyed by what they were made from.
+ ///
+ /// One is shared by every pane of a renderer: [`Self::notes`], [`Self::incomplete`] and
+@@ -1277,6 +1341,12 @@ pub struct WorldGpu {
+     /// snapped edge: the control arm of `gpu_ring_seams_are_hidden` (the band then jumps when the
+     /// ring snaps). Never set it otherwise.
+     pub seams_on_the_snapped_edge: bool,
++    /// Where the seams' fade is measured from across ([`SeamCentre`]; TASK-S25-27, the owner's
++    /// ruling of 2 Dec 2026). Its default is the one measured best (`docs/slices/S25.md` §7.21).
++    pub seam_centre: SeamCentre,
++    /// For [`SeamCentre::Eased`]: the eased fade centres by level k from 1 (the world's frame,
++    /// metres), carried from frame to frame.
++    eased: [Option<cav_core::Vec3>; 12],
+     /// True to draw no stand-ins: the handover as it was before TASK-S4-26, for the control arm
+     /// of the test that holds it (`gpu_a_moving_camera_never_loses_what_it_drew`). Never set it
+     /// otherwise.
+@@ -1642,6 +1712,7 @@ impl WorldGpu {
+                 far_left_out_of_regions: self.far_left_out_of_regions,
+                 retired_held: self.retired_held,
+                 seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
++                seam_centre: self.seam_centre,
+                 ..Self::default()
+             };
+         }
+@@ -1689,6 +1760,44 @@ impl WorldGpu {
+             && view.seams == cav_sim::world::clipmap::Seams::Dither
+             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
+         let centre_at = lod_centre(view);
++        // The seams' fade centre of each level k (TASK-S25-27, `SeamCentre`): across, the
++        // camera's continuous place, the finer ring's snapped middle, or between the two; its
++        // height is always the camera's.
++        let mut fade_centres = [centre_at; 12];
++        if blend && self.seam_centre != SeamCentre::Camera {
++            for k in 1..12usize {
++                let Some(finer) = levels.get(k - 1) else {
++                    self.eased[k] = None;
++                    continue;
++                };
++                let side = grid.brick_side(finer.level);
++                let mid = |a: usize| 0.5 * (finer.lo[a] + finer.hi[a]) as f64 * side;
++                let target = grid.origin + cav_core::Vec3::new(mid(0), mid(1), mid(2));
++                let across = match self.seam_centre {
++                    SeamCentre::Camera => centre_at,
++                    SeamCentre::Snapped => target,
++                    SeamCentre::Eased { frames } => {
++                        let now = match self.eased[k] {
++                            Some(e) if !self.retired_held => {
++                                let reach = cav_sim::world::clipmap::SEAM_EASE_REACH * side;
++                                let step = |e: f64, t: f64| {
++                                    (e + (t - e) / f64::from(frames.max(1))).clamp(t - reach, t + reach)
++                                };
++                                cav_core::Vec3::new(step(e.x, target.x), step(e.y, target.y), target.z)
++                            }
++                            Some(e) => e,
++                            None => target,
++                        };
++                        self.eased[k] = Some(now);
++                        now
++                    }
++                    SeamCentre::Ramped { width } => {
++                        cav_sim::world::clipmap::ramped_middle(&grid, finer.level, centre_at, width)
++                    }
++                };
++                fade_centres[k] = cav_core::Vec3::new(across.x, across.y, centre_at.z);
++            }
++        }
+         let wanted: Option<HashSet<(u8, ChunkKey)>> = list.map(|list| {
+             let mut set: HashSet<(u8, ChunkKey)> = list.iter().copied().collect();
+             let mut by_ancestor = 0usize;
+@@ -1722,7 +1831,7 @@ impl WorldGpu {
+                 l.contains(key)
+                     || (blend
+                         && l.blends(key, frame.ring)
+-                        && l.reaches_band(&grid, key, centre_at, frame.ring))
++                        && l.reaches_band(&grid, key, fade_centres[usize::from(level).min(11)], frame.ring))
+             }),
+         };
+         let near: Vec<(ChunkKey, &Arc<ChunkCells>)> =
+@@ -2396,11 +2505,17 @@ impl WorldGpu {
+         // The seams' band (`seam_band`, in the finer level's bricks) and where it is measured from:
+         // the camera's continuous place, or (the control) each finer ring's snapped middle.
+         let band = cav_sim::world::clipmap::seam_band(frame.ring).unwrap_or((0.0, 1.0));
+-        let mode = match (blend, self.seams_on_the_snapped_edge) {
+-            (false, _) => 0.0,
+-            (true, false) => 1.0,
+-            (true, true) => 2.0,
++        let mode = match (blend, self.seams_on_the_snapped_edge, self.seam_centre != SeamCentre::Camera) {
++            (false, _, _) => 0.0,
++            (true, true, _) => 2.0,
++            (true, false, false) => 1.0,
++            (true, false, true) => 3.0,
+         };
++        let mut eased = [[0f32; 4]; 12];
++        for (k, e) in eased.iter_mut().enumerate() {
++            let at = fade_centres[k] - origin;
++            *e = [at.x as f32, at.y as f32, at.z as f32, 0.0];
++        }
+         let centre = (lod_centre(view) - origin).to_f32();
+         let mut rings = [[0f32; 4]; 12];
+         for (k, ring) in rings.iter_mut().enumerate().skip(1) {
+@@ -2425,6 +2540,7 @@ impl WorldGpu {
+                 u32::from(self.buried_faces_drawn),
+                 self.tint_by_region,
+             ],
++            eased,
+         };
+         let mut palette = [[0f32; 4]; 256];
+         for (i, c) in frame.colours.iter().enumerate().take(256) {
+diff --git a/crates/cav-render/src/world_render.wgsl b/crates/cav-render/src/world_render.wgsl
+index 898fc94b..f62dc64e 100644
+--- a/crates/cav-render/src/world_render.wgsl
++++ b/crates/cav-render/src/world_render.wgsl
+@@ -24,6 +24,8 @@ struct World {
+     // face a neighbouring brick buries (the control of `gpu_no_lines_at_the_bricks_edges`); w: for
+     // tests, 1 or 2 to draw each item flat in its region's colour (`region_colour`), else 0.
+     draws: vec4<u32>,
++    // For level k from 1: the seams' fade centre in mode 3 (`WorldGpu::seam_ease_frames`, xyz).
++    eased: array<vec4<f32>, 12>,
+ };
+ 
+ @group(0) @binding(0) var<uniform> w: World;
+@@ -374,7 +376,9 @@ fn brick_fragment(in: BrickOut) -> FragOut {
+         let finer = w.params.w * exp2(f32(level - 1u));
+         var centre = w.seams.xyz;
+         var start = w.band.x;
+-        if w.seams.w > 1.5 {
++        if w.seams.w > 2.5 {
++            centre = w.eased[min(level, 11u)].xyz;
++        } else if w.seams.w > 1.5 {
+             centre = w.rings[min(level, 11u)].xyz;
+             start = w.band.z - w.band.y;
+         }
+diff --git a/crates/cav-render/tests/gpu_world.rs b/crates/cav-render/tests/gpu_world.rs
+index 946f15eb..96be6ce1 100644
+--- a/crates/cav-render/tests/gpu_world.rs
++++ b/crates/cav-render/tests/gpu_world.rs
+@@ -890,6 +890,10 @@ fn gpu_ring_seams_are_hidden() {
+     let chunk = world.grid.chunk_side();
+     let mut made = std::collections::HashMap::new();
+     let (_, store) = renderer.world_parts();
++    // TASK-S25-27's candidates measured in place of the default (`SeamCentre`'s names).
++    if let Ok(text) = std::env::var("CAV_SEAM_CENTRE") {
++        store.lock().unwrap().seam_centre = text.parse().expect("CAV_SEAM_CENTRE");
++    }
+     let render = |v: &ViewSpec, frame: &WorldFrame, snapped: bool, bands: bool| {
+         store.lock().unwrap().seams_on_the_snapped_edge = snapped;
+         let mut v = v.clone();
+@@ -931,6 +935,15 @@ fn gpu_ring_seams_are_hidden() {
+             masked_difference(&a, &b, &mask)
+         };
+         cut += pair(Seams::Off, false, &mut cut_ms);
++        // A fade centre carried from frame to frame (`SeamCentre::Eased`) settled first, as the
++        // frames between two snaps of a flight would settle it.
++        let settle = match store.lock().unwrap().seam_centre {
++            cav_render::world::SeamCentre::Eased { frames } => 4 * frames,
++            _ => 0,
++        };
++        for _ in 0..settle {
++            let _ = render(&seam_view(eyes[0], Seams::Dither, DrawStyle::Shaded), &frames[0], false, false);
++        }
+         dithered += pair(Seams::Dither, false, &mut dither_ms);
+         control += pair(Seams::Dither, true, &mut 0.0);
+     }
+diff --git a/crates/cav-sim/src/world/clipmap.rs b/crates/cav-sim/src/world/clipmap.rs
+index b7418d51..9f861cef 100644
+--- a/crates/cav-sim/src/world/clipmap.rs
++++ b/crates/cav-sim/src/world/clipmap.rs
+@@ -179,6 +179,49 @@ impl Seams {
+ /// own, so the camera is within three of its bricks of it, on one side ([`levels`]).
+ pub const SEAM_SNAP: f64 = 3.0;
+ 
++/// How far an eased seam centre may lag its finer ring's snapped middle, in the finer level's
++/// bricks on each axis across (TASK-S25-27): within [`SEAM_SNAP`], so that the band stays inside
++/// the finer level's snapped box (the camera's own place is within two bricks of it).
++pub const SEAM_EASE_REACH: f64 = 2.0;
++
++/// The middle of level `level`'s snapped box (as [`levels`] makes it) seen from `centre`, smoothed
++/// over the camera's travel (TASK-S25-27, the seams' fade centre `SeamCentre::Ramped` of
++/// `cav-render`): on each axis the snapped middle steps by two of the level's bricks each time the
++/// camera crosses a multiple of two bricks from the grid's origin; here each step is a linear ramp
++/// `width` bricks of travel wide, centred on the crossing (the snapped middle averaged over a
++/// window of that width). Metres, the world's frame.
++///
++/// Outside the ramps it is the snapped middle exactly; inside, it is within one brick of it, so
++/// within [`SEAM_SNAP`] of both the box before and after the snap. `width` at or below 0 gives
++/// the snapped middle; it is clamped to 2, where the ramps join into the camera's place less one
++/// brick. Continuous in `centre` for `width` > 0, moving at most `2 / width` times the camera.
++/// For the seams' fade only: which bricks stream and draw is [`levels`]'s.
++#[must_use]
++pub fn ramped_middle(grid: &WorldGrid, level: u8, centre: Vec3, width: f64) -> Vec3 {
++    let side = grid.brick_side(level);
++    let width = width.min(2.0);
++    let axis = |v: f64, o: f64| {
++        let u = ((v - o) / side).clamp(-1e15, 1e15);
++        let m = if width > 0.0 {
++            let e = 2.0 * (0.5 * u).round();
++            e - 2.0 + 2.0 * ((u - e) / width + 0.5).clamp(0.0, 1.0)
++        } else {
++            2.0 * (0.5 * u).floor()
++        };
++        o + m * side
++    };
++    Vec3::new(axis(centre.x, grid.origin.x), axis(centre.y, grid.origin.y), axis(centre.z, grid.origin.z))
++}
++
++/// How many of a level's own bricks inside its box's edge, across, its seams' band can reach
++/// ([`seam_band`]) wherever the camera is in its snapped brick: the box's half-width `n` less the
++/// band's start, less [`SEAM_SNAP`], rounded up; 0 when the rings have no band. A world wholly
++/// further inside than this never meets the band ([`level_count`]).
++#[must_use]
++pub fn seam_margin(n: i64) -> i64 {
++    seam_band(n).map_or(0, |(d0, _)| (n as f64 - (d0 - SEAM_SNAP)).ceil() as i64)
++}
++
+ /// The band over which a level and the next coarser one are cross-faded at the finer level's outer
+ /// edge (`docs/slices/S5.md` §2 "Seams", `docs/research/s5-world-octree.md` §7b): `(d₀, w)` in the
+ /// finer level's bricks, measured as the largest of the three axes' distances from the camera's
+@@ -261,13 +304,22 @@ pub fn levels(grid: &WorldGrid, centre: Vec3, n: i64, count: u8) -> Vec<Level> {
+ 
+ /// How many levels reach from `centre` over the whole of `extent`, at least 1, at most
+ /// [`MAX_LEVELS`].
++///
++/// With a seams' band ([`seam_band`]) the last level covers the world only if no point of it can
++/// lie in that level's band, wherever the camera is in its snapped brick: across (x and y), the
++/// world within [`seam_margin`] bricks less than the box's half-width of its middle. Else the next
++/// coarser level, which the band fades to, would come into being at a snap with the band already
++/// over the world, and every point of the band would change level twice (the flicker of
++/// TASK-S25-20, found in TASK-S25-27 to be this: `docs/slices/S25.md` §7.21).
+ #[must_use]
+ pub fn level_count(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> u8 {
++    let m = seam_margin(n);
+     for count in 1..=MAX_LEVELS {
+         let last = levels(grid, centre, n, count)[usize::from(count - 1)];
+         let (lo, hi) = grid.bricks_of(last.level, extent);
+-        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).all(|(a, b)| *a >= b)
+-            && [hi.x, hi.y, hi.z].iter().zip(last.hi).all(|(a, b)| *a < b);
++        let inset = [m, m, 0];
++        let covers = [lo.x, lo.y, lo.z].iter().zip(last.lo).zip(inset).all(|((a, b), i)| *a >= b + i)
++            && [hi.x, hi.y, hi.z].iter().zip(last.hi).zip(inset).all(|((a, b), i)| *a < b - i);
+         if covers {
+             return count;
+         }
+@@ -512,6 +564,49 @@ pub struct WorldFrame {
+ 
+ #[cfg(test)]
+ mod tests {
++
++    /// `ramped_middle` (TASK-S25-27): the snapped middle of `levels` away from the snaps and at
++    /// width 0, within a brick of it inside a ramp, continuous across a snap. Controls: the samples
++    /// land both inside and outside the ramps, and inside them the ramp differs from the step.
++    #[test]
++    fn the_ramped_middle_is_the_snapped_one_smoothed() {
++        let grid = WorldGrid { origin: Vec3::new(-100.3, 7.1, -2.0), pitch: 0.4, supersample: 2 };
++        let snapped_mid = |c: Vec3, level: u8| {
++            let l = levels(&grid, c, 16, level + 1)[usize::from(level)];
++            let side = grid.brick_side(level);
++            let m = |a: usize| 0.5 * (l.lo[a] + l.hi[a]) as f64 * side;
++            grid.origin + Vec3::new(m(0), m(1), m(2))
++        };
++        let (mut worst_jump, mut inside, mut outside, mut differs) = (0.0f64, 0, 0, 0);
++        for level in 0..4u8 {
++            let side = grid.brick_side(level);
++            for i in 0..4000 {
++                let x = -300.0 + 0.173 * f64::from(i);
++                let at = |x: f64| Vec3::new(x, 0.37 * x + 5.0, -0.21 * x);
++                let c = at(x);
++                let snapped = snapped_mid(c, level);
++                assert_eq!(ramped_middle(&grid, level, c, 0.0), snapped, "width 0, level {level}, {c:?}");
++                let ramped = ramped_middle(&grid, level, c, 0.5);
++                for a in 0..3 {
++                    let (r, s) = (ramped.to_array()[a], snapped.to_array()[a]);
++                    let u = (c.to_array()[a] - grid.origin.to_array()[a]) / side;
++                    if (u - 2.0 * (0.5 * u).round()).abs() > 0.25 + 1e-9 {
++                        outside += 1;
++                        assert!((r - s).abs() < 1e-9, "outside a ramp: {r} against {s}");
++                    } else {
++                        inside += 1;
++                        differs += usize::from((r - s).abs() > 1e-3 * side);
++                    }
++                    assert!((r - s).abs() <= side * (1.0 + 1e-9), "within a brick: {r} against {s}");
++                }
++                let d = ramped_middle(&grid, level, at(x + 1e-4), 0.5) - ramped;
++                worst_jump = worst_jump.max(d.x.abs().max(d.y.abs()).max(d.z.abs()) / 1e-4);
++            }
++        }
++        assert!(inside > 100 && outside > 100 && differs > 50, "{inside} {outside} {differs}");
++        // Continuous: at most 2/width = 4 times the camera's own motion on an axis (step 1e-4 m).
++        assert!(worst_jump <= 4.0 + 1e-6, "the ramped middle jumps: {worst_jump}");
++    }
+     use super::*;
+ 
+     fn unit(seed: u64, n: u64) -> f64 {
+@@ -762,12 +857,15 @@ mod tests {
+         // The levels reach over a kilometre from its middle, and not with fewer.
+         let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.05, supersample: 2 };
+         let extent = Aabb::new(Vec3::new(-500.0, -500.0, -2.0), Vec3::new(500.0, 500.0, 25.0));
++        // Since TASK-S25-27 the last level must reach it short of its seams' band (`seam_margin`
++        // of its bricks inside its edge, across), so that the band never lies over the world.
+         let count = level_count(&grid, &extent, Vec3::new(0.0, 0.0, 5.0), 16);
+         let last = levels(&grid, Vec3::new(0.0, 0.0, 5.0), 16, count)[usize::from(count) - 1];
+-        let reach = grid.brick_side(last.level) * 16.0;
++        let clear = (16 - seam_margin(16)) as f64;
++        let reach = grid.brick_side(last.level) * clear;
+         assert!(reach >= 500.0, "{count} levels reach {reach}");
+         // Control: one level fewer does not reach.
+-        assert!(grid.brick_side(last.level - 1) * 16.0 < 500.0, "{count} levels: one fewer would do");
++        assert!(grid.brick_side(last.level - 1) * clear < 500.0, "{count} levels: one fewer would do");
+     }
+ 
+     /// [`stand_in_groups`] against a brute force: boxes compared cell by cell in level-0 cells,
+diff --git a/crates/cav/tests/gpu_flicker.rs b/crates/cav/tests/gpu_flicker.rs
+index 9d8fb4a8..7b9fada5 100644
+--- a/crates/cav/tests/gpu_flicker.rs
++++ b/crates/cav/tests/gpu_flicker.rs
+@@ -51,7 +51,25 @@ fn frames(
+     views: &dyn Fn(usize) -> ViewSpec,
+     n: usize,
+ ) -> Vec<Vec<u8>> {
+-    frames_with(gpu, spec, &|w| w.dither_in_the_screen = screen_dither, views, n)
++    frames_with(
++        gpu,
++        spec,
++        &|w| {
++            w.dither_in_the_screen = screen_dither;
++            if let Some(centre) = seam_centre_asked() {
++                w.seam_centre = centre;
++            }
++        },
++        views,
++        n,
++    )
++}
++
++/// The seams' fade centre to measure in place of the default: `CAV_SEAM_CENTRE` (TASK-S25-27's
++/// candidates, `cav_render::world::SeamCentre`'s names), for measuring only.
++fn seam_centre_asked() -> Option<cav_render::world::SeamCentre> {
++    let text = std::env::var("CAV_SEAM_CENTRE").ok()?;
++    Some(text.parse().expect("CAV_SEAM_CENTRE"))
+ }
+ 
+ /// [`frames`], the renderer's world set by `set` first (its controls).
+@@ -84,6 +102,15 @@ fn frames_with(
+         } else {
+             renderer.draw(gpu, &target, frame).unwrap();
+         }
++        if std::env::var("CAV_FLICKER_DEBUG").is_ok() && view.seams == Seams::Dither {
++            let w = renderer.world_parts().1.lock().unwrap();
++            let mut by: std::collections::BTreeMap<u8, (usize, i64, i64, usize)> = Default::default();
++            for (l, k, si) in &w.items {
++                let e = by.entry(*l).or_insert((0, i64::MAX, i64::MIN, 0));
++                e.0 += 1; e.1 = e.1.min(k.x); e.2 = e.2.max(k.x); e.3 += usize::from(*si);
++            }
++            println!("ITEMS {:?} target {:?}", by, view.target);
++        }
+         gpu.read_rgba8(target.texture()).unwrap()
+     };
+     let _ = draw(&views(0), &streaming, true);
+@@ -197,8 +224,8 @@ fn gpu_the_seams_dither_does_not_crawl() {
+         };
+         let pictures = frames(&gpu, &spec, screen, &views, 12);
+         if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
+-            for (k, p) in pictures.iter().enumerate().take(3) {
+-                let name = format!("{dir}/slide-{}-{k}.png", if screen { "screen" } else { "world" });
++            for (k, p) in pictures.iter().enumerate() {
++                let name = format!("{dir}/slide-{seams:?}-{}-{k}.png", if screen { "screen" } else { "world" });
+                 std::fs::write(name, cav_render::encode_png(p, [480, 270]).unwrap()).unwrap();
+             }
+         }
+@@ -212,6 +239,8 @@ fn gpu_the_seams_dither_does_not_crawl() {
+         };
+         let (w, h, n) = (480i64, 270i64, pictures.len() as i64);
+         let mut flickering = 0;
++        let per_frame = std::cell::RefCell::new(vec![0usize; pictures.len()]);
++        let debug = std::cell::RefCell::new(std::collections::BTreeMap::new());
+         for y in 4..h - 4 {
+             for x in 8..w - 8 {
+                 let at = |k: i64| x - dir * k;
+@@ -227,9 +256,24 @@ fn gpu_the_seams_dither_does_not_crawl() {
+                     ])
+                 };
+                 let changes = (1..n).filter(|&k| colour(k) != colour(k - 1)).count();
++                for k in 1..n {
++                    if colour(k) != colour(k - 1) {
++                        per_frame.borrow_mut()[k as usize] += 1;
++                    }
++                }
+                 flickering += usize::from(changes >= 2);
++                if changes >= 2 && std::env::var("CAV_FLICKER_DEBUG").is_ok() {
++                    let seq: Vec<String> = (0..n).map(|k| colour(k).map_or("-".into(), |l| l.to_string())).collect();
++                    *debug.borrow_mut().entry(seq.join("")).or_insert(0usize) += 1;
++                }
+             }
+         }
++        println!("PERFRAME screen={screen} seams={seams:?} {:?}", per_frame.borrow());
++        let mut d: Vec<_> = debug.into_inner().into_iter().collect();
++        d.sort_by_key(|e| std::cmp::Reverse(e.1));
++        for (seq, count) in d.iter().take(12) {
++            println!("DEBUG screen={screen} {seq} {count}");
++        }
+         flickering
+     };
+     let flicker = |screen: bool| flicker_with(screen, Seams::Dither);

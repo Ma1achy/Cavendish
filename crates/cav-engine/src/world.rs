@@ -36,7 +36,9 @@ use std::sync::Arc;
 use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_sim::world::World;
-use cav_sim::world::clipmap::{WorldFrame, level_count, levels, lod_centre, ring, stand_ins};
+use cav_sim::world::clipmap::{
+    WorldFrame, level_count_inset, levels, lod_centre, ring, seam_margin, stand_ins,
+};
 use cav_sim::{PaneContent, SceneSpec, ViewSpec};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,6 +148,11 @@ pub struct Streaming {
     /// a stand-in let go as soon as what it covers is handed to a background thread, as the first
     /// build of TASK-S25-10 did. Never set it in the application.
     pub stand_ins_go_when_handed_out: bool,
+    /// The control of `gpu_the_seams_dither_does_not_crawl` (TASK-S25-27): the levels counted
+    /// as before, the last one covering the world to its box's edge, so that the next coarser
+    /// level, and the seams' band it fades to, comes into being at a snap over the world. Never set
+    /// it in the application.
+    pub levels_to_the_edge: bool,
     /// Those threads, for the world being streamed (natively, when `background`).
     maker: Option<maker::Maker>,
     /// What the last refresh wanted (and kept standing): something made after the camera moved on
@@ -236,12 +243,14 @@ impl Streaming {
         let Some(world_spec) = &spec.world else {
             let (without_stand_ins, background) = (self.without_stand_ins, self.background);
             let stand_ins_go_when_handed_out = self.stand_ins_go_when_handed_out;
+            let levels_to_the_edge = self.levels_to_the_edge;
             *self = Self {
                 cache: self.cache.take(),
                 caps: self.caps,
                 without_stand_ins,
                 background,
                 stand_ins_go_when_handed_out,
+                levels_to_the_edge,
                 ..Self::default()
             };
             return;
@@ -255,6 +264,7 @@ impl Streaming {
                 without_stand_ins: self.without_stand_ins,
                 background: self.background,
                 stand_ins_go_when_handed_out: self.stand_ins_go_when_handed_out,
+                levels_to_the_edge: self.levels_to_the_edge,
                 ..Self::default()
             };
             self.world = Some((hash, Arc::new(World::new(world_spec))));
@@ -273,7 +283,9 @@ impl Streaming {
             .filter(|(_, c)| **c == PaneContent::Scene)
             .map(|(v, _)| lod_centre(v))
             .collect();
-        let count = centres.iter().map(|c| level_count(&grid, &extent, *c, n)).max().unwrap_or(1);
+        let inset = if self.levels_to_the_edge { 0 } else { seam_margin(n) };
+        let count =
+            centres.iter().map(|c| level_count_inset(&grid, &extent, *c, n, inset)).max().unwrap_or(1);
         // The same boxes and towers as last time: nothing to do (a camera moving inside its
         // chunk, or a command that is not about the world).
         let mut asked = vec![hash, n as u64, u64::from(count)];

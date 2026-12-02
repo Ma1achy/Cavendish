@@ -123,8 +123,10 @@
 # (cav-sim: E4's control, a sum in the threads' order caught, M5) and 1 new gpu test (cav: the
 # stand-in regions' wiring control, I3; M1's grazing view is an ignored measurement, missed).
 # Together after merging main: quick 918 + 6 = 924; gpu 68 + 1 = 69.
+# TASK-S25-27 (the seams' flicker): the flicker detector (cav: gpu_the_seams_dither_does_not_crawl)
+# no longer ignored, its criterion met, with a second control; gpu 69 + 1 = 70.
 quick 924
-gpu 69
+gpu 70
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
