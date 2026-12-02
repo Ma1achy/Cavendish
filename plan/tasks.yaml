@@ -441,13 +441,28 @@
   title: "Each tower its own noise (the owner, 28 Nov 2026): a per-tower noise model as data - white phase noise per shot, coloured noise from a PSD, correlated noise shared between towers, drifts - seeded and keyed by shot index so any shot's noise is reproducible without generating the ones before it, over any length of run; oracles: the measured PSD of a long run matches the model, two runs with one seed are bit-identical, changing one tower's noise leaves the others' bits unchanged"
 - id: TASK-S12-01
   milestone: S12
-  title: Beecroft stairwell scene and populations
+  title: "Beecroft stairwell scene and populations (docs/slices/S12.md 2.1-2.2): cav_sim::site::SITE, every number tagged paper, report or default and every default asked of George; the five populations (stairs, lift, foyer, cars, rodents) on S6's population machinery with the 24-hour rate tables, per-segment route speeds where S6 lacks them, SiteOptions (counterweight), the scenes beecroft-stairwell and beecroft-array, the floor slabs as static mass"
 - id: TASK-S12-02
   milestone: S12
-  title: Seismic Newtonian noise (placeholder spectrum)
+  title: "Seismic Newtonian noise (placeholder spectrum) as a scene source (docs/slices/S12.md 2.3; the closed-form kernel is TASK-S12-06): GroundSpec and SeismicSpec, N keyed Rayleigh plane waves with frequencies random within strata, the exact flight transfer a wave a tower, SourceId::Ground and the ambient channel, the ground ledger line, the placeholder flag in the card, the bundle and the manifests"
 - id: TASK-S12-03
   milestone: S12
-  title: Published ordering and masked fraction reproduced
+  title: "Published ordering and masked fraction reproduced (docs/slices/S12.md 2.4): the median member peak per population in the paper's order and bands, the rolling-sigma rule (S11's, or built in cav_core::transient if absent) over 10 seeded days within x2 of the published ~16 %, the signal pane's mask overlay, the sensitivity table"
+- id: TASK-S12-04
+  milestone: S12
+  title: "S12's brief (docs/slices/S12.md), the task split, the S12 row's pointer, the site's questions under For George"
+- id: TASK-S12-05
+  milestone: S12
+  title: "Research note docs/research/s12-the-site.md (researcher, cloud): read Carlton and McCabe 2023 (arXiv:2308.10731) sections II-IV and the AION-10 design report's stairwell and floors: the hourly rates, the geometry, Fig. 3's trajectories digitised, eqs. 14-15 exactly, what the published ~16 % masked fraction counts (and how many shots a crossing masks), what the ~50 microrad of the rodents is; Peterson's noise models' provenance; the ground field's statistics checked in a script (Gaussianity, spectrum, autocorrelation at long lags)"
+- id: TASK-S12-06
+  milestone: S12
+  title: "The Rayleigh half-space kernel (cav_core::rayleigh, from docs/slices/S12.md 2.3): Rayleigh speed, gamma, the traction-free field, the gravity potential and its vertical gradient below and above the surface; oracles: Harms 2019 Eq. 96-100 with the corrected sign of Eq. 39, Junca Eq. 13, Hughes and Thorne's beta, the layered-sheet sum to 1e-12, the surface jump 4 pi G rho xi, each with its failing control"
+- id: TASK-S12-07
+  milestone: S12
+  title: "Carlton and McCabe's closed form and Fig. 3 (docs/slices/S12.md C1-C3): oracle.carlton_eq13_far_field, a car's peak against distance following Eq. 13 and tending to -3, the five representative trajectories as Pass motions inside their bands"
+- id: TASK-S12-08
+  milestone: S12
+  title: "S12's record: the demo, the tiers, the validation report against the previous tag, ARCHITECTURE, the recipes (a-site.md new, a-source.md and a-population.md extended), PROGRESS"
 - id: TASK-S13-01
   milestone: S13
   title: 'Temperature on the voxels: material thermal properties, sources and sinks as data (held temperature, power, heated once, sunlight; time laws; switched by events), the energy ledger with source and sink lines'
