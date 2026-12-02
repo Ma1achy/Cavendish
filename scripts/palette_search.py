@@ -36,7 +36,7 @@ import numpy.typing as npt
 
 Array = npt.NDArray[np.float64]
 
-# ======================================== THE VISIONS ========================================
+# ====================================== THE VISIONS =======================================
 
 MACHADO: dict[str, list[list[float]]] = {
     # Machado, Oliveira and Fernandes, "A physiologically-based model for simulation of color
@@ -103,7 +103,7 @@ def seen(linear: Array) -> list[Array]:
     return out
 
 
-# ======================================== THE MEASURES ========================================
+# ====================================== THE MEASURES ======================================
 
 
 def linear_of(rgb: Array) -> Array:
@@ -201,7 +201,7 @@ SHIFT: float = 0.0
 """What ``apart`` adds to the conditions of the palette before: ``target - 12`` with ``--hold``, else 0."""
 
 
-# ========================================= THE SEARCH =========================================
+# ======================================= THE SEARCH =======================================
 
 
 def candidates(step: int) -> Array:
@@ -374,7 +374,7 @@ def ordered(rgb: Array) -> Array:
     return rgb[first + rest]
 
 
-# ========================================= THE TABLE =========================================
+# ======================================= THE TABLE ========================================
 
 
 def table(rgb: Array) -> bool:

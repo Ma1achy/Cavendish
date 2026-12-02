@@ -126,7 +126,7 @@ def arms(cycles: int) -> Arms:
                 table(5, U_INITIAL, KICK), table(5, U_INITIAL + KICK, -KICK))
 
 
-# ======================================== THE SERIES ========================================
+# ======================================= THE SERIES =======================================
 
 def series(
     spline:  RectBivariateSpline,
@@ -187,7 +187,7 @@ def _tie(published: Array, ours: Array, what: str) -> None:
         raise SystemExit(f"{what}: the rewrite is not the script ({off:e})")
 
 
-# ======================================== THE CUBOID ========================================
+# ======================================= THE CUBOID =======================================
 
 def cuboid(directory: Path) -> None:
     """The shaky wall: the tie, and the script's table and rule with quad replaced."""
@@ -204,7 +204,7 @@ def cuboid(directory: Path) -> None:
     print(f"cuboid: the script's quad against exact integration: {quad_error:.3e} of the phase")
 
 
-# ======================================== THE SCAFFOLD ========================================
+# ====================================== THE SCAFFOLD ======================================
 
 @dataclass(frozen = True)
 class Members:

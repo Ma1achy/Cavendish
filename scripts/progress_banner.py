@@ -97,18 +97,18 @@ def task_key(task_id):
 
 
 def load_tasks(path):
-    tasks = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    tasks = yaml.safe_load(Path(path).read_text(encoding = "utf-8"))
     if not isinstance(tasks, list):
         raise ValueError(f"{path}: expected a list of tasks")
     # The PC's own work (`machine: pc`) is not a checkpoint, so the grid leaves it out.
     tasks = [t for t in tasks if t.get("machine") != "pc"]
-    return sorted(tasks, key=lambda t: task_key(t["id"]))
+    return sorted(tasks, key = lambda t: task_key(t["id"]))
 
 
 def milestone_names(path):
     names = {}
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_text(encoding = "utf-8")
     except OSError:
         return names
     for line in text.splitlines():
@@ -125,7 +125,7 @@ def merged_ids(subjects):
 
 def git(*args):
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(ROOT), *args], check = True, capture_output = True, text = True
     ).stdout
 
 
@@ -133,7 +133,7 @@ def open_pr_ids(path):
     """The task ids of open PRs from this repository, from `gh pr list --state open --json
     headRefName,isCrossRepository` output. A PR from a fork, or one the list doesn't mark as from this repository,
     is skipped."""
-    prs = json.loads(Path(path).read_text(encoding="utf-8"))
+    prs = json.loads(Path(path).read_text(encoding = "utf-8"))
     return {
         m.group(1)
         for pr in prs
@@ -168,8 +168,8 @@ def clip(text, n):
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
-def svg(tasks, state, names, commit, generated_at, theme="light"):
-    milestones = sorted({t["milestone"] for t in tasks}, key=lambda m: int(m[1:]))
+def svg(tasks, state, names, commit, generated_at, theme = "light"):
+    milestones = sorted({t["milestone"] for t in tasks}, key = lambda m: int(m[1:]))
     by_m = {m: [t for t in tasks if t["milestone"] == m] for m in milestones}
     total = len(tasks)
     done = sum(1 for s in state.values() if s == DONE)
@@ -282,26 +282,26 @@ def svg(tasks, state, names, commit, generated_at, theme="light"):
     return "\n".join(o) + "\n"
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("-o", "--output", required=True, help="the SVG to write ('-' for stdout)")
-    p.add_argument("--tasks", default=str(ROOT / "plan/tasks.yaml"))
-    p.add_argument("--milestones", default=str(ROOT / "plan/REBUILD.md"))
-    p.add_argument("--open-prs", help="JSON from `gh pr list --state open --json headRefName`")
-    p.add_argument("--merges", help="merge-commit subjects, one per line, in place of git log")
-    p.add_argument("--commit", help="the commit the banner reflects (default: git rev-parse --short HEAD)")
-    p.add_argument("--generated-at", help="the footer's time (default: now, UTC)")
+def main(argv = None):
+    p = argparse.ArgumentParser(description = __doc__.split("\n\n")[0])
+    p.add_argument("-o", "--output", required = True, help = "the SVG to write ('-' for stdout)")
+    p.add_argument("--tasks", default = str(ROOT / "plan/tasks.yaml"))
+    p.add_argument("--milestones", default = str(ROOT / "plan/REBUILD.md"))
+    p.add_argument("--open-prs", help = "JSON from `gh pr list --state open --json headRefName`")
+    p.add_argument("--merges", help = "merge-commit subjects, one per line, in place of git log")
+    p.add_argument("--commit", help = "the commit the banner reflects (default: git rev-parse --short HEAD)")
+    p.add_argument("--generated-at", help = "the footer's time (default: now, UTC)")
     p.add_argument(
         "--theme",
-        choices=sorted(THEMES),
-        default="light",
-        help="the inks: light (dark ink, for a light page) or dark (pale ink, for a dark page); default light",
+        choices = sorted(THEMES),
+        default = "light",
+        help = "the inks: light (dark ink, for a light page) or dark (pale ink, for a dark page); default light",
     )
     a = p.parse_args(argv)
 
     tasks = load_tasks(a.tasks)
     if a.merges:
-        subjects = Path(a.merges).read_text(encoding="utf-8").splitlines()
+        subjects = Path(a.merges).read_text(encoding = "utf-8").splitlines()
     else:
         subjects = git("log", "--merges", "--format=%s").splitlines()
     in_review = open_pr_ids(a.open_prs) if a.open_prs else set()
@@ -313,10 +313,10 @@ def main(argv=None):
     if a.output == "-":
         sys.stdout.write(out)
     else:
-        Path(a.output).write_text(out, encoding="utf-8")
+        Path(a.output).write_text(out, encoding = "utf-8")
     done = sum(1 for s in state.values() if s == DONE)
     review = sum(1 for s in state.values() if s == REVIEW)
-    print(f"progress_banner: {done}/{len(tasks)} done, {review} in review", file=sys.stderr)
+    print(f"progress_banner: {done}/{len(tasks)} done, {review} in review", file = sys.stderr)
     return 0
 
 

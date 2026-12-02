@@ -37,7 +37,7 @@ FIGURE_VERSION: int = 2
 Column = npt.NDArray[np.float64]
 Flags  = npt.NDArray[np.bool_]
 
-# ========================================= THE FIGURE =========================================
+# ======================================= THE FIGURE =======================================
 
 
 @dataclass(frozen = True)
@@ -163,7 +163,7 @@ class Figure:
     provenance: dict[str, object]
 
 
-# ========================================== READING ==========================================
+# ======================================== READING =========================================
 
 
 def _colours(node: object) -> Colours | None:

@@ -70,7 +70,7 @@ ARMS      = ("lower1", "upper1", "lower2", "upper2")
 PANELS    = ("b", "c", "d")
 
 
-# ======================================== RUNNING A SCRIPT ========================================
+# ==================================== RUNNING A SCRIPT ====================================
 
 
 @dataclass(frozen = True)
@@ -173,7 +173,7 @@ def _same_time(table: Array, launch: float) -> Array:
     return np.concatenate([[launch], table[:-1]])
 
 
-# ======================================== WRITING A CASE ========================================
+# ===================================== WRITING A CASE =====================================
 
 
 def _write(out: Path, case: Case, arrays: Mapping[str, Array], meta: dict[str, object]) -> None:
@@ -214,7 +214,7 @@ def _offset(published: Array, same_time: Array) -> dict[str, float]:
     return {"peak_abs_phase": peak, "max_offset_over_peak": float(np.max(np.abs(published - same_time))) / peak}
 
 
-# ======================================== THE CASES ========================================
+# ======================================= THE CASES ========================================
 
 _INSTRUMENT = ("m_atom", "hbar", "G", "g", "n", "T", "dt")
 
@@ -377,7 +377,7 @@ def folding_map(clone: Path, out: Path) -> None:
     _write(out, case, {"f_true": true, "f_obs": seen}, {"f_N": nyquist})
 
 
-# ==================================== EXTENDED BODIES (S3) ====================================
+# ================================== EXTENDED BODIES (S3) ==================================
 #
 # ``cuboid``, ``cylinder``, ``scaffold`` and ``scaffold_multimode`` (VALIDATION §2.3). Their
 # lengths are ``N`` cycles of 2 s (or ``T_total``), and their tables of the potential are module
@@ -572,7 +572,7 @@ BODIES: dict[str, Callable[[Path, Path], None]] = {
 """The S3 cases, by name: each can be run on its own (``--only``), since together they take hours."""
 
 
-# ======================================== MAIN ========================================
+# ========================================== MAIN ==========================================
 
 
 def main(arguments: list[str]) -> int:

@@ -53,7 +53,7 @@ EXACT_W     = 90     # the column for cases that measured zero, left of the log 
 MIN_DECADE  = -6     # the log axis never starts above 10^-3 nor below this
 
 
-# ========================================== THE REPORT ==========================================
+# ======================================= THE REPORT =======================================
 
 
 @dataclass(frozen = True)
@@ -210,7 +210,7 @@ def _worst(cases: list[Case]) -> Case | None:
     return max(ran, key = lambda c: c.margin or 0.0) if ran else None
 
 
-# =========================================== DRAWING ============================================
+# ======================================== DRAWING =========================================
 
 
 def _style(theme: str) -> str:
@@ -515,7 +515,7 @@ def banner(snapshots: list[Snapshot], theme: str) -> str:
     return _svg(WIDTH, height, theme, f"Validation: {summary(latest)}", body)
 
 
-# ============================================= MAIN =============================================
+# ========================================== MAIN ==========================================
 
 
 def main(argv: list[str] | None = None) -> int:

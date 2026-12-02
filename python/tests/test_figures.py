@@ -67,7 +67,7 @@ from cavendish_figures import (  # noqa: E402
 from cavendish_figures.errors import FigureError  # noqa: E402
 from cavendish_figures.redraw import envelope  # noqa: E402
 
-# ========================================== HELPERS ==========================================
+# ======================================== HELPERS =========================================
 
 
 def scratch() -> Path:
@@ -186,7 +186,7 @@ def disagreements(canvas: Canvas, axes: Axes, figure: Figure) -> list[str]:
     return found
 
 
-# =========================================== RESULT ===========================================
+# ========================================= RESULT =========================================
 
 
 def test_result_has_rusts_methods() -> None:
@@ -245,7 +245,7 @@ def test_the_error_catalogue_is_whole() -> None:
         raise AssertionError("an error was changed in place")
 
 
-# =========================================== STYLE ===========================================
+# ========================================= STYLE ==========================================
 
 
 def test_the_style_sheets_load_and_are_the_house_style() -> None:
@@ -291,7 +291,7 @@ def test_the_palette_is_cavendishs() -> None:
     assert isinstance(sheets("screen"), Err), "the dark theme has no sheet"
 
 
-# ====================================== S2'S SECOND REVIEW ======================================
+# =================================== S2'S SECOND REVIEW ===================================
 
 
 def edited(directory: Path, what: str, change: Callable[[dict[str, object]], None]) -> Figure:
@@ -443,7 +443,7 @@ def test_the_floors_are_named_as_the_figure_named_them() -> None:
     assert "the floors, as written" in [str(line.get_label()) for line in axes.get_lines()]
 
 
-# ============================================ LOAD ============================================
+# ========================================== LOAD ==========================================
 
 
 def test_load_reads_every_value_to_the_bit() -> None:
@@ -528,7 +528,7 @@ def test_load_refuses_what_is_not_a_figure() -> None:
     assert load(source).is_ok()
 
 
-# =========================================== REDRAW ===========================================
+# ========================================= REDRAW =========================================
 
 
 def test_redraw_draws_the_house_style() -> None:
@@ -777,7 +777,7 @@ def test_real_figures_are_read_and_redrawn() -> None:
     assert {"periodogram", "signal", "cadence"} <= kinds, kinds
 
 
-# =========================================== RUNNING ===========================================
+# ======================================== RUNNING =========================================
 
 if __name__ == "__main__":
     tests = [(name, test) for name, test in sorted(globals().items()) if name.startswith("test_") and callable(test)]

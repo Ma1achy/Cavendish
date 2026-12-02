@@ -52,7 +52,7 @@ from .figure import Axis, Column, Figure, Flags
 from .result import Err, Ok, Result
 from .style import PRESETS, dash, sheets
 
-# ========================================== DRAWING ==========================================
+# ======================================== DRAWING =========================================
 
 _SUBMULTIPLES: dict[str, float] = {"rad": 1.0, "mrad": 1e3, "µrad": 1e6, "nrad": 1e9}
 
@@ -298,7 +298,7 @@ def _flight(axes: Axes, figure: Figure, width: float) -> None:
     axes.set_ylabel("each bar a shot, launch to readout")
 
 
-# =========================================== MARKS ===========================================
+# ========================================= MARKS ==========================================
 
 _POWER = re.compile(r"^(.*?)10\^([-−]?\d+)$")
 
@@ -328,7 +328,7 @@ def _marks(ruler: Ruler, axis: Axis, multiple: float) -> None:
     ruler.set_minor_formatter(NullFormatter())
 
 
-# =========================================== FACES ===========================================
+# ========================================= FACES ==========================================
 
 _TEXT_FACE:    str = "Ubuntu-Light.ttf"
 _NUMBERS_FACE: str = "UbuntuMono-Regular.ttf"
@@ -392,7 +392,7 @@ def _style(
     return Ok(([*layers, rc], numbers))
 
 
-# ========================================== REDRAWING ==========================================
+# ======================================= REDRAWING ========================================
 
 
 def redraw(figure: Figure, out: str | Path, fonts: str | Path | None = None) -> Result[Path, FigureError]:
