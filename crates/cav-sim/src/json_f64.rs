@@ -293,8 +293,12 @@ mod tests {
         awkward.duration = 0.1 + 0.2;
         awkward.bodies[0].mass = 1.0 / 3.0;
         awkward.array.towers[2].position = [std::f64::consts::PI, -0.0, 5e-324];
-        awkward.floor =
-            Some(FloorSpec { height: -1e-17, kind: FloorKind::Slab { thickness: 0.7 }, density: 2.4e3 });
+        awkward.floor = Some(FloorSpec {
+            height: -1e-17,
+            kind: FloorKind::Slab { thickness: 0.7 },
+            density: 2.4e3,
+            gradient: None,
+        });
         let scenes: Vec<SceneSpec> = crate::LIBRARY
             .iter()
             .map(|scene| SceneSpec::from_ron(scene.ron).unwrap())

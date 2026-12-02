@@ -6,9 +6,10 @@
 //! forms of a cadence's spectral window with keyed random numbers, and `.npy` files; the voxel
 //! tree, its shapes, the voxeliser, cut cells and their clippers, the cube kernel and the read of
 //! a voxel body (S3, S5); the world volume's chunks and bricks (S4) and the summaries of its
-//! octree's nodes (S5); the polyhedral closed form (S5), and for a linear density (S6); the analytic
-//! bodies by closed forms and exact 1-D integrals of Carlson's integrals (S29); the Rayleigh wave
-//! of a half-space and its gravity potential below and above the surface (S12).
+//! octree's nodes (S5); the polyhedral closed form (S5), and for a linear density (S6); density as
+//! a function of position and its exact cell moments (S6); the analytic bodies by closed forms and
+//! exact 1-D integrals of Carlson's integrals (S29); the Rayleigh wave of a half-space and its
+//! gravity potential below and above the surface (S12).
 //!
 //! ## What this crate is for
 //! The numbers and the physics every other crate shares: `f64` vectors and matrices, the physical
@@ -22,9 +23,10 @@
 //! form (`polyhedral`, `polyhedral::linear`) and a closed mesh's exact moments (`polyhedral`); the
 //! ellipsoid, ring, rod, sheet, disc and solids of revolution as exact potentials, `g` and `T` from
 //! jets, with their exact moments (`analytic`); sine and cosine of turns, the same bits on every
-//! platform (`trig`, S29); the fundamental Rayleigh wave of a homogeneous half-space (speed, `γ`,
-//! the traction-free field) and the potential, acceleration and vertical gradient it makes in closed
-//! form (`rayleigh`, S12).
+//! platform (`trig`, S29); a material's density field, its noise and hashes, and the exact moments
+//! of each leaf under it (`density`), read by `voxel::graded`; the fundamental Rayleigh wave of a
+//! homogeneous half-space (speed, `γ`, the traction-free field) and the potential, acceleration and
+//! vertical gradient it makes in closed form (`rayleigh`, S12).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -39,6 +41,7 @@ pub mod anchors;
 pub mod cadence;
 pub mod constants;
 pub mod defaults;
+pub mod density;
 pub mod forward;
 pub mod maths;
 pub mod npy;

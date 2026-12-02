@@ -38,6 +38,7 @@ fn slab_scene(towers: usize, shots: usize) -> cav_sim::SceneSpec {
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 1.0 },
         density: 2400.0,
+        gradient: None,
     });
     assert_eq!(scene.validate(), Ok(()));
     scene

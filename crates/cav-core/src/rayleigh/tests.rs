@@ -129,9 +129,11 @@ fn rayleigh_speed_and_gamma() {
     assert!((gamma(0.25).unwrap() - 0.754171).abs() <= 1e-6);
     assert!((gamma(0.33).unwrap() - 0.827339).abs() <= 1e-6);
 
-    // Control: γ = 0.7 at every ν misses the table at ν = 0.25 by 7 %, outside the 5e-4 band.
+    // Control (driven by the module): a constant γ = 0.7 is not the module's γ at ν = 0.25 (7 %
+    // off) nor at ν = 0.1 and 0.49, so a kernel that returned 0.7 would fail the table above and
+    // γ must vary with ν by more than the table's band.
     assert!((0.7 - gamma(0.25).unwrap()).abs() / gamma(0.25).unwrap() > 0.07);
-    assert!((0.7_f64 - 0.754).abs() > 5e-4);
+    assert!(gamma(0.49).unwrap() - gamma(0.1).unwrap() > 0.3);
 }
 
 /// Junca et al. 2019 Eq. 13, from the speeds.
@@ -200,103 +202,157 @@ fn medium_033() -> HalfSpace {
     HalfSpace::new(1800.0, 0.33, 250.0).unwrap()
 }
 
-#[test]
-fn rayleigh_underground_and_the_surface_jump() {
-    // Criterion (§7.1, Z3), at ν = 0.33, k = 1 rad/m, ξ_z = 1 nm.
-    let wave = Wave::new(&medium_033(), 1.0, 1e-9).unwrap();
+/// The Z3 checks for one wave, at depths `kh = 0.5, 1, 3` (so that every power of `k` in the
+/// closed forms is exercised when `k ≠ 1`). Returns the smallest miss of the bulk-free sum.
+fn z3_checks(wave: &Wave) -> f64 {
+    let k = wave.wavenumber;
     let mut worst_bulk_miss = f64::INFINITY;
-    for depth in [0.5, 1.0, 3.0] {
+    for kh in [0.5, 1.0, 3.0] {
+        let depth = kh / k;
         let closed = wave.potential_below(depth);
-        let layered = layered_potential(&wave, depth, true);
+        let layered = layered_potential(wave, depth, true);
         assert!(
             (closed - layered).abs() <= 1e-12 * closed.abs(),
-            "kh = {depth}: Eq. 97 {closed:e}, layers {layered:e}"
+            "k = {k}, kh = {kh}: Eq. 97 {closed:e}, layers {layered:e}"
         );
         // Badurina et al. B.19 as printed, with its square root: V = −2πGρξ (c_H/qω) (1+s²)/(1−s²)
-        // [(1 + √(q/s)) e^{−kh} − 2 e^{−qkh}], q = q_P/k, s = q_S/k
-        let (q, s) = (wave.q_p / wave.wavenumber, wave.q_s / wave.wavenumber);
-        let badurina = -2.0 * PI * BIG_G * wave.density * wave.vertical_amplitude / (q * wave.wavenumber)
-            * (1.0 + s * s)
+        // [(1 + √(q/s)) e^{−kh} − 2 e^{−qkh}], q = q_P/k, s = q_S/k (c_H/ω = 1/k)
+        let (q, s) = (wave.q_p / k, wave.q_s / k);
+        let badurina = -2.0 * PI * BIG_G * wave.density * wave.vertical_amplitude / (q * k) * (1.0 + s * s)
             / (1.0 - s * s)
-            * ((1.0 + (q / s).sqrt()) * (-depth).exp() - 2.0 * (-q * depth).exp());
-        assert!((closed - badurina).abs() <= 1e-12 * closed.abs(), "kh = {depth}: B.19 {badurina:e}");
+            * ((1.0 + (q / s).sqrt()) * (-kh).exp() - 2.0 * (-q * kh).exp());
+        assert!((closed - badurina).abs() <= 1e-12 * closed.abs(), "k = {k}, kh = {kh}: B.19 {badurina:e}");
         // Control: without the bulk term the sum misses by ≥ 10 %
-        let sheet_only = layered_potential(&wave, depth, false);
+        let sheet_only = layered_potential(wave, depth, false);
         worst_bulk_miss = worst_bulk_miss.min((sheet_only - closed).abs() / closed.abs());
         // Junca Eqs. 12–14: a_x = −2πGρ γ ξ_z [e^{−hk} + b(e^{−hq_P} − e^{−hk})] sin θ
         let b = 2.0 / (1.0 - wave.zeta);
         let junca = -wave.gravity_factor()
             * wave.gamma()
             * wave.vertical_amplitude
-            * ((-depth).exp() + b * ((-wave.q_p * depth).exp() - (-depth).exp()));
+            * ((-kh).exp() + b * ((-wave.q_p * depth).exp() - (-kh).exp()));
         let ours = wave.horizontal_acceleration_below(depth);
-        assert!((junca - ours).abs() <= 1e-12 * ours.abs(), "kh = {depth}: Junca {junca:e}, ours {ours:e}");
+        assert!(
+            (junca - ours).abs() <= 1e-12 * ours.abs(),
+            "k = {k}, kh = {kh}: Junca {junca:e}, ours {ours:e}"
+        );
+        // the acceleration is the depth derivative of the potential, the gradient the height
+        // derivative of the acceleration (central differences, ≤ 1e-6 relative at 1e-4/k)
+        let step = 1e-4 / k;
+        let a_numeric =
+            (wave.potential_below(depth + step) - wave.potential_below(depth - step)) / (2.0 * step);
+        let a_closed = wave.vertical_acceleration_below(depth);
+        assert!((a_numeric - a_closed).abs() <= 1e-6 * a_closed.abs(), "a_z below, k = {k}, kh = {kh}");
+        let g_numeric = -(wave.vertical_acceleration_below(depth + step)
+            - wave.vertical_acceleration_below(depth - step))
+            / (2.0 * step);
+        let g_closed = wave.vertical_gradient_below(depth);
+        assert!(
+            (g_numeric - g_closed).abs() <= 1e-6 * g_closed.abs(),
+            "Γ below, k = {k}, kh = {kh}: {g_numeric:e} against {g_closed:e}"
+        );
     }
-    assert!(worst_bulk_miss >= 0.10, "the bulk term matters: sheet-only misses by {worst_bulk_miss}");
 
     // Above the surface (Eq. 96, 100): the same layers seen from outside, each decaying as
     // e^{−kz} e^{−kd}; a_z = −2πG [ρξ_z + ∫ δρ e^{−kd} dd] e^{−kz}
-    for height in [0.0, 0.5, 2.0] {
-        let k = wave.wavenumber;
+    for kz in [0.0, 0.5, 2.0] {
+        let height = kz / k;
         let bulk =
             integrate(0.0, 60.0 / wave.q_p.min(k), |d| -wave.density * wave.dilatation(d) * (-k * d).exp());
-        let layered_a =
-            -2.0 * PI * BIG_G * (wave.density * wave.vertical_amplitude + bulk) * (-k * height).exp();
+        let layered_a = -2.0 * PI * BIG_G * (wave.density * wave.vertical_amplitude + bulk) * (-kz).exp();
         let closed_a = wave.vertical_acceleration_above(height);
         assert!(
             (closed_a - layered_a).abs() <= 1e-12 * closed_a.abs(),
-            "z = {height}: {closed_a:e}, layers {layered_a:e}"
+            "k = {k}, kz = {kz}: {closed_a:e}, layers {layered_a:e}"
         );
-        // the potential above is a_z/k (V = C e^{−kz}, a_z = −∂V/∂z = kV)
-        assert!((wave.potential_above(height) * wave.wavenumber - closed_a).abs() <= 1e-12 * closed_a.abs());
-    }
-
-    // The potential is continuous at the surface, and the vertical acceleration jumps by 4πGρξ_z
-    let (above, below) = (wave.potential_above(0.0), wave.potential_below(0.0));
-    assert!((above - below).abs() <= 1e-12 * below.abs(), "potential: {above:e} against {below:e}");
-    for nu in [0.25, 0.33, 0.49] {
-        let w = Wave::new(&HalfSpace::new(2670.0, nu, 1600.0).unwrap(), 0.37, 2.5e-7).unwrap();
-        let jump = w.vertical_acceleration_below(0.0) - w.vertical_acceleration_above(0.0);
-        let sheet = 4.0 * PI * BIG_G * w.density * w.vertical_amplitude;
-        assert!((jump - sheet).abs() <= 1e-12 * sheet.abs(), "ν = {nu}: jump {jump:e}, 4πGρξ {sheet:e}");
-        // Control: the mass sheet omitted leaves no jump at all (the bulk is continuous): the
-        // jump is not the bulk's, so the sheet-free prediction 0 fails
-        assert!(jump.abs() > 0.5 * sheet.abs());
-        // the horizontal acceleration is continuous
-        let (ax_above, ax_below) =
-            (w.horizontal_acceleration_above(0.0), w.horizontal_acceleration_below(0.0));
-        assert!((ax_above - ax_below).abs() <= 1e-12 * ax_below.abs());
-    }
-
-    // The gradient is the derivative of the acceleration, below and above (central difference,
-    // ≤ 1e-6 relative at a step of 1e-4/k)
-    let step = 1e-4 / wave.wavenumber;
-    for depth in [0.5, 1.0, 3.0] {
-        // z = −depth: ∂a_z/∂z = −∂a_z/∂h
-        let numeric = -(wave.vertical_acceleration_below(depth + step)
-            - wave.vertical_acceleration_below(depth - step))
-            / (2.0 * step);
-        let closed = wave.vertical_gradient_below(depth);
+        // the potential above is a_z/k (V = C e^{−kz}, a_z = −∂V/∂z = kV), and Γ_zz = −k a_z there
+        assert!((wave.potential_above(height) * k - closed_a).abs() <= 1e-12 * closed_a.abs());
+        let gradient = wave.vertical_gradient_above(height);
         assert!(
-            (numeric - closed).abs() <= 1e-6 * closed.abs(),
-            "Γ below at {depth}: {numeric:e} against {closed:e}"
+            (gradient + k * closed_a).abs() <= 1e-12 * gradient.abs(),
+            "Γ above, k = {k}: {gradient:e} against {:e}",
+            -k * closed_a
         );
-    }
-    for height in [0.5, 2.0] {
+        assert!(
+            (wave.horizontal_acceleration_above(height) - k * wave.potential_above(height)).abs()
+                <= 1e-12 * closed_a.abs()
+        );
+        let step = 1e-4 / k;
         let numeric = (wave.vertical_acceleration_above(height + step)
             - wave.vertical_acceleration_above(height - step))
             / (2.0 * step);
-        let closed = wave.vertical_gradient_above(height);
-        assert!(
-            (numeric - closed).abs() <= 1e-6 * closed.abs(),
-            "Γ above at {height}: {numeric:e} against {closed:e}"
-        );
+        assert!((numeric - gradient).abs() <= 1e-6 * gradient.abs(), "Γ above numeric, k = {k}");
+    }
+
+    // The potential is continuous at the surface, the vertical acceleration jumps by 4πGρξ_z, the
+    // horizontal acceleration and the gradient's scale are continuous in the way the layers say
+    let (above, below) = (wave.potential_above(0.0), wave.potential_below(0.0));
+    assert!((above - below).abs() <= 1e-12 * below.abs(), "k = {k}: potential {above:e} against {below:e}");
+    let jump = wave.vertical_acceleration_below(0.0) - wave.vertical_acceleration_above(0.0);
+    let sheet = 4.0 * PI * BIG_G * wave.density * wave.vertical_amplitude;
+    assert!((jump - sheet).abs() <= 1e-12 * sheet.abs(), "k = {k}: jump {jump:e}, 4πGρξ {sheet:e}");
+    let (ax_above, ax_below) =
+        (wave.horizontal_acceleration_above(0.0), wave.horizontal_acceleration_below(0.0));
+    assert!((ax_above - ax_below).abs() <= 1e-12 * ax_below.abs());
+    worst_bulk_miss
+}
+
+#[test]
+fn rayleigh_underground_and_the_surface_jump() {
+    // Criterion (§7.1, Z3): at ν = 0.33, ρ = 1800, c_S = 250 (as the research), and at off-unit
+    // wavenumbers 0.37 and 0.011 rad/m with ρ = 2670, c_S = 1600 (review finding 1: at k = 1 every
+    // power of k is invisible), the closed forms equal the layered-sheet sum, B.19 and Junca to
+    // 1e-12, the jump is 4πGρξ_z, and the gradient is the derivative of the acceleration.
+    let mut worst_bulk_miss = f64::INFINITY;
+    let waves = [
+        Wave::new(&medium_033(), 1.0, 1e-9).unwrap(),
+        Wave::new(&HalfSpace::new(2670.0, 0.33, 1600.0).unwrap(), 0.37, 2.5e-7).unwrap(),
+        Wave::new(&HalfSpace::new(2670.0, 0.33, 1600.0).unwrap(), 0.011, 2.5e-7).unwrap(),
+    ];
+    for wave in &waves {
+        worst_bulk_miss = worst_bulk_miss.min(z3_checks(wave));
+    }
+    assert!(worst_bulk_miss >= 0.10, "the bulk term matters: sheet-only misses by {worst_bulk_miss}");
+    for nu in [0.25, 0.49] {
+        let w = Wave::new(&HalfSpace::new(2670.0, nu, 1600.0).unwrap(), 0.37, 2.5e-7).unwrap();
+        z3_checks(&w);
+        // Control: the jump is the mass sheet's, not the bulk's: it is not 0 and not half of it
+        let jump = w.vertical_acceleration_below(0.0) - w.vertical_acceleration_above(0.0);
+        let sheet = 4.0 * PI * BIG_G * w.density * w.vertical_amplitude;
+        assert!((jump / sheet - 1.0).abs() < 1e-12);
     }
 }
 
 #[test]
+fn the_gradient_scales_with_k_and_the_amplitude() {
+    // Control for finding 1 (§7.1): the k-powers of Γ_zz. Doubling the amplitude doubles every
+    // field; at the same kh and the same medium A = ξ_z/(q_P − kζ) ∝ ξ_z/k, so V ∝ ξ_z/k,
+    // a_z ∝ ξ_z and Γ_zz ∝ k ξ_z: halving k at fixed kh and fixed ξ_z doubles V, leaves a_z and
+    // halves Γ_zz. Each is exact up to rounding. A kernel with a
+    // wrong power of k (k for k², or no k above) fails these where k = 1 cannot see it.
+    let medium = HalfSpace::new(2670.0, 0.33, 1600.0).unwrap();
+    let wide = Wave::new(&medium, 0.4, 1e-7).unwrap();
+    let narrow = Wave::new(&medium, 0.2, 1e-7).unwrap();
+    for kh in [0.5, 1.0, 3.0] {
+        let below = wide.vertical_gradient_below(kh / 0.4) / narrow.vertical_gradient_below(kh / 0.2);
+        assert!((below - 2.0).abs() <= 1e-12 * 2.0, "Γ below, kh = {kh}: {below}");
+        let acceleration =
+            wide.vertical_acceleration_below(kh / 0.4) / narrow.vertical_acceleration_below(kh / 0.2);
+        assert!((acceleration - 1.0).abs() <= 1e-12, "a_z below, kh = {kh}: {acceleration}");
+        let potential = wide.potential_below(kh / 0.4) / narrow.potential_below(kh / 0.2);
+        assert!((potential - 0.5).abs() <= 1e-12 * 0.5, "V below, kh = {kh}: {potential}");
+        let above = wide.vertical_gradient_above(kh / 0.4) / narrow.vertical_gradient_above(kh / 0.2);
+        assert!((above - 2.0).abs() <= 1e-12 * 2.0, "Γ above, kz = {kh}: {above}");
+    }
+    // the ν-dependent geometry is unchanged by k: γ is the same at both
+    assert!((wide.gamma() - narrow.gamma()).abs() <= 1e-15);
+}
+
+#[test]
 fn badurina_with_its_root_lost_is_the_factor_one_and_a_half() {
-    // Control (Z3): [K] §5.3 item 6 finds the "factor 1.5" of the first note as the root-lost
+    // The first two assertions of each pass are arithmetic on q, s and ζ (they record the research's
+    // numbers, they are not guards of the kernel); the guards are the two against `ours`.
+    // [K] §5.3 item 6 finds the "factor 1.5" of the first note as the root-lost
     // acceleration-level coefficient ratio −(1 + q/s)/(2q) over Harms's potential-level ratio
     // −(1 + ζ)/2: 1.508 at ν = 0.25 and 1.520 at 0.33, inside the row's 1.4–1.6. That mixes two
     // levels (the research says so: Badurina's B.21–B.22 carry the z-derivative), so the same-level
@@ -318,6 +374,9 @@ fn badurina_with_its_root_lost_is_the_factor_one_and_a_half() {
         // and the correct form is the module's (up to the 2πGρξ factor and B.19's sign)
         let ours = wave.potential_below(0.5) / (2.0 * PI * BIG_G);
         assert!((ours + good).abs() <= 1e-12 * good.abs());
+        // Control driven by the module: the root-lost form is NOT the module's potential, by more
+        // than half of it, so a kernel that made the printed misreading would fail the line above.
+        assert!((ours + bad).abs() > 0.5 * good.abs(), "ν = {nu}");
     }
 }
 
@@ -353,12 +412,9 @@ fn a_zero_amplitude_is_a_zero_field_and_a_sign_is_a_half_cycle() {
     let plus = Wave::new(&medium_033(), 0.3, 1e-8).unwrap();
     let minus = Wave::new(&medium_033(), 0.3, -1e-8).unwrap();
     assert_eq!(plus.potential_below(1.0), -minus.potential_below(1.0));
-    // linear in the amplitude to the bit when the factor is a power of two (control: a different
-    // wavenumber changes the field)
+    // linear in the amplitude to the bit when the factor is a power of two
     let double = Wave::new(&medium_033(), 0.3, 2e-8).unwrap();
     assert_eq!(double.potential_below(1.0), 2.0 * plus.potential_below(1.0));
-    let other = Wave::new(&medium_033(), 0.31, 1e-8).unwrap();
-    assert_ne!(other.potential_below(1.0), plus.potential_below(1.0));
 }
 
 #[test]
@@ -382,11 +438,21 @@ fn the_ranges_of_x5_are_refused_in_words() {
     // the wave's own inputs
     let medium = medium_033();
     assert_eq!(Wave::new(&medium, 0.0, 1.0).unwrap_err().field, "wavenumber");
+    // finding "k not bounded": 1e200 used to overflow k·k; now refused, the edges accepted
+    assert_eq!(Wave::new(&medium, 1e200, 1.0).unwrap_err().field, "wavenumber");
+    assert_eq!(Wave::new(&medium, 1e7, 1.0).unwrap_err().field, "wavenumber");
+    assert_eq!(Wave::new(&medium, 1e-10, 1.0).unwrap_err().field, "wavenumber");
+    let dense = HalfSpace::new(MAX_DENSITY, 0.33, 250.0).unwrap();
+    assert_eq!(Wave::new(&dense, 1e6, 1e308).unwrap_err().field, "vertical_amplitude");
+    let wave = Wave::new(&medium, MAX_WAVENUMBER, 1e-9).unwrap();
+    assert!(wave.vertical_gradient_below(0.0).is_finite());
+    assert!(Wave::new(&medium, MIN_WAVENUMBER, 1e-9).unwrap().potential_below(0.0).is_finite());
     assert_eq!(Wave::new(&medium, -1.0, 1.0).unwrap_err().field, "wavenumber");
     assert_eq!(Wave::new(&medium, f64::NAN, 1.0).unwrap_err().field, "wavenumber");
     assert_eq!(Wave::new(&medium, 1.0, f64::INFINITY).unwrap_err().field, "vertical_amplitude");
     let bad = HalfSpace { density: 2670.0, poisson: 0.7, shear_speed: 1600.0 };
     assert_eq!(Wave::new(&bad, 1.0, 1.0).unwrap_err().field, "poisson");
+    assert_eq!(bad.validate().unwrap_err().field, "poisson");
     assert_eq!(speed_ratio(0.5).unwrap_err().field, "poisson");
     assert_eq!(gamma(0.5).unwrap_err().field, "poisson");
 }

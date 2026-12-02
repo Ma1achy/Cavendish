@@ -73,6 +73,13 @@ use crate::constants::BIG_G;
 /// The largest density, kg m⁻³, a half-space may have (`docs/slices/S12.md` §3.1, X5).
 pub const MAX_DENSITY: f64 = 1.0e5;
 
+/// The smallest wavenumber, rad m⁻¹, a [`Wave`] may have (a wavelength of 6×10⁹ m).
+pub const MIN_WAVENUMBER: f64 = 1.0e-9;
+
+/// The largest wavenumber, rad m⁻¹, a [`Wave`] may have (a wavelength of 6 µm); well inside what
+/// `k²` can hold in `f64`.
+pub const MAX_WAVENUMBER: f64 = 1.0e6;
+
 /// The largest shear speed, m s⁻¹, a half-space may have (X5).
 pub const MAX_SHEAR_SPEED: f64 = 1.0e4;
 
@@ -174,12 +181,14 @@ fn secular(x: f64, kappa: f64) -> f64 {
     ((x - 8.0) * x + 8.0 * (3.0 - 2.0 * kappa)) * x - 16.0 * (1.0 - kappa)
 }
 
-/// `c_R/c_S`, by bisection of the secular cubic on `[0, 1]` until the interval cannot shrink.
-/// Bisection, not Newton, so that it cannot leave the bracket; ~55 steps, the same on every run.
+/// `c_R/c_S` for a Poisson's ratio already checked: the square root of [`ratio_squared`].
 fn ratio_unchecked(poisson: f64) -> f64 {
     ratio_squared(poisson).sqrt()
 }
 
+/// `x = (c_R/c_S)²`, by bisection of the secular cubic on `[0, 1]` until the interval cannot
+/// shrink. Bisection, not Newton, so that it cannot leave the bracket; about 55 steps, the same on
+/// every run.
 fn ratio_squared(poisson: f64) -> f64 {
     let kappa = kappa(poisson);
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
@@ -254,15 +263,16 @@ pub struct Wave {
 }
 
 impl Wave {
-    /// The wave of wavenumber `k` (rad m⁻¹, finite, above 0) and vertical surface amplitude
-    /// `vertical_amplitude` (m, finite) in `medium`, or the field that is out of range.
+    /// The wave of wavenumber `k` (rad m⁻¹, in `[MIN_WAVENUMBER, MAX_WAVENUMBER]`) and vertical surface amplitude
+    /// `vertical_amplitude` (m, finite) in `medium`, or the field that is out of range. A depth or height passed to the fields later is the caller's
+    /// to keep `≥ 0`; a negative one gives the analytic continuation, not the field.
     pub fn new(medium: &HalfSpace, wavenumber: f64, vertical_amplitude: f64) -> Result<Self, RayleighError> {
         medium.validate()?;
-        if !(wavenumber > 0.0 && wavenumber.is_finite()) {
+        if !(MIN_WAVENUMBER..=MAX_WAVENUMBER).contains(&wavenumber) {
             return Err(RayleighError {
                 field: "wavenumber",
                 value: wavenumber,
-                rule: "the wavenumber must be finite and above 0 rad/m",
+                rule: "the wavenumber must be between 1e-9 and 1e6 rad/m",
             });
         }
         if !vertical_amplitude.is_finite() {
@@ -274,7 +284,7 @@ impl Wave {
         }
         let (u_p, u_s, zeta) = unit_geometry(medium.poisson);
         let x = ratio_squared(medium.poisson);
-        Ok(Wave {
+        let wave = Wave {
             wavenumber,
             vertical_amplitude,
             density: medium.density,
@@ -283,7 +293,17 @@ impl Wave {
             q_s: wavenumber * u_s,
             zeta,
             k_p_squared: wavenumber * wavenumber * x * kappa(medium.poisson),
-        })
+        };
+        // the largest field the amplitude can make, the gradient's k² A, must not overflow
+        let largest = wave.gravity_factor() * wave.amplitude() * wavenumber * wavenumber;
+        if !largest.is_finite() {
+            return Err(RayleighError {
+                field: "vertical_amplitude",
+                value: vertical_amplitude,
+                rule: "the amplitude is so large that the fields overflow",
+            });
+        }
+        Ok(wave)
     }
 
     /// Harms's `A = ξ_z(0)/(q_P − kζ)` (Eq. 98), m²; negative for a positive `ξ_z(0)`, since
