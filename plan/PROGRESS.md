@@ -297,8 +297,16 @@ faster GPU (TASK-S25-29).
 (`the_leaves_sum_the_same_on_any_thread_count`, its control the sums dealt by worker, 8 of 24
 changed), the read's own control a block lost on more than one thread (caught 3 runs of 3); the
 fault asked per thread (`pool::with_fault`), the global switch gone. The flaky control is closed.
-**Next (from the S25 builder after -28, 2 Dec 2026):** TASK-S25-29 (the band pass's cost); then
-TASK-S25-06, -16 (L1 at 1e-6 still 4.8×), -09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
+-29 the band's pass made cheaper (§7.23): each pass marches only what it can draw
+(`band_march_limit`: the hit's stretch on the ray known before the march, a buried entry's within
+20 cells back), no pixel changed (`gpu_the_band_skip_changes_no_pixel`, three planted faults as
+control); E7 **missed** (bricks p50 1.240 ms against `main`'s 1.538, 0.81×; -26's 0.972 needs ≤ 1.07; quiet
+window), to be measured on a faster GPU. Band and flicker tests one at a time in the gpu tier (watchdog 5 min);
+gpu floor 74. `gpu_no_holes_flying_fast_over_a_terrain_at_a_page_s_rate` met its 5-minute watchdog
+alone under the PC's load on origin/main as on the branch (every flight 0 holes before the kill).
+Note for builders: never build a second worktree into the shared target (`s25`); the two builds
+overwrite each other's `xtask.exe` and rlibs (`cargo clean -p cav-render` mended it).
+**Next (from the S25 builder after -29, 2 Dec 2026):** TASK-S25-06, -16 (L1 at 1e-6 still 4.8×), -09, -13, TASK-S24-03 … -07, -14, then -15 (the record).
 Also open: M1's grazing lines (a cheaper "slipped under" test, e.g. the brick's 4³ summary mask
 above the hit); M4 and M7's ignored measurements, to run.
 **Earlier next steps (notes from the S25 builder who stopped after -07, 2 Dec 2026):** TASK-S25-26, the second
