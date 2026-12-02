@@ -1295,7 +1295,7 @@ fn a_bundle_waits_for_a_refined_signal() {
             .collect::<Vec<_>>()
     );
     assert_eq!(engine.journal().len(), journal + 1);
-    assert!(engine.log().iter().next_back().unwrap().message.contains("(19 files)"));
+    assert!(engine.log().iter().next_back().unwrap().message.contains("(20 files)"));
     // The manifest names the engine's revision: the build's, a commit or `unknown`.
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("stale").join("manifest.json")).unwrap())

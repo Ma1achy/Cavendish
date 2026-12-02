@@ -96,7 +96,14 @@ fn line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     let dir = std::env::temp_dir().join(format!("c1-{name}-{}", std::process::id()));
     let build = Build { version: "c1".into(), revision: "c1".into(), dirty: Some(false) };
     let files = bundle::write(&dir, scene, signal, &build, None).unwrap_or_default();
-    let mut names: Vec<_> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "npy")).collect();
+    // The arrays the fixture was made with: `channel.npy` (bundle 6, TASK-S11-11) is new, held by
+    // `channels.rs` and the bundle's own test, and the fixture is never regenerated.
+    let mut names: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            f.extension().is_some_and(|e| e == "npy") && f.file_name().is_some_and(|n| n != "channel.npy")
+        })
+        .collect();
     names.sort();
     for f in names {
         h = fnv(&std::fs::read(f).unwrap(), h);

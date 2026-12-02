@@ -459,7 +459,8 @@ impl Forward {
         };
         let common = common(spec);
         self.wanted = sources.iter().map(|&source| key(common, spec, source)).collect();
-        self.wanted_channels = sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
+        self.wanted_channels =
+            sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
         self.injections.clone_from(&spec.injections);
         (self.shots, self.why) = (readouts, None);
         let work: Vec<(SourceId, u64)> = sources

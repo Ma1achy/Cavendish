@@ -175,4 +175,3 @@ impl Injection {
 pub fn add4(targets: f64, ambient: f64, uldm: f64, noise: f64) -> f64 {
     ((targets + ambient) + uldm) + noise
 }
-

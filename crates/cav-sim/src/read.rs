@@ -2931,7 +2931,11 @@ mod tests {
         let shots = shots(scene).unwrap();
         let mut total = Signal::silent(&shots);
         for source in sources(scene) {
-            total.add_for(scene, source, &contribution_on(threads, scene, source, &shots, &|| false).unwrap());
+            total.add_for(
+                scene,
+                source,
+                &contribution_on(threads, scene, source, &shots, &|| false).unwrap(),
+            );
         }
         total
     }

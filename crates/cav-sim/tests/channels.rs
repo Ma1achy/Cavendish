@@ -5,7 +5,7 @@
 use cav_core::spectrum::{fit_tone, lomb_scargle};
 use cav_core::time::Time;
 use cav_sim::read::{self, Signal};
-use cav_sim::{BodySpec, Injection, SceneSpec, SourceChannel, Towers, TowerSpec, dev};
+use cav_sim::{BodySpec, Injection, SceneSpec, SourceChannel, TowerSpec, Towers, dev};
 
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|v| v.to_bits()).collect()
@@ -110,7 +110,12 @@ fn channels_sum_to_the_phase() {
                 } else {
                     0.0
                 };
-                assert_eq!(signal.uldm[at].to_bits(), expected.to_bits(), "{} tower {tower} shot {k}", entry.name);
+                assert_eq!(
+                    signal.uldm[at].to_bits(),
+                    expected.to_bits(),
+                    "{} tower {tower} shot {k}",
+                    entry.name
+                );
                 if towers > 2 && tower == 1 {
                     assert_eq!(signal.uldm[at], 0.0, "{}: tower 2 is not named", entry.name);
                 }
@@ -212,7 +217,8 @@ fn line(times: &[f64], values: &[f64], frequency: f64) -> f64 {
 #[test]
 fn uldm_has_no_comb() {
     let (f0, amplitude) = (100.0 / 4096.0, 2.0e-3);
-    let scene = tone_scene(2048, Injection::Tone { amplitude, frequency: f0, phase: 0.125, towers: Towers::All });
+    let scene =
+        tone_scene(2048, Injection::Tone { amplitude, frequency: f0, phase: 0.125, towers: Towers::All });
     let signal = read::signal(&scene).unwrap();
     let times = signal.readouts(0);
     let values = signal.channel(0, cav_core::forward::Channel::Gradiometer).to_vec();
@@ -220,7 +226,10 @@ fn uldm_has_no_comb() {
     assert!(bits(&values) == bits(&signal.uldm), "the tone is the whole signal of a void");
 
     let fundamental = line(&times, &values, f0);
-    assert!((fundamental / amplitude - 1.0).abs() < 1e-12, "the line is the tone: {fundamental} against {amplitude}");
+    assert!(
+        (fundamental / amplitude - 1.0).abs() < 1e-12,
+        "the line is the tone: {fundamental} against {amplitude}"
+    );
 
     let bins: Vec<f64> = (1..1024).map(|k| f64::from(k) / 4096.0).collect();
     let power = lomb_scargle(&times, &values, &bins);
@@ -354,5 +363,4 @@ fn injections_and_channels_are_validated_and_round_trip() {
     // A scene with neither writes neither.
     let plain = SceneSpec::room().to_ron();
     assert!(!plain.contains("injections:") && !plain.contains("channel:"));
-
 }

@@ -905,7 +905,7 @@ mod tests {
         assert!(numerics["replay"].as_str().unwrap().contains("same platform"));
         // Every array is listed with its shape, dtype and unit, and the file is there.
         let arrays = manifest["arrays"].as_array().unwrap();
-        assert_eq!(arrays.len(), 17);
+        assert_eq!(arrays.len(), 18);
         for listed in arrays {
             let found = array(&dir, listed["name"].as_str().unwrap());
             let shape: Vec<usize> =
@@ -1189,7 +1189,11 @@ mod tests {
         assert_eq!(manifest["cavendish_bundle"], 6);
         assert_eq!(manifest["channels"], serde_json::json!(["targets", "ambient", "uldm", "noise"]));
         assert!(
-            manifest["arrays"].as_array().unwrap().iter().any(|a| a["name"] == "channel" && a["shape"] == serde_json::json!([most, towers, 4]))
+            manifest["arrays"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["name"] == "channel" && a["shape"] == serde_json::json!([most, towers, 4]))
         );
     }
 
