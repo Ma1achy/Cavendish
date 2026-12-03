@@ -352,12 +352,10 @@ impl Motion {
                 // θ = 2π · tilt/360 · cos(2π f_t t), φ = 2π f_s t.
                 let lean = tilt / 360.0;
                 let (t_sin, t_cos) = sin_cos_turns(turns(tilt_frequency, t));
-                let theta = TAU * lean * t_cos;
                 let dtheta = -TAU * lean * omega(tilt_frequency) * t_sin;
                 let dphi = omega(spin_frequency);
                 let (sin, cos) = sin_cos_turns(turns(spin_frequency, t));
                 let (sin_t, cos_t) = sin_cos_turns(lean * t_cos);
-                let _ = theta;
                 [
                     radius * (cos_t * dtheta * cos - sin_t * dphi * sin),
                     radius * (cos_t * dtheta * sin + sin_t * dphi * cos),

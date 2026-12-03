@@ -4,7 +4,8 @@
 //!
 //! **L1, a live ballistic body is the parabola.** A 1 kg ball 2 m from tower 1.
 //! - Gravity alone: the position at 10⁴ times to 60 s is `x₀ + v₀τ + ½gτ²` as this file writes it,
-//!   bit for bit, and the ledger's line for it is 0 (a flight segment's line is its rounding).
+//!   bit for bit (that the closed form is evaluated unmodified, as written; the formula's truth is
+//!   the arithmetic itself), and the ledger's line for it is 0 (a flight segment's line is its rounding).
 //! - The same law forced through RK4 (a spring of stiffness zero): the position at the same times
 //!   is within the ledger's metres (`Tracks::error`) of the parabola, and the ledger's line in
 //!   radians (`read::live_ledger`) is ≤ 1e-9 at tower 1 at every shot to 60 s.
@@ -161,17 +162,15 @@ fn symplectic_euler_is_the_control_of_the_parabola() {
 }
 
 #[test]
-fn a_ledger_that_ignored_the_step_would_fail_the_parabola() {
-    // Control of the "within its ledger" check: a track on a coarse step whose line is read at the
-    // fine step's node errors alone is smaller than the truth between nodes somewhere is not
-    // needed here; the control is that the check can fail: the line of an exact flight is 0, so
-    // any stepped error would exceed it.
+fn a_stepped_body_has_a_line_and_a_flight_has_none() {
+    // The flight's line is 0 (one rounding); a stepped body's is not, even when the law is the
+    // same parabola (a zero spring), so the "within its ledger" check above is not vacuous: a
+    // line of 0 for the stepped body would fail `error <= line` wherever RK4 rounds.
     let scene = ball(zero_spring());
     let poses = Poses::new(&scene);
-    let flight_line = 0.0;
     let error = norm(poses.position(0, Time::from_seconds(30.0)).to_array(), parabola(9.81, 30.0));
     let line = poses.tracks().unwrap().error(0, Time::from_seconds(30.0)).unwrap();
-    assert!(line > flight_line, "a stepped body's line is not zero ({line:e})");
+    assert!(line > 0.0, "a stepped body's line is not zero ({line:e})");
     assert!(error <= line);
 }
 

@@ -58,7 +58,7 @@ pub mod track;
 #[cfg(test)]
 mod tests;
 
-pub use track::Tracks;
+pub use track::{ErrorParts, Tracks};
 
 /// The most live bodies in a scene.
 pub const MAX_LIVE_BODIES: usize = 256;
@@ -74,6 +74,9 @@ pub const STEP_DEFAULT: f64 = 1.0 / 256.0;
 /// refused in words (a coarser step, or a `vanishes`). (The brief said 2²²; this is the memory:
 /// a node is 19 numbers and two errors, so 2²⁰ nodes are 176 MB.)
 pub const MAX_TRACK_STEPS: usize = 1 << 20;
+/// The most bytes all of a scene's live tracks may hold together, 1 GiB: [`MAX_TRACK_STEPS`] a body
+/// bounds one body, this bounds the scene (256 bodies at 2²⁰ steps would be 45 GB).
+pub const MAX_TRACK_BYTES: usize = 1 << 30;
 
 /// How a time function varies: a pure number of one, from 0, or a number from a table or a wave.
 ///
@@ -408,6 +411,13 @@ impl Live {
         self.law.inertia.is_none() && self.law.torques.is_empty()
     }
 
+    /// What one step of this body's track holds, bytes: a node of `(x, v, a)` and its error for a
+    /// stepped translation, `(q, q̇, q̈)` and its error for a stepped rotation.
+    #[must_use]
+    pub fn track_bytes_a_step(&self) -> usize {
+        8 * (if self.is_flight() { 0 } else { 10 } + if self.is_constant_spin() { 0 } else { 13 })
+    }
+
     /// Whether the body's pose needs a recorded track at all (anything stepped).
     #[must_use]
     pub fn is_stepped(&self) -> bool {
@@ -416,7 +426,9 @@ impl Live {
 
     /// The quickest oscillation the law can make, hertz, for a body of `mass` kilograms: a spring's
     /// `√(k/m)/2π` and a periodic force's frequency, the largest. An estimate, for choosing how
-    /// finely to look at the path before measuring it; zero for a flight.
+    /// finely to look at the path before measuring it (the validator's own check of the step
+    /// against the law is [`Self::resolved`], which counts damping, drag and joined bodies too);
+    /// zero for a flight.
     #[must_use]
     pub fn fastest(&self, mass: f64) -> f64 {
         let springs = self.law.springs.iter().map(|s| (s.stiffness / mass).sqrt() / std::f64::consts::TAU);
@@ -565,6 +577,128 @@ impl Live {
         } else if !law.torques.is_empty() {
             return Err(format!("{}: torques need the body's inertia", here("law.torques")));
         }
+        self.resolved_in_time(at)
+    }
+
+    /// The most a law's fastest rate may be times the step: `rate · step ≤ 0.5`. RK4 and the
+    /// splitting are accurate, and step doubling's difference is a fair estimate of their error,
+    /// only while the step resolves the law; past it the ledger can say 1e-12 m of an error of the
+    /// amplitude (an undamped spring at ωh = 1.2 is 1.3× its line; at 2.75 it is 10¹² ×), and past
+    /// 2.8 the run blows up.
+    pub const RESOLVED: f64 = 0.5;
+
+    /// The checks of [`Self::validate`] that need no mass: a periodic force or torque, a spin, and
+    /// a keyframed one's spacing, each against the step.
+    fn resolved_in_time(&self, at: &str) -> Result<(), String> {
+        let here = |name: &str| format!("{at}.Live.{name}");
+        let h = self.step;
+        let law = &self.law;
+        for (what, list) in [("forces", &law.forces), ("torques", &law.torques)] {
+            for (k, force) in list.iter().enumerate() {
+                let name = here(&format!("law.{what}[{k}].law"));
+                match &force.law {
+                    TimeFunction::Periodic { frequency, .. } => {
+                        let rate = std::f64::consts::TAU * frequency * h;
+                        if rate > Self::RESOLVED {
+                            return Err(format!(
+                                "{name}.Periodic.frequency: {frequency} Hz at a step of {h} s is {rate:.2} radians a step \
+                                 (at most {}): the step samples it at a few phases and aliases it; use a step of at most \
+                                 {} s or a lower frequency",
+                                Self::RESOLVED,
+                                largest_step(Self::RESOLVED / (std::f64::consts::TAU * frequency))
+                            ));
+                        }
+                    }
+                    TimeFunction::Keyframes { points } => {
+                        let narrowest =
+                            points.windows(2).map(|w| w[1].0[0] - w[0].0[0]).fold(f64::INFINITY, f64::min);
+                        if narrowest < h {
+                            return Err(format!(
+                                "{name}.Keyframes.points: two points {narrowest} s apart are closer than the step, \
+                                 {h} s: the step would step over what is between them"
+                            ));
+                        }
+                    }
+                    TimeFunction::Constant => {}
+                }
+            }
+        }
+        if !law.is_constant_spin_law() {
+            let spin = self.state.spin;
+            let rate = (spin[0] * spin[0] + spin[1] * spin[1] + spin[2] * spin[2]).sqrt() * h;
+            if rate > Self::RESOLVED {
+                return Err(format!(
+                    "{}: {:?} rad/s at a step of {h} s is {rate:.2} radians a step (at most {}); use a smaller step",
+                    here("state.spin"),
+                    spin,
+                    Self::RESOLVED
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks that need the body's mass (kilograms): the rates of its springs, its damping and
+    /// its drag against the step ([`Self::RESOLVED`]), and that a spring to another body, whose
+    /// own mass is not here, is bounded by twice the sum of its stiffnesses (Gershgorin).
+    ///
+    /// # Errors
+    /// The law and the number that is too fast for the step, in words.
+    pub fn resolved(&self, at: &str, mass: f64) -> Result<(), String> {
+        let h = self.step;
+        let law = &self.law;
+        let name = |field: &str| format!("{at}.Live.law.{field}");
+        let mut stiffness = 0.0;
+        for spring in &law.springs {
+            stiffness += spring.stiffness;
+            // Damping along a spring: its own rate, `c/m`.
+            let rate = spring.damping / mass * h;
+            if rate > Self::RESOLVED {
+                return Err(format!(
+                    "{}: damping {} N s/m on {mass} kg at a step of {h} s is {rate:.2} a step (at most {}); a larger \
+                     mass, less damping or a smaller step",
+                    name("springs"),
+                    spring.damping,
+                    Self::RESOLVED
+                ));
+            }
+        }
+        // A body's own springs, and the springs of the bodies joined to it (each at most the same
+        // sum), make a rate of at most `√(2 Σk / m)`.
+        let joined = law.springs.iter().any(|s| matches!(s.to, SpringEnd::Body { .. }));
+        let omega = ((if joined { 2.0 } else { 1.0 }) * stiffness / mass).sqrt();
+        if omega * h > Self::RESOLVED {
+            return Err(format!(
+                "{}: stiffness {stiffness} N/m on {mass} kg swings at {omega:.3} rad/s, {:.2} radians a step of {h} s \
+                 (at most {}): the step does not resolve it, and the ledger would not be a bound; a step of at most \
+                 {} s, or a softer spring or a heavier body",
+                name("springs"),
+                omega * h,
+                Self::RESOLVED,
+                largest_step(Self::RESOLVED / omega.max(f64::MIN_POSITIVE))
+            ));
+        }
+        if let Some(drag) = law.drag {
+            // The rate of the slowing: `b/m`, or `2 c |v| / m` at the fastest the body can go (its
+            // throw, or the terminal speed under the strongest gravity there is, 100 m/s²).
+            let speed = self.state.velocity.iter().map(|c| c * c).sum::<f64>().sqrt();
+            let rate = match drag {
+                Drag::Linear { b } => b / mass * h,
+                Drag::Quadratic { c } if c > 0.0 => {
+                    let terminal = (mass * crate::spec::limits::GRAVITY.1 / c).sqrt();
+                    2.0 * c * speed.max(terminal) / mass * h
+                }
+                Drag::Quadratic { .. } => 0.0,
+            };
+            if rate > Self::RESOLVED {
+                return Err(format!(
+                    "{}: drag {drag:?} on {mass} kg at a step of {h} s slows the body {rate:.2} a step (at most {}); \
+                     less drag, a heavier body or a smaller step",
+                    name("drag"),
+                    Self::RESOLVED
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -584,9 +718,9 @@ thread_local! {
 }
 
 /// The solo tracks a thread keeps: at most this many bodies, each at most [`SOLO_STEPS`] steps.
-const SOLO_KEPT: usize = 8;
+const SOLO_KEPT: usize = 4;
 /// The most steps a solo track may have run and still be kept.
-const SOLO_STEPS: usize = 1 << 19;
+const SOLO_STEPS: usize = 1 << 18;
 
 /// Runs `ask` on the solo tracks of `live` (made here the first time, then kept for the next call
 /// of this thread, newest first).
@@ -718,6 +852,24 @@ pub fn spawn(
     Ok((list, value))
 }
 
+/// The largest power of two, from [`STEP_MIN`] to [`STEP_MAX`], at most `seconds` (the step to
+/// suggest in a refusal); [`STEP_MIN`] if none.
+fn largest_step(seconds: f64) -> f64 {
+    let mut step = STEP_MAX;
+    while step > seconds && step > STEP_MIN {
+        step *= 0.5;
+    }
+    step
+}
+
+impl Law {
+    /// Whether the law has no inertia and no torque: a constant spin in closed form.
+    #[must_use]
+    pub fn is_constant_spin_law(&self) -> bool {
+        self.inertia.is_none() && self.torques.is_empty()
+    }
+}
+
 /// The scene-level checks of live bodies: how many, where a spring to another body goes, and
 /// whether a stepped body's track fits.
 ///
@@ -729,6 +881,7 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
     if live.len() > MAX_LIVE_BODIES {
         return Err(format!("bodies: {} live bodies; at most {MAX_LIVE_BODIES}", live.len()));
     }
+    let mut held = 0.0_f64;
     for &(n, l) in &live {
         let at = format!("bodies[{n}].motion.Live");
         for (k, spring) in l.law.springs.iter().enumerate() {
@@ -754,7 +907,7 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
         if l.is_stepped() {
             let body = &spec.bodies[n];
             let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
-            let steps = (end - l.at.seconds()) / l.step;
+            let steps = ((end - l.at.seconds()) / l.step).max(0.0);
             if steps > MAX_TRACK_STEPS as f64 {
                 return Err(format!(
                     "{at}.step: {steps:.0} steps from the spawn to {end} s; a stepped body holds at most \
@@ -762,7 +915,20 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
                      with no steps)"
                 ));
             }
+            held += steps * l.track_bytes_a_step() as f64;
+            // The step must resolve the law, and for that the body's mass is wanted.
+            let mass =
+                if body.weighs_its_materials() { body.mass_in(spec).unwrap_or(body.mass) } else { body.mass };
+            l.resolved(&format!("bodies[{n}].motion"), mass.max(f64::MIN_POSITIVE))?;
         }
+    }
+    if held > MAX_TRACK_BYTES as f64 {
+        return Err(format!(
+            "bodies: the live bodies' tracks would hold {:.2} GB (at most {:.2} GB in all, whatever their number): \
+             a coarser step or an earlier `vanishes` for some of them",
+            held / 1.0e9,
+            MAX_TRACK_BYTES as f64 / 1.0e9
+        ));
     }
     Ok(())
 }

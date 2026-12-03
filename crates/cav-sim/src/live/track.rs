@@ -137,7 +137,7 @@ impl RotTrack {
 }
 
 /// The quintic Hermite basis at `s` in `[0, 1]`: weights of `(p₀, h v₀, h² a₀, p₁, h v₁, h² a₁)`.
-pub(crate) fn basis(s: f64) -> [f64; 6] {
+pub fn basis(s: f64) -> [f64; 6] {
     let (s2, s3) = (s * s, s * s * s);
     let (s4, s5) = (s3 * s, s3 * s2);
     [
@@ -165,7 +165,7 @@ fn basis_rate(s: f64) -> [f64; 6] {
 }
 
 /// The quintic through `(p₀, d₀, dd₀)` and `(p₁, d₁, dd₁)` at `s`, over a step of `h` seconds.
-pub(crate) fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 {
+pub fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 2]) -> f64 {
     w[0] * p[0]
         + w[1] * (h * d[0])
         + w[2] * (h * h * dd[0])
@@ -176,7 +176,7 @@ pub(crate) fn hermite(w: &[f64; 6], h: f64, p: [f64; 2], d: [f64; 2], dd: [f64; 
 
 /// The cubic-to-quintic gap at the step's middle for one component: the interpolation error
 /// estimate, `|(h/32)(d₀ − d₁) + (h²/64)(dd₀ + dd₁)|`.
-pub(crate) fn middle_gap(h: f64, d: [f64; 2], dd: [f64; 2]) -> f64 {
+pub fn middle_gap(h: f64, d: [f64; 2], dd: [f64; 2]) -> f64 {
     ((h / 32.0) * (d[0] - d[1]) + (h * h / 64.0) * (dd[0] + dd[1])).abs()
 }
 
@@ -200,6 +200,29 @@ struct Entry {
     rotation: Option<usize>,
     /// The bounding radius of the body, metres.
     reach: f64,
+}
+
+/// The pieces of a live body's ledger line at an instant ([`Tracks::error_parts`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErrorParts {
+    /// The translation's integration error: step doubling's difference × 2, metres.
+    pub integration: f64,
+    /// The translation's interpolation error: the quintic's distance from the cubic at the
+    /// step's middle (the largest component, times √3), metres.
+    pub interpolation: f64,
+    /// The rounding floor, linear in the steps, metres.
+    pub rounding: f64,
+    /// The rotation's error, radians: step doubling's angle × 2 plus the quintic's gap in the
+    /// quaternion (an angle of twice it). Times the body's reach it is metres.
+    pub rotation: f64,
+}
+
+impl ErrorParts {
+    /// The translation's three parts together, metres.
+    #[must_use]
+    pub fn translation(&self) -> f64 {
+        self.integration + self.interpolation + self.rounding
+    }
 }
 
 /// The tracks of a scene's live bodies. Shared by reference across the read's threads.
@@ -377,8 +400,15 @@ impl Tracks {
         };
         let (position, velocity) = match entry.translation {
             None => flight(&live.state, entry.gravity, tau),
+            Some((index, member)) if k >= MAX_TRACK_STEPS => {
+                // Past the track: the last node, its velocity held (the ledger says infinity).
+                self.ensure_trans(index, MAX_TRACK_STEPS + 1);
+                let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let last = track.nodes[member][MAX_TRACK_STEPS];
+                let dt = tau - MAX_TRACK_STEPS as f64 * track.h;
+                (std::array::from_fn(|d| last.x[d] + last.v[d] * dt), last.v)
+            }
             Some((index, member)) => {
-                let k = k.min(MAX_TRACK_STEPS - 1);
                 self.ensure_trans(index, k + 2);
                 let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (a, b) = (track.nodes[member][k], track.nodes[member][k + 1]);
@@ -395,8 +425,13 @@ impl Tracks {
         };
         let rotation = match entry.rotation {
             None => closed_rotation(&live.state, tau),
+            Some(index) if k >= MAX_TRACK_STEPS => {
+                self.ensure_rot(index, MAX_TRACK_STEPS + 1);
+                let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let q = track.nodes[MAX_TRACK_STEPS].q;
+                Quat { w: q[0], x: q[1], y: q[2], z: q[3] }
+            }
             Some(index) => {
-                let k = k.min(MAX_TRACK_STEPS - 1);
                 self.ensure_rot(index, k + 2);
                 let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (a, b) = (track.nodes[k], track.nodes[k + 1]);
@@ -415,23 +450,34 @@ impl Tracks {
     /// integration error (step doubling) and interpolation error, plus the body's bounding radius
     /// times the rotation's. Zero for a flight and a constant spin (their line is rounding);
     /// infinite past [`MAX_TRACK_STEPS`] steps, where the track does not reach. `None` for a body
-    /// that is not live.
+    /// that is not live. The parts are [`Self::error_parts`].
     #[must_use]
     pub fn error(&self, n: usize, t: Time) -> Option<f64> {
+        let parts = self.error_parts(n, t)?;
+        // A body with no reach turns nothing the read can see (and 0 × ∞ is not a number).
+        let reach = self.entry(n)?.reach;
+        Some(parts.translation() + if reach > 0.0 { reach * parts.rotation } else { 0.0 })
+    }
+
+    /// The pieces of [`Self::error`] at `t`, so that a test can hold each to its own truth.
+    #[must_use]
+    pub fn error_parts(&self, n: usize, t: Time) -> Option<ErrorParts> {
         let entry = self.entry(n)?;
         let live = &entry.live;
         let tau = t.since(live.at);
-        let Some((k, _)) = locate(tau, live.step) else { return Some(0.0) };
+        let none = ErrorParts { integration: 0.0, interpolation: 0.0, rounding: 0.0, rotation: 0.0 };
+        let Some((k, _)) = locate(tau, live.step) else { return Some(none) };
         if k >= MAX_TRACK_STEPS && (entry.translation.is_some() || entry.rotation.is_some()) {
-            return Some(f64::INFINITY);
+            let all = f64::INFINITY;
+            return Some(ErrorParts { integration: all, interpolation: all, rounding: all, rotation: all });
         }
-        let mut total = 0.0;
+        let mut parts = none;
         if let Some((index, member)) = entry.translation {
             self.ensure_trans(index, k + 2);
             let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (a, b) = (track.nodes[member][k], track.nodes[member][k + 1]);
-            let integration = track.error[member][k].max(track.error[member][k + 1]);
-            let interpolation =
+            parts.integration = track.error[member][k].max(track.error[member][k + 1]);
+            parts.interpolation =
                 (0..3).map(|d| middle_gap(track.h, [a.v[d], b.v[d]], [a.a[d], b.a[d]])).fold(0.0, f64::max)
                     * 3.0_f64.sqrt();
             // The rounding of the additions, linear in the steps: each adds at most half an ulp of
@@ -440,8 +486,7 @@ impl Tracks {
             // 0.05 % optimistic on a fall from 10 km, where the same fraction is added at every
             // step and the rounding does not average out: B1's secular drift.)
             let size = |p: V3| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-            let rounding = f64::EPSILON * ((k + 1) as f64) * (size(a.x) + tau.max(0.0) * size(a.v));
-            total += integration + interpolation + rounding;
+            parts.rounding = f64::EPSILON * ((k + 1) as f64) * (size(a.x) + tau.max(0.0) * size(a.v));
         }
         if let Some(index) = entry.rotation {
             self.ensure_rot(index, k + 2);
@@ -452,10 +497,9 @@ impl Tracks {
                 .map(|d| middle_gap(track.h, [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]).powi(2))
                 .sum::<f64>();
             // A gap of `g` in the quaternion is an angle of 2 g.
-            let angle = integration + 2.0 * gap.sqrt();
-            total += entry.reach * angle;
+            parts.rotation = integration + 2.0 * gap.sqrt();
         }
-        Some(total)
+        Some(parts)
     }
 
     /// The largest `error` over the track's own nodes, metres: for tests and the ledger line

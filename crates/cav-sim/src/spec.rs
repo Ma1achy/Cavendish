@@ -825,10 +825,19 @@ impl BodySpec {
     /// scene's clock; [`cav_core::time::Time::MIN`] and `MAX` where the spec gives no time.
     #[must_use]
     pub fn exists(&self) -> (cav_core::time::Time, cav_core::time::Time) {
-        (
-            self.appears.map_or(cav_core::time::Time::MIN, cav_core::time::Time::from_seconds),
-            self.vanishes.map_or(cav_core::time::Time::MAX, cav_core::time::Time::from_seconds),
-        )
+        let from = self.appears.map_or(cav_core::time::Time::MIN, cav_core::time::Time::from_seconds);
+        // A live body is thrown at an exact `Time` and `appears` holds that instant as `f64`
+        // seconds, rounded: when the two are one rounding apart the body exists from the throw
+        // itself, so that a spawn after many spans is not an ulp off its own start.
+        let from = match (self.motion.as_live(), self.appears) {
+            (Some(live), Some(appears))
+                if (appears - live.at.seconds()).abs() <= live.at.seconds().abs() * f64::EPSILON =>
+            {
+                live.at
+            }
+            _ => from,
+        };
+        (from, self.vanishes.map_or(cav_core::time::Time::MAX, cav_core::time::Time::from_seconds))
     }
 
     /// Whether the body weighs its materials (a voxel body with a `material`) rather than its

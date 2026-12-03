@@ -101,3 +101,32 @@ and `short_scenes_keep_their_bits` (`exact-solids`) fail identically without thi
 - The panel's throw gesture (a drag that sets `velocity`): `Shell::throw_at` is the call.
 - L6's "a body spawned at a time before its rule could fire": needs events.
 - TASK-S29-05's Yoshida composition and the asymmetric top's oracle (L4).
+
+## After the review (PR 356, "NEEDS FIXES"): what was done
+
+- **Resolved laws only (findings 1 to 3).** `Live::validate` and `validate_scene` (`Live::resolved`, with the
+  body's mass) refuse a step that does not resolve its law, in words naming the field, the rate and
+  a step that would: springs (`√(Σk/m)·h ≤ 0.5`, twice the sum for a spring to another body), damping
+  and linear drag (`c/m·h`), quadratic drag, periodic forces and torques (`2πf·h ≤ 0.5`), spin under an
+  inertia, keyframes closer than a step. `signal_of` returns `Err` for a NaN gradiometer.
+  Tests (`live_review.rs`): an under-resolved spring at ωh = 1.2 (control: the tracks at 1.96 are
+  more than 10× over their line), a 256 Hz force at 2⁻⁴ (control: the body is 50 m out, the line
+  1e-11), narrow keyframes, a stiffness of 1e9 (control: NaN, `signal_at` refuses it).
+- **The four surviving mutations** (finding 4) are guarded and were re-run: interpolation × 0,
+  rotation × 0, `rotate_inverse` → `rotate` in the kick, the lower arm of `LiveBound` and the lower
+  channel of `live_ledger` dropped. Each now fails a named test.
+- **Minor:** past-the-end poses, scene-wide track bytes, the solo memo's size, `appears` exact
+  (`BodySpec::exists`), the `mul_add` check over `read.rs`. **Not done:** `Poses` per contribution
+  (a shared `Poses` from the engine; correct but slow for 100 sprung bodies), and the panel test
+  still calls `live::spawn`, not `Shell::throw_at`.
+- **Nits:** the dead `theta`, the L1 wording, the misdescribed control of the parabola test, the
+  `Live::fastest` doc.
+- **`cav-app` now compiles here and clippy over the whole workspace is clean**, with the Linux
+  libraries installed (`apt-get update`, then `pkg-config libx11-dev libxcursor-dev libxrandr-dev
+  libxi-dev libxkbcommon-dev libwayland-dev libudev-dev libasound2-dev`) and winit's `x11`/`wayland`
+  features turned on for the check only: the workspace builds winit with no backend (egui-wgpu's
+  `winit` feature), which is a `compile_error!` on Linux. The local override
+  (`winit = { version = "0.30", default-features = false, features = ["x11", "wayland",
+  "wayland-dlopen"] }` under `cav-app`'s native dependencies) was not committed.
+- `xtask/floors.txt` was not raised: the quick count cannot be measured here (the app's tests need a
+  window); 15 new quick tests in `live_review.rs`, 1 in `live/tests.rs`, to raise it on the PC.

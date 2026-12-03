@@ -1654,6 +1654,14 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
         let part = contribution(spec, source, shots, &|| false).expect("not cancelled");
         total.add(&part);
     }
+    // A channel that is not a number is refused, not returned as `Ok`: a live body whose law blew
+    // up (a law the step does not resolve, `Live::resolved`) is the way one gets here.
+    if let Some(at) = total.gradiometer.iter().position(|g| g.is_nan()) {
+        return Err(format!(
+            "the gradiometer's value {at} is not a number: a live body's law is unstable at its step \
+             (a smaller step, a softer spring or less drag), or another source is singular"
+        ));
+    }
     Ok(total)
 }
 
