@@ -546,8 +546,8 @@ fn cli_run_writes_a_bundle_twice_the_same() {
     let said = run(&a);
     assert!(said.contains("scene `staggered`, 5 tower(s), 150 shot(s) in all, quadrature within"), "{said}");
     run(&b);
-    // The same command twice: the same twenty-three files (nineteen, and since bundle version 5 the
-    // spans and offsets of the times), byte for byte.
+    // The same command twice: the same twenty-four files (nineteen, the four of bundle version 5,
+    // and `channel.npy` of version 6), byte for byte.
     let names = |dir: &PathBuf| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -556,7 +556,7 @@ fn cli_run_writes_a_bundle_twice_the_same() {
         names.sort();
         names
     };
-    assert_eq!(names(&a).len(), 23);
+    assert_eq!(names(&a).len(), 24);
     assert_eq!(names(&a), names(&b));
     for name in names(&a) {
         assert_eq!(std::fs::read(a.join(&name)).unwrap(), std::fs::read(b.join(&name)).unwrap(), "{name}");
@@ -636,7 +636,7 @@ fn cli_run_reads_a_window() {
     assert!(compared >= 20, "{compared} arrays compared");
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(window.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["cavendish_bundle"], 5);
+    assert_eq!(manifest["cavendish_bundle"], 6);
     assert_eq!(manifest["first_shot"], serde_json::json!(shots.first));
     // Control: the whole run is not the window.
     assert_ne!(
@@ -790,8 +790,8 @@ fn slow_cli_provenance_is_the_builds_whatever_the_tree_or_the_directory() {
     // would now write `unknown`.
     let fourth = write("fourth", None, Some(&nowhere));
 
-    // A bundle of twenty-three files (bundle version 5) and a figure of three, each time; every byte the same.
-    assert_eq!(first.len(), 26, "{:?}", first.keys().collect::<Vec<_>>());
+    // A bundle of twenty-four files (bundle versions 5 and 6) and a figure of three, each time; every byte the same.
+    assert_eq!(first.len(), 27, "{:?}", first.keys().collect::<Vec<_>>());
     for (name, files) in [
         ("after an untracked file appeared", &second),
         ("from another directory", &third),

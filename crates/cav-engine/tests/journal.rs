@@ -395,7 +395,7 @@ fn a_bundle_under_a_comparison_is_the_scenes_own_and_says_so() {
     // manifest that says `null`, and a log line that says nothing of a comparison.
     engine.run_line("compare off").unwrap();
     let (plain, said) = export(&mut engine, "plain");
-    assert!(said.ends_with("(23 files)"), "{said}");
+    assert!(said.ends_with("(24 files)"), "{said}");
     let manifest: serde_json::Value = serde_json::from_slice(&plain["manifest.json"]).unwrap();
     assert!(manifest["comparison"].is_null());
     for (name, bytes) in &plain {

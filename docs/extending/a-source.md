@@ -43,6 +43,18 @@ is the difference of its potential between the upper and the lower arm of each i
    zero. Each tower's reader is its own instrument's. Ask the `cancelled` closure between shots.
    Report the estimate per tower, and a `Warning::about(tower, …)` for anything a person should
    know. If your source is the same for every shot (as the slab is), read it once per tower.
+6a. Say which channel it is part of (TASK-S11-11). The signal's ΔΦ is the sum of four channels,
+   `((targets + ambient) + uldm) + noise` (`cav_sim::channels`); a source's phase goes into
+   `targets` or `ambient`. `read::channel_of` answers it: a body by its own `channel` field
+   (`Target` by default, written in a scene only when it is `Ambient`), the floor and the world
+   always `Target`. A new kind of source needs an arm there and nothing else: **sum it with
+   `Signal::add_for(spec, source, &contribution)`**, never into `signal.gradiometer` itself, which
+   `Signal` forms from the channels so that the channels add up to it bit for bit. A new
+   *population* of sources (S6) takes a `channel` field the same way, defaulting to `Ambient`.
+   A thing that is not matter (a tone) is an `Injection`, not a source: add a variant in
+   `channels.rs`, with its `phase(tower, readout)` and its `validate`. A source whose phase is
+   in a channel other than the two matter ones belongs in `uldm` or `noise`, which only
+   `inject_all` and `add_noise` write.
 7. Tell the engine what its contribution depends on: `key()` in
    `crates/cav-engine/src/forward.rs` hashes the part of the spec a source is made from. A source
    whose key leaves something out is served stale from the cache. (The compiler asks for the
@@ -58,6 +70,9 @@ is the difference of its potential between the upper and the lower arm of each i
 - `engine.thread_count` (`read.rs`): add a scene with your source.
 - If its cost can be set by a field (a resolution, a count), a bound and a test in
   `crates/cav-memtest/tests/spec_bounds.rs`.
+
+- A scene of your source with one body declared `Ambient` and a tone: `channels_sum_to_the_phase`
+  (`crates/cav-sim/tests/channels.rs`) loops over the library; add yours if it is not there.
 
 - A new field of the scene shows wherever the scene's fields are listed: update
   `paths::tests::ls_lists_children_with_kind_unit_range_and_doc`,

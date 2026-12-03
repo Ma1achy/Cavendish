@@ -109,10 +109,10 @@ fn line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     let dir = std::env::temp_dir().join(format!("c1-{name}-{}", std::process::id()));
     let build = Build { version: "c1".into(), revision: "c1".into(), dirty: Some(false) };
     let files = bundle::write(&dir, scene, signal, &build, None).unwrap_or_default();
-    // S29 C1: the bundle's bytes are S6's but for what version 5 adds: the spans and offsets of
-    // the times (`time_span`, `time_offset`, `t_span_flat`, `t_offset_flat`), which are checked
-    // apart below (a short scene's spans are all 0 and its offsets are its `detector_time`).
-    const ADDED: [&str; 4] = ["time_span", "time_offset", "t_span_flat", "t_offset_flat"];
+    // S29 C1 and TASK-S11-11: the bundle's bytes are S6's but for what versions 5 and 6 add:
+    // the spans and offsets of the times (`time_span`, `time_offset`, `t_span_flat`, `t_offset_flat`,
+    // checked apart below) and `channel.npy` (held by `channels.rs` and the bundle's own test).
+    const ADDED: [&str; 5] = ["time_span", "time_offset", "t_span_flat", "t_offset_flat", "channel"];
     let added = |f: &&std::path::PathBuf| ADDED.iter().any(|n| f.file_stem().is_some_and(|s| s == *n));
     let mut names: Vec<_> =
         files.iter().filter(|f| f.extension().is_some_and(|e| e == "npy") && !added(f)).collect();

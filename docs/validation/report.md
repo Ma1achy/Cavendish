@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**171 of 171 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**173 of 173 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -63,6 +63,8 @@ is shown as **missing**, never left out.
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
 |---|---|---|---|---|---|---|---|
+| `oracle.carlton_eq13_far_field` (S12) | published paper: Carlton and McCabe Eq. 13 (arXiv:2308.10731), -n k T^2 G M dr (D^2 - 2 h^2)/(D^2 + h^2)^(5/2) with n k = 9.0017e9 rad/m, T = 0.73 s, dr = 5 m: the relative difference of the engine's gradiometer phase for 1000 kg at D = 1000 m, h = 12 m (the far field; at 400 m Eq. 13 as written is 2.4e-3 off and falls as D^-2), with the controls inside: the other interferometer sign misses by 2, Eq. 13 with h taken from the atoms' derived height holds 3e-4 at D = 400 m, the sign change is one in 5 to 30 m at 9.59 m and tends to sqrt(2) h | 3.838e-4 | 0.001 | relative | 38% |  | pass |
+| `oracle.carlton_eq13_atoms_height` (S12) | published paper: Carlton and McCabe Eq. 13 with h replaced by h minus the atoms' height (4.669 m: the arms' separation-weighted mean height plus half the interferometer gap, derived from the arms, not fitted; so a check of the engine against a form built from its own arms, not an independent oracle): the worst relative difference at D = 400 m for h = 6, 12, 20 m; the control with only half the gap as the shift misses the bar | 1.006e-4 | 3.000e-4 | relative | 34% |  | pass |
 | `forward.precision_far` (S1) | exact self-consistency: the oscillation anchor and a tower 1.36 m from it, both moved by (10000.3, -7000.7, 300.1) m, read the same series as at the origin; largest difference as a fraction of the peak | 1.038e-12 | 1.000e-11 | relative | 10% |  | pass |
 | `forward.quadrature_order` (S1) | closed form: Gauss-Legendre with 3 nodes a panel converges as h^6: the oscillation anchor's lower-interferometer phase at panels of T/2, T/4, T/8, T/16 against 12 nodes on T/64 (floor off, so the pieces are the two halves). The case is about the order; the 1e-9 on the finest step is a ceiling with no prediction behind it | 3.781e-11 | 1.000e-9 | relative | 4% | 6.15 (expected 6 ± 0.5) | pass |
 | `forward.quadrature_on_the_anchors` (S1) | exact self-consistency: the engine's rule (Gauss, 6 nodes, 0.1 s panels) against 12 nodes on 0.025 s panels, on a static mass and the two published anchors; largest difference as a fraction of each series' peak | 2.893e-15 | 1.000e-11 | relative | 0% |  | pass |

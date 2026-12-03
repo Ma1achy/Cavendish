@@ -213,6 +213,10 @@ pub struct Forward {
     kept_count: u64,
     /// The keys the current scene's signal is made of, in summing order.
     wanted: Vec<u64>,
+    /// The channel each of `wanted` is part of (TASK-S11-11), in the same order.
+    wanted_channels: Vec<cav_sim::SourceChannel>,
+    /// The scene's injections, put on the signal after its sources (TASK-S11-11).
+    injections: Vec<cav_sim::Injection>,
     shots: Arc<Shots>,
     /// The window of a long run the signal is of (`[from, to)`, launch times), or `None` for the
     /// whole run. A reading setting, not part of the scene: it is in every contribution's key.
@@ -295,9 +299,14 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
         SourceId::Body(n) => {
             // The body's folder is the scene tree's, not the read's: left out of the key, so
             // that a body moved into a folder keeps its contribution.
+            // Nor is its channel: the contribution is the same whichever channel it is summed into.
             let unfiled;
-            let body = if spec.bodies[n].folder.is_some() {
-                unfiled = cav_sim::BodySpec { folder: None, ..spec.bodies[n].clone() };
+            let body = if spec.bodies[n].folder.is_some() || !spec.bodies[n].channel.is_default() {
+                unfiled = cav_sim::BodySpec {
+                    folder: None,
+                    channel: cav_sim::SourceChannel::Target,
+                    ..spec.bodies[n].clone()
+                };
                 &unfiled
             } else {
                 &spec.bodies[n]
@@ -367,6 +376,8 @@ impl Forward {
             kept_bytes: 0,
             kept_count: 0,
             wanted: Vec::new(),
+            wanted_channels: Vec::new(),
+            injections: Vec::new(),
             shots: Arc::new(Shots::default()),
             window: None,
             signal: None,
@@ -462,6 +473,9 @@ impl Forward {
         };
         let common = common(spec, self.window);
         self.wanted = sources.iter().map(|&source| key(common, spec, source)).collect();
+        self.wanted_channels =
+            sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
+        self.injections.clone_from(&spec.injections);
         (self.shots, self.why) = (readouts, None);
         let work: Vec<(SourceId, u64)> = sources
             .iter()
@@ -509,9 +523,10 @@ impl Forward {
             return false;
         }
         let mut signal = Signal::silent(&self.shots);
-        for key in &self.wanted {
-            signal.add(&self.kept[key].contribution);
+        for (key, channel) in self.wanted.iter().zip(&self.wanted_channels) {
+            signal.add_in(&self.kept[key].contribution, *channel);
         }
+        signal.inject_all(&self.injections);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
         self.took = Some(self.started.elapsed());

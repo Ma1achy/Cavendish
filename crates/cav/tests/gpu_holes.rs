@@ -319,12 +319,14 @@ fn picture(name: &str) -> Option<String> {
     std::env::var("CAV_HOLES_OUT").ok().map(|dir| format!("{dir}/{name}.png"))
 }
 
-/// G1 over one world at one rate of building: both paths at 10, 40 and 160 m/s, zero hole
-/// pixels in every frame.
-fn no_holes(scene: &str, builds: usize) {
+/// G1 over one world at one rate of building: the given `paths` at 10, 40 and 160 m/s, zero hole
+/// pixels in every frame. The native `town` and `stress-1e10` runs are split by path (`low`,
+/// `high`, `spin`) so that each stays well inside its five-minute watchdog under CPU load
+/// (TASK-S25-34: the nine flights together took 282 s over the terrain and 225 s over town).
+fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
     let spec = cav_sim::load(scene).expect("a dev scene");
     let mut found = Vec::new();
-    for (name, path) in [("low", LOW), ("high", HIGH), ("spin", SPIN)] {
+    for &(name, path) in paths {
         for speed in [10.0, 40.0, 160.0] {
             let started = std::time::Instant::now();
             let label = format!("{scene}-{name}-{speed}-{builds}");
@@ -339,24 +341,46 @@ fn no_holes(scene: &str, builds: usize) {
     assert!(found.is_empty(), "holes in the world while flying: {found:?}");
 }
 
+const ALL_PATHS: [(&str, Path); 3] = [("low", LOW), ("high", HIGH), ("spin", SPIN)];
+
 #[test]
-fn gpu_no_holes_while_flying_over_town() {
-    no_holes("town", NATIVE);
+fn gpu_no_holes_while_flying_over_town_low() {
+    no_holes("town", NATIVE, &[("low", LOW)]);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_over_town_high() {
+    no_holes("town", NATIVE, &[("high", HIGH)]);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_over_town_spin() {
+    no_holes("town", NATIVE, &[("spin", SPIN)]);
 }
 
 #[test]
 fn gpu_no_holes_while_flying_over_town_at_a_page_s_rate() {
-    no_holes("town", PAGE);
+    no_holes("town", PAGE, &ALL_PATHS);
 }
 
 #[test]
-fn gpu_no_holes_while_flying_over_a_terrain() {
-    no_holes("stress-1e10", NATIVE);
+fn gpu_no_holes_while_flying_over_a_terrain_low() {
+    no_holes("stress-1e10", NATIVE, &[("low", LOW)]);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_over_a_terrain_high() {
+    no_holes("stress-1e10", NATIVE, &[("high", HIGH)]);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_over_a_terrain_spin() {
+    no_holes("stress-1e10", NATIVE, &[("spin", SPIN)]);
 }
 
 #[test]
 fn gpu_no_holes_while_flying_over_a_terrain_at_a_page_s_rate() {
-    no_holes("stress-1e10", PAGE);
+    no_holes("stress-1e10", PAGE, &ALL_PATHS);
 }
 
 /// G1 as the native application runs (the S25 interim review's I1) over one world: the three

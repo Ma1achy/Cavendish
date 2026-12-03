@@ -381,7 +381,7 @@ fn a_window_at_year_29_is_read() {
     assert_eq!(checked, shots.total());
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["cavendish_bundle"], 5);
+    assert_eq!(manifest["cavendish_bundle"], 6);
     assert_eq!(manifest["first_shot"], serde_json::json!([first, first, first, first, first]));
     // Control: the nearest seconds alone are not the time: at year 29 they miss it by more than 1e-9 s
     // for some shot (an f64 of seconds has 1.2e-7 s there).

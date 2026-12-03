@@ -125,6 +125,12 @@ pub struct SceneSpec {
     #[schemars(length(max = 256))]
     #[schemars(extend("x-stage" = "nothing"))]
     pub folders: Vec<crate::folders::FolderSpec>,
+    /// What is put onto the readings besides matter (TASK-S11-11): a ULDM-like tone. At most 64.
+    /// They make the signal's `uldm` channel ([`crate::channels`]). Not written when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub injections: Vec<crate::channels::Injection>,
 }
 
 /// The array of gradiometer towers.
@@ -452,6 +458,12 @@ pub struct BodySpec {
     #[schemars(length(min = 1, max = 200))]
     #[schemars(extend("x-stage" = "nothing"))]
     pub folder: Option<String>,
+    /// Which channel of the signal its phase is part of (TASK-S11-11): `Target` (the default)
+    /// or `Ambient`. The channels add up to the phase ([`crate::channels`]). Not written when it
+    /// is the default.
+    #[serde(default, skip_serializing_if = "crate::channels::Channel::is_default")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub channel: crate::channels::Channel,
 }
 
 /// One tower's placement.
@@ -778,6 +790,7 @@ impl BodySpec {
             appears: None,
             vanishes: None,
             folder: None,
+            channel: crate::channels::Channel::Target,
         }
     }
 
@@ -902,6 +915,7 @@ impl SceneSpec {
             world: None,
             materials: Vec::new(),
             folders: Vec::new(),
+            injections: Vec::new(),
         }
     }
 
@@ -1124,6 +1138,16 @@ impl SceneSpec {
             {
                 return fail(format!("{at}.vanishes: {vanishes} s is not later than `appears`, {appears} s"));
             }
+        }
+        if self.injections.len() > crate::channels::MAX_INJECTIONS {
+            return fail(format!(
+                "injections: {} injections is more than {}",
+                self.injections.len(),
+                crate::channels::MAX_INJECTIONS
+            ));
+        }
+        for (n, injection) in self.injections.iter().enumerate() {
+            injection.validate(&format!("injections[{n}]"), self.array.towers.len()).map_err(SpecError)?;
         }
         crate::folders::validate(self)
     }
