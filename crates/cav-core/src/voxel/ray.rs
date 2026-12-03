@@ -314,8 +314,9 @@ impl Occupancy {
         let hi: [i64; 3] = std::array::from_fn(|a| ((max[a] - g[a]) / self.grid.pitch).floor() as i64 + 1);
         let mut out = Vec::new();
         self.visit_under(lo, hi, &mut |cell: [i64; 3]| {
-            let meets = (0..3)
-                .all(|a| plane(&self.grid, a, cell[a]) < max[a] && plane(&self.grid, a, cell[a] + 1) > min[a]);
+            let meets = (0..3).all(|a| {
+                plane(&self.grid, a, cell[a]) < max[a] && plane(&self.grid, a, cell[a] + 1) > min[a]
+            });
             if meets && (out.len() as u64) < MAX_SWEEP_CELLS {
                 out.push(cell);
             }
@@ -371,7 +372,28 @@ impl Occupancy {
                         std::array::from_fn(|a| first[a].max(lo[a] >> shifts[level - 1]));
                     let child_hi: [i64; 3] =
                         std::array::from_fn(|a| (first[a] + (1 << r) - 1).min(hi[a] >> shifts[level - 1]));
-                    if (0..3).all(|a| child_lo[a] <= child_hi[a]) {
+                    if (0..3).any(|a| child_lo[a] > child_hi[a]) {
+                        continue;
+                    }
+                    if level == 1 {
+                        // The children are cells, all in one brick: it is looked up once, not
+                        // once a cell.
+                        let per = i64::from(BRICK_SIDE / SUB_SIDE);
+                        let key =
+                            ChunkKey::new(c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per));
+                        let Some(brick) = self.bricks.get(&key) else { continue };
+                        let side = i64::from(BRICK_SIDE);
+                        for cz in child_lo[2]..=child_hi[2] {
+                            for cy in child_lo[1]..=child_hi[1] {
+                                for cx in child_lo[0]..=child_hi[0] {
+                                    let local = [cx, cy, cz].map(|v| v.rem_euclid(side) as u32);
+                                    if brick.get(local) {
+                                        visit([cx, cy, cz]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         self.cells_under(shifts, level - 1, child_lo, child_hi, lo, hi, visit);
                     }
                 }

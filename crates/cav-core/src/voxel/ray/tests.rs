@@ -275,3 +275,53 @@ fn a_resident_chunk_s_brick_is_the_chunk_s() {
     theirs.bits[first] &= theirs.bits[first] - 1;
     assert_ne!(theirs, mine);
 }
+
+#[test]
+fn the_cells_a_box_overlaps_are_brute_force() {
+    // TASK-S25-31. Criterion (written before measuring): `overlapping(min, max)` is exactly the
+    // set of occupied cells whose open interior meets the open box, for 5,000 random boxes (some
+    // with faces on the lattice, so touching without overlapping is met), over the E8 world: the
+    // same cells as a test of every occupied cell. Control: with one overlapped cell's bit
+    // cleared the query follows the brute force over the changed bits, and loses that cell.
+    let mut o = world(0x5DEE_CE66_D1CE_4E5B);
+    let g = grid();
+    let brute = |o: &Occupancy, min: [f64; 3], max: [f64; 3]| -> Vec<[i64; 3]> {
+        o.cells()
+            .into_iter()
+            .filter(|c| (0..3).all(|a| plane(&g, a, c[a]) < max[a] && plane(&g, a, c[a] + 1) > min[a]))
+            .collect()
+    };
+    let mut rng = Rng(99);
+    let mut found = 0;
+    let mut boxes = Vec::new();
+    for n in 0..5_000 {
+        let low = |rng: &mut Rng, a: usize| {
+            let at = [g.origin.x - 3.0, g.origin.y - 1.0, g.origin.z - 4.0][a] + rng.unit() * 14.0;
+            // Every other box has its faces on the lattice.
+            if n % 2 == 0 { (at / g.pitch).round() * g.pitch } else { at }
+        };
+        let min = [low(&mut rng, 0), low(&mut rng, 1), low(&mut rng, 2)];
+        let size =
+            [0, 1, 2].map(|_| if n % 2 == 0 { g.pitch * f64::from(rng.below(6)) } else { rng.unit() * 1.5 });
+        let max = [0, 1, 2].map(|a| min[a] + size[a]);
+        let mut got = o.overlapping(Vec3::from_array(min), Vec3::from_array(max));
+        got.sort_unstable();
+        let want = brute(&o, min, max);
+        assert_eq!(got, want, "box {min:?} to {max:?}");
+        found += usize::from(!want.is_empty());
+        boxes.push((min, max, want));
+    }
+    assert!(found > 500, "{found} of 5,000 boxes overlap matter");
+    // Control: clear one overlapped cell's bit.
+    let (min, max, want) = boxes.iter().find(|b| !b.2.is_empty()).unwrap().clone();
+    let cell = want[0];
+    let key = ChunkKey::new(cell[0].div_euclid(32), cell[1].div_euclid(32), cell[2].div_euclid(32));
+    let local = cell.map(|v| v.rem_euclid(32) as u32);
+    let brick = o.brick_mut(key).unwrap();
+    let i = local[0] + 32 * (local[1] + 32 * local[2]);
+    brick.bits[(i / 32) as usize] &= !(1 << (i % 32));
+    let mut after = o.overlapping(Vec3::from_array(min), Vec3::from_array(max));
+    after.sort_unstable();
+    assert!(!after.contains(&cell), "the cleared cell is not overlapped");
+    assert_eq!(after, brute(&o, min, max));
+}

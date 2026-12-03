@@ -506,9 +506,7 @@ impl Walker {
     /// nothing, until what is left ends over ground.
     fn held_back(b: &Aabb, dx: f64, dy: f64, step: f64, near: &Near) -> (f64, f64) {
         let drop = step.max(0.05) + 2.0 * EPS;
-        let held = |x: f64, y: f64| {
-            near.overlaps(&b.moved([x, y, -drop]))
-        };
+        let held = |x: f64, y: f64| near.overlaps(&b.moved([x, y, -drop]));
         let shorter = |v: f64| if v.abs() <= 0.05 { 0.0 } else { v - 0.05 * v.signum() };
         let (mut dx, mut dy) = (dx, dy);
         while dx != 0.0 && !held(dx, 0.0) {
@@ -718,5 +716,202 @@ mod tests {
         assert!(buried.inside(&world, &s));
         buried.step(DT, &Wish::default(), &world, &s, ENV);
         assert!(!buried.inside(&world, &s) && (buried.feet[2] - 7.0).abs() < 1e-9, "{buried:?}");
+    }
+
+    // ----- the world's voxels, swept through the shared ray query (TASK-S25-31) -----
+
+    /// The same boxes as cells of the shared ray query's occupancy (the boxes' faces on the
+    /// lattice of [`VOXEL`]).
+    struct Cells(ray::Occupancy);
+
+    impl Cells {
+        fn of(boxes: &[Solid]) -> Self {
+            use cav_core::voxel::world::{BRICK_SIDE, Brick, ChunkKey, WorldGrid};
+            let grid = WorldGrid { origin: Vec3::ZERO, pitch: VOXEL, supersample: 1 };
+            let side = i64::from(BRICK_SIDE);
+            let mut bricks: std::collections::HashMap<ChunkKey, Brick> = std::collections::HashMap::new();
+            for solid in boxes {
+                let lo = solid.bounds.min.map(|v| (v / VOXEL).round() as i64);
+                let hi = solid.bounds.max.map(|v| (v / VOXEL).round() as i64);
+                for z in lo[2]..hi[2] {
+                    for y in lo[1]..hi[1] {
+                        for x in lo[0]..hi[0] {
+                            let key =
+                                ChunkKey::new(x.div_euclid(side), y.div_euclid(side), z.div_euclid(side));
+                            bricks.entry(key).or_insert_with(|| Brick::empty(0, key)).set([
+                                x.rem_euclid(side) as u32,
+                                y.rem_euclid(side) as u32,
+                                z.rem_euclid(side) as u32,
+                            ]);
+                        }
+                    }
+                }
+            }
+            Self(ray::Occupancy::new(grid, bricks.into_values()))
+        }
+    }
+
+    impl Occupancy for Cells {
+        fn solids(&self, _region: &Aabb, _out: &mut Vec<Solid>) {}
+
+        fn voxels(&self, _region: &Aabb) -> Option<ray::Occupancy> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// A floor whose top is z = 0, 24 m square (cells of [`VOXEL`] all of it).
+    fn small_floor() -> Solid {
+        solid([-12.0, -12.0, -1.0], [12.0, 12.0, 0.0])
+    }
+
+    /// Every frame of `walker` stepped with `wish` for `seconds` through `world`.
+    fn trace(mut walker: Walker, world: &dyn Occupancy, wish: Wish, seconds: f64) -> Vec<Walker> {
+        let s = settings();
+        (0..(seconds / DT).round() as usize)
+            .map(|_| {
+                walker.step(DT, &wish, world, &s, ENV);
+                walker
+            })
+            .collect()
+    }
+
+    /// The walker's scripted tasks of `the_walker_obeys_its_box` and its neighbours: each is the
+    /// boxes, where it starts, what it is asked, and for how long.
+    fn tasks() -> Vec<(&'static str, Vec<Solid>, Walker, Wish, f64)> {
+        let s = settings();
+        let wall = solid([3.0, -12.0, 0.0], [4.0, 12.0, 5.0]);
+        let platform = solid([-1.0, -1.0, 0.0], [2.0, 1.0, 2.0]);
+        let ceiling = solid([-12.0, -12.0, 5.0], [12.0, 12.0, 6.0]);
+        let block = solid([-2.0, -2.0, 0.0], [2.0, 2.0, 7.0]);
+        let east = Wish { along: [s.speed, 0.0], ..Wish::default() };
+        let fall = Walker { feet: [0.0, 0.0, 0.5], flying: false, ..Walker::default() };
+        vec![
+            ("rests on the floor", vec![small_floor()], fall, Wish::default(), 2.0),
+            (
+                "slides along a wall",
+                vec![small_floor(), wall],
+                standing([0.0, 0.0, 0.0]),
+                Wish { along: [s.speed, 1.5], ..Wish::default() },
+                4.0,
+            ),
+            (
+                "climbs a step of one voxel",
+                vec![small_floor(), solid([2.0, -12.0, 0.0], [12.0, 12.0, VOXEL])],
+                standing([0.0, 0.0, 0.0]),
+                east,
+                2.0,
+            ),
+            (
+                "stops at a step of two",
+                vec![small_floor(), solid([2.0, -12.0, 0.0], [12.0, 12.0, 2.0 * VOXEL])],
+                standing([0.0, 0.0, 0.0]),
+                east,
+                2.0,
+            ),
+            (
+                "jumps",
+                vec![small_floor()],
+                standing([0.0, 0.0, 0.0]),
+                Wish { jump: true, ..Wish::default() },
+                2.0,
+            ),
+            (
+                "flies into a ceiling and a wall",
+                vec![small_floor(), ceiling, wall],
+                Walker { feet: [0.0, 0.0, 2.0], ..Walker::default() },
+                Wish { up: 4.0, along: [4.0, 0.0], ..Wish::default() },
+                2.0,
+            ),
+            (
+                "flies down and lands",
+                vec![small_floor(), ceiling, wall],
+                Walker { feet: [0.0, 0.0, 3.0], ..Walker::default() },
+                Wish { up: -4.0, ..Wish::default() },
+                2.0,
+            ),
+            (
+                "sneaks at an edge",
+                vec![small_floor(), platform],
+                standing([0.0, 0.0, 2.0]),
+                Wish { along: [s.speed * s.sneak, 0.0], sneak: true, ..Wish::default() },
+                6.0,
+            ),
+            (
+                "walks off an edge",
+                vec![small_floor(), platform],
+                standing([0.0, 0.0, 2.0]),
+                Wish { along: [s.speed * s.sneak, 0.0], ..Wish::default() },
+                6.0,
+            ),
+            (
+                "is lifted out of a block",
+                vec![small_floor(), block],
+                standing([0.0, 0.0, 1.0]),
+                Wish::default(),
+                1.0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_voxel_world_walks_as_the_boxes_do() {
+        // TASK-S25-31, E8b's second clause. Criterion (written before measuring): every task of
+        // the walker's, run once with the matter as boxes (the walker's own clip) and once as
+        // cells of the shared ray query (the walker sweeping its box through them), is the same
+        // walk: every frame's feet within 1e-9 m, its velocity within 1e-9 m/s, and the same
+        // on_ground, flying and stood_on. Controls: the same tasks with the cells cleared or one
+        // cell's width moved are not the same walk (the property is the walk, not a loose bound).
+        let task = tasks();
+        let mut worst = 0.0_f64;
+        for (name, boxes, walker, wish, seconds) in &task {
+            let by_boxes = trace(*walker, &Blocks(boxes.clone()), *wish, *seconds);
+            let by_cells = trace(*walker, &Cells::of(boxes), *wish, *seconds);
+            for (frame, (a, b)) in by_boxes.iter().zip(&by_cells).enumerate() {
+                let apart =
+                    (0..3).map(|k| (a.feet[k] - b.feet[k]).abs().max((a.velocity[k] - b.velocity[k]).abs()));
+                let apart = apart.fold(0.0, f64::max);
+                worst = worst.max(apart);
+                assert!(
+                    apart < 1e-9
+                        && a.on_ground == b.on_ground
+                        && a.flying == b.flying
+                        && a.stood_on == b.stood_on,
+                    "{name}, frame {frame}: boxes {a:?}, cells {b:?}"
+                );
+            }
+        }
+        println!("the cells walk as the boxes do: the worst frame differs by {worst:.2e}");
+
+        // Control 1: cleared cells (the world made empty) are not the walk: the first task falls
+        // for ever instead of resting.
+        let (_, boxes, walker, wish, seconds) = &task[0];
+        let rested = trace(*walker, &Cells::of(boxes), *wish, *seconds);
+        let emptied = trace(*walker, &Cells::of(&[]), *wish, *seconds);
+        assert!(rested.last().unwrap().on_ground && !emptied.last().unwrap().on_ground);
+        assert!(emptied.last().unwrap().feet[2] < -10.0, "{:?}", emptied.last());
+        // Control 2: the wall one cell further on stops the slide a cell later.
+        let (_, boxes, walker, wish, seconds) = &task[1];
+        let mut moved = boxes.clone();
+        moved[1].bounds = moved[1].bounds.along(0, VOXEL);
+        let at = |boxes: &[Solid]| trace(*walker, &Cells::of(boxes), *wish, *seconds).last().unwrap().feet[0];
+        assert!((at(&moved) - at(boxes) - VOXEL).abs() < 1e-9, "{} against {}", at(&moved), at(boxes));
+    }
+
+    #[test]
+    fn a_walker_inside_voxels_is_lifted_and_held_by_them() {
+        // The questions put to the voxels beside the sweep: whether the box is inside them
+        // (`inside`) and the highest top it is in (`lift`). Criterion: a walker 1 m up in a block
+        // of cells 7 m tall is inside, and is lifted to 7 m exactly; one standing on its top is
+        // not inside (touching is not overlapping). Control: the same with the cells cleared is
+        // inside nothing.
+        let s = settings();
+        let boxes = vec![small_floor(), solid([-2.0, -2.0, 0.0], [2.0, 2.0, 7.0])];
+        let world = Cells::of(&boxes);
+        let mut walker = standing([0.0, 0.0, 1.0]);
+        assert!(walker.inside(&world, &s));
+        walker.lift(&world, &s);
+        assert_eq!(walker.feet[2], 7.0);
+        assert!(!walker.inside(&world, &s), "on the top, touching");
+        assert!(!standing([0.0, 0.0, 1.0]).inside(&Cells::of(&[]), &s), "control: nothing to be inside");
     }
 }

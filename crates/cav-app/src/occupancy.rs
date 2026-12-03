@@ -467,9 +467,7 @@ mod tests {
         }
         let mut engine = Engine::new();
         engine.run_line("load point").unwrap();
-        assert!(
-            Matter::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] }).net().abs() < 1e-15
-        );
+        assert!(Matter::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] }).net().abs() < 1e-15);
     }
 
     #[test]
@@ -495,5 +493,102 @@ mod tests {
         assert_eq!(shells(&person(0.0, 3.1)), (false, 1), "above the ceiling");
         assert_eq!(shells(&person(5.0, 0.0)), (false, 1), "straddling the east wall");
         assert_eq!(shells(&person(0.0, 2.0)), (false, 1), "straddling the ceiling");
+    }
+
+    /// What `Matter` is without the world's voxels: the boxes only (the control's fault).
+    struct NoVoxels<'a>(&'a Matter<'a>);
+
+    impl Occupancy for NoVoxels<'_> {
+        fn solids(&self, region: &Aabb, out: &mut Vec<Solid>) {
+            self.0.solids(region, out);
+        }
+    }
+
+    /// The scripted walks of `tests/fixtures/s20_walk_trace.txt`, one line for every twentieth
+    /// frame of each: scene, frame, feet (x, y, z), on the ground, the voxel stood on.
+    fn trace(voxels: bool) -> String {
+        use crate::walk::{Env, Walker, Wish};
+        let s = crate::camera::Settings::from_data().walk;
+        // Scene, eye, wish along (x, y), flying, seconds, jumping: through the town's terrain and
+        // buildings, a box of the world on the lattice, and a room.
+        /// Scene, eye, wish along, flying, seconds, jumping.
+        type Walk = (&'static str, [f64; 3], [f64; 2], bool, f64, bool);
+        let cases: [Walk; 10] = [
+            ("town", [-20.0, -47.5, 2.0], [4.3, 0.2], false, 12.0, false),
+            ("town", [-20.0, -47.5, 2.0], [4.3, 1.5], false, 12.0, true),
+            ("town", [10.0, 10.0, 6.0], [3.0, 2.0], false, 10.0, false),
+            ("town", [10.0, 10.0, 6.0], [-3.0, 5.0], true, 10.0, false),
+            ("town", [-60.0, -47.5, 14.0], [30.0, 1.0], true, 6.0, false),
+            ("town", [0.0, 0.0, 3.0], [4.0, 4.0], false, 30.0, true),
+            ("world-box", [3.0, 7.0, 3.0], [4.3, 0.0], false, 8.0, false),
+            ("world-box", [3.0, 7.1, 1.0], [4.3, 0.0], false, 8.0, true),
+            ("point", [0.0, 0.0, 1.7], [4.3, 1.0], false, 8.0, false),
+            ("point", [0.0, 0.0, 1.7], [4.3, 1.0], true, 8.0, false),
+        ];
+        let mut out = String::new();
+        for (scene, eye, along, flying, seconds, jump) in cases {
+            let mut engine = Engine::new();
+            engine.run_line(&format!("load {scene}")).unwrap();
+            let mut w = Walker { flying, ..Walker::at_eye(eye, &s) };
+            let env = Env { gravity: 9.81, easing: 0.08 };
+            for n in 0..(seconds * 60.0) as usize {
+                let wish = Wish {
+                    along,
+                    jump: jump && n % 45 == 0,
+                    sneak: n % 200 > 150,
+                    up: if flying { 1.0 } else { 0.0 },
+                };
+                let m = Matter::new(&engine, 0.0, &w.bounds(&s));
+                if voxels {
+                    w.step(1.0 / 60.0, &wish, &m, &s, env);
+                } else {
+                    w.step(1.0 / 60.0, &wish, &NoVoxels(&m), &s, env);
+                }
+                if n % 20 == 0 {
+                    let [x, y, z] = w.feet;
+                    out +=
+                        &format!("{scene} {n} {x:.10} {y:.10} {z:.10} {} {:.10}\n", w.on_ground, w.stood_on);
+                }
+            }
+        }
+        out
+    }
+
+    /// How far apart two traces are: the greatest difference of a coordinate, metres; infinite
+    /// where a flag or a line differs.
+    fn apart(a: &str, b: &str) -> f64 {
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+        if a.len() != b.len() {
+            return f64::INFINITY;
+        }
+        let mut worst = 0.0_f64;
+        for (p, q) in a.iter().zip(&b) {
+            let (p, q): (Vec<&str>, Vec<&str>) = (p.split(' ').collect(), q.split(' ').collect());
+            if p[..2] != q[..2] || p[5] != q[5] {
+                return f64::INFINITY;
+            }
+            for k in [2, 3, 4, 6] {
+                worst = worst.max((p[k].parse::<f64>().unwrap() - q[k].parse::<f64>().unwrap()).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn the_walk_is_what_s20_s_was_on_its_scripted_tasks() {
+        // TASK-S25-31, E8b's second clause. Criterion (written before measuring): ten scripted
+        // walks (over the town's ground, along and into its buildings, flying, jumping, sneaking;
+        // a box of the world; a room) end every twentieth frame where S20's walker, against its
+        // own `SceneOccupancy` (the commit before this task), had them: feet within 1e-9 m, the
+        // same on_ground and the same voxel stood on. The fixture is that run's output, made
+        // from S20's code, not from this one. Control: the same walks with the world's voxels
+        // taken away (the boxes only) are not that trace.
+        let want = include_str!("../tests/fixtures/s20_walk_trace.txt");
+        let got = trace(true);
+        let gap = apart(want, &got);
+        println!("the walks differ from S20's by {gap:.1e} m over {} samples", want.lines().count());
+        assert!(gap < 1e-9, "the walks differ from S20's by {gap} m");
+        let without = apart(want, &trace(false));
+        assert!(without > 0.1, "control: without the voxels the walks differ by only {without}");
     }
 }
