@@ -1876,3 +1876,5 @@ fn the_wizard_offers_its_bodies_as_tiles() {
 mod s19;
 #[path = "editor/s20.rs"]
 mod s20;
+#[path = "editor/s25.rs"]
+mod s25;

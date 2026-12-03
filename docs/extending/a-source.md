@@ -85,6 +85,28 @@ asked for the field in `SceneSpec`'s default and for the arm in `key()`, in that
 mention. Nothing fails if the new source is left out of `sources()`: it is then simply never
 read, so the null or closed form of the first bullet is what shows it is there.
 
+## A source from a closed-form field: the Rayleigh wave (TASK-S12-06)
+
+A field that has a closed form in space, and a phase in time, is best kept in two layers:
+
+- **A kernel with no scene and no time** in `cav-core`, as `cav_core::rayleigh` is: it returns the
+  *amplitude* of the field at a point (the potential, the acceleration, the gradient) for one wave,
+  at the phase where the wave's reference displacement is `+cos θ`, with the frame, units and sign
+  convention in the module's top. Test it against the literature's forms *and* against a sum of
+  what makes it (there, the layered sheets), each with a control that breaks the property, and
+  keep a test of every sign (Harms's Eq. 39 as printed is not traction-free: the test holds the
+  corrected sign and the printed one's failure).
+- **A `Source` in `cav-sim`** that multiplies the amplitude by `cos θ` or `sin θ` with `θ` made
+  in turns from the exactly reduced time by `cav_core::trig::sin_cos_turns`, so that the same bits
+  come natively and in wasm. `exp` in the kernel is the platform's (not yet portable): if a web page
+  differs, that is where to look ([S12.md](../slices/S12.md) §6).
+
+The fields of a wave are given as the coefficient of `cos θ` or `sin θ` so that the caller owns the
+phase; the vertical gradient `Γ_zz` is `∂a_z/∂z` with `a = −∇V`, `V = −G∫ρ/r`, the repository's
+convention. A gradiometer's read is the difference of the potential between two heights, not the
+gradient at one, so `Source::difference` calls `potential_below` or `potential_above` at the two arm
+points, by which side of the surface each is on.
+
 ## Things that go wrong
 
 - Differencing two large potentials: the gradiometer's signal is the small difference of two
