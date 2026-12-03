@@ -7,6 +7,16 @@ A body is data (`BodySpec`: a label, a mass, a radius, a `Motion`, an optional `
 closed form in time: the forward model asks where the body is at any instant of a flight, so a
 motion must be a function of `t` alone, cheap, and smooth between the times it says it is not.
 
+## A path of several legs
+
+A multi-leg path of one body is a `Motion::Path`, `Motion::Waypoints` or `Motion::Sequence` (see
+*A motion tree* below). A second way, used before motion trees landed by `crates/cav-sim/tests/carlton.rs`
+(`walk`) to build the five trajectories of Carlton and McCabe's Fig. 3 and check them against Eq. 13
+(`oracle/tests/carlton.rs`), is a chain of bodies, one `Motion::Pass` a leg, each with `appears` at
+the leg's start and `vanishes` at its end (the first with no `appears` and the last with no `vanishes`
+for a mass that waits before and after). The forward model cuts its quadrature at every `appears` and
+`vanishes` as well as at a motion tree's kinks, so either join is exact.
+
 ## A new kind of motion
 
 1. **The variant.** In `crates/cav-sim/src/motion.rs`, add a variant to `enum Motion` with its
@@ -184,8 +194,9 @@ turning (a point and a sphere do, except through a pivot).
    still load.
 2. Check it in `SceneSpec::validate` and add its limit to `spec::limits`.
 3. Use it where it matters: `mass()` in `crates/cav-sim/src/read.rs` builds what the forward model
-   sees of a body. Where a body is *put*, ask `BodySpec::pose` (or `position`), never
-   `motion.position`: the pose is the motion's place and the orientation's turn.
+   sees of a body. Where a body is *put*, ask `Poses` (`SceneSpec::poses()`, or `Poses::of(scene, n)`
+   / `SceneSpec::body_position` for one body), never `motion.position` or `BodySpec::pose` alone:
+   `Poses` composes `In` frames as well as the motion's place and the orientation's turn.
 4. If the dev scene files now differ from their builders' text, rewrite them once:
    `CAV_REWRITE_SCENES=1 cargo nextest run -p cav-sim -E "test(the_s1_scene_files_are_their_builders)"`,
    and read the diff before committing it (it should be additions of the new field only).

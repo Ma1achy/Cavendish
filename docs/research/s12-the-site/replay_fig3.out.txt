@@ -1,0 +1,58 @@
+time shift scan: one global shift for the four curves (launch time = axis time + shift)
+  sign +1 shift -1.50 s: summed relative squared misfit 1.9792
+  sign +1 shift -1.25 s: summed relative squared misfit 1.7151
+  sign +1 shift -1.00 s: summed relative squared misfit 1.4725
+  sign +1 shift -0.75 s: summed relative squared misfit 1.2574
+  sign +1 shift -0.50 s: summed relative squared misfit 1.0723
+  sign +1 shift -0.25 s: summed relative squared misfit 0.9216
+  sign +1 shift +0.00 s: summed relative squared misfit 0.8058
+  sign +1 shift +0.25 s: summed relative squared misfit 0.7270
+  sign +1 shift +0.50 s: summed relative squared misfit 0.6839
+  sign +1 shift +0.75 s: summed relative squared misfit 0.6765
+  sign +1 shift +1.00 s: summed relative squared misfit 0.7018
+  sign +1 shift +1.25 s: summed relative squared misfit 0.7585
+  sign +1 shift +1.50 s: summed relative squared misfit 0.8424
+  sign -1 shift -1.50 s: summed relative squared misfit 13.4880
+  sign -1 shift -1.25 s: summed relative squared misfit 13.7460
+  sign -1 shift -1.00 s: summed relative squared misfit 13.9816
+  sign -1 shift -0.75 s: summed relative squared misfit 14.1906
+  sign -1 shift -0.50 s: summed relative squared misfit 14.3687
+  sign -1 shift -0.25 s: summed relative squared misfit 14.5134
+  sign -1 shift +0.00 s: summed relative squared misfit 14.6221
+  sign -1 shift +0.25 s: summed relative squared misfit 14.6948
+  sign -1 shift +0.50 s: summed relative squared misfit 14.7309
+  sign -1 shift +0.75 s: summed relative squared misfit 14.7322
+  sign -1 shift +1.00 s: summed relative squared misfit 14.6998
+  sign -1 shift +1.25 s: summed relative squared misfit 14.6371
+  sign -1 shift +1.50 s: summed relative squared misfit 14.5462
+best: sign +1 (+1 = flight.py's lower minus upper), shift +0.75 s
+
+R1/R2: extremes (replay vs the continuous curve read from the figure)
+  lift   min: figure -1.3585  replay -1.3652  (+0.5 %)  ok
+  lift   max: figure +0.30185  replay +0.3029  (+0.3 %)  ok
+  stairs min: figure -6.0515  replay -6.6624  (+10.1 %)  MISS
+  stairs max: figure +2.564  replay +3.0716  (+19.8 %)  MISS
+  foyer  max: figure +0.20653  replay +0.20762  (+0.5 %)  ok
+  car    min: figure -0.1037  replay -0.10513  (+1.4 %)  ok
+R1/R2 overall: FAIL
+
+control (the other interferometer sign): R1 and R2 re-run on the flipped sign; each must FAIL
+  lift   flipped extreme -0.3029 vs figure -1.358 (-78 %): fails R1/R2 as it should
+  stairs flipped extreme -3.072 vs figure -6.051 (-49 %): fails R1/R2 as it should
+  foyer  flipped extreme +0.01565 vs figure +0.2065 (-92 %): fails R1/R2 as it should
+  car    flipped extreme +4.235e-05 vs figure -0.1037 (-100 %): fails R1/R2 as it should
+control (stairs mass x100): min -666.2 vs figure -6.051 -> fails R1 as it should
+
+R3: the brief's stairs (D = 2.5 m, climb 15 m, 100 kg) vs the figure's -6.0639
+  brief: D 2.5 m, climb 15 m       min -3.1666 max +1.7772  (-47.7 % on the min)
+  D 2.5 m, climb 10 m              min -3.1909 max +1.7784  (-47.3 % on the min)
+  figure: D 1.5 m, climb 10 m      min -6.6407 max +3.0573  (+9.7 % on the min)
+R3: MISSED: the S12 default stairs do not give the paper's ~6 rad dip
+
+R4: the five rodents (0.25 kg, h = -15 m), each at the D(t) read from the figure
+  rat 0: replay 46.5..58.3 µrad (mean 52.9); figure 34.2..44.1 (mean 39.4); mean ratio 1.34
+  rat 1: replay 49.8..58.6 µrad (mean 54.0); figure 31.5..45.8 (mean 38.8); mean ratio 1.39
+  rat 2: replay 41.8..53.9 µrad (mean 48.4); figure 36.9..44.4 (mean 40.4); mean ratio 1.20
+  rat 3: replay 39.2..48.3 µrad (mean 42.6); figure 28.3..35.7 (mean 31.2); mean ratio 1.36
+  rat 4: replay 43.2..60.2 µrad (mean 51.2); figure 30.4..40.4 (mean 35.7); mean ratio 1.43
+  centred patch (control): a rodent at D = 0, 3, 7 m: 110.8, 102.8, 75.1 µrad

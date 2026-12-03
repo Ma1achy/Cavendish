@@ -42,6 +42,18 @@ is the difference of its potential between the upper and the lower arm of each i
    zero. Each tower's reader is its own instrument's. Ask the `cancelled` closure between shots.
    Report the estimate per tower, and a `Warning::about(tower, …)` for anything a person should
    know. If your source is the same for every shot (as the slab is), read it once per tower.
+6a. Say which channel it is part of (TASK-S11-11). The signal's ΔΦ is the sum of four channels,
+   `((targets + ambient) + uldm) + noise` (`cav_sim::channels`); a source's phase goes into
+   `targets` or `ambient`. `read::channel_of` answers it: a body by its own `channel` field
+   (`Target` by default, written in a scene only when it is `Ambient`), the floor and the world
+   always `Target`. A new kind of source needs an arm there and nothing else: **sum it with
+   `Signal::add_for(spec, source, &contribution)`**, never into `signal.gradiometer` itself, which
+   `Signal` forms from the channels so that the channels add up to it bit for bit. A new
+   *population* of sources (S6) takes a `channel` field the same way, defaulting to `Ambient`.
+   A thing that is not matter (a tone) is an `Injection`, not a source: add a variant in
+   `channels.rs`, with its `phase(tower, readout)` and its `validate`. A source whose phase is
+   in a channel other than the two matter ones belongs in `uldm` or `noise`, which only
+   `inject_all` and `add_noise` write.
 7. Tell the engine what its contribution depends on: `key()` in
    `crates/cav-engine/src/forward.rs` hashes the part of the spec a source is made from. A source
    whose key leaves something out is served stale from the cache. (The compiler asks for the
@@ -58,6 +70,9 @@ is the difference of its potential between the upper and the lower arm of each i
 - If its cost can be set by a field (a resolution, a count), a bound and a test in
   `crates/cav-memtest/tests/spec_bounds.rs`.
 
+- A scene of your source with one body declared `Ambient` and a tone: `channels_sum_to_the_phase`
+  (`crates/cav-sim/tests/channels.rs`) loops over the library; add yours if it is not there.
+
 - A new field of the scene shows wherever the scene's fields are listed: update
   `paths::tests::ls_lists_children_with_kind_unit_range_and_doc`,
   `console::tests::queries_render_as_text` and `cli_get_set_ls_edit_a_file`, and
@@ -69,6 +84,28 @@ asked for the field in `SceneSpec`'s default and for the arm in `key()`, in that
 `quick` then failed in the four tests just named, which the first form of this recipe did not
 mention. Nothing fails if the new source is left out of `sources()`: it is then simply never
 read, so the null or closed form of the first bullet is what shows it is there.
+
+## A source from a closed-form field: the Rayleigh wave (TASK-S12-06)
+
+A field that has a closed form in space, and a phase in time, is best kept in two layers:
+
+- **A kernel with no scene and no time** in `cav-core`, as `cav_core::rayleigh` is: it returns the
+  *amplitude* of the field at a point (the potential, the acceleration, the gradient) for one wave,
+  at the phase where the wave's reference displacement is `+cos θ`, with the frame, units and sign
+  convention in the module's top. Test it against the literature's forms *and* against a sum of
+  what makes it (there, the layered sheets), each with a control that breaks the property, and
+  keep a test of every sign (Harms's Eq. 39 as printed is not traction-free: the test holds the
+  corrected sign and the printed one's failure).
+- **A `Source` in `cav-sim`** that multiplies the amplitude by `cos θ` or `sin θ` with `θ` made
+  in turns from the exactly reduced time by `cav_core::trig::sin_cos_turns`, so that the same bits
+  come natively and in wasm. `exp` in the kernel is the platform's (not yet portable): if a web page
+  differs, that is where to look ([S12.md](../slices/S12.md) §6).
+
+The fields of a wave are given as the coefficient of `cos θ` or `sin θ` so that the caller owns the
+phase; the vertical gradient `Γ_zz` is `∂a_z/∂z` with `a = −∇V`, `V = −G∫ρ/r`, the repository's
+convention. A gradiometer's read is the difference of the potential between two heights, not the
+gradient at one, so `Source::difference` calls `potential_below` or `potential_above` at the two arm
+points, by which side of the surface each is on.
 
 ## Things that go wrong
 

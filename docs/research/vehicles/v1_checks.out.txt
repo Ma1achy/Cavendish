@@ -1,0 +1,42 @@
+Through-origin fits on the 16 NHTSA base rows: Iyy = 0.2237 (rms 8.0 %), Izz = 0.2370 (rms 5.2 %), Ixx = 0.1643 (rms 4.5 %)
+class targets compact  n=6: front 0.611  h/roof 0.375  ky/L 0.456
+class targets car      n=7: front 0.616  h/roof 0.375  ky/L 0.460
+class targets suv      n=7: front 0.545  h/roof 0.395  ky/L 0.472
+
+A. The fitted layouts against their targets (front fraction and height and pitch are FITTED; yaw and roll are held out)
+class                                                mass   front t->got     h t->got (m)       Iyy reg->got       Izz reg->got       Ixx reg->got  knobs
+hatchback (VW Golf VIII 1.5 TSI)                     1240  0.611->0.611   0.545->0.545    1927-> 1927(-0.0%)    2042-> 2102(+2.9%)    489-> 399(-18.3%)  -0.17 1.03 1.22
+                                                     tolerance misses: ixx -18.3 % (> 10 %)
+saloon (Toyota Camry XV70 2.5)                       1517  0.616->0.616   0.542->0.542    2708-> 2708(-0.0%)    2870-> 2946(+2.7%)    626-> 505(-19.4%)  -0.08 1.02 1.14
+                                                     tolerance misses: ixx -19.4 % (> 10 %)
+SUV (Toyota RAV4 2.0 FWD)                            1585  0.545->0.545   0.667->0.667    2565-> 2565(-0.0%)    2719-> 2647(-2.6%)    667-> 710( +6.5%)  -0.45 1.24 1.04
+                                                     tolerance misses: none
+battery-electric hatchback (VW ID.3 Pro 62 kWh)      1737  0.480->0.480   0.520->0.520    2981-> 2981(-0.0%)    3159-> 3185(+0.8%)    679-> 574(-15.4%)  -0.59 1.04 1.38
+                                                     tolerance misses: ixx -15.4 % (> 10 %)
+Toyota Yaris 2010 (NCAC, held out)                   1078  0.611->0.611   0.562->0.562    1556-> 1556(-0.0%)    1649-> 1670(+1.3%)    383-> 338(-11.8%)  -0.25 1.06 1.29
+                                                     tolerance misses: ixx -11.8 % (> 10 %)
+
+B. The held-out Yaris (targets are the compact-class means; every measured value below is held out)
+  mass 1078 vs 1078 (+0.00 %, tol 3 %)   CG -0.987 m vs -1.024 m (+3.7 cm), height 0.562 vs 0.558 m (+0.4 cm; tol 2 cm)
+  pitch 1556 vs 1498 kg m^2 (+3.8 %, tol 5 %): PASS
+  yaw 1670 vs 1647 kg m^2 (+1.4 %, tol 5 %): PASS
+  roll 338 vs 388 kg m^2 (-13.0 %, tol 12 %): FAIL
+
+C. Control arms: does the broken layout fail the tolerance, and by how much (error / tolerance)?
+  C1. the engine moved 0.5 m forward: front-fraction change, tolerance 1 % (0.010)
+    hatchback (VW Golf VIII 1.5 TSI)                   engine 0.5 m: 0.0141 (x1.41 of tol; fires);  engine + gearbox (EV: battery pack) 0.5 m: 0.0248 (x2.48)
+    saloon (Toyota Camry XV70 2.5)                     engine 0.5 m: 0.0134 (x1.34 of tol; fires);  engine + gearbox (EV: battery pack) 0.5 m: 0.0235 (x2.35)
+    SUV (Toyota RAV4 2.0 FWD)                          engine 0.5 m: 0.0141 (x1.41 of tol; fires);  engine + gearbox (EV: battery pack) 0.5 m: 0.0248 (x2.48)
+    battery-electric hatchback (VW ID.3 Pro 62 kWh)    motor 0.5 m: 0.0094 (x0.94 of tol; DOES NOT FIRE);  engine + gearbox (EV: battery pack) 0.5 m: 0.0416 (x4.16)
+    Toyota Yaris 2010 (NCAC, held out)                 engine 0.5 m: 0.0144 (x1.44 of tol; fires);  engine + gearbox (EV: battery pack) 0.5 m: 0.0254 (x2.54)
+  C2. a uniform box of the same size and mass: error against the layout / the regression, and the CG height against its target
+    hatchback (VW Golf VIII 1.5 TSI)                   vs regression: Iyy  +9.8 %, Izz  +9.0 %, Ixx +12.5 %; CG height 0.73 m vs 0.545 m (x9 of 2 cm); front frac 0.506; fires on: iyy, izz, ixx, h
+    saloon (Toyota Camry XV70 2.5)                     vs regression: Iyy +20.9 %, Izz +19.8 %, Ixx +10.5 %; CG height 0.72 m vs 0.542 m (x9 of 2 cm); front frac 0.473; fires on: iyy, izz, ixx, h
+    SUV (Toyota RAV4 2.0 FWD)                          vs regression: Iyy +23.7 %, Izz +19.5 %, Ixx +24.8 %; CG height 0.84 m vs 0.667 m (x9 of 2 cm); front frac 0.480; fires on: iyy, izz, ixx, h
+    battery-electric hatchback (VW ID.3 Pro 62 kWh)    vs regression: Iyy  +0.1 %, Izz  -1.8 %, Ixx +22.3 %; CG height 0.78 m vs 0.520 m (x13 of 2 cm); front frac 0.534; fires on: ixx, h
+    Toyota Yaris 2010 (NCAC, held out)                 vs regression: Iyy  +0.4 %, Izz  -1.9 %, Ixx +20.3 %; CG height 0.75 m vs 0.562 m (x9 of 2 cm); front frac 0.549; fires on: ixx, h
+  C2 on the held-out Yaris against its MEASURED values:
+    box iyy: 1561 vs 1498 (+4.2 %, tol 5 %): DOES NOT FIRE (x0.85)
+    box izz: 1617 vs 1647 (-1.8 %, tol 5 %): DOES NOT FIRE (x0.36)
+    box ixx: 460 vs 388 (+18.6 %, tol 12 %): fires (x1.55)
+    box CG height 0.75 m vs 0.558 m: 19 cm (tol 2 cm): fires, x10

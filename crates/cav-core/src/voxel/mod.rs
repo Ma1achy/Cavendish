@@ -19,12 +19,18 @@
 //! - [`tree`]: the tree, its moments, its cuts.
 //! - [`cut`]: cut cells: each boundary cell clipped exactly and its piece's moments kept beside
 //!   the tree (S5), for the representations that read them.
+//! - [`lattice`]: a sampled tree's mass moments as exact integer sums, and the mass properties and
+//!   principal frame of a rigid body made from them (S7).
 //! - [`kernel`]: the potential of a uniform cube, exact to rounding (series or prism).
 //! - [`graded`]: the read of a leaf whose density varies (S6): its best linear density exactly,
 //!   and the rest as a quadrupole and an octupole.
 //! - [`world`]: the world volume: static matter in chunks of 32³ cells with their palettes, and
 //!   the far field's bricks (S4).
 //! - [`region`]: chunks as bytes, eight cubed to a region file (S4).
+//! - [`packed`]: a chunk as packed bytes, palette, leaves and partial-fill counts in columns (S25).
+//! - [`surface`]: a 64-bit surface tile key (face, level, i, j) beside the chunk key, the map from a
+//!   tile to the chunks under it and back, and neighbours across a cube's face edges; the plane is
+//!   its one-face case (S25).
 //! - [`summary`]: a node of the world's octree: raw moments about its own centre, the absolute
 //!   moments that bound what the octupole leaves out, and its reach (S5).
 //!
@@ -35,19 +41,25 @@
 pub mod cut;
 pub mod graded;
 pub mod kernel;
+pub mod lattice;
 pub mod layers;
 pub mod mesh;
 pub mod morton;
+pub mod packed;
 pub mod profiled;
+pub mod ray;
 pub mod region;
 pub mod revolved;
 pub mod shape;
 pub mod summary;
+pub mod surface;
 pub mod tree;
 pub mod turn;
 mod voxeliser;
 pub mod world;
 
+#[cfg(test)]
+mod lattice_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

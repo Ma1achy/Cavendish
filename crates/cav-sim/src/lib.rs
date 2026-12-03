@@ -30,6 +30,7 @@
 pub mod assets;
 pub mod body_draw;
 pub mod bundle;
+pub mod channels;
 mod curve;
 pub mod dev;
 pub mod exact;
@@ -58,6 +59,7 @@ pub mod view;
 pub mod voxel_view;
 pub mod world;
 
+pub use channels::{Channel as SourceChannel, Injection, Towers};
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use materials::MaterialSpec;

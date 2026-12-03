@@ -294,14 +294,33 @@ pub fn on_ground(view: &ViewSpec, size: [f64; 2], pointer: [f64; 2], ground: f64
     [origin[0] + t * direction[0], origin[1] + t * direction[1], ground]
 }
 
-/// What a click picks in the view: the nearest voxel cell the ray meets (its body, from 0, and
-/// where it meets the cell's face), else the ground. Metres, the world's frame.
+/// What a click picks in the view: the nearest voxel cell the ray meets (its body, from 0, or
+/// the world's piece and cell, and where it meets the cell's face), else the ground. Metres, the
+/// world's frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picked {
     /// The point.
     pub point: [f64; 3],
-    /// The body whose cell it is on, from 0; none for the ground.
+    /// The body whose cell it is on, from 0; none for the world or the ground.
     pub body: Option<usize>,
+    /// The world's cell it is on (finest-cell indices from the world grid's origin) and the
+    /// piece that cell is made from (its index in the world's `pieces`, when one reaches it);
+    /// none for a body or the ground.
+    pub world: Option<([i64; 3], Option<usize>)>,
+}
+
+/// The longest pick into the world, metres: past it a click finds the ground.
+pub const MAX_PICK: f64 = 1.0e4;
+
+/// The world's resident chunks as the shared ray query reads them (TASK-S25-13): the chunks the
+/// streaming holds, as level-0 bricks. Matter not resident is not picked (it is what the
+/// panes draw far away as bricks); `None` when there is no world or nothing resident.
+fn world_occupancy(engine: &cav_engine::Engine) -> Option<cav_core::voxel::ray::Occupancy> {
+    engine.spec().world.as_ref()?;
+    let frame = engine.streaming().frame()?;
+    let grid = frame.grid?;
+    let bricks = frame.chunks.values().map(|c| cav_core::voxel::world::Brick::of_cells(c));
+    Some(cav_core::voxel::ray::Occupancy::new(grid, bricks))
 }
 
 /// The ray through `pointer` against every voxel body's leaves (each an axis-aligned box, its
@@ -343,11 +362,22 @@ pub fn pick(
             }
         }
     }
-    match best {
-        Some((t, n)) => {
-            Picked { point: std::array::from_fn(|a| origin[a] + t * direction[a]), body: Some(n) }
+    let at = |t: f64| std::array::from_fn(|a| origin[a] + t * direction[a]);
+    let world = world_occupancy(engine).and_then(|occupancy| {
+        // `t` is in the direction's units: a perspective ray's direction runs from the eye to
+        // the target (the view's distance long), so the limit in metres is divided by its length.
+        let d = cav_core::Vec3::from_array(direction);
+        occupancy.cast(cav_core::Vec3::from_array(origin), d, MAX_PICK / d.length()).hit
+    });
+    match (best, world) {
+        (Some((t, n)), w) if w.is_none_or(|w| t <= w.t) => {
+            Picked { point: at(t), body: Some(n), world: None }
         }
-        None => Picked { point: on_ground(view, size, pointer, ground), body: None },
+        (_, Some(hit)) => {
+            let piece = spec.world.as_ref().and_then(|w| cav_sim::world::World::new(w).piece_at(hit.cell));
+            Picked { point: at(hit.t), body: None, world: Some((hit.cell, piece)) }
+        }
+        _ => Picked { point: on_ground(view, size, pointer, ground), body: None, world: None },
     }
 }
 

@@ -1,0 +1,11 @@
+bare loop (work only)                        median     0.5 ns/iter   min     0.4
+own: compiled, runtime OFF                   median     0.6 ns/iter   min     0.6
+own: ON, rdtsc, thread-local Vec push        median    34.9 ns/iter   min    33.9
+own: ON, Instant::now, thread-local push     median    57.1 ns/iter   min    56.3
+Instant::now() alone, per call               median    48.5 ns/iter   min    48.4
+tracing span!, no subscriber (rt off)        median     0.8 ns/iter   min     0.8
+tracing + tracing-chrome (registry), span    median  1436.8 ns/iter   min  1233.7
+tracing + empty registry, span               median   167.1 ns/iter   min   137.1
+puffin scope, scopes OFF                     median     1.0 ns/iter   min     0.9
+puffin scope, scopes ON                      median   156.1 ns/iter   min   122.6
+tracy-client span (no viewer connected)      median    69.8 ns/iter   min    65.0

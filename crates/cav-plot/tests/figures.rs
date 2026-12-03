@@ -773,11 +773,11 @@ fn slow_a_session_with_figures_and_a_bundle_replays_to_the_same_files() {
         }
         files_under(into)
     };
-    // Three figures of three files, a bundle of nineteen and a scene; the journal's own file is
+    // Three figures of three files, a bundle of twenty and a scene; the journal's own file is
     // the one thing the session wrote that its journal does not say.
     let mut wrote = files_under(&first);
     assert!(wrote.remove("session.json").is_some());
-    assert_eq!(wrote.len(), 29, "{:?}", wrote.keys().collect::<Vec<_>>());
+    assert_eq!(wrote.len(), 30, "{:?}", wrote.keys().collect::<Vec<_>>());
     for name in ["periodogram.json", "signal.csv", "cadence.svg", "bundle/manifest.json", "scene.ron"] {
         assert!(wrote.contains_key(name), "no {name}");
     }

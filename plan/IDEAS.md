@@ -606,3 +606,17 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+
+## From TASK-S11-11 (channels and the ULDM tone)
+- **A `channel` on the floor and the world, and on S6's populations.** Only bodies declare a channel today
+  (populations do not exist in `main` yet: they take `channel`, default `Ambient`, when they land; the
+  recipe `docs/extending/a-source.md` step 6a says how). The floor and the world are always `Target` so
+  that a scene with no ambient body keeps its old bits; a static building as `Ambient` is a one-line arm
+  in `read::channel_of` and a field on `WorldSpec`, at the price of the rounding order of mixed scenes.
+- **A tone on the two interferometers, not ΔΦ alone.** A ULDM field differs between the lower and the
+  upper interferometer; `Injection::Tone` is the gradiometer's ΔΦ only, so `lower − upper` is no longer
+  `gradiometer` in a scene with a tone (as already with a world on a base). A per-interferometer form
+  (`lower`/`upper` amplitudes and phases) is the extension if Gradar needs the single-interferometer view.
+- **More injections** (a chirp, a transient glitch, a steady offset) are further `Injection` variants in
+  `channels.rs` with their own `uldm`-style channel or a fifth one; the stored `(T_max, D, 4)` axis is
+  fixed by bundle version 6.
