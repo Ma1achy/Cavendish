@@ -80,3 +80,423 @@ fn picking_finds_the_world() {
         "E8b: building 3 picked at cell {cell:?} (face at x = {face} m); over the roof {over:?}; under it {under:?}"
     );
 }
+
+// ---- TASK-S25-32: bodies through the shared ray query ----
+
+/// A small random generator (xorshift), the same every run.
+struct Rng(u64);
+
+impl Rng {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn signed(&mut self) -> f64 {
+        2.0 * self.unit() - 1.0
+    }
+}
+
+/// What the pick did before TASK-S25-32, kept as the reference: the ray against every leaf of
+/// every body by the slab test (the body taken to its frame as its pose says: translated, and
+/// turned back if it has an orientation), the least entry, ties to the lower body. Returns the
+/// distance, the body and the leaf's index in its tree's `leaves`. With `ignore_turns` the turn
+/// is left out (the control: what the pick did with a turned body before, which did not look).
+fn slab_pick(
+    engine: &cav_engine::Engine,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    ignore_turns: bool,
+) -> Option<(f64, usize, usize)> {
+    let spec = engine.spec();
+    let gravity = spec.array.instrument.gravity;
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (n, body) in spec.bodies.iter().enumerate() {
+        let Some(tree) = engine.body_tree(n) else { continue };
+        let pose = body.pose(engine.time(), gravity);
+        let o = cav_core::Vec3::from_array(origin) - pose.position;
+        let d = cav_core::Vec3::from_array(direction);
+        let (o, d) = if ignore_turns || pose.rotation.is_identity() {
+            (o.to_array(), d.to_array())
+        } else {
+            (pose.rotation.rotate_inverse(o).to_array(), pose.rotation.rotate_inverse(d).to_array())
+        };
+        for (i, leaf) in tree.leaves.iter().enumerate() {
+            let c = tree.block_centre(leaf.key, leaf.level).to_array();
+            let h = 0.5 * tree.side(leaf.level);
+            let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+            for a in 0..3 {
+                let (lo, hi) = (c[a] - h, c[a] + h);
+                if d[a].abs() < 1e-300 {
+                    if o[a] < lo || o[a] > hi {
+                        far = -1.0;
+                    }
+                    continue;
+                }
+                let (t0, t1) = ((lo - o[a]) / d[a], (hi - o[a]) / d[a]);
+                near = near.max(t0.min(t1));
+                far = far.min(t0.max(t1));
+            }
+            if near <= far && best.is_none_or(|(t, _, _)| near < t) {
+                best = Some((near, n, i));
+            }
+        }
+    }
+    best
+}
+
+/// `point` with three bodies of voxels, each of two materials (a steel box with a lead ball laid
+/// into one end): one not turned, one turned a fixed 35° about an awkward axis, one spinning
+/// about z (so that its turn changes with the clock).
+fn three_bodies() -> Rig {
+    let mut rig = Rig::new();
+    rig.shell.run("load point").unwrap();
+    let part = r#""parts":[{"mode":"Add","material":"lead","at":[0.3,0.0,0.0],"kind":{"Solid":{"shape":{"Sphere":{"radius":0.17}}}}}]"#;
+    let body = |label: &str, at: [f64; 3], orientation: &str| {
+        format!(
+            r#"add bodies {{"label":"{label}","mass":1.0,"shape":{{"kind":{{"Cuboid":{{"size":[0.6,0.4,0.3]}}}},"pitch":0.05,"supersample":1,"material":"steel",{part}}},"motion":{{"Static":{{"position":[{},{},{}]}}}}{orientation}}}"#,
+            at[0], at[1], at[2]
+        )
+    };
+    let axis = 1.0 / 14f64.sqrt();
+    let turned = format!(
+        r#","orientation":{{"Fixed":{{"axis":[{},{},{}],"angle":35.0}}}}"#,
+        axis,
+        2.0 * axis,
+        3.0 * axis
+    );
+    let spin = r#","orientation":{"Spin":{"axis":[0.0,0.0,1.0],"frequency":0.05,"phase":20.0,"pivot":[0.0,0.0,0.0]}}"#;
+    rig.shell.run(&body("plain", [2.0, 2.0, 1.0], "")).unwrap();
+    rig.shell.run(&body("turned", [4.0, 2.0, 1.0], &turned)).unwrap();
+    rig.shell.run(&body("spinning", [6.0, 2.0, 1.0], spin)).unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    rig
+}
+
+/// A random ray aimed at a random point of body `n`'s box (in its pose), from a random origin
+/// within 4 m of it: `(origin, unit direction)`.
+fn ray_at_a_body(rng: &mut Rng, engine: &cav_engine::Engine, n: usize) -> ([f64; 3], [f64; 3]) {
+    let tree = engine.body_tree(n).expect("a body of voxels");
+    let pose = engine.spec().bodies[n].pose(engine.time(), engine.spec().array.instrument.gravity);
+    let g = tree.grid;
+    let inside = cav_core::Vec3::new(
+        g.origin.x + g.pitch * f64::from(g.cells[0]) * rng.unit(),
+        g.origin.y + g.pitch * f64::from(g.cells[1]) * rng.unit(),
+        g.origin.z + g.pitch * f64::from(g.cells[2]) * rng.unit(),
+    );
+    let at = pose.position + pose.rotation.rotate(inside);
+    let from = at + cav_core::Vec3::new(rng.signed(), rng.signed(), rng.signed()) * 4.0;
+    let d = at - from;
+    (from.to_array(), (d * (1.0 / d.length())).to_array())
+}
+
+#[test]
+fn bodies_are_picked_through_the_shared_ray_query() {
+    // TASK-S25-32. Criterion (written before measuring): over 12,000 rays aimed at three voxel
+    // bodies of two materials (one unturned, one fixed-turned, one spinning, so at the clock's
+    // time 0 and again at 7 s), `tools::body_hit` names the same body, the same leaf (the one
+    // that holds its cell) and a distance within 1e-9 of the old slab test over every leaf, taken
+    // to the body's frame as its pose says, and none where the slab test finds none. (Bit for bit
+    // is not the claim against the slab test: its box edges are `centre ± half`, the query's are
+    // the grid's `origin + index·pitch`; the query's own bits are held against a brute force of
+    // every cell by E8, `cav-core` `voxel::ray::body`.) Every body is hit at least 500 times.
+    // Controls: the slab test with the turns left out (what the pick did before) differs from the
+    // query on a fifth of the rays at the turned bodies; and after the turned body's pitch is
+    // changed (its tree is another) the query follows the new tree, where an occupancy kept for
+    // the old tree does not.
+    let mut rig = three_bodies();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut hits = [0usize; 4];
+    let (mut worst, mut ignored_differ, mut turned_rays) = (0.0f64, 0usize, 0usize);
+    for pass in 0..2 {
+        if pass == 1 {
+            rig.shell.run("seek 7").unwrap();
+            rig.frames(vec![vec![], vec![]]);
+        }
+        let engine = &rig.shell.engine;
+        for k in 0..6_000usize {
+            let n = k % 3 + 1; // `point` has a point mass as body 0; the three follow
+            let (origin, direction) = ray_at_a_body(&mut rng, engine, n);
+            let got = cav_app::tools::body_hit(engine, origin, direction, 100.0);
+            let want = slab_pick(engine, origin, direction, false);
+            match (got, want) {
+                (None, None) => {}
+                (Some(g), Some((t, body, leaf))) => {
+                    assert_eq!(g.body, body, "pass {pass} ray {k}: the body");
+                    assert!((g.t - t).abs() <= 1e-9, "pass {pass} ray {k}: {} against {t}", g.t);
+                    worst = worst.max((g.t - t).abs());
+                    let tree = engine.body_tree(g.body).unwrap();
+                    let held = cav_core::voxel::ray::leaf_of(tree, g.cell).expect("the cell is in a leaf");
+                    assert_eq!(held, tree.leaves[leaf], "pass {pass} ray {k}: the leaf");
+                    hits[g.body] += 1;
+                }
+                (g, w) => panic!("pass {pass} ray {k}: the query {g:?} against the slab test {w:?}"),
+            }
+            if n >= 2 {
+                turned_rays += 1;
+                let before = slab_pick(engine, origin, direction, true).map(|(t, b, l)| (t.to_bits(), b, l));
+                ignored_differ += usize::from(before != want.map(|(t, b, l)| (t.to_bits(), b, l)));
+            }
+        }
+    }
+    println!(
+        "bodies hit {:?} of 4,000 rays each; worst |Δt| against the slab test {worst:.3e} m",
+        &hits[1..]
+    );
+    println!(
+        "slab test without the turns differs on {ignored_differ} of {turned_rays} rays at the turned bodies"
+    );
+    assert!(hits[1..].iter().all(|h| *h >= 500), "each body is hit often enough: {hits:?}");
+    assert!(ignored_differ * 5 >= turned_rays, "control: ignoring the turns is seen: {ignored_differ}");
+
+    // Control: the turned body's tree replaced (a finer pitch); the pick follows it, and an
+    // occupancy built for the old tree would not.
+    let old_tree = rig.shell.engine.body_tree(2).unwrap().clone();
+    rig.shell.run("set bodies[2].shape.pitch 0.04").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    let new_tree = rig.shell.engine.body_tree(2).unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&old_tree, &new_tree), "the edit made another tree");
+    let stale = cav_core::voxel::ray::Occupancy::of_tree(&old_tree);
+    let (mut agree, mut stale_differs) = (0usize, 0usize);
+    for _ in 0..2_000 {
+        let (origin, direction) = ray_at_a_body(&mut rng, &rig.shell.engine, 2);
+        let want = slab_pick(&rig.shell.engine, origin, direction, false).filter(|w| w.1 == 2);
+        let got =
+            cav_app::tools::body_hit(&rig.shell.engine, origin, direction, 100.0).filter(|g| g.body == 2);
+        let tol = |a: f64, b: f64| (a - b).abs() <= 1e-9;
+        agree += usize::from(match (got, want) {
+            (None, None) => true,
+            (Some(g), Some((t, _, _))) => tol(g.t, t),
+            _ => false,
+        });
+        let pose = rig.shell.engine.spec().bodies[2].pose(rig.shell.engine.time(), 9.81);
+        let kept = stale.cast_posed(
+            pose.position,
+            pose.rotation,
+            cav_core::Vec3::from_array(origin),
+            cav_core::Vec3::from_array(direction),
+            100.0,
+        );
+        stale_differs += usize::from(kept.hit.map(|h| h.t.to_bits()) != want.map(|w| w.0.to_bits()));
+    }
+    println!(
+        "after the edit: the pick agrees on {agree} of 2,000 rays; the old tree's occupancy differs on {stale_differs}"
+    );
+    assert_eq!(agree, 2_000, "the pick follows the new tree");
+    assert!(stale_differs > 100, "control: an occupancy kept for the old tree is wrong: {stale_differs}");
+}
+
+/// The brute force over a world's resident chunks: every finest cell of every leaf, each by its
+/// own slabs (`first_contact`, the cell grown by `half`), the least entry, ties to the least
+/// cell. Chunks and leaves the segment misses are passed over (exact: a cell the ray meets is in
+/// a chunk and a leaf it meets), and in a leaf the met only the cells under the segment's bounds
+/// (grown by `half` and a cell) are tried.
+fn brute_world(
+    chunks: &[&cav_core::voxel::world::ChunkCells],
+    grid: &cav_core::voxel::world::WorldGrid,
+    origin: cav_core::Vec3,
+    direction: cav_core::Vec3,
+    half: [f64; 3],
+    max_t: f64,
+) -> Option<(f64, [i64; 3])> {
+    use cav_core::voxel::ray::{first_contact, plane};
+    let side = 32i64;
+    let mut best: Option<(f64, [i64; 3])> = None;
+    for chunk in chunks {
+        let base = chunk.key.to_array().map(|k| k * side);
+        let (n, f) = first_contact(grid, origin, direction, base, base.map(|b| b + side - 1), half, max_t);
+        if n >= f {
+            continue;
+        }
+        for leaf in &chunk.leaves {
+            let first = cav_core::voxel::morton::decode(leaf.key).map(i64::from);
+            let lo: [i64; 3] = std::array::from_fn(|a| base[a] + first[a]);
+            let hi = lo.map(|c| c + (1i64 << leaf.level) - 1);
+            let (n, f) = first_contact(grid, origin, direction, lo, hi, half, max_t);
+            if n >= f {
+                continue;
+            }
+            // The cells under the segment `n..f` of the ray, grown by `half`.
+            let (o, d) = (origin.to_array(), direction.to_array());
+            let range: [(i64, i64); 3] = std::array::from_fn(|a| {
+                let (p, q) = (o[a] + n * d[a], o[a] + f * d[a]);
+                let (low, high) = (p.min(q) - half[a], p.max(q) + half[a]);
+                let cell = |x: f64| ((x - plane(grid, a, 0)) / grid.pitch).floor() as i64;
+                ((cell(low) - 1).max(lo[a]), (cell(high) + 1).min(hi[a]))
+            });
+            for z in range[2].0..=range[2].1 {
+                for y in range[1].0..=range[1].1 {
+                    for x in range[0].0..=range[0].1 {
+                        let cell = [x, y, z];
+                        let (n, f) = first_contact(grid, origin, direction, cell, cell, half, max_t);
+                        if n < f && best.is_none_or(|b| (n, cell) < b) {
+                            best = Some((n, cell));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn rays_and_sweeps_over_town_are_brute_force() {
+    // E8's follow-up (docs/slices/S25.md §7.30): `town`'s resident chunks, not a synthetic
+    // world. Criterion (written before measuring): over 12,000 random rays and 10,000 swept boxes
+    // (half-sides to 0.4 m), from places in and about the resident chunks, along any direction
+    // and along axes, the first hit of `Occupancy::cast` and `sweep` is the same cell and the
+    // same distance bits as the brute force over every cell of every leaf of every resident
+    // chunk (`brute_world`); none where it finds none; and at least 10 % of rays, and of
+    // sweeps, hit. Control: the occupancy of the same chunks without the chunk of one ray's first
+    // hit gives another hit for that ray, equal to the brute force over the chunks that are left.
+    let mut rig = Rig::new();
+    rig.shell.run("load town").unwrap();
+    rig.shell.run("eye 30 -45 8 0 -10").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "the world is resident");
+    rig.frames(vec![vec![]; 2]);
+    let frame = rig.shell.engine.streaming().frame().expect("town has a world");
+    let grid = frame.grid.expect("a grid");
+    let chunks: Vec<&cav_core::voxel::world::ChunkCells> = {
+        let mut v: Vec<&cav_core::voxel::world::ChunkCells> = frame.chunks.values().map(|c| &**c).collect();
+        v.sort_by_key(|c| c.key);
+        v
+    };
+    assert!(chunks.len() > 20, "a world of {} resident chunks", chunks.len());
+    let occupancy = cav_app::tools::world_occupancy(&rig.shell.engine).expect("an occupancy");
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    // A place in or about a random chunk (a fifth of a chunk beyond its box on each side).
+    let place = |rng: &mut Rng| {
+        let c = chunks[(rng.unit() * chunks.len() as f64) as usize % chunks.len()];
+        let side = grid.chunk_side();
+        let base = grid.brick_box(0, c.key).lo;
+        cav_core::Vec3::new(
+            base.x + side * (1.4 * rng.unit() - 0.2),
+            base.y + side * (1.4 * rng.unit() - 0.2),
+            base.z + side * (1.4 * rng.unit() - 0.2),
+        )
+    };
+    let direction = |rng: &mut Rng, kind: usize| {
+        if kind == 1 {
+            let mut d = [0.0; 3];
+            d[(rng.unit() * 3.0) as usize % 3] = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+            return cav_core::Vec3::from_array(d);
+        }
+        loop {
+            let v = cav_core::Vec3::new(rng.signed(), rng.signed(), rng.signed());
+            if v.length() > 0.1 && v.length() <= 1.0 {
+                return v * (1.0 / v.length());
+            }
+        }
+    };
+    let bits = |h: Option<(f64, [i64; 3])>| h.map(|(t, c)| (t.to_bits(), c));
+    let (mut ray_hits, mut sweep_hits) = (0usize, 0usize);
+    let mut first_hit: Option<(cav_core::Vec3, cav_core::Vec3, f64, [i64; 3])> = None;
+    for k in 0..12_000usize {
+        let (origin, d, max_t) = (place(&mut rng), direction(&mut rng, k % 2), 1.0 + 40.0 * rng.unit());
+        let got = occupancy.cast(origin, d, max_t);
+        assert!(!got.stopped);
+        let want = brute_world(&chunks, &grid, origin, d, [0.0; 3], max_t);
+        assert_eq!(
+            bits(got.hit.map(|h| (h.t, h.cell))),
+            bits(want),
+            "ray {k} from {origin:?} along {d:?} to {max_t}"
+        );
+        ray_hits += usize::from(want.is_some());
+        if first_hit.is_none()
+            && let Some((_, cell)) = want
+        {
+            first_hit = Some((origin, d, max_t, cell));
+        }
+    }
+    for k in 0..10_000usize {
+        let (origin, d) = (place(&mut rng), direction(&mut rng, k % 2));
+        let half = [0.4 * rng.unit(), 0.4 * rng.unit(), 0.4 * rng.unit()];
+        let max_t = 3.0 * rng.unit();
+        let got = occupancy.sweep(origin, d, half, max_t);
+        assert!(!got.stopped);
+        let want = brute_world(&chunks, &grid, origin, d, half, max_t);
+        assert_eq!(
+            bits(got.hit.map(|h| (h.t, h.cell))),
+            bits(want),
+            "sweep {k} of {half:?} from {origin:?} along {d:?} to {max_t}"
+        );
+        sweep_hits += usize::from(want.is_some());
+    }
+    println!(
+        "town, {} chunks: {ray_hits} of 12,000 rays and {sweep_hits} of 10,000 sweeps hit",
+        chunks.len()
+    );
+    assert!(ray_hits >= 1_200 && sweep_hits >= 1_000, "{ray_hits} rays, {sweep_hits} sweeps hit");
+
+    // Control: without the chunk of the first hit, that ray's hit changes and follows the brute
+    // force over the chunks left.
+    let (origin, d, max_t, cell) = first_hit.expect("a ray hit");
+    let gone = cav_core::voxel::world::ChunkKey::new(
+        cell[0].div_euclid(32),
+        cell[1].div_euclid(32),
+        cell[2].div_euclid(32),
+    );
+    let left: Vec<&cav_core::voxel::world::ChunkCells> =
+        chunks.iter().copied().filter(|c| c.key != gone).collect();
+    let reduced = cav_core::voxel::ray::Occupancy::new(
+        grid,
+        left.iter().map(|c| cav_core::voxel::world::Brick::of_cells(c)),
+    );
+    let after = reduced.cast(origin, d, max_t).hit;
+    assert_ne!(after.map(|h| h.cell), Some(cell), "the chunk's cell is no longer hit");
+    assert_eq!(
+        bits(after.map(|h| (h.t, h.cell))),
+        bits(brute_world(&left, &grid, origin, d, [0.0; 3], max_t)),
+        "and the query follows the brute force over the chunks left"
+    );
+}
+
+#[test]
+fn the_nearer_of_a_body_and_the_world_is_picked() {
+    // TASK-S25-32 through `tools::pick`. Criterion (written before measuring): in `town`, looking
+    // east at building 3's west face from 6 m west, a click in the middle of the view picks the
+    // world (control: no body); with a 0.4 m voxel box 3 m in front of the face, on the ray, it
+    // picks the body (body 0 here: `town` has none) at a point on the box's west face (x within
+    // one finest cell of the box's), and not the world; with the box inside the building, behind
+    // the face, it picks the world again, and not the body.
+    let mut rig = Rig::new();
+    rig.shell.run("load town").unwrap();
+    let (lo, hi) = piece_box(&rig, "building 3");
+    let (face, y) = (lo[0], 0.5 * (lo[1] + hi[1]));
+    rig.shell.run(&format!("eye {} {y} 2 0 0", face - 6.0)).unwrap();
+    rig.frames(vec![vec![]; 2]);
+    assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "the world is resident");
+    rig.frames(vec![vec![]; 2]);
+    let click = |rig: &Rig| {
+        cav_app::tools::pick(rig.shell.engine.view(0), [800.0, 600.0], [400.0, 300.0], &rig.shell.engine, 0.0)
+    };
+    let alone = click(&rig);
+    assert!(alone.world.is_some() && alone.body.is_none(), "no body: the world is picked {alone:?}");
+    let add = |rig: &mut Rig, x: f64| {
+        rig.shell
+            .run(&format!(
+                r#"add bodies {{"label":"box","mass":1.0,"shape":{{"kind":{{"Cuboid":{{"size":[0.4,0.4,0.4]}}}},"pitch":0.05,"supersample":1,"material":"steel"}},"motion":{{"Static":{{"position":[{x},{y},2.0]}}}}}}"#
+            ))
+            .unwrap();
+        rig.frames(vec![vec![]; 2]);
+    };
+    add(&mut rig, face - 3.0);
+    let front = click(&rig);
+    assert_eq!(front.body, Some(0), "the box in front is picked: {front:?}");
+    assert!(front.world.is_none(), "and not the world");
+    assert!(
+        (front.point[0] - (face - 3.2)).abs() <= 0.05 + 1e-9,
+        "on the box's west face: {:?}",
+        front.point
+    );
+    rig.shell.run("remove bodies[0]").unwrap();
+    add(&mut rig, face + 1.0);
+    let behind = click(&rig);
+    assert!(
+        behind.body.is_none() && behind.world.is_some(),
+        "the box inside the building is hidden: {behind:?}"
+    );
+}
