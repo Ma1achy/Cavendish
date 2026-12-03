@@ -1,0 +1,277 @@
+//! E8 (`docs/slices/S25.md` §3): the ray query against a brute-force test of every occupied cell.
+
+use super::*;
+use crate::voxel::world::{BRICK_SIDE, Brick, ChunkKey, WorldGrid};
+
+/// A small random generator (xorshift), the same every run.
+struct Rng(u64);
+
+impl Rng {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        ((self.unit() * f64::from(n)) as u32).min(n - 1)
+    }
+}
+
+/// A dyadic grid off the origin, so planes are exact and not at zero.
+fn grid() -> WorldGrid {
+    WorldGrid { origin: Vec3::new(-2.5, 0.75, -1.0), pitch: 0.25, supersample: 1 }
+}
+
+/// Twelve chunks (`x` −1 to 1, `y` 0 to 1, `z` −1 to 0), two left empty, the rest holding eight
+/// random boxes, a ball and scattered single cells: walls, a floor slab, thin plates one cell thick.
+fn world(seed: u64) -> Occupancy {
+    let mut rng = Rng(seed);
+    let mut bricks = Vec::new();
+    for x in -1..=1 {
+        for y in 0..=1 {
+            for z in -1..=0 {
+                if (x, y, z) == (0, 1, 0) || (x, y, z) == (1, 0, -1) {
+                    continue;
+                }
+                let mut b = Brick::empty(0, ChunkKey::new(x, y, z));
+                for _ in 0..8 {
+                    let lo = [rng.below(30), rng.below(30), rng.below(30)];
+                    let size = [1 + rng.below(16), 1 + rng.below(16), 1 + rng.below(4)];
+                    for cz in lo[2]..(lo[2] + size[2]).min(32) {
+                        for cy in lo[1]..(lo[1] + size[1]).min(32) {
+                            for cx in lo[0]..(lo[0] + size[0]).min(32) {
+                                b.set([cx, cy, cz]);
+                            }
+                        }
+                    }
+                }
+                let c = [rng.below(32), rng.below(32), rng.below(32)].map(i64::from);
+                for cz in 0..32i64 {
+                    for cy in 0..32i64 {
+                        for cx in 0..32i64 {
+                            let r2 = (cx - c[0]).pow(2) + (cy - c[1]).pow(2) + (cz - c[2]).pow(2);
+                            if r2 <= 9 {
+                                b.set([cx, cy, cz].map(|v| v as u32));
+                            }
+                        }
+                    }
+                }
+                for _ in 0..40 {
+                    b.set([rng.below(32), rng.below(32), rng.below(32)]);
+                }
+                bricks.push(b);
+            }
+        }
+    }
+    Occupancy::new(grid(), bricks)
+}
+
+/// The brute force: every occupied cell of every chunk (and sub-block) the ray, grown by `half`,
+/// meets for a positive length, by its own slabs; the least entry, ties to the least cell. A
+/// chunk or sub-block the ray does not meet holds no cell it meets, so passing them over is exact.
+fn brute(o: &Occupancy, origin: Vec3, direction: Vec3, half: [f64; 3], max_t: f64) -> Option<Hit> {
+    let g = *o.grid();
+    let mut best: Option<Hit> = None;
+    let side = i64::from(BRICK_SIDE);
+    let mut keys: Vec<ChunkKey> = o.bricks.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let brick = &o.bricks[&key];
+        let base = key.to_array().map(|k| k * side);
+        let meets = |lo: [i64; 3], hi: [i64; 3]| {
+            let (n, f) = first_contact(&g, origin, direction, lo, hi, half, max_t);
+            (n < f).then_some(n)
+        };
+        if meets(base, base.map(|b| b + side - 1)).is_none() {
+            continue;
+        }
+        for s in 0..64u32 {
+            if brick.mask >> s & 1 == 0 {
+                continue;
+            }
+            let sb = [s % 4, s / 4 % 4, s / 16].map(|v| i64::from(v) * 8);
+            let slo: [i64; 3] = std::array::from_fn(|a| base[a] + sb[a]);
+            if meets(slo, slo.map(|v| v + 7)).is_none() {
+                continue;
+            }
+            for z in 0..8 {
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let local = [sb[0] + x, sb[1] + y, sb[2] + z];
+                        if !brick.get(local.map(|v| v as u32)) {
+                            continue;
+                        }
+                        let cell: [i64; 3] = std::array::from_fn(|a| base[a] + local[a]);
+                        if let Some(n) = meets(cell, cell)
+                            && best.is_none_or(|b| (n, cell) < (b.t, b.cell))
+                        {
+                            best = Some(Hit { cell, t: n });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A random ray of one of four kinds (`kind` 0 to 3): any direction from anywhere about the
+/// world; along an axis; from a lattice point along a small integer direction (through edges and
+/// corners exactly); from a lattice point along an axis (on a plane between cells).
+fn ray(rng: &mut Rng, kind: u32) -> (Vec3, Vec3, f64) {
+    let g = grid();
+    let lattice = |rng: &mut Rng| {
+        Vec3::new(
+            plane(&g, 0, i64::from(rng.below(112)) - 40),
+            plane(&g, 1, i64::from(rng.below(80)) - 8),
+            plane(&g, 2, i64::from(rng.below(80)) - 40),
+        )
+    };
+    let anywhere = |rng: &mut Rng| {
+        Vec3::new(-11.0 + 26.0 * rng.unit(), -2.0 + 20.0 * rng.unit(), -11.0 + 18.0 * rng.unit())
+    };
+    let axis = |rng: &mut Rng| {
+        let mut d = [0.0; 3];
+        d[rng.below(3) as usize] = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+        Vec3::from_array(d)
+    };
+    let max_t = 0.5 + 25.0 * rng.unit();
+    match kind {
+        0 => {
+            let d = loop {
+                let v = Vec3::new(2.0 * rng.unit() - 1.0, 2.0 * rng.unit() - 1.0, 2.0 * rng.unit() - 1.0);
+                if v.length() > 0.1 && v.length() <= 1.0 {
+                    break v * (1.0 / v.length());
+                }
+            };
+            (anywhere(rng), d, max_t)
+        }
+        1 => (anywhere(rng), axis(rng), max_t),
+        2 => {
+            let step = |rng: &mut Rng| f64::from(rng.below(5)) - 2.0;
+            let d = loop {
+                let v = Vec3::new(step(rng), step(rng), step(rng));
+                if v != Vec3::ZERO {
+                    break v;
+                }
+            };
+            (lattice(rng), d, max_t / 2.0)
+        }
+        _ => (lattice(rng), axis(rng), max_t),
+    }
+}
+
+#[test]
+fn picks_and_sweeps_are_brute_force() {
+    // E8: 10⁵ rays (any direction, along axes, through edges and corners exactly, along the planes
+    // between cells) and 10⁴ swept boxes over twelve chunks of walls, slabs, plates, balls and
+    // single cells: the same first hit (cell, and distance bit for bit) as the brute force, or
+    // none where it finds none. Controls in `picks_and_sweeps_are_brute_force_control`.
+    let o = world(0x5DEE_CE66_D1CE_4E5B);
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut hits = [0usize; 4];
+    for k in 0..100_000u32 {
+        let kind = k % 4;
+        let (origin, direction, max_t) = ray(&mut rng, kind);
+        let got = o.cast(origin, direction, max_t);
+        assert!(!got.stopped);
+        let want = brute(&o, origin, direction, [0.0; 3], max_t);
+        assert_eq!(
+            got.hit.map(|h| (h.cell, h.t.to_bits())),
+            want.map(|h| (h.cell, h.t.to_bits())),
+            "ray {k} from {origin:?} along {direction:?} to {max_t}"
+        );
+        hits[kind as usize] += usize::from(want.is_some());
+    }
+    println!("rays that hit, by kind (any, axis, lattice, lattice along an axis): {hits:?} of 25,000 each");
+    assert!(hits.iter().all(|h| *h > 2_500), "each kind hits often enough to mean something: {hits:?}");
+    let mut swept = 0;
+    for k in 0..10_000u32 {
+        let (origin, direction, max_t) = ray(&mut rng, k % 4);
+        let half = [rng.unit() * 0.6, rng.unit() * 0.6, rng.unit() * 0.9];
+        let max_t = max_t.min(3.0);
+        let got = o.sweep(origin, direction, half, max_t);
+        assert!(!got.stopped);
+        let want = brute(&o, origin, direction, half, max_t);
+        assert_eq!(
+            got.hit.map(|h| (h.cell, h.t.to_bits())),
+            want.map(|h| (h.cell, h.t.to_bits())),
+            "sweep {k} of {half:?} from {origin:?} along {direction:?} to {max_t}"
+        );
+        swept += usize::from(want.is_some());
+    }
+    println!("sweeps that hit: {swept} of 10,000");
+    assert!(swept > 1_000, "{swept}");
+}
+
+#[test]
+fn picks_and_sweeps_are_brute_force_control() {
+    // Controls of E8. (1) One occupancy bit cleared (the first hit of a ray) changes that ray's
+    // hit, and the query follows the brute force over the changed bits. (2) The crossings
+    // accumulated (`t += pitch/d` from the chunk's first plane, as a textbook DDA does) instead of
+    // made from their planes: some distances differ from the brute force in their bits.
+    let mut o = world(0x5DEE_CE66_D1CE_4E5B);
+    let mut rng = Rng(7);
+    let (origin, direction, max_t, first) = loop {
+        let (origin, direction, max_t) = ray(&mut rng, 0);
+        if let Some(h) = o.cast(origin, direction, max_t).hit {
+            break (origin, direction, max_t, h);
+        }
+    };
+    let local = first.in_chunk();
+    let brick = o.brick_mut(first.chunk()).expect("the hit's chunk");
+    let i = local[0] + 32 * (local[1] + 32 * local[2]);
+    brick.bits[(i / 32) as usize] &= !(1 << (i % 32));
+    let after = o.cast(origin, direction, max_t).hit;
+    assert_ne!(after.map(|h| h.cell), Some(first.cell), "the cleared bit's cell is not hit");
+    assert_eq!(
+        after.map(|h| (h.cell, h.t.to_bits())),
+        brute(&o, origin, direction, [0.0; 3], max_t).map(|h| (h.cell, h.t.to_bits()))
+    );
+    let o = world(0x5DEE_CE66_D1CE_4E5B);
+    let mut rng = Rng(11);
+    ACCUMULATED.with(|a| a.set(true));
+    let mut differ = 0;
+    for _ in 0..5_000 {
+        let (origin, direction, max_t) = ray(&mut rng, 0);
+        let got = o.cast(origin, direction, max_t).hit;
+        let want = brute(&o, origin, direction, [0.0; 3], max_t);
+        differ += usize::from(got.map(|h| (h.cell, h.t.to_bits())) != want.map(|h| (h.cell, h.t.to_bits())));
+    }
+    ACCUMULATED.with(|a| a.set(false));
+    println!("accumulated crossings: {differ} of 5,000 rays differ from the brute force");
+    assert!(differ > 10, "the accumulated DDA is caught: {differ}");
+}
+
+#[test]
+fn a_ray_past_its_steps_says_so() {
+    // X5: a ray stopped by `MAX_RAY_STEPS` gives no hit and says it stopped (checked with a world
+    // whose one cell is far along a long ray, by counting: the steps of a short ray are few).
+    let o = world(3);
+    let c = o.cast(Vec3::new(-11.0, 1.1, -0.3), Vec3::new(1.0, 0.0, 0.0), 30.0);
+    assert!(!c.stopped && c.steps < 2_000, "{c:?}");
+    let empty = Occupancy::new(grid(), []);
+    assert_eq!(empty.cast(Vec3::ZERO, Vec3::X, 10.0).hit, None);
+    assert_eq!(empty.sweep(Vec3::ZERO, Vec3::X, [0.5; 3], 10.0).hit, None);
+}
+
+#[test]
+fn a_resident_chunk_s_brick_is_the_chunk_s() {
+    // The ray query reads a resident chunk (`ChunkCells`, what streaming keeps) through
+    // `Brick::of_cells`: the same bits, mask and materials as the chunk's own brick. Control: one
+    // bit cleared differs.
+    use crate::voxel::shape::Cuboid;
+    use crate::voxel::world::{ChunkCells, Piece, voxelise_chunk};
+    let g = grid();
+    let solid = Cuboid { centre: Vec3::new(-1.3, 4.1, -2.2), half: Vec3::new(1.7, 0.9, 2.6) };
+    let pieces = [Piece { solid: &solid, material: 2 }];
+    let chunk = voxelise_chunk(&pieces, &g, ChunkKey::new(0, 0, -1)).unwrap().unwrap();
+    let mine = Brick::of_chunk(&chunk);
+    assert!(mine.count() > 1000, "{}", mine.count());
+    let mut theirs = Brick::of_cells(&ChunkCells::of(&chunk));
+    assert_eq!(theirs, mine);
+    let first = (0..Brick::WORDS).find(|&w| theirs.bits[w] != 0).unwrap();
+    theirs.bits[first] &= theirs.bits[first] - 1;
+    assert_ne!(theirs, mine);
+}

@@ -1,0 +1,498 @@
+//! The shared voxel ray query (TASK-S25-13, `docs/slices/S25.md` §2 "The shared ray query",
+//! §7.28): what a ray, or a box moving along one, meets first in a world of voxels. For picking
+//! (the world and bodies), the walk camera, and later the GPU's and contact's own queries.
+//!
+//! **What it holds** ([`Occupancy`]): the level-0 [`Brick`]s of the chunks that have matter (32³
+//! occupancy bits and the 4³ mask of 8³-cell sub-blocks: the GPU brick's own words), and above
+//! them, for each coarser level `l ≥ 1`, which bricks of `2^l` chunks a side hold any matter. A
+//! cell is occupied when its bit is set; a coarser cell (a sub-block, a chunk, a brick above) is
+//! marked when any cell in it is, or may be (a conservative mark costs time, never a hit).
+//!
+//! **The ray** ([`Occupancy::cast`]): Amanatides & Woo's DDA, hierarchical. It walks the
+//! coarsest level's cells along the ray, and in each marked one walks that cell's children, down
+//! to the cells. The stepping is exact: cell indices are integers, and every crossing time is
+//! computed afresh from its plane, `t = (plane − origin)/direction`, `plane = grid.origin +
+//! index·pitch` ([`plane`]), never accumulated; where a crossing ties on two or three axes the
+//! DDA steps them together. So the first hit, its cell and its distance, is the same bits as a
+//! test of every occupied cell's slab ([`first_contact`]): `picks_and_sweeps_are_brute_force`.
+//!
+//! **What counts as meeting a cell.** The ray `origin + t·direction`, `0 ≤ t ≤ max_t`, meets a
+//! cell when the times it is inside the cell's slabs overlap for a positive length (a ray that
+//! only grazes an edge or a corner meets nothing there); on an axis along which the ray does not
+//! move it must be inside the half-open slab `[lo, hi)`. The distance is where it enters (0 if it
+//! starts inside).
+//!
+//! **The swept box** ([`Occupancy::sweep`]): a box of half-sides `half` whose centre moves along
+//! the ray meets a cell when the ray meets the cell grown by `half` on every side; the first
+//! contact is the least such entry. Every occupied cell under the box's swept bounds is tested
+//! (found through the levels, so empty chunks and sub-blocks cost one test), which is exact.
+//!
+//! Metres, the world's frame, throughout. A query takes at most [`MAX_RAY_STEPS`] steps (§3.1
+//! X5); past it it says so ([`Hit`] is not returned and [`Cast::stopped`] is set).
+//!
+//! What it must not be used for: the gravity read. Gravity is a volume sum, not a ray query
+//! (`docs/research/performance-plan.md` §4).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::Vec3;
+
+use super::world::{BRICK_SIDE, Brick, ChunkKey, SUB_SIDE, WorldGrid};
+
+/// The most DDA steps (cells, sub-blocks, chunks and bricks above, at every level) one ray may
+/// take before it stops and says so: `docs/slices/S25.md` §3.1 X5. A ray across 10 km of
+/// 25 cm cells at every level is about 10⁶; a pick is a few hundred.
+pub const MAX_RAY_STEPS: u64 = 1 << 22;
+
+/// The most occupied cells one sweep may test: a box swept further than this covers is refused
+/// (the walk camera sweeps a few tens of centimetres at a time).
+pub const MAX_SWEEP_CELLS: u64 = 1 << 22;
+
+/// The shift (in finest cells, as a power of two) of each level the ray walks, finest first:
+/// cells (1), sub-blocks (8), chunks (32); the bricks above add one each.
+const CELL_SHIFT: u32 = 0;
+const SUB_SHIFT: u32 = SUB_SIDE.trailing_zeros();
+const CHUNK_SHIFT: u32 = BRICK_SIDE.trailing_zeros();
+
+/// The coordinate of plane `index` (an integer count of finest cells from the grid's origin)
+/// along `axis`, metres: `origin + index·pitch`, the one formula every crossing time is made
+/// from. Exact where `index·pitch` is (a dyadic pitch and an index under 2⁵³).
+#[must_use]
+pub fn plane(grid: &WorldGrid, axis: usize, index: i64) -> f64 {
+    grid.origin.to_array()[axis] + index as f64 * grid.pitch
+}
+
+/// The first cell a ray or a swept box meets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    /// The cell, as finest-cell indices from the grid's origin (chunk `k` holds cells `32k` to
+    /// `32k + 31` on each axis).
+    pub cell: [i64; 3],
+    /// Where along the ray it is met: `origin + t·direction` (metres when `direction` is a unit
+    /// vector; in units of `direction`'s length otherwise). 0 when the ray starts inside it.
+    pub t: f64,
+}
+
+impl Hit {
+    /// The chunk the cell is in.
+    #[must_use]
+    pub fn chunk(&self) -> ChunkKey {
+        let k = self.cell.map(|c| c.div_euclid(i64::from(BRICK_SIDE)));
+        ChunkKey::new(k[0], k[1], k[2])
+    }
+
+    /// The cell within its chunk, each 0 to 31.
+    #[must_use]
+    pub fn in_chunk(&self) -> [u32; 3] {
+        self.cell.map(|c| c.rem_euclid(i64::from(BRICK_SIDE)) as u32)
+    }
+}
+
+/// What a query found: the first hit if any, the steps it took, and whether it stopped at its cap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cast {
+    /// The first hit within `max_t`, if the query was not stopped.
+    pub hit: Option<Hit>,
+    /// DDA steps taken (cells and coarser cells visited), or cells tested for a sweep.
+    pub steps: u64,
+    /// Whether it stopped at [`MAX_RAY_STEPS`] or [`MAX_SWEEP_CELLS`] (then `hit` is `None`
+    /// and says nothing).
+    pub stopped: bool,
+}
+
+/// `(near, far)`: the times a ray from `origin` along `direction` is inside the box of finest
+/// cells `lo` to `hi` (inclusive, finest-cell indices) grown by `half` metres on every side,
+/// within `[0, max_t]`. It meets the box when `near < far`. On an axis the ray does not move
+/// along, inside means within `[lo plane − half, hi plane + half)`. The one formula the DDA and the
+/// brute force share.
+#[must_use]
+pub fn first_contact(
+    grid: &WorldGrid,
+    origin: Vec3,
+    direction: Vec3,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    half: [f64; 3],
+    max_t: f64,
+) -> (f64, f64) {
+    let (o, d) = (origin.to_array(), direction.to_array());
+    let (mut near, mut far) = (0.0f64, max_t);
+    for a in 0..3 {
+        let (a_lo, a_hi) = (plane(grid, a, lo[a]) - half[a], plane(grid, a, hi[a] + 1) + half[a]);
+        if d[a] == 0.0 {
+            if o[a] < a_lo || o[a] >= a_hi {
+                return (f64::INFINITY, f64::NEG_INFINITY);
+            }
+            continue;
+        }
+        let (t0, t1) = ((a_lo - o[a]) / d[a], (a_hi - o[a]) / d[a]);
+        let (enter, exit) = if d[a] > 0.0 { (t0, t1) } else { (t1, t0) };
+        near = near.max(enter);
+        far = far.min(exit);
+    }
+    // A ray starting on a cell's face enters it at `−0.0` (a zero over a negative direction):
+    // made `+0.0`, so that every distance of zero is the same bits.
+    (near + 0.0, far)
+}
+
+/// The world's occupancy as the ray query reads it ([module docs](self)).
+#[derive(Clone, Debug)]
+pub struct Occupancy {
+    grid: WorldGrid,
+    /// Level-0 bricks of the chunks that hold matter.
+    bricks: HashMap<ChunkKey, Brick>,
+    /// `above[l − 1]`: the bricks of level `l` (`2^l` chunks a side) that hold matter.
+    above: Vec<HashSet<ChunkKey>>,
+    /// The chunks' bounds, inclusive, when there are any.
+    bounds: Option<(ChunkKey, ChunkKey)>,
+}
+
+impl Occupancy {
+    /// The occupancy of `bricks` (level-0 bricks on `grid`; an empty one, or one of another
+    /// level, is left out), with the levels above them made up to where at most two bricks of
+    /// the top level a side hold them all.
+    #[must_use]
+    pub fn new(grid: WorldGrid, bricks: impl IntoIterator<Item = Brick>) -> Self {
+        let bricks: HashMap<ChunkKey, Brick> =
+            bricks.into_iter().filter(|b| b.level == 0 && b.mask != 0).map(|b| (b.key, b)).collect();
+        let mut bounds: Option<(ChunkKey, ChunkKey)> = None;
+        for k in bricks.keys() {
+            let (lo, hi) = bounds.get_or_insert((*k, *k));
+            *lo = ChunkKey::new(lo.x.min(k.x), lo.y.min(k.y), lo.z.min(k.z));
+            *hi = ChunkKey::new(hi.x.max(k.x), hi.y.max(k.y), hi.z.max(k.z));
+        }
+        let mut above = Vec::new();
+        if let Some((lo, hi)) = bounds {
+            let mut level = 0u32;
+            let mut keys: HashSet<ChunkKey> = bricks.keys().copied().collect();
+            // Up to where at most two bricks a side hold them all (keys of either sign never
+            // share one ancestor: the top level is walked as a range of cells).
+            while (0..3).any(|a| (hi.to_array()[a] >> level) - (lo.to_array()[a] >> level) > 1) {
+                level += 1;
+                keys = keys.iter().map(|k| ChunkKey::new(k.x >> 1, k.y >> 1, k.z >> 1)).collect();
+                above.push(keys.clone());
+            }
+        }
+        Self { grid, bricks, above, bounds }
+    }
+
+    /// The grid it is on.
+    #[must_use]
+    pub fn grid(&self) -> &WorldGrid {
+        &self.grid
+    }
+
+    /// The level-0 brick of chunk `key`, if it holds matter.
+    #[must_use]
+    pub fn brick(&self, key: ChunkKey) -> Option<&Brick> {
+        self.bricks.get(&key)
+    }
+
+    /// The bricks, mutable: for tests that clear a bit (the mask and the levels above are left as
+    /// they were).
+    #[cfg(test)]
+    pub(crate) fn brick_mut(&mut self, key: ChunkKey) -> Option<&mut Brick> {
+        self.bricks.get_mut(&key)
+    }
+
+    /// Every occupied cell, as finest-cell indices: for brute-force references and tools.
+    #[must_use]
+    pub fn cells(&self) -> Vec<[i64; 3]> {
+        let mut out = Vec::new();
+        for (key, brick) in &self.bricks {
+            let base = key.to_array().map(|k| k * i64::from(BRICK_SIDE));
+            for z in 0..BRICK_SIDE {
+                for y in 0..BRICK_SIDE {
+                    for x in 0..BRICK_SIDE {
+                        if brick.get([x, y, z]) {
+                            out.push([
+                                base[0] + i64::from(x),
+                                base[1] + i64::from(y),
+                                base[2] + i64::from(z),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The levels' shifts, finest first: cells, sub-blocks, chunks, then one a level above.
+    fn shifts(&self) -> Vec<u32> {
+        let mut s = vec![CELL_SHIFT, SUB_SHIFT, CHUNK_SHIFT];
+        s.extend((1..=self.above.len() as u32).map(|l| CHUNK_SHIFT + l));
+        s
+    }
+
+    /// Whether the cell `c` of shift `shift` (indices in cells of `2^shift` finest cells) is
+    /// marked.
+    fn marked(&self, shift: u32, c: [i64; 3]) -> bool {
+        match shift {
+            CELL_SHIFT => {
+                let key = ChunkKey::new(c[0] >> CHUNK_SHIFT, c[1] >> CHUNK_SHIFT, c[2] >> CHUNK_SHIFT);
+                let side = i64::from(BRICK_SIDE);
+                self.bricks.get(&key).is_some_and(|b| b.get(c.map(|v| v.rem_euclid(side) as u32)))
+            }
+            SUB_SHIFT => {
+                let per = i64::from(BRICK_SIDE / SUB_SIDE);
+                let key = ChunkKey::new(c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per));
+                let s = c.map(|v| v.rem_euclid(per));
+                self.bricks.get(&key).is_some_and(|b| b.mask >> (s[0] + 4 * s[1] + 16 * s[2]) & 1 == 1)
+            }
+            CHUNK_SHIFT => self.bricks.contains_key(&ChunkKey::new(c[0], c[1], c[2])),
+            s => self.above[(s - CHUNK_SHIFT - 1) as usize].contains(&ChunkKey::new(c[0], c[1], c[2])),
+        }
+    }
+
+    /// The first occupied cell the ray `origin + t·direction`, `0 ≤ t ≤ max_t`, meets
+    /// ([module docs](self)). `direction` need not be a unit vector (`t` is in its units); a zero
+    /// direction meets the cell it starts in, if occupied.
+    #[must_use]
+    pub fn cast(&self, origin: Vec3, direction: Vec3, max_t: f64) -> Cast {
+        let mut walk = Walk { occupancy: self, origin, direction, steps: 0, stopped: false };
+        let hit = self.bounds.and_then(|(lo, hi)| {
+            let shifts = self.shifts();
+            let top = shifts.len() - 1;
+            let s = shifts[top] - CHUNK_SHIFT;
+            let (lo, hi) = (lo.to_array().map(|v| v >> s), hi.to_array().map(|v| v >> s));
+            let (ta, tb) = walk.span(shifts[top], lo, hi, 0.0, max_t);
+            if ta < tb || (ta == tb && ta == 0.0 && direction == Vec3::ZERO) {
+                walk.range(&shifts, top, lo, hi, ta, tb)
+            } else {
+                None
+            }
+        });
+        Cast { hit: if walk.stopped { None } else { hit }, steps: walk.steps, stopped: walk.stopped }
+    }
+
+    /// The first occupied cell a box of half-sides `half` (metres, each ≥ 0) meets as its centre
+    /// moves along `origin + t·direction`, `0 ≤ t ≤ max_t`: the least entry over the cells grown by
+    /// `half` that the ray meets; ties to the least cell. Every occupied cell under the swept
+    /// bounds is tested ([module docs](self)).
+    #[must_use]
+    pub fn sweep(&self, origin: Vec3, direction: Vec3, half: [f64; 3], max_t: f64) -> Cast {
+        let (o, d) = (origin.to_array(), direction.to_array());
+        let mut lo = [0i64; 3];
+        let mut hi = [0i64; 3];
+        for a in 0..3 {
+            let end = o[a] + max_t * d[a];
+            let (from, to) = (o[a].min(end) - half[a], o[a].max(end) + half[a]);
+            let g = self.grid.origin.to_array()[a];
+            // A cell one past either way, so that rounding the index never leaves one out.
+            lo[a] = ((from - g) / self.grid.pitch).floor() as i64 - 1;
+            hi[a] = ((to - g) / self.grid.pitch).floor() as i64 + 1;
+        }
+        let mut best: Option<Hit> = None;
+        let mut steps = 0u64;
+        let shifts = self.shifts();
+        let mut stopped = false;
+        let mut visit = |cell: [i64; 3]| {
+            steps += 1;
+            if steps > MAX_SWEEP_CELLS {
+                stopped = true;
+                return;
+            }
+            let (near, far) = first_contact(&self.grid, origin, direction, cell, cell, half, max_t);
+            if near < far && best.is_none_or(|b| (near, cell) < (b.t, b.cell)) {
+                best = Some(Hit { cell, t: near });
+            }
+        };
+        if let Some((blo, bhi)) = self.bounds {
+            // The top level's cells under the swept bounds, within the world's.
+            let top = shifts.len() - 1;
+            let s = shifts[top];
+            let up = s - CHUNK_SHIFT;
+            let clo: [i64; 3] = std::array::from_fn(|a| (lo[a] >> s).max(blo.to_array()[a] >> up));
+            let chi: [i64; 3] = std::array::from_fn(|a| (hi[a] >> s).min(bhi.to_array()[a] >> up));
+            if (0..3).all(|a| clo[a] <= chi[a]) {
+                self.cells_under(&shifts, top, clo, chi, lo, hi, &mut visit);
+            }
+        }
+        Cast { hit: if stopped { None } else { best }, steps, stopped }
+    }
+
+    /// Every occupied finest cell within `lo..=hi` (finest indices) under the marked cells of
+    /// level `level` in `clo..=chi` (that level's indices), to `visit`.
+    #[allow(clippy::too_many_arguments)]
+    fn cells_under(
+        &self,
+        shifts: &[u32],
+        level: usize,
+        clo: [i64; 3],
+        chi: [i64; 3],
+        lo: [i64; 3],
+        hi: [i64; 3],
+        visit: &mut dyn FnMut([i64; 3]),
+    ) {
+        let s = shifts[level];
+        for z in clo[2]..=chi[2] {
+            for y in clo[1]..=chi[1] {
+                for x in clo[0]..=chi[0] {
+                    let c = [x, y, z];
+                    if !self.marked(s, c) {
+                        continue;
+                    }
+                    if level == 0 {
+                        visit(c);
+                        continue;
+                    }
+                    let r = s - shifts[level - 1];
+                    let first = c.map(|v| v << r);
+                    let child_lo: [i64; 3] =
+                        std::array::from_fn(|a| first[a].max(lo[a] >> shifts[level - 1]));
+                    let child_hi: [i64; 3] =
+                        std::array::from_fn(|a| (first[a] + (1 << r) - 1).min(hi[a] >> shifts[level - 1]));
+                    if (0..3).all(|a| child_lo[a] <= child_hi[a]) {
+                        self.cells_under(shifts, level - 1, child_lo, child_hi, lo, hi, visit);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's fault: the finest crossings accumulated rather than made from their planes.
+    pub(crate) static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One ray's walk through the levels.
+struct Walk<'a> {
+    occupancy: &'a Occupancy,
+    origin: Vec3,
+    direction: Vec3,
+    steps: u64,
+    stopped: bool,
+}
+
+impl Walk<'_> {
+    /// The time the ray crosses plane `index · 2^shift` (finest planes) along `axis`.
+    fn t(&self, axis: usize, shift: u32, index: i64) -> f64 {
+        #[cfg(test)]
+        if ACCUMULATED.with(std::cell::Cell::get) && shift == CELL_SHIFT {
+            // The control's fault: the crossing stepped from the chunk's first plane by adding
+            // one cell's time at a time, as a DDA that accumulates `tMax += tDelta` does.
+            let side = i64::from(BRICK_SIDE);
+            let first = index.div_euclid(side) * side;
+            let d = self.direction.to_array()[axis];
+            let mut t = (plane(&self.occupancy.grid, axis, first) - self.origin.to_array()[axis]) / d;
+            for _ in first..index {
+                t += self.occupancy.grid.pitch / d;
+            }
+            return t;
+        }
+        let p = plane(&self.occupancy.grid, axis, index << shift);
+        (p - self.origin.to_array()[axis]) / self.direction.to_array()[axis]
+    }
+
+    /// `(near, far)` of the box of level cells `lo..=hi` of shift `shift`, within `[ta, tb]`.
+    fn span(&self, shift: u32, lo: [i64; 3], hi: [i64; 3], ta: f64, tb: f64) -> (f64, f64) {
+        let fine = |v: [i64; 3], end: i64| v.map(|c| (c + end) << shift);
+        let (near, far) = first_contact(
+            &self.occupancy.grid,
+            self.origin,
+            self.direction,
+            fine(lo, 0),
+            fine(hi, 1).map(|c| c - 1),
+            [0.0; 3],
+            tb,
+        );
+        (near.max(ta), far)
+    }
+
+    /// The cell of shift `shift` within `lo..=hi` along `axis` that the ray is in at time `ta`
+    /// (entering it, where `ta` is a crossing): the same order of times the DDA steps by.
+    fn start(&self, axis: usize, shift: u32, lo: i64, hi: i64, ta: f64) -> i64 {
+        let d = self.direction.to_array()[axis];
+        if d == 0.0 {
+            // Inside `[plane(c), plane(c + 1))`: found by the planes themselves.
+            let o = self.origin.to_array()[axis];
+            let (mut a, mut b) = (lo, hi);
+            while a < b {
+                let m = a + (b - a + 1) / 2;
+                if plane(&self.occupancy.grid, axis, m << shift) <= o { a = m } else { b = m - 1 }
+            }
+            return a;
+        }
+        let (mut a, mut b) = (lo, hi);
+        if d > 0.0 {
+            // The last cell whose lower plane is crossed by `ta`.
+            while a < b {
+                let m = a + (b - a + 1) / 2;
+                if self.t(axis, shift, m) <= ta { a = m } else { b = m - 1 }
+            }
+        } else {
+            // The first cell whose upper plane is crossed by `ta`.
+            while a < b {
+                let m = a + (b - a) / 2;
+                if self.t(axis, shift, m + 1) <= ta { b = m } else { a = m + 1 }
+            }
+        }
+        a
+    }
+
+    /// The DDA over the cells `lo..=hi` of level `level` (shift `shifts[level]`) from `ta` to
+    /// `tb`, descending into each marked cell met for a positive length: the first hit.
+    fn range(
+        &mut self,
+        shifts: &[u32],
+        level: usize,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        ta: f64,
+        tb: f64,
+    ) -> Option<Hit> {
+        let shift = shifts[level];
+        let d = self.direction.to_array();
+        let mut c: [i64; 3] = std::array::from_fn(|a| self.start(a, shift, lo[a], hi[a], ta));
+        let mut enter = ta;
+        loop {
+            self.steps += 1;
+            if self.steps > MAX_RAY_STEPS {
+                self.stopped = true;
+                return None;
+            }
+            // When the ray leaves this cell on each axis, and so the cell.
+            let exits: [f64; 3] = std::array::from_fn(|a| match d[a] {
+                v if v > 0.0 => self.t(a, shift, c[a] + 1),
+                v if v < 0.0 => self.t(a, shift, c[a]),
+                _ => f64::INFINITY,
+            });
+            let leave = exits[0].min(exits[1]).min(exits[2]);
+            let exit = leave.min(tb);
+            let inside = enter < exit || (enter == 0.0 && exit == 0.0 && self.direction == Vec3::ZERO);
+            if inside && self.occupancy.marked(shift, c) {
+                if level == 0 {
+                    return Some(Hit { cell: c, t: enter });
+                }
+                let r = shift - shifts[level - 1];
+                let first = c.map(|v| v << r);
+                let last = first.map(|v| v + (1 << r) - 1);
+                if let Some(hit) = self.range(shifts, level - 1, first, last, enter, exit) {
+                    return Some(hit);
+                }
+                if self.stopped {
+                    return None;
+                }
+            }
+            if leave >= tb || !leave.is_finite() {
+                return None;
+            }
+            for a in 0..3 {
+                if exits[a] == leave {
+                    c[a] += if d[a] > 0.0 { 1 } else { -1 };
+                }
+            }
+            if (0..3).any(|a| c[a] < lo[a] || c[a] > hi[a]) {
+                return None;
+            }
+            enter = leave;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

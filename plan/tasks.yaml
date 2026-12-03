@@ -1008,7 +1008,7 @@
   title: "f64 world positions with local frames for the render and the read, audited - every chunk origin and node centre from integer keys times a dyadic pitch, every GPU number an offset formed in f64 on the CPU; precision-far grows to 1e7 m on the CPU: town reads and draws the same there as at the origin (S23 ports it to the GPU)"
 - id: TASK-S24-04
   milestone: S25
-  title: "Chunk addressing that can wrap a cube-sphere - a 64-bit surface tile key (face, level, i, j) beside the Cartesian chunk key, the map from a tile to the chunks under it and back, neighbours across face edges; the plane is the one-face case; generation, streaming and caches keyed by it (docs/research/worlds.md 7)"
+  title: "Chunk addressing that can wrap a cube-sphere - a 64-bit surface tile key (face, level, i, j) beside the Cartesian chunk key, the map from a tile to the chunks under it and back, neighbours across face edges; the plane is the one-face case; the interface generation, streaming and caches key by (docs/research/worlds.md 7); the wiring is TASK-S24-15"
 - id: TASK-S24-05
   milestone: S25
   title: "The recipe format and deterministic chunk generation - a world as layers written as data (base, shape, strata, features, structures, detail, edits), versioned and hashed; chunk = f(seed, recipe hash, key) on integer cell coordinates; integer-hash noise (pcg3d) and only IEEE basic operations, with a lint refusing platform transcendentals in generators; today's Terrain ported as its first layer (its sin replaced); oracles: the same bytes on 1, 2, 6 threads and in the page, every shared face of neighbours bit-equal, controls: chunk-local float coordinates and a sin call (docs/research/worlds.md 2, 4)"
@@ -1036,6 +1036,9 @@
 - id: TASK-S24-13
   milestone: S24
   title: "Generated terrain against terrain corrections - the same column heights as an independent prism sum (Nagy prisms in the oracle, Harmonica's prism_layer as a cross-check in a script) at >= 8 tower positions within the ledger at 1e-6 rad; Hammer-zone and Bouguer checks; the gravity read unchanged within its ledger on every S5 scene"
+- id: TASK-S24-15
+  milestone: S25
+  title: "Generation, streaming and caches keyed by TASK-S24-04's tiles - the generator (TASK-S24-05) making a tile's chunks from Surface::chunks_under, the streaming asking neighbour() for what comes next, the region cache paged by a coarse tile (file_stem); one-face plane first, the same tests through the cube; after TASK-S24-05 and S25's world reads merge"
 - id: TASK-S24-14
   milestone: S24
   title: "S24's record: the demo (a seeded Minecraft-style world, an infinite plane, a planet from orbit), the validation report against the previous tag, ARCHITECTURE, a recipe for a new world layer (docs/extending/a-world-layer.md), PROGRESS"
@@ -1215,37 +1218,13 @@
   title: "Main's gpu tier red (2 Dec 2026): G1's twelve fast flights over the terrain at a page's rate past their 5-minute watchdog under load; G1 itself held (every hole in a far-field-cut frame); each fast-flight test split into its circles and its dives, no flight or assertion changed"
 - id: TASK-S25-31
   milestone: S25
-  title: "The profiler's facade (docs/research/profiler.md, the owner's ruling of 2 Dec 2026): cav-prof, span! count! gauge! tag! with a compile-time feature and a run-time switch, per-thread buffers, the frame ring, histograms; P1 profiling on gives the same bits as off (control: a planted perturbation is caught), P2 overhead bounds written before measuring (control: a planted 2 us spin per span fails)"
+  title: "The walk camera on the shared ray query's sweep: S20's SceneOccupancy retired, the walk's collision the same as S20's on its scripted tasks (E8b's second clause)"
 - id: TASK-S25-32
   milestone: S25
-  title: "The engine instrumented: spans and deterministic work counters through the read, walk, chunk trees, kernel (counters only), bake, streaming, world store, octree, frame, each render pass, MCP and console; the span catalogue; work counters identical at 1 and 8 threads (control: a planted scheduling-dependent counter fails); self time conserved per thread"
+  title: "Bodies picked through the shared ray query: a body's occupancy in place of the pick's slab test over every leaf, the same first hit"
 - id: TASK-S25-33
   milestone: S25
-  title: "cav profile run (flythrough, read, bake, exec): a Perfetto trace, summary.json (schema cav-profile/1, JSON Schema file), a 40-line summary.txt, the hot-spot report with the slow-frame differential, exit codes and a one-line verdict, the host load sampler and canary, docs/extending/profiling.md; trace totals agree with cav bench within 1 % and 2 % (control: an inflated span is seen)"
-- id: TASK-S25-34
-  milestone: S25
-  title: "GPU time without a stall: a ring of query sets and read-back buffers, named scopes, pass-level timestampWrites (the page's timestamp-query, 100 us in Chrome) with inner marks natively, GPU counters (passes, dispatches, draws, bytes uploaded), opt-in pipeline statistics, the CPU-GPU alignment and its uncertainty; the CPU p50 with GPU timing on within 3 % of off (control: the old blocking poll fails it); gpu tier on the owner's PC"
-- id: TASK-S25-35
-  milestone: S25
-  title: "Memory: a counting allocator in a crate that may hold unsafe (off in release), bytes and allocations per span, each subsystem reporting its resident bytes against its cap (budgets as data), the GPU ledger by buffer kind cross-checked against wgpu's counters, the leak cycle (control: a planted leak per cycle is found); allocator overhead bound"
-- id: TASK-S25-36
-  milestone: S25
-  title: "cav profile compare, diff and calibrate: alternated runs of two binaries, paired log ratios with a 95 % bootstrap interval, a sign-flip gate and Benjamini-Hochberg, the machine's minimum detectable effect from an A/A run, load and canary covariates, exit codes 0/2/3/4; false-flag rate at most 5 % and detection at least 90 % at +5 % on seeded synthetic runs, a planted slowdown flagged and a no-change run not (controls on both)"
-- id: TASK-S25-37
-  milestone: S25
-  title: "Debug views and counters on every interface: a data table of views and counter sets (leaf bounds, LOD cut, octree depth, bands, cache hit rates, stream queue, overlays) reachable from the console, the CLI and MCP with cav-debug/1 JSON and a 10-line text form, and the MCP tools profile_start, profile_stop, profile_summary, profile_span, profile_counters, profile_diff, debug_view; every response capped and the cap stated (control: a row with no handler fails)"
-- id: TASK-S25-38
-  milestone: S25
-  title: "The profiler panel: frame budget bar, CPU and GPU timeline for the last N frames, the read share, preview/refine and bake/stream fronts, memory by subsystem, counters, controls; dense and label-only per the owner; a headless screenshot of the panel from a fixture; the budget bar red past the budget and not before (control: a larger budget turns it off); the panel's own cost bounded"
-- id: TASK-S25-39
-  milestone: S25
-  title: "The perf tier (cargo xtask perf): a stored baseline per case, history.jsonl and a trend plot; work counters and leaks fail on any machine, times are recorded and warned on the build PC and fail only on the machine marked as the performance machine (controls: a planted counter change fails both, a planted slowdown fails only when strict, a hand-edited baseline fails)"
-- id: TASK-S25-40
-  milestone: S25
-  title: "Optional live back-ends: a tracy feature (spans to zones, counters to plots, GPU scopes to GPU zones, allocations to memory) and a superluminal feature (markers), cav profile run --tracy, nothing in the engine naming a vendor; absent from the crate graph when off (control: the feature on shows it), spans with no viewer within the stated bound"
-- id: TASK-S25-41
-  milestone: S25
-  title: "The profiler's record: the measurements on the build PC (span cost, overhead bounds, the machine's noise floor), ARCHITECTURE, the recipes in docs/extending/profiling.md, the validation report regenerated against the previous tag, PROGRESS"
+  title: "Picking matter not resident: a pick past the resident chunks found from the pieces' cover; a world piece as its own selection target in the outliner"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

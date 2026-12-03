@@ -1,0 +1,15 @@
+[package]
+name = "cav-data"
+description = "Cavendish: datasets. The field reference (tables, dtypes, shapes, units, roles) and leak-proof selection of inputs and targets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# `serde_json` only, so far: the field reference is plain data that is written out as
+# JSON (MCP's `fields`). `cav-core` and `cav-sim` arrive with the dataset spec (TASK-S11-13).
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

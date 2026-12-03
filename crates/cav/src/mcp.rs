@@ -67,6 +67,16 @@ pub struct SceneGetArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct FieldsArgs {
+    /// A table: `shots`, `tracks`, `sources`, `events` or `meta`. Omit it for every table.
+    pub table: Option<String>,
+    /// Fields to describe by name, `table.name` (`tracks.position@ref`) or bare where one table holds the name (`phase`). A name that is wrong is refused with the nearest names. Omit it to list a table.
+    pub names: Option<Vec<String>>,
+    /// Which page of the listing, from 1 (default 1). A page holds 16 fields.
+    pub page: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CommandArgs {
     /// One or more console commands separated by `;`, for example `panes 4; view top; select tower 3`.
     /// `help` lists them.
@@ -225,6 +235,21 @@ impl Cav {
     #[tool(name = "command")]
     fn command(&self, Parameters(args): Parameters<CommandArgs>) -> Result<String, String> {
         answered("command", || self.session().engine.run_script(&args.line).map(|answers| answers.join("\n")))
+    }
+
+    /// The dataset field reference: every column a dataset can hold, with its table, dtype, shape,
+    /// unit, role (observable, target, nuisance or internal) and description. The same list makes
+    /// `docs/datasets/fields.md` and the Python stub. Paged; a wrong name is refused as JSON with
+    /// a stable `code` (`unknown_field`, `ambiguous_field`, `unknown_table`).
+    #[tool(name = "fields")]
+    fn fields(&self, Parameters(args): Parameters<FieldsArgs>) -> Result<String, String> {
+        answered("fields", || {
+            let names = args.names.unwrap_or_default();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            cav_data::fields::listing(args.table.as_deref(), &names, args.page.unwrap_or(1))
+                .map(|listing| listing.to_string())
+                .map_err(|error| error.to_json().to_string())
+        })
     }
 
     /// The engine's event log: what was done and what was refused, oldest first.
@@ -456,7 +481,7 @@ mod tests {
     fn every_tool_runs_where_a_panic_is_an_answer() {
         let source = include_str!("mcp.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(production.matches("#[tool(name = \"").count(), 9, "the scan sees the nine tools");
+        assert_eq!(production.matches("#[tool(name = \"").count(), 10, "the scan sees the ten tools");
         assert_eq!(unguarded(production), Vec::<String>::new());
         // Control: a tool whose body calls the engine bare is found.
         let bare = "    #[tool(name = \"log\")]\n    fn log(&self) -> Result<String, String> {\n        \

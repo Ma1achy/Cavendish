@@ -223,6 +223,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "cav-core",
+ "cav-data",
  "cav-engine",
  "cav-gpu",
  "cav-plot",
@@ -266,12 +267,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cav-data"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "cav-engine"
 version = "0.0.0"
 dependencies = [
  "cav-core",
  "cav-sim",
  "cav-validate",
+ "miniz_oxide 0.9.1",
  "schemars",
  "serde",
  "serde_json",
@@ -294,6 +303,7 @@ dependencies = [
  "cav-core",
  "cav-engine",
  "cav-sim",
+ "miniz_oxide 0.9.1",
  "serde_json",
 ]
 
