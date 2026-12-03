@@ -1,0 +1,63 @@
+== 1. The reviewer's case: n = 7, sign-flip + BH, delta +5 %, sigma 3 % ==
+   m=  1: detection 0.93   (smallest sign-flip p = 0.0156; BH needs p <= 0.05000)
+   m=  5: detection 0.06   (smallest sign-flip p = 0.0156; BH needs p <= 0.01000)
+   m= 20: detection 0.00   (smallest sign-flip p = 0.0156; BH needs p <= 0.00250)
+   m=100: detection 0.00   (smallest sign-flip p = 0.0156; BH needs p <= 0.00050)
+   paired t at n = 7, BH, same case:
+   m=  1: detection 0.954
+   m=  5: detection 0.744
+   m= 20: detection 0.442
+
+== 2. Power of the chosen rule (paired t on log ratios, BH over m spans, |est| >= 2 %) ==
+   one real +5 % span among m-1 unchanged, sigma 3 %: the worst case for BH
+   n    m=1   m=5   m=20
+    7  0.949  0.740  0.447
+    8  0.979  0.853  0.576
+   10  0.997  0.951  0.826
+   12  1.000  0.989  0.937
+   14  1.000  0.998  0.981
+   16  1.000  0.999  0.995
+   at sigma 6 %:
+   12  0.755  0.470  0.255
+   16  0.872  0.671  0.438
+   20  0.938  0.805  0.610
+   a +2.5 % change (the size filter's neighbourhood), sigma 3 %, m=20:
+   12  0.251
+   20  0.587
+   30  0.804
+
+== 3. False flags at delta = 0 and false discovery proportion, m = 20 ==
+   n=12 sigma=0.01: runs with any false flag 0.0000   mean FDP 0.0000
+   n=12 sigma=0.03: runs with any false flag 0.0408   mean FDP 0.0408
+   n=12 sigma=0.06: runs with any false flag 0.0552   mean FDP 0.0552
+   n=16 sigma=0.01: runs with any false flag 0.0000   mean FDP 0.0000
+   n=16 sigma=0.03: runs with any false flag 0.0343   mean FDP 0.0343
+   n=16 sigma=0.06: runs with any false flag 0.0520   mean FDP 0.0520
+   with 4 of 20 spans really +5 % (FDR check, expect mean FDP <= 0.05):
+   n=12: runs with any false flag 0.1137   mean FDP 0.0242
+   with a common run-to-run drift of sd 2 % shared by every span (a pair's machine speed):
+   n=12: runs with any false flag 0.0440   mean FDP 0.0440
+   (the common factor moves every span together, so one run can flag many: the canary's job, section 6.4)
+
+== 4. Coverage of the nominal 95 % interval (mean log ratio), sigma 3 % ==
+   n= 7: t-interval 0.954   percentile bootstrap of the median 0.877
+   n=12: t-interval 0.950   percentile bootstrap of the median 0.941
+   n=16: t-interval 0.948   percentile bootstrap of the median 0.937
+   n=12 with 10 % of pairs hit by a 15 % load spike: t-interval 0.964  bootstrap 0.933
+
+== 5. Heavy tails: paired t against the signed-rank test (Wilcoxon), n = 12, +5 %, sigma 3 %, m = 20 ==
+     0 % of pairs hit by a 15 % spike: power t 0.939  signed-rank 0.907
+    10 % of pairs hit by a 15 % spike: power t 0.558  signed-rank 0.623
+    20 % of pairs hit by a 15 % spike: power t 0.351  signed-rank 0.447
+
+== 6. The per-span MDE: power at delta = MDE should be about 0.90 ==
+   n=12 sigma=0.030 m=20: MDE 4.55 %   measured power there 0.876
+   n=12 sigma=0.060 m=20: MDE 9.11 %   measured power there 0.876
+   n=16 sigma=0.030 m=20: MDE 3.72 %   measured power there 0.878
+   n=12 sigma=0.015 m=20: MDE 2.28 %   measured power there 0.720
+
+== 7. The slow-frame differential: entries per run, 600 frames, 40 spans, 15 % jitter ==
+   flat workload: runs with any entry 0.000 (of 400); mean entries 0.000
+   20 isolated 4x hitches at random span-frames: runs with any entry 0.125; mean entries 0.125
+      entries for a span that never hitched: 0 in 400 runs (an entry here is a span that really hitched in 3 or more of the slowest frames)
+   one span stalling 6 ms in 25 frames: found 1.000; ranked first 1.000
