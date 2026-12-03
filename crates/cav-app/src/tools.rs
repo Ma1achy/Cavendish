@@ -323,8 +323,67 @@ fn world_occupancy(engine: &cav_engine::Engine) -> Option<cav_core::voxel::ray::
     Some(cav_core::voxel::ray::Occupancy::new(grid, bricks))
 }
 
-/// The ray through `pointer` against every voxel body's leaves (each an axis-aligned box, its
-/// body where it is at `time`), nearest first; the ground (z = `ground`) if it meets none.
+/// A voxel body's occupancy, kept while its tree is the one the engine holds (TASK-S25-32):
+/// building it costs the tree's leaves, a pick costs a few hundred steps. One entry for each
+/// body index; the tree is held (an `Arc`), so its address cannot be another tree's while kept,
+/// and a body edited or replaced has another tree and is built again.
+type BodyOccupancies = std::collections::HashMap<
+    usize,
+    (std::sync::Arc<cav_core::voxel::VoxTree>, std::sync::Arc<cav_core::voxel::ray::Occupancy>),
+>;
+
+/// The cache of [`body_occupancy`].
+static BODY_OCCUPANCIES: std::sync::Mutex<Option<BodyOccupancies>> = std::sync::Mutex::new(None);
+
+/// Body `n`'s occupancy from its tree's leaves, built once for each tree.
+fn body_occupancy(
+    n: usize,
+    tree: &std::sync::Arc<cav_core::voxel::VoxTree>,
+) -> std::sync::Arc<cav_core::voxel::ray::Occupancy> {
+    let mut cache = BODY_OCCUPANCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(Default::default);
+    if let Some((held, occupancy)) = cache.get(&n)
+        && std::sync::Arc::ptr_eq(held, tree)
+    {
+        return occupancy.clone();
+    }
+    let occupancy = std::sync::Arc::new(cav_core::voxel::ray::Occupancy::of_tree(tree));
+    cache.insert(n, (tree.clone(), occupancy.clone()));
+    occupancy
+}
+
+/// The ray (`origin`, `direction`, in the world's frame, `t` in the direction's units) against
+/// every voxel body's leaves, each body at its pose at the engine's time (translated, and turned
+/// if it has an orientation, TASK-S6-09): the nearest body and where its first cell is met, by
+/// the shared ray query ([`cav_core::voxel::ray::Occupancy::cast_posed`]) on the body's own
+/// occupancy. Bodies the ray does not meet within `max_t` are not returned; a tie goes to the
+/// lower body.
+fn body_hit(
+    engine: &cav_engine::Engine,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    max_t: f64,
+) -> Option<(f64, usize)> {
+    let spec = engine.spec();
+    let gravity = spec.array.instrument.gravity;
+    let (o, d) = (cav_core::Vec3::from_array(origin), cav_core::Vec3::from_array(direction));
+    let mut best: Option<(f64, usize)> = None;
+    for (n, body) in spec.bodies.iter().enumerate() {
+        let Some(tree) = engine.body_tree(n) else { continue };
+        let pose = body.pose(engine.time(), gravity);
+        let occupancy = body_occupancy(n, tree);
+        let cast = occupancy.cast_posed(pose.position, pose.rotation, o, d, max_t);
+        if let Some(hit) = cast.hit
+            && best.is_none_or(|(t, _)| hit.t < t)
+        {
+            best = Some((hit.t, n));
+        }
+    }
+    best
+}
+
+/// The ray through `pointer` against every voxel body's leaves ([`body_hit`]) and the world's
+/// resident chunks, nearest first; the ground (z = `ground`) if it meets none.
 #[must_use]
 pub fn pick(
     view: &ViewSpec,
@@ -335,39 +394,14 @@ pub fn pick(
 ) -> Picked {
     let (origin, direction, _) = ray(view, size, pointer);
     let spec = engine.spec();
-    let gravity = spec.array.instrument.gravity;
-    let mut best: Option<(f64, usize)> = None;
-    for (n, body) in spec.bodies.iter().enumerate() {
-        let Some(tree) = engine.body_tree(n) else { continue };
-        let at = body.position(engine.time(), gravity);
-        for leaf in &tree.leaves {
-            let c = tree.block_centre(leaf.key, leaf.level).to_array();
-            let h = 0.5 * tree.side(leaf.level);
-            // The slab test: where the ray enters and leaves the box along each axis.
-            let (mut near, mut far) = (0.0_f64, f64::INFINITY);
-            for a in 0..3 {
-                let (lo, hi) = (at[a] + c[a] - h, at[a] + c[a] + h);
-                if direction[a].abs() < 1e-300 {
-                    if origin[a] < lo || origin[a] > hi {
-                        far = -1.0;
-                    }
-                    continue;
-                }
-                let (t0, t1) = ((lo - origin[a]) / direction[a], (hi - origin[a]) / direction[a]);
-                near = near.max(t0.min(t1));
-                far = far.min(t0.max(t1));
-            }
-            if near <= far && best.is_none_or(|(t, _)| near < t) {
-                best = Some((near, n));
-            }
-        }
-    }
+    // `t` is in the direction's units: a perspective ray's direction runs from the eye to the
+    // target (the view's distance long), so the limit in metres is divided by its length.
+    let limit = MAX_PICK / cav_core::Vec3::from_array(direction).length();
+    let best = body_hit(engine, origin, direction, limit);
     let at = |t: f64| std::array::from_fn(|a| origin[a] + t * direction[a]);
     let world = world_occupancy(engine).and_then(|occupancy| {
-        // `t` is in the direction's units: a perspective ray's direction runs from the eye to
-        // the target (the view's distance long), so the limit in metres is divided by its length.
         let d = cav_core::Vec3::from_array(direction);
-        occupancy.cast(cav_core::Vec3::from_array(origin), d, MAX_PICK / d.length()).hit
+        occupancy.cast(cav_core::Vec3::from_array(origin), d, limit).hit
     });
     match (best, world) {
         (Some((t, n)), w) if w.is_none_or(|w| t <= w.t) => {

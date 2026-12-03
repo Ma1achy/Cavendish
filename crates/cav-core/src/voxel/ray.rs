@@ -37,6 +37,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::Vec3;
 
+mod body;
+pub use body::leaf_of;
+
 use super::world::{BRICK_SIDE, Brick, ChunkKey, SUB_SIDE, WorldGrid};
 
 /// The most DDA steps (cells, sub-blocks, chunks and bricks above, at every level) one ray may
