@@ -1,7 +1,10 @@
 //! The physical camera (`docs/slices/S20.md` §2, "The walker"; the owner's ruling of 25 Nov
 //! 2026): a player-sized box that walks, jumps, steps up, slides along walls and flies, against
 //! whatever is solid. Pure arithmetic: nothing here knows the engine, the scene or the window.
-//! What is solid is asked of an [`Occupancy`]; the scene's is `crate::occupancy`.
+//! What is solid is asked of an [`Occupancy`]; the scene's is `crate::occupancy`. The world's voxels
+//! are not boxes: they are the shared ray query's occupancy ([`cav_core::voxel::ray::Occupancy`]),
+//! and the box is swept through them by its [`sweep`](cav_core::voxel::ray::Occupancy::sweep)
+//! (TASK-S25-31); only what is not voxels of the world (a floor, a wall, a body) is asked as boxes.
 //!
 //! Frames and units: metres in the world's frame (x east, y north, z up), seconds, metres per
 //! second. The box has its faces along the axes and never turns.
@@ -26,6 +29,8 @@
 //! - *Landing while flying down* (Shift held) is walking again, as a creative-mode game has it.
 //! - *Noclip* is no collision at all, and so no ground to walk on: it implies flying.
 
+use cav_core::Vec3;
+use cav_core::voxel::ray;
 use serde::Deserialize;
 
 use crate::camera::{MAX_DT, ease};
@@ -108,6 +113,100 @@ pub trait Occupancy {
     /// may be added too (it costs time, not correctness). All matter in the region must be
     /// covered.
     fn solids(&self, region: &Aabb, out: &mut Vec<Solid>);
+
+    /// The world's voxels that may overlap `region` (metres, the world's frame), as the shared
+    /// ray query's occupancy: every occupied cell in the region must be in it (more may be).
+    /// `None` for a scene whose matter is all boxes (the default).
+    fn voxels(&self, _region: &Aabb) -> Option<ray::Occupancy> {
+        None
+    }
+}
+
+/// What is solid near one move: the boxes and the world's voxels asked of an [`Occupancy`] for a
+/// region, and the questions the walker puts to them.
+#[derive(Default)]
+struct Near {
+    solids: Vec<Solid>,
+    voxels: Option<ray::Occupancy>,
+}
+
+/// How far ahead of a box's face along its move the sweep starts, metres: a face the box is
+/// resting against to rounding (inside it by less than this) is not in the way of a move away from
+/// it. Half of [`EPS`].
+const AHEAD: f64 = 0.5 * EPS;
+
+fn vec3(v: [f64; 3]) -> Vec3 {
+    Vec3::new(v[0], v[1], v[2])
+}
+
+impl Near {
+    /// Asks `world` for its matter in `region`.
+    fn fill(&mut self, world: &dyn Occupancy, region: &Aabb) {
+        self.solids.clear();
+        world.solids(region, &mut self.solids);
+        self.voxels = world.voxels(region);
+    }
+
+    /// Whether `b` overlaps any matter by more than [`EPS`] (the same test as
+    /// [`Aabb::overlaps`], for boxes and voxels alike).
+    fn overlaps(&self, b: &Aabb) -> bool {
+        self.solids.iter().any(|s| s.bounds.overlaps(b)) || self.top(b).is_some()
+    }
+
+    /// The highest top of the matter `b` overlaps by more than [`EPS`], if any.
+    fn top(&self, b: &Aabb) -> Option<f64> {
+        let boxes = self.solids.iter().filter(|s| s.bounds.overlaps(b)).map(|s| s.bounds.max[2]);
+        let cells = self.voxels.iter().flat_map(|occupancy| {
+            let inner = b.grown([-EPS; 3]);
+            let grid = *occupancy.grid();
+            occupancy
+                .overlapping(vec3(inner.min), vec3(inner.max))
+                .into_iter()
+                .map(move |cell| ray::plane(&grid, 2, cell[2] + 1))
+        });
+        boxes.chain(cells).fold(None, |top, z| Some(top.map_or(z, |t: f64| t.max(z))))
+    }
+
+    /// How far of `d` metres along `axis` the box `b` can move before matter is in its way, and
+    /// the voxel size of what stopped it (if something did).
+    fn clip(&self, b: &Aabb, axis: usize, d: f64) -> (f64, Option<f64>) {
+        let (mut best, by) = clip(b, axis, d, &self.solids);
+        let mut by = by.map(|n| self.solids[n].voxel);
+        if let Some((moved, pitch)) = self.clip_voxels(b, axis, d) {
+            if moved.abs() < best.abs() {
+                (best, by) = (moved, Some(pitch));
+            } else if moved == best && by.is_some() {
+                // A tie: the larger voxel is the step one may climb.
+                by = by.map(|v| v.max(pitch));
+            }
+        }
+        (best, by)
+    }
+
+    /// The world's voxels' part of [`Self::clip`]: the move cut short at the first cell the swept
+    /// box meets, and the cell's side. The box is shrunk by [`EPS`] across the move, so that what
+    /// it overlaps by no more is beside it (as [`clip`] has it), and starts [`AHEAD`] ahead.
+    fn clip_voxels(&self, b: &Aabb, axis: usize, d: f64) -> Option<(f64, f64)> {
+        let occupancy = self.voxels.as_ref()?;
+        if d == 0.0 {
+            return None;
+        }
+        let sign = d.signum();
+        let centre = [0, 1, 2].map(|a| 0.5 * (b.min[a] + b.max[a]));
+        let half = [0, 1, 2].map(|a| 0.5 * (b.max[a] - b.min[a]) - if a == axis { 0.0 } else { EPS });
+        let mut origin = centre;
+        origin[axis] += sign * AHEAD;
+        let mut direction = [0.0; 3];
+        direction[axis] = sign;
+        let reach = d.abs() - AHEAD;
+        if reach <= 0.0 {
+            return None;
+        }
+        let hit = occupancy.sweep(vec3(origin), vec3(direction), half, reach).hit?;
+        // A hit at time 0 is a face the box already touches (or is within `AHEAD` of): no move.
+        let moved = if hit.t > 0.0 { (hit.t + AHEAD).min(d.abs()) } else { 0.0 };
+        (moved < d.abs()).then_some((sign * moved, occupancy.grid().pitch))
+    }
 }
 
 /// Nothing solid anywhere.
@@ -253,27 +352,24 @@ impl Walker {
     /// Whether its box is inside matter of `world` (by more than [`EPS`]).
     #[must_use]
     pub fn inside(&self, world: &dyn Occupancy, settings: &Settings) -> bool {
-        let (b, mut solids) = (self.bounds(settings), Vec::new());
-        world.solids(&b, &mut solids);
-        solids.iter().any(|s| s.bounds.overlaps(&b))
+        let (b, mut near) = (self.bounds(settings), Near::default());
+        near.fill(world, &b);
+        near.overlaps(&b)
     }
 
     /// Lifts the box straight up until it is in no matter of `world`: onto the highest top of
     /// what it is in, again and again (at most 256 times; a box still inside matter then stays
     /// where that left it). Its fall is stopped.
-    pub fn lift(&mut self, world: &dyn Occupancy, settings: &Settings, solids: &mut Vec<Solid>) {
+    pub fn lift(&mut self, world: &dyn Occupancy, settings: &Settings) {
+        let mut near = Near::default();
+        self.lift_through(world, settings, &mut near);
+    }
+
+    fn lift_through(&mut self, world: &dyn Occupancy, settings: &Settings, near: &mut Near) {
         for _ in 0..256 {
             let b = self.bounds(settings);
-            solids.clear();
-            world.solids(&b, solids);
-            let top = solids
-                .iter()
-                .filter(|s| s.bounds.overlaps(&b))
-                .map(|s| s.bounds.max[2])
-                .fold(f64::NEG_INFINITY, f64::max);
-            if top == f64::NEG_INFINITY {
-                break;
-            }
+            near.fill(world, &b);
+            let Some(top) = near.top(&b) else { break };
             self.feet[2] = top;
             self.velocity[2] = 0.0;
         }
@@ -319,9 +415,9 @@ impl Walker {
         let length = d[0].hypot(d[1]).hypot(d[2]);
         let parts = (length / MAX_SWEEP).ceil().max(1.0);
         let part = d.map(|x| x / parts);
-        let mut solids = Vec::new();
+        let mut near = Near::default();
         for _ in 0..parts as usize {
-            self.sweep(part, wish, world, settings, &mut solids);
+            self.sweep(part, wish, world, settings, &mut near);
         }
     }
 
@@ -332,31 +428,30 @@ impl Walker {
         wish: &Wish,
         world: &dyn Occupancy,
         settings: &Settings,
-        solids: &mut Vec<Solid>,
+        near: &mut Near,
     ) {
         let start = self.bounds(settings);
         // Everything the move could touch: the box here and there, a step's height above (to
         // climb) and below (to know an edge), and a hair round.
         let reach = settings.step_cap + 0.1;
         let region = start.union(&start.moved(d)).grown([1e-6, 1e-6, reach]);
-        solids.clear();
-        world.solids(&region, solids);
-        if solids.iter().any(|s| s.bounds.overlaps(&start)) {
+        near.fill(world, &region);
+        if near.overlaps(&start) {
             // Inside matter: out of it first, upward; the move waits for the next step.
-            self.lift(world, settings, solids);
+            self.lift_through(world, settings, near);
             self.on_ground = false;
             return;
         }
         let mut b = start;
         // Up and down first, so that a landing is known before the walk along the ground.
-        let (dz, under) = clip(&b, 2, d[2], solids);
+        let (dz, under) = near.clip(&b, 2, d[2]);
         b = b.along(2, dz);
         if dz != d[2] {
             self.velocity[2] = 0.0;
         }
         let landed = d[2] < 0.0 && dz != d[2];
         if landed {
-            self.stood_on = under.map_or(0.0, |n| solids[n].voxel);
+            self.stood_on = under.unwrap_or(0.0);
             if self.flying && wish.up < 0.0 {
                 self.flying = false;
             }
@@ -367,31 +462,31 @@ impl Walker {
         let walking = !self.flying && self.on_ground;
         let (mut dx, mut dy) = (d[0], d[1]);
         if walking && wish.sneak {
-            (dx, dy) = Self::held_back(&b, dx, dy, self.stood_on.min(settings.step_cap), solids);
+            (dx, dy) = Self::held_back(&b, dx, dy, self.stood_on.min(settings.step_cap), near);
         }
         let ground = b;
-        let (mx, by_x) = clip(&b, 0, dx, solids);
+        let (mx, by_x) = near.clip(&b, 0, dx);
         b = b.along(0, mx);
-        let (my, by_y) = clip(&b, 1, dy, solids);
+        let (my, by_y) = near.clip(&b, 1, dy);
         b = b.along(1, my);
         let (mut mx, mut my) = (mx, my);
         if walking && (mx != dx || my != dy) {
             // In the way: one voxel of what is stood on, or of what is in the way, is climbed.
-            let in_the_way = [by_x, by_y].into_iter().flatten().map(|n| solids[n].voxel).fold(0.0, f64::max);
+            let in_the_way = [by_x, by_y].into_iter().flatten().fold(0.0, f64::max);
             let height = self.stood_on.max(in_the_way).min(settings.step_cap);
             if height > 0.0 {
-                let (up, _) = clip(&ground, 2, height, solids);
+                let (up, _) = near.clip(&ground, 2, height);
                 let mut c = ground.along(2, up);
-                let (ux, _) = clip(&c, 0, dx, solids);
+                let (ux, _) = near.clip(&c, 0, dx);
                 c = c.along(0, ux);
-                let (uy, _) = clip(&c, 1, dy, solids);
+                let (uy, _) = near.clip(&c, 1, dy);
                 c = c.along(1, uy);
-                let (down, onto) = clip(&c, 2, -up, solids);
+                let (down, onto) = near.clip(&c, 2, -up);
                 c = c.along(2, down);
                 if ux.hypot(uy) > mx.hypot(my) + EPS {
                     (b, mx, my) = (c, ux, uy);
-                    if let Some(n) = onto {
-                        self.stood_on = solids[n].voxel;
+                    if let Some(voxel) = onto {
+                        self.stood_on = voxel;
                     }
                 }
             }
@@ -409,11 +504,10 @@ impl Walker {
     /// Sneaking: how much of a walk of `(dx, dy)` metres keeps something under the box `b`
     /// within a step of `step` metres below it. Each part is shortened 5 cm at a time, as far as
     /// nothing, until what is left ends over ground.
-    fn held_back(b: &Aabb, dx: f64, dy: f64, step: f64, solids: &[Solid]) -> (f64, f64) {
+    fn held_back(b: &Aabb, dx: f64, dy: f64, step: f64, near: &Near) -> (f64, f64) {
         let drop = step.max(0.05) + 2.0 * EPS;
         let held = |x: f64, y: f64| {
-            let lowered = b.moved([x, y, -drop]);
-            solids.iter().any(|s| s.bounds.overlaps(&lowered))
+            near.overlaps(&b.moved([x, y, -drop]))
         };
         let shorter = |v: f64| if v.abs() <= 0.05 { 0.0 } else { v - 0.05 * v.signum() };
         let (mut dx, mut dy) = (dx, dy);

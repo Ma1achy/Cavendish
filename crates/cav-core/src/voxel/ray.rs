@@ -286,9 +286,8 @@ impl Occupancy {
         }
         let mut best: Option<Hit> = None;
         let mut steps = 0u64;
-        let shifts = self.shifts();
         let mut stopped = false;
-        let mut visit = |cell: [i64; 3]| {
+        self.visit_under(lo, hi, &mut |cell: [i64; 3]| {
             steps += 1;
             if steps > MAX_SWEEP_CELLS {
                 stopped = true;
@@ -298,19 +297,47 @@ impl Occupancy {
             if near < far && best.is_none_or(|b| (near, cell) < (b.t, b.cell)) {
                 best = Some(Hit { cell, t: near });
             }
-        };
+        });
+        Cast { hit: if stopped { None } else { best }, steps, stopped }
+    }
+
+    /// Every occupied cell whose open interior meets the open box `min..max` (metres, the world's
+    /// frame): a cell that only touches it is not one. For what a box is inside (the walk camera's
+    /// lift out of matter, whether a box is held up); the cells come in no particular order, at
+    /// most [`MAX_SWEEP_CELLS`] of them.
+    #[must_use]
+    pub fn overlapping(&self, min: Vec3, max: Vec3) -> Vec<[i64; 3]> {
+        let (min, max) = (min.to_array(), max.to_array());
+        let g = self.grid.origin.to_array();
+        // A cell one past either way, so that rounding the index never leaves one out.
+        let lo: [i64; 3] = std::array::from_fn(|a| ((min[a] - g[a]) / self.grid.pitch).floor() as i64 - 1);
+        let hi: [i64; 3] = std::array::from_fn(|a| ((max[a] - g[a]) / self.grid.pitch).floor() as i64 + 1);
+        let mut out = Vec::new();
+        self.visit_under(lo, hi, &mut |cell: [i64; 3]| {
+            let meets = (0..3)
+                .all(|a| plane(&self.grid, a, cell[a]) < max[a] && plane(&self.grid, a, cell[a] + 1) > min[a]);
+            if meets && (out.len() as u64) < MAX_SWEEP_CELLS {
+                out.push(cell);
+            }
+        });
+        out
+    }
+
+    /// Every occupied finest cell within `lo..=hi` (finest indices), to `visit`, found through
+    /// the levels (an empty chunk or sub-block costs one test).
+    fn visit_under(&self, lo: [i64; 3], hi: [i64; 3], visit: &mut dyn FnMut([i64; 3])) {
+        let shifts = self.shifts();
         if let Some((blo, bhi)) = self.bounds {
-            // The top level's cells under the swept bounds, within the world's.
+            // The top level's cells under the bounds, within the world's.
             let top = shifts.len() - 1;
             let s = shifts[top];
             let up = s - CHUNK_SHIFT;
             let clo: [i64; 3] = std::array::from_fn(|a| (lo[a] >> s).max(blo.to_array()[a] >> up));
             let chi: [i64; 3] = std::array::from_fn(|a| (hi[a] >> s).min(bhi.to_array()[a] >> up));
             if (0..3).all(|a| clo[a] <= chi[a]) {
-                self.cells_under(&shifts, top, clo, chi, lo, hi, &mut visit);
+                self.cells_under(&shifts, top, clo, chi, lo, hi, visit);
             }
         }
-        Cast { hit: if stopped { None } else { best }, steps, stopped }
     }
 
     /// Every occupied finest cell within `lo..=hi` (finest indices) under the marked cells of

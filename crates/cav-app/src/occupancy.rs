@@ -1,18 +1,21 @@
 //! What the physical camera collides with in a scene (`docs/slices/S20.md` §2, "The walker"):
-//! the scene's matter as solid boxes, for [`crate::walk`]. Made anew each frame from the engine
-//! by borrowing; it **reads the scene and never writes it** (the camera has no mass and is in
-//! no scene, journal edit or reading).
+//! the scene's matter, for [`crate::walk`]: the world's voxels as the shared ray query's
+//! occupancy ([`cav_core::voxel::ray::Occupancy`], which the walker sweeps its box through:
+//! TASK-S25-31), everything else as solid boxes. Made anew each frame from the engine by
+//! borrowing; it **reads the scene and never writes it** (the camera has no mass and is in no
+//! scene, journal edit or reading).
 //!
 //! Metres in the world's frame (x east, y north, z up) throughout.
 //!
 //! What is solid, and how exactly:
-//! - **The world's voxels** (`SceneSpec::world`), from its pieces and its grid, analytically:
-//!   nothing is generated, streamed or waited for, so the walk is the same whatever is resident
-//!   or drawn coarsely far away. A box piece is the block of finest cells with a sample point in
-//!   it (its faces on the world's lattice, as it is voxelised and drawn); terrain is a column a
-//!   cell, up to the last cell whose lowest sample is under the surface at the column's middle
-//!   (the voxeliser asks every sample of the column: the two can differ by one cell where the
-//!   surface crosses a cell boundary inside the column).
+//! - **The world's voxels** (`SceneSpec::world`), from its pieces and its grid, analytically, as
+//!   cells of a brick of the ray query's occupancy ([`Matter::voxels`]): only the cells in the
+//!   region asked for are made, nothing is voxelised, streamed or waited for, so the walk is the
+//!   same whatever is resident or drawn coarsely far away. A box piece is the block of finest
+//!   cells with a sample point in it (its faces on the world's lattice, as it is voxelised and
+//!   drawn); terrain is a column a cell, up to the last cell whose lowest sample is under the
+//!   surface at the column's middle (the voxeliser asks every sample of the column: the two can
+//!   differ by one cell where the surface crosses a cell boundary inside the column).
 //! - **Voxel bodies**: the leaves of the engine's tree ([`cav_engine::Engine::body_tree`]) in
 //!   the body's frame, moved to where the body is at the playhead. A leaf is solid whatever its
 //!   fill. A body moves; the camera is not pushed by it: one that moves onto the camera lifts it
@@ -27,19 +30,28 @@
 //!   the occupancy is made passes its walls and ceiling as if they were not there (and so falls
 //!   through the roof onto the floor inside, or walks in through a wall); once wholly inside,
 //!   it cannot leave with noclip off.
-//! - **The net**: below everything, solid under [`SceneOccupancy::net`], so that off the edge
+//! - **The net**: below everything, solid under [`Matter::net`], so that off the edge
 //!   of the world, or in a scene with no ground at all, the camera never falls for ever.
 //!
 //! A new kind of matter adds itself here: `docs/extending/something-the-camera-collides-with.md`.
 
+use std::collections::HashMap;
+
 use cav_core::voxel::VoxTree;
+use cav_core::voxel::ray;
 use cav_core::voxel::tree::Child;
-use cav_core::voxel::world::Terrain;
+use cav_core::voxel::world::{BRICK_SIDE, Brick, ChunkKey, Terrain};
 use cav_engine::Engine;
 use cav_sim::world::{PieceKind, WorldSpec};
 use cav_sim::{FloorKind, SceneSpec};
 
 use crate::walk::{Aabb, Occupancy, Solid};
+
+/// The cells of the world's bricks being made for one question: a brick a chunk, only the
+/// cells asked for set.
+struct Cells {
+    bricks: HashMap<ChunkKey, Brick>,
+}
 
 /// How thick the room's floor, walls and ceiling are for the camera, metres.
 pub const SHELL: f64 = 0.1;
@@ -62,7 +74,7 @@ struct Body<'a> {
 }
 
 /// The scene's matter at the playhead, for the walker.
-pub struct SceneOccupancy<'a> {
+pub struct Matter<'a> {
     spec: &'a SceneSpec,
     bodies: Vec<Body<'a>>,
     net: f64,
@@ -70,16 +82,46 @@ pub struct SceneOccupancy<'a> {
     room: bool,
 }
 
-/// The block of finest cells along one axis that have a sample point within `lo..=hi`, as its
-/// two faces, metres: cells of `pitch` from `origin`, `k` samples a cell. `None` when no cell has.
-fn cells_within(lo: f64, hi: f64, origin: f64, pitch: f64, k: f64) -> Option<(f64, f64)> {
+/// The block of finest cells along one axis that have a sample point within `lo..=hi`, as
+/// `(first, one past the last)` indices from `origin`: cells of `pitch`, `k` samples a cell.
+/// `None` when no cell has.
+fn cell_span(lo: f64, hi: f64, origin: f64, pitch: f64, k: f64) -> Option<(i64, i64)> {
     // Cell c's samples are origin + pitch·(c + (s + ½)/k), s from 0 to k − 1.
     let first = ((lo - origin) / pitch - 1.0 + 0.5 / k).ceil();
     let last = ((hi - origin) / pitch - 0.5 / k).floor();
-    (last >= first).then_some((origin + first * pitch, origin + (last + 1.0) * pitch))
+    (last >= first).then_some((first as i64, last as i64 + 1))
 }
 
-impl<'a> SceneOccupancy<'a> {
+/// [`cell_span`] as the two faces, metres.
+fn cells_within(lo: f64, hi: f64, origin: f64, pitch: f64, k: f64) -> Option<(f64, f64)> {
+    let (first, end) = cell_span(lo, hi, origin, pitch, k)?;
+    Some((origin + first as f64 * pitch, origin + end as f64 * pitch))
+}
+
+impl Cells {
+    /// Marks the cells `lo..hi` (finest indices, `hi` exclusive) occupied.
+    fn fill(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        let side = i64::from(BRICK_SIDE);
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                // A row of cells along x, a chunk at a time.
+                let mut x = lo[0];
+                while x < hi[0] {
+                    let key = ChunkKey::new(x.div_euclid(side), y.div_euclid(side), z.div_euclid(side));
+                    let end = ((x.div_euclid(side) + 1) * side).min(hi[0]);
+                    let brick = self.bricks.entry(key).or_insert_with(|| Brick::empty(0, key));
+                    let (cy, cz) = (y.rem_euclid(side) as u32, z.rem_euclid(side) as u32);
+                    for x in x..end {
+                        brick.set([x.rem_euclid(side) as u32, cy, cz]);
+                    }
+                    x = end;
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Matter<'a> {
     /// The matter of `engine`'s scene at its playhead, as the camera whose box is `camera`
     /// (metres, the world's frame) meets it. `ground` is the scene's ground level, metres
     /// (`Shell::ground`): the net is there, or at the world's underside if that is lower.
@@ -134,19 +176,26 @@ impl<'a> SceneOccupancy<'a> {
         self.net
     }
 
-    fn world(world: &WorldSpec, region: &Aabb, out: &mut Vec<Solid>) {
+    /// The world's voxels that may be in `region`, as the ray query's occupancy: every cell of
+    /// the world's pieces within the region (and a cell round it), from the spec alone.
+    /// `None` when the scene has no world or none of it is there.
+    fn cover(world: &WorldSpec, region: &Aabb) -> Option<ray::Occupancy> {
+        let grid = world.grid();
         let (pitch, k, o) = (world.pitch, f64::from(world.supersample.max(1)), world.origin);
+        // The region's cells, a cell more all round (exclusive at the top).
+        let from: [i64; 3] = std::array::from_fn(|a| ((region.min[a] - o[a]) / pitch).floor() as i64 - 1);
+        let to: [i64; 3] = std::array::from_fn(|a| ((region.max[a] - o[a]) / pitch).floor() as i64 + 2);
+        let mut cells = Cells { bricks: HashMap::new() };
         for piece in &world.pieces {
             match &piece.kind {
                 PieceKind::Box { centre, size } => {
                     let side = |a: usize| {
-                        cells_within(centre[a] - 0.5 * size[a], centre[a] + 0.5 * size[a], o[a], pitch, k)
+                        cell_span(centre[a] - 0.5 * size[a], centre[a] + 0.5 * size[a], o[a], pitch, k)
                     };
                     if let (Some(x), Some(y), Some(z)) = (side(0), side(1), side(2)) {
-                        let bounds = Aabb { min: [x.0, y.0, z.0], max: [x.1, y.1, z.1] };
-                        if bounds.grown([pitch; 3]).overlaps(region) {
-                            out.push(Solid { bounds, voxel: pitch });
-                        }
+                        let lo = [0, 1, 2].map(|a| [x, y, z][a].0.max(from[a]));
+                        let hi = [0, 1, 2].map(|a| [x, y, z][a].1.min(to[a]));
+                        cells.fill(lo, hi);
                     }
                 }
                 PieceKind::Terrain { lo, hi, bottom, level, relief, wavelength, seed } => {
@@ -159,15 +208,23 @@ impl<'a> SceneOccupancy<'a> {
                         wavelength: *wavelength,
                         seed: u64::from(*seed),
                     };
-                    Self::terrain(&terrain, region, o, pitch, k, out);
+                    Self::terrain(&terrain, region, (from, to), (o, pitch, k), &mut cells);
                 }
             }
         }
+        (!cells.bricks.is_empty()).then(|| ray::Occupancy::new(grid, cells.bricks.into_values()))
     }
 
     /// The terrain's columns under `region`: one a cell (or a square of cells, where the region
-    /// holds more than [`MAX_COLUMNS`] of them).
-    fn terrain(terrain: &Terrain, region: &Aabb, o: [f64; 3], pitch: f64, k: f64, out: &mut Vec<Solid>) {
+    /// holds more than [`MAX_COLUMNS`] of them), from the floor to the surface, within `span`
+    /// (cell indices, exclusive at the top).
+    fn terrain(
+        terrain: &Terrain,
+        region: &Aabb,
+        (from, to): ([i64; 3], [i64; 3]),
+        (o, pitch, k): ([f64; 3], f64, f64),
+        cells: &mut Cells,
+    ) {
         if region.min[2] > terrain.level + terrain.relief.abs() + pitch
             || region.max[2] < terrain.bottom - pitch
         {
@@ -182,7 +239,8 @@ impl<'a> SceneOccupancy<'a> {
             (to >= from).then_some((from, to))
         };
         let (Some((i0, i1)), Some((j0, j1))) = (range(0), range(1)) else { return };
-        let Some((floor, _)) = cells_within(terrain.bottom, f64::INFINITY, o[2], pitch, k) else { return };
+        // The lowest cell with a sample at or above the bottom.
+        let floor_cell = ((terrain.bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil() as i64;
         let stride = (((i1 - i0 + 1.0) * (j1 - j0 + 1.0)) / MAX_COLUMNS).sqrt().ceil().max(1.0);
         let mut i = i0;
         while i <= i1 {
@@ -192,12 +250,13 @@ impl<'a> SceneOccupancy<'a> {
                 let across = stride * pitch;
                 let surface = terrain.height(x + 0.5 * across, y + 0.5 * across);
                 // The last cell whose lowest sample is under the surface.
-                let top = o[2] + (((surface - o[2]) / pitch - 0.5 / k).floor() + 1.0) * pitch;
-                if top > floor {
-                    out.push(Solid {
-                        bounds: Aabb { min: [x, y, floor], max: [x + across, y + across, top] },
-                        voxel: pitch,
-                    });
+                let top = (((surface - o[2]) / pitch - 0.5 / k).floor() as i64) + 1;
+                if top > floor_cell {
+                    let (i, j, s) = (i as i64, j as i64, stride as i64);
+                    // Only the cells of the region's height are made: nothing asks below it.
+                    let lo = [i.max(from[0]), j.max(from[1]), floor_cell.max(from[2])];
+                    let hi = [(i + s).min(to[0]), (j + s).min(to[1]), top.min(to[2])];
+                    cells.fill(lo, hi);
                 }
                 j += stride;
             }
@@ -267,7 +326,7 @@ impl<'a> SceneOccupancy<'a> {
     }
 }
 
-impl Occupancy for SceneOccupancy<'_> {
+impl Occupancy for Matter<'_> {
     fn solids(&self, region: &Aabb, out: &mut Vec<Solid>) {
         // A slab across the whole region, between two heights.
         let slab = |bottom: f64, top: f64| Solid {
@@ -303,9 +362,6 @@ impl Occupancy for SceneOccupancy<'_> {
                 }
             }
         }
-        if let Some(world) = &self.spec.world {
-            Self::world(world, region, out);
-        }
         for body in &self.bodies {
             if let Some(tree) = body.tree {
                 Self::tree(tree, body.at, region, out);
@@ -313,6 +369,10 @@ impl Occupancy for SceneOccupancy<'_> {
                 Self::sphere(body.at, body.radius, region, out);
             }
         }
+    }
+
+    fn voxels(&self, region: &Aabb) -> Option<ray::Occupancy> {
+        Self::cover(self.spec.world.as_ref()?, region)
     }
 }
 
@@ -328,13 +388,22 @@ mod tests {
         // along a line through the box.
         let scene = cav_sim::load("world-box").unwrap();
         let world = scene.world.as_ref().unwrap();
-        let mut solids = Vec::new();
         let everywhere = Aabb { min: [-100.0; 3], max: [100.0; 3] };
-        SceneOccupancy::world(world, &everywhere, &mut solids);
-        assert_eq!(solids.len(), 1);
-        let b = solids[0].bounds;
+        let occupancy = Matter::cover(world, &everywhere).expect("the box is in the region");
+        let cells = occupancy.cells();
+        let grid = *occupancy.grid();
+        let corner = |cell: [i64; 3]| [0, 1, 2].map(|a| ray::plane(&grid, a, cell[a]));
+        let (lo, hi) = (cells[0], *cells.last().unwrap());
+        let b = Aabb { min: corner(lo), max: corner([hi[0] + 1, hi[1] + 1, hi[2] + 1]) };
+        assert_eq!(cells.len(), 16 * 16 * 8, "every cell of the block, and no more");
         assert_eq!((b.min, b.max), ([6.0, 5.0, 0.25], [10.0, 9.0, 2.25]), "on the lattice: the box");
-        assert!((solids[0].voxel - 0.25).abs() < 1e-15);
+        assert!((grid.pitch - 0.25).abs() < 1e-15);
+        // A region the box is not in: nothing (control: the box is where it is, not everywhere).
+        assert!(Matter::cover(world, &Aabb { min: [-20.0; 3], max: [-10.0; 3] }).is_none());
+        // And a region that holds a corner of it holds only the cells in the region (and a cell
+        // more all round), not the box's whole block.
+        let corner_only = Matter::cover(world, &Aabb { min: [5.0, 4.0, 0.0], max: [6.5, 5.5, 0.5] }).unwrap();
+        assert!(corner_only.cells().len() < cells.len() / 4, "{}", corner_only.cells().len());
         // Along x through the box's middle, cell by cell, against the voxeliser.
         let made = cav_sim::world::World::new(world);
         let grid = made.grid;
@@ -374,14 +443,22 @@ mod tests {
         // neighbours (the slope is gentle). In `point` (a room, no world) it is the room's floor.
         let mut engine = Engine::new();
         engine.run_line("load town").unwrap();
-        let scene = SceneOccupancy::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] });
+        let scene = Matter::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] });
         assert!((scene.net() + 1.55).abs() < 1e-12, "{}", scene.net());
-        let mut solids = Vec::new();
         let region = Aabb { min: [10.0, 10.0, -1.0], max: [10.6, 10.6, 0.8] };
-        scene.solids(&region, &mut solids);
-        let columns: Vec<&Solid> = solids.iter().filter(|s| (s.voxel - 0.1).abs() < 1e-12).collect();
-        assert!((36..=64).contains(&columns.len()), "{} columns under a 0.6 m box", columns.len());
-        let tops: Vec<f64> = columns.iter().map(|s| s.bounds.max[2]).collect();
+        let occupancy = scene.voxels(&region).expect("the ground is under the box");
+        let grid = *occupancy.grid();
+        // The top cell of each column the region has, as the height of its top face.
+        let mut tops: HashMap<[i64; 2], i64> = HashMap::new();
+        for cell in occupancy.cells() {
+            let (x, y) = (ray::plane(&grid, 0, cell[0]), ray::plane(&grid, 1, cell[1]));
+            if x + 0.1 > region.min[0] && x < region.max[0] && y + 0.1 > region.min[1] && y < region.max[1] {
+                let top = tops.entry([cell[0], cell[1]]).or_insert(cell[2]);
+                *top = (*top).max(cell[2]);
+            }
+        }
+        assert!((36..=64).contains(&tops.len()), "{} columns under a 0.6 m box", tops.len());
+        let tops: Vec<f64> = tops.values().map(|k| ray::plane(&grid, 2, k + 1)).collect();
         let (low, high) =
             tops.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), t| (l.min(*t), h.max(*t)));
         assert!(high - low <= 0.1 + 1e-9 && high < 0.0 && low > -0.6, "{low} {high}");
@@ -391,7 +468,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.run_line("load point").unwrap();
         assert!(
-            SceneOccupancy::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] }).net().abs() < 1e-15
+            Matter::new(&engine, 0.0, &Aabb { min: [0.0; 3], max: [0.0; 3] }).net().abs() < 1e-15
         );
     }
 
@@ -406,7 +483,7 @@ mod tests {
         let person = |x: f64, z: f64| Aabb { min: [x - 0.3, -0.3, z], max: [x + 0.3, 0.3, z + 1.8] };
         let everywhere = Aabb { min: [-20.0; 3], max: [20.0; 3] };
         let shells = |camera: &Aabb| {
-            let world = SceneOccupancy::new(&engine, 0.0, camera);
+            let world = Matter::new(&engine, 0.0, camera);
             let mut out = Vec::new();
             world.solids(&everywhere, &mut out);
             (world.in_room(), out.len())
