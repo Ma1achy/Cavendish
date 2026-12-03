@@ -270,7 +270,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   could be a view-side convenience (a gap the camera passes) or scene data.
 - **Riding and being pushed** (TASK-S20-11): the camera is not carried by a body it stands on
   nor pushed by one that moves into it (it is lifted out upward). A platform that carries its
-  rider needs the body's velocity at the playhead in `SceneOccupancy`.
+  rider needs the body's velocity at the playhead in `Matter` (S20's `SceneOccupancy`).
 - **The mode's mark in the canvas** (TASK-S20-11): only `noclip` and the speed are marked; a
   small "walk" or "fly" beside them would say which the double tap left you in.
 - **First-person settings are the session's** (TASK-S20-11): `camera-set` is not saved; a user
@@ -598,3 +598,20 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+
+## From TASK-S25-31 (the walk camera on the ray query's sweep)
+- **Keep the walk's cover across frames**: `Matter::cover` makes the cells of the move's region each
+  step (10 to 20 µs of a 47 to 56 µs step in `town`, one terrain height a column). The walker moves
+  centimetres a frame: a cover made for a region a metre bigger and reused while the next regions lie
+  inside it would cost a tenth, with the spec compared by value to know when it changed.
+- **Prune a sweep before the exact test**: `Occupancy::sweep` runs `first_contact` on every occupied
+  cell under the swept bounds (a cell more all round); a test of the cell's planes against the box's
+  perpendicular range first would drop the margin cells at a few comparisons each.
+- **Only the terrain's surface shell as cells**: the walk's columns go down to the bottom of the
+  region (7 cells under the feet) and every sweep visits them; a shell of a metre would halve that,
+  but a camera buried deeper than the shell would no longer be lifted (S20 lifts it): decide with the
+  noclip-off case in mind.
+- **Resident chunks for the walk where they are resident** (the plan's §2 wording): the walk uses the
+  cover alone, as S20's did. It differs from the drawn cells by one cell at supersample ≥ 2 on terrain;
+  the cover would follow the drawing at a price in determinism (the walk would change as streaming fills).
+
