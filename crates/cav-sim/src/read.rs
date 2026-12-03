@@ -368,7 +368,7 @@ fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
             let most = (spec.duration
                 / spec.array.schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE))
             .ceil();
-            if most > crate::timing::MAX_WALK_SHOTS as f64 {
+            if !(most.is_finite() && most <= crate::timing::MAX_WALK_SHOTS as f64) {
                 return Err(format!(
                     "a walk-jittered schedule is summed shot by shot, and a timeline of {} s at one shot every {} s \
                      may hold {most} shots, more than the {} that can be reached; shorten the timeline or use jitter \
