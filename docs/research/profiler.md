@@ -376,8 +376,8 @@ its own beside it (unsafe allowed, the two pass-through functions and nothing el
 the counts, a global atomic for large blocks), linked only under the feature `prof-alloc` of `cav` and
 `cav-app`, **off in release builds**; `cav-memtest` becomes a re-export of it so there is one allocator.
 (The clock for a `fast-clock` feature, if the overhead exit needs it, goes in the same crate: one place
-with `unsafe`.) Overhead is measured like a span's and has a bound: ≤ 3 % on `bench tower τ=1e-2` wall with
-the allocator on, control a deliberate extra atomic on every allocation.
+with `unsafe`.) Overhead is measured like a span's and has a bound: `PR-M1` in §11 governs (arithmetic ≤ 1 %,
+end-to-end failing only when confidently over), control a deliberate extra atomic on every allocation.
 
 ### 4.3 Leaks
 
