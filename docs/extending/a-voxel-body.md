@@ -107,6 +107,21 @@ Follow [a-dev-scene.md](a-dev-scene.md): a builder in `crates/cav-sim/src/dev.rs
 of S5; `S3_SCENES` holds S3's), a `LIBRARY` line, and the file written from the builder. Keep the leaves to a few
 thousand: `quick` parses every library scene, and the application reads the one it loads.
 
+## What the body weighs when it is a rigid body (S7)
+
+A body's mass, centre and inertia for the dynamics are `MassProperties::of_tree(&tree)`
+(`cav-core/src/voxel/lattice.rs`). For a tree of sampled counts they come from `LatticeMoments`:
+exact integer sums per material (the count of samples and the first, second and third moments, each
+leaf a uniform cube, in half cells from the grid's corner), so they do not depend on the order of
+the leaves or on the number of threads, and the pieces of a body add up to the whole as integers.
+The mass is `N × unit` with one rounding. A tree with cut cells (`Fill`, `Centroid`, `Second`,
+`Pieces`) or cells two materials share has `f64` piece masses that no integer sum holds: its
+properties are `VoxTree::body()`'s, and `MassProperties::source` says `Moments`. The principal
+frame is a fixed-order Jacobi (`Principal::of`). To make the tree of a part of a body (a piece cut
+away), use `VoxTree::build_with_unit` with the parent's `unit`, not `build` with the piece's mass.
+The body weighed is the body the read reads (every leaf a uniform cube of `count × 8^level × unit`),
+not a solid of the cells that are more than half full.
+
 ## Tests that then hold it
 
 - `cav-sim`, `tests/voxel_bodies.rs`: `a_voxel_body_round_trips_and_edits_by_path` shows the
@@ -115,6 +130,9 @@ thousand: `quick` parses every library scene, and the application reads the one 
 - `dev::tests::the_s1_scene_files_are_their_builders` holds the file to the builder.
 - `tests/exact_bodies.rs`: an `Exact` body against its voxels, the cube kernel, superposition and its caps.
 - `tests/voxel_view.rs`: what a view draws of it (cubes, the legend's range, overlays).
+- `cav-core`, `voxel/lattice_tests.rs` (M1) and `cav-sim`, `tests/rigid_mass.rs` (M2, M3): the integer sums
+  against an enumeration of every cell, in any order and on any number of threads; the mass
+  properties against the closed forms and against `body()`.
 
 ## Things that go wrong
 

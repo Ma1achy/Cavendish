@@ -16,3 +16,4 @@ cav-core.workspace = true
 cav-engine.workspace = true
 serde_json.workspace = true
 cav-sim.workspace = true
+miniz_oxide.workspace = true

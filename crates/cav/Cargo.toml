@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 cav-core.workspace = true
+cav-data.workspace = true
 cav-engine.workspace = true
 cav-gpu.workspace = true
 cav-plot.workspace = true

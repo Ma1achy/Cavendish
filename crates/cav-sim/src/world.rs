@@ -483,6 +483,26 @@ impl World {
             .collect()
     }
 
+    /// The piece a finest cell's matter is taken from (TASK-S25-13: what a pick on the world
+    /// names): its index in the spec's `pieces`, the first whose cover of the cell is not
+    /// `Outside`, as the voxeliser takes it; `None` when no piece reaches the cell. `cell` is
+    /// finest-cell indices from the grid's origin ([`cav_core::voxel::ray::Hit::cell`]).
+    #[must_use]
+    pub fn piece_at(&self, cell: [i64; 3]) -> Option<usize> {
+        let lo: [f64; 3] = std::array::from_fn(|a| cav_core::voxel::ray::plane(&self.grid, a, cell[a]));
+        let hi: [f64; 3] = std::array::from_fn(|a| cav_core::voxel::ray::plane(&self.grid, a, cell[a] + 1));
+        let boxed = Aabb::new(Vec3::from_array(lo), Vec3::from_array(hi));
+        self.solids
+            .iter()
+            .position(|(solid, _)| solid.cover(&boxed) != cav_core::voxel::shape::Cover::Outside)
+    }
+
+    /// The world's grid.
+    #[must_use]
+    pub fn grid(&self) -> &WorldGrid {
+        &self.grid
+    }
+
     /// Chunk `key`, made from the pieces: `None` when it holds nothing.
     ///
     /// # Errors

@@ -300,6 +300,10 @@ is shown as **missing**, never left out.
 | `world.departures_on_a_plane` (S5) | closed form: a plane (2000 kg/m3) under a box standing on it, a building with a 1 m foundation, a ditch of air, and the building and the ditch together: each tower's departure gradiometer against the prisms (the box's; above and below the surface at its density and its density less the plane's; minus the ditch's at the plane's), the worst relative difference (control: the ditch of a patch reads nothing) | 1.050e-13 | 1.000e-9 | relative | 0% |  | pass |
 | `world.empty_plane_reads_no_gradient` (S5) | closed form: an infinite plane (2000 kg/m3, 8 m thick) with no pieces, at the five towers: the worst gradiometer, radians (control: the same slab as a 200 m patch reads at least 1 rad) | 0 | 1.000e-12 | radians | 0% |  | pass |
 
+## Changes against the earlier report, each with its reason
+
+- `timing.zero_offsets`: tolerance 0.0 → 1e-12: the comb's oscillator is now placed by the portable cosine of a phase reduced in turns, where the tag's printout used the platform's cos; its phases move by a few ulps (measured 2.1e-15 rad, 3.5e-14 of the 6.1e-2 rad peak, on Linux and on Windows), so the phases are held within 1e-12 of the peak (unit Count -> Relative); every readout time and the engine against S1's own arithmetic stay exact to the bit
+
 ## Convergence
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="convergence-dark.svg"><img src="convergence-light.svg" alt="Error against step size for each convergence case, with the expected rate drawn in." width="100%"></picture>
