@@ -510,6 +510,7 @@
   title: "The Rayleigh half-space kernel (cav_core::rayleigh, from docs/slices/S12.md 2.3): Rayleigh speed, gamma, the traction-free field, the gravity potential and its vertical gradient below and above the surface; oracles: Harms 2019 Eq. 96-100 with the corrected sign of Eq. 39, Junca Eq. 13, Hughes and Thorne's beta, the layered-sheet sum to 1e-12, the surface jump 4 pi G rho xi, each with its failing control"
 - id: TASK-S12-07
   milestone: S12
+  status: done # merged from task/TASK-S12-07-clean (PR #349)
   title: "Carlton and McCabe's closed form and Fig. 3 (docs/slices/S12.md C1-C3): oracle.carlton_eq13_far_field, a car's peak against distance following Eq. 13 and tending to -3, the five representative trajectories as Pass motions inside their bands"
 - id: TASK-S12-08
   milestone: S12
@@ -646,6 +647,7 @@
   title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-12
   milestone: S29
+  status: done # merged from task/TASK-S6-12-clean (PR #336)
   title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact (moved to S29 by the S6 brief, docs/slices/S6.md 6) (split by the S29 brief, docs/slices/S29.md 8: long runs read in windows, exact launches and walk checkpoints to TASK-S29-03, portable trig to TASK-S29-04)"
 
 - id: TASK-S6-13
@@ -675,7 +677,32 @@
   title: "The camera's body (the owner, 2 Dec 2026): the walk camera can wear a body, off by default. A walker from TASK-S6-02 (per-bone trees, the skinned cage of TASK-S6-08), sized and weighted as set (default 1.75 m, 70 kg), its gait made procedurally from the camera's velocity (stride and cadence from speed, feet planted on the ground by the shared ray query of TASK-S25-13, turning and stopping blended), the eye at its head. The body is voxelised and read like any body, so the towers hear you walk about; it has a recorded track like any live body. Off, S20's exit holds (the camera never enters the scene or the read, bit for bit); on, the read equals the same walker placed by hand on the camera's recorded path. Pushing things over comes with S7's contact. Tests: the off-arm bit for bit; the on-arm against the hand-placed walker; feet within a cell of the ground on stairs and slopes; mass conserved by the cage to the bit"
 - id: TASK-S6-21
   milestone: S6
-  title: "Research note docs/research/vehicles.md (researcher, cloud; the owner's ruling of 2 Dec 2026, vehicles done properly): real mass properties per class from NHTSA, Argonne, Chrono and the NCAC Yaris; a part-sum layout fitted with three knobs and held out on the Yaris; open credit-only geometry and why no mesh is imported; the kinematic motion model; every effect measured through the engine's own read (docs/research/vehicles/engine_sizes.py); eight task proposals with controls and margins (placeholder ids TASK-S6-NEW-a to -h, the coordinator assigns the numbers)"
+  status: done # merged from research/vehicles (PR #352)
+  title: "Research note docs/research/vehicles.md (researcher, cloud; the owner's ruling of 2 Dec 2026, vehicles done properly): real mass properties per class from NHTSA, Argonne, Chrono and the NCAC Yaris; a part-sum layout fitted with three knobs and held out on the Yaris; open credit-only geometry and why no mesh is imported; the kinematic motion model; every effect measured through the engine's own read (docs/research/vehicles/engine_sizes.py); eight task proposals with controls and margins (TASK-S6-22 to -29)"
+- id: TASK-S6-22
+  milestone: S6
+  title: "Vehicles done properly: VehicleSpec and mass_properties checker, 11-class component layout table (fourth shell-width knob for roll inertia) and held-out Yaris/Silverado fixtures (docs/research/vehicles.md 7, V1 and V2)"
+- id: TASK-S6-23
+  milestone: S6
+  title: "Vehicles done properly: 11-class part library from S6-06 profiles (hatchback, saloon, SUV, petrol and battery-electric, van, bus, rigid and articulated lorry, motorbike, bicycle), each part its own tree, no imported mesh, dimensions credited (docs/research/vehicles.md 7, G1)"
+- id: TASK-S6-24
+  milestone: S6
+  title: "Vehicles done properly: wheels and steering rig (wheel spin from arc length over r_eff, front steer from curvature, Ackermann inner/outer pair, twin-tyre lorry rear axle; docs/research/vehicles.md 7, W1-W3)"
+- id: TASK-S6-25
+  milestone: S6
+  title: "Vehicles done properly: road kinematics (bicycle model on lane paths, jerk-limited speed profile with class limits, cornering speed, articulated trailer hitch angle and off-tracking with R_kp < L2 domain refusal; docs/research/vehicles.md 7, K1-K4)"
+- id: TASK-S6-26
+  milestone: S6
+  title: "Vehicles done properly: body attitude (pitch and roll from path acceleration, per-class gradients, sprung centre displacement, and second-order live filter after S29; docs/research/vehicles.md 7, A1-A3)"
+- id: TASK-S6-27
+  milestone: S6
+  title: "Vehicles done properly: loading and spread (occupants on de Leva layout, payload placement, fuel fraction drawn per member with keyed noise, tanker slosh after S29; docs/research/vehicles.md 7, L1-L3)"
+- id: TASK-S6-28
+  milestone: S6
+  title: "Vehicles done properly: vehicle-effects ledger test in the engine (layout vs point mass, centre shifted, roll, passenger against docs/research/vehicles.md 5, row E1)"
+- id: TASK-S6-29
+  milestone: S6
+  title: "Vehicles done properly: far read of a vehicle member by root moments (mass, centre, second, third) with omitted-order bound in the population ledger (docs/research/vehicles.md 7, F1)"
 - id: TASK-S29-01
   milestone: S29
   title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
@@ -1228,6 +1255,9 @@
 - id: TASK-S25-33
   milestone: S25
   title: "Picking matter not resident: a pick past the resident chunks found from the pieces' cover; a world piece as its own selection target in the outliner"
+- id: TASK-S25-34
+  milestone: S25
+  title: "G1's terrain and town flights (282 s and 225 s alone against the 300 s watchdog) split by path (low, high, spin) as TASK-S25-30 split the fast ones; no flight or assertion changed"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
