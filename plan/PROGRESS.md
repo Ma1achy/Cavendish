@@ -1659,6 +1659,12 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
 
 ## For George
 
+**Added 2 Dec 2026 (`docs/slices/S12.md` 7, TASK-S12-07): Carlton and McCabe's lift.** Their Fig. 3 lift
+(1000 kg, D = 10 m) reads about −1.03 rad at rest at the base; the engine with AION-10's defaults reads
+−0.60 (the other panels agree to 1.5 %, 0.3 % and 5 to 15 %). The engine reaches the figure with a launch
+velocity near 1 m/s. What launch velocity and arm geometry did the paper's sequence use? Default: the
+defaults of `defaults.rs` (u₀ = 3.86 m/s).
+
 **Added 2 Dec 2026 (`docs/slices/S11.md`): the noise and the first task.**
 - What is AION-10's expected phase noise per shot beyond atom shot noise? Is any part coloured
   (1/f, drifts), or common to the towers (laser phase noise shared through one laser)? The
