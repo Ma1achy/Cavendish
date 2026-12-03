@@ -493,6 +493,10 @@ pub struct Shell {
     /// from its top left (`pointer 0.5 0.7`): what shows a tool's hover (the Place tool's ghost)
     /// in the demo's pictures. UI state, read only by [`crate::headless::Headless::screenshot`].
     pub pointer_at: Option<[f32; 2]>,
+    /// The world's cell the last click in a view landed on (finest-cell indices from the world
+    /// grid's origin) and the piece it is made from, if any (TASK-S25-13): shown in the status
+    /// bar while the world is selected.
+    pub world_pick: Option<([i64; 3], Option<usize>)>,
     /// What the Probe tool last read, and where (S19): shown in the right panel's Probe tab, its
     /// point marked in the active pane, until another probe, another tool, or a new scene. UI state; `probe x y z` is the same reading.
     pub probed: Option<cav_sim::probe::Probe>,
@@ -706,6 +710,7 @@ impl Shell {
             flight: crate::first_person::Flight::default(),
             noclip: false,
             pointer_at: None,
+            world_pick: None,
             probed: None,
             probe_at: None,
             locked: std::collections::BTreeSet::new(),

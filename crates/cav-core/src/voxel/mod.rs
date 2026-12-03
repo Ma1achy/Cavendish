@@ -47,6 +47,7 @@ pub mod mesh;
 pub mod morton;
 pub mod packed;
 pub mod profiled;
+pub mod ray;
 pub mod region;
 pub mod revolved;
 pub mod shape;
