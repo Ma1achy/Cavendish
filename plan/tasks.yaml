@@ -510,6 +510,7 @@
   title: "The Rayleigh half-space kernel (cav_core::rayleigh, from docs/slices/S12.md 2.3): Rayleigh speed, gamma, the traction-free field, the gravity potential and its vertical gradient below and above the surface; oracles: Harms 2019 Eq. 96-100 with the corrected sign of Eq. 39, Junca Eq. 13, Hughes and Thorne's beta, the layered-sheet sum to 1e-12, the surface jump 4 pi G rho xi, each with its failing control"
 - id: TASK-S12-07
   milestone: S12
+  status: done # merged from task/TASK-S12-07-clean (PR #349)
   title: "Carlton and McCabe's closed form and Fig. 3 (docs/slices/S12.md C1-C3): oracle.carlton_eq13_far_field, a car's peak against distance following Eq. 13 and tending to -3, the five representative trajectories as Pass motions inside their bands"
 - id: TASK-S12-08
   milestone: S12
@@ -646,6 +647,7 @@
   title: "Each tower its own schedule (the owner, 28 Nov 2026): every part of the array's schedule (cycle, start, end, a total number of shots, jitter, planned gaps, daily windows, shots lost) can be set per tower, a field left out taking the array's, as InstrumentOverride does today; the timeline lanes and the bundle carry each tower's own shots; oracles: a per-tower schedule equal to the array's gives the same bits, two towers with different cycles and counts give exactly the shots asked for (moved to S29 by the S6 brief, docs/slices/S6.md 6)"
 - id: TASK-S6-12
   milestone: S29
+  status: done # merged from task/TASK-S6-12-clean (PR #336)
   title: "Time without limit (the owner, 28 Nov 2026): scenes can run for years or decades. Time is held as an integer count (i64 ticks or shot index plus a small f64 offset), never one large f64 of seconds; every periodic closed form evaluates with its phase reduced exactly (whole periods removed in integer or double-double arithmetic) so sin(2 pi f t) keeps its digits at t = 1e9 s and beyond; schedules, jitter and noise streams keyed by shot index; oracles: a reading at t + N whole periods (N up to 1e10) equals the reading at t to 1e-12 rad, a naive f64-seconds control fails, a 30-year schedule's shot count and last shot exact (moved to S29 by the S6 brief, docs/slices/S6.md 6) (split by the S29 brief, docs/slices/S29.md 8: long runs read in windows, exact launches and walk checkpoints to TASK-S29-03, portable trig to TASK-S29-04)"
 
 - id: TASK-S6-13
@@ -673,6 +675,34 @@
 - id: TASK-S6-20
   milestone: S6
   title: "The camera's body (the owner, 2 Dec 2026): the walk camera can wear a body, off by default. A walker from TASK-S6-02 (per-bone trees, the skinned cage of TASK-S6-08), sized and weighted as set (default 1.75 m, 70 kg), its gait made procedurally from the camera's velocity (stride and cadence from speed, feet planted on the ground by the shared ray query of TASK-S25-13, turning and stopping blended), the eye at its head. The body is voxelised and read like any body, so the towers hear you walk about; it has a recorded track like any live body. Off, S20's exit holds (the camera never enters the scene or the read, bit for bit); on, the read equals the same walker placed by hand on the camera's recorded path. Pushing things over comes with S7's contact. Tests: the off-arm bit for bit; the on-arm against the hand-placed walker; feet within a cell of the ground on stairs and slopes; mass conserved by the cage to the bit"
+- id: TASK-S6-21
+  milestone: S6
+  status: done # merged from research/vehicles (PR #352)
+  title: "Research note docs/research/vehicles.md (researcher, cloud; the owner's ruling of 2 Dec 2026, vehicles done properly): real mass properties per class from NHTSA, Argonne, Chrono and the NCAC Yaris; a part-sum layout fitted with three knobs and held out on the Yaris; open credit-only geometry and why no mesh is imported; the kinematic motion model; every effect measured through the engine's own read (docs/research/vehicles/engine_sizes.py); eight task proposals with controls and margins (TASK-S6-22 to -29)"
+- id: TASK-S6-22
+  milestone: S6
+  title: "Vehicles done properly: VehicleSpec and mass_properties checker, 11-class component layout table (fourth shell-width knob for roll inertia) and held-out Yaris/Silverado fixtures (docs/research/vehicles.md 7, V1 and V2)"
+- id: TASK-S6-23
+  milestone: S6
+  title: "Vehicles done properly: 11-class part library from S6-06 profiles (hatchback, saloon, SUV, petrol and battery-electric, van, bus, rigid and articulated lorry, motorbike, bicycle), each part its own tree, no imported mesh, dimensions credited (docs/research/vehicles.md 7, G1)"
+- id: TASK-S6-24
+  milestone: S6
+  title: "Vehicles done properly: wheels and steering rig (wheel spin from arc length over r_eff, front steer from curvature, Ackermann inner/outer pair, twin-tyre lorry rear axle; docs/research/vehicles.md 7, W1-W3)"
+- id: TASK-S6-25
+  milestone: S6
+  title: "Vehicles done properly: road kinematics (bicycle model on lane paths, jerk-limited speed profile with class limits, cornering speed, articulated trailer hitch angle and off-tracking with R_kp < L2 domain refusal; docs/research/vehicles.md 7, K1-K4)"
+- id: TASK-S6-26
+  milestone: S6
+  title: "Vehicles done properly: body attitude (pitch and roll from path acceleration, per-class gradients, sprung centre displacement, and second-order live filter after S29; docs/research/vehicles.md 7, A1-A3)"
+- id: TASK-S6-27
+  milestone: S6
+  title: "Vehicles done properly: loading and spread (occupants on de Leva layout, payload placement, fuel fraction drawn per member with keyed noise, tanker slosh after S29; docs/research/vehicles.md 7, L1-L3)"
+- id: TASK-S6-28
+  milestone: S6
+  title: "Vehicles done properly: vehicle-effects ledger test in the engine (layout vs point mass, centre shifted, roll, passenger against docs/research/vehicles.md 5, row E1)"
+- id: TASK-S6-29
+  milestone: S6
+  title: "Vehicles done properly: far read of a vehicle member by root moments (mass, centre, second, third) with omitted-order bound in the population ledger (docs/research/vehicles.md 7, F1)"
 - id: TASK-S29-01
   milestone: S29
   title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
@@ -1225,6 +1255,42 @@
 - id: TASK-S25-33
   milestone: S25
   title: "Picking matter not resident: a pick past the resident chunks found from the pieces' cover; a world piece as its own selection target in the outliner"
+- id: TASK-S25-34
+  milestone: S25
+  title: "G1's terrain and town flights (282 s and 225 s alone against the 300 s watchdog) split by path (low, high, spin) as TASK-S25-30 split the fast ones; no flight or assertion changed"
+- id: TASK-S25-35
+  milestone: S25
+  title: "The profiler's facade (docs/research/profiler.md, the owner's ruling of 2 Dec 2026): cav-prof, span! count! gauge! tag! with a compile-time feature and a run-time switch, per-thread 32-byte buffers, the frame ring, histograms; PR-P1 profiling on gives the same bits as off (control: a poison that reaches the read's own block sums turns it red), PR-P2 overhead bounds by arithmetic from microbenchmarks and counted sites, written before measuring (control: a planted 2 us spin per span fails)"
+- id: TASK-S25-36
+  milestone: S25
+  title: "The engine instrumented: spans and deterministic work counters through the read, walk, chunk trees, kernel (counters only), bake, streaming, world store, octree, frame, each render pass, MCP and console; the span catalogue; counters classed work or state per script (draw and upload counters are work only with the synchronous drain); a named-span attribution floor of 90 % whose control removes the hottest L1 spans; the grain rule (L1 at least 20 us)"
+- id: TASK-S25-37
+  milestone: S25
+  title: "cav profile run (flythrough with and without --drain, read, bake, exec): a Perfetto trace capped at 100 MB, summary.json (schema cav-profile/1, JSON Schema file), a 40-line summary.txt, the hot-spot report with a significance-ruled slow-frame differential, exit codes where 0 never means stop, a one-line verdict, the host load sampler and canary, docs/extending/profiling.md; PR-P8 trace totals agree with cav bench within 1 % (frame) and 2 % (the union of the read towers' wall)"
+- id: TASK-S25-38
+  milestone: S25
+  title: "GPU time without a stall: a ring of query sets and read-back buffers, named scopes, pass-level timestampWrites (the page's timestamp-query, 100 us in Chrome) with inner marks natively, GPU counters (passes, dispatches, draws, bytes uploaded, blocking polls), opt-in pipeline statistics, the CPU-GPU alignment and its uncertainty; PR-G1 zero blocking polls a frame (control: the old blocking poll), PR-G2 scopes sum to 0.85-1.02 of the frame; gpu tier on the owner's PC"
+- id: TASK-S25-39
+  milestone: S25
+  title: "Memory: a counting allocator in a crate that may hold unsafe (off in release), bytes and allocations per span, each subsystem reporting its resident bytes against its cap (budgets as data) and checked against the allocator's independent measure, the GPU ledger by buffer kind cross-checked against wgpu's counters, the leak cycle with an absolute and a relative gate and a planted leak at three times the gate (control: a third of the gate does not trip)"
+- id: TASK-S25-40
+  milestone: S25
+  title: "cav profile compare, diff and calibrate: 12 alternated pairs (up to 20) of two binaries, a paired t on log ratios with Benjamini-Hochberg over at most 20 spans and a 2 % size floor, t-intervals, a per-span minimum detectable effect and unresolved verdicts, the A/A noise floor, load and canary; PR-S1 false flags at most 6 % and power at least 90 % at +5 % and sigma 3 % on seeded runs (control: the 7-pair sign-flip rule fails it), a planted slowdown flagged and a no-change run not"
+- id: TASK-S25-41
+  milestone: S25
+  title: "Debug views and counters on every interface: a data table of views and counter sets (leaf bounds, LOD cut, octree depth, bands, cache hit rates, stream queue, overlays) reachable from the console, the CLI and MCP with cav-debug/1 JSON and a 10-line text form, and the MCP tools profile_start, profile_stop, profile_summary, profile_span, profile_counters, profile_diff, debug_view; every response capped and the cap stated (control: a row with no handler fails)"
+- id: TASK-S25-42
+  milestone: S25
+  title: "The profiler panel: frame budget bar, CPU and GPU timeline for the last N frames, the read share, preview/refine and bake/stream fronts, memory by subsystem, counters, controls; dense and label-only per the owner; a headless screenshot of the panel from a fixture; the budget bar red past the budget and not before (control: a larger budget turns it off); the panel's own cost bounded"
+- id: TASK-S25-43
+  milestone: S25
+  title: "The perf tier (cargo xtask perf): a stored baseline per case, history.jsonl and a trend plot; work counters (drained scripts) and leaks fail on any machine, times are recorded and warned on the build PC and fail only on the machine marked as the performance machine (controls: a planted counter change fails both, a planted slowdown fails only when strict, a hand-edited baseline fails)"
+- id: TASK-S25-44
+  milestone: S25
+  title: "Optional live back-ends: a tracy feature (spans to zones, counters to plots, GPU scopes to GPU zones, allocations to memory) and a superluminal feature (markers), cav profile run --tracy, nothing in the engine naming a vendor; absent from the crate graph when off (control: the feature on shows it), a span at most 150 ns with no viewer"
+- id: TASK-S25-45
+  milestone: S25
+  title: "The profiler's record: the measurements on the build PC (span cost, overhead bounds, the machine's noise floor), ARCHITECTURE, the recipes in docs/extending/profiling.md, the validation report regenerated against the previous tag, PROGRESS"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
