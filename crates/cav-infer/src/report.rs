@@ -103,6 +103,9 @@ pub struct Study {
     pub compare_truth_start: bool,
     /// The bank's grid, or `None` for [`Study::default_bank`].
     pub bank: Option<BankSpec>,
+    /// The noise's covariance when it is not white at `sigma` (B6's coloured and shared noise):
+    /// one entry per datum of the model. The draws are `Σ^½·z` and the baseline whitens by it.
+    pub noise: Option<Sigma>,
 }
 
 impl Study {
@@ -124,6 +127,7 @@ impl Study {
             threads: 1,
             compare_truth_start: false,
             bank: None,
+            noise: None,
         }
     }
 
@@ -252,7 +256,10 @@ impl Study {
         let model = self.model()?;
         let truth = self.truth();
         let params = model.parameters();
-        let sigma = Sigma::white(model.len(), self.sigma);
+        let sigma = self.noise.clone().unwrap_or_else(|| Sigma::white(model.len(), self.sigma));
+        if sigma.len() != model.len() {
+            return Err(InferError::Mismatch(format!("Σ is of {} data, the model has {}", sigma.len(), model.len())));
+        }
         let clock = Instant::now();
         let jacobian = model.jacobian(&truth, &model.default_steps())?;
         let fisher: Fisher = fisher_of(&jacobian, &sigma)?;

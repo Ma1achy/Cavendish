@@ -154,6 +154,21 @@ impl Model {
         &self.counts
     }
 
+    /// When each datum is read out, seconds on the scene's clock, in the order of the phases:
+    /// what a covariance in time (coloured noise) is built from.
+    #[must_use]
+    pub fn readout_times(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.len());
+        for d in 0..self.shots.towers() {
+            for k in 0..self.shots.count(d) {
+                if self.shots.taken(d, k) {
+                    out.push(self.shots.readout(d, k));
+                }
+            }
+        }
+        out
+    }
+
     /// The number of data: every taken shot of every tower.
     #[must_use]
     pub fn len(&self) -> usize {
