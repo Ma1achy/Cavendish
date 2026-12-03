@@ -1216,6 +1216,15 @@
 - id: TASK-S25-30
   milestone: S25
   title: "Main's gpu tier red (2 Dec 2026): G1's twelve fast flights over the terrain at a page's rate past their 5-minute watchdog under load; G1 itself held (every hole in a far-field-cut frame); each fast-flight test split into its circles and its dives, no flight or assertion changed"
+- id: TASK-S25-31
+  milestone: S25
+  title: "The walk camera on the shared ray query's sweep: S20's SceneOccupancy retired, the walk's collision the same as S20's on its scripted tasks (E8b's second clause)"
+- id: TASK-S25-32
+  milestone: S25
+  title: "Bodies picked through the shared ray query: a body's occupancy in place of the pick's slab test over every leaf, the same first hit"
+- id: TASK-S25-33
+  milestone: S25
+  title: "Picking matter not resident: a pick past the resident chunks found from the pieces' cover; a world piece as its own selection target in the outliner"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

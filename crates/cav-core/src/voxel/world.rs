@@ -661,6 +661,29 @@ impl Brick {
         brick
     }
 
+    /// The level-0 brick of a resident chunk's cells ([`ChunkCells`], what streaming keeps): as
+    /// [`Self::of_chunk`], the same bits and materials.
+    #[must_use]
+    pub fn of_cells(cells: &ChunkCells) -> Self {
+        let mut brick = Self::empty(0, cells.key);
+        let mut tally = vec![[0u32; MAX_MATERIALS + 1]; 64];
+        for leaf in &cells.leaves {
+            let [cx, cy, cz] = decode(leaf.key);
+            let side = 1u32 << leaf.level;
+            let material = cells.palette[usize::from(leaf.material)];
+            for z in cz..cz + side {
+                for y in cy..cy + side {
+                    for x in cx..cx + side {
+                        brick.set([x, y, z]);
+                        tally[sub_index([x, y, z])][usize::from(material)] += 1;
+                    }
+                }
+            }
+        }
+        brick.take_materials(&tally);
+        brick
+    }
+
     fn take_materials(&mut self, tally: &[[u32; MAX_MATERIALS + 1]]) {
         for (s, counts) in tally.iter().enumerate() {
             if self.mask >> s & 1 == 1 {
