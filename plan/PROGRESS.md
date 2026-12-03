@@ -15,6 +15,16 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Research: vehicles done properly (2 Dec 2026) — TASK-S6-21, `docs/research/vehicles.md`, PR 352, reviewed once, fixes made
+
+The owner's ruling (vehicles as modelled bodies, separate wheels, mass where it sits, wheels that turn, realistic motion) researched:
+real mass properties per class, a part-sum layout, credit-only geometry (no mesh imported), the motion model, and what waits for S7.
+**Every size in §5 is the engine's own read** (`vehicles/engine_sizes.py`, through a throwaway test in `cav-core`); the first draft's
+quasi-static estimate was wrong in the near field and is withdrawn. Eight proposed tasks (placeholder ids `TASK-S6-NEW-a` to `-h`, to
+be numbered by the coordinator) with controls and measured margins. Open for the owner or coordinator: S6 L2's "car 1.5 t at 20 m =
+44 mrad" looks quasi-static (the engine reads ~10 mrad for 1,240 kg there); V1's roll tolerance (10 %) and the Yaris CG (2 cm) fail on
+the laid-out cars today (a fourth shell-width knob is the builder's); the artic layout is not Directive-legal (§4.1). For George: none.
+
 ## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
 
 Results, measurements and the places it parts from the research note: `docs/slices/S29.md` §7
@@ -1658,6 +1668,12 @@ Answered 22 Nov 2026 (as relayed to the S1 builder by the coordinating agent):
   tag>`; for S1 that is `s0-shell`.
 
 ## For George
+
+**Added 2 Dec 2026 (`docs/slices/S12.md` 7, TASK-S12-07): Carlton and McCabe's lift.** Their Fig. 3 lift
+(1000 kg, D = 10 m) reads about −1.03 rad at rest at the base; the engine with AION-10's defaults reads
+−0.60 (the other panels agree to 1.5 %, 0.3 % and 5 to 15 %). The engine reaches the figure with a launch
+velocity near 1 m/s. What launch velocity and arm geometry did the paper's sequence use? Default: the
+defaults of `defaults.rs` (u₀ = 3.86 m/s).
 
 **Added 2 Dec 2026 (`docs/slices/S11.md`): the noise and the first task.**
 - What is AION-10's expected phase noise per shot beyond atom shot noise? Is any part coloured
