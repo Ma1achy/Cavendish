@@ -1,6 +1,6 @@
 # A professional profiler and debug tooling, for people and for agents
 
-> Research note for the profiler tasks TASK-S25-31 … 41 (the owner's ruling of 2 Dec 2026: Cavendish gets a
+> Research note for the profiler tasks TASK-S25-35 … 45 (the owner's ruling of 2 Dec 2026: Cavendish gets a
 > proper, full profiler and debug tooling, usable in the app and headless, and designed first for the AI agents
 > that do the optimisation work). Method note, not a slice brief. Written 2 Dec 2026 on branch
 > `research/profiler`. GPU-free; no engine code was changed.
@@ -10,6 +10,11 @@
 > **R** = this repository's own code or documents; **D** = derived here; **X** = measured here (§2.5).
 > The measured numbers are from a cloud VM (Xeon 2.3 GHz, 4 vCPU, Linux), not the build PC: they are floors
 > and orderings, not the build PC's numbers. The tasks re-measure on the PC before any bound is kept.
+> The statistics (§6.3, §6.4) are checked by seeded simulations, `docs/research/profiler/stats_sim.py`
+> (numpy and scipy; output `stats_sim.out.txt`): every power, false-flag and coverage figure quoted is that
+> script's, and where a first draft of this note was wrong (n = 7 pairs with Benjamini–Hochberg detects
+> nothing) the script shows it. Requirement ids carry the prefix `PR-` (profiler requirement) so they do not
+> collide with the slices' own (G1, E7, …).
 
 ---
 
@@ -19,11 +24,11 @@
    `span!`, `count!`, `gauge!` and `tag!` macros. It records into per-thread buffers, with a compile-time
    switch (feature `prof`: off means the macros expand to nothing) and a run-time switch (one relaxed load).
    It writes a Chrome/Perfetto JSON trace and a versioned JSON summary of its own. **Not** `tracing` as the
-   instrument: measured 150 ns a span with an empty registry and 1,090 ns with `tracing-chrome` (§2.5), five
-   to twenty times ours, and its model (events with formatted fields, a subscriber that sees each one) is
-   not the one an agent needs (aggregates, counters, a schema). **Not** `puffin` as the instrument (121 ns,
+   instrument: measured 155 ns a span with an empty registry and 1,100 to 1,340 ns with `tracing-chrome` (§2.5), two
+   and a half to twenty times ours, and its model (events with formatted fields, a subscriber that sees each one) is
+   not the one an agent needs (aggregates, counters, a schema). **Not** `puffin` as the instrument (122 ns,
    frame-oriented, `puffin_egui` pins an `egui` version while this workspace pins `=0.37.0`), though its
-   scope macro is the shape we copy. **Tracy** (65 ns, live, the best viewer there is) and **Superluminal**
+   scope macro is the shape we copy. **Tracy** (72 ns, live, the best viewer there is) and **Superluminal**
    (Windows, sampling plus markers) are optional back-ends of the same macros, for a person on the dev PC;
    Optick is rejected (Windows only, last released 2020). The facade means no engine code names a vendor.
 2. **Counts beside times, as a first-class kind.** Deterministic work counters (leaves read, nodes visited,
@@ -45,8 +50,11 @@
    `trace.json` (Perfetto), `summary.json` (schema `cav-profile/1`, with a JSON Schema file) and `summary.txt`
    (≤ 40 lines): top spans by self and by total time with their call paths and source lines, the work
    counters, the frame histogram and the budget overruns, and **which spans differ in the slow frames**.
-   `cav profile compare` alternates two binaries over repeated runs and prints per-span change with 95 %
-   intervals, flagging only what is significant; exit codes and a one-line verdict are for scripts.
+   `cav profile compare` alternates two binaries over **12 pairs of runs** and prints per-span change with 95 %
+   intervals, flagging only what is significant by one stated rule (a paired *t* on log ratios, Benjamini–
+   Hochberg over at most 20 spans, a 2 % size floor): power 0.94 at +5 % and σ = 3 %, false-flag rate 4 to 5.5 %
+   with nothing changed, interval coverage 0.95 (§6.4). Seven pairs cannot do it (§6.4); exit codes and a
+   one-line verdict are for scripts.
 6. **The panel and the debug views come out of the same data.** The in-app panel (frame budget bar, CPU and
    GPU timeline of the last N frames, read share, preview/refine and bake/stream fronts, memory by
    subsystem, counters) and every debug view (overlays, leaf bounds, LOD cut, octree depth, bands, cache hit
@@ -56,11 +64,13 @@
    baseline: **work counters fail the tier** (they are machine-independent, so they are correctness-like);
    **times never fail on the build PC**, are recorded as a trend (`docs/perf/history.jsonl`), and fail only
    on a machine marked as the performance machine, with a noise model.
-8. **Eleven tasks, TASK-S25-31 … 41** (§11), each with exits and tests that have a control arm: profiling
-   on gives the same bits as off (control: a planted perturbation is caught); overhead below a bound written
-   before measuring (control: a planted per-span delay trips it); trace totals agree with `cav bench`
-   (control: a span dropped from the code is seen); the summary detects a planted slowdown and does not flag
-   a no-change run.
+8. **Eleven tasks, TASK-S25-35 … 45** (§11; 31 to 33 went to the ray-query work and 34 is reserved for splitting
+   the slow G1 flights), each with exits and tests that have a control arm: profiling on gives the same bits as
+   off (control: a poison that reaches the engine's own hash is caught); overhead below a bound written before
+   measuring, by arithmetic from microbenchmarks and counted sites, not by noisy whole-app pairs (control: a
+   planted per-span delay trips it); a named-span attribution floor and trace totals that agree with `cav bench`
+   (control: removing a hot span is seen); the summary detects a planted slowdown and does not flag a no-change
+   run.
 
 ---
 
@@ -113,9 +123,10 @@ is in it and every name in it is in the code):
 
 Levels: **L0** always when profiling is on (frame, phases: a handful a frame); **L1** subsystem operations
 (milliseconds to tens of µs; up to a few hundred a frame); **L2** fine (per chunk, per leaf block: tens to
-thousands a frame, on only with `--detail`); never per kernel call or per voxel. The **rule of grain**:
-a span is only worth it if it lasts at least 50× its own cost (§2.5): about 3 µs at 57 ns, so spans below
-~20 µs are counters. This is why the kernel has none.
+thousands a frame, on only with `--detail`); never per kernel call or per voxel. The **rule of grain**,
+one rule for the note, the catalogue and PR-P7: an **L0 or L1 span lasts at least 20 µs** at its median
+(about 300 times its own cost of 62 ns, §2.5, so the span itself is ≤ 0.3 % of what it measures), an
+**L2 span at least 5 µs** (≤ 1.2 %); anything shorter is a counter. This is why the kernel has none.
 
 `count!` and `gauge!` (§5) are the other two kinds. `tag!("scene", "town")` sets a run-level key
 (scene, parameters, threads, τ), which is how "the scene and parameters that produced them" travel with
@@ -124,29 +135,32 @@ every span of the run without being repeated in each.
 ### 2.2 Compile-time and run-time switches (zero cost when off)
 
 - **Compile time.** Cargo feature `prof` on `cav-prof` (forwarded by `cav-engine`, `cav-sim`, `cav-render`,
-  `cav`, `cav-app`). Without it every macro expands to `()` and the crate has no code at all: a test
-  compiles a probe crate both ways and compares the assembled function (or, cheaper, that
-  `cargo expand`-free `cfg` tests see the macros as empty). With it, the cost is a relaxed `AtomicU8` load
-  and a branch per site (measured 0.2 ns more than none: 0.6 against 0.4 ns, §2.5) while the run-time
-  switch is off.
+  `cav`, `cav-app`). Without it every macro expands to `()` and the crate has no code at all. Checked two
+  ways (PR-P3): a `cfg` unit test that a probe function using every macro is the empty function, and a
+  symbol check on the release binary (no `PROF_STATE` and no `cav_prof` symbol in a build without the
+  feature). With it, a site costs a relaxed `AtomicU8` load and a branch while the run-time switch is off:
+  0.1 ns more than no site at all in the microbenchmark (0.5 against 0.4 ns, §2.5), which is below the
+  noise of the measurement and is bounded by arithmetic (§2.5), not by timing the whole app.
 - **Run time.** `PROF_STATE`: off / counters / spans / spans+detail. Set by `cav profile`, `CAV_PROF=…`, the
   `profile` console line, the MCP tools and the panel's button; changeable while running (that is how an
   agent profiles the running app: start, wait, stop, fetch).
 - **Which builds have `prof`.** Recommendation: **native builds have it compiled in, off by default** (so
   any binary the agent has can be profiled without a rebuild, which saves a build per question), the page
-  does not (binary size; the page has `--features prof` when profiling it). TASK-S25-31's overhead exit
-  (§11) is the check: compiled-in-and-off within the bound of compiled-out on the benches; if it is not,
-  the default flips to opt-in and one line says why.
+  does not (binary size; the page has `--features prof` when profiling it). TASK-S25-35's overhead exits
+  (§2.5, PR-P2) are the check: the off cost by arithmetic (ns a site × sites a frame) and a code-size bound;
+  if either fails, the default flips to opt-in and one line says why.
 - **`tracing`'s own static filters** (`max_level_off` and its `release_` variants) do remove disabled
   callsites from the binary [S: docs.rs level_filters], so `tracing` is *capable* of zero cost; that is not
   why it is not chosen (§2.4).
 
 ### 2.3 Threads, rayon and the read's steps
 
-- Each thread has its own buffer (a `thread_local!` `Vec` of fixed-size records, 32 bytes: callsite id,
-  start, duration, two args) and registers its name once (`cav-read-3`, `cav-maker-1`, `cav-mesh-0`, `main`,
-  `egui`): the pool already names its threads. No lock on the hot path; buffers are drained at a frame's end
-  (the ring of last N frames for the panel) and when the thread exits.
+- Each thread has its own buffer (a `thread_local!` `Vec` of fixed-size **32-byte** records: callsite id
+  `u32`, thread `u16`, depth `u16`, start `u64`, duration `u64`, two `u32` arguments; the one record size
+  used everywhere in this note) and registers its name once (`cav-read-3`, `cav-maker-1`, `cav-mesh-0`, `main`,
+  `egui`): the pool already names its threads. No lock on the hot path; a buffer is drained into the per-name
+  histograms and the frame ring when it fills or at a frame's end, and when the thread exits (the drain is
+  in the cost measured in §2.5).
 - **A step's children run on other threads.** `pool` hands a closure to `rayon`; a span opened there has no
   parent on its own thread. The fix is a captured **context**: `let ctx = cav_prof::context()` where the
   step is made, `cav_prof::adopt(ctx)` at the closure's start, which records the parent span's id on the
@@ -165,51 +179,65 @@ every span of the run without being repeated in each.
 
 | Option | Per-span cost (X) | Viewer | Agents can read it | Verdict |
 |---|---|---|---|---|
-| **Own facade (`cav-prof`)** | 56 ns with `Instant`; 31 ns with a TSC clock; 0.6 ns off | Perfetto (JSON), the panel, a text summary | **Yes**, it is the schema | **Chosen.** Smallest; the data model (spans, counters, gauges, tags, parentage across threads) is the one needed; no vendor in engine code |
-| `tracing` + `tracing-subscriber` | 147 ns (empty registry); 0.6 ns with no subscriber | none | no; events, not aggregates | Rejected as the instrument. Its ecosystem (`tracing-tracy`, `tracing-chrome`) is its strength, and we reach Tracy another way |
-| `tracing` + `tracing-chrome` | **1,092 ns** | Perfetto | trace only | Rejected: 19× ours; a writer thread and per-event allocation. Fine for a rare trace, not for a frame with 300 spans |
-| `puffin` (+ `puffin_egui`, `puffin_http`) | 117 ns on; 2.1 ns off | its egui viewer, `puffin_viewer` | its own format | Rejected as the instrument: frame-based, no counters, a pinned `egui`. Worth copying: the macro shape, the global on/off |
-| `tracy-client` (`tracing-tracy` is the adapter) | 65 ns, no viewer connected (X); about 15 ns a zone claimed by Tracy's own docs [S, secondhand] | **Tracy** (the best live viewer: zones, memory, plots, GPU zones, lock contention) | its capture format, not ours | **Optional back-end**, a feature `tracy` for the dev PC (needs a C++ compiler at build; the server runs on the owner's machine) |
+| **Own facade (`cav-prof`)** | 62 ns with `Instant`; 30 ns with a TSC clock; 0.5 ns off | Perfetto (JSON), the panel, a text summary | **Yes**, it is the schema | **Chosen.** Smallest; the data model (spans, counters, gauges, tags, parentage across threads) is the one needed; no vendor in engine code |
+| `tracing` + `tracing-subscriber` | 155 ns (empty registry); 0.8 ns with no subscriber | none | no; events, not aggregates | Rejected as the instrument. Its ecosystem (`tracing-tracy`, `tracing-chrome`) is its strength, and we reach Tracy another way |
+| `tracing` + `tracing-chrome` | **1,100 to 1,340 ns** | Perfetto | trace only | Rejected: 18 to 22× ours; a writer thread and per-event allocation. Fine for a rare trace, not for a frame with 300 spans |
+| `puffin` (+ `puffin_egui`, `puffin_http`) | 122 ns on; 0.9 ns off (`puffin` 0.20) | its egui viewer, `puffin_viewer` | its own format | Rejected as the instrument: frame-based, no counters, a pinned `egui`. Worth copying: the macro shape, the global on/off |
+| `tracy-client` (`tracing-tracy` is the adapter) | 72 ns, no viewer connected (X); about 15 ns a zone claimed by Tracy's own docs [S, secondhand] | **Tracy** (the best live viewer: zones, memory, plots, GPU zones, lock contention) | its capture format, not ours | **Optional back-end**, a feature `tracy` for the dev PC (needs a C++ compiler at build; the server runs on the owner's machine) |
 | Superluminal (`superluminal-perf`) | not measured; markers only, a no-op off Windows [S] | Superluminal (paid, Windows, sampling plus markers) | no | **Optional markers** under a feature `superluminal`, three lines of code in the facade; the owner's choice whether to own the tool |
 | Optick (`optick`) | not measured | Optick | no | Rejected: Windows only in practice; last release 2020 [S] |
 | `cargo flamegraph` / the sampler | sampling, no per-call cost | folded stacks | text | Stays (`xtask profile`); finds the hot function without instrumenting |
 | `wgpu-profiler` | GPU only | Chrome JSON, Tracy | trace | **Read, not adopted**: the ring-of-queries design in §3 is its design; we need the same on our own types and with the page's constraints; adopting it adds a crate whose version follows `wgpu`'s major (this repo pins `=30.0.2`) |
 
-The cloud VM's `Instant::now()` costs 24 ns a read (49 ns for the pair), a virtualised clock; Windows'
-`QueryPerformanceCounter` is of the same order [M]. The cost is the clock, not the record: the push into a
-thread-local vector with a TSC clock is 31 ns, the same with `Instant` 56 ns. `rdtsc` is `unsafe` and the
+The cloud VM's `Instant::now()` costs 25 ns a read (50 ns for the pair), a virtualised clock; Windows'
+`QueryPerformanceCounter` is of the same order [M]. The cost is the clock, not the record: the push of a
+32-byte record into a thread-local buffer, drain included, with a TSC clock is 30 ns, the same with
+`Instant` 62 ns. `rdtsc` is `unsafe` and the
 workspace forbids that, so the choice is: start with `Instant` (it is the one clock that also works in the
 page), and if the overhead exit fails, move the clock into the small crate that may hold `unsafe` (§4.2).
 
-### 2.5 Measured: the cost of a span (X)
+### 2.5 Measured: the cost of a span (X), and the bounds that follow
 
-Source: `docs/research/profiler/spanbench.rs` (a scratch crate, not part of the workspace; its
-`Cargo.toml` is kept as `spanbench.Cargo.toml.txt`), output `spanbench.out.txt`. A span around a
-0.4 ns body, two million iterations, median of seven, release, an idle 4-vCPU VM.
+Source: `docs/research/profiler/spanbench.rs` (a scratch crate, not part of the workspace; its `Cargo.toml`
+is kept as `spanbench.Cargo.toml.txt`), output `spanbench.out.txt`. A span around a 0.4 ns body, two
+million iterations, median of seven, release, an idle 4-vCPU VM. The record is the design's 32 bytes and the
+buffer is **drained** (into a per-name log₂ histogram) every 4,096 spans, so a frame's end work is in the
+number; the first version of the benchmark (24-byte record, a never-drained 2 M-entry buffer, `puffin` 0.19)
+flattered the push and is kept as `spanbench-first-version.out.txt` (TSC 35, `Instant` 57 ns).
 
 | | ns a span |
 |---|---|
 | the body alone | 0.4 |
-| own, compiled in, run-time **off** | 0.6 |
-| own, **on**, TSC clock, thread-local push (24-byte record) | 31.4 |
-| own, **on**, `Instant`, thread-local push | 56.3 |
-| `Instant::now()` + `elapsed()` alone | 49.2 |
-| `tracing` span, no subscriber | 0.6 |
-| `tracing` span, empty `Registry` | 147.5 |
-| `tracing` span, `Registry` + `tracing-chrome` to `/dev/null` | **1,092** |
-| `puffin` scope, off / on | 2.1 / 117.2 |
-| `tracy-client` span, no viewer | 64.6 |
+| own, compiled in, run-time **off** | 0.5 |
+| own, **on**, TSC clock, 32-byte record, drained | 30.4 |
+| own, **on**, `Instant`, 32-byte record, drained | 61.9 |
+| `Instant::now()` + `elapsed()` alone | 50.0 |
+| `tracing` span, no subscriber | 0.8 |
+| `tracing` span, empty `Registry` | 154.5 |
+| `tracing` span, `Registry` + `tracing-chrome` to `/dev/null` | **1,341** (min 1,097) |
+| `puffin` 0.20 scope, off / on | 0.9 / 121.7 |
+| `tracy-client` span, no viewer | 71.9 |
 
-What follows, written as criteria for TASK-S25-31 **before it measures on the PC**:
+**The bounds, written before TASK-S25-35 measures on the PC, and how each is judged.** A whole-app A/B on
+the build PC cannot resolve effects of 0.5 %: S25 §7.1 records the same read taking 66.7 s and 50.0 s on
+that PC, and §6.4's own minimum detectable effect with 12 pairs at σ = 3 % is 4.6 %. So the small bounds are
+**arithmetic from measured parts**, and the whole-app pair is a check that can only *fail* them by evidence:
 
-- A frame with 300 L1 spans at 57 ns is 17 µs, 0.4 % of the flythrough's 4.4 ms p50: a bound of **3 %**
-  for spans on (L0 + L1) is generous, **8 %** with `--detail`, **1 %** counters only, **0.5 %** compiled in
-  and off (against compiled out). All as the ratio of medians of alternated runs, with its 95 % interval
-  (§6.4), judged at the upper end of the interval.
-- Control: a build with a deliberate 2 µs spin in every span must *fail* the 3 % bound on the same benches.
-- The VM numbers are not carried to the PC; they set the order: the facade is a few tens of ns, `tracing`
-  with a Chrome writer is a microsecond. If the PC's `Instant` is slower than 60 ns, the bounds are
-  re-stated with the PC's number written first.
+| Bound (share of the flythrough's frame p50, read off) | Judged by | Written value |
+|---|---|---|
+| **Compiled in, run-time off** (PR-P2a) | (ns a site on the PC, from the microbenchmark run there) × (sites executed a frame, **counted** by one run with state on: the profiler's own `prof.sites` counter) ÷ p50. At most 5,000 sites a frame | **≤ 0.1 %** (0.5 ns × 5,000 = 2.5 µs of 4.4 ms is 0.06 %); **and** the release binary's `.text` with `prof` on, state off, no more than **2 %** above the build without it, and the build without it has no `prof` symbol (code check) |
+| **Counters only** (PR-P2b) | ns a counter add × counter adds a frame, counted | **≤ 0.5 %** |
+| **Spans on, L0 + L1** (PR-P2c) | (ns a span on the PC, drain included, microbenchmark) × (spans a frame, counted) ÷ p50. 300 spans × 62 ns = 19 µs is 0.4 % | **≤ 1 %** |
+| **Spans on with `--detail`** (PR-P2d) | the same with the L2 count (at most 5,000 a frame) | **≤ 5 %** |
+| **End-to-end check** (PR-P2e) | 12 alternated pairs, off against spans-on, §6.4's rule: the check **fails only if the interval's lower end is above the bound** (confidently over); an interval that straddles the bound is reported `unresolved` with the run's MDE, which is not a pass of the arithmetic and not a failure of it | the bounds above |
+
+- **Control (PR-P2):** a build with a deliberate 2 µs spin in every span is run through the same
+  arithmetic: it must fail PR-P2c (2 µs × 300 = 0.6 ms is 14 % of 4.4 ms), and a build with a planted 200 ns delay
+  on every *site* must fail PR-P2a. A bound that these cannot trip is not a bound.
+- The VM numbers are not carried to the PC; they set the order. If the PC's `Instant` pair costs more than
+  100 ns, PR-P2c is re-stated with the PC's number written first, in the slice's notes, and the 1 % is kept.
+- **Tracy compiled in** (TASK-S25-44, PR-T2): a span with no viewer ≤ 150 ns on the PC and PR-P2c's
+  arithmetic ≤ 2 %.
 
 ### 2.6 Determinism with profiling on
 
@@ -225,12 +253,20 @@ The forward model's bits must not depend on whether anyone is looking. By constr
 3. **No effect on floating-point state.** No `f32`/`f64` arithmetic on the engine's values; the profiler's
    own statistics are computed after the run on its own data.
 
-Tests (TASK-S25-31, extended by -32): the bundle hash, the signal hash (`59fc4145077f10b7` style: the S25
-record's), the leaves-read ledger, and a headless render's pixels on `town` (GPU tier) identical with
-`PROF_STATE` off, counters, spans and spans+detail, at 1 and 8 threads. **Control:** a test-only feature
-`prof-poison` that makes the profiler's span-end add one ulp to a thread-local the test reads — a test that
-cannot see that perturbation is not a test; with it, the equality test must fail. A second control: the
-same comparison between two *different* scenes must differ (the hash can tell).
+Tests (TASK-S25-35, extended by -36) **(PR-P1)**: the bundle hash, the signal hash (`59fc4145077f10b7`
+style: the S25 record's), the leaves-read ledger, and a headless render's pixels on `town` (GPU tier)
+identical with `PROF_STATE` off, counters, spans and spans+detail, at 1 and 8 threads.
+
+**Control, which has to reach the engine's own hash.** A thread-local the test reads would prove only that
+the comparison can see a thread-local. So the poison goes where the bits are made: a test-only feature
+`prof-poison` of `cav-prof` makes `cav_prof::poison(x: f64) -> f64` return `x` unchanged when the state is
+off and `x` plus one ulp when it is on; with the feature, `cav-sim`'s read wraps each leaf block's partial
+sum in it (`let sum = cav_prof::poison(sum)`, one `cfg`-gated line, absent without the feature, like the
+other controls' hooks in the engine). The read's bundle hash, signal hash and ledger sum then differ between
+state off and state on, and **PR-P1 must go red on that build**: the control is that the test run
+against the poisoned build fails, and a second control that the same comparison between two *different*
+scenes also differs (the hashes can tell). Without the poison feature the profiler's own code has no
+path to an engine value (the lint-style test of point 1).
 
 ---
 
@@ -320,8 +356,12 @@ never subtracts a CPU time from a GPU time; it compares durations.
    `Streaming` bytes against its `Caps`, the mesh cache, the forward store's signals, the region cache's
    buffers, the UI's textures, the GPU ledger's kinds. The budgets are data (a `budgets.ron`: name, cap,
    warn fraction) and the panel shows each as used/cap.
-3. **Unaccounted** = allocator live − Σ owners' reports. Not zero (the stack of the standard library,
-   `String`s, `HashMap` overhead nobody reports), but **stable**; the leak detector watches its slope.
+3. **Unaccounted** = allocator live − Σ owners' reports. This is a *definition*, so "owners + unaccounted =
+   live" is not a test of anything and is not one (it was in a first draft as M2's first half). What can
+   fail is the pair of facts below: that unaccounted does not grow (§4.3), and that each owner's report is
+   honest, checked against the allocator **independently** (PR-M2b): building one owner's structure alone
+   (the octree, a chunk set, the mesh cache) under `alloc_bytes` must give within **10 %** of what its
+   `memory()` reports (control: a report that leaves out a `Vec` of 20 % of the structure fails).
 
 Why not tag every allocation with a subsystem (a header on each block, a thread-local "current subsystem"
 tag): the header costs memory and cache on a per-block basis; a freed block's subsystem can differ from
@@ -341,11 +381,26 @@ the allocator on, control a deliberate extra atomic on every allocation.
 
 ### 4.3 Leaks
 
-A leak is live bytes that grow with repetition of something that should be neutral. Test: load a scene,
-run, unload (or edit and undo), `k = 6` times; record `live` after each at a quiescent point (workers held,
-streaming idle); fit the slope over cycles 2–6. **Pass:** slope ≤ 1 % of cycle-1's live bytes per cycle and
-GPU ledger live bytes by kind back to cycle-1's. **Control:** a test-only hook leaks 1 MiB a cycle; the
-test must see it. The same measure runs as the `perf` tier's memory row.
+A leak is live bytes that grow with repetition of something that should be neutral. Test (PR-M2a): load a
+scene, run, unload (or edit and undo), **8 cycles**; record `live` after each at a quiescent point (workers
+held, streaming idle); discard cycles 1–2 (caches warming) and fit the slope over 3–8. Two gates, both
+written before measuring, because a relative gate alone is blind on a big heap: `cav run town` has about
+1.09 GB resident (S25 §7.1; the streaming cap is 512 MiB), where 1 MiB a cycle is 0.1 %.
+
+- **Gate A (total):** slope of allocator live ≤ **0.25 % of cycle-1's live bytes per cycle**
+  (2.7 MB at town's 1.09 GB).
+- **Gate B (unaccounted, absolute):** slope of unaccounted ≤ **256 KiB per cycle**. Unaccounted is small and
+  stable (tens of MB), so this is the sharp detector; Gate A is the backstop for a leak the owners also
+  report.
+- **GPU:** the ledger's live bytes and buffer count by kind equal cycle 3's at cycle 8, exactly.
+- **Control:** the planted leak is **sized from the measured cycle-1 live**, not a constant: three times the
+  larger gate, `max(3 × 0.0025 × live₁, 768 KiB)` bytes a cycle (8.2 MB at town's 1.09 GB; 768 KiB on a
+  small scene), made by a test-only hook that holds each cycle's allocation. Both gates must trip on it, and
+  a second control, a leak of a third of Gate B (85 KiB), must **not** trip (the gate is not hair-trigger).
+  If the clean run itself exceeds a gate, that is a finding about the engine (something grows), recorded
+  and fixed, not a reason to move the gate.
+
+The same measure runs as the `perf` tier's memory row.
 
 ---
 
@@ -353,9 +408,27 @@ test must see it. The same measure runs as the `perf` tier's memory row.
 
 | Class | Meaning | Compared by `diff` as |
 |---|---|---|
-| `work.*` | **Deterministic** given scene, parameters and seed, independent of thread count and timing: `read.leaves_read`, `read.nodes_visited`, `read.series_terms`, `read.kernel_calls` (by regime), `read.chunks_opened`, `octree.nodes_built`, `mesh.vertices`, `gpu.draw_calls`, `gpu.bytes_uploaded` (per scripted frame) | **exactly**: any change is reported with its ratio and flagged |
-| `state.*` | Depends on timing or order but bounded: `stream.cache_hits` / `misses` (the worker race), `stream.let_go`, queue lengths, `pool.steals` | statistically, from repeated runs; never an exact gate |
+| `work.*` | **Deterministic** given scene, parameters, seed and the script's mode (below), independent of thread count and timing | **exactly**: any change is reported with its ratio and flagged |
+| `state.*` | Depends on timing or order but bounded: `stream.cache_hits` / `misses` (the worker race), `stream.let_go`, `stream.queue` lengths, `pool.steals`, and — in the asynchronous scripts — what streaming and meshing produce in a frame | statistically, from repeated runs; never an exact gate |
 | `gauge.*` | A value sampled each frame (queue length, resident bytes, bake front, preview/refine level) | as a series, p50/p99 |
+
+**Which counter is `work.*` depends on the script**, because the flythrough's draw is not a pure function of
+the camera: S25 §7.1 records that with the read beside, "the read's arrival changes the LOD frames", and
+which chunks are resident when a frame is drawn is a race between the camera and the makers. A first draft
+listed `gpu.draw_calls`, `gpu.bytes_uploaded` and `mesh.vertices` as `work.*` everywhere; the perf tier would
+then have failed on any machine merely faster or slower. The rule:
+
+| Script | `work.*` (exact) | `state.*` (statistical) |
+|---|---|---|
+| `read` (`cav bench tower`-like: one tower or all, a tolerance) | `read.leaves_read`, `read.nodes_visited`, `read.series_terms`, `read.kernel_calls` by regime, `read.chunks_opened`, `octree.nodes_built`, `world.chunks_made` | none of the draw counters exist |
+| `bake` (`cav run`: the signal) | the same read counters, `bake.shots`, `bake.steps` | — |
+| `flythrough --drain` (**synchronous drain**: before each scripted frame the script waits for the streaming and meshing queues to empty and holds the read off, as `settle_world` does) | all read counters, **and** `gpu.draw_calls`, `gpu.dispatches`, `gpu.bytes_uploaded`, `mesh.vertices`, `mesh.chunks_meshed`, `stream.made` per scripted frame | `stream.cache_hits` / `misses`, `pool.steals`, timings |
+| `flythrough` (asynchronous, as the app runs; `--read off|beside`) | the read counters only (the read is independent of the camera) | `gpu.*` draw and upload counters, `mesh.*`, `stream.*` |
+
+PR-P5 and PR-R1 test this in the open: `flythrough --drain` at `CAV_THREADS=1` and 8 and with two cores
+loaded by a spinner gives **identical** `work.*`, and the asynchronous `flythrough` is run under the same
+loads and its `gpu.draw_calls` is *expected to differ* (the test asserts that it does: the control that the
+classification is needed, and the one that fails if someone re-declares it `work`).
 
 - **Increment at block grain, not call grain.** A kernel call count is `add(calls_in_this_leaf_block)` once
   per block of a few hundred calls, or derived from what the loop returns (the walk already returns its node
@@ -366,7 +439,8 @@ test must see it. The same measure runs as the `perf` tier's memory row.
   test, proving the test can see non-determinism; it is then re-declared `state`).
 - **Why this matters for the agent.** On a loaded Windows PC the same read has taken 66.7 s and 50.0 s in
   two runs (S25 §7.1: 66.71, 49.73, 49.98 s); the leaves read were 688,799 every time. "This change reads
-  4.8× fewer leaves" is proved by one run; "this change is 3 % faster" needs seven alternated runs. The
+  4.8× fewer leaves" is proved by one run; "this change is 3 % faster" needs twelve alternated pairs and a
+  quiet enough machine (§6.4: at σ = 3 % the smallest change seen reliably is 4.6 %). The
   hot-spot report therefore lists, for each hot span, its counters per call (leaves per call, terms per
   leaf), so the next question — *what work is this span doing too much of?* — is answered in the same file.
 
@@ -380,9 +454,9 @@ test must see it. The same measure runs as the `perf` tier's memory row.
 cav profile run <scene> --script flythrough|read|bake|exec:<file> [--frames N] [--tower n] [--tolerance τ]
                         [--read off|beside] [--threads n] [--detail] [--gpu-stats] [--out DIR]
 cav profile show   <summary.json> [--top N] [--json]
-cav profile compare --a <cav-binary> --b <cav-binary> --runs 7 [--noise-floor] -- <the run's arguments>
-cav profile diff   <a.json> <b.json> [--threshold 2%] [--fail-on regression|any|work]
-cav profile calibrate [--runs 10]        # A/A: this machine's noise floor and load baseline
+cav profile compare --a <cav-binary> --b <cav-binary> --pairs 12 [--max-pairs 20] [--resolution 5%] -- <the run's arguments>
+cav profile diff   <a.json> <b.json> [--threshold 2%] [--fail-on regression|work|any]
+cav profile calibrate [--pairs 10]       # A/A: this machine's noise floor and load baseline
 cav profile flame  <summary.json>        # folded stacks for a flamegraph (text)
 ```
 
@@ -390,15 +464,22 @@ cav profile flame  <summary.json>        # folded stacks for a flamegraph (text)
 stdout is the **one-line verdict**:
 
 ```
-PROFILE ok scene=town script=flythrough frames=600 p50=4.41ms p99=15.4ms budget=16.7ms over=12(2.0%) bound=CPU top=read.leaf_block:41%self rc=0
+PROFILE ok scene=town script=flythrough frames=600 p50=4.41ms p99=15.4ms budget=16.7ms(info) over=12(2.0%) bound=CPU top=read.leaf_block:41%self rc=0
+PROFILE over-budget scene=town script=flythrough frames=600 p50=4.41ms p99=15.4ms budget=10ms(enforced) over=41(6.8%) rc=2
 ```
 
-Scripts: `run` exits **0** (ran, within budget or no budget asked), **1** (error: bad arguments, a scene
-that does not load; the message on stderr), **2** (ran but a stated budget was exceeded, `--budget-ms` or
-the data budget). `diff` and `compare`: **0** no significant change; **2** a significant regression (a time
-or a work counter); **3** significant improvement(s) only; **4** inconclusive (the noise is too large for
-the stated resolution: more runs or a quieter machine); **1** error. The verdict line says why in one line
-(`DIFF regression: render.bricks +6.1% [3.9,8.4] work: gpu.draw_calls +0, read.leaves_read +0`).
+**Exit codes, written so that `set -e` scripts behave.** **0 means "nothing to stop for"**, whatever the
+verdict word says. `run`: **0** it ran (a `--budget-ms` or data budget not given, or met; without one the
+verdict shows `budget=…(info)` and the overruns are reported, not enforced); **1** error (bad arguments, a
+scene that does not load; the message on stderr); **2** it ran and an *enforced* budget was exceeded.
+`diff` and `compare`: **0** no significant regression: the verdict word is `unchanged` or `improved`, and an
+improvement is **not** a failure; **2** a significant regression (a time span flagged slower, or a `work.*`
+counter that rose); **4** inconclusive (too few usable pairs, or noise too large for the stated resolution
+on the hottest spans: more pairs or a quieter machine); **1** error. **3** exists only with `--fail-on any`
+(stop on *any* significant change, an improvement or a fall in work included, for a script that must
+re-baseline on purpose). `--fail-on work` makes only a rise in a `work.*` counter exit 2 and shows timing
+changes without failing (the mode for a loaded machine, and the build PC's). The verdict line says why in
+one line (`DIFF regression: render.bricks +6.1% [3.9,8.4] | work: gpu.draw_calls +0, read.leaves_read +0 | n=12 mde=4.6%`).
 
 ### 6.2 `summary.json`, schema `cav-profile/1`
 
@@ -421,12 +502,14 @@ for scenes) is checked by a test (generated = committed; a sample validates).
   gpu{ available, scopes[{name, count, total_ns, p50_ns, p99_ns, max_ns}], align_uncertainty_ns, stats? },
   memory{ allocator{live, peak, allocs, unaccounted}, subsystems[{name, bytes, cap, peak}], gpu_kinds[{kind, live, peak, count}] },
   hotspots[{ rank, name, why, self_pct, count, path, file, line, counters_per_call }],
-  slow_frames{ n, spans_over_represented[{name, ratio, extra_ms_per_frame}] },
+  slow_frames{ n_slow, excess_ms, spread_ms, distinct, entries[{name, extra_ms, share_of_excess, slow_frames_led}], isolated_hitches[{span, frame, ms, ratio_to_p50}] },
   verdict{ text, exit } }
 ```
 
-Percentiles from a per-name log-bucket histogram (3 significant digits, 1 µs to 100 s: about 2,000 u32
-buckets ≈ 8 KB a name; 200 names ≈ 1.6 MB), exact to 1 %; no raw events are kept except for the trace.
+Percentiles from a per-name log-bucket histogram: buckets 1 % wide from 1 µs to 100 s is
+ln(10⁸)/ln(1.01) = 1,851, so **about 1,900 `u32` buckets ≈ 7.6 KB a name, 200 names ≈ 1.5 MB**, a
+percentile exact to the bucket's 1 % width (not "3 significant digits", which would need ten times the
+buckets); no raw events are kept except for the trace.
 
 `summary.txt` is the same in ≤ 40 lines: the verdict, the frame line, the budget overruns, the top eight
 spans by self time and the top five by count (name, count, self %, total, p50/p99, `file:line`, the
@@ -440,55 +523,129 @@ The few spans worth looking at, chosen by rule and stated: **(a)** self time ≥
 usual suspects, with their heaviest call path, e.g. `read.tower > read.contribution > read.leaf_block`);
 **(b)** count × per-call self ≥ 3 % with count ≥ 10,000 (death by a thousand calls: listed with "reduce
 the count or the grain"); **(c)** parallelism below 50 % of the threads asked on a step above 5 % of wall
-(a serial section); **(d)** the **slow-frame differential**: spans whose share of the slowest 1 % of
-frames is at least 1.5× their share of the median frames, with extra ms per frame — this is the p99
-question the flythrough work kept asking (what *is* different in the 15 ms frames?), asked of the data by
-default. Each entry carries file:line, counters per call and the run's scene and parameters. A test plants a
-known hot span (a spin of 30 % of a frame in `read.walk`) and asserts the report ranks it first, and runs a
-profile of a deliberately flat workload and asserts (a)–(d) produce *no* entries rather than the top of
-the noise (control for "the report always says something").
+(a serial section); **(d)** the **slow-frame differential**, which answers the p99 question the flythrough
+work kept asking (what *is* different in the 15 ms frames?). Each entry carries file:line, counters per
+call and the run's scene and parameters.
+
+**(d) with its significance rule** (a first draft ranked spans by "share in the slowest 1 % of frames ≥ 1.5×
+the median's", which on 600 frames is six frames and has no significance: with rare 4× hitches scattered
+over random span-frames, 76 % of simulated runs produced an entry). The rule, simulated in
+`stats_sim.py` §7 (600 frames, 40 spans, 15 % jitter, 400 runs each):
+
+1. **Enough frames:** at least 200, else the section says `too few frames (n)` and stops.
+2. **The slow set** is the slowest `max(20, 1 %)` frames by frame time (20 of 600).
+3. **They must be distinct.** Their mean excess over the other frames must be at least `max(0.5 ms, 3 σ̂)`,
+   with σ̂ = 1.4826 × the median absolute deviation of the other frames' times. Otherwise there is no entry:
+   the slowest frames are the ordinary tail of the jitter, and the report says so (`slow frames not
+   distinct: +0.9 ms, 2.1 σ̂`).
+4. **An entry is a span** whose extra ms in the slow frames is at least **0.25 ms** and **20 % of the
+   excess**, and which is the largest contributor (over its own median) in **at least 3 of the slow
+   frames**: a cause that recurs, not a one-off.
+5. **Isolated hitches** (one span-frame at ≥ 3× that span's p50, the worst five) are listed separately and are
+   never entries.
+
+Simulated: a flat workload gave an entry in **0 of 400** runs; 20 isolated 4× hitches gave an entry in
+12.5 % of runs, and **every** entry was a span that really hitched in three or more of the slowest frames
+(0 entries for a span that never hitched, in 400 runs); one span stalling 6 ms in 25 frames was found and
+ranked first in **400 of 400**. (An independence-permutation p-value was tried first and abandoned: a span
+whose stalls cause the slow frames is also heavy-tailed in the shuffled data, so the test could never
+separate a cause from its own variance.)
+
+**Controls (PR-P10):** a planted hot span (a spin of 30 % of a frame in `read.walk`) ranks first in (a); a
+planted recurring stall ranks first in (d); a deliberately flat workload produces **no entry in any of
+(a)–(d)**; scattered hitches produce none in (d) beyond spans that did hitch three times (the control for
+"the report always says something").
 
 ### 6.4 Comparing two builds: noise-aware, alternated
 
 The 15 % quiet rule of S25 was **not met for a whole session** (30–41 % mean load, the agent itself,
-S25 §7.1). The method must work on that PC, not wait for a quiet one.
+S25 §7.1). The method must work on that PC, not wait for a quiet one, and must say so when it cannot.
 
-- **Alternated runs.** `compare` runs A, B, A, B, … (n ≥ 5 pairs, default 7; the order within a pair
-  alternating) so slow drift (thermal, boost clocks, another process) falls on both. The unit of analysis
-  is the **pair's log ratio** per span: `log(B_i / A_i)` of its total self time per frame (or per call).
-- **The estimate and its interval.** The Hodges–Lehmann median of the pair log-ratios, a 95 % **paired
-  bootstrap** (percentile) interval over the pairs, reported as a percentage change `[lo, hi]`. With 7 pairs
-  the exact sign-flip test's smallest two-sided p is 2/128 ≈ 0.016, so the bootstrap is a report, the
-  sign-flip is the gate.
-- **What is flagged.** A span is flagged when its interval lies wholly outside ±`max(threshold, MDE)`,
-  where the threshold defaults to 2 % and **MDE** is the machine's minimum detectable effect from
-  `calibrate` (A against A, 10 pairs: the pooled spread of the pair log-ratios of the root span; stored in
-  `target/prof/noise.json` with the host's load). Across the ~hundred spans tested, **Benjamini–Hochberg at
-  5 %** controls the false discoveries; only spans with self ≥ 1 % of the run are tested, the rest are
-  listed unflagged. A pair is dropped when the host's load during either of its runs exceeded twice the
-  calibration's median (the loads are in the files); `n_used` is printed, and below 4 pairs the verdict is
-  *inconclusive* (exit 4), never a guess.
-- **Canary.** Before and after each run a fixed 20 ms integer spin is timed (`load.canary_ms`): the machine's
-  momentary speed. It is a covariate, not a filter: the report lists the canary's change between A and B
-  (a 5 % slower canary on B explains a 5 % slowdown), and `compare` prints it beside the verdict. A test
-  checks that the canary tracks a planted background spinner.
-- **Work counters** are compared exactly on the same pairs: identical in all pairs → "unchanged"; changed
-  → flagged with the ratio, never subject to noise. This is the part an agent can use on any machine.
+**One rule, stated once.** A first draft combined a sign-flip gate, a percentile-bootstrap interval, a
+threshold and a minimum detectable effect, and the combination had no stated power. `stats_sim.py` (§1, §2,
+§4) showed three defects: with **7 pairs the exact sign-flip test's smallest p is 2/128 = 0.0156, and
+Benjamini–Hochberg at 5 % over *m* spans needs a smallest p of 0.05/*m***, so the power at +5 % and σ = 3 % is
+0.93 for *m* = 1, **0.06 for *m* = 5 and 0.00 for *m* = 20 and 100**; a percentile bootstrap of the median
+covers **0.877** of the time at 7 pairs (0.941 at 12), not 0.95; and "interval wholly above +2 %" has power 0.66
+at 7 pairs before any BH (the reviewer's simulation; `stats_sim.py` reproduces the other two). The rule that replaces it:
+
+1. **The pairs.** `compare` runs A, B, A, B, … in **pairs, default 12** (24 runs; the order within a pair
+   alternating), so slow drift (thermal, boost clocks, another process) falls on both. The unit is the pair's
+   **log ratio** `d = ln(x_B / x_A)` of a span's total self time per frame (per run for the read and bake
+   scripts). A pair is **dropped** when the host's load during either run exceeded twice the calibration's
+   median or its canary moved by more than 3 σ of the calibration's; `n_used` is printed. **Fewer than 8
+   usable pairs is `inconclusive`** (exit 4), never a guess. If the hottest spans' MDE (below) exceeds the
+   asked `--resolution` (default 5 %), `compare` adds pairs four at a time up to `--max-pairs` (20).
+2. **Which spans are tested.** The up-to-**20** spans with the largest self time in A that are at least 1 %
+   of the run; *m* is that number, printed. The rest are listed, untested.
+3. **The test.** For each tested span a **paired t-test on its `d`** (n_used − 1 degrees of freedom), two-sided;
+   the *m* p-values go through **Benjamini–Hochberg at 5 %**.
+4. **The flag.** A span is flagged **iff** BH rejects it **and** |mean `d`| ≥ ln(1.02) (the size floor θ,
+   default 2 %, `--threshold`). Its direction is the sign of the mean.
+5. **The interval** printed is the **t-interval** of the mean `d`, 95 %, back-transformed to a percentage.
+   Measured coverage **0.954 at 7 pairs, 0.950 at 12, 0.948 at 16** (the bootstrap is not used).
+6. **Per-span MDE.** For each span, the smallest effect that this sample would have seen:
+   `MDE_j = (t₁₋₀.₀₅/(2m) + t₀.₉) · s_j / √n_used`, with `s_j` the sample standard deviation of that
+   span's own `d` (so short, noisy spans have a larger MDE than the root: the first draft took one value
+   from the root span for all). A span that is *not* flagged is `unchanged` only if `MDE_j ≤ --resolution`,
+   else `unresolved`. The formula is slightly optimistic: at δ = MDE the simulated power is 0.88, not 0.90
+   (0.876, 0.876, 0.878; `stats_sim.py` §6; it is 0.72 where the 2 % floor binds, at σ = 1.5 %). If nothing is
+   flagged and one of the three hottest spans is `unresolved`, the verdict is `inconclusive`.
+7. **Work counters** are compared exactly on the same pairs: identical in all pairs → unchanged; changed →
+   flagged with the ratio, never subject to noise (and the class rules of §5 decide which counters are
+   exact in which script). This is the part an agent can use on any machine.
+8. **Sensitivity, reported not gating:** the signed-rank *p* beside each flagged span. Under heavy tails
+   (10 % of pairs hit by a 15 % spike) the paired t's power falls from 0.94 to 0.56 (signed-rank 0.62); the
+   gate that guards against it is the load/canary drop in (1), not a different test.
+
+**What the rule delivers (simulated, seeded; `stats_sim.out.txt`), paired t on `d`, BH over m ≤ 20, floor 2 %:**
+
+| | n = 7 | 8 | 10 | **12** | 14 | 16 |
+|---|---|---|---|---|---|---|
+| power at +5 %, σ = 3 %, one real change among m = 20 | 0.45 | 0.58 | 0.83 | **0.94** | 0.98 | 0.995 |
+| the same, m = 5 | 0.74 | 0.85 | 0.95 | **0.99** | 1.00 | 1.00 |
+
+At σ = 6 % the same rule's power at +5 % is 0.26 at 12 pairs and 0.61 at 20, which is what `inconclusive`
+(and the MDE of 9 %) is for. False flags with nothing changed (m = 20): any false flag in 0.0 % of runs at
+σ = 1 %, **4.1 % at σ = 3 %, 5.5 % at σ = 6 %** (the BH level, 5 % ± 0.3 % of simulation error);
+with 4 of the 20 spans really +5 %, the mean false discovery proportion is 0.024 (bound 0.05). A run-to-run
+drift shared by all spans (σ_c = 2 %) leaves the false-flag rate at 4.4 %, but when it happens it moves
+every span at once: that is what the canary and the load drop are for, and why a `compare` verdict prints the
+canary's change next to the flags (a 5 % slower canary on B explains a 5 % slowdown).
+
+**The machine's noise floor and the load baseline.**
+- `cav profile calibrate` runs A against A (default 10 pairs) and stores, in `target/prof/noise.json`, the
+  spread `s` of each span's `d` against the span's duration and the host's load, so that `compare` can say
+  before it starts what a given pair count can resolve (and so a run on the PC at 35 % load prints
+  `mde=7.8%` and does not pretend).
 - **The Windows background-load baseline.** On Windows: `GetSystemTimes` sampled at 1 Hz (the sampler tool
   already links `windows-sys`; the profiler reads the system's idle fraction, minus its own process's CPU
   from `GetProcessTimes`), on Linux `/proc/stat`. The run records `before`, `during_mean`, `during_max`.
   The agent's own load is part of what it must account for, so `compare` prints it: "load 31 % mean,
   A 29 %, B 34 %: B ran slower and busier".
-- **Statistics tests (controls).** (i) *Synthetic, seeded*: pair log-ratios drawn from `N(δ, σ)`, σ from the
-  calibration's range (1–6 %): at δ = 0, the flag rate over 2,000 draws ≤ 5 % (per span before BH, ≤ 5 %
-  per run after); at δ = +5 % and σ = 3 %, n = 7, detection ≥ 90 %; at δ = +5 % and σ = 15 %, the verdict is
-  *inconclusive*, not "no change". (ii) *Planted slowdown, real*: `CAV_PROF_PLANT=read.walk:+50%` busy-waits
-  in the span after its work; `compare` of the planted build against itself-unplanted must flag
-  `read.walk` (and not an unrelated span) in 7 of 7 alternated runs on a small scene. (iii) *A/A real*:
-  seven alternated runs of one build must return exit 0 or 4 — never 2 or 3; the test passes on
-  inconclusive (a loaded machine) but its planted-arm twin must return 2 and must **not** pass on
-  inconclusive. Neither tolerance is moved to pass: if (iii) flakes, the threshold stays and the
-  load gate gets stricter.
+- **Canary.** Before and after each run a fixed 20 ms integer spin is timed (`load.canary_ms`): the machine's
+  momentary speed. A test checks that it tracks a planted background spinner.
+
+**Statistics tests (PR-S), every one with its control.**
+- **PR-S1 (synthetic, seeded):** pair log-ratios from `N(δ, σ)`; at δ = 0, σ ∈ {1, 3, 6} %, *m* = 20, 12
+  pairs, 6,000 draws: runs with a false flag ≤ **6 %** (simulation error 0.3 %); at δ = +5 %, σ = 3 %, *m* = 20:
+  detection ≥ **90 %** (0.94 measured here); at σ = 6 %, the verdict is `unresolved`/`inconclusive`, never
+  `unchanged`. **Control:** the same test run on the first draft's rule (7 pairs, sign-flip, BH) must fail
+  the 90 % criterion (it measures 0.00), and an unpaired mean-of-ratios version must flag noise.
+- **PR-S2 (planted slowdown, real):** `CAV_PROF_PLANT=read.walk:+50%` busy-waits in the span after its work;
+  `compare` of the planted build against the unplanted flags `read.walk` (and no unrelated span), exit 2.
+  **Control:** planted `+0 %` flags nothing.
+- **PR-S3 (A/A, real) and its flake policy.** A real A/A comparison *cannot* be asserted at the statistical
+  level without flaking about one run in twenty (the false-flag rate is 4 to 5.5 %, by design). So the real
+  test uses a **size floor of 10 %** (`--threshold 10%`, at which a false flag needs a mean `d` of 10 %, six
+  standard errors at σ = 6 %, a chance below 10⁻⁷ over 20 spans by the simulation's own model) and **exact counters**, and
+  asserts exit 0 or 4, never 2: a loaded PC returns 4 (inconclusive) and the test **reports `skipped:
+  inconclusive` loudly** rather than passing silently; the tier counts skips and a run where every real
+  test skipped is flagged. Its planted twin (PR-S2 at +50 %) must exit 2 and **must not pass on 4**: if the
+  machine is too noisy to see +50 %, it skips the same way, never passes. The statistical claims live in
+  PR-S1, which is deterministic. **Control:** an A/A with a planted +50 % in B returns 2.
+- **PR-S4 (counters):** a `work.*` counter changed by one in the files is flagged by `diff`, exit 2 for a
+  rise (**Control:** unchanged files give 0; a fall gives 0, and 3 under `--fail-on any`).
 
 ### 6.5 Perfetto and Tracy
 
@@ -496,8 +653,12 @@ S25 §7.1). The method must work on that PC, not wait for a quiet one.
 the span's arguments, `alloc_bytes`), `C` counter events for gauges, `M` metadata for thread and GPU track
 names, `s`/`f` flow events for adoption and CPU→GPU. Perfetto's UI opens it directly (a "legacy, best effort"
 format [S: Perfetto docs], which is fine here: a stable, simple, widely read one; the agent reads the
-summary, the person opens the trace). **A cap**: 4 million events (~100 MB), then the writer stops and
-counts `trace.dropped` — a trace of a 600-frame flythrough at L1 is about 200k events.
+summary, the person opens the trace). **A cap in bytes, not events**: the file stops at **100 MB** or 1 million events, whichever
+comes first, then the writer counts `trace.dropped` and the summary says the trace is truncated. An `X` event
+with its `args` (file, line, arguments, `alloc_bytes`) is about **200 bytes** of JSON (202 measured on a sample
+line; 107 without `args`), so 100 MB is about 500,000 events with args, and Perfetto's web UI is
+comfortable at that size and not much beyond it (the first draft's "4 million events, ~100 MB" was off by
+seven times). A 600-frame flythrough at L1 is about 200,000 events, 36 MB.
 The **live Tracy** connection (`--features tracy`, `cav profile run --tracy`, or the panel's toggle) maps
 spans to zones, counters to plots, GPU scopes to GPU zones (calibrated by the same estimate as §3.4), and
 allocations to Tracy's memory view; it is an extra for the person on the dev PC, never needed by the agent.
@@ -591,19 +752,18 @@ JSON; `profile_span` returns at most 200 nodes and says so. An agent's loop in a
 
 ## 9. Regression guarding: the `perf` tier
 
-- **`cargo xtask perf`** runs a short fixed set (the flythrough at 300 frames, `bench tower τ=1e-2`, a
-  small bake, a leak cycle) with `cav profile run`, compares with `docs/perf/baseline.json` (a
+- **`cargo xtask perf`** runs a short fixed set (the flythrough at 300 frames **with `--drain`**, so its draw and upload
+  counters are `work.*` (§5); `bench tower τ=1e-2`; a small bake; the leak cycle) with `cav profile run`, compares with `docs/perf/baseline.json` (a
   `cav-profile/1` summary per case, with the build's git hash and the host description) and appends the
   run to `docs/perf/history.jsonl` (one line: date, git, machine, p50/p99, the top counters). It is run
   by the owner's loop at the end of a slice (like `validate`), not in `quick`.
 - **What can fail.** (1) **Work counters** differing from the baseline beyond a per-counter tolerance
   (default exact) **fail** the tier on any machine: a change in work is a change of the code's behaviour and
   is either intended (refresh the baseline in the same PR with a line saying why) or a bug. (2) **Memory**:
-  the leak slope and peak against the subsystem caps fail on any machine. (3) **Times** on a machine not
-  marked as the performance machine (`perf.machine = "build-pc"` in `perf-machine.ron` or the `CAV_PERF_STRICT`
-  variable unset): *recorded only*, a warning printed when the §6.4 test flags a regression, **never a
-  failure**. On the machine marked as the performance machine, a flagged regression beyond the budgets
-  stored in the baseline fails. The owner's ruling (the build PC is correctness-only; targets measured on a
+  the leak slope and peak against the subsystem caps fail on any machine. (3) **Times.** A machine is the performance machine only if it says so: a `perf-machine.ron` naming it
+  (or `CAV_PERF_STRICT=1`). Anywhere else, including the build PC, times are *recorded only*, a warning is
+  printed when §6.4's rule flags a regression, and it is **never a failure**. On the performance machine a
+  regression flagged by §6.4 beyond the budgets stored in the baseline fails. The owner's ruling (the build PC is correctness-only; targets measured on a
   faster GPU later) is thereby in code, not in a habit.
 - **The trend.** `docs/perf/history.jsonl` and a plot (`cargo xtask perf --plot` writes an SVG with
   `cav-plot`, by case, p50 and p99 against the commit), kept in the validation report's style, so a slow
@@ -623,14 +783,14 @@ JSON; `profile_span` returns at most 200 nodes and says so. An agent's loop in a
 - Spans carry file:line and the scene and parameters of the run; callsite names are stable keys listed in
   the catalogue.
 - An automatic hot-spot report (§6.3) with call paths and the slow-frame differential.
-- A/B with intervals and a flag only for what is significant; `inconclusive` is an answer; exit codes and a
-  one-line verdict.
+- A/B over 12 pairs with intervals and a flag only for what is significant (one stated rule, §6.4);
+  `inconclusive` and `unresolved` are answers; exit codes where 0 never means "stop" and a one-line verdict.
 - Small answers: every MCP profile response fits an agent's context (caps stated).
 - A headless screenshot of the panel from fixtures.
 - A recipe, `docs/extending/profiling.md`, short enough to read in a minute (below), kept true by the slice
   that changes it.
 
-The recipe's skeleton (TASK-S25-33 writes it; later tasks keep it true):
+The recipe's skeleton (TASK-S25-37 writes it; later tasks keep it true):
 
 ```
 # Profiling and comparing a change (for agents)
@@ -638,54 +798,59 @@ The recipe's skeleton (TASK-S25-33 writes it; later tasks keep it true):
                                  cav profile show target/prof/a/summary.json        # top spans, counters, verdict
 2. What work is it doing?        look at work.* counters per call in the hot spot, then profile_span / cav profile show --span <name>
 3. Change code, rebuild release; keep the old binary (target/prof/bin-a).
-4. Did it help?                  cav profile compare --a target/prof/bin-a/cav --b target/release/cav --runs 7 -- run town --script flythrough
-                                 exit 0 same, 2 regression, 3 improvement, 4 inconclusive (read the load line)
-5. Work counters are exact: if `read.leaves_read` fell, it does less work whatever the times say.
+4. Did it help?                  cav profile compare --a target/prof/bin-a/cav --b target/release/cav --pairs 12 -- run town --script flythrough
+                                 exit 0 no regression (read the verdict word: unchanged or improved), 2 regression,
+                                 4 inconclusive (read the load line and the MDE; a loaded PC often is)
+5. Work counters are exact: if `read.leaves_read` fell, it does less work whatever the times say
+   (`--fail-on work` judges only those, the mode for a loaded machine).
 6. Before the PR: cargo xtask perf
 ```
 
 ---
 
-## 11. Task split (continues S25: the highest id in `plan/tasks.yaml` is TASK-S25-30)
+## 11. Task split (continues S25: after TASK-S25-33 (the ray-query work, merged) and the reserved TASK-S25-34 (the slow G1 flights), the profiler's are TASK-S25-35 to 45)
 
-In order; each measured before the next starts; branch `task/<id>`, one PR each. The profiler's first
-three tasks are useful to the S25 speed work still open (-29's pass costs, the next E7 measurement).
+In order; each measured before the next starts; branch `task/<id>`, one PR each. The first three
+are useful to the S25 speed work still open (-29's pass costs, the next E7 measurement). Requirement ids
+carry the prefix `PR-` (profiler requirement), so `PR-P1` cannot be mistaken for a slice's `P1` or `G1`.
 
 | id | Task | Exits and tests (every test has a control arm) |
 |---|---|---|
-| **TASK-S25-31** | **`cav-prof`: the facade.** `span!`, `count!`, `gauge!`, `tag!`, `context`/`adopt`; per-thread buffers; feature `prof` and `PROF_STATE`; the frame ring; histograms; no deps but `web-time`; page builds with it off and compiles with it on. | **P1** bits: bundle hash, signal hash, leaves-read ledger identical with state off/counters/spans/detail at 1 and 8 threads (control: `prof-poison` changes a bit and the test fails; two scenes' hashes differ). **P2** overhead bounds written in §2.5 (compiled-in-off 0.5 %, counters 1 %, spans 3 %, detail 8 %) on the flythrough p50 and `bench tower`, alternated 7 pairs, upper end of the 95 % interval (control: a 2 µs spin per span fails the 3 % bound). **P3** zero cost compiled out (a probe crate has no profiler symbols). Per-span cost measured on the PC and recorded. |
-| **TASK-S25-32** | **Instrument the engine.** Spans and counters through the read, walk, chunk trees, kernel (counters only), bake, streaming, world store, octree, frame and each render pass, MCP and console; `docs/profile/spans.md` the catalogue; counters in `Streaming` moved to the registry; the pool's `context`/`adopt`. | **P4** every name in code is in the catalogue and conversely (control: a span added with no catalogue line fails). **P5** `work.*` counters identical at `CAV_THREADS=1` and 8 on `bench tower town τ=1e-2`, and equal to the ledger's leaves/nodes (control: a planted steals counter declared `work` fails). **P6** self-time conservation: per thread, Σ self = the root's duration within 0.1 % (control: a span removed from a hot path leaves unattributed time that the check sees). **P7** no span shorter than the grain rule in L1 on the town flythrough (a check of the summary: p50 ≥ 3 µs for every L1 span; control: a span planted in the kernel loop fails). |
-| **TASK-S25-33** | **Outputs and `cav profile run`.** Trace writer (Chrome/Perfetto JSON, caps, flows), `summary.json` `cav-profile/1` with its JSON Schema file, `summary.txt`, `show`, the hot-spot report and the slow-frame differential, exit codes and the one-line verdict; scripts `flythrough`, `read`, `bake`, `exec`; the host load sampler (Windows `GetSystemTimes`/`GetProcessTimes`, Linux `/proc/stat`) and canary; `docs/extending/profiling.md`. | **P8** the trace's totals agree with `cav bench`: Σ `frame` durations vs the CSV's `ms` mean within **1 %**, `read.tower` total vs `bench tower`'s read seconds within **2 %**, on the same run (control: the check run against a trace with a span's duration inflated by 5 % fails). **P9** schema: generated = committed, a sample validates, text and JSON agree on every number (control: a number changed in one fails). **P10** the hot-spot report ranks a planted 30 % span first and reports nothing on a flat workload (§6.3). **P11** trace opens: parsed by a JSON check for the Perfetto rules (no overlapping `X` on a track; control: a planted overlap is flagged). Exit codes by a test per code. |
-| **TASK-S25-34** | **GPU time without a stall.** The ring of query sets and read-back buffers, named scopes, pass-level `timestampWrites`, inner marks where `INSIDE_PASSES`, the page's fallback (pass total; `timestamp-query` where offered; 100 µs quantisation recorded), GPU counters (passes, dispatches, draws, bytes uploaded, buffers created), pipeline statistics natively and opt-in, the CPU↔GPU alignment and its uncertainty, GPU lanes in the trace and the summary's `bound` line; `CAV_GPU_TIMING` kept as an alias. | gpu tier: **G-P1** with GPU timing on, the flythrough's CPU p50 within **3 %** of off (the old design failed this: the stall) — control: the old `poll(wait)` in a test build fails it. **G-P2** each pass's GPU time summed within **10 %** of the frame's GPU time from one timestamp pair around the whole frame (control: a pass's scope dropped from the code). **G-P3** counters equal across two runs of the same scripted views (draws, bytes) and equal to a count made by the test's own wrapper. The coordinator runs these on the PC; CPU tests cover the ring's bookkeeping with a fake device (slot reuse, overflow counted, ready order). |
-| **TASK-S25-35** | **Memory.** `cav-prof-alloc` (counting allocator in a crate that may hold `unsafe`, feature `prof-alloc`, off in release, `cav-memtest` re-exports it); per-span `alloc_bytes/count`; `MemoryLedger` and the owners' reports; GPU ledger by kind with a cross-check to wgpu's counters; `budgets.ron`; the leak cycle. | **M1** allocator overhead ≤ 3 % on `bench tower τ=1e-2` (control: an extra atomic per allocation fails). **M2** Σ owners' reports + unaccounted = allocator live, by construction and unaccounted stable (slope ≤ 1 % a cycle) over six load/unload cycles (control: a planted 1 MiB-per-cycle leak is found). **M3** GPU ledger within a stated tolerance of wgpu's counters (control: a buffer created outside the ledger shows the gap). **M4** each subsystem's cap is its `Caps` (one source) and the budget check says over/under correctly (control: a cap set to 1 byte reports over). |
-| **TASK-S25-36** | **`compare`, `diff`, `calibrate`.** Alternated runs of two binaries, paired log-ratio estimates, Hodges–Lehmann and the paired bootstrap, sign-flip gate, Benjamini–Hochberg, the MDE from the A/A calibration, load and canary covariates, exit codes 0/2/3/4/1 and the one-line verdict. | **S1** synthetic, seeded: false-flag rate ≤ 5 % at δ = 0 over 2,000 draws; detection ≥ 90 % at +5 % with σ = 3 %, n = 7; *inconclusive* (not "no change") at σ = 15 % (control: a version using the unpaired mean flags noise). **S2** planted slowdown (`CAV_PROF_PLANT=read.walk:+50%`): flagged in 7 of 7 runs, no unrelated span flagged (control: planted +0 not flagged). **S3** A/A real: exit 0 or 4, never 2 or 3 (control twin: the planted build must give 2 and must not pass on 4). **S4** a counter changed by one in the files is flagged by `diff` with exit 2 (control: unchanged files give 0). |
-| **TASK-S25-37** | **Debug views and counters on every interface, and the MCP tools.** `ui/debug.ron`; `debug` and `profile` console lines; CLI `cav profile …` wired; MCP `profile_start/stop/summary/span/counters/diff`, `debug_view`; `cav-debug/1` JSON and the ≤ 10-line text for each; the page's profile (spans off, counters on). | **I1** every row of the table is a console line, a CLI argument and an MCP tool or argument (control: a row with no handler fails). **I2** an MCP session: `profile_start`, a scripted `command` sequence, `profile_stop`, `profile_summary` returns a valid `cav-profile/1` whose frame count equals the frames driven (control: stopping before driving gives 0 frames). **I3** size caps: every response ≤ its stated limit on `town` (control: a limit set to 10 bytes truncates with the stated marker, never silently). **I4** the tool-count scan updated, its bare-tool control kept. |
-| **TASK-S25-38** | **The profiler panel.** Frame budget bar, CPU/GPU timeline for the last N frames, frame strip, read share, preview/refine and bake/stream fronts, memory by subsystem, counters table, controls, as layout data; the headless screenshot of the panel from a fixture; a pass of dense, label-only styling per the owner. | **U1** from a fixture ring, the 22 ms frame's bar is red and a 9 ms frame's is not (control: budget 30 ms makes both not red). **U2** the strings of the panel are labels, numbers and units only (scan; control: a sentence added fails). **U3** the panel costs ≤ 0.3 ms of the frame with the ring full (S20's `--measure` pattern; control: a deliberately slow draw fails). **U4** screenshots: panel on `town` flythrough (GPU, the PC), on the fixture (CPU), light and dark. Listed for the coordinator. |
-| **TASK-S25-39** | **The `perf` tier.** `cargo xtask perf`, `docs/perf/baseline.json`, `history.jsonl`, the plot, the strict-machine switch; counters and leaks fail anywhere, times only on the marked machine. | **R1** a no-change run passes on both modes; a planted counter change fails on both; a planted +50 % time is *warned* on the build PC and *fails* under `CAV_PERF_STRICT` (control: the strict flag unset must not fail). **R2** a hand-edited baseline counter fails. **R3** the history line is valid JSON with the host and git hash (schema). **R4** the tier is outside `quick`; `quick`'s floor unchanged except for the new unit tests. |
-| **TASK-S25-40** | **Optional back-ends: live Tracy and Superluminal markers.** Feature `tracy` (spans → zones, counters → plots, GPU scopes → GPU zones, allocations → memory) and `superluminal` (markers); `cav profile run --tracy`; the panel's toggle; nothing in the engine names a vendor. | **T1** with the features off the crate graph has neither `tracy-client` nor `superluminal-perf` (a `cargo tree` check; control: the feature on shows it). **T2** with `tracy` on, a run's spans with no viewer connected cost ≤ the §2.5 bound plus 5 % (control: the 2 µs spin). **T3** the owner connects Tracy on the dev PC (a manual line in the report; no CI). |
-| **TASK-S25-41** | **The profiler's record.** The measurements on the PC (the §2.5 table redone, the overhead bounds, the host noise floor from `calibrate`), `docs/ARCHITECTURE.md` (the profiler's place: crate, allowed dependencies, the switches), `docs/extending/profiling.md` and the recipe for adding a span, a counter, a gauge, a panel row and a debug view, the validation report regenerated against the previous tag, PROGRESS. | **V1** the report regenerated, no case dropped, no tolerance moved. **V2** the recipe followed by a fresh agent (a reviewer run) profiles and compares a planted change in the stated commands and gets the right verdict. |
+| **TASK-S25-35** | **`cav-prof`: the facade.** `span!`, `count!`, `gauge!`, `tag!`, `context`/`adopt`; per-thread 32-byte buffers; feature `prof` and `PROF_STATE`; the frame ring; histograms; no deps but `web-time`; the page builds with it off and compiles with it on; the `prof-poison` hook. | **PR-P1** bits: bundle hash, signal hash, leaves-read ledger identical with state off / counters / spans / detail at 1 and 8 threads (control: with `prof-poison`, whose poison reaches the read's own block sums, the test goes **red**; two scenes' hashes differ). **PR-P2a–e** the overhead bounds of §2.5 by arithmetic from microbenchmarks run on the PC and counted sites (off ≤ 0.1 % and `.text` ≤ +2 %; counters ≤ 0.5 %; spans ≤ 1 %; detail ≤ 5 %) with the end-to-end pair failing only when confidently over (control: a 2 µs spin per span fails P2c, a 200 ns delay per site fails P2a). **PR-P3** zero cost compiled out (the empty probe function and no `cav_prof` symbol in a release build). Per-span cost measured on the PC and recorded. |
+| **TASK-S25-36** | **Instrument the engine.** Spans and counters through the read, walk, chunk trees, kernel (counters only), bake, streaming, world store, octree, frame and each render pass, MCP and console; `docs/profile/spans.md` the catalogue; `Streaming`'s counters moved to the registry; the pool's `context`/`adopt`; the counter classes of §5 per script. | **PR-P4** every name in code is in the catalogue and conversely (control: a span added with no catalogue line fails). **PR-P5** `work.*` counters identical at `CAV_THREADS=1` and 8 and under two spinner-loaded cores, per the script table of §5 (`read`, `bake`, `flythrough --drain`), and equal to the ledger's leaves and nodes; the asynchronous `flythrough`'s `gpu.draw_calls` is asserted to *differ* across the loads (control: a planted steals counter declared `work` fails; declaring the draw counters `work` in the asynchronous script fails). **PR-P6a** attribution floor: on the town flythrough (read off) the median over frames of Σ(named L1 spans directly under `frame`) ÷ the frame's duration is **≥ 90 %**, and for each `read.tower` the union of its named children's wall is ≥ 90 % of its own (floor written now; **control:** the same check on a build with the macros of the two hottest L1 spans removed (the baseline summary's top two by self time, whose share the test first asserts is ≥ 15 % together) falls below the floor and fails). **PR-P6b** clock and nesting: per thread, every child inside its parent and siblings disjoint, starts non-decreasing, no negative or over-an-hour duration (control: a guard dropped out of order is flagged). A first draft's "Σ self = root" is **not** a test: it holds by telescoping whatever is instrumented. **PR-P7** the grain rule (§2.1) on the town flythrough summary: every L0/L1 span's p50 ≥ **20 µs** and every L2 span's ≥ **5 µs** (control: a span planted in the kernel loop fails). |
+| **TASK-S25-37** | **Outputs and `cav profile run`.** Trace writer (Chrome/Perfetto JSON, 100 MB / 1 M events cap, flows), `summary.json` `cav-profile/1` with its JSON Schema file, `summary.txt`, `show`, the hot-spot report and the slow-frame differential (§6.3), exit codes and the one-line verdict (§6.1), scripts `flythrough` (async and `--drain`), `read`, `bake`, `exec`; the host load sampler (Windows `GetSystemTimes`/`GetProcessTimes`, Linux `/proc/stat`) and canary; `docs/extending/profiling.md`. | **PR-P8** the trace's totals agree with `cav bench` **on the right quantity**: the mean of the `frame` span's wall vs the CSV's `ms` mean within **1 %**; for the read, the **union of the `read.tower` intervals** (the read's wall, since towers run side by side, S25-08) vs `bench tower`'s / `cav run`'s read seconds within **2 %**, and Σ `read.tower` durations (the work) vs the process CPU time of the read's threads within **5 %** (control: the same checks on a trace with a span's duration inflated by 5 % fail the 1 % check; comparing Σ durations to wall is asserted to be off by roughly the thread count). **PR-P9** schema: generated = committed, a sample validates, text and JSON agree on every number (control: a number changed in one fails). **PR-P10** the hot-spot report of §6.3 (a planted 30 % span first; a planted recurring stall first in (d); a flat workload no entry; scattered hitches no entry beyond spans that did hitch three times). **PR-P11** the trace obeys Perfetto's rules (no overlapping `X` on a track; byte cap honoured, `trace.dropped` counted; control: a planted overlap is flagged). One test per exit code of §6.1. |
+| **TASK-S25-38** | **GPU time without a stall.** The ring of query sets and read-back buffers, named scopes, pass-level `timestampWrites`, inner marks where `INSIDE_PASSES`, the page's fallback (pass total; `timestamp-query` where offered; 100 µs quantisation recorded), GPU counters (passes, dispatches, draws, bytes uploaded, buffers created, **`gpu.blocking_polls`**), pipeline statistics natively and opt-in, the CPU↔GPU alignment and its uncertainty, GPU lanes in the trace and the summary's `bound` line; `CAV_GPU_TIMING` kept as an alias. Begins by compiling the calls against wgpu 30.0.2 (§12). | gpu tier: **PR-G1** with GPU timing on, **`gpu.blocking_polls` is 0 in every frame** (an exact counter, the structural proof of "no stall"; control: the old `poll(wait)` in a test build gives 1 a frame and fails), and the flythrough's CPU p50 with timing on against off is reported by §6.4's rule (it **fails only when the interval's lower end is above 3 %**, `unresolved` otherwise; at 30–40 % load a 3 % effect is below the 4.6 % MDE and a pass-by-noise would be meaningless). **PR-G2** the passes' GPU times summed over the whole-frame pair: **0.85 ≤ Σ scopes ÷ frame ≤ 1.02** per frame at p50 (the gaps between passes are below the floor; scopes cannot exceed the frame by more than a timer tick; written before measuring; control: the hottest scope (bricks, ~86 % of the frame in S25 §7.1) dropped from the code falls below 0.85). **PR-G3** counters equal across two runs of the same drained scripted views (draws, bytes) and equal to a count made by the test's own wrapper. The coordinator runs these on the PC; CPU tests cover the ring's bookkeeping with a fake device (slot reuse, overflow counted, ready order). |
+| **TASK-S25-39** | **Memory.** `cav-prof-alloc` (counting allocator in a crate that may hold `unsafe`, feature `prof-alloc`, off in release, `cav-memtest` re-exports it); per-span `alloc_bytes/count`; `MemoryLedger` and the owners' reports; GPU ledger by kind with a cross-check to wgpu's counters; `budgets.ron`; the leak cycle (§4.3). | **PR-M1** allocator overhead by arithmetic as PR-P2: (ns an allocation on the PC from a microbenchmark) × (allocations a run, counted) ÷ the run's wall **≤ 1 %**, end-to-end only failing when confidently over (control: an extra atomic per allocation fails). **PR-M2a** the leak cycle with **both gates**, the planted leak sized at three times the larger gate from the measured cycle-1 live, plus the one-third leak that must not trip (§4.3). **PR-M2b** each owner's report within **10 %** of the allocator's independent measure of building it alone (control: a report omitting a `Vec` of 20 % fails). (The identity "owners + unaccounted = live" holds by definition and is **not** a test.) **PR-M3** the GPU ledger within **10 % + 4 MiB** of wgpu's own counters' buffer and texture memory (control: a 64 MiB buffer made outside the ledger shows a gap above it). **PR-M4** each subsystem's cap is its `Caps` (one source) and the budget check says over/under correctly (control: a cap set to 1 byte reports over). |
+| **TASK-S25-40** | **`compare`, `diff`, `calibrate`.** Alternated pairs of two binaries (default 12, up to 20), the paired t on log ratios with BH over at most 20 spans and the 2 % floor, the t-interval, per-span MDE, `unresolved`, the A/A calibration, load and canary, exit codes of §6.1, the one-line verdict. | **PR-S1** synthetic, seeded: false flag ≤ 6 % at δ = 0 for σ ∈ {1, 3, 6} %, m = 20, 12 pairs, 6,000 draws; detection ≥ 90 % at +5 %, σ = 3 %, m = 20 (0.94 here); `unresolved`/`inconclusive`, not `unchanged`, at σ = 6 %; interval coverage 0.95 ± 0.01 (**controls:** the first draft's rule, 7 pairs with sign-flip and BH, fails the 90 % criterion; an unpaired mean-of-ratios flags noise). **PR-S2** planted slowdown (`CAV_PROF_PLANT=read.walk:+50%`): `read.walk` flagged, nothing unrelated, exit 2 (control: planted +0 % flags nothing). **PR-S3** A/A real at `--threshold 10%` with exact counters: exit 0, or 4 reported loudly as a skip, never 2; the planted +50 % twin exits 2 and never passes on 4 (control: the twin). **PR-S4** a `work.*` counter changed by one is flagged, exit 2 for a rise (control: unchanged files give 0; a fall gives 0, and 3 under `--fail-on any`). |
+| **TASK-S25-41** | **Debug views and counters on every interface, and the MCP tools.** `ui/debug.ron`; `debug` and `profile` console lines; CLI `cav profile …` wired; MCP `profile_start/stop/summary/span/counters/diff`, `debug_view`; `cav-debug/1` JSON and the ≤ 10-line text for each; the page's profile (spans off, counters on). | **PR-I1** every row of the table is a console line, a CLI argument and an MCP tool or argument (control: a row with no handler fails). **PR-I2** an MCP session: `profile_start`, a scripted `command` sequence, `profile_stop`, `profile_summary` returns a valid `cav-profile/1` whose frame count equals the frames driven (control: stopping before driving gives 0 frames). **PR-I3** size caps: every response ≤ its stated limit on `town` (control: a limit set to 10 bytes truncates with the stated marker, never silently). **PR-I4** the tool-count scan updated, its bare-tool control kept. |
+| **TASK-S25-42** | **The profiler panel.** Frame budget bar, CPU/GPU timeline for the last N frames, frame strip, read share, preview/refine and bake/stream fronts, memory by subsystem, counters table, controls, as layout data; the headless screenshot of the panel from a fixture; a pass of dense, label-only styling per the owner. | **PR-U1** from a fixture ring, the 22 ms frame's bar is red and a 9 ms frame's is not (control: budget 30 ms makes both not red). **PR-U2** the strings of the panel are labels, numbers and units only (scan; control: a sentence added fails). **PR-U3** the panel costs ≤ 0.3 ms of the frame with the ring full (S20's `--measure` pattern; control: a deliberately slow draw fails). **PR-U4** screenshots: panel on `town` flythrough (GPU, the PC), on the fixture (CPU), light and dark. Listed for the coordinator. |
+| **TASK-S25-43** | **The `perf` tier.** `cargo xtask perf`, `docs/perf/baseline.json`, `history.jsonl`, the plot, the strict-machine switch; `work.*` counters (drained scripts) and leaks fail anywhere, times only on the marked machine. | **PR-R1** a no-change run passes in both modes; a planted counter change fails in both; a planted +50 % time is *warned* on the build PC and *fails* under `CAV_PERF_STRICT=1` (control: the strict flag unset must not fail). **PR-R2** a hand-edited baseline counter fails. **PR-R3** the history line is valid JSON with the host and git hash (schema). **PR-R4** the tier is outside `quick`; `quick`'s floor unchanged except for the new unit tests. |
+| **TASK-S25-44** | **Optional back-ends: live Tracy and Superluminal markers.** Feature `tracy` (spans → zones, counters → plots, GPU scopes → GPU zones, allocations → memory) and `superluminal` (markers); `cav profile run --tracy`; the panel's toggle; nothing in the engine names a vendor. | **PR-T1** with the features off the crate graph has neither `tracy-client` nor `superluminal-perf` (a `cargo tree` check; control: the feature on shows it). **PR-T2** with `tracy` on and no viewer, a span costs **≤ 150 ns** on the PC and PR-P2c's arithmetic gives **≤ 2 %** of the flythrough's p50 (written now; control: the 2 µs spin fails it). **PR-T3** the owner connects Tracy on the dev PC (a manual line in the report; no CI). |
+| **TASK-S25-45** | **The profiler's record.** The measurements on the PC (the §2.5 table redone, the overhead bounds, the host noise floor from `calibrate`), `docs/ARCHITECTURE.md` (the profiler's place: crate, allowed dependencies, the switches), `docs/extending/profiling.md` and the recipe for adding a span, a counter, a gauge, a panel row and a debug view, the validation report regenerated against the previous tag, PROGRESS. | **PR-V1** the report regenerated, no case dropped, no tolerance moved. **PR-V2** the recipe followed by a fresh agent (a reviewer run) profiles and compares a planted change in the stated commands and gets the right verdict. |
 
-Order and dependencies: 31 → 32 → 33 (the first usable tool) → 34, 35 (independent) → 36 → 37 → 38 → 39 →
-40 → 41. 36 needs 33's files; 38 needs 34 and 35 for the GPU lane and the memory rows (it can draw from
-fixtures before); 39 needs 36. Nothing here waits on the open S25 speed tasks or blocks them.
+Order and dependencies: 35 → 36 → 37 (the first usable tool) → 38, 39 (independent) → 40 → 41 → 42 → 43 →
+44 → 45. 40 needs 37's files; 42 needs 38 and 39 for the GPU lane and the memory rows (it can draw from
+fixtures before); 43 needs 40. Nothing here waits on the open S25 speed tasks or blocks them.
 
 ---
 
 ## 12. Risks, choices worth a second look, and what to ask
 
-1. **`prof` compiled in by default on native builds.** The bound in P2 decides; flips to opt-in if it
-   fails. (A binary the agent already has can be profiled without a rebuild: the reason to try.)
-2. **Own facade against `tracing`.** The cost is the 5–20× of §2.4 and the data model. The price of our own
+1. **`prof` compiled in by default on native builds.** PR-P2a and the `.text` bound decide; it flips to
+   opt-in if either fails. (A binary the agent already has can be profiled without a rebuild: the reason to try.)
+2. **Own facade against `tracing`.** The cost is the 2.5–20× of §2.4 and the data model. The price of our own
    is a crate to maintain (about 1,500 lines, Chrome writer included) and no `tracing-*` ecosystem; the Tracy
    back-end recovers the one part of that ecosystem worth having.
 3. **The page's timers.** Coarse; spans on the page are a gross picture; counters exact. A page profile is
    for finding the one thing the page does differently (S17), not for 2 % comparisons.
-4. **The clock's `unsafe`.** If P2 fails with `Instant`, the TSC clock (31 against 56 ns) goes into the
+4. **The clock's `unsafe`.** If PR-P2c fails with `Instant`, the TSC clock (30 against 62 ns) goes into the
    crate that may hold `unsafe`; calibrated against `Instant` at start, with the page keeping `performance.now`.
-5. **wgpu 30.0.2's API** was not read here (the docs found were 27–29): TASK-S25-34 begins by compiling the
+5. **wgpu 30.0.2's API** was not read here (the docs found were 27–29): TASK-S25-38 begins by compiling the
    timestamp, pipeline-statistics and counters calls against 30.0.2 and writes one line on what changed.
-6. **The statistics are small-n.** Seven pairs, paired, with a sign-flip gate: the conservative choice; more
-   runs buy resolution. `calibrate`'s MDE tells the agent how small a change *this machine* can see.
+6. **Twelve pairs is 24 runs.** A flythrough of 600 frames is tens of seconds, so a `compare` is minutes; a
+   `read` at τ = 1e-6 is 18 s a run on the PC (S25 §7.1) and 24 runs is seven minutes; `bake` of `town` is 20 s
+   and eight. That is the price of a verdict that means something at σ = 3 %; `--fail-on work` needs one pair.
+   On a quieter machine `calibrate` shows a smaller σ and the pair count can fall.
 7. **Which scripts.** `flythrough`, `read` and `bake` exist as benches (`bake` = `cav run`'s signal). A
    scripted *edit* (S25-04's) and a *seek* script are easy follow-ups; listed in `plan/IDEAS.md` by the tasks.
 8. **For the owner.** Superluminal (paid) and Tracy (free, needs a C++ compiler): whether to own either. The
@@ -705,10 +870,10 @@ fixtures before); 39 needs 36. Nothing here waits on the open S25 speed tasks or
 | S | Dawn: timestamp query inside passes (experimental): <https://dawn.googlesource.com/dawn.git/+/chromium/6594/docs/dawn/features/timestamp_query_inside_passes.md> |
 | S | Chrome: WebGPU timestamp queries, 100 µs quantisation, the developer-features flag: <https://developer.chrome.com/docs/web-platform/webgpu/developer-features>, <https://groups.google.com/a/chromium.org/g/blink-dev/c/dtYJ0MQYMlU> |
 | S | Perfetto: opening Chrome JSON traces; no overlapping `B`/`E`/`X`; flow events; legacy status: <https://perfetto.dev/docs/getting-started/other-formats> |
-| S | `puffin` (scopes 50–200 ns, `set_scopes_on`, `puffin_egui`, `puffin_http`): <https://docs.rs/crate/puffin/0.20.0/source/README.md> |
+| S | `puffin` 0.20 (scopes 50–200 ns, `set_scopes_on`, `puffin_egui`, `puffin_http`), the version measured: <https://docs.rs/crate/puffin/0.20.0/source/README.md> |
 | S | `tracy-client` and Tracy's zone cost (secondhand): <https://docs.rs/crate/tracy-client/0.18.4>, <https://redirect.github.com/nagisa/rust_tracy_client> |
 | S | `superluminal-perf` (Embark): <https://github.com/EmbarkStudios/superluminal-perf-rs>; `optick`: <https://docs.rs/crate/optick/latest> |
-| M | Hodges–Lehmann estimator; the paired bootstrap; Benjamini–Hochberg (1995): standard statistics, to cite properly when TASK-S25-36's note is written |
+| M | Paired *t*-test and its interval on log ratios, Benjamini–Hochberg (1995, JRSS B 57), Wilcoxon signed-rank: standard statistics, to cite properly when TASK-S25-40's slice notes are written; their behaviour here is `stats_sim.py`'s, not a citation |
 | M | Windows `QueryPerformanceCounter` cost, `GetSystemTimes`, `GetProcessTimes`; Vulkan `VK_EXT_calibrated_timestamps`, DX12 `GetClockCalibration`; browsers' `performance.now()` coarsening |
 | R | `docs/slices/S25.md` §7.1 (the baseline, the load, the flythrough columns), `plan/REBUILD.md` §5 and §2, `crates/cav-render/src/renderer.rs`, `crates/cav-gpu/src/native.rs`, `crates/cav/src/bench.rs`, `crates/cav/src/mcp.rs`, `crates/cav-sim/src/pool*`, `crates/cav-memtest` |
-| X | `docs/research/profiler/spanbench.rs`, `spanbench.out.txt` (this note's §2.5) |
+| X | `docs/research/profiler/spanbench.rs`, `spanbench.out.txt`, `spanbench-first-version.out.txt` (this note's §2.5); `stats_sim.py`, `stats_sim.out.txt` (§6.3, §6.4) |

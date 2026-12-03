@@ -4,9 +4,26 @@ use std::time::Instant;
 
 const N: u64 = 2_000_000;
 
+// The design's 32-byte record: callsite id, thread, depth, start, duration, two small arguments.
 #[derive(Clone, Copy)]
-struct Rec { meta: u32, start: u64, dur: u64 }
-thread_local! { static BUF: RefCell<Vec<Rec>> = RefCell::new(Vec::with_capacity(N as usize + 16)); }
+struct Rec { meta: u32, tid: u16, depth: u16, start: u64, dur: u64, args: [u32; 2] }
+const CAP: usize = 4096; // drained into the per-name histogram whenever it fills (a frame's worth of spans)
+thread_local! {
+    static BUF: RefCell<Vec<Rec>> = RefCell::new(Vec::with_capacity(CAP));
+    static HIST: RefCell<[u64; 64]> = RefCell::new([0; 64]);
+}
+#[inline(always)]
+fn push(r: Rec) {
+    BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.len() == CAP {
+            // the drain: log2 bucket of each duration, then the buffer is reused
+            HIST.with(|h| { let mut h = h.borrow_mut(); for r in b.iter() { h[63 - (r.dur | 1).leading_zeros() as usize] += 1; } });
+            b.clear();
+        }
+        b.push(r);
+    });
+}
 static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Own { meta: u32, start: u64 }
@@ -18,7 +35,7 @@ fn own_begin(meta: u32) -> Option<Own> {
 }
 #[inline(always)]
 fn own_end(s: Option<Own>) {
-    if let Some(s) = s { let d = tsc() - s.start; BUF.with(|b| b.borrow_mut().push(Rec { meta: s.meta, start: s.start, dur: d })); }
+    if let Some(s) = s { let d = tsc() - s.start; push(Rec { meta: s.meta, tid: 0, depth: 0, start: s.start, dur: d, args: [0; 2] }); }
 }
 #[inline(always)]
 fn own_begin_instant(meta: u32) -> Option<(u32, Instant)> {
@@ -26,7 +43,7 @@ fn own_begin_instant(meta: u32) -> Option<(u32, Instant)> {
 }
 #[inline(always)]
 fn own_end_instant(s: Option<(u32, Instant)>, base: Instant) {
-    if let Some((m, t)) = s { let d = t.elapsed().as_nanos() as u64; BUF.with(|b| b.borrow_mut().push(Rec { meta: m, start: (t - base).as_nanos() as u64, dur: d })); }
+    if let Some((m, t)) = s { let d = t.elapsed().as_nanos() as u64; push(Rec { meta: m, tid: 0, depth: 0, start: (t - base).as_nanos() as u64, dur: d, args: [0; 2] }); }
 }
 
 fn work(i: u64) -> u64 { black_box(i.wrapping_mul(0x9E3779B97F4A7C15) >> 7) }
@@ -45,9 +62,9 @@ fn main() {
     ON.store(false, std::sync::atomic::Ordering::Relaxed);
     time("own: compiled, runtime OFF", || { let mut a = 0; for i in 0..N { let s = own_begin(1); a ^= work(i); own_end(s); } black_box(a); });
     ON.store(true, std::sync::atomic::Ordering::Relaxed);
-    time("own: ON, rdtsc, thread-local Vec push", || { BUF.with(|b| b.borrow_mut().clear()); let mut a = 0; for i in 0..N { let s = own_begin(1); a ^= work(i); own_end(s); } black_box(a); });
+    time("own: ON, rdtsc, thread-local Vec push", || { let mut a = 0; for i in 0..N { let s = own_begin(1); a ^= work(i); own_end(s); } black_box(a); });
     let base = Instant::now();
-    time("own: ON, Instant::now, thread-local push", || { BUF.with(|b| b.borrow_mut().clear()); let mut a = 0; for i in 0..N { let s = own_begin_instant(1); a ^= work(i); own_end_instant(s, base); } black_box(a); });
+    time("own: ON, Instant::now, thread-local push", || { let mut a = 0; for i in 0..N { let s = own_begin_instant(1); a ^= work(i); own_end_instant(s, base); } black_box(a); });
     ON.store(false, std::sync::atomic::Ordering::Relaxed);
     time("Instant::now() alone, per call", || { let mut a = 0u64; for i in 0..N { a ^= work(i) ^ Instant::now().elapsed().as_nanos() as u64; } black_box(a); });
 

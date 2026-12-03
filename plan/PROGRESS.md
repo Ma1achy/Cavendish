@@ -19,13 +19,16 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
 app and first of all for the agents that optimise it. `docs/research/profiler.md` is the note (own thin
-`cav-prof` facade, measured 56 ns a span against `tracing`'s 150 to 1,092; deterministic work counters
+`cav-prof` facade, measured 62 ns a span against `tracing`'s 155 to 1,340; deterministic work counters
 beside times; GPU timestamps with no stall; memory by allocator and by owner; `cav profile run`,
-`compare`, `diff`; the panel; MCP tools; a `perf` tier that never fails on times on the build PC).
-Tasks TASK-S25-31 to 41 are in `plan/tasks.yaml` and `docs/slices/S25.md` §7.28 and §8. Not run here:
-the gpu tier and the demos (nothing built). Calls worth a second look: `prof` compiled into native
-builds by default (flips to opt-in if P2 fails); our own facade rather than `tracing`; whether to own
-Superluminal (paid) and run Tracy.
+`compare`, `diff` over 12 alternated pairs with one statistically checked rule; the panel; MCP tools; a
+`perf` tier that never fails on times on the build PC). Tasks TASK-S25-35 to 45 (31 to 33 went to the ray
+query and 34 is reserved) are in `plan/tasks.yaml` and `docs/slices/S25.md` §7.31 and §8. Revised after the
+review of PR #354 (the statistics and several exits were wrong in the first draft; `stats_sim.py` checks the
+rest). Not run here: the gpu tier and the demos (nothing built). Calls worth a second look: `prof`
+compiled into native builds by default (flips to opt-in if PR-P2a fails); our own facade rather than
+`tracing`; 12 pairs (24 runs) for a verdict that means something; whether to own Superluminal (paid)
+and run Tracy.
 
 ## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
 

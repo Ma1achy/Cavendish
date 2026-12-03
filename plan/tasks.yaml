@@ -1225,6 +1225,39 @@
 - id: TASK-S25-33
   milestone: S25
   title: "Picking matter not resident: a pick past the resident chunks found from the pieces' cover; a world piece as its own selection target in the outliner"
+- id: TASK-S25-35
+  milestone: S25
+  title: "The profiler's facade (docs/research/profiler.md, the owner's ruling of 2 Dec 2026): cav-prof, span! count! gauge! tag! with a compile-time feature and a run-time switch, per-thread 32-byte buffers, the frame ring, histograms; PR-P1 profiling on gives the same bits as off (control: a poison that reaches the read's own block sums turns it red), PR-P2 overhead bounds by arithmetic from microbenchmarks and counted sites, written before measuring (control: a planted 2 us spin per span fails)"
+- id: TASK-S25-36
+  milestone: S25
+  title: "The engine instrumented: spans and deterministic work counters through the read, walk, chunk trees, kernel (counters only), bake, streaming, world store, octree, frame, each render pass, MCP and console; the span catalogue; counters classed work or state per script (draw and upload counters are work only with the synchronous drain); a named-span attribution floor of 90 % whose control removes the hottest L1 spans; the grain rule (L1 at least 20 us)"
+- id: TASK-S25-37
+  milestone: S25
+  title: "cav profile run (flythrough with and without --drain, read, bake, exec): a Perfetto trace capped at 100 MB, summary.json (schema cav-profile/1, JSON Schema file), a 40-line summary.txt, the hot-spot report with a significance-ruled slow-frame differential, exit codes where 0 never means stop, a one-line verdict, the host load sampler and canary, docs/extending/profiling.md; PR-P8 trace totals agree with cav bench within 1 % (frame) and 2 % (the union of the read towers' wall)"
+- id: TASK-S25-38
+  milestone: S25
+  title: "GPU time without a stall: a ring of query sets and read-back buffers, named scopes, pass-level timestampWrites (the page's timestamp-query, 100 us in Chrome) with inner marks natively, GPU counters (passes, dispatches, draws, bytes uploaded, blocking polls), opt-in pipeline statistics, the CPU-GPU alignment and its uncertainty; PR-G1 zero blocking polls a frame (control: the old blocking poll), PR-G2 scopes sum to 0.85-1.02 of the frame; gpu tier on the owner's PC"
+- id: TASK-S25-39
+  milestone: S25
+  title: "Memory: a counting allocator in a crate that may hold unsafe (off in release), bytes and allocations per span, each subsystem reporting its resident bytes against its cap (budgets as data) and checked against the allocator's independent measure, the GPU ledger by buffer kind cross-checked against wgpu's counters, the leak cycle with an absolute and a relative gate and a planted leak at three times the gate (control: a third of the gate does not trip)"
+- id: TASK-S25-40
+  milestone: S25
+  title: "cav profile compare, diff and calibrate: 12 alternated pairs (up to 20) of two binaries, a paired t on log ratios with Benjamini-Hochberg over at most 20 spans and a 2 % size floor, t-intervals, a per-span minimum detectable effect and unresolved verdicts, the A/A noise floor, load and canary; PR-S1 false flags at most 6 % and power at least 90 % at +5 % and sigma 3 % on seeded runs (control: the 7-pair sign-flip rule fails it), a planted slowdown flagged and a no-change run not"
+- id: TASK-S25-41
+  milestone: S25
+  title: "Debug views and counters on every interface: a data table of views and counter sets (leaf bounds, LOD cut, octree depth, bands, cache hit rates, stream queue, overlays) reachable from the console, the CLI and MCP with cav-debug/1 JSON and a 10-line text form, and the MCP tools profile_start, profile_stop, profile_summary, profile_span, profile_counters, profile_diff, debug_view; every response capped and the cap stated (control: a row with no handler fails)"
+- id: TASK-S25-42
+  milestone: S25
+  title: "The profiler panel: frame budget bar, CPU and GPU timeline for the last N frames, the read share, preview/refine and bake/stream fronts, memory by subsystem, counters, controls; dense and label-only per the owner; a headless screenshot of the panel from a fixture; the budget bar red past the budget and not before (control: a larger budget turns it off); the panel's own cost bounded"
+- id: TASK-S25-43
+  milestone: S25
+  title: "The perf tier (cargo xtask perf): a stored baseline per case, history.jsonl and a trend plot; work counters (drained scripts) and leaks fail on any machine, times are recorded and warned on the build PC and fail only on the machine marked as the performance machine (controls: a planted counter change fails both, a planted slowdown fails only when strict, a hand-edited baseline fails)"
+- id: TASK-S25-44
+  milestone: S25
+  title: "Optional live back-ends: a tracy feature (spans to zones, counters to plots, GPU scopes to GPU zones, allocations to memory) and a superluminal feature (markers), cav profile run --tracy, nothing in the engine naming a vendor; absent from the crate graph when off (control: the feature on shows it), a span at most 150 ns with no viewer"
+- id: TASK-S25-45
+  milestone: S25
+  title: "The profiler's record: the measurements on the build PC (span cost, overhead bounds, the machine's noise floor), ARCHITECTURE, the recipes in docs/extending/profiling.md, the validation report regenerated against the previous tag, PROGRESS"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
