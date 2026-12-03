@@ -38,9 +38,7 @@
 //! chunks opened, blocks by level, leaves read, its local expansion's degree, nodes and audit;
 //! [`crate::read::WorldLedger`]), null for a scene with no world or a world not read.
 //! 4 (S6, TASK-S6-09) adds `source_orientation.npy`. 6 (S11, TASK-S11-11) adds `channel.npy` and the
-//! manifest's `channels` (and keeps the scene's `injections` in the `spec`). Version 5 is S29's
-//! (TASK-S29-03), which merges beside this one: whichever merges second takes the next free number
-//! and this line is made true by it.
+//! manifest's `channels`; the scene's `injections` are in the manifest's `spec`.
 //!
 //! **Sign.** ΔΦ is lower minus upper (δφ₁ − δφ₂) unless the scene's instrument says otherwise;
 //! v1's bundles were upper minus lower. The manifest says which this one is.
@@ -348,7 +346,7 @@ pub fn write_with(
     let mut file = create(dir, "channel.npy")?;
     let parts = |d: usize, k: usize| {
         let at = signal.starts[d] + k;
-        [signal.targets[at], signal.ambient[at], signal.uldm[at], signal.noise[at]]
+        signal.parts(at)
     };
     let written = npy::write_f64(&mut file, &[most, towers, 4], padded(signal, parts, [0.0; 4]).flatten());
     finish(dir, "channel.npy", written, file)?;

@@ -1213,9 +1213,9 @@ cav_validate::case! {
         rushed.set_patience(LONG);
         exit_session(&mut rushed, &dirs[4], false);
         // The replays put their exports under file names alone, so the layouts are the same:
-        // two bundles of nineteen files and a scene.
+        // two bundles of twenty files and a scene.
         let files = files_of(&dirs[0]);
-        assert_eq!(files.len(), 39, "{:?}", files.keys().collect::<Vec<_>>());
+        assert_eq!(files.len(), 41, "{:?}", files.keys().collect::<Vec<_>>());
         assert!(files.contains_key("first/signal.npy") && files.contains_key("second/manifest.json"));
         let differing: usize = dirs[1..].iter().map(|dir| files_differing(&dirs[0], dir)).sum();
         // The provenance in particular: each manifest's bytes are the session's in every replay,

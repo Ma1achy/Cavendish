@@ -29,6 +29,19 @@ use serde::{Deserialize, Serialize};
 /// `channel.npy`.
 pub const NAMES: [&str; 4] = ["targets", "ambient", "uldm", "noise"];
 
+/// One of the four channels of ΔΦ, in the order they are added ([`NAMES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The matter declared `Target`.
+    Targets,
+    /// The matter declared `Ambient`.
+    Ambient,
+    /// The injected tones.
+    Uldm,
+    /// The readout's noise.
+    Noise,
+}
+
 /// The most injections a scene holds.
 pub const MAX_INJECTIONS: usize = 64;
 
@@ -92,8 +105,11 @@ pub enum Injection {
     /// phase of each shot of the towers named, `t` being that shot's readout time. It is the
     /// phase a ULDM field of that frequency would put on a gradiometer, taken as the same on
     /// every tower named; it has no harmonics. It is evaluated through
-    /// [`cav_core::time::turns`], so its phase is exact to 2⁻⁵⁰ turns at any time in a run of
-    /// decades. It is read into the gradiometer's ΔΦ only, not into the two interferometers'.
+    /// [`cav_core::time::turns`] (within 2⁻⁵⁰ turns of the exact fraction of `frequency · t` at any
+    /// time in a run of decades) plus the `phase`'s fractional turn (exact), added in one `f64`
+    /// sum of two numbers within a turn each: the angle is within 2⁻⁴⁹ turns (1.1e-14 rad) of
+    /// the exact one, so the tone is within `amplitude × 1.1e-14` rad of its closed form, plus
+    /// `sin_turns`' one ulp. It is read into the gradiometer's ΔΦ only, not into the two interferometers'.
     Tone {
         /// The peak phase, radians, from 0 to 1,000.
         #[schemars(range(max = 1.0e3))]
@@ -123,7 +139,8 @@ impl Injection {
         match self {
             Self::Tone { amplitude, frequency, phase, towers } => {
                 if towers.has(tower) {
-                    amplitude * sin_turns(turns(*frequency, readout) + phase)
+                    // `fract` is exact for a double, so the sum below is of two numbers within a turn.
+                    amplitude * sin_turns(turns(*frequency, readout) + phase.fract())
                 } else {
                     0.0
                 }
@@ -143,7 +160,7 @@ impl Injection {
                 }
                 if !(frequency.is_finite() && FREQUENCY.contains(frequency)) {
                     return Err(format!(
-                        "{at}.frequency: {frequency} is not from {} to {} Hz",
+                        "{at}.frequency: {frequency} is not from {:e} to {:e} Hz",
                         FREQUENCY.start(),
                         FREQUENCY.end()
                     ));

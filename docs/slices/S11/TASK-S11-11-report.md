@@ -29,3 +29,19 @@ second must check the number and the doc line in `bundle.rs`.
 
 **GPU tier / pictures for the coordinator:** none (no render or GPU change). Run `cargo xtask oracle` and
 `validate --report` as usual: the `bundle.round_trip` case now lists 20 files.
+
+## Review fixes (second pass)
+- Bundle file counts 19 -> 20 in `cav-engine/tests/forward.rs` (39 -> 41), `cav/tests/cli.rs` (19 -> 20 and 22 -> 23),
+  `cav-memtest/tests/spec_bounds.rs`, `cav-plot/tests/figures.rs` (29 -> 30); all four targets pass.
+- `cav-engine/tests/channels.rs`: the engine's assembly against a cold read, the exported bundle, and that editing a
+  tone or a body's channel recomputes no body; mutating `inject_all`, the channel passed to `add_in` and the key's
+  handling of `channel` each fail them (checked). Found on the way: `add injections …` was refused on a scene with
+  none (the empty list is not written); `paths::insert` now makes it.
+- Memory: the four channels made every signal hold four more arrays, and `slow_the_forward_store_stays_within_its_budget`
+  failed (373 MiB). A signal now holds its channels apart only when it needs to (an ambient body, a tone, noise);
+  until then the targets are the gradiometer itself (old memory, old bits). `Signal::part` and `parts` read them.
+- World scenes: `slow_scenes_with_a_world_keep_their_bits_and_sum_their_channels`. Phase reduced by `fract`;
+  bounds stated in `channels.rs`; measured control count (23 of 27) and the `channel.npy` fixture status in S11 §7;
+  the merger note left the bundle's doc; `{:e}` in the frequency message. Floors raised (quick 1076, slow 77).
+- Environment: `cav-app` cannot compile here (winit refuses this target), so whole-workspace clippy and
+  `cargo xtask quick` could not run; clippy is clean for cav-sim, cav-engine, cav, cav-plot, cav-memtest.

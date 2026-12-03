@@ -18,6 +18,7 @@ use crate::shape::Representation;
 use crate::world::store::WorldStore;
 
 use crate::SourceChannel;
+use crate::channels::Part;
 use crate::{FloorKind, SceneSpec};
 
 /// The most shots a signal is computed for. A scene with more is refused, with the count.
@@ -25,7 +26,8 @@ pub const MAX_SHOTS: usize = 2_000_000;
 
 /// The most values (towers × shots) one channel of a signal holds. A source's contribution is
 /// three such arrays of `f64`, 96 MiB at this cap, and so is the signal; a scene that asks for
-/// more is refused with the numbers before anything is reserved. The schema allows a thousand
+/// more is refused with the numbers before anything is reserved. (A signal that holds its channels
+/// apart, for an ambient body, a tone or noise, holds up to four more such arrays.) The schema allows a thousand
 /// towers and two million shots: together they would be 48 GB a source.
 pub const MAX_SIGNAL_VALUES: usize = 4_000_000;
 
@@ -1455,21 +1457,23 @@ pub struct Signal {
     pub lower: Vec<f64>,
     /// δφ₂ likewise.
     pub upper: Vec<f64>,
-    /// ΔΦ likewise, with each tower's sign: **the sum of the four channels below, in their
-    /// order**, `((targets + ambient) + uldm) + noise` ([`crate::channels::add4`]), bit for bit.
-    /// Written only through [`Self::add_in`], [`Self::inject`] and [`Self::add_noise`], which
-    /// keep it so.
+    /// ΔΦ likewise, with each tower's sign: **the sum of the four channels** ([`Part`], in their
+    /// order), `((targets + ambient) + uldm) + noise` ([`crate::channels::add4`]), bit for bit.
+    /// Written only through [`Self::add_in`], [`Self::inject`] and [`Self::add_noise`], which keep
+    /// it so; the channels are read through [`Self::part`] and [`Self::parts`].
     pub gradiometer: Vec<f64>,
-    /// ΔΦ of the sources whose channel is `Target` (the floor, the world and the bodies not
-    /// declared ambient), summed in the order of [`sources`], laid out as `clock`.
-    pub targets: Vec<f64>,
-    /// ΔΦ of the bodies declared `Ambient`, summed in the order of [`sources`].
-    pub ambient: Vec<f64>,
-    /// What the scene's injections put on ΔΦ: its tones, summed in their order (zero for a shot
-    /// not taken).
-    pub uldm: Vec<f64>,
-    /// The readout's noise on ΔΦ (TASK-S11-08); zero until the scene has any.
-    pub noise: Vec<f64>,
+    /// Whether the signal holds its channels apart. Until a source is ambient, a tone is injected
+    /// or noise is added, the `targets` *are* `gradiometer` (the old running sum, no second copy),
+    /// and the arrays below are empty; the first of those makes them (`targets` as a copy).
+    split: bool,
+    /// ΔΦ of the sources whose channel is `Target`, laid out as `clock`; empty unless `split`.
+    targets: Vec<f64>,
+    /// ΔΦ of the bodies declared `Ambient`; empty while there are none.
+    ambient: Vec<f64>,
+    /// What the scene's injections put on ΔΦ; empty while there are none.
+    uldm: Vec<f64>,
+    /// The readout's noise on ΔΦ (TASK-S11-08); empty while there is none.
+    noise: Vec<f64>,
     /// The largest quadrature estimate of any source's any shot, radians.
     pub estimate: f64,
     /// The same for each tower on its own, radians, in the towers' order: the largest estimate
@@ -1503,11 +1507,12 @@ impl Signal {
             valid: shots.valid.clone(),
             lower: zeros.clone(),
             upper: zeros.clone(),
-            gradiometer: zeros.clone(),
-            targets: zeros.clone(),
-            ambient: zeros.clone(),
-            uldm: zeros.clone(),
-            noise: zeros,
+            gradiometer: zeros,
+            split: false,
+            targets: Vec::new(),
+            ambient: Vec::new(),
+            uldm: Vec::new(),
+            noise: Vec::new(),
             estimate: 0.0,
             estimates: vec![0.0; towers],
             settled: true,
@@ -1545,12 +1550,22 @@ impl Signal {
         for (sum, part) in [(&mut self.lower, &contribution.lower), (&mut self.upper, &contribution.upper)] {
             sum.iter_mut().zip(part).for_each(|(s, p)| *s += p);
         }
-        let own = match channel {
-            SourceChannel::Target => &mut self.targets,
-            SourceChannel::Ambient => &mut self.ambient,
-        };
-        own.iter_mut().zip(&contribution.gradiometer).for_each(|(s, p)| *s += p);
-        self.resum();
+        match channel {
+            // Nothing else yet: the targets are the observed phase itself, summed as ever.
+            SourceChannel::Target if !self.split => {
+                self.gradiometer.iter_mut().zip(&contribution.gradiometer).for_each(|(s, p)| *s += p);
+            }
+            SourceChannel::Target => {
+                self.targets.iter_mut().zip(&contribution.gradiometer).for_each(|(s, p)| *s += p);
+                self.resum();
+            }
+            SourceChannel::Ambient => {
+                self.split();
+                self.ambient.resize(self.gradiometer.len(), 0.0);
+                self.ambient.iter_mut().zip(&contribution.gradiometer).for_each(|(s, p)| *s += p);
+                self.resum();
+            }
+        }
         self.estimate = self.estimate.max(contribution.estimate);
         for (own, part) in self.estimates.iter_mut().zip(&contribution.estimates) {
             *own = own.max(*part);
@@ -1563,11 +1578,56 @@ impl Signal {
         self.warnings.extend(contribution.warnings.iter().cloned());
     }
 
-    /// Forms the observed ΔΦ from the four channels: the one place that does.
-    fn resum(&mut self) {
-        for (i, phase) in self.gradiometer.iter_mut().enumerate() {
-            *phase = crate::channels::add4(self.targets[i], self.ambient[i], self.uldm[i], self.noise[i]);
+    /// Holds the channels apart from here on: the targets are what the observed phase is now.
+    fn split(&mut self) {
+        if !self.split {
+            self.targets.clone_from(&self.gradiometer);
+            self.split = true;
         }
+    }
+
+    /// Forms the observed ΔΦ from the four channels: the one place that does. An absent channel
+    /// (empty) is zero.
+    fn resum(&mut self) {
+        if !self.split {
+            return;
+        }
+        let at = |channel: &[f64], i: usize| channel.get(i).copied().unwrap_or(0.0);
+        for (i, phase) in self.gradiometer.iter_mut().enumerate() {
+            *phase = crate::channels::add4(
+                self.targets[i],
+                at(&self.ambient, i),
+                at(&self.uldm, i),
+                at(&self.noise, i),
+            );
+        }
+    }
+
+    /// One channel of ΔΦ for every shot, laid out as `clock`, radians: borrowed when the signal
+    /// holds it, zeros when it has none.
+    #[must_use]
+    pub fn part(&self, part: Part) -> std::borrow::Cow<'_, [f64]> {
+        let held = match part {
+            Part::Targets if !self.split => &self.gradiometer,
+            Part::Targets => &self.targets,
+            Part::Ambient => &self.ambient,
+            Part::Uldm => &self.uldm,
+            Part::Noise => &self.noise,
+        };
+        if held.is_empty() && !self.gradiometer.is_empty() {
+            std::borrow::Cow::Owned(vec![0.0; self.gradiometer.len()])
+        } else {
+            std::borrow::Cow::Borrowed(held)
+        }
+    }
+
+    /// The four channels of shot `at` (an index into the arrays laid out as `clock`): targets,
+    /// ambient, uldm, noise, radians. Their sum, in that order, is `gradiometer[at]`.
+    #[must_use]
+    pub fn parts(&self, at: usize) -> [f64; 4] {
+        let held = |channel: &[f64]| channel.get(at).copied().unwrap_or(0.0);
+        let targets = if self.split { self.targets[at] } else { self.gradiometer[at] };
+        [targets, held(&self.ambient), held(&self.uldm), held(&self.noise)]
     }
 
     /// Puts the scene's injections on the signal: the `uldm` channel is made again from them (so
@@ -1579,6 +1639,15 @@ impl Signal {
 
     /// [`Self::inject`] for the injections alone (a caller that holds them and not the scene).
     pub fn inject_all(&mut self, injections: &[crate::Injection]) {
+        if injections.is_empty() {
+            if !self.uldm.is_empty() {
+                self.uldm = Vec::new();
+                self.resum();
+            }
+            return;
+        }
+        self.split();
+        self.uldm.resize(self.gradiometer.len(), 0.0);
         for tower in 0..self.towers {
             for k in 0..self.count(tower) {
                 let at = self.starts[tower] + k;
@@ -1599,7 +1668,9 @@ impl Signal {
     /// # Panics
     /// When `values` is not one number for each shot.
     pub fn add_noise(&mut self, values: &[f64]) {
-        assert_eq!(values.len(), self.noise.len(), "one noise value for each shot");
+        assert_eq!(values.len(), self.gradiometer.len(), "one noise value for each shot");
+        self.split();
+        self.noise.resize(self.gradiometer.len(), 0.0);
         for (at, value) in values.iter().enumerate() {
             if self.valid[at] {
                 self.noise[at] += value;

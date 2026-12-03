@@ -4,6 +4,7 @@
 
 use cav_core::spectrum::{fit_tone, lomb_scargle};
 use cav_core::time::Time;
+use cav_sim::channels::Part;
 use cav_sim::read::{self, Signal};
 use cav_sim::{BodySpec, Injection, SceneSpec, SourceChannel, TowerSpec, Towers, dev};
 
@@ -71,7 +72,9 @@ fn channels_sum_to_the_phase() {
 
         // 1. The sum, written out.
         for at in 0..signal.gradiometer.len() {
-            let sum = ((signal.targets[at] + signal.ambient[at]) + signal.uldm[at]) + signal.noise[at];
+            let sum = ((signal.part(Part::Targets)[at] + signal.part(Part::Ambient)[at])
+                + signal.part(Part::Uldm)[at])
+                + signal.part(Part::Noise)[at];
             assert_eq!(signal.gradiometer[at].to_bits(), sum.to_bits(), "{}: shot {at}", entry.name);
         }
         // 2. Each source in its channel.
@@ -83,20 +86,34 @@ fn channels_sum_to_the_phase() {
         ambient_only.bodies.retain(|b| b.channel == SourceChannel::Ambient);
         ambient_only.injections.clear();
         let [t, a] = [&targets_only, &ambient_only].map(|s| read::signal(s).unwrap());
-        assert_eq!(bits(&signal.targets), bits(&t.gradiometer), "{}: the targets channel", entry.name);
+        assert_eq!(
+            bits(&signal.part(Part::Targets)),
+            bits(&t.gradiometer),
+            "{}: the targets channel",
+            entry.name
+        );
         if ambient_only.bodies.is_empty() {
-            assert!(signal.ambient.iter().all(|v| *v == 0.0), "{}: no ambient body, no ambient", entry.name);
+            assert!(
+                signal.part(Part::Ambient).iter().all(|v| *v == 0.0),
+                "{}: no ambient body, no ambient",
+                entry.name
+            );
         } else {
-            assert_eq!(bits(&signal.ambient), bits(&a.gradiometer), "{}: the ambient channel", entry.name);
+            assert_eq!(
+                bits(&signal.part(Part::Ambient)),
+                bits(&a.gradiometer),
+                "{}: the ambient channel",
+                entry.name
+            );
             with_ambient += 1;
             // Control: declared a target, the same body is in another channel.
             let mut declared = plain.clone();
             declared.injections.clear();
             let moved = read::signal(&declared).unwrap();
-            assert!(moved.ambient.iter().all(|v| *v == 0.0), "{}", entry.name);
+            assert!(moved.part(Part::Ambient).iter().all(|v| *v == 0.0), "{}", entry.name);
             assert_ne!(
-                bits(&moved.targets),
-                bits(&signal.targets),
+                bits(&moved.part(Part::Targets)),
+                bits(&signal.part(Part::Targets)),
                 "{}: declaring the bodies ambient must move them out of `targets`",
                 entry.name
             );
@@ -111,13 +128,13 @@ fn channels_sum_to_the_phase() {
                     0.0
                 };
                 assert_eq!(
-                    signal.uldm[at].to_bits(),
+                    signal.part(Part::Uldm)[at].to_bits(),
                     expected.to_bits(),
                     "{} tower {tower} shot {k}",
                     entry.name
                 );
                 if towers > 2 && tower == 1 {
-                    assert_eq!(signal.uldm[at], 0.0, "{}: tower 2 is not named", entry.name);
+                    assert_eq!(signal.part(Part::Uldm)[at], 0.0, "{}: tower 2 is not named", entry.name);
                 }
             }
         }
@@ -168,8 +185,8 @@ fn scenes_with_no_tone_or_ambient_keep_their_bits() {
         let signal = read::signal(&scene).unwrap();
         let old = the_old_sum(&scene);
         assert_eq!(bits(&signal.gradiometer), bits(&old), "{}", entry.name);
-        assert_eq!(bits(&signal.targets), bits(&old), "{}", entry.name);
-        for part in [&signal.ambient, &signal.uldm, &signal.noise] {
+        assert_eq!(bits(&signal.part(Part::Targets)), bits(&old), "{}", entry.name);
+        for part in [&signal.part(Part::Ambient), &signal.part(Part::Uldm), &signal.part(Part::Noise)] {
             assert!(part.iter().all(|v| v.to_bits() == 0), "{}", entry.name);
         }
         // Control: one body ambient reorders the rounding; the old sum is no longer the signal for
@@ -179,7 +196,12 @@ fn scenes_with_no_tone_or_ambient_keep_their_bits() {
             declared.bodies[0].channel = SourceChannel::Ambient;
             let moved = read::signal(&declared).unwrap();
             reordered_differs |= bits(&moved.gradiometer) != bits(&old);
-            assert_ne!(bits(&moved.targets), bits(&old), "{}: the ambient body left the targets", entry.name);
+            assert_ne!(
+                bits(&moved.part(Part::Targets)),
+                bits(&old),
+                "{}: the ambient body left the targets",
+                entry.name
+            );
         }
         checked += 1;
     }
@@ -223,7 +245,7 @@ fn uldm_has_no_comb() {
     let times = signal.readouts(0);
     let values = signal.channel(0, cav_core::forward::Channel::Gradiometer).to_vec();
     assert_eq!(values.len(), 2048);
-    assert!(bits(&values) == bits(&signal.uldm), "the tone is the whole signal of a void");
+    assert!(bits(&values) == bits(&signal.part(Part::Uldm)), "the tone is the whole signal of a void");
 
     let fundamental = line(&times, &values, f0);
     assert!(
@@ -320,6 +342,8 @@ fn a_tone_at_a_billion_seconds_is_its_closed_form() {
     }
     // At 1 Hz the product is exact in a double, so the naive form loses little; at the other two
     // frequencies it loses its digits at every instant of more than 1e6 s.
+    // The bar (12 of 27) was written before measuring; measured: 23 of 27 (on Linux, x86-64): the
+    // four that agree are 1 Hz at instants whose product is exact in a double.
     assert!(naive_misses >= 12, "the f64-seconds control missed only {naive_misses} of 27");
 }
 
@@ -363,4 +387,59 @@ fn injections_and_channels_are_validated_and_round_trip() {
     // A scene with neither writes neither.
     let plain = SceneSpec::room().to_ron();
     assert!(!plain.contains("injections:") && !plain.contains("channel:"));
+}
+
+/// Criterion, written first (N6 and V1 for the scenes with a world, which the quick tests above
+/// leave out, with `scaffold`, for their time): at two seconds, every library scene that has a world
+/// or is `SLOW` (a) with no tone and no ambient body reads its gradiometer with the old running
+/// sum's bits and its `targets` channel is that sum; (b) with a tone, every second body ambient and
+/// a stand-in noise, has `gradiometer` equal to the written-out `((targets + ambient) + uldm) +
+/// noise` at every shot and `targets` equal to the read of the scene without its ambient bodies.
+/// Control: a mutated sum order (`targets + (ambient + uldm)`) differs somewhere over the scenes
+/// that have an ambient body.
+#[test]
+fn slow_scenes_with_a_world_keep_their_bits_and_sum_their_channels() {
+    let (mut checked, mut reordered) = (0, false);
+    for entry in cav_sim::LIBRARY {
+        let mut scene = cav_sim::load(entry.name).unwrap();
+        if scene.world.is_none() && !SLOW.contains(&entry.name) {
+            continue;
+        }
+        scene.duration = 2.0;
+        let signal = read::signal(&scene).unwrap();
+        let old = the_old_sum(&scene);
+        assert_eq!(bits(&signal.gradiometer), bits(&old), "{}", entry.name);
+        assert_eq!(bits(&signal.part(Part::Targets)), bits(&old), "{}", entry.name);
+
+        scene.injections = vec![tone(Towers::All)];
+        // An ambient body of its own, so that every scene has something in `ambient`.
+        let mut extra = BodySpec::point("extra", 40.0, [2.0, 1.0, 1.5]);
+        extra.channel = SourceChannel::Ambient;
+        scene.bodies.push(extra);
+        let mut signal = read::signal(&scene).unwrap();
+        let noise = stand_in_noise(&signal);
+        signal.add_noise(&noise);
+        let mut targets_only = scene.clone();
+        targets_only.bodies.retain(|b| b.channel == SourceChannel::Target);
+        targets_only.injections.clear();
+        assert_eq!(
+            bits(&signal.part(Part::Targets)),
+            bits(&read::signal(&targets_only).unwrap().gradiometer),
+            "{}",
+            entry.name
+        );
+        for at in 0..signal.gradiometer.len() {
+            let sum = ((signal.part(Part::Targets)[at] + signal.part(Part::Ambient)[at])
+                + signal.part(Part::Uldm)[at])
+                + signal.part(Part::Noise)[at];
+            assert_eq!(signal.gradiometer[at].to_bits(), sum.to_bits(), "{}: shot {at}", entry.name);
+            let other = signal.part(Part::Targets)[at]
+                + (signal.part(Part::Ambient)[at] + signal.part(Part::Uldm)[at])
+                + signal.part(Part::Noise)[at];
+            reordered |= other.to_bits() != signal.gradiometer[at].to_bits();
+        }
+        checked += 1;
+    }
+    assert!(checked >= 5, "{checked} scenes with a world");
+    assert!(reordered, "the control: another order of summing is another number somewhere");
 }
