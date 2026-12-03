@@ -673,6 +673,9 @@
 - id: TASK-S6-20
   milestone: S6
   title: "The camera's body (the owner, 2 Dec 2026): the walk camera can wear a body, off by default. A walker from TASK-S6-02 (per-bone trees, the skinned cage of TASK-S6-08), sized and weighted as set (default 1.75 m, 70 kg), its gait made procedurally from the camera's velocity (stride and cadence from speed, feet planted on the ground by the shared ray query of TASK-S25-13, turning and stopping blended), the eye at its head. The body is voxelised and read like any body, so the towers hear you walk about; it has a recorded track like any live body. Off, S20's exit holds (the camera never enters the scene or the read, bit for bit); on, the read equals the same walker placed by hand on the camera's recorded path. Pushing things over comes with S7's contact. Tests: the off-arm bit for bit; the on-arm against the hand-placed walker; feet within a cell of the ground on stairs and slopes; mass conserved by the cage to the bit"
+- id: TASK-S6-21
+  milestone: S6
+  title: "Research note docs/research/vehicles.md (researcher, cloud; the owner's ruling of 2 Dec 2026, vehicles done properly): real mass properties per class from NHTSA, Argonne, Chrono and the NCAC Yaris; a part-sum layout fitted with three knobs and held out on the Yaris; open credit-only geometry and why no mesh is imported; the kinematic motion model; every effect measured through the engine's own read (docs/research/vehicles/engine_sizes.py); eight task proposals with controls and margins (placeholder ids TASK-S6-NEW-a to -h, the coordinator assigns the numbers)"
 - id: TASK-S29-01
   milestone: S29
   title: "S29's brief (time and events; shapes from profiles): per-tower schedules, time without limit, live motion, events and triggers, the live mode, the asymmetric free top, profiles and analytic 1-D bodies, from TASK-S6-11 to -14, TASK-S22-01, TASK-S6-06 and TASK-S5-07"
