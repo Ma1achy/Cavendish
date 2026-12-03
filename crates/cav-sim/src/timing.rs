@@ -8,7 +8,8 @@
 //!   [`Time`]. The value is held as a whole number of **ticks of 2⁻⁶⁴ s** in an `i128`
 //!   ([`ticks_of`], [`time_of`]): the grid `k · cycle` is `k · m · 2ᵉ` (a cycle is a
 //!   dyadic number of seconds, so it is a whole number of ticks), the alternation and the
-//!   jitter are sums of such numbers, and nothing rounds until the last step. Below a span the
+//!   jitter are sums of such numbers, and nothing rounds until the last step (a jitter draw
+//!   finer than a tick, below 2⁻¹² s, is rounded to the nearest tick: within 2⁻⁶⁵ s). Below a span the
 //!   plain grid is therefore today's correctly rounded `k as f64 * cycle`, bit for bit.
 //! - **Walk jitter** is a running sum, kept exactly in ticks. Each increment is
 //!   `cycle + delta · u`, an `f64` of at least a shot (2T ≥ 2⁻⁹ s), so its unit in the last place
@@ -49,6 +50,9 @@ pub const CHECKPOINT_EVERY: u64 = 1 << 16;
 /// `k` additions the first time; past this a clock says so rather than run for hours.
 pub const MAX_WALK_SHOTS: u64 = 1 << 31;
 
+/// 2⁻⁶⁴ as an `f64`, from its bits: no platform maths library is called (the same bits natively and in the page).
+const TICK: f64 = f64::from_bits(0x3bf0_0000_0000_0000);
+
 /// The most shots any clock counts: a search past it stops. 2⁶².
 const MOST: u64 = 1 << 62;
 
@@ -85,7 +89,7 @@ pub fn time_of(ticks: i128) -> Time {
     let span = ticks.div_euclid(SPAN_TICKS);
     let rest = ticks.rem_euclid(SPAN_TICKS);
     let span = i64::try_from(span).unwrap_or(if span > 0 { i64::MAX } else { i64::MIN });
-    Time::new(span, rest as f64 * (-f64::from(TICK_BITS)).exp2())
+    Time::new(span, rest as f64 * TICK)
 }
 
 /// A tower's clock for a schedule at a cycle: see the module's documentation. Cheap to make;
@@ -382,7 +386,7 @@ mod tests {
     fn ticks_and_times_round_trip() {
         let mut x = 0.003_f64;
         while x < 1.0e6 {
-            assert_eq!(ticks_of(x) as f64 * (-64f64).exp2(), x, "{x}");
+            assert_eq!(ticks_of(x) as f64 * TICK, x, "{x}");
             assert_eq!(time_of(ticks_of(x)), Time::from_seconds(x), "{x}");
             assert_eq!(time_of(ticks_of(x)).offset().to_bits(), x.to_bits());
             x = x * 1.37 + 0.001;
@@ -400,6 +404,10 @@ mod tests {
         // Below a tick: rounded to the nearest, ties to even.
         assert_eq!(ticks_of(f64::MIN_POSITIVE), 0);
         assert_eq!(ticks_of(f64::NAN), 0);
+        // Ties go to the even tick: half a tick is 0, one and a half is 2, two and a half is 2.
+        let ties = [0.5, 1.5, 2.5, 3.5].map(|n| ticks_of(n * TICK));
+        assert_eq!(ties, [0, 2, 2, 4]);
+        assert_ne!(ties, [1, 2, 3, 4], "control: round-half-up would differ");
     }
 
     /// Criterion, written before measuring: below a span the plain grid is today's

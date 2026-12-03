@@ -250,16 +250,17 @@ fn a_window_is_the_run_s_shots() {
         assert_eq!(all, whole, "{name}");
     }
 
-    // Control: a window that numbers its shots from 0 draws other jitter.
+    // Control, through `Shots::window`: a window that numbered its shots from 0 would draw the
+    // jitter of shots 0, 1, … moved to the window's start. The real window of the jittered scene
+    // at 246,912 s (shot 123,456) is not that: more than 20 of its first 200 times differ.
     let jittered = long(schedules()[2].1.clone());
-    let clock = TowerClock::new(&jittered.array.schedule, 2.0, 1.0e6);
-    let first = 123_456u64;
-    let differ = (0..200u64)
-        .filter(|&j| {
-            clock.launch(first + j).since(Time::from_seconds(2.0 * first as f64)) != clock.launch(j).seconds()
-        })
-        .count();
-    assert!(differ > 20, "{differ} of 200 launches differ when numbered from 0");
+    let from = 2.0 * 123_456.0;
+    let window = Shots::window(&jittered, [Time::from_seconds(from), Time::from_seconds(1.0e6)]).unwrap();
+    let whole = read::shots(&jittered).unwrap();
+    assert_eq!(window.first[0], 123_456);
+    let from_zero: Vec<Time> = whole.times(0)[..200].iter().map(|t| *t + from).collect();
+    let differ = from_zero.iter().zip(window.times(0)).filter(|(a, b)| a != b).count();
+    assert!(differ > 20, "{differ} of 200 times differ when numbered from 0");
 
     // The channels of a window are the run's for its shots, bit for bit.
     let mut scene = dev::comb();
@@ -352,6 +353,32 @@ fn a_window_at_year_29_is_read() {
             at += 1;
         }
     }
+    // The padded files the brief names, `(T_max, D)`: every taken cell rebuilds its readout
+    // exactly from `time_span` and `time_offset`; masked cells hold 0 and NaN.
+    let padded_spans: Vec<i64> =
+        data("time_span").chunks(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+    let padded_offsets: Vec<f64> =
+        data("time_offset").chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let (most, towers) = (shots.most(), 5);
+    assert_eq!((padded_spans.len(), padded_offsets.len()), (most * towers, most * towers));
+    let mut checked = 0;
+    for k in 0..most {
+        for d in 0..towers {
+            let at = k * towers + d;
+            if k < shots.count(d) {
+                assert_eq!(
+                    Time::new(padded_spans[at], padded_offsets[at]),
+                    shots.readout(d, k),
+                    "({k}, {d})"
+                );
+                assert!(padded_spans[at] > 800, "({k}, {d}): the span is not 0");
+                checked += 1;
+            } else {
+                assert!(padded_spans[at] == 0 && padded_offsets[at].is_nan(), "masked ({k}, {d})");
+            }
+        }
+    }
+    assert_eq!(checked, shots.total());
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["cavendish_bundle"], 5);
@@ -360,6 +387,62 @@ fn a_window_at_year_29_is_read() {
     // for some shot (an f64 of seconds has 1.2e-7 s there).
     assert!((0..at).any(|n| Time::from_seconds(seconds[n]) != Time::new(spans[n], offsets[n])));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Criterion, written before measuring (review of PR 355, important 1): `read::launches` is linear
+/// for a walk, as `read::shots` is. A 1e5-shot walk's launches come back in well under 5 s in
+/// a debug build (the loop of `launch(k)` it replaced took 27 s at 74,431 shots in release) and are,
+/// bit for bit, the launches `Shots` makes (readouts less 2T, to the rounding of that sum); control: a
+/// loop of `launch(k)` over the same walk is the same times, only slower, so the clock's own
+/// `launches` is timed against it on a shorter walk and must be faster by more than 5×.
+#[test]
+fn the_launches_of_a_walk_are_linear() {
+    let mut scene = dev::comb();
+    scene.array.schedule = ScheduleSpec {
+        jitter: Some(JitterSpec { model: JitterModel::Walk, kind: JitterKind::Positive, delta: 0.3 }),
+        seed: 2,
+        ..ScheduleSpec::default()
+    };
+    scene.duration = 2.2e5; // about 1e5 shots
+    let started = std::time::Instant::now();
+    let launches = read::launches(&scene).unwrap();
+    let took = started.elapsed().as_secs_f64();
+    assert!((9.0e4..1.2e5).contains(&(launches.len() as f64)), "{} shots", launches.len());
+    assert!(took < 5.0, "{took} s for {} launches", launches.len());
+    let shots = read::shots(&scene).unwrap();
+    assert_eq!(shots.count(0), launches.len());
+    let flight = shots.flight(0);
+    assert!(launches.iter().zip(shots.times(0)).all(|(launch, clock)| *launch + flight == *clock));
+    // Control: the loop `launches` replaced, on a walk a fifth as long, is slower by more than 5×.
+    let clock = TowerClock::new(&scene.array.schedule, 2.0, 4.4e4);
+    let count = clock.count().unwrap();
+    let started = std::time::Instant::now();
+    let looped: Vec<Time> = (0..count).map(|k| clock.launch(k)).collect();
+    let loop_took = started.elapsed().as_secs_f64();
+    let started = std::time::Instant::now();
+    let carried: Vec<Time> = clock.launches(0..count).map(|(_, t)| t).collect();
+    let carried_took = started.elapsed().as_secs_f64();
+    assert_eq!(looped, carried);
+    assert!(loop_took > 5.0 * carried_took, "loop {loop_took} s against launches {carried_took} s");
+}
+
+/// A walk-jittered run longer than the bound of the sum is refused at once, not after 2³¹ additions.
+#[test]
+fn a_walk_past_the_bound_is_refused_at_once() {
+    let mut scene = dev::comb();
+    scene.duration = 1.0e12;
+    scene.array.schedule = ScheduleSpec {
+        jitter: Some(JitterSpec { model: JitterModel::Walk, kind: JitterKind::Positive, delta: 0.3 }),
+        ..ScheduleSpec::default()
+    };
+    let started = std::time::Instant::now();
+    let why = Shots::window(&scene, [Time::ZERO, Time::from_seconds(100.0)]).unwrap_err();
+    assert!(started.elapsed().as_secs_f64() < 1.0, "refused at once");
+    assert!(why.contains("summed shot by shot") && why.contains("jitter about a grid"), "{why}");
+    // Control: jitter about a grid at the same length is a window of a few shots, not a refusal.
+    scene.array.schedule.jitter =
+        Some(JitterSpec { model: JitterModel::Grid, kind: JitterKind::Positive, delta: 0.3 });
+    assert!(Shots::window(&scene, [Time::ZERO, Time::from_seconds(100.0)]).is_ok());
 }
 
 #[test]

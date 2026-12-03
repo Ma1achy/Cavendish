@@ -281,7 +281,8 @@ pub fn launches(spec: &SceneSpec) -> Result<Vec<Time>, String> {
     let most = most_launches(spec, cycle)?;
     fits(spec.array.towers.len().max(1), most)?;
     let clock = crate::timing::TowerClock::new(&spec.array.schedule, cycle, spec.duration);
-    Ok((0..clock.count()?).map(|k| clock.launch(k)).collect())
+    // One seek and a carried sum: `launch(k)` in a loop would seek from a checkpoint every time.
+    Ok(clock.launches(0..clock.count()?).map(|(_, launch)| launch).collect())
 }
 
 /// The most shots the schedule can launch on the timeline at a cycle of `cycle` seconds: one
@@ -362,6 +363,22 @@ fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
             clocks.push((key, TowerClock::new(&spec.array.schedule, instrument.cycle, spec.duration)));
             clocks.len() - 1
         });
+        // A walk is summed shot by shot: refuse a run that could pass the bound before summing.
+        if matches!(spec.array.schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
+            let most = (spec.duration
+                / spec.array.schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE))
+            .ceil();
+            if most > crate::timing::MAX_WALK_SHOTS as f64 {
+                return Err(format!(
+                    "a walk-jittered schedule is summed shot by shot, and a timeline of {} s at one shot every {} s \
+                     may hold {most} shots, more than the {} that can be reached; shorten the timeline or use jitter \
+                     about a grid",
+                    spec.duration,
+                    spec.array.schedule.shortest_cycle(instrument.cycle),
+                    crate::timing::MAX_WALK_SHOTS
+                ));
+            }
+        }
         let range = clocks[at].1.range(from, to)?;
         let n = range.end - range.start;
         if n > MAX_SHOTS as u64 {

@@ -54,7 +54,8 @@ cav <command>
                                  readout times, the numerics and the error estimate (see the manifest).
                                  --from and --to read a window of a long run: the shots launched from <from>
                                  up to <to>, numbered as the whole run numbers them (`first_shot` in the
-                                 manifest); a time is seconds, or a number and s, h, d or y (365.25 days):
+                                 manifest, which is the record of the window: a journal does not hold
+                                 it); a time is seconds, or a number and s, h, d or y (365.25 days):
                                  `--from 29y --to 29y12h`
   figure <scene> <signal|periodogram|cadence|flight|view|paper> --out <file.svg|.pdf|.png>
          [--preset paper-column|paper-full|slide|poster|screen] [--tower <n>]

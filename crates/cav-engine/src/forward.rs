@@ -429,7 +429,11 @@ impl Forward {
             self.kept_bytes = 0;
         }
         let sources = read::sources(spec);
-        let planned = self.window.map_or_else(|| read::shots(spec), |window| Shots::window(spec, window)).and_then(|readouts| {
+        let made = match self.window {
+            None => read::shots(spec),
+            Some(window) => Shots::window(spec, window),
+        };
+        let planned = made.and_then(|readouts| {
             // The scene's own contributions must fit in the store, or it would never be whole.
             let values = readouts.total();
             let need = values.saturating_mul(sources.len()).saturating_mul(BYTES_PER_VALUE);
