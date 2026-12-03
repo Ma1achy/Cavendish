@@ -40,6 +40,7 @@ fn keys() -> Vec<ChunkKey> {
             }
         }
     }
+    keys.sort();
     keys
 }
 
@@ -102,7 +103,7 @@ fn cells(chunk: Option<cav_core::voxel::world::Chunk>) -> Option<ChunkCells> {
 /// town's 10 cm grid; at least 40 of the chunks hold matter (the test is not about empty chunks).
 /// Controls: a recipe with one seed changed makes different chunks; and a generator that mixes a
 /// count of its calls into its seed (so its output depends on the order the threads reached it)
-/// differs between 1 and 6 threads: the comparison can see an order-dependent generator.
+/// differs between two orders of one thread: the comparison can see an order-dependent generator.
 #[test]
 fn generated_chunks_are_deterministic() {
     let spec = recipe();
@@ -128,14 +129,14 @@ fn generated_chunks_are_deterministic() {
             .count();
         assert!(changed >= 20, "{name}: the other seed changes only {changed} chunks");
         // Control 2: a generator that depends on how many calls came before it.
-        let counted = |threads: usize| {
-            let order = shuffled(&all, 7);
-            on_threads(threads, &order, &|k, n| {
+        let counted = |salt: u64| {
+            let order = shuffled(&all, salt);
+            on_threads(1, &order, &|k, n| {
                 let g = Generator::new(&Recipe { seed: spec.seed ^ n, ..spec.recipe() }).unwrap();
                 cells(g.chunk(&grid, k).unwrap())
             })
         };
-        assert_ne!(counted(1), counted(6), "{name}: an order-dependent generator went unseen");
+        assert_ne!(counted(7), counted(8), "{name}: an order-dependent generator went unseen");
     }
     eprintln!("{} chunks, the same on 1, 2 and 6 threads, in shuffled orders", all.len());
 }
@@ -197,7 +198,8 @@ fn neighbours_agree_on_shared_faces() {
             local_mismatched_pairs += usize::from(bad > 0);
         }
     }
-    assert!(pairs >= 300, "{pairs} pairs");
+    // 6 × 6 × 3 chunks: 5·6·3 pairs along x, 6·5·3 along y, 6·6·2 along z.
+    assert_eq!(pairs, 90 + 90 + 72, "{pairs} pairs");
     eprintln!(
         "{pairs} neighbour pairs, {compared} vertices compared: all bit-equal; chunk-local positions: \
          {local_mismatches} vertices in {local_mismatched_pairs} pairs mismatch"
@@ -316,4 +318,118 @@ fn recipe_generation_speed() {
             32 * 32
         );
     }
+}
+
+/// A terrain as it was made before TASK-S24-05: the hills through the platform's `sin`. Only the
+/// height differs from [`cav_core::voxel::world::Terrain`]; its `cover` is the new one's, which is
+/// conservative for both (they differ by rounding, far inside its slack).
+struct OldTerrain(cav_core::voxel::world::Terrain);
+
+impl OldTerrain {
+    fn height(&self, x: f64, y: f64) -> f64 {
+        let t = &self.0;
+        let mut sum = 0.0;
+        for (o, weight) in [1.0 / 1.75, 0.5 / 1.75, 0.25 / 1.75].iter().enumerate() {
+            let k = std::f64::consts::TAU * f64::from(1u32 << o) / t.wavelength;
+            let (px, py) = (
+                cav_core::recipe::unit_from(t.seed, 2 * o as u64),
+                cav_core::recipe::unit_from(t.seed, 2 * o as u64 + 1),
+            );
+            sum += weight
+                * (k * x + std::f64::consts::TAU * px).sin()
+                * (k * y + std::f64::consts::TAU * py).sin();
+        }
+        t.level + t.relief * sum
+    }
+}
+
+impl cav_core::voxel::world::Solid for OldTerrain {
+    fn bounds(&self) -> cav_core::voxel::Aabb {
+        self.0.bounds()
+    }
+    fn contains(&self, p: Vec3) -> bool {
+        let t = &self.0;
+        p.x >= t.lo[0]
+            && p.x <= t.hi[0]
+            && p.y >= t.lo[1]
+            && p.y <= t.hi[1]
+            && p.z >= t.bottom
+            && p.z <= self.height(p.x, p.y)
+    }
+    fn cover(&self, b: &cav_core::voxel::Aabb) -> cav_core::voxel::Cover {
+        self.0.cover(b)
+    }
+}
+
+/// K4, "`town`'s terrain reads within its ledger of S5's". Criterion, written first: over the
+/// 2,048 chunks of `town`'s ground nearest the array (its pitch 10 cm, wavelength 60 m, relief
+/// 0.25 m), the chunks made with the portable sine differ from the old platform-sine ones in at
+/// most 1 cell in 10⁵, each such cell by at most one sample of its eight (a surface sample within
+/// rounding of the surface), so the mass moved is at most `cells × one sample × ρ`; the
+/// resulting change of a tower's phase, at `1.6 δm / R³` rad (docs/research/worlds.md §3.1) from
+/// the nearest differing cell, is below the scene's read tolerance of 1e-2 rad. Control: a
+/// terrain whose height is moved by 1 mm differs in far more than that. The counts are printed
+/// for S25 §7.
+#[test]
+fn town_s_terrain_moves_by_rounding_only() {
+    use cav_core::voxel::world::{Piece, voxelise_chunk};
+    let t = cav_core::voxel::world::Terrain {
+        lo: [-100.0, -100.0],
+        hi: [100.0, 100.0],
+        bottom: -1.55,
+        level: -0.3,
+        relief: 0.25,
+        wavelength: 60.0,
+        seed: 1,
+    };
+    let old = OldTerrain(t);
+    let grid = tenth();
+    let (mut cells, mut differing, mut chunks_differing, mut nearest) = (0u64, 0u64, 0u64, f64::INFINITY);
+    let mut moved_samples = 0u64;
+    for z in -1..=0 {
+        for y in -16..16 {
+            for x in -16..16 {
+                let key = ChunkKey::new(x, y, z);
+                let new = voxelise_chunk(&[Piece { solid: &t, material: 0 }], &grid, key).unwrap();
+                let was = voxelise_chunk(&[Piece { solid: &old, material: 0 }], &grid, key).unwrap();
+                let expand = |c: &Option<cav_core::voxel::world::Chunk>| c.as_ref().map(|c| c.expand().0);
+                let (a, b) = (expand(&new), expand(&was));
+                cells += u64::from(a.is_some()) * 32768;
+                if a != b {
+                    chunks_differing += 1;
+                    let (a, b) = (a.unwrap_or_else(|| vec![0; 32768]), b.unwrap_or_else(|| vec![0; 32768]));
+                    for (i, (p, q)) in a.iter().zip(&b).enumerate() {
+                        if p != q {
+                            differing += 1;
+                            moved_samples += u64::from(p.abs_diff(*q));
+                            let cell = [(i % 32) as f64, (i / 32 % 32) as f64, (i / 1024) as f64];
+                            let at = [
+                                (x as f64 * 32.0 + cell[0]) * 0.1,
+                                (y as f64 * 32.0 + cell[1]) * 0.1,
+                                (z as f64 * 32.0 + cell[2]) * 0.1,
+                            ];
+                            nearest = nearest.min((at[0] * at[0] + at[1] * at[1] + at[2] * at[2]).sqrt());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mass_moved = moved_samples as f64 * grid.sample_volume() * 1800.0;
+    let phase = 1.6 * mass_moved / nearest.max(1.0).powi(3);
+    eprintln!(
+        "town ground, 2048 chunks: {differing} of {cells} cells differ ({chunks_differing} chunks), {moved_samples} \
+         samples moved, ≤ {mass_moved:.3e} kg (at 1800 kg/m³), nearest differing cell {nearest:.1} m: ≤ {phase:.2e} rad"
+    );
+    assert!(differing as f64 <= 1e-5 * cells as f64, "{differing} of {cells}");
+    assert!(moved_samples <= differing, "a cell moved by more than one sample");
+    assert!(phase < 1e-2, "{phase}");
+    // Control: a surface 1 mm higher moves far more.
+    let raised = cav_core::voxel::world::Terrain { level: t.level + 1e-3, ..t };
+    let key = ChunkKey::new(0, 0, -1);
+    let a = voxelise_chunk(&[Piece { solid: &t, material: 0 }], &grid, key).unwrap().map(|c| c.expand().0);
+    let b =
+        voxelise_chunk(&[Piece { solid: &raised, material: 0 }], &grid, key).unwrap().map(|c| c.expand().0);
+    let moved = a.iter().flatten().zip(b.iter().flatten()).filter(|(p, q)| p != q).count();
+    assert!(moved as f64 > 1e-3 * 32768.0, "the control moved {moved} cells");
 }
