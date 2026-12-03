@@ -17,6 +17,7 @@ cav-core = { path = "crates/cav-core" }
 cav-data = { path = "crates/cav-data" }
 cav-engine = { path = "crates/cav-engine" }
 cav-gpu = { path = "crates/cav-gpu" }
+cav-infer = { path = "crates/cav-infer" }
 cav-memtest = { path = "crates/cav-memtest" }
 cav-plot = { path = "crates/cav-plot" }
 cav-render = { path = "crates/cav-render" }

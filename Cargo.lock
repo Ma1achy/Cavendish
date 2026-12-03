@@ -297,6 +297,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cav-infer"
+version = "0.0.0"
+dependencies = [
+ "cav-core",
+ "cav-sim",
+]
+
+[[package]]
 name = "cav-memtest"
 version = "0.0.0"
 dependencies = [
