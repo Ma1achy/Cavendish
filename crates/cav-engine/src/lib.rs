@@ -8,7 +8,7 @@
 //! its workers so that no command waits for a computation.
 //!
 //! ## What it may depend on
-//! `cav-core` and `cav-sim`, and nothing that draws: no `cav-gpu`, `cav-render`, `cav-plot` or
+//! `cav-core` and `cav-sim`, `miniz_oxide` for sealed chunks (`sealed`), and nothing that draws: no `cav-gpu`, `cav-render`, `cav-plot` or
 //! `cav-app`. A client that can draw installs what the engine cannot do itself (a figure exporter).
 //! It must not block a command on a computation, and must not hold state that a journal cannot
 //! reproduce.
@@ -35,6 +35,7 @@ pub mod history;
 pub mod journal;
 pub mod lod;
 pub mod log;
+pub mod sealed;
 pub mod voxels;
 pub mod world;
 
