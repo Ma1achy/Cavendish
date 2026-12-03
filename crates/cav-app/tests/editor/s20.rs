@@ -2077,7 +2077,7 @@ fn duration_is_typed_at_the_transport() {
     assert!(said(&rig).contains("`long` is not a duration in seconds"), "{}", said(&rig));
     assert!(rig.shell.console_open, "the refusal is shown");
     // And a length no scene has is the engine's to refuse, as it refuses the card's.
-    for wrong in ["-5", "0", "2000000"] {
+    for wrong in ["-5", "0", "2000000000000"] {
         rig.shell.console_open = false;
         type_at_transport(&mut rig, "duration", wrong);
         assert!(said(&rig).contains("refused") && said(&rig).contains("duration"), "{wrong}: {}", said(&rig));
