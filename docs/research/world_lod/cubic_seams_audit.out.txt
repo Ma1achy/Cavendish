@@ -1,0 +1,17 @@
+﻿=== AUDIT 2A: 3D SEAM SMOOTHNESS & AXIS ISOTROPY (VERTICAL CLIMB + PLANET) ===
+Seam Formula               Max 1m-Climb Flip%   Axis Asymmetry   h=40m Inner Dither%
+------------------------------------------------------------------------------------
+Current 2D + z-step                    73.22%        1.000e+00                 0.00%
+3D Chebyshev cube                      13.66%        0.000e+00               100.00%
+3D Spherical C1                         2.44%        3.331e-15                 7.90%
+
+3D Spherical shell containment: max |coord| = 15.873 <= 16.0 bricks (control without SEAM_SNAP: 18.855 > 16.0).
+
+=== AUDIT 2B: WATERTIGHT LOD BOUNDARY FACE CULLING ===
+Boundary rays leaking through LOD step: buggy resident-neighbour cull = 201, drawn-same-level cull = 0.
+
+=== AUDIT 2C: 3D SUB-BLOCK BITMASK STAND-INS VS STENCIL REGIONS ===
+Stand-in region stencil (today):  over=0, missing_foreground_building=40 rows
+3D u64 sub-block mask + depth:    over=0, missing_foreground_building=0 rows
+
+ALL AUDIT 2 CRITERIA & CONTROLS PASSED.

@@ -1291,6 +1291,33 @@
 - id: TASK-S25-45
   milestone: S25
   title: "The profiler's record: the measurements on the build PC (span cost, overhead bounds, the machine's noise floor), ARCHITECTURE, the recipes in docs/extending/profiling.md, the validation report regenerated against the previous tag, PROGRESS"
+- id: TASK-S25-46
+  milestone: S25
+  title: "Bitwise binary greedy meshing and voxel-body meshing (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): u32/u64 tzcnt/tzones slice merging on thread-local scratch in world.rs, cached body-local greedy meshes in scene.rs (keeping MeshOverVoxels edges and 2D Section insets), and persistent grow-only scene buffers in renderer.rs; WL-M1 zero pixel difference and >= 3x meshing throughput with zero warm allocations (control: skipping height-run bit clear fails), WL-M4 >= 3x/8x fewer body triangles and zero steady-frame buffer allocations (control: per-leaf cuboid fails)"
+- id: TASK-S25-47
+  milestone: S25
+  title: "Infinite Reversed-Z f32 projection across world and scene (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): ndc_z = near / z, GreaterEqual depth compare, clear 0.0, conservative min MSAA depth resolve, and updated pick and silhouette-hole detectors; WL-R1 depth ULP step <= 1.25e-7 * z from 0.05 m to 10,000 km and zero coplanar z-fighting pixels to 5 km (control: Forward-Z perspective_wgpu with near 0.02 m exceeds the step bound by > 30,000x at 1 km and z-fights)"
+- id: TASK-S25-48
+  milestone: S25
+  title: "Unified greedy-meshed 8-byte quads across all LOD levels 0..11 (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): coarse bricks meshed per-cell into QuadArena and scaled by pitch * 2^level in vs_quad with Face::Back culling and watertight same-level-drawn neighbour face culling, retiring fs_brick, fs_brick_band, frag_depth, MAX_BRICK_OVERDRAW, MAX_BURIED_STEPS and the 34.14 MB brick store; WL-M2 zero frag_depth, <= 8 MiB for 8,192 slots, zero cut holes and zero grazing seam lines (control: resident-but-undrawn neighbour culling leaks T-junction holes), WL-M3 zero 8^3 sub-block material smear (control: 4^3 sub-block materials smear >= 15% of Rich-town L2/L3 faces)"
+- id: TASK-S25-49
+  milestone: S25
+  title: "Fully 3D spherical C1 LOD transitions, 3D coarse-cell dither and single-bit stencil + Reversed-Z DepthBias seam pass (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): every 2D horizontal assumption retired (clipmap seam_alpha, level_count_with z-extent, world in_band z-reach, 2D column fade and hash, depth_near/depth_far passes; radial frame noted for Sphere towers); WL-C1 1 m vertical-climb flip < 5% and 3D axis-permutation error < 1e-6 (control: 2D + z-step flips > 50% and has 1.0 asymmetry), WL-C2 isotropic 3D wall dither and flicker <= 0.25x (control: 2D x/y hash stripes along Z), WL-C3 zero z-fighting and G1 zero holes (control: zero depth bias z-fights)"
+- id: TASK-S25-50
+  milestone: S25
+  title: "3D u64 4x4x4 sub-block stand-in coverage mask (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): per-slot 64-bit ready-sub-block culling in vs_quad with Reversed-Z hardware depth testing on unready sub-blocks, retiring 2D stand_in_groups stencil regions and the 254-group cap; WL-C4 both stand_in_over_ready == 0 and missing_foreground_stand_in == 0 on foreground-building-before-ready-ground and dive flights (control: 2D region stencil erases > 1,000 foreground dive pixels)"
+- id: TASK-S25-51
+  milestone: S25
+  title: "64-quad cluster compaction and Two-Phase Reversed-Z Hi-Z GPU occlusion culling (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): world_cull compacts visible 64-quad clusters into a single draw_indirect (384 verts/instance, O(1) vs_quad lookup, zero vertices for culled slots) and runs two-phase occlusion culling against an r32float min-depth pyramid with odd-dimension border handling; WL-O1 >= 10x fewer vs_quad vertices and zero binary-search loads (control: full-arena pass.draw fails), WL-O2 G1 zero holes and >= 40% occluded-slot cull on 3D town (control: 1-phase Hi-Z without Phase-2 rescue leaves disocclusion holes)"
+- id: TASK-S25-52
+  milestone: S25
+  title: "Bit-identical Summary SIMD/unroll and AABB-scoped Octree::update_with (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): const HALF_SQRT_3, dead odd axis_means removal, 2x f64x4 IEEE-754 SIMD sqrt in add_cube, const CHOOSE in carried, table-driven FIFTH shift, and dirty-AABB chunk_keys_within on edit; WL-O3 all 28 short_scenes bit-identical to c1-s6.txt with >= 1.8x Summary speedup (control: translated summary cache flips c1-s6.txt bits; scalar loop misses throughput), WL-O4 single-piece edit tests <= 128 brick boxes vs > 5,000 full-world (control: full chunk_keys fails)"
+- id: TASK-S25-53
+  milestone: S25
+  title: "Upgraded multi-material 3D town scene on TASK-S24-05's recipe (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): dev::town decoupled from stress_1e10, layered bedrock/limestone/aquifer/subsoil, -5 m bored utility tunnel, sunken underpass crossed by an elevated +5.4 m RC bridge, street grid with kerbs/pavements/walls/trees, and hollow multi-storey buildings (foundations, cellars, slabs, rooms, windows, doorways, stairwells, pitched and parapet roofs) keeping building 3's S20/S25 pick and walk contracts; WL-T1 850-1,650 kg/m^2 GFA (control: S5 solid boxes > 5,000 kg/m^2), WL-T2 >= 3 vertical solid intervals and |Delta Gamma_zz| >= 50 E tunnel anomaly, WL-T3 <= 16,384 L0 chunks and short_scenes unchanged, WL-T4 building 3 tests and continuous 0.6 m walker sweep green"
+- id: TASK-S25-54
+  milestone: S25
+  title: "World LOD, rendering and 3D town verification record (docs/research/world-lod-and-town.md, the owner's ruling of 3 Dec 2026): side-by-side GPU screenshots under docs/slices/S25/world-lod-and-town/, G1, z-fighting, 3D climb/dive flicker, Hi-Z and Summary/Octree measurements via cav profile compare / cav bench across s5_town, 3D town, stress-1e10 and planet recorded in docs/slices/S25.md (WL-V1)"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"
