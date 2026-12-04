@@ -1,0 +1,23 @@
+﻿=== AUDIT 1A: WORLD CHUNK & LOD BRICK GREEDY MESHING (LEVELS 0..3) ===
+Case                          Occ  Faces  Quads  QuadB  ArenaB  vsBrick  SubErr%  OpRatio
+-----------------------------------------------------------------------------------------
+S5-town L0 (49 bricks)      10748   3140     10     80     104    52.1x     0.6%    29.0x
+S5-town L1 (49 bricks)       6069   2648     12     96     128    43.4x     2.3%    30.1x
+S5-town L2 (65 bricks)       3122   2345     10     80     112    52.1x     3.8%    30.9x
+S5-town L3 (66 bricks)       1914   1943     11     88     112    47.4x     1.8%    36.8x
+Rich-town L0 (98 bricks)    23342   4081     12     96     160    43.4x    11.0%    29.2x
+Rich-town L1 (49 bricks)    26260   5305     20    160     192    26.1x    13.0%    24.9x
+Rich-town L2 (65 bricks)    13551   3729     23    184     240    22.7x    36.4%    27.6x
+Rich-town L3 (66 bricks)     7519   2121     17    136     200    30.6x    49.4%    35.7x
+
+M3 verified: 8^3 sub-block material smearing corrupts up to 49.4% of coarse faces (S5 L0 baseline 0.6%), vs 0.0% for per-cell greedy quads.
+M2 GPU budget: 8,192 slots x 30 buddy quads = 245,760 quads (1.88 MiB; with B3 8-cell split + conditional risers: 299 buddy quads/slot = 18.69 MiB) inside 48.00 MiB QuadArena, retiring the 34.14 MB brick store + 0.13 MB around table.
+
+=== AUDIT 1B: VOXEL BODY MESHING IN scene.rs ===
+Body                    Leaves  CuboidTris  CulledTris  GreedyTris  PhaseGain   MatGain   SavedKB
+-------------------------------------------------------------------------------------------------
+sphere (r/16)             2872       34464        8784        3564      3.92x     9.67x   3621.1
+hollow-sphere             4360       52320       13296        5628      3.94x     9.30x   5471.7
+articulated-walker         928       11136        2648         102      4.21x   109.18x   1293.0
+
+ALL AUDIT 1 CRITERIA (M1..M4 + CONTROLS) PASSED.

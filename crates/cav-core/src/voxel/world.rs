@@ -41,7 +41,7 @@ pub const MAX_MATERIALS: usize = 255;
 /// by it as well as by the world's spec and the file format, so **bump it with any change that
 /// makes a chunk come out differently**: a warm cache would otherwise serve the old chunks with
 /// no warning (S4's review, I8).
-pub const VOXELISER_VERSION: u32 = 1;
+pub const VOXELISER_VERSION: u32 = 2;
 /// The most box tests and sample tests the voxelising of one chunk may make. A chunk's leaves are
 /// bounded by its cells; this bounds its time (32³ cells × 64 samples × 4 pieces is about 8.4e6,
 /// so a chunk cut by a few pieces at the finest sampling fits; one cut by hundreds is refused).
@@ -221,7 +221,7 @@ impl WorldGrid {
     /// The volume a sample point stands for, cubic metres: `pitch³ / k³`.
     #[must_use]
     pub fn sample_volume(&self) -> f64 {
-        self.pitch.powi(3) / f64::from(u32::from(self.supersample).pow(3))
+        self.pitch * self.pitch * self.pitch / f64::from(u32::from(self.supersample).pow(3))
     }
 }
 
@@ -777,7 +777,9 @@ fn fill(
 /// Rolling terrain over a rectangle: matter from `bottom` up to a surface `level + relief·f(x, y)`
 /// with `|f| ≤ 1`, a sum of three octaves of crossed sines of wavelengths `wavelength`, half
 /// and a quarter of it, their phases drawn from `seed`. Deterministic, smooth, bounded in slope,
-/// so its `cover` is exact enough to voxelise a kilometre at centimetres.
+/// so its `cover` is exact enough to voxelise a kilometre at centimetres. The sine is the portable
+/// one ([`crate::trig`]), so the same chunk comes out on every platform and in the page (S25,
+/// TASK-S24-05): it is the recipe's first layer ([`crate::recipe`], `Expr::Sines`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Terrain {
     /// The rectangle's south-west corner, `[x, y]`, metres.
@@ -796,18 +798,6 @@ pub struct Terrain {
     pub seed: u64,
 }
 
-/// The weights of the octaves (1, ½, ¼), summing to 1.75, and so normalised.
-const OCTAVES: [f64; 3] = [1.0 / 1.75, 0.5 / 1.75, 0.25 / 1.75];
-
-/// A number from `seed` and `n`, uniform in `[0, 1)`: one round of SplitMix64.
-fn unit_from(seed: u64, n: u64) -> f64 {
-    let mut z = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    (z >> 11) as f64 / (1u64 << 53) as f64
-}
-
 impl Terrain {
     /// The surface's height at `(x, y)`, metres (inside the rectangle or not).
     #[must_use]
@@ -815,22 +805,13 @@ impl Terrain {
         if self.relief == 0.0 {
             return self.level;
         }
-        let mut sum = 0.0;
-        for (o, weight) in OCTAVES.iter().enumerate() {
-            let k = std::f64::consts::TAU * f64::from(1u32 << o) / self.wavelength;
-            let (px, py) = (unit_from(self.seed, 2 * o as u64), unit_from(self.seed, 2 * o as u64 + 1));
-            sum += weight
-                * (k * x + std::f64::consts::TAU * px).sin()
-                * (k * y + std::f64::consts::TAU * py).sin();
-        }
-        self.level + self.relief * sum
+        self.level + self.relief * crate::recipe::sines(x, y, self.wavelength, self.seed)
     }
 
     /// The most the surface can rise per metre in any direction: `√2 · relief · Σ wᵢ·2π·2ⁱ/λ`.
     #[must_use]
     pub fn slope(&self) -> f64 {
-        let per: f64 = OCTAVES.iter().enumerate().map(|(o, w)| w * f64::from(1u32 << o)).sum();
-        std::f64::consts::SQRT_2 * self.relief.abs() * std::f64::consts::TAU * per / self.wavelength
+        self.relief.abs() * crate::recipe::sines_slope(self.wavelength)
     }
 }
 
@@ -852,32 +833,76 @@ impl Solid for Terrain {
     }
 
     fn cover(&self, b: &Aabb) -> Cover {
-        let whole = self.bounds();
-        let scale = whole.lo.length().max(whole.hi.length()).max(b.lo.length()).max(b.hi.length());
-        let slack = 1e-12 * scale;
-        if !b.grown(slack).overlaps(&whole) {
-            return Cover::Outside;
-        }
-        // The surface over the box's footprint: within slope × half-diagonal of its middle's.
-        let (cx, cy) = (0.5 * (b.lo.x + b.hi.x), 0.5 * (b.lo.y + b.hi.y));
-        let reach = 0.5 * (b.hi.x - b.lo.x).hypot(b.hi.y - b.lo.y);
-        let h = self.height(cx, cy);
-        let spread = self.slope() * reach + 1e-9 * (self.relief.abs() + slack) + slack;
-        if b.lo.z > h + spread {
-            return Cover::Outside;
-        }
-        let within = b.lo.x > self.lo[0] + slack
-            && b.hi.x < self.hi[0] - slack
-            && b.lo.y > self.lo[1] + slack
-            && b.hi.y < self.hi[1] - slack
-            && b.lo.z > self.bottom + slack;
-        if within && b.hi.z < h - spread { Cover::Inside } else { Cover::Mixed }
+        height_field_cover(
+            b,
+            &HeightField {
+                lo: self.lo,
+                hi: self.hi,
+                bottom: self.bottom,
+                top: self.level + self.relief.abs(),
+                slope: self.slope(),
+                amplitude: self.relief.abs(),
+            },
+            |x, y| self.height(x, y),
+        )
     }
+}
+
+/// What [`height_field_cover`] needs to know of a height-field solid: matter over the rectangle
+/// `lo` to `hi` (`[x, y]`, metres) from `bottom` up to a surface no higher than `top` and no
+/// steeper than `slope` (rise per metre in any horizontal direction), which varies by at most
+/// `amplitude` metres about its mean (a scale for the rounding slack).
+#[derive(Clone, Copy, Debug)]
+pub struct HeightField {
+    /// The rectangle's south-west corner, `[x, y]`, metres.
+    pub lo: [f64; 2],
+    /// Its north-east corner, `[x, y]`, metres.
+    pub hi: [f64; 2],
+    /// The underside, metres, up.
+    pub bottom: f64,
+    /// The highest the surface can be, metres, up.
+    pub top: f64,
+    /// The steepest the surface is, metres per metre.
+    pub slope: f64,
+    /// A scale of the surface's variation, metres.
+    pub amplitude: f64,
+}
+
+/// What a height field says about the box `b`: [`Cover::Outside`] above its surface's highest
+/// point over the footprint, [`Cover::Inside`] below its lowest and inside the rectangle, else
+/// [`Cover::Mixed`]. The surface over the footprint is within `slope × half-diagonal` of its
+/// value at the middle (`height_at`), plus rounding slack. Conservative; shared by [`Terrain`]
+/// and the recipe's height-field layers so both say the same.
+pub fn height_field_cover(b: &Aabb, f: &HeightField, height_at: impl Fn(f64, f64) -> f64) -> Cover {
+    let whole = Aabb::new(Vec3::new(f.lo[0], f.lo[1], f.bottom), Vec3::new(f.hi[0], f.hi[1], f.top));
+    let scale = whole.lo.length().max(whole.hi.length()).max(b.lo.length()).max(b.hi.length());
+    let slack = 1e-12 * scale;
+    if !b.grown(slack).overlaps(&whole) {
+        return Cover::Outside;
+    }
+    let (cx, cy) = (0.5 * (b.lo.x + b.hi.x), 0.5 * (b.lo.y + b.hi.y));
+    let (dx, dy) = (b.hi.x - b.lo.x, b.hi.y - b.lo.y);
+    let reach = 0.5 * (dx * dx + dy * dy).sqrt();
+    let h = height_at(cx, cy);
+    let spread = f.slope * (reach + 1e-14 * scale) + 1e-9 * (f.amplitude + slack) + slack;
+    if !h.is_finite() || !spread.is_finite() {
+        return Cover::Mixed;
+    }
+    if b.lo.z > h + spread {
+        return Cover::Outside;
+    }
+    let within = b.lo.x > f.lo[0] + slack
+        && b.hi.x < f.hi[0] - slack
+        && b.lo.y > f.lo[1] + slack
+        && b.hi.y < f.hi[1] - slack
+        && b.lo.z > f.bottom + slack;
+    if within && b.hi.z < h - spread { Cover::Inside } else { Cover::Mixed }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe::unit_from;
     use crate::voxel::shape::Cuboid;
 
     fn grid(pitch: f64, supersample: u8) -> WorldGrid {

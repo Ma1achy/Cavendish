@@ -184,10 +184,17 @@
 # bounds; cav-app: the voxel world against boxes, lift/inside, S20's walk trace, 1 mm pitch cap,
 # sub-EPS coasting/grazing, leading-face walk-away and 2^24 m offset, dense sweep subdivision and
 # mixed solids + voxels); merged with main after TASK-S29-03: quick 1096 + 9 = 1105.
+# TASK-S24-05 (recipe format and deterministic chunk generation): 17 new quick tests (cav-core: 12 in
+# recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S25-31:
+# quick 1105 + 17 = 1122.
+# TASK-S25-32 (bodies through the shared ray query, and PR #357's review fixes): 10 new quick tests
+# (cav-core: 4 in voxel::ray::body; cav-sim: 1 in probe; cav-engine: 1 in voxels; cav-app: 4 in
+# tests/editor/s25.rs); merged with main after TASK-S24-05: quick 1122 + 10 = 1132.
 # TASK-S11-05 (cav-infer: likelihood, Fisher/CRB, baseline (a), CRB table, cav bench crb): 20 new
 # quick tests (cav-infer: 12 in tests/likelihood.rs, 6 in tests/baseline.rs; cav: bench option
-# parsing and cli_bench_crb_prints_table_and_shares); merged with main: quick 1105 + 20 = 1125.
-quick 1125
+# parsing and cli_bench_crb_prints_table_and_shares); merged with main after TASK-S25-32:
+# quick 1132 + 20 = 1152.
+quick 1152
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82
