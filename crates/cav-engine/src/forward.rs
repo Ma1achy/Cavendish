@@ -440,26 +440,21 @@ impl Forward {
             self.kept_bytes = 0;
         }
         let sources = read::sources(spec);
-        let made = match self.window {
-            None => read::shots(spec),
-            Some(window) => Shots::window(spec, window),
-        };
-        let planned = made.and_then(|readouts| {
-            // The scene's own contributions must fit in the store, or it would never be whole.
-            let values = readouts.total();
+        let planned = Shots::checked(spec, self.window, |values| {
+            // The scene's own contributions must fit in the store, or it would never be whole;
+            // checked before `Shots` reserves `clock` and `valid`.
             let need = values.saturating_mul(sources.len()).saturating_mul(BYTES_PER_VALUE);
             if need > FORWARD_STORE_BYTES {
                 return Err(format!(
-                    "{} source(s) × {} tower(s) with {} shot(s) between them is {} MiB of contributions, more \
+                    "{} source(s) × {} tower(s) with {values} shot(s) between them is {} MiB of contributions, more \
                      than the {} MiB the engine keeps; shorten the timeline or use fewer sources",
                     sources.len(),
                     spec.array.towers.len(),
-                    readouts.total(),
                     need >> 20,
                     FORWARD_STORE_BYTES >> 20
                 ));
             }
-            Ok(readouts)
+            Ok(())
         });
         let readouts = match planned {
             Ok(readouts) => Arc::new(readouts),
