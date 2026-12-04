@@ -830,6 +830,27 @@ impl Shell {
         Ok(outcome)
     }
 
+    /// The Place tool's throw (TASK-S6-13): the starter in hand put at `ground` (as
+    /// [`Self::place_at`]) and thrown from the playhead with `velocity` (metres per second, the
+    /// world's frame) under the site's gravity: the console's `spawn`, so one edit and one undo,
+    /// the same body as `spawn` from the console, `cav spawn` and MCP. A tower is not thrown.
+    ///
+    /// # Errors
+    /// Why it was refused.
+    pub fn throw_at(&mut self, ground: [f64; 3], velocity: [f64; 3]) -> Result<String, String> {
+        let name = self.place_starter.clone();
+        let lift = match cav_sim::starters::find(&name).and_then(|s| s.body.as_ref()) {
+            Some(body) if body.shape.is_none() && body.radius == 0.0 => 1.0,
+            Some(body) => cav_sim::starters::lift(body),
+            None => 0.0,
+        };
+        let [x, y, z] = ground;
+        let [vx, vy, vz] = velocity;
+        let outcome = self.run(&format!("spawn {name} at {x} {y} {} v {vx} {vy} {vz}", z + lift))?;
+        let _ = self.run(&format!("select body {}", self.engine.spec().bodies.len()));
+        Ok(outcome)
+    }
+
     /// A key for the transform session (`docs/slices/S18.md` K10): starts it on the selected
     /// body, moves it by the snap step (or 0.25 m) along an axis, types a distance, locks an axis,
     /// keeps it (Enter) or cancels it (Esc: the move is undone, as if it had not been made).
@@ -1985,7 +2006,6 @@ impl Shell {
         let picked = crate::tools::pick(view, s, p, &self.engine, self.ground());
         let spec = self.engine.spec();
         let time = self.engine.time();
-        let gravity = spec.array.instrument.gravity;
         let (origin, _, _) = crate::tools::ray(view, s, p);
         let (to_eye, _, _) = view.basis();
         let forward = [-to_eye[0], -to_eye[1], -to_eye[2]];
@@ -2011,7 +2031,7 @@ impl Shell {
                 if dist > GRAB_RADIUS {
                     return None;
                 }
-                let at = body.position(time, gravity);
+                let at = body.position_in(spec, time);
                 if solid_depth.is_some_and(|d| depth(at) > d) {
                     return None;
                 }

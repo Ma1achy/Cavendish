@@ -119,6 +119,25 @@ impl Ease {
         }
     }
 
+    /// The derivative `d(apply)/du` on `(0, 1)` (`0` outside).
+    #[must_use]
+    pub fn slope(self, u: f64) -> f64 {
+        if !(0.0..1.0).contains(&u) {
+            return 0.0;
+        }
+        match self {
+            Self::Linear => 1.0,
+            Self::Smoothstep => 6.0 * u * (1.0 - u),
+            Self::Smootherstep => {
+                let w = 1.0 - u;
+                30.0 * u * u * w * w
+            }
+            Self::SineInOut => std::f64::consts::FRAC_PI_2 * cav_core::trig::sin_turns(0.5 * u),
+            Self::QuadIn => 2.0 * u,
+            Self::QuadOut => 2.0 * (1.0 - u),
+        }
+    }
+
     /// The largest slope of the curve.
     #[must_use]
     pub fn steepest(self) -> f64 {
@@ -324,6 +343,18 @@ impl TimeMap {
         }
     }
 
+    /// Instantaneous rate `d(apply(t))/dt` (right-hand at an easing window's start).
+    #[must_use]
+    pub fn rate_at(&self, t: Time) -> f64 {
+        match *self {
+            Self::Rate { rate, .. } => rate,
+            Self::Eased { from, until, ease } => {
+                let (start, end) = (Time::from_seconds(from), Time::from_seconds(until));
+                if t < start || t >= end { 1.0 } else { ease.slope(t.since_exact(start) / (until - from)) }
+            }
+        }
+    }
+
     /// The most the motion's clock runs ahead of the scene's: how much quicker the motion's
     /// quickest part goes.
     #[must_use]
@@ -460,7 +491,7 @@ impl Frames for NoFrames {
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     /// One of the closed forms the engine always had.
-    Plain(Motion),
+    Plain(Box<Motion>),
     /// A walk along a route.
     Walk {
         /// The geometry.
@@ -553,7 +584,7 @@ fn distance(a: V, b: V) -> f64 {
 }
 
 /// Every kind a motion can be, in the order the schema lists them.
-pub const KINDS: [&str; 18] = [
+pub const KINDS: [&str; 19] = [
     "Static",
     "Pass",
     "Linear",
@@ -561,6 +592,7 @@ pub const KINDS: [&str; 18] = [
     "Pendulum",
     "Sphere",
     "Modes",
+    "Live",
     "Path",
     "Waypoints",
     "Keys",
@@ -602,7 +634,8 @@ impl Node {
             | Motion::Circular { .. }
             | Motion::Pendulum { .. }
             | Motion::Sphere { .. }
-            | Motion::Modes { .. } => Self::Plain(motion.clone()),
+            | Motion::Modes { .. }
+            | Motion::Live(_) => Self::Plain(Box::new(motion.clone())),
             Motion::Path { points, curve, corners, speed, ramp, start } => {
                 let through = match curve {
                     CurveKind::Polyline => Through::Polyline,
@@ -780,6 +813,49 @@ impl Node {
         }
     }
 
+    /// Analytical velocity `[vx, vy, vz]` (m/s) of the compiled tree at `t` (right-hand at a kink).
+    #[must_use]
+    pub fn velocity(&self, t: Time, gravity: f64, frames: &dyn Frames) -> V {
+        match self {
+            Self::Plain(motion) => motion.velocity(t, gravity),
+            Self::Walk { route, timing, start } => {
+                let tau = t.since_exact(Time::from_seconds(*start));
+                let speed = timing.speed_at(tau);
+                if speed == 0.0 { [0.0; 3] } else { scaled(route.tangent(timing.distance(tau)), speed) }
+            }
+            Self::Keys { keys, between, tangents } => velocity_keys(keys, *between, tangents, t),
+            Self::Sum(nodes) => nodes.iter().fold([0.0; 3], |v, n| add(v, n.velocity(t, gravity, frames))),
+            Self::Sequence { ends, nodes } => {
+                let k = ends.partition_point(|&end| Time::from_seconds(end) <= t);
+                if k < nodes.len() { nodes[k].velocity(t, gravity, frames) } else { [0.0; 3] }
+            }
+            Self::Repeat { period, node } => {
+                node.velocity(Time::from_seconds(t.rem(*period)), gravity, frames)
+            }
+            Self::Warp { map, node } => {
+                let rate = map.rate_at(t);
+                if rate == 0.0 {
+                    [0.0; 3]
+                } else {
+                    scaled(node.velocity(map.apply(t), gravity, frames), rate)
+                }
+            }
+            Self::Reverse { about, node } => {
+                scaled(node.velocity((-t).add_exact(2.0 * about), gravity, frames), -1.0)
+            }
+            Self::Mirror { normal, node, .. } => {
+                let v = node.velocity(t, gravity, frames);
+                sub(v, scaled(*normal, 2.0 * dot(*normal, v)))
+            }
+            Self::Scale { factor, node, .. } => scaled(node.velocity(t, gravity, frames), *factor),
+            Self::In { frame, node } => {
+                let v = node.velocity(t, gravity, frames);
+                let q = frames.pose(*frame, t).rotation;
+                if q.is_identity() { v } else { q.rotate(Vec3::from_array(v)).to_array() }
+            }
+        }
+    }
+
     /// Appends `(frame_body, query_time)` for every `In` node that [`Self::eval`] at `t` will ask
     /// `frames` for, so [`crate::Poses::pose`] can evaluate reachable frames bottom-up iteratively.
     pub(crate) fn frame_queries(&self, t: Time, out: &mut Vec<(usize, Time)>) {
@@ -880,25 +956,116 @@ impl Node {
                 // One seam, and the child's kinks, in every copy that meets the window. Saturates
                 // both the inner list (`breaks` caps at `BREAKS_DEDUP_CAP`) and the outer buffer
                 // (`BREAKS_RAW_CAP`), so nested repeats stop in bounded time and memory.
-                let first = copy_of(lo, *period);
-                let raw_last = copy_of(hi, *period);
-                if raw_last.saturating_sub(first) <= 2 {
-                    for k in first..=raw_last.saturating_add(1) {
-                        let base = Time::from_periods(k, *period);
-                        let next = Time::from_periods(k.saturating_add(1), *period);
-                        push(base, out);
-                        if next >= lo && base <= hi {
-                            let sub_lo = if lo <= base {
-                                Time::ZERO
-                            } else {
-                                Time::from_seconds((lo.since_exact(base) - 1.0e-7).max(0.0))
-                            };
-                            let sub_hi = if hi >= next {
-                                Time::from_seconds(*period)
-                            } else {
-                                Time::from_seconds((hi.since_exact(base) + 1.0e-7).min(*period))
-                            };
-                            for t in node.breaks(sub_lo, sub_hi, frames) {
+                if !(*period > 0.0 && period.is_finite()) {
+                    return;
+                }
+                let period_t = Time::from_seconds(*period);
+                if *period <= 2.0e-9 {
+                    // Sub-2-ns repeats step directly in `Time` without `i64` copy indices (which
+                    // overflow at `period <= 2e-28` s or clamp past `2.3e18` copies). Every `Time`
+                    // has `|offset| < 2²⁰` (`ulp <= 1.16e-10` s), so `stride >= 2e-9` s strictly
+                    // advances by `> 1.88` ns (> 1 ns dedup threshold) at every instant.
+                    let span = hi.since(lo);
+                    if span > 2.0e-9 {
+                        let base_stride = if *period >= 1.0e-18 {
+                            ((2.0e-9 / *period).ceil() * *period).max(2.0e-9)
+                        } else {
+                            2.0e-9
+                        };
+                        let span_stride =
+                            if span.is_finite() { span / (BREAKS_RAW_CAP as f64 + 1.0) } else { base_stride };
+                        let stride = if span_stride > base_stride && *period >= 1.0e-18 {
+                            ((span_stride / *period).floor() * *period).max(base_stride)
+                        } else if span_stride > base_stride {
+                            span_stride
+                        } else {
+                            base_stride
+                        };
+                        let mut t = lo;
+                        while t <= hi && out.len() < BREAKS_RAW_CAP {
+                            out.push(t);
+                            let next = t + stride;
+                            if next <= t {
+                                break;
+                            }
+                            t = next;
+                        }
+                    } else {
+                        let rem = lo.rem(*period);
+                        if rem.is_finite() {
+                            let mut t = if rem == 0.0 { lo } else { lo + (*period - rem) };
+                            let step = (*period).max(1.0e-9);
+                            for _ in 0..3 {
+                                if t > hi {
+                                    break;
+                                }
+                                push(t, out);
+                                let next = t + step;
+                                if next <= t {
+                                    break;
+                                }
+                                t = next;
+                            }
+                        }
+                    }
+                } else if hi.since(lo) / *period > (BREAKS_RAW_CAP as f64 + 2.0) {
+                    // `[lo, hi]` spans more than `BREAKS_RAW_CAP` copies of `*period > 2e-9` s:
+                    // saturate `out` with evenly spaced true seams across `[lo, hi]` directly in
+                    // `Time`, so neither a late warped clock (`|lo / period| > i64::MAX`) nor an
+                    // outer high-rate `Warp` collapses the count below `MAX_BREAKS`.
+                    let copies = hi.since(lo) / *period;
+                    let every = if copies.is_finite() {
+                        (copies / (BREAKS_RAW_CAP as f64 + 1.0)).floor().max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let stride = every * *period;
+                    let rem = lo.rem(*period);
+                    let mut t = if rem.is_finite() && rem > 0.0 { lo + (*period - rem) } else { lo };
+                    while t <= hi && out.len() < BREAKS_RAW_CAP {
+                        out.push(t);
+                        let next = t + stride;
+                        if next <= t {
+                            break;
+                        }
+                        t = next;
+                    }
+                } else if let (Some(first), Some(raw_last)) =
+                    (try_copy_of(lo, *period), try_copy_of(hi, *period))
+                {
+                    if raw_last.saturating_sub(first) <= 2 {
+                        for k in first..=raw_last.saturating_add(1) {
+                            let base = Time::from_periods(k, *period);
+                            let next = Time::from_periods(k.saturating_add(1), *period);
+                            push(base, out);
+                            if next >= lo && base <= hi {
+                                let sub_lo = if lo <= base {
+                                    Time::ZERO
+                                } else {
+                                    (lo.minus(base) + -1.0e-7).clamp(Time::ZERO, period_t)
+                                };
+                                let sub_hi = if hi >= next {
+                                    period_t
+                                } else {
+                                    (hi.minus(base) + 1.0e-7).clamp(Time::ZERO, period_t)
+                                };
+                                for t in node.breaks(sub_lo, sub_hi, frames) {
+                                    push(base.plus(t), out);
+                                    if out.len() >= BREAKS_RAW_CAP {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let inner = node.breaks(Time::ZERO, period_t, frames);
+                        for k in first..=raw_last.saturating_add(1) {
+                            let base = Time::from_periods(k, *period);
+                            push(base, out);
+                            if out.len() >= BREAKS_RAW_CAP {
+                                return;
+                            }
+                            for &t in &inner {
                                 push(base.plus(t), out);
                                 if out.len() >= BREAKS_RAW_CAP {
                                     return;
@@ -906,26 +1073,57 @@ impl Node {
                             }
                         }
                     }
-                } else if *period <= 2.0e-9 {
-                    let step = ((2.0e-9 / *period).ceil() as i64).max(1);
-                    let mut k = first;
-                    while k <= raw_last.saturating_add(1) && out.len() < BREAKS_RAW_CAP {
-                        push(Time::from_periods(k, *period), out);
-                        k = k.saturating_add(step);
-                    }
                 } else {
-                    let inner = node.breaks(Time::ZERO, Time::from_seconds(*period), frames);
-                    for k in first..=raw_last.saturating_add(1) {
-                        let base = Time::from_periods(k, *period);
-                        push(base, out);
-                        if out.len() >= BREAKS_RAW_CAP {
-                            return;
+                    // `|lo / period|` exceeds `i64` copy indices while `[lo, hi]` spans at most
+                    // `BREAKS_RAW_CAP + 2` copies: step copy bases from `lo - rem` in `Time`.
+                    let rem = lo.rem(*period);
+                    let mut base = if rem.is_finite() { lo.minus(Time::from_seconds(rem)) } else { lo };
+                    let limit = hi.plus(period_t);
+                    if hi.since(lo) <= 2.0 * *period {
+                        for _ in 0..4 {
+                            let next = base.plus(period_t);
+                            push(base, out);
+                            if next >= lo && base <= hi {
+                                let sub_lo = if lo <= base {
+                                    Time::ZERO
+                                } else {
+                                    (lo.minus(base) + -1.0e-7).clamp(Time::ZERO, period_t)
+                                };
+                                let sub_hi = if hi >= next {
+                                    period_t
+                                } else {
+                                    (hi.minus(base) + 1.0e-7).clamp(Time::ZERO, period_t)
+                                };
+                                for t in node.breaks(sub_lo, sub_hi, frames) {
+                                    push(base.plus(t), out);
+                                    if out.len() >= BREAKS_RAW_CAP {
+                                        return;
+                                    }
+                                }
+                            }
+                            if next <= base || next > limit {
+                                break;
+                            }
+                            base = next;
                         }
-                        for &t in &inner {
-                            push(base.plus(t), out);
+                    } else {
+                        let inner = node.breaks(Time::ZERO, period_t, frames);
+                        while base <= limit && out.len() < BREAKS_RAW_CAP {
+                            push(base, out);
                             if out.len() >= BREAKS_RAW_CAP {
                                 return;
                             }
+                            for &t in &inner {
+                                push(base.plus(t), out);
+                                if out.len() >= BREAKS_RAW_CAP {
+                                    return;
+                                }
+                            }
+                            let next = base.plus(period_t);
+                            if next <= base {
+                                break;
+                            }
+                            base = next;
                         }
                     }
                 }
@@ -1033,29 +1231,34 @@ impl Node {
     /// [`Motion::fastest`] is.
     #[must_use]
     pub fn fastest(&self, gravity: f64, frames: &dyn Frames) -> f64 {
-        match self {
+        let raw = match self {
             Self::Plain(motion) => motion.fastest(gravity),
             Self::Walk { route, timing, .. } => {
                 // Each smooth stretch is one piece of the route: it is looked at as often as the
                 // longest piece takes to walk.
                 let longest = route.longest_piece();
-                if longest > 0.0 { timing.top_speed() / longest } else { 0.0 }
+                if longest > 0.0 { (timing.top_speed() / longest).min(f64::MAX) } else { 0.0 }
             }
             Self::Keys { keys, .. } => {
                 let widest = keys.windows(2).map(|w| w[1].t - w[0].t).fold(0.0, f64::max);
-                if widest > 0.0 { 1.0 / widest } else { 0.0 }
+                if widest > 0.0 { (1.0 / widest).min(f64::MAX) } else { 0.0 }
             }
-            Self::Sum(nodes) => nodes.iter().map(|n| n.fastest(gravity, frames)).sum(),
+            Self::Sum(nodes) => {
+                nodes.iter().map(|n| n.fastest(gravity, frames)).fold(0.0, |a, b| (a + b).min(f64::MAX))
+            }
             Self::Sequence { nodes, .. } => {
                 nodes.iter().map(|n| n.fastest(gravity, frames)).fold(0.0, f64::max)
             }
-            Self::Repeat { period, node } => node.fastest(gravity, frames).max(1.0 / period),
-            Self::Warp { map, node } => node.fastest(gravity, frames) * map.steepest(),
+            Self::Repeat { period, node } => node.fastest(gravity, frames).max((1.0 / period).min(f64::MAX)),
+            Self::Warp { map, node } => (node.fastest(gravity, frames) * map.steepest()).min(f64::MAX),
             Self::Reverse { node, .. } | Self::Mirror { node, .. } | Self::Scale { node, .. } => {
                 node.fastest(gravity, frames)
             }
-            Self::In { frame, node } => frames.fastest(*frame) + node.fastest(gravity, frames),
-        }
+            Self::In { frame, node } => {
+                (frames.fastest(*frame) + node.fastest(gravity, frames)).min(f64::MAX)
+            }
+        };
+        raw.min(f64::MAX)
     }
 
     /// Checks that the pieces of every sequence meet, and every repeat closes, to
@@ -1146,14 +1349,15 @@ pub(crate) fn dedup_breaks(out: &mut Vec<Time>) {
 
 /// Which copy of a repeat of `period` seconds `t` is in: `k = ⌊t / period⌋` with
 /// `k · period ≤ t < (k + 1) · period`, worked in exact `i128` integers so it keeps integer copy
-/// accuracy even when `|t / period| ≥ 2⁵³`. Saturated for a time or period that is not finite.
-fn copy_of(t: Time, period: f64) -> i64 {
+/// accuracy even when `|t / period| ≥ 2⁵³`. Returns `None` when `|k|` exceeds `i64::MAX / 4` (so
+/// the caller never confuses a clamped copy index with a small span of copies).
+fn try_copy_of(t: Time, period: f64) -> Option<i64> {
     const LIMIT: i128 = (i64::MAX / 4) as i128;
     if !(period > 0.0 && period.is_finite() && t.is_finite()) {
-        return if t > Time::ZERO { i64::MAX / 4 } else { i64::MIN / 4 };
+        return None;
     }
     if t == Time::ZERO {
-        return 0;
+        return Some(0);
     }
     let (m, e) = decompose_pos(period);
     let (mo, eo) = if t.offset() == 0.0 { (0, 20) } else { decompose_pos(t.offset().abs()) };
@@ -1169,7 +1373,8 @@ fn copy_of(t: Time, period: f64) -> i64 {
         let s_span = if t.span() < 0 { -a_span } else { a_span };
         let s_off = if t.offset() < 0.0 { -a_off } else { a_off };
         if let Some(total) = s_span.checked_add(s_off) {
-            return total.div_euclid(step).clamp(-LIMIT, LIMIT) as i64;
+            let k = total.div_euclid(step);
+            return (-LIMIT..=LIMIT).contains(&k).then_some(k as i64);
         }
     }
     let shift = 20 - e;
@@ -1181,10 +1386,40 @@ fn copy_of(t: Time, period: f64) -> i64 {
         let m = i128::from(m);
         let (q1, rem1) = (n.div_euclid(m), n.rem_euclid(m));
         let rem_sec = (rem1 as f64) * (period / m as f64) + t.offset();
-        let q2 = (rem_sec / period).floor() as i128;
-        return q1.saturating_add(q2).clamp(-LIMIT, LIMIT) as i64;
+        if rem_sec.is_finite() && (rem_sec / period).abs() < (i128::MAX / 2) as f64 {
+            let q2 = (rem_sec / period).floor() as i128;
+            if let Some(k) = q1.checked_add(q2) {
+                return (-LIMIT..=LIMIT).contains(&k).then_some(k as i64);
+            }
+        }
     }
-    (t.seconds() / period).floor().clamp(-2.0e18, 2.0e18) as i64
+    let approx = (t.seconds() / period).floor();
+    (approx.is_finite() && approx.abs() <= LIMIT as f64).then_some(approx as i64)
+}
+
+fn velocity_keys(keys: &[Key], between: Between, tangents: &[V], t: Time) -> V {
+    let n = keys.len();
+    let at = |k: &Key| Time::from_seconds(k.t);
+    if n < 2 || t < at(&keys[0]) || t >= at(&keys[n - 1]) {
+        return [0.0; 3];
+    }
+    let i = keys.partition_point(|k| at(k) <= t) - 1;
+    let (a, b) = (keys[i], keys[i + 1]);
+    let h = b.t - a.t;
+    match between {
+        Between::Step => [0.0; 3],
+        Between::Linear => scaled(sub(b.at, a.at), 1.0 / h),
+        Between::Cubic => {
+            let u = t.since_exact(at(&a)) / h;
+            let u2 = u * u;
+            let (dh00, dh10, dh01, dh11) =
+                (6.0 * (u2 - u), 3.0 * u2 - 4.0 * u + 1.0, 6.0 * (u - u2), 3.0 * u2 - 2.0 * u);
+            add(
+                add(scaled(a.at, dh00 / h), scaled(tangents[i], dh10)),
+                add(scaled(b.at, dh01 / h), scaled(tangents[i + 1], dh11)),
+            )
+        }
+    }
 }
 
 /// Where the keys put the body at `t`: the first key's place before it and the last's after it.
@@ -1276,6 +1511,23 @@ impl Motion {
             | Self::Mirror { motion, .. }
             | Self::Scale { motion, .. } => motion.collect_frames(out),
             _ => {}
+        }
+    }
+
+    /// Whether any node in the tree is [`Self::Live`].
+    #[must_use]
+    pub fn contains_live(&self) -> bool {
+        match self {
+            Self::Live(_) => true,
+            Self::Sum(parts) => parts.iter().any(Self::contains_live),
+            Self::Sequence(pieces) => pieces.iter().any(|p| p.motion.contains_live()),
+            Self::Repeat { motion, .. }
+            | Self::Warp { motion, .. }
+            | Self::Reverse { motion, .. }
+            | Self::Mirror { motion, .. }
+            | Self::Scale { motion, .. }
+            | Self::In { motion, .. } => motion.contains_live(),
+            _ => false,
         }
     }
 }

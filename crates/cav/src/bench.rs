@@ -565,6 +565,77 @@ pub fn lod_radii(scene: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// `cav bench live --bodies N [--seconds S]` (S29 row T2): `N` live bodies on RK4 at the default
+/// step 2⁻⁸ s for `S` seconds (an hour by default), with step doubling as the ledger takes it
+/// (the coarse run and the run at half the step), on one thread, nothing recorded. One body is
+/// a mass on a damped spring with drag and a periodic force; with more, each is joined to its
+/// neighbours by springs (both listing each other), a chain of `N` bodies.
+///
+/// # Errors
+/// A count that is not 1 to 256, or a duration that is not a number of seconds.
+pub fn live(bodies: usize, seconds: f64) -> Result<String, String> {
+    use cav_sim::live::integrate::{Group, Member};
+    use cav_sim::live::{Drag, Force, Law, Live, LiveState, Spring, SpringEnd, TimeFunction};
+    if !(1..=cav_sim::live::MAX_LIVE_BODIES).contains(&bodies) {
+        return Err(format!("--bodies {bodies}: from 1 to {}", cav_sim::live::MAX_LIVE_BODIES));
+    }
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return Err(format!("--seconds {seconds}: more than 0"));
+    }
+    let h = cav_sim::live::STEP_DEFAULT;
+    let spring = |to: SpringEnd| Spring { to, stiffness: 40.0, rest: 0.5, damping: 0.4 };
+    let members: Vec<Member> = (0..bodies)
+        .map(|n| {
+            let mut springs = vec![spring(SpringEnd::Point { position: [0.0, 0.0, 6.0] })];
+            for neighbour in [n.checked_sub(1), (n + 1 < bodies).then_some(n + 1)].into_iter().flatten() {
+                springs.push(spring(SpringEnd::Body { body: neighbour }));
+            }
+            let live = Live {
+                at: cav_core::time::Time::ZERO,
+                state: LiveState {
+                    velocity: [0.0, 0.1, 0.0],
+                    ..LiveState::at_rest([0.5 * n as f64, 0.0, 5.0])
+                },
+                law: Law {
+                    drag: Some(Drag::Quadratic { c: 0.01 }),
+                    springs,
+                    forces: vec![Force {
+                        vector: [0.1, 0.0, 0.0],
+                        law: TimeFunction::Periodic { frequency: 0.3, phase: 0.0 },
+                    }],
+                    ..Law::default()
+                },
+                step: h,
+            };
+            Member::new(&live, 1.0, &|body| (body < bodies).then_some(body))
+        })
+        .collect();
+    let (mut coarse, mut fine) = (Group::new(members.clone(), 9.81), Group::new(members, 9.81));
+    let steps = (seconds / h).round() as u64;
+    let start = Instant::now();
+    for _ in 0..steps {
+        coarse.step(h);
+        fine.step(0.5 * h);
+        fine.step(0.5 * h);
+    }
+    let wall = start.elapsed().as_secs_f64();
+    let sum: f64 = coarse.x.iter().map(|x| x[0] + x[1] + x[2]).sum();
+    let mut out = String::new();
+    writeln!(
+        out,
+        "live bench: {bodies} body(ies), {seconds} s at {h} s = {steps} steps, with step doubling, one thread"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "wall {wall:.3} s ({:.0} ns a step of the system, {:.0} ns a body-step); checksum {sum:.12e}",
+        1e9 * wall / steps as f64,
+        1e9 * wall / (steps as f64 * bodies as f64)
+    )
+    .unwrap();
+    Ok(out)
+}
+
 /// The five walker distances of B4's study (`docs/slices/S11.md` §3 row B4, `gradar-inference.md` §8), metres.
 pub const CRB_DISTANCES: [f64; 5] = [8.0, 15.0, 30.0, 45.0, 60.0];
 

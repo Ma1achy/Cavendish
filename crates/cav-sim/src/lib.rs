@@ -21,9 +21,12 @@
 //! Of the workspace, `cav-core` only (`cav-validate` in its tests). Outside it, `rayon` for the
 //! read's one pool of threads ([`pool`], the only place it is used).
 //! It must not hold commands, queries, history or caching (those are the engine's), nor anything
-//! that draws or touches a GPU. Its state is two things: [`assets`], the large mesh files this
-//! session was given, by the hash of their bytes (input, not a cache of anything computed); and
-//! [`pool`]'s workers, made once and kept for the process, which hold nothing between steps.
+//! that draws or touches a GPU. Its state is three things: [`assets`], the large mesh files this
+//! session was given, by the hash of their bytes (input, not a cache of anything computed);
+//! [`pool`]'s workers, made once and kept for the process, which hold nothing between steps; and
+//! the one memo of [`live`]: the solo tracks a thread asked for lately, kept so that a drawing
+//! that asks a stepped live body's pose every frame runs its law once and not once a frame (a
+//! pure function's answers: it never changes one, and a test holds that).
 
 #![warn(missing_docs)]
 
@@ -38,6 +41,7 @@ pub mod folders;
 pub mod import;
 pub mod json_f64;
 pub mod library;
+pub mod live;
 pub mod materials;
 pub mod mosaic;
 pub mod motion;
@@ -63,6 +67,7 @@ pub mod world;
 pub use channels::{Channel as SourceChannel, Injection, Towers};
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
+pub use live::Live;
 pub use materials::MaterialSpec;
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};

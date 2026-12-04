@@ -333,7 +333,7 @@ fn a_turned_graded_body_is_refused_in_words() {
         motion: Box::new(cav_sim::Motion::Static { position: [1.0, 0.0, 2.0] }),
     };
     let mut table =
-        cav_sim::BodySpec::moving("table", 1.0, cav_sim::Motion::Static { position: [0.0, 0.0, 0.0] });
+        cav_sim::BodySpec::moving("table", 1.0, cav_sim::Motion::Static { position: [4.0, 0.0, 0.0] });
     table.orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 45.0 });
     framed.bodies = vec![table, block];
     assert_eq!(framed.validate(), Ok(()));

@@ -194,14 +194,15 @@
 # quick tests (cav-infer: 12 in tests/likelihood.rs, 6 in tests/baseline.rs; cav: bench option
 # parsing and cli_bench_crb_prints_table_and_shares); merged with main after TASK-S25-32:
 # quick 1132 + 20 = 1152.
-# TASK-S6-10 (motion trees), merged with main after TASK-S11-05: its 12 new quick tests, the first
-# review's 7, and the second review's 7 (cav-engine: a_rider_s_key_depends_on_its_frames_poses,
-# editing_a_frame_body_recomputes_every_body_in_its_frame; cav-sim:
-# nested_repeats_saturate_in_bounded_memory_and_time, a_frame_dag_validates_and_evaluates_in_linear_time,
-# hairpin_polyline_corners_join_without_cancellation,
-# site_gravity_and_scale_govern_joint_checks_and_subnormals_are_refused,
-# non_dyadic_rate_inversion_and_copy_count_keep_their_digits_at_decades): quick 1152 + 26 = 1178.
-quick 1178
+# TASK-S6-13 (live motion, plus PR 356 review fixes): 47 new quick tests (cav-sim: 9 in live::tests,
+# 11 in tests/live_motion.rs, 20 in tests/live_review.rs; cav-render: 2 in path::tests; cav: 5 in
+# tests/spawn.rs and bench::tests); merged with main after TASK-S11-05: quick 1152 + 47 = 1199.
+# TASK-S6-10 (motion trees, plus PR #334 reviews 1–3): 29 new quick tests (12 task + 7 review 1 +
+# 7 review 2 + 3 review 3: tiny_repeat_periods_saturate_kinks_and_keep_fastest_finite,
+# warped_repeats_past_i64_copy_indices_saturate_and_list_kinks,
+# decade_scale_repeat_subwindow_keeps_sub_nanosecond_kinks); merged with main after TASK-S6-13:
+# quick 1199 + 29 = 1228.
+quick 1228
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

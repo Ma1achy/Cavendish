@@ -76,6 +76,12 @@ pub const COMMANDS: &[CommandDoc] = &[
         example: "add array.towers {\"label\": \"tower 6\", \"position\": [6, 0, 0]}",
     },
     CommandDoc {
+        name: "spawn",
+        usage: "spawn <starter> at <x> <y> <z> [v <vx> <vy> <vz>] [spin <wx> <wy> <wz>]",
+        about: "throw a body now: a starter by name (as `add`) put at a place, metres, with a velocity, m/s, and a spin, rad/s (world axes), from the playhead on, falling under the site's gravity at the default step (an edit: one undo; `set` its `motion.Live.law` for drag, springs and forces)",
+        example: "spawn sphere at 2 0 3 v 0 0 4",
+    },
+    CommandDoc {
         name: "hide",
         usage: "hide <body label>",
         about: "stop drawing a body in every pane (the scene tree's eye); the towers still read it (a view's: not an edit)",
@@ -753,6 +759,44 @@ impl Engine {
                 _ => return Err(format!("`{}`: {}", line.trim(), usage("add"))),
             };
             let (list, value) = cav_sim::starters::make(self.spec(), first, at)?;
+            return Ok(Request::Do(Command::Insert { path: list.to_owned(), index: None, value }));
+        }
+        // `spawn <starter> at x y z [v vx vy vz] [spin wx wy wz]`: a live body from the playhead
+        // (`cav_sim::live::spawn`, the one spec every surface makes).
+        if let Some(rest) = line.trim_start().strip_prefix("spawn")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let wrong = || format!("`{}`: {}", line.trim(), usage("spawn"));
+            let Some((&starter, mut rest)) = words.split_first() else { return Err(wrong()) };
+            let mut triples: [Option<[f64; 3]>; 3] = [None; 3];
+            while let Some((&key, tail)) = rest.split_first() {
+                let slot = match key {
+                    "at" => 0,
+                    "v" => 1,
+                    "spin" => 2,
+                    _ => return Err(wrong()),
+                };
+                let [x, y, z, tail @ ..] = tail else { return Err(wrong()) };
+                if triples[slot].is_some() {
+                    return Err(wrong());
+                }
+                triples[slot] = Some([
+                    number(x, if slot == 2 { "radians per second" } else { "metres" }, "spawn")?,
+                    number(y, if slot == 2 { "radians per second" } else { "metres" }, "spawn")?,
+                    number(z, if slot == 2 { "radians per second" } else { "metres" }, "spawn")?,
+                ]);
+                rest = tail;
+            }
+            let [at, velocity, spin] = triples;
+            let (list, value) = cav_sim::live::spawn(
+                self.spec(),
+                starter,
+                at.unwrap_or(DEFAULT_PLACE),
+                velocity.unwrap_or([0.0; 3]),
+                spin.unwrap_or([0.0; 3]),
+                self.time(),
+            )?;
             return Ok(Request::Do(Command::Insert { path: list.to_owned(), index: None, value }));
         }
         // `add` too: a list, an index if there is one, and the item as it was written.

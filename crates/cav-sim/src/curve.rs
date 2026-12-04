@@ -141,15 +141,9 @@ impl Cubic {
         self.knots[TABLE_STEPS]
     }
 
-    /// The point `distance` metres along the piece (clamped to its ends).
-    fn at(&self, distance: f64) -> V {
+    /// Parameter `u` in `[0, 1]` at `distance` metres along `(0, length)`.
+    fn u_at(&self, distance: f64) -> f64 {
         let length = self.length();
-        if distance <= 0.0 {
-            return self.b[0];
-        }
-        if distance >= length {
-            return self.b[3];
-        }
         // The step the distance is in.
         let k = self.knots.partition_point(|&s| s <= distance).saturating_sub(1).min(TABLE_STEPS - 1);
         let step = 1.0 / TABLE_STEPS as f64;
@@ -172,7 +166,31 @@ impl Cubic {
             let newton = u - f / slope;
             u = if slope > 0.0 && newton > lo && newton < hi { newton } else { 0.5 * (lo + hi) };
         }
-        self.point(u)
+        u
+    }
+
+    /// The point `distance` metres along the piece (clamped to its ends).
+    fn at(&self, distance: f64) -> V {
+        let length = self.length();
+        if distance <= 0.0 {
+            return self.b[0];
+        }
+        if distance >= length {
+            return self.b[3];
+        }
+        self.point(self.u_at(distance))
+    }
+
+    /// The unit tangent `dB/ds` at `distance` metres along the piece.
+    fn tangent(&self, distance: f64) -> V {
+        let u = if distance <= 0.0 {
+            0.0
+        } else if distance >= self.length() {
+            1.0
+        } else {
+            self.u_at(distance)
+        };
+        unit(self.derivative(u))
     }
 }
 
@@ -230,6 +248,17 @@ impl Piece {
                 add(*centre, add(mul(*radial, cos), mul(*tangent, radius * sin)))
             }
             Self::Cubic(c) => c.at(distance),
+        }
+    }
+
+    fn tangent(&self, distance: f64) -> V {
+        match self {
+            Self::Line { direction, .. } => *direction,
+            Self::Arc { radial, tangent, radius, .. } => {
+                let (sin, cos) = cav_core::trig::sin_cos_turns(distance / radius / std::f64::consts::TAU);
+                add(mul(*radial, -sin / radius), mul(*tangent, cos))
+            }
+            Self::Cubic(c) => c.tangent(distance),
         }
     }
 }
@@ -448,6 +477,13 @@ impl Route {
         let k = self.starts.partition_point(|&s| s <= distance).saturating_sub(1).min(self.pieces.len() - 1);
         self.pieces[k].at(distance - self.starts[k])
     }
+
+    /// The unit tangent at `distance` metres along the route (right-hand at a sharp corner).
+    pub(crate) fn tangent(&self, distance: f64) -> V {
+        let s = distance.clamp(0.0, self.length());
+        let k = self.starts.partition_point(|&start| start <= s).saturating_sub(1).min(self.pieces.len() - 1);
+        self.pieces[k].tangent(s - self.starts[k])
+    }
 }
 
 /// How a walk along a route goes in time.
@@ -589,6 +625,34 @@ impl Timing {
             Self::Holds { holds, .. } => out.extend(holds.iter().flat_map(|h| [h.t0, h.t1])),
         }
         out
+    }
+
+    /// The speed along the route `t` seconds after the start, metres per second (right-hand at a
+    /// start or dwell end, zero from the end of the walk on).
+    pub(crate) fn speed_at(&self, t: f64) -> f64 {
+        let total = self.duration();
+        if t < 0.0 || t >= total {
+            return 0.0;
+        }
+        match self {
+            Self::Profile { speed, ramp, length } => {
+                if *ramp <= 0.0 {
+                    return *speed;
+                }
+                let (up, accel) = Self::shape(*speed, *ramp, *length);
+                if t <= up {
+                    accel * t
+                } else if t >= total - up {
+                    accel * (total - t)
+                } else {
+                    accel * up
+                }
+            }
+            Self::Holds { speed, holds, .. } => {
+                let done = holds.partition_point(|h| h.t1 <= t);
+                if holds.get(done).is_some_and(|h| h.t0 <= t) { 0.0 } else { *speed }
+            }
+        }
     }
 
     /// The speed of the quickest part, metres per second.

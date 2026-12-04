@@ -13,14 +13,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// What a time looks like in a file: seconds, or whole spans and the seconds beyond them.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
+#[schemars(extend("x-unit" = "s"))]
 pub enum TimeRepr {
     /// Seconds on the scene's clock, under one span (1,048,576 s) in size.
     Seconds(f64),
     /// A later or earlier time: `span · 1,048,576 + offset` seconds.
     Parts {
         /// Whole spans of 1,048,576 s.
+        #[schemars(extend("x-unit" = "1"))]
         span: i64,
         /// Seconds beyond the whole spans, under one span in size.
+        #[schemars(extend("x-unit" = "s"))]
         offset: f64,
     },
 }

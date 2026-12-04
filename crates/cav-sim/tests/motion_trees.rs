@@ -1495,3 +1495,166 @@ fn site_gravity_and_scale_govern_joint_checks_and_subnormals_are_refused() {
     let ok_pass = Motion::Pass { from: [0.0; 3], to: [1.0e-6, 0.0, 0.0], start: 0.0, speed: 1.0 };
     assert_eq!(ok_pass.validate("m"), Ok(()));
 }
+
+/// **Third review I1a:** ultra-short `Repeat.period` values (`<= 2e-28` s, subnormals down to
+/// `5e-324` s) saturate `breaks` past `MAX_BREAKS` so `SceneSpec::validate` refuses them promptly,
+/// and `fastest` clamps to `f64::MAX` instead of overflowing `1.0 / period` to `+∞`.
+#[test]
+fn tiny_repeat_periods_saturate_kinks_and_keep_fastest_finite() {
+    let closed_keys = |p: f64| Motion::Keys {
+        keys: vec![Key { t: 0.0, at: [0.0; 3] }, Key { t: p, at: [0.0; 3] }],
+        between: Between::Linear,
+    };
+    let start = std::time::Instant::now();
+    for period in [1.0e-12, 2.0e-28, 1.0e-30, 1.0e-310, f64::from_bits(1)] {
+        for inner in [
+            closed_keys(period),
+            Motion::Pass { from: [0.0; 3], to: [1.0, 0.0, 0.0], start: 1.0, speed: 1.0 },
+        ] {
+            let motion = Motion::Repeat { period, motion: Box::new(inner) };
+            assert!(motion.fastest(G).is_finite(), "period {period:e}: fastest is finite");
+            assert!(motion.frequency(G).is_none_or(f64::is_finite), "period {period:e}: frequency is finite");
+            let scene = scene_of(vec![body("buzz", motion)]);
+            assert!(scene.poses().fastest(0).is_finite(), "period {period:e}: poses.fastest is finite");
+            let why = scene.validate().expect_err(&format!("period {period:e} must saturate MAX_BREAKS")).0;
+            assert!(why.contains("more than 100000 kinks"), "period {period:e}: {why}");
+        }
+    }
+    assert!(start.elapsed().as_secs_f64() < 1.0, "tiny-period saturation took {:?}", start.elapsed());
+
+    // Control: `f64 as i64` saturates `(2e-9 / 1e-30).ceil()` to `i64::MAX` (which exited after 1
+    // kink before the fix), `1.0 / 1e-310` overflows to `+inf` without clamping, and a 1 s repeat
+    // validates cleanly.
+    assert_eq!((2.0e-9 / 1.0e-30_f64).ceil() as i64, i64::MAX);
+    assert!((1.0 / 1.0e-310_f64).is_infinite());
+    let sane = Motion::Repeat { period: 1.0, motion: Box::new(closed_keys(1.0)) };
+    assert_eq!(scene_of(vec![body("sane", sane)]).validate(), Ok(()));
+}
+
+/// **Third review I1b:** warped `Repeat`s whose mapped clock exceeds `i64::MAX / 4` copies still
+/// saturate `breaks` past `MAX_BREAKS` (and list their kinks on narrow windows), whether `period`
+/// is sub-nanosecond or above `2` ns and whether another high-rate `Warp` sits outside.
+#[test]
+fn warped_repeats_past_i64_copy_indices_saturate_and_list_kinks() {
+    let closed = |p: f64| Motion::Keys {
+        keys: vec![
+            Key { t: 0.0, at: [0.0; 3] },
+            Key { t: 0.5 * p, at: [0.1, 0.0, 0.0] },
+            Key { t: p, at: [0.0; 3] },
+        ],
+        between: Between::Linear,
+    };
+    // Repro A: sub-ns period (`4e-10` s) under `offset = 1e9` (`t / period ≈ 2.5e18 > i64::MAX / 4`).
+    let repro_a = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0, offset: 1.0e9 },
+        motion: Box::new(Motion::Repeat { period: 4.0e-10, motion: Box::new(closed(4.0e-10)) }),
+    };
+    // Repro B1 & B2: `period = 1e-3` s (`> 2` ns) pushed to `t ≈ 1e18` s (`t / period = 1e21`).
+    let repro_b1 = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0e6, offset: 0.0 },
+        motion: Box::new(Motion::Warp {
+            map: TimeMap::Rate { rate: 1.0, offset: 1.0e12 },
+            motion: Box::new(Motion::Repeat { period: 1.0e-3, motion: Box::new(closed(1.0e-3)) }),
+        }),
+    };
+    let repro_b2 = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0, offset: 1.0e12 },
+        motion: Box::new(Motion::Warp {
+            map: TimeMap::Rate { rate: 1.0e6, offset: 0.0 },
+            motion: Box::new(Motion::Repeat { period: 1.0e-3, motion: Box::new(closed(1.0e-3)) }),
+        }),
+    };
+    // Repro B3: `period = 1e-4` s (`> 2` ns) under `rate = 1e6` (`1e-4 / 1e6 = 0.1` ns in scene
+    // time, which would collapse under 1-ns dedup if only the first 300k copies were emitted).
+    let repro_b3 = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0e6, offset: 0.0 },
+        motion: Box::new(Motion::Repeat { period: 1.0e-4, motion: Box::new(closed(1.0e-4)) }),
+    };
+    for (name, motion) in [("A", repro_a), ("B1", repro_b1), ("B2", repro_b2), ("B3", repro_b3)] {
+        let why = scene_of(vec![body(name, motion)]).validate().expect_err(name).0;
+        assert!(why.contains("more than 100000 kinks"), "{name}: {why}");
+    }
+
+    // Narrow window at `t_m ≈ 1e18` s (`|t_m / 0.4| = 2.5e18 > i64::MAX / 4`, only 2.5 copies wide):
+    // `try_copy_of` returns `None` and the `Time`-stepping fallback still lists the seams and keys.
+    let late_narrow = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0e6, offset: 0.0 },
+        motion: Box::new(Motion::Warp {
+            map: TimeMap::Rate { rate: 1.0, offset: 1.0e12 },
+            motion: Box::new(Motion::Repeat { period: 0.4, motion: Box::new(closed(0.4)) }),
+        }),
+    };
+    let kinks = late_narrow.breaks_within(0.0, 1.0e-6);
+    assert!(kinks.len() >= 5, "2.5 copies of 2 kinks/copy at 1e18 s: {kinks:?}");
+
+    // Control: clamping copy indices to `i64::MAX / 4` on Repro A's window gives `first == raw_last`
+    // (`raw_last - first == 0 <= 2`), and a wide period (`100` s) under `offset = 1e9` is accepted.
+    let limit = (i64::MAX / 4) as f64;
+    let clamped_lo = ((1.0e9 - 2000.0) / 4.0e-10_f64).floor().min(limit) as i64;
+    let clamped_hi = ((1.0e9 + 2010.0) / 4.0e-10_f64).floor().min(limit) as i64;
+    assert_eq!(clamped_hi - clamped_lo, 0);
+    let wide = Motion::Warp {
+        map: TimeMap::Rate { rate: 1.0, offset: 1.0e9 },
+        motion: Box::new(Motion::Repeat { period: 100.0, motion: Box::new(closed(100.0)) }),
+    };
+    assert_eq!(scene_of(vec![body("wide", wide)]).validate(), Ok(()));
+}
+
+/// **Third review M1 (plus tree velocity & `Live`-in-combinator guard):** a `1e12` s `Repeat`
+/// queried on a narrow sub-window near `5e11` s subtracts `lo.minus(base)` in `Time` so child kinks
+/// within `30` µs of `lo` are kept to sub-nanosecond accuracy; `Motion::velocity` differentiates
+/// trees and `Motion::Live` inside a combinator is refused in words.
+#[test]
+fn decade_scale_repeat_subwindow_keeps_sub_nanosecond_kinks() {
+    let pulse = Motion::Sequence(vec![
+        Piece {
+            until: 5.0e-5,
+            motion: Motion::Pass { from: [0.0; 3], to: [1.0, 0.0, 0.0], start: 0.0, speed: 20_000.0 },
+        },
+        Piece {
+            until: 1.0e-4,
+            motion: Motion::Pass { from: [1.0, 0.0, 0.0], to: [0.0; 3], start: 5.0e-5, speed: 20_000.0 },
+        },
+    ]);
+    let inner = Motion::Repeat { period: 1.0, motion: Box::new(pulse) };
+    let outer = Motion::Repeat { period: 1.0e12, motion: Box::new(inner.clone()) };
+    let t0 = Time::from_seconds(5.0e11);
+    let lo = t0 + 4.0e-5;
+    let hi = t0 + 0.5;
+    let target = t0 + 5.0e-5;
+    let found = outer.breaks_within(lo, hi);
+    assert!(
+        found.iter().any(|&k| k.since_exact(target).abs() < 1.0e-9),
+        "expected kink at 5e11 + 50 µs in {found:?}"
+    );
+    // Control: `lo.since_exact(Time::ZERO) - 1e-7` rounds up by +21 µs (`ulp(5e11) ≈ 61 µs`) past
+    // `target`, missing the kink at `5e11 + 50` µs.
+    let lossy_sub_lo = Time::from_seconds((lo.since_exact(Time::ZERO) - 1.0e-7).max(0.0));
+    assert!(lossy_sub_lo > target, "control: f64 sub_lo overshoots target ({lossy_sub_lo} > {target})");
+    let missed = inner.breaks_within(lossy_sub_lo, hi);
+    assert!(!missed.iter().any(|&k| k.since_exact(target).abs() < 1.0e-9));
+
+    // Tree analytical velocity matches central differences, and `Live` inside a combinator is refused.
+    let tree = Motion::Scale {
+        about: [1.0, 0.0, 0.0],
+        factor: 2.0,
+        motion: Box::new(Motion::Warp {
+            map: TimeMap::Eased { from: 0.0, until: 4.0, ease: Ease::Smoothstep },
+            motion: Box::new(Motion::Path {
+                points: pts(&[[0.0; 3], [3.0, 1.0, 0.0], [5.0, 4.0, 2.0]]),
+                curve: CurveKind::CatmullRom,
+                corners: 0.0,
+                speed: 1.5,
+                ramp: 0.5,
+                start: 0.2,
+            }),
+        }),
+    };
+    let (t, h) = (1.7, 1.0e-6);
+    let (pa, pb) = (tree.position(t - h, G), tree.position(t + h, G));
+    let v = tree.velocity(t, G);
+    let centred = [(pb[0] - pa[0]) / (2.0 * h), (pb[1] - pa[1]) / (2.0 * h), (pb[2] - pa[2]) / (2.0 * h)];
+    assert!(gap(v, centred) < 1.0e-7, "{v:?} vs {centred:?}");
+    let live_in_sum = Motion::Sum(vec![Motion::starter("Live", [0.0; 3]).unwrap()]);
+    assert!(live_in_sum.validate("bodies[0].motion").unwrap_err().contains("Live"));
+}

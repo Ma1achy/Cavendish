@@ -89,7 +89,8 @@ by a rate scales the span's part in integers (`Time::from_periods`), splits `rat
 Dekker's `two_product` and adds the remainder and `low` with `add_exact`, and inverts by exact `i128`
 division (`divide_time`); an easing takes its window's seconds from `since_exact`; a `Reverse` reflects
 by `(-t).add_exact(2.0 * about)`; and the copies of a repeat's kinks are `Time::from_periods(k, period)`
-with `copy_of` in exact `i128` integers. Plain seconds (`f64`) are only ever *short
+with `try_copy_of` in exact `i128` integers (falling back to `Time` stepping when `period <= 2e-9` s or
+`t / period` exceeds `i64` copy indices). Plain seconds (`f64`) are only ever *short
 lengths*: a distance along a path, an easing's fraction, a time since a key. A new combinator keeps
 to that, and is added to `measure_dyadic` in `crates/cav-sim/tests/time_without_limit.rs` (a repeat
 of keys, of a path, of an eased warp of a path — with and without kink cuts — warps by dyadic rates
@@ -106,10 +107,10 @@ for a single ask. `Motion::position` on a tree compiles on every call (fine for 
 compiles once for a loop) and puts an `In` frame at the origin, at rest.
 
 **Adding a combinator** (the pattern, in `motion_tree.rs` unless said): a variant of `Motion` in
-`motion.rs` (docs, units, ranges); an arm in `Node::compile_at`, `Node::eval`, `breaks_into`,
-`cycle`, `fastest` and `check_joints` (the compiler asks, as every `match` names every node), and
-in `Motion::anchor`, `anchor_for`, `shifted`, `kind`, `variant`, `starter`, `validate`, `nodes`,
-`depth` and `collect_frames`. The rules for each:
+`motion.rs` (docs, units, ranges); an arm in `Node::compile_at`, `Node::eval`, `Node::velocity`,
+`breaks_into`, `cycle`, `fastest` and `check_joints` (the compiler asks, as every `match` names every
+node), and in `Motion::anchor`, `anchor_for`, `shifted`, `kind`, `variant`, `starter`, `validate`,
+`nodes`, `depth`, `collect_frames` and `contains_live`. The rules for each:
 
 - **`eval`**: a child sees the same `t` unless the combinator maps time; a combinator that does
   not change a position's bits where it should not (a warp by the identity, a sum with a static
@@ -152,6 +153,33 @@ words, paths at their speed against a reference made in the test, a walk on a mo
 `every_schema_field_has_a_widget` (a body with a nested tree on screen has an editor for every
 field). A new kind is added to `everything()` in `paths.rs`, to the widget test's scene, and to
 those lists.
+
+## A live motion: a law, a force, a way to throw
+
+A live body (`Motion::Live`, `crates/cav-sim/src/live.rs`) is not a closed form in `t`: it is
+thrown at an instant and moved by a law. **Example to read:** `live::Law` and the tests in
+`crates/cav-sim/tests/live_motion.rs`.
+
+- **A new term in the law** (a drag kind, a force of another shape): add it to `Law`
+  (`live.rs`) with its doc, unit, range and a check naming its field in `Live::validate`, then
+  add its acceleration in `integrate::Group::accelerations` (`+ − × ÷ √` only, in a fixed
+  order, **never `mul_add`**: `the_integrators_never_fuse_a_multiply_add` fails a call, and the
+  bits would differ between machines). A law that is only a function of time is a new
+  `TimeFunction` (`TimeFunction::at`, written with the phase from `cav_core::time::turns`).
+- **The gravity-alone case stays a closed form** (`live::flight`): a law that adds a term makes
+  the body stepped, and its ledger line is no longer zero. The ledger is the step doubling
+  difference and the interpolation gap of the track (`track.rs`), through the point-mass bound
+  (`live::LiveBound`): a new term needs a test like `the_live_ledger_bounds_the_error` (a closed
+  form in the test, the true error at every shot against the line, the line within 100× of it)
+  and a control arm that fails when the line is dropped.
+- **A pose of a live body** is asked of `Poses` (it holds the scene's `Tracks`), not of
+  `motion.position`: that integrates the body alone from its spawn for one kilogram. A spring to
+  another body is joined only in `Poses`. A `Live` motion sits on the body itself, never inside a
+  motion-tree combinator (though another body may ride `In` a live body's frame).
+- **Throwing one:** `live::spawn` builds the one spec every surface sends (console `spawn`,
+  `cav spawn`, MCP `command`, the panel's Place tool: an `Insert`); a new way to throw must call
+  it, so that `spawn_from_every_surface` (`crates/cav/tests/spawn.rs`) keeps holding. An impulse on
+  a body that is not live is `live::impulse`.
 
 ## A new kind of orientation
 

@@ -62,7 +62,11 @@ struct Memo {
     turned: HashMap<usize, bool>,
 }
 
-/// The poses of a scene's bodies, by index, as functions of time (seconds on the scene's clock).
+/// The poses of a scene's bodies, by index, as functions of time (instants on the scene's clock).
+///
+/// A scene with live bodies ([`crate::live`]) makes their tracks once, here, and shares them
+/// (`Arc`) between clones, so a read, a drawing and a bundle that ask the same `Poses` run each
+/// body's law once.
 #[derive(Debug)]
 pub struct Poses {
     /// Each body's label and orientation (for the words of a refusal, and the turn).
@@ -71,8 +75,12 @@ pub struct Poses {
     nodes: Vec<Node>,
     /// The bodies whose frames each body's tree is in, each once.
     uses: Vec<Vec<usize>>,
-    /// The site's gravity, metres per second squared (only a pendulum's motion reads it).
+    /// The site's gravity, metres per second squared (a pendulum's motion and a live body read it).
     gravity: f64,
+    /// The live bodies' tracks; `None` when no body asked for is live.
+    live: Option<Arc<crate::live::Tracks>>,
+    /// Each live body's quickest oscillation (`Live::fastest(mass)`), hertz; `0` when not live.
+    live_fastest: Vec<f64>,
     memo: Mutex<Memo>,
 }
 
@@ -84,6 +92,8 @@ impl Clone for Poses {
             nodes: self.nodes.clone(),
             uses: self.uses.clone(),
             gravity: self.gravity,
+            live: self.live.clone(),
+            live_fastest: self.live_fastest.clone(),
             memo: Mutex::new(self.lock().clone()),
         }
     }
@@ -125,11 +135,19 @@ impl Poses {
         if problems.is_empty() { Ok(poses) } else { Err(problems.swap_remove(0)) }
     }
 
+    /// The tracks of the scene's live bodies, if there are any: what the read's ledger asks for
+    /// each one's error.
+    #[must_use]
+    pub fn tracks(&self) -> Option<&Arc<crate::live::Tracks>> {
+        self.live.as_ref()
+    }
+
     fn assemble(scene: &SceneSpec, only: Option<usize>) -> Assembled {
         let bodies = &scene.bodies[..];
         let count = bodies.len();
+        let gravity = scene.array.instrument.gravity;
         let resolve = |label: &str| bodies.iter().position(|b| b.label == label);
-        let at_rest = || Node::Plain(crate::Motion::Static { position: [0.0; 3] });
+        let at_rest = || Node::Plain(Box::new(crate::Motion::Static { position: [0.0; 3] }));
         let mut nodes: Vec<Node> = (0..count).map(|_| at_rest()).collect();
         let mut uses: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut problems = Vec::new();
@@ -190,12 +208,49 @@ impl Poses {
                 Node::compile_at(&bodies[n].motion, &|_| Some(NO_FRAME), &at).unwrap_or_else(|_| at_rest());
             uses[n].clear();
         }
+        let any_live = (0..count).any(|n| done[n] && bodies[n].motion.as_live().is_some());
+        let (live, live_fastest) = if any_live {
+            let cached = std::cell::RefCell::new(vec![None::<f64>; count]);
+            let mass_of = |n: usize| -> f64 {
+                if let Some(m) = cached.borrow()[n] {
+                    return m;
+                }
+                let body = &bodies[n];
+                // The mass a law acts on: the body's materials' weight when it has them, else its
+                // field. Only a stepped law asks this, so a voxel body is made at most once.
+                let m = if body.weighs_its_materials() {
+                    body.mass_in(scene).unwrap_or(body.mass)
+                } else {
+                    body.mass
+                };
+                cached.borrow_mut()[n] = Some(m);
+                m
+            };
+            let tracks = crate::live::Tracks::new(bodies, gravity, &mass_of, &|n| {
+                crate::starters::reach(&bodies[n]).max(bodies[n].radius)
+            })
+            .map(Arc::new);
+            let fastest = (0..count)
+                .map(|n| match bodies[n].motion.as_live().filter(|_| done[n]) {
+                    Some(l) if !l.is_flight() => {
+                        let m = mass_of(n);
+                        if m.is_finite() && m > 0.0 { l.fastest(m) } else { 0.0 }
+                    }
+                    _ => 0.0,
+                })
+                .collect();
+            (tracks, fastest)
+        } else {
+            (None, vec![0.0; count])
+        };
         let poses = Self {
             labels: bodies.iter().map(|b| b.label.clone()).collect(),
             orientations: bodies.iter().map(|b| b.orientation.clone()).collect(),
             nodes,
             uses,
-            gravity: scene.array.instrument.gravity,
+            gravity,
+            live,
+            live_fastest,
             memo: Mutex::new(Memo::default()),
         };
         Assembled { poses, problems }
@@ -326,6 +381,9 @@ impl Poses {
     }
 
     fn pose_with(&self, n: usize, t: Time, frames: &dyn Frames) -> Pose {
+        if let Some(sample) = self.live.as_ref().and_then(|tracks| tracks.sample(n, t)) {
+            return Pose { position: sample.position, rotation: sample.rotation };
+        }
         // Where the motion puts the body, and the turn of the frame it is in (none, unless `In`).
         let at = self.nodes[n].eval(t, self.gravity, frames);
         match &self.orientations[n] {
@@ -405,7 +463,10 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn is_turned(&self, n: usize) -> bool {
-        if self.orientations[n].is_some() {
+        let own_turned = |u: usize| {
+            self.orientations[u].is_some() || self.live.as_ref().is_some_and(|tracks| tracks.is_live(u))
+        };
+        if own_turned(n) {
             return true;
         }
         if self.uses[n].is_empty() {
@@ -420,8 +481,8 @@ impl Poses {
             if memo.turned.contains_key(&u) {
                 continue;
             }
-            let t = self.orientations[u].is_some()
-                || self.uses[u].iter().any(|f| memo.turned.get(f).copied().unwrap_or(false));
+            let t =
+                own_turned(u) || self.uses[u].iter().any(|f| memo.turned.get(f).copied().unwrap_or(false));
             memo.turned.insert(u, t);
         }
         memo.turned.get(&n).copied().unwrap_or(false)
@@ -499,7 +560,7 @@ impl Poses {
         if let Node::Plain(motion) = &self.nodes[n] {
             return motion.frequency(self.gravity);
         }
-        self.period(n).map(|period| 1.0 / period)
+        self.period(n).map(|period| (1.0 / period).min(f64::MAX))
     }
 
     /// The quickest oscillation in body `n`'s position, hertz (see [`crate::Motion::fastest`]).
@@ -508,11 +569,13 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn fastest(&self, n: usize) -> f64 {
-        if self.uses[n].is_empty() {
-            return self.nodes[n].fastest(self.gravity, &NoFrames);
-        }
-        self.warm_cycles_and_fastest(n);
-        self.nodes[n].fastest(self.gravity, self)
+        let own = if self.uses[n].is_empty() {
+            self.nodes[n].fastest(self.gravity, &NoFrames)
+        } else {
+            self.warm_cycles_and_fastest(n);
+            self.nodes[n].fastest(self.gravity, self)
+        };
+        own.max(self.live_fastest[n])
     }
 
     /// Populates `Memo::cycle` and `Memo::fastest` for `root`'s frame dependencies bottom-up so
@@ -534,13 +597,15 @@ impl Poses {
                 let own = self.nodes[u].cycle(self.gravity, self);
                 let cycle = match &self.orientations[u] {
                     Some(orientation) if !orientation.is_constant() => Cycle::Never,
+                    _ if self.live.as_ref().is_some_and(|t| t.is_live(u)) => Cycle::Never,
                     _ => own,
                 };
                 self.lock().cycle.insert(u, cycle);
             }
             if !self.lock().fastest.contains_key(&u) {
                 let turning = self.orientations[u].as_ref().and_then(Orientation::frequency).unwrap_or(0.0);
-                let fastest = self.nodes[u].fastest(self.gravity, self) + turning;
+                let fastest = (self.nodes[u].fastest(self.gravity, self).max(self.live_fastest[u]) + turning)
+                    .min(f64::MAX);
                 self.lock().fastest.insert(u, fastest);
             }
         }
@@ -679,6 +744,7 @@ impl Frames for Poses {
         let own = Poses::cycle(self, body);
         let cycle = match &self.orientations[body] {
             Some(orientation) if !orientation.is_constant() => Cycle::Never,
+            _ if self.live.as_ref().is_some_and(|t| t.is_live(body)) => Cycle::Never,
             _ => own,
         };
         self.lock().cycle.insert(body, cycle);

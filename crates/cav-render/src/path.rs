@@ -88,7 +88,7 @@ pub fn has_path(scene: &SceneSpec, n: usize) -> bool {
 #[must_use]
 pub fn has_path_with(scene: &SceneSpec, poses: &Poses, n: usize) -> bool {
     let body = &scene.bodies[n];
-    if orbit_rate(body).is_some() {
+    if body.motion.as_live().is_some() || orbit_rate(body).is_some() {
         return true;
     }
     if body.motion.is_plain() && !is_in_a_frame(poses, n) {
@@ -334,10 +334,16 @@ pub fn path_with(scene: &SceneSpec, poses: &Poses, n: usize, allowance: usize) -
     }
 }
 
-/// The path of body `n`'s centre over `span`: where its pose puts it, through its motion's kinks
-/// (and those of every frame it is in), at the quickest part of its motion and of its turn about a
-/// pivot.
+/// The path of body `n`'s centre over `span`: where its pose puts it (a stepped live body through
+/// the single track `poses` holds, run once), through its motion's kinks and those of every frame
+/// it is in, at the quickest part of its motion and of its turn about a pivot.
 fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), allowance: usize) -> Path {
+    if let Some(live) = scene.bodies[n].motion.as_live().filter(|l| l.is_stepped())
+        && !scene.bodies[n].mass_in(scene).is_ok_and(|m| m.is_finite() && m > 0.0)
+    {
+        let place = |_: f64| Vec3::from_array(live.state.position);
+        return path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), 0.0, span, allowance);
+    }
     let place = |t: f64| poses.position(n, t);
     let rate = orbit_rate(&scene.bodies[n]).unwrap_or(0.0);
     let fastest = poses.fastest(n).max(rate);
@@ -659,5 +665,108 @@ mod tests {
         // (Sixteen chords: at this radius the centimetre is the larger allowance.)
         let round: f64 = ring.knots.windows(2).map(|w| (w[1].at - w[0].at).length()).sum();
         assert!(round < TAU * 0.4 && TAU * 0.4 - round < 0.02, "{round} m round");
+    }
+
+    /// TASK-S6-13: a stepped live body is drawn through one track, run once. Criterion (written
+    /// before it was measured): the path of a body on a spring over 2,000 s at the default step
+    /// (512,000 steps) is made in under 5 s, every knot is where the body's track puts it, and
+    /// the path has more pieces than the one it would have as a straight flight (a spring
+    /// bends it). Control: a fresh integration from the spawn for each knot (what drawing piece by
+    /// piece without the track would cost; the first form of this control, `Motion::position`, was
+    /// kept fast by the solo memo, so its premise was wrong and it is now the fresh track) costs at
+    /// least ten times more a knot than the path did.
+    #[test]
+    fn a_stepped_live_body_is_drawn_through_its_track() {
+        use cav_sim::live::{Law, Live, LiveState, Spring, SpringEnd};
+        let live = Live {
+            at: cav_core::time::Time::from_seconds(1.0),
+            state: LiveState { velocity: [0.3, 0.0, 0.0], ..LiveState::at_rest([1.0, 0.0, 2.0]) },
+            law: Law {
+                gravity: false,
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                    stiffness: 2.0,
+                    rest: 0.0,
+                    damping: 0.01,
+                }],
+                ..Law::default()
+            },
+            step: 1.0 / 256.0,
+        };
+        let body = BodySpec::moving("spring", 1.0, Motion::Live(live.clone()));
+        let mut scene = cav_sim::dev::void();
+        scene.duration = 2000.0;
+        scene.array.instrument.gravity = G;
+        scene.bodies = vec![body];
+        let start = std::time::Instant::now();
+        let drawn = path(&scene, 0, 4096);
+        let took = start.elapsed().as_secs_f64();
+        assert!(took < 5.0, "the path took {took} s");
+        assert!(drawn.pieces() > 8, "{} pieces", drawn.pieces());
+        let tracks = cav_sim::live::Tracks::solo(&live, G, 1.0).unwrap();
+        for knot in drawn.knots.iter().step_by(7) {
+            let at = tracks.sample(0, cav_core::time::Time::from_seconds(knot.t)).unwrap().position;
+            assert_eq!(
+                at.to_array().map(f64::to_bits),
+                knot.at.to_array().map(f64::to_bits),
+                "t = {}",
+                knot.t
+            );
+        }
+        // Control: a fresh integration from the spawn for each of 20 knots at the end.
+        let late: Vec<f64> = drawn.knots.iter().rev().take(20).map(|k| k.t).collect();
+        let start = std::time::Instant::now();
+        for t in &late {
+            let fresh = cav_sim::live::Tracks::solo(&live, G, 1.0).unwrap();
+            let _ = fresh.sample(0, cav_core::time::Time::from_seconds(*t));
+        }
+        let slow = start.elapsed().as_secs_f64() / late.len() as f64;
+        let fast = took / drawn.knots.len() as f64;
+        assert!(slow >= 10.0 * fast, "a fresh track a knot {slow:e} s against the path's {fast:e} s a knot");
+        eprintln!("live path: {took:.3} s for {} knots; a fresh track a knot {slow:.3} s", drawn.knots.len());
+    }
+
+    #[test]
+    fn a_material_weighed_live_body_draws_its_path_with_its_material_mass() {
+        use cav_sim::live::{Law, Live, LiveState, Spring, SpringEnd};
+        use cav_sim::shape::{ShapeKind, ShapeSpec};
+        let rho = cav_sim::materials::find(&[], "steel").unwrap().density;
+        let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
+        shape.material = Some("steel".into());
+        let m_steel = shape.tree(0.0, &[]).unwrap().body().mass;
+        assert!((m_steel - rho * 0.4 * 0.4 * 0.4).abs() <= 1e-12 * m_steel);
+        let live = Live {
+            at: cav_core::time::Time::ZERO,
+            state: LiveState { velocity: [0.4, 0.0, 0.0], ..LiveState::at_rest([1.0, 0.0, 2.0]) },
+            law: Law {
+                gravity: false,
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                    stiffness: m_steel * 4.0,
+                    rest: 0.0,
+                    damping: 0.0,
+                }],
+                ..Law::default()
+            },
+            step: 1.0 / 64.0,
+        };
+        let scene_for = |body: BodySpec| {
+            let mut s = cav_sim::dev::void();
+            s.duration = 10.0;
+            s.array.instrument.gravity = G;
+            s.bodies = vec![body];
+            s
+        };
+        let twin = BodySpec::moving("twin", m_steel, Motion::Live(live.clone()));
+        let expected = path(&scene_for(twin), 0, 4096);
+        assert!(expected.pieces() > 8);
+        for placeholder in [0.0, 1.0] {
+            let steel = BodySpec::shaped("steel", placeholder, shape.clone(), Motion::Live(live.clone()));
+            let got = path(&scene_for(steel), 0, 4096);
+            assert_eq!(got, expected, "placeholder {placeholder} draws as m_steel");
+        }
+        // Control: drawing with the placeholder mass 1.0 gives a different path.
+        let wrong = BodySpec::moving("wrong", 1.0, Motion::Live(live));
+        assert_ne!(path(&scene_for(wrong), 0, 4096), expected);
     }
 }

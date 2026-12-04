@@ -1240,8 +1240,8 @@ mod tests {
         assert_eq!(scene.validate(), Ok(()));
         for kind in cav_sim::Motion::KINDS {
             for path in ["bodies[1].motion", "bodies[0].motion.Sum[1]"] {
-                // A frame cannot be inside a sum: that refusal is the scene's, tested in cav-sim.
-                if kind == "In" && path.contains("Sum[") {
+                // Neither a frame nor a live law sits inside a sum: those refusals are cav-sim's.
+                if matches!(kind, "In" | "Live") && path.contains("Sum[") {
                     continue;
                 }
                 let value = starter(&scene, path, Some(kind)).unwrap_or_else(|| panic!("{kind} at {path}"));

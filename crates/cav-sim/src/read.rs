@@ -19,7 +19,7 @@ use crate::world::store::WorldStore;
 
 use crate::SourceChannel;
 use crate::channels::Part;
-use crate::{FloorKind, Poses, SceneSpec};
+use crate::{FloorKind, SceneSpec};
 
 /// The most shots a signal is computed for. A scene with more is refused, with the count.
 pub const MAX_SHOTS: usize = 2_000_000;
@@ -665,10 +665,20 @@ fn base(position: [f64; 3]) -> Vec3 {
 }
 
 /// The body as the forward model takes it.
+#[cfg(test)]
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
+    mass_with(spec, n, crate::Poses::of(spec, n))
+}
+
+/// [`mass`] with the body's poses already made (a live body's tracks and `In` frames are made once,
+/// there).
+fn mass_with<'a>(
+    spec: &'a SceneSpec,
+    n: usize,
+    poses: crate::Poses,
+) -> Mass<impl Fn(Time) -> Vec3 + Sync + 'a> {
     let body = &spec.bodies[n];
-    let poses = Poses::of(spec, n);
-    let (from, to) = Poses::window(spec.duration);
+    let (from, to) = crate::Poses::window(spec.duration);
     Mass {
         mass: body.mass,
         radius: body.radius,
@@ -676,6 +686,36 @@ fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
         position: move |t| poses.position(n, t),
         exists: body.exists(),
     }
+}
+
+/// The ledger line of a live body's track at one shot, radians: what the point-mass bound
+/// (`crate::live`) says the body's recorded pose may be wrong by in the phase a tower reads out at
+/// `readout` (seconds on the scene's clock). Zero for a body that is not live, and for one whose
+/// law is a closed form (a flight is rounding). `mass` is the body's, kilograms.
+#[must_use]
+pub fn live_ledger(
+    spec: &SceneSpec,
+    poses: &crate::Poses,
+    n: usize,
+    mass: f64,
+    reader: &Reader,
+    tower: Vec3,
+    readout: impl Into<Time>,
+) -> f64 {
+    let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
+    let place = |t: Time| poses.position(n, t);
+    let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+    let source = crate::live::LiveBound {
+        mass,
+        reach: tracks.reach(n),
+        position: &place,
+        error: &error,
+        exists: spec.bodies[n].exists(),
+        breaks: spec.bodies[n].motion.breaks(),
+    };
+    let bound = reader.read(tower, &source, readout);
+    let bound = bound.lower.abs() + bound.upper.abs();
+    if bound.is_nan() { f64::INFINITY } else { bound }
 }
 
 /// The key an instrument's reader is shared by: every field of the forward model's
@@ -946,10 +986,11 @@ fn contribution_with(
             world_contribution(store, spec, shots, &readers, &mut out, &signed, cancelled)?;
         }
         SourceId::Body(n) => {
-            let body = mass(spec, n);
+            let poses = crate::Poses::of(spec, n);
+            let body = mass_with(spec, n, poses.clone());
             let label = &spec.bodies[n].label;
             // A body made of voxels: its tree, built here and dropped with the contribution.
-            let voxels = match voxel_body(spec, n, &readers) {
+            let voxels = match voxel_body(spec, n, &readers, &poses) {
                 Ok(voxels) => voxels,
                 Err(why) => {
                     for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
@@ -961,9 +1002,15 @@ fn contribution_with(
                 }
             };
             // What one shot of one tower reads, and whether the body crossed the atoms' path.
+            // A live body on a stepped law carries its track's error in the ledger, read through
+            // the flight as a source (`crate::live`'s point-mass bound), added to the estimate.
+            let live_mass = spec.bodies[n].mass_in(spec).unwrap_or(spec.bodies[n].mass);
+            let live_bound = |reader: &Reader, tower: Vec3, readout: Time| -> f64 {
+                live_ledger(spec, &poses, n, live_mass, reader, tower, readout)
+            };
             let read_one =
                 |reader: &Reader, tower: Vec3, readout: Time| -> (cav_core::forward::Audited, bool) {
-                    match &voxels {
+                    let (mut audited, crossed) = match &voxels {
                         Some(voxels) => (voxels.read(reader, tower, readout), false),
                         None => {
                             // The body is watched as it is read: the crossing check costs no node of its own.
@@ -971,7 +1018,18 @@ fn contribution_with(
                             let audited = reader.read_to(tower, &watched, readout, PHASE_TOLERANCE);
                             (audited, watched.crossed())
                         }
+                    };
+                    let bound = live_bound(reader, tower, readout);
+                    if bound.is_nan() {
+                        audited.estimate = Some(f64::INFINITY);
+                        audited.settled = false;
+                    } else if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                        if !bound.is_finite() {
+                            audited.settled = false;
+                        }
                     }
+                    (audited, crossed)
                 };
             // Every value has its place before any is computed: the three channels are cut into
             // pieces of one tower's consecutive shots, and each piece is filled by whichever
@@ -1319,16 +1377,21 @@ pub fn kernel_share(spec: &SceneSpec) -> u64 {
 /// When the shape cannot be voxelised (or its solid made), or when even the first rule of one read
 /// would cost more than the body's share of [`MAX_KERNEL_WORK`] ([`kernel_share`]), with the
 /// numbers.
-fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Option<VoxelBody<'a>>, String> {
+fn voxel_body<'a>(
+    spec: &'a SceneSpec,
+    n: usize,
+    readers: &Readers,
+    poses: &crate::Poses,
+) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
-    let poses = std::sync::Arc::new(Poses::of(spec, n));
-    let (from, to) = Poses::window(spec.duration);
+    let (from, to) = crate::Poses::window(spec.duration);
     let breaks = poses.breaks(n, from, to);
     let turned = poses.is_turned(n);
-    let place = std::sync::Arc::clone(&poses);
+    let place = poses.clone();
     let position: Place<'a> = Box::new(move |t| place.position(n, t));
-    let turn = move |t: cav_core::time::Time| poses.rotation(n, t);
+    let rotator = poses.clone();
+    let turn = move |t: cav_core::time::Time| rotator.rotation(n, t);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1380,7 +1443,8 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         let tree = shape.tree(body.mass, &spec.materials)?;
         if !tree.graded.is_empty() && turned {
             // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform,
-            // whether the turn is the body's own orientation or a frame body's (`Motion::In`).
+            // whether the turn is the body's own orientation, a live law's, or a frame body's
+            // (`Motion::In`).
             return Err(
                 "a turned body whose material has a density field is not read yet (read it Exact with a \
                  linear field, or leave it unturned)"
@@ -1806,12 +1870,57 @@ pub fn signal(spec: &SceneSpec) -> Result<Signal, String> {
 /// When the towers' shots together are more than [`MAX_SIGNAL_VALUES`].
 pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     fits(1, shots.total())?;
+    let half_space = spec.floor.as_ref().is_some_and(|f| f.kind == FloorKind::HalfSpace);
     let mut total = Signal::silent(shots);
     for source in sources(spec) {
         let part = contribution(spec, source, shots, &|| false).expect("not cancelled");
+        let allow_pos_inf = half_space && source == SourceId::Floor;
+        for (name, values) in [
+            ("gradiometer", &part.gradiometer),
+            ("lower interferometer", &part.lower),
+            ("upper interferometer", &part.upper),
+        ] {
+            let bad = if allow_pos_inf && name != "gradiometer" {
+                values.iter().position(|v| v.is_nan() || *v == f64::NEG_INFINITY)
+            } else {
+                values.iter().position(|v| !v.is_finite())
+            };
+            if let Some(at) = bad {
+                return Err(format!(
+                    "the {name}'s value {at} is not a number (or is infinite): a live body's law is \
+                     unstable at its step (a smaller step, a softer spring or less drag), or another \
+                     source is singular"
+                ));
+            }
+        }
         total.add_for(spec, source, &part);
     }
     total.inject(spec);
+    // Every channel of the summed signal must also be finite (except the two interferometers' own
+    // +∞ over a half-space floor), and no estimate may be NaN or negative.
+    for (name, values) in [
+        ("gradiometer", &total.gradiometer),
+        ("lower interferometer", &total.lower),
+        ("upper interferometer", &total.upper),
+    ] {
+        let bad = if half_space && name != "gradiometer" {
+            values.iter().position(|v| v.is_nan() || *v == f64::NEG_INFINITY)
+        } else {
+            values.iter().position(|v| !v.is_finite())
+        };
+        if let Some(at) = bad {
+            return Err(format!(
+                "the {name}'s value {at} is not a number (or is infinite): a live body's law is unstable \
+                 at its step (a smaller step, a softer spring or less drag), or another source is singular"
+            ));
+        }
+    }
+    if total.estimate.is_nan() || total.estimate < 0.0 {
+        return Err("the signal's error estimate is not a number".into());
+    }
+    if let Some(d) = total.estimates.iter().position(|e| e.is_nan() || *e < 0.0) {
+        return Err(format!("tower {}'s error estimate is not a number", d + 1));
+    }
     Ok(total)
 }
 

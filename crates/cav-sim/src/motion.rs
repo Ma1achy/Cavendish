@@ -157,6 +157,10 @@ pub enum Motion {
         #[schemars(length(min = 1, max = 64))]
         modes: Vec<ModeSpec>,
     },
+    /// A body thrown at an instant and moved by a law on the fly (TASK-S6-13, `crate::live`):
+    /// gravity, drag, springs, forces and torques as data, integrated at a fixed step and read
+    /// through its recorded track. It takes its whole pose, so the body has no `orientation`.
+    Live(crate::live::Live),
     /// A walk along a path through `points`: a polyline with rounded corners, a Catmull–Rom curve
     /// or Bézier pieces, at `speed` (after a ramp up and before a ramp down, if `ramp` is set).
     /// The body waits at the first point until `start` and stays at the last.
@@ -321,6 +325,19 @@ the frame's position or clock too; put the `{combinator}` inside the `In` instea
     }
 }
 
+/// A `Live` motion takes a body's whole pose and recorded track (`Poses::tracks`, `live_ledger`),
+/// so it sits at the root of `BodySpec.motion`, never inside a motion-tree combinator.
+fn refuse_live_below(at: &str, combinator: &str, field: &str, below: &Motion) -> Result<(), String> {
+    if below.contains_live() {
+        Err(format!(
+            "{at}.{field}: a `Live` motion takes a body's whole pose and track, so it cannot be inside `{combinator}`; \
+             set `Live` on the body itself"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -345,7 +362,7 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 impl Motion {
     /// The names of the kinds of motion, as the spec writes them.
-    pub const KINDS: [&'static str; 18] = crate::motion_tree::KINDS;
+    pub const KINDS: [&'static str; 19] = crate::motion_tree::KINDS;
 
     /// A motion of the named kind that passes through or about `at` (`[x, y, z]`, metres, the
     /// world's frame) and is valid as it
@@ -380,6 +397,10 @@ impl Motion {
                 amplitude: [1e-3, 0.0, 0.0],
                 modes: vec![ModeSpec { frequency: 2.3, scale: 1.0, phase: 0.0 }],
             },
+            "Live" => Self::Live(crate::live::Live::thrown(
+                Time::ZERO,
+                crate::live::LiveState { velocity: [1.0, 0.0, 3.0], ..crate::live::LiveState::at_rest(at) },
+            )),
             "Path" => Self::Path {
                 points: vec![Point(at), Point([x + 4.0, y, z]), Point([x + 4.0, y + 4.0, z])],
                 curve: CurveKind::Polyline,
@@ -476,8 +497,8 @@ impl Motion {
         })
     }
 
-    /// Whether this is one of the seven closed forms the engine always had, not a path or a
-    /// combinator: its position is a plain function of `t` with no tables to build.
+    /// Whether this is one of the non-tree kinds (`Static`..`Modes`, `Live`), not a path or a
+    /// combinator: it compiles no tree tables of its own.
     #[must_use]
     pub const fn is_plain(&self) -> bool {
         matches!(
@@ -489,7 +510,17 @@ impl Motion {
                 | Self::Pendulum { .. }
                 | Self::Sphere { .. }
                 | Self::Modes { .. }
+                | Self::Live(_)
         )
+    }
+
+    /// The live law, if this is a [`Self::Live`] motion.
+    #[must_use]
+    pub const fn as_live(&self) -> Option<&crate::live::Live> {
+        match self {
+            Self::Live(live) => Some(live),
+            _ => None,
+        }
     }
 
     /// For a `Path` or a `Waypoints`: the length of its route and the bound on the error of that
@@ -525,7 +556,6 @@ impl Motion {
     fn compiled(&self) -> Option<Node> {
         Node::compile(self, &|_| Some(0)).ok()
     }
-
     /// Where the body is at `t` on the scene's clock: `[x, y, z]` (east, north, up), metres, in
     /// the world's frame. `gravity` is the site's, metres per second squared; only the pendulum
     /// uses it.
@@ -548,7 +578,13 @@ impl Motion {
         if let Self::Modes { centre, amplitude, modes } = self {
             return add(*centre, scaled(*amplitude, Self::alpha(modes, t)));
         }
+        if let Self::Live(live) = self {
+            // A motion alone has no mass: a stepped law is read here for one kilogram. A body's
+            // own pose (`BodySpec::pose`, `Poses`) uses its mass.
+            return live.solo(t, gravity, 1.0).position.to_array();
+        }
         match *self {
+            Self::Modes { .. } | Self::Live(_) => unreachable!("taken above"),
             Self::Static { position } => position,
             Self::Pass { from, to, start, speed } => {
                 let length = distance(from, to);
@@ -602,6 +638,82 @@ impl Motion {
         }
     }
 
+    /// How fast the body moves at `t`: `[vx, vy, vz]`, metres per second, the world's frame, the
+    /// exact derivative of [`Self::position`] by the closed forms (a pass is at rest before its
+    /// start and after its stop, and at its speed between: the right-hand derivative at a kink).
+    /// What an impulse on a pre-baked body adds to ([`crate::live::impulse`], TASK-S6-13).
+    /// `gravity` is the site's, m/s²; a live body's velocity is its own law's, for one kilogram
+    /// (a body's own: [`crate::BodySpec::velocity`]).
+    #[must_use]
+    pub fn velocity(&self, t: impl Into<Time>, gravity: f64) -> [f64; 3] {
+        let t = t.into();
+        if !self.is_plain() {
+            return self.compiled().map_or([0.0; 3], |node| node.velocity(t, gravity, &NoFrames));
+        }
+        let omega = |f: f64| TAU * f;
+        match *self {
+            Self::Static { .. } => [0.0; 3],
+            Self::Pass { from, to, start, speed } => {
+                let length = distance(from, to);
+                let along = t.since(Time::from_seconds(start)) * speed;
+                if along < 0.0 || along >= length {
+                    [0.0; 3]
+                } else {
+                    scaled([to[0] - from[0], to[1] - from[1], to[2] - from[2]], speed / length)
+                }
+            }
+            Self::Linear { amplitude, frequency, phase, .. } => {
+                let sin = sin_turns(turns(frequency, t) + phase / 360.0);
+                scaled(amplitude, -omega(frequency) * sin)
+            }
+            Self::Circular { u, v, frequency, phase, .. } => {
+                let (sin, cos) = sin_cos_turns(turns(frequency, t) + phase / 360.0);
+                add(scaled(u, -omega(frequency) * sin), scaled(v, omega(frequency) * cos))
+            }
+            Self::Pendulum { length, major, minor, azimuth, .. } => {
+                let swing = (gravity / length).sqrt();
+                let precession = 0.375 * swing * major * minor / (length * length);
+                let swing_turns = turns(swing / TAU, t);
+                let (s_sin, s_cos) = sin_cos_turns(swing_turns);
+                let (x0, y0) = (major * s_cos, minor * s_sin);
+                let (dx0, dy0) = (-major * swing * s_sin, minor * swing * s_cos);
+                let (sin, cos) = sin_cos_turns(turns(precession / TAU, t) + azimuth / 360.0);
+                let (x, y) = (x0 * cos - y0 * sin, x0 * sin + y0 * cos);
+                let (dx, dy) =
+                    (dx0 * cos - dy0 * sin - precession * y, dx0 * sin + dy0 * cos + precession * x);
+                let radicand = length * length - x * x - y * y;
+                let dz = if radicand > 0.0 { (x * dx + y * dy) / radicand.sqrt() } else { 0.0 };
+                [dx, dy, dz]
+            }
+            Self::Sphere { radius, tilt, tilt_frequency, spin_frequency, .. } => {
+                // θ = 2π · tilt/360 · cos(2π f_t t), φ = 2π f_s t.
+                let lean = tilt / 360.0;
+                let (t_sin, t_cos) = sin_cos_turns(turns(tilt_frequency, t));
+                let dtheta = -TAU * lean * omega(tilt_frequency) * t_sin;
+                let dphi = omega(spin_frequency);
+                let (sin, cos) = sin_cos_turns(turns(spin_frequency, t));
+                let (sin_t, cos_t) = sin_cos_turns(lean * t_cos);
+                [
+                    radius * (cos_t * dtheta * cos - sin_t * dphi * sin),
+                    radius * (cos_t * dtheta * sin + sin_t * dphi * cos),
+                    radius * sin_t * dtheta,
+                ]
+            }
+            Self::Modes { amplitude, ref modes, .. } => {
+                let rate: f64 = modes
+                    .iter()
+                    .map(|m| {
+                        -m.scale * omega(m.frequency) * sin_turns(turns(m.frequency, t) + m.phase / 360.0)
+                    })
+                    .sum();
+                scaled(amplitude, rate)
+            }
+            // A motion alone has no mass: for one kilogram, as `position`.
+            Self::Live(ref live) => live.solo(t, gravity, 1.0).velocity.to_array(),
+            _ => unreachable!("a plain motion is taken here"),
+        }
+    }
+
     /// The times at which the motion is not smooth, on the scene's clock, in rising order: a pass
     /// starts and stops. Empty for a motion that is smooth throughout.
     #[must_use]
@@ -614,6 +726,7 @@ impl Motion {
             Self::Pass { from, to, start, speed } => {
                 vec![Time::from_seconds(start), Time::from_seconds(start + distance(from, to) / speed)]
             }
+            Self::Live(ref live) => live.breaks(),
             // Each kind is named, so that a new one is a compile error here until someone has
             // said whether its path has kinks: these are smooth throughout.
             Self::Static { .. }
@@ -670,6 +783,7 @@ impl Motion {
             Self::Pendulum { pivot, .. } => named(*pivot, "Pendulum.pivot"),
             Self::Sphere { centre, .. } => named(*centre, "Sphere.centre"),
             Self::Modes { centre, .. } => named(*centre, "Modes.centre"),
+            Self::Live(live) => named(live.state.position, "Live.state.position"),
             Self::Path { points, .. } => named(points[0].0, "Path.points[0]"),
             Self::Waypoints { stops, .. } => named(stops[0].at, "Waypoints.stops[0].at"),
             Self::Keys { keys, .. } => named(keys[0].at, "Keys.keys[0].at"),
@@ -731,6 +845,14 @@ impl Motion {
                 *from = add(*from, by);
                 *to = add(*to, by);
             }
+            Self::Live(live) => {
+                live.state.position = add(live.state.position, by);
+                for spring in &mut live.law.springs {
+                    if let crate::live::SpringEnd::Point { position } = &mut spring.to {
+                        *position = add(*position, by);
+                    }
+                }
+            }
             Self::Path { points, .. } => points.iter_mut().for_each(|p| p.0 = add(p.0, by)),
             Self::Waypoints { stops, .. } => stops.iter_mut().for_each(|s| s.at = add(s.at, by)),
             Self::Keys { keys, .. } => keys.iter_mut().for_each(|k| k.at = add(k.at, by)),
@@ -761,10 +883,10 @@ impl Motion {
     #[must_use]
     pub fn frequency(&self, gravity: f64) -> Option<f64> {
         if !self.is_plain() {
-            return self.period(gravity).map(|period| 1.0 / period);
+            return self.period(gravity).map(|period| (1.0 / period).min(f64::MAX));
         }
         let frequency = match *self {
-            Self::Static { .. } | Self::Pass { .. } => return None,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             Self::Pendulum { length, .. } => (gravity / length).sqrt() / TAU,
             Self::Sphere { tilt_frequency, .. } => tilt_frequency,
@@ -797,7 +919,7 @@ impl Motion {
             };
         }
         let frequency = match *self {
-            Self::Static { .. } | Self::Pass { .. } => return None,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => return None,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             // A plane pendulum (or one that does not swing) does not precess; an ellipse does.
             Self::Pendulum { length, major, minor, .. } if major * minor == 0.0 => {
@@ -833,7 +955,7 @@ impl Motion {
             return self.compiled().map_or(0.0, |node| node.fastest(gravity, &NoFrames));
         }
         match *self {
-            Self::Static { .. } | Self::Pass { .. } => 0.0,
+            Self::Static { .. } | Self::Pass { .. } | Self::Live(_) => 0.0,
             Self::Linear { frequency, .. } | Self::Circular { frequency, .. } => frequency,
             // The bob's height moves at twice the frequency of its swing; the precession is slow.
             Self::Pendulum { length, major, minor, .. } => {
@@ -861,6 +983,7 @@ impl Motion {
             Self::Pendulum { .. } => "pendulum",
             Self::Sphere { .. } => "sphere",
             Self::Modes { .. } => "modes",
+            Self::Live(_) => "live",
             Self::Path { .. } => "path",
             Self::Waypoints { .. } => "waypoints",
             Self::Keys { .. } => "keys",
@@ -981,6 +1104,7 @@ impl Motion {
                 }
                 Ok(())
             }
+            Self::Live(ref live) => live.validate(at),
             Self::Path { ref points, curve, corners, speed, ramp, start } => {
                 count("points", points.len(), 2)?;
                 for (k, p) in points.iter().enumerate() {
@@ -1038,6 +1162,7 @@ impl Motion {
                 count("parts", parts.len(), 1).map_err(|e| e.replace(".Sum.parts", ".Sum"))?;
                 for (k, part) in parts.iter().enumerate() {
                     refuse_frames_below(at, "Sum", &format!("Sum[{k}]"), part)?;
+                    refuse_live_below(at, "Sum", &format!("Sum[{k}]"), part)?;
                     part.validate_fields(&format!("{at}.Sum[{k}]"))?;
                 }
                 Ok(())
@@ -1055,6 +1180,7 @@ impl Motion {
                             pieces[k - 1].until
                         ));
                     }
+                    refuse_live_below(at, "Sequence", &format!("Sequence[{k}].motion"), &piece.motion)?;
                     piece.motion.validate_fields(&format!("{at}.Sequence[{k}].motion"))?;
                 }
                 Ok(())
@@ -1062,6 +1188,7 @@ impl Motion {
             Self::Repeat { period, ref motion } => {
                 number("period", period, 0.0, limits::DURATION, true)?;
                 refuse_frames_below(at, "Repeat", "Repeat.motion", motion)?;
+                refuse_live_below(at, "Repeat", "Repeat.motion", motion)?;
                 motion.validate_fields(&format!("{at}.Repeat.motion"))
             }
             Self::Warp { map, ref motion } => {
@@ -1081,11 +1208,13 @@ impl Motion {
                     }
                 }
                 refuse_frames_below(at, "Warp", "Warp.motion", motion)?;
+                refuse_live_below(at, "Warp", "Warp.motion", motion)?;
                 motion.validate_fields(&format!("{at}.Warp.motion"))
             }
             Self::Reverse { about, ref motion } => {
                 number("about", about, -limits::DURATION, limits::DURATION, false)?;
                 refuse_frames_below(at, "Reverse", "Reverse.motion", motion)?;
+                refuse_live_below(at, "Reverse", "Reverse.motion", motion)?;
                 motion.validate_fields(&format!("{at}.Reverse.motion"))
             }
             Self::Mirror { point: on, normal, ref motion } => {
@@ -1097,6 +1226,7 @@ impl Motion {
                     ));
                 }
                 refuse_frames_below(at, "Mirror", "Mirror.motion", motion)?;
+                refuse_live_below(at, "Mirror", "Mirror.motion", motion)?;
                 motion.validate_fields(&format!("{at}.Mirror.motion"))
             }
             Self::Scale { about, factor, ref motion } => {
@@ -1106,6 +1236,7 @@ impl Motion {
                     return Err(format!("{at}.Scale.factor: 0 would put the whole motion at one point"));
                 }
                 refuse_frames_below(at, "Scale", "Scale.motion", motion)?;
+                refuse_live_below(at, "Scale", "Scale.motion", motion)?;
                 motion.validate_fields(&format!("{at}.Scale.motion"))
             }
             Self::In { ref frame, ref motion } => {
@@ -1114,6 +1245,7 @@ impl Motion {
                         "{at}.In.frame: the label of the body whose frame it is (1 to 256 characters), not `{frame}`"
                     ));
                 }
+                refuse_live_below(at, "In", "In.motion", motion)?;
                 motion.validate_fields(&format!("{at}.In.motion"))
             }
         }
@@ -1141,6 +1273,7 @@ impl Motion {
             Self::Pendulum { .. } => "Pendulum",
             Self::Sphere { .. } => "Sphere",
             Self::Modes { .. } => "Modes",
+            Self::Live(_) => "Live",
             Self::Path { .. } => "Path",
             Self::Waypoints { .. } => "Waypoints",
             Self::Keys { .. } => "Keys",
@@ -1535,14 +1668,18 @@ mod tests {
                 amplitude: [1e-3, 0.0, 0.0],
                 modes: vec![ModeSpec { frequency: 1.0, scale: 1.0, phase: 0.0 }],
             },
+            Motion::Live(crate::live::Live::thrown(
+                Time::ZERO,
+                crate::live::LiveState::at_rest([1.0, 2.0, 3.0]),
+            )),
         ];
         for motion in &motions {
             let (anchor, path) = motion.anchor();
             assert_eq!(anchor, [1.0, 2.0, 3.0], "{}", motion.kind());
             // The path is the field's place in the serialised motion: a drag sets it by that path.
             let json = serde_json::to_value(motion).unwrap();
-            let (variant, field) = path.split_once('.').unwrap();
-            assert_eq!(json[variant][field], serde_json::json!([1.0, 2.0, 3.0]), "{path}");
+            let pointer = format!("/{}", path.replace('.', "/"));
+            assert_eq!(json.pointer(&pointer), Some(&serde_json::json!([1.0, 2.0, 3.0])), "{path}");
             assert_eq!(motion.validate("bodies[0].motion"), Ok(()), "{}", motion.kind());
         }
         // The trees (TASK-S6-10): each places its anchor at (1, 2, 3) as it appears, through whatever
@@ -1615,7 +1752,7 @@ mod tests {
         // Control: the kinds are as many different words as there are kinds.
         let mut kinds: Vec<&str> = motions.iter().map(Motion::kind).collect();
         kinds.dedup();
-        assert_eq!(kinds.len(), 7, "the seven closed forms");
+        assert_eq!(kinds.len(), 8, "the seven closed forms and live");
     }
 
     #[test]
