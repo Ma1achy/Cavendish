@@ -264,7 +264,17 @@ fn bits(tree: &Octree) -> Vec<u64> {
         out.extend(n.key.key.to_array().map(i64::cast_unsigned));
         out.extend(s.centre.to_array().map(f64::to_bits));
         out.push(s.mass.to_bits());
-        out.extend(s.first.iter().chain(&s.second).chain(&s.third).chain(&s.absolute).map(|v| v.to_bits()));
+        out.extend(
+            s.first
+                .iter()
+                .chain(&s.second)
+                .chain(&s.third)
+                .chain(&s.fourth)
+                .chain(&s.fifth)
+                .chain(&s.absolute)
+                .map(|v| v.to_bits()),
+        );
+        out.push(s.kept as u64);
         out.push(s.reach.to_bits());
         out.extend(tree.children(id).iter().map(|&c| u64::from(c)));
     }

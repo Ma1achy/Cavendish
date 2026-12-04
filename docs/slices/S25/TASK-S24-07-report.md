@@ -2,7 +2,7 @@
 
 ## Summary
 
-Built `TASK-S24-07` (`K6` and `X6` of `docs/slices/S25.md` §3, §3.1, §7.41, §8 row 20; `docs/research/worlds.md` §1):
+Built `TASK-S24-07` (`K6` and `X6` of `docs/slices/S25.md` §3, §3.1, §7.42, §8 row 20; `docs/research/worlds.md` §1):
 
 1. **Wire `RecipeSpec` into `WorldSpec` and `World` (`crates/cav-core/src/recipe.rs`, `crates/cav-sim/src/{world.rs,world/recipe.rs,world/store.rs,paths.rs}`, `crates/cav-app/src/occupancy.rs`):**
    - Added `recipe: Option<RecipeSpec>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) to `WorldSpec`, keeping every existing scene (`recipe: None`) 100 % byte- and hash-identical (`world-box` `0x0609_dcfa_06c1_2c93`).
