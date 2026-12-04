@@ -1,4 +1,4 @@
-//! A body's occupancy for the shared ray query (TASK-S25-32, `docs/slices/S25.md` §7.33).
+//! A body's occupancy for the shared ray query (TASK-S25-32, `docs/slices/S25.md` §7.34).
 //!
 //! A body's [`VoxTree`] is on its own [`Grid`](crate::voxel::Grid) in the body's frame, and its
 //! leaves are aligned cubes of `2^level` finest cells. [`Occupancy::of_tree`] marks every finest
@@ -272,6 +272,16 @@ mod tests {
         let miss =
             root_occ.cast_posed(Vec3::ZERO, Quat::IDENTITY, Vec3::new(-1.0, 10.25, 5.005), Vec3::X, 20.0);
         assert_eq!(miss.hit, None);
+        let swept = root_occ.sweep(Vec3::new(-0.5, 5.005, 5.005), Vec3::X, [0.005; 3], 2.0);
+        assert_eq!(swept.hit.map(|h| h.cell), Some([0, 500, 500]));
+        assert_eq!(
+            root_occ.highest_overlapping(Vec3::new(5.0, 5.0, 10.20), Vec3::new(5.02, 5.02, 10.30)),
+            Some(1023)
+        );
+        assert_eq!(
+            root_occ.overlapping(Vec3::new(5.001, 5.001, 5.001), Vec3::new(5.009, 5.009, 5.009)),
+            vec![[500, 500, 500]]
+        );
     }
 
     /// The brute force: every finest cell of every leaf (or of the leaves that the ray meets at

@@ -34,13 +34,14 @@
 //! (`docs/research/performance-plan.md` §4).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use crate::Vec3;
 
 mod body;
 pub use body::leaf_of;
 
-use super::world::{BRICK_SIDE, Brick, ChunkKey, SUB_SIDE, WorldGrid};
+use super::world::{BRICK_SIDE, Brick, ChunkKey, MAX_KEY, SUB_SIDE, WorldGrid};
 
 /// The most DDA steps (cells, sub-blocks, chunks and bricks above, at every level) one ray may
 /// take before it stops and says so: `docs/slices/S25.md` §3.1 X5. A ray across 10 km of
@@ -56,6 +57,19 @@ pub const MAX_SWEEP_CELLS: u64 = 1 << 22;
 const CELL_SHIFT: u32 = 0;
 const SUB_SHIFT: u32 = SUB_SIDE.trailing_zeros();
 const CHUNK_SHIFT: u32 = BRICK_SIDE.trailing_zeros();
+
+/// The furthest finest-cell index any [`ChunkKey`] within ±[`MAX_KEY`] can hold (plus one chunk of
+/// margin): clamping query bounds to ±`MAX_CELL` keeps every cell index exact in `f64` and safe
+/// from `i64` overflow even for infinite or huge coordinates.
+const MAX_CELL: f64 = ((MAX_KEY + 1) * (BRICK_SIDE as i64)) as f64;
+
+fn finite_vec3(v: Vec3) -> bool {
+    v.to_array().iter().all(|x| x.is_finite())
+}
+
+fn cell_index(v: f64, origin: f64, pitch: f64, margin: f64) -> i64 {
+    (((v - origin) / pitch).floor() + margin).clamp(-MAX_CELL, MAX_CELL) as i64
+}
 
 /// The coordinate of plane `index` (an integer count of finest cells from the grid's origin)
 /// along `axis`, metres: `origin + index·pitch`, the one formula every crossing time is made
@@ -370,6 +384,9 @@ impl Occupancy {
     /// direction meets the cell it starts in, if occupied.
     #[must_use]
     pub fn cast(&self, origin: Vec3, direction: Vec3, max_t: f64) -> Cast {
+        if !finite_vec3(origin) || !finite_vec3(direction) || max_t.is_nan() || max_t < 0.0 {
+            return Cast { hit: None, steps: 0, stopped: false };
+        }
         let mut walk = Walk { occupancy: self, origin, direction, steps: 0, stopped: false };
         let hit = self.bounds.and_then(|(lo, hi)| {
             let shifts = self.shifts();
@@ -392,48 +409,120 @@ impl Occupancy {
     /// bounds is tested ([module docs](self)).
     #[must_use]
     pub fn sweep(&self, origin: Vec3, direction: Vec3, half: [f64; 3], max_t: f64) -> Cast {
+        if !finite_vec3(origin)
+            || !finite_vec3(direction)
+            || max_t.is_nan()
+            || max_t < 0.0
+            || half.iter().any(|&h| !h.is_finite() || h < 0.0)
+        {
+            return Cast { hit: None, steps: 0, stopped: false };
+        }
         let (o, d) = (origin.to_array(), direction.to_array());
         let mut lo = [0i64; 3];
         let mut hi = [0i64; 3];
         for a in 0..3 {
-            let end = o[a] + max_t * d[a];
+            let end = if d[a] == 0.0 { o[a] } else { o[a] + max_t * d[a] };
             let (from, to) = (o[a].min(end) - half[a], o[a].max(end) + half[a]);
             let g = self.grid.origin.to_array()[a];
             // A cell one past either way, so that rounding the index never leaves one out.
-            lo[a] = ((from - g) / self.grid.pitch).floor() as i64 - 1;
-            hi[a] = ((to - g) / self.grid.pitch).floor() as i64 + 1;
+            lo[a] = cell_index(from, g, self.grid.pitch, -1.0);
+            hi[a] = cell_index(to, g, self.grid.pitch, 1.0);
         }
         let mut best: Option<Hit> = None;
         let mut steps = 0u64;
-        let shifts = self.shifts();
         let mut stopped = false;
-        let mut visit = |cell: [i64; 3]| {
+        self.visit_under(lo, hi, &mut |cell: [i64; 3]| {
             steps += 1;
             if steps > MAX_SWEEP_CELLS {
                 stopped = true;
-                return;
+                return ControlFlow::Break(());
             }
             let (near, far) = first_contact(&self.grid, origin, direction, cell, cell, half, max_t);
             if near < far && best.is_none_or(|b| (near, cell) < (b.t, b.cell)) {
                 best = Some(Hit { cell, t: near });
             }
-        };
+            ControlFlow::Continue(())
+        });
+        Cast { hit: if stopped { None } else { best }, steps, stopped }
+    }
+
+    /// Every occupied cell whose open interior meets the open box `min..max` (metres, the world's
+    /// frame): a cell that only touches it is not one. For what a box is inside; the cells come
+    /// high `z` first, at most [`MAX_SWEEP_CELLS`] of them.
+    #[must_use]
+    pub fn overlapping(&self, min: Vec3, max: Vec3) -> Vec<[i64; 3]> {
+        let (min, max) = (min.to_array(), max.to_array());
+        if !(0..3).all(|a| min[a] < max[a]) {
+            return Vec::new();
+        }
+        let g = self.grid.origin.to_array();
+        // A cell one past either way, so that rounding the index never leaves one out.
+        let lo: [i64; 3] = std::array::from_fn(|a| cell_index(min[a], g[a], self.grid.pitch, -1.0));
+        let hi: [i64; 3] = std::array::from_fn(|a| cell_index(max[a], g[a], self.grid.pitch, 1.0));
+        let mut out = Vec::new();
+        self.visit_under(lo, hi, &mut |cell: [i64; 3]| {
+            let meets = (0..3).all(|a| {
+                plane(&self.grid, a, cell[a]) < max[a] && plane(&self.grid, a, cell[a] + 1) > min[a]
+            });
+            if meets {
+                out.push(cell);
+                if (out.len() as u64) >= MAX_SWEEP_CELLS {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        out
+    }
+
+    /// The greatest `z` index (`cell[2]`) among occupied cells whose open interior meets the open
+    /// box `min..max` (metres, the world's frame), or `None` when none does. Walks `z` from the
+    /// top down and prunes anything at or below a hit already found, so it allocates nothing and
+    /// is never truncated by [`MAX_SWEEP_CELLS`].
+    #[must_use]
+    pub fn highest_overlapping(&self, min: Vec3, max: Vec3) -> Option<i64> {
+        let (min, max) = (min.to_array(), max.to_array());
+        if !(0..3).all(|a| min[a] < max[a]) {
+            return None;
+        }
+        let (blo, bhi) = self.bounds?;
+        let g = self.grid.origin.to_array();
+        let lo: [i64; 3] = std::array::from_fn(|a| cell_index(min[a], g[a], self.grid.pitch, -1.0));
+        let hi: [i64; 3] = std::array::from_fn(|a| cell_index(max[a], g[a], self.grid.pitch, 1.0));
+        let shifts = self.shifts();
+        let top = shifts.len() - 1;
+        let s = shifts[top];
+        let up = s - CHUNK_SHIFT;
+        let clo: [i64; 3] = std::array::from_fn(|a| (lo[a] >> s).max(blo.to_array()[a] >> up));
+        let chi: [i64; 3] = std::array::from_fn(|a| (hi[a] >> s).min(bhi.to_array()[a] >> up));
+        if (0..3).any(|a| clo[a] > chi[a]) {
+            return None;
+        }
+        let mut best = None;
+        self.highest_under(&shifts, top, clo, chi, lo, hi, min, max, &mut best);
+        best
+    }
+
+    /// Every occupied finest cell within `lo..=hi` (finest indices), to `visit`, found through
+    /// the levels (an empty chunk or sub-block costs one test), stopping as soon as `visit`
+    /// returns [`ControlFlow::Break`].
+    fn visit_under(&self, lo: [i64; 3], hi: [i64; 3], visit: &mut dyn FnMut([i64; 3]) -> ControlFlow<()>) {
+        let shifts = self.shifts();
         if let Some((blo, bhi)) = self.bounds {
-            // The top level's cells under the swept bounds, within the world's.
+            // The top level's cells under the bounds, within the world's.
             let top = shifts.len() - 1;
             let s = shifts[top];
             let up = s - CHUNK_SHIFT;
             let clo: [i64; 3] = std::array::from_fn(|a| (lo[a] >> s).max(blo.to_array()[a] >> up));
             let chi: [i64; 3] = std::array::from_fn(|a| (hi[a] >> s).min(bhi.to_array()[a] >> up));
             if (0..3).all(|a| clo[a] <= chi[a]) {
-                self.cells_under(&shifts, top, clo, chi, lo, hi, &mut visit);
+                let _ = self.cells_under(&shifts, top, clo, chi, lo, hi, visit);
             }
         }
-        Cast { hit: if stopped { None } else { best }, steps, stopped }
     }
 
     /// Every occupied finest cell within `lo..=hi` (finest indices) under the marked cells of
-    /// level `level` in `clo..=chi` (that level's indices), to `visit`.
+    /// level `level` in `clo..=chi` (that level's indices), high `z` first, to `visit`.
     #[allow(clippy::too_many_arguments)]
     fn cells_under(
         &self,
@@ -443,10 +532,10 @@ impl Occupancy {
         chi: [i64; 3],
         lo: [i64; 3],
         hi: [i64; 3],
-        visit: &mut dyn FnMut([i64; 3]),
-    ) {
+        visit: &mut dyn FnMut([i64; 3]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let s = shifts[level];
-        for z in clo[2]..=chi[2] {
+        for z in (clo[2]..=chi[2]).rev() {
             for y in clo[1]..=chi[1] {
                 for x in clo[0]..=chi[0] {
                     let c = [x, y, z];
@@ -454,7 +543,7 @@ impl Occupancy {
                         continue;
                     }
                     if level == 0 {
-                        visit(c);
+                        visit(c)?;
                         continue;
                     }
                     let r = s - shifts[level - 1];
@@ -463,8 +552,134 @@ impl Occupancy {
                         std::array::from_fn(|a| first[a].max(lo[a] >> shifts[level - 1]));
                     let child_hi: [i64; 3] =
                         std::array::from_fn(|a| (first[a] + (1 << r) - 1).min(hi[a] >> shifts[level - 1]));
-                    if (0..3).all(|a| child_lo[a] <= child_hi[a]) {
-                        self.cells_under(shifts, level - 1, child_lo, child_hi, lo, hi, visit);
+                    if (0..3).any(|a| child_lo[a] > child_hi[a]) {
+                        continue;
+                    }
+                    if level == 1 {
+                        // The children are cells, all in one brick: it is looked up once, not
+                        // once a cell.
+                        let per = i64::from(BRICK_SIDE / SUB_SIDE);
+                        let k = [c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per)];
+                        let full_chunk = self.in_full(0, k);
+                        let brick = if full_chunk {
+                            None
+                        } else {
+                            let Some(b) = self.bricks.get(&ChunkKey::new(k[0], k[1], k[2])) else { continue };
+                            Some(b)
+                        };
+                        let side = i64::from(BRICK_SIDE);
+                        for cz in (child_lo[2]..=child_hi[2]).rev() {
+                            for cy in child_lo[1]..=child_hi[1] {
+                                for cx in child_lo[0]..=child_hi[0] {
+                                    let occupied = full_chunk
+                                        || brick.is_some_and(|b| {
+                                            b.get([cx, cy, cz].map(|v| v.rem_euclid(side) as u32))
+                                        });
+                                    if occupied {
+                                        visit([cx, cy, cz])?;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.cells_under(shifts, level - 1, child_lo, child_hi, lo, hi, visit)?;
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Top-down search for [`Self::highest_overlapping`], pruning any cell or block whose top
+    /// finest `z` cannot exceed `*best`.
+    #[allow(clippy::too_many_arguments)]
+    fn highest_under(
+        &self,
+        shifts: &[u32],
+        level: usize,
+        clo: [i64; 3],
+        chi: [i64; 3],
+        lo: [i64; 3],
+        hi: [i64; 3],
+        min: [f64; 3],
+        max: [f64; 3],
+        best: &mut Option<i64>,
+    ) {
+        let s = shifts[level];
+        for z in (clo[2]..=chi[2]).rev() {
+            let top_z = (((z + 1) << s) - 1).min(hi[2]);
+            if best.is_some_and(|bz| top_z <= bz) {
+                return;
+            }
+            for y in clo[1]..=chi[1] {
+                for x in clo[0]..=chi[0] {
+                    if best.is_some_and(|bz| top_z <= bz) {
+                        return;
+                    }
+                    let c = [x, y, z];
+                    if !self.marked(s, c) {
+                        continue;
+                    }
+                    if level == 0 {
+                        let meets = (0..3).all(|a| {
+                            plane(&self.grid, a, c[a]) < max[a] && plane(&self.grid, a, c[a] + 1) > min[a]
+                        });
+                        if meets {
+                            *best = Some(best.map_or(c[2], |bz| bz.max(c[2])));
+                            return;
+                        }
+                        continue;
+                    }
+                    let r = s - shifts[level - 1];
+                    let first = c.map(|v| v << r);
+                    let child_lo: [i64; 3] =
+                        std::array::from_fn(|a| first[a].max(lo[a] >> shifts[level - 1]));
+                    let child_hi: [i64; 3] =
+                        std::array::from_fn(|a| (first[a] + (1 << r) - 1).min(hi[a] >> shifts[level - 1]));
+                    if (0..3).any(|a| child_lo[a] > child_hi[a]) {
+                        continue;
+                    }
+                    if level == 1 {
+                        let per = i64::from(BRICK_SIDE / SUB_SIDE);
+                        let k = [c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per)];
+                        let full_chunk = self.in_full(0, k);
+                        let brick = if full_chunk {
+                            None
+                        } else {
+                            let Some(b) = self.bricks.get(&ChunkKey::new(k[0], k[1], k[2])) else { continue };
+                            Some(b)
+                        };
+                        let side = i64::from(BRICK_SIDE);
+                        'z_slice: for cz in (child_lo[2]..=child_hi[2]).rev() {
+                            if best.is_some_and(|bz| cz <= bz) {
+                                break;
+                            }
+                            if plane(&self.grid, 2, cz) >= max[2] || plane(&self.grid, 2, cz + 1) <= min[2] {
+                                continue;
+                            }
+                            for cy in child_lo[1]..=child_hi[1] {
+                                if plane(&self.grid, 1, cy) >= max[1]
+                                    || plane(&self.grid, 1, cy + 1) <= min[1]
+                                {
+                                    continue;
+                                }
+                                for cx in child_lo[0]..=child_hi[0] {
+                                    let occupied = full_chunk
+                                        || brick.is_some_and(|b| {
+                                            b.get([cx, cy, cz].map(|v| v.rem_euclid(side) as u32))
+                                        });
+                                    if occupied
+                                        && plane(&self.grid, 0, cx) < max[0]
+                                        && plane(&self.grid, 0, cx + 1) > min[0]
+                                    {
+                                        *best = Some(best.map_or(cz, |bz| bz.max(cz)));
+                                        break 'z_slice;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.highest_under(shifts, level - 1, child_lo, child_hi, lo, hi, min, max, best);
                     }
                 }
             }

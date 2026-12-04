@@ -1,6 +1,6 @@
 # TASK-S25-32 report: bodies picked through the shared ray query
 
-Branch `task/TASK-S25-32`. Full record: `docs/slices/S25.md` §7.33.
+Branch `task/TASK-S25-32`. Full record: `docs/slices/S25.md` §7.34.
 
 **Done**
 - `cav-core::voxel::ray` & `ray/body`: `Occupancy::of_tree` (sub-chunk leaves filled one `u32` row
