@@ -284,11 +284,7 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
         // Control 1: dropping the outermost `+x` rim column shrinks the outer `+X` silhouette
         // to background in `Top` under both `Material` and `Phase`.
         let mut missing_leaf = vox.clone();
-        let max_x = missing_leaf.bodies[0]
-            .cubes
-            .iter()
-            .map(|c| c.centre.x)
-            .fold(f64::NEG_INFINITY, f64::max);
+        let max_x = missing_leaf.bodies[0].cubes.iter().map(|c| c.centre.x).fold(f64::NEG_INFINITY, f64::max);
         missing_leaf.bodies[0].cubes.retain(|c| c.centre.x < max_x - 1e-9);
         let mut top_view =
             ViewSpec::framing(&clean_scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
