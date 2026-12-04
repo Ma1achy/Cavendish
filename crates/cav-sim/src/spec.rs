@@ -715,6 +715,8 @@ pub enum Target {
     Body(usize),
     /// The world volume (`world`): its terrain, buildings and slabs, as one source.
     World,
+    /// One piece of the world volume (`world.pieces`), counted from 1 as on screen.
+    WorldPiece(usize),
 }
 
 /// Why a spec was refused.

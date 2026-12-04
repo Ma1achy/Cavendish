@@ -127,6 +127,22 @@ pub struct PieceSpec {
     pub kind: PieceKind,
 }
 
+impl PieceSpec {
+    /// A box holding the whole piece, metres, the world's frame.
+    #[must_use]
+    pub fn bounds(&self) -> Aabb {
+        match &self.kind {
+            PieceKind::Box { centre, size } => {
+                let (c, h) = (Vec3::from_array(*centre), Vec3::from_array(*size) * 0.5);
+                Aabb::new(c - h, c + h)
+            }
+            PieceKind::Terrain { lo, hi, bottom, level, relief, .. } => {
+                Aabb::new(Vec3::new(lo[0], lo[1], *bottom), Vec3::new(hi[0], hi[1], *level + relief.abs()))
+            }
+        }
+    }
+}
+
 /// The solids a piece can be.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum PieceKind {
@@ -496,18 +512,68 @@ impl World {
             .collect()
     }
 
-    /// The piece a finest cell's matter is taken from (TASK-S25-13: what a pick on the world
-    /// names): its index in the spec's `pieces`, the first whose cover of the cell is not
-    /// `Outside`, as the voxeliser takes it; `None` when no piece reaches the cell. `cell` is
-    /// finest-cell indices from the grid's origin ([`cav_core::voxel::ray::Hit::cell`]).
+    /// The piece a finest cell's matter is taken from (TASK-S25-13, TASK-S25-33: what a pick on
+    /// the world names): its index in the spec's `pieces` — the piece holding the most sample
+    /// points of the cell (ties to the earlier piece, as the voxeliser takes it), or, for a
+    /// boundary cell met through conservative `cover` alone, the first whose `cover` of the cell's
+    /// sample box is not `Outside`; `None` when no piece reaches the cell. `cell` is finest-cell
+    /// indices from the grid's origin ([`cav_core::voxel::ray::Hit::cell`]).
     #[must_use]
     pub fn piece_at(&self, cell: [i64; 3]) -> Option<usize> {
-        let lo: [f64; 3] = std::array::from_fn(|a| cav_core::voxel::ray::plane(&self.grid, a, cell[a]));
-        let hi: [f64; 3] = std::array::from_fn(|a| cav_core::voxel::ray::plane(&self.grid, a, cell[a] + 1));
-        let boxed = Aabb::new(Vec3::from_array(lo), Vec3::from_array(hi));
-        self.solids
+        let side = i64::from(cav_core::voxel::world::BRICK_SIDE);
+        let key = ChunkKey::new(cell[0].div_euclid(side), cell[1].div_euclid(side), cell[2].div_euclid(side));
+        let in_chunk = cell.map(|v| v.rem_euclid(side) as u32);
+        let tree_grid = self.grid.chunk_grid(key);
+        let boxed = tree_grid.sample_box(in_chunk, 1);
+        let active: Vec<usize> = self
+            .solids
             .iter()
-            .position(|(solid, _)| solid.cover(&boxed) != cav_core::voxel::shape::Cover::Outside)
+            .enumerate()
+            .filter(|(_, (s, _))| {
+                s.bounds().overlaps(&boxed) && s.cover(&boxed) != cav_core::voxel::shape::Cover::Outside
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if active.len() <= 1 {
+            return active.first().copied();
+        }
+        let k = u32::from(tree_grid.supersample.max(1));
+        let mut counts = vec![0u16; active.len()];
+        for c in 0..k {
+            for b in 0..k {
+                for a in 0..k {
+                    let point = tree_grid.sample(in_chunk, [a, b, c]);
+                    if let Some(pos) = active.iter().position(|&i| self.solids[i].0.contains(point)) {
+                        counts[pos] += 1;
+                    }
+                }
+            }
+        }
+        let best = (0..counts.len()).fold(0, |best, j| if counts[j] > counts[best] { j } else { best });
+        Some(active[best])
+    }
+
+    /// Casts `origin + t·direction`, `0 ≤ t ≤ max_t`, through the world (TASK-S25-33): resident
+    /// chunks reported by `chunk_lookup` take exact precedence, while [`ChunkLookup::Missing`]
+    /// chunks fall back to the pieces' conservative `cover` on the grid's sample boxes.
+    #[must_use]
+    pub fn cast<'a>(
+        &self,
+        extra_bounds: Option<(ChunkKey, ChunkKey)>,
+        chunk_lookup: impl FnMut(ChunkKey) -> cav_core::voxel::ray::ChunkLookup<'a>,
+        origin: Vec3,
+        direction: Vec3,
+        max_t: f64,
+    ) -> cav_core::voxel::ray::Cast {
+        cav_core::voxel::ray::cast_world(
+            &self.grid,
+            &self.pieces(),
+            extra_bounds,
+            chunk_lookup,
+            origin,
+            direction,
+            max_t,
+        )
     }
 
     /// The world's grid.
