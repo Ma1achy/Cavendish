@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**173 of 173 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**174 of 174 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -32,7 +32,7 @@ is shown as **missing**, never left out.
 | `cadence.window_uniform` (S2) | closed form: the spectral window /W/ of 200 shots every 5 s by direct sum against the Dirichlet kernel /sin(N pi nu T0)/(N sin(pi nu T0))/ at 257 frequencies from 0 to 0.8 Hz, the five lines among them; largest absolute difference of /W/ (the peak is 1) | 4.121e-14 | 1.000e-12 | relative | 4% |  | pass |
 | `cadence.window_grid_jitter` (S2) | closed form: jitter about a grid, shot times n T0 + U(-0.3, 0.3) s, T0 = 5 s, 500 shots: the mean of /W/^2 over 2000 keyed seeds at the first alias 1/T0 against /psi/^2 /D_N/^2 + (1 - /psi/^2)/N; /measured/predicted - 1/ (also held to 3 standard errors of the mean, and the line's height at N and 10 N to 3%) | 6.658e-5 | 0.08 | relative | 0% |  | pass |
 | `cadence.window_gapped` (S2) | closed form: planned gaps, L of every P slots of 5 s taken, L/P = 0.4 as 4 of 10 and as 40 of 100, fifty whole periods: the window's height at k/(P T0), k = 1..4, by direct sum against /sin(pi k L/P)/(L sin(pi k/P))/; largest absolute difference of heights (the peak is 1) | 6.078e-15 | 1.000e-9 | relative | 0% |  | pass |
-| `cadence.periodogram_on_uneven_shots` (S2) | exact self-consistency: the cadence-lab scene (each cycle up to 0.3 s late, 2% of shots lost): the engine's periodogram of tower 2, by non-uniform FFT, against the exact Lomb–Scargle of the same shots; largest difference as a fraction of the peak | 3.186e-15 | 1.000e-9 | relative | 0% |  | pass |
+| `cadence.periodogram_on_uneven_shots` (S2) | exact self-consistency: the cadence-lab scene (each cycle up to 0.3 s late, 2% of shots lost): the engine's periodogram of tower 2, by non-uniform FFT, against the exact Lomb–Scargle of the same shots; largest difference as a fraction of the peak | 5.679e-15 | 1.000e-9 | relative | 0% |  | pass |
 | `cadence.window_alternating` (S2) | closed form: cycles of 5.5 s and 6.0 s in turn: the window's height at k/T_s, k = 1..4, by direct sum at 2000 shots against /cos(pi k T_A/T_s)/, and against the same at 20 000 shots; the larger absolute difference of heights (the peak is 1) | 1.089e-12 | 0.001 | relative | 0% |  | pass |
 
 ## density
@@ -70,6 +70,12 @@ is shown as **missing**, never left out.
 | `forward.quadrature_on_the_anchors` (S1) | exact self-consistency: the engine's rule (Gauss, 6 nodes, 0.1 s panels) against 12 nodes on 0.025 s panels, on a static mass and the two published anchors; largest difference as a fraction of each series' peak | 2.893e-15 | 1.000e-11 | relative | 0% |  | pass |
 | `forward.audited_read_close_pass` (S1) | exact self-consistency: 10 kg passing 0.5 m from a tower at 2.5 m/s, read until two successive rules agree to 1e-10 rad, against 12 nodes on 1.6 ms panels; largest error over 25 shots and both interferometers | 9.770e-15 | 1.000e-10 | radians | 0% |  | pass |
 | `forward.v1_anchor_fixture` (S1) | v1 oracle: v1's outputs on the three anchors and on the oscillation read by the five towers, frozen in oracle/fixtures/v1 (the oracle tier checks them against v1 itself); engine set to v1's conventions; largest difference as a fraction of each series' peak | 1.575e-15 | 1.000e-10 | relative | 0% |  | pass |
+
+## infer
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `infer.baseline_attains_crb` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, y0 = 8 and 15 m on AION-10 and AICE (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) across all 20 parameter-scene pairs (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band) | 0.1049 | 0.25 | relative | 42% |  | pass |
 
 ## materials
 
