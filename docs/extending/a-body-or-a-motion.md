@@ -68,6 +68,32 @@ and `Walk` routes land, this is how a multi-leg path is made.
 Nothing else needs touching: paths, `ls`, the schema, the editors, the console's `set`, MCP's
 `scene_set`, saving and loading all follow from the type.
 
+## A live motion: a law, a force, a way to throw
+
+A live body (`Motion::Live`, `crates/cav-sim/src/live.rs`) is not a closed form in `t`: it is
+thrown at an instant and moved by a law. **Example to read:** `live::Law` and the tests in
+`crates/cav-sim/tests/live_motion.rs`.
+
+- **A new term in the law** (a drag kind, a force of another shape): add it to `Law`
+  (`live.rs`) with its doc, unit, range and a check naming its field in `Live::validate`, then
+  add its acceleration in `integrate::Group::accelerations` (`+ − × ÷ √` only, in a fixed
+  order, **never `mul_add`**: `the_integrators_never_fuse_a_multiply_add` fails a call, and the
+  bits would differ between machines). A law that is only a function of time is a new
+  `TimeFunction` (`TimeFunction::at`, written with the phase from `cav_core::time::turns`).
+- **The gravity-alone case stays a closed form** (`live::flight`): a law that adds a term makes
+  the body stepped, and its ledger line is no longer zero. The ledger is the step doubling
+  difference and the interpolation gap of the track (`track.rs`), through the point-mass bound
+  (`live::LiveBound`): a new term needs a test like `the_live_ledger_bounds_the_error` (a closed
+  form in the test, the true error at every shot against the line, the line within 100× of it)
+  and a control arm that fails when the line is dropped.
+- **A pose of a live body** is asked of `Poses` (it holds the scene's `Tracks`), not of
+  `motion.position`: that integrates the body alone from its spawn for one kilogram. A spring to
+  another body is joined only in `Poses`.
+- **Throwing one:** `live::spawn` builds the one spec every surface sends (console `spawn`,
+  `cav spawn`, MCP `command`, the panel's Place tool: an `Insert`); a new way to throw must call
+  it, so that `spawn_from_every_surface` (`crates/cav/tests/spawn.rs`) keeps holding. An impulse on
+  a body that is not live is `live::impulse`.
+
 ## A new kind of orientation
 
 A body's orientation (`BodySpec.orientation`, `crates/cav-sim/src/orientation.rs`) is a closed form
