@@ -1232,7 +1232,8 @@ fn draw_gizmo(
     body: usize,
 ) -> Option<crate::tools::Gizmo> {
     let spec = shell.engine.spec();
-    let at = spec.bodies.get(body)?.position(shell.engine.time(), spec.array.instrument.gravity);
+    spec.bodies.get(body)?;
+    let at = spec.body_position(body, shell.engine.time());
     let gizmo = crate::tools::gizmo(shell.engine.view(pane), rect.size(), at)?;
     // Over the pane's picture (painted before it, in the same layer), under any window.
     let painter = ui.painter_at(rect);

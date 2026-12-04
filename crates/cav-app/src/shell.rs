@@ -802,7 +802,7 @@ impl Shell {
         let (_, field) = spec.motion.anchor();
         self.apply(Command::Set {
             path: format!("bodies[{body}].motion.{field}"),
-            value: serde_json::json!(anchor),
+            value: serde_json::json!(spec.motion.anchor_for(anchor)),
             continues,
         })
     }
@@ -1991,8 +1991,8 @@ impl Shell {
     #[must_use]
     pub fn body_point(&self, pane: usize, n: usize, size: egui::Vec2) -> Option<egui::Pos2> {
         let spec = self.engine.spec();
-        let body = spec.bodies.get(n)?;
-        let at = body.position_in(spec, self.engine.time());
+        spec.bodies.get(n)?;
+        let at = spec.body_position(n, self.engine.time());
         self.point_on_screen(pane, at, size)
     }
 
@@ -2030,6 +2030,7 @@ impl Shell {
                 + (at[2] - origin[2]) * forward[2]
         };
         let solid_depth = (picked.body.is_some() || picked.world.is_some()).then(|| depth(picked.point));
+        let poses = spec.poses();
         let marker = spec
             .bodies
             .iter()
@@ -2040,13 +2041,13 @@ impl Shell {
                     time >= from && time < until
                 }
             })
-            .filter_map(|(n, body)| {
-                let screen = self.body_point(pane, n, size)?;
+            .filter_map(|(n, _)| {
+                let at = poses.position(n, time).to_array();
+                let screen = self.point_on_screen(pane, at, size)?;
                 let dist = screen.distance(point);
                 if dist > GRAB_RADIUS {
                     return None;
                 }
-                let at = body.position_in(spec, time);
                 if solid_depth.is_some_and(|d| depth(at) > d) {
                     return None;
                 }
@@ -2075,7 +2076,7 @@ impl Shell {
         let Some(body) = spec.bodies.get(n) else { return };
         let view = self.engine.view(pane);
         let camera = cav_render::Camera::new(view, f64::from(pane_size.x / pane_size.y));
-        let at = cav_core::Vec3::from_array(body.position(self.engine.time(), spec.array.instrument.gravity));
+        let at = cav_core::Vec3::from_array(spec.body_position(n, self.engine.time()));
         // Metres per point at the body's own depth: in perspective that grows with the distance
         // from the eye; in an orthographic view it is the same everywhere.
         let at_target = 2.0 * camera.half_height / f64::from(pane_size.y);
@@ -2087,7 +2088,7 @@ impl Shell {
         };
         let moved = camera.right * (f64::from(delta.x) * scale) - camera.up * (f64::from(delta.y) * scale);
         let (anchor, field) = body.motion.anchor();
-        let value = [anchor[0] + moved.x, anchor[1] + moved.y, anchor[2] + moved.z];
+        let value = body.motion.anchor_for([anchor[0] + moved.x, anchor[1] + moved.y, anchor[2] + moved.z]);
         // The first step of a drag that is applied is an edit; the steps after it continue it. A
         // step that is refused (the body dragged out of range, say) continues nothing.
         let continues = self.drag_under_way;

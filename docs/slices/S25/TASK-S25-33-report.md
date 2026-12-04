@@ -1,6 +1,6 @@
 # TASK-S25-33 report: picking matter not resident; a world piece as its own selection target
 
-Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.40.
+Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.42.
 
 ## Done
 - **`cav-core::voxel::ray` (`cast_world`, `ChunkLookup`)**:
@@ -42,4 +42,4 @@ Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.40.
     `world_pieces_are_selectable_in_outliner_inspector_console_and_replay` (`cav-app`,
     `tests/editor/s25.rs`), plus updated `E8b` assertions in `picking_finds_the_world` and
     `the_nearer_of_a_body_and_the_world_is_picked`.
-- Updated `docs/ARCHITECTURE.md`, `docs/slices/S25.md` (§7.40, §8), and `xtask/floors.txt` (`quick 1234`).
+- Updated `docs/ARCHITECTURE.md`, `docs/slices/S25.md` (§7.42, §8), and `xtask/floors.txt` (`quick 1274`).

@@ -65,13 +65,24 @@ pub fn command_for(path: &str, value: Value, continues: bool) -> Command {
 /// What an absent part starts as when it is added, or a variant when it is chosen: something
 /// valid to edit from. `at` is where a body is now, for motions.
 pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&str>) -> Option<Value> {
-    if let (Some(kind), Some(body)) = (variant, path.strip_suffix(".motion")) {
+    // A motion, wherever it sits: a body's, a sequence piece's, a part of a sum, the one a
+    // combinator wraps (a tree's parts are all `Motion`, TASK-S6-10). It starts at where its body
+    // is anchored, and a motion in a frame starts in the first other body's.
+    if let (Some(kind), true) = (variant, path.ends_with(".motion") || is_part_of_a_sum(path)) {
         let whole = spec.to_value();
-        let at = paths::get(&whole, body)
+        let body = path.split_once(".motion").map_or(path, |(body, _)| body);
+        let owner = paths::get(&whole, body)
             .ok()
-            .and_then(|body| serde_json::from_value::<cav_sim::BodySpec>(body.clone()).ok())
-            .map_or([0.0, 0.0, 1.0], |body| body.motion.anchor().0);
-        return cav_sim::Motion::starter(kind, at).and_then(|motion| serde_json::to_value(motion).ok());
+            .and_then(|body| serde_json::from_value::<cav_sim::BodySpec>(body.clone()).ok());
+        let at = owner.as_ref().map_or([0.0, 0.0, 1.0], |body| body.motion.anchor().0);
+        let mut motion = cav_sim::Motion::starter(kind, at)?;
+        if let cav_sim::Motion::In { frame, .. } = &mut motion
+            && let Some(other) =
+                spec.bodies.iter().find(|b| Some(&b.label) != owner.as_ref().map(|o| &o.label))
+        {
+            frame.clone_from(&other.label);
+        }
+        return serde_json::to_value(motion).ok();
     }
     // A body's orientation, added or changed to a kind: the kind's starter, which has a unit axis
     // (the schema's template would have the zero vector, which is not an axis).
@@ -627,6 +638,38 @@ fn prose(path: &str) -> bool {
     path == "description"
 }
 
+/// Whether `path` is a part of a `Sum` (`bodies[0].motion.Sum[1]`): a motion that is not a field.
+fn is_part_of_a_sum(path: &str) -> bool {
+    path.ends_with(']')
+        && path.rsplit_once(".Sum[").is_some_and(|(_, k)| k.trim_end_matches(']').parse::<usize>().is_ok())
+}
+
+/// What `+` adds to a motion's list where a copy of the last item would be refused: a path's
+/// next point a metre along x, a walk's next stop, the next key a second later, and a sequence's
+/// next piece, 10 s on and at rest where the sequence ends (so that the pieces meet).
+fn next_item(spec: &cav_sim::SceneSpec, entry: &Entry) -> Option<Value> {
+    let last = entry.value.as_array()?.last()?;
+    let nudge = |p: &Value| -> Option<Value> {
+        let a = p.as_array()?;
+        Some(json!([a.first()?.as_f64()? + 1.0, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?]))
+    };
+    let path = entry.path.as_str();
+    if path.ends_with(".Path.points") {
+        nudge(last)
+    } else if path.ends_with(".Waypoints.stops") {
+        Some(json!({"at": nudge(&last["at"])?, "dwell": last["dwell"]}))
+    } else if path.ends_with(".Keys.keys") {
+        Some(json!({"t": last["t"].as_f64()? + 1.0, "at": nudge(&last["at"])?}))
+    } else if path.ends_with(".Sequence") {
+        let pieces: Vec<cav_sim::Piece> = serde_json::from_value(entry.value.clone()).ok()?;
+        let until = pieces.last()?.until;
+        let there = spec.poses().eval_motion(&cav_sim::Motion::Sequence(pieces), until);
+        Some(json!({"until": until + 10.0, "motion": {"Static": {"position": there}}}))
+    } else {
+        None
+    }
+}
+
 /// A list's own buttons: `+` adds an item (a copy of the last, so it is valid as the others
 /// are), `−` takes the last away; each one edit, refused with the reason when the list would be
 /// outside its bounds (a motion's modes, one to 64).
@@ -645,11 +688,14 @@ fn list_buttons(
         .add(egui::Button::new("+").min_size(egui::vec2(theme::HIT, theme::HIT)))
         .on_hover_text("add an item: a copy of the last");
     shell.register(scope, &format!("{id}/add"), &format!("{name}: add"), Focus::Button, add.rect);
-    // A copy of the last; for an empty list, its first item's starter where it has one (a
-    // body's first part: a small ball of its own material, S19).
+    // A copy of the last (or what `next_item` says, for a motion's lists); for an empty list, its
+    // first item's starter where it has one (a body's first part: a small ball of its own
+    // material, S19).
     let first = || starter(spec, &format!("{}[]", entry.path), None);
     if (add.clicked() || shell.take_click(&format!("{id}/add")))
-        && let Some(value) = entry.value.as_array().and_then(|a| a.last()).cloned().or_else(first)
+        && let Some(value) = next_item(spec, entry)
+            .or_else(|| entry.value.as_array().and_then(|a| a.last()).cloned())
+            .or_else(first)
     {
         commands.push(Command::Insert { path: entry.path.clone(), index: None, value });
     }
@@ -1190,5 +1236,91 @@ mod tests {
         let one = paths::leaves(shell.engine.spec(), "bodies[0]", usize::MAX).unwrap().len();
         assert!(one < MAX_FIELDS);
         assert_eq!(drawn(&mut shell, "bodies[0]"), one);
+    }
+
+    /// TASK-S6-10: what choosing a kind of motion, or adding to a motion's list, gives is valid in
+    /// the scene as it stands. Criterion, written before measuring: every kind chosen for a body's
+    /// motion, for a part of a sum and for the motion inside a sequence's piece is valid when set
+    /// (a motion in a frame names another body); the `+` of a path's points, a walk's stops, a
+    /// key list and a sequence is accepted by the scene, and a copy of the last item, which is
+    /// what `+` adds elsewhere, is refused for each (the control: without `next_item` it could not
+    /// be added at all).
+    #[test]
+    fn a_chosen_kind_and_an_added_item_are_valid_in_a_tree() {
+        let mut scene = cav_sim::dev::point();
+        scene.bodies.push(cav_sim::BodySpec::point("other", 1.0, [3.0, 0.0, 1.0]));
+        scene.bodies[0].motion = cav_sim::Motion::Sum(vec![
+            cav_sim::Motion::Static { position: [2.0, 0.0, 2.5] },
+            cav_sim::Motion::Static { position: [0.0; 3] },
+        ]);
+        assert_eq!(scene.validate(), Ok(()));
+        for kind in cav_sim::Motion::KINDS {
+            for path in ["bodies[1].motion", "bodies[0].motion.Sum[1]"] {
+                // Neither a frame nor a live law sits inside a sum: those refusals are cav-sim's.
+                if matches!(kind, "In" | "Live") && path.contains("Sum[") {
+                    continue;
+                }
+                let value = starter(&scene, path, Some(kind)).unwrap_or_else(|| panic!("{kind} at {path}"));
+                // A Sum part must be the same variant the schema reads back.
+                assert!(value.get(kind).is_some(), "{kind}: {value}");
+                let (set, _) =
+                    scene.edited(path, &value).unwrap_or_else(|why| panic!("{kind} at {path}: {why}"));
+                assert_eq!(set.validate(), Ok(()));
+            }
+        }
+        // In another body's frame: the other's.
+        let value = starter(&scene, "bodies[0].motion", Some("In")).unwrap();
+        assert_eq!(value["In"]["frame"], "other");
+        // Control: a body's own label is not what it is given.
+        let value = starter(&scene, "bodies[1].motion", Some("In")).unwrap();
+        assert_ne!(value["In"]["frame"], "other");
+        // Lists.
+        for (name, motion, list) in [
+            ("path", cav_sim::Motion::starter("Path", [0.0; 3]).unwrap(), "bodies[1].motion.Path.points"),
+            (
+                "waypoints",
+                cav_sim::Motion::starter("Waypoints", [0.0; 3]).unwrap(),
+                "bodies[1].motion.Waypoints.stops",
+            ),
+            ("keys", cav_sim::Motion::starter("Keys", [0.0; 3]).unwrap(), "bodies[1].motion.Keys.keys"),
+            (
+                "sequence",
+                cav_sim::Motion::starter("Sequence", [0.0; 3]).unwrap(),
+                "bodies[1].motion.Sequence",
+            ),
+        ] {
+            let mut scene = scene.clone();
+            scene.bodies[1].motion = motion;
+            assert_eq!(scene.validate(), Ok(()), "{name}");
+            let entry = paths::entry(&scene, list).unwrap();
+            let next = next_item(&scene, &entry).unwrap_or_else(|| panic!("{name}: no next item"));
+            scene.inserted(list, None, &next).unwrap_or_else(|why| panic!("{name}: {why}"));
+            let copy = entry.value.as_array().unwrap().last().unwrap().clone();
+            assert!(
+                scene.inserted(list, None, &copy).is_err(),
+                "{name}: control: a copy of the last is refused"
+            );
+        }
+        // A sequence whose last piece is `In` a displaced frame body (`bodies[0]` is at
+        // `[2.0, 0.0, 2.5]`): `+` evaluates the end through the scene's `Poses` so the new `Static`
+        // piece meets the framed piece. Control: evaluating without frames misses by 2 m and fails.
+        let mut framed = scene;
+        let first_label = framed.bodies[0].label.clone();
+        framed.bodies[1].motion = cav_sim::Motion::Sequence(vec![cav_sim::Piece {
+            until: 5.0,
+            motion: cav_sim::Motion::In {
+                frame: first_label,
+                motion: Box::new(cav_sim::Motion::Static { position: [1.0, 0.0, 0.0] }),
+            },
+        }]);
+        assert_eq!(framed.validate(), Ok(()));
+        let entry = paths::entry(&framed, "bodies[1].motion.Sequence").unwrap();
+        let next = next_item(&framed, &entry).unwrap();
+        framed.inserted("bodies[1].motion.Sequence", None, &next).expect("framed sequence `+` meets");
+        let unframed = json!({"until": 15.0, "motion": {"Static": {"position": [1.0, 0.0, 0.0]}}});
+        assert!(
+            framed.inserted("bodies[1].motion.Sequence", None, &unframed).is_err(),
+            "control: placing `+` without the frame's offset fails joint validation"
+        );
     }
 }

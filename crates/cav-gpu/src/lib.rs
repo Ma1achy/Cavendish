@@ -103,4 +103,25 @@ impl Gpu {
     pub fn adapter_report(&self) -> AdapterReport {
         AdapterReport::of(&self.adapter.get_info())
     }
+
+    /// Copies a single-sample `R32Float` texture (such as `cav_render::PaneTarget`'s resolved
+    /// conservative `min`-depth texture) back to the CPU as `width × height` `f32` values, rows
+    /// top to bottom (`0.0` at the Reversed-Z infinite far plane / sky, `1.0` at the near plane).
+    /// The texture must have been created with `COPY_SRC`. Waits for the GPU: for tests and
+    /// offline inspection, never for an interactive frame.
+    ///
+    /// # Errors
+    /// When `texture` is not single-sample `R32Float`, or when the GPU read-back fails (always on
+    /// a browser page, where blocking on the GPU is refused).
+    pub fn read_r32float(&self, texture: &wgpu::Texture) -> Result<Vec<f32>, String> {
+        if texture.format() != wgpu::TextureFormat::R32Float || texture.sample_count() != 1 {
+            return Err(format!(
+                "expected a 1-sample R32Float texture, got {:?} at {} samples",
+                texture.format(),
+                texture.sample_count()
+            ));
+        }
+        let bytes = self.read_rgba8(texture)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
+    }
 }

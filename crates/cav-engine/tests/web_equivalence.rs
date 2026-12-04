@@ -33,7 +33,8 @@ fn scenes() -> Vec<SceneSpec> {
 }
 
 /// Row C4's scene: one tower and a body on each periodic law of S29 (`Linear`, `Circular`,
-/// `Modes`, a `Pendulum` and a `Sphere` motion, and a turned voxel cube on `Spin`), all at
+/// `Modes`, a `Pendulum` and a `Sphere` motion, a turned voxel cube on `Spin`, and the motion trees'
+/// `Path`, `Repeat` and eased `Warp`), all at
 /// frequencies whose phases the portable sine places, so every label of it is held to the bit.
 fn periodic_laws() -> SceneSpec {
     use cav_sim::{BodySpec, ModeSpec, Motion, Orientation, ShapeKind, ShapeSpec};
@@ -84,6 +85,56 @@ fn periodic_laws() -> SceneSpec {
             },
         ),
     ];
+    // The motion trees (TASK-S6-10): a path with rounded corners and a ramp (its arcs by the portable
+    // sine and its corner angles by `√` and the portable arctangent), a repeat of keys, and an
+    // eased warp of a pass (the easing a cubic polynomial), so that their labels are held to the
+    // bit in the page too.
+    let point = |x: f64, y: f64, z: f64| cav_sim::Point([x, y, z]);
+    scene.bodies.extend([
+        moving(
+            "path",
+            Motion::Path {
+                points: vec![
+                    point(1.0, 1.5, 1.0),
+                    point(3.0, 1.5, 1.0),
+                    point(3.0, 2.5, 1.5),
+                    point(1.0, 2.5, 1.0),
+                ],
+                curve: cav_sim::CurveKind::Polyline,
+                corners: 0.3,
+                speed: 1.2,
+                ramp: 0.5,
+                start: 1.0,
+            },
+        ),
+        moving(
+            "repeat",
+            Motion::Repeat {
+                period: 4.0,
+                motion: Box::new(Motion::Keys {
+                    keys: vec![
+                        cav_sim::Key { t: 0.0, at: [-2.0, 1.0, 1.0] },
+                        cav_sim::Key { t: 1.0, at: [-2.3, 1.2, 1.1] },
+                        cav_sim::Key { t: 3.0, at: [-1.8, 0.8, 1.2] },
+                        cav_sim::Key { t: 4.0, at: [-2.0, 1.0, 1.0] },
+                    ],
+                    between: cav_sim::Between::Cubic,
+                }),
+            },
+        ),
+        moving(
+            "eased",
+            Motion::Warp {
+                map: cav_sim::TimeMap::Eased { from: 2.0, until: 8.0, ease: cav_sim::Ease::Smoothstep },
+                motion: Box::new(Motion::Pass {
+                    from: [0.0, -2.0, 1.0],
+                    to: [0.0, 2.0, 1.0],
+                    start: 2.0,
+                    speed: 0.8,
+                }),
+            },
+        ),
+    ]);
     let mut cube = BodySpec::shaped(
         "spinning",
         5.0,

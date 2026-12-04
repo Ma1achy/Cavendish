@@ -257,6 +257,47 @@ impl Orientation {
         }
     }
 
+    /// The world-frame angular velocity `ω(t)` (rad/s) of [`Self::rotation`]: `Ṙ(t) u = ω(t) × (R(t) u)`.
+    #[must_use]
+    pub fn angular_velocity(&self, t: impl Into<Time>) -> Vec3 {
+        let t = t.into();
+        let tau = std::f64::consts::TAU;
+        match *self {
+            Self::Fixed { .. } => Vec3::ZERO,
+            Self::Spin { axis, frequency, .. } => Vec3::from_array(axis).normalised() * (tau * frequency),
+            Self::Precession {
+                axis,
+                tilt,
+                precession_frequency,
+                nutation,
+                nutation_frequency,
+                spin_frequency,
+            } => {
+                let nut_turns = turns(nutation_frequency, t);
+                let theta = in_turns(tilt) + in_turns(nutation) * sin_turns(nut_turns);
+                let phi = turns(precession_frequency, t);
+                let dphi = tau * precession_frequency;
+                let dtheta = tau * in_turns(nutation) * (tau * nutation_frequency) * cos_turns(nut_turns);
+                let dpsi = tau * spin_frequency;
+                let f = Self::frame_of(axis);
+                let f_phi = f.mul(Quat::from_axis_turns(Vec3::Z, phi));
+                let f_phi_theta = f_phi.mul(Quat::from_axis_turns(Vec3::X, theta));
+                f.rotate(Vec3::Z) * dphi + f_phi.rotate(Vec3::X) * dtheta + f_phi_theta.rotate(Vec3::Z) * dpsi
+            }
+            Self::FreeTop { axis, tilt, precession_frequency, inertia_ratio, phase } => {
+                let theta = in_turns(tilt);
+                let phi = turns(precession_frequency, t) + in_turns(phase);
+                let spin_freq = precession_frequency * cos_turns(theta) * (1.0 / inertia_ratio - 1.0);
+                let dphi = tau * precession_frequency;
+                let dpsi = tau * spin_freq;
+                let f = Self::frame_of(axis);
+                let f_phi_theta =
+                    f.mul(Quat::from_axis_turns(Vec3::Z, phi)).mul(Quat::from_axis_turns(Vec3::X, theta));
+                f.rotate(Vec3::Z) * dphi + f_phi_theta.rotate(Vec3::Z) * dpsi
+            }
+        }
+    }
+
     /// The pose of a body whose motion is at `anchor` (metres, the world's frame) at time `t`: the
     /// turn at `t` and the position of the body's centre. With a pivot the motion says where the
     /// pivot is, and the centre is `anchor − R·pivot`; with none the centre is `anchor` itself,

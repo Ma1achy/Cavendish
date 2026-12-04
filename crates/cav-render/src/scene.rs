@@ -1160,14 +1160,14 @@ pub fn drawables_hiding(
         b.end_part(Part::Tower(n));
     }
 
-    let gravity = scene.array.instrument.gravity;
-    let path_pieces = crate::path::allowance(scene);
+    let poses = cav_sim::Poses::new(scene);
+    let path_pieces = crate::path::allowance_with(scene, &poses);
     for (n, body) in scene.bodies.iter().enumerate() {
         if hidden.contains(&body.label) {
             continue;
         }
         let selected = highlight == Some(Target::Body(n + 1));
-        let pose = body.pose_in(scene, time);
+        let pose = poses.pose(n, time);
         let at = pose.position;
         let radius = body.radius.max(BODY_RADIUS);
         let (from, until) = body.exists();
@@ -1176,9 +1176,9 @@ pub fn drawables_hiding(
         // motion over one period, within a cap of pieces (`crate::path`; S20: it was 96 pieces
         // across the timeline, which drew a quick circle as a square).
         let mut knots = Vec::new();
-        if crate::path::has_path(body, gravity) {
+        if crate::path::has_path_with(scene, &poses, n) {
             let trail = linear(palette.trail, 1.0);
-            let path = crate::path::path_in(scene, body, path_pieces);
+            let path = crate::path::path_with(scene, &poses, n, path_pieces);
             for piece in path.knots.windows(2) {
                 b.line(piece[0].at, piece[1].at, 1.0, trail);
             }
@@ -1187,7 +1187,7 @@ pub fn drawables_hiding(
         // A body that turns carries its own axes (x red, y green, z blue) where it stands and at
         // up to AXES_AT_KNOTS knots of its path, so that its turning is seen on the path
         // (TASK-S6-09).
-        if body.orientation.is_some() {
+        if poses.is_turned(n) {
             let axes = |b: &mut Builder, centre: Vec3, turn: cav_core::Quat| {
                 for (axis, rgb) in [(Vec3::X, 0xE05050), (Vec3::Y, 0x50C050), (Vec3::Z, 0x5080E0)] {
                     b.line(centre, centre + turn.rotate(axis) * AXES_LENGTH, 1.5, linear(rgb, 1.0));
@@ -1195,7 +1195,7 @@ pub fn drawables_hiding(
             };
             let every = knots.len().div_ceil(AXES_AT_KNOTS).max(1);
             for knot in knots.iter().step_by(every) {
-                axes(&mut b, knot.at, body.pose_in(scene, knot.t).rotation);
+                axes(&mut b, knot.at, poses.rotation(n, knot.t));
             }
             axes(&mut b, at, pose.rotation);
         }
@@ -1701,7 +1701,7 @@ mod tests {
         for frequency in [0.01, 1.0, 50.0] {
             let motion = ring(frequency);
             let scene = scene_of(BodySpec::moving("ring", 10.0, motion.clone()));
-            let drawn = path::path(&scene.bodies[0], gravity, scene.duration, path::allowance(&scene));
+            let drawn = path::path(&scene, 0, path::allowance(&scene));
             assert!(!drawn.capped, "{frequency} Hz: {} pieces", drawn.pieces());
             // Every vertex on the path: where the motion is at its time, and on the circle.
             let mut off: f64 = 0.0;
@@ -1754,7 +1754,7 @@ mod tests {
                 ..BodySpec::moving("ring", 10.0, ring(frequency))
             };
             let scene = scene_of(body);
-            let drawn = path::path(&scene.bodies[0], gravity, scene.duration, path::allowance(&scene));
+            let drawn = path::path(&scene, 0, path::allowance(&scene));
             let times: Vec<f64> = drawn.knots.iter().map(|k| k.t).collect();
             assert!(times.iter().all(|t| (3.0..=5.0).contains(t)), "{frequency} Hz: {times:?}");
             assert_eq!(times[0], 3.0);
@@ -1803,7 +1803,6 @@ mod tests {
         // times in the timeline, within the cap of pieces. Two cases: a circle (one period is
         // drawn), and a motion that never repeats (it meets its cap). The times are printed;
         // the count of pieces is what is held.
-        let gravity = 9.81;
         let ring = Motion::Circular {
             centre: [0.0; 3],
             u: [2.0, 0.0, 0.0],
@@ -1819,8 +1818,10 @@ mod tests {
             spin_frequency: 0.37,
         };
         for (name, motion, capped) in [("a circle", ring, false), ("a forced sphere", buzz, true)] {
-            let body = cav_sim::BodySpec::moving("b", 1.0, motion);
-            let build = || path::path(&body, gravity, 10.0, path::PATH_PIECES);
+            let mut one = dev::void();
+            one.duration = 10.0;
+            one.bodies = vec![cav_sim::BodySpec::moving("b", 1.0, motion)];
+            let build = || path::path(&one, 0, path::PATH_PIECES);
             let drawn = build();
             assert_eq!(drawn.capped, capped, "{name}");
             assert!(

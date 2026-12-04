@@ -403,6 +403,9 @@ pub struct World {
     /// Every chunk [`Self::read_leaves`] has made, in the order made, when counting
     /// ([`Self::counting`]); `None` otherwise.
     made: Option<Mutex<Vec<ChunkKey>>>,
+    /// How many brick boxes [`Self::reaches`] has tested when counting ([`Self::counting`]);
+    /// `None` otherwise.
+    reaches_counted: Option<AtomicUsize>,
 }
 
 impl World {
@@ -440,14 +443,17 @@ impl World {
             base: base::Base::of(&spec.base),
             solids,
             made: None,
+            reaches_counted: None,
         }
     }
 
-    /// The same world, counting every chunk [`Self::read_leaves`] makes ([`Self::made`]): for one
-    /// read, whose chunks bound the count; not for a world kept for long (the streaming's).
+    /// The same world, counting every chunk [`Self::read_leaves`] makes ([`Self::made`]) and every
+    /// brick box [`Self::reaches`] tests ([`Self::reaches_calls`]): for one read, whose chunks
+    /// bound the count; not for a world kept for long (the streaming's).
     #[must_use]
     pub fn counting(mut self) -> Self {
         self.made = Some(Mutex::new(Vec::new()));
+        self.reaches_counted = Some(AtomicUsize::new(0));
         self
     }
 
@@ -456,6 +462,13 @@ impl World {
     #[must_use]
     pub fn made(&self) -> Vec<ChunkKey> {
         self.made.as_ref().map_or_else(Vec::new, |m| m.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    /// How many brick boxes [`Self::reaches`] has tested since [`Self::counting`]; 0 when not
+    /// counting.
+    #[must_use]
+    pub fn reaches_calls(&self) -> usize {
+        self.reaches_counted.as_ref().map_or(0, |c| c.load(AtomicOrdering::Relaxed))
     }
 
     /// Chunk `key`'s matter as the instrument reads it: its leaves (Morton key of the first
@@ -588,6 +601,9 @@ impl World {
     /// a chunk or a brick, so that the air above the ground is never made.
     #[must_use]
     pub fn reaches(&self, boxed: &Aabb) -> bool {
+        if let Some(count) = &self.reaches_counted {
+            count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.solids
             .iter()
             .any(|(s, _)| s.bounds().overlaps(boxed) && s.cover(boxed) != cav_core::voxel::Cover::Outside)

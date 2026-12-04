@@ -645,6 +645,54 @@ impl Tracks {
         Some(Sample { position: Vec3::from_array(position), velocity: Vec3::from_array(velocity), rotation })
     }
 
+    /// The world-frame angular velocity `ω(t)` (rad/s) of live body `n`'s rotation at `t`, or
+    /// `None` if body `n` is not live. Zero before `live.at` (where the pose is held at its spawn
+    /// orientation) and past [`MAX_TRACK_STEPS`] on a stepped rotation track.
+    #[must_use]
+    pub fn spin(&self, n: usize, t: Time) -> Option<[f64; 3]> {
+        let entry = self.entry(n)?;
+        let live = &entry.live;
+        let tau = t.since(live.at);
+        let Some((k, s)) = locate(tau, live.step) else {
+            return Some([0.0; 3]);
+        };
+        match entry.rotation {
+            None => Some(live.state.spin),
+            Some(_) if k >= MAX_TRACK_STEPS => Some([0.0; 3]),
+            Some(index) => {
+                self.ensure_rot(index, k + 2);
+                let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (a, b, h, frac) = if let Ok(pos) = track.kinks.binary_search_by_key(&k, |(step, _)| *step)
+                {
+                    let kink = &track.kinks[pos].1;
+                    let j =
+                        kink.times.partition_point(|&u| u <= tau).saturating_sub(1).min(kink.times.len() - 2);
+                    let (u0, u1) = (kink.times[j], kink.times[j + 1]);
+                    let dh = u1 - u0;
+                    (kink.nodes[j], kink.nodes[j + 1], dh, ((tau - u0) / dh).clamp(0.0, 1.0))
+                } else {
+                    (track.nodes[k], track.nodes[k + 1], track.h, s)
+                };
+                let (w, r) = (basis(frac), basis_rate(frac));
+                let (mut q, mut qd) = ([0.0; 4], [0.0; 4]);
+                for d in 0..4 {
+                    q[d] = hermite(&w, h, [a.q[d], b.q[d]], [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]);
+                    qd[d] = hermite(&r, h, [a.q[d], b.q[d]], [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]) / h;
+                }
+                let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                if r2 == 0.0 {
+                    return Some([0.0; 3]);
+                }
+                let raw = Quat { w: q[0], x: q[1], y: q[2], z: q[3] };
+                let draw = Quat { w: qd[0], x: qd[1], y: qd[2], z: qd[3] };
+                // (0, ω) = 2 q̇ ⊗ q⁻¹; any radial component along `raw` is real in `draw ⊗ raw*`.
+                let prod = draw.mul(raw.conjugate());
+                let scale = 2.0 / r2;
+                Some([scale * prod.x, scale * prod.y, scale * prod.z])
+            }
+        }
+    }
+
     /// What the pose of live body `n` at `t` may be wrong by, metres: the translation's
     /// integration error (step doubling) and interpolation error, plus the body's bounding radius
     /// times the rotation's. Zero for a flight and a constant spin (their line is rounding);

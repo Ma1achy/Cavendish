@@ -806,9 +806,20 @@ impl BodySpec {
         self.pose_with_materials(&[], t, gravity)
     }
 
-    /// [`Self::pose`] given `scene`'s custom materials and gravity.
+    /// [`Self::pose`] in `scene`: resolves `In` frames and spring-coupled live tracks when `self`
+    /// is one of `scene.bodies` (or names a frame in `scene`), with `scene`'s custom materials and
+    /// gravity.
     #[must_use]
     pub fn pose_in(&self, scene: &SceneSpec, t: impl Into<cav_core::time::Time>) -> cav_core::Pose {
+        let t = t.into();
+        if let Some(n) = scene.bodies.iter().position(|b| std::ptr::eq(b, self)) {
+            return crate::Poses::of(scene, n).pose(n, t);
+        }
+        if !self.motion.frame_labels().is_empty()
+            && let Some(n) = scene.bodies.iter().position(|b| b == self)
+        {
+            return crate::Poses::of(scene, n).pose(n, t);
+        }
         self.pose_with_materials(&scene.materials, t, scene.array.instrument.gravity)
     }
 
@@ -1195,7 +1206,16 @@ impl SceneSpec {
                 shape.validate(&format!("{at}.shape")).map_err(SpecError)?;
                 shape.materials(&self.materials, &format!("{at}.shape.material")).map_err(SpecError)?;
             }
-            body.motion.validate(&format!("{at}.motion")).map_err(SpecError)?;
+            body.motion.validate_with(&format!("{at}.motion"), self.array.instrument.gravity).map_err(
+                |why| {
+                    // A tree's refusals name the body too: the path alone is an index that moves.
+                    SpecError(if body.motion.is_plain() {
+                        why
+                    } else {
+                        format!("{why} (body `{}`)", body.label)
+                    })
+                },
+            )?;
             if body.motion.as_live().is_some() && body.orientation.is_some() {
                 return fail(format!(
                     "{at}.orientation: a live body takes its whole pose from its law; set its turn in \
@@ -1227,7 +1247,31 @@ impl SceneSpec {
             injection.validate(&format!("injections[{n}]"), self.array.towers.len()).map_err(SpecError)?;
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
+        // What only the whole scene can say: frames that name bodies, that do not go in a circle,
+        // and sequences and repeats that meet with the frames in place (TASK-S6-10).
+        if self.bodies.iter().any(|b| !b.motion.is_plain()) {
+            let poses = crate::Poses::try_new(self).map_err(SpecError)?;
+            poses.check(self.duration).map_err(SpecError)?;
+        }
         crate::folders::validate(self)
+    }
+
+    /// The poses of the scene's bodies, compiled once ([`crate::Poses`]): ask this for every body
+    /// in a loop.
+    #[must_use]
+    pub fn poses(&self) -> crate::Poses {
+        crate::Poses::new(self)
+    }
+
+    /// Where body `n`'s centre is at `time` seconds, `[x, y, z]` metres, the world's frame:
+    /// through the scene, so that a body in another body's frame (`In`) is placed by it. Builds
+    /// the scene's poses each call; use [`Self::poses`] in a loop.
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn body_position(&self, n: usize, time: impl Into<cav_core::time::Time>) -> [f64; 3] {
+        crate::Poses::of(self, n).position(n, time).to_array()
     }
 
     /// The schedule's own checks: every number in its range, and no shot begun before the one
@@ -1331,10 +1375,11 @@ impl SceneSpec {
             ]);
         }
         // Each body where it is at nine times along the timeline: enough to hold a pass or an orbit.
-        for body in &self.bodies {
+        let poses = crate::Poses::new(self);
+        for n in 0..self.bodies.len() {
             for step in 0..=8 {
                 let time = self.duration * f64::from(step) / 8.0;
-                include(body.position_in(self, cav_core::time::Time::from_seconds(time)));
+                include(poses.position(n, time).to_array());
             }
         }
         // A scene that places nothing (no towers, no room, no bodies) is a box about the origin,
@@ -2079,8 +2124,12 @@ mod tests {
             seed: 7,
         };
         for (n, kind) in Motion::KINDS.iter().enumerate() {
-            let mut body =
-                BodySpec::moving(&format!("b{n}"), 1.0, Motion::starter(kind, [3.0, 0.0, 1.0]).unwrap());
+            let mut motion = Motion::starter(kind, [3.0, 0.0, 1.0]).unwrap();
+            // The starter of a motion in a frame names a body that is not there: the first body's.
+            if let Motion::In { frame, .. } = &mut motion {
+                *frame = "b0".to_owned();
+            }
+            let mut body = BodySpec::moving(&format!("b{n}"), 1.0, motion);
             (body.appears, body.vanishes) = (Some(1.0), Some(2.0));
             body.radius = 0.1;
             spec.bodies.push(body);
