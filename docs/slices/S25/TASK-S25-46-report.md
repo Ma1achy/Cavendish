@@ -3,7 +3,7 @@
 ## Summary
 
 Built `TASK-S25-46` (`WL-M1` and `WL-M4` of `docs/research/world-lod-and-town.md` §2.3, §2.5, §6;
-`docs/slices/S25.md` §7.37):
+`docs/slices/S25.md` §7.39):
 
 1. **Zero-allocation bitwise binary greedy meshing (`crates/cav-render/src/world.rs`,
    `crates/cav-render/src/world/mesher_native.rs`; `WL-M1`):**

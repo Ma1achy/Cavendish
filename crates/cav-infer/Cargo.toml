@@ -10,9 +10,13 @@ publish.workspace = true
 # the dense linear algebra a few-parameter Fisher matrix needs (Cholesky, one-sided Jacobi SVD) is
 # a few hundred lines in `linalg`, and the keyed noise the Monte-Carlo studies draw is
 # `cav_core`'s. `cav-data` joins with the dataset-backed benchmarks.
+[features]
+default = ["prof"]
+prof = ["cav-sim/prof"]
+
 [dependencies]
 cav-core.workspace = true
-cav-sim.workspace = true
+cav-sim = { workspace = true, default-features = false }
 web-time.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,18 @@
+[package]
+name = "cav-prof"
+description = "Cavendish: the profiler's instrumentation facade (spans, counters, gauges, tags, frame ring, histograms)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["prof"]
+prof = ["dep:web-time"]
+prof-poison = []
+
+[dependencies]
+web-time = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -20,6 +20,7 @@ cav-gpu = { path = "crates/cav-gpu" }
 cav-infer = { path = "crates/cav-infer" }
 cav-memtest = { path = "crates/cav-memtest" }
 cav-plot = { path = "crates/cav-plot" }
+cav-prof = { path = "crates/cav-prof" }
 cav-render = { path = "crates/cav-render" }
 cav-sim = { path = "crates/cav-sim" }
 cav-validate = { path = "crates/cav-validate" }
@@ -105,6 +106,8 @@ opt-level = 1
 
 [profile.dev.package.cav-core]
 opt-level = 3 # the hot numerical crate is optimised even in dev (REBUILD §8)
+[profile.dev.package.cav-prof]
+opt-level = 3 # the profiler's hot-path buffers, drains and microbenchmarks run at release speed in dev
 
 [profile.debugging]
 inherits = "dev"
