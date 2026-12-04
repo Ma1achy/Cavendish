@@ -1232,3 +1232,266 @@ fn the_poses_of_one_body_are_those_of_the_scene() {
         "a body that is not a frame of it is at rest at the origin"
     );
 }
+
+/// **Second review I3 (a):** nested `Repeat`s and sub-nanosecond `Repeat`s saturate promptly in
+/// bounded memory and time, rather than multiplying `10⁵ × 10⁵ = 10¹⁰` `Time`s or collapsing seams
+/// under 1-ns deduplication.
+#[test]
+fn nested_repeats_saturate_in_bounded_memory_and_time() {
+    let started = std::time::Instant::now();
+    // Two nested repeats that previously tried to push ~10¹⁰ `Time`s (~240 GB).
+    let two_deep = Motion::Repeat {
+        period: 0.04,
+        motion: Box::new(Motion::Repeat {
+            period: 4.0e-7,
+            motion: Box::new(Motion::Sequence(vec![
+                Piece { until: 2.0e-7, motion: pass([0.0; 3], [1.0e-5, 0.0, 0.0], 0.0, 50.0) },
+                Piece { until: 4.0e-7, motion: pass([1.0e-5, 0.0, 0.0], [0.0; 3], 2.0e-7, 50.0) },
+            ])),
+        }),
+    };
+    let why = scene_of(vec![body("two", two_deep)]).validate().unwrap_err().to_string();
+    assert!(why.contains("more than 100000 kinks"), "{why}");
+
+    // Four nested repeats of 500 copies each (500⁴ = 6.25 × 10¹⁰).
+    let mut four_deep = Motion::Static { position: [1.0, 0.0, 0.0] };
+    for period in [1.6e-5, 8.0e-3, 4.0, 2000.0] {
+        four_deep = Motion::Repeat { period, motion: Box::new(four_deep) };
+    }
+    let why = scene_of(vec![body("four", four_deep)]).validate().unwrap_err().to_string();
+    assert!(why.contains("more than 100000 kinks"), "{why}");
+
+    // A sub-nanosecond period (`4e-10` s < 1 ns dedup threshold) still saturates past `MAX_BREAKS`.
+    let sub_ns = Motion::Repeat { period: 4.0e-10, motion: Box::new(Motion::Static { position: [0.0; 3] }) };
+    let why = scene_of(vec![body("sub_ns", sub_ns)]).validate().unwrap_err().to_string();
+    assert!(why.contains("more than 100000 kinks"), "{why}");
+    assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
+
+    // Control: a nested repeat under the cap (~16,040 kinks over the 4010 s window) validates, and
+    // the uncapped product of the first case's copy counts exceeds 10⁹.
+    let under_cap = Motion::Repeat {
+        period: 1.0,
+        motion: Box::new(Motion::Repeat {
+            period: 0.25,
+            motion: Box::new(Motion::Static { position: [1.0, 0.0, 0.0] }),
+        }),
+    };
+    assert_eq!(scene_of(vec![body("ok", under_cap)]).validate(), Ok(()));
+    let (lo, hi) = cav_sim::Poses::window(10.0);
+    let uncapped_product = ((hi - lo) / 0.04) * (0.04 / 4.0e-7);
+    assert!(uncapped_product > 1.0e9, "control: uncapped nested copies = {uncapped_product:e}");
+}
+
+/// **Second review I3 (b, c):** a 60-body Fibonacci `In` DAG (`b_i = In(b_{i+1}, In(b_{i+2}, …))`),
+/// a 200-body `Sequence` sub-window chain, and a 1,000-body chain on a 1 MB stack all validate,
+/// list kinks and evaluate poses in linear time and bounded memory/stack.
+#[test]
+fn a_frame_dag_validates_and_evaluates_in_linear_time() {
+    let started = std::time::Instant::now();
+    let n = 60usize;
+    let mut bodies = Vec::with_capacity(n);
+    for i in 0..n {
+        let motion = if i == n - 1 {
+            pass([0.0; 3], [2.0, 0.0, 0.0], 1.0, 1.0)
+        } else if i == n - 2 {
+            Motion::In {
+                frame: format!("b{}", i + 1),
+                motion: Box::new(Motion::Static { position: [1.0, 0.0, 0.0] }),
+            }
+        } else {
+            Motion::In {
+                frame: format!("b{}", i + 1),
+                motion: Box::new(Motion::In {
+                    frame: format!("b{}", i + 2),
+                    motion: Box::new(Motion::Static { position: [1.0, 0.0, 0.0] }),
+                }),
+            }
+        };
+        bodies.push(body(&format!("b{i}"), motion));
+    }
+    let dag = scene_of(bodies);
+    assert_eq!(dag.validate(), Ok(()));
+    let poses = dag.poses();
+    assert_eq!(poses.breaks(0, -2000.0, 2100.0), [1.0, 3.0]);
+
+    // Closed-form recurrence: p_{n-1}(t) = pass(t), p_{n-2}(t) = p_{n-1}(t) + 1,
+    // p_i(t) = p_{i+1}(t) + p_{i+2}(t) + 1.
+    let expected = |x_last: f64| -> f64 {
+        let mut p = vec![0.0; n];
+        p[n - 1] = x_last;
+        p[n - 2] = x_last + 1.0;
+        for i in (0..n - 2).rev() {
+            p[i] = p[i + 1] + p[i + 2] + 1.0;
+        }
+        p[0]
+    };
+    let x0 = poses.position(0, 2.0).x;
+    assert!((x0 - expected(1.0)).abs() <= 1.0e-3 * expected(1.0), "{x0} vs {}", expected(1.0));
+    // Control: an unmemoised walk of the 60-body DAG visits Fib(60) > 10¹² paths, and moving `b59`
+    // moves `b0` by Fib(60) times the shift.
+    let mut ways = vec![1_u64; n];
+    for i in (0..n - 2).rev() {
+        ways[i] = ways[i + 1] + ways[i + 2];
+    }
+    assert!(ways[0] > 1_000_000_000_000, "control: Fib(60) = {}", ways[0]);
+    let x_end = poses.position(0, 5.0).x;
+    assert!(((x_end - x0) - ways[0] as f64).abs() <= 1.0e-3 * ways[0] as f64);
+
+    // 200-body `Sequence` chain with distinct `until`s (previously 661,652 sub-window memo entries).
+    let m = 200usize;
+    let seq_bodies: Vec<_> = (0..m)
+        .map(|i| {
+            let motion = if i == m - 1 {
+                pass([0.0; 3], [1.0, 0.0, 0.0], 0.0, 1.0)
+            } else {
+                let frame = format!("s{}", i + 1);
+                Motion::Sequence(vec![
+                    Piece {
+                        until: 300.0 - i as f64,
+                        motion: Motion::In {
+                            frame: frame.clone(),
+                            motion: Box::new(Motion::Static { position: [0.0; 3] }),
+                        },
+                    },
+                    Piece {
+                        until: 600.0 - i as f64,
+                        motion: Motion::In { frame, motion: Box::new(Motion::Static { position: [0.0; 3] }) },
+                    },
+                ])
+            };
+            body(&format!("s{i}"), motion)
+        })
+        .collect();
+    let seq_scene = scene_of(seq_bodies);
+    assert_eq!(seq_scene.validate(), Ok(()));
+
+    // 1,000-body linear chain evaluated on a 1 MB stack (matching WebAssembly's stack budget).
+    let deep = chain(1000);
+    let pos = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            assert_eq!(deep.validate(), Ok(()));
+            let p = deep.poses();
+            (p.position(0, 1.5).to_array(), p.is_turned(0), p.fastest(0), p.period(0))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(pos.0[0].is_finite());
+    assert!(started.elapsed().as_secs_f64() < 3.0, "took {:?}", started.elapsed());
+}
+
+/// **Second review Minor 1:** tight polyline hairpins (`θ = π − δ` down to `δ = 10⁻⁷` rad) join
+/// their arc to the outgoing line without `1 + a·b` catastrophic cancellation.
+#[test]
+fn hairpin_polyline_corners_join_without_cancellation() {
+    for delta in [1.0e-4_f64, 1.0e-7] {
+        let bx = -delta.cos();
+        let by = delta.sin();
+        let r = 1.0e-7;
+        let path = Motion::Path {
+            points: pts(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0 + 10.0 * bx, 10.0 * by, 0.0]]),
+            curve: CurveKind::Polyline,
+            corners: r,
+            speed: 1.0,
+            ramp: 0.0,
+            start: 0.0,
+        };
+        assert_eq!(path.validate("motion"), Ok(()));
+        let kinks = path.breaks();
+        assert_eq!(kinks.len(), 4, "start, arc entry, arc exit, end: {kinks:?}");
+        for &join in &kinks[1..3] {
+            let before = path.position(join - 1.0e-12, G);
+            let after = path.position(join + 1.0e-12, G);
+            let jump = gap(before, after);
+            assert!(jump <= 1.0e-11, "delta = {delta:e} at join {join}: jump {jump:e} m");
+        }
+        // Control: the `1.0 + dot(a, b)` formula loses digits at `δ = 10⁻⁷` rad and jumps > 0.1 mm.
+        if delta == 1.0e-7 {
+            let a = [1.0, 0.0, 0.0];
+            let len_b = (bx * bx + by * by).sqrt();
+            let b = [bx / len_b, by / len_b, 0.0];
+            let c = (a[0] * b[0] + a[1] * b[1]).clamp(-1.0, 1.0);
+            let old_half_cos = ((1.0 + c) * 0.5).sqrt();
+            let true_half_cos = 0.5 * ((a[0] + b[0]).hypot(a[1] + b[1]));
+            let centre_err = (r / old_half_cos - r / true_half_cos).abs();
+            assert!(centre_err > 1.0e-4, "control: old formula centre error = {centre_err:e} m");
+        }
+    }
+}
+
+/// **Second review Minors 2, 3, 4:** `SceneSpec::validate` checks `Pendulum` joints at the scene's
+/// own `gravity`; `Scale` checks child joints in scaled world metres; subnormal neighbour
+/// separations and normals are refused without producing `NaN`.
+#[test]
+fn site_gravity_and_scale_govern_joint_checks_and_subnormals_are_refused() {
+    // Minor 2: a plane pendulum repeating at Lunar gravity (`1.62` m/s²).
+    let pendulum =
+        Motion::Pendulum { pivot: [0.0, 0.0, 2.0], length: 1.0, major: 0.1, minor: 0.0, azimuth: 0.0 };
+    let moon_g = 1.62;
+    let p_moon = pendulum.period(moon_g).unwrap();
+    let p_earth = pendulum.period(9.81).unwrap();
+    let moon_repeat = Motion::Repeat { period: p_moon, motion: Box::new(pendulum.clone()) };
+    let mut moon_scene = scene_of(vec![body("bob", moon_repeat.clone())]);
+    moon_scene.array.instrument.gravity = moon_g;
+    assert_eq!(moon_scene.validate(), Ok(()));
+    // Control: at Earth's 9.81 m/s² (`Motion::validate` default), `p_moon` does not close, and on
+    // the Moon scene `p_earth` is refused.
+    assert!(moon_repeat.validate("motion").is_err());
+    let mut wrong_period = moon_scene;
+    wrong_period.bodies[0].motion = Motion::Repeat { period: p_earth, motion: Box::new(pendulum) };
+    assert!(wrong_period.validate().is_err());
+
+    // Minor 3: `Scale` checks child joints in world metres (`|factor| * unscaled_gap`).
+    let seq_with_gap = |dx: f64| {
+        Motion::Sequence(vec![
+            Piece { until: 1.0, motion: Motion::Static { position: [0.0; 3] } },
+            Piece { until: 2.0, motion: Motion::Static { position: [dx, 0.0, 0.0] } },
+        ])
+    };
+    // Control: unscaled `9e-10` m <= 1 nm passes, while `2e-9` m > 1 nm fails.
+    assert_eq!(seq_with_gap(9.0e-10).validate("m"), Ok(()));
+    assert!(seq_with_gap(2.0e-9).validate("m").is_err());
+    // Scaled up by `1e6`, `9e-10` m becomes a `0.9 mm` jump and is refused naming `9.000000e-4 m`.
+    let blown_up = Motion::Scale { about: [0.0; 3], factor: 1.0e6, motion: Box::new(seq_with_gap(9.0e-10)) };
+    let why = blown_up.validate("m").unwrap_err();
+    assert!(why.contains("9.000000e-4 m"), "{why}");
+    // Scaled down by `1e-6`, `2e-9` m becomes `2e-15` m in world metres and is accepted.
+    let shrunk = Motion::Scale { about: [0.0; 3], factor: 1.0e-6, motion: Box::new(seq_with_gap(2.0e-9)) };
+    assert_eq!(shrunk.validate("m"), Ok(()));
+
+    // Minor 4: subnormal separations (`1e-200` m) and underflowing normals (`1e-160`) are refused
+    // and never evaluate to NaN.
+    let tiny_pass = Motion::Pass { from: [0.0; 3], to: [1.0e-200, 0.0, 0.0], start: 0.0, speed: 1.0 };
+    assert!(tiny_pass.validate("m").unwrap_err().contains("Pass.to"));
+    let tiny_path = Motion::Path {
+        points: pts(&[[0.0; 3], [1.0e-200, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        curve: CurveKind::Polyline,
+        corners: 0.0,
+        speed: 1.0,
+        ramp: 0.0,
+        start: 0.0,
+    };
+    assert!(tiny_path.validate("m").unwrap_err().contains("Path.points[1]"));
+    assert!(tiny_path.position(0.5, G).iter().all(|c| c.is_finite()));
+    let tiny_stops = Motion::Waypoints {
+        stops: vec![
+            cav_sim::Stop { at: [0.0; 3], dwell: 0.0 },
+            cav_sim::Stop { at: [1.0e-200, 0.0, 0.0], dwell: 0.0 },
+        ],
+        speed: 1.0,
+        corners: 0.0,
+        start: 0.0,
+    };
+    assert!(tiny_stops.validate("m").unwrap_err().contains("Waypoints.stops[1]"));
+    let tiny_mirror = Motion::Mirror {
+        point: [0.0; 3],
+        normal: [1.0e-160, 0.0, 0.0],
+        motion: Box::new(Motion::Static { position: [1.0, 2.0, 3.0] }),
+    };
+    assert!(tiny_mirror.validate("m").unwrap_err().contains("Mirror.normal"));
+    assert!(tiny_mirror.position(0.0, G).iter().all(|c| c.is_finite()));
+    // Control: separations above `1e-12` m are accepted.
+    let ok_pass = Motion::Pass { from: [0.0; 3], to: [1.0e-6, 0.0, 0.0], start: 0.0, speed: 1.0 };
+    assert_eq!(ok_pass.validate("m"), Ok(()));
+}

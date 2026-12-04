@@ -1378,8 +1378,9 @@ fn voxel_body<'a>(spec: &'a SceneSpec, n: usize, readers: &Readers) -> Result<Op
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
-        if !tree.graded.is_empty() && body.orientation.is_some() {
-            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
+        if !tree.graded.is_empty() && turned {
+            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform,
+            // whether the turn is the body's own orientation or a frame body's (`Motion::In`).
             return Err(
                 "a turned body whose material has a density field is not read yet (read it Exact with a \
                  linear field, or leave it unturned)"

@@ -178,7 +178,7 @@ pub enum Motion {
         speed: f64,
         /// How long it takes to speed up from rest to `speed` and, at the end, to slow to rest,
         /// seconds; 0 sets off and stops at once.
-        #[schemars(range(min = 0.0, max = 1.0e6))]
+        #[schemars(range(min = 0.0, max = 1.0e12))]
         #[schemars(extend("x-unit" = "s"))]
         ramp: f64,
         /// When it sets off, seconds.
@@ -221,7 +221,7 @@ pub enum Motion {
     /// close: where it is at `period` is where it was at 0.
     Repeat {
         /// Seconds.
-        #[schemars(range(max = 1.0e6), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0))]
         #[schemars(extend("x-unit" = "s"))]
         period: f64,
         /// What is repeated.
@@ -331,7 +331,11 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// `p` reflected in the plane through `point` with the (not necessarily unit) `normal`.
 fn mirrored(p: [f64; 3], point: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
-    let n = scaled(normal, 1.0 / dot(normal, normal).sqrt());
+    let len = dot(normal, normal).sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return p;
+    }
+    let n = scaled(normal, 1.0 / len);
     sub(p, scaled(n, 2.0 * dot(n, sub(p, point))))
 }
 
@@ -738,8 +742,14 @@ impl Motion {
             | Self::In { motion, .. } => **motion = motion.shifted(by),
             Self::Mirror { normal, motion, .. } => {
                 // The reflection of a displacement: the displacement less twice its part along the normal.
-                let n = scaled(*normal, 1.0 / dot(*normal, *normal).sqrt());
-                **motion = motion.shifted(sub(by, scaled(n, 2.0 * dot(n, by))));
+                let len = dot(*normal, *normal).sqrt();
+                let reflected = if len > 0.0 {
+                    let n = scaled(*normal, 1.0 / len);
+                    sub(by, scaled(n, 2.0 * dot(n, by)))
+                } else {
+                    by
+                };
+                **motion = motion.shifted(reflected);
             }
             Self::Scale { factor, motion, .. } => **motion = motion.shifted(scaled(by, 1.0 / *factor)),
         }
@@ -868,8 +878,31 @@ impl Motion {
     /// Checks the numbers: finite, inside the spec's ranges, and describing a path.
     ///
     /// # Errors
-    /// The first field that fails, by its path under `at` (such as `bodies[0].motion`).
+    /// The first field that fails, by its path under `at` (such as `bodies[0].motion`), assuming
+    /// standard gravity (`9.81` m/s²); see [`Self::validate_with`] for a scene's own gravity.
     pub fn validate(&self, at: &str) -> Result<(), String> {
+        self.validate_with(at, 9.81)
+    }
+
+    /// As [`Self::validate`], with the site's `gravity` (metres per second squared, for a
+    /// [`Self::Pendulum`]'s joints inside a [`Self::Sequence`] or [`Self::Repeat`]).
+    ///
+    /// # Errors
+    /// The first field or joint that fails, by its path under `at`.
+    pub fn validate_with(&self, at: &str, gravity: f64) -> Result<(), String> {
+        let (depth, nodes) = (self.depth(), self.nodes());
+        if depth > MAX_MOTION_DEPTH {
+            return Err(format!("{at}: the motion is nested {depth} deep; at most {MAX_MOTION_DEPTH}"));
+        }
+        if nodes > MAX_MOTION_NODES {
+            return Err(format!("{at}: the motion has {nodes} parts; at most {MAX_MOTION_NODES}"));
+        }
+        self.validate_fields(at)?;
+        self.check_joints(at, gravity)
+    }
+
+    fn validate_fields(&self, at: &str) -> Result<(), String> {
+        const MIN_SEPARATION: f64 = 1.0e-12;
         use crate::spec::limits;
         let point = |name: &str, p: [f64; 3]| {
             p.iter().all(|c| c.is_finite() && c.abs() <= limits::POSITION).then_some(()).ok_or_else(|| {
@@ -884,14 +917,6 @@ impl Motion {
                 format!("{at}.{}.{name}: {value} must be {bound} {least} and at most {most}", self.variant())
             })
         };
-        // The size of the whole tree, said once, at its root (the first call, before any recursion).
-        let (depth, nodes) = (self.depth(), self.nodes());
-        if depth > MAX_MOTION_DEPTH {
-            return Err(format!("{at}: the motion is nested {depth} deep; at most {MAX_MOTION_DEPTH}"));
-        }
-        if nodes > MAX_MOTION_NODES {
-            return Err(format!("{at}: the motion has {nodes} parts; at most {MAX_MOTION_NODES}"));
-        }
         let count = |name: &str, n: usize, least: usize| {
             (least..=MAX_PATH_POINTS).contains(&n).then_some(()).ok_or_else(|| {
                 format!("{at}.{}.{name}: {n} of them; from {least} to {MAX_PATH_POINTS}", self.variant())
@@ -904,7 +929,7 @@ impl Motion {
                 point("to", to)?;
                 number("start", start, -limits::DURATION, limits::DURATION, false)?;
                 number("speed", speed, 0.0, limits::SPEED, true)?;
-                if from == to {
+                if distance(from, to) < MIN_SEPARATION {
                     return Err(format!("{at}.Pass.to: a pass needs somewhere to go; `to` is `from`"));
                 }
                 Ok(())
@@ -960,7 +985,7 @@ impl Motion {
                 count("points", points.len(), 2)?;
                 for (k, p) in points.iter().enumerate() {
                     point(&format!("points[{k}]"), p.0)?;
-                    if k > 0 && *p == points[k - 1] {
+                    if k > 0 && distance(p.0, points[k - 1].0) < MIN_SEPARATION {
                         return Err(format!(
                             "{at}.Path.points[{k}]: the same point as points[{}]; neighbours must be apart",
                             k - 1
@@ -973,14 +998,14 @@ impl Motion {
                 number("start", start, -limits::DURATION, limits::DURATION, false)?;
                 let _ = curve;
                 Node::compile_at(self, &|_| Some(0), at)?;
-                self.check_joints(at)
+                Ok(())
             }
             Self::Waypoints { ref stops, speed, corners, start } => {
                 count("stops", stops.len(), 2)?;
                 for (k, stop) in stops.iter().enumerate() {
                     point(&format!("stops[{k}].at"), stop.at)?;
                     number(&format!("stops[{k}].dwell"), stop.dwell, 0.0, limits::DURATION, false)?;
-                    if k > 0 && stop.at == stops[k - 1].at {
+                    if k > 0 && distance(stop.at, stops[k - 1].at) < MIN_SEPARATION {
                         return Err(format!(
                             "{at}.Waypoints.stops[{k}].at: the same place as stops[{}]; neighbours must be apart",
                             k - 1
@@ -1013,9 +1038,9 @@ impl Motion {
                 count("parts", parts.len(), 1).map_err(|e| e.replace(".Sum.parts", ".Sum"))?;
                 for (k, part) in parts.iter().enumerate() {
                     refuse_frames_below(at, "Sum", &format!("Sum[{k}]"), part)?;
-                    part.validate(&format!("{at}.Sum[{k}]"))?;
+                    part.validate_fields(&format!("{at}.Sum[{k}]"))?;
                 }
-                self.check_joints(at)
+                Ok(())
             }
             Self::Sequence(ref pieces) => {
                 count("pieces", pieces.len(), 1).map_err(|e| e.replace(".Sequence.pieces", ".Sequence"))?;
@@ -1030,15 +1055,14 @@ impl Motion {
                             pieces[k - 1].until
                         ));
                     }
-                    piece.motion.validate(&format!("{at}.Sequence[{k}].motion"))?;
+                    piece.motion.validate_fields(&format!("{at}.Sequence[{k}].motion"))?;
                 }
-                self.check_joints(at)
+                Ok(())
             }
             Self::Repeat { period, ref motion } => {
                 number("period", period, 0.0, limits::DURATION, true)?;
                 refuse_frames_below(at, "Repeat", "Repeat.motion", motion)?;
-                motion.validate(&format!("{at}.Repeat.motion"))?;
-                self.check_joints(at)
+                motion.validate_fields(&format!("{at}.Repeat.motion"))
             }
             Self::Warp { map, ref motion } => {
                 match map {
@@ -1057,23 +1081,23 @@ impl Motion {
                     }
                 }
                 refuse_frames_below(at, "Warp", "Warp.motion", motion)?;
-                motion.validate(&format!("{at}.Warp.motion"))
+                motion.validate_fields(&format!("{at}.Warp.motion"))
             }
             Self::Reverse { about, ref motion } => {
                 number("about", about, -limits::DURATION, limits::DURATION, false)?;
                 refuse_frames_below(at, "Reverse", "Reverse.motion", motion)?;
-                motion.validate(&format!("{at}.Reverse.motion"))
+                motion.validate_fields(&format!("{at}.Reverse.motion"))
             }
             Self::Mirror { point: on, normal, ref motion } => {
                 point("point", on)?;
                 point("normal", normal)?;
-                if dot(normal, normal) <= 0.0 {
+                if dot(normal, normal).sqrt() < MIN_SEPARATION {
                     return Err(format!(
                         "{at}.Mirror.normal: {normal:?} has no direction; the plane needs a normal"
                     ));
                 }
                 refuse_frames_below(at, "Mirror", "Mirror.motion", motion)?;
-                motion.validate(&format!("{at}.Mirror.motion"))
+                motion.validate_fields(&format!("{at}.Mirror.motion"))
             }
             Self::Scale { about, factor, ref motion } => {
                 point("about", about)?;
@@ -1082,7 +1106,7 @@ impl Motion {
                     return Err(format!("{at}.Scale.factor: 0 would put the whole motion at one point"));
                 }
                 refuse_frames_below(at, "Scale", "Scale.motion", motion)?;
-                motion.validate(&format!("{at}.Scale.motion"))
+                motion.validate_fields(&format!("{at}.Scale.motion"))
             }
             Self::In { ref frame, ref motion } => {
                 if frame.is_empty() || frame.len() > 256 {
@@ -1090,20 +1114,19 @@ impl Motion {
                         "{at}.In.frame: the label of the body whose frame it is (1 to 256 characters), not `{frame}`"
                     ));
                 }
-                motion.validate(&format!("{at}.In.motion"))?;
-                self.check_joints(at)
+                motion.validate_fields(&format!("{at}.In.motion"))
             }
         }
     }
 
     /// Checks the joints of a tree with no `In` in it: its sequences' pieces meet and its repeats
     /// close (a tree with an `In` is checked by the scene, with the frames).
-    fn check_joints(&self, at: &str) -> Result<(), String> {
+    fn check_joints(&self, at: &str, gravity: f64) -> Result<(), String> {
         if !self.frame_labels().is_empty() {
             return Ok(());
         }
         match self.compiled() {
-            Some(node) => node.check_joints(at, 9.81, &NoFrames),
+            Some(node) => node.check_joints(at, gravity, &NoFrames),
             None => Ok(()),
         }
     }

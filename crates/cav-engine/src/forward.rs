@@ -311,12 +311,37 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
             } else {
                 &spec.bodies[n]
             };
-            match body.shape.as_ref().map(|s| s.materials(&spec.materials, "")) {
+            let mut this = match body.shape.as_ref().map(|s| s.materials(&spec.materials, "")) {
                 Some(Ok(materials)) if !materials.is_empty() => {
                     format!("body {} {}", json(body), json(&materials))
                 }
                 _ => format!("body {}", json(body)),
+            };
+            // A body in another body's frame (`Motion::In`, directly or through a chain of frames)
+            // is placed and turned by every reachable frame body's motion and orientation; its mass,
+            // shape, lifetime, folder and channel do not move the frame and are left out so editing
+            // them keeps the rider's cached contribution.
+            if !body.motion.frame_labels().is_empty() {
+                let mut seen = vec![false; spec.bodies.len()];
+                seen[n] = true;
+                let mut queue = std::collections::VecDeque::from([n]);
+                while let Some(cur) = queue.pop_front() {
+                    for label in spec.bodies[cur].motion.frame_labels() {
+                        if let Some(f) = spec.bodies.iter().position(|b| b.label == label)
+                            && !std::mem::replace(&mut seen[f], true)
+                        {
+                            let frame = &spec.bodies[f];
+                            this.push_str(&format!(
+                                " frame {f} {} {}",
+                                json(&frame.motion),
+                                json(&frame.orientation)
+                            ));
+                            queue.push_back(f);
+                        }
+                    }
+                }
             }
+            this
         }
     };
     hash(&format!("{common:016x} {this}"))
@@ -850,5 +875,68 @@ mod tests {
         let (state, reading) = forward.reading();
         assert_eq!((state, reading.unwrap().time), (SignalState::Refined, Time::from_seconds(6.0)));
         assert_eq!(reading.unwrap().towers.len(), 5);
+    }
+
+    #[test]
+    fn a_rider_s_key_depends_on_its_frames_poses_and_not_their_masses_or_cycles() {
+        use cav_sim::{BodySpec, Motion, Orientation};
+        let mut spec = cav_sim::dev::point();
+        spec.bodies = vec![
+            BodySpec::moving("ship", 10.0, Motion::Static { position: [0.0, 0.0, 1.0] }),
+            BodySpec::moving(
+                "train",
+                20.0,
+                Motion::In {
+                    frame: "ship".into(),
+                    motion: Box::new(Motion::Static { position: [1.0, 0.0, 0.0] }),
+                },
+            ),
+            BodySpec::moving(
+                "walker",
+                70.0,
+                Motion::In {
+                    frame: "train".into(),
+                    motion: Box::new(Motion::Static { position: [2.0, 0.0, 0.0] }),
+                },
+            ),
+        ];
+        let body_key = |s: &SceneSpec, n: usize| key(common(s, None), s, SourceId::Body(n));
+        let rider0 = body_key(&spec, 2);
+        let train0 = body_key(&spec, 1);
+
+        // Changing a frame body's mass, lifetime or channel keeps the rider's key.
+        let mut heavier_ship = spec.clone();
+        heavier_ship.bodies[0].mass = 500.0;
+        heavier_ship.bodies[0].appears = Some(1.0);
+        heavier_ship.bodies[0].channel = cav_sim::SourceChannel::Ambient;
+        assert_eq!(body_key(&heavier_ship, 2), rider0);
+        assert_eq!(body_key(&heavier_ship, 1), train0);
+
+        // Control: moving or turning the transitive frame body changes both riders' keys.
+        let mut moved_ship = spec.clone();
+        moved_ship.bodies[0].motion = Motion::Static { position: [50.0, 0.0, 1.0] };
+        assert_ne!(body_key(&moved_ship, 1), train0);
+        assert_ne!(body_key(&moved_ship, 2), rider0);
+
+        let mut turned_ship = spec;
+        turned_ship.bodies[0].orientation = Some(Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 45.0 });
+        assert_ne!(body_key(&turned_ship, 1), train0);
+        assert_ne!(body_key(&turned_ship, 2), rider0);
+
+        // An unvalidated cycle of frames terminates cleanly.
+        let mut cyclic = cav_sim::dev::point();
+        cyclic.bodies = vec![
+            BodySpec::moving(
+                "a",
+                1.0,
+                Motion::In { frame: "b".into(), motion: Box::new(Motion::Static { position: [0.0; 3] }) },
+            ),
+            BodySpec::moving(
+                "b",
+                1.0,
+                Motion::In { frame: "a".into(), motion: Box::new(Motion::Static { position: [0.0; 3] }) },
+            ),
+        ];
+        let _ = (body_key(&cyclic, 0), body_key(&cyclic, 1));
     }
 }

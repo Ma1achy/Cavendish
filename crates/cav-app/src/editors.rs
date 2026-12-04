@@ -647,7 +647,7 @@ fn next_item(spec: &cav_sim::SceneSpec, entry: &Entry) -> Option<Value> {
     } else if path.ends_with(".Sequence") {
         let pieces: Vec<cav_sim::Piece> = serde_json::from_value(entry.value.clone()).ok()?;
         let until = pieces.last()?.until;
-        let there = cav_sim::Motion::Sequence(pieces).position(until, spec.array.instrument.gravity);
+        let there = spec.poses().eval_motion(&cav_sim::Motion::Sequence(pieces), until);
         Some(json!({"until": until + 10.0, "motion": {"Static": {"position": there}}}))
     } else {
         None
@@ -1285,5 +1285,26 @@ mod tests {
                 "{name}: control: a copy of the last is refused"
             );
         }
+        // A sequence whose last piece is `In` a displaced frame body (`bodies[0]` is at
+        // `[2.0, 0.0, 2.5]`): `+` evaluates the end through the scene's `Poses` so the new `Static`
+        // piece meets the framed piece. Control: evaluating without frames misses by 2 m and fails.
+        let mut framed = scene;
+        let first_label = framed.bodies[0].label.clone();
+        framed.bodies[1].motion = cav_sim::Motion::Sequence(vec![cav_sim::Piece {
+            until: 5.0,
+            motion: cav_sim::Motion::In {
+                frame: first_label,
+                motion: Box::new(cav_sim::Motion::Static { position: [1.0, 0.0, 0.0] }),
+            },
+        }]);
+        assert_eq!(framed.validate(), Ok(()));
+        let entry = paths::entry(&framed, "bodies[1].motion.Sequence").unwrap();
+        let next = next_item(&framed, &entry).unwrap();
+        framed.inserted("bodies[1].motion.Sequence", None, &next).expect("framed sequence `+` meets");
+        let unframed = json!({"until": 15.0, "motion": {"Static": {"position": [1.0, 0.0, 0.0]}}});
+        assert!(
+            framed.inserted("bodies[1].motion.Sequence", None, &unframed).is_err(),
+            "control: placing `+` without the frame's offset fails joint validation"
+        );
     }
 }

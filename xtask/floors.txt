@@ -187,8 +187,14 @@
 # TASK-S24-05 (recipe format and deterministic chunk generation): 17 new quick tests (cav-core: 12 in
 # recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S25-31:
 # quick 1105 + 17 = 1122.
-# TASK-S6-10 (motion trees), merged with main after TASK-S24-05: its 12 new quick tests and the first review's 7 (see its S6.md section 7): quick 1122 + 19 = 1141.
-quick 1141
+# TASK-S6-10 (motion trees), merged with main after TASK-S24-05: its 12 new quick tests, the first
+# review's 7, and the second review's 7 (cav-engine: a_rider_s_key_depends_on_its_frames_poses,
+# editing_a_frame_body_recomputes_every_body_in_its_frame; cav-sim:
+# nested_repeats_saturate_in_bounded_memory_and_time, a_frame_dag_validates_and_evaluates_in_linear_time,
+# hairpin_polyline_corners_join_without_cancellation,
+# site_gravity_and_scale_govern_joint_checks_and_subnormals_are_refused,
+# non_dyadic_rate_inversion_and_copy_count_keep_their_digits_at_decades): quick 1122 + 26 = 1148.
+quick 1148
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

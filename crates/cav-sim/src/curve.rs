@@ -37,8 +37,12 @@ fn norm(a: V) -> f64 {
     dot(a, a).sqrt()
 }
 fn unit(a: V) -> V {
-    mul(a, 1.0 / norm(a))
+    let len = norm(a);
+    if len > 0.0 { mul(a, 1.0 / len) } else { [0.0; 3] }
 }
+
+/// Least separation allowed between neighbouring points of a route, metres.
+const MIN_SEPARATION: f64 = 1.0e-12;
 
 /// `atan x` for `x ≥ 0` by `+ − × ÷ √` alone: the argument is halved three times
 /// (`atan x = 2 atan(x / (1 + √(1 + x²)))`, after `atan x = π/2 − atan(1/x)` for `x > 1`) to below
@@ -267,6 +271,15 @@ impl Route {
         if points.len() < 2 {
             return Err(format!("{} point; a path needs at least 2", points.len()));
         }
+        for k in 1..points.len() {
+            let sep = norm(sub(points[k], points[k - 1]));
+            if !sep.is_finite() || sep < MIN_SEPARATION {
+                return Err(format!(
+                    "points[{k}]: within {MIN_SEPARATION:e} m of points[{}]; neighbours must be apart",
+                    k - 1
+                ));
+            }
+        }
         let mut pieces = Vec::new();
         let mut vertices = Vec::new();
         let mut error = 0.0;
@@ -332,14 +345,16 @@ impl Route {
         let lengths: Vec<f64> = points.windows(2).map(|w| norm(sub(w[1], w[0]))).collect();
         // The corner at point i (0 < i < n − 1): how much of each leg its arc takes, and its angle.
         let radius = |i: usize| if i == 0 || i == n - 1 { 0.0 } else { radii.get(i).copied().unwrap_or(0.0) };
-        // The turn at corner i: `(θ, tan θ/2, cos θ/2)` from the two directions by `+ − × ÷ √` and
-        // `portable_atan` alone, so that the page and the desktop build the same arcs.
+        // The turn at corner i: `(θ, tan θ/2, cos θ/2)` from the two unit directions by `+ − × ÷ √`
+        // and `portable_atan` alone, so that the page and the desktop build the same arcs, and
+        // `|b − a| = 2 sin(θ/2)`, `|a + b| = 2 cos(θ/2)` avoid the `1 + a·b` cancellation near a
+        // hairpin turn (`θ → π`).
         let turn = |i: usize| {
             let (a, b) = (directions[i - 1], directions[i]);
-            let c = dot(a, b).clamp(-1.0, 1.0);
-            let cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-            let half_tan = norm(cross) / (1.0 + c);
-            (2.0 * portable_atan(half_tan), half_tan, ((1.0 + c) * 0.5).sqrt())
+            let half_sin = 0.5 * norm(sub(b, a));
+            let half_cos = 0.5 * norm(add(a, b));
+            let half_tan = half_sin / half_cos;
+            (2.0 * portable_atan(half_tan), half_tan, half_cos)
         };
         let mut cut = vec![0.0_f64; n];
         for (i, c) in cut.iter_mut().enumerate().take(n - 1).skip(1) {
@@ -347,7 +362,7 @@ impl Route {
             if r > 0.0 {
                 let (theta, half_tan, _) = turn(i);
                 // (A turn within a nanoradian of a half turn is a reversal.)
-                if half_tan.is_nan() || half_tan >= 2.0e9 {
+                if !half_tan.is_finite() || half_tan >= 2.0e9 {
                     return Err(format!(
                         "points[{i}] turns the path back on itself; a reversal cannot be rounded (use a corner radius of 0)"
                     ));

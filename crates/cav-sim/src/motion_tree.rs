@@ -45,6 +45,13 @@ pub const MAX_BREAKS: usize = 100_000;
 /// How far apart two pieces of a sequence may be at their joint, metres.
 pub const JOINT_TOLERANCE: f64 = 1.0e-9;
 
+/// Raw kink buffer cap before sorting and 1-ns deduplication; at least a third of a repeat's
+/// entries (seam plus both copy endpoints at worst) are distinct past 1 ns, so deduplicating and
+/// truncating to [`BREAKS_DEDUP_CAP`] never brings an over-limit body back within [`MAX_BREAKS`].
+pub(crate) const BREAKS_RAW_CAP: usize = 3 * MAX_BREAKS + 6;
+/// Sorted, 1-ns-deduplicated kink cap: two past [`MAX_BREAKS`] so `Poses::check` refuses.
+pub(crate) const BREAKS_DEDUP_CAP: usize = MAX_BREAKS + 2;
+
 type V = [f64; 3];
 
 /// Which curve goes through the points of a [`Motion::Path`].
@@ -170,59 +177,126 @@ pub enum TimeMap {
     },
 }
 
-/// `rate · t` as a time, the span's part exact: `span · (rate · 2²⁰)` is formed in integers
-/// ([`Time::from_periods`]; `rate · 2²⁰` is exact), the offset's and what its roundings left out
-/// (`low`) added with their own roundings kept (`Time::add_exact`), so that a rate that is a power
-/// of two (or any dyadic) gives the same bits for the same instant however it was reached. Below a
-/// span it is `rate · t` as it always was.
-fn scale_time(t: Time, rate: f64) -> Time {
-    let spans = Time::from_periods(t.span(), rate * SPAN);
-    let with_offset = if t.span() == 0 {
-        Time::from_seconds(rate * t.offset())
-    } else {
-        spans.add_exact(rate * t.offset())
-    };
-    if t.low() == 0.0 { with_offset } else { with_offset.add_exact(rate * t.low()) }
+/// `a + b = s + e` exactly (Knuth).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
 }
 
-/// `t / rate` as a time, the span's part by integer division: `rate = m·2ᵉ` and
-/// `span · 2²⁰ / rate = span · 2^(20 − e) / m`, whole seconds and a remainder over `m`, so a quotient
-/// at thirty years has its digits. The offset's part is divided in `f64`. Where `2^(20 − e)` would
-/// not fit (a rate under 2⁻⁴⁰ or over 2²⁰) the quotient is the nearest `f64` of seconds.
+/// `a · b = p + q` exactly (Dekker, `+ − ×` only, no fused multiply-add: the same bits on every
+/// target).
+fn two_product(a: f64, b: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0; // 2²⁷ + 1
+    let split = |x: f64| {
+        let c = SPLIT * x;
+        let hi = c - (c - x);
+        (hi, x - hi)
+    };
+    let p = a * b;
+    if !p.is_finite() {
+        return (p, 0.0);
+    }
+    let ((ah, al), (bh, bl)) = (split(a), split(b));
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// `x > 0` decomposed as `m · 2ᵉ` with `m` odd.
+fn decompose_pos(x: f64) -> (u64, i32) {
+    let bits = x.to_bits();
+    let (biased, fraction) = (((bits >> 52) & 0x7ff) as i32, bits & ((1 << 52) - 1));
+    let (m, e) = if biased == 0 { (fraction, -1074) } else { (fraction | (1 << 52), biased - 1075) };
+    let tz = m.trailing_zeros();
+    (m >> tz, e + tz as i32)
+}
+
+/// `rate · t` as a time, the span's part exact (`span · (rate · 2²⁰)` in integers via
+/// [`Time::from_periods`]), the offset's split with Dekker's [`two_product`] (`rate · offset = p +
+/// q` exactly), and `q` and `rate · low` added with their roundings kept ([`Time::add_exact`]), so
+/// that any dyadic rate (not only powers of two) gives the same bits for the same instant however
+/// it was reached. When `rate == 1.0` and `span == 0`, `q == 0.0` so `t` is returned bit for bit.
+fn scale_time(t: Time, rate: f64) -> Time {
+    if !t.is_finite() || !rate.is_finite() {
+        return Time::from_seconds(t.seconds() * rate);
+    }
+    let (p, q) = two_product(rate, t.offset());
+    let mut out = if t.span() == 0 {
+        Time::from_seconds(p)
+    } else {
+        Time::from_periods(t.span(), rate * SPAN).add_exact(p)
+    };
+    if q != 0.0 {
+        out = out.add_exact(q);
+    }
+    if t.low() != 0.0 {
+        out = out.add_exact(rate * t.low());
+    }
+    out
+}
+
+/// `t / rate` as a time, the span's part by exact `i128` division: `rate = m · 2ᵉ` and
+/// `span · 2²⁰ / rate = span · 2^(20 − e) / m`, whole seconds and a remainder over `m`, so a
+/// quotient at thirty years (or a millennium) keeps its sub-nanosecond digits for non-dyadic as
+/// well as dyadic rates. Falls back to `f64` seconds only when `|span| · 2^(20 − e)` overflows
+/// `i128`.
 fn divide_time(t: Time, rate: f64) -> Time {
+    if !(t.is_finite() && rate.is_finite() && rate > 0.0) {
+        return Time::from_seconds(t.seconds() / rate);
+    }
     if t.span() == 0 {
-        return Time::from_seconds(t.offset() / rate);
+        return Time::from_seconds((t.offset() + t.low()) / rate);
     }
-    let bits = rate.to_bits();
-    let raw = ((bits >> 52) & 0x7ff) as i32;
-    if raw == 0 || raw == 0x7ff || rate <= 0.0 {
-        return Time::from_seconds(t.seconds() / rate);
-    }
-    let mut m = (bits & ((1 << 52) - 1)) | (1 << 52);
-    let mut e = raw - 1075;
-    let zeros = m.trailing_zeros();
-    m >>= zeros;
-    e += zeros as i32;
+    let (m, e) = decompose_pos(rate);
     let shift = 20 - e;
-    if !(0..=60).contains(&shift) {
-        return Time::from_seconds(t.seconds() / rate);
-    }
-    let n = i128::from(t.span()) << shift;
     let m = i128::from(m);
-    let (whole, rest) = (n.div_euclid(m), n.rem_euclid(m));
+    let (whole, rest, denom) = if shift >= 0 {
+        let Some(sh) = u32::try_from(shift).ok() else {
+            return Time::from_seconds(t.seconds() / rate);
+        };
+        let Some(mag) =
+            u128::from(t.span().unsigned_abs()).checked_shl(sh).filter(|&u| u <= i128::MAX as u128)
+        else {
+            return Time::from_seconds(t.seconds() / rate);
+        };
+        let n = if t.span() < 0 { -(mag as i128) } else { mag as i128 };
+        (n.div_euclid(m), n.rem_euclid(m), m as f64)
+    } else {
+        let Some(down) = u32::try_from(-shift).ok() else {
+            return Time::from_seconds(t.seconds() / rate);
+        };
+        let Some(d) = m.checked_shl(down).filter(|&d| d >> down == m) else {
+            return Time::from_seconds(t.seconds() / rate);
+        };
+        let n = i128::from(t.span());
+        (n.div_euclid(d), n.rem_euclid(d), d as f64)
+    };
     let (spans, seconds) = (whole.div_euclid(1 << 20), whole.rem_euclid(1 << 20));
-    let spans = i64::try_from(spans).unwrap_or(if spans > 0 { i64::MAX } else { i64::MIN });
-    Time::new(spans, seconds as f64 + rest as f64 / m as f64 + t.offset() / rate)
+    let extra = (t.offset() + t.low()) / rate;
+    if !extra.is_finite() {
+        return if extra > 0.0 { Time::MAX } else { Time::MIN };
+    }
+    let k = (extra / SPAN).trunc();
+    let extra_rest = extra - k * SPAN;
+    let total_spans = spans.saturating_add(k as i128);
+    let Some(total_spans) = i64::try_from(total_spans).ok().filter(|&s| s != i64::MIN && s != i64::MAX)
+    else {
+        return if total_spans > 0 { Time::MAX } else { Time::MIN };
+    };
+    let (s1, e1) = two_sum(seconds as f64, extra_rest);
+    Time::new(total_spans, s1 + (e1 + rest as f64 / denom))
 }
 
 impl TimeMap {
-    /// The motion's clock at the scene's `t`. A rate scales the span's part exactly, an easing
-    /// takes its window's seconds from the exact difference, so neither loses a digit at a late
-    /// time.
+    /// The motion's clock at the scene's `t`. A rate scales the span's part in integers and the
+    /// offset's by `two_product`, an easing takes its window's seconds from the exact difference,
+    /// so neither loses a digit at a late time.
     #[must_use]
     pub fn apply(&self, t: Time) -> Time {
         match *self {
-            Self::Rate { rate, offset } => scale_time(t, rate).add_exact(offset),
+            Self::Rate { rate, offset } => {
+                let scaled = scale_time(t, rate);
+                if offset == 0.0 { scaled } else { scaled.add_exact(offset) }
+            }
             Self::Eased { from, until, ease } => {
                 let (start, end) = (Time::from_seconds(from), Time::from_seconds(until));
                 if t <= start || t >= end {
@@ -238,7 +312,7 @@ impl TimeMap {
     #[must_use]
     pub fn invert(&self, tau: Time) -> Time {
         match *self {
-            Self::Rate { rate, offset } => divide_time(tau.minus(Time::from_seconds(offset)), rate),
+            Self::Rate { rate, offset } => divide_time(tau.add_exact(-offset), rate),
             Self::Eased { from, until, ease } => {
                 let (start, end) = (Time::from_seconds(from), Time::from_seconds(until));
                 if tau <= start || tau >= end {
@@ -276,7 +350,7 @@ pub struct Stop {
     pub at: [f64; 3],
     /// How long it stands there, seconds; 0 to walk through. A stop with a dwell is reached
     /// exactly (its corner is not rounded).
-    #[schemars(range(min = 0.0, max = 1.0e6))]
+    #[schemars(range(min = 0.0, max = 1.0e12))]
     #[schemars(extend("x-unit" = "s"))]
     pub dwell: f64,
 }
@@ -593,6 +667,11 @@ impl Node {
             }
             Motion::Mirror { point, normal, motion } => {
                 let length = dot(*normal, *normal).sqrt();
+                if !length.is_finite() || length < 1.0e-12 {
+                    return Err(format!(
+                        "{at}.Mirror.normal: {normal:?} has no direction; the plane needs a normal"
+                    ));
+                }
                 Self::Mirror {
                     point: *point,
                     normal: scaled(*normal, 1.0 / length),
@@ -668,9 +747,7 @@ impl Node {
                 node.eval(Time::from_seconds(t.rem(*period)), gravity, frames)
             }
             Self::Warp { map, node } => node.eval(map.apply(t), gravity, frames),
-            Self::Reverse { about, node } => {
-                node.eval(Time::from_seconds(2.0 * about).minus(t).add_exact(-t.low()), gravity, frames)
-            }
+            Self::Reverse { about, node } => node.eval((-t).add_exact(2.0 * about), gravity, frames),
             Self::Mirror { point, normal, node } => {
                 let mut pose = node.eval(t, gravity, frames);
                 let p = pose.position.to_array();
@@ -703,13 +780,42 @@ impl Node {
         }
     }
 
+    /// Appends `(frame_body, query_time)` for every `In` node that [`Self::eval`] at `t` will ask
+    /// `frames` for, so [`crate::Poses::pose`] can evaluate reachable frames bottom-up iteratively.
+    pub(crate) fn frame_queries(&self, t: Time, out: &mut Vec<(usize, Time)>) {
+        match self {
+            Self::Plain(_) | Self::Walk { .. } | Self::Keys { .. } => {}
+            Self::Sum(nodes) => nodes.iter().for_each(|n| n.frame_queries(t, out)),
+            Self::Sequence { ends, nodes } => {
+                let k = ends.partition_point(|&end| Time::from_seconds(end) < t);
+                if k < nodes.len() {
+                    nodes[k].frame_queries(t, out);
+                } else if let (Some(&end), Some(last)) = (ends.last(), nodes.last()) {
+                    last.frame_queries(Time::from_seconds(end), out);
+                }
+            }
+            Self::Repeat { period, node } => node.frame_queries(Time::from_seconds(t.rem(*period)), out),
+            Self::Warp { map, node } => node.frame_queries(map.apply(t), out),
+            Self::Reverse { about, node } => node.frame_queries((-t).add_exact(2.0 * about), out),
+            Self::Mirror { node, .. } | Self::Scale { node, .. } => node.frame_queries(t, out),
+            Self::In { frame, node } => {
+                out.push((*frame, t));
+                node.frame_queries(t, out);
+            }
+        }
+    }
+
     /// The times in `[lo, hi]` at which the motion has a kink (a jump, or a change of velocity or
     /// of curvature), seconds, unsorted: [`Self::breaks`] sorts. Derived through the tree: a
     /// sequence's joints and its pieces' kinks within their windows, a repeat's seams and its
-    /// child's kinks in every copy, a warp's, reverse's and frame's mapped.
+    /// child's kinks in every copy, a warp's, reverse's and frame's mapped. Saturates past
+    /// [`MAX_BREAKS`] so nested repeats cannot blow up memory or time.
     pub fn breaks_into(&self, lo: Time, hi: Time, frames: &dyn Frames, out: &mut Vec<Time>) {
+        if lo.partial_cmp(&hi).is_none_or(std::cmp::Ordering::is_gt) || out.len() >= BREAKS_RAW_CAP {
+            return;
+        }
         let push = |t: Time, out: &mut Vec<Time>| {
-            if t >= lo && t <= hi {
+            if out.len() < BREAKS_RAW_CAP && t >= lo && t <= hi {
                 out.push(t);
             }
         };
@@ -731,43 +837,107 @@ impl Node {
             // Every key, for every kind: a cubic through Catmull–Rom tangents is smooth in velocity
             // there but its acceleration jumps at each (a kink, by this module's definition).
             Self::Keys { keys, .. } => keys.iter().for_each(|k| push(Time::from_seconds(k.t), out)),
-            Self::Sum(nodes) => nodes.iter().for_each(|n| n.breaks_into(lo, hi, frames, out)),
+            Self::Sum(nodes) => {
+                for n in nodes {
+                    n.breaks_into(lo, hi, frames, out);
+                    if out.len() >= BREAKS_RAW_CAP {
+                        dedup_breaks(out);
+                        if out.len() >= BREAKS_DEDUP_CAP {
+                            return;
+                        }
+                    }
+                }
+            }
             Self::Sequence { ends, nodes } => {
                 let mut from: Option<Time> = None;
                 for (end, node) in ends.iter().zip(nodes) {
                     let end = Time::from_seconds(*end);
                     push(end, out);
                     // The piece's own kinks, inside its window.
-                    let mut inner = Vec::new();
                     let start = from.map_or(lo, |f| if f > lo { f } else { lo });
-                    node.breaks_into(start, if end < hi { end } else { hi }, frames, &mut inner);
-                    out.extend(inner.into_iter().filter(|t| from.is_none_or(|f| *t > f) && *t <= end));
+                    let stop = if end < hi { end } else { hi };
+                    if start <= stop {
+                        let inner = node.breaks(start, stop, frames);
+                        for t in inner {
+                            if from.is_none_or(|f| t > f) && t <= end {
+                                out.push(t);
+                                if out.len() >= BREAKS_RAW_CAP {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     from = Some(end);
+                    if out.len() >= BREAKS_RAW_CAP {
+                        dedup_breaks(out);
+                        if out.len() >= BREAKS_DEDUP_CAP {
+                            return;
+                        }
+                    }
                 }
             }
             Self::Repeat { period, node } => {
-                // One seam, and the child's kinks, in every copy that meets the window.
+                // One seam, and the child's kinks, in every copy that meets the window. Saturates
+                // both the inner list (`breaks` caps at `BREAKS_DEDUP_CAP`) and the outer buffer
+                // (`BREAKS_RAW_CAP`), so nested repeats stop in bounded time and memory.
                 let first = copy_of(lo, *period);
-                // Saturates: more copies than the read can cut at are listed only to one past the
-                // bound, so the count is over it and `Poses::check` refuses, saying the number;
-                // never an empty list that would be accepted.
-                let last = copy_of(hi, *period).min(first.saturating_add(MAX_BREAKS as i64 + 2));
-                let mut inner = Vec::new();
-                node.breaks_into(Time::ZERO, Time::from_seconds(*period), frames, &mut inner);
-                for k in first..=last.saturating_add(1) {
-                    let base = Time::from_periods(k, *period);
-                    push(base, out);
-                    for t in &inner {
-                        push(base.plus(*t), out);
+                let raw_last = copy_of(hi, *period);
+                if raw_last.saturating_sub(first) <= 2 {
+                    for k in first..=raw_last.saturating_add(1) {
+                        let base = Time::from_periods(k, *period);
+                        let next = Time::from_periods(k.saturating_add(1), *period);
+                        push(base, out);
+                        if next >= lo && base <= hi {
+                            let sub_lo = if lo <= base {
+                                Time::ZERO
+                            } else {
+                                Time::from_seconds((lo.since_exact(base) - 1.0e-7).max(0.0))
+                            };
+                            let sub_hi = if hi >= next {
+                                Time::from_seconds(*period)
+                            } else {
+                                Time::from_seconds((hi.since_exact(base) + 1.0e-7).min(*period))
+                            };
+                            for t in node.breaks(sub_lo, sub_hi, frames) {
+                                push(base.plus(t), out);
+                                if out.len() >= BREAKS_RAW_CAP {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if *period <= 2.0e-9 {
+                    let step = ((2.0e-9 / *period).ceil() as i64).max(1);
+                    let mut k = first;
+                    while k <= raw_last.saturating_add(1) && out.len() < BREAKS_RAW_CAP {
+                        push(Time::from_periods(k, *period), out);
+                        k = k.saturating_add(step);
+                    }
+                } else {
+                    let inner = node.breaks(Time::ZERO, Time::from_seconds(*period), frames);
+                    for k in first..=raw_last.saturating_add(1) {
+                        let base = Time::from_periods(k, *period);
+                        push(base, out);
+                        if out.len() >= BREAKS_RAW_CAP {
+                            return;
+                        }
+                        for &t in &inner {
+                            push(base.plus(t), out);
+                            if out.len() >= BREAKS_RAW_CAP {
+                                return;
+                            }
+                        }
                     }
                 }
             }
             Self::Warp { map, node } => {
                 let (a, b) = (map.apply(lo), map.apply(hi));
-                let mut inner = Vec::new();
-                node.breaks_into(if a < b { a } else { b }, if a < b { b } else { a }, frames, &mut inner);
-                for tau in inner {
+                let (lo_m, hi_m) = if a < b { (a, b) } else { (b, a) };
+                for tau in node.breaks(lo_m, hi_m, frames) {
                     push(map.invert(tau), out);
+                    if out.len() >= BREAKS_RAW_CAP {
+                        break;
+                    }
                 }
                 if let TimeMap::Eased { from, until, .. } = map {
                     push(Time::from_seconds(*from), out);
@@ -775,30 +945,35 @@ impl Node {
                 }
             }
             Self::Reverse { about, node } => {
-                let turn = Time::from_seconds(2.0 * about);
-                let mut inner = Vec::new();
-                node.breaks_into(turn.minus(hi), turn.minus(lo), frames, &mut inner);
-                for tau in inner {
-                    push(turn.minus(tau), out);
+                let reflect = |x: Time| (-x) + 2.0 * about;
+                for tau in node.breaks(reflect(hi), reflect(lo), frames) {
+                    push(reflect(tau), out);
+                    if out.len() >= BREAKS_RAW_CAP {
+                        break;
+                    }
                 }
             }
             Self::Mirror { node, .. } | Self::Scale { node, .. } => node.breaks_into(lo, hi, frames, out),
             Self::In { frame, node } => {
                 frames.breaks(*frame, lo, hi, out);
+                if out.len() >= BREAKS_RAW_CAP {
+                    dedup_breaks(out);
+                    if out.len() >= BREAKS_DEDUP_CAP {
+                        return;
+                    }
+                }
                 node.breaks_into(lo, hi, frames, out);
             }
         }
     }
 
-    /// The kinks in `[lo, hi]`, sorted, each once: see [`Self::breaks_into`].
+    /// The kinks in `[lo, hi]`, sorted, each once (capped past [`MAX_BREAKS`]): see
+    /// [`Self::breaks_into`].
     #[must_use]
     pub fn breaks(&self, lo: Time, hi: Time, frames: &dyn Frames) -> Vec<Time> {
         let mut out = Vec::new();
         self.breaks_into(lo, hi, frames, &mut out);
-        out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // Each once: two that differ by rounding alone (a copy's end and the next copy's seam, a
-        // nanosecond at most) are one.
-        out.dedup_by(|a, b| a.since(*b).abs() <= 1.0e-9);
+        dedup_breaks(&mut out);
         out
     }
 
@@ -884,22 +1059,31 @@ impl Node {
     }
 
     /// Checks that the pieces of every sequence meet, and every repeat closes, to
-    /// [`JOINT_TOLERANCE`], at the times they are given: the first place two pieces differ is
-    /// named in words, with the gap. `at` is the path of the motion in the spec (such as
-    /// `bodies[2].motion`).
+    /// [`JOINT_TOLERANCE`] in world metres (accounting for any enclosing [`Self::Scale`]), at the
+    /// times they are given: the first place two pieces differ is named in words, with the gap.
+    /// `at` is the path of the motion in the spec (such as `bodies[2].motion`).
     ///
     /// # Errors
     /// The joint or seam that is a jump.
     pub fn check_joints(&self, at: &str, gravity: f64, frames: &dyn Frames) -> Result<(), String> {
+        self.check_joints_scaled(at, gravity, 1.0, frames)
+    }
+
+    fn check_joints_scaled(
+        &self,
+        at: &str,
+        gravity: f64,
+        scale: f64,
+        frames: &dyn Frames,
+    ) -> Result<(), String> {
         match self {
             Self::Plain(_) | Self::Walk { .. } | Self::Keys { .. } => Ok(()),
-            Self::Sum(nodes) => nodes
-                .iter()
-                .enumerate()
-                .try_for_each(|(i, n)| n.check_joints(&format!("{at}.Sum[{i}]"), gravity, frames)),
+            Self::Sum(nodes) => nodes.iter().enumerate().try_for_each(|(i, n)| {
+                n.check_joints_scaled(&format!("{at}.Sum[{i}]"), gravity, scale, frames)
+            }),
             Self::Sequence { ends, nodes } => {
                 for (k, node) in nodes.iter().enumerate() {
-                    node.check_joints(&format!("{at}.Sequence[{k}].motion"), gravity, frames)?;
+                    node.check_joints_scaled(&format!("{at}.Sequence[{k}].motion"), gravity, scale, frames)?;
                 }
                 for k in 0..nodes.len().saturating_sub(1) {
                     let t = Time::from_seconds(ends[k]);
@@ -907,7 +1091,7 @@ impl Node {
                         nodes[k].eval(t, gravity, frames).position.to_array(),
                         nodes[k + 1].eval(t, gravity, frames).position.to_array(),
                     );
-                    let gap = distance(a, b);
+                    let gap = scale * distance(a, b);
                     if gap > JOINT_TOLERANCE {
                         return Err(format!(
                             "{at}.Sequence[{k}]: the joint at t = {t} s is a jump of {gap:.6e} m: piece {k} ends at \
@@ -919,12 +1103,12 @@ impl Node {
                 Ok(())
             }
             Self::Repeat { period, node } => {
-                node.check_joints(&format!("{at}.Repeat.motion"), gravity, frames)?;
+                node.check_joints_scaled(&format!("{at}.Repeat.motion"), gravity, scale, frames)?;
                 let (a, b) = (
                     node.eval(Time::ZERO, gravity, frames).position.to_array(),
                     node.eval(Time::from_seconds(*period), gravity, frames).position.to_array(),
                 );
-                let gap = distance(a, b);
+                let gap = scale * distance(a, b);
                 if gap > JOINT_TOLERANCE {
                     return Err(format!(
                         "{at}.Repeat: the seam every {period} s is a jump of {gap:.6e} m: the motion is at {b:?} \
@@ -933,24 +1117,74 @@ impl Node {
                 }
                 Ok(())
             }
-            Self::Warp { node, .. } => node.check_joints(&format!("{at}.Warp.motion"), gravity, frames),
-            Self::Reverse { node, .. } => node.check_joints(&format!("{at}.Reverse.motion"), gravity, frames),
-            Self::Mirror { node, .. } => node.check_joints(&format!("{at}.Mirror.motion"), gravity, frames),
-            Self::Scale { node, .. } => node.check_joints(&format!("{at}.Scale.motion"), gravity, frames),
-            Self::In { node, .. } => node.check_joints(&format!("{at}.In.motion"), gravity, frames),
+            Self::Warp { node, .. } => {
+                node.check_joints_scaled(&format!("{at}.Warp.motion"), gravity, scale, frames)
+            }
+            Self::Reverse { node, .. } => {
+                node.check_joints_scaled(&format!("{at}.Reverse.motion"), gravity, scale, frames)
+            }
+            Self::Mirror { node, .. } => {
+                node.check_joints_scaled(&format!("{at}.Mirror.motion"), gravity, scale, frames)
+            }
+            Self::Scale { factor, node, .. } => {
+                node.check_joints_scaled(&format!("{at}.Scale.motion"), gravity, scale * factor.abs(), frames)
+            }
+            Self::In { node, .. } => {
+                node.check_joints_scaled(&format!("{at}.In.motion"), gravity, scale, frames)
+            }
         }
     }
 }
 
-/// Which copy of a repeat of `period` seconds `t` is in: `k` with `k · period ≤ t < (k + 1) · period`,
-/// from the exact remainder, so it is right at a late time. Saturated for a time that is not finite.
+pub(crate) fn dedup_breaks(out: &mut Vec<Time>) {
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Each once: two that differ by rounding alone (a copy's end and the next copy's seam, a
+    // nanosecond at most) are one.
+    out.dedup_by(|a, b| a.since(*b).abs() <= 1.0e-9);
+    out.truncate(BREAKS_DEDUP_CAP);
+}
+
+/// Which copy of a repeat of `period` seconds `t` is in: `k = ⌊t / period⌋` with
+/// `k · period ≤ t < (k + 1) · period`, worked in exact `i128` integers so it keeps integer copy
+/// accuracy even when `|t / period| ≥ 2⁵³`. Saturated for a time or period that is not finite.
 fn copy_of(t: Time, period: f64) -> i64 {
-    let rest = t.rem(period);
-    if !rest.is_finite() {
+    const LIMIT: i128 = (i64::MAX / 4) as i128;
+    if !(period > 0.0 && period.is_finite() && t.is_finite()) {
         return if t > Time::ZERO { i64::MAX / 4 } else { i64::MIN / 4 };
     }
-    let grid = t.minus(Time::from_seconds(rest));
-    (grid.seconds() / period).round().clamp(-4.0e18, 4.0e18) as i64
+    if t == Time::ZERO {
+        return 0;
+    }
+    let (m, e) = decompose_pos(period);
+    let (mo, eo) = if t.offset() == 0.0 { (0, 20) } else { decompose_pos(t.offset().abs()) };
+    let b = e.min(eo).min(20);
+    let up = |x: u128, from: i32| -> Option<i128> {
+        let sh = u32::try_from(from - b).ok()?;
+        let y = x.checked_shl(sh).filter(|&y| y >> sh == x)?;
+        i128::try_from(y).ok()
+    };
+    if let (Some(a_span), Some(a_off), Some(step)) =
+        (up(u128::from(t.span().unsigned_abs()), 20), up(u128::from(mo), eo), up(u128::from(m), e))
+    {
+        let s_span = if t.span() < 0 { -a_span } else { a_span };
+        let s_off = if t.offset() < 0.0 { -a_off } else { a_off };
+        if let Some(total) = s_span.checked_add(s_off) {
+            return total.div_euclid(step).clamp(-LIMIT, LIMIT) as i64;
+        }
+    }
+    let shift = 20 - e;
+    if let Some(sh) = u32::try_from(shift).ok()
+        && let Some(mag) =
+            u128::from(t.span().unsigned_abs()).checked_shl(sh).filter(|&u| u <= i128::MAX as u128)
+    {
+        let n = if t.span() < 0 { -(mag as i128) } else { mag as i128 };
+        let m = i128::from(m);
+        let (q1, rem1) = (n.div_euclid(m), n.rem_euclid(m));
+        let rem_sec = (rem1 as f64) * (period / m as f64) + t.offset();
+        let q2 = (rem_sec / period).floor() as i128;
+        return q1.saturating_add(q2).clamp(-LIMIT, LIMIT) as i64;
+    }
+    (t.seconds() / period).floor().clamp(-2.0e18, 2.0e18) as i64
 }
 
 /// Where the keys put the body at `t`: the first key's place before it and the last's after it.

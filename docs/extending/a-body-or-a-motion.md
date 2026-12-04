@@ -85,16 +85,17 @@ Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-si
 **Time.** A tree is evaluated at a `cav_core::time::Time`, never seconds as one `f64`
 (`Node::eval(t: Time, …)`, `breaks_into` over `Time`s). Where a combinator makes a time it keeps the
 digits: a `Repeat` takes `Time::rem(period)` (the phase of the copy, exact from the instant); a `Warp`
-by a rate scales the span's part in integers (`Time::from_periods`, the offset and `low` added with
-`add_exact`) and inverts by integer division (`divide_time`); an easing takes its window's seconds
-from `since_exact`; a `Reverse` and the copies of a repeat's kinks are `Time` sums
-(`Time::from_periods(k, period)` is the exact grid). Plain seconds (`f64`) are only ever *short
+by a rate scales the span's part in integers (`Time::from_periods`), splits `rate · offset` with
+Dekker's `two_product` and adds the remainder and `low` with `add_exact`, and inverts by exact `i128`
+division (`divide_time`); an easing takes its window's seconds from `since_exact`; a `Reverse` reflects
+by `(-t).add_exact(2.0 * about)`; and the copies of a repeat's kinks are `Time::from_periods(k, period)`
+with `copy_of` in exact `i128` integers. Plain seconds (`f64`) are only ever *short
 lengths*: a distance along a path, an easing's fraction, a time since a key. A new combinator keeps
 to that, and is added to `measure_dyadic` in `crates/cav-sim/tests/time_without_limit.rs` (a repeat
-of keys, of a path, of an eased warp of a path, and a warp by a rate are there: the reading `N`
-periods on, `N` up to 10¹⁰, is the reading now, bit for bit, and the clock held as `f64` seconds is
-the control that misses) and, if its labels should hold in the page, to `periodic_laws()` in
-`crates/cav-engine/tests/web_equivalence.rs`.
+of keys, of a path, of an eased warp of a path — with and without kink cuts — warps by dyadic rates
+`0.5`, `1.5` and `3.0`, and a reverse are there: the reading `N` periods on, `N` up to 10¹⁰, is the
+reading now, bit for bit, and the clock held as `f64` seconds is the control that misses) and, if its
+labels should hold in the page, to `periodic_laws()` in `crates/cav-engine/tests/web_equivalence.rs`.
 
 **Compiled once.** A path's arc-length tables are built when a tree is compiled (`Node::compile`),
 not at every position. A scene's bodies are compiled by `Poses` (`SceneSpec::poses()`), which

@@ -1124,10 +1124,16 @@ impl SceneSpec {
                 shape.validate(&format!("{at}.shape")).map_err(SpecError)?;
                 shape.materials(&self.materials, &format!("{at}.shape.material")).map_err(SpecError)?;
             }
-            body.motion.validate(&format!("{at}.motion")).map_err(|why| {
-                // A tree's refusals name the body too: the path alone is an index that moves.
-                SpecError(if body.motion.is_plain() { why } else { format!("{why} (body `{}`)", body.label) })
-            })?;
+            body.motion.validate_with(&format!("{at}.motion"), self.array.instrument.gravity).map_err(
+                |why| {
+                    // A tree's refusals name the body too: the path alone is an index that moves.
+                    SpecError(if body.motion.is_plain() {
+                        why
+                    } else {
+                        format!("{why} (body `{}`)", body.label)
+                    })
+                },
+            )?;
             if let Some(orientation) = &body.orientation {
                 orientation.validate(&format!("{at}.orientation")).map_err(SpecError)?;
             }

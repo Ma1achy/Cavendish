@@ -17,25 +17,46 @@
 //! position as it is (the same bits as the local motion's, shifted).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cav_core::time::Time;
 use cav_core::{Pose, Quat, Vec3};
 
 use crate::Orientation;
-use crate::motion_tree::{Cycle, Frames, Node};
+use crate::motion_tree::{BREAKS_RAW_CAP, Cycle, Frames, NoFrames, Node};
 use crate::spec::SceneSpec;
 
 /// The index a frame has when it names no body, or is in a circle: a frame at rest at the origin,
 /// unturned (only in [`Poses::new`]'s lenient bodies).
 const NO_FRAME: usize = usize::MAX;
 
+/// Safety valve on per-call `(body, time)` evaluations when an unvalidated [`Poses::new`] scene has
+/// `In` under nested time maps; no valid scene (`<= 1,000` bodies) approaches this.
+const MAX_POSE_TABLE: usize = 1_048_576;
+/// Safety valve on non-root window entries in `Memo::breaks` for unvalidated scenes.
+const MAX_MEMO_WINDOWS: usize = 8_192;
+
+type TimeKey = (i64, u64, u64);
+type WindowKey = (i64, u64, i64, u64);
+
+fn bits_norm(x: f64) -> u64 {
+    if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+fn time_key(t: Time) -> TimeKey {
+    (t.span(), bits_norm(t.offset()), bits_norm(t.low()))
+}
+
+fn window_key(lo: Time, hi: Time) -> WindowKey {
+    (lo.span(), bits_norm(lo.offset()), hi.span(), bits_norm(hi.offset()))
+}
+
 /// What a frame is asked for more than once while a body's tree is derived (a frame may be in
 /// many trees, and a tree may name a frame in many places): kept, so that deriving through a
-/// chain of frames is a polynomial amount of work and not a walk of every path.
+/// chain or DAG of frames is linear in the bodies and bounded in memory.
 #[derive(Clone, Debug, Default)]
 struct Memo {
-    breaks: HashMap<(usize, i64, u64, i64, u64), Vec<Time>>,
+    breaks: HashMap<(usize, WindowKey), Arc<Vec<Time>>>,
     cycle: HashMap<usize, Cycle>,
     fastest: HashMap<usize, f64>,
     turned: HashMap<usize, bool>,
@@ -270,8 +291,43 @@ impl Poses {
     #[must_use]
     pub fn pose(&self, n: usize, t: impl Into<Time>) -> Pose {
         let t = t.into();
+        if self.uses[n].is_empty() {
+            return self.pose_with(n, t, &NoFrames);
+        }
+        // Evaluate reachable `(body, time)` pairs iteratively bottom-up so a DAG of `In` frames
+        // visits each body once per query instant and a 1,000-body chain never recurses down the
+        // call stack.
+        let mut table = TableFrames(HashMap::new());
+        let mut stack: Vec<(usize, Time, bool)> = vec![(n, t, false)];
+        let mut queries = Vec::new();
+        while let Some((body, tb, ready)) = stack.pop() {
+            if body >= self.nodes.len() || table.0.len() >= MAX_POSE_TABLE {
+                continue;
+            }
+            let key = (body, time_key(tb));
+            if table.0.contains_key(&key) {
+                continue;
+            }
+            if ready || self.uses[body].is_empty() {
+                let p = self.pose_with(body, tb, &table);
+                table.0.insert(key, p);
+                continue;
+            }
+            stack.push((body, tb, true));
+            queries.clear();
+            self.nodes[body].frame_queries(tb, &mut queries);
+            for &(frame, tf) in queries.iter().rev() {
+                if frame < self.nodes.len() && !table.0.contains_key(&(frame, time_key(tf))) {
+                    stack.push((frame, tf, false));
+                }
+            }
+        }
+        table.0.get(&(n, time_key(t))).copied().unwrap_or_else(|| Pose::at(Vec3::ZERO))
+    }
+
+    fn pose_with(&self, n: usize, t: Time, frames: &dyn Frames) -> Pose {
         // Where the motion puts the body, and the turn of the frame it is in (none, unless `In`).
-        let at = self.nodes[n].eval(t, self.gravity, self);
+        let at = self.nodes[n].eval(t, self.gravity, frames);
         match &self.orientations[n] {
             None => at,
             Some(orientation) => {
@@ -283,6 +339,44 @@ impl Poses {
                 Pose { position, rotation }
             }
         }
+    }
+
+    /// Evaluates an arbitrary [`crate::Motion`] at `t` with this scene's frames in place (for the
+    /// editor's `+` on a `Sequence` whose last piece uses `In`).
+    #[must_use]
+    pub fn eval_motion(&self, motion: &crate::Motion, t: impl Into<Time>) -> [f64; 3] {
+        let t = t.into();
+        let resolve = |label: &str| self.labels.iter().position(|l| l == label);
+        match Node::compile(motion, &resolve) {
+            Ok(node) => node.eval(t, self.gravity, self).position.to_array(),
+            Err(_) => motion.position(t, self.gravity),
+        }
+    }
+
+    /// Reachable bodies from `root` in bottom-up post-order (`root` last).
+    fn post_order(&self, root: usize) -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![(root, false)];
+        while let Some((u, done)) = stack.pop() {
+            if u >= self.nodes.len() {
+                continue;
+            }
+            if done {
+                order.push(u);
+                continue;
+            }
+            if std::mem::replace(&mut seen[u], true) {
+                continue;
+            }
+            stack.push((u, true));
+            for &v in self.uses[u].iter().rev() {
+                if v < self.nodes.len() && !seen[v] {
+                    stack.push((v, false));
+                }
+            }
+        }
+        order
     }
 
     /// Where body `n`'s centre is at `t`, metres, the world's frame.
@@ -314,12 +408,23 @@ impl Poses {
         if self.orientations[n].is_some() {
             return true;
         }
-        if let Some(known) = self.lock().turned.get(&n) {
-            return *known;
+        if self.uses[n].is_empty() {
+            return false;
         }
-        let turned = self.uses[n].iter().any(|&frame| self.is_turned(frame));
-        self.lock().turned.insert(n, turned);
-        turned
+        if let Some(&known) = self.lock().turned.get(&n) {
+            return known;
+        }
+        let order = self.post_order(n);
+        let mut memo = self.lock();
+        for u in order {
+            if memo.turned.contains_key(&u) {
+                continue;
+            }
+            let t = self.orientations[u].is_some()
+                || self.uses[u].iter().any(|f| memo.turned.get(f).copied().unwrap_or(false));
+            memo.turned.insert(u, t);
+        }
+        memo.turned.get(&n).copied().unwrap_or(false)
     }
 
     /// How many frames body `n`'s motion is in (each frame once).
@@ -339,7 +444,24 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn breaks(&self, n: usize, from: impl Into<Time>, to: impl Into<Time>) -> Vec<Time> {
-        self.nodes[n].breaks(from.into(), to.into(), self)
+        let (from, to) = (from.into(), to.into());
+        if from.partial_cmp(&to).is_none_or(std::cmp::Ordering::is_gt) {
+            return Vec::new();
+        }
+        if self.uses[n].is_empty() {
+            return self.nodes[n].breaks(from, to, &NoFrames);
+        }
+        let wkey = window_key(from, to);
+        if let Some(known) = self.lock().breaks.get(&(n, wkey)).cloned() {
+            return (*known).clone();
+        }
+        let windowed = WindowedFrames { poses: self, root_lo: from, root_hi: to, root_key: wkey };
+        windowed.warm(n);
+        if let Some(known) = self.lock().breaks.get(&(n, wkey)).cloned() {
+            (*known).clone()
+        } else {
+            self.nodes[n].breaks(from, to, &windowed)
+        }
     }
 
     /// Whether body `n`'s position repeats: its motion's [`Cycle`], with its frames'.
@@ -348,6 +470,10 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn cycle(&self, n: usize) -> Cycle {
+        if self.uses[n].is_empty() {
+            return self.nodes[n].cycle(self.gravity, &NoFrames);
+        }
+        self.warm_cycles_and_fastest(n);
         self.nodes[n].cycle(self.gravity, self)
     }
 
@@ -382,7 +508,144 @@ impl Poses {
     /// When there is no body `n`.
     #[must_use]
     pub fn fastest(&self, n: usize) -> f64 {
+        if self.uses[n].is_empty() {
+            return self.nodes[n].fastest(self.gravity, &NoFrames);
+        }
+        self.warm_cycles_and_fastest(n);
         self.nodes[n].fastest(self.gravity, self)
+    }
+
+    /// Populates `Memo::cycle` and `Memo::fastest` for `root`'s frame dependencies bottom-up so
+    /// deep frame chains never recurse down the call stack.
+    fn warm_cycles_and_fastest(&self, root: usize) {
+        let need = {
+            let memo = self.lock();
+            self.uses[root].iter().any(|f| !memo.cycle.contains_key(f) || !memo.fastest.contains_key(f))
+        };
+        if !need {
+            return;
+        }
+        let order = self.post_order(root);
+        for u in order {
+            if u == root {
+                continue;
+            }
+            if !self.lock().cycle.contains_key(&u) {
+                let own = self.nodes[u].cycle(self.gravity, self);
+                let cycle = match &self.orientations[u] {
+                    Some(orientation) if !orientation.is_constant() => Cycle::Never,
+                    _ => own,
+                };
+                self.lock().cycle.insert(u, cycle);
+            }
+            if !self.lock().fastest.contains_key(&u) {
+                let turning = self.orientations[u].as_ref().and_then(Orientation::frequency).unwrap_or(0.0);
+                let fastest = self.nodes[u].fastest(self.gravity, self) + turning;
+                self.lock().fastest.insert(u, fastest);
+            }
+        }
+    }
+}
+
+/// Per-call flat lookup table for [`Poses::pose`].
+struct TableFrames(HashMap<(usize, TimeKey), Pose>);
+
+impl Frames for TableFrames {
+    fn pose(&self, body: usize, t: Time) -> Pose {
+        self.0.get(&(body, time_key(t))).copied().unwrap_or_else(|| Pose::at(Vec3::ZERO))
+    }
+    fn breaks(&self, _: usize, _: Time, _: Time, _: &mut Vec<Time>) {}
+    fn cycle(&self, _: usize) -> Cycle {
+        Cycle::Still
+    }
+    fn fastest(&self, _: usize) -> f64 {
+        0.0
+    }
+}
+
+/// Evaluates `breaks` over one root window `[root_lo, root_hi]`: each reachable frame body's
+/// sorted, 1-ns-deduped, capped kinks over `[root_lo, root_hi]` are computed once bottom-up and
+/// sliced by binary search for any `Sequence` sub-window, keeping `Memo::breaks` `O(bodies)` rather
+/// than `O(bodies³)`.
+struct WindowedFrames<'a> {
+    poses: &'a Poses,
+    root_lo: Time,
+    root_hi: Time,
+    root_key: WindowKey,
+}
+
+impl WindowedFrames<'_> {
+    fn warm(&self, root: usize) {
+        if self.poses.lock().breaks.contains_key(&(root, self.root_key)) {
+            return;
+        }
+        let order = self.poses.post_order(root);
+        for u in order {
+            if self.poses.lock().breaks.contains_key(&(u, self.root_key)) {
+                continue;
+            }
+            let kinks = Arc::new(self.poses.nodes[u].breaks(self.root_lo, self.root_hi, self));
+            let mut memo = self.poses.lock();
+            if memo.breaks.len() < MAX_MEMO_WINDOWS {
+                memo.breaks.insert((u, self.root_key), kinks);
+            }
+        }
+    }
+}
+
+impl Frames for WindowedFrames<'_> {
+    fn pose(&self, body: usize, t: Time) -> Pose {
+        self.poses.pose(body, t)
+    }
+
+    fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>) {
+        if body >= self.poses.nodes.len()
+            || lo.partial_cmp(&hi).is_none_or(std::cmp::Ordering::is_gt)
+            || out.len() >= BREAKS_RAW_CAP
+        {
+            return;
+        }
+        if lo >= self.root_lo && hi <= self.root_hi {
+            let full = if let Some(known) = self.poses.lock().breaks.get(&(body, self.root_key)).cloned() {
+                known
+            } else {
+                self.warm(body);
+                self.poses.lock().breaks.get(&(body, self.root_key)).cloned().unwrap_or_else(|| {
+                    Arc::new(self.poses.nodes[body].breaks(self.root_lo, self.root_hi, self))
+                })
+            };
+            let a = full.partition_point(|&t| t < lo);
+            let b = full[a..].partition_point(|&t| t <= hi) + a;
+            let room = BREAKS_RAW_CAP.saturating_sub(out.len());
+            out.extend_from_slice(&full[a..b.min(a + room)]);
+            return;
+        }
+        // Only reachable in an unvalidated scene with `In` under a time-mapping combinator.
+        let sub_key = window_key(lo, hi);
+        if let Some(known) = self.poses.lock().breaks.get(&(body, sub_key)).cloned() {
+            let room = BREAKS_RAW_CAP.saturating_sub(out.len());
+            out.extend_from_slice(&known[..known.len().min(room)]);
+            return;
+        }
+        let sub = WindowedFrames { poses: self.poses, root_lo: lo, root_hi: hi, root_key: sub_key };
+        sub.warm(body);
+        let found = self
+            .poses
+            .lock()
+            .breaks
+            .get(&(body, sub_key))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(self.poses.nodes[body].breaks(lo, hi, &sub)));
+        let room = BREAKS_RAW_CAP.saturating_sub(out.len());
+        out.extend_from_slice(&found[..found.len().min(room)]);
+    }
+
+    fn cycle(&self, body: usize) -> Cycle {
+        Frames::cycle(self.poses, body)
+    }
+
+    fn fastest(&self, body: usize) -> f64 {
+        Frames::fastest(self.poses, body)
     }
 }
 
@@ -395,26 +658,23 @@ impl Frames for Poses {
     }
 
     fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>) {
-        if body >= self.nodes.len() {
+        if body >= self.nodes.len()
+            || lo.partial_cmp(&hi).is_none_or(std::cmp::Ordering::is_gt)
+            || out.len() >= BREAKS_RAW_CAP
+        {
             return;
         }
-        let key = (body, lo.span(), lo.offset().to_bits(), hi.span(), hi.offset().to_bits());
-        if let Some(known) = self.lock().breaks.get(&key) {
-            out.extend_from_slice(known);
-            return;
-        }
-        let mut found = Vec::new();
-        self.nodes[body].breaks_into(lo, hi, self, &mut found);
-        out.extend_from_slice(&found);
-        self.lock().breaks.insert(key, found);
+        let found = Poses::breaks(self, body, lo, hi);
+        let room = BREAKS_RAW_CAP.saturating_sub(out.len());
+        out.extend_from_slice(&found[..found.len().min(room)]);
     }
 
     fn cycle(&self, body: usize) -> Cycle {
         if body >= self.nodes.len() {
             return Cycle::Still;
         }
-        if let Some(known) = self.lock().cycle.get(&body) {
-            return *known;
+        if let Some(&known) = self.lock().cycle.get(&body) {
+            return known;
         }
         let own = Poses::cycle(self, body);
         let cycle = match &self.orientations[body] {
@@ -429,8 +689,8 @@ impl Frames for Poses {
         if body >= self.nodes.len() {
             return 0.0;
         }
-        if let Some(known) = self.lock().fastest.get(&body) {
-            return *known;
+        if let Some(&known) = self.lock().fastest.get(&body) {
+            return known;
         }
         let turning = self.orientations[body].as_ref().and_then(Orientation::frequency).unwrap_or(0.0);
         let fastest = Poses::fastest(self, body) + turning;
