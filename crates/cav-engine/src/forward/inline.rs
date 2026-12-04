@@ -132,10 +132,10 @@ impl Workers {
         }
         if self.series_out.is_none()
             && !self.shared.series_gate.is_closed()
-            && let Some((spec, shots, source, key)) = self.next_source()
+            && let Some(item) = self.next_source()
         {
-            let ticket = remote.send(wire::contribution_request(&spec, source));
-            self.series_out = Some((ticket, key, shots));
+            let ticket = remote.send(wire::contribution_request(&item.spec, item.source));
+            self.series_out = Some((ticket, item.key, item.shots));
         }
     }
 
@@ -162,7 +162,7 @@ impl Workers {
     }
 
     /// The next source of the latest batch, skipping a batch whose scene has changed.
-    fn next_source(&mut self) -> Option<(Arc<SceneSpec>, Arc<Shots>, SourceId, u64)> {
+    fn next_source(&mut self) -> Option<NextSource> {
         // The latest batch replaces one under way: it is the current scene's.
         if let Some(batch) = self.shared.batches.try_take() {
             self.batch = Some((batch, 0));
@@ -173,8 +173,15 @@ impl Workers {
             return None;
         }
         let (source, key) = batch.work[*next];
+        let prof_ctx = batch.prof_ctx;
         *next += 1;
-        Some((Arc::clone(&batch.spec), Arc::clone(&batch.shots), source, key))
+        Some(NextSource {
+            spec: Arc::clone(&batch.spec),
+            shots: Arc::clone(&batch.shots),
+            source,
+            key,
+            prof_ctx,
+        })
     }
 
     /// Runs jobs for about `budget` (no remote): at least one if there is one, and none once
@@ -191,19 +198,25 @@ impl Workers {
     /// One job, run here through the same bytes a remote would get. False when there was none.
     fn step(&mut self) -> bool {
         if let Some(job) = self.shared.read_jobs.try_take() {
-            if !self.abandoned(job.epoch)
-                && let Ok(Answer::Reading(reading)) =
+            if !self.abandoned(job.epoch) {
+                let _prof = cav_prof::adopt(job.prof_ctx);
+                if let Ok(Answer::Reading(reading)) =
                     wire::answer(&wire::serve(&wire::reading_request(&job.spec, job.time)))
-            {
-                let _ = self.shared.read_outbox.send((job.epoch, reading));
+                {
+                    let _ = self.shared.read_outbox.send((job.epoch, reading));
+                }
             }
             return true;
         }
         if self.shared.series_gate.is_closed() {
             return false;
         }
-        let Some((spec, shots, source, key)) = self.next_source() else { return false };
-        self.deliver(&wire::serve(&wire::contribution_request(&spec, source)), key, shots);
+        let Some(item) = self.next_source() else { return false };
+        let served = {
+            let _prof = cav_prof::adopt(item.prof_ctx);
+            wire::serve(&wire::contribution_request(&item.spec, item.source))
+        };
+        self.deliver(&served, item.key, item.shots);
         true
     }
 
@@ -221,4 +234,12 @@ impl Workers {
             _ => RecvTimeoutError::Disconnected,
         })
     }
+}
+
+struct NextSource {
+    spec: Arc<SceneSpec>,
+    shots: Arc<Shots>,
+    source: SourceId,
+    key: u64,
+    prof_ctx: cav_prof::Context,
 }

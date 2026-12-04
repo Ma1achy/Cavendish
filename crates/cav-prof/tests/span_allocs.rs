@@ -1,18 +1,13 @@
 //! Verifies per-span `alloc_bytes` and `alloc_count` tracking (`docs/research/profiler.md` §4.1)
 //! across nested spans, worker threads, and the 512-frame ring, with control arms.
 
-use std::sync::Mutex;
-
 use cav_memtest::{
-    Counting, live, peak, reset_peak, snapshot as raw_alloc_snapshot, thread_counters,
-    thread_counters_and_sample_peak,
+    Counting, snapshot as raw_alloc_snapshot, thread_counters, thread_counters_and_sample_peak,
 };
 use cav_prof::{AllocHooks, AllocatorSnapshot, State};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
-
-static SERIAL: Mutex<()> = Mutex::new(());
 
 fn ensure_hooks_installed() {
     cav_prof::install_alloc_hooks(AllocHooks {
@@ -32,8 +27,13 @@ fn ensure_hooks_installed() {
     });
 }
 
+#[cfg(feature = "prof")]
 #[test]
 fn spans_capture_per_thread_alloc_bytes_and_counts_and_sample_small_peak() {
+    use cav_memtest::{live, peak, reset_peak};
+    use std::sync::Mutex;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_hooks_installed();
 
@@ -137,4 +137,23 @@ fn spans_capture_per_thread_alloc_bytes_and_counts_and_sample_small_peak() {
         snap2.spans.iter().find(|s| s.meta.name == "test_alloc.zero_control").expect("zero_control span");
     assert_eq!(zero_ctrl.alloc_bytes, 0);
     assert_eq!(zero_ctrl.alloc_count, 0);
+}
+
+#[cfg(not(feature = "prof"))]
+#[test]
+fn spans_and_allocator_compile_to_empty_noops_without_prof_feature() {
+    ensure_hooks_installed();
+    cav_prof::with_state(State::Detail, || {
+        cav_prof::begin_frame();
+        {
+            cav_prof::span!(L0, "disabled_prof.span");
+            let v: Vec<u8> = std::hint::black_box(vec![1u8; 4_096]);
+            assert_eq!(v.len(), 4_096);
+        }
+        cav_prof::end_frame();
+    });
+    let snap = cav_prof::snapshot();
+    assert!(snap.allocator.is_none(), "snapshot().allocator must be None when `prof` is disabled");
+    assert!(snap.spans.is_empty(), "snapshot().spans must be empty when `prof` is disabled");
+    assert!(snap.frames.is_empty(), "snapshot().frames must be empty when `prof` is disabled");
 }

@@ -123,12 +123,10 @@ impl Painter {
         frame.textures_delta.clear();
     }
 
-    /// Reports `egui` UI texture bytes (`"ui.textures"`) and `self.gpu`'s GPU resource ledger
-    /// into `ledger`.
+    /// Copies `self.gpu`'s GPU resource ledger (including `egui` `GpuMemoryKind::Ui` textures,
+    /// evaluated against `"ui.textures"` in `BudgetTable::check` without entering CPU
+    /// `owners_total_bytes`) into `ledger`.
     pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
-        let tracked = self.ui_textures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ui_bytes: u64 = tracked.values().map(cav_gpu::memory::GpuAllocationGuard::bytes).sum();
-        ledger.record("ui.textures", ui_bytes, None);
         self.gpu.memory(ledger);
     }
 

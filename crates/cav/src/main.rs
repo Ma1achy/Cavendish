@@ -4,6 +4,8 @@ mod args;
 mod bench;
 mod doctor;
 mod mcp;
+#[cfg(all(test, feature = "prof"))]
+mod prof_tests;
 mod session;
 
 use std::process::ExitCode;
@@ -24,7 +26,7 @@ cav <command>
          [--size 1280x720] [--exec \"<commands>\"]
                                  draw a scene to a PNG, with no window
   bench flythrough [--scene stress-1e10] [--frames 600] [--size 1280x720] [--speed 15] [--cache <dir>]
-                   [--out <trace.csv>] [--max-frame-ms 250] [--read off|beside]
+                   [--out <trace.csv>] [--max-frame-ms 250] [--read off|beside] [--drain]
                                  fly a scripted camera over a world (stress-1e10, or e.g. town, the loop
                                  scaled to it) offscreen and print (or write) the frame-time trace and
                                  each column's p50 and p99; --read off holds the gravity read off, so
@@ -93,6 +95,7 @@ cav <command>
 ";
 
 fn main() -> ExitCode {
+    cav_prof::register_thread("main");
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match run(&raw) {
         Ok(()) => ExitCode::SUCCESS,
@@ -114,6 +117,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             Ok(())
         }
         "doctor" => {
+            cav_prof::span!(L1, "cli.doctor");
             Args::parse(rest, &[])?.finish(0)?;
             doctor::run()
         }
@@ -143,10 +147,20 @@ fn run(raw: &[String]) -> Result<(), String> {
         }
         "set" => set(rest),
         "spawn" => spawn(rest),
-        "replay" => replay(rest),
-        "run" => run_scene(rest),
-        "figure" => figure(rest),
+        "replay" => {
+            cav_prof::span!(L1, "cli.replay");
+            replay(rest)
+        }
+        "run" => {
+            cav_prof::span!(L1, "cli.run");
+            run_scene(rest)
+        }
+        "figure" => {
+            cav_prof::span!(L1, "cli.figure");
+            figure(rest)
+        }
         "exec" => {
+            cav_prof::span!(L1, "cli.exec");
             let args = Args::parse(rest, &[])?;
             let [script]: [String; 1] = args.finish(1)?.try_into().map_err(|_| "exec takes one argument")?;
             let mut session = Session::new();
@@ -164,8 +178,14 @@ fn run(raw: &[String]) -> Result<(), String> {
             }
             failure.map_or(Ok(()), Err)
         }
-        "render" => render(rest),
-        "bench" => bench(rest),
+        "render" => {
+            cav_prof::span!(L1, "cli.render");
+            render(rest)
+        }
+        "bench" => {
+            cav_prof::span!(L1, "cli.bench");
+            bench(rest)
+        }
         "mcp" => {
             Args::parse(rest, &[])?.finish(0)?;
             mcp::serve()
@@ -523,8 +543,9 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "y0",
         "coarse",
     ];
-    let mut args = Args::parse_with_flags(rest, &options, &["twice"])?;
+    let mut args = Args::parse_with_flags(rest, &options, &["twice", "drain"])?;
     let twice = args.flag("twice");
+    let drain = args.flag("drain");
     let asked = args.option("scene");
     let frames = args
         .option("frames")
@@ -654,7 +675,20 @@ fn bench(rest: &[String]) -> Result<(), String> {
         }
     }
     let scene = asked.unwrap_or_else(|| "stress-1e10".to_owned());
-    let trace = bench::flythrough(&scene, frames, size, speed, cache, max_frame_ms, read)?;
+    let trace = if drain {
+        bench::flythrough_with_options(
+            &scene,
+            frames,
+            size,
+            speed,
+            cache,
+            max_frame_ms,
+            read,
+            bench::FlythroughOptions { drain: true, reset_prof_after_load: false },
+        )?
+    } else {
+        bench::flythrough(&scene, frames, size, speed, cache, max_frame_ms, read)?
+    };
     match out {
         Some(path) => {
             std::fs::write(&path, &trace).map_err(|e| format!("writing {path}: {e}"))?;

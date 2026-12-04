@@ -41,6 +41,7 @@ impl Gpu {
     }
 
     pub(crate) fn poll_cleanup(&self) {
+        self.queue.submit([]);
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 

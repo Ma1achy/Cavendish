@@ -185,13 +185,14 @@ impl MemoryLedger {
 
     /// Records (or accumulates into) a named CPU subsystem's resident byte report and optional cap.
     ///
-    /// When multiple instances contribute under the same `name` (for example, body mesh caches on
-    /// two panes), `resident_bytes` sums across instances and `cap_bytes` retains any reported cap.
+    /// When multiple independent instances contribute under the same `name` (for example, primary
+    /// and comparison `Forward` stores in `Engine::compare`, or `Cache` and `RegionSaver` under
+    /// `"region_cache"`), both `resident_bytes` and per-instance `cap_bytes` sum across instances.
     pub fn record(&mut self, name: &str, resident_bytes: u64, cap_bytes: Option<u64>) {
         if let Some(existing) = self.owners.iter_mut().find(|e| e.name == name) {
             existing.resident_bytes = existing.resident_bytes.saturating_add(resident_bytes);
             if let Some(c) = cap_bytes {
-                existing.cap_bytes = Some(c);
+                existing.cap_bytes = Some(existing.cap_bytes.unwrap_or(0).saturating_add(c));
             }
             return;
         }
@@ -412,6 +413,8 @@ impl BudgetTable {
         for row in &self.entries {
             let (resident_bytes, owner_cap) = if row.name == "gpu.total" {
                 (ledger.gpu_live_bytes(), None)
+            } else if row.name == "ui.textures" {
+                (ledger.gpu_kind(GpuMemoryKind::Ui).live_bytes, None)
             } else if let Some(entry) = ledger.owner(&row.name) {
                 (entry.resident_bytes, entry.cap_bytes)
             } else {
@@ -901,5 +904,55 @@ mod tests {
         let rep_gpu = evaluate_leak_cycles(&gpu_drift, live_1);
         assert!(!rep_gpu.gpu_exact_passed);
         assert!(!rep_gpu.passed);
+    }
+
+    #[test]
+    fn ui_vram_stays_out_of_cpu_unaccounted_and_multi_instance_caps_sum() {
+        let table = BudgetTable::builtin();
+
+        // B3(a): `GpuMemoryKind::Ui` VRAM feeds `"ui.textures"` and `"gpu.total"` in `BudgetTable`
+        // without polluting CPU `owners_total_bytes` or `unaccounted_bytes`.
+        let mut ledger = MemoryLedger::empty();
+        ledger.set_allocator(50 << 20, 60 << 20);
+        ledger.record("streaming", 42 << 20, Some(64 << 20));
+        ledger.record_gpu_kind(GpuMemoryKind::Ui, 80 << 20, 80 << 20, 2);
+
+        assert_eq!(ledger.owners_total_bytes(), 42 << 20, "VRAM must not enter CPU owners_total_bytes");
+        assert_eq!(ledger.unaccounted_bytes(), (8 << 20) as i64);
+
+        let statuses = table.check(&ledger);
+        let ui_row = statuses.iter().find(|s| s.name == "ui.textures").expect("ui.textures row");
+        assert_eq!(ui_row.resident_bytes, 80 << 20);
+        assert_eq!(ui_row.state, BudgetState::Over, "80 MiB UI VRAM > 64 MiB cap must flag Over");
+
+        // Control B3(a): mistakenly recording VRAM as a CPU owner subtracts 80 MiB from CPU
+        // `unaccounted_bytes`, turning `+8 MiB` into `-72 MiB`.
+        let mut polluted = ledger.clone();
+        polluted.record("ui.textures", 80 << 20, None);
+        assert_eq!(polluted.unaccounted_bytes(), -((72 << 20) as i64));
+
+        // B3(b): two independent capped instances (e.g. `self.forward` + `cmp_fwd` in `Engine::compare`,
+        // each at 180 MiB under its own 256 MiB cap) sum both `resident_bytes` (360 MiB) and
+        // `cap_bytes` (512 MiB) -> 70.3 % (`BudgetState::Ok`).
+        let mut multi = MemoryLedger::empty();
+        multi.record("forward", 180 << 20, Some(256 << 20));
+        multi.record("forward", 180 << 20, Some(256 << 20));
+        let fwd_entry = multi.owner("forward").unwrap();
+        assert_eq!(fwd_entry.resident_bytes, 360 << 20);
+        assert_eq!(fwd_entry.cap_bytes, Some(512 << 20));
+        let st_multi = table.check(&multi);
+        let fwd_ok = st_multi.iter().find(|s| s.name == "forward").unwrap();
+        assert_eq!(fwd_ok.state, BudgetState::Ok);
+
+        // Control B3(b): overwriting the cap back to a single instance's 256 MiB flags `Over`, and
+        // genuinely exceeding the combined 512 MiB cap (290 MiB + 290 MiB = 580 MiB) also flags `Over`.
+        let single_cap_ctrl = table.with_cap_override("forward", 256 << 20).check(&multi);
+        assert_eq!(single_cap_ctrl.iter().find(|s| s.name == "forward").unwrap().state, BudgetState::Over);
+
+        let mut over_both = MemoryLedger::empty();
+        over_both.record("forward", 290 << 20, Some(256 << 20));
+        over_both.record("forward", 290 << 20, Some(256 << 20));
+        let st_over = table.check(&over_both);
+        assert_eq!(st_over.iter().find(|s| s.name == "forward").unwrap().state, BudgetState::Over);
     }
 }

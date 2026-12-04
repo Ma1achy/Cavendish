@@ -11,6 +11,9 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(super::worker_count(cores, super::window_draws(), crate::read::threads()))
             .thread_name(|n| format!("cav-read-{n}"))
+            .start_handler(|n| {
+                cav_prof::register_thread(&format!("cav-read-{n}"));
+            })
             .build()
             .ok()
     })

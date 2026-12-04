@@ -154,6 +154,7 @@ struct Batch {
     spec: Arc<SceneSpec>,
     shots: Arc<Shots>,
     work: Vec<(SourceId, u64)>,
+    prof_ctx: cav_prof::Context,
 }
 
 struct Done {
@@ -165,6 +166,7 @@ struct ReadJob {
     epoch: u64,
     spec: Arc<SceneSpec>,
     time: Time,
+    prof_ctx: cav_prof::Context,
 }
 
 /// What both workers share with the caller: their slots, where they send results, and what tells
@@ -323,12 +325,87 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
             } else {
                 &spec.bodies[n]
             };
-            match body.shape.as_ref().map(|s| s.materials(&spec.materials, "")) {
+            let mut this = match body.shape.as_ref().map(|s| s.materials(&spec.materials, "")) {
                 Some(Ok(materials)) if !materials.is_empty() => {
                     format!("body {} {}", json(body), json(&materials))
                 }
                 _ => format!("body {}", json(body)),
+            };
+            // A body in another body's frame (`Motion::In`, directly or through a chain of frames)
+            // is placed and turned by every reachable frame body's motion and orientation; its mass,
+            // shape, lifetime, folder and channel do not move a pre-baked frame and are left out so
+            // editing them keeps the rider's cached contribution. When a body or a reachable frame
+            // is `Motion::Live`, its integrated track also depends on its mass (or shape and
+            // materials when material-weighed) and on every spring-coupled live partner in its
+            // group (`cav_sim::live::Tracks::new`).
+            if !body.motion.frame_labels().is_empty() || body.motion.as_live().is_some() {
+                let live_inputs = |b: &cav_sim::BodySpec| -> String {
+                    let mass_bits = if b.mass == 0.0 { 0 } else { b.mass.to_bits() };
+                    match &b.shape {
+                        Some(shape) => match shape.materials(&spec.materials, "") {
+                            Ok(materials) => {
+                                format!("{mass_bits:016x} {} {}", json(shape), json(&materials))
+                            }
+                            Err(why) => format!("{mass_bits:016x} {} {why}", json(shape)),
+                        },
+                        None => format!("{mass_bits:016x}"),
+                    }
+                };
+                let springs_to = |l: &cav_sim::live::Live, target: usize| -> bool {
+                    l.law
+                        .springs
+                        .iter()
+                        .any(|s| matches!(s.to, cav_sim::live::SpringEnd::Body { body: b } if b == target))
+                };
+                let mut by_label: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(spec.bodies.len());
+                for (idx, b) in spec.bodies.iter().enumerate() {
+                    by_label.entry(b.label.as_str()).or_insert(idx);
+                }
+                let mut seen = vec![false; spec.bodies.len()];
+                seen[n] = true;
+                let mut queue = std::collections::VecDeque::from([n]);
+                while let Some(cur) = queue.pop_front() {
+                    for label in spec.bodies[cur].motion.frame_labels() {
+                        if let Some(&f) = by_label.get(label)
+                            && !std::mem::replace(&mut seen[f], true)
+                        {
+                            let frame = &spec.bodies[f];
+                            this.push_str(&format!(
+                                " frame {f} {} {}",
+                                json(&frame.motion),
+                                json(&frame.orientation)
+                            ));
+                            if frame.motion.as_live().is_some() {
+                                this.push_str(&format!(" {}", live_inputs(frame)));
+                            }
+                            queue.push_back(f);
+                        }
+                    }
+                    if let Some(l) = spec.bodies[cur].motion.as_live() {
+                        for (j, other) in spec.bodies.iter().enumerate() {
+                            if j == cur {
+                                continue;
+                            }
+                            let Some(lj) = other.motion.as_live() else { continue };
+                            if lj.at == l.at
+                                && lj.step == l.step
+                                && (springs_to(l, j) || springs_to(lj, cur))
+                                && !std::mem::replace(&mut seen[j], true)
+                            {
+                                this.push_str(&format!(
+                                    " coupled {j} {} {} {}",
+                                    json(&other.motion),
+                                    json(&other.orientation),
+                                    live_inputs(other)
+                                ));
+                                queue.push_back(j);
+                            }
+                        }
+                    }
+                }
             }
+            this
         }
     };
     hash(&format!("{common:016x} {this}"))
@@ -497,11 +574,13 @@ impl Forward {
                 spec: Arc::new(spec.clone()),
                 shots: Arc::clone(&self.shots),
                 work,
+                prof_ctx: cav_prof::context(),
             });
         }
         self.state = SignalState::Stale;
         self.trim();
         self.assemble();
+        self.sample_bake_front();
     }
 
     /// Asks the reading worker for what every tower reads from a shot read out at `time`. Returns
@@ -510,7 +589,12 @@ impl Forward {
     pub fn request_reading(&mut self, spec: &SceneSpec, time: impl Into<Time>) {
         let time = time.into();
         self.read_epoch += 1;
-        self.read_jobs.put(ReadJob { epoch: self.read_epoch, spec: Arc::new(spec.clone()), time });
+        self.read_jobs.put(ReadJob {
+            epoch: self.read_epoch,
+            spec: Arc::new(spec.clone()),
+            time,
+            prof_ctx: cav_prof::context(),
+        });
         self.reading_state = SignalState::Stale;
     }
 
@@ -534,15 +618,28 @@ impl Forward {
             signal.add_in(&self.kept[key].contribution, *channel);
         }
         signal.inject_all(&self.injections);
+        cav_prof::count!(work, "bake.shots", self.shots.total() as u64);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
         self.took = Some(self.started.elapsed());
+        self.sample_bake_front();
         true
+    }
+
+    fn sample_bake_front(&self) {
+        let front = if self.wanted.is_empty() {
+            1.0
+        } else {
+            let have = self.wanted.iter().filter(|k| self.kept.contains_key(k)).count();
+            (have as f64) / (self.wanted.len() as f64)
+        };
+        cav_prof::gauge!("gauge.bake_front", front);
     }
 
     fn keep(&mut self, done: Done) {
         // Kept by what it is, whichever scene asked for it: a later scene may want it again.
         self.finished += 1;
+        cav_prof::count!(work, "bake.steps", 1);
         let bytes = size_of(&done.contribution);
         let kept = Kept { order: self.kept_count, bytes, contribution: Arc::new(done.contribution) };
         self.kept_count += 1;
@@ -551,6 +648,7 @@ impl Forward {
         }
         self.kept_bytes += bytes;
         self.trim();
+        self.sample_bake_front();
     }
 
     /// Holds the store to its budget: contributions the current scene does not need are dropped,
@@ -894,5 +992,68 @@ mod tests {
         let (state, reading) = forward.reading();
         assert_eq!((state, reading.unwrap().time), (SignalState::Refined, Time::from_seconds(6.0)));
         assert_eq!(reading.unwrap().towers.len(), 5);
+    }
+
+    #[test]
+    fn a_rider_s_key_depends_on_its_frames_poses_and_not_their_masses_or_cycles() {
+        use cav_sim::{BodySpec, Motion, Orientation};
+        let mut spec = cav_sim::dev::point();
+        spec.bodies = vec![
+            BodySpec::moving("ship", 10.0, Motion::Static { position: [0.0, 0.0, 1.0] }),
+            BodySpec::moving(
+                "train",
+                20.0,
+                Motion::In {
+                    frame: "ship".into(),
+                    motion: Box::new(Motion::Static { position: [1.0, 0.0, 0.0] }),
+                },
+            ),
+            BodySpec::moving(
+                "walker",
+                70.0,
+                Motion::In {
+                    frame: "train".into(),
+                    motion: Box::new(Motion::Static { position: [2.0, 0.0, 0.0] }),
+                },
+            ),
+        ];
+        let body_key = |s: &SceneSpec, n: usize| key(common(s, None), s, SourceId::Body(n));
+        let rider0 = body_key(&spec, 2);
+        let train0 = body_key(&spec, 1);
+
+        // Changing a frame body's mass, lifetime or channel keeps the rider's key.
+        let mut heavier_ship = spec.clone();
+        heavier_ship.bodies[0].mass = 500.0;
+        heavier_ship.bodies[0].appears = Some(1.0);
+        heavier_ship.bodies[0].channel = cav_sim::SourceChannel::Ambient;
+        assert_eq!(body_key(&heavier_ship, 2), rider0);
+        assert_eq!(body_key(&heavier_ship, 1), train0);
+
+        // Control: moving or turning the transitive frame body changes both riders' keys.
+        let mut moved_ship = spec.clone();
+        moved_ship.bodies[0].motion = Motion::Static { position: [50.0, 0.0, 1.0] };
+        assert_ne!(body_key(&moved_ship, 1), train0);
+        assert_ne!(body_key(&moved_ship, 2), rider0);
+
+        let mut turned_ship = spec;
+        turned_ship.bodies[0].orientation = Some(Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 45.0 });
+        assert_ne!(body_key(&turned_ship, 1), train0);
+        assert_ne!(body_key(&turned_ship, 2), rider0);
+
+        // An unvalidated cycle of frames terminates cleanly.
+        let mut cyclic = cav_sim::dev::point();
+        cyclic.bodies = vec![
+            BodySpec::moving(
+                "a",
+                1.0,
+                Motion::In { frame: "b".into(), motion: Box::new(Motion::Static { position: [0.0; 3] }) },
+            ),
+            BodySpec::moving(
+                "b",
+                1.0,
+                Motion::In { frame: "a".into(), motion: Box::new(Motion::Static { position: [0.0; 3] }) },
+            ),
+        ];
+        let _ = (body_key(&cyclic, 0), body_key(&cyclic, 1));
     }
 }

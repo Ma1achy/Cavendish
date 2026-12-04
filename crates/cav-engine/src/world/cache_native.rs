@@ -552,6 +552,7 @@ impl Drop for RegionSaver {
 }
 
 fn saver_loop(shared: &SaverShared) {
+    cav_prof::register_thread("cav-world-save");
     loop {
         let (supersample, batch, removals, force_manifest) = {
             let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -572,6 +573,7 @@ fn saver_loop(shared: &SaverShared) {
         };
 
         let outcome = write_saver_batch(shared, supersample, batch, &removals, force_manifest);
+        cav_prof::flush_current_thread();
         let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.in_flight_hashes.clear();
         q.writing = false;
@@ -655,12 +657,17 @@ fn write_saver_batch(
             confirmed.push((region_key, hash));
             continue;
         }
-        let sealed_slots: [Option<Vec<u8>>; SLOTS] =
-            std::array::from_fn(|slot| pending.slots[slot].as_deref().map(sealed::seal));
-        let region = Region::from_slots(hash, region_key, &sealed_slots)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        atomic_write(&path, &region.bytes, None).map_err(|e| format!("{}: {e}", path.display()))?;
-        bytes_written += region.bytes.len() as u64;
+        let written_bytes = {
+            cav_prof::span!(L1, "store.region_write");
+            let sealed_slots: [Option<Vec<u8>>; SLOTS] =
+                std::array::from_fn(|slot| pending.slots[slot].as_deref().map(sealed::seal));
+            let region = Region::from_slots(hash, region_key, &sealed_slots)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            atomic_write(&path, &region.bytes, None).map_err(|e| format!("{}: {e}", path.display()))?;
+            region.bytes.len() as u64
+        };
+        cav_prof::count!(state, "store.bytes_written", written_bytes);
+        bytes_written += written_bytes;
         written += 1;
         if manifest.regions.insert(region_key, hash) != Some(hash) {
             manifest_changed = true;
@@ -710,6 +717,7 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid, cap: usize) -> Result<Wo
     }
     let raw_manifest =
         std::fs::read(&manifest_file).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
+    cav_prof::count!(state, "store.bytes_read", raw_manifest.len() as u64);
     let manifest =
         Manifest::decode(&raw_manifest).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
     if manifest.supersample != grid.supersample {
@@ -728,7 +736,9 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid, cap: usize) -> Result<Wo
         if len > MAX_REGION_BYTES as u64 {
             return Err(format!("{}: {len} bytes exceeds {MAX_REGION_BYTES}", path.display()));
         }
+        cav_prof::span!(L1, "store.region_read", len as u32);
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        cav_prof::count!(state, "store.bytes_read", bytes.len() as u64);
         let region = Region::decode(bytes, expected_hash, region_key)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
@@ -1027,6 +1037,8 @@ impl Cache {
         let Some(bytes) = read_bytes else {
             return true;
         };
+        cav_prof::span!(L1, "store.region_read", bytes.len() as u32);
+        cav_prof::count!(state, "store.bytes_read", bytes.len() as u64);
         let Ok(decoded) = Region::decode(bytes, world, region) else {
             self.pass_over(world, region, &path);
             return false;
@@ -1186,6 +1198,7 @@ impl Drop for Cache {
 }
 
 fn cache_writer_loop(shared: &CacheShared) {
+    cav_prof::register_thread("cav-cache-save");
     loop {
         let batch = {
             let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1220,6 +1233,7 @@ fn cache_writer_loop(shared: &CacheShared) {
         let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.in_flight.clear();
         q.writing = false;
+        cav_prof::flush_current_thread();
         if let Some(err) = first_err
             && q.error.is_none()
         {
@@ -1260,14 +1274,19 @@ fn write_cache_region(shared: &CacheShared, item: PendingCacheRegion) -> Result<
             }
         }
     }
-    let sealed_slots: [Option<Vec<u8>>; SLOTS] =
-        std::array::from_fn(|slot| item.slots[slot].as_deref().map(sealed::seal));
-    let region = Region::from_slots(item.world, item.region, &sealed_slots).map_err(|e| e.0)?;
-    atomic_write(&item.path, &region.bytes, Some(&shared.io_lock)).map_err(|e| e.to_string())?;
+    let written_bytes = {
+        cav_prof::span!(L1, "store.region_write");
+        let sealed_slots: [Option<Vec<u8>>; SLOTS] =
+            std::array::from_fn(|slot| item.slots[slot].as_deref().map(sealed::seal));
+        let region = Region::from_slots(item.world, item.region, &sealed_slots).map_err(|e| e.0)?;
+        atomic_write(&item.path, &region.bytes, Some(&shared.io_lock)).map_err(|e| e.to_string())?;
+        region.bytes.len() as u64
+    };
+    cav_prof::count!(state, "store.bytes_written", written_bytes);
     let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
     q.on_disk.insert((item.world, item.region), hash);
     q.report.regions_written += 1;
-    q.report.bytes_written += region.bytes.len() as u64;
+    q.report.bytes_written += written_bytes;
     Ok(())
 }
 

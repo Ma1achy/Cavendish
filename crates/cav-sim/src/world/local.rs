@@ -212,6 +212,7 @@ impl Local {
         if far.nodes.is_empty() || along.height <= 0.0 {
             return direct(near, far, false);
         }
+        cav_prof::span!(L1, "read.local", far.nodes.len() as u32);
         let most = along.most.clamp(1, MAX_LOCAL_DEGREE);
         let middle = 0.5 * (span[0] + span[1]);
         let half = 0.5 * along.height;

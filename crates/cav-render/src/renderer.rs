@@ -269,6 +269,7 @@ impl GrowBuffer {
             return None;
         }
         if let Some(new_cap) = grow_capacity(needed, self.capacity, gpu.device.limits().max_buffer_size) {
+            cav_prof::count!(work, "gpu.buffers_created", 1);
             self.buffer = Some(crate::tracked::buffer(
                 gpu,
                 crate::tracked::GpuMemoryKind::Other,
@@ -298,6 +299,7 @@ struct SceneBuffers {
 
 impl SceneBuffers {
     fn new(gpu: &Gpu, globals_layout: &wgpu::BindGroupLayout) -> Self {
+        cav_prof::count!(work, "gpu.buffers_created", 1);
         let globals = crate::tracked::buffer(
             gpu,
             crate::tracked::GpuMemoryKind::Globals,
@@ -540,25 +542,7 @@ impl Renderer {
     /// When the scene needs a buffer larger than the device allows, or the GPU refuses the work.
     /// Nothing is drawn then; the target keeps its last picture.
     pub fn draw(&self, gpu: &Gpu, target: &PaneTarget, frame: Frame<'_>) -> Result<(), String> {
-        let [width, height] = target.size;
-        let camera = Camera::for_scene(
-            frame.view,
-            f64::from(width) / f64::from(height),
-            frame.scene,
-            is_float_depth(self.depth_format),
-        );
-        let things = crate::scene::drawables_hiding(
-            frame.scene,
-            frame.view.style,
-            frame.highlight,
-            camera.origin,
-            frame.time,
-            frame.voxels,
-            &frame.view.hidden,
-        );
-        let things = crate::scene::with_lod(things, frame.lod, camera.origin, frame.view.style);
-        check_sizes(&things, gpu.device.limits().max_buffer_size)?;
-        self.draw_with_world(gpu, target, &camera, &things, &frame, false)
+        self.draw_with_world(gpu, target, &frame, false)
     }
 
     /// [`Self::draw`] with every chunk mesh the world wants made now, not a few a frame: for a
@@ -567,33 +551,13 @@ impl Renderer {
     /// # Errors
     /// As [`Self::draw`].
     pub fn draw_complete(&self, gpu: &Gpu, target: &PaneTarget, frame: Frame<'_>) -> Result<(), String> {
-        let [width, height] = target.size;
-        let camera = Camera::for_scene(
-            frame.view,
-            f64::from(width) / f64::from(height),
-            frame.scene,
-            is_float_depth(self.depth_format),
-        );
-        let things = crate::scene::drawables_hiding(
-            frame.scene,
-            frame.view.style,
-            frame.highlight,
-            camera.origin,
-            frame.time,
-            frame.voxels,
-            &frame.view.hidden,
-        );
-        let things = crate::scene::with_lod(things, frame.lod, camera.origin, frame.view.style);
-        check_sizes(&things, gpu.device.limits().max_buffer_size)?;
-        self.draw_with_world(gpu, target, &camera, &things, &frame, true)
+        self.draw_with_world(gpu, target, &frame, true)
     }
 
     fn draw_with_world(
         &self,
         gpu: &Gpu,
         target: &PaneTarget,
-        camera: &Camera,
-        things: &Drawables,
         frame: &Frame<'_>,
         complete: bool,
     ) -> Result<(), String> {
@@ -604,21 +568,76 @@ impl Renderer {
             ));
         }
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A validation error inside wgpu would otherwise be a panic; here it is an answer.
-        gpu.checked(|| {
-            let draw = frame.world.and_then(|w| {
-                let list = frame.lod.and_then(|l| l.list.as_deref());
-                world.prepare_list(gpu, &self.world, w, frame.view, camera, target.size, complete, list)
-            });
-            self.draw_things(
-                gpu,
-                target,
-                camera,
-                things,
-                frame.view.style,
-                draw.as_ref().map(|d| (&*world, d)),
+        let (camera, things, draw) = {
+            cav_prof::span!(L1, "render.prepare");
+            let [width, height] = target.size;
+            let camera = Camera::for_scene(
+                frame.view,
+                f64::from(width) / f64::from(height),
+                frame.scene,
+                is_float_depth(self.depth_format),
             );
-        })
+            let has_scene_geom =
+                !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
+            let things = if has_scene_geom {
+                cav_prof::span!(L2, "render.scene");
+                let t = crate::scene::drawables_hiding(
+                    frame.scene,
+                    frame.view.style,
+                    frame.highlight,
+                    camera.origin,
+                    frame.time,
+                    frame.voxels,
+                    &frame.view.hidden,
+                );
+                crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+            } else {
+                let t = crate::scene::drawables_hiding(
+                    frame.scene,
+                    frame.view.style,
+                    frame.highlight,
+                    camera.origin,
+                    frame.time,
+                    frame.voxels,
+                    &frame.view.hidden,
+                );
+                crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+            };
+            check_sizes(&things, gpu.device.limits().max_buffer_size)?;
+            let draw = match frame.world {
+                Some(w) => {
+                    let list = frame.lod.and_then(|l| l.list.as_deref());
+                    gpu.checked(|| {
+                        world.prepare_list(
+                            gpu,
+                            &self.world,
+                            w,
+                            frame.view,
+                            &camera,
+                            target.size,
+                            complete,
+                            list,
+                        )
+                    })?
+                }
+                None => None,
+            };
+            (camera, things, draw)
+        };
+        // A validation error inside wgpu would otherwise be a panic; here it is an answer.
+        {
+            cav_prof::span!(L1, "render.encode");
+            gpu.checked(|| {
+                self.draw_things(
+                    gpu,
+                    target,
+                    &camera,
+                    &things,
+                    frame.view.style,
+                    draw.as_ref().map(|d| (&*world, d)),
+                );
+            })
+        }
     }
 
     /// The bricks' boxes the last frame marched, in pixels over the pane's (at most
@@ -905,6 +924,32 @@ impl Renderer {
         });
         gpu.queue.submit([encoder.finish()]);
         drop(scene_buffers);
+
+        // Record deterministic GPU command, upload, and world-item counters for this pane draw.
+        let scene_bytes =
+            (size_of::<Globals>() as u64) + triangle_bytes.unwrap_or(0) + line_bytes.unwrap_or(0);
+        cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
+        let has_cull = world.is_some_and(|(gw, d)| gw.indirect(d).0.is_some());
+        let passes = u64::from(has_cull) + 2; // optional cull compute + scene render + depth_resolve render
+        cav_prof::count!(work, "gpu.passes", passes);
+        if has_cull {
+            cav_prof::count!(work, "gpu.dispatches", 1);
+        }
+        let (world_draws, indirect_draws) = world.map_or((0, 0), |(gw, d)| gw.draw_counts(d));
+        let scene_draws = u64::from(ground.is_some())
+            + u64::from(triangle_bytes.is_some())
+            + u64::from(line_bytes.is_some())
+            + 1; // +1 for depth_resolve fullscreen triangle
+        cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
+        if indirect_draws > 0 {
+            cav_prof::count!(work, "gpu.indirect_draws", indirect_draws);
+        }
+        if let Some((_, d)) = world {
+            let (chunks_drawn, bricks_marched) = crate::world::WorldGpu::item_counts(d);
+            cav_prof::count!(work, "gpu.chunks_drawn", chunks_drawn);
+            cav_prof::count!(work, "gpu.bricks_marched", bricks_marched);
+        }
+
         if let Some(read) = readback {
             let slice = read.slice(..);
             slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -937,6 +982,7 @@ impl Renderer {
     pub fn render_rgba(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<u8>, String> {
         let target = PaneTarget::new(gpu, size);
         self.draw_complete(gpu, &target, frame)?;
+        cav_prof::span!(L1, "render.readback");
         gpu.read_rgba8(target.texture())
     }
 
@@ -949,6 +995,7 @@ impl Renderer {
     pub fn render_depth(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<f32>, String> {
         let target = PaneTarget::new(gpu, size);
         self.draw_complete(gpu, &target, frame)?;
+        cav_prof::span!(L1, "render.readback");
         gpu.read_r32float(target.resolved_depth())
     }
 

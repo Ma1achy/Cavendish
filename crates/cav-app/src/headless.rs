@@ -153,3 +153,72 @@ impl Headless {
         cav_render::encode_png(&rgba, [size[0].max(1), size[1].max(1)])
     }
 }
+
+#[cfg(all(test, feature = "prof"))]
+mod tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+    use crate::panes::NoSurface;
+    use cav_prof::check::{
+        ATTRIBUTION_FLOOR, TOP_TWO_SELF_SHARE_FLOOR, check_grain_rule, check_snapshot_clock_and_nesting,
+        evaluate_frame_l1_attribution,
+    };
+
+    static APP_PROF_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn pr_p6a_headless_shell_frame_attribution_and_omission_control() {
+        let _guard = APP_PROF_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shell = Shell::new();
+        shell.engine.hold_workers(true);
+        shell.engine.set_background_streaming(false);
+        shell.run("load point").unwrap();
+        shell.run("mosaic \"AB;CD\"").unwrap();
+        shell.run("show signal @2").unwrap();
+        shell.run("show flight @3").unwrap();
+
+        let ctx = context();
+        let mut clock = 0.0;
+        let size = [1440, 900];
+        // Warm up first frame (font atlas & layout cache) before measuring steady frames.
+        run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); 2]);
+
+        cav_prof::reset();
+        cav_prof::with_state(cav_prof::State::Spans, || {
+            run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); 12]);
+        });
+        let base = cav_prof::snapshot();
+        assert_eq!(check_snapshot_clock_and_nesting(&base), Ok(()));
+        assert_eq!(check_grain_rule(&base), Ok(()));
+
+        let rep = evaluate_frame_l1_attribution(&base);
+        assert_eq!(rep.frame_count, 12);
+        assert!(
+            rep.median_share >= ATTRIBUTION_FLOOR,
+            "PR-P6a UI frame attribution {:.3} < {:.2}: {rep:?}",
+            rep.median_share,
+            ATTRIBUTION_FLOOR
+        );
+        let (top1, top2, top_share) = rep.top_two_l1.expect("at least two L1 panel spans");
+        assert!(
+            top_share >= TOP_TWO_SELF_SHARE_FLOOR,
+            "top two L1 spans ({top1}, {top2}) share {top_share:.3} < 0.15"
+        );
+
+        // Failing control (`PR-P6a`): muting the two hottest L1 spans drops attribution below 90%.
+        cav_prof::reset();
+        cav_prof::with_state(cav_prof::State::Spans, || {
+            cav_prof::with_muted_callsites(&[top1, top2], || {
+                run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); 12]);
+            });
+        });
+        let muted = cav_prof::snapshot();
+        let ctrl = evaluate_frame_l1_attribution(&muted);
+        assert!(
+            ctrl.median_share < ATTRIBUTION_FLOOR,
+            "PR-P6a control failed: omitting ({top1}, {top2}) still had median_share = {:.3} >= 0.90",
+            ctrl.median_share
+        );
+    }
+}

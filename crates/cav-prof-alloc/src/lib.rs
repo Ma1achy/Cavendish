@@ -37,7 +37,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Block size threshold (`4 KiB`) at and above which every allocation immediately updates the
 /// global atomic live and peak counters (`docs/research/profiler.md` §4.1).
@@ -66,8 +66,9 @@ static EXACT_PEAK_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static PLANTED_CONTENTION_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PEAK_DURING_LOCK: Mutex<()> = Mutex::new(());
 
-/// Next exclusive shard index handed out to a newly allocating thread.
-static NEXT_SLOT: AtomicU16 = AtomicU16::new(0);
+/// Next exclusive shard index handed out to a newly allocating thread (`AtomicU64` so short-lived
+/// threads can never wrap `NEXT_SLOT` back onto `0..EXCLUSIVE_SHARDS` or reset active shard count).
+static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
 
 /// Sum of `flushed_net` across all shards (exact up to `< 4 KiB` per unflushed thread, and exact to
 /// the byte after [`flush_all_shards`]).
@@ -117,13 +118,24 @@ thread_local! {
     /// Exclusive shard index (`0..EXCLUSIVE_SHARDS`), or `SHARED_SHARD` on overflow, initialised
     /// `const` with no heap allocation and no TLS destructor.
     static TLS_SHARD: Cell<u16> = const { Cell::new(UNASSIGNED_SLOT) };
+    /// Per-thread `0`-based cumulative counters (`const`-initialised, zero heap allocation, zero
+    /// TLS destructor) so [`thread_counters`] and [`thread_full_counters`] remain strictly exact
+    /// and isolated for every thread even past `2,048` threads (`SHARED_SHARD`).
+    static TLS_COUNTERS: Cell<ThreadAllocCounters> = const {
+        Cell::new(ThreadAllocCounters {
+            alloc_bytes: 0,
+            alloc_count: 0,
+            free_bytes: 0,
+            free_count: 0,
+        })
+    };
 }
 
 #[cold]
 #[inline(never)]
 fn assign_thread_slot() -> usize {
-    let raw = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) as usize;
-    let slot = if raw < EXCLUSIVE_SHARDS { raw } else { SHARED_SHARD };
+    let raw = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let slot = if raw < (EXCLUSIVE_SHARDS as u64) { raw as usize } else { SHARED_SHARD };
     let _ = TLS_SHARD.try_with(|c| c.set(slot as u16));
     slot
 }
@@ -189,6 +201,12 @@ fn record_alloc(size: usize) {
     let slot = current_slot();
     let shard = &SHARDS[slot];
     let size_u64 = size as u64;
+    let _ = TLS_COUNTERS.try_with(|c| {
+        let mut t = c.get();
+        t.alloc_bytes = t.alloc_bytes.wrapping_add(size_u64);
+        t.alloc_count = t.alloc_count.wrapping_add(1);
+        c.set(t);
+    });
     let net = if slot < EXCLUSIVE_SHARDS {
         // Exclusive shard: single writer (`this` thread), so relaxed load + store emits plain `mov`
         // / `add` instructions without any `lock` bus prefix.
@@ -224,6 +242,12 @@ fn record_dealloc(size: usize) {
     let slot = current_slot();
     let shard = &SHARDS[slot];
     let size_u64 = size as u64;
+    let _ = TLS_COUNTERS.try_with(|c| {
+        let mut t = c.get();
+        t.free_bytes = t.free_bytes.wrapping_add(size_u64);
+        t.free_count = t.free_count.wrapping_add(1);
+        c.set(t);
+    });
     let net = if slot < EXCLUSIVE_SHARDS {
         let new_free = shard.free_bytes.load(Ordering::Relaxed).wrapping_add(size_u64);
         shard.free_bytes.store(new_free, Ordering::Relaxed);
@@ -250,7 +274,7 @@ fn record_dealloc(size: usize) {
 
 /// Folds all active shards' unflushed small-block deltas into [`GLOBAL_LIVE`] and updates peak.
 fn flush_all_shards() -> usize {
-    let active = (NEXT_SLOT.load(Ordering::Relaxed) as usize).min(EXCLUSIVE_SHARDS);
+    let active = NEXT_SLOT.load(Ordering::Relaxed).min(EXCLUSIVE_SHARDS as u64) as usize;
     for shard in &SHARDS[..active] {
         let old_f = shard.flushed_net.load(Ordering::Relaxed);
         let net = shard.net();
@@ -310,8 +334,13 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded unchanged to `System::realloc` under the caller's contract.
         let ptr = unsafe { System.realloc(pointer, layout, new_size) };
         if !ptr.is_null() {
-            record_alloc(new_size);
-            record_dealloc(layout.size());
+            if new_size <= layout.size() {
+                record_dealloc(layout.size());
+                record_alloc(new_size);
+            } else {
+                record_alloc(new_size);
+                record_dealloc(layout.size());
+            }
         }
         ptr
     }
@@ -355,45 +384,33 @@ pub struct AllocSnapshot {
 #[inline(always)]
 #[must_use]
 pub fn thread_counters() -> (u64, u64) {
-    let slot = match TLS_SHARD.try_with(Cell::get) {
-        Ok(UNASSIGNED_SLOT) | Err(_) => return (0, 0),
-        Ok(slot) => slot as usize,
-    };
-    let shard = &SHARDS[slot];
-    (shard.alloc_bytes.load(Ordering::Relaxed), shard.alloc_count.load(Ordering::Relaxed))
+    TLS_COUNTERS
+        .try_with(|c| {
+            let t = c.get();
+            (t.alloc_bytes, t.alloc_count)
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Reads the calling thread's full allocation and deallocation counters without allocating.
 #[inline]
 #[must_use]
 pub fn thread_full_counters() -> ThreadAllocCounters {
-    let slot = match TLS_SHARD.try_with(Cell::get) {
-        Ok(UNASSIGNED_SLOT) | Err(_) => return ThreadAllocCounters::default(),
-        Ok(slot) => slot as usize,
-    };
-    let shard = &SHARDS[slot];
-    ThreadAllocCounters {
-        alloc_bytes: shard.alloc_bytes.load(Ordering::Relaxed),
-        alloc_count: shard.alloc_count.load(Ordering::Relaxed),
-        free_bytes: shard.free_bytes.load(Ordering::Relaxed),
-        free_count: shard.free_count.load(Ordering::Relaxed),
-    }
+    TLS_COUNTERS.try_with(Cell::get).unwrap_or_default()
 }
 
-/// Samples thecalling thread's unflushed small-block delta into the global peak counter at a span's
+/// Samples the calling thread's unflushed small-block delta into the global peak counter at a span's
 /// end (`docs/research/profiler.md` §4.1) and returns `(alloc_bytes, alloc_count)` on this thread.
 #[inline]
 #[must_use]
 pub fn thread_counters_and_sample_peak() -> (u64, u64) {
+    let counts = thread_counters();
     let slot = match TLS_SHARD.try_with(Cell::get) {
-        Ok(UNASSIGNED_SLOT) | Err(_) => return (0, 0),
+        Ok(UNASSIGNED_SLOT) | Err(_) => return counts,
         Ok(slot) => slot as usize,
     };
     let shard = &SHARDS[slot];
-    let alloc_b = shard.alloc_bytes.load(Ordering::Relaxed);
-    let alloc_c = shard.alloc_count.load(Ordering::Relaxed);
-    let free_b = shard.free_bytes.load(Ordering::Relaxed);
-    let net = (alloc_b as i64).wrapping_sub(free_b as i64);
+    let net = shard.net();
     let old_f = shard.flushed_net.load(Ordering::Relaxed);
     if net != old_f {
         flush_shard_slow(shard, net, old_f);
@@ -401,7 +418,7 @@ pub fn thread_counters_and_sample_peak() -> (u64, u64) {
         let cur = GLOBAL_LIVE.load(Ordering::Relaxed).max(0) as usize;
         PEAK_BYTES.fetch_max(cur, Ordering::Relaxed);
     }
-    (alloc_b, alloc_c)
+    counts
 }
 
 /// Exact bytes currently live across all shards. Meaningful in a binary whose `#[global_allocator]`
@@ -438,7 +455,7 @@ pub fn reset_peak() -> usize {
 #[must_use]
 pub fn snapshot() -> AllocSnapshot {
     let _ = flush_all_shards();
-    let active = (NEXT_SLOT.load(Ordering::Relaxed) as usize).min(EXCLUSIVE_SHARDS);
+    let active = NEXT_SLOT.load(Ordering::Relaxed).min(EXCLUSIVE_SHARDS as u64) as usize;
     let mut alloc_bytes = 0u64;
     let mut alloc_count = 0u64;
     let mut free_bytes = 0u64;
@@ -546,4 +563,22 @@ pub fn with_counting_bypassed<T: Copy>(bypass: bool, work: impl FnOnce() -> T) -
     };
     let _restore = Restore(prev);
     work()
+}
+
+/// Test-only inspection of the calling thread's raw shard cumulative `(alloc_bytes, alloc_count)`
+/// (as opposed to [`thread_counters`]'s isolated `TLS_COUNTERS`) and `NEXT_SLOT` progression, used
+/// by `allocator_behaviour`'s `> 2,048`-thread and `> 65,536`-slot control arms.
+#[doc(hidden)]
+#[must_use]
+pub fn __raw_shard_counters_for_test() -> (usize, u64, u64) {
+    let slot = current_slot();
+    let shard = &SHARDS[slot];
+    (slot, shard.alloc_bytes.load(Ordering::Relaxed), shard.alloc_count.load(Ordering::Relaxed))
+}
+
+/// Test-only helper to advance `NEXT_SLOT` past `u16::MAX` (`65,536`) without spawning 65,536 OS
+/// threads, verifying `NEXT_SLOT` never wraps onto `0..EXCLUSIVE_SHARDS`.
+#[doc(hidden)]
+pub fn __advance_next_slot_for_test(delta: u64) -> u64 {
+    NEXT_SLOT.fetch_add(delta, Ordering::Relaxed).wrapping_add(delta)
 }

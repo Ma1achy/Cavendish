@@ -7,15 +7,15 @@ A body is data (`BodySpec`: a label, a mass, a radius, a `Motion`, an optional `
 closed form in time: the forward model asks where the body is at any instant of a flight, so a
 motion must be a function of `t` alone, cheap, and smooth between the times it says it is not.
 
-## A path of several legs, today
+## A path of several legs
 
-`Motion::Pass` is one straight leg. A walker, a lift that waits, or a car with a turn is a chain of
-bodies, one `Pass` a leg, each with `appears` at the leg's start and `vanishes` at its end (the
-first with no `appears` and the last with no `vanishes` for a mass that waits before and after).
-The forward model cuts its quadrature at every `appears` and `vanishes`, so the join is exact.
-`crates/cav-sim/tests/carlton.rs` (`walk`) builds the five trajectories of Carlton and McCabe's
-Fig. 3 this way, and checks them against Eq. 13 (`oracle/tests/carlton.rs`). Until S6's `Path`
-and `Walk` routes land, this is how a multi-leg path is made.
+A multi-leg path of one body is a `Motion::Path`, `Motion::Waypoints` or `Motion::Sequence` (see
+*A motion tree* below). A second way, used before motion trees landed by `crates/cav-sim/tests/carlton.rs`
+(`walk`) to build the five trajectories of Carlton and McCabe's Fig. 3 and check them against Eq. 13
+(`oracle/tests/carlton.rs`), is a chain of bodies, one `Motion::Pass` a leg, each with `appears` at
+the leg's start and `vanishes` at its end (the first with no `appears` and the last with no `vanishes`
+for a mass that waits before and after). The forward model cuts its quadrature at every `appears` and
+`vanishes` as well as at a motion tree's kinks, so either join is exact.
 
 ## A new kind of motion
 
@@ -40,10 +40,11 @@ and `Walk` routes land, this is how a multi-leg path is made.
 3. **Where it is not smooth.** In `Motion::breaks()`, the times at which the path has a kink (a
    pass starts and stops). The quadrature cuts its panels there; a kink that is not listed costs
    accuracy silently. Every kind is named in that match, so the compiler asks. It is a list of
-   instants: a motion with a kink in every period (a bounce) cannot be said this way, and is not
-   a motion to add until `breaks` can answer for a span of time.
-4. **What a drag moves.** In `Motion::anchor()`, the point a drag in a pane moves and the name of
-   the field that holds it.
+   instants: a motion with a kink in every period (a bounce) is built as a `Repeat` of a
+   `Sequence` instead (the repeat lists a kink in every copy: `Motion::breaks_within(from, to)`
+   and `Poses::breaks(n, from, to)` answer for a span of time).
+4. **What a drag moves.** In `Motion::anchor()`, the point a drag in a pane moves and the path of
+   the field that holds it (a `String`: a tree's is nested).
 5. **Its frequency**, if it is periodic, in `Motion::frequency()`: the periodogram draws a comb
    at its harmonics.
 6. **How its path is drawn** (`crates/cav-render/src/path.rs`): state its **period** in
@@ -68,6 +69,91 @@ and `Walk` routes land, this is how a multi-leg path is made.
 Nothing else needs touching: paths, `ls`, the schema, the editors, the console's `set`, MCP's
 `scene_set`, saving and loading all follow from the type.
 
+## A motion tree: a new primitive, a new combinator, or a motion in a frame
+
+Since TASK-S6-10 a motion is a **tree** (`docs/slices/S6.md` §2; `crates/cav-sim/src/motion_tree.rs`,
+`curve.rs`). The seven closed forms above are leaves and keep their bytes. The other kinds:
+
+| Kind | What it is | Where it is not smooth |
+|---|---|---|
+| `Path` (points, curve, corners, speed, ramp, start) | a walk along a polyline (corners rounded by arcs of `corners` metres), a Catmull–Rom curve or cubic Bézier pieces, parametrised by arc length, with a speed and a ramp up and down | its start, the end of each ramp, its end, and where its pieces meet (a line and an arc, two cubics) |
+| `Waypoints` (stops, speed, corners, start) | a walk through stops, standing at each for its `dwell` | as `Path`, and the start and end of every dwell |
+| `Keys` (keys, between) | keyframes: `Step`, `Linear` or `Cubic` between them | every key (`Cubic` too: its acceleration jumps at each) |
+| `Sum`, `Sequence`, `Repeat`, `Warp`, `Reverse`, `Mirror`, `Scale` | combinators on the motions inside them | derived: see below |
+| `In` (frame, motion) | the motion in another body's frame (a person walking on a train) | the frame body's kinks too |
+
+**Time.** A tree is evaluated at a `cav_core::time::Time`, never seconds as one `f64`
+(`Node::eval(t: Time, …)`, `breaks_into` over `Time`s). Where a combinator makes a time it keeps the
+digits: a `Repeat` takes `Time::rem(period)` (the phase of the copy, exact from the instant); a `Warp`
+by a rate scales the span's part in integers (`Time::from_periods`), splits `rate · offset` with
+Dekker's `two_product` and adds the remainder and `low` with `add_exact`, and inverts by exact `i128`
+division (`divide_time`); an easing takes its window's seconds from `since_exact`; a `Reverse` reflects
+by `(-t).add_exact(2.0 * about)`; and the copies of a repeat's kinks are `Time::from_periods(k, period)`
+with `try_copy_of` in exact `i128` integers (falling back to `Time` stepping when `period <= 2e-9` s or
+`t / period` exceeds `i64` copy indices). Plain seconds (`f64`) are only ever *short
+lengths*: a distance along a path, an easing's fraction, a time since a key. A new combinator keeps
+to that, and is added to `measure_dyadic` in `crates/cav-sim/tests/time_without_limit.rs` (a repeat
+of keys, of a path, of an eased warp of a path — with and without kink cuts — warps by dyadic rates
+`0.5`, `1.5` and `3.0`, and a reverse are there: the reading `N` periods on, `N` up to 10¹⁰, is the
+reading now, bit for bit, and the clock held as `f64` seconds is the control that misses) and, if its
+labels should hold in the page, to `periodic_laws()` in `crates/cav-engine/tests/web_equivalence.rs`.
+
+**Compiled once.** A path's arc-length tables are built when a tree is compiled (`Node::compile`),
+not at every position. A scene's bodies are compiled by `Poses` (`SceneSpec::poses()`), which
+resolves `In` frames, refuses a frame that is no body and a circle of frames, and checks the joints.
+**Ask `Poses`, not `motion.position`, wherever a scene is at hand**: `poses.position(n, t)`,
+`pose`, `breaks(n, from, to)`, `period(n)`, `frequency(n)`, `fastest(n)`; `SceneSpec::body_position`
+for a single ask. `Motion::position` on a tree compiles on every call (fine for a test; `Motion::placed`
+compiles once for a loop) and puts an `In` frame at the origin, at rest.
+
+**Adding a combinator** (the pattern, in `motion_tree.rs` unless said): a variant of `Motion` in
+`motion.rs` (docs, units, ranges); an arm in `Node::compile_at`, `Node::eval`, `Node::velocity`,
+`breaks_into`, `cycle`, `fastest` and `check_joints` (the compiler asks, as every `match` names every
+node), and in `Motion::anchor`, `anchor_for`, `shifted`, `kind`, `variant`, `starter`, `validate`,
+`nodes`, `depth`, `collect_frames` and `contains_live`. The rules for each:
+
+- **`eval`**: a child sees the same `t` unless the combinator maps time; a combinator that does
+  not change a position's bits where it should not (a warp by the identity, a sum with a static
+  body) must not reach for `mul_add` or reorder the arithmetic (M1 compares bit for bit).
+- **`breaks_into(lo, hi)`**: the kinks inside the window, mapped through the combinator's clock
+  (a repeat puts one in every copy; a warp inverts its map; a reverse reflects them; a frame adds
+  its body's). A combinator that drops its child's is caught by M2's read test.
+- **`cycle`**: `Still`, `Every(period)` or `Never`; a sum repeats when its parts' periods fit
+  (up to 64 of the longer in a whole number of the shorter, to 1e-9); anything that changes the
+  motion over time without a clock of its own (a sequence, an easing) is `Never`.
+- **`fastest`**: an upper estimate in hertz; scaled by what the combinator does to time.
+- **`check_joints`**: a join (a sequence's pieces, a repeat's seam) that is a jump is refused in
+  words naming the path, the time and the gap in metres (`JOINT_TOLERANCE`, 1e-9 m).
+
+**Limits** (`docs/slices/S6.md` §3.1): the tree is at most `MAX_MOTION_DEPTH` 16 deep and
+`MAX_MOTION_NODES` 256 nodes; a path, a walk, a key list or a sequence at most `MAX_PATH_POINTS`
+4096; a body at most `MAX_BREAKS` 100 000 kinks in the read's window. `Motion::validate` refuses the
+first three saying the number; the kinks are counted by `Poses::check` (called by `SceneSpec::validate`,
+not by `Motion::validate`, which has no timeline): a repeat whose copies would give more lists
+`MAX_BREAKS` + 2 of them and no more (it saturates), so the count is always over the bound and refused,
+saying so, however short its period or fast the warp over it.
+
+**`In` frames.** The frame body's pose is composed with the local motion's (its position plus its
+turn applied to the local position; its turn composed with the body's own orientation). `In`
+belongs at the root of a motion or under `Sequence` (which does not map the clock) and `In`: a body's
+turn is the frame's turn only through those. A frame is the frame body's pose at each instant of the
+**scene's** clock, so an `In` under a `Warp`, `Repeat` or `Reverse` (which would read the frame at the
+mapped clock), or under a `Sum`, `Mirror` or `Scale`, is refused in words, saying to put the combinator
+inside the `In`. Frames nest (a person in a train in a ship), never in a circle; finding one is a
+three-colour walk and what is derived through a frame is kept, so a chain of 1000 is checked in
+milliseconds. `Poses::of(scene, n)` is one body's poses and its frames'; `Poses::new` is the scene's
+(each is built once for a loop, not once a body). A tree's refusals end with the body's label, since a path's index moves.
+
+**Tests that hold a tree**: `tests/motion_trees.rs` in `cav-sim` (M1 to M5: composed against
+closed forms bit for bit, every kink listed and cut at in a read, jumps and frames refused in
+words, paths at their speed against a reference made in the test, a walk on a moving train);
+`a_period_is_when_the_motion_repeats`; `cav-render`'s
+`path::tests::every_kind_of_motion_is_drawn_within_the_bound_or_flagged`;
+`paths::tests::a_nested_motion_gets_and_sets_and_a_tree_past_its_caps_is_refused`; and the app's
+`every_schema_field_has_a_widget` (a body with a nested tree on screen has an editor for every
+field). A new kind is added to `everything()` in `paths.rs`, to the widget test's scene, and to
+those lists.
+
 ## A live motion: a law, a force, a way to throw
 
 A live body (`Motion::Live`, `crates/cav-sim/src/live.rs`) is not a closed form in `t`: it is
@@ -88,7 +174,8 @@ thrown at an instant and moved by a law. **Example to read:** `live::Law` and th
   and a control arm that fails when the line is dropped.
 - **A pose of a live body** is asked of `Poses` (it holds the scene's `Tracks`), not of
   `motion.position`: that integrates the body alone from its spawn for one kilogram. A spring to
-  another body is joined only in `Poses`.
+  another body is joined only in `Poses`. A `Live` motion sits on the body itself, never inside a
+  motion-tree combinator (though another body may ride `In` a live body's frame).
 - **Throwing one:** `live::spawn` builds the one spec every surface sends (console `spawn`,
   `cav spawn`, MCP `command`, the panel's Place tool: an `Insert`); a new way to throw must call
   it, so that `spawn_from_every_surface` (`crates/cav/tests/spawn.rs`) keeps holding. An impulse on
@@ -136,8 +223,9 @@ turning (a point and a sphere do, except through a pivot).
    still load.
 2. Check it in `SceneSpec::validate` and add its limit to `spec::limits`.
 3. Use it where it matters: `mass()` in `crates/cav-sim/src/read.rs` builds what the forward model
-   sees of a body. Where a body is *put*, ask `BodySpec::pose` (or `position`), never
-   `motion.position`: the pose is the motion's place and the orientation's turn.
+   sees of a body. Where a body is *put*, ask `Poses` (`SceneSpec::poses()`, or `Poses::of(scene, n)`
+   / `SceneSpec::body_position` for one body), never `motion.position` or `BodySpec::pose` alone:
+   `Poses` composes `In` frames as well as the motion's place and the orientation's turn.
 4. If the dev scene files now differ from their builders' text, rewrite them once:
    `CAV_REWRITE_SCENES=1 cargo nextest run -p cav-sim -E "test(the_s1_scene_files_are_their_builders)"`,
    and read the diff before committing it (it should be additions of the new field only).

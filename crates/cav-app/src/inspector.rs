@@ -186,6 +186,18 @@ fn kind_words(spec: &cav_sim::SceneSpec, target: Option<Target>) -> String {
         Some(Target::Room) => "Room".to_owned(),
         Some(Target::Floor) => "Floor".to_owned(),
         Some(Target::World) => "World".to_owned(),
+        Some(Target::WorldPiece(n)) => {
+            let Some(world) = &spec.world else { return "Piece".to_owned() };
+            let Some(piece) = world.pieces.get(n - 1) else { return "Piece".to_owned() };
+            let solid = match piece.kind {
+                cav_sim::world::PieceKind::Box { .. } => "Box",
+                cav_sim::world::PieceKind::Terrain { .. } => "Terrain",
+            };
+            match world.materials.get(piece.material) {
+                Some(m) => format!("{solid} · {}", m.label),
+                None => solid.to_owned(),
+            }
+        }
         Some(Target::Body(n)) => {
             let body = &spec.bodies[n - 1];
             let shape = body.shape.as_ref().map_or_else(
@@ -208,6 +220,9 @@ fn paths_of(target: Option<Target>) -> (String, Option<String>) {
         Some(Target::Room) => ("room".to_owned(), None),
         Some(Target::Floor) => ("floor".to_owned(), None),
         Some(Target::World) => ("world".to_owned(), None),
+        Some(Target::WorldPiece(n)) => {
+            (format!("world.pieces[{}]", n - 1), Some(format!("world.pieces[{}].label", n - 1)))
+        }
     }
 }
 
@@ -233,6 +248,11 @@ pub fn header(shell: &mut Shell, ui: &mut egui::Ui) {
                 .get(n - 1)
                 .map_or(crate::outliner::RowKind::Point, |b| crate::outliner::body_kind(b).0),
             Some(Target::Room | Target::Floor | Target::World) => crate::outliner::RowKind::Surroundings,
+            Some(Target::WorldPiece(n)) => spec
+                .world
+                .as_ref()
+                .and_then(|w| w.pieces.get(n - 1))
+                .map_or(crate::outliner::RowKind::Surroundings, |p| crate::outliner::piece_kind(p).0),
         };
         crate::outliner::icon(ui.painter(), icon, kind, theme::GOLD);
         let mut text = match &shell.typing {
@@ -317,7 +337,7 @@ fn header_menu(shell: &mut Shell, ui: &mut egui::Ui, target: Option<Target>, pat
             }
         }
     };
-    let list_item = matches!(target, Some(Target::Body(_) | Target::Tower(_)));
+    let list_item = matches!(target, Some(Target::Body(_) | Target::Tower(_) | Target::WorldPiece(_)));
     let removable = list_item || matches!(target, Some(Target::Room | Target::Floor));
     item(shell, ui, "Duplicate", list_item.then(|| format!("duplicate {path}")));
     item(
@@ -356,11 +376,10 @@ fn header_menu(shell: &mut Shell, ui: &mut egui::Ui, target: Option<Target>, pat
 /// The Info card: what is worked out from the selection, read only.
 pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
     let spec = shell.engine.spec().clone();
-    let gravity = spec.array.instrument.gravity;
     let rows: Vec<(&str, String)> = match shell.engine.selection() {
         Some(Target::Body(n)) => {
             let body = &spec.bodies[n - 1];
-            let [x, y, z] = body.position(shell.engine.time(), gravity);
+            let [x, y, z] = spec.body_position(n - 1, shell.engine.time());
             let mut rows = vec![("Now at", format!("{x:.3}, {y:.3}, {z:.3} m"))];
             let tree = shell.engine.body_tree(n - 1);
             // What the body weighs, by the one rule (`BodySpec::mass_with`): its materials', or
@@ -388,6 +407,35 @@ pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
                 ],
                 None => vec![("Reading", "computing".to_owned())],
             }
+        }
+        Some(Target::WorldPiece(n)) => {
+            let mut rows = Vec::new();
+            if let Some(world) = &spec.world
+                && let Some(piece) = world.pieces.get(n - 1)
+            {
+                let boxed = piece.bounds();
+                let [cx, cy, cz] = boxed.centre().to_array();
+                rows.push(("Centre", format!("{cx:.3}, {cy:.3}, {cz:.3} m")));
+                if let Some(mat) = world.materials.get(piece.material) {
+                    rows.push((
+                        "Material",
+                        format!("{} ({} kg/m³)", mat.label, crate::editors::shown(mat.density)),
+                    ));
+                }
+                let volume = match &piece.kind {
+                    cav_sim::world::PieceKind::Box { size, .. } => size[0] * size[1] * size[2],
+                    cav_sim::world::PieceKind::Terrain { lo, hi, bottom, level, .. } => {
+                        (hi[0] - lo[0]) * (hi[1] - lo[1]) * (level - bottom)
+                    }
+                };
+                rows.push(("Volume", format!("{} m³", crate::editors::shown(volume))));
+                if let Some((cell, Some(p))) = shell.world_pick
+                    && p + 1 == n
+                {
+                    rows.push(("Picked cell", format!("{}, {}, {}", cell[0], cell[1], cell[2])));
+                }
+            }
+            rows
         }
         None => crate::panels::scene_rows(shell),
         _ => Vec::new(),

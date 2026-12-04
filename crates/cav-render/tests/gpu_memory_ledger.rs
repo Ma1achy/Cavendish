@@ -116,6 +116,7 @@ fn gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer() {
         mapped_at_creation: false,
     });
     gpu.queue.write_buffer(&unledgered_64m, 0, &[1, 2, 3, 4]);
+    gpu.queue.submit([]);
     let backend_with_unledgered = gpu.backend_memory();
     let control_check =
         check_gpu_ledger_vs_backend(ledger.gpu_live_bytes(), backend_with_unledgered.total_bytes());

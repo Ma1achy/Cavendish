@@ -107,7 +107,7 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "duplicate",
-        usage: "duplicate <bodies[i]|array.towers[i]>",
+        usage: "duplicate <bodies[i]|array.towers[i]|world.pieces[i]>",
         about: "add a copy of a body (half a metre east) or a tower (a metre east), with a label of its own (an edit)",
         example: "duplicate array.towers[0]",
     },
@@ -187,7 +187,7 @@ pub const COMMANDS: &[CommandDoc] = &[
     CommandDoc { name: "redo", usage: "redo", about: "reapply the edit last taken back", example: "redo" },
     CommandDoc {
         name: "select",
-        usage: "select <tower N|body N|room|floor|world|none>",
+        usage: "select <tower N|body N|piece N|room|floor|world|none>",
         about: "select something, or nothing",
         example: "select tower 3",
     },
@@ -461,6 +461,7 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
         Command::Select(Some(Target::Room)) => "select room".into(),
         Command::Select(Some(Target::Floor)) => "select floor".into(),
         Command::Select(Some(Target::World)) => "select world".into(),
+        Command::Select(Some(Target::WorldPiece(n))) => format!("select piece {n}"),
         Command::Select(Some(Target::Body(n))) => format!("select body {n}"),
         Command::Undo => "undo".into(),
         Command::Redo => "redo".into(),
@@ -1007,6 +1008,10 @@ impl Engine {
             ("select", ["room"]) => Ok(Request::Do(Command::Select(Some(Target::Room)))),
             ("select", ["floor"]) => Ok(Request::Do(Command::Select(Some(Target::Floor)))),
             ("select", ["world"]) => Ok(Request::Do(Command::Select(Some(Target::World)))),
+            ("select", ["piece", n]) | ("select", ["world", "piece", n]) => {
+                let n = n.parse().map_err(|_| format!("`{n}` is not a piece number; {}", usage(name)))?;
+                Ok(Request::Do(Command::Select(Some(Target::WorldPiece(n)))))
+            }
             ("select", ["body", n]) => {
                 let n = n.parse().map_err(|_| format!("`{n}` is not a body number; {}", usage(name)))?;
                 Ok(Request::Do(Command::Select(Some(Target::Body(n)))))
@@ -1479,6 +1484,7 @@ impl Engine {
     /// # Errors
     /// The failing line and why; the lines before it have been applied.
     pub fn run_script(&mut self, script: &str) -> Result<Vec<String>, String> {
+        cav_prof::span!(L1, "console.script");
         statements(script)
             .into_iter()
             .map(|line| self.run_line(line).map_err(|why| format!("`{line}`: {why}")))
@@ -1758,6 +1764,7 @@ mod tests {
             ("select room", Command::Select(Some(Target::Room))),
             ("select floor", Command::Select(Some(Target::Floor))),
             ("select world", Command::Select(Some(Target::World))),
+            ("select piece 4", Command::Select(Some(Target::WorldPiece(4)))),
             ("select body 2", Command::Select(Some(Target::Body(2)))),
             ("select none", Command::Select(None)),
             ("seek 4.2", Command::Seek(cav_core::time::Time::from_seconds(4.2))),

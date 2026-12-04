@@ -28,7 +28,7 @@ use cav_core::voxel::kernel::TreeBody;
 use cav_core::voxel::tree::{Leaf, VoxTree};
 use cav_core::voxel::{Grid, morton};
 use cav_core::{Quat, Vec3};
-use cav_sim::{ModeSpec, Motion, Orientation};
+use cav_sim::{Between, CurveKind, Ease, Key, ModeSpec, Motion, Orientation, Point, TimeMap};
 use cav_validate::Measured;
 
 const G: f64 = 9.81;
@@ -77,7 +77,100 @@ fn motions() -> Vec<(&'static str, Motion)> {
                 ],
             },
         ),
+        // The motion trees (TASK-S6-10), each repeating every 4 s (so the reading N periods on is
+        // the reading now): a repeat of keys out and back; of a path with rounded corners and a ramp,
+        // which is at rest at its start by 3.2 s; and of the same path along an eased clock. A
+        // repeat takes its phase from `Time::rem`, a warp scales the span's part exactly, so none
+        // loses a digit at 4 × 10¹⁰ s.
+        (
+            "Repeat of keys",
+            Motion::Repeat {
+                period: PERIOD,
+                motion: Box::new(Motion::Keys {
+                    keys: vec![
+                        Key { t: 0.0, at: [2.0, 0.0, 1.0] },
+                        Key { t: 1.0, at: [2.3, 0.1, 1.2] },
+                        Key { t: 3.0, at: [1.8, -0.1, 1.1] },
+                        Key { t: 4.0, at: [2.0, 0.0, 1.0] },
+                    ],
+                    between: Between::Cubic,
+                }),
+            },
+        ),
+        ("Repeat of a path", Motion::Repeat { period: PERIOD, motion: Box::new(closed_path()) }),
+        (
+            "Repeat of an eased Warp of a path",
+            Motion::Repeat {
+                period: PERIOD,
+                motion: Box::new(Motion::Warp {
+                    map: TimeMap::Eased { from: 0.0, until: PERIOD, ease: Ease::Smoothstep },
+                    motion: Box::new(closed_path()),
+                }),
+            },
+        ),
+        (
+            "Warp by a rate of a Linear",
+            Motion::Warp {
+                map: TimeMap::Rate { rate: 0.5, offset: 1.0 },
+                motion: Box::new(Motion::Linear {
+                    centre: [2.0, 0.0, 1.0],
+                    amplitude: [0.2, 0.1, 0.3],
+                    frequency: 0.5,
+                    phase: 20.0,
+                }),
+            },
+        ),
+        (
+            "Warp by rate 1.5 of a Linear",
+            Motion::Warp {
+                map: TimeMap::Rate { rate: 1.5, offset: 0.5 },
+                motion: Box::new(Motion::Linear {
+                    centre: [2.0, 0.0, 1.0],
+                    amplitude: [0.2, 0.1, 0.3],
+                    frequency: 0.5,
+                    phase: 20.0,
+                }),
+            },
+        ),
+        (
+            "Warp by rate 3.0 of a Linear",
+            Motion::Warp {
+                map: TimeMap::Rate { rate: 3.0, offset: -0.25 },
+                motion: Box::new(Motion::Linear {
+                    centre: [2.0, 0.0, 1.0],
+                    amplitude: [0.2, 0.1, 0.3],
+                    frequency: 0.25,
+                    phase: 35.0,
+                }),
+            },
+        ),
+        (
+            "Reverse of a Linear",
+            Motion::Reverse {
+                about: 3.7,
+                motion: Box::new(Motion::Linear {
+                    centre: [2.0, 0.0, 1.0],
+                    amplitude: [0.2, 0.1, 0.3],
+                    frequency: 0.25,
+                    phase: 15.0,
+                }),
+            },
+        ),
     ]
+}
+
+/// A triangle of 2.2 m round with 0.2 m corners, walked at 1 m/s with a half-second ramp from rest
+/// and back to rest: it is home by about 3.2 s.
+fn closed_path() -> Motion {
+    let at = |x: f64, y: f64, z: f64| Point([x, y, z]);
+    Motion::Path {
+        points: vec![at(2.0, 0.0, 1.0), at(2.5, 0.0, 1.0), at(2.0, 0.6, 1.2), at(2.0, 0.0, 1.0)],
+        curve: CurveKind::Polyline,
+        corners: 0.05,
+        speed: 1.0,
+        ramp: 0.5,
+        start: 0.0,
+    }
 }
 
 /// The gradiometer's phase of a 1 kg point mass on `position`, read out at `readout`.
@@ -85,9 +178,27 @@ fn reading(reader: &Reader, position: impl Fn(Time) -> Vec3 + Sync, readout: Tim
     reader.phase(Vec3::ZERO, &Mass::point(1.0, position), readout)
 }
 
+/// As [`reading`], cutting the quadrature at `breaks` (what `cav_sim::read::mass` hands the reader
+/// for a motion with kinks).
+fn reading_cut(
+    reader: &Reader,
+    position: impl Fn(Time) -> Vec3 + Sync,
+    breaks: Vec<Time>,
+    readout: Time,
+) -> f64 {
+    let mut source = Mass::point(1.0, position);
+    source.breaks = breaks;
+    reader.phase(Vec3::ZERO, &source, readout)
+}
+
 /// The same closed form as the motions' before this task: radians of `f64` seconds.
 fn naive(motion: &Motion, seconds: f64) -> Vec3 {
     use std::f64::consts::TAU;
+    // A tree, with the clock as `f64` seconds (what a node's time was before this task: `launch + τ`
+    // rounded to one number, 7.6e-6 s at 4 × 10¹⁰ s): the tree evaluated at that rounded instant.
+    if !motion.is_plain() {
+        return Vec3::from_array(motion.position(Time::from_seconds(seconds), G));
+    }
     let [cx, cy, cz] = match motion {
         Motion::Linear { centre, .. } | Motion::Circular { centre, .. } | Motion::Modes { centre, .. } => {
             *centre
@@ -143,12 +254,16 @@ fn quat_bits(q: Quat) -> [u64; 4] {
 fn measure_dyadic() -> f64 {
     let reader = Reader::new(Instrument::aion10());
     let t0 = start();
+    let flight = reader.instrument().flight_time();
     let mut worst = 0.0f64;
+    let mut kink_worst = 0.0f64;
     let mut control_worst = 0.0f64;
     for (name, motion) in motions() {
         let place = |t: Time| Vec3::from_array(motion.position(t, G));
         let base = reading(&reader, place, t0);
         assert!(base.abs() > 1e-6, "{name}: the reading is a real signal ({base:e} rad)");
+        let kinks0 = motion.breaks_within(t0 - flight, t0);
+        let base_cut = (!kinks0.is_empty()).then(|| reading_cut(&reader, place, kinks0.clone(), t0));
         for n in NS {
             let t = later(t0, n);
             // The closed form, bit for bit, at 16 instants a flight apart.
@@ -159,6 +274,22 @@ fn measure_dyadic() -> f64 {
             }
             let d = (reading(&reader, place, t) - base).abs();
             worst = worst.max(d);
+            // Minor 5: every repeating tree that lists kinks is also read with its real
+            // `breaks_within(launch, t)` cuts across N = 1..10¹⁰.
+            if let Some(base_cut) = base_cut {
+                let launch0 = t0 - flight;
+                let launch = t - flight;
+                let kinks = motion.breaks_within(launch, t);
+                assert_eq!(kinks.len(), kinks0.len(), "{name} N = {n} kink count");
+                for (b0, b) in kinks0.iter().zip(&kinks) {
+                    // Each stored `Time` has `low == 0`, rounded to at most `2⁻³³` s (`1.16e-10` s).
+                    let off_diff = (b.since_exact(launch) - b0.since_exact(launch0)).abs();
+                    assert!(off_diff <= 2.5e-10, "{name} N = {n} kink offset diff {off_diff:e} s");
+                }
+                let dc = (reading_cut(&reader, place, kinks, t) - base_cut).abs();
+                kink_worst = kink_worst.max(dc);
+                assert!(dc <= 1.0e-12, "{name} N = {n} kink-cut diff {dc:e} rad");
+            }
         }
         // Control: the f64-seconds form, at N = 10⁸.
         let n = 100_000_000u64;
@@ -188,8 +319,9 @@ fn measure_dyadic() -> f64 {
         worst = worst.max((reader.phase(Vec3::ZERO, &body(o.clone()), t) - base).abs());
     }
     assert_eq!(worst, 0.0, "the reading N periods on is the reading now, bit for bit");
+    assert!(kink_worst <= 1.0e-12, "kink-cut Repeat readings within 1e-12 rad: {kink_worst:e}");
     eprintln!(
-        "C4: worst reading difference {worst:e} rad; the f64-seconds control {control_worst:e} rad at N = 1e8"
+        "C4: worst reading difference {worst:e} rad (kink-cut {kink_worst:e} rad); the f64-seconds control {control_worst:e} rad at N = 1e8"
     );
     worst
 }
@@ -308,4 +440,49 @@ fn the_phases_of_a_flights_nodes_are_one_phase_at_any_time() {
         }
     }
     assert!(dropped > 1.0e-12, "control: {dropped:e}");
+}
+
+/// I4 (c) and Minor 5 (TASK-S6-10 review): `TimeMap::Rate::invert` (`divide_time`) keeps
+/// sub-nanosecond accuracy at 30 years (`1e9` s) for non-dyadic rates `< 4096` (`0.1, 0.3, 1.1,
+/// 100.3`), and `Repeat`'s `copy_of` keeps exact integer copy indices past `2⁵³` copies (`t = 1e12` s
+/// with `period = 1e-4` s, `10¹⁶` copies). Controls: the `f64`-seconds fallback `tau.seconds() /
+/// rate` misses 30-year kink inversion by `> 1e-8` s, and `(grid.seconds() / period).round() as i64`
+/// shifts by at least one copy at `10¹⁶` copies.
+#[test]
+fn non_dyadic_rate_inversion_and_copy_count_keep_their_digits_at_decades() {
+    let t_true = Time::from_seconds(1.0e9) + 0.123_456_789;
+    let mut control_miss = 0.0_f64;
+    for rate in [0.1, 0.3, 1.1, 100.3] {
+        let map = TimeMap::Rate { rate, offset: 1.25 };
+        let tau = map.apply(t_true);
+        let back = map.invert(tau);
+        let err = back.since_exact(t_true).abs();
+        assert!(err <= 1.0e-9, "rate {rate}: invert(apply(t)) missed by {err:e} s");
+        // Control: dividing `tau - offset` in a single `f64` loses ~5e-8 s at 1e9 s.
+        let lossy = Time::from_seconds(tau.minus(Time::from_seconds(1.25)).seconds() / rate);
+        control_miss = control_miss.max(lossy.since_exact(t_true).abs());
+    }
+    assert!(control_miss > 1.0e-8, "control: f64 division must miss by > 1e-8 s, got {control_miss:e} s");
+
+    // `copy_of` past 2⁵³ copies: `period = 2⁻¹⁴` s (= 61.03515625 µs, exact binary) at `t = 2⁴⁰` s
+    // (`2⁵⁴` exact copies) plus a non-dyadic check at `t = 1e12` s with `period = 1e-4` s.
+    let period = 1.0e-4;
+    let base_k: i64 = 10_000_000_000_000_001;
+    let exact_seam = Time::from_periods(base_k, period);
+    let repeat = Motion::Repeat { period, motion: Box::new(Motion::Static { position: [2.0, 0.0, 1.0] }) };
+    let lo = exact_seam - 0.5 * period;
+    let hi = exact_seam + 0.5 * period;
+    let kinks = repeat.breaks_within(lo, hi);
+    assert_eq!(kinks.len(), 1, "exactly one seam in [seam - p/2, seam + p/2]: {kinks:?}");
+    assert!(
+        kinks[0].since_exact(exact_seam).abs() <= 1.0e-12,
+        "seam diff {:e}",
+        kinks[0].since_exact(exact_seam)
+    );
+    // Control: `f64` rounding of `grid.seconds() / period` cannot represent `10¹⁶ + 1` (odd > 2⁵³).
+    let t_in_odd_copy = exact_seam + 0.25 * period;
+    let rest = t_in_odd_copy.rem(period);
+    let grid = t_in_odd_copy.minus(Time::from_seconds(rest));
+    let f64_k = (grid.seconds() / period).round() as i64;
+    assert_ne!(f64_k, base_k, "control: f64 copy index loses the unit bit past 2^53");
 }

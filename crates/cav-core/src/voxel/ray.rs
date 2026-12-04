@@ -41,7 +41,8 @@ use crate::Vec3;
 mod body;
 pub use body::leaf_of;
 
-use super::world::{BRICK_SIDE, Brick, ChunkKey, MAX_KEY, SUB_SIDE, WorldGrid};
+use super::world::{BRICK_SIDE, Brick, ChunkCells, ChunkKey, MAX_KEY, Piece, SUB_SIDE, WorldGrid};
+use super::{Aabb, Cover, Grid};
 
 /// The most DDA steps (cells, sub-blocks, chunks and bricks above, at every level) one ray may
 /// take before it stops and says so: `docs/slices/S25.md` §3.1 X5. A ray across 10 km of
@@ -408,7 +409,8 @@ impl Occupancy {
         if !finite_vec3(origin) || !finite_vec3(direction) || max_t.is_nan() || max_t < 0.0 {
             return Cast { hit: None, steps: 0, stopped: false };
         }
-        let mut walk = Walk { occupancy: self, origin, direction, steps: 0, stopped: false };
+        let mut source = OccupancySource(self);
+        let mut walk = Walk { source: &mut source, origin, direction, steps: 0, stopped: false };
         let hit = self.bounds.and_then(|(lo, hi)| {
             let shifts = self.shifts();
             let top = shifts.len() - 1;
@@ -708,6 +710,205 @@ impl Occupancy {
     }
 }
 
+/// What streaming knows of a level-0 chunk when a ray walks the world ([`cast_world`],
+/// TASK-S25-33).
+#[derive(Clone, Copy, Debug)]
+pub enum ChunkLookup<'a> {
+    /// The chunk is resident and holds these voxelised cells.
+    Occupied(&'a ChunkCells),
+    /// The chunk was voxelised and holds no matter.
+    Empty,
+    /// The chunk is not resident: test the pieces' conservative `cover` instead.
+    Missing,
+}
+
+/// Casts `origin + t·direction`, `0 ≤ t ≤ max_t`, through a world on `grid` made of `pieces`:
+/// where `chunk_lookup` reports a chunk resident ([`ChunkLookup::Occupied`] or
+/// [`ChunkLookup::Empty`]), its voxelised cells decide; where a chunk is [`ChunkLookup::Missing`],
+/// the pieces' conservative `cover` on the grid's sample boxes decides, so matter past the
+/// resident chunks is picked without waiting (TASK-S25-33). `extra_bounds`, if given, widens the
+/// chunk range beyond `pieces` (for resident chunks outside the pieces' boxes).
+#[must_use]
+pub fn cast_world<'a>(
+    grid: &WorldGrid,
+    pieces: &[Piece<'_>],
+    extra_bounds: Option<(ChunkKey, ChunkKey)>,
+    chunk_lookup: impl FnMut(ChunkKey) -> ChunkLookup<'a>,
+    origin: Vec3,
+    direction: Vec3,
+    max_t: f64,
+) -> Cast {
+    if !finite_vec3(origin) || !finite_vec3(direction) || max_t.is_nan() || max_t < 0.0 {
+        return Cast { hit: None, steps: 0, stopped: false };
+    }
+    let piece_bounds = pieces
+        .iter()
+        .map(|p| p.solid.bounds())
+        .reduce(|a, b| a.union(&b))
+        .map(|extent| grid.bricks_of(0, &extent));
+    let bounds = match (piece_bounds, extra_bounds) {
+        (Some((alo, ahi)), Some((blo, bhi))) => Some((
+            ChunkKey::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)),
+            ChunkKey::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z)),
+        )),
+        (a, b) => a.or(b),
+    };
+    let Some((lo, hi)) = bounds else {
+        return Cast { hit: None, steps: 0, stopped: false };
+    };
+    let mut top = 0u32;
+    while (0..3).any(|a| (hi.to_array()[a] >> top) - (lo.to_array()[a] >> top) > 1) {
+        top += 1;
+    }
+    let mut shifts = vec![CELL_SHIFT, SUB_SHIFT, CHUNK_SHIFT];
+    shifts.extend((1..=top).map(|l| CHUNK_SHIFT + l));
+    let mut source = WorldCover { grid, pieces, extra_bounds, lookup: chunk_lookup, current: None };
+    let mut walk = Walk { source: &mut source, origin, direction, steps: 0, stopped: false };
+    let top_idx = shifts.len() - 1;
+    let s = shifts[top_idx] - CHUNK_SHIFT;
+    let (clo, chi) = (lo.to_array().map(|v| v >> s), hi.to_array().map(|v| v >> s));
+    let (ta, tb) = walk.span(shifts[top_idx], clo, chi, 0.0, max_t);
+    let hit = if ta < tb || (ta == tb && ta == 0.0 && direction == Vec3::ZERO) {
+        walk.range(&shifts, top_idx, clo, chi, ta, tb)
+    } else {
+        None
+    };
+    Cast { hit: if walk.stopped { None } else { hit }, steps: walk.steps, stopped: walk.stopped }
+}
+
+trait RaySource {
+    fn grid(&self) -> &WorldGrid;
+    fn marked(&mut self, shift: u32, c: [i64; 3]) -> bool;
+}
+
+struct OccupancySource<'a>(&'a Occupancy);
+
+impl RaySource for OccupancySource<'_> {
+    fn grid(&self) -> &WorldGrid {
+        &self.0.grid
+    }
+
+    fn marked(&mut self, shift: u32, c: [i64; 3]) -> bool {
+        self.0.marked(shift, c)
+    }
+}
+
+enum ChunkCover {
+    Empty,
+    Full,
+    Resident(Brick),
+    Pieces { grid: Grid, active: Vec<usize> },
+}
+
+struct WorldCover<'g, 'p, F> {
+    grid: &'g WorldGrid,
+    pieces: &'p [Piece<'p>],
+    extra_bounds: Option<(ChunkKey, ChunkKey)>,
+    lookup: F,
+    /// The single chunk the DDA is inside right now: `Walk::range` visits each chunk once and
+    /// tests all its sub-blocks and cells before stepping to the next chunk.
+    current: Option<(ChunkKey, ChunkCover)>,
+}
+
+impl<'a, F: FnMut(ChunkKey) -> ChunkLookup<'a>> WorldCover<'_, '_, F> {
+    fn chunk_cover(&mut self, key: ChunkKey) -> &ChunkCover {
+        let needs_load = self.current.as_ref().is_none_or(|(k, _)| *k != key);
+        if needs_load {
+            let state = match (self.lookup)(key) {
+                ChunkLookup::Occupied(cells) => ChunkCover::Resident(Brick::of_cells(cells)),
+                ChunkLookup::Empty => ChunkCover::Empty,
+                ChunkLookup::Missing => {
+                    let tree_grid = self.grid.chunk_grid(key);
+                    let boxed = tree_grid.sample_box([0, 0, 0], BRICK_SIDE);
+                    let mut active = Vec::new();
+                    let mut full = false;
+                    for (idx, piece) in self.pieces.iter().enumerate() {
+                        if !piece.solid.bounds().overlaps(&boxed) {
+                            continue;
+                        }
+                        match piece.solid.cover(&boxed) {
+                            Cover::Outside => {}
+                            Cover::Inside if active.is_empty() => {
+                                full = true;
+                                break;
+                            }
+                            _ => active.push(idx),
+                        }
+                    }
+                    if full {
+                        ChunkCover::Full
+                    } else if active.is_empty() {
+                        ChunkCover::Empty
+                    } else {
+                        ChunkCover::Pieces { grid: tree_grid, active }
+                    }
+                }
+            };
+            self.current = Some((key, state));
+        }
+        &self.current.as_ref().expect("populated above").1
+    }
+}
+
+impl<'a, F: FnMut(ChunkKey) -> ChunkLookup<'a>> RaySource for WorldCover<'_, '_, F> {
+    fn grid(&self) -> &WorldGrid {
+        self.grid
+    }
+
+    fn marked(&mut self, shift: u32, c: [i64; 3]) -> bool {
+        if shift > CHUNK_SHIFT {
+            let l = shift - CHUNK_SHIFT;
+            if let Some((elo, ehi)) = self.extra_bounds {
+                let in_extra =
+                    (0..3).all(|a| c[a] >= (elo.to_array()[a] >> l) && c[a] <= (ehi.to_array()[a] >> l));
+                if in_extra {
+                    return true;
+                }
+            }
+            let lo = Vec3::from_array(std::array::from_fn(|a| plane(self.grid, a, c[a] << shift)));
+            let hi = Vec3::from_array(std::array::from_fn(|a| plane(self.grid, a, (c[a] + 1) << shift)));
+            let boxed = Aabb::new(lo, hi);
+            return self
+                .pieces
+                .iter()
+                .any(|p| p.solid.bounds().overlaps(&boxed) && p.solid.cover(&boxed) != Cover::Outside);
+        }
+        let per = i64::from(BRICK_SIDE / SUB_SIDE);
+        let side = i64::from(BRICK_SIDE);
+        let key = match shift {
+            CHUNK_SHIFT => ChunkKey::new(c[0], c[1], c[2]),
+            SUB_SHIFT => ChunkKey::new(c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per)),
+            _ => ChunkKey::new(c[0] >> CHUNK_SHIFT, c[1] >> CHUNK_SHIFT, c[2] >> CHUNK_SHIFT),
+        };
+        let pieces = self.pieces;
+        match self.chunk_cover(key) {
+            ChunkCover::Empty => false,
+            ChunkCover::Full => true,
+            ChunkCover::Resident(brick) => match shift {
+                CHUNK_SHIFT => brick.mask != 0,
+                SUB_SHIFT => {
+                    let s = c.map(|v| v.rem_euclid(per));
+                    (brick.mask >> (s[0] + 4 * s[1] + 16 * s[2])) & 1 == 1
+                }
+                _ => brick.get(c.map(|v| v.rem_euclid(side) as u32)),
+            },
+            ChunkCover::Pieces { grid: tree_grid, active } => match shift {
+                CHUNK_SHIFT => true,
+                SUB_SHIFT => {
+                    let corner = c.map(|v| (v.rem_euclid(per) as u32) * SUB_SIDE);
+                    let boxed = tree_grid.sample_box(corner, SUB_SIDE);
+                    active.iter().any(|&i| pieces[i].solid.cover(&boxed) != Cover::Outside)
+                }
+                _ => {
+                    let in_chunk = c.map(|v| v.rem_euclid(side) as u32);
+                    let boxed = tree_grid.sample_box(in_chunk, 1);
+                    active.iter().any(|&i| pieces[i].solid.cover(&boxed) != Cover::Outside)
+                }
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's fault: the finest crossings accumulated rather than made from their planes.
@@ -715,17 +916,18 @@ thread_local! {
 }
 
 /// One ray's walk through the levels.
-struct Walk<'a> {
-    occupancy: &'a Occupancy,
+struct Walk<'a, S: RaySource> {
+    source: &'a mut S,
     origin: Vec3,
     direction: Vec3,
     steps: u64,
     stopped: bool,
 }
 
-impl Walk<'_> {
+impl<S: RaySource> Walk<'_, S> {
     /// The time the ray crosses plane `index · 2^shift` (finest planes) along `axis`.
     fn t(&self, axis: usize, shift: u32, index: i64) -> f64 {
+        let grid = self.source.grid();
         #[cfg(test)]
         if ACCUMULATED.with(std::cell::Cell::get) && shift == CELL_SHIFT {
             // The control's fault: the crossing stepped from the chunk's first plane by adding
@@ -733,13 +935,13 @@ impl Walk<'_> {
             let side = i64::from(BRICK_SIDE);
             let first = index.div_euclid(side) * side;
             let d = self.direction.to_array()[axis];
-            let mut t = (plane(&self.occupancy.grid, axis, first) - self.origin.to_array()[axis]) / d;
+            let mut t = (plane(grid, axis, first) - self.origin.to_array()[axis]) / d;
             for _ in first..index {
-                t += self.occupancy.grid.pitch / d;
+                t += grid.pitch / d;
             }
             return t;
         }
-        let p = plane(&self.occupancy.grid, axis, index << shift);
+        let p = plane(grid, axis, index << shift);
         (p - self.origin.to_array()[axis]) / self.direction.to_array()[axis]
     }
 
@@ -747,7 +949,7 @@ impl Walk<'_> {
     fn span(&self, shift: u32, lo: [i64; 3], hi: [i64; 3], ta: f64, tb: f64) -> (f64, f64) {
         let fine = |v: [i64; 3], end: i64| v.map(|c| (c + end) << shift);
         let (near, far) = first_contact(
-            &self.occupancy.grid,
+            self.source.grid(),
             self.origin,
             self.direction,
             fine(lo, 0),
@@ -765,10 +967,11 @@ impl Walk<'_> {
         if d == 0.0 {
             // Inside `[plane(c), plane(c + 1))`: found by the planes themselves.
             let o = self.origin.to_array()[axis];
+            let grid = self.source.grid();
             let (mut a, mut b) = (lo, hi);
             while a < b {
                 let m = a + (b - a + 1) / 2;
-                if plane(&self.occupancy.grid, axis, m << shift) <= o { a = m } else { b = m - 1 }
+                if plane(grid, axis, m << shift) <= o { a = m } else { b = m - 1 }
             }
             return a;
         }
@@ -819,7 +1022,7 @@ impl Walk<'_> {
             let leave = exits[0].min(exits[1]).min(exits[2]);
             let exit = leave.min(tb);
             let inside = enter < exit || (enter == 0.0 && exit == 0.0 && self.direction == Vec3::ZERO);
-            if inside && self.occupancy.marked(shift, c) {
+            if inside && self.source.marked(shift, c) {
                 if level == 0 {
                     return Some(Hit { cell: c, t: enter });
                 }

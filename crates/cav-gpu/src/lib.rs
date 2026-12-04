@@ -10,7 +10,8 @@
 //! crate uses the one pinned version.
 //!
 //! ## What it may depend on
-//! Of the workspace, `cav-core` only (today it needs none of it).
+//! Of the workspace, `cav-core` and `cav-prof` (`cav-prof` for `GpuMemoryKind` and
+//! `MemoryLedger`; `cav-validate` and `cav-memtest` in its tests).
 //! It must not hold anything that knows what is being drawn or computed for a scene: no scene
 //! spec, no renderer, no engine, no windows.
 

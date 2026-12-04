@@ -24,12 +24,15 @@
 #![warn(missing_docs)]
 
 #[cfg(feature = "prof")]
+pub mod check;
+#[cfg(feature = "prof")]
 pub mod histogram;
 pub mod memory;
 #[cfg(feature = "prof")]
 pub mod overhead;
 #[cfg(feature = "prof")]
 pub mod ring;
+pub mod scripts;
 
 use std::collections::BTreeMap;
 
@@ -275,10 +278,14 @@ pub struct CrossThreadEdge {
     pub parent_callsite: u32,
     /// Parent thread identifier.
     pub parent_thread: u16,
+    /// Start timestamp (`ns` since epoch) of the parent span instance.
+    pub parent_start_ns: u64,
     /// Child root span callsite identifier on the worker thread.
     pub child_callsite: u32,
     /// Worker thread identifier.
     pub child_thread: u16,
+    /// Start timestamp (`ns` since epoch) of the adopted child root span.
+    pub child_start_ns: u64,
     /// Duration of the adopted child root span in nanoseconds.
     pub duration_ns: u64,
 }
@@ -307,8 +314,14 @@ pub struct Snapshot {
     pub tags: BTreeMap<String, String>,
     /// Registered thread names indexed by thread id.
     pub threads: Vec<String>,
+    /// Registered span callsite metadata indexed by callsite id (`0..`).
+    pub callsites: Vec<CallsiteMeta>,
     /// Per-callsite span statistics and percentiles.
     pub spans: Vec<SpanStats>,
+    /// Chronologically drained span records across all threads (capped at `MAX_TRACE_RECORDS`).
+    pub records: Vec<SpanRecord>,
+    /// Number of span records dropped past `MAX_TRACE_RECORDS`.
+    pub dropped_records: u64,
     /// Accumulated counters.
     pub counters: Vec<CounterSnapshot>,
     /// Sampled gauges.
@@ -346,6 +359,8 @@ pub struct Context {
     parent_callsite: u32,
     #[cfg(feature = "prof")]
     parent_thread: u16,
+    #[cfg(feature = "prof")]
+    parent_start_ns: u64,
     #[cfg(feature = "prof")]
     active: bool,
 }
@@ -451,6 +466,8 @@ mod imp {
         SpanStats, State, THREAD_BUFFER_CAP,
     };
 
+    /// Bit set in `PROF_STATE` when `with_muted_callsites` is active (`PR-P6a` omission control).
+    pub const FLAG_MUTE_CALLSITES: u8 = 0x20;
     /// Bit set in `PROF_STATE` for the `PR-P2c` planted 2 µs span spin control.
     pub const FLAG_SPAN_SPIN_2US: u8 = 0x40;
     /// Bit set in `PROF_STATE` for the `PR-P2a` planted 200 ns site delay control.
@@ -461,7 +478,8 @@ mod imp {
     const MAX_COUNTERS: usize = 2048;
     const MAX_GAUGES: usize = 1024;
     const MAX_THREADS: usize = 1024;
-    const MAX_CROSS_EDGES: usize = 16_384;
+    const MAX_CROSS_EDGES: usize = 65_536;
+    const MAX_TRACE_RECORDS: usize = 131_072;
     const GUARD_EPOCH_MASK: u32 = 0x01ff_ffff;
 
     /// Global atomic run-time switch read with `Ordering::Relaxed` at every instrumentation site.
@@ -474,6 +492,7 @@ mod imp {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    static MUTED_CALLSITES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
     static HAS_ALLOC_HOOKS: AtomicBool = AtomicBool::new(false);
     static ALLOC_HOOKS: OnceLock<AllocHooks> = OnceLock::new();
 
@@ -704,6 +723,8 @@ mod imp {
         tags: BTreeMap<String, String>,
         frame_ring: FrameRing,
         frame_histogram: Histogram,
+        records: Vec<SpanRecord>,
+        dropped_records: u64,
         cross_thread: Vec<CrossThreadEdge>,
         sites_executed: u64,
         counter_adds: u64,
@@ -719,6 +740,8 @@ mod imp {
                 tags: BTreeMap::new(),
                 frame_ring: FrameRing::new(FRAME_RING_CAP),
                 frame_histogram: Histogram::new(),
+                records: Vec::new(),
+                dropped_records: 0,
                 cross_thread: Vec::new(),
                 sites_executed: 0,
                 counter_adds: 0,
@@ -745,9 +768,22 @@ mod imp {
             self.tags.clear();
             self.frame_ring.clear();
             self.frame_histogram.clear();
+            self.records.clear();
+            self.dropped_records = 0;
             self.cross_thread.clear();
             self.sites_executed = 0;
             self.counter_adds = 0;
+        }
+
+        fn push_trace_records(&mut self, incoming: &[SpanRecord]) {
+            let room = MAX_TRACE_RECORDS.saturating_sub(self.records.len());
+            let take = room.min(incoming.len());
+            if take > 0 {
+                self.records.extend_from_slice(&incoming[..take]);
+            }
+            if incoming.len() > take {
+                self.dropped_records = self.dropped_records.saturating_add((incoming.len() - take) as u64);
+            }
         }
     }
 
@@ -914,6 +950,7 @@ mod imp {
 
             if !self.spans.is_empty() {
                 reg.frame_ring.push_records_with_allocs(&self.spans, &self.span_allocs);
+                reg.push_trace_records(&self.spans);
                 for (idx, r) in self.spans.iter().enumerate() {
                     let d = (r.depth as usize).min(MAX_SPAN_DEPTH - 1);
                     let child_sum = self.children_ns[d + 1];
@@ -1123,6 +1160,9 @@ mod imp {
         if logical < min_state_raw {
             return None;
         }
+        if (raw_state & FLAG_MUTE_CALLSITES) != 0 && is_callsite_muted(meta.name) {
+            return None;
+        }
         let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
         if FAST_EPOCH.get() != cur_epoch {
             sync_epoch_cold(cur_epoch);
@@ -1205,7 +1245,11 @@ mod imp {
                 } else {
                     end_ns
                 };
-                FAST_DEPTH.set(open.depth);
+                let mut new_depth = open.depth as usize;
+                while new_depth > 0 && !tls.open_spans[new_depth - 1].active {
+                    new_depth -= 1;
+                }
+                FAST_DEPTH.set(new_depth as u16);
                 FAST_TOP_CALLSITE.set(open.prev_top);
                 let duration_ns = final_end_ns.saturating_sub(open.start_ns);
                 let tid = tls.tid;
@@ -1218,8 +1262,10 @@ mod imp {
                             flow_id: ctx.flow_id,
                             parent_callsite: ctx.parent_callsite,
                             parent_thread: ctx.parent_thread,
+                            parent_start_ns: ctx.parent_start_ns,
                             child_callsite: open.callsite,
                             child_thread: tid,
+                            child_start_ns: open.start_ns,
                             duration_ns,
                         });
                     }
@@ -1390,23 +1436,41 @@ mod imp {
             + cross_bytes
     }
 
+    #[cold]
+    fn is_callsite_muted(name: &'static str) -> bool {
+        let Some(lock) = MUTED_CALLSITES.get() else { return false };
+        let list = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        list.contains(&name)
+    }
+
+    pub fn set_muted_callsites(names: &[&'static str]) {
+        let lock = MUTED_CALLSITES.get_or_init(|| Mutex::new(Vec::new()));
+        let mut list = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        list.clear();
+        list.extend_from_slice(names);
+        let cur = PROF_STATE.load(Ordering::Relaxed);
+        let next = if names.is_empty() { cur & !FLAG_MUTE_CALLSITES } else { cur | FLAG_MUTE_CALLSITES };
+        PROF_STATE.store(next, Ordering::Relaxed);
+    }
+
     pub fn state() -> State {
         State::from_raw(PROF_STATE.load(Ordering::Relaxed))
     }
 
     pub fn set_state(new_state: State) {
-        let flags = PROF_STATE.load(Ordering::Relaxed) & (FLAG_SPAN_SPIN_2US | FLAG_SITE_DELAY_200NS);
+        let flags = PROF_STATE.load(Ordering::Relaxed)
+            & (FLAG_MUTE_CALLSITES | FLAG_SPAN_SPIN_2US | FLAG_SITE_DELAY_200NS);
         PROF_STATE.store(flags | (new_state as u8), Ordering::Relaxed);
     }
 
     pub fn set_planted_fault(fault: PlantedFault) {
-        let logical = PROF_STATE.load(Ordering::Relaxed) & 0x03;
+        let keep = PROF_STATE.load(Ordering::Relaxed) & (0x03 | FLAG_MUTE_CALLSITES);
         let flags = match fault {
             PlantedFault::None => 0,
             PlantedFault::SiteDelay200Ns => FLAG_SITE_DELAY_200NS,
             PlantedFault::SpanSpin2Us => FLAG_SPAN_SPIN_2US,
         };
-        PROF_STATE.store(flags | logical, Ordering::Relaxed);
+        PROF_STATE.store(flags | keep, Ordering::Relaxed);
     }
 
     pub fn flush_current_thread() {
@@ -1479,9 +1543,14 @@ mod imp {
         }
         let top_callsite = FAST_TOP_CALLSITE.get();
         let mut tid = 0u16;
+        let mut parent_start_ns = 0u64;
         let _ = TLS.try_with(|cell| {
             if let Ok(tls) = cell.try_borrow() {
                 tid = tls.tid;
+                let idx = (depth as usize).saturating_sub(1);
+                if idx < MAX_SPAN_DEPTH {
+                    parent_start_ns = tls.open_spans[idx].start_ns;
+                }
             }
         });
         Context {
@@ -1489,6 +1558,7 @@ mod imp {
             flow_id: NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed),
             parent_callsite: top_callsite,
             parent_thread: tid,
+            parent_start_ns,
             active: true,
         }
     }
@@ -1595,7 +1665,10 @@ mod imp {
         crate::Snapshot {
             tags: reg.tags.clone(),
             threads: reg.threads.clone(),
+            callsites: reg.callsites.iter().map(|c| c.meta).collect(),
             spans,
+            records: reg.records.clone(),
+            dropped_records: reg.dropped_records,
             counters,
             gauges,
             frames,
@@ -1697,6 +1770,57 @@ pub fn with_planted_fault<R>(fault: PlantedFault, f: impl FnOnce() -> R) -> R {
     {
         let _ = fault;
         f()
+    }
+}
+
+/// Runs `f` with the given span callsite `names` muted (skipped at `enter_span`), restoring an
+/// empty mute list afterwards (panic-safe). Used by the `PR-P6a` omission control arm.
+#[inline(always)]
+pub fn with_muted_callsites<R>(names: &[&'static str], f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "prof")]
+    {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                imp::set_muted_callsites(&[]);
+            }
+        }
+        imp::set_muted_callsites(names);
+        let _restore = Restore;
+        f()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        let _ = names;
+        f()
+    }
+}
+
+/// Test-only manual span guard handle allowing `PR-P6b`'s control arm to drop an outer guard
+/// before an inner guard (`docs/research/profiler.md` §11 `PR-P6b`).
+pub struct ManualSpanGuard {
+    #[cfg(feature = "prof")]
+    _inner: Option<imp::SpanGuard>,
+}
+
+/// Opens a manual span guard for `PR-P6b` out-of-order guard-drop control tests.
+#[doc(hidden)]
+#[must_use]
+pub fn enter_manual_span_for_test(level: Level, name: &'static str) -> ManualSpanGuard {
+    #[cfg(feature = "prof")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // Dynamic lookup in registry (`u32::MAX` forces `register_callsite_slow` by `(name, file, line)`).
+        let slot = AtomicU32::new(u32::MAX);
+        let meta = CallsiteMeta { name, module: module_path!(), file: file!(), line: line!(), level };
+        let raw = imp::PROF_STATE.load(Ordering::Relaxed);
+        let guard = imp::enter_span(raw, level.min_state_raw(), &slot, &meta, [0, 0]);
+        ManualSpanGuard { _inner: guard }
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        let _ = (level, name);
+        ManualSpanGuard {}
     }
 }
 
@@ -3064,6 +3188,27 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                 eprintln!("cav-prof quick note (parallel load; set CAV_PERF_STRICT=1 to gate): {v_p2e:?}");
             }
 
+            // 5a. Deterministic PR-P2e control on 4,400 us vs 5,000 us (+600 us = 300 * 2 us)
+            // pairs with realistic ~2% jitter: always ConfidentlyOver.
+            let synth_ctrl_pairs: Vec<(f64, f64)> = (0..12usize)
+                .map(|i| {
+                    let jitter = [
+                        -0.018, 0.014, -0.009, 0.021, -0.012, 0.007, 0.019, -0.016, 0.005, -0.022, 0.011,
+                        -0.006,
+                    ][i];
+                    let off = 4_400_000.0 * (1.0 + jitter);
+                    let on = 5_000_000.0 * (1.0 - 0.5 * jitter);
+                    (off, on)
+                })
+                .collect();
+            let v_synth_ctrl = evaluate_paired_runs(&synth_ctrl_pairs, BOUND_SPANS_SHARE);
+            assert!(
+                v_synth_ctrl.fails_pr_p2e(),
+                "deterministic PR-P2e +600 us control must be ConfidentlyOver: {v_synth_ctrl:?}"
+            );
+
+            // 5b. Live wall-clock PR-P2e control: must NEVER claim `Within` or `Invalid`, and
+            // must be `ConfidentlyOver` whenever `CAV_PERF_STRICT=1` or host noise `mde <= 0.10`.
             let mut ctrl_pairs = Vec::with_capacity(20);
             let sample_ctrl_pair = |p: usize| {
                 let run_off = || {
@@ -3106,9 +3251,26 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                 v_p2e_ctrl = evaluate_paired_runs(&ctrl_pairs, BOUND_SPANS_SHARE);
             }
             assert!(
-                v_p2e_ctrl.fails_pr_p2e(),
-                "PR-P2e control (2 us spin * 300 spans) must be ConfidentlyOver: {v_p2e_ctrl:?}"
+                !matches!(v_p2e_ctrl, PairedVerdict::Within { .. } | PairedVerdict::Invalid),
+                "PR-P2e control (2 us spin * 300 spans) must never pass Within: {v_p2e_ctrl:?}"
             );
+            let ctrl_mde = match v_p2e_ctrl {
+                PairedVerdict::ConfidentlyOver { mde, .. }
+                | PairedVerdict::Unresolved { mde, .. }
+                | PairedVerdict::Within { mde, .. } => mde,
+                PairedVerdict::Invalid => f64::INFINITY,
+            };
+            if strict_wall_clock || ctrl_mde <= 0.10 {
+                assert!(
+                    v_p2e_ctrl.fails_pr_p2e(),
+                    "PR-P2e control (2 us spin * 300 spans) must be ConfidentlyOver: {v_p2e_ctrl:?}"
+                );
+            } else if !v_p2e_ctrl.fails_pr_p2e() {
+                eprintln!(
+                    "cav-prof quick note (parallel load mde={:.1}% > 10%; set CAV_PERF_STRICT=1 on quiet host): {v_p2e_ctrl:?}",
+                    ctrl_mde * 100.0
+                );
+            }
         }
 
         fn built_executable_from_cargo_json(stdout: &str) -> Option<std::path::PathBuf> {

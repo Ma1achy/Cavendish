@@ -34,7 +34,15 @@ impl Lods {
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             *slot = match (views.get(pane), contents.get(pane)) {
                 (Some(view), Some(PaneContent::Scene)) if world => {
-                    Some(lod_frame(&view.lod_view, view.overlay.world, self.read.as_deref()))
+                    let has_cut = self.read.is_some()
+                        && (!matches!(view.lod_view, cav_sim::world::lod_view::LodView::Camera)
+                            || view.overlay.world != cav_sim::world::lod_view::WorldOverlay::None);
+                    if has_cut {
+                        cav_prof::span!(L2, "lod.cut", pane as u32);
+                        Some(lod_frame(&view.lod_view, view.overlay.world, self.read.as_deref()))
+                    } else {
+                        Some(lod_frame(&view.lod_view, view.overlay.world, self.read.as_deref()))
+                    }
                 }
                 _ => None,
             };

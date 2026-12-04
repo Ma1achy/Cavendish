@@ -469,11 +469,18 @@ fn variants(body: &Value) -> Vec<(String, Option<&Value>)> {
 /// The schema of the field one step down from `body`.
 fn child_schema<'a>(root: &'a Value, body: &'a Value, seg: &Seg) -> Option<&'a Value> {
     match seg {
-        Seg::Field(name) => {
-            body.get("properties").and_then(|properties| properties.get(name.as_str())).or_else(|| {
+        Seg::Field(name) => body
+            .get("properties")
+            .and_then(|properties| properties.get(name.as_str()))
+            .or_else(|| {
                 variants(body).into_iter().find(|(variant, _)| variant == name).and_then(|(_, data)| data)
             })
-        }
+            .or_else(|| {
+                body.get("anyOf")?
+                    .as_array()?
+                    .iter()
+                    .find_map(|arm| deref(root, arm).get("properties")?.get(name.as_str()))
+            }),
         Seg::Index(_) => body.get("items").map(|items| deref(root, items)).or(body.get("items")),
     }
 }
@@ -532,6 +539,11 @@ fn kind_of(body: &Value) -> Kind {
     if !named.is_empty() {
         return Kind::Choice(named.into_iter().map(|(name, _)| name).collect());
     }
+    if let Some(any) = body.get("anyOf").and_then(Value::as_array)
+        && let Some(first) = any.iter().find(|s| s.get("type").and_then(Value::as_str) != Some("null"))
+    {
+        return kind_of(first);
+    }
     let types: Vec<&str> = match body.get("type") {
         Some(Value::String(one)) => vec![one.as_str()],
         Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
@@ -557,8 +569,20 @@ fn kind_of(body: &Value) -> Kind {
 fn entry_of(root: &Value, segs: &[Seg], stage: Stage, value: &Value) -> Result<Entry, String> {
     let site = site_at(root, segs)?;
     let looked = look(root, site);
-    let kind = kind_of(looked.body);
-    let keyword = |key: &str| looked.site.get(key).or_else(|| looked.body.get(key));
+    // An untagged union (`TimeRepr`: bare seconds below a span, `{span, offset}` past one) takes
+    // the group arm when its value is an object and its scalar arm otherwise.
+    let active_body = if value.is_object()
+        && let Some(any) = looked.body.get("anyOf").and_then(Value::as_array)
+        && let Some(obj) = any.iter().map(|arm| deref(root, arm)).find(|arm| {
+            arm.get("type").and_then(Value::as_str) == Some("object") || arm.get("properties").is_some()
+        }) {
+        obj
+    } else {
+        looked.body
+    };
+    let kind = kind_of(active_body);
+    let keyword =
+        |key: &str| looked.site.get(key).or_else(|| active_body.get(key)).or_else(|| looked.body.get(key));
     let number = |key: &str| keyword(key).and_then(Value::as_f64);
     let minimum =
         number("exclusiveMinimum").map(|v| (v, true)).or_else(|| number("minimum").map(|v| (v, false)));
@@ -1028,6 +1052,41 @@ mod tests {
             let at = [0, 1, spec.bodies.len() - 2, spec.bodies.len() - 1][n];
             spec.bodies[at].orientation = crate::Orientation::starter(kind);
         }
+        // Every primitive and combinator of the motion trees (TASK-S6-10), each as the whole
+        // motion of a body (the walk finds them by kind), after everything else so that no index
+        // the other tests use moves; then one tree of several kinds nested, whose paths
+        // (`bodies[n].motion.Sequence[1].motion.Warp.motion.…`) are walked, got and set too.
+        let first = spec.bodies[0].label.clone();
+        for kind in crate::Motion::KINDS.into_iter().skip(8) {
+            let mut motion = crate::Motion::starter(kind, [1.0, 2.0, 3.0]).unwrap();
+            if let crate::Motion::In { frame, .. } = &mut motion {
+                frame.clone_from(&first);
+            }
+            spec.bodies.push(crate::BodySpec::moving(&format!("tree {}", kind.to_lowercase()), 1.0, motion));
+        }
+        let nested = crate::Motion::Sequence(vec![
+            crate::Piece {
+                until: 10.0,
+                motion: crate::Motion::Pass { from: [0.0; 3], to: [4.0, 0.0, 0.0], start: 0.0, speed: 1.0 },
+            },
+            crate::Piece {
+                until: 30.0,
+                motion: crate::Motion::Warp {
+                    map: crate::TimeMap::Eased { from: 10.0, until: 20.0, ease: crate::Ease::SineInOut },
+                    motion: Box::new(crate::Motion::Sum(vec![
+                        crate::Motion::Static { position: [4.0, 0.0, 0.0] },
+                        crate::Motion::Linear {
+                            centre: [0.0; 3],
+                            amplitude: [0.0, 0.0, 0.5],
+                            frequency: 0.05,
+                            // At 10 s on its own clock it is at the middle of its swing, where the pass ended.
+                            phase: 90.0,
+                        },
+                    ])),
+                },
+            },
+        ]);
+        spec.bodies.push(crate::BodySpec::moving("nested", 1.0, nested));
         // A thrown body with every part of a law (TASK-S6-13), last so that no index moves.
         {
             use crate::live::{Drag, Force, Keyframe, Law, Live, LiveState, Spring, SpringEnd, TimeFunction};
@@ -1194,6 +1253,67 @@ mod tests {
         assert!(get(&whole, "name.first").unwrap_err().contains("single value"));
     }
 
+    /// **M7** (TASK-S6-10): nested motion paths get, set and list; a tree past its caps is
+    /// refused with the numbers. Criterion, written before measuring: the frequency of a `Linear`
+    /// four levels down (`bodies[n].motion.Sequence[1].motion.Warp.motion.Sum[1].Linear.frequency`)
+    /// is got, set to another value and read back, and set back the scene is the scene to the bit;
+    /// `ls` at each level lists the variant's fields; a chain of 16 `Reverse` is accepted and 17
+    /// refused saying "17 deep; at most 16"; 255 parts in a `Sum` (256 nodes with it) is accepted
+    /// and 256 refused saying "257 parts; at most 256"; a path of 4096 points is accepted and
+    /// 4097 refused saying how many.
+    #[test]
+    fn a_nested_motion_gets_and_sets_and_a_tree_past_its_caps_is_refused() {
+        use crate::{CurveKind, Motion, Point};
+        let spec = everything();
+        let n = spec.bodies.iter().position(|b| b.label == "nested").unwrap();
+        let at = format!("bodies[{n}].motion.Sequence[1].motion.Warp.motion.Sum[1].Linear.frequency");
+        let whole = spec.to_value();
+        assert_eq!(get(&whole, &at).unwrap(), &json!(0.05));
+        let (changed, before) = spec.edited(&at, &json!(0.1)).unwrap();
+        assert_eq!(before, json!(0.05));
+        assert_eq!(get(&changed.to_value(), &at).unwrap(), &json!(0.1));
+        assert_ne!(changed, spec);
+        let (undone, _) = changed.edited(&at, &before).unwrap();
+        assert_eq!(serde_json::to_string(&undone).unwrap(), serde_json::to_string(&spec).unwrap());
+        // `ls` at each level.
+        for (level, field) in [
+            (format!("bodies[{n}].motion"), "Sequence"),
+            (format!("bodies[{n}].motion.Sequence[1].motion"), "Warp"),
+            (format!("bodies[{n}].motion.Sequence[1].motion.Warp.motion.Sum[1]"), "Linear"),
+        ] {
+            let listed = ls(&spec, &level).unwrap();
+            assert!(!listed.is_empty(), "{level}");
+            let kinds: Vec<String> = listed.iter().map(|e| e.path.clone()).collect();
+            assert!(kinds.iter().any(|p| p.contains(field)), "{level}: {kinds:?}");
+        }
+        // The caps, each with the number it says.
+        let with = |motion: Motion| {
+            spec.edited(&format!("bodies[{n}].motion"), &serde_json::to_value(motion).unwrap())
+        };
+        let still = || Motion::Static { position: [0.0; 3] };
+        let chain = |depth: usize| {
+            (1..depth).fold(still(), |m, _| Motion::Reverse { about: 0.0, motion: Box::new(m) })
+        };
+        assert!(with(chain(16)).is_ok(), "16 deep is within the cap");
+        let why = with(chain(17)).unwrap_err();
+        assert!(why.contains("17 deep; at most 16") && why.contains("motion"), "{why}");
+        let wide = |parts: usize| Motion::Sum(vec![still(); parts]);
+        assert!(with(wide(255)).is_ok(), "256 nodes is within the cap");
+        let why = with(wide(256)).unwrap_err();
+        assert!(why.contains("257 parts; at most 256"), "{why}");
+        let walk = |points: usize| Motion::Path {
+            points: (0..points).map(|k| Point([k as f64, 0.0, 0.0])).collect(),
+            curve: CurveKind::Polyline,
+            corners: 0.0,
+            speed: 1.0,
+            ramp: 0.0,
+            start: 0.0,
+        };
+        assert!(with(walk(4096)).is_ok(), "4096 points is within the cap");
+        let why = with(walk(4097)).unwrap_err();
+        assert!(why.contains("4097 of them; from 2 to 4096") && why.contains("Path.points"), "{why}");
+    }
+
     #[test]
     fn every_number_takes_a_changed_value_and_gives_it_back() {
         // S2's review, finding 20: the walk above sets each leaf to the value it already has,
@@ -1236,7 +1356,7 @@ mod tests {
             assert!(numbers.iter().any(|entry| entry.path.ends_with(under)), "the walk has no {under}");
         }
         assert!(numbers.len() > 100, "{} numbers", numbers.len());
-        let (mut taken, mut refused, mut axes, mut powers) = (0, Vec::new(), 0, 0);
+        let (mut taken, mut refused, mut axes, mut jumps, mut powers) = (0, Vec::new(), 0, 0, 0);
         for entry in &numbers {
             let old = entry.value.as_f64().unwrap();
             // Another value of the same kind, close by: one more for a count, a part in a
@@ -1271,6 +1391,13 @@ mod tests {
                         let axis = entry.path.rsplit_once('[').unwrap().0;
                         assert!(why.contains(axis) && why.contains("unit vector"), "{}: {why}", entry.path);
                         axes += 1;
+                    } else if why.contains("is a jump of") {
+                        // A motion tree's pieces must meet (TASK-S6-10): a neighbouring value of
+                        // a number that places a joint breaks it, and the refusal says where, and
+                        // in which body.
+                        assert!(why.contains("Sequence[") || why.contains("Repeat"), "{}: {why}", entry.path);
+                        assert!(why.contains("(body `"), "{}: {why}", entry.path);
+                        jumps += 1;
                     } else if entry.path.ends_with(".Live.step") {
                         // A live body's step is a power of two (TASK-S6-13): 0.1 % more is not.
                         assert!(why.contains("power of two"), "{}: {why}", entry.path);
@@ -1283,7 +1410,9 @@ mod tests {
         }
         assert!(refused.len() <= 4, "refused: {refused:?}");
         assert_eq!(axes, 12, "every component of the four orientations' axes is refused alone");
-        assert!(taken >= numbers.len() - 4 - axes - powers);
+        assert!(jumps >= 4, "the sequence and the repeat guard their joints: {jumps} refusals");
+        assert_eq!(powers, 1, "the live body's step guards its power-of-two constraint");
+        assert!(taken >= numbers.len() - 4 - axes - jumps - powers);
         // Control: the comparison sees a field that is not put back.
         let (changed, _) = spec.edited("array.schedule.gaps.on", &json!(5)).unwrap();
         assert_ne!(changed, spec);
@@ -1337,7 +1466,11 @@ mod tests {
         let motion = entry(&spec, "bodies[0].motion").unwrap();
         assert_eq!(motion.variant.as_deref(), Some("Linear"));
         let Kind::Choice(kinds) = &motion.kind else { panic!("a choice") };
-        assert_eq!(kinds, &["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes", "Live"]);
+        assert_eq!(kinds.as_slice(), crate::Motion::KINDS.as_slice());
+        assert_eq!(
+            kinds[..8],
+            ["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes", "Live"]
+        );
         let inside: Vec<String> =
             ls(&spec, "bodies[0].motion.Linear").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(inside, ["centre", "amplitude", "frequency", "phase"]);

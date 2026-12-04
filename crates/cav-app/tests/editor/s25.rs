@@ -38,12 +38,12 @@ fn click_the_world_from(
 #[test]
 fn picking_finds_the_world() {
     // E8b. Criterion (written before measuring): in `town`, a click in the middle of a view
-    // looking east at building 3's west face, from 6 m west of it at 2 m up, selects the world;
-    // the pick names the piece `building 3` and a cell whose west plane is the face to within one
-    // finest cell (0.1 m) and whose y and z span the eye's (the ray is the view's axis). Control:
-    // the same click with the eye 5 cm over the roof, the ray grazing above it, does not name
-    // building 3 (a pick that ignored where the ray goes would); and a click at the sky names no
-    // cell and selects nothing.
+    // looking east at building 3's west face, from 6 m west of it at 2 m up, selects that piece
+    // (`Target::WorldPiece(building + 1)`); the pick names the piece `building 3` and a cell whose
+    // west plane is the face to within one finest cell (0.1 m) and whose y and z span the eye's
+    // (the ray is the view's axis). Control: the same click with the eye 5 cm over the roof, the
+    // ray grazing above it, does not name building 3 (a pick that ignored where the ray goes
+    // would); and a click at the sky names no cell and selects nothing.
     let mut rig = Rig::new();
     rig.shell.run("load town").unwrap();
     let (lo, hi) = piece_box(&rig, "building 3");
@@ -55,7 +55,11 @@ fn picking_finds_the_world() {
 
     let picked = click_the_world_from(&mut rig, [face - 6.0, y, 2.0], 0.0, 0.0);
     let (cell, piece) = picked.expect("the click picked the world");
-    assert_eq!(rig.shell.engine.selection(), Some(Target::World), "the world is selected");
+    assert_eq!(
+        rig.shell.engine.selection(),
+        Some(Target::WorldPiece(building + 1)),
+        "building 3's piece is selected"
+    );
     assert_eq!(piece, Some(building), "the piece picked is building 3 (got {piece:?})");
     let pitch = plane(0, 1) - plane(0, 0);
     assert!(
@@ -75,7 +79,7 @@ fn picking_finds_the_world() {
     // Control: the sky.
     let sky = click_the_world_from(&mut rig, [face - 6.0, y, 2.0], 180.0, 60.0);
     assert_eq!(sky, None, "the sky names no cell");
-    assert_ne!(rig.shell.engine.selection(), Some(Target::World), "the sky selects nothing of the world");
+    assert_eq!(rig.shell.engine.selection(), None, "the sky selects nothing");
     println!(
         "E8b: building 3 picked at cell {cell:?} (face at x = {face} m); over the roof {over:?}; under it {under:?}"
     );
@@ -490,7 +494,7 @@ fn the_nearer_of_a_body_and_the_world_is_picked() {
         (rig.shell.engine.selection(), rig.shell.world_pick)
     };
     let (sel, wp) = click_centre(&mut rig);
-    assert_eq!(sel, Some(Target::World), "no body: clicking selects the world");
+    assert_eq!(sel, Some(Target::WorldPiece(building + 1)), "no body: clicking selects building 3");
     assert_eq!(wp.and_then(|(_, p)| p), Some(building));
 
     let add_box = |rig: &mut Rig, x: f64| {
@@ -525,7 +529,11 @@ fn the_nearer_of_a_body_and_the_world_is_picked() {
     rig.shell.run("remove bodies[0]").unwrap();
     add_box(&mut rig, face + 1.0);
     let (sel, wp) = click_centre(&mut rig);
-    assert_eq!(sel, Some(Target::World), "the building wall blocks selecting the voxel box behind it");
+    assert_eq!(
+        sel,
+        Some(Target::WorldPiece(building + 1)),
+        "the building wall blocks selecting the voxel box behind it"
+    );
     assert_eq!(wp.and_then(|(_, p)| p), Some(building));
 
     // Non-voxel point mass: selectable within GRAB_RADIUS in front of the wall, occluded behind it.
@@ -544,7 +552,11 @@ fn the_nearer_of_a_body_and_the_world_is_picked() {
     rig.shell.run(&format!("set bodies[0].motion.Static.position [{},{y},2.0]", face + 1.0)).unwrap();
     rig.frames(vec![vec![]; 2]);
     let (sel, wp) = click_centre(&mut rig);
-    assert_eq!(sel, Some(Target::World), "the building wall blocks selecting the point mass behind it");
+    assert_eq!(
+        sel,
+        Some(Target::WorldPiece(building + 1)),
+        "the building wall blocks selecting the point mass behind it"
+    );
     assert_eq!(wp.and_then(|(_, p)| p), Some(building));
 }
 
@@ -635,4 +647,239 @@ fn clicking_and_probing_a_turned_hidden_or_absent_body_follows_what_is_drawn() {
         Some(Target::Body(1)),
         "control: before `vanishes`, `bar` is picked"
     );
+}
+
+// ---- TASK-S25-33: non-resident cover picking & world pieces as selection targets ----
+
+#[test]
+fn picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern() {
+    // TASK-S25-33 (part 1). Criterion (written before measuring):
+    // (1) In `town` with an added distant box piece `"watchtower"` (`4 × 4 × 12` m centred at
+    //     `[450, -47.5, 6]`, west face at `x = 448` m — ~410 m east of `building 3`, far past the
+    //     camera's level-0 resident chunk ring), after settling streaming with the eye near
+    //     `building 3` (`x = 29, y = -47.5`), near chunks are resident (`!frame.chunks.is_empty()`)
+    //     while NO level-0 chunk near `watchtower` (`kx ∈ 139..=142`) is in `frame.chunks`.
+    // (2) Looking north of `building 3` straight east at `watchtower` (`y = -18`, clear of town's
+    //     buildings, `z = 8` m): `tools::world_hit`, `tools::pick`, and a viewport click
+    //     (`rig.click`) all hit `watchtower`'s west face (`cell[0] = 4480`, `point[0] = 448.0` m to
+    //     1e-9 m), select `Target::WorldPiece(watchtower + 1)`, and report `watchtower · cell …` in
+    //     the status bar — and the same holds on a cold scene before any chunk has been streamed
+    //     (`frame` holds 0 chunks).
+    // (3) Controls:
+    //     - Resident-only occupancy (`tools::world_occupancy`, non-resident cover disabled) has
+    //       near chunks but misses `watchtower` completely (`None`), and misses everything on the
+    //       cold scene before streaming (`None`).
+    //     - Aimed at `building 3` (`y = -47.5, z = 2`), where chunks ARE resident in front of
+    //       `watchtower`, the near resident `building 3` wins over the distant `watchtower`; and a
+    //       near voxel body placed on the ray at `x = 40` m wins over `watchtower`.
+    let mut rig = Rig::new();
+    rig.shell.run("load town").unwrap();
+    let (_, hi3) = piece_box(&rig, "building 3");
+    // Place `watchtower` at y = 95 m (clear of town's buildings) and x = 450 m (far past L0 ring).
+    rig.shell
+        .run(
+            r#"add world.pieces {"label":"watchtower","material":1,"kind":{"Box":{"centre":[450.0,95.0,6.0],"size":[4.0,4.0,12.0]}}}"#,
+        )
+        .unwrap();
+    let pieces_len = rig.shell.engine.spec().world.as_ref().unwrap().pieces.len();
+    let watchtower = pieces_len - 1;
+
+    // Cold-scene check (right after the edit, before `step` / `settle_world` has made any chunk):
+    // streaming holds 0 resident chunks, so resident-only `world_occupancy` misses everything,
+    // while `world_hit` immediately finds `watchtower` from its cover.
+    assert!(
+        rig.shell.engine.streaming().frame().is_none_or(|f| f.chunks.is_empty()),
+        "before streaming steps, 0 chunks of the edited world are resident"
+    );
+    let cold_resident_hit = cav_app::tools::world_occupancy(&rig.shell.engine)
+        .and_then(|occ| occ.cast(cav_core::Vec3::new(0.0, 95.0, 8.0), cav_core::Vec3::X, 1_000.0).hit);
+    assert_eq!(cold_resident_hit, None, "control: with 0 resident chunks, resident-only cast misses");
+    let cold_hit = cav_app::tools::world_hit(&rig.shell.engine, [0.0, 95.0, 8.0], [1.0, 0.0, 0.0], 1_000.0);
+    let (cold_cell, cold_piece) = cold_hit.expect("cold world_hit still finds watchtower from cover");
+    assert_eq!(cold_piece, Some(watchtower));
+    assert_eq!(cold_cell.cell, [4480, 950, 80]);
+    assert!((cold_cell.t - 448.0).abs() <= 1e-9, "{cold_cell:?}");
+
+    // Settle streaming with the eye at `[0, 95, 8]` looking east (`0°` heading, `0°` pitch):
+    // chunks around `[0, 95]` become resident, while `watchtower` 448 m away is in coarse LOD rings
+    // (`level >= 1`), NOT in level-0 `frame.chunks`.
+    rig.shell.run("eye 0 95 8 0 0").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "streaming settled");
+    rig.frames(vec![vec![]; 2]);
+    {
+        let frame = rig.shell.engine.streaming().frame().expect("world frame");
+        assert!(!frame.chunks.is_empty(), "near chunks are resident");
+        let watchtower_resident = frame.chunks.keys().any(|k| (139..=142).contains(&k.x));
+        assert!(!watchtower_resident, "watchtower at x = 448..452 m (kx = 140) is NOT resident in L0");
+    }
+
+    // Control: resident-only `world_occupancy` misses the distant non-resident `watchtower`.
+    let resident_occ = cav_app::tools::world_occupancy(&rig.shell.engine).expect("resident occupancy");
+    let resident_cast = resident_occ.cast(cav_core::Vec3::new(0.0, 95.0, 8.0), cav_core::Vec3::X, 1_000.0);
+    assert_eq!(resident_cast.hit, None, "control: resident-only ray misses non-resident watchtower");
+
+    // Viewport click (`rig.click`) hits `watchtower`, selects `Target::WorldPiece(watchtower + 1)`,
+    // and shows the piece and cell in the status bar.
+    rig.shell.run("select none").unwrap();
+    let centre = rig.shell.layout().canvases[0].center();
+    rig.click(centre);
+    assert_eq!(
+        rig.shell.engine.selection(),
+        Some(Target::WorldPiece(watchtower + 1)),
+        "clicking distant non-resident watchtower selects its piece"
+    );
+    let (picked_cell, picked_piece) = rig.shell.world_pick.expect("world_pick populated");
+    assert_eq!(picked_piece, Some(watchtower));
+    assert_eq!(picked_cell[0], 4480, "west face at x = 448.0 m -> cell 4480: {picked_cell:?}");
+    let selection_status = rig
+        .shell
+        .layout()
+        .status_bar
+        .iter()
+        .find(|(k, _)| *k == "selection")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    assert!(
+        selection_status.starts_with("watchtower · cell 4480"),
+        "status bar reports piece and cell: `{selection_status}`"
+    );
+
+    // Control: a near voxel body on the ray (`x = 20` m) is picked ahead of `watchtower`.
+    rig.shell
+        .run(
+            r#"add bodies {"label":"drone","mass":2.0,"shape":{"kind":{"Cuboid":{"size":[1.0,1.0,1.0]}},"pitch":0.1,"supersample":1,"material":"steel"},"motion":{"Static":{"position":[20.0,95.0,8.0]}}}"#,
+        )
+        .unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(centre);
+    assert_eq!(rig.shell.engine.selection(), Some(Target::Body(1)), "near body occludes distant piece");
+    assert_eq!(rig.shell.world_pick, None);
+
+    // Control: looking over `watchtower`'s roof (`z = 12.2` m > `12.0` m, clear above `hi3` too) misses it.
+    let _ = hi3;
+    rig.shell.run("remove bodies[0]").unwrap();
+    rig.shell.run("eye 0 95 12.2 0 0").unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(centre);
+    assert_eq!(rig.shell.world_pick, None, "control: ray above watchtower's 12 m roof misses");
+    assert_eq!(rig.shell.engine.selection(), None);
+}
+
+#[test]
+fn world_pieces_are_selectable_in_outliner_inspector_console_and_replay() {
+    // TASK-S25-33 (part 2). Criterion (written before measuring):
+    // (1) In `town`, the outliner lists `Target::World` ("world") and every piece as
+    //     `Target::WorldPiece(1..=len)` under Surroundings; clicking `"building 3"`'s row in the
+    //     outliner selects `Target::WorldPiece(building + 1)`.
+    // (2) With `"building 3"` selected, the Inspector shows `"building 3"` as its editable header
+    //     (`world.pieces[building].label`), draws editors for its material and box geometry
+    //     (`world.pieces[building].kind.Box.centre`), frames `"building 3"` on `frame` (`F`), and
+    //     folds/unfolds piece rows cleanly via `tree-fold world` while filtering by piece name
+    //     keeps matching pieces visible.
+    // (3) Console `select piece N`, `Query::Stats`, and journal replay (`Engine::replay`) all
+    //     round-trip `Target::WorldPiece(N)` and identical engine `digest()`.
+    // Controls: clicking `"building 1"` in the outliner selects a distinct `Target::WorldPiece`,
+    // exposes `world.pieces[building_1]` editors instead of `building 3`'s, and changes `Stats`;
+    // clicking `"world"` selects `Target::World`; `select none` clears selection to `None`.
+    let mut rig = Rig::new();
+    rig.shell.run("load town").unwrap();
+    rig.frames(vec![vec![]; 2]);
+
+    let pieces = rig.shell.engine.spec().world.as_ref().unwrap().pieces.clone();
+    let b3 = pieces.iter().position(|p| p.label == "building 3").expect("building 3");
+    let b1 = pieces.iter().position(|p| p.label == "building 1").expect("building 1");
+    assert_ne!(b1, b3);
+
+    let outline_targets: Vec<Target> = rig.shell.layout().outline.iter().map(|(t, _)| *t).collect();
+    assert!(outline_targets.contains(&Target::World), "world row present");
+    for i in 1..=pieces.len() {
+        assert!(outline_targets.contains(&Target::WorldPiece(i)), "piece {i} row present");
+    }
+
+    // Click `building 3` in the outliner.
+    let b3_rect = rig.row(Target::WorldPiece(b3 + 1));
+    rig.click(b3_rect.center());
+    assert_eq!(
+        rig.shell.engine.selection(),
+        Some(Target::WorldPiece(b3 + 1)),
+        "clicking building 3's outliner row selects WorldPiece"
+    );
+
+    // Inspector shows `building 3`'s header label editor and `Box.centre` / `Box.size` editors.
+    let editors: Vec<String> = rig.shell.layout().editors.iter().map(|(p, _)| p.clone()).collect();
+    let b3_label = format!("world.pieces[{b3}].label");
+    let b3_centre = format!("world.pieces[{b3}].kind.Box.centre");
+    assert!(editors.contains(&b3_label), "header edits piece label: {editors:?}");
+    assert!(editors.contains(&b3_centre), "inspector edits piece Box.centre: {editors:?}");
+
+    // `frame` centres the active pane's camera target on `building 3`'s centre (control: differs
+    // from framing the whole scene).
+    let expected_centre = pieces[b3].bounds().centre().to_array();
+    rig.shell.run("frame").unwrap();
+    assert_eq!(rig.shell.engine.view(0).target, expected_centre, "`frame` targets the selected piece");
+
+    // Control: clicking `building 1` in the outliner selects `WorldPiece(b1 + 1)`, switches the
+    // inspector's editors to `world.pieces[b1]`, and frames `building 1`'s distinct centre.
+    let b1_rect = rig.row(Target::WorldPiece(b1 + 1));
+    rig.click(b1_rect.center());
+    assert_eq!(rig.shell.engine.selection(), Some(Target::WorldPiece(b1 + 1)));
+    let editors_b1: Vec<String> = rig.shell.layout().editors.iter().map(|(p, _)| p.clone()).collect();
+    assert!(editors_b1.contains(&format!("world.pieces[{b1}].label")));
+    assert!(!editors_b1.contains(&b3_label), "control: inspector switched away from building 3");
+    rig.shell.run("frame").unwrap();
+    assert_ne!(
+        rig.shell.engine.view(0).target,
+        expected_centre,
+        "control: framing another piece moves the camera target"
+    );
+
+    // Control: clicking `world` selects `Target::World` (not a piece).
+    let world_rect = rig.row(Target::World);
+    rig.click(world_rect.center());
+    assert_eq!(rig.shell.engine.selection(), Some(Target::World));
+
+    // Folding `world` hides piece rows while keeping `Target::World`; filtering by `"building 3"`
+    // shows `"world"` and `"building 3"` even while folded, and unfolding brings all pieces back.
+    rig.shell.run("tree-fold world").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    let folded_targets: Vec<Target> = rig.shell.layout().outline.iter().map(|(t, _)| *t).collect();
+    assert!(folded_targets.contains(&Target::World));
+    assert!(
+        !folded_targets.iter().any(|t| matches!(t, Target::WorldPiece(_))),
+        "folded world hides piece rows"
+    );
+    rig.shell.tree_filter = "building 3".into();
+    rig.frames(vec![vec![]; 2]);
+    let filtered_targets: Vec<Target> = rig.shell.layout().outline.iter().map(|(t, _)| *t).collect();
+    assert!(filtered_targets.contains(&Target::WorldPiece(b3 + 1)));
+    assert!(
+        !filtered_targets.contains(&Target::WorldPiece(b1 + 1)),
+        "control: filter hides non-matching piece"
+    );
+    rig.shell.tree_filter.clear();
+    rig.shell.run("tree-fold world").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    assert!(rig.shell.layout().outline.iter().any(|(t, _)| *t == Target::WorldPiece(b1 + 1)));
+
+    // Console `select piece`, `stats`, and journal replay round-trip cleanly.
+    rig.shell.run(&format!("select piece {}", b3 + 1)).unwrap();
+    let cav_engine::Reply::Stats(stats) = rig.shell.engine.query(&cav_engine::Query::Stats).unwrap() else {
+        panic!("stats");
+    };
+    assert_eq!(stats.selection, Some(Target::WorldPiece(b3 + 1)));
+    let replayed = cav_engine::Engine::replay(rig.shell.engine.journal()).unwrap();
+    assert_eq!(replayed.selection(), Some(Target::WorldPiece(b3 + 1)));
+    assert_eq!(replayed.digest(), rig.shell.engine.digest());
+
+    // Control: `select none` clears selection and changes both `Stats` and `digest()`.
+    let digest_selected = rig.shell.engine.digest();
+    rig.shell.run("select none").unwrap();
+    let cav_engine::Reply::Stats(cleared) = rig.shell.engine.query(&cav_engine::Query::Stats).unwrap() else {
+        panic!("stats");
+    };
+    assert_eq!(cleared.selection, None);
+    assert_ne!(rig.shell.engine.digest(), digest_selected);
 }
