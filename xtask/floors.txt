@@ -219,13 +219,21 @@
 # depth_resolve.wgsl, world.rs, renderer.rs and gpu_holes.rs; WL-R1): 5 new quick tests
 # (cav-core: 2 in maths::tests; cav-render: 1 in camera::tests, 1 in world::tests, 1 in
 # renderer::tests); merged with main after TASK-S25-46: quick 1229 + 5 = 1234.
-quick 1234
+# TASK-S25-48 (unified 8-byte greedy quads across all LOD levels 0..11, exact per-cell coarse
+# Brick::cells, CCW negative-axis winding + Face::Back, watertight same-level-drawn neighbour
+# culling, retiring frag_depth and MAX_BRICK_OVERDRAW; WL-M2, WL-M3): 5 new quick tests
+# (cav-core: 1 in voxel::world::tests; cav-render: 4 in world::tests) less 2 retired
+# MAX_BRICK_OVERDRAW unit tests (the_far_field_work_a_frame_is_capped,
+# bricks_behind_the_camera_never_take_the_budget): quick 1234 + 5 - 2 = 1237.
+quick 1237
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
 # in cav-render): gpu 82 + 2 = 84.
 # TASK-S25-47 (gpu_wl_r1_reversed_z_precision_and_zero_z_fighting in cav-render): gpu 84 + 1 = 85.
-gpu 85
+# TASK-S25-48 (gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials in cav-render, plus
+# gpu_no_lines_at_the_bricks_edges_grazing un-ignored in cav): gpu 85 + 2 = 87.
+gpu 87
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

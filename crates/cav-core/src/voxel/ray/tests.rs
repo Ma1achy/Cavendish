@@ -346,6 +346,7 @@ fn stopped_queries_exit_early_and_infinite_or_huge_bounds_hold() {
         bits: vec![u32::MAX; Brick::WORDS],
         mask: u64::MAX,
         materials: [1; 64],
+        cells: crate::voxel::world::ChunkCells::empty(key),
     };
     // 4 × 4 × 11 = 176 full bricks = 5,767,168 > MAX_SWEEP_CELLS (4,194,304) occupied cells,
     // spanning z cells 0..352 (`z = 0.0..1.76` m).

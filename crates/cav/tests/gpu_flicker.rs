@@ -400,14 +400,12 @@ fn gpu_no_lines_at_the_bricks_edges() {
 }
 
 #[test]
-#[ignore = "a measurement (the second interim review's M1, docs/slices/S25.md 7.20): missed, recorded"]
 fn gpu_no_lines_at_the_bricks_edges_grazing() {
-    // The second interim review's M1, the criterion written before flying it: the same as
-    // `gpu_no_lines_at_the_bricks_edges` (no line of any colour but the ground's top or the sky)
-    // where the ground is seen at a grazing angle, as the walk camera sees the street: pitch 3°
-    // and 5° from 30 m (the eye 1.6 and 2.6 m up). A ray that slips under the ground at a shared
-    // face must go back about 1/tan(elevation) cells to leave it, past `MAX_BURIED_STEPS` (16)
-    // under 3.6°. Control: the buried faces drawn draw lines there.
+    // The second interim review's M1 (`docs/slices/S25.md` §7.20), resolved by `TASK-S25-48`
+    // (`WL-M2`): unified greedy-meshed quads across all LOD levels with hardware `Face::Back`
+    // culling and watertight same-level-drawn neighbour culling draw zero dark edge lines at
+    // grazing 3° and 5° elevation from 30 m (`MAX_BURIED_STEPS` retired). Control: exposing buried
+    // boundary faces (`buried_faces_drawn`) draws lines there.
     let gpu = Gpu::new().expect("a GPU");
     let views = [(3.0, 30.0), (5.0, 30.0)];
     let lines =

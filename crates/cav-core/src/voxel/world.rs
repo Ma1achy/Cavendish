@@ -335,10 +335,20 @@ pub struct ChunkCells {
 }
 
 impl ChunkCells {
+    /// An empty chunk's cells (`0` heap capacity).
+    #[must_use]
+    pub const fn empty(key: ChunkKey) -> Self {
+        Self { key, leaves: Vec::new(), palette: Vec::new() }
+    }
+
     /// A chunk's leaves and palette.
     #[must_use]
     pub fn of(chunk: &Chunk) -> Self {
-        Self { key: chunk.key, leaves: chunk.tree.leaves.clone(), palette: chunk.palette.clone() }
+        let mut leaves = chunk.tree.leaves.clone();
+        leaves.shrink_to_fit();
+        let mut palette = chunk.palette.clone();
+        palette.shrink_to_fit();
+        Self { key: chunk.key, leaves, palette }
     }
 
     /// Every finest cell's world material plus one (0 where empty), x fastest ([`cell_index`]).
@@ -392,7 +402,7 @@ impl ChunkCells {
     /// The bytes it holds.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.leaves.len() * size_of::<Leaf>() + self.palette.len() + size_of::<Self>()
+        self.leaves.capacity() * size_of::<Leaf>() + self.palette.capacity() + size_of::<Self>()
     }
 }
 
@@ -591,9 +601,11 @@ impl ChunkWalk<'_> {
     }
 }
 
-/// A brick of the far field: 32³ cells of `2^level · pitch` metres, as occupancy bits, a 4³ mask of
-/// its 8³ sub-blocks (the two-level "64-tree" form: a ray skips an empty sub-block in one step),
-/// and the material of each sub-block. What the renderer marches; never read by the instrument.
+/// A brick of the far field: 32³ cells of `2^level · pitch` metres, carrying both its exact
+/// octree-merged per-cell world materials ([`Self::cells`], greedy-meshed into 8-byte quads by
+/// `cav-render` so coarse LOD levels have zero sub-block material smearing; `TASK-S25-48`, `WL-M3`)
+/// and its occupancy bitgrid + 4³ `8³`-cell summary mask (`bits`, `mask`, `materials`) for ray
+/// queries and parity tests. Never read by the instrument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Brick {
     /// Its level: cells of `2^level` finest cells.
@@ -604,9 +616,13 @@ pub struct Brick {
     pub bits: Vec<u32>,
     /// Sub-block `[a, b, c]` (each 0 to 3) is bit `a + 4 b + 16 c`: set when any of its cells is.
     pub mask: u64,
-    /// The world material of each sub-block (in the mask's order), 0 where it is empty: the
-    /// commonest among its cells.
+    /// The commonest world material of each 8³ sub-block (in the mask's order, 0 where empty),
+    /// kept for the standalone `march` parity kernel and `WL-M3`'s sub-block smearing control.
     pub materials: [u8; 64],
+    /// Exact octree-merged per-cell materials of this `32³` brick (`TASK-S25-48`, `WL-M3`), in the
+    /// same [`ChunkCells`] representation as a level-0 chunk so every LOD level `0..11` runs
+    /// through the bitwise greedy mesher with zero material smearing.
+    pub cells: ChunkCells,
 }
 
 impl Brick {
@@ -616,7 +632,63 @@ impl Brick {
     /// An empty brick.
     #[must_use]
     pub fn empty(level: u8, key: ChunkKey) -> Self {
-        Self { level, key, bits: vec![0; Self::WORDS], mask: 0, materials: [0; 64] }
+        Self {
+            level,
+            key,
+            bits: vec![0; Self::WORDS],
+            mask: 0,
+            materials: [0; 64],
+            cells: ChunkCells::empty(key),
+        }
+    }
+
+    /// Approximate struct and heap bytes held by this brick.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bits.capacity() * size_of::<u32>()
+            + self.cells.leaves.capacity() * size_of::<Leaf>()
+            + self.cells.palette.capacity()
+            + size_of::<Self>()
+    }
+
+    /// Per-cell [`ChunkCells`] for greedy meshing: borrows [`Self::cells`] directly whenever
+    /// populated (`brick_of_pieces`, [`Self::of_chunk`], [`Self::of_cells`]), and synthesises
+    /// leaves from `bits` and `materials` only if a test built the brick manually via [`Self::set`].
+    #[must_use]
+    pub fn effective_cells(&self) -> std::borrow::Cow<'_, ChunkCells> {
+        if !self.cells.leaves.is_empty() || self.mask == 0 {
+            return std::borrow::Cow::Borrowed(&self.cells);
+        }
+        std::borrow::Cow::Owned(self.smeared_subblock_cells())
+    }
+
+    /// Synthesises a [`ChunkCells`] from [`Self::bits`] and the `4×4×4` (`8³`-cell) sub-block
+    /// [`Self::materials`] table (`WL-M3` smearing control).
+    #[must_use]
+    pub fn smeared_subblock_cells(&self) -> ChunkCells {
+        let mut leaves = Vec::new();
+        for z in 0..BRICK_SIDE {
+            for y in 0..BRICK_SIDE {
+                for x in 0..BRICK_SIDE {
+                    if self.get([x, y, z]) {
+                        leaves.push(Leaf {
+                            key: morton::encode([x, y, z]),
+                            level: 0,
+                            count: 1,
+                            material: self.materials[sub_index([x, y, z])],
+                        });
+                    }
+                }
+            }
+        }
+        leaves.sort_unstable_by_key(|l| l.key);
+        let mut palette: Vec<u8> = leaves.iter().map(|l| l.material).collect();
+        palette.sort_unstable();
+        palette.dedup();
+        for leaf in &mut leaves {
+            leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+        }
+        ChunkCells { key: self.key, leaves, palette }
     }
 
     /// Whether cell `[x, y, z]` (each below 32) is occupied.
@@ -639,8 +711,8 @@ impl Brick {
         self.bits.iter().map(|w| w.count_ones()).sum()
     }
 
-    /// The level-0 brick of a chunk: a cell is occupied when its count is not zero; each
-    /// sub-block takes its commonest world material.
+    /// The level-0 brick of a chunk: a cell is occupied when its count is not zero; [`Self::cells`]
+    /// holds exact per-cell materials and [`Self::materials`] each sub-block's commonest material.
     #[must_use]
     pub fn of_chunk(chunk: &Chunk) -> Self {
         let mut brick = Self::empty(0, chunk.key);
@@ -658,6 +730,7 @@ impl Brick {
             }
         }
         brick.take_materials(&tally);
+        brick.cells = ChunkCells::of(chunk);
         brick
     }
 
@@ -681,6 +754,11 @@ impl Brick {
             }
         }
         brick.take_materials(&tally);
+        let mut leaves = cells.leaves.clone();
+        leaves.shrink_to_fit();
+        let mut palette = cells.palette.clone();
+        palette.shrink_to_fit();
+        brick.cells = ChunkCells { key: cells.key, leaves, palette };
         brick
     }
 
@@ -703,10 +781,12 @@ pub const fn sub_index(cell: [u32; 3]) -> usize {
 /// Brick `key` of level `level` straight from the pieces, top-down as a chunk is made: a block
 /// no piece reaches is skipped, a block the first piece that reaches it covers wholly is filled
 /// with its material, a mixed block is split; a cell is occupied when some piece's `cover` of it
-/// (and of every block above it) is not `Outside`, its material the first such piece's. So it is
-/// conservative (it holds every finer brick's cells, and may add some at a surface), and its work
-/// goes as the surface, not the volume. For level 1 and up; level 0 is [`Brick::of_chunk`].
-/// `None` when empty.
+/// (and of every block above it) is not `Outside`, its material the first such piece's.
+///
+/// Carries exact octree-merged per-cell materials in [`Brick::cells`] (`TASK-S25-48`, `WL-M3`:
+/// zero `8³` sub-block material smearing across levels `1..11`). Conservative (it holds every
+/// finer brick's cells, and may add some at a surface), and its work goes as the surface, not the
+/// volume. For level 1 and up; level 0 is [`Brick::of_chunk`]. `None` when empty.
 #[must_use]
 pub fn brick_of_pieces(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: ChunkKey) -> Option<Brick> {
     let boxed = grid.brick_box(level, key);
@@ -717,25 +797,40 @@ pub fn brick_of_pieces(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: C
     let cell = boxed.size().x / f64::from(BRICK_SIDE);
     let mut brick = Brick::empty(level, key);
     let mut tally = vec![[0u32; MAX_MATERIALS + 1]; 64];
-    fill(&near, boxed.lo, cell, [0; 3], BRICK_SIDE, &mut brick, &mut tally);
+    let mut leaves = Vec::new();
+    fill(&near, boxed.lo, cell, 0, CHUNK_DEPTH, &mut brick, &mut tally, &mut leaves);
     if brick.mask == 0 {
         return None;
     }
     brick.take_materials(&tally);
+    let mut palette: Vec<u8> = leaves.iter().map(|l| l.material).collect();
+    palette.sort_unstable();
+    palette.dedup();
+    for leaf in &mut leaves {
+        leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+    }
+    leaves.shrink_to_fit();
+    palette.shrink_to_fit();
+    brick.cells = ChunkCells { key, leaves, palette };
     Some(brick)
 }
 
-/// Fills the block of `side` cells at `corner` of a brick whose first cell's corner is `lo` and
-/// whose cells are `cell` metres, from the pieces that may reach it (in their order).
+/// Fills the block of `1 << depth` cells at `morton_key` of a brick whose first cell's corner is
+/// `lo` and whose cells are `cell` metres, from the pieces that may reach it (in their order),
+/// merging eight equal child leaves in Morton order (`WL-M3`).
+#[allow(clippy::too_many_arguments)]
 fn fill(
     pieces: &[Piece<'_>],
     lo: Vec3,
     cell: f64,
-    corner: [u32; 3],
-    side: u32,
+    morton_key: u32,
+    depth: u8,
     brick: &mut Brick,
     tally: &mut [[u32; MAX_MATERIALS + 1]],
+    leaves: &mut Vec<Leaf>,
 ) {
+    let corner = decode(morton_key);
+    let side = 1u32 << depth;
     let at = lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * cell;
     let s = f64::from(side) * cell;
     let block = Aabb::new(at, at + Vec3::new(s, s, s));
@@ -753,17 +848,32 @@ fn fill(
     }
     let material = match (whole, active.first()) {
         (Some(m), _) => m,
-        (None, Some(first)) if side == 1 => first.material,
+        (None, Some(first)) if depth == 0 => first.material,
         (None, Some(_)) => {
-            let half = side / 2;
+            let before = leaves.len();
             for octant in 0..8u32 {
-                let c = [0, 1, 2].map(|a| corner[a] + if octant >> a & 1 == 1 { half } else { 0 });
-                fill(&active, lo, cell, c, half, brick, tally);
+                fill(
+                    &active,
+                    lo,
+                    cell,
+                    morton::child(morton_key, depth, octant),
+                    depth - 1,
+                    brick,
+                    tally,
+                    leaves,
+                );
+            }
+            let new = &leaves[before..];
+            if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material) {
+                let merged = Leaf { key: morton_key, level: depth, count: 1, material: new[0].material };
+                leaves.truncate(before);
+                leaves.push(merged);
             }
             return;
         }
         (None, None) => return,
     };
+    leaves.push(Leaf { key: morton_key, level: depth, count: 1, material });
     for z in corner[2]..corner[2] + side {
         for y in corner[1]..corner[1] + side {
             for x in corner[0]..corner[0] + side {
@@ -1295,5 +1405,165 @@ mod tests {
         // Control: the tree's own moments weigh both alike and put the centre elsewhere.
         assert!((chunk.tree.body().centre.x - m.centre.x).abs() > 0.1);
         assert_eq!(chunk.palette, [0, 1]);
+    }
+
+    #[test]
+    fn wl_m3_coarse_bricks_preserve_exact_per_cell_materials_and_subblock_control_smears() {
+        // WL-M3 (`docs/research/world-lod-and-town.md` §2.1, §6):
+        // Coarse bricks (`level >= 1`) must carry exact per-cell (`32^3`) materials matching the
+        // first piece in precedence order whose `cover` of that coarse cell is not `Outside`
+        // (`0.0%` `8^3` sub-block smearing), with octree-merged leaves in Morton order.
+        // Control: the `4x4x4` (`8^3`-cell) sub-block material table (`brick.materials` /
+        // `brick.smeared_subblock_cells()`) smears `>= 15%` of exposed faces at L2 and L3.
+        let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.1, supersample: 1 };
+        let ground = cuboid([-25.6, -25.6, -6.4], [25.6, 25.6, 0.0]);
+        let road = cuboid([-25.6, -4.0, -0.4], [25.6, 4.0, 0.05]);
+        let kerb_n = cuboid([-25.6, 4.0, -0.2], [25.6, 5.2, 0.25]);
+        let kerb_s = cuboid([-25.6, -5.2, -0.2], [25.6, -4.0, 0.25]);
+        // Multi-storey building facade with alternating brick piers, concrete floor bands, and
+        // recessed glass window strips at sub-8-cell (`< 3.2 m` at L2, `< 6.4 m` at L3) cadence.
+        let mut details = Vec::new();
+        for bx in [-18.0f64, -6.0, 6.0] {
+            for by in [6.4f64, -16.0] {
+                // Exterior shell
+                details.push((cuboid([bx, by, 0.0], [bx + 9.6, by + 8.8, 11.2]), 2u8));
+                // Concrete floor slabs every 2.8 m
+                for floor_z in [0.0f64, 2.8, 5.6, 8.4, 10.6] {
+                    details.push((
+                        cuboid([bx - 0.1, by - 0.1, floor_z], [bx + 9.7, by + 8.9, floor_z + 0.6]),
+                        3u8,
+                    ));
+                }
+                // Window bands every 2.4 m horizontally
+                for wx in [bx + 1.0, bx + 3.8, bx + 6.6] {
+                    for wz in [1.0f64, 3.8, 6.6, 9.0] {
+                        details.push((cuboid([wx, by - 0.15, wz], [wx + 1.8, by + 8.95, wz + 1.4]), 4u8));
+                    }
+                }
+            }
+        }
+        // Highest-precedence pieces come first (`brick_of_pieces` picks the first piece whose
+        // `cover` of the cell is not `Outside`).
+        let mut pieces: Vec<Piece<'_>> =
+            details.iter().rev().map(|(s, m)| Piece { solid: s, material: *m }).collect();
+        pieces.push(Piece { solid: &kerb_n, material: 3 });
+        pieces.push(Piece { solid: &kerb_s, material: 3 });
+        pieces.push(Piece { solid: &road, material: 1 });
+        pieces.push(Piece { solid: &ground, material: 0 });
+
+        for level in [1u8, 2, 3] {
+            let extent = Aabb::new(Vec3::new(-25.0, -25.0, -6.0), Vec3::new(25.0, 25.0, 12.0));
+            let (lo_k, hi_k) = grid.bricks_of(level, &extent);
+            let mut checked_cells = 0usize;
+            let mut total_leaves = 0usize;
+            let mut exposed_faces = 0usize;
+            let mut smeared_faces = 0usize;
+
+            for kz in lo_k.z..=hi_k.z {
+                for ky in lo_k.y..=hi_k.y {
+                    for kx in lo_k.x..=hi_k.x {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        let Some(brick) = brick_of_pieces(&pieces, &grid, level, key) else { continue };
+                        assert!(
+                            brick.cells.leaves.windows(2).all(|w| w[0].end() <= u64::from(w[1].key)),
+                            "L{level} {key:?}: leaves not disjoint/sorted in Morton order"
+                        );
+                        total_leaves += brick.cells.leaves.len();
+
+                        let got = brick.cells.materials();
+                        let smeared = brick.smeared_subblock_cells().materials();
+                        let boxed = grid.brick_box(level, key);
+                        let cell_m = boxed.size().x / f64::from(BRICK_SIDE);
+                        let brick_pieces: Vec<(Piece<'_>, Aabb)> = pieces
+                            .iter()
+                            .copied()
+                            .filter_map(|p| {
+                                let b = p.solid.bounds();
+                                b.overlaps(&boxed).then_some((p, b))
+                            })
+                            .collect();
+
+                        // Independent per-cell `Solid::cover` oracle.
+                        let mut want = vec![0u8; CHUNK_CELLS];
+                        for z in 0..BRICK_SIDE {
+                            let z_lo = boxed.lo.z + f64::from(z) * cell_m;
+                            let z_hi = z_lo + cell_m;
+                            let z_pieces: Vec<Piece<'_>> = brick_pieces
+                                .iter()
+                                .filter(|(_, b)| b.lo.z <= z_hi + 1e-6 && b.hi.z + 1e-6 >= z_lo)
+                                .map(|(p, _)| *p)
+                                .collect();
+                            if z_pieces.is_empty() {
+                                continue;
+                            }
+                            for y in 0..BRICK_SIDE {
+                                let y_lo = boxed.lo.y + f64::from(y) * cell_m;
+                                for x in 0..BRICK_SIDE {
+                                    let c_lo = Vec3::new(boxed.lo.x + f64::from(x) * cell_m, y_lo, z_lo);
+                                    let c_box = Aabb::new(c_lo, c_lo + Vec3::new(cell_m, cell_m, cell_m));
+                                    if let Some(p) =
+                                        z_pieces.iter().find(|p| p.solid.cover(&c_box) != Cover::Outside)
+                                    {
+                                        want[cell_index([x, y, z])] = p.material + 1;
+                                        checked_cells += 1;
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(got, want, "L{level} {key:?}: per-cell materials != cover oracle");
+
+                        // Count exposed unit faces where the 4x4x4 sub-block control smears materials.
+                        for z in 0..32i32 {
+                            for y in 0..32i32 {
+                                for x in 0..32i32 {
+                                    let idx = cell_index([x as u32, y as u32, z as u32]);
+                                    let m = want[idx];
+                                    if m == 0 {
+                                        continue;
+                                    }
+                                    for d in
+                                        [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]]
+                                    {
+                                        let nx = x + d[0];
+                                        let ny = y + d[1];
+                                        let nz = z + d[2];
+                                        let air = nx < 0
+                                            || ny < 0
+                                            || nz < 0
+                                            || nx >= 32
+                                            || ny >= 32
+                                            || nz >= 32
+                                            || want[cell_index([nx as u32, ny as u32, nz as u32])] == 0;
+                                        if air {
+                                            exposed_faces += 1;
+                                            if smeared[idx] != m {
+                                                smeared_faces += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked_cells > 1_000, "L{level}: checked only {checked_cells} occupied cells");
+            assert!(
+                total_leaves < checked_cells,
+                "L{level}: octree leaf merging did not compress ({total_leaves} vs {checked_cells})"
+            );
+            let smear_ratio = smeared_faces as f64 / exposed_faces.max(1) as f64;
+            eprintln!(
+                "WL-M3 L{level} Brick::cells: checked_cells={checked_cells}, leaves={total_leaves}, exact_mismatch=0, subblock_smeared={smeared_faces}/{exposed_faces} ({:.1}%)",
+                smear_ratio * 100.0
+            );
+            if level >= 2 {
+                assert!(
+                    smear_ratio >= 0.15,
+                    "WL-M3 control at L{level}: expected >= 15% smeared faces, got {:.1}% ({smeared_faces}/{exposed_faces})",
+                    smear_ratio * 100.0
+                );
+            }
+        }
     }
 }

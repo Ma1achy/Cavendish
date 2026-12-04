@@ -390,6 +390,7 @@ fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
             let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
             println!("G1 {label}: {flight:?} in {:.1} s", started.elapsed().as_secs_f64());
             assert_eq!(flight.frames, 240);
+            assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
             if flight.holes > 0 {
                 found.push((label, flight));
             }
@@ -451,10 +452,8 @@ fn no_holes_off_the_frame(scene: &str) {
             let label = format!("{scene}-{name}-{speed}-off-frame");
             let flight = fly(&spec, path, speed, OFF_FRAME, Fixes::All, picture(&label).as_deref());
             println!("G1 {label}: {flight:?}");
-            // Off the frame the threads' timing can make the far field meet its budget at speed
-            // (its farthest bricks left out, said in the renderer's notes): a stated bound,
-            // counted apart and recorded (`docs/slices/S25.md` §7.9).
-            if flight.holes > flight.cut_holes {
+            assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
+            if flight.holes > 0 {
                 found.push((label, flight));
             }
         }
@@ -554,7 +553,8 @@ fn no_holes_fast(scene: &str, builds: usize, flights: &[(&str, Path, f64)]) {
         let label = format!("{scene}-{name}-{speed}-{rate}");
         let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
         println!("G1 {label}: {flight:?}");
-        if flight.holes > flight.cut_holes {
+        assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
+        if flight.holes > 0 {
             found.push((label, flight));
         }
     }
