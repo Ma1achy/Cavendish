@@ -1590,6 +1590,7 @@ pub mod inner;
 pub mod local;
 pub mod lod_view;
 pub mod octree;
+pub mod recipe;
 pub mod rings;
 pub mod store;
 pub mod walk;
