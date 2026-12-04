@@ -1217,9 +1217,30 @@ fn check_pr_p1_scene(spec: &SceneSpec, label: &str) -> Result<PrP1Hashes, String
             #[cfg(feature = "prof")]
             if state != cav_prof::State::Off {
                 let snap = cav_prof::snapshot();
+                let leaves_cnt =
+                    snap.counters.iter().find(|c| c.name == "read.leaves_read").unwrap_or_else(|| {
+                        panic!("{label} {state:?}/{threads}t: read.leaves_read did not fire")
+                    });
+                let expected_towers = spec.array.towers.len() as u64;
+                if leaves_cnt.adds == expected_towers {
+                    // Isolated process (`cargo nextest` / `cargo xtask quick`) or uncontended window:
+                    // `read.leaves_read` equals `WorldLedger` `t.leaves` to the exact integer.
+                    assert_eq!(
+                        leaves_cnt.value, baseline.leaves,
+                        "{label} {state:?}/{threads}t: read.leaves_read must equal WorldLedger leaves"
+                    );
+                } else {
+                    // Under unfiltered `cargo test` (single-process multi-threaded libtest), a sibling
+                    // test thread may concurrently call `read_tower` while global `PROF_STATE` is on.
+                    assert!(
+                        leaves_cnt.adds > expected_towers && leaves_cnt.value >= baseline.leaves,
+                        "{label} {state:?}/{threads}t: unexpected leaves counter {leaves_cnt:?} vs {}",
+                        baseline.leaves
+                    );
+                }
                 assert!(
-                    snap.counters.iter().any(|c| c.name == "read.leaves_read" && c.value > 0),
-                    "{label} {state:?}/{threads}t: read.leaves_read counter did not fire"
+                    snap.counters.iter().any(|c| c.name == "read.kernel_calls" && c.value > 0),
+                    "{label} {state:?}/{threads}t: read.kernel_calls counter did not fire"
                 );
                 if state >= cav_prof::State::Spans {
                     assert!(
@@ -1305,13 +1326,109 @@ fn pr_p1_profiling_changes_no_bit_of_signal_bundle_or_ledger() {
     assert_ne!(shifted_hashes.ledger, small_base.ledger, "scene control: ledger hash must differ");
 }
 
+fn scan_engine_source_for_prof_leaks(raw_text: &str) -> Vec<String> {
+    let text = raw_text.replace("\r\n", "\n");
+    let prod = if text.starts_with("#[cfg(test)]\nmod ") {
+        ""
+    } else {
+        text.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&text)
+    };
+
+    let mut faults = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut cfg_test_brace_depth: Option<i32> = None;
+    let mut pending_cfg_poison = false;
+    let mut cfg_poison_brace_depth: Option<i32> = None;
+    let mut brace_depth: i32 = 0;
+
+    for (idx, raw_line) in prod.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with("#[cfg(test)]") || code.starts_with("#[cfg(all(test,") {
+            pending_cfg_test = true;
+            continue;
+        }
+        if code.starts_with("#[cfg(feature = \"prof-poison\")]") {
+            pending_cfg_poison = true;
+            continue;
+        }
+
+        let opens = code.chars().filter(|&c| c == '{').count() as i32;
+        let closes = code.chars().filter(|&c| c == '}').count() as i32;
+
+        // Track multi-line `#[cfg(test)]` item/expression blocks.
+        if pending_cfg_test {
+            if opens > closes {
+                cfg_test_brace_depth = Some(brace_depth);
+                pending_cfg_test = false;
+            } else if code.ends_with(';') || (opens > 0 && opens == closes) {
+                pending_cfg_test = false;
+            }
+            brace_depth += opens - closes;
+            continue;
+        }
+        if let Some(entry_depth) = cfg_test_brace_depth {
+            brace_depth += opens - closes;
+            if brace_depth <= entry_depth {
+                cfg_test_brace_depth = None;
+            }
+            continue;
+        }
+
+        // Track `#[cfg(feature = "prof-poison")]` statement or `{ ... }` block.
+        let poison_guarded_here = pending_cfg_poison || cfg_poison_brace_depth.is_some();
+        if pending_cfg_poison {
+            if opens > closes {
+                cfg_poison_brace_depth = Some(brace_depth);
+                pending_cfg_poison = false;
+            } else if code.ends_with(';') || (opens > 0 && opens == closes) {
+                pending_cfg_poison = false;
+            }
+        }
+        brace_depth += opens - closes;
+        if let Some(entry_depth) = cfg_poison_brace_depth
+            && brace_depth <= entry_depth
+        {
+            cfg_poison_brace_depth = None;
+        }
+
+        let imports_from_cav_prof = |sym: &str| code.contains("use cav_prof") && code.contains(sym);
+
+        if code.contains("cav_prof::snapshot") || imports_from_cav_prof("snapshot") {
+            faults.push(format!("line {line_no}: reads profiler snapshot (`{code}`)"));
+        }
+        if code.contains("cav_prof::state(") || imports_from_cav_prof("state") {
+            faults.push(format!("line {line_no}: reads profiler state (`{code}`)"));
+        }
+        if code.contains("__private") {
+            faults.push(format!("line {line_no}: accesses cav_prof::__private (`{code}`)"));
+        }
+        if code.contains("with_planted_fault") {
+            faults.push(format!("line {line_no}: calls with_planted_fault in engine code (`{code}`)"));
+        }
+        if (code.contains("cav_prof::poison(") || imports_from_cav_prof("poison")) && !poison_guarded_here {
+            faults.push(format!(
+                "line {line_no}: unguarded cav_prof::poison outside #[cfg(feature = \"prof-poison\")] (`{code}`)"
+            ));
+        }
+    }
+    faults
+}
+
 #[test]
 fn pr_p1_engine_sources_never_read_profiler_values() {
-    // `docs/research/profiler.md` §2.6 point 1: no engine source reads a counter or snapshot back,
-    // and `cav_prof::poison` only appears behind `#[cfg(feature = "prof-poison")]`.
+    // `docs/research/profiler.md` §2.6 point 1: no engine source reads a counter, state, or
+    // snapshot back, touches `__private` / `with_planted_fault`, or calls `cav_prof::poison`
+    // outside `#[cfg(feature = "prof-poison")]`.
     let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let engine_crates =
+        ["cav-core", "cav-sim", "cav-infer", "cav-data", "cav-gpu", "cav-render", "cav-plot", "cav-engine"];
     let mut checked = 0usize;
-    for krate in ["cav-core", "cav-sim", "cav-engine", "cav-render"] {
+    let mut violations = Vec::new();
+    for krate in engine_crates {
         let mut stack = vec![crates_dir.join(krate).join("src")];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -1324,19 +1441,35 @@ fn pr_p1_engine_sources_never_read_profiler_values() {
                     }
                 } else if path.extension().is_some_and(|e| e == "rs") && !name.ends_with("tests.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap_or(&text);
-                    assert!(
-                        !prod.contains("cav_prof::snapshot"),
-                        "{}: engine code must not read cav_prof::snapshot()",
-                        path.display()
-                    );
+                    for v in scan_engine_source_for_prof_leaks(&text) {
+                        violations.push(format!("{}: {v}", path.display()));
+                    }
                     checked += 1;
                 }
             }
         }
     }
-    assert!(checked >= 40, "engine sources scanned: {checked}");
-    // Control: the same check detects a planted `cav_prof::snapshot()` call.
-    let planted = "fn bad() { let s = cav_prof::snapshot(); }";
-    assert!(planted.contains("cav_prof::snapshot"));
+    assert!(checked >= 70, "engine sources scanned across 8 crates: {checked}");
+    assert!(violations.is_empty(), "PR-P1 source scan violations:\n{}", violations.join("\n"));
+
+    // Positive control: guarded `prof-poison`, `count!(state, ...)`, and CRLF `#[cfg(test)]` pass.
+    let valid_crlf = "fn ok(x: f64) -> f64 {\r\n    cav_prof::count!(state, \"s.hit\", 1);\r\n    #[cfg(feature = \"prof-poison\")]\r\n    let x = cav_prof::poison(x);\r\n    x\r\n}\r\n#[cfg(test)]\r\nmod tests {\r\n    fn t() { let _ = cav_prof::snapshot(); }\r\n}\r\n";
+    assert!(scan_engine_source_for_prof_leaks(valid_crlf).is_empty());
+
+    // Failing control arms: every forbidden pattern is caught.
+    for bad in [
+        "fn bad() { let _ = cav_prof::snapshot(); }",
+        "use cav_prof::{State, snapshot};\r\nfn bad() {}\r\n",
+        "fn bad() { let _ = cav_prof::state(); }",
+        "use cav_prof::state;\nfn bad() {}",
+        "fn bad() { let _ = &cav_prof::__private::PROF_STATE; }",
+        "fn bad() { cav_prof::with_planted_fault(cav_prof::PlantedFault::None, || {}); }",
+        "fn bad(x: f64) -> f64 { cav_prof::poison(x) }",
+        "use cav_prof::poison;\nfn bad(x: f64) -> f64 { poison(x) }",
+    ] {
+        assert!(
+            !scan_engine_source_for_prof_leaks(bad).is_empty(),
+            "control failed to flag forbidden snippet: {bad}"
+        );
+    }
 }

@@ -93,6 +93,33 @@ impl ArithmeticBound {
     }
 }
 
+/// Binary `.text` growth check for `PR-P2a` (`(on_bytes - off_bytes) / off_bytes <= bound_growth`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextGrowthBound {
+    /// `.text` virtual size in bytes without `prof`.
+    pub off_bytes: u64,
+    /// `.text` virtual size in bytes with `prof` compiled in.
+    pub on_bytes: u64,
+    /// Signed growth fraction `(on_bytes - off_bytes) / off_bytes` (`0.02` = +2.0 %).
+    pub growth: f64,
+    /// Maximum allowed growth fraction (e.g. [`BOUND_TEXT_GROWTH`] = `0.02`).
+    pub bound_growth: f64,
+    /// Whether `off_bytes > 0`, `on_bytes > 0`, and `growth <= bound_growth`.
+    pub pass: bool,
+}
+
+impl TextGrowthBound {
+    /// Evaluates `(on_bytes - off_bytes) / off_bytes` against `bound_growth`.
+    #[must_use]
+    pub fn evaluate(off_bytes: u64, on_bytes: u64, bound_growth: f64) -> Self {
+        if off_bytes == 0 || on_bytes == 0 || !bound_growth.is_finite() || bound_growth < 0.0 {
+            return Self { off_bytes, on_bytes, growth: f64::NAN, bound_growth, pass: false };
+        }
+        let growth = ((on_bytes as f64) - (off_bytes as f64)) / (off_bytes as f64);
+        Self { off_bytes, on_bytes, growth, bound_growth, pass: growth <= bound_growth }
+    }
+}
+
 /// Verdict of the `PR-P2e` paired end-to-end check (`docs/research/profiler.md` §§2.5, 6.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PairedVerdict {
@@ -253,6 +280,16 @@ mod tests {
             !ArithmeticBound::evaluate(f64::NAN, 100, BASELINE_FLYTHROUGH_P50_NS, BOUND_SPANS_SHARE).pass
         );
         assert!(!ArithmeticBound::evaluate(1.0, 100, 0.0, BOUND_SPANS_SHARE).pass);
+
+        // PR-P2a `.text` growth bound (`BOUND_TEXT_GROWTH = 2.0 %`):
+        // Nominal release `cav.exe` (`17,569,854 B` -> `17,586,702 B`, `+0.096 %`) passes.
+        let txt_ok = TextGrowthBound::evaluate(17_569_854, 17_586_702, BOUND_TEXT_GROWTH);
+        assert!(txt_ok.pass && txt_ok.growth > 0.0 && txt_ok.growth < BOUND_TEXT_GROWTH, "{txt_ok:?}");
+
+        // Control: +2.45 % growth (`18,000,000 B` over `17,569,854 B`) exceeds +2.0 % and MUST fail.
+        let txt_over = TextGrowthBound::evaluate(17_569_854, 18_000_000, BOUND_TEXT_GROWTH);
+        assert!(!txt_over.pass, "growth > BOUND_TEXT_GROWTH must fail: {txt_over:?}");
+        assert!(!TextGrowthBound::evaluate(0, 100, BOUND_TEXT_GROWTH).pass);
     }
 
     #[test]

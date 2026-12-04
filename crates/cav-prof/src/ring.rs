@@ -184,15 +184,23 @@ mod tests {
         assert_eq!(indices, vec![6, 7, 8, 9], "oldest 6 frames overwritten in ring order");
         assert!(kept.iter().all(|r| r.duration_ns == 1_000 && r.spans.len() == 3));
 
-        // Per-frame span cap: pushing past MAX_FRAME_SPANS bounds memory and counts dropped_spans.
-        let huge = vec![dummy_record(99); MAX_FRAME_SPANS + 250];
-        ring.push_records(&huge);
+        // Per-frame span cap: pushing past MAX_FRAME_SPANS across multiple drains bounds memory
+        // and counts exact dropped_spans.
+        let batch_a = vec![dummy_record(98); 10_000];
+        let batch_b = vec![dummy_record(99); MAX_FRAME_SPANS - 10_000 + 250];
+        let mut uncapped_control = Vec::new();
+        for batch in [&batch_a, &batch_b] {
+            ring.push_records(batch);
+            uncapped_control.extend_from_slice(batch);
+        }
         ring.end_frame(20_000);
         let last = ring.frames().pop().unwrap();
         assert_eq!(last.spans.len(), MAX_FRAME_SPANS);
         assert_eq!(last.dropped_spans, 250);
 
-        // Control: an uncapped Vec would hold all MAX_FRAME_SPANS + 250 entries.
-        assert!(huge.len() > MAX_FRAME_SPANS);
+        // Control: the identical batch sequence fed to an uncapped accumulator exceeds MAX_FRAME_SPANS
+        // by exactly `dropped_spans`.
+        assert_eq!(uncapped_control.len(), MAX_FRAME_SPANS + 250);
+        assert!(uncapped_control.len() > last.spans.len());
     }
 }

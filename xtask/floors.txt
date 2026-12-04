@@ -197,12 +197,13 @@
 # TASK-S6-13 (live motion, plus PR 356 review fixes): 47 new quick tests (cav-sim: 9 in live::tests,
 # 11 in tests/live_motion.rs, 20 in tests/live_review.rs; cav-render: 2 in path::tests; cav: 5 in
 # tests/spawn.rs and bench::tests); merged with main after TASK-S11-05: quick 1152 + 47 = 1199.
-# TASK-S25-35 (cav-prof, the profiler's facade): 12 new quick tests (cav-prof: 2 of histogram, 1 of
-# ring, 2 of overhead, PR-P3 probe/poison, PE .text parser, spans/counters/gauges/tags/self-time,
-# cross-thread context/adopt and thread-exit flush, PR-P2a-e overhead bounds and planted controls;
-# cav-sim: PR-P1 bit-identity with poison and scene controls, source scan); merged with main after
-# TASK-S6-13: quick 1199 + 12 = 1211.
-quick 1211
+# TASK-S25-35 (cav-prof, the profiler's facade, plus PR 364 review fixes): 14 new quick tests
+# (cav-prof: 2 of histogram, 1 of ring, 2 of overhead, PR-P3 binary/poison and empty-probe asm
+# codegen, PE .text parser, spans/counters/gauges/tags/self-time, deep nesting + open-span reset +
+# cross-thread epoch, cross-thread context/adopt and thread-exit flush, PR-P2a-e overhead bounds and
+# planted controls; cav-sim: PR-P1 bit-identity with poison and scene controls, 8-crate source scan);
+# merged with main after TASK-S6-13: quick 1199 + 14 = 1213.
+quick 1213
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82
@@ -216,7 +217,9 @@ gpu 82
 # TASK-S11-11: 1 new slow test (cav-sim: the world scenes' channels, tests/channels.rs), slow 76 -> 77.
 # TASK-S11-05: 3 new slow tests (cav-infer: B5 global optimum, B4 validation_slow_the_baseline_attains_the_crb,
 # B6 whitening algebra), slow 77 + 3 = 80.
-slow 80
+# TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
+# slow 80 + 1 = 81.
+slow 81
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read

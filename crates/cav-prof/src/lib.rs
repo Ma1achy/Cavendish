@@ -37,6 +37,9 @@ pub const THREAD_BUFFER_CAP: usize = 4096;
 /// Maximum tracked same-thread nesting depth for self-time accounting.
 pub const MAX_SPAN_DEPTH: usize = 64;
 
+/// Maximum recent finite `f64` samples retained per gauge (`32 KiB` per gauge at capacity).
+pub const GAUGE_SAMPLE_CAP: usize = 4096;
+
 /// Run-time profiling state stored in `PROF_STATE` (`docs/research/profiler.md` §2.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -201,18 +204,20 @@ pub struct CounterSnapshot {
 pub struct GaugeSnapshot {
     /// Gauge name.
     pub name: &'static str,
-    /// Number of samples recorded.
+    /// Number of finite samples recorded since start or last `reset`.
     pub count: u64,
-    /// Most recently flushed sample value.
+    /// Most recently flushed finite sample value.
     pub last: f64,
-    /// Minimum sample value.
+    /// Minimum finite sample value.
     pub min: f64,
-    /// Median (`p50`) of non-negative magnitude from the log histogram.
+    /// Exact median (`p50`) over the retained sample window (up to [`GAUGE_SAMPLE_CAP`] samples).
     pub p50: f64,
-    /// 99th-percentile (`p99`) of non-negative magnitude from the log histogram.
+    /// Exact 99th-percentile (`p99`) over the retained sample window.
     pub p99: f64,
-    /// Maximum sample value.
+    /// Maximum finite sample value.
     pub max: f64,
+    /// Chronological window of recent finite samples (oldest to newest, at most [`GAUGE_SAMPLE_CAP`]).
+    pub series: Vec<f64>,
 }
 
 /// Recorded cross-thread parent-to-child adoption link (`context` → `adopt`).
@@ -283,6 +288,8 @@ pub struct Snapshot {
 /// Cross-thread parent span handle captured by [`context`] and installed on a worker by [`adopt`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Context {
+    #[cfg(feature = "prof")]
+    epoch: u64,
     #[cfg(feature = "prof")]
     flow_id: u64,
     #[cfg(feature = "prof")]
@@ -389,8 +396,9 @@ mod imp {
     use crate::histogram::Histogram;
     use crate::ring::{FRAME_RING_CAP, FrameRing};
     use crate::{
-        CallsiteMeta, Context, CounterClass, CounterSnapshot, CrossThreadEdge, FrameSummary, GaugeSnapshot,
-        MAX_SPAN_DEPTH, PlantedFault, SpanRecord, SpanStats, State, THREAD_BUFFER_CAP,
+        CallsiteMeta, Context, CounterClass, CounterSnapshot, CrossThreadEdge, FrameSummary,
+        GAUGE_SAMPLE_CAP, GaugeSnapshot, MAX_SPAN_DEPTH, PlantedFault, SpanRecord, SpanStats, State,
+        THREAD_BUFFER_CAP,
     };
 
     /// Bit set in `PROF_STATE` for the `PR-P2c` planted 2 µs span spin control.
@@ -404,9 +412,14 @@ mod imp {
     const MAX_GAUGES: usize = 1024;
     const MAX_THREADS: usize = 1024;
     const MAX_CROSS_EDGES: usize = 16_384;
+    const GUARD_EPOCH_MASK: u32 = 0x01ff_ffff;
 
     /// Global atomic run-time switch read with `Ordering::Relaxed` at every instrumentation site.
     pub static PROF_STATE: AtomicU8 = AtomicU8::new(0);
+
+    /// Monotonic session epoch incremented on every [`reset()`] so persistent worker threads discard
+    /// buffered pre-reset spans, counters, gauges, and open-span guards cleanly.
+    static RESET_EPOCH: AtomicU64 = AtomicU64::new(1);
 
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -443,11 +456,85 @@ mod imp {
 
     struct GaugeSlot {
         name: &'static str,
-        histogram: Histogram,
+        samples: Vec<f64>,
+        head: usize,
         count: u64,
         last: f64,
         min: f64,
         max: f64,
+    }
+
+    impl GaugeSlot {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                samples: Vec::new(),
+                head: 0,
+                count: 0,
+                last: 0.0,
+                min: f64::INFINITY,
+                max: f64::NEG_INFINITY,
+            }
+        }
+
+        fn clear(&mut self) {
+            self.samples.clear();
+            self.head = 0;
+            self.count = 0;
+            self.last = 0.0;
+            self.min = f64::INFINITY;
+            self.max = f64::NEG_INFINITY;
+        }
+
+        fn record(&mut self, value: f64) {
+            if !value.is_finite() {
+                return;
+            }
+            if self.samples.len() < GAUGE_SAMPLE_CAP {
+                self.samples.push(value);
+            } else {
+                self.samples[self.head] = value;
+                self.head = (self.head + 1) % GAUGE_SAMPLE_CAP;
+            }
+            self.count = self.count.saturating_add(1);
+            self.last = value;
+            if value < self.min {
+                self.min = value;
+            }
+            if value > self.max {
+                self.max = value;
+            }
+        }
+
+        fn snapshot(&self) -> GaugeSnapshot {
+            let len = self.samples.len();
+            let series: Vec<f64> = if len == 0 {
+                Vec::new()
+            } else {
+                (0..len).map(|i| self.samples[(self.head + i) % len]).collect()
+            };
+            let mut sorted = series.clone();
+            sorted.sort_by(f64::total_cmp);
+            GaugeSnapshot {
+                name: self.name,
+                count: self.count,
+                last: self.last,
+                min: self.min,
+                p50: sample_percentile(&sorted, 0.50),
+                p99: sample_percentile(&sorted, 0.99),
+                max: self.max,
+                series,
+            }
+        }
+    }
+
+    fn sample_percentile(sorted: &[f64], q: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let n = sorted.len();
+        let rank = ((q.clamp(0.0, 1.0) * (n as f64)).ceil() as usize).saturating_sub(1).min(n - 1);
+        sorted[rank]
     }
 
     struct Registry {
@@ -492,11 +579,7 @@ mod imp {
                 c.adds = 0;
             }
             for g in &mut self.gauges {
-                g.histogram.clear();
-                g.count = 0;
-                g.last = 0.0;
-                g.min = f64::INFINITY;
-                g.max = f64::NEG_INFINITY;
+                g.clear();
             }
             self.tags.clear();
             self.frame_ring.clear();
@@ -523,6 +606,8 @@ mod imp {
 
     #[derive(Clone, Copy, Default)]
     struct OpenSpan {
+        epoch: u64,
+        active: bool,
         callsite: u32,
         raw_state: u8,
         depth: u16,
@@ -541,6 +626,7 @@ mod imp {
 
     struct ThreadProf {
         tid: u16,
+        epoch: u64,
         open_spans: [OpenSpan; MAX_SPAN_DEPTH],
         /// Accumulated duration of completed direct children at each nesting depth, preserved across
         /// mid-frame buffer drains so self-time (`duration - children_ns[depth + 1]`) stays exact.
@@ -559,18 +645,21 @@ mod imp {
     impl ThreadProf {
         fn new() -> Self {
             let default_name = std::thread::current().name().unwrap_or("thread").to_owned();
-            let tid = {
+            let (tid, epoch) = {
                 let mut reg = lock_registry();
-                if reg.threads.len() < MAX_THREADS {
+                let cur_epoch = RESET_EPOCH.load(Ordering::Acquire);
+                let id = if reg.threads.len() < MAX_THREADS {
                     let id = reg.threads.len() as u16;
                     reg.threads.push(default_name);
                     id
                 } else {
                     (MAX_THREADS - 1) as u16
-                }
+                };
+                (id, cur_epoch)
             };
             Self {
                 tid,
+                epoch,
                 open_spans: [OpenSpan::default(); MAX_SPAN_DEPTH],
                 children_ns: [0; MAX_SPAN_DEPTH + 1],
                 spans: Vec::with_capacity(THREAD_BUFFER_CAP),
@@ -585,8 +674,31 @@ mod imp {
             }
         }
 
+        fn clear_for_epoch(&mut self, new_epoch: u64) {
+            self.epoch = new_epoch;
+            self.open_spans = [OpenSpan::default(); MAX_SPAN_DEPTH];
+            self.children_ns = [0; MAX_SPAN_DEPTH + 1];
+            self.spans.clear();
+            self.counter_values.fill(0);
+            self.counter_adds_by_id.fill(0);
+            self.gauges.clear();
+            self.adopted_edges.clear();
+            self.adopted_ctx = None;
+            self.adopted_root_depth = None;
+            self.sites_executed = 0;
+            self.counter_adds = 0;
+        }
+
         #[cold]
         fn drain_into_registry(&mut self) {
+            let cur_epoch = RESET_EPOCH.load(Ordering::Acquire);
+            let fast_epoch = FAST_EPOCH.try_with(|c| c.get()).unwrap_or(self.epoch);
+            if self.epoch != cur_epoch || (fast_epoch != 0 && fast_epoch != cur_epoch) {
+                clear_fast_tls_cells(cur_epoch);
+                self.clear_for_epoch(cur_epoch);
+                return;
+            }
+
             let fast_sites = FAST_SITES.try_with(|c| c.replace(0)).unwrap_or(0);
             let fast_cadds = FAST_COUNTER_ADDS.try_with(|c| c.replace(0)).unwrap_or(0);
             self.sites_executed = self.sites_executed.saturating_add(fast_sites);
@@ -615,6 +727,12 @@ mod imp {
                 return;
             }
             let mut reg = lock_registry();
+            let locked_epoch = RESET_EPOCH.load(Ordering::Acquire);
+            if self.epoch != locked_epoch {
+                clear_fast_tls_cells(locked_epoch);
+                self.clear_for_epoch(locked_epoch);
+                return;
+            }
             reg.sites_executed = reg.sites_executed.saturating_add(self.sites_executed);
             self.sites_executed = 0;
             reg.counter_adds = reg.counter_adds.saturating_add(self.counter_adds);
@@ -657,16 +775,7 @@ mod imp {
 
             for g in self.gauges.drain(..) {
                 if let Some(slot) = reg.gauges.get_mut(g.id as usize) {
-                    let mag = if g.value.is_finite() && g.value >= 0.0 { g.value.round() as u64 } else { 0 };
-                    slot.histogram.record(mag);
-                    slot.count = slot.count.saturating_add(1);
-                    slot.last = g.value;
-                    if g.value < slot.min {
-                        slot.min = g.value;
-                    }
-                    if g.value > slot.max {
-                        slot.max = g.value;
-                    }
+                    slot.record(g.value);
                 }
             }
 
@@ -688,6 +797,8 @@ mod imp {
     }
 
     thread_local! {
+        /// Fast `const`-initialised last-seen [`RESET_EPOCH`] on this thread.
+        static FAST_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// Fast `const`-initialised per-thread nesting depth (`gs:[offset]` with no lazy-init
         /// branch or `RefCell` borrow).
         static FAST_DEPTH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
@@ -705,6 +816,30 @@ mod imp {
         /// OS thread exit flushes `FAST_COUNTERS` into the registry.
         static FAST_TLS_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static TLS: RefCell<ThreadProf> = RefCell::new(ThreadProf::new());
+    }
+
+    fn clear_fast_tls_cells(cur_epoch: u64) {
+        let _ = FAST_EPOCH.try_with(|c| c.set(cur_epoch));
+        let _ = FAST_DEPTH.try_with(|c| c.set(0));
+        let _ = FAST_TOP_CALLSITE.try_with(|c| c.set(0));
+        let _ = FAST_SITES.try_with(|c| c.set(0));
+        let _ = FAST_COUNTER_ADDS.try_with(|c| c.set(0));
+        let _ = FAST_COUNTERS.try_with(|arr| {
+            for cell in arr {
+                cell.set(FastCounterCell { value: 0, adds: 0 });
+            }
+        });
+    }
+
+    #[cold]
+    fn sync_epoch_cold(cur_epoch: u64) {
+        clear_fast_tls_cells(cur_epoch);
+        let _ = TLS.try_with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                tls.clear_for_epoch(cur_epoch);
+            }
+        });
+        FAST_TLS_ARMED.set(true);
     }
 
     #[cold]
@@ -766,14 +901,7 @@ mod imp {
         }
         let id = if reg.gauges.len() < MAX_GAUGES {
             let id = reg.gauges.len() as u32;
-            reg.gauges.push(GaugeSlot {
-                name,
-                histogram: Histogram::new(),
-                count: 0,
-                last: 0.0,
-                min: f64::INFINITY,
-                max: f64::NEG_INFINITY,
-            });
+            reg.gauges.push(GaugeSlot::new(name));
             id
         } else {
             (MAX_GAUGES - 1) as u32
@@ -782,13 +910,11 @@ mod imp {
         id
     }
 
-    /// RAII guard for an active [`crate::span!`]. Niche-optimised via [`NonZeroU32`] so
-    /// `Option<SpanGuard>` occupies 24 bytes with no extra tag word.
     /// 4-byte register-only RAII guard for an active [`crate::span!`].
     ///
-    /// Holding a single [`NonZeroU32`] (`slot_index + 1`) ensures `Option<SpanGuard>` is 4 bytes
-    /// and returns in `eax` under the Windows x64 ABI (never an `sret` stack slot), with `drop`
-    /// passing `self.0` by value so disabled sites allocate zero stack memory in callers.
+    /// Packs `((epoch_low25) << 7) | (slot_index + 1)` into a single [`NonZeroU32`] so
+    /// `Option<SpanGuard>` is 4 bytes and returns in `eax` under the Windows x64 ABI (never an
+    /// `sret` stack slot), while guards opened before [`reset()`] become harmless no-ops on drop.
     pub struct SpanGuard(NonZeroU32);
 
     const _: () = assert!(size_of::<Option<SpanGuard>>() == 4);
@@ -809,36 +935,75 @@ mod imp {
         if logical < min_state_raw {
             return None;
         }
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
+        }
         let mut id = callsite_slot.load(Ordering::Relaxed);
         if id == u32::MAX {
             id = register_callsite_slow(callsite_slot, meta);
         }
-        let depth = FAST_DEPTH.get();
-        let prev_top = FAST_TOP_CALLSITE.get();
-        FAST_DEPTH.set(depth.saturating_add(1));
-        FAST_TOP_CALLSITE.set(id);
         FAST_SITES.set(FAST_SITES.get().saturating_add(1));
-        let d_idx = (depth as usize).min(MAX_SPAN_DEPTH - 1);
+        let depth = FAST_DEPTH.get();
+        let d_idx = depth as usize;
+        if d_idx >= MAX_SPAN_DEPTH {
+            // Do not overwrite `open_spans[MAX_SPAN_DEPTH - 1]` or corrupt `FAST_DEPTH` / self-time.
+            return None;
+        }
+        let prev_top = FAST_TOP_CALLSITE.get();
+        FAST_DEPTH.set(depth + 1);
+        FAST_TOP_CALLSITE.set(id);
         let start_ns = now_ns();
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
-                tls.open_spans[d_idx] = OpenSpan { callsite: id, raw_state, depth, prev_top, start_ns, args };
+                tls.children_ns[d_idx + 1] = 0;
+                tls.open_spans[d_idx] = OpenSpan {
+                    epoch: cur_epoch,
+                    active: true,
+                    callsite: id,
+                    raw_state,
+                    depth,
+                    prev_top,
+                    start_ns,
+                    args,
+                };
                 if tls.adopted_ctx.is_some() && tls.adopted_root_depth.is_none() {
                     tls.adopted_root_depth = Some(depth);
                 }
             }
         });
-        let slot_plus_one = NonZeroU32::new((d_idx as u32) + 1).unwrap_or(NonZeroU32::MIN);
-        Some(SpanGuard(slot_plus_one))
+        let packed = (((cur_epoch as u32) & GUARD_EPOCH_MASK) << 7) | ((d_idx as u32) + 1);
+        let token = NonZeroU32::new(packed).unwrap_or(NonZeroU32::MIN);
+        Some(SpanGuard(token))
     }
 
     #[inline(never)]
-    fn exit_span(slot_plus_one: NonZeroU32) {
-        let d_idx = ((slot_plus_one.get() - 1) as usize).min(MAX_SPAN_DEPTH - 1);
+    fn exit_span(token: NonZeroU32) {
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
+            return;
+        }
+        let raw_token = token.get();
+        if (raw_token >> 7) != ((cur_epoch as u32) & GUARD_EPOCH_MASK) {
+            return;
+        }
+        let slot_plus_one = raw_token & 0x7f;
+        if slot_plus_one == 0 {
+            return;
+        }
+        let d_idx = (slot_plus_one - 1) as usize;
+        if d_idx >= MAX_SPAN_DEPTH {
+            return;
+        }
         let end_ns = now_ns();
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
                 let open = tls.open_spans[d_idx];
+                if !open.active || open.epoch != cur_epoch {
+                    return;
+                }
+                tls.open_spans[d_idx].active = false;
                 let final_end_ns = if (open.raw_state & FLAG_SPAN_SPIN_2US) != 0 {
                     spin_ns(2_000);
                     now_ns()
@@ -851,7 +1016,9 @@ mod imp {
                 let tid = tls.tid;
                 if tls.adopted_root_depth == Some(open.depth) {
                     tls.adopted_root_depth = None;
-                    if let Some(ctx) = tls.adopted_ctx {
+                    if let Some(ctx) = tls.adopted_ctx
+                        && ctx.epoch == cur_epoch
+                    {
                         tls.adopted_edges.push(CrossThreadEdge {
                             flow_id: ctx.flow_id,
                             parent_callsite: ctx.parent_callsite,
@@ -907,6 +1074,10 @@ mod imp {
         if (raw_state & 0x03) == 0 {
             return;
         }
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
+        }
         let mut id = callsite_slot.load(Ordering::Relaxed);
         if id == u32::MAX {
             id = register_counter_slow(callsite_slot, name, class);
@@ -948,13 +1119,20 @@ mod imp {
         if (raw_state & 0x03) == 0 {
             return;
         }
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
+        }
         let mut id = callsite_slot.load(Ordering::Relaxed);
         if id == u32::MAX {
             id = register_gauge_slow(callsite_slot, name);
         }
+        if !FAST_TLS_ARMED.get() {
+            arm_tls_for_thread_exit();
+        }
+        FAST_SITES.set(FAST_SITES.get().saturating_add(1));
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
-                tls.sites_executed = tls.sites_executed.saturating_add(1);
                 if tls.gauges.len() >= THREAD_BUFFER_CAP {
                     tls.drain_into_registry();
                 }
@@ -1013,49 +1191,51 @@ mod imp {
     }
 
     pub fn begin_frame() {
+        let raw = PROF_STATE.load(Ordering::Relaxed);
+        if (raw & FLAG_SITE_DELAY_200NS) != 0 {
+            spin_ns(200);
+        }
+        if (raw & 0x03) == 0 {
+            return;
+        }
         flush_current_thread();
         let t = now_ns();
         let mut reg = lock_registry();
         reg.frame_ring.begin_frame(t);
     }
 
-    pub fn end_frame() -> u64 {
+    pub fn end_frame() {
+        let raw = PROF_STATE.load(Ordering::Relaxed);
+        if (raw & FLAG_SITE_DELAY_200NS) != 0 {
+            spin_ns(200);
+        }
+        if (raw & 0x03) == 0 {
+            return;
+        }
         flush_current_thread();
         let t = now_ns();
         let mut reg = lock_registry();
         let dur = reg.frame_ring.end_frame(t);
         reg.frame_histogram.record(dur);
-        dur
     }
 
     pub fn reset() {
-        FAST_DEPTH.set(0);
-        FAST_TOP_CALLSITE.set(0);
-        FAST_SITES.set(0);
-        FAST_COUNTER_ADDS.set(0);
-        FAST_COUNTERS.with(|arr| {
-            for cell in arr {
-                cell.set(FastCounterCell { value: 0, adds: 0 });
-            }
-        });
-        let _ = TLS.try_with(|cell| {
-            if let Ok(mut tls) = cell.try_borrow_mut() {
-                tls.spans.clear();
-                tls.counter_values.fill(0);
-                tls.counter_adds_by_id.fill(0);
-                tls.gauges.clear();
-                tls.adopted_edges.clear();
-                tls.sites_executed = 0;
-                tls.counter_adds = 0;
-                tls.children_ns = [0; MAX_SPAN_DEPTH + 1];
-            }
-        });
-        let mut reg = lock_registry();
-        reg.reset_data();
+        let new_epoch = {
+            let mut reg = lock_registry();
+            let next = RESET_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            reg.reset_data();
+            next
+        };
+        sync_epoch_cold(new_epoch);
     }
 
     pub fn context() -> Context {
         if state() < State::Spans {
+            return Context::default();
+        }
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
             return Context::default();
         }
         let depth = FAST_DEPTH.get();
@@ -1070,6 +1250,7 @@ mod imp {
             }
         });
         Context {
+            epoch: cur_epoch,
             flow_id: NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed),
             parent_callsite: top_callsite,
             parent_thread: tid,
@@ -1081,45 +1262,50 @@ mod imp {
         prev_ctx: Option<Context>,
         prev_root: Option<u16>,
         installed: bool,
-        flush_on_drop: bool,
     }
 
     impl Drop for AdoptGuard {
         fn drop(&mut self) {
             if !self.installed {
+                // Even if profiling was `State::Off` when `adopt` entered, flush if `set_state`
+                // turned profiling on mid-step and recorded sites on this worker.
+                if FAST_SITES.try_with(|c| c.get()).unwrap_or(0) > 0 {
+                    flush_current_thread();
+                }
                 return;
             }
-            let flush = self.flush_on_drop;
             let prev_ctx = self.prev_ctx;
             let prev_root = self.prev_root;
             let _ = TLS.try_with(|cell| {
                 if let Ok(mut tls) = cell.try_borrow_mut() {
                     tls.adopted_ctx = prev_ctx;
                     tls.adopted_root_depth = prev_root;
-                    if flush {
-                        tls.drain_into_registry();
-                    }
+                    tls.drain_into_registry();
                 }
             });
         }
     }
 
     pub fn adopt(ctx: Context) -> AdoptGuard {
-        if !ctx.active && state() == State::Off {
-            return AdoptGuard { prev_ctx: None, prev_root: None, installed: false, flush_on_drop: false };
+        let cur_epoch = RESET_EPOCH.load(Ordering::Relaxed);
+        let valid_ctx = ctx.active && ctx.epoch == cur_epoch;
+        if !valid_ctx && state() == State::Off {
+            let local_epoch = FAST_EPOCH.get();
+            if local_epoch != 0 && local_epoch != cur_epoch {
+                sync_epoch_cold(cur_epoch);
+            }
+            return AdoptGuard { prev_ctx: None, prev_root: None, installed: false };
         }
-        let mut guard = AdoptGuard {
-            prev_ctx: None,
-            prev_root: None,
-            installed: false,
-            flush_on_drop: state() != State::Off,
-        };
+        if FAST_EPOCH.get() != cur_epoch {
+            sync_epoch_cold(cur_epoch);
+        }
+        let mut guard = AdoptGuard { prev_ctx: None, prev_root: None, installed: false };
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
                 guard.prev_ctx = tls.adopted_ctx;
                 guard.prev_root = tls.adopted_root_depth;
                 guard.installed = true;
-                tls.adopted_ctx = ctx.active.then_some(ctx);
+                tls.adopted_ctx = valid_ctx.then_some(ctx);
                 tls.adopted_root_depth = None;
             }
         });
@@ -1154,20 +1340,7 @@ mod imp {
             .filter(|c| c.adds > 0)
             .map(|c| CounterSnapshot { name: c.name, class: c.class, value: c.value, adds: c.adds })
             .collect();
-        let gauges = reg
-            .gauges
-            .iter()
-            .filter(|g| g.count > 0)
-            .map(|g| GaugeSnapshot {
-                name: g.name,
-                count: g.count,
-                last: g.last,
-                min: g.min,
-                p50: g.histogram.percentile(0.50) as f64,
-                p99: g.histogram.percentile(0.99) as f64,
-                max: g.max,
-            })
-            .collect();
+        let gauges = reg.gauges.iter().filter(|g| g.count > 0).map(GaugeSlot::snapshot).collect();
         let frames = reg
             .frame_ring
             .frames()
@@ -1309,7 +1482,8 @@ pub fn flush_current_thread() {
     }
 }
 
-/// Marks the start of a new frame in the bounded 512-frame ring.
+/// Marks the start of a new frame in the bounded 512-frame ring (no-op when `prof` is disabled or
+/// [`state()`] is [`State::Off`]).
 #[inline(always)]
 pub fn begin_frame() {
     #[cfg(feature = "prof")]
@@ -1318,17 +1492,15 @@ pub fn begin_frame() {
     }
 }
 
-/// Ends the current frame, pushes it into the bounded 512-frame ring and frame histogram, and
-/// returns its duration in nanoseconds (`0` when `prof` is off).
+/// Ends the current frame and records it in the bounded 512-frame ring and frame histogram
+/// (no-op when `prof` is disabled or [`state()`] is [`State::Off`]).
+///
+/// Returns `()` so engine callers can never branch on profiler timing (`PR-P1`).
 #[inline(always)]
-pub fn end_frame() -> u64 {
+pub fn end_frame() {
     #[cfg(feature = "prof")]
     {
-        imp::end_frame()
-    }
-    #[cfg(not(feature = "prof"))]
-    {
-        0
+        imp::end_frame();
     }
 }
 
@@ -1647,24 +1819,38 @@ pub fn pe_text_section_bytes(image: &[u8]) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// Probe exercising every macro (`PR-P3`: compiles to an empty function when `prof` is off).
+    static POSITIVE_EXE_SENTINEL: &[u8] = b"cav_prof_pr_p3_positive_control_in_exe";
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Probe exercising every macro (`PR-P3`: compiles to an empty function when `prof` is off,
+    /// leaving zero callsite metadata or `PROF_STATE` references in the binary).
     #[inline(never)]
     pub fn probe_all_macros(arg0: u32, arg1: u32, delta: u64, sample: f64) {
-        crate::span!(L0, "probe.l0");
-        crate::span!(L1, "probe.l1", arg0);
-        crate::span!(L2, "probe.l2", arg0, arg1);
-        crate::span!("probe.default", arg0);
-        crate::count!("probe.work", delta);
-        crate::count!(work, "probe.explicit_work", delta);
-        crate::count!(state, "state.probe", delta);
-        crate::gauge!("probe.gauge", sample);
-        crate::tag!("probe.tag", "ok");
+        crate::span!(L0, "cav_prof_pr_p3_sentinel.l0");
+        crate::span!(L1, "cav_prof_pr_p3_sentinel.l1", arg0);
+        crate::span!(L2, "cav_prof_pr_p3_sentinel.l2", arg0, arg1);
+        crate::span!("cav_prof_pr_p3_sentinel.span", arg0);
+        crate::count!("cav_prof_pr_p3_sentinel.work", delta);
+        crate::count!(work, "cav_prof_pr_p3_sentinel.explicit_work", delta);
+        crate::count!(state, "state.cav_prof_pr_p3_sentinel", delta);
+        crate::gauge!("cav_prof_pr_p3_sentinel.gauge", sample);
+        crate::tag!("cav_prof_pr_p3_sentinel.tag", "cav_prof_pr_p3_sentinel.tag_val");
     }
 
     #[test]
     fn pr_p3_probe_and_poison_contract_in_current_feature_mode() {
         assert_eq!(size_of::<SpanRecord>(), 32);
-        probe_all_macros(3, 9, 12, 4.5);
+        assert_eq!(std::hint::black_box(POSITIVE_EXE_SENTINEL).len(), 38);
+        probe_all_macros(
+            std::hint::black_box(3),
+            std::hint::black_box(9),
+            std::hint::black_box(12),
+            std::hint::black_box(4.5),
+        );
+
         // When `State::Off`, `poison` never alters any bit even if `prof-poison` is enabled.
         with_state(State::Off, || {
             for x in [0.0_f64, -0.0, 1.0, -42.5, f64::INFINITY] {
@@ -1682,12 +1868,226 @@ mod tests {
                 assert_eq!(poison(1.0).to_bits(), 1.0_f64.to_bits());
             });
         });
+
+        // Binary scan of `current_exe()`: build needles at run time so the test assertions
+        // themselves do not place sentinel string literals into `.rdata`.
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(exe_bytes) = std::fs::read(&exe)
+        {
+            let pos_needle = format!(
+                "{}_{}",
+                std::hint::black_box("cav_prof_pr_p3_positive"),
+                std::hint::black_box("control_in_exe"),
+            );
+            assert!(
+                contains_subslice(&exe_bytes, pos_needle.as_bytes()),
+                "positive control sentinel must be readable in current_exe()"
+            );
+
+            let prefix =
+                format!("{}_{}", std::hint::black_box("cav_prof"), std::hint::black_box("pr_p3_sentinel"));
+            let sentinels = [
+                format!("{prefix}.l0"),
+                format!("{prefix}.span"),
+                format!("{prefix}.work"),
+                format!("{prefix}.gauge"),
+                format!("{prefix}.tag"),
+            ];
+
+            #[cfg(not(feature = "prof"))]
+            {
+                for s in &sentinels {
+                    assert!(
+                        !contains_subslice(&exe_bytes, s.as_bytes()),
+                        "PR-P3 violation: disabled macro sentinel `{s}` survived into binary"
+                    );
+                }
+                let prof_state_sym =
+                    format!("{}_{}", std::hint::black_box("PROF"), std::hint::black_box("STATE"));
+                assert!(
+                    !contains_subslice(&exe_bytes, prof_state_sym.as_bytes()),
+                    "PR-P3 violation: {prof_state_sym} survived into --no-default-features binary"
+                );
+            }
+
+            #[cfg(feature = "prof")]
+            {
+                // Control arm: when `prof` IS compiled in, those exact callsite sentinels are
+                // present in `.rdata` of the executable.
+                for s in &sentinels {
+                    assert!(
+                        contains_subslice(&exe_bytes, s.as_bytes()),
+                        "PR-P3 control arm failed: enabled macro sentinel `{s}` missing from binary"
+                    );
+                }
+            }
+        }
+
         #[cfg(not(feature = "prof"))]
         {
             assert_eq!(state(), State::Off);
-            assert_eq!(end_frame(), 0);
+            begin_frame();
+            end_frame();
             let snap = snapshot();
+            assert_eq!(snap.total_frames, 0);
             assert!(snap.spans.is_empty() && snap.counters.is_empty() && snap.gauges.is_empty());
+        }
+    }
+
+    fn extract_asm_instructions(asm: &str, symbol_substring: &str) -> Vec<String> {
+        // LLVM MergeFunctions emits `alias_sym = target_sym` when two functions compile to
+        // bit-identical machine code. Follow one alias hop if present.
+        for raw_line in asm.lines() {
+            let trimmed = raw_line.trim();
+            if !raw_line.starts_with([' ', '\t'])
+                && let Some((lhs, rhs)) = trimmed.split_once(" = ")
+                && lhs.contains(symbol_substring)
+                && !lhs.starts_with('@')
+            {
+                return extract_asm_instructions(asm, rhs.trim());
+            }
+        }
+        let mut inside = false;
+        let mut insts = Vec::new();
+        for raw_line in asm.lines() {
+            let trimmed = raw_line.trim();
+            let is_top_label = !raw_line.starts_with([' ', '\t']) && trimmed.ends_with(':');
+            if !inside {
+                if is_top_label && trimmed.contains(symbol_substring) {
+                    inside = true;
+                }
+                continue;
+            }
+            if is_top_label
+                || trimmed.starts_with(".seh_endproc")
+                || trimmed.starts_with(".cfi_endproc")
+                || trimmed.starts_with(".Lfunc_end")
+                || trimmed.starts_with("Lfunc_end")
+            {
+                break;
+            }
+            if trimmed.is_empty()
+                || trimmed.starts_with(['#', ';', '.'])
+                || trimmed.starts_with("//")
+                || trimmed.ends_with(':')
+            {
+                continue;
+            }
+            let code = trimmed.split(['#', ';']).next().unwrap_or(trimmed).trim();
+            if !code.is_empty() {
+                insts.push(code.to_owned());
+            }
+        }
+        insts
+    }
+
+    #[test]
+    fn pr_p3_empty_probe_codegen_matches_empty_function() {
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        let tmp = std::env::temp_dir().join(format!("cav-prof-pr-p3-asm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let lib_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("lib.rs");
+        let rlib_path = tmp.join("libcav_prof_nop.rlib");
+        let out_rlib = std::process::Command::new(&rustc)
+            .args(["--edition", "2024", "--crate-name", "cav_prof", "--crate-type", "rlib", "-O", "-o"])
+            .arg(&rlib_path)
+            .arg(&lib_src)
+            .output()
+            .expect("invoke rustc on cav-prof with prof disabled");
+        assert!(
+            out_rlib.status.success(),
+            "rustc cav-prof (no prof) failed: {}",
+            String::from_utf8_lossy(&out_rlib.stderr)
+        );
+
+        let probe_src = tmp.join("probe.rs");
+        let asm_path = tmp.join("probe.s");
+        std::fs::write(
+            &probe_src,
+            r#"
+#[inline(never)]
+pub fn probe_empty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
+    a0
+}
+
+#[inline(never)]
+pub fn probe_all_macros_7401(a0: u32, a1: u32, d: u64, s: f64) -> u32 {
+    cav_prof::span!(L0, "pr_p3_asm_sentinel.l0");
+    cav_prof::span!(L1, "pr_p3_asm_sentinel.l1", a0);
+    cav_prof::span!(L2, "pr_p3_asm_sentinel.l2", a0, a1);
+    cav_prof::span!("pr_p3_asm_sentinel.def", a0);
+    cav_prof::count!("pr_p3_asm_sentinel.work", d);
+    cav_prof::count!(work, "pr_p3_asm_sentinel.ework", d);
+    cav_prof::count!(state, "state.pr_p3_asm_sentinel", d);
+    cav_prof::gauge!("pr_p3_asm_sentinel.gauge", s);
+    cav_prof::tag!("pr_p3_asm_sentinel.tag", "val");
+    cav_prof::begin_frame();
+    cav_prof::end_frame();
+    a0
+}
+
+#[inline(never)]
+pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
+    a0.wrapping_mul(3).wrapping_add(1)
+}
+"#,
+        )
+        .unwrap();
+
+        let extern_arg = format!("cav_prof={}", rlib_path.display());
+        let out_asm = std::process::Command::new(&rustc)
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=3",
+                "--emit",
+                "asm",
+                "--extern",
+                &extern_arg,
+                "-o",
+            ])
+            .arg(&asm_path)
+            .arg(&probe_src)
+            .output()
+            .expect("invoke rustc --emit asm on PR-P3 probe");
+        assert!(
+            out_asm.status.success(),
+            "rustc --emit asm failed: {}",
+            String::from_utf8_lossy(&out_asm.stderr)
+        );
+
+        let asm = std::fs::read_to_string(&asm_path).expect("read emitted assembly");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let empty_insts = extract_asm_instructions(&asm, "probe_empty_control_7401");
+        let macro_insts = extract_asm_instructions(&asm, "probe_all_macros_7401");
+        let nonempty_insts = extract_asm_instructions(&asm, "probe_nonempty_control_7401");
+
+        assert!(!empty_insts.is_empty(), "failed to parse empty probe instructions from asm:\n{asm}");
+        assert_eq!(
+            macro_insts, empty_insts,
+            "PR-P3 failed: macro probe instructions {macro_insts:?} != empty function {empty_insts:?}"
+        );
+        // Control arm: a 1-operation arithmetic body produces distinct instructions.
+        assert_ne!(
+            nonempty_insts, empty_insts,
+            "control arm failed: non-empty probe {nonempty_insts:?} matched empty {empty_insts:?}"
+        );
+        let prof_state_sym = format!("{}_{}", std::hint::black_box("PROF"), std::hint::black_box("STATE"));
+        for forbidden in [
+            prof_state_sym.as_str(),
+            "enter_span",
+            "record_count",
+            "record_gauge",
+            "record_tag",
+            "pr_p3_asm_sentinel",
+        ] {
+            assert!(!asm.contains(forbidden), "PR-P3 failed: `{forbidden}` appeared in no-prof assembly");
         }
     }
 
@@ -1719,13 +2119,14 @@ mod tests {
     #[cfg(feature = "prof")]
     mod prof_enabled {
         use std::hint::black_box;
-        use std::sync::{Mutex, PoisonError};
+        use std::sync::{Mutex, PoisonError, mpsc};
         use web_time::Instant;
 
+        use crate::histogram::Histogram;
         use crate::overhead::{
             ArithmeticBound, BASELINE_FLYTHROUGH_P50_NS, BOUND_COUNTERS_SHARE, BOUND_DETAIL_SHARE,
-            BOUND_OFF_SHARE, BOUND_SPANS_SHARE, BUDGET_L1_SPANS_PER_FRAME, MAX_SITES_PER_FRAME,
-            evaluate_paired_runs,
+            BOUND_OFF_SHARE, BOUND_SPANS_SHARE, BOUND_TEXT_GROWTH, BUDGET_L1_SPANS_PER_FRAME,
+            MAX_SITES_PER_FRAME, PairedVerdict, TextGrowthBound, evaluate_paired_runs,
         };
         use crate::*;
 
@@ -1744,17 +2145,22 @@ mod tests {
             let _lock = TEST_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
             reset();
 
-            // 1. State::Off records nothing.
+            // 1. State::Off records nothing — including `begin_frame()` / `end_frame()`.
             with_state(State::Off, || {
+                begin_frame();
                 super::probe_all_macros(1, 2, 10, 5.0);
+                end_frame();
             });
             let off_snap = snapshot();
             assert_eq!(off_snap.sites_executed, 0);
-            assert!(off_snap.spans.is_empty() && off_snap.counters.is_empty());
+            assert_eq!(off_snap.total_frames, 0, "begin_frame/end_frame must short-circuit when State::Off");
+            assert!(off_snap.frames.is_empty() && off_snap.spans.is_empty() && off_snap.counters.is_empty());
 
-            // 2. State::Counters records counters, gauges, tags, and skips spans.
+            // 2. State::Counters records counters, gauges (fractional, negative, small integers,
+            // ring wrap), tags, and frames, while skipping spans.
             reset();
             with_state(State::Counters, || {
+                begin_frame();
                 crate::span!(L0, "skipped.l0");
                 crate::span!(L1, "skipped.l1");
                 crate::count!("work.items", 7);
@@ -1762,17 +2168,65 @@ mod tests {
                 crate::count!("state.hits", 3);
                 crate::gauge!("stream.queue", 14.0);
                 crate::gauge!("stream.queue", 28.0);
+                for _ in 0..100 {
+                    crate::gauge!("read.share", 0.35);
+                    crate::gauge!("stream.pending", 70.0);
+                }
+                for k in -100..=-1i32 {
+                    crate::gauge!("signed.offset", f64::from(k));
+                }
+                // Non-finite samples must not corrupt min/max/percentiles.
+                crate::gauge!("signed.offset", f64::NAN);
+                crate::gauge!("signed.offset", f64::INFINITY);
+                for i in 0..(GAUGE_SAMPLE_CAP + 300) {
+                    crate::gauge!("wrapped.gauge", i as f64);
+                }
                 crate::tag!("scene", "town");
+                end_frame();
             });
             let cnt_snap = snapshot();
+            assert_eq!(cnt_snap.total_frames, 1, "control: State::Counters records frames");
             assert!(cnt_snap.spans.is_empty(), "Counters mode must record no spans");
             assert_eq!(cnt_snap.tags.get("scene").map(String::as_str), Some("town"));
             let w = cnt_snap.counters.iter().find(|c| c.name == "work.items").unwrap();
             assert_eq!((w.class, w.value, w.adds), (CounterClass::Work, 12, 2));
             let st = cnt_snap.counters.iter().find(|c| c.name == "state.hits").unwrap();
             assert_eq!((st.class, st.value, st.adds), (CounterClass::State, 3, 1));
+
             let g = cnt_snap.gauges.iter().find(|g| g.name == "stream.queue").unwrap();
-            assert_eq!((g.count, g.min, g.max, g.last), (2, 14.0, 28.0, 28.0));
+            assert_eq!((g.count, g.min, g.p50, g.p99, g.max, g.last), (2, 14.0, 14.0, 28.0, 28.0, 28.0));
+            assert_eq!(g.series, vec![14.0, 28.0]);
+
+            let share = cnt_snap.gauges.iter().find(|g| g.name == "read.share").unwrap();
+            assert_eq!((share.count, share.p50, share.p99), (100, 0.35, 0.35));
+
+            let pending = cnt_snap.gauges.iter().find(|g| g.name == "stream.pending").unwrap();
+            assert_eq!((pending.count, pending.p50, pending.p99), (100, 70.0, 70.0));
+
+            let signed = cnt_snap.gauges.iter().find(|g| g.name == "signed.offset").unwrap();
+            assert_eq!(
+                (signed.count, signed.min, signed.p50, signed.p99, signed.max),
+                (100, -100.0, -51.0, -2.0, -1.0)
+            );
+
+            let wrapped = cnt_snap.gauges.iter().find(|g| g.name == "wrapped.gauge").unwrap();
+            assert_eq!(wrapped.count, (GAUGE_SAMPLE_CAP + 300) as u64);
+            assert_eq!(wrapped.series.len(), GAUGE_SAMPLE_CAP);
+            assert_eq!(wrapped.series[0], 300.0);
+            assert_eq!(*wrapped.series.last().unwrap(), (GAUGE_SAMPLE_CAP + 299) as f64);
+
+            // Control arm: passing unscaled `round() as u64` into the nanosecond `Histogram`
+            // (`MIN_FINE_EXP = 10`) collapses `0.35` and `-51.0` to `0` and quantises `[70, 70, 250]`
+            // to the `[64, 256)` coarse bucket midpoint `128` instead of `70.0`.
+            let mut wrong_hist = Histogram::new();
+            wrong_hist.record(0.35_f64.round() as u64);
+            assert_eq!(wrong_hist.percentile(0.50), 0);
+            let mut wrong_70 = Histogram::new();
+            wrong_70.record(70);
+            wrong_70.record(70);
+            wrong_70.record(250);
+            assert_eq!(wrong_70.percentile(0.50), 128);
+            assert_ne!(wrong_70.percentile(0.50) as f64, pending.p50);
 
             // 3. Lexical scope check: `span!` stays open until the end of the enclosing block.
             reset();
@@ -1824,6 +2278,208 @@ mod tests {
             assert_eq!(child.count, (THREAD_BUFFER_CAP + 400) as u64);
             assert!(parent.total_ns >= child.total_ns);
             assert_eq!(parent.self_ns, parent.total_ns - child.total_ns);
+        }
+
+        fn recurse_nested_spans(cur: usize, target: usize) {
+            if cur >= target {
+                return;
+            }
+            if cur == 0 {
+                crate::span!(L1, "deep.root");
+                recurse_nested_spans(cur + 1, target);
+            } else if cur == MAX_SPAN_DEPTH - 1 {
+                crate::span!(L1, "deep.boundary_63");
+                spin_us(15);
+                recurse_nested_spans(cur + 1, target);
+            } else if cur >= MAX_SPAN_DEPTH {
+                crate::span!(L1, "deep.overflow_ignored", cur as u32);
+                recurse_nested_spans(cur + 1, target);
+            } else {
+                crate::span!(L1, "deep.middle", cur as u32);
+                recurse_nested_spans(cur + 1, target);
+            }
+        }
+
+        #[test]
+        fn deep_span_nesting_open_span_reset_and_cross_thread_epoch() {
+            let _lock = TEST_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+
+            // 1. Nesting past `MAX_SPAN_DEPTH` (72 > 64) skips spans at depth >= 64 without
+            // overwriting slot 63 (`deep.boundary_63`), corrupting self-time, or stranding depth.
+            reset();
+            with_state(State::Spans, || {
+                begin_frame();
+                recurse_nested_spans(0, 72);
+                {
+                    crate::span!(L1, "deep.after_unwind");
+                }
+                end_frame();
+            });
+            let deep_snap = snapshot();
+            let root = deep_snap.spans.iter().find(|s| s.meta.name == "deep.root").unwrap();
+            let mid = deep_snap.spans.iter().find(|s| s.meta.name == "deep.middle").unwrap();
+            let b63 = deep_snap.spans.iter().find(|s| s.meta.name == "deep.boundary_63").unwrap();
+            let after = deep_snap.spans.iter().find(|s| s.meta.name == "deep.after_unwind").unwrap();
+            assert_eq!(root.count, 1);
+            assert_eq!(mid.count, (MAX_SPAN_DEPTH - 2) as u64, "depths 1..=62 recorded cleanly");
+            assert_eq!(b63.count, 1, "slot 63 must not be overwritten by depth >= 64");
+            assert_eq!(b63.self_ns, b63.total_ns, "boundary depth 63 has no tracked children");
+            assert!(
+                !deep_snap.spans.iter().any(|s| s.meta.name == "deep.overflow_ignored"),
+                "depths 64..71 must be skipped rather than clobbering slot 63"
+            );
+            assert_eq!(deep_snap.sites_executed, 73, "all 72 recursive + 1 after_unwind sites counted");
+            let after_rec = deep_snap.frames[0]
+                .spans
+                .iter()
+                .find(|r| r.callsite == after.id)
+                .expect("after_unwind in frame ring");
+            assert_eq!(after_rec.depth, 0, "FAST_DEPTH returned cleanly to 0 after 72-deep unwind");
+
+            // Control arm: clamping `depth.min(63)` onto a 64-slot array overwrites slot 63 with
+            // the overflow callsite (`71` instead of `63`).
+            let mut clamped_slots = [0usize; MAX_SPAN_DEPTH];
+            for d in 0..72usize {
+                clamped_slots[d.min(MAX_SPAN_DEPTH - 1)] = d;
+            }
+            assert_eq!(clamped_slots[MAX_SPAN_DEPTH - 1], 71);
+
+            // 2. Calling `reset()` inside an open outer span discards the pre-reset outer guard on
+            // drop while preserving inner spans opened after `reset()` at depth 0.
+            reset();
+            set_state(State::Spans);
+            {
+                crate::span!(L1, "reset.outer_before");
+                crate::count!("reset.stale_count", 99);
+                reset();
+                begin_frame();
+                {
+                    crate::span!(L1, "reset.inner_after");
+                    crate::count!("reset.fresh_count", 5);
+                }
+                end_frame();
+            }
+            flush_current_thread();
+            set_state(State::Off);
+            let inner_snap = snapshot();
+            assert!(
+                !inner_snap.spans.iter().any(|s| s.meta.name == "reset.outer_before"),
+                "pre-reset outer span guard must be ignored on drop"
+            );
+            assert!(
+                !inner_snap.counters.iter().any(|c| c.name == "reset.stale_count"),
+                "pre-reset counter must be cleared"
+            );
+            let fresh_span = inner_snap.spans.iter().find(|s| s.meta.name == "reset.inner_after").unwrap();
+            assert_eq!(fresh_span.count, 1);
+            assert_eq!(inner_snap.frames[0].spans[0].depth, 0, "post-reset inner span starts at depth 0");
+            let fresh_cnt = inner_snap.counters.iter().find(|c| c.name == "reset.fresh_count").unwrap();
+            assert_eq!(fresh_cnt.value, 5);
+
+            // 3. Cross-thread `RESET_EPOCH`: persistent worker threads holding unflushed pre-reset
+            // spans/counters/gauges discard them across `reset()`, and `AdoptGuard` flushes even if
+            // profiling was `State::Off` when `adopt()` entered and turned on mid-step.
+            reset();
+            set_state(State::Spans);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (go_a_tx, go_a_rx) = mpsc::channel();
+            let (go_b_tx, go_b_rx) = mpsc::channel();
+
+            // Worker A: records pre-reset data, waits for `reset()`, then records post-reset data.
+            let worker_a = std::thread::spawn(move || {
+                crate::span!(L1, "epoch.stale_worker_a");
+                crate::count!("epoch.work", 100);
+                crate::gauge!("epoch.gauge", 999.0);
+                ready_tx.send(()).unwrap();
+                go_a_rx.recv().unwrap();
+                crate::count!("epoch.work", 7);
+                flush_current_thread();
+            });
+
+            // Worker B: records pre-reset data, waits for `reset()`, then exits/flushes without
+            // recording anything in the new epoch.
+            let (ready_b_tx, ready_b_rx) = mpsc::channel();
+            let worker_b = std::thread::spawn(move || {
+                {
+                    crate::span!(L1, "epoch.stale_worker_b");
+                    crate::count!("epoch.work", 200);
+                }
+                ready_b_tx.send(()).unwrap();
+                go_b_rx.recv().unwrap();
+            });
+
+            ready_rx.recv().unwrap();
+            ready_b_rx.recv().unwrap();
+
+            // Control arm before `reset()`: a worker that flushes within the SAME epoch contributes
+            // its buffered count cleanly (`50`).
+            std::thread::spawn(|| {
+                crate::count!("epoch.work", 50);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(
+                snapshot().counters.iter().find(|c| c.name == "epoch.work").unwrap().value,
+                50,
+                "control: same-epoch worker flush lands in snapshot"
+            );
+
+            // Now `reset()` bumps `RESET_EPOCH`; wake both persistent workers.
+            reset();
+            go_a_tx.send(()).unwrap();
+            go_b_tx.send(()).unwrap();
+            worker_a.join().unwrap();
+            worker_b.join().unwrap();
+            set_state(State::Off);
+
+            let epoch_snap = snapshot();
+            let epoch_work = epoch_snap.counters.iter().find(|c| c.name == "epoch.work").unwrap();
+            assert_eq!(
+                epoch_work.value, 7,
+                "stale pre-reset worker counts (100 + 200) must not leak into post-reset session"
+            );
+            assert!(
+                !epoch_snap.spans.iter().any(|s| s.meta.name.starts_with("epoch.stale_worker")),
+                "stale pre-reset worker spans must be discarded"
+            );
+            assert!(
+                !epoch_snap.gauges.iter().any(|g| g.name == "epoch.gauge"),
+                "stale pre-reset worker gauges must be discarded"
+            );
+
+            // Live `set_state` mid-`adopt`: worker enters `adopt` while `State::Off`, profiling
+            // turns on mid-step, and `AdoptGuard::drop` flushes immediately without thread exit.
+            reset();
+            set_state(State::Off);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (turned_on_tx, turned_on_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (quit_tx, quit_rx) = mpsc::channel();
+            let persistent = std::thread::spawn(move || {
+                {
+                    let _guard = adopt(Context::default());
+                    entered_tx.send(()).unwrap();
+                    turned_on_rx.recv().unwrap();
+                    crate::count!("adopt.live_mid_step", 13);
+                }
+                done_tx.send(()).unwrap();
+                // Stay alive until after the main thread inspects `snapshot()`!
+                quit_rx.recv().unwrap();
+            });
+            entered_rx.recv().unwrap();
+            set_state(State::Counters);
+            turned_on_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            set_state(State::Off);
+
+            let live_snap = snapshot();
+            assert_eq!(
+                live_snap.counters.iter().find(|c| c.name == "adopt.live_mid_step").map(|c| c.value),
+                Some(13),
+                "AdoptGuard::drop must flush data even if profiling was Off when adopt() entered"
+            );
+            quit_tx.send(()).unwrap();
+            persistent.join().unwrap();
         }
 
         #[test]
@@ -1936,6 +2592,7 @@ mod tests {
         #[test]
         fn pr_p2_overhead_bounds_and_planted_controls() {
             let _lock = TEST_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+            let strict_wall_clock = std::env::var("CAV_PERF_STRICT").as_deref() == Ok("1");
 
             // 1. Count exact sites per frame in one `State::Detail` run (`prof.sites` = 5,000).
             reset();
@@ -1949,7 +2606,9 @@ mod tests {
             assert_eq!(l0_l1_spans, BUDGET_L1_SPANS_PER_FRAME);
             assert_eq!(all_spans, 1_800);
 
-            // 2. Interleaved paired microbenchmarks on this PC (median of 5 paired diffs over 80,000 iters).
+            // 2. Interleaved paired microbenchmarks. Recorded (not hard-gated) inside parallel
+            // `cargo xtask quick` unless `CAV_PERF_STRICT=1` is set (`docs/research/profiler.md` §9);
+            // `measure_pr_p2_on_pc` hard-asserts all four on a quiet machine.
             reset();
             let n_fast = 80_000u64;
             let bare_loop = |n: u64| {
@@ -2014,11 +2673,27 @@ mod tests {
                 BASELINE_FLYTHROUGH_P50_NS,
                 BOUND_DETAIL_SHARE,
             );
-
-            assert!(p2a.pass, "PR-P2a failed: bare={bare_ns:.2} off={off_ns:.2} {p2a:?}");
-            assert!(p2b.pass, "PR-P2b failed: bare={bare_ns:.2} cnt={cnt_ns:.2} {p2b:?}");
-            assert!(p2c.pass, "PR-P2c failed: bare={bare_ns:.2} span={span_ns:.2} {p2c:?}");
-            assert!(p2d.pass, "PR-P2d failed: bare={bare_ns:.2} span={span_ns:.2} {p2d:?}");
+            assert!(
+                p2a.share.is_finite()
+                    && p2b.share.is_finite()
+                    && p2c.share.is_finite()
+                    && p2d.share.is_finite()
+            );
+            if strict_wall_clock {
+                assert!(p2a.pass, "PR-P2a failed: bare={bare_ns:.2} off={off_ns:.2} {p2a:?}");
+                assert!(p2b.pass, "PR-P2b failed: bare={bare_ns:.2} cnt={cnt_ns:.2} {p2b:?}");
+                assert!(p2c.pass, "PR-P2c failed: bare={bare_ns:.2} span={span_ns:.2} {p2c:?}");
+                assert!(p2d.pass, "PR-P2d failed: bare={bare_ns:.2} span={span_ns:.2} {p2d:?}");
+            } else if !(p2a.pass && p2b.pass && p2c.pass && p2d.pass) {
+                eprintln!(
+                    "cav-prof quick note (parallel load; set CAV_PERF_STRICT=1 to gate): \
+                     p2a={:.3}% p2b={:.3}% p2c={:.3}% p2d={:.3}% (bare={bare_ns:.2} off={off_ns:.2} cnt={cnt_ns:.2} span={span_ns:.2})",
+                    p2a.share * 100.0,
+                    p2b.share * 100.0,
+                    p2c.share * 100.0,
+                    p2d.share * 100.0,
+                );
+            }
 
             // 3. Control PR-P2a: planted 200 ns delay per site while State::Off MUST fail PR-P2a.
             let (_, _, planted_off_diff) = with_state(State::Off, || {
@@ -2100,7 +2775,12 @@ mod tests {
                 pairs.push(pair);
             }
             let v_p2e = evaluate_paired_runs(&pairs, BOUND_SPANS_SHARE);
-            assert!(!v_p2e.fails_pr_p2e(), "PR-P2e failed unexpectedly: {v_p2e:?}");
+            assert!(!matches!(v_p2e, PairedVerdict::Invalid));
+            if strict_wall_clock {
+                assert!(!v_p2e.fails_pr_p2e(), "PR-P2e failed unexpectedly: {v_p2e:?}");
+            } else if v_p2e.fails_pr_p2e() {
+                eprintln!("cav-prof quick note (parallel load; set CAV_PERF_STRICT=1 to gate): {v_p2e:?}");
+            }
 
             let mut ctrl_pairs = Vec::with_capacity(12);
             for p in 0..12usize {
@@ -2133,6 +2813,139 @@ mod tests {
                 v_p2e_ctrl.fails_pr_p2e(),
                 "PR-P2e control (2 us spin * 300 spans) must be ConfidentlyOver: {v_p2e_ctrl:?}"
             );
+        }
+
+        fn built_executable_from_cargo_json(stdout: &str) -> Option<std::path::PathBuf> {
+            for line in stdout.lines().rev() {
+                if !line.contains("\"compiler-artifact\"") {
+                    continue;
+                }
+                if let Some((_, rest)) = line.split_once("\"executable\":\"")
+                    && let Some((escaped, _)) = rest.split_once('"')
+                {
+                    let unescaped = escaped.replace("\\\\", "\\");
+                    return Some(std::path::PathBuf::from(unescaped));
+                }
+            }
+            None
+        }
+
+        /// End-to-end `PR-P3` & `PR-P2a` `.text <= +2.0 %` verification (`cargo xtask slow`):
+        /// 1. `cargo test -p cav-prof --no-default-features` compiles and passes;
+        /// 2. `cargo check -p cav-app --no-default-features` compiles cleanly without `prof`;
+        /// 3. Release `cav` with `--no-default-features` contains zero `PROF_STATE` or instrumented
+        ///    callsite strings (with default-`prof` `cav` as the positive control arm);
+        /// 4. Release `.text` growth `(text_on - text_off) / text_off <= BOUND_TEXT_GROWTH` (+2.0 %),
+        ///    with a +5.0 % synthetic growth failing `TextGrowthBound` as control.
+        #[test]
+        fn slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound() {
+            let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("crates/cav-prof is two levels under workspace root");
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+
+            let test_off = std::process::Command::new(&cargo)
+                .current_dir(workspace_root)
+                .args(["test", "-p", "cav-prof", "--no-default-features", "--locked", "--offline", "--quiet"])
+                .output()
+                .expect("run cargo test -p cav-prof --no-default-features");
+            assert!(
+                test_off.status.success(),
+                "cav-prof --no-default-features test failed:\n{}",
+                String::from_utf8_lossy(&test_off.stderr)
+            );
+
+            let check_app_off = std::process::Command::new(&cargo)
+                .current_dir(workspace_root)
+                .args(["check", "-p", "cav-app", "--no-default-features", "--locked", "--offline", "--quiet"])
+                .output()
+                .expect("run cargo check -p cav-app --no-default-features");
+            assert!(
+                check_app_off.status.success(),
+                "cav-app --no-default-features check failed:\n{}",
+                String::from_utf8_lossy(&check_app_off.stderr)
+            );
+
+            let build_off = std::process::Command::new(&cargo)
+                .current_dir(workspace_root)
+                .args([
+                    "build",
+                    "--release",
+                    "-p",
+                    "cav",
+                    "--bin",
+                    "cav",
+                    "--no-default-features",
+                    "--locked",
+                    "--offline",
+                    "--message-format=json",
+                ])
+                .output()
+                .expect("build cav --release --no-default-features");
+            assert!(
+                build_off.status.success(),
+                "cav --release --no-default-features failed:\n{}",
+                String::from_utf8_lossy(&build_off.stderr)
+            );
+            let exe_off = built_executable_from_cargo_json(&String::from_utf8_lossy(&build_off.stdout))
+                .expect("locate cav --no-default-features executable");
+            let off_bytes = std::fs::read(&exe_off).expect("read cav --no-default-features binary");
+
+            let build_on = std::process::Command::new(&cargo)
+                .current_dir(workspace_root)
+                .args([
+                    "build",
+                    "--release",
+                    "-p",
+                    "cav",
+                    "--bin",
+                    "cav",
+                    "--locked",
+                    "--offline",
+                    "--message-format=json",
+                ])
+                .output()
+                .expect("build cav --release (default prof)");
+            assert!(
+                build_on.status.success(),
+                "cav --release (default prof) failed:\n{}",
+                String::from_utf8_lossy(&build_on.stderr)
+            );
+            let exe_on = built_executable_from_cargo_json(&String::from_utf8_lossy(&build_on.stdout))
+                .expect("locate cav default-prof executable");
+            let on_bytes = std::fs::read(&exe_on).expect("read cav default-prof binary");
+
+            assert!(
+                !super::contains_subslice(&off_bytes, b"PROF_STATE"),
+                "PR-P3 failed: PROF_STATE present in cav --no-default-features"
+            );
+            for site in [
+                &b"read.tower"[..],
+                &b"read.leaf_block"[..],
+                &b"read.leaves_read"[..],
+                &b"read.kernel_calls"[..],
+            ] {
+                let label = std::str::from_utf8(site).unwrap();
+                assert!(
+                    !super::contains_subslice(&off_bytes, site),
+                    "PR-P3 failed: callsite `{label}` present in cav --no-default-features"
+                );
+                assert!(
+                    super::contains_subslice(&on_bytes, site),
+                    "PR-P3 control failed: callsite `{label}` missing from default-prof cav"
+                );
+            }
+
+            if cfg!(windows) {
+                let text_off = pe_text_section_bytes(&off_bytes).expect("cav --no-default-features is PE32+");
+                let text_on = pe_text_section_bytes(&on_bytes).expect("cav default-prof is PE32+");
+                let growth = TextGrowthBound::evaluate(text_off, text_on, BOUND_TEXT_GROWTH);
+                assert!(growth.pass, "PR-P2a .text growth exceeded +2.0%: {growth:?}");
+                let over_ctrl =
+                    TextGrowthBound::evaluate(text_off, text_off + text_off / 20, BOUND_TEXT_GROWTH);
+                assert!(!over_ctrl.pass, "control (+5% .text growth) must fail BOUND_TEXT_GROWTH");
+            }
         }
 
         /// Full 2,000,000-iteration median-of-7 release measurement matching `spanbench.rs`
@@ -2333,6 +3146,14 @@ mod tests {
             }
             let v_p2e = evaluate_paired_runs(&pairs, BOUND_SPANS_SHARE);
             println!("PR-P2e (12 pairs, 4.4ms + 300 spans): {v_p2e:?} fails={}", v_p2e.fails_pr_p2e());
+
+            assert!(p2a.pass, "PR-P2a failed: {p2a:?}");
+            assert!(p2b.pass, "PR-P2b failed: {p2b:?}");
+            assert!(p2c.pass, "PR-P2c failed: {p2c:?}");
+            assert!(p2d.pass, "PR-P2d failed: {p2d:?}");
+            assert!(!p2a_ctrl.pass, "PR-P2a 200 ns control must fail: {p2a_ctrl:?}");
+            assert!(!p2c_ctrl.pass, "PR-P2c 2 us control must fail: {p2c_ctrl:?}");
+            assert!(!v_p2e.fails_pr_p2e(), "PR-P2e failed: {v_p2e:?}");
         }
     }
 }

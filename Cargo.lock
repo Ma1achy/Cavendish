@@ -342,7 +342,6 @@ dependencies = [
 name = "cav-prof"
 version = "0.0.0"
 dependencies = [
- "cav-validate",
  "web-time",
 ]
 

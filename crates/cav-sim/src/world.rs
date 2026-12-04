@@ -854,7 +854,7 @@ pub const LEAF_BLOCK: usize = 1 << 12;
 /// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
 /// order of `orders` (the same length, or empty: every one the kernel's own way).
 fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
-    cav_prof::count!(work, "read.leaves_read", cubes.len() as u64);
+    cav_prof::count!(work, "read.kernel_calls", cubes.len() as u64);
     let mut sum = 0.0;
     for (i, &(centre, mass, side)) in cubes.iter().enumerate() {
         let at = centre - tower;
@@ -1219,6 +1219,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     // tolerance: a scene that asks for its world within 1e-3 rad does not pay for 1e-10.
     let audited =
         reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes);
+    cav_prof::count!(work, "read.leaves_read", cut.leaves);
     let gradiometer = audited.reading.lower - audited.reading.upper;
     Ok(TowerRead {
         audited,
