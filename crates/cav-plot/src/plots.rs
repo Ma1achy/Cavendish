@@ -1173,7 +1173,8 @@ fn signal(engine: &Engine, subject: &Subject, style: &Style, measure: &dyn Measu
         Some(n) => return empty(&format!("there is no tower {n}"), drawn, described),
     };
     // Each tower against its own readout times, with which of its shots it took.
-    let own: Vec<Vec<f64>> = which.iter().map(|t| signal.readouts(*t)).collect();
+    let own: Vec<Vec<f64>> =
+        which.iter().map(|t| signal.readouts(*t).iter().map(|time| time.seconds()).collect()).collect();
     let shown: Vec<(&[f64], &[f64], &[bool])> = which
         .iter()
         .zip(&own)
@@ -1580,7 +1581,7 @@ pub fn flights_drawn(
     tower: usize,
     span: [f64; 2],
 ) -> (usize, Vec<cav_sim::read::Flown>) {
-    let touching = shots.touching(tower, span);
+    let touching = shots.touching(tower, [span[0].into(), span[1].into()]);
     (touching.len(), touching.take(MAX_FLIGHT_SHOTS).map(|k| shots.flown(tower, k)).collect())
 }
 
@@ -1706,12 +1707,12 @@ fn flight(engine: &Engine, subject: &Subject, style: &Style, measure: &dyn Measu
         described.series.push((tower.label.clone(), colour, Vec::new()));
         sheet.drawing.items.push(Item::Clip { min: p(area.min), max: p(area.max) });
         for shot in flown {
-            let launch = shot.launch;
+            let launch = shot.launch.seconds();
             not_taken += usize::from(!shot.taken);
             let at = |seconds: f64| inner.left() + inner.width() * x.fraction(seconds) as f32;
             // What is recorded of the shot is what is painted: the dash below reads `taken`
             // from the record, not from the shot a second time.
-            let recorded = (n, at(launch), at(shot.readout), shot.taken);
+            let recorded = (n, at(launch), at(shot.readout.seconds()), shot.taken);
             drawn.flights.push(recorded);
             let taken = recorded.3;
             // Each of the four arm paths as a line through 33 points of the flight.

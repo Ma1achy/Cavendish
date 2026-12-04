@@ -1302,7 +1302,7 @@ fn lanes_draw_the_schedule_s_shots() {
             let bars: Vec<_> = drawn.iter().filter(|bar| bar.tower == tower).collect();
             assert_eq!(bars.len(), shots.count(tower), "{name}, tower {}: as many bars as shots", tower + 1);
             for (k, bar) in bars.iter().enumerate() {
-                let (launch, readout) = (shots.launch(tower, k), shots.readout(tower, k));
+                let (launch, readout) = (shots.launch(tower, k).seconds(), shots.readout(tower, k).seconds());
                 let expected = [zero + launch as f32 * per_second, zero + readout as f32 * per_second];
                 assert!(
                     bar.k == k
@@ -1317,7 +1317,7 @@ fn lanes_draw_the_schedule_s_shots() {
         // Control: the old arithmetic (shot k launched at k·cycle, ⌈duration/cycle⌉ of them, all
         // taken) does not describe this scene: by more than a point, or in what is taken.
         let furthest = (0..shots.count(0))
-            .map(|k| (shots.launch(0, k) - 2.0 * k as f64).abs() as f32 * per_second)
+            .map(|k| (shots.launch(0, k).seconds() - 2.0 * k as f64).abs() as f32 * per_second)
             .fold(0.0f32, f32::max);
         let all_taken = shots.valid.iter().all(|taken| *taken);
         assert!(furthest > 1.0 || !all_taken, "{name}: the plain schedule would do");
@@ -1454,11 +1454,11 @@ fn the_flight_diagram_draws_the_schedule_s_shots() {
         let mut off_the_grid = 0.0f32;
         for tower in 0..5 {
             let row: Vec<_> = drawn.flights.iter().filter(|flight| flight.0 == tower).collect();
-            let touching: Vec<usize> = shots.touching(tower, [26.0, 34.0]).collect();
+            let touching: Vec<usize> = shots.touching(tower, [26.0.into(), 34.0.into()]).collect();
             assert_eq!(row.len(), touching.len(), "{name}, tower {}", tower + 1);
             assert!(row.len() >= 3, "{name}: {} shots in eight seconds", row.len());
             for (flight, k) in row.iter().zip(touching) {
-                let (launch, readout) = (shots.launch(tower, k), shots.readout(tower, k));
+                let (launch, readout) = (shots.launch(tower, k).seconds(), shots.readout(tower, k).seconds());
                 assert!((flight.1 - x_of(launch)).abs() <= 1.0 && (flight.2 - x_of(readout)).abs() <= 1.0);
                 assert_eq!(flight.3, shots.taken(tower, k), "{name}: tower {}, shot {k}", tower + 1);
                 // How far the launch is from the nearest whole cycle, where the old diagram drew it.

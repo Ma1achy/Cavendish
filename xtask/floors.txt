@@ -176,9 +176,19 @@
 # TASK-S11-11 (channels, the tone): 9 new quick tests (cav-sim: 5 in tests/channels.rs, the bundle's
 # channel.npy, the path insert into an empty list; cav-engine: 2 in tests/channels.rs); merged with
 # main after TASK-S12-07: quick 1072 + 9 = 1081.
-# TASK-S6-10 (motion trees), merged with main after TASK-S11-11: its 12 new quick tests and the review's 7 (see its S6.md section 7): quick 1081 + 19 = 1100.
-quick 1100
-gpu 78
+# TASK-S29-03 (long runs read in windows): 15 new quick tests (cav-sim: tests/long_runs.rs; cav:
+# cli_run_reads_a_window; cav-app: timeline/transport long-run window tests); merged with main after
+# TASK-S11-11 and TASK-S25-34: quick 1081 + 15 = 1096.
+# TASK-S25-31 (the walk camera on the shared ray query's sweep, and PR #359's review fixes): 9 new
+# quick tests (cav-core: overlapping/highest_overlapping against brute force, stopped/infinite/huge
+# bounds; cav-app: the voxel world against boxes, lift/inside, S20's walk trace, 1 mm pitch cap,
+# sub-EPS coasting/grazing, leading-face walk-away and 2^24 m offset, dense sweep subdivision and
+# mixed solids + voxels); merged with main after TASK-S29-03: quick 1096 + 9 = 1105.
+# TASK-S6-10 (motion trees), merged with main after TASK-S25-31: its 12 new quick tests and the review's 7 (see its S6.md section 7): quick 1105 + 19 = 1124.
+quick 1124
+# TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
+# as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
+gpu 82
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

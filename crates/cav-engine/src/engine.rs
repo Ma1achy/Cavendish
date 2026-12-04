@@ -1486,15 +1486,17 @@ impl Engine {
                     None => 0..signal.count(tower - 1),
                     Some([from, to]) => {
                         let times = signal.times(tower - 1);
-                        times.partition_point(|t| t + offset < *from)
-                            ..times.partition_point(|t| t + offset <= *to)
+                        times.partition_point(|t| *t + offset < *from)
+                            ..times.partition_point(|t| *t + offset <= *to)
                     }
                 };
                 Ok(Reply::Signal(SignalReply {
                     tower: *tower,
                     channel: *channel,
                     state: if signal.is_some() { state } else { Standing::Computing },
-                    times: signal.map_or_else(Vec::new, |s| s.readouts(tower - 1)[stretch(s)].to_vec()),
+                    times: signal.map_or_else(Vec::new, |s| {
+                        s.readouts(tower - 1)[stretch(s)].iter().map(|t| t.seconds()).collect()
+                    }),
                     taken: signal.map_or_else(Vec::new, |s| s.taken(tower - 1)[stretch(s)].to_vec()),
                     values: signal.map_or_else(Vec::new, |s| {
                         s.channel(tower - 1, channel.channel())[stretch(s)].to_vec()
@@ -1826,6 +1828,16 @@ impl Engine {
     /// set). `cav exec` and MCP set a minute.
     pub const fn set_patience(&mut self, patience: std::time::Duration) {
         self.patience = patience;
+    }
+
+    /// Reads the window `[from, to)` of a long run (the shots launched in it, numbered as the run
+    /// numbers them), or, with `None`, the whole run, and asks for it afresh. It is a setting of the
+    /// reading, like the patience: not part of the scene, not journalled and not undone. A bundle
+    /// written while it is set is of the window (`first_shot` in its manifest says which shots).
+    /// `cav run --from --to` sets it.
+    pub fn set_window(&mut self, window: Option<[Time; 2]>) {
+        self.forward.set_window(window);
+        self.schedule(true);
     }
 
     /// Holds the series worker alone before its next job, or lets it go on; readings still

@@ -1616,7 +1616,7 @@ fn each_transport_button_issues_its_command() {
     rig.frames(vec![vec![]; 6]);
     assert_eq!(rig.shell.engine.time().seconds(), paused);
     // The step buttons: on to the first readout and back to the start's side of it.
-    let first = rig.shell.engine.shots().unwrap().readout(0, 0);
+    let first = rig.shell.engine.shots().unwrap().readout(0, 0).seconds();
     rig.click_button("step 1");
     assert_eq!(rig.shell.engine.time().seconds().to_bits(), first.to_bits());
     rig.click_button("step 1");
@@ -1669,7 +1669,7 @@ fn each_transport_button_issues_its_command() {
     assert_eq!(transport(&rig, "shot").text, "2", "the second shot is in flight at 3.2 s");
     // The shot's number goes to that shot's readout.
     typed(&mut rig, "shot", "3");
-    let third = rig.shell.engine.shots().unwrap().readout(0, 2);
+    let third = rig.shell.engine.shots().unwrap().readout(0, 2).seconds();
     assert_eq!(rig.shell.engine.time().seconds().to_bits(), third.to_bits());
     assert_eq!(transport(&rig, "shot").text, "3");
     // Control: letters are no time and 9 is no shot of six; each is refused in words.
@@ -1707,7 +1707,7 @@ fn a_step_lands_on_a_shot_time() {
     rig.frames(vec![vec![], vec![]]);
     let readouts: Vec<f64> = {
         let shots = rig.shell.engine.shots().unwrap();
-        (0..shots.count(0)).map(|k| shots.readout(0, k)).collect()
+        (0..shots.count(0)).map(|k| shots.readout(0, k).seconds()).collect()
     };
     assert_eq!(readouts.len(), 6);
     let bits = |rig: &Rig| rig.shell.engine.time().seconds().to_bits();
@@ -1800,7 +1800,7 @@ fn a_step_lands_on_a_shot_time() {
     rig.shell.run("seek 0").unwrap();
     rig.shell.run("select tower 2").unwrap();
     rig.shell.run("step 1").unwrap();
-    let late = rig.shell.engine.shots().unwrap().readout(1, 0);
+    let late = rig.shell.engine.shots().unwrap().readout(1, 0).seconds();
     assert_eq!(bits(&rig), late.to_bits());
     assert!((late - readouts[0] - 0.3).abs() < 1e-12 && late != readouts[0], "control: another time");
     rig.shell.run("select none").unwrap();
@@ -2077,7 +2077,7 @@ fn duration_is_typed_at_the_transport() {
     assert!(said(&rig).contains("`long` is not a duration in seconds"), "{}", said(&rig));
     assert!(rig.shell.console_open, "the refusal is shown");
     // And a length no scene has is the engine's to refuse, as it refuses the card's.
-    for wrong in ["-5", "0", "2000000"] {
+    for wrong in ["-5", "0", "2000000000000"] {
         rig.shell.console_open = false;
         type_at_transport(&mut rig, "duration", wrong);
         assert!(said(&rig).contains("refused") && said(&rig).contains("duration"), "{wrong}: {}", said(&rig));
@@ -2210,7 +2210,7 @@ fn the_end_loops_stops_or_runs_on() {
     assert_eq!(rig.shell.engine.depth(), (depth.0 + 1, 0));
 
     // The longest timeline: the run goes up to it, then stops there and says so.
-    let limit = cav_sim::spec::limits::DURATION;
+    let limit = cav_sim::spec::limits::RUN_ON;
     let mut rig = fresh("run-on");
     rig.shell.run("set array.instrument.cycle 10000").unwrap();
     rig.shell.run("set duration 600000").unwrap();
@@ -2767,11 +2767,8 @@ fn piece_box(rig: &Rig, label: &str) -> ([f64; 3], [f64; 3]) {
 fn in_matter(rig: &Rig) -> bool {
     let settings = &rig.shell.camera.walk;
     let walker = cav_app::walk::Walker::at_eye(eye_of(rig), settings);
-    let world = cav_app::occupancy::SceneOccupancy::new(
-        &rig.shell.engine,
-        rig.shell.ground(),
-        &walker.bounds(settings),
-    );
+    let world =
+        cav_app::occupancy::Matter::new(&rig.shell.engine, rig.shell.ground(), &walker.bounds(settings));
     walker.inside(&world, settings)
 }
 
@@ -3221,8 +3218,7 @@ fn slow_a_walker_step_in_town_is_timed() {
     let steps = 2000;
     let started = std::time::Instant::now();
     for _ in 0..steps {
-        let world =
-            cav_app::occupancy::SceneOccupancy::new(&rig.shell.engine, ground, &walker.bounds(&settings));
+        let world = cav_app::occupancy::Matter::new(&rig.shell.engine, ground, &walker.bounds(&settings));
         walker.step(1.0 / 60.0, &wish, &world, &settings, env);
     }
     let each = started.elapsed().as_secs_f64() / f64::from(steps) * 1e6;
@@ -3247,7 +3243,7 @@ fn slow_task_transport_and_folders() {
     rig.events = 0;
     let start = rig.shell.engine.spec().clone();
     let (depth, journal) = (rig.shell.engine.depth().0, rig.shell.engine.journal().len());
-    let third = rig.shell.engine.shots().unwrap().readout(0, 2);
+    let third = rig.shell.engine.shots().unwrap().readout(0, 2).seconds();
 
     // The duration, typed where it is read: a click in its box, 20, Enter. One edit.
     rig.click(transport(&rig, "duration").rect.center());

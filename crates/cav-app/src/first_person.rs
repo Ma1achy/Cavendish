@@ -3,7 +3,7 @@
 //! game"): what a session holds between frames, the keys it takes, its frame, and the capture of
 //! the pointer. The arithmetic is [`crate::camera::FirstPerson`] (the look, the keys' wish) and
 //! [`crate::walk::Walker`] (the box that moves through the scene's matter,
-//! [`crate::occupancy::SceneOccupancy`]); this is the window's side of them.
+//! [`crate::occupancy::Matter`]); this is the window's side of them.
 //!
 //! **The camera's modes.** Orbit (the default: a drag turns the camera about what it looks at),
 //! and two first-person ones, *fly* and *walk*, which are one session with a switch.
@@ -46,7 +46,7 @@ use egui::Key;
 
 use crate::camera::{FLY_SPEED_RANGE, FirstPerson, PITCH_LIMIT, Push, WALK_SPEED_RANGE};
 use crate::keyboard::Press;
-use crate::occupancy::SceneOccupancy;
+use crate::occupancy::Matter;
 use crate::shell::Shell;
 use crate::walk::{Env, Walker, Wish};
 
@@ -388,7 +388,7 @@ impl Shell {
 
     /// One step of a session on `pane`: a look by `motion` (raw counts right and down), then
     /// the camera's box moved for `held.dt` seconds as the held keys ask, through the scene's
-    /// matter ([`Walker::step`] against [`SceneOccupancy`]). At most one camera command. Returns
+    /// matter ([`Walker::step`] against [`Matter`]). At most one camera command. Returns
     /// whether the camera is still moving (another frame is wanted).
     pub(crate) fn fly_step(&mut self, pane: usize, held: Held, motion: [f64; 2]) -> bool {
         if !held.forward_down {
@@ -429,7 +429,7 @@ impl Shell {
         let idle = walker.flying && walker.velocity == [0.0; 3] && wish == Wish::default();
         if !idle {
             // The scene is read here, and only read; the room holds the box only if it is in it.
-            let world = SceneOccupancy::new(&self.engine, self.ground(), &walker.bounds(&settings.walk));
+            let world = Matter::new(&self.engine, self.ground(), &walker.bounds(&settings.walk));
             walker.step(held.dt, &wish, &world, &settings.walk, env);
         }
         self.flight.walker = walker;

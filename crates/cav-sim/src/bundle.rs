@@ -13,7 +13,9 @@
 //! | File | Shape | What |
 //! |---|---|---|
 //! | `time.npy` | `(T,)` | each shot's readout on the array's clock at the array's own instrument, seconds: the nominal axis of the tracks |
-//! | `detector_time.npy` | `(T_max, D)` | each tower's own readout time, seconds; NaN where `mask` is false |
+//! | `detector_time.npy` | `(T_max, D)` | each tower's own readout time, the nearest seconds; NaN where `mask` is false |
+//! | `time_span.npy` | `(T_max, D)` | `i64`: the readout's whole spans of 2²⁰ s; 0 where `mask` is false (bundle version 5) |
+//! | `time_offset.npy` | `(T_max, D)` | the readout's seconds within its span, `\|offset\| < 2²⁰`; the exact time is `time_span · 2²⁰ + time_offset`; NaN where `mask` is false (bundle version 5) |
 //! | `mask.npy` | `(T_max, D)` | whether the tower has that shot at all |
 //! | `n_shots.npy` | `(D,)` | how many shots each tower has |
 //! | `valid.npy` | `(T_max, D)` | whether the tower took the shot (false in the padding) |
@@ -21,7 +23,8 @@
 //! | `signal_per_ifo.npy` | `(T_max, D, 2)` | δφ₁ (the lower interferometer), δφ₂ (the upper), radians |
 //! | `channel.npy` | `(T_max, D, 4)` | the gradiometer's ΔΦ split into its channels, radians, in the order of [`crate::channels::NAMES`]: `targets`, `ambient`, `uldm`, `noise`; `signal` is their sum, `((targets + ambient) + uldm) + noise`, bit for bit; 0 in the padding (bundle version 6) |
 //! | `tower_offsets.npy` | `(D + 1,)` | where each tower's shots begin in the `_flat` arrays, and the end |
-//! | `t_flat.npy`, `valid_flat.npy`, `phase_flat.npy` | `(N,)` | each tower's own readout times, taken flags and ΔΦ, tower after tower |
+//! | `t_flat.npy`, `valid_flat.npy`, `phase_flat.npy` | `(N,)` | each tower's own readout times (nearest seconds), taken flags and ΔΦ, tower after tower |
+//! | `t_span_flat.npy`, `t_offset_flat.npy` | `(N,)` | `i64` spans and `f64` offsets of those readout times, tower after tower (bundle version 5) |
 //! | `phase_per_ifo_flat.npy` | `(N, 2)` | δφ₁, δφ₂, tower after tower |
 //! | `detector_placement.npy` | `(D, 7)` | each tower's base x, y, z (metres), then the quaternion w, x, y, z of its axis (upright: 1, 0, 0, 0) |
 //! | `source_position.npy` | `(S, T, 3)` | each body's position at `time`, metres; `S` is the manifest's `bodies` (the floor and the world have no position) |
@@ -37,8 +40,12 @@
 //! `world`: how the world was read at each tower (its walk's ledger, its cut's nodes by level,
 //! chunks opened, blocks by level, leaves read, its local expansion's degree, nodes and audit;
 //! [`crate::read::WorldLedger`]), null for a scene with no world or a world not read.
-//! 4 (S6, TASK-S6-09) adds `source_orientation.npy`. 6 (S11, TASK-S11-11) adds `channel.npy` and the
-//! manifest's `channels`; the scene's `injections` are in the manifest's `spec`.
+//! 4 (S6, TASK-S6-09) adds `source_orientation.npy`.
+//! 5 (S29, TASK-S29-03) holds time without limit: `time_span.npy` (`i64`) and `time_offset.npy`
+//! beside `detector_time.npy`, whose `f64` is the nearest seconds, their `_flat` forms, and the
+//! manifest's `first_shot`, so a window of a long run (`cav run --from --to`) says which shots
+//! of the run it holds. 6 (S11, TASK-S11-11) adds `channel.npy` and the manifest's `channels`;
+//! the scene's `injections` are in the manifest's `spec`.
 //!
 //! **Sign.** ΔΦ is lower minus upper (δφ₁ − δφ₂) unless the scene's instrument says otherwise;
 //! v1's bundles were upper minus lower. The manifest says which this one is.
@@ -65,6 +72,7 @@ use cav_core::forward::{
     DEFAULT_QUADRATURE, MAX_HALVINGS, MAX_NODES, PHASE_TOLERANCE, PHASE_TOLERANCE_RELATIVE,
 };
 use cav_core::npy;
+use cav_core::time::Time;
 
 use crate::read::Signal;
 use crate::{SceneSpec, SignSpec};
@@ -73,6 +81,7 @@ use crate::{SceneSpec, SignSpec};
 /// manifest says `truncated` (and what it means), and `sources` counts every source (the floor,
 /// the world and the bodies), with `bodies` the bodies alone. 3 (S5): the manifest says `world`,
 /// each tower's ledger of the world's read (and what it means). 4 adds the bodies' orientations;
+/// 5 (S29) adds `time_span.npy`, `time_offset.npy`, their `_flat` forms and `first_shot`;
 /// 6 (S11): the channels, `channel.npy`.
 pub const BUNDLE_VERSION: u32 = 6;
 
@@ -233,7 +242,7 @@ pub fn write_with(
         i.cycle.to_bits() == spec.array.instrument.cycle.to_bits()
             && i.half_sequence.to_bits() == spec.array.instrument.half_sequence.to_bits()
     });
-    let time: std::borrow::Cow<'_, [f64]> = match own {
+    let time: std::borrow::Cow<'_, [Time]> = match own {
         Some(d) => std::borrow::Cow::Borrowed(signal.times(d)),
         None => std::borrow::Cow::Owned(crate::read::readouts(spec)?),
     };
@@ -258,7 +267,7 @@ pub fn write_with(
     // signal itself is held tower by tower, each its own length: the `_flat` arrays are that.
 
     let mut file = create(dir, "time.npy")?;
-    let written = npy::write_f64(&mut file, &[nominal], time.iter().copied());
+    let written = npy::write_f64(&mut file, &[nominal], time.iter().map(|t| t.seconds()));
     finish(dir, "time.npy", written, file)?;
     list(
         "time",
@@ -270,14 +279,39 @@ pub fn write_with(
 
     let mut file = create(dir, "detector_time.npy")?;
     let readout = |d: usize, k: usize| signal.readout(d, k);
-    let written = npy::write_f64(&mut file, &[most, towers], padded(signal, readout, f64::NAN));
+    let seconds = move |d: usize, k: usize| readout(d, k).seconds();
+    let written = npy::write_f64(&mut file, &[most, towers], padded(signal, seconds, f64::NAN));
     finish(dir, "detector_time.npy", written, file)?;
     list(
         "detector_time",
         &[most, towers],
         npy::F64,
         "s",
-        "each tower's own readout time: its clock and its offset; NaN where `mask` is false (no such shot)",
+        "each tower's own readout time, the nearest seconds (to 6e-8 s at thirty years): its clock and its offset; NaN where `mask` is false (no such shot). The exact time is `time_span` and `time_offset`",
+    );
+
+    let mut file = create(dir, "time_span.npy")?;
+    let spans = move |d: usize, k: usize| readout(d, k).span();
+    let written = npy::write_i64(&mut file, &[most, towers], padded(signal, spans, 0));
+    finish(dir, "time_span.npy", written, file)?;
+    list(
+        "time_span",
+        &[most, towers],
+        npy::I64,
+        "1",
+        "each tower's readout time as whole spans of 2^20 s (1048576 s): the time is `time_span * 1048576 + time_offset` seconds; 0 where `mask` is false",
+    );
+
+    let mut file = create(dir, "time_offset.npy")?;
+    let offsets = move |d: usize, k: usize| readout(d, k).offset();
+    let written = npy::write_f64(&mut file, &[most, towers], padded(signal, offsets, f64::NAN));
+    finish(dir, "time_offset.npy", written, file)?;
+    list(
+        "time_offset",
+        &[most, towers],
+        npy::F64,
+        "s",
+        "each tower's readout time within its span, seconds, `|offset| < 1048576` (exact to 1.2e-10 s at any instant); NaN where `mask` is false",
     );
 
     let mut file = create(dir, "mask.npy")?;
@@ -370,9 +404,39 @@ pub fn write_with(
     );
 
     let mut file = create(dir, "t_flat.npy")?;
-    let written = npy::write_f64(&mut file, &[total], flat(signal).map(|(d, k)| signal.readout(d, k)));
+    let written =
+        npy::write_f64(&mut file, &[total], flat(signal).map(|(d, k)| signal.readout(d, k).seconds()));
     finish(dir, "t_flat.npy", written, file)?;
-    list("t_flat", &[total], npy::F64, "s", "each tower's own readout times, tower after tower (CSR)");
+    list(
+        "t_flat",
+        &[total],
+        npy::F64,
+        "s",
+        "each tower's own readout times, the nearest seconds, tower after tower (CSR)",
+    );
+
+    let mut file = create(dir, "t_span_flat.npy")?;
+    let written = npy::write_i64(&mut file, &[total], flat(signal).map(|(d, k)| signal.readout(d, k).span()));
+    finish(dir, "t_span_flat.npy", written, file)?;
+    list(
+        "t_span_flat",
+        &[total],
+        npy::I64,
+        "1",
+        "each readout's whole spans of 2^20 s, tower after tower (CSR): `time_span`'s",
+    );
+
+    let mut file = create(dir, "t_offset_flat.npy")?;
+    let written =
+        npy::write_f64(&mut file, &[total], flat(signal).map(|(d, k)| signal.readout(d, k).offset()));
+    finish(dir, "t_offset_flat.npy", written, file)?;
+    list(
+        "t_offset_flat",
+        &[total],
+        npy::F64,
+        "s",
+        "each readout's offset within its span, tower after tower (CSR): `time_offset`'s",
+    );
 
     let mut file = create(dir, "valid_flat.npy")?;
     let written = npy::write_bool(&mut file, &[total], signal.valid.iter().copied());
@@ -584,6 +648,8 @@ fn manifest_of(
         "scene": spec.name,
         "shots": signal.most(),
         "shots_per_tower": (0..signal.towers).map(|d| signal.count(d)).collect::<Vec<_>>(),
+        "first_shot": signal.first,
+        "first_shot_means": "the run's shot that is each tower's first in these arrays, from 0: all 0 for a whole run, and for a window (`cav run --from --to`) the shot the window starts at, so shot k here is shot first_shot[d] + k of the run (jitter, loss and noise are keyed by the run's number)",
         "ragged": "each tower has its own shots: the (T_max, D) arrays are padded where a tower has fewer \
                    (`mask` false: `detector_time` NaN, the values 0, `valid` false), and the `_flat` arrays hold \
                    every tower's shots one after another, tower d's at tower_offsets[d]..tower_offsets[d + 1]. \
@@ -690,6 +756,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
+    /// An `i64` array of the bundle: the shape and the values. [`npy::parse`] does not read
+    /// `'<i8'` (it refuses it by name), so the header is read as `'<f8'`, which has the same
+    /// width, and the values' bits are taken as `i64`.
+    fn i64s(dir: &Path, name: &str) -> (Vec<usize>, Vec<i64>) {
+        let mut bytes = std::fs::read(dir.join(format!("{name}.npy"))).unwrap();
+        let at = bytes.windows(3).position(|w| w == b"<i8").unwrap_or_else(|| panic!("{name} is not '<i8'"));
+        bytes[at..at + 3].copy_from_slice(b"<f8");
+        let (shape, values) = npy::parse(&bytes).unwrap().into_f64().unwrap();
+        (shape, values.into_iter().map(|v| v.to_bits() as i64).collect())
+    }
+
     cav_validate::case! {
         test: validation_bundle_round_trips,
         name: "bundle.round_trip",
@@ -704,8 +781,10 @@ mod tests {
             let signal = read::signal(&scene).unwrap();
             let dir = scratch("round trip");
             let files = write(&dir, &scene, &signal, &build(), None).unwrap();
-            // S2's eleven, and since S3 the mask, the counts and the four flat arrays with their offsets.
-            assert_eq!(files.len(), 20);
+            // S2's eleven, since S3 the mask, the counts and the four flat arrays with their offsets,
+            // since version 5 the span and the offset of each time (padded and flat), and since
+            // version 6 `channel.npy`.
+            assert_eq!(files.len(), 24);
             let (shots, towers) = (signal.times(0).len(), 5);
             let mut wrong = 0usize;
             let mut check = |name: &str, shape: &[usize], expected: Vec<f64>| {
@@ -717,8 +796,8 @@ mod tests {
             let by_shot = |values: &[f64]| -> Vec<f64> {
                 (0..shots).flat_map(|k| (0..towers).map(move |d| (d, k))).map(|(d, k)| values[d * shots + k]).collect()
             };
-            check("time", &[shots], signal.times(0).to_vec());
-            check("detector_time", &[shots, towers], (0..shots).flat_map(|k| (0..towers).map(move |d| (d, k))).map(|(d, k)| signal.readout(d, k)).collect());
+            check("time", &[shots], signal.times(0).iter().map(|t| t.seconds()).collect());
+            check("detector_time", &[shots, towers], (0..shots).flat_map(|k| (0..towers).map(move |d| (d, k))).map(|(d, k)| signal.readout(d, k).seconds()).collect());
             check("signal", &[shots, towers], by_shot(&signal.gradiometer));
             let per_ifo: Vec<f64> = (0..shots)
                 .flat_map(|k| (0..towers).map(move |d| (d, k)))
@@ -730,7 +809,7 @@ mod tests {
             check("n_shots", &[towers], vec![shots as f64; towers]);
             check("tower_offsets", &[towers + 1], (0..=towers).map(|d| (d * shots) as f64).collect());
             check("phase_flat", &[towers * shots], signal.gradiometer.clone());
-            check("t_flat", &[towers * shots], (0..towers).flat_map(|d| signal.readouts(d)).collect());
+            check("t_flat", &[towers * shots], (0..towers).flat_map(|d| signal.readouts(d)).map(|t| t.seconds()).collect());
             let (shape, mask) = array(&dir, "mask").into_bool().unwrap();
             let masked = usize::from(shape != [shots, towers]) + mask.iter().filter(|m| !**m).count();
             check("source_mass", &[2], vec![scene.bodies[0].mass, 3.0]);
@@ -904,12 +983,17 @@ mod tests {
         assert!(numerics["replay"].as_str().unwrap().contains("same platform"));
         // Every array is listed with its shape, dtype and unit, and the file is there.
         let arrays = manifest["arrays"].as_array().unwrap();
-        assert_eq!(arrays.len(), 18);
+        assert_eq!(arrays.len(), 22);
         for listed in arrays {
-            let found = array(&dir, listed["name"].as_str().unwrap());
+            let name = listed["name"].as_str().unwrap();
             let shape: Vec<usize> =
                 listed["shape"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect();
-            assert_eq!(found.shape, shape, "{}", listed["name"]);
+            if listed["dtype"] == "<i8" {
+                assert_eq!(i64s(&dir, name).0, shape, "{name}");
+                continue;
+            }
+            let found = array(&dir, name);
+            assert_eq!(found.shape, shape, "{name}");
             assert_eq!(found.descr(), listed["dtype"].as_str().unwrap());
         }
         let signal_entry = arrays.iter().find(|a| a["name"] == "signal").unwrap();
@@ -956,7 +1040,7 @@ mod tests {
         wrong += usize::from(shape != [total]);
         wrong += flat.iter().zip(&signal.gradiometer).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let (_, t) = f64s("t_flat");
-        let readouts: Vec<f64> = (0..towers).flat_map(|d| signal.readouts(d)).collect();
+        let readouts: Vec<f64> = (0..towers).flat_map(|d| signal.readouts(d)).map(|t| t.seconds()).collect();
         wrong += t.iter().zip(&readouts).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let (_, pair) = f64s("phase_per_ifo_flat");
         wrong += (0..total).filter(|n| pair[2 * n].to_bits() != signal.lower[*n].to_bits()).count();
@@ -978,7 +1062,7 @@ mod tests {
                             || padded[at].to_bits() != signal.channel(d, Channel::Gradiometer)[k].to_bits(),
                     );
                     wrong += usize::from(
-                        times[at].to_bits() != signal.readout(d, k).to_bits()
+                        times[at].to_bits() != signal.readout(d, k).seconds().to_bits()
                             || valid[at] != signal.taken(d)[k],
                     );
                 } else {
@@ -1203,7 +1287,7 @@ mod tests {
         let signal = read::signal(&scene).unwrap();
         let dir = scratch("no towers");
         let files = write(&dir, &scene, &signal, &build(), None).unwrap();
-        assert_eq!(files.len(), 20);
+        assert_eq!(files.len(), 24);
         let (shape, _) = array(&dir, "signal").into_f64().unwrap();
         assert_eq!(shape, [0, 0]);
         let (shape, offsets) = array(&dir, "tower_offsets").into_f64().unwrap();

@@ -218,6 +218,9 @@ pub struct Forward {
     /// The scene's injections, put on the signal after its sources (TASK-S11-11).
     injections: Vec<cav_sim::Injection>,
     shots: Arc<Shots>,
+    /// The window of a long run the signal is of (`[from, to)`, launch times), or `None` for the
+    /// whole run. A reading setting, not part of the scene: it is in every contribution's key.
+    window: Option<[Time; 2]>,
     signal: Option<Arc<Signal>>,
     state: SignalState,
     /// Why there is no signal, when there cannot be one.
@@ -266,16 +269,16 @@ fn hash(text: &str) -> u64 {
 /// What every source's contribution depends on besides the source itself: the array (instrument
 /// and towers), the timeline and the cap on shots, hashed once for a scene. (Written out again
 /// for each of a thousand sources it was a quarter of a gigabyte of text an edit.)
-fn common(spec: &SceneSpec) -> u64 {
+fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     let json = |value: &dyn erased::Json| value.text();
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
     if spec.array.towers.iter().any(|t| t.folder.is_some()) {
         let mut array = spec.array.clone();
         array.towers.iter_mut().for_each(|t| t.folder = None);
-        return hash(&format!("{} {} {}", json(&array), spec.duration, read::MAX_SHOTS));
+        return hash(&format!("{} {} {} {window:?}", json(&array), spec.duration, read::MAX_SHOTS));
     }
-    hash(&format!("{} {} {}", json(&spec.array), spec.duration, read::MAX_SHOTS))
+    hash(&format!("{} {} {} {window:?}", json(&spec.array), spec.duration, read::MAX_SHOTS))
 }
 
 /// The key of one source's contribution: everything it depends on, and nothing else. serde_json
@@ -376,6 +379,7 @@ impl Forward {
             wanted_channels: Vec::new(),
             injections: Vec::new(),
             shots: Arc::new(Shots::default()),
+            window: None,
             signal: None,
             state: SignalState::None,
             why: None,
@@ -416,6 +420,12 @@ impl Forward {
         self.kept_bytes
     }
 
+    /// The window of the run the signal is of, `[from, to)` on the launch times, or `None` for the
+    /// whole run; takes effect at the next [`Self::schedule`].
+    pub const fn set_window(&mut self, window: Option<[Time; 2]>) {
+        self.window = window;
+    }
+
     /// The scene has changed (or `fresh` asks for everything again): works out which
     /// contributions are already here and asks the worker for the rest. Returns at once.
     pub fn schedule(&mut self, spec: &SceneSpec, fresh: bool) {
@@ -430,22 +440,21 @@ impl Forward {
             self.kept_bytes = 0;
         }
         let sources = read::sources(spec);
-        let planned = read::shots(spec).and_then(|readouts| {
-            // The scene's own contributions must fit in the store, or it would never be whole.
-            let values = readouts.total();
+        let planned = Shots::checked(spec, self.window, |values| {
+            // The scene's own contributions must fit in the store, or it would never be whole;
+            // checked before `Shots` reserves `clock` and `valid`.
             let need = values.saturating_mul(sources.len()).saturating_mul(BYTES_PER_VALUE);
             if need > FORWARD_STORE_BYTES {
                 return Err(format!(
-                    "{} source(s) × {} tower(s) with {} shot(s) between them is {} MiB of contributions, more \
+                    "{} source(s) × {} tower(s) with {values} shot(s) between them is {} MiB of contributions, more \
                      than the {} MiB the engine keeps; shorten the timeline or use fewer sources",
                     sources.len(),
                     spec.array.towers.len(),
-                    readouts.total(),
                     need >> 20,
                     FORWARD_STORE_BYTES >> 20
                 ));
             }
-            Ok(readouts)
+            Ok(())
         });
         let readouts = match planned {
             Ok(readouts) => Arc::new(readouts),
@@ -457,7 +466,7 @@ impl Forward {
                 return;
             }
         };
-        let common = common(spec);
+        let common = common(spec, self.window);
         self.wanted = sources.iter().map(|&source| key(common, spec, source)).collect();
         self.wanted_channels =
             sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
@@ -724,7 +733,7 @@ mod tests {
             .folder_edit(&FolderEdit::Move { items: vec![FolderItem::Tower(2)], to: Some("g".into()) })
             .unwrap();
         assert!(filed.bodies[0].folder.is_some() && filed.array.towers[1].folder.is_some());
-        let keys = |spec: &SceneSpec| (common(spec), key(common(spec), spec, SourceId::Body(0)));
+        let keys = |spec: &SceneSpec| (common(spec, None), key(common(spec, None), spec, SourceId::Body(0)));
         assert_eq!(keys(&filed), keys(&plain));
         let mut heavier = filed.clone();
         heavier.bodies[0].mass = 101.0;

@@ -270,7 +270,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   could be a view-side convenience (a gap the camera passes) or scene data.
 - **Riding and being pushed** (TASK-S20-11): the camera is not carried by a body it stands on
   nor pushed by one that moves into it (it is lifted out upward). A platform that carries its
-  rider needs the body's velocity at the playhead in `SceneOccupancy`.
+  rider needs the body's velocity at the playhead in `Matter` (S20's `SceneOccupancy`).
 - **The mode's mark in the canvas** (TASK-S20-11): only `noclip` and the speed are marked; a
   small "walk" or "fly" beside them would say which the double tap left you in.
 - **First-person settings are the session's** (TASK-S20-11): `camera-set` is not saved; a user
@@ -606,6 +606,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+- **Build a walk's checkpoints in parallel** (TASK-S29-03): the walk's sum is exact integer addition, which is associative, so each 2¹⁶-shot block's increments can be summed on its own thread and the blocks joined by a prefix sum: the same bits, and T5's 5.3 s for thirty years (one core) divided by the cores. Bounded by `MAX_WALK_SHOTS` today.
+- **The spectral window and the cadence plots on `Time`** (TASK-S29-03): `schedule::window` and `cav_core::cadence::window` take `f64` seconds (the readouts are turned to seconds at the call), exact to 6e-8 s at thirty years; a phase in turns by `time::turns` would hold the alias lines of a decades-long window.
+- **Spec fields and the plots' axes as `Time`** (TASK-S29-03): `duration`, `appears`, `Pass.start`, the timeline's and the plots' axes stay `f64` seconds (`1e12` at most): a time a person types is a round number, but a window's ends at year 29 are held to 6e-8 s by it.
 
 ## From TASK-S11-11 (channels and the ULDM tone)
 - **A `channel` on the floor and the world, and on S6's populations.** Only bodies declare a channel today
@@ -620,3 +623,25 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **More injections** (a chirp, a transient glitch, a steady offset) are further `Injection` variants in
   `channels.rs` with their own `uldm`-style channel or a fifth one; the stored `(T_max, D, 4)` axis is
   fixed by bundle version 6.
+
+## From TASK-S25-31 (the walk camera on the ray query's sweep)
+- **Keep the walk's cover across frames**: `Matter::cover` makes the cells of the move's region each
+  step (one terrain height a column). The walker moves centimetres a frame: a cover made for a region
+  a metre bigger and reused while the next regions lie inside it would cost a tenth, with the spec
+  compared by value to know when it changed.
+- **Prune a sweep before the exact test**: `Occupancy::sweep` runs `first_contact` on every occupied
+  cell under the leading face's swept bounds (a cell more all round); a test of the cell's planes
+  against the box's perpendicular range first would drop the margin cells at a few comparisons each.
+- **Only the terrain's surface shell as cells**: `Matter::terrain` fills columns down to the bottom of
+  the region; a shell of a metre would fill fewer cells, though `highest_overlapping` and the
+  leading-face sweep already skip deeper cells unless the camera is below the shell.
+- **Resident chunks for the walk where they are resident** (the plan's §2 wording): the walk uses the
+  cover alone, as S20's did. It differs from the drawn cells by one cell at supersample ≥ 2 on terrain;
+  the cover would follow the drawing at a price in determinism (the walk would change as streaming fills).
+- **Collide with `WorldSpec::base` (`Plane`, `Sphere`) and zero-density carvings**: `Matter` leaves
+  `world.base` out and treats every piece as solid whatever its density, so in `plane` the ground slab
+  is passed through and the `"air"` ditch is solid. Supporting the base where no zero-density piece
+  carves it out would match what is drawn and read.
+- **Turn voxel-body collision with `pose.rotation`**: `Matter` places `VoxTree` leaves at
+  `body.position` in unrotated axes; sweeping the walker in the body's oriented frame (once
+  TASK-S25-32 puts bodies on `ray::Occupancy`) would collide with turned bodies where they are drawn.
