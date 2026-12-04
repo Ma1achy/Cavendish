@@ -1,6 +1,6 @@
 # TASK-S25-52 report: `0`-ULP bit-identical `Summary` SIMD/unroll and old∪new AABB `Octree::update_with`
 
-Branch `task/TASK-S25-52`. Notes: `docs/slices/S25.md` §7.40 (design: `docs/research/world-lod-and-town.md`
+Branch `task/TASK-S25-52`. Notes: `docs/slices/S25.md` §7.41 (design: `docs/research/world-lod-and-town.md`
 §§4.3, 6, exits `WL-O3` and `WL-O4`). Row `20ad`.
 
 ## What was built
@@ -11,7 +11,7 @@ Branch `task/TASK-S25-52`. Notes: `docs/slices/S25.md` §7.40 (design: `docs/res
 | `const CHOOSE` in `Summary::carried` (eliminating 1,088 runtime `f64` divisions per node) and compile-time `FIFTH_SHIFT_TERMS` (`21 × 31`) + `neg_step_products` (`55` sorted products of `−δ`) in `Summary::shifted` | `crates/cav-core/src/voxel/summary.rs` |
 | `chunk_keys_within` (exact integer level-0 chunk-span intersection with `world.extent()`, `top <= 1` cap on `<= 256`-chunk regions), `dirty: Option<&[Aabb]>` scoping in `Octree::update_with`, LCS precedence-preserving `WorldKeys::dirty_regions` in `WorldStore::octree_of` & `edited_from`, and `World::reaches_calls` counter on `World::counting` | `crates/cav-sim/src/world/octree.rs`, `store.rs`, `world.rs` |
 | `WL-O3` and `WL-O4` bit-identity, `reaches`-cap, global-fallback, release microbenchmark (`add_cube_measured`), and paired control tests; `s.fourth`, `s.fifth`, and `s.kept` added to `Octree` bit-equality digests | `crates/cav-core/src/voxel/summary/tests.rs`, `crates/cav-sim/src/world/octree/{edit_tests.rs, tests.rs}` |
-| Slice record, architecture rows, retired `IDEAS.md` item, and `quick` floor (`1229 → 1232`) | `docs/slices/S25.md`, `docs/ARCHITECTURE.md`, `plan/IDEAS.md`, `xtask/floors.txt` |
+| Slice record, architecture rows, retired `IDEAS.md` item, and `quick` floor (`1266 → 1269`) | `docs/slices/S25.md`, `docs/ARCHITECTURE.md`, `plan/IDEAS.md`, `xtask/floors.txt` |
 
 ## Criteria (written first) and measurements on this PC
 

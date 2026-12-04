@@ -119,8 +119,8 @@ fn an_offset_rotor_is_drawn_going_round_its_pivot() {
     scene.duration = 20.0;
     let gravity = scene.array.instrument.gravity;
     let body = &scene.bodies[0];
-    assert!(path::has_path(body, gravity));
-    let drawn = path::path(body, gravity, scene.duration, path::allowance(&scene));
+    assert!(path::has_path(&scene, 0));
+    let drawn = path::path(&scene, 0, path::allowance(&scene));
     assert!(drawn.pieces() >= 8 && !drawn.capped, "{} pieces", drawn.pieces());
     let anchor = Vec3::from_array(AT);
     for knot in &drawn.knots {
@@ -132,5 +132,5 @@ fn an_offset_rotor_is_drawn_going_round_its_pivot() {
     assert!((last - first - 4.0).abs() < 1e-12, "{first}..{last}");
     // Control: about its own centre it goes nowhere.
     let centred = self::scene(Some(spin([0.0; 3])));
-    assert!(!path::has_path(&centred.bodies[0], gravity));
+    assert!(!path::has_path(&centred, 0));
 }

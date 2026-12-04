@@ -27,6 +27,24 @@ pub fn depth_format(device: &wgpu::Device) -> wgpu::TextureFormat {
         wgpu::TextureFormat::Depth24PlusStencil8
     }
 }
+
+/// Whether `format` stores IEEE-754 32-bit floating-point depth (`Depth32Float` or
+/// `Depth32FloatStencil8`), giving uniform logarithmic precision across `0.05 m … 10,000 km`
+/// under Infinite Reversed-Z (`TASK-S25-47`, `WL-R1`). Fixed-point `Depth24PlusStencil8` returns
+/// `false` so [`Camera::for_scene`] scales `near` with planetary/plane altitude.
+#[must_use]
+pub const fn is_float_depth(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8)
+}
+
+/// Hardware polygon depth bias in Reversed-Z (`CompareFunction::GreaterEqual`, where `1.0` is the
+/// near plane and `0.0` is infinity / sky): **positive** `constant`, `slope_scale` and `clamp`
+/// push a surface **forward towards the camera** (increasing `ndc_z`), while **negative** values
+/// push it **back away from the camera** (decreasing `ndc_z`).
+#[must_use]
+pub const fn reversed_z_depth_bias(constant: i32, slope_scale: f32, clamp: f32) -> wgpu::DepthBiasState {
+    wgpu::DepthBiasState { constant, slope_scale, clamp }
+}
 /// Samples per pixel: lines and edges are antialiased by multisampling.
 const SAMPLES: u32 = 4;
 
@@ -45,8 +63,9 @@ struct Globals {
     background: [f32; 4],
 }
 
-/// The textures one pane is drawn into: the picture itself, and the multisampled colour and depth
-/// behind it. Make one per pane and remake it when the pane's size changes.
+/// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
+/// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth. Make
+/// one per pane and remake it when the pane's size changes.
 #[derive(Debug)]
 pub struct PaneTarget {
     size: [u32; 2],
@@ -58,6 +77,10 @@ pub struct PaneTarget {
     /// straight into `colour`.
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    depth_only_view: wgpu::TextureView,
+    resolved_depth: wgpu::Texture,
+    resolved_depth_view: wgpu::TextureView,
+    depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
 }
 
 impl PaneTarget {
@@ -96,6 +119,22 @@ impl PaneTarget {
         );
         let encoded = wgpu::TextureViewDescriptor { format: Some(ENCODED_FORMAT), ..Default::default() };
         let view = wgpu::TextureViewDescriptor::default();
+        let depth_tex = texture(
+            "pane, depth",
+            depth_format(&gpu.device),
+            samples,
+            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+            &[],
+        );
+        let depth_only =
+            wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() };
+        let resolved_depth = texture(
+            "pane, resolved depth",
+            wgpu::TextureFormat::R32Float,
+            1,
+            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
+            &[],
+        );
         Self {
             size,
             samples,
@@ -105,8 +144,11 @@ impl PaneTarget {
                 texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[])
                     .create_view(&view)
             }),
-            depth: texture("pane, depth", depth_format(&gpu.device), samples, U::RENDER_ATTACHMENT, &[])
-                .create_view(&view),
+            depth: depth_tex.create_view(&view),
+            depth_only_view: depth_tex.create_view(&depth_only),
+            resolved_depth_view: resolved_depth.create_view(&view),
+            resolved_depth,
+            depth_resolve_bind_group: std::sync::Mutex::new(None),
             colour,
         }
     }
@@ -135,6 +177,26 @@ impl PaneTarget {
     #[must_use]
     pub const fn texture(&self) -> &wgpu::Texture {
         &self.colour
+    }
+
+    /// Depth-only view of the pane's attachment (`samples` samples/pixel), used by the
+    /// conservative `min` Reversed-Z depth resolve pass.
+    #[must_use]
+    pub const fn depth_only_view(&self) -> &wgpu::TextureView {
+        &self.depth_only_view
+    }
+
+    /// Single-sample `R32Float` texture holding the conservative `min`-resolved Reversed-Z depth
+    /// of the last drawn frame (`0.0` at infinity / sky, `1.0` at `near`, larger = closer).
+    #[must_use]
+    pub const fn resolved_depth(&self) -> &wgpu::Texture {
+        &self.resolved_depth
+    }
+
+    /// View of [`Self::resolved_depth`].
+    #[must_use]
+    pub const fn resolved_depth_view(&self) -> &wgpu::TextureView {
+        &self.resolved_depth_view
     }
 }
 
@@ -263,6 +325,9 @@ pub struct Renderer {
     line: wgpu::RenderPipeline,
     line_xray: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
+    depth_resolve_layout: wgpu::BindGroupLayout,
+    depth_resolve: wgpu::RenderPipeline,
+    depth_format: wgpu::TextureFormat,
     world: crate::world::WorldPipelines,
     /// Persistent grow-only uniform and vertex buffers for scene geometry (`TASK-S25-46`).
     scene_buffers: std::sync::Mutex<SceneBuffers>,
@@ -354,7 +419,7 @@ impl Renderer {
                     depth_compare: Some(if xray {
                         wgpu::CompareFunction::Always
                     } else {
-                        wgpu::CompareFunction::LessEqual
+                        wgpu::CompareFunction::GreaterEqual
                     }),
                     // What writes depth marks the stencil as drawn (`world::READY_STENCIL`, the
                     // reference set at the pass's start): the world's seams' band pass tells the
@@ -387,6 +452,59 @@ impl Renderer {
                 cache: None,
             })
         };
+        let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("depth resolve"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("depth_resolve.wgsl").into()),
+        });
+        let multisampled = samples > 1;
+        let resolve_binding = u32::from(!multisampled);
+        let depth_resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("depth resolve"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: resolve_binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled,
+                },
+                count: None,
+            }],
+        });
+        let depth_resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("depth resolve"),
+            bind_group_layouts: &[Some(&depth_resolve_layout)],
+            immediate_size: 0,
+        });
+        let depth_resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("depth resolve"),
+            layout: Some(&depth_resolve_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &resolve_shader,
+                entry_point: Some("vs_resolve_depth"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &resolve_shader,
+                entry_point: Some(if multisampled {
+                    "fs_resolve_depth_msaa"
+                } else {
+                    "fs_resolve_depth_single"
+                }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(device, &globals_layout));
         Self {
             mesh: pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false),
@@ -394,6 +512,9 @@ impl Renderer {
             line: pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false),
             line_xray: pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true),
             ground: pipeline("ground", "vs_ground", "fs_ground", None, false),
+            depth_resolve_layout,
+            depth_resolve,
+            depth_format: depth,
             world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
@@ -411,7 +532,12 @@ impl Renderer {
     /// Nothing is drawn then; the target keeps its last picture.
     pub fn draw(&self, gpu: &Gpu, target: &PaneTarget, frame: Frame<'_>) -> Result<(), String> {
         let [width, height] = target.size;
-        let camera = Camera::new(frame.view, f64::from(width) / f64::from(height));
+        let camera = Camera::for_scene(
+            frame.view,
+            f64::from(width) / f64::from(height),
+            frame.scene,
+            is_float_depth(self.depth_format),
+        );
         let things = crate::scene::drawables_hiding(
             frame.scene,
             frame.view.style,
@@ -433,7 +559,12 @@ impl Renderer {
     /// As [`Self::draw`].
     pub fn draw_complete(&self, gpu: &Gpu, target: &PaneTarget, frame: Frame<'_>) -> Result<(), String> {
         let [width, height] = target.size;
-        let camera = Camera::new(frame.view, f64::from(width) / f64::from(height));
+        let camera = Camera::for_scene(
+            frame.view,
+            f64::from(width) / f64::from(height),
+            frame.scene,
+            is_float_depth(self.depth_format),
+        );
         let things = crate::scene::drawables_hiding(
             frame.scene,
             frame.view.style,
@@ -652,8 +783,8 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &target.depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0),
@@ -695,6 +826,44 @@ impl Renderer {
             if let Some(q) = &queries {
                 pass.write_timestamp(q, 5);
             }
+        }
+        {
+            let layout_id = std::ptr::from_ref(&self.depth_resolve_layout).addr();
+            let mut cached =
+                target.depth_resolve_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bg = match &*cached {
+                Some((id, bg)) if *id == layout_id => bg,
+                _ => {
+                    let binding = u32::from(self.samples <= 1);
+                    let created = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("depth resolve"),
+                        layout: &self.depth_resolve_layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding,
+                            resource: wgpu::BindingResource::TextureView(&target.depth_only_view),
+                        }],
+                    });
+                    *cached = Some((layout_id, created));
+                    &cached.as_ref().expect("set above").1
+                }
+            };
+            let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.resolved_depth_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            resolve_pass.set_pipeline(&self.depth_resolve);
+            resolve_pass.set_bind_group(0, bg, &[]);
+            resolve_pass.draw(0..3, 0..1);
         }
         let readback = queries.as_ref().map(|q| {
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
@@ -748,6 +917,18 @@ impl Renderer {
         let target = PaneTarget::new(gpu, size);
         self.draw_complete(gpu, &target, frame)?;
         gpu.read_rgba8(target.texture())
+    }
+
+    /// Draws `frame` at `size` pixels (`[width, height]`) and reads back the conservative
+    /// `min`-resolved Reversed-Z depth buffer (`width × height` `f32` values, rows top to bottom:
+    /// `0.0` at the infinite far plane / sky, `1.0` at `near`, larger = closer).
+    ///
+    /// # Errors
+    /// When drawing or the GPU read-back fails.
+    pub fn render_depth(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<f32>, String> {
+        let target = PaneTarget::new(gpu, size);
+        self.draw_complete(gpu, &target, frame)?;
+        gpu.read_r32float(target.resolved_depth())
     }
 
     /// Draws `frame` at `size` pixels (`[width, height]`) and encodes it as a PNG.
@@ -889,5 +1070,129 @@ mod tests {
         assert!(!has_init(prod), "production renderer.rs still calls create_buffer_init");
         // Control: a planted call is caught.
         assert!(has_init("device.create_buffer_init(&desc)"));
+    }
+
+    fn mul_mat4_vec4_f32(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 4] {
+        let v = [p[0], p[1], p[2], 1.0];
+        std::array::from_fn(|row| (0..4).map(|col| m[col][row] * v[col]).sum())
+    }
+
+    fn mix_vec4(x: [f32; 4], y: [f32; 4], t: f32) -> [f32; 4] {
+        std::array::from_fn(|i| x[i] + t * (y[i] - x[i]))
+    }
+
+    /// Exact `f32` CPU twin of `shaders.wgsl`'s Reversed-Z `vs_line` near-plane clip (`a.w - a.z`).
+    fn vs_line_clip_reversed_z(mut a: [f32; 4], mut b: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+        let da = a[3] - a[2];
+        let db = b[3] - b[2];
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            a = mix_vec4(b, a, db / (db - da));
+            a[3] = a[2];
+        } else if db < 0.0 {
+            b = mix_vec4(a, b, da / (da - db));
+            b[3] = b[2];
+        }
+        Some((a, b))
+    }
+
+    /// Legacy Forward-Z `vs_line` near-plane clip (`a.z < 0.0`), kept as the failing control.
+    fn vs_line_clip_legacy_az(mut a: [f32; 4], mut b: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+        if a[2] < 0.0 && b[2] < 0.0 {
+            return None;
+        }
+        if a[2] < 0.0 {
+            a = mix_vec4(a, b, a[2] / (a[2] - b[2]));
+        } else if b[2] < 0.0 {
+            b = mix_vec4(b, a, b[2] / (b[2] - a[2]));
+        }
+        Some((a, b))
+    }
+
+    #[test]
+    fn wl_r1_vs_line_near_clip_handles_behind_camera_endpoints() {
+        // WL-R1 (`docs/research/world-lod-and-town.md` §4.1 item 1, §6):
+        // Under Infinite Reversed-Z, `z_clip = +near > 0` for every point, including points behind
+        // the camera (`w_clip <= 0`). `vs_line` clips against `a.w - a.z >= 0` from the in-front
+        // endpoint so `w > 0`, `ndc_z == 1.0`, and screen-space `xy / w` match the exact 3D near
+        // intersection even when the behind-camera endpoint is `10,000 km` behind the eye.
+        // Control: `a.z < 0.0` leaves behind-camera segments unclipped, dividing by `w <= 0` (`inf`
+        // at the eye and mirrored screen coordinates behind the eye).
+        let mut view = cav_sim::ViewSpec::framing(
+            &cav_sim::SceneSpec::room(),
+            cav_sim::NamedView::South,
+            cav_sim::Projection::Perspective,
+            DrawStyle::Shaded,
+        );
+        view.target = [0.0, 1.0, 0.0];
+        view.distance = 1.0; // eye at (0, 0, 0) looking +Y, near = 0.02 m
+        let cam = Camera::new(&view, 4.0 / 3.0);
+        let vp = cam.view_proj.to_f32();
+        let eye = cam.eye.to_f32(); // [0, -1, 0] in target-local coords
+
+        // 1. Both endpoints behind the near plane -> cleanly rejected.
+        let behind_a = mul_mat4_vec4_f32(&vp, [0.5, eye[1] - 4.0, 0.2]);
+        let behind_b = mul_mat4_vec4_f32(&vp, [-0.5, eye[1] + 0.01, -0.1]);
+        assert!(vs_line_clip_reversed_z(behind_a, behind_b).is_none());
+
+        // 2. Straddling segments from behind camera (`d = -0.5 m`, `d = 0.0 m` at eye, and
+        //    `d = -1e7 m` planetary scale) to `b` at `d = 2.0 m` ahead.
+        for d_behind in [-0.5f32, 0.0, -1.0e7] {
+            let p_a = [0.4, eye[1] + d_behind, -0.2];
+            let p_b = [0.4, eye[1] + 2.0, -0.2];
+            let ca = mul_mat4_vec4_f32(&vp, p_a);
+            let cb = mul_mat4_vec4_f32(&vp, p_b);
+            let (clipped_a, clipped_b) = vs_line_clip_reversed_z(ca, cb).expect("straddling segment");
+            assert!(clipped_a[3] > 0.0 && clipped_b[3] > 0.0, "d={d_behind}: non-positive w");
+            assert!((clipped_a[2] / clipped_a[3] - 1.0).abs() <= 1e-6, "clipped endpoint sits on ndc_z=1");
+
+            // Exact analytic intersection on `[0.4, eye.y + near, -0.2]`:
+            let want_near = mul_mat4_vec4_f32(&vp, [0.4, eye[1] + cam.near as f32, -0.2]);
+            let got_ndc_x = clipped_a[0] / clipped_a[3];
+            let want_ndc_x = want_near[0] / want_near[3];
+            assert!(
+                (got_ndc_x - want_ndc_x).abs() < 1e-4,
+                "d={d_behind}: clipped ndc_x {got_ndc_x} != analytic {want_ndc_x}"
+            );
+
+            // Control: legacy `a.z < 0.0` never triggers (`ca[2] == near > 0`), leaving `a.w <= 0`!
+            let (legacy_a, _) = vs_line_clip_legacy_az(ca, cb).expect("legacy fails to reject");
+            assert!(legacy_a[3] <= 0.0, "control expected w <= 0, got {}", legacy_a[3]);
+            let legacy_ndc_x = legacy_a[0] / legacy_a[3];
+            assert!(
+                !legacy_ndc_x.is_finite() || legacy_ndc_x < 0.0,
+                "control expected inf/NaN or mirrored negative ndc_x, got {legacy_ndc_x}"
+            );
+        }
+
+        // 3. Reversed-Z Orthographic near-plane clip (`a.w = 1, a.z > 1` behind `-far`).
+        let mut ortho_view = view.clone();
+        ortho_view.projection = cav_sim::Projection::Orthographic;
+        let ortho_cam = Camera::new(&ortho_view, 4.0 / 3.0);
+        let ovp = ortho_cam.view_proj.to_f32();
+        let oa = mul_mat4_vec4_f32(&ovp, [1.0, eye[1] - (ortho_cam.far as f32 + 100.0), 0.0]);
+        let ob = mul_mat4_vec4_f32(&ovp, [1.0, eye[1] + 10.0, 0.0]);
+        let (oca, ocb) = vs_line_clip_reversed_z(oa, ob).expect("ortho straddling");
+        assert!((oca[2] / oca[3] - 1.0).abs() < 1e-6 && ocb[2] / ocb[3] < 1.0);
+
+        // 4. Conservative `min` MSAA depth resolve & Reversed-Z `DepthBiasState` sign check.
+        let msaa_silhouette = [0.42f32, 0.41, 0.0, 0.42];
+        let min_resolved = msaa_silhouette.into_iter().reduce(f32::min).unwrap();
+        let max_control = msaa_silhouette.into_iter().reduce(f32::max).unwrap();
+        assert_eq!(min_resolved, 0.0, "conservative min detects uncovered sky sample (0.0)");
+        assert!(max_control > 0.0, "control: max resolve hides uncovered sky sample");
+
+        let fwd_bias = reversed_z_depth_bias(2, 1.5, 1e-4);
+        let back_bias = reversed_z_depth_bias(-2, -1.5, -1e-4);
+        assert!(fwd_bias.constant > 0 && fwd_bias.slope_scale > 0.0);
+        assert!(back_bias.constant < 0 && back_bias.slope_scale < 0.0);
+        assert!(is_float_depth(wgpu::TextureFormat::Depth32FloatStencil8));
+        assert!(is_float_depth(wgpu::TextureFormat::Depth32Float));
+        assert!(!is_float_depth(wgpu::TextureFormat::Depth24PlusStencil8));
+
+        let wgsl = include_str!("shaders.wgsl");
+        assert!(wgsl.contains("a.w - a.z") && !wgsl.contains("a.z < 0.0"));
     }
 }

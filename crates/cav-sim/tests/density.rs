@@ -317,10 +317,56 @@ fn a_turned_graded_body_is_refused_in_words() {
     scene.bodies[0].orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 30.0 });
     let why = why_not(&scene);
     assert!(why.contains("a turned body whose material has a density field is not read yet"), "{why}");
-    let mut plain = cube_scene(linear, 0.125, [1.0, 0.0, 2.0]);
+    let mut plain = cube_scene(linear.clone(), 0.125, [1.0, 0.0, 2.0]);
     plain.materials[0].field = None;
     plain.bodies[0].orientation = scene.bodies[0].orientation.clone();
     assert_eq!(why_not(&plain), "");
+
+    // I2 (TASK-S6-10 review): a graded voxel body with `orientation: None` whose motion is `In` a
+    // turned frame body is refused in words by `read::signal`, `leaf_phases_of` and `probe`, never
+    // sent to `TreeBody::difference_turned`'s assertion panic.
+    let mut framed = cube_scene(linear, 0.125, [0.0; 3]);
+    let mut block = framed.bodies.pop().unwrap();
+    block.orientation = None;
+    block.motion = cav_sim::Motion::In {
+        frame: "table".into(),
+        motion: Box::new(cav_sim::Motion::Static { position: [1.0, 0.0, 2.0] }),
+    };
+    let mut table =
+        cav_sim::BodySpec::moving("table", 1.0, cav_sim::Motion::Static { position: [4.0, 0.0, 0.0] });
+    table.orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 45.0 });
+    framed.bodies = vec![table, block];
+    assert_eq!(framed.validate(), Ok(()));
+    let shots = shots(&framed).unwrap();
+    let c = contribution(&framed, SourceId::Body(1), &shots, &|| false).unwrap();
+    assert!(!c.settled);
+    assert!(
+        c.warnings.iter().any(|w| w.text.contains("a turned body whose material has a density field")),
+        "{:?}",
+        c.warnings
+    );
+    let signal = cav_sim::read::signal(&framed).unwrap();
+    assert!(!signal.settled);
+    let tree =
+        framed.bodies[1].shape.as_ref().unwrap().tree(framed.bodies[1].mass, &framed.materials).unwrap();
+    let at = framed.poses().position(1, 0.0);
+    let leaf_err = cav_sim::voxel_view::leaf_phases_of(&framed, 1, &tree, at, 0, 0.0).unwrap_err();
+    assert!(leaf_err.contains("a turned body whose material has a density field"), "{leaf_err}");
+    let one_err =
+        cav_sim::voxel_view::leaf_phase_of(&framed, 1, &tree, &tree.leaves[0], at, 0, 0.0).unwrap_err();
+    assert!(one_err.contains("a turned body whose material has a density field"), "{one_err}");
+    let probed = cav_sim::probe::probe(&framed, &[None, Some(std::sync::Arc::new(tree))], 0.0, at.to_array());
+    assert!(
+        probed.towers[0]
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("a turned body whose material has a density field")),
+        "{probed:?}"
+    );
+    // Control: leaving the frame body unturned reads the graded rider cleanly.
+    framed.bodies[0].orientation = None;
+    let c_unturned = contribution(&framed, SourceId::Body(1), &shots, &|| false).unwrap();
+    assert!(c_unturned.settled, "{:?}", c_unturned.warnings);
 }
 
 #[test]

@@ -356,11 +356,10 @@ fn header_menu(shell: &mut Shell, ui: &mut egui::Ui, target: Option<Target>, pat
 /// The Info card: what is worked out from the selection, read only.
 pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
     let spec = shell.engine.spec().clone();
-    let gravity = spec.array.instrument.gravity;
     let rows: Vec<(&str, String)> = match shell.engine.selection() {
         Some(Target::Body(n)) => {
             let body = &spec.bodies[n - 1];
-            let [x, y, z] = body.position(shell.engine.time(), gravity);
+            let [x, y, z] = spec.body_position(n - 1, shell.engine.time());
             let mut rows = vec![("Now at", format!("{x:.3}, {y:.3}, {z:.3} m"))];
             let tree = shell.engine.body_tree(n - 1);
             // What the body weighs, by the one rule (`BodySpec::mass_with`): its materials', or

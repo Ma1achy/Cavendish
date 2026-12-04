@@ -502,6 +502,36 @@ fn the_leaf_shares_of_a_turned_body_sum_to_its_read() {
         (unturned_sum - whole).abs() >= 1e-3 * whole.abs(),
         "the control: {unturned_sum} against {whole}"
     );
+
+    // I2 (TASK-S6-10 review): the same box with `orientation: None`, placed `In` a turned frame
+    // body, turns its leaves in `leaf_phases_of` and `leaf_phase_of` through `Poses::of`.
+    let table = turned(
+        BodySpec::moving("table", 1.0, Motion::Static { position: [0.0; 3] }),
+        Orientation::Fixed { axis: [0.0, 0.6, 0.8], angle: 33.0 },
+    );
+    let rider = BodySpec::shaped(
+        "box",
+        40.0,
+        shape,
+        Motion::In { frame: "table".into(), motion: Box::new(Motion::Static { position: [1.5, 0.3, 2.4] }) },
+    );
+    let framed = scene_with(10.0, vec![table, rider]);
+    let shots = read::shots(&framed).unwrap();
+    let rider_c = read::contribution(&framed, read::SourceId::Body(1), &shots, &|| false).unwrap();
+    let rider_whole = rider_c.gradiometer[shots.starts[0] + k];
+    let rider_at = framed.poses().position(1, time);
+    let phases = cav_sim::voxel_view::leaf_phases_of(&framed, 1, &tree, rider_at, 0, time).unwrap();
+    let framed_sum = sum(phases.clone());
+    assert!((framed_sum - rider_whole).abs() <= 1e-6 * rider_whole.abs(), "{framed_sum} vs {rider_whole}");
+    let one =
+        cav_sim::voxel_view::leaf_phase_of(&framed, 1, &tree, &tree.leaves[0], rider_at, 0, time).unwrap();
+    assert_eq!(one.to_bits(), phases[0].to_bits());
+    // Control: ignoring the frame's turn (`leaf_phases`, what `b.orientation` gave when `None`) misses.
+    let unframed_sum = sum(cav_sim::voxel_view::leaf_phases(&framed, &tree, rider_at, 0, time).unwrap());
+    assert!(
+        (unframed_sum - rider_whole).abs() >= 1e-3 * rider_whole.abs(),
+        "control: {unframed_sum} vs {rider_whole}"
+    );
 }
 
 /// An analytic body read exactly and turned (TASK-S5-07 met TASK-S6-09 at the merge: the near

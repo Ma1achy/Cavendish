@@ -160,7 +160,7 @@ impl<'a> Matter<'a> {
     #[must_use]
     pub fn new(engine: &'a Engine, ground: f64, camera: &Aabb) -> Self {
         let spec = engine.spec();
-        let (time, gravity) = (engine.time(), spec.array.instrument.gravity);
+        let (time, poses) = (engine.time(), spec.poses());
         let bodies = spec
             .bodies
             .iter()
@@ -172,7 +172,7 @@ impl<'a> Matter<'a> {
             .filter_map(|(n, body)| {
                 let tree = engine.body_tree(n).map(|tree| &**tree);
                 (tree.is_some() || body.radius > 0.0).then(|| Body {
-                    at: body.position(time, gravity),
+                    at: poses.position(n, time).to_array(),
                     tree,
                     radius: if body.shape.is_some() { 0.0 } else { body.radius },
                 })
