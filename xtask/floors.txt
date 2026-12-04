@@ -187,7 +187,10 @@
 # TASK-S24-05 (recipe format and deterministic chunk generation): 17 new quick tests (cav-core: 12 in
 # recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S25-31:
 # quick 1105 + 17 = 1122.
-quick 1122
+# TASK-S25-32 (bodies through the shared ray query, and PR #357's review fixes): 10 new quick tests
+# (cav-core: 4 in voxel::ray::body; cav-sim: 1 in probe; cav-engine: 1 in voxels; cav-app: 4 in
+# tests/editor/s25.rs); merged with main after TASK-S24-05: quick 1122 + 10 = 1132.
+quick 1132
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82
