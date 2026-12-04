@@ -1977,7 +1977,7 @@ impl Shell {
     pub fn body_point(&self, pane: usize, n: usize, size: egui::Vec2) -> Option<egui::Pos2> {
         let spec = self.engine.spec();
         let body = spec.bodies.get(n)?;
-        let at = body.position(self.engine.time(), spec.array.instrument.gravity);
+        let at = body.position_in(spec, self.engine.time());
         self.point_on_screen(pane, at, size)
     }
 
@@ -1993,13 +1993,63 @@ impl Shell {
         Some(egui::pos2((x / scale) as f32, (y / scale) as f32))
     }
 
-    /// The body whose picture is nearest `point` in a pane, if one is within reach.
+    /// What `point` (from the top left of `pane`, of `size` points) picks in the viewport:
+    /// [`crate::tools::pick`] over every visible, present voxel body and the world's resident
+    /// chunks, plus visible, present non-voxel markers (point masses or bodies without a voxel
+    /// tree) within [`GRAB_RADIUS`] on screen when no voxel body or world cell stands in front of
+    /// them.
+    #[must_use]
+    pub fn canvas_pick(&self, pane: usize, point: egui::Pos2, size: egui::Vec2) -> crate::tools::Picked {
+        let view = self.engine.view(pane);
+        let s = [f64::from(size.x), f64::from(size.y)];
+        let p = [f64::from(point.x), f64::from(point.y)];
+        let picked = crate::tools::pick(view, s, p, &self.engine, self.ground());
+        let spec = self.engine.spec();
+        let time = self.engine.time();
+        let (origin, _, _) = crate::tools::ray(view, s, p);
+        let (to_eye, _, _) = view.basis();
+        let forward = [-to_eye[0], -to_eye[1], -to_eye[2]];
+        let depth = |at: [f64; 3]| {
+            (at[0] - origin[0]) * forward[0]
+                + (at[1] - origin[1]) * forward[1]
+                + (at[2] - origin[2]) * forward[2]
+        };
+        let solid_depth = (picked.body.is_some() || picked.world.is_some()).then(|| depth(picked.point));
+        let marker = spec
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|(n, body)| {
+                self.engine.body_tree(*n).is_none() && !view.hidden.contains(&body.label) && {
+                    let (from, until) = body.exists();
+                    time >= from && time < until
+                }
+            })
+            .filter_map(|(n, body)| {
+                let screen = self.body_point(pane, n, size)?;
+                let dist = screen.distance(point);
+                if dist > GRAB_RADIUS {
+                    return None;
+                }
+                let at = body.position_in(spec, time);
+                if solid_depth.is_some_and(|d| depth(at) > d) {
+                    return None;
+                }
+                Some((n, dist, at))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((n, _, at)) = marker {
+            crate::tools::Picked { point: at, body: Some(n), world: None }
+        } else {
+            picked
+        }
+    }
+
+    /// The body whose picture is under `point` in `pane`: the nearest visible voxel body cell or
+    /// unoccluded non-voxel marker ([`Self::canvas_pick`]).
     #[must_use]
     pub fn body_under(&self, pane: usize, point: egui::Pos2, size: egui::Vec2) -> Option<usize> {
-        let near = |n: usize| self.body_point(pane, n, size).map(|at| (n, at.distance(point)));
-        let nearest =
-            (0..self.engine.spec().bodies.len()).filter_map(near).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (nearest.1 <= GRAB_RADIUS).then_some(nearest.0)
+        self.canvas_pick(pane, point, size).body
     }
 
     /// Drags body `n` by `delta` points across a pane: it moves in the plane that faces the camera

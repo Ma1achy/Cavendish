@@ -8,6 +8,9 @@ The world volume (S4) holds a scene's static matter: terrain, buildings, roads, 
 list of pieces, each a solid of one material, voxelised into chunks of 32³ cells when they are
 wanted. Moving matter is not a world piece: it is a body (`a-voxel-body.md`).
 
+**A world made by a recipe** (a seed and layers of noise and hills, the same chunk bits on every
+platform) is [a world recipe](a-world-recipe.md); `Terrain` is that format's first layer.
+
 ## A material
 
 A material is data, not code: add an entry to `world.materials` of the scene (its `label`, its
