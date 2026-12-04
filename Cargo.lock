@@ -226,6 +226,7 @@ dependencies = [
  "cav-data",
  "cav-engine",
  "cav-gpu",
+ "cav-infer",
  "cav-plot",
  "cav-render",
  "cav-sim",
@@ -294,6 +295,16 @@ version = "0.0.0"
 dependencies = [
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "cav-infer"
+version = "0.0.0"
+dependencies = [
+ "cav-core",
+ "cav-sim",
+ "cav-validate",
+ "web-time",
 ]
 
 [[package]]
