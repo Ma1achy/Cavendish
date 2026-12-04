@@ -482,6 +482,7 @@ fn legendre(l: u32, x: f64) -> (f64, f64) {
     (p1, derivative)
 }
 
+mod recipe;
 mod s4;
 
 #[test]

@@ -1,6 +1,6 @@
 # TASK-S25-35 report: `cav-prof`, the profiler's facade
 
-Branch `task/TASK-S25-35`. Notes: `docs/slices/S25.md` §7.34 (design: `docs/research/profiler.md`
+Branch `task/TASK-S25-35`. Notes: `docs/slices/S25.md` §7.37 (design: `docs/research/profiler.md`
 §§2, 6.2, 11 `PR-P1` to `PR-P3`). Row `20l`.
 
 ## What was built
@@ -58,7 +58,7 @@ paired trials; reference frame `p50 = 4.40 ms` from S25 §7.1):
   `5.0 %` of `4.40 ms` covers up to `2,509` spans per frame (`1,800` in the 5,000-site harness).
 - Timings were recorded on the shared build PC using interleaved paired trials to cancel boost-clock
   drift across concurrent load.
-- `quick` floor raised `1105 → 1117` (`+10` in `cav-prof`, `+2` in `cav-sim`).
+- `quick` floor raised `1152 → 1164` (`+10` in `cav-prof`, `+2` in `cav-sim`).
 
 ## For the coordinator
 - No GPU tier test, picture, or demo changed (`cav-prof` is pure CPU/wasm instrumentation).

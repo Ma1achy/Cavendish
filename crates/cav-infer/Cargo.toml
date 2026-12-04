@@ -1,0 +1,26 @@
+[package]
+name = "cav-infer"
+description = "Cavendish: inference. The likelihood toolkit (Fisher, Cramér–Rao bound, Vallisneri's check) and the non-learned baseline trackers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Nothing outside the workspace beyond `web-time` (for an `Instant` that does not panic in wasm):
+# the dense linear algebra a few-parameter Fisher matrix needs (Cholesky, one-sided Jacobi SVD) is
+# a few hundred lines in `linalg`, and the keyed noise the Monte-Carlo studies draw is
+# `cav_core`'s. `cav-data` joins with the dataset-backed benchmarks.
+[features]
+default = ["prof"]
+prof = ["cav-sim/prof"]
+
+[dependencies]
+cav-core.workspace = true
+cav-sim = { workspace = true, default-features = false }
+web-time.workspace = true
+
+[dev-dependencies]
+cav-validate.workspace = true
+
+[lints]
+workspace = true

@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["prof"]
-prof = ["cav-prof/prof", "cav-sim/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
+prof = ["cav-prof/prof", "cav-sim/prof", "cav-infer/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
 
 [dependencies]
 base64.workspace = true
@@ -16,6 +16,7 @@ cav-core.workspace = true
 cav-data.workspace = true
 cav-engine = { workspace = true, default-features = false }
 cav-gpu.workspace = true
+cav-infer = { workspace = true, default-features = false }
 cav-plot = { workspace = true, default-features = false }
 cav-prof = { workspace = true, default-features = false }
 cav-render = { workspace = true, default-features = false }
