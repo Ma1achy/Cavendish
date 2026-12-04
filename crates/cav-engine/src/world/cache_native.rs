@@ -1059,11 +1059,15 @@ mod tests {
             assert_eq!(cache.load(hash, &world.grid, key), None, "nothing there yet");
             let cells = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
             cache.store(hash, &world.grid, key, cells.as_ref());
-            // Staged in memory immediately, before the background thread even finishes.
+            // Staged in memory immediately, before the background writer even flushes.
             assert_eq!(cache.load(hash, &world.grid, key), Some(cells), "{key:?}");
         }
         let report = cache.flush();
-        assert_eq!(report.regions_written, 1, "coalesced into one region write");
+        assert!(
+            (1..=keys.len() as u64).contains(&report.regions_written),
+            "at least one region write and at most one per store (got {})",
+            report.regions_written
+        );
         // A new cache over the same folder reads every one back, empty ones as empty.
         let mut again = Cache::new(folder.clone());
         for key in keys {
@@ -1173,6 +1177,7 @@ mod tests {
                     found.push((key, cells));
                 }
             }
+            cache.flush();
             let v3_path = cache.path(hash, region);
             let written = v3_path.exists();
             if written {

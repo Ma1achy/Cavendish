@@ -159,8 +159,9 @@ fn saving_an_edited_world_reloads_to_the_bit_and_rewrites_only_dirty_regions() {
 
     let reloaded = WorldSave::load(dir.path(), &built.grid).unwrap();
     assert_eq!(reloaded.dirty_region_count(), 0, "a freshly loaded world has no dirty regions");
-    assert_eq!(reloaded.all_chunks().unwrap(), world.all_chunks().unwrap());
-    for (&key, _) in &world.all_chunks().unwrap() {
+    let all_chunks = world.all_chunks().unwrap();
+    assert_eq!(reloaded.all_chunks().unwrap(), all_chunks);
+    for &key in all_chunks.keys() {
         assert_eq!(reloaded.packed_record(key), world.packed_record(key), "packed bytes at {key:?}");
     }
 

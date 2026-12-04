@@ -1782,20 +1782,13 @@ fn canvas(
     if response.clicked()
         && let Some(point) = response.interact_pointer_pos()
     {
-        if let Some(n) = shell.body_under(pane, within(point), rect.size()) {
+        // Bodies (voxel cells through the shared ray query, or unoccluded point/sphere markers)
+        // and the world's resident chunks, nearest first (TASK-S25-13, TASK-S25-32).
+        let picked = shell.canvas_pick(pane, within(point), rect.size());
+        if let Some(n) = picked.body {
             asked.commands.push(Command::Select(Some(Target::Body(n + 1))));
+            shell.world_pick = None;
         } else {
-            // The world under the pointer, through the shared ray query (TASK-S25-13): the
-            // world is selected and the cell and its piece kept for the status bar.
-            let at = within(point);
-            let size = [f64::from(rect.width()), f64::from(rect.height())];
-            let picked = crate::tools::pick(
-                shell.engine.view(pane),
-                size,
-                [f64::from(at.x), f64::from(at.y)],
-                &shell.engine,
-                shell.ground(),
-            );
             if picked.world.is_some() {
                 asked.commands.push(Command::Select(Some(Target::World)));
             }

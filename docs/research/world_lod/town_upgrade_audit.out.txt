@@ -1,0 +1,32 @@
+﻿# ==========================================================================================
+# AUDIT 4: UPGRADING `town` — MASS REALISM, OCTREE BUDGET, PICK CONTRACTS & 3D GRAVITY
+# ==========================================================================================
+
+## 1. Solid S5 Cuboids vs Hollow Multi-Storey Voxel Buildings (0.1 m town pitch)
+Reference range (Heeren & Fishman 2019, masonry/RC): 850 - 1,650 kg/m^2 GFA
+Building                                         |   S5 (t) | S5 kg/m2 |   3D (t) | 3D kg/m2 |  Air % |    Cut
+--------------------------------------------------------------------------------------------------------------
+building 1 (brick terrace + cellar)              |   3538.9 |     6144 |   1072.1 |     1396 |  82.8% |  3.30x
+building 3 (parapet office — S20/S25 pick target) |   7465.0 |     7680 |   1959.7 |     1512 |  84.0% |  3.81x
+  -> S20/S25 `"building 3"` contracts: west_wall_z2=True, roof_top=True, sw_noclip_core_to_roof=True
+building 6 (tall RC corner block)                |  12288.0 |     7680 |   2336.4 |     1217 |  85.2% |  5.26x
+
+## 2. Octree Chunk & Node Budgets (`MAX_READ_CHUNKS_WHOLE=131,072`, `NODES=180,000`)
+Town Configuration (`NODE_BYTES=664 B`)    |  L0 Chunks |  Octree Nodes |   Octree RAM
+--------------------------------------------------------------------------------------
+Current S5 dev::town() (200m, 0.1m pitch)  |      5,350 |         6,115 |     3.87 MiB
+Upgraded Town (224x224m, 16m, 0.1m pitch)  |     34,104 |        41,607 |    26.35 MiB
+Upgraded Town (256x256m, 19.2m, 0.2m)      |      6,976 |         8,511 |     5.39 MiB
+Extended District (512x512m, 25.6m, 0.2m)  |     34,560 |        42,163 |    26.70 MiB
+
+## 3. 3D Gradiometer (`Gamma_zz`) Across Tunnel + Overhead Bridge (`z_obs = 1.2 m`)
+Peak tunnel void signal at x=+0.0 m: Gamma_zz = -110.82 E (|signal| = 110.82 E >> 0.05 E AION-10 short-integration floor)
+Overhead bridge deck signal at x=+0.0 m: Gamma_zz = +79.61 E (combined tunnel + overhead bridge = -31.21 E)
+x (m)  | Tunnel Void Gamma_zz (E) | Overhead Bridge Gamma_zz (E) | Combined (E)
+-------+--------------------------+------------------------------+-------------
+   0.0 |                 -110.821 |                      +79.610 |      -31.211
+   2.0 |                  -83.266 |                      +62.824 |      -20.442
+   4.0 |                  -34.142 |                      +25.719 |       -8.423
+   8.0 |                   +9.235 |                       -3.891 |       +5.343
+  12.0 |                  +12.373 |                       -3.481 |       +8.893
+  20.0 |                   +6.957 |                       -1.159 |       +5.798

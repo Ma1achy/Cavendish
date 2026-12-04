@@ -1,6 +1,6 @@
 # TASK-S25-14: saving off the frame (region files and compressed chunks): report
 
-Branch `task/TASK-S25-14`. Record: `docs/slices/S25.md` §7.34. Exit row `K7`.
+Branch `task/TASK-S25-14`. Record: `docs/slices/S25.md` §7.37. Exit row `K7`.
 
 ## What was built
 - **Region format 3 and region manifests (`crates/cav-core/src/voxel/region.rs`).**
