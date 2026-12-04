@@ -2324,7 +2324,7 @@ impl Shell {
     /// until its worker has computed it for the longer timeline (off this thread). An extension
     /// that finds the last one's signal still being computed adds twice the blocks.
     fn run_on_past(&mut self, next: f64) {
-        let limit = cav_sim::spec::limits::DURATION;
+        let limit = cav_sim::spec::limits::RUN_ON;
         let duration = self.engine.spec().duration;
         let mut run = self.run_on.unwrap_or_else(|| crate::transport::RunOn::new(duration));
         self.run_on = Some(run);
@@ -2334,7 +2334,7 @@ impl Shell {
             self.engine.note(
                 Level::Warn,
                 Subsystem::App,
-                format!("run on stopped at {limit} s: a timeline is no longer than that"),
+                format!("run on stopped at {limit} s: a timeline grows no further by running on (a scene may be set longer)"),
             );
             return;
         }

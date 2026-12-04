@@ -598,6 +598,23 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+- **Build a walk's checkpoints in parallel** (TASK-S29-03): the walk's sum is exact integer addition, which is associative, so each 2¹⁶-shot block's increments can be summed on its own thread and the blocks joined by a prefix sum: the same bits, and T5's 5.3 s for thirty years (one core) divided by the cores. Bounded by `MAX_WALK_SHOTS` today.
+- **The spectral window and the cadence plots on `Time`** (TASK-S29-03): `schedule::window` and `cav_core::cadence::window` take `f64` seconds (the readouts are turned to seconds at the call), exact to 6e-8 s at thirty years; a phase in turns by `time::turns` would hold the alias lines of a decades-long window.
+- **Spec fields and the plots' axes as `Time`** (TASK-S29-03): `duration`, `appears`, `Pass.start`, the timeline's and the plots' axes stay `f64` seconds (`1e12` at most): a time a person types is a round number, but a window's ends at year 29 are held to 6e-8 s by it.
+
+## From TASK-S11-11 (channels and the ULDM tone)
+- **A `channel` on the floor and the world, and on S6's populations.** Only bodies declare a channel today
+  (populations do not exist in `main` yet: they take `channel`, default `Ambient`, when they land; the
+  recipe `docs/extending/a-source.md` step 6a says how). The floor and the world are always `Target` so
+  that a scene with no ambient body keeps its old bits; a static building as `Ambient` is a one-line arm
+  in `read::channel_of` and a field on `WorldSpec`, at the price of the rounding order of mixed scenes.
+- **A tone on the two interferometers, not ΔΦ alone.** A ULDM field differs between the lower and the
+  upper interferometer; `Injection::Tone` is the gradiometer's ΔΦ only, so `lower − upper` is no longer
+  `gradiometer` in a scene with a tone (as already with a world on a base). A per-interferometer form
+  (`lower`/`upper` amplitudes and phases) is the extension if Gradar needs the single-interferometer view.
+- **More injections** (a chirp, a transient glitch, a steady offset) are further `Injection` variants in
+  `channels.rs` with their own `uldm`-style channel or a fifth one; the stored `(T_max, D, 4)` axis is
+  fixed by bundle version 6.
 
 ## From TASK-S6-13 (live motion)
 - **Windowed tracks with checkpoints** (the brief's design): a track held whole to 2²⁰ steps (176 MB a body) refuses a long stepped run in words. A track that keeps the steps still to be read and a checkpoint (the full state, exact) every 2¹² steps, so a seek back restores and integrates forward to the same bits, would run an hour or a day of a stepped body in bounded memory (and is what `AtEnd::Forever` needs).

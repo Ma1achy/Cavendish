@@ -152,7 +152,7 @@ fn joined_lines(engine: &Engine, plot: &Plot, style: &Style) -> Vec<(Colour, Vec
     let channel = cav_core::forward::Channel::Gradiometer;
     let mut out = Vec::new();
     for tower in 0..signal.towers {
-        let times = signal.readouts(tower);
+        let times: Vec<f64> = signal.readouts(tower).iter().map(|t| t.seconds()).collect();
         for run in plots::runs(&times, signal.channel(tower, channel), signal.taken(tower)) {
             let points = run.iter().map(|q| plots::place(area, &x, &y, *q)).map(|q| [q.x, q.y]).collect();
             out.push((style.series(tower).0, points));
@@ -658,7 +658,8 @@ fn a_signal_plot_breaks_at_a_shot_not_taken() {
     let plot = build(&engine, &one, &style, [960.0, 600.0]);
     let (drawn, area) = (&plot.drawn, plot.drawn.area);
     let signal = engine.signal().1.unwrap().clone();
-    let (times, taken) = (signal.readouts(0), signal.taken(0).to_vec());
+    let (times, taken) =
+        (signal.readouts(0).iter().map(|t| t.seconds()).collect::<Vec<f64>>(), signal.taken(0).to_vec());
     let values = signal.channel(0, cav_core::forward::Channel::Gradiometer);
     let (shots, kept) = (taken.len(), taken.iter().filter(|taken| **taken).count());
     assert!(shots >= 24 && kept >= 4 && kept < shots / 2, "{kept} of {shots} shots taken");

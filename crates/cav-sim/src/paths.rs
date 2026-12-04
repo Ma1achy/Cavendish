@@ -193,6 +193,20 @@ pub fn set(root: &mut Value, path: &str, value: Value) -> Result<Value, String> 
 /// When `list` is not a list, or `index` is past its end.
 pub fn insert(root: &mut Value, list: &str, index: Option<usize>, value: Value) -> Result<usize, String> {
     let segs = parse(list)?;
+    // A list that is empty is not written (`injections`, `materials`, `folders`: serde skips it),
+    // so the scene's JSON has no such field; if the schema says it is a list, it is made empty
+    // here and the item goes in as the first.
+    if let [Seg::Field(name)] = segs.as_slice()
+        && root.get(name.as_str()).is_none()
+        && schema_at(list).ok().is_some_and(|schema| match schema.get("type") {
+            Some(Value::String(kind)) => kind == "array",
+            Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "array"),
+            _ => false,
+        })
+        && let Some(object) = root.as_object_mut()
+    {
+        object.insert(name.clone(), Value::Array(Vec::new()));
+    }
     let Value::Array(items) = get_mut(root, &segs)? else {
         return Err(format!("{} is not a list: nothing can be added to it", here(&segs)));
     };
@@ -949,6 +963,23 @@ mod tests {
     use super::*;
     use crate::{FloorKind, FloorSpec, dev};
     use serde_json::json;
+
+    /// Criterion, written first: an item can be added to a list the scene does not write because it
+    /// is empty (`injections`), and then removed again, back to a scene that does not write it;
+    /// control: `name`, which is no list, and `world`, a list-less optional part, are still refused
+    /// as before.
+    #[test]
+    fn an_item_can_be_added_to_an_empty_unwritten_list() {
+        let scene = dev::void();
+        assert!(!scene.to_json().contains("injections"));
+        let tone = json!({"Tone": {"amplitude": 0.001, "frequency": 0.02}});
+        let (with, at) = scene.inserted("injections", None, &tone).unwrap();
+        assert_eq!((with.injections.len(), at), (1, 0));
+        let (without, _) = with.removed("injections[0]").unwrap();
+        assert_eq!(without, scene);
+        assert!(scene.inserted("name", None, &tone).unwrap_err().contains("not a list"));
+        assert!(scene.inserted("world", None, &tone).is_err());
+    }
 
     /// A scene with every kind of motion, a slab, a room and a body that comes and goes: every
     /// variant and every optional part present.

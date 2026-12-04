@@ -546,7 +546,8 @@ fn cli_run_writes_a_bundle_twice_the_same() {
     let said = run(&a);
     assert!(said.contains("scene `staggered`, 5 tower(s), 150 shot(s) in all, quadrature within"), "{said}");
     run(&b);
-    // The same command twice: the same nineteen files, byte for byte.
+    // The same command twice: the same twenty-four files (nineteen, the four of bundle version 5,
+    // and `channel.npy` of version 6), byte for byte.
     let names = |dir: &PathBuf| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -555,7 +556,7 @@ fn cli_run_writes_a_bundle_twice_the_same() {
         names.sort();
         names
     };
-    assert_eq!(names(&a).len(), 19);
+    assert_eq!(names(&a).len(), 24);
     assert_eq!(names(&a), names(&b));
     for name in names(&a) {
         assert_eq!(std::fs::read(a.join(&name)).unwrap(), std::fs::read(b.join(&name)).unwrap(), "{name}");
@@ -580,6 +581,101 @@ fn cli_run_writes_a_bundle_twice_the_same() {
         stderr(&cav(&["run", "comb", "--out", d.to_str().unwrap(), "--patience", "soon"]))
             .contains("not a patience")
     );
+}
+
+/// TASK-S29-03, C6: `cav run --from --to` writes the bytes of the window's shots, numbered as the
+/// whole run numbers them. Criterion, written first: the `.npy` files of `run --from 20 --to 60`
+/// are, byte for byte, those the library writes for `Shots::window` of the same scene and the
+/// signal read for it; the manifest says `first_shot`; a time is also read with a unit (`1d` is `86400`);
+/// control: the whole run's `signal.npy` is not the window's, and a `--from` that is not before
+/// `--to`, or not a time, is refused in words.
+#[test]
+fn cli_run_reads_a_window() {
+    use cav_core::time::Time;
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli window");
+    let _ = std::fs::remove_dir_all(&root);
+    let (window, whole, expected) = (root.join("window"), root.join("whole"), root.join("expected"));
+    let exec = "set duration 120; set array.schedule.loss 0.1; set array.schedule.seed 4";
+    let done = cav(&[
+        "run",
+        "staggered",
+        "--out",
+        window.to_str().unwrap(),
+        "--exec",
+        exec,
+        "--from",
+        "20",
+        "--to",
+        "60",
+    ]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    assert!(cav(&["run", "staggered", "--out", whole.to_str().unwrap(), "--exec", exec]).status.success());
+    // The library's window of the same scene.
+    let mut scene = cav_sim::load("staggered").unwrap();
+    scene.duration = 120.0;
+    scene.array.schedule.loss = 0.1;
+    scene.array.schedule.seed = 4;
+    let shots =
+        cav_sim::read::Shots::window(&scene, [Time::from_seconds(20.0), Time::from_seconds(60.0)]).unwrap();
+    assert!(shots.first.iter().all(|first| *first > 0), "the window starts past shot 0: {:?}", shots.first);
+    let signal = cav_sim::read::signal_of(&scene, &shots).unwrap();
+    let build = cav_sim::bundle::Build { version: "t".into(), revision: "t".into(), dirty: Some(false) };
+    cav_sim::bundle::write(&expected, &scene, &signal, &build, None).unwrap();
+    let mut compared = 0;
+    for entry in std::fs::read_dir(&expected).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_string_lossy().ends_with(".npy") {
+            assert_eq!(
+                std::fs::read(window.join(&name)).unwrap(),
+                std::fs::read(expected.join(&name)).unwrap(),
+                "{name:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared >= 20, "{compared} arrays compared");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(window.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["cavendish_bundle"], 6);
+    assert_eq!(manifest["first_shot"], serde_json::json!(shots.first));
+    // Control: the whole run is not the window.
+    assert_ne!(
+        std::fs::read(window.join("signal.npy")).unwrap(),
+        std::fs::read(whole.join("signal.npy")).unwrap()
+    );
+    // Refusals, in words.
+    let out = window.to_str().unwrap();
+    let backwards = cav(&["run", "staggered", "--out", out, "--from", "60", "--to", "20"]);
+    assert!(stderr(&backwards).contains("--from"), "{}", stderr(&backwards));
+    let soon = cav(&["run", "staggered", "--out", out, "--from", "soon"]);
+    assert!(stderr(&soon).contains("is not a time"), "{}", stderr(&soon));
+    // A time with a unit is that many seconds: a day is 86,400 s, and the same window is the same bytes.
+    let (by_unit, by_seconds) = (root.join("by unit"), root.join("by seconds"));
+    let late = "set duration 90000";
+    for (out, from) in [(&by_unit, "1d"), (&by_seconds, "86400")] {
+        let done = cav(&[
+            "run",
+            "staggered",
+            "--out",
+            out.to_str().unwrap(),
+            "--exec",
+            late,
+            "--from",
+            from,
+            "--to",
+            "86460",
+        ]);
+        assert!(done.status.success(), "{}", stderr(&done));
+    }
+    for name in ["signal.npy", "detector_time.npy", "time_offset.npy"] {
+        assert_eq!(std::fs::read(by_unit.join(name)).unwrap(), std::fs::read(by_seconds.join(name)).unwrap());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(by_unit.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["first_shot"], serde_json::json!([43200, 43200, 43200, 43200, 43200]));
+    // And equal ends are a refusal.
+    let long = cav(&["run", "staggered", "--out", out, "--from", "29y", "--to", "29y"]);
+    assert!(stderr(&long).contains("--from"), "equal ends: {}", stderr(&long));
 }
 
 /// A file in the repository that git does not know, removed when this is dropped: also when the
@@ -694,8 +790,8 @@ fn slow_cli_provenance_is_the_builds_whatever_the_tree_or_the_directory() {
     // would now write `unknown`.
     let fourth = write("fourth", None, Some(&nowhere));
 
-    // A bundle of nineteen files and a figure of three, each time; every byte the same.
-    assert_eq!(first.len(), 22, "{:?}", first.keys().collect::<Vec<_>>());
+    // A bundle of twenty-four files (bundle versions 5 and 6) and a figure of three, each time; every byte the same.
+    assert_eq!(first.len(), 27, "{:?}", first.keys().collect::<Vec<_>>());
     for (name, files) in [
         ("after an untracked file appeared", &second),
         ("from another directory", &third),
