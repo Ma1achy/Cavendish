@@ -3,12 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- Only this site's own files run here; WebAssembly may be compiled (the module), and styles may
-       be inline (eframe sizes its canvas through them). No inline script: start.js starts it all. -->
+  <!-- Only this site's own files run here; WebAssembly may be compiled (the module), workers and
+       fetches stay on this origin, and styles may be inline (eframe sizes its canvas through them).
+       No inline script: start.js starts it all. -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'">
-  <!-- Stamped by `cargo xtask web`: the commit this page was built from. -->
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'">
+  <!-- Stamped by `cargo xtask web`: the commit and uncompressed `.wasm` byte length of this build. -->
   <meta name="revision" content="{{revision}}">
+  <meta name="wasm-bytes" content="{{wasm_bytes}}">
   <title>Cavendish</title>
   <meta name="description" content="A voxel world engine around an array of atom-interferometer gravity gradiometers: anything with mass moves, and a forward model turns it into what each tower reads. Runs in the browser with WebGPU.">
   <!-- Link previews (Open Graph, and the large card other sites read from the same tags). -->
@@ -26,22 +28,77 @@
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="manifest" href="site.webmanifest">
-  <meta name="theme-color" content="#16181c">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0710">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f0e4">
   <style>
-    html, body { margin: 0; height: 100%; overflow: hidden; background: #16181c; color: #c8ccd4;
-                 font: 15px/1.5 system-ui, sans-serif; }
+    :root {
+      --loader-bg: #0d0710;
+      --loader-fg: #d6dae2;
+      --loader-muted: #9aa0ac;
+      --loader-track: #26232d;
+      --loader-border: #383244;
+      --loader-fill: #8ab4f8;
+      --loader-link: #8ab4f8;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --loader-bg: #f5f0e4;
+        --loader-fg: #1e1b18;
+        --loader-muted: #575148;
+        --loader-track: #ddd6c5;
+        --loader-border: #c5bcab;
+        --loader-fill: #2558a8;
+        --loader-link: #1f4f9c;
+      }
+    }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--loader-bg);
+                 color: var(--loader-fg); font: 15px/1.5 system-ui, sans-serif; }
     /* eframe sizes the canvas to its parent. */
     #cavendish { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; }
-    #message { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-               padding: 0 16px; text-align: center; }
-    #message p { max-width: 36em; }
-    a { color: #8ab4f8; }
+    /* `#0d0710` (dark) and `#f5f0e4` (light) match the exact corner pixels of the two animated
+       icons so neither shows a box seam; `platform/web.rs` removes `#message` on the first frame. */
+    #message { position: absolute; inset: 0; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; padding: 24px 16px;
+               background: var(--loader-bg); color: var(--loader-fg); text-align: center; }
+    #message p { max-width: 36em; margin: 0; }
+    .loader { display: flex; flex-direction: column; align-items: center; width: min(360px, 88vw); }
+    .loader picture { display: block; line-height: 0; margin-bottom: 24px; }
+    .loading-logo { width: min(232px, 44vmin); height: min(232px, 44vmin); object-fit: contain;
+                    border-radius: 18px; user-select: none; }
+    .loader-bar-wrap { display: flex; align-items: center; justify-content: center; gap: 10px;
+                       width: 100%; margin-bottom: 10px; }
+    .loader-spacer, .loader-percent { width: 3.2em; flex-shrink: 0; }
+    .loader-track { width: min(260px, 64vw); height: 7px; background: var(--loader-track);
+                    border: 1px solid var(--loader-border); border-radius: 999px; overflow: hidden; }
+    .loader-fill { width: 0%; height: 100%; background: var(--loader-fill); border-radius: 999px;
+                   transition: width 120ms ease-out; }
+    .loader-percent { text-align: left; font-size: 13px; font-weight: 600;
+                      color: var(--loader-fg); font-variant-numeric: tabular-nums; }
+    #loading-status { font-size: 13.5px; color: var(--loader-muted); font-variant-numeric: tabular-nums;
+                      min-height: 1.5em; }
+    a { color: var(--loader-link); }
   </style>
 </head>
 <body>
   <canvas id="cavendish"></canvas>
-  <div id="message"><p>Loading Cavendish…</p></div>
+  <div id="message">
+    <div class="loader">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="logo-anim-light.gif?v={{revision}}">
+        <img id="loading-logo" class="loading-logo" src="logo-anim-dark.gif?v={{revision}}" width="224" height="224" alt="Cavendish">
+      </picture>
+      <div class="loader-bar-wrap">
+        <span class="loader-spacer" aria-hidden="true"></span>
+        <div id="loading-bar" class="loader-track" role="progressbar" aria-label="Loading Cavendish"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="loading-fill" class="loader-fill"></div>
+        </div>
+        <div id="loading-percent" class="loader-percent">0%</div>
+      </div>
+      <p id="loading-status">Checking WebGPU adapter…</p>
+    </div>
+  </div>
   <noscript><p>Cavendish needs JavaScript and WebGPU.</p></noscript>
-  <script type="module" src="start.js"></script>
+  <script type="module" src="start.js?v={{revision}}"></script>
 </body>
 </html>

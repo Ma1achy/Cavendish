@@ -233,7 +233,11 @@
 # and sample-majority piece_at; cav-engine: select piece round-trip and validation; cav-app: distant
 # non-resident piece pick and outliner/inspector/console/replay selection); merged with main after
 # TASK-S25-52: quick 1269 + 5 = 1274.
-quick 1274
+# fix/pages-wasm-load (resilient web loader + revision cache-busting across index.html, start.js,
+# worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
+# (start_js_falls_back_from_streaming_and_retries_transient_loads and
+# web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1274 + 2 = 1276.
+quick 1276
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
