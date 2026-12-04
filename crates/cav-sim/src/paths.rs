@@ -1028,6 +1028,40 @@ mod tests {
             let at = [0, 1, spec.bodies.len() - 2, spec.bodies.len() - 1][n];
             spec.bodies[at].orientation = crate::Orientation::starter(kind);
         }
+        // A thrown body with every part of a law (TASK-S6-13), last so that no index moves.
+        {
+            use crate::live::{Drag, Force, Keyframe, Law, Live, LiveState, Spring, SpringEnd, TimeFunction};
+            let law = Law {
+                gravity: true,
+                drag: Some(Drag::Linear { b: 0.1 }),
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 4.0] },
+                    stiffness: 3.0,
+                    rest: 1.0,
+                    damping: 0.2,
+                }],
+                forces: vec![Force {
+                    vector: [0.0, 0.0, 1.0],
+                    law: TimeFunction::Keyframes { points: vec![Keyframe([0.0, 0.0]), Keyframe([1.0, 1.0])] },
+                }],
+                torques: vec![Force {
+                    vector: [0.0, 0.0, 0.1],
+                    law: TimeFunction::Periodic { frequency: 0.5, phase: 0.0 },
+                }],
+                inertia: Some([1.0, 2.0, 2.5]),
+            };
+            let live = Live {
+                at: cav_core::time::Time::from_seconds(1.0),
+                state: LiveState {
+                    velocity: [0.5, 0.0, 2.0],
+                    spin: [0.0, 1.0, 0.0],
+                    ..LiveState::at_rest([1.0, 1.0, 3.0])
+                },
+                law,
+                step: 1.0 / 64.0,
+            };
+            spec.bodies.push(crate::BodySpec::moving("thrown", 1.0, crate::Motion::Live(live)));
+        }
         spec.room = SceneSpec::room().room;
         spec.floor = Some(FloorSpec {
             height: -1.0,
@@ -1202,7 +1236,7 @@ mod tests {
             assert!(numbers.iter().any(|entry| entry.path.ends_with(under)), "the walk has no {under}");
         }
         assert!(numbers.len() > 100, "{} numbers", numbers.len());
-        let (mut taken, mut refused, mut axes) = (0, Vec::new(), 0);
+        let (mut taken, mut refused, mut axes, mut powers) = (0, Vec::new(), 0, 0);
         for entry in &numbers {
             let old = entry.value.as_f64().unwrap();
             // Another value of the same kind, close by: one more for a count, a part in a
@@ -1237,6 +1271,10 @@ mod tests {
                         let axis = entry.path.rsplit_once('[').unwrap().0;
                         assert!(why.contains(axis) && why.contains("unit vector"), "{}: {why}", entry.path);
                         axes += 1;
+                    } else if entry.path.ends_with(".Live.step") {
+                        // A live body's step is a power of two (TASK-S6-13): 0.1 % more is not.
+                        assert!(why.contains("power of two"), "{}: {why}", entry.path);
+                        powers += 1;
                     } else {
                         refused.push(entry.path.clone());
                     }
@@ -1245,7 +1283,7 @@ mod tests {
         }
         assert!(refused.len() <= 4, "refused: {refused:?}");
         assert_eq!(axes, 12, "every component of the four orientations' axes is refused alone");
-        assert!(taken >= numbers.len() - 4 - axes);
+        assert!(taken >= numbers.len() - 4 - axes - powers);
         // Control: the comparison sees a field that is not put back.
         let (changed, _) = spec.edited("array.schedule.gaps.on", &json!(5)).unwrap();
         assert_ne!(changed, spec);
@@ -1299,7 +1337,7 @@ mod tests {
         let motion = entry(&spec, "bodies[0].motion").unwrap();
         assert_eq!(motion.variant.as_deref(), Some("Linear"));
         let Kind::Choice(kinds) = &motion.kind else { panic!("a choice") };
-        assert_eq!(kinds, &["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes"]);
+        assert_eq!(kinds, &["Static", "Pass", "Linear", "Circular", "Pendulum", "Sphere", "Modes", "Live"]);
         let inside: Vec<String> =
             ls(&spec, "bodies[0].motion.Linear").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(inside, ["centre", "amplitude", "frequency", "phase"]);

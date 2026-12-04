@@ -36,6 +36,8 @@ cav <command>
                                  the chunks opened, the leaves read one by one, and whether it settled
   bench schedule [--years 30]   a tower's shot clock over that many years at a 2 s cycle: the count and
                                  last shot, a seek and a window, timed for each kind of schedule (T5)
+  bench live [--bodies 1,100] [--seconds 3600]
+                                 RK4 live integration with step doubling on one thread (T2)
   bench lod-radii [--scene town]  measure each octree level's nearest acceptance by the ledger walk at
                                  1e-2, 1e-4, 1e-6 rad, and check the rings tier at those radii and the
                                  stored ones against the leaf-exact read
@@ -51,6 +53,8 @@ cav <command>
   set <scene> <path> <value> [--out <file.ron>]
                                  set the value at a path (JSON, or a bare word for text) and save the
                                  scene: over the file it came from, or to --out (needed for a library scene)
+  spawn <scene> \"<starter> at x y z [v vx vy vz] [spin wx wy wz]\" [--time <s>] [--out <file.ron>]
+                                 throw a live body at --time (0 by default) and save the scene
   exec \"<commands>\"              run console commands (separated by `;`) and print what each answers;
                                  `cav exec help` lists them
   run <scene> --out <dir> [--preset aion10|aice|file.ron] [--exec \"<commands>\"] [--patience <seconds>]
@@ -134,6 +138,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             Ok(())
         }
         "set" => set(rest),
+        "spawn" => spawn(rest),
         "replay" => replay(rest),
         "run" => run_scene(rest),
         "figure" => figure(rest),
@@ -465,7 +470,33 @@ fn set(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `cav bench flythrough`, `read`, `tower`, `schedule`, `lod-radii` and `crb`: see `bench.rs`.
+/// `cav spawn <scene> "<starter> at x y z [v vx vy vz] [spin wx wy wz]" [--time s] [--out file]`:
+/// load, move the playhead to `--time` (0 by default), throw the body as the console's `spawn`
+/// does (the same `Insert`, with the same checks), save.
+fn spawn(rest: &[String]) -> Result<(), String> {
+    let mut args = Args::parse(rest, &["out", "time"])?;
+    let out = args.option("out");
+    let time = args.option("time").map_or(Ok(0.0), |t| {
+        t.parse::<f64>().map_err(|_| format!("--time {t} is not a number of seconds"))
+    })?;
+    let [scene, what]: [String; 2] =
+        args.finish(2)?.try_into().map_err(|_| "spawn takes a scene and what to throw, in quotes")?;
+    let is_library = cav_sim::LIBRARY.iter().any(|known| known.name == scene);
+    let Some(target) = out.or_else(|| (!is_library).then(|| scene.clone())) else {
+        return Err(format!(
+            "`{scene}` is a library scene, built into the binary: say where the edited scene goes with --out <file.ron>"
+        ));
+    };
+    let mut session = Session::new();
+    session.load(&scene)?;
+    session.engine.apply(cav_engine::Command::Seek(cav_core::time::Time::from_seconds(time)))?;
+    let answer = session.engine.run_line(&format!("spawn {what}"))?;
+    session.engine.spec().save(&target).map_err(|e| e.0)?;
+    println!("{answer}\nsaved {target}");
+    Ok(())
+}
+
+/// `cav bench flythrough`, `read`, `tower`, `schedule`, `live`, `lod-radii` and `crb`: see `bench.rs`.
 fn bench(rest: &[String]) -> Result<(), String> {
     let options = [
         "scene",
@@ -480,6 +511,8 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "edit",
         "tower",
         "tolerance",
+        "bodies",
+        "seconds",
         "years",
         "draws",
         "preset",
@@ -525,6 +558,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
         })
         .transpose()?;
+    let (bodies, seconds) = (args.option("bodies"), args.option("seconds"));
     let years = args
         .option("years")
         .map_or(Ok(30.0), |y| y.parse::<f64>().map_err(|_| format!("--years {y} is not a number")))?;
@@ -546,7 +580,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
     let [what] = args
         .finish(1)?
         .try_into()
-        .map_err(|_| "bench takes what to run: flythrough, read, tower, schedule, lod-radii or crb")?;
+        .map_err(|_| "bench takes what to run: flythrough, read, tower, schedule, live, lod-radii or crb")?;
     match what.as_str() {
         "schedule" => {
             print!("{}", bench::schedule(years)?);
@@ -591,6 +625,18 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 }
             };
         }
+        "live" => {
+            // `--bodies 1,100`: each count in turn (an hour of each by default).
+            let seconds = seconds.map_or(Ok(3600.0), |s| {
+                s.parse::<f64>().map_err(|_| format!("--seconds {s} is not a number of seconds"))
+            })?;
+            for count in bodies.as_deref().unwrap_or("1").split(',') {
+                let count =
+                    count.trim().parse::<usize>().map_err(|_| format!("--bodies {count} is not a count"))?;
+                print!("{}", bench::live(count, seconds)?);
+            }
+            return Ok(());
+        }
         "tower" => {
             let scene = asked.unwrap_or_else(|| "town".to_owned());
             print!("{}", bench::tower(&scene, tower, tolerance.unwrap_or(1e-2))?);
@@ -599,7 +645,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "flythrough" => {}
         _ => {
             return Err(format!(
-                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `schedule`, `lod-radii` and `crb`"
+                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `schedule`, `live`, `lod-radii` and `crb`"
             ));
         }
     }
