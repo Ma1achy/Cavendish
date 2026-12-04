@@ -36,7 +36,7 @@ fn spin(frequency: f64, pivot: [f64; 3]) -> Orientation {
 fn gradiometer(scene: &SceneSpec) -> (Vec<f64>, Vec<f64>) {
     let signal = read::signal(scene).unwrap();
     assert!(signal.settled, "{:?}", signal.warnings);
-    let times = signal.times(0).to_vec();
+    let times: Vec<f64> = signal.times(0).iter().map(|t| t.seconds()).collect();
     let values = signal.gradiometer[signal.starts[0]..signal.starts[1]].to_vec();
     (times, values)
 }
