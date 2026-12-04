@@ -467,6 +467,17 @@ impl Engine {
     /// # Errors
     /// Why the command was refused.
     pub fn apply(&mut self, command: Command) -> Result<(), String> {
+        cav_prof::count!(work, "engine.commands", 1);
+        let heavy_edit = !matches!(command, Command::View(_) | Command::Seek(_) | Command::Select(_));
+        if heavy_edit {
+            cav_prof::span!(L1, "engine.apply");
+            self.apply_inner(command)
+        } else {
+            self.apply_inner(command)
+        }
+    }
+
+    fn apply_inner(&mut self, command: Command) -> Result<(), String> {
         let described = console::describe(&command, self.active);
         // A bundle is of finished numbers: the signal is waited for, as long as this client
         // waits for anything (a tenth of a second in the application, which is then told to
@@ -1747,6 +1758,13 @@ impl Engine {
     /// no cache for `None`.
     pub fn set_world_cache(&mut self, folder: Option<std::path::PathBuf>) {
         self.world.set_cache(folder);
+    }
+
+    /// Sets whether world chunks and bricks are built on background threads (`true` by default
+    /// natively) or synchronously inside `step` (`false`, used by `flythrough --drain` and
+    /// deterministic streaming tests).
+    pub fn set_background_streaming(&mut self, on: bool) {
+        self.world.set_background(on);
     }
 
     /// Waits for all queued background writes of the world's region cache to land on disk, logs

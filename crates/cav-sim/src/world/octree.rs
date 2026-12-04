@@ -185,10 +185,13 @@ impl Octree {
         cancelled: &(dyn Fn() -> bool + Sync),
         summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
     ) -> Result<Option<(Self, Vec<ChunkKey>)>, String> {
+        cav_prof::span!(L1, "octree.build");
         let Some(keys) = chunk_keys(world, cancelled)? else { return Ok(None) };
         check_nodes(&keys)?;
         let Some(chunks) = summaries(threads, &keys, cancelled, summary_of)? else { return Ok(None) };
-        Ok(Some((Self::from_chunks(world.grid, chunks)?, keys)))
+        let octree = Self::from_chunks(world.grid, chunks)?;
+        cav_prof::count!(work, "octree.nodes_built", octree.nodes.len() as u64);
+        Ok(Some((octree, keys)))
     }
 
     /// The octree over the chunk summaries `chunks` (each `(key, summary about the chunk's
@@ -226,6 +229,7 @@ impl Octree {
         unchanged: &(dyn Fn(ChunkKey) -> bool + Sync),
         summary_of: &(dyn Fn(ChunkKey) -> Result<(Summary, u64), String> + Sync),
     ) -> Result<Option<(Self, Vec<ChunkKey>, Remade)>, String> {
+        cav_prof::span!(L1, "octree.update");
         let Some(keys) = chunk_keys(world, cancelled)? else { return Ok(None) };
         check_nodes(&keys)?;
         let mut kept = Vec::new();
@@ -250,8 +254,10 @@ impl Octree {
             self.level(0).map(|id| self.nodes[id].key.key).filter(|k| keys.binary_search(k).is_err()),
         );
         let gone = dirty.len() - make.len();
+        let remade_chunks = made.len();
         kept.extend(made);
         let (octree, ancestors) = Self::assemble(world.grid, kept, Some((self, &dirty)))?;
+        cav_prof::count!(work, "octree.nodes_built", (remade_chunks + ancestors) as u64);
         Ok(Some((octree, keys, Remade { chunks: make.len(), gone, ancestors })))
     }
 
@@ -604,20 +610,37 @@ fn summaries(
     let work = || {
         let mut mine: Vec<Found> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            if at >= keys.len() {
+            let first = next.fetch_add(1, Ordering::Relaxed);
+            if first >= keys.len() {
                 break;
             }
-            if cancelled() {
-                was_cancelled.store(true, Ordering::Relaxed);
-                stop.store(true, Ordering::Relaxed);
-                break;
+            cav_prof::span!(L2, "chunk.voxelise");
+            let mut cur = Some(first);
+            for _ in 0..16 {
+                let at = match cur.take() {
+                    Some(a) => a,
+                    None => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let a = next.fetch_add(1, Ordering::Relaxed);
+                        if a >= keys.len() {
+                            break;
+                        }
+                        a
+                    }
+                };
+                if cancelled() {
+                    was_cancelled.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let made = summary_of(keys[at]);
+                if made.is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                mine.push((at, made));
             }
-            let made = summary_of(keys[at]);
-            if made.is_err() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            mine.push((at, made));
         }
         found.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
     };

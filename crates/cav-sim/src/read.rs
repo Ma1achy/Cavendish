@@ -1869,9 +1869,12 @@ pub fn signal(spec: &SceneSpec) -> Result<Signal, String> {
 /// When the towers' shots together are more than [`MAX_SIGNAL_VALUES`].
 pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     fits(1, shots.total())?;
+    cav_prof::span!(L1, "bake.signal", shots.total() as u32);
+    cav_prof::count!(work, "bake.shots", shots.total() as u64);
     let half_space = spec.floor.as_ref().is_some_and(|f| f.kind == FloorKind::HalfSpace);
     let mut total = Signal::silent(shots);
     for source in sources(spec) {
+        cav_prof::count!(work, "bake.steps", 1);
         let part = contribution(spec, source, shots, &|| false).expect("not cancelled");
         let allow_pos_inf = half_space && source == SourceId::Floor;
         for (name, values) in [

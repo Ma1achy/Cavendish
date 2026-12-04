@@ -34,7 +34,7 @@ impl Maker {
     }
 
     /// Does nothing.
-    pub fn send(&mut self, _want: Want) {}
+    pub fn send(&mut self, _want: Want, _prof_ctx: cav_prof::Context) {}
 
     /// Nothing.
     pub fn done(&mut self, _wait: bool) -> Vec<(Want, Made)> {

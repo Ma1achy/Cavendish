@@ -165,6 +165,7 @@ impl Cav {
     #[tool(name = "scene_schema")]
     fn scene_schema(&self, Parameters(args): Parameters<ScenePathArgs>) -> Result<String, String> {
         answered("scene_schema", || {
+            cav_prof::span!(L1, "mcp.scene_schema");
             let query = Query::Schema(args.path);
             self.session().engine.query(&query).map(|reply| cav_engine::render(&reply))
         })
@@ -175,6 +176,7 @@ impl Cav {
     #[tool(name = "scene_load")]
     fn scene_load(&self, Parameters(args): Parameters<SceneLoadArgs>) -> Result<String, String> {
         answered("scene_load", || {
+            cav_prof::span!(L1, "mcp.scene_load");
             let mut session = self.session();
             match (&args.scene, &args.spec) {
                 (Some(scene), None) => session.load(scene)?,
@@ -200,6 +202,7 @@ impl Cav {
     #[tool(name = "scene_set")]
     fn scene_set(&self, Parameters(args): Parameters<SceneSetArgs>) -> Result<String, String> {
         answered("scene_set", || {
+            cav_prof::span!(L1, "mcp.scene_set");
             let mut session = self.session();
             let before = session.engine.spec().clone();
             let command = cav_engine::Command::set(&args.path, args.value);
@@ -215,6 +218,7 @@ impl Cav {
     #[tool(name = "scene_ls")]
     fn scene_ls(&self, Parameters(args): Parameters<ScenePathArgs>) -> Result<String, String> {
         answered("scene_ls", || {
+            cav_prof::span!(L1, "mcp.scene_ls");
             let entries =
                 cav_sim::paths::ls(self.session().engine.spec(), args.path.as_deref().unwrap_or_default())?;
             serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
@@ -225,6 +229,7 @@ impl Cav {
     #[tool(name = "scene_get")]
     fn scene_get(&self, Parameters(args): Parameters<SceneGetArgs>) -> Result<String, String> {
         answered("scene_get", || {
+            cav_prof::span!(L1, "mcp.scene_get");
             let query = Query::Spec(args.path);
             self.session().engine.query(&query).map(|reply| cav_engine::render(&reply))
         })
@@ -234,7 +239,10 @@ impl Cav {
     /// Returns what each command answered, one per line.
     #[tool(name = "command")]
     fn command(&self, Parameters(args): Parameters<CommandArgs>) -> Result<String, String> {
-        answered("command", || self.session().engine.run_script(&args.line).map(|answers| answers.join("\n")))
+        answered("command", || {
+            cav_prof::span!(L1, "mcp.command");
+            self.session().engine.run_script(&args.line).map(|answers| answers.join("\n"))
+        })
     }
 
     /// The dataset field reference: every column a dataset can hold, with its table, dtype, shape,
@@ -244,6 +252,7 @@ impl Cav {
     #[tool(name = "fields")]
     fn fields(&self, Parameters(args): Parameters<FieldsArgs>) -> Result<String, String> {
         answered("fields", || {
+            cav_prof::span!(L1, "mcp.fields");
             let names = args.names.unwrap_or_default();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             cav_data::fields::listing(args.table.as_deref(), &names, args.page.unwrap_or(1))
@@ -266,6 +275,7 @@ impl Cav {
         let filter =
             LogFilter { min_level, subsystem: None, text: args.text, last: Some(args.last.unwrap_or(50)) };
         answered("log", || {
+            cav_prof::span!(L1, "mcp.log");
             self.session().engine.query(&Query::Log(filter)).map(|reply| cav_engine::render(&reply))
         })
     }
@@ -276,13 +286,19 @@ impl Cav {
     /// or a periodogram waits for the signal.
     #[tool(name = "figure")]
     fn figure(&self, Parameters(args): Parameters<FigureArgs>) -> Result<CallToolResult, String> {
-        answered("figure", || self.draw_figure(args))
+        answered("figure", || {
+            cav_prof::span!(L1, "mcp.figure");
+            self.draw_figure(args)
+        })
     }
 
     /// Draw the scene as a pane sees it and return the picture as a PNG.
     #[tool(name = "render_view")]
     fn render_view(&self, Parameters(args): Parameters<RenderArgs>) -> Result<CallToolResult, String> {
-        answered("render_view", || self.render(&args))
+        answered("render_view", || {
+            cav_prof::span!(L1, "mcp.render_view");
+            self.render(&args)
+        })
     }
 }
 

@@ -142,6 +142,7 @@ struct Batch {
     spec: Arc<SceneSpec>,
     shots: Arc<Shots>,
     work: Vec<(SourceId, u64)>,
+    prof_ctx: cav_prof::Context,
 }
 
 struct Done {
@@ -153,6 +154,7 @@ struct ReadJob {
     epoch: u64,
     spec: Arc<SceneSpec>,
     time: Time,
+    prof_ctx: cav_prof::Context,
 }
 
 /// What both workers share with the caller: their slots, where they send results, and what tells
@@ -485,11 +487,13 @@ impl Forward {
                 spec: Arc::new(spec.clone()),
                 shots: Arc::clone(&self.shots),
                 work,
+                prof_ctx: cav_prof::context(),
             });
         }
         self.state = SignalState::Stale;
         self.trim();
         self.assemble();
+        self.sample_bake_front();
     }
 
     /// Asks the reading worker for what every tower reads from a shot read out at `time`. Returns
@@ -498,7 +502,12 @@ impl Forward {
     pub fn request_reading(&mut self, spec: &SceneSpec, time: impl Into<Time>) {
         let time = time.into();
         self.read_epoch += 1;
-        self.read_jobs.put(ReadJob { epoch: self.read_epoch, spec: Arc::new(spec.clone()), time });
+        self.read_jobs.put(ReadJob {
+            epoch: self.read_epoch,
+            spec: Arc::new(spec.clone()),
+            time,
+            prof_ctx: cav_prof::context(),
+        });
         self.reading_state = SignalState::Stale;
     }
 
@@ -522,15 +531,28 @@ impl Forward {
             signal.add_in(&self.kept[key].contribution, *channel);
         }
         signal.inject_all(&self.injections);
+        cav_prof::count!(work, "bake.shots", self.shots.total() as u64);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
         self.took = Some(self.started.elapsed());
+        self.sample_bake_front();
         true
+    }
+
+    fn sample_bake_front(&self) {
+        let front = if self.wanted.is_empty() {
+            1.0
+        } else {
+            let have = self.wanted.iter().filter(|k| self.kept.contains_key(k)).count();
+            (have as f64) / (self.wanted.len() as f64)
+        };
+        cav_prof::gauge!("gauge.bake_front", front);
     }
 
     fn keep(&mut self, done: Done) {
         // Kept by what it is, whichever scene asked for it: a later scene may want it again.
         self.finished += 1;
+        cav_prof::count!(work, "bake.steps", 1);
         let bytes = size_of(&done.contribution);
         let kept = Kept { order: self.kept_count, bytes, contribution: Arc::new(done.contribution) };
         self.kept_count += 1;
@@ -539,6 +561,7 @@ impl Forward {
         }
         self.kept_bytes += bytes;
         self.trim();
+        self.sample_bake_front();
     }
 
     /// Holds the store to its budget: contributions the current scene does not need are dropped,

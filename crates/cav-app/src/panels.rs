@@ -71,6 +71,7 @@ pub fn scrolling(ui: &mut egui::Ui, id: &str, reserve: bool, contents: impl FnOn
 pub fn draw(shell: &mut Shell, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {
     let ctx = ui.ctx().clone();
     if !shell.gui_hidden {
+        cav_prof::span!(L1, "ui.panel.chrome");
         let menu = Panel::top("menu")
             .exact_size(28.0)
             .frame(frame(theme::PANEL, 8, 0))
@@ -95,64 +96,79 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui, surface: &mut dyn PaneSurface)
     // console (Ctrl+Space; Blender's "maximise area"). The big scopes keep their places in the
     // Tab order: Tab onto a hidden one restores the window first.
     if !shell.gui_hidden && !shell.maximised {
-        // Up to eight lanes are shown; an array with more scrolls inside the panel.
-        let lanes_shown = shell.engine.spec().array.towers.len().min(timeline::MAX_LANES_SHOWN);
-        let lanes_height = timeline::height(lanes_shown);
-        let panel = Panel::bottom("timeline")
-            // The head (the transport's row, an icon button high), the lanes, the margins.
-            .exact_size(lanes_height + theme::ICON + theme::GRID + 8.0)
-            .frame(frame(theme::PANEL, 8, 4))
-            .show(ui, |ui| timeline_panel(shell, ui));
-        shell.layout.panels.push(("timeline", panel.response.rect));
-        shell.building.place("timeline", panel.response.rect);
+        {
+            cav_prof::span!(L1, "ui.panel.timeline");
+            // Up to eight lanes are shown; an array with more scrolls inside the panel.
+            let lanes_shown = shell.engine.spec().array.towers.len().min(timeline::MAX_LANES_SHOWN);
+            let lanes_height = timeline::height(lanes_shown);
+            let panel = Panel::bottom("timeline")
+                // The head (the transport's row, an icon button high), the lanes, the margins.
+                .exact_size(lanes_height + theme::ICON + theme::GRID + 8.0)
+                .frame(frame(theme::PANEL, 8, 4))
+                .show(ui, |ui| timeline_panel(shell, ui));
+            shell.layout.panels.push(("timeline", panel.response.rect));
+            shell.building.place("timeline", panel.response.rect);
+        }
         // The outliner gives way to the figure on a small window; the inspector's rows need
         // their 264.
         // Its edge can be dragged (egui keeps the width it is left at); the inspector's too.
         let side = (shell.layout.screen.width() * 0.19).clamp(210.0, 262.0);
-        let panel = Panel::left("outliner")
-            .default_size(side)
-            .size_range(180.0..=520.0)
-            .resizable(true)
-            .frame(frame(theme::PANEL, PANEL_MARGIN, PANEL_MARGIN))
-            .show(ui, |ui| scrolling(ui, "outliner", true, |ui| crate::outliner::outliner(shell, ui)));
-        shell.layout.panels.push(("outliner", panel.response.rect));
-        shell.building.place("tree", panel.response.rect);
-        let panel = Panel::right("properties")
-            // Wide enough for the cards' one grid (a 96 pt label column and X, Y, Z boxes): S19's
-            // panels; the tool strip's column it replaces gave the figure its 52 points back.
-            .default_size(INSPECTOR_WIDTH)
-            .size_range(INSPECTOR_WIDTH..=560.0)
-            .resizable(true)
-            .frame(frame(theme::PANEL, PANEL_MARGIN, PANEL_MARGIN))
-            .show(ui, |ui| {
-                // The panel keeps its width whatever it shows (S19's review, UX: egui widened it to
-                // its widest row, so it jumped with the selection): drawn into a child of exactly
-                // the room there is, which tells the panel nothing of its contents' size, and
-                // clipped to it.
-                let room = ui.available_rect_before_wrap();
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
-                child.set_clip_rect(room.intersect(ui.clip_rect()));
-                let below = inspector_panel(shell, &mut child);
-                ui.allocate_rect(room, Sense::hover());
-                below
-            });
-        if panel.inner {
-            // Where the solid scroll bar stands while there is more than fits: the panel's
-            // right edge, inside its margin.
-            let rect = panel.response.rect;
-            let bar = Rect::from_min_max(
-                pos2(rect.right() - f32::from(PANEL_MARGIN) - SCROLL_BAR, rect.top()),
-                pos2(rect.right() - f32::from(PANEL_MARGIN), rect.bottom()),
-            );
-            shell.layout.buttons.push(("inspector scroll bar".to_owned(), bar));
+        {
+            cav_prof::span!(L1, "ui.panel.outliner");
+            let panel = Panel::left("outliner")
+                .default_size(side)
+                .size_range(180.0..=520.0)
+                .resizable(true)
+                .frame(frame(theme::PANEL, PANEL_MARGIN, PANEL_MARGIN))
+                .show(ui, |ui| scrolling(ui, "outliner", true, |ui| crate::outliner::outliner(shell, ui)));
+            shell.layout.panels.push(("outliner", panel.response.rect));
+            shell.building.place("tree", panel.response.rect);
         }
-        shell.layout.panels.push(("properties", panel.response.rect));
-        shell.building.place("inspector", panel.response.rect);
+        {
+            cav_prof::span!(L1, "ui.panel.inspector");
+            let panel = Panel::right("properties")
+                // Wide enough for the cards' one grid (a 96 pt label column and X, Y, Z boxes): S19's
+                // panels; the tool strip's column it replaces gave the figure its 52 points back.
+                .default_size(INSPECTOR_WIDTH)
+                .size_range(INSPECTOR_WIDTH..=560.0)
+                .resizable(true)
+                .frame(frame(theme::PANEL, PANEL_MARGIN, PANEL_MARGIN))
+                .show(ui, |ui| {
+                    // The panel keeps its width whatever it shows (S19's review, UX: egui widened it to
+                    // its widest row, so it jumped with the selection): drawn into a child of exactly
+                    // the room there is, which tells the panel nothing of its contents' size, and
+                    // clipped to it.
+                    let room = ui.available_rect_before_wrap();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                    child.set_clip_rect(room.intersect(ui.clip_rect()));
+                    let below = inspector_panel(shell, &mut child);
+                    ui.allocate_rect(room, Sense::hover());
+                    below
+                });
+            if panel.inner {
+                // Where the solid scroll bar stands while there is more than fits: the panel's
+                // right edge, inside its margin.
+                let rect = panel.response.rect;
+                let bar = Rect::from_min_max(
+                    pos2(rect.right() - f32::from(PANEL_MARGIN) - SCROLL_BAR, rect.top()),
+                    pos2(rect.right() - f32::from(PANEL_MARGIN), rect.bottom()),
+                );
+                shell.layout.buttons.push(("inspector scroll bar".to_owned(), bar));
+            }
+            shell.layout.panels.push(("properties", panel.response.rect));
+            shell.building.place("inspector", panel.response.rect);
+        }
     }
     // The figure has all the panels leave: the tool's options are a row inside a viewport
     // (S20; they were a panel above the whole figure).
-    egui::CentralPanel::no_frame().show(ui, |ui| figure(shell, ui, surface));
-    windows(shell, &ctx);
+    if surface.uses_gpu() {
+        egui::CentralPanel::no_frame().show(ui, |ui| figure(shell, ui, surface));
+        windows(shell, &ctx);
+    } else {
+        cav_prof::span!(L1, "ui.panel.viewport");
+        egui::CentralPanel::no_frame().show(ui, |ui| figure(shell, ui, surface));
+        windows(shell, &ctx);
+    }
     if shell.quit {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }

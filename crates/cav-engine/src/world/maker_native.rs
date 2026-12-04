@@ -27,7 +27,7 @@ pub(super) struct Maker {
     /// Handed out, not yet taken in.
     pub in_flight: HashSet<Want>,
     stopped: Arc<AtomicBool>,
-    jobs: Option<Sender<Want>>,
+    jobs: Option<Sender<(Want, cav_prof::Context)>>,
     done: Receiver<(Want, Made)>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -38,7 +38,7 @@ impl Maker {
     /// [`Weak`] reference to `cache` and join cleanly on [`Drop`].
     pub fn new(hash: u64, world: Arc<World>, cache: Option<Arc<Mutex<Cache>>>, threads: usize) -> Self {
         let threads = threads.max(1);
-        let (jobs, wanted) = channel::<Want>();
+        let (jobs, wanted) = channel::<(Want, cav_prof::Context)>();
         let wanted = Arc::new(Mutex::new(wanted));
         let (sent, done) = channel();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -50,27 +50,31 @@ impl Maker {
             let cache = weak_cache.clone();
             // A thread that cannot be made leaves the others to do the work.
             if let Ok(handle) = std::thread::Builder::new().name(format!("cav-world-{n}")).spawn(move || {
+                cav_prof::register_thread(&format!("cav-world-{n}"));
                 loop {
                     if worker_stop.load(Ordering::Acquire) {
                         return;
                     }
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
-                    let Ok(Ok(want)) = next else { return };
+                    let Ok(Ok((want, prof_ctx))) = next else { return };
                     if worker_stop.load(Ordering::Acquire) {
                         return;
                     }
                     // A panic making one thing is that thing refused, not a job left in flight
                     // for good (the S25 interim review's M9).
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        made(&world, cache.as_ref(), hash, want)
-                    }))
-                    .unwrap_or_else(|_| {
-                        Made::Refused(format!(
-                            "chunk {:?} could not be made: its maker panicked",
-                            want.1.to_array()
-                        ))
-                    });
+                    let result = {
+                        let _adopted = cav_prof::adopt(prof_ctx);
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            made(&world, cache.as_ref(), hash, want)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Made::Refused(format!(
+                                "chunk {:?} could not be made: its maker panicked",
+                                want.1.to_array()
+                            ))
+                        })
+                    };
                     if sent.send((want, result)).is_err() {
                         return;
                     }
@@ -83,9 +87,9 @@ impl Maker {
     }
 
     /// Hands `want` to the threads.
-    pub fn send(&mut self, want: Want) {
+    pub fn send(&mut self, want: Want, prof_ctx: cav_prof::Context) {
         if let Some(jobs) = &self.jobs
-            && jobs.send(want).is_ok()
+            && jobs.send((want, prof_ctx)).is_ok()
         {
             self.in_flight.insert(want);
         }

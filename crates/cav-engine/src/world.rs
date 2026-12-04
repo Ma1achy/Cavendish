@@ -335,6 +335,7 @@ impl Streaming {
         if asked == self.asked {
             return;
         }
+        cav_prof::span!(L1, "stream.refresh");
         self.asked = asked;
         let mut wanted: BTreeMap<Want, f64> = BTreeMap::new();
         let mut want = |what: Want, distance: f64| {
@@ -467,6 +468,13 @@ impl Streaming {
         // What is being made for the camera is waiting too; what it no longer wants is not.
         self.frame.waiting.extend(in_flight.iter().filter(|w| self.keep.contains(w)));
         self.frame.pending = self.frame.waiting.len();
+        self.sample_gauges();
+    }
+
+    fn sample_gauges(&self) {
+        cav_prof::gauge!("gauge.stream_queue", self.frame.pending as f64);
+        cav_prof::gauge!("gauge.stream_resident_bytes", self.bytes as f64);
+        cav_prof::gauge!("gauge.stream_standing", self.standing.len() as f64);
     }
 
     /// Whether chunks and bricks are made on threads of their own, natively (the engine's
@@ -503,6 +511,7 @@ impl Streaming {
             self.make(hash, &world, most, milliseconds)
         };
         self.world = Some((hash, world));
+        self.sample_gauges();
         changed
     }
 
@@ -521,6 +530,7 @@ impl Streaming {
             self.frame.waiting.remove(&want);
             if !self.keep.contains(&want) {
                 self.let_go += 1;
+                cav_prof::count!(state, "stream.let_go", 1);
                 continue; // the camera has moved on
             }
             changed |= self.take(hash, &world.grid, want, made);
@@ -540,7 +550,7 @@ impl Streaming {
             let Some(want) = self.queue.pop_front() else { break };
             left -= 1;
             if let Some(maker) = self.maker.as_mut() {
-                maker.send(want);
+                maker.send(want, cav_prof::context());
             }
         }
         self.frame.pending = self.queue.len() + self.maker.as_ref().map_or(0, |m| m.in_flight.len());
@@ -554,10 +564,15 @@ impl Streaming {
         match made {
             Made::Cached(cells) => {
                 self.cached += 1;
+                cav_prof::count!(state, "stream.cache_hits", 1);
                 self.keep_chunk(want, cells)
             }
             Made::Chunk(cells) => {
                 self.made += 1;
+                cav_prof::count!(work, "stream.made", 1);
+                if self.cache.is_some() {
+                    cav_prof::count!(state, "stream.cache_misses", 1);
+                }
                 if let Some(Ok(mut cache)) = self.cache.as_ref().map(|c| c.lock()) {
                     cache.store(hash, grid, key, cells.as_ref());
                     self.notes.extend(cache.note());
@@ -566,10 +581,13 @@ impl Streaming {
             }
             Made::Stored(cells) => {
                 self.made += 1;
+                cav_prof::count!(work, "stream.made", 1);
+                cav_prof::count!(state, "stream.cache_misses", 1);
                 self.keep_chunk(want, cells)
             }
             Made::Brick(brick) => {
                 self.made += 1;
+                cav_prof::count!(work, "stream.made", 1);
                 match brick {
                     Some(brick) if self.fits(BRICK_BYTES) => {
                         self.bytes += BRICK_BYTES;
@@ -628,13 +646,17 @@ impl Streaming {
             let make_one = |want: &Want| make_one(world, *want);
             let missing: Vec<usize> = (0..batch.len()).filter(|&i| found[i].is_none()).collect();
             if missing.len() > 1 {
+                let prof_ctx = cav_prof::context();
                 let results: Vec<(usize, Made)> = std::thread::scope(|scope| {
                     let handles: Vec<_> = missing
                         .iter()
                         .map(|&i| {
                             let want = batch[i];
                             let make_one = &make_one;
-                            scope.spawn(move || (i, make_one(&want)))
+                            scope.spawn(move || {
+                                let _adopted = cav_prof::adopt(prof_ctx);
+                                (i, make_one(&want))
+                            })
                         })
                         .collect();
                     handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -727,6 +749,7 @@ impl Streaming {
 
 /// Makes one chunk (level 0) or brick of `world`, as wanted.
 fn make_one(world: &World, (level, key): Want) -> Made {
+    cav_prof::span!(L2, "stream.make", u32::from(level));
     if level == 0 {
         match world.chunk(key) {
             Ok(chunk) => Made::Chunk(chunk.as_ref().map(ChunkCells::of)),

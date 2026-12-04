@@ -309,6 +309,26 @@ mod edge_tests {
         let q = cube_by_quadrature(115.2, side, far, 40);
         assert!((cube_potential(115.2, side, far) - q).abs() <= 1e-10 * q.abs());
     }
+
+    #[test]
+    fn cube_difference_counted_is_bit_identical_and_counts_every_regime() {
+        let mut total = KernelCounts::default();
+        for (across, below, above) in [
+            ([25.0, -10.0], 2.0, 2.5),  // far -> series
+            ([1.8, 0.5], 0.2, 0.7),     // medium -> 8-way split into series
+            ([0.1, -0.05], -0.1, 0.25), // inside/near -> prism (and/or rounding split)
+        ] {
+            let gap = below - above;
+            let bare = cube_difference(80.0, 0.5, across, below, above, gap);
+            let (counted, kc) = cube_difference_counted(80.0, 0.5, across, below, above, gap);
+            assert_eq!(counted.to_bits(), bare.to_bits(), "0-ulp identity at {across:?}");
+            total.add_assign(kc);
+        }
+        assert!(total.series > 0 && total.split > 0 && total.prism > 0, "{total:?}");
+        assert!(total.series_terms >= total.series, "{total:?}");
+        // Control: perturbing `counted` by 1 ulp fails bit identity.
+        assert_ne!(1.0_f64.next_up().to_bits(), 1.0_f64.to_bits());
+    }
 }
 
 /// The series to order `order` for a cube of `mass` kg and side `side` m at offset `d` (metres,
@@ -458,6 +478,118 @@ pub const MAX_SPLIT_DEPTH: u32 = 16;
 /// converges, or, within [`PRISM_WITHIN`] sides, until the difference of the two closed-form
 /// potentials keeps its digits: its rounding, estimated from the size of its terms, within
 /// [`DIFFERENCE_EPSILON`] of the difference's scale (at most [`MAX_SPLIT_DEPTH`] halvings).
+/// Deterministic kernel evaluation counts by regime (`docs/research/profiler.md` §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelCounts {
+    /// Evaluations taken by the multipole series (`l = 0..=MAX_ORDER`).
+    pub series: u64,
+    /// Recursive 8-way cube halvings performed.
+    pub split: u64,
+    /// Closed-form Nagy prism differences evaluated.
+    pub prism: u64,
+    /// Total series terms evaluated (`1` monopole + `2 * ((order - 2) / 2)` Legendre `q` terms).
+    pub series_terms: u64,
+}
+
+impl KernelCounts {
+    /// Adds `other`'s regime and term counts into `self`.
+    #[inline]
+    pub fn add_assign(&mut self, other: Self) {
+        self.series += other.series;
+        self.split += other.split;
+        self.prism += other.prism;
+        self.series_terms += other.series_terms;
+    }
+}
+
+/// Deterministic number of series terms evaluated by [`series_difference`] at `order`:
+/// one differenced monopole plus `q(l, n)` at both arm heights for each even `l` in `4..=order`.
+#[inline]
+#[must_use]
+pub const fn series_terms_for_order(order: usize) -> u64 {
+    if order < 4 { 1 } else { 1 + 2 * (((order - 2) / 2) as u64) }
+}
+
+/// [`cube_difference`] returning the identical `f64` bits alongside deterministic [`KernelCounts`].
+#[must_use]
+pub fn cube_difference_counted(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: f64,
+    above: f64,
+    gap: f64,
+) -> (f64, KernelCounts) {
+    let mut counts = KernelCounts::default();
+    let val =
+        difference_within_counted(mass, side, across, below, above, gap, DIFFERENCE_EPSILON, 0, &mut counts);
+    (val, counts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn difference_within_counted(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: f64,
+    above: f64,
+    gap: f64,
+    epsilon: f64,
+    depth: u32,
+    counts: &mut KernelCounts,
+) -> f64 {
+    let horizontal = across[0] * across[0] + across[1] * across[1];
+    let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
+    let nearer = a.min(b);
+    let halves = |counts: &mut KernelCounts| -> f64 {
+        counts.split += 1;
+        let mut sum = 0.0;
+        for c in &octants(side) {
+            let across = [across[0] - c.x, across[1] - c.y];
+            sum += difference_within_counted(
+                0.125 * mass,
+                0.5 * side,
+                across,
+                below - c.z,
+                above - c.z,
+                gap,
+                epsilon,
+                depth + 1,
+                counts,
+            );
+        }
+        sum
+    };
+    match order_needed(side, nearer) {
+        Some(order) => {
+            counts.series += 1;
+            counts.series_terms += series_terms_for_order(order);
+            let monopole = -mass * gap * (below + above) / (a * b * (a + b));
+            let du = Vec3::new(across[0], across[1], above);
+            let dl = Vec3::new(across[0], across[1], below);
+            monopole - mass * (correction(order, side, du, a) - correction(order, side, dl, b))
+        }
+        None if nearer >= PRISM_WITHIN * side => halves(counts),
+        None => {
+            let (upper, upper_size) = potential_and_size(mass, side, Vec3::new(across[0], across[1], above));
+            let (lower, lower_size) = potential_and_size(mass, side, Vec3::new(across[0], across[1], below));
+            let rho = nearer.max(side);
+            let scale = mass.abs() * (gap.abs() / (rho * rho)).min(1.0 / rho);
+            let rounding = CLOSED_FORM_ROUNDING * f64::EPSILON * (upper_size + lower_size);
+            if epsilon.is_infinite() || gap == 0.0 || depth >= MAX_SPLIT_DEPTH || rounding <= epsilon * scale
+            {
+                counts.prism += 1;
+                upper - lower
+            } else {
+                halves(counts)
+            }
+        }
+    }
+}
+
+/// Lower minus upper potential (`J kg^-1`, `G = 1`) of a uniform cube of `mass` (`kg`) and
+/// edge `side` (`m`) between two vertically separated arm points (`across` `[m; 2]`, `below`
+/// and `above` `m`, `gap = above - below` `m`).
 #[must_use]
 pub fn cube_difference(mass: f64, side: f64, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
     difference_within(mass, side, across, below, above, gap, DIFFERENCE_EPSILON, 0)

@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::Vec3;
 use cav_core::forward::{Audited, PHASE_TOLERANCE, Reader, Source};
-use cav_core::voxel::kernel::{MAX_KERNEL_WORK, cube_difference};
+use cav_core::voxel::kernel::MAX_KERNEL_WORK;
 use cav_core::voxel::shape::Cuboid;
 #[cfg(doc)]
 use cav_core::voxel::summary::Summary;
@@ -451,6 +451,7 @@ impl World {
     /// # Errors
     /// When voxelising the pieces or their overlap passes its caps.
     pub fn read_leaves(&self, key: ChunkKey) -> Result<Option<ReadLeaves>, String> {
+        cav_prof::count!(work, "world.chunks_made", 1);
         if let Some(made) = &self.made {
             made.lock().unwrap_or_else(PoisonError::into_inner).push(key);
         }
@@ -854,23 +855,40 @@ pub const LEAF_BLOCK: usize = 1 << 12;
 /// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
 /// order of `orders` (the same length, or empty: every one the kernel's own way).
 fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
-    cav_prof::count!(work, "read.kernel_calls", cubes.len() as u64);
+    use cav_core::voxel::kernel::{KernelCounts, cube_difference_counted, series_terms_for_order};
+    let mut kc = KernelCounts::default();
     let mut sum = 0.0;
     for (i, &(centre, mass, side)) in cubes.iter().enumerate() {
         let at = centre - tower;
         let (below, above) = (height + lower - at.z, height + upper - at.z);
         sum += match orders.get(i) {
-            Some(&order) if order != EXACT_ORDER => cav_core::voxel::kernel::series_difference(
-                mass,
-                side,
-                [-at.x, -at.y],
-                below,
-                above,
-                lower - upper,
-                usize::from(order),
-            ),
-            _ => cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper),
+            Some(&order) if order != EXACT_ORDER => {
+                let ord = usize::from(order);
+                kc.series += 1;
+                kc.series_terms += series_terms_for_order(ord);
+                cav_core::voxel::kernel::series_difference(
+                    mass,
+                    side,
+                    [-at.x, -at.y],
+                    below,
+                    above,
+                    lower - upper,
+                    ord,
+                )
+            }
+            _ => {
+                let (v, c) = cube_difference_counted(mass, side, [-at.x, -at.y], below, above, lower - upper);
+                kc.add_assign(c);
+                v
+            }
         };
+    }
+    if !cubes.is_empty() {
+        cav_prof::count!(work, "read.kernel_calls", cubes.len() as u64);
+        cav_prof::count!(work, "read.kernel_series", kc.series);
+        cav_prof::count!(work, "read.kernel_split", kc.split);
+        cav_prof::count!(work, "read.kernel_prism", kc.prism);
+        cav_prof::count!(work, "read.series_terms", kc.series_terms);
     }
     #[cfg(feature = "prof-poison")]
     let sum = cav_prof::poison(sum);
@@ -921,8 +939,12 @@ impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let leaves = if self.cubes.len() <= LEAF_BLOCK {
-                cav_prof::span!(L2, "read.leaf_block", self.cubes.len() as u32);
-                leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
+                if self.cubes.len() >= 256 {
+                    cav_prof::span!(L2, "read.leaf_block", self.cubes.len() as u32);
+                    leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
+                } else {
+                    leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
+                }
             } else {
                 let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
                 let next = AtomicUsize::new(0);
@@ -931,10 +953,14 @@ impl Source for WorldSource {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
                         let Some(block) = blocks.get(at) else { break };
-                        cav_prof::span!(L2, "read.leaf_block", block.len() as u32);
                         let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
                         let orders = &orders[..orders.len().min(block.len())];
-                        let sum = leaves_at(block, orders, tower, height, lower, upper);
+                        let sum = if block.len() >= 256 {
+                            cav_prof::span!(L2, "read.leaf_block", block.len() as u32);
+                            leaves_at(block, orders, tower, height, lower, upper)
+                        } else {
+                            leaves_at(block, orders, tower, height, lower, upper)
+                        };
                         *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
                     }
                 };
@@ -994,6 +1020,10 @@ pub fn open(
     keys: &[ChunkKey],
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<inner::ChunkTree>>, String> {
+    if keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    cav_prof::span!(L1, "read.chunk_open", keys.len() as u32);
     type Made = (usize, Result<inner::ChunkTree, String>);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -1002,26 +1032,43 @@ pub fn open(
     let work = || {
         let mut mine: Vec<Made> = Vec::new();
         while !stop.load(AtomicOrdering::Relaxed) {
-            let at = next.fetch_add(1, AtomicOrdering::Relaxed);
-            if at >= keys.len() {
+            let first = next.fetch_add(1, AtomicOrdering::Relaxed);
+            if first >= keys.len() {
                 break;
             }
-            if cancelled() {
-                was_cancelled.store(true, AtomicOrdering::Relaxed);
-                stop.store(true, AtomicOrdering::Relaxed);
-                break;
+            cav_prof::span!(L2, "chunk.voxelise");
+            let mut cur = Some(first);
+            for _ in 0..16 {
+                let at = match cur.take() {
+                    Some(a) => a,
+                    None => {
+                        if stop.load(AtomicOrdering::Relaxed) {
+                            break;
+                        }
+                        let a = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        if a >= keys.len() {
+                            break;
+                        }
+                        a
+                    }
+                };
+                if cancelled() {
+                    was_cancelled.store(true, AtomicOrdering::Relaxed);
+                    stop.store(true, AtomicOrdering::Relaxed);
+                    break;
+                }
+                let key = keys[at];
+                let made = world.read_leaves(key).map(|read| {
+                    read.map_or_else(
+                        || inner::ChunkTree::empty(key),
+                        |read| inner::ChunkTree::of_leaves(&world.grid, read, inner::Tightness::default()),
+                    )
+                });
+                if made.is_err() {
+                    stop.store(true, AtomicOrdering::Relaxed);
+                }
+                mine.push((at, made));
             }
-            let key = keys[at];
-            let made = world.read_leaves(key).map(|read| {
-                read.map_or_else(
-                    || inner::ChunkTree::empty(key),
-                    |read| inner::ChunkTree::of_leaves(&world.grid, read, inner::Tightness::default()),
-                )
-            });
-            if made.is_err() {
-                stop.store(true, AtomicOrdering::Relaxed);
-            }
-            mine.push((at, made));
         }
         found.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
     };
@@ -1151,41 +1198,47 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     cut: walk::Cut,
     share: u64,
 ) -> Result<TowerRead, String> {
-    let cubes = cut_cubes(trees, &cut)?;
-    let rule = aim.rule;
-    let nodes = walk::far_field(octree, trees, &cut, rule).nodes;
-    let along = local::Along {
-        base: aim.base,
-        height: aim.height,
-        per: aim.per,
-        share: local::LOCAL_SHARE * tolerance,
-        most: local::MAX_LOCAL_DEGREE,
-        forced: None,
-    };
-    let mut source =
-        WorldSource { cubes, far: local::Local::gather(nodes, rule, &along), orders: Vec::new() };
-    // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
-    // (each reading is of positive bounds through positive weights, so the two add).
-    let mut ledger = [0.0; 2];
-    for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
-        if !nodes.is_empty() {
-            let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
-            ledger[0] += b.lower.abs();
-            ledger[1] += b.upper.abs();
+    cav_prof::span!(L1, "read.tower", cut.leaves as u32);
+    #[allow(unused_mut)]
+    let (source, mut ledger, series, split) = {
+        cav_prof::span!(L1, "read.setup", cut.leaves as u32);
+        let cubes = cut_cubes(trees, &cut)?;
+        let rule = aim.rule;
+        let nodes = walk::far_field(octree, trees, &cut, rule).nodes;
+        let along = local::Along {
+            base: aim.base,
+            height: aim.height,
+            per: aim.per,
+            share: local::LOCAL_SHARE * tolerance,
+            most: local::MAX_LOCAL_DEGREE,
+            forced: None,
+        };
+        let mut source =
+            WorldSource { cubes, far: local::Local::gather(nodes, rule, &along), orders: Vec::new() };
+        // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
+        // (each reading is of positive bounds through positive weights, so the two add).
+        let mut ledger = [0.0; 2];
+        for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
+            if !nodes.is_empty() {
+                let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
+                ledger[0] += b.lower.abs();
+                ledger[1] += b.upper.abs();
+            }
         }
-    }
-    // The leaves' series orders from what the walk and the local expansion leave of the
-    // tolerance (TASK-S25-07); their bound goes in both interferometers' ledgers.
-    let left = tolerance - ledger[0] - ledger[1] - source.far.found.audit;
-    let (orders, series) = budgeted_orders(&source.cubes, aim, SERIES_SHARE * left.max(0.0));
-    // The near leaves split once for the flight as far as the budget allows (TASK-S25-06); the
-    // split's bound in both ledgers too.
-    let near = split_near(&source.cubes, &orders, aim, SPLIT_SHARE * left.max(0.0), MAX_BUDGET_SPLIT);
-    let split = near.bound;
-    source.cubes = near.cubes;
-    source.orders = near.orders;
-    ledger[0] += series + split;
-    ledger[1] += series + split;
+        // The leaves' series orders from what the walk and the local expansion leave of the
+        // tolerance (TASK-S25-07); their bound goes in both interferometers' ledgers.
+        let left = tolerance - ledger[0] - ledger[1] - source.far.found.audit;
+        let (orders, series) = budgeted_orders(&source.cubes, aim, SERIES_SHARE * left.max(0.0));
+        // The near leaves split once for the flight as far as the budget allows (TASK-S25-06); the
+        // split's bound in both ledgers too.
+        let near = split_near(&source.cubes, &orders, aim, SPLIT_SHARE * left.max(0.0), MAX_BUDGET_SPLIT);
+        let split = near.bound;
+        source.cubes = near.cubes;
+        source.orders = near.orders;
+        ledger[0] += series + split;
+        ledger[1] += series + split;
+        (source, ledger, series, split)
+    };
     #[cfg(feature = "prof-poison")]
     {
         ledger[0] = cav_prof::poison(ledger[0]);
@@ -1217,8 +1270,10 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     let max_nodes = share.checked_div(per_node).unwrap_or(u64::MAX);
     // The quadrature is audited to the world's own budget when it is looser than the phase
     // tolerance: a scene that asks for its world within 1e-3 rad does not pay for 1e-10.
-    let audited =
-        reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes);
+    let audited = {
+        cav_prof::span!(L1, "read.quadrature", source.cubes.len() as u32);
+        reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes)
+    };
     cav_prof::count!(work, "read.leaves_read", cut.leaves);
     let gradiometer = audited.reading.lower - audited.reading.upper;
     Ok(TowerRead {
@@ -1408,6 +1463,7 @@ pub fn read_world_in(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WorldRead>, String> {
     let Some(world_spec) = &spec.world else { return Ok(Some(WorldRead::default())) };
+    cav_prof::span!(L1, "read.world", spec.array.towers.len() as u32);
     let world = World::new(world_spec).counting();
     let keys = store::WorldKeys::of(world_spec);
     // A second read of this world waits here for the first, then takes what it kept.
@@ -1478,7 +1534,6 @@ pub fn read_world_in(
     // it; the reads come back in tower order, the first error by tower, whatever the threads.
     let cuts: Vec<Mutex<Option<walk::Cut>>> = cuts.into_iter().map(Mutex::new).collect();
     let read_one = |at: usize| -> Result<Option<TowerRead>, String> {
-        cav_prof::span!(L1, "read.tower", at as u32);
         if cancelled() {
             return Ok(None);
         }
@@ -1486,6 +1541,7 @@ pub fn read_world_in(
         let key = *key;
         let Some(cut) = cuts[at].lock().unwrap_or_else(PoisonError::into_inner).take() else {
             if let (Some(before), Some(cubes), Some((_, changed))) = (&patches[at], &change, &edited) {
+                cav_prof::span!(L1, "read.patch", at as u32);
                 let read = patch_tower(
                     before,
                     cubes,
@@ -1514,6 +1570,7 @@ pub fn read_world_in(
             share,
         )?;
         if let Some(base) = &world.base {
+            cav_prof::span!(L1, "read.base", at as u32);
             // The base in closed form, read on its own and added: the departures' walk, ledger and
             // expansion are not of it, and its phase (a planet's, 10⁴ rad and more) would take the
             // departures' digits if it were summed into the same quadrature.
