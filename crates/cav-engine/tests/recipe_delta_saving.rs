@@ -24,17 +24,16 @@ use cav_core::recipe::{Expr, Generator, Layer, Recipe};
 use cav_core::voxel::packed::{CELL_DELTA_VERSION, PACKED_VERSION, SEALED_VERSION};
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_engine::world::{
-    DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, SavedWorld, WORLD_FILE_MAGIC,
-    decode_saved_world, decode_saved_world_with_cap, decode_saved_world_with_control,
-    encode_saved_world, encode_saved_world_with_control, load_world_file, load_world_file_with_cap,
-    save_world_file,
+    DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, SavedWorld, WORLD_FILE_MAGIC, decode_saved_world,
+    decode_saved_world_with_cap, decode_saved_world_with_control, encode_saved_world,
+    encode_saved_world_with_control, load_world_file, load_world_file_with_cap, save_world_file,
 };
 use cav_engine::{Command, Engine, Query, Reply};
 use cav_sim::read::Readers;
 use cav_sim::world::octree::{Octree, chunk_keys};
 use cav_sim::world::{
-    BaseSpec, LodSpec, MaterialSpec, PieceKind, PieceSpec, RecipeSpec, StreamSpec, World,
-    WorldReadSpec, WorldSpec, read_world_of,
+    BaseSpec, LodSpec, MaterialSpec, PieceKind, PieceSpec, RecipeSpec, StreamSpec, World, WorldReadSpec,
+    WorldSpec, read_world_of,
 };
 use cav_sim::{TowerSpec, dev};
 
@@ -67,11 +66,7 @@ fn terrain_recipe_world_spec() -> WorldSpec {
     let core = Recipe {
         seed: 0x0524_0007_1234_5678,
         layers: vec![
-            Layer::Slab {
-                material: 0,
-                lo: [-80.0, -80.0, -8.0],
-                hi: [80.0, 80.0, -2.0],
-            },
+            Layer::Slab { material: 0, lo: [-80.0, -80.0, -8.0], hi: [80.0, 80.0, -2.0] },
             Layer::HeightField {
                 material: 1,
                 lo: [-80.0, -80.0],
@@ -113,11 +108,7 @@ fn patterned_chunk_cells(spec: &WorldSpec, key: ChunkKey, seed_offset: u64) -> C
     let rich = Recipe {
         seed: 0x9988_7766_5544_3322_u64.wrapping_add(seed_offset),
         layers: vec![
-            Layer::Slab {
-                material: 3,
-                lo: [-512.0, -512.0, -32.0],
-                hi: [512.0, 512.0, top_z],
-            },
+            Layer::Slab { material: 3, lo: [-512.0, -512.0, -32.0], hi: [512.0, 512.0, top_z] },
             Layer::HeightField {
                 material: 2,
                 lo: [-512.0, -512.0],
@@ -131,10 +122,8 @@ fn patterned_chunk_cells(spec: &WorldSpec, key: ChunkKey, seed_offset: u64) -> C
         ],
     };
     let generator = Generator::new(&rich).expect("valid rich recipe");
-    let chunk = generator
-        .chunk(&spec.grid(), key)
-        .expect("generate chunk")
-        .expect("non-empty patterned chunk");
+    let chunk =
+        generator.chunk(&spec.grid(), key).expect("generate chunk").expect("non-empty patterned chunk");
     ChunkCells::of(&chunk)
 }
 
@@ -285,10 +274,8 @@ fn a_saved_world_reloads_its_bytes() {
     let mut scene = dev::void();
     scene.name = "recipe-gravity".into();
     scene.duration = 2.0;
-    scene.array.towers = vec![
-        TowerSpec::at("tower 1", [4.0, 4.0, 16.0]),
-        TowerSpec::at("tower 2", [-16.0, -16.0, 16.0]),
-    ];
+    scene.array.towers =
+        vec![TowerSpec::at("tower 1", [4.0, 4.0, 16.0]), TowerSpec::at("tower 2", [-16.0, -16.0, 16.0])];
     scene.world = Some(spec.clone());
     scene.world.as_mut().unwrap().read.radius = 4.0;
     let readers = Readers::new(&scene);
@@ -359,9 +346,7 @@ fn a_saved_world_reloads_its_bytes() {
         let mut whole_w = SavedWorld::new(spec.clone()).unwrap();
         for &(key, ref rich_chunk) in precomputed_rich.iter().take(count) {
             let cell = [key.x * 32 + 12, key.y * 32 + 12, 3];
-            sparse_w
-                .fill_cells(cell, [cell[0] + 1, cell[1] + 1, cell[2] + 1], Some((8, 2)))
-                .unwrap();
+            sparse_w.fill_cells(cell, [cell[0] + 1, cell[1] + 1, cell[2] + 1], Some((8, 2))).unwrap();
             whole_w.edit_cells(key, Some(rich_chunk)).unwrap();
         }
         assert_eq!(sparse_w.delta_chunk_count(), count);
@@ -369,11 +354,7 @@ fn a_saved_world_reloads_its_bytes() {
         let sparse_bytes = encode_saved_world(&sparse_w).unwrap();
         let whole_bytes = encode_saved_world(&whole_w).unwrap();
         if count > 0 {
-            assert!(
-                delta_record_versions(&sparse_bytes)
-                    .iter()
-                    .all(|(_, v, _)| *v == CELL_DELTA_VERSION)
-            );
+            assert!(delta_record_versions(&sparse_bytes).iter().all(|(_, v, _)| *v == CELL_DELTA_VERSION));
             assert!(
                 delta_record_versions(&whole_bytes)
                     .iter()
@@ -454,13 +435,8 @@ fn a_saved_world_reloads_its_bytes() {
     .unwrap();
     assert_ne!(skipped.cells(sealed_key).unwrap(), order_a.cells(sealed_key).unwrap());
     let read_skipped =
-        read_world_of(&skipped.to_world(), &scene, &readers, &[0.0, 0.0], &|| false)
-            .unwrap()
-            .unwrap();
-    assert_ne!(
-        read_skipped.towers[0].gradiometer.to_bits(),
-        read_edited.towers[0].gradiometer.to_bits()
-    );
+        read_world_of(&skipped.to_world(), &scene, &readers, &[0.0, 0.0], &|| false).unwrap().unwrap();
+    assert_ne!(read_skipped.towers[0].gradiometer.to_bits(), read_edited.towers[0].gradiometer.to_bits());
 }
 
 #[test]
@@ -468,8 +444,12 @@ fn saved_world_refuses_corrupt_headers_caps_and_non_canonical_deltas() {
     let dir = TempDir::new("corrupt");
     let spec = terrain_recipe_world_spec();
     let mut saved = SavedWorld::new(spec.clone()).unwrap();
-    saved.edit_cells(ChunkKey::new(0, 0, 0), Some(&patterned_chunk_cells(&spec, ChunkKey::new(0, 0, 0), 1))).unwrap();
-    saved.edit_cells(ChunkKey::new(1, 0, 0), Some(&patterned_chunk_cells(&spec, ChunkKey::new(1, 0, 0), 2))).unwrap();
+    saved
+        .edit_cells(ChunkKey::new(0, 0, 0), Some(&patterned_chunk_cells(&spec, ChunkKey::new(0, 0, 0), 1)))
+        .unwrap();
+    saved
+        .edit_cells(ChunkKey::new(1, 0, 0), Some(&patterned_chunk_cells(&spec, ChunkKey::new(1, 0, 0), 2)))
+        .unwrap();
     let good = encode_saved_world(&saved).unwrap();
     let path = dir.path().join("good.cavw");
     save_world_file(&path, &saved).unwrap();

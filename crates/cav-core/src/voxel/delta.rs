@@ -34,9 +34,7 @@
 //! Units and frames: cell indices are integers in the chunk's Morton order (`0 .. 32 768`); chunk
 //! keys are [`ChunkKey`] coordinates on [`super::world::WorldGrid`].
 
-use super::packed::{
-    CELL_DELTA_VERSION, Cursor, MAX_PACKED_BYTES, put_column, put_varint, unzigzag, zigzag,
-};
+use super::packed::{CELL_DELTA_VERSION, Cursor, MAX_PACKED_BYTES, put_column, put_varint, unzigzag, zigzag};
 use super::tree::Leaf;
 use super::world::{CHUNK_CELLS, CHUNK_DEPTH, ChunkCells, ChunkKey, MAX_MATERIALS};
 use super::{MAX_SUPERSAMPLE, VoxelError, morton};
@@ -69,7 +67,11 @@ pub fn expand_morton(
         return Ok((counts, materials));
     };
     if cells.key != key {
-        return Err(bad(format!("ChunkCells carries key {:?}, expected {:?}", cells.key.to_array(), key.to_array())));
+        return Err(bad(format!(
+            "ChunkCells carries key {:?}, expected {:?}",
+            cells.key.to_array(),
+            key.to_array()
+        )));
     }
     if cells.palette.len() > MAX_MATERIALS
         || cells.palette.windows(2).any(|w| w[0] >= w[1])
@@ -212,9 +214,7 @@ pub fn encode_cell_delta(
 
     let mut changed: Vec<u32> = Vec::new();
     for m in 0..CHUNK_CELLS {
-        if edit_counts[m] != base_counts[m]
-            || (edit_counts[m] > 0 && edit_mats[m] != base_mats[m])
-        {
+        if edit_counts[m] != base_counts[m] || (edit_counts[m] > 0 && edit_mats[m] != base_mats[m]) {
             changed.push(m as u32);
         }
     }
@@ -292,10 +292,7 @@ pub fn decode_cell_delta(
 ) -> Result<Option<ChunkCells>, VoxelError> {
     let bad = |what: &str| VoxelError(format!("chunk {:?} delta: {what}", key.to_array()));
     if bytes.len() > MAX_PACKED_BYTES {
-        return Err(bad(&format!(
-            "{} bytes exceeds the delta record cap {MAX_PACKED_BYTES}",
-            bytes.len()
-        )));
+        return Err(bad(&format!("{} bytes exceeds the delta record cap {MAX_PACKED_BYTES}", bytes.len())));
     }
     if !(1..=MAX_SUPERSAMPLE).contains(&supersample) {
         return Err(bad(&format!("supersample {supersample} is not from 1 to {MAX_SUPERSAMPLE}")));
@@ -394,9 +391,9 @@ pub fn decode_cell_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Vec3;
     use crate::recipe::Generator;
     use crate::voxel::world::WorldGrid;
-    use crate::Vec3;
 
     #[test]
     fn canonical_cells_and_per_cell_deltas_round_trip_and_elide_reverts() {
@@ -423,7 +420,10 @@ mod tests {
         // Expanding and re-canonicalising reproduces `Generator::chunk`'s leaves and palette to the bit,
         // and `ChunkCells::to_chunk` rebuilds the exact `Chunk` (including VoxTree moments).
         let (mut counts, mut mats) = expand_morton(key, grid.supersample, Some(&base_cells)).unwrap();
-        assert_eq!(canonical_cells(key, grid.supersample, &counts, &mats).unwrap().as_ref(), Some(&base_cells));
+        assert_eq!(
+            canonical_cells(key, grid.supersample, &counts, &mats).unwrap().as_ref(),
+            Some(&base_cells)
+        );
         assert_eq!(base_cells.to_chunk(&grid).unwrap(), base_chunk);
 
         // Unedited (`base == edited`) produces `None` (zero delta bytes).
@@ -456,9 +456,8 @@ mod tests {
             delta_bytes.len(),
             full_packed.len()
         );
-        let decoded = decode_cell_delta(&delta_bytes, grid.supersample, key, Some(&base_cells))
-            .unwrap()
-            .unwrap();
+        let decoded =
+            decode_cell_delta(&delta_bytes, grid.supersample, key, Some(&base_cells)).unwrap().unwrap();
         assert_eq!(decoded, edited);
 
         // Revert all 5 cells in reverse order: canonical_cells equals `base_cells` and delta is `None`.

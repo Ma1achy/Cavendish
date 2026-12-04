@@ -279,7 +279,7 @@ pub fn write_with(
     let poses = crate::Poses::new(spec);
     if poses.tracks().is_some() {
         for (n, body) in spec.bodies.iter().enumerate() {
-            if body.motion.as_live().is_none() {
+            if body.motion.as_live().is_none() && poses.frames_of(n) == 0 {
                 continue;
             }
             for &t in time.iter() {

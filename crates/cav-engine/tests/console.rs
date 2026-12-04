@@ -100,6 +100,62 @@ fn a_hidden_body_stays_hidden_when_renamed_and_a_new_scene_shows_all() {
 }
 
 #[test]
+fn a_motion_tree_from_every_surface() {
+    // TASK-S6-10, M7. Criterion, written first: a tree set at `bodies[0].motion` from the console
+    // and by `Command::Set` (what `cav set` and MCP's `scene_set` send) give the same spec bytes,
+    // one step each, taken back by one undo; a field four levels down is set by its path; a
+    // sequence whose pieces do not meet is refused naming the joint's path, the gap in metres and
+    // the body, and nothing changes; `ls` lists a part's fields with their units.
+    let tree = serde_json::json!({ "Sequence": [
+        { "until": 10.0, "motion": { "Pass": { "from": [0.0, 0.0, 1.0], "to": [4.0, 0.0, 1.0], "start": 0.0, "speed": 1.0 } } },
+        { "until": 20.0, "motion": { "Warp": { "map": { "Rate": { "rate": 1.0, "offset": 0.0 } },
+            "motion": { "Sum": [ { "Static": { "position": [4.0, 0.0, 1.0] } },
+                                 { "Linear": { "centre": [0.0, 0.0, 0.0], "amplitude": [0.0, 0.0, 0.5], "frequency": 0.05, "phase": 90.0 } } ] } } } }
+    ] });
+    let mut by_line = Engine::new();
+    by_line.run_line("load comb").unwrap();
+    let before = by_line.spec().clone();
+    let depth = by_line.depth().0;
+    by_line.run_line(&format!("set bodies[0].motion {tree}")).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(by_line.depth().0, depth + 1, "one step");
+    let mut by_command = Engine::new();
+    by_command.run_line("load comb").unwrap();
+    by_command
+        .apply(Command::Set { path: "bodies[0].motion".into(), value: tree, continues: false })
+        .unwrap();
+    assert_eq!(by_command.spec().to_ron(), by_line.spec().to_ron(), "the same spec bytes");
+    assert_eq!(Engine::replay(by_line.journal()).unwrap().spec(), by_line.spec());
+    // A field four levels down, by its path.
+    let deep = "bodies[0].motion.Sequence[1].motion.Warp.motion.Sum[1].Linear.frequency";
+    by_line.run_line(&format!("set {deep} 0.1")).unwrap_or_else(|why| panic!("{why}"));
+    let listing =
+        cav_sim::paths::ls(by_line.spec(), "bodies[0].motion.Sequence[1].motion.Warp.motion.Sum[1].Linear")
+            .unwrap();
+    let text = format!("{listing:?}");
+    assert!(
+        text.contains("frequency") && text.contains("Hz") && text.contains("phase") && text.contains('°'),
+        "{text}"
+    );
+    by_line.run_line("undo").unwrap();
+    by_line.run_line("undo").unwrap();
+    assert_eq!(by_line.spec().to_ron(), before.to_ron(), "two edits, two undos, the bytes it was");
+    // Control: a frequency that breaks the joint is refused in words, and nothing changes.
+    by_line
+        .run_line(&format!(
+            "set bodies[0].motion {}",
+            serde_json::to_string(&by_command.spec().bodies[0].motion).unwrap()
+        ))
+        .unwrap();
+    let held = by_line.spec().clone();
+    let why = by_line.run_line(&format!("set {deep} 0.0625")).unwrap_err();
+    assert!(
+        why.contains("bodies[0].motion.Sequence[0]") && why.contains("jump of") && why.contains(" m"),
+        "{why}"
+    );
+    assert_eq!(by_line.spec(), &held);
+}
+
+#[test]
 fn orientation_from_every_surface() {
     // TASK-S6-09, P9. Criterion, written first: `set bodies[0].orientation …` typed at the console
     // and the same `Command::Set` (what `cav set` and MCP's `scene_set` both send) give the same

@@ -48,17 +48,20 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use cav_core::recipe::Recipe;
-use cav_core::voxel::delta::{canonical_cells, canonicalise, decode_cell_delta, encode_cell_delta, expand_morton};
-use cav_core::voxel::packed::{self, CELL_DELTA_VERSION, MAX_PACKED_BYTES, PACKED_VERSION, SEALED_VERSION};
-use cav_core::voxel::world::{
-    CHUNK_SIDE, Chunk, ChunkCells, ChunkKey, MAX_KEY, MAX_MATERIALS, WorldGrid,
+use cav_core::voxel::delta::{
+    canonical_cells, canonicalise, decode_cell_delta, encode_cell_delta, expand_morton,
 };
+use cav_core::voxel::packed::{self, CELL_DELTA_VERSION, MAX_PACKED_BYTES, PACKED_VERSION, SEALED_VERSION};
+use cav_core::voxel::world::{CHUNK_SIDE, Chunk, ChunkCells, ChunkKey, MAX_KEY, MAX_MATERIALS, WorldGrid};
 use cav_core::voxel::{MAX_SUPERSAMPLE, VoxelError, morton};
 
 use super::base::{BaseSpec, LayerSpec as PlanetLayerSpec, MAX_LAYERS};
 use super::octree::chunk_keys;
 use super::recipe::RecipeSpec;
-use super::{LodSpec, MIN_PITCH, MAX_PIECES, MaterialSpec, PieceKind, PieceSpec, StreamSpec, WalkKind, World, WorldReadSpec, WorldSpec};
+use super::{
+    LodSpec, MAX_PIECES, MIN_PITCH, MaterialSpec, PieceKind, PieceSpec, StreamSpec, WalkKind, World,
+    WorldReadSpec, WorldSpec,
+};
 use crate::spec::limits;
 
 /// Magic bytes of a saved recipe+delta world file.
@@ -329,9 +332,7 @@ impl SavedWorld {
             let span = (i128::from(hi[a]) - i128::from(lo[a]) + 1) as u64;
             total_cells = total_cells.saturating_mul(span);
             if total_cells > MAX_FILL_CELLS {
-                return Err(format!(
-                    "saved world: fill_cells box covers more than {MAX_FILL_CELLS} cells"
-                ));
+                return Err(format!("saved world: fill_cells box covers more than {MAX_FILL_CELLS} cells"));
             }
         }
 
@@ -364,9 +365,7 @@ impl SavedWorld {
                         for ly in y0..=y1 {
                             for lx in x0..=x1 {
                                 let m = morton::encode([lx, ly, lz]) as usize;
-                                if counts[m] != target_count
-                                    || (target_count > 0 && mats[m] != target_mat)
-                                {
+                                if counts[m] != target_count || (target_count > 0 && mats[m] != target_mat) {
                                     counts[m] = target_count;
                                     mats[m] = target_mat;
                                     modified = true;
@@ -375,8 +374,8 @@ impl SavedWorld {
                         }
                     }
                     if modified {
-                        let next = canonical_cells(key, self.spec.supersample, &counts, &mats)
-                            .map_err(|e| e.0)?;
+                        let next =
+                            canonical_cells(key, self.spec.supersample, &counts, &mats).map_err(|e| e.0)?;
                         self.record_canonical(key, base.as_ref(), next)?;
                         chunks_changed += 1;
                     }
@@ -459,21 +458,14 @@ impl SavedWorld {
         let new_w = entry_weight(canonical.as_ref());
         let old_w = self.edits.get(&key).map_or(0, |old| entry_weight(old.as_ref()));
         if !self.edits.contains_key(&key) && self.edits.len() >= MAX_DELTA_CHUNKS {
-            return Err(format!(
-                "saved world: delta exceeds MAX_DELTA_CHUNKS ({MAX_DELTA_CHUNKS})"
-            ));
+            return Err(format!("saved world: delta exceeds MAX_DELTA_CHUNKS ({MAX_DELTA_CHUNKS})"));
         }
         let next_bytes = self
             .bytes
             .saturating_sub(old_w)
             .checked_add(new_w)
             .filter(|&b| b <= self.cap)
-            .ok_or_else(|| {
-                format!(
-                    "saved world: delta memory exceeds its {} byte cap",
-                    self.cap
-                )
-            })?;
+            .ok_or_else(|| format!("saved world: delta memory exceeds its {} byte cap", self.cap))?;
         self.edits.insert(key, canonical);
         self.bytes = next_bytes;
         Ok(())
@@ -581,7 +573,7 @@ impl SavedWorld {
             (FLAG_CONTROL_UNCANONICAL, list)
         } else if control.save_all_chunks {
             let world = self.to_world();
-            let keys = chunk_keys(&world, &|| false).map_err(|e| e)?.unwrap_or_default();
+            let keys = chunk_keys(&world, &|| false)?.unwrap_or_default();
             if keys.len() > MAX_DELTA_CHUNKS {
                 return Err(format!("saved world: {} chunks exceeds {MAX_DELTA_CHUNKS}", keys.len()));
             }
@@ -598,12 +590,11 @@ impl SavedWorld {
                 let base = self.generated_cells(key)?;
                 let packed_rec = packed::encode_cells(key, k, edited.as_ref()).map_err(|e| e.0)?;
                 let best_chunk = seal_fn(&packed_rec);
-                let chosen = match encode_cell_delta(key, k, base.as_ref(), edited.as_ref())
-                    .map_err(|e| e.0)?
-                {
-                    Some(cell_delta) if cell_delta.len() < best_chunk.len() => cell_delta,
-                    _ => best_chunk,
-                };
+                let chosen =
+                    match encode_cell_delta(key, k, base.as_ref(), edited.as_ref()).map_err(|e| e.0)? {
+                        Some(cell_delta) if cell_delta.len() < best_chunk.len() => cell_delta,
+                        _ => best_chunk,
+                    };
                 list.push((key, chosen));
             }
             (FLAG_CANONICAL, list)
@@ -611,7 +602,8 @@ impl SavedWorld {
 
         let content_hash = self.content_hash();
         let body_bytes: usize = entries.iter().map(|(_, r)| 28 + r.len()).sum();
-        let total = FIXED_HEADER_BYTES + mat_bytes.len() + 4 + recipe_bytes.len() + 4 + extras.len() + 4 + body_bytes;
+        let total =
+            FIXED_HEADER_BYTES + mat_bytes.len() + 4 + recipe_bytes.len() + 4 + extras.len() + 4 + body_bytes;
         if total > MAX_WORLD_FILE_BYTES {
             return Err(format!("saved world: {total} bytes exceeds {MAX_WORLD_FILE_BYTES}"));
         }
@@ -648,6 +640,7 @@ impl SavedWorld {
     /// # Errors
     /// When the header, recipe, materials, extras, delta records or hashes fail validation, or when
     /// decoded delta memory passes `cap`.
+    #[allow(clippy::type_complexity)]
     pub fn decode_with(
         bytes: &[u8],
         cap: usize,
@@ -688,9 +681,8 @@ impl SavedWorld {
         }
         let expected_content_hash = u64::from_le_bytes(head[12..20].try_into().unwrap_or_default());
         let expected_recipe_hash = u64::from_le_bytes(head[20..28].try_into().unwrap_or_default());
-        let origin = [28, 36, 44].map(|at| {
-            f64::from_bits(u64::from_le_bytes(head[at..at + 8].try_into().unwrap_or_default()))
-        });
+        let origin = [28, 36, 44]
+            .map(|at| f64::from_bits(u64::from_le_bytes(head[at..at + 8].try_into().unwrap_or_default())));
         let pitch = f64::from_bits(u64::from_le_bytes(head[52..60].try_into().unwrap_or_default()));
         if !(pitch.is_finite() && (MIN_PITCH..=100.0).contains(&pitch))
             || !origin.iter().all(|v| v.is_finite())
@@ -701,9 +693,7 @@ impl SavedWorld {
         let materials = decode_materials(&mut cur, materials_len).map_err(|e| bad(&e))?;
         let recipe_len = cur.u32().map_err(|e| bad(&e))? as usize;
         if recipe_len > MAX_WORLD_SPEC_BYTES {
-            return Err(bad(&format!(
-                "recipe length {recipe_len} exceeds {MAX_WORLD_SPEC_BYTES}"
-            )));
+            return Err(bad(&format!("recipe length {recipe_len} exceeds {MAX_WORLD_SPEC_BYTES}")));
         }
         let recipe_slice = cur.take(recipe_len).map_err(|e| bad(&e))?;
         let core_recipe = Recipe::from_bytes(recipe_slice).map_err(|e| bad(&e.0))?;
@@ -714,9 +704,7 @@ impl SavedWorld {
 
         let extras_len = cur.u32().map_err(|e| bad(&e))? as usize;
         if extras_len > MAX_WORLD_SPEC_BYTES {
-            return Err(bad(&format!(
-                "extras length {extras_len} exceeds {MAX_WORLD_SPEC_BYTES}"
-            )));
+            return Err(bad(&format!("extras length {extras_len} exceeds {MAX_WORLD_SPEC_BYTES}")));
         }
         let extras_slice = cur.take(extras_len).map_err(|e| bad(&e))?;
         let (pieces, stream, read, lod, base) = decode_extras(extras_slice).map_err(|e| bad(&e))?;
@@ -753,8 +741,8 @@ impl SavedWorld {
         let mut prev_key: Option<ChunkKey> = None;
         for _ in 0..delta_count {
             let key_raw = cur.take(24).map_err(|e| bad(&e))?;
-            let coords = [0, 8, 16]
-                .map(|o| i64::from_le_bytes(key_raw[o..o + 8].try_into().unwrap_or_default()));
+            let coords =
+                [0, 8, 16].map(|o| i64::from_le_bytes(key_raw[o..o + 8].try_into().unwrap_or_default()));
             let key = ChunkKey::checked(coords[0], coords[1], coords[2])
                 .ok_or_else(|| bad(&format!("delta chunk key {coords:?} is outside ±{MAX_KEY}")))?;
             if prev_key.is_some_and(|prev| key <= prev) {
@@ -764,9 +752,7 @@ impl SavedWorld {
 
             let rec_len = cur.u32().map_err(|e| bad(&e))? as usize;
             if rec_len == 0 || rec_len > MAX_PACKED_BYTES {
-                return Err(bad(&format!(
-                    "delta record length {rec_len} is not in 1..={MAX_PACKED_BYTES}"
-                )));
+                return Err(bad(&format!("delta record length {rec_len} is not in 1..={MAX_PACKED_BYTES}")));
             }
             let rec_bytes = cur.take(rec_len).map_err(|e| bad(&e))?;
             if control.skip_delta {
@@ -774,10 +760,8 @@ impl SavedWorld {
             }
             let base_cells = out.generated_cells(key)?;
             let decoded = match rec_bytes[0] {
-                CELL_DELTA_VERSION => {
-                    decode_cell_delta(rec_bytes, supersample, key, base_cells.as_ref())
-                        .map_err(|e| bad(&e.0))?
-                }
+                CELL_DELTA_VERSION => decode_cell_delta(rec_bytes, supersample, key, base_cells.as_ref())
+                    .map_err(|e| bad(&e.0))?,
                 PACKED_VERSION | SEALED_VERSION => {
                     let plain = unseal_fn(rec_bytes).map_err(|e| bad(&e.0))?;
                     packed::decode_cells(&plain, supersample, key).map_err(|e| bad(&e.0))?
@@ -880,9 +864,7 @@ impl<'a> SliceCursor<'a> {
 
     fn f64(&mut self) -> Result<f64, String> {
         let b = self.take(8)?;
-        Ok(f64::from_bits(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])))
+        Ok(f64::from_bits(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])))
     }
 
     fn string(&mut self, max_bytes: usize) -> Result<String, String> {
@@ -946,11 +928,7 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
         let conductivity = cur.opt_f64(mask, 2)?;
         let heat_capacity = cur.opt_f64(mask, 3)?;
         let expansion = cur.opt_f64(mask, 4)?;
-        let source = if mask & (1 << 5) != 0 {
-            Some(cur.string(MAX_STRING_BYTES)?)
-        } else {
-            None
-        };
+        let source = if mask & (1 << 5) != 0 { Some(cur.string(MAX_STRING_BYTES)?) } else { None };
         out.push(MaterialSpec {
             label,
             density,
@@ -1095,5 +1073,11 @@ fn decode_extras(
     if !cur.bytes.is_empty() {
         return Err("trailing bytes in extras section".into());
     }
-    Ok((pieces, StreamSpec { tower_radius }, WorldReadSpec { radius, tolerance, walk }, LodSpec { error_px }, base))
+    Ok((
+        pieces,
+        StreamSpec { tower_radius },
+        WorldReadSpec { radius, tolerance, walk },
+        LodSpec { error_px },
+        base,
+    ))
 }

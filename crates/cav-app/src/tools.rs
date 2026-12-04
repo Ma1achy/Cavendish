@@ -361,6 +361,7 @@ fn body_hit_visible(
 ) -> Option<BodyHit> {
     let spec = engine.spec();
     let time = engine.time();
+    let poses = spec.poses();
     let (o, d) = (cav_core::Vec3::from_array(origin), cav_core::Vec3::from_array(direction));
     let mut best: Option<BodyHit> = None;
     for (n, body) in spec.bodies.iter().enumerate() {
@@ -372,7 +373,7 @@ fn body_hit_visible(
             continue;
         }
         let Some(occupancy) = engine.body_occupancy(n) else { continue };
-        let pose = body.pose_in(spec, time);
+        let pose = poses.pose(n, time);
         let cast = occupancy.cast_posed(pose.position, pose.rotation, o, d, max_t);
         if let Some(hit) = cast.hit
             && best.is_none_or(|b| hit.t < b.t)

@@ -1681,12 +1681,10 @@ fn a_saved_world_reloads_its_bytes() {
     read_scene.world.as_mut().unwrap().read.radius = 4.0;
     read_scene.array.towers[0].position = [6.0, 6.0, 18.0];
     let readers = crate::read::Readers::new(&read_scene);
-    let read_e = super::read_world_of(&world_edited, &read_scene, &readers, &[0.0], &|| false)
-        .unwrap()
-        .unwrap();
-    let read_r = super::read_world_of(&world_reloaded, &read_scene, &readers, &[0.0], &|| false)
-        .unwrap()
-        .unwrap();
+    let read_e =
+        super::read_world_of(&world_edited, &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
+    let read_r =
+        super::read_world_of(&world_reloaded, &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
     assert_eq!(
         read_r.towers[0].audited.reading.lower.to_bits(),
         read_e.towers[0].audited.reading.lower.to_bits()
@@ -1762,9 +1760,7 @@ fn a_saved_world_reloads_its_bytes() {
         "skip_delta control misses edited chunk"
     );
     let read_skipped =
-        super::read_world_of(&skipped.to_world(), &read_scene, &readers, &[0.0], &|| false)
-            .unwrap()
-            .unwrap();
+        super::read_world_of(&skipped.to_world(), &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
     assert_ne!(
         read_skipped.towers[0].gradiometer.to_bits(),
         read_e.towers[0].gradiometer.to_bits(),

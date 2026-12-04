@@ -685,6 +685,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             read: Default::default(),
             lod: cav_sim::world::LodSpec { error_px: 32.0 },
             base: Default::default(),
+            recipe: None,
         };
         World::new(&spec)
     };

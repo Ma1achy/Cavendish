@@ -150,10 +150,8 @@ impl WorldKeys {
             for ((idx, layer), solid) in core_recipe.layers.iter().enumerate().zip(generator.solids()) {
                 let mat = usize::from(solid.material());
                 let density = spec.materials.get(mat).map_or(0.0, |m| m.density);
-                let one_layer = cav_core::recipe::Recipe {
-                    seed: core_recipe.seed,
-                    layers: vec![layer.clone()],
-                };
+                let one_layer =
+                    cav_core::recipe::Recipe { seed: core_recipe.seed, layers: vec![layer.clone()] };
                 let mut hash = Fnv::new();
                 hash.bytes(b"recipe-layer")
                     .word(u64::from(recipe_spec.version))

@@ -707,11 +707,7 @@ impl Expr {
         }
         match cur.byte()? {
             0 => Ok(Self::Const(cur.f64()?)),
-            1 => Ok(Self::Value {
-                spacing_log2: cur.i32()?,
-                amplitude: cur.f64()?,
-                salt: cur.u32()?,
-            }),
+            1 => Ok(Self::Value { spacing_log2: cur.i32()?, amplitude: cur.f64()?, salt: cur.u32()? }),
             2 => Ok(Self::Sines { wavelength: cur.f64()?, salt: cur.u32()? }),
             tag @ 3..=6 => {
                 let a = Box::new(Self::read(cur, depth + 1, nodes)?);

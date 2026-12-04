@@ -160,7 +160,7 @@ impl<'a> Matter<'a> {
     #[must_use]
     pub fn new(engine: &'a Engine, ground: f64, camera: &Aabb) -> Self {
         let spec = engine.spec();
-        let (time, gravity) = (engine.time(), spec.array.instrument.gravity);
+        let (time, poses) = (engine.time(), spec.poses());
         let bodies = spec
             .bodies
             .iter()
@@ -172,7 +172,7 @@ impl<'a> Matter<'a> {
             .filter_map(|(n, body)| {
                 let tree = engine.body_tree(n).map(|tree| &**tree);
                 (tree.is_some() || body.radius > 0.0).then(|| Body {
-                    at: body.position(time, gravity),
+                    at: poses.position(n, time).to_array(),
                     tree,
                     radius: if body.shape.is_some() { 0.0 } else { body.radius },
                 })
@@ -236,16 +236,18 @@ impl<'a> Matter<'a> {
         let to: [i64; 3] =
             std::array::from_fn(|a| clamp_cell(((region.max[a] - o[a]) / pitch).floor() + 2.0));
         let item_count = world.pieces.len() + world.recipe.as_ref().map_or(0, |r| r.layers.len());
-        if solids_out.is_some()
-            && cell_count(from, to).saturating_mul(item_count as u64) <= MAX_COVER_CELLS
-        {
+        if solids_out.is_some() && cell_count(from, to).saturating_mul(item_count as u64) <= MAX_COVER_CELLS {
             // Every piece in this region is guaranteed to fit inside `MAX_COVER_CELLS`: none goes
             // to `solids`.
             return None;
         }
         let mut used = 0u64;
         let mut cells = Cells { bricks: HashMap::new() };
-        let mut add_box = |lo_m: [f64; 3], hi_m: [f64; 3], solids_out: &mut Option<&mut Vec<Solid>>| {
+        let add_box = |lo_m: [f64; 3],
+                       hi_m: [f64; 3],
+                       used: &mut u64,
+                       cells: &mut Cells,
+                       solids_out: &mut Option<&mut Vec<Solid>>| {
             let side = |a: usize| cell_span(lo_m[a], hi_m[a], o[a], pitch, k);
             if let (Some(x), Some(y), Some(z)) = (side(0), side(1), side(2)) {
                 let spans = [x, y, z];
@@ -256,7 +258,7 @@ impl<'a> Matter<'a> {
                     return;
                 }
                 if used.saturating_add(count) <= MAX_COVER_CELLS {
-                    used += count;
+                    *used += count;
                     if solids_out.is_none() {
                         cells.fill(lo, hi);
                     }
@@ -276,7 +278,7 @@ impl<'a> Matter<'a> {
                 PieceKind::Box { centre, size } => {
                     let lo_m = [0, 1, 2].map(|a| centre[a] - 0.5 * size[a]);
                     let hi_m = [0, 1, 2].map(|a| centre[a] + 0.5 * size[a]);
-                    add_box(lo_m, hi_m, &mut solids_out);
+                    add_box(lo_m, hi_m, &mut used, &mut cells, &mut solids_out);
                 }
                 PieceKind::Terrain { lo, hi, bottom, level, relief, wavelength, seed } => {
                     let terrain = Terrain {
@@ -306,7 +308,7 @@ impl<'a> Matter<'a> {
             for layer in &recipe.layers {
                 match layer {
                     cav_core::recipe::Layer::Slab { lo, hi, .. } => {
-                        add_box(*lo, *hi, &mut solids_out);
+                        add_box(*lo, *hi, &mut used, &mut cells, &mut solids_out);
                     }
                     cav_core::recipe::Layer::HeightField { lo, hi, bottom, height, .. } => {
                         let (_, r_hi) = height.range();

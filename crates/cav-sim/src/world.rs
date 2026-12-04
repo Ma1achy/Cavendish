@@ -630,7 +630,7 @@ impl World {
     #[must_use]
     pub fn brick(&self, level: u8, key: ChunkKey) -> Option<Brick> {
         let mut brick = brick_of_pieces(&self.all_pieces(), &self.grid, level, key);
-        if !self.overrides.is_empty() && level >= 1 && level <= 30 {
+        if !self.overrides.is_empty() && (1..=30).contains(&level) {
             apply_overrides_to_brick(&self.overrides, level, key, &mut brick);
         }
         brick
@@ -681,14 +681,9 @@ impl World {
     #[must_use]
     pub fn extent(&self) -> Option<Aabb> {
         let piece_boxes = self.solids.iter().map(|(s, _)| s.bounds());
-        let recipe_boxes = self
-            .generator
-            .iter()
-            .flat_map(|g| g.solids().iter().map(Solid::bounds));
-        let override_boxes = self
-            .overrides
-            .iter()
-            .filter_map(|(&k, entry)| entry.as_ref().map(|_| self.grid.chunk_box(k)));
+        let recipe_boxes = self.generator.iter().flat_map(|g| g.solids().iter().map(Solid::bounds));
+        let override_boxes =
+            self.overrides.iter().filter_map(|(&k, entry)| entry.as_ref().map(|_| self.grid.chunk_box(k)));
         piece_boxes.chain(recipe_boxes).chain(override_boxes).reduce(|a, b| a.union(&b))
     }
 

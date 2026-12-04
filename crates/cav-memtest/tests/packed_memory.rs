@@ -289,9 +289,7 @@ fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
     use cav_core::recipe::{Expr, Layer, Recipe};
     use cav_core::voxel::delta::decode_cell_delta;
     use cav_engine::world::{MAX_DELTA_CHUNKS, SavedWorld, decode_saved_world, encode_saved_world};
-    use cav_sim::world::{
-        BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec,
-    };
+    use cav_sim::world::{BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec};
 
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
