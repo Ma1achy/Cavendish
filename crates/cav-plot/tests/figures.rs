@@ -259,7 +259,13 @@ fn figure_data_is_the_plotted_data() {
         let label = &engine.spec().array.towers[tower].label;
         assert_eq!(header[3 * tower], format!("readout time of {label} [s]"));
         assert_eq!(header[3 * tower + 1], format!("ΔΦ of {label} [rad]"));
-        assert!(same_bits(&columns[3 * tower], &signal.readouts(tower)), "{label}'s times");
+        assert!(
+            same_bits(
+                &columns[3 * tower],
+                &signal.readouts(tower).iter().map(|t| t.seconds()).collect::<Vec<_>>()
+            ),
+            "{label}'s times"
+        );
         assert!(same_bits(&columns[3 * tower + 1], signal.channel(tower, gradiometer)), "{label}'s values");
         let taken: Vec<f64> = signal.taken(tower).iter().map(|t| f64::from(u8::from(*t))).collect();
         assert_eq!(columns[3 * tower + 2], taken);
@@ -773,11 +779,11 @@ fn slow_a_session_with_figures_and_a_bundle_replays_to_the_same_files() {
         }
         files_under(into)
     };
-    // Three figures of three files, a bundle of twenty and a scene; the journal's own file is
+    // Three figures of three files, a bundle of twenty-four (bundle versions 5 and 6) and a scene; the journal's own file is
     // the one thing the session wrote that its journal does not say.
     let mut wrote = files_under(&first);
     assert!(wrote.remove("session.json").is_some());
-    assert_eq!(wrote.len(), 30, "{:?}", wrote.keys().collect::<Vec<_>>());
+    assert_eq!(wrote.len(), 34, "{:?}", wrote.keys().collect::<Vec<_>>());
     for name in ["periodogram.json", "signal.csv", "cadence.svg", "bundle/manifest.json", "scene.ron"] {
         assert!(wrote.contains_key(name), "no {name}");
     }
@@ -902,9 +908,14 @@ fn a_flight_figure_says_which_shots_were_taken() {
     let shots = cav_sim::read::shots(engine.spec()).unwrap();
     let mut row = 0;
     for tower in 0..shots.towers() {
-        for k in shots.touching(tower, [0.0, 40.0]) {
+        for k in shots.touching(tower, [0.0.into(), 40.0.into()]) {
             let taken = f64::from(u8::from(shots.taken(tower, k)));
-            let expected = [(tower + 1) as f64, shots.launch(tower, k), shots.readout(tower, k), taken];
+            let expected = [
+                (tower + 1) as f64,
+                shots.launch(tower, k).seconds(),
+                shots.readout(tower, k).seconds(),
+                taken,
+            ];
             let found = [columns[0][row], columns[1][row], columns[2][row], columns[3][row]];
             assert!(same_bits(&found, &expected), "row {row}: {found:?} against {expected:?}");
             row += 1;
@@ -971,7 +982,8 @@ fn gpu_a_lost_shot_is_a_gap_in_the_png() {
             .count()
     };
     let signal = engine.signal().1.unwrap().clone();
-    let (times, taken) = (signal.readouts(0), signal.taken(0));
+    let (times, taken) =
+        (signal.readouts(0).iter().map(|t| t.seconds()).collect::<Vec<f64>>(), signal.taken(0));
     let mut lost = 0;
     for k in 1..times.len() - 1 {
         // A shot not taken with one not taken either side: nothing of the series is near it.

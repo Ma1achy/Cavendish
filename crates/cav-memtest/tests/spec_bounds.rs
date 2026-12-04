@@ -439,7 +439,7 @@ fn a_bundle_is_written_without_a_second_copy() {
     let _ = std::fs::remove_dir_all(&dir);
     let build = cav_sim::bundle::Build { version: "test".into(), revision: "none".into(), dirty: None };
     let (files, peak) = peak_during(|| cav_sim::bundle::write(&dir, &scene, &signal, &build, None).unwrap());
-    assert_eq!(files.len(), 20);
+    assert_eq!(files.len(), 24);
     eprintln!("a bundle of 2 × 1,000,000: {} KiB held at once while writing", peak >> 10);
     assert!(peak <= 2 * MIB, "{peak} bytes at once to write a 74 MB bundle");
     let written: u64 = files.iter().map(|file| std::fs::metadata(file).unwrap().len()).sum();

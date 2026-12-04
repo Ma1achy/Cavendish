@@ -111,7 +111,7 @@ impl Table {
                     return f64::NAN;
                 }
                 match column % 3 {
-                    0 => signal.readout(tower, row),
+                    0 => signal.readout(tower, row).seconds(),
                     1 => signal.channel(tower, *channel)[row],
                     _ => f64::from(u8::from(signal.taken(tower)[row])),
                 }
@@ -317,8 +317,8 @@ fn table(engine: &Engine, figure: &Figure) -> Result<Table, String> {
             for n in 0..shots.towers().min(plots::MAX_FLIGHT_ROWS) {
                 for shot in plots::flights_drawn(shots, n, span).1 {
                     tower.push((n + 1) as f64);
-                    launch.push(shot.launch);
-                    readout.push(shot.readout);
+                    launch.push(shot.launch.seconds());
+                    readout.push(shot.readout.seconds());
                     taken.push(f64::from(u8::from(shot.taken)));
                 }
             }
