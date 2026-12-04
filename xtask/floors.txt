@@ -237,6 +237,10 @@
 # 7 new quick tests (cav-core: 1 in voxel::kernel::edge_tests; cav-prof: 2 in check::tests;
 # cav-app: 1 in headless::tests; cav: 3 in prof_tests); merged with main after TASK-S25-33:
 # quick 1274 + 7 = 1281.
+# fix/pages-wasm-load (resilient web loader + revision cache-busting across index.html, start.js,
+# worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
+# (start_js_falls_back_from_streaming_and_retries_transient_loads and
+# web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1281 + 2 = 1283.
 # TASK-S24-07 (saved worlds as recipe + canonical sparse edit delta, and RecipeSpec in WorldSpec;
 # K6, X6): 11 new quick tests (cav-core: recipe_bytes_round_trip_and_refuse_corrupt_headers,
 # canonical_cells_and_per_cell_deltas_round_trip_and_elide_reverts; cav-sim:
@@ -247,9 +251,8 @@
 # saved_world_refuses_corrupt_headers_caps_and_non_canonical_deltas in tests/recipe_delta_saving.rs;
 # cav-memtest: a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice; cav-app:
 # recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
-# paper_draws_recipe_and_overridden_world_outlines); merged with main after TASK-S25-36:
-# quick 1281 + 11 = 1292.
-quick 1292
+# paper_draws_recipe_and_overridden_world_outlines): quick 1283 + 11 = 1294.
+quick 1294
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

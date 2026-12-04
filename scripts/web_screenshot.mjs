@@ -178,7 +178,7 @@ if (withoutGpu || withoutAdapter) {
     returnByValue: true,
   }, sessionId);
   const fetched = await send("Runtime.evaluate", {
-    expression: "performance.getEntriesByType('resource').some(r => r.name.endsWith('.wasm'))",
+    expression: "performance.getEntriesByType('resource').some(r => /\\.wasm(?:$|\\?)/.test(r.name))",
     returnByValue: true,
   }, sessionId);
   console.log(`message: ${said.result?.result?.value}`);
