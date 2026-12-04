@@ -1324,8 +1324,11 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
             }
         }
     }
-    let mut step_view = view([0.0, 0.0, 2.8], 0.0, 6.0, 6.0);
-    step_view.seams = cav_sim::world::clipmap::Seams::Off;
+    let mut step_view_across = view([0.0, 0.0, 2.8], 0.0, 6.0, 6.0);
+    step_view_across.seams = cav_sim::world::clipmap::Seams::Off;
+    // Also test a camera with `eye.x == 0.0` coplanar with the `x = 0.0` `L1 | L0` seam plane!
+    let mut step_view_coplanar = view([0.0, -5.0, 2.2], 90.0, 18.0, 6.0);
+    step_view_coplanar.seams = cav_sim::world::clipmap::Seams::Off;
     // Draw explicit LOD step list (`x < 0` at L1, `x >= 0` at L0) while `L1` `(0, y, 0)` remains
     // resident in `step_frame.bricks`!
     let step_list = vec![
@@ -1341,12 +1344,12 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         (0u8, ChunkKey::new(1, 1, 0)),
     ];
     let lod_override = cav_sim::world::lod_view::LodFrame { list: Some(step_list), ..Default::default() };
-    let count_interior_depth_holes = |cull_undrawn: bool| -> usize {
+    let count_interior_depth_holes = |v: &ViewSpec, cull_undrawn: bool| -> usize {
         let r = Renderer::with_samples(&gpu, 1);
         r.world_parts().1.lock().unwrap().cull_against_undrawn_resident = cull_undrawn;
         let f = Frame {
             scene: &scene,
-            view: &step_view,
+            view: v,
             highlight: None,
             time: cav_core::time::Time::ZERO,
             content: PaneContent::Scene,
@@ -1358,10 +1361,26 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         r.draw_complete(&gpu, &target, f).unwrap();
         let depth = gpu.read_r32float(target.resolved_depth()).unwrap();
         let [w, h] = [size[0] as usize, size[1] as usize];
+        // Flood-fill open sky (`depth <= 0.0`) from the top border `y == 0` so perspective-keystoned
+        // skyline valleys at `x = -16` open to the sky are distinguished from interior seam holes.
+        let mut open_sky = vec![false; w * h];
+        let mut stack: Vec<(usize, usize)> = (0..w).filter(|&x| depth[x] <= 0.0).map(|x| (x, 0)).collect();
+        for &(x, y) in &stack {
+            open_sky[y * w + x] = true;
+        }
+        while let Some((x, y)) = stack.pop() {
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h && !open_sky[ny * w + nx] && depth[ny * w + nx] <= 0.0 {
+                    open_sky[ny * w + nx] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
         let mut holes = 0usize;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
-                if depth[y * w + x] <= 0.0 {
+                let idx = y * w + x;
+                if depth[idx] <= 0.0 && !open_sky[idx] {
                     let l = (0..x).any(|xx| depth[y * w + xx] > 0.0);
                     let rr = (x + 1..w).any(|xx| depth[y * w + xx] > 0.0);
                     let u = (0..y).any(|yy| depth[yy * w + x] > 0.0);
@@ -1372,8 +1391,17 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         }
         holes
     };
-    assert_eq!(count_interior_depth_holes(false), 0, "watertight LOD step had interior depth holes");
-    let control_holes = count_interior_depth_holes(true);
+    assert_eq!(
+        count_interior_depth_holes(&step_view_across, false),
+        0,
+        "watertight LOD step (across seam) had interior depth holes"
+    );
+    assert_eq!(
+        count_interior_depth_holes(&step_view_coplanar, false),
+        0,
+        "watertight LOD step (eye.x == 0 coplanar with seam) had interior depth holes"
+    );
+    let control_holes = count_interior_depth_holes(&step_view_across, true);
     assert!(
         control_holes > 0,
         "WL-M2 control B (cull_against_undrawn_resident) failed to leak T-junction holes"

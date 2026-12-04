@@ -132,6 +132,19 @@ fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
     return select(raw, slot.hi_pad.xyz, cell >= vec3<u32>(32u));
 }
 
+// In-plane tangential micro-skirt (`8e-3 * cell`, keeping `pos[axis]` unchanged so triangle plane
+// equations and Reversed-Z depths never tilt) closing `16.8` fixed-point T-junction cracks across
+// greedy-merged quad edges and `L_fine | L_coarse` LOD steps when `Face::Back` culls interiors.
+fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>) -> vec3<f32> {
+    let pad = 8.0e-3 * slot.lo_cell.w;
+    let du = select(-pad, pad, corner_uv.x != 0u);
+    let dv = select(-pad, pad, corner_uv.y != 0u);
+    var p = pos;
+    p[(axis + 1u) % 3u] = p[(axis + 1u) % 3u] + du;
+    p[(axis + 2u) % 3u] = p[(axis + 2u) % 3u] + dv;
+    return p;
+}
+
 fn apply_buried_edge_fault(clip: vec4<f32>, face: u32, plane: u32) -> vec4<f32> {
     if (w.draws.z == 1u) && ((face / 2u) < 2u) && ((plane == 0u) || (plane == 32u)) {
         return vec4<f32>(clip.xy, min(clip.z + 2.0e-3 * clip.w, 0.9999 * clip.w), clip.w);
@@ -147,8 +160,10 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let axis = face / 2u;
     let plane = cell[axis];
     let position = slot_position(slot, cell.xyz);
+    let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
+    let clip_pos = pad_quad_tangent(position, slot, axis, corner_uv);
     var out: MeshOut;
-    out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(position, 1.0), face, plane);
+    out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     out.local = position;
     out.info = vec4<u32>(
         face | (attributes.y << 8u) | (slot.info.x << 16u) | ((slot.info.y & 1u) << 24u),
@@ -204,8 +219,9 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let slot = slots[d.slot];
     let position = slot_position(slot, cell);
+    let clip_pos = pad_quad_tangent(position, slot, axis, c);
     let material = word.y & 255u;
-    out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(position, 1.0), face, plane);
+    out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u) | ((slot.info.y & 1u) << 24u),

@@ -1715,10 +1715,11 @@ fn facing_layer(face: usize) -> u32 {
 const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
 
 /// Which of level-0 `key`'s six neighbours should occlude boundary faces (`WL-M2`):
-/// only neighbours drawn at level 0 (`near_keys`), unless a test fault overrides it.
+/// only neighbours in `occluders` (drawn at level 0 in the current or synchronous batch), unless
+/// a test fault overrides it.
 fn around_l0(
     frame: &WorldFrame,
-    near_keys: &HashSet<ChunkKey>,
+    occluders: &HashSet<ChunkKey>,
     key: ChunkKey,
     buried_drawn: bool,
     cull_undrawn_resident: bool,
@@ -1728,8 +1729,117 @@ fn around_l0(
     }
     AROUND.map(|d| {
         let nb = ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
-        if cull_undrawn_resident { frame.chunks.contains_key(&nb) } else { near_keys.contains(&nb) }
+        if cull_undrawn_resident { frame.chunks.contains_key(&nb) } else { occluders.contains(&nb) }
     })
+}
+
+/// Level-0 chunks in `near` that already hold an up-to-date GPU mesh (or verified-empty entry).
+fn ready_l0_keys(
+    near: &[(ChunkKey, &Arc<ChunkCells>)],
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+) -> HashSet<ChunkKey> {
+    near.iter()
+        .filter_map(|&(key, cells)| {
+            let ready = meshes.contains_key(&key)
+                || empty.get(&key).is_some_and(|(made, _)| Arc::ptr_eq(made, cells));
+            ready.then_some(key)
+        })
+        .collect()
+}
+
+/// True when an existing GPU mesh (or `empty` entry) for `key` has changed `cells` or culled a
+/// boundary face (`around[f] == true`) against a neighbour that is not in `valid_l0` — meaning
+/// drawing its old GPU mesh would expose a missing boundary wall (`WL-M2`).
+fn is_unsealed_l0(
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+    key: ChunkKey,
+    cells: &Arc<ChunkCells>,
+    valid_l0: &HashSet<ChunkKey>,
+    accept_stale_meshes: bool,
+    cull_undrawn_resident: bool,
+) -> bool {
+    if accept_stale_meshes || cull_undrawn_resident {
+        return false;
+    }
+    let has_missing_wall = |around: &[bool; 6]| {
+        (0..6).any(|f| {
+            around[f] && {
+                let d = AROUND[f];
+                let nb =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                !valid_l0.contains(&nb)
+            }
+        })
+    };
+    match (meshes.get(&key), empty.get(&key)) {
+        (Some(mesh), _) => !Arc::ptr_eq(&mesh.source, cells) || has_missing_wall(&mesh.around),
+        (None, Some((made, then))) if Arc::ptr_eq(made, cells) => has_missing_wall(then),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn to_mesh_with<'f>(
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+    near: &[(ChunkKey, &'f Arc<ChunkCells>)],
+    occluders: &HashSet<ChunkKey>,
+    frame: &WorldFrame,
+    eye: cav_core::Vec3,
+    buried_drawn: bool,
+    cull_undrawn_resident: bool,
+) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
+    let Some(grid) = frame.grid else { return Vec::new() };
+    let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
+        .iter()
+        .filter_map(|&(key, cells)| {
+            let now = around_l0(frame, occluders, key, buried_drawn, cull_undrawn_resident);
+            let stale = match (meshes.get(&key), empty.get(&key)) {
+                (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
+                (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
+                _ => false,
+            };
+            let missing = !meshes.contains_key(&key)
+                && empty.get(&key).is_none_or(|(made, _)| !Arc::ptr_eq(made, cells));
+            (missing || stale).then(|| (stale, (grid.chunk_box(key).centre() - eye).length(), key, cells))
+        })
+        .collect();
+    todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    todo
+}
+
+/// Computes the maximal subset of `staged` whose `then[f] == true` neighbours all lie in
+/// `ready_now ∪ promotable`, so background-meshed L0 waves commit atomically without ever drawing
+/// an unbacked culled wall.
+fn promotable_staged_keys(
+    staged: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)>,
+    ready_now: &HashSet<ChunkKey>,
+) -> Vec<ChunkKey> {
+    let mut promotable: HashSet<ChunkKey> = staged.keys().copied().collect();
+    loop {
+        let before = promotable.len();
+        let snap = promotable.clone();
+        promotable.retain(|key| {
+            let (_, then, _) = &staged[key];
+            (0..6).all(|f| {
+                if !then[f] {
+                    return true;
+                }
+                let d = AROUND[f];
+                let nb =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                ready_now.contains(&nb) || snap.contains(&nb)
+            })
+        });
+        if promotable.len() == before {
+            break;
+        }
+    }
+    let mut keys: Vec<ChunkKey> = promotable.into_iter().collect();
+    keys.sort_unstable();
+    keys
 }
 
 /// The one stencil value every ready item and stand-in is given under the control
@@ -2236,6 +2346,12 @@ pub struct WorldGpu {
     background: bool,
     /// Those threads (natively, when `background`).
     mesher: Option<mesher::Mesher>,
+    /// For each in-flight background L0 job, which of its 6 neighbours were in `near_keys` when
+    /// it was handed out (`gpu_a_mesh_made_from_old_neighbours_is_made_again`).
+    sent_near: HashMap<ChunkKey, [bool; 6]>,
+    /// Completed background L0 meshes waiting for same-wave `then[f] == true` partners before
+    /// promoting together to `meshes` / `empty`.
+    staged: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)>,
     /// Reusable CPU staging table for `Persistent::slots`, avoiding a `1.5 MiB` zeroed allocation
     /// on every `prepare_list` call.
     slots_buf: Vec<GpuSlot>,
@@ -2392,6 +2508,8 @@ impl WorldGpu {
         self.background = on && mesher::AVAILABLE;
         if !self.background {
             self.mesher = None;
+            self.sent_near.clear();
+            self.staged.clear();
         }
     }
 
@@ -2420,6 +2538,8 @@ impl WorldGpu {
             }
         }
         self.retired.remove(&(0, key));
+        self.sent_near.remove(&key);
+        self.staged.remove(&key);
     }
 
     /// Lets coarse brick `key` go: its slot and `QuadArena` block given back.
@@ -2462,33 +2582,20 @@ impl WorldGpu {
     fn to_mesh<'f>(
         &self,
         near: &[(ChunkKey, &'f Arc<ChunkCells>)],
-        near_keys: &HashSet<ChunkKey>,
+        occluders: &HashSet<ChunkKey>,
         frame: &WorldFrame,
         eye: cav_core::Vec3,
     ) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
-        let Some(grid) = frame.grid else { return Vec::new() };
-        let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
-            .iter()
-            .filter_map(|&(key, cells)| {
-                let now = around_l0(
-                    frame,
-                    near_keys,
-                    key,
-                    self.buried_faces_drawn,
-                    self.cull_against_undrawn_resident,
-                );
-                let stale = match (self.meshes.get(&key), self.empty.get(&key)) {
-                    (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
-                    (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
-                    _ => false,
-                };
-                let missing = !self.meshes.contains_key(&key)
-                    && self.empty.get(&key).is_none_or(|(made, _)| !Arc::ptr_eq(made, cells));
-                (missing || stale).then(|| (stale, (grid.chunk_box(key).centre() - eye).length(), key, cells))
-            })
-            .collect();
-        todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-        todo
+        to_mesh_with(
+            &self.meshes,
+            &self.empty,
+            near,
+            occluders,
+            frame,
+            eye,
+            self.buried_faces_drawn,
+            self.cull_against_undrawn_resident,
+        )
     }
 
     /// The chunks of `frame` waiting to be meshed for the camera of `view` (`camera` is its
@@ -2700,9 +2807,19 @@ impl WorldGpu {
                 self.meshed ^ self.dropped.rotate_left(32),
             )
         };
-        let mut todo =
-            if self.idle == Some(print) { Vec::new() } else { self.to_mesh(&near, &near_keys, frame, eye) };
-        let nothing_to_mesh = todo.is_empty();
+        let buried_drawn = self.buried_faces_drawn;
+        let cull_undrawn = self.cull_against_undrawn_resident;
+        let accept_stale = self.accept_stale_meshes;
+        let use_cell_ref = self.cell_mesher_reference;
+        let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
+        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
+        let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
+        let initial_occluders = if complete || accept_stale { &near_keys } else { &ready_now };
+        let mut todo = if self.idle == Some(print) {
+            Vec::new()
+        } else {
+            self.to_mesh(&near, initial_occluders, frame, eye)
+        };
         let fingerprint = self.fingerprint(&todo);
         match &self.full {
             Some((at, notes)) if *at == fingerprint => {
@@ -2711,13 +2828,9 @@ impl WorldGpu {
             }
             _ => self.full = None,
         }
-        let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
-        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
-        let mut skipped = if complete || off_frame { 0 } else { todo.len().saturating_sub(most) };
-        todo.truncate(todo.len() - skipped);
-        let buried_drawn = self.buried_faces_drawn;
-        let cull_undrawn = self.cull_against_undrawn_resident;
-        let neighbours_of = |key: ChunkKey| -> [Option<Arc<ChunkCells>>; 6] {
+        let neighbours_of_with = |occluders: &HashSet<ChunkKey>,
+                                  key: ChunkKey|
+         -> [Option<Arc<ChunkCells>>; 6] {
             if buried_drawn {
                 return std::array::from_fn(|_| None);
             }
@@ -2725,15 +2838,14 @@ impl WorldGpu {
                 let d = AROUND[face];
                 let nb =
                     ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
-                if !cull_undrawn && !near_keys.contains(&nb) {
+                if !cull_undrawn && !occluders.contains(&nb) {
                     return None;
                 }
                 frame.chunks.get(&nb).cloned()
             })
         };
-        let use_cell_ref = self.cell_mesher_reference;
-        let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
-            let around = neighbours_of(key);
+        let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
+            let around = neighbours_of_with(occluders, key);
             if use_cell_ref {
                 let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
                     around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
@@ -2744,79 +2856,247 @@ impl WorldGpu {
             }
         };
         let meshing = web_time::Instant::now();
+        let mut skipped = 0usize;
         let mut ready: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> = Vec::new();
         if off_frame {
             let threads = cav_sim::read::threads().max(1);
             let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
+            let near_flags_of = |k: ChunkKey| -> [bool; 6] {
+                AROUND.map(|d| {
+                    near_keys.contains(&ChunkKey::new(
+                        k.x + i64::from(d[0]),
+                        k.y + i64::from(d[1]),
+                        k.z + i64::from(d[2]),
+                    ))
+                })
+            };
             for (key, cells, then, mesh) in mesher.done() {
+                let was_near = self.sent_near.remove(&key);
+                if accept_stale {
+                    ready_now.insert(key);
+                    ready.push((key, cells, then, mesh));
+                    continue;
+                }
+                let Some(was_near) = was_near else { continue };
                 let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
-                let now = around_l0(frame, &near_keys, key, buried_drawn, cull_undrawn);
-                if self.accept_stale_meshes || (current && now == then) {
+                if !current {
+                    continue;
+                }
+                let now_near = near_flags_of(key);
+                let culled_gone = (0..6).any(|f| then[f] && !now_near[f]);
+                let arrived_since_send = (0..6).any(|f| !was_near[f] && now_near[f]);
+                if !culled_gone && !arrived_since_send {
+                    self.staged.insert(key, (cells, then, mesh));
+                }
+            }
+            self.staged.retain(|key, (cells, _, _)| near_now.get(key).is_some_and(|c| Arc::ptr_eq(c, cells)));
+            loop {
+                let before = self.staged.len();
+                let staged_keys: HashSet<ChunkKey> = self.staged.keys().copied().collect();
+                self.staged.retain(|key, (_, then, _)| {
+                    (0..6).all(|f| {
+                        if !then[f] {
+                            return true;
+                        }
+                        let d = AROUND[f];
+                        let nb = ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        );
+                        near_keys.contains(&nb)
+                            && (ready_now.contains(&nb)
+                                || staged_keys.contains(&nb)
+                                || mesher.in_flight.contains(&nb))
+                    })
+                });
+                if self.staged.len() == before {
+                    break;
+                }
+            }
+            for key in promotable_staged_keys(&self.staged, &ready_now) {
+                if let Some((cells, then, mesh)) = self.staged.remove(&key) {
+                    ready_now.insert(key);
                     ready.push((key, cells, then, mesh));
                 }
             }
+            // Synchronously seal any already-drawn L0 chunk whose cells changed or whose neighbour
+            // left `ready_now` (`true -> false`), so no drawn L0 mesh ever exposes a missing wall.
+            if !accept_stale && !cull_undrawn && self.full.is_none() {
+                let mut sync_unsealed: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+                for &(key, cells) in &near {
+                    if ready.iter().any(|r| r.0 == key) {
+                        continue;
+                    }
+                    if is_unsealed_l0(
+                        &self.meshes,
+                        &self.empty,
+                        key,
+                        cells,
+                        &ready_now,
+                        accept_stale,
+                        cull_undrawn,
+                    ) {
+                        sync_unsealed.push((key, cells));
+                    }
+                }
+                for &(key, _) in &sync_unsealed {
+                    ready_now.insert(key);
+                    self.sent_near.remove(&key);
+                    self.staged.remove(&key);
+                }
+                for (key, cells) in sync_unsealed {
+                    let now = around_l0(frame, &ready_now, key, buried_drawn, cull_undrawn);
+                    let mesh = mesh_of_with(&ready_now, key, cells);
+                    ready.push((key, Arc::clone(cells), now, mesh));
+                }
+            }
+            // Refresh `todo` against updated `ready_now` so newly-arrived neighbours trigger
+            // internal face-burying jobs on this same frame and keep `incomplete` accurate.
+            if self.full.is_none() {
+                todo = to_mesh_with(
+                    &self.meshes,
+                    &self.empty,
+                    &near,
+                    &ready_now,
+                    frame,
+                    eye,
+                    buried_drawn,
+                    cull_undrawn,
+                );
+            }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
+            let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
+            let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
             for (_, _, key, cells) in &todo {
-                if taken.contains(key) || mesher.in_flight.contains(key) {
+                if taken.contains(key) || self.staged.contains_key(key) || mesher.in_flight.contains(key) {
                     continue;
                 }
-                if mesher.in_flight.len() >= mesher::IN_FLIGHT_PER_THREAD * threads {
+                if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
                     break;
                 }
-                let now = around_l0(frame, &near_keys, *key, buried_drawn, cull_undrawn);
-                mesher.send(*key, Arc::clone(cells), neighbours_of(*key), now);
+                will_send.push((*key, *cells));
             }
-            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count();
-        } else {
-            let threads = cav_sim::read::threads().max(1);
-            let mesh_batch = |part: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]| -> Vec<Mesh> {
-                let threads = threads.min(part.len()).max(1);
-                if threads == 1 {
-                    return part.iter().map(|(_, _, key, cells)| mesh_of(*key, cells)).collect();
-                }
-                let per = part.len().div_ceil(threads);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = part
-                        .chunks(per)
-                        .map(|share| {
-                            let mesh_of = &mesh_of;
-                            scope.spawn(move || {
-                                share
-                                    .iter()
-                                    .map(|(_, _, key, cells)| mesh_of(*key, cells))
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                })
+            let wave_occluders = if accept_stale {
+                near_keys.clone()
+            } else {
+                let mut s = ready_now.clone();
+                s.extend(will_send.iter().map(|(k, _)| *k));
+                s
             };
-            let mut meshes: Vec<Mesh> = Vec::with_capacity(todo.len());
+            for (key, cells) in will_send {
+                let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
+                let neighbours = neighbours_of_with(&wave_occluders, key);
+                self.sent_near.insert(key, near_flags_of(key));
+                mesher.send(key, Arc::clone(cells), neighbours, now);
+            }
+            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
+                + self.staged.len()
+                + mesher.in_flight.len();
+        } else {
+            if !complete {
+                let mut kept = Vec::with_capacity(todo.len().min(most + 32));
+                let mut unsealed_extra = Vec::new();
+                let mut dropped_count = 0usize;
+                for item in todo {
+                    if kept.len() < most {
+                        kept.push(item);
+                    } else if is_unsealed_l0(
+                        &self.meshes,
+                        &self.empty,
+                        item.2,
+                        item.3,
+                        &ready_now,
+                        accept_stale,
+                        cull_undrawn,
+                    ) {
+                        unsealed_extra.push(item);
+                    } else {
+                        dropped_count += 1;
+                    }
+                }
+                kept.extend(unsealed_extra);
+                todo = kept;
+                skipped = dropped_count;
+            }
+            let threads = cav_sim::read::threads().max(1);
+            let mut batch_occluders =
+                if complete || accept_stale { near_keys.clone() } else { ready_now.clone() };
+            let mut done_items: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> =
+                Vec::with_capacity(todo.len());
+            let mut processed = 0usize;
             for part in todo.chunks(threads * 8) {
+                let has_unsealed = !complete
+                    && part.iter().any(|t| {
+                        is_unsealed_l0(
+                            &self.meshes,
+                            &self.empty,
+                            t.2,
+                            t.3,
+                            &ready_now,
+                            accept_stale,
+                            cull_undrawn,
+                        )
+                    });
                 let late = self.meshes_a_frame.is_none()
                     && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
-                if !complete && !meshes.is_empty() && late {
+                if !complete && !done_items.is_empty() && late && !has_unsealed {
                     break;
                 }
-                meshes.extend(mesh_batch(part));
+                if !complete && !accept_stale {
+                    batch_occluders.extend(part.iter().map(|t| t.2));
+                }
+                let occ_ref = &batch_occluders;
+                let part_meshes: Vec<Mesh> = {
+                    let n_threads = threads.min(part.len()).max(1);
+                    if n_threads == 1 {
+                        part.iter().map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells)).collect()
+                    } else {
+                        let per = part.len().div_ceil(n_threads);
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = part
+                                .chunks(per)
+                                .map(|share| {
+                                    let mesh_of_with = &mesh_of_with;
+                                    scope.spawn(move || {
+                                        share
+                                            .iter()
+                                            .map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells))
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                        })
+                    }
+                };
+                for ((_, _, key, cells), mesh) in part.iter().zip(part_meshes) {
+                    let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
+                    done_items.push((*key, Arc::clone(cells), now, mesh));
+                }
+                processed += part.len();
             }
-            skipped += todo.len() - meshes.len();
-            todo.truncate(meshes.len());
-            ready = todo
-                .iter()
-                .zip(meshes)
-                .map(|((_, _, key, cells), mesh)| {
-                    let now = around_l0(frame, &near_keys, *key, buried_drawn, cull_undrawn);
-                    (*key, Arc::clone(cells), now, mesh)
-                })
-                .collect();
+            skipped += todo.len() - processed;
+            ready = done_items;
         }
+        let nothing_to_mesh = skipped == 0
+            && ready.is_empty()
+            && self.staged.is_empty()
+            && self.mesher.as_ref().is_none_or(|m| m.in_flight.is_empty());
         self.meshed += ready.len() as u64;
         let arena_room = MAX_WORLD_QUADS as u32;
         let make_buffers = |mesh: &mut Mesh, slot: u32| {
-            for vertex in &mut mesh.vertices {
-                vertex.cell[3] = slot as u16;
+            for quad in mesh.vertices.as_chunks_mut::<4>().0 {
+                let face = quad[0].attributes[0];
+                let axis = usize::from(face / 2);
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
+                for vertex in quad {
+                    vertex.cell[3] = slot as u16;
+                    vertex.attributes[2] =
+                        u8::from(vertex.cell[u] > u0) | (u8::from(vertex.cell[v] > v0) << 1);
+                }
             }
             let buffer = |label, contents: &[u8], usage| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2965,10 +3245,23 @@ impl WorldGpu {
             self.idle = nothing_to_mesh.then_some(print);
         }
         if self.full.is_some() {
-            let left = self.to_mesh(&near, &near_keys, frame, eye);
+            let post_occ = if complete || accept_stale {
+                near_keys.clone()
+            } else {
+                ready_l0_keys(&near, &self.meshes, &self.empty)
+            };
+            let left = self.to_mesh(&near, &post_occ, frame, eye);
             let at = self.fingerprint(&left);
             if let Some((then, _)) = &mut self.full {
                 *then = at;
+            }
+        }
+        // When partial batches finished the last missing chunks, check if any older chunks now
+        // want to bury newly-shared faces (`false -> true`) on a later frame (`world.incomplete`).
+        if !complete && skipped == 0 && self.full.is_none() {
+            let post_ready = ready_l0_keys(&near, &self.meshes, &self.empty);
+            if !self.to_mesh(&near, &post_ready, frame, eye).is_empty() {
+                skipped = 1;
             }
         }
         self.incomplete = skipped > 0 && self.full.is_none();
@@ -5352,6 +5645,419 @@ mod tests {
             unsplit_prefix_margin * 5 >= under_camera_keys.len() * 4,
             "control: pre-fix un-split check misrouted only {unsplit_prefix_margin}/{} bricks",
             under_camera_keys.len()
+        );
+    }
+
+    #[test]
+    fn wl_m2_l0_rate_capped_and_off_frame_neighbours_never_leave_unsealed_walls() {
+        // GPU verification fixes `(a)` and `(b)`:
+        // When `Face::Back` culls hollow chunk interiors, no drawn L0 chunk `P` may ever hold
+        // `around[f] == true` unless neighbour `nb = P + AROUND[f]` is ALSO ready and drawn at L0
+        // in that same frame:
+        // (a) Rate-capped (`most = 2`) and off-frame wave-staged (`promotable_staged_keys`)
+        //     arrival never culls `P`'s boundary wall against a waiting neighbour `Q`.
+        // (b) When a formerly-ready neighbour `Q` leaves `near` (clipmap ring shift) while `most`
+        //     is saturated by closer `missing` chunks, `is_unsealed_l0` appends `P` synchronously
+        //     so `P` never draws with a missing outer wall.
+        let grid = WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        let full_chunk = |key: ChunkKey| -> Arc<ChunkCells> {
+            Arc::new(ChunkCells {
+                key,
+                leaves: vec![cav_core::voxel::Leaf { key: 0, level: 5, count: 1, material: 0 }],
+                palette: vec![0],
+            })
+        };
+        let mut frame = WorldFrame {
+            grid: Some(grid),
+            colours: vec![[180, 180, 180]],
+            ring: 16,
+            levels: 1,
+            world: 77,
+            ..WorldFrame::default()
+        };
+        for x in -3..=3 {
+            let k = ChunkKey::new(x, 0, 0);
+            frame.chunks.insert(k, full_chunk(k));
+        }
+
+        let assert_watertight_drawn_l0 =
+            |meshes: &HashMap<ChunkKey, GpuMesh>, near_keys: &HashSet<ChunkKey>| -> usize {
+                let drawn: HashSet<ChunkKey> =
+                    near_keys.iter().copied().filter(|k| meshes.contains_key(k)).collect();
+                let mut unbacked = 0usize;
+                for &k in &drawn {
+                    let around = meshes[&k].around;
+                    for (f, d) in AROUND.iter().enumerate() {
+                        if around[f] {
+                            let nb = ChunkKey::new(
+                                k.x + i64::from(d[0]),
+                                k.y + i64::from(d[1]),
+                                k.z + i64::from(d[2]),
+                            );
+                            if !drawn.contains(&nb) {
+                                unbacked += 1;
+                            }
+                        }
+                    }
+                }
+                unbacked
+            };
+
+        let make_gpu_mesh = |slot: u32, cells: &Arc<ChunkCells>, around: [bool; 6]| GpuMesh {
+            slot,
+            buffers: None,
+            block: None,
+            quads: 6,
+            count: 36,
+            vertex_count: 24,
+            source: Arc::clone(cells),
+            around,
+        };
+
+        // Part (a1): Rate-capped (`most = 2`) arrival across `(0,0,0)..(3,0,0)`.
+        let eye = cav_core::Vec3::new(0.1, 0.0, 4.0);
+        let near_initial: Vec<(ChunkKey, &Arc<ChunkCells>)> = (0..=3)
+            .map(|x| {
+                let k = ChunkKey::new(x, 0, 0);
+                (k, frame.chunks.get(&k).unwrap())
+            })
+            .collect();
+        let near_initial_keys: HashSet<ChunkKey> = near_initial.iter().map(|(k, _)| *k).collect();
+        let mut meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+        let empty: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])> = HashMap::default();
+
+        // Pre-fix control (a): meshing the first 2 chunks against `near_keys` leaves `(1,0,0)`
+        // with `around[+X] == true` while `(2,0,0)` is still unmeshed!
+        let mut control_meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+        for (slot, x) in [0i64, 1].into_iter().enumerate() {
+            let k = ChunkKey::new(x, 0, 0);
+            let old_around = around_l0(&frame, &near_initial_keys, k, false, false);
+            control_meshes.insert(k, make_gpu_mesh(slot as u32, frame.chunks.get(&k).unwrap(), old_around));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&control_meshes, &near_initial_keys),
+            1,
+            "control (a): pre-fix near_keys culling must leave (1,0,0) unbacked towards waiting (2,0,0)"
+        );
+
+        // Fixed step 1 (`most = 2`): only `(0,0,0)` and `(1,0,0)` are in `batch_occluders`.
+        for step in 0..3 {
+            let ready_now = ready_l0_keys(&near_initial, &meshes, &empty);
+            let mut todo =
+                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false);
+            todo.truncate(todo.len().min(2));
+            let mut batch_occ = ready_now.clone();
+            batch_occ.extend(todo.iter().map(|t| t.2));
+            for (i, (_, _, k, cells)) in todo.into_iter().enumerate() {
+                let now = around_l0(&frame, &batch_occ, k, false, false);
+                meshes.insert(k, make_gpu_mesh((step * 4 + i) as u32, cells, now));
+            }
+            assert_eq!(
+                assert_watertight_drawn_l0(&meshes, &near_initial_keys),
+                0,
+                "step {step}: drawn L0 set had an unbacked culled face"
+            );
+        }
+        // After step 2 (all 4 ready + internal face buried), `(1,0,0)` and `(2,0,0)` bury their shared wall.
+        assert!(meshes[&ChunkKey::new(1, 0, 0)].around[1]);
+        assert!(meshes[&ChunkKey::new(2, 0, 0)].around[0]);
+
+        // Part (a2): Off-frame wave staging (`promotable_staged_keys`).
+        let ready_empty: HashSet<ChunkKey> = HashSet::default();
+        let mut staged: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)> = HashMap::default();
+        let k_a = ChunkKey::new(0, 0, 0);
+        let k_b = ChunkKey::new(1, 0, 0);
+        // `A` finishes first with `then[+X] = true` (waiting on `B`).
+        staged.insert(
+            k_a,
+            (
+                Arc::clone(frame.chunks.get(&k_a).unwrap()),
+                [false, true, false, false, false, false],
+                Mesh::default(),
+            ),
+        );
+        assert!(
+            promotable_staged_keys(&staged, &ready_empty).is_empty(),
+            "staged chunk A must wait while partner B is still in flight"
+        );
+        // Once `B` (`then[-X] = true`) finishes, both promote together atomically.
+        staged.insert(
+            k_b,
+            (
+                Arc::clone(frame.chunks.get(&k_b).unwrap()),
+                [true, false, false, false, false, false],
+                Mesh::default(),
+            ),
+        );
+        assert_eq!(promotable_staged_keys(&staged, &ready_empty), vec![k_a, k_b]);
+
+        // Part (b): Ring shift drops `(3,0,0)` from `near` while adding 3 closer `missing` chunks
+        // `(-3,0,0)..(-1,0,0)` under `most = 2`. `(2,0,0)` has `old_around[+X] == true` and MUST
+        // be synchronously sealed (`is_unsealed_l0`).
+        let eye_shifted = cav_core::Vec3::new(-20.0, 0.0, 4.0);
+        let near_shifted: Vec<(ChunkKey, &Arc<ChunkCells>)> = (-3..=2)
+            .map(|x| {
+                let k = ChunkKey::new(x, 0, 0);
+                (k, frame.chunks.get(&k).unwrap())
+            })
+            .collect();
+        let near_shifted_keys: HashSet<ChunkKey> = near_shifted.iter().map(|(k, _)| *k).collect();
+        let ready_shifted = ready_l0_keys(&near_shifted, &meshes, &empty);
+        assert!(is_unsealed_l0(
+            &meshes,
+            &empty,
+            ChunkKey::new(2, 0, 0),
+            frame.chunks.get(&ChunkKey::new(2, 0, 0)).unwrap(),
+            &ready_shifted,
+            false,
+            false,
+        ));
+
+        // Pre-fix control (b): plain `todo.truncate(2)` meshes only `(-3,0,0)` and `(-2,0,0)`,
+        // leaving `(2,0,0)` drawn with `around[+X] == true` against departed `(3,0,0)`!
+        let todo_all =
+            to_mesh_with(&meshes, &empty, &near_shifted, &ready_shifted, &frame, eye_shifted, false, false);
+        let mut control_b: HashMap<ChunkKey, GpuMesh> =
+            meshes.iter().map(|(&k, m)| (k, make_gpu_mesh(m.slot, &m.source, m.around))).collect();
+        for (_, _, k, cells) in todo_all.iter().take(2) {
+            let now = around_l0(&frame, &near_shifted_keys, *k, false, false);
+            control_b.insert(*k, make_gpu_mesh(99, cells, now));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&control_b, &near_shifted_keys),
+            2,
+            "control (b): truncate(2) without unsealed extra leaves unbacked boundary faces"
+        );
+
+        // Fixed step (b): `kept` (`most = 2`) + `unsealed_extra` seals `(2,0,0)` on the same frame!
+        let mut kept = Vec::new();
+        let mut unsealed_extra = Vec::new();
+        for item in todo_all {
+            if kept.len() < 2 {
+                kept.push(item);
+            } else if is_unsealed_l0(&meshes, &empty, item.2, item.3, &ready_shifted, false, false) {
+                unsealed_extra.push(item);
+            }
+        }
+        kept.extend(unsealed_extra);
+        let mut batch_occ = ready_shifted.clone();
+        batch_occ.extend(kept.iter().map(|t| t.2));
+        for (_, _, k, cells) in kept {
+            let now = around_l0(&frame, &batch_occ, k, false, false);
+            meshes.insert(k, make_gpu_mesh(100, cells, now));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&meshes, &near_shifted_keys),
+            0,
+            "fixed (b): synchronous unsealed sealing must leave 0 unbacked boundary faces"
+        );
+    }
+
+    #[test]
+    fn wl_m2_tangential_pad_seals_16_8_subpixel_t_junctions_across_lod_step() {
+        // GPU verification fix `(c)`:
+        // Across a T-junction edge where a coarse `L1` quad spans `2` `L0` cells (`A` to `B`) and
+        // two `L0` quads split that edge at midpoint `M`, hardware `16.8` (`1/256` px) fixed-point
+        // vertex snapping rounds `A`, `B`, and `M` independently by up to `0.5 / 256` px. With
+        // `Face::Back` culling, any subpixel sample inside `triangle(A_hat, M_hat, B_hat)` pierces
+        // straight through the hollow mesh to sky (`depth == 0`).
+        // Verify on an exact `f32` `view_proj` + `16.8` fixed-point rasteriser (including `eye`
+        // coplanar with the `x = 0.0` seam plane and at the `416`-cell clipmap ring distance):
+        // 1. `vs_chunk` (`attributes[2]` corner bits) and `vs_quad` produce bit-for-bit identical
+        //    padded `f32` clip coordinates across all 6 faces.
+        // 2. With `pad = 8.0e-3 * cell`, `0` subpixel samples leak across the T-junction seam.
+        // 3. Control (`pad = 0.0`): `16.8` fixed-point snapping leaks `> 0` subpixel samples!
+        let grid = WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.05, supersample: 1 };
+        let mut one_voxel = ChunkCells::empty(ChunkKey::new(0, 0, 0));
+        let single_mesh = {
+            one_voxel.leaves.push(cav_core::voxel::Leaf { key: 0, level: 0, count: 1, material: 0 });
+            one_voxel.palette.push(0);
+            greedy_mesh_chunk(&one_voxel, [None; 6], 0)
+        };
+        assert_eq!(single_mesh.vertices.len(), 24);
+
+        // Check 1: bit-exact `vs_chunk` == `vs_quad` padded vertex positions on all 6 faces.
+        let slot =
+            GpuSlot { lo_cell: [-1.6, -1.6, 0.0, 0.05], hi_pad: [0.0, 0.0, 1.6, 0.0], info: [0, 1, 1, 0] };
+        let mut chunk_verts = single_mesh.vertices.clone();
+        for quad in chunk_verts.as_chunks_mut::<4>().0 {
+            let face = quad[0].attributes[0];
+            let axis = usize::from(face / 2);
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
+            for vx in quad {
+                vx.attributes[2] = u8::from(vx.cell[u] > u0) | (u8::from(vx.cell[v] > v0) << 1);
+            }
+        }
+        let packed = pack_quads(&single_mesh, 0);
+        let pad_pos = |cell: [u32; 3], axis: usize, c_uv: [u32; 2], pad_scale: f32| -> [f32; 3] {
+            let mut p: [f32; 3] = std::array::from_fn(|i| {
+                if cell[i] >= 32 {
+                    slot.hi_pad[i]
+                } else {
+                    slot.lo_cell[i] + (cell[i] as f32) * slot.lo_cell[3]
+                }
+            });
+            let pad = pad_scale * slot.lo_cell[3];
+            let du = if c_uv[0] != 0 { pad } else { -pad };
+            let dv = if c_uv[1] != 0 { pad } else { -pad };
+            p[(axis + 1) % 3] += du;
+            p[(axis + 2) % 3] += dv;
+            p
+        };
+        let corners_6 = [[0u32, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]];
+        let idx_map = [0usize, 1, 2, 0, 2, 3];
+        for (qi, &[w0, _]) in packed.iter().enumerate() {
+            let plane = w0 & 63;
+            let a = (w0 >> 6) & 31;
+            let b = (w0 >> 11) & 31;
+            let width = ((w0 >> 16) & 31) + 1;
+            let height = ((w0 >> 21) & 31) + 1;
+            let face = (w0 >> 26) & 7;
+            let axis = (face / 2) as usize;
+            let flip = (face & 1) == 0;
+            for k in 0..6 {
+                let raw = corners_6[k];
+                let c = if flip { [raw[1], raw[0]] } else { raw };
+                let mut q_cell = [0u32; 3];
+                q_cell[axis] = plane;
+                q_cell[(axis + 1) % 3] = a + c[0] * width;
+                q_cell[(axis + 2) % 3] = b + c[1] * height;
+                let from_quad = pad_pos(q_cell, axis, c, 8.0e-3);
+
+                let cv = chunk_verts[qi * 4 + idx_map[k]];
+                let c_chunk = [u32::from(cv.attributes[2] & 1), u32::from((cv.attributes[2] >> 1) & 1)];
+                let from_chunk = pad_pos(
+                    [u32::from(cv.cell[0]), u32::from(cv.cell[1]), u32::from(cv.cell[2])],
+                    axis,
+                    c_chunk,
+                    8.0e-3,
+                );
+                assert_eq!(
+                    from_quad.map(f32::to_bits),
+                    from_chunk.map(f32::to_bits),
+                    "face {face} corner {k}: vs_quad != vs_chunk"
+                );
+            }
+        }
+
+        // Check 2 & Control: `16.8` fixed-point T-junction rasteriser across `L1` (`x in [-3.2, 0]`,
+        // `0.10 m` cell, single quad `y in [0.0, 1.6]`) meeting 32 split `L0` `0.05 m` quads on
+        // `x in [0, 1.6]` (`y in [k*0.05, (k+1)*0.05]`), tested both with `eye.x == 0.0` (coplanar
+        // with the `x = 0.0` seam!) and at the `416`-cell (`20.8 m`) clipmap seam distance!
+        let count_16_8_seam_cracks = |pad_scale: f32| -> usize {
+            let [w_px, h_px] = [480.0f32, 270.0f32];
+            let mut leaked = 0usize;
+            for step in 0..24u32 {
+                let mut v = ViewSpec::framing(
+                    &cav_sim::SceneSpec::room(),
+                    cav_sim::NamedView::Top,
+                    cav_sim::Projection::Perspective,
+                    cav_sim::DrawStyle::Shaded,
+                );
+                // Half the views keep `eye.x == 0.0` (coplanar with `x = 0.0` seam!); half sweep
+                // the `20.8 m` (`416`-cell) `stress-1e10-low` seam distance at `30°` pitch.
+                if step < 12 {
+                    v.target = [0.0, 0.8 + 0.013 * (step as f64), 0.0];
+                    v.yaw = 270.0;
+                    v.pitch = 28.0 + 0.37 * (step as f64);
+                    v.distance = 6.5 + 1.1 * (step as f64);
+                } else {
+                    let s = (step - 12) as f64;
+                    v.target = [0.003 * s, 0.8 + 0.017 * s, 0.0];
+                    v.yaw = 195.0 + 3.1 * s;
+                    v.pitch = 30.0;
+                    v.distance = 20.8 + 0.09 * s;
+                }
+                let cam = Camera::new(&v, f64::from(w_px) / f64::from(h_px));
+                let vp = cam.view_proj.to_f32();
+                let org = cam.origin;
+
+                // Snap vertices to hardware `16.8` (`1/256` px), then scale by 16 (`1/4096` px
+                // exact integer grid) so MSAA / sub-`16.8` sample points inside T-junction slivers
+                // are tested without floating-point ambiguity.
+                let project_16_8 = |world: [f64; 3], cell_f32: f32, du_sign: f32, dv_sign: f32| -> [i64; 2] {
+                    let pad = pad_scale * cell_f32;
+                    let p = [
+                        (world[0] - org.x) as f32 + du_sign * pad,
+                        (world[1] - org.y) as f32 + dv_sign * pad,
+                        (world[2] - org.z) as f32,
+                    ];
+                    let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+                    let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+                    let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+                    let sx = (cx / cw * 0.5 + 0.5) * w_px;
+                    let sy = (cy / cw * 0.5 + 0.5) * h_px;
+                    [((sx * 256.0).round() as i64) * 16, ((sy * 256.0).round() as i64) * 16]
+                };
+                // Top-left-aware inclusive CCW edge test (`+x` right, `+y` up, matching `FrontFace::Ccw`).
+                let inside_tri = |a: [i64; 2], b: [i64; 2], c: [i64; 2], p: [i64; 2]| -> bool {
+                    let edge = |u: [i64; 2], w: [i64; 2], q: [i64; 2]| -> bool {
+                        let e = (w[0] - u[0]) * (q[1] - u[1]) - (w[1] - u[1]) * (q[0] - u[0]);
+                        let top_left = (w[1] == u[1] && w[0] < u[0]) || (w[1] < u[1]);
+                        e > 0 || (e == 0 && top_left)
+                    };
+                    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    area > 0 && edge(a, b, p) && edge(b, c, p) && edge(c, a, p)
+                };
+
+                // Coarse L1 `+Z` quad (`x in [-3.2, 0.0], y in [0.0, 1.6], z = 0.0`, `cell = 0.10`).
+                let c_l1 = (grid.brick_side(1) as f32) / 32.0;
+                let l1_q = [
+                    project_16_8([-3.2, 0.0, 0.0], c_l1, -1.0, -1.0),
+                    project_16_8([0.0, 0.0, 0.0], c_l1, 1.0, -1.0),
+                    project_16_8([0.0, 1.6, 0.0], c_l1, 1.0, 1.0),
+                    project_16_8([-3.2, 1.6, 0.0], c_l1, -1.0, 1.0),
+                ];
+
+                // Interior T-junctions `k in 1..30` (`y1 in [0.10..1.50]`) along `x = 0.0`.
+                let c_l0 = (grid.chunk_side() as f32) / 32.0;
+                for k in 1..30u32 {
+                    let y0 = f64::from(k) * 0.05;
+                    let y1 = f64::from(k + 1) * 0.05;
+                    let y2 = f64::from(k + 2) * 0.05;
+                    let q0 = [
+                        project_16_8([0.0, y0, 0.0], c_l0, -1.0, -1.0),
+                        project_16_8([1.6, y0, 0.0], c_l0, 1.0, -1.0),
+                        project_16_8([1.6, y1, 0.0], c_l0, 1.0, 1.0),
+                        project_16_8([0.0, y1, 0.0], c_l0, -1.0, 1.0),
+                    ];
+                    let q1 = [
+                        project_16_8([0.0, y1, 0.0], c_l0, -1.0, -1.0),
+                        project_16_8([1.6, y1, 0.0], c_l0, 1.0, -1.0),
+                        project_16_8([1.6, y2, 0.0], c_l0, 1.0, 1.0),
+                        project_16_8([0.0, y2, 0.0], c_l0, -1.0, 1.0),
+                    ];
+                    // Probe a `±0.5` `16.8`-subpixel neighbourhood (`-8..=8` in `1/4096` px) around `(0, y1, 0)`.
+                    let mid = project_16_8([0.0, y1, 0.0], 0.0, 0.0, 0.0);
+                    for dy in [-6i64, -2, 0, 2, 6] {
+                        for dx in [-6i64, -2, 0, 2, 6] {
+                            let sample = [mid[0] + dx, mid[1] + dy];
+                            let covered = inside_tri(l1_q[0], l1_q[1], l1_q[2], sample)
+                                || inside_tri(l1_q[0], l1_q[2], l1_q[3], sample)
+                                || inside_tri(q0[0], q0[1], q0[2], sample)
+                                || inside_tri(q0[0], q0[2], q0[3], sample)
+                                || inside_tri(q1[0], q1[1], q1[2], sample)
+                                || inside_tri(q1[0], q1[2], q1[3], sample);
+                            if !covered {
+                                leaked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            leaked
+        };
+
+        let padded_leaks = count_16_8_seam_cracks(8.0e-3);
+        let unpadded_leaks = count_16_8_seam_cracks(0.0);
+        eprintln!(
+            "WL-M2 16.8 subpixel T-junction probes: padded (8e-3*cell) leaks={padded_leaks}, unpadded control leaks={unpadded_leaks}"
+        );
+        assert_eq!(padded_leaks, 0, "8e-3 * cell tangential pad left {padded_leaks} subpixel seam cracks");
+        assert!(
+            unpadded_leaks > 0,
+            "control: unpadded 16.8 fixed-point T-junction rasterisation must exhibit subpixel cracks"
         );
     }
 }

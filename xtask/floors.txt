@@ -235,12 +235,13 @@
 # TASK-S25-52: quick 1269 + 5 = 1274.
 # TASK-S25-48 (unified 8-byte greedy quads across all LOD levels 0..11, exact per-cell coarse
 # Brick::cells, CCW negative-axis winding + Face::Back, watertight same-level-drawn neighbour
-# culling, split Pass-1/Pass-2 BandMode, retiring frag_depth and MAX_BRICK_OVERDRAW; WL-M2, WL-M3):
-# 6 new quick tests (cav-core: 1 in voxel::world::tests; cav-render: 5 in world::tests) less 2
+# culling + L0 arrival/departure sealing + 16.8 subpixel tangential pad, split Pass-1/Pass-2
+# BandMode, retiring frag_depth and MAX_BRICK_OVERDRAW; WL-M2, WL-M3):
+# 8 new quick tests (cav-core: 1 in voxel::world::tests; cav-render: 7 in world::tests) less 2
 # retired MAX_BRICK_OVERDRAW unit tests (the_far_field_work_a_frame_is_capped,
 # bricks_behind_the_camera_never_take_the_budget); merged with main after TASK-S25-33:
-# quick 1274 + 6 - 2 = 1278.
-quick 1278
+# quick 1274 + 8 - 2 = 1280.
+quick 1280
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
