@@ -4,7 +4,7 @@ Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.40.
 
 ## Done
 - **`cav-core::voxel::ray` (`cast_world`, `ChunkLookup`)**:
-  - Generalized `Walk` over `RaySource` so `Occupancy::cast` and `cast_world` share the exact
+  - Generalised `Walk` over `RaySource` so `Occupancy::cast` and `cast_world` share the exact
     plane-crossing hierarchical Amanatides & Woo DDA and `MAX_RAY_STEPS` bound.
   - `WorldCover` keeps a single-chunk cursor (`current: Option<(ChunkKey, ChunkCover)>`, O(1)
     memory) consulting `ChunkLookup::{Occupied, Empty, Missing}`: resident chunks build
@@ -34,11 +34,12 @@ Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.40.
     `[20, 0, 0]` at `t = 167.5` m (resident-only control `None`, cover-only control `t = 7.5` m);
     `ChunkLookup::Empty` suppresses conservative terrain `cover` above hills.
   - `world_cast_and_piece_at_name_distant_and_overlapping_pieces` (`cav-sim`): flush box on road
-    names the box (`Some(1)` vs naive plane-box control `Some(0)`) and distant piece 498 m away.
+    names the box (`Some(1)` vs naive plane-box control `Some(0)`), hits a distant piece 498 m
+    away (`Some(2)`), and matches `voxelise_chunk`'s 6-of-8 sample majority on an overlapping cell.
   - `world_pieces_select_round_trip_and_refuse_invalid_targets` (`cav-engine`) and
     `styles_and_selection_change_what_is_built` (`cav-render`).
   - `picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern` and
     `world_pieces_are_selectable_in_outliner_inspector_console_and_replay` (`cav-app`,
     `tests/editor/s25.rs`), plus updated `E8b` assertions in `picking_finds_the_world` and
     `the_nearer_of_a_body_and_the_world_is_picked`.
-- Updated `docs/ARCHITECTURE.md`, `docs/slices/S25.md` (§7.37, §8), and `xtask/floors.txt`.
+- Updated `docs/ARCHITECTURE.md`, `docs/slices/S25.md` (§7.40, §8), and `xtask/floors.txt` (`quick 1234`).
