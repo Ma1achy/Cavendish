@@ -132,7 +132,7 @@ impl RegionSaver {
 ///
 /// # Errors
 /// Always in a browser page.
-pub fn load_world_save(folder: &Path, _grid: &WorldGrid) -> Result<WorldSave, String> {
+pub fn load_world_save(folder: &Path, _grid: &WorldGrid, _cap: usize) -> Result<WorldSave, String> {
     Err(format!(
         "{}: reading saved region files by path is not supported in a browser page",
         folder.display()

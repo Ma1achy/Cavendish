@@ -39,11 +39,13 @@ use std::collections::BTreeMap;
 use super::morton;
 use super::packed::{MAX_PACKED_BYTES, PACKED_VERSION};
 use super::tree::{Leaf, VoxTree};
-use super::world::{CHUNK_CELLS, Chunk, ChunkCells, ChunkKey, MAX_MATERIALS, WorldGrid};
+use super::world::{CHUNK_CELLS, Chunk, ChunkCells, ChunkKey, MAX_KEY, MAX_MATERIALS, WorldGrid};
 use super::{Budget, MAX_SUPERSAMPLE, VoxelError};
 
 /// Chunks along each side of a region.
 pub const REGION_SIDE: i64 = 8;
+/// Largest magnitude a region coordinate may have (`MAX_KEY / REGION_SIDE`, `2^44`).
+pub const MAX_REGION_KEY: i64 = MAX_KEY / REGION_SIDE;
 /// Chunks in a region.
 pub const SLOTS: usize = (REGION_SIDE * REGION_SIDE * REGION_SIDE) as usize;
 /// The region file format's version: 64-bit keys and compressed (`packed` / `sealed`) records.
@@ -73,14 +75,49 @@ pub const MAX_RECORD_BYTES: usize = MAX_PACKED_BYTES;
 /// The most bytes a region file can be: its header and every slot at its largest.
 pub const MAX_REGION_BYTES: usize = HEADER_BYTES + SLOTS * MAX_RECORD_BYTES;
 
-/// The chunk key that occupies `slot` (`0 .. SLOTS`) of `region`: the inverse of [`region_of`].
+/// Region key `[x, y, z]` if each coordinate is within `±MAX_REGION_KEY` (`±2^44`), else `None`.
 #[must_use]
-pub const fn chunk_of_slot(region: ChunkKey, slot: usize) -> ChunkKey {
+pub const fn checked_region_key(x: i64, y: i64, z: i64) -> Option<ChunkKey> {
+    if -MAX_REGION_KEY <= x
+        && x <= MAX_REGION_KEY
+        && -MAX_REGION_KEY <= y
+        && y <= MAX_REGION_KEY
+        && -MAX_REGION_KEY <= z
+        && z <= MAX_REGION_KEY
+    {
+        Some(ChunkKey::new(x, y, z))
+    } else {
+        None
+    }
+}
+
+/// The chunk key that occupies `slot` (`0 .. SLOTS`) of `region`, checked against [`SLOTS`],
+/// [`MAX_REGION_KEY`], and [`MAX_KEY`].
+#[must_use]
+pub fn checked_chunk_of_slot(region: ChunkKey, slot: usize) -> Option<ChunkKey> {
+    if slot >= SLOTS {
+        return None;
+    }
+    let region = checked_region_key(region.x, region.y, region.z)?;
     let side = REGION_SIDE as usize;
-    ChunkKey::new(
+    ChunkKey::checked(
         region.x * REGION_SIDE + (slot % side) as i64,
         region.y * REGION_SIDE + (slot / side % side) as i64,
         region.z * REGION_SIDE + (slot / (side * side)) as i64,
+    )
+}
+
+/// The chunk key that occupies `slot` (`0 .. SLOTS`) of `region`: the inverse of [`region_of`].
+/// Uses saturating arithmetic so out-of-range inputs never overflow; untrusted callers reading
+/// files must validate with [`checked_chunk_of_slot`].
+#[must_use]
+pub const fn chunk_of_slot(region: ChunkKey, slot: usize) -> ChunkKey {
+    let side = REGION_SIDE as usize;
+    let s = if slot < SLOTS { slot } else { SLOTS - 1 };
+    ChunkKey::new(
+        region.x.saturating_mul(REGION_SIDE).saturating_add((s % side) as i64),
+        region.y.saturating_mul(REGION_SIDE).saturating_add((s / side % side) as i64),
+        region.z.saturating_mul(REGION_SIDE).saturating_add((s / (side * side)) as i64),
     )
 }
 
@@ -151,6 +188,14 @@ impl Manifest {
                 self.regions.len()
             )));
         }
+        for region in self.regions.keys() {
+            if checked_region_key(region.x, region.y, region.z).is_none() {
+                return Err(VoxelError(format!(
+                    "manifest: region {:?} is outside ±{MAX_REGION_KEY}",
+                    region.to_array()
+                )));
+            }
+        }
         let mut out = Vec::with_capacity(MANIFEST_HEADER_BYTES + self.regions.len() * MANIFEST_ENTRY_BYTES);
         out.extend(MANIFEST_MAGIC);
         out.extend(MANIFEST_VERSION.to_le_bytes());
@@ -200,8 +245,8 @@ impl Manifest {
             let at = MANIFEST_HEADER_BYTES + i * MANIFEST_ENTRY_BYTES;
             let raw = &bytes[at..at + MANIFEST_ENTRY_BYTES];
             let coords = [0, 8, 16].map(|o| i64::from_le_bytes(raw[o..o + 8].try_into().unwrap_or_default()));
-            let key = ChunkKey::checked(coords[0], coords[1], coords[2])
-                .ok_or_else(|| bad("a key out of range"))?;
+            let key = checked_region_key(coords[0], coords[1], coords[2])
+                .ok_or_else(|| bad("a region key out of range"))?;
             if previous.is_some_and(|prev| key <= prev) {
                 return Err(bad("regions are not in ascending order"));
             }
@@ -428,16 +473,23 @@ impl Header {
         if key != region.to_array() {
             return Err(bad(&format!("the file is of region {key:?}")));
         }
+        if checked_region_key(key[0], key[1], key[2]).is_none() {
+            return Err(bad("region key out of range"));
+        }
         let mut slots = Vec::with_capacity(SLOTS);
         for slot in 0..SLOTS {
             let at = slot_position(slot) as usize;
             let (offset, length) = (word(at), word(at + 4));
-            if length > 0
-                && (u64::from(offset) < HEADER_BYTES as u64
+            if length > 0 {
+                if u64::from(offset) < HEADER_BYTES as u64
                     || u64::from(offset) + u64::from(length) > file_len
-                    || length as usize > MAX_RECORD_BYTES)
-            {
-                return Err(bad(&format!("slot {slot} points outside the file")));
+                    || length as usize > MAX_RECORD_BYTES
+                {
+                    return Err(bad(&format!("slot {slot} points outside the file")));
+                }
+                if checked_chunk_of_slot(region, slot).is_none() {
+                    return Err(bad(&format!("slot {slot} chunk key out of range")));
+                }
             }
             slots.push((offset, length));
         }
@@ -475,8 +527,15 @@ impl Region {
         region: ChunkKey,
         slots: &[Option<B>; SLOTS],
     ) -> Result<Self, VoxelError> {
+        if checked_region_key(region.x, region.y, region.z).is_none() {
+            return Err(VoxelError(format!("region {:?} is outside ±{MAX_REGION_KEY}", region.to_array())));
+        }
         let mut body_len = 0usize;
-        for record in slots.iter().flatten() {
+        for (slot, entry) in slots.iter().enumerate() {
+            let Some(record) = entry else { continue };
+            if checked_chunk_of_slot(region, slot).is_none() {
+                return Err(VoxelError(format!("slot {slot} chunk key is outside ±{MAX_KEY}")));
+            }
             let len = record.as_ref().len();
             if len == 0 || len > MAX_RECORD_BYTES {
                 return Err(VoxelError(format!("a record of {len} bytes does not fit")));
@@ -509,6 +568,9 @@ impl Region {
     /// When the slot is written already, the record is larger than [`MAX_RECORD_BYTES`], or the
     /// file would pass [`MAX_REGION_BYTES`].
     pub fn put(&mut self, slot: usize, record: &[u8]) -> Result<(), VoxelError> {
+        if slot >= SLOTS || checked_chunk_of_slot(self.header.region, slot).is_none() {
+            return Err(VoxelError(format!("slot {slot} chunk key is out of range")));
+        }
         if self.header.slots[slot].1 != 0 {
             return Err(VoxelError(format!("slot {slot} is written already")));
         }
@@ -521,9 +583,8 @@ impl Region {
         self.header.slots[slot] = (self.bytes.len() as u32, record.len() as u32);
         self.bytes.extend(record);
         let at = slot_position(slot) as usize;
-        self.bytes[at..at + 8].copy_from_slice(
-            &[&self.header.slots[slot].0.to_le_bytes()[..], &(record.len() as u32).to_le_bytes()].concat(),
-        );
+        self.bytes[at..at + 4].copy_from_slice(&self.header.slots[slot].0.to_le_bytes());
+        self.bytes[at + 4..at + 8].copy_from_slice(&(record.len() as u32).to_le_bytes());
         Ok(())
     }
 
@@ -643,6 +704,9 @@ pub fn convert_v2(
     if key != region.to_array() {
         return Err(bad(&format!("the file is of region {key:?}")));
     }
+    if checked_region_key(key[0], key[1], key[2]).is_none() {
+        return Err(bad("region key out of range"));
+    }
     let mut out = Region::new(world, region);
     for slot in 0..SLOTS {
         let at = slot_position(slot) as usize;
@@ -654,7 +718,8 @@ pub fn convert_v2(
             .get(offset..offset + length)
             .filter(|_| offset >= HEADER_BYTES && length <= MAX_CHUNK_BYTES)
             .ok_or_else(|| bad(&format!("slot {slot} points outside the file")))?;
-        let chunk = chunk_of_slot(region, slot);
+        let chunk = checked_chunk_of_slot(region, slot)
+            .ok_or_else(|| bad(&format!("slot {slot} key out of range")))?;
         let decoded = decode_chunk(record, grid, chunk).map_err(|e| bad(&e.0))?;
         let packed =
             super::packed::encode_chunk(chunk, grid.supersample, decoded.as_ref()).map_err(|e| bad(&e.0))?;
@@ -957,5 +1022,48 @@ mod tests {
         unsorted[16..48].copy_from_slice(&second);
         unsorted[48..80].copy_from_slice(&first);
         assert!(Manifest::decode(&unsorted).unwrap_err().0.contains("ascending"));
+
+        // Review I5: region keys beyond `±MAX_REGION_KEY` (`±2^44`) and boundary slots whose chunk
+        // keys pass `MAX_KEY` (`2^47`) are refused by `Manifest`, `Region`, `checked_chunk_of_slot`,
+        // and `convert_v2` (while slot 0 at `+MAX_REGION_KEY`, chunk `MAX_KEY`, is accepted).
+        assert_eq!(
+            checked_chunk_of_slot(ChunkKey::new(MAX_REGION_KEY, -MAX_REGION_KEY, 0), 0),
+            Some(ChunkKey::new(MAX_KEY, -MAX_KEY, 0))
+        );
+        assert_eq!(checked_chunk_of_slot(ChunkKey::new(MAX_REGION_KEY, 0, 0), 1), None);
+        assert_eq!(checked_chunk_of_slot(ChunkKey::new(MAX_REGION_KEY + 1, 0, 0), 0), None);
+        assert_eq!(checked_chunk_of_slot(ChunkKey::new(0, 0, 0), SLOTS), None);
+        // `chunk_of_slot` never overflows even on extreme inputs.
+        let _ = chunk_of_slot(ChunkKey::new(i64::MAX, i64::MIN, MAX_KEY), usize::MAX);
+
+        let mut out_of_range_manifest = Manifest::new(2);
+        out_of_range_manifest.regions.insert(ChunkKey::new(MAX_KEY, 0, 0), 0x3333);
+        assert!(out_of_range_manifest.encode().is_err());
+        let mut raw_oob = Vec::new();
+        raw_oob.extend(MANIFEST_MAGIC);
+        raw_oob.extend(MANIFEST_VERSION.to_le_bytes());
+        raw_oob.extend([2u8, 0, 0, 0]);
+        raw_oob.extend(1u32.to_le_bytes());
+        for c in [MAX_KEY, 0, 0] {
+            raw_oob.extend(c.to_le_bytes());
+        }
+        raw_oob.extend(0x3333u64.to_le_bytes());
+        assert!(Manifest::decode(&raw_oob).is_err());
+
+        let (grid, _, _) = world();
+        let edge_region = ChunkKey::new(MAX_REGION_KEY, 0, 0);
+        let edge_slot0_key = ChunkKey::new(MAX_KEY, 0, 0);
+        let edge_packed = packed::encode_chunk(edge_slot0_key, grid.supersample, None).unwrap();
+        let mut edge_reg = Region::new(0x77, edge_region);
+        assert!(edge_reg.put(0, &edge_packed).is_ok(), "slot 0 at +MAX_REGION_KEY is MAX_KEY");
+        assert!(edge_reg.put(1, &edge_packed).is_err(), "slot 1 at +MAX_REGION_KEY exceeds MAX_KEY");
+        assert!(Region::decode(edge_reg.bytes.clone(), 0x77, edge_region).is_ok());
+
+        // Craft a raw version-2 region at `+MAX_REGION_KEY` with slot 1 populated (`x = MAX_KEY + 1`):
+        // both `Region::decode` (if stamped v3) and `convert_v2` refuse it.
+        let over_key = ChunkKey::new(MAX_KEY + 1, 0, 0);
+        let over_unpacked = encode_chunk(over_key, grid.supersample, None);
+        let v2_over = old_region(0x77, edge_region, &[(1, over_unpacked)], false);
+        assert!(convert_v2(&v2_over, 0x77, edge_region, &grid).is_err());
     }
 }

@@ -11,16 +11,16 @@
 //!    region is never rewritten. Format-1 (S5) and format-2 (`TASK-S24-02`) files are converted to
 //!    format 3 on first use and left untouched at their old paths.
 //! 2. **[`RegionSaver`] + [`WorldSave`]**: saving and reloading an edited world's regions under a
-//!    folder (`manifest.cavr` + `r.<x>.<y>.<z>.cavr`) behind the frame (`cav-world-save`). Only
-//!    regions marked dirty in [`WorldSave`] are queued, repeated edits to the same region coalesce
-//!    in place under [`MAX_SAVE_QUEUE_BYTES`], and the background writer compares each region's
+//!    folder (`manifest.cavr` + `r.<x>.<y>.<z>.cavr`) behind the frame (`cav-world-save`). Each
+//!    saver tracks the region hashes confirmed on disk in its own folder, queues dirty or missing
+//!    regions under [`MAX_SAVE_QUEUE_BYTES`], prunes vacated regions, and compares each region's
 //!    canonical [`region_hash`] against `manifest.cavr` so an unchanged region file is never
 //!    touched or rewritten. [`RegionSaver::flush`] and `Drop` drain and join cleanly.
 //!
 //! In a browser page (`cache_web.rs`) there is no file system or background thread; `WorldSave`
 //! itself lives in `world/save.rs` and compiles identically on both targets.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,11 +31,11 @@ use std::time::Duration;
 use cav_core::voxel::packed;
 use cav_core::voxel::region::{
     MANIFEST_HEADER_BYTES, MAX_MANIFEST_REGIONS, MAX_REGION_BYTES, Manifest, Region, SLOTS, VERSION,
-    chunk_of_slot, convert_v1, convert_v2, region_hash, region_of,
+    checked_chunk_of_slot, convert_v1, convert_v2, region_hash, region_of,
 };
 use cav_core::voxel::world::{ChunkCells, ChunkKey, VOXELISER_VERSION, WorldGrid};
 
-use super::save::{RegionSlots, WorldSave};
+use super::save::{MAX_WORLD_SAVE_BYTES, RegionSlots, WorldSave};
 use crate::sealed;
 
 /// The most bytes of pending region snapshots a [`RegionSaver`] or [`Cache`] queues behind the
@@ -145,8 +145,9 @@ impl WriteGate {
 }
 
 /// Writes `bytes` to a unique `.partial.<pid>.<seq>` sibling of `path`, syncs it to disk, closes
-/// the handle and renames it atomically onto `path`. Any failure removes the `.partial` file and
-/// leaves any previous file at `path` untouched.
+/// the handle and renames it atomically onto `path` (with a bounded retry on transient
+/// `PermissionDenied`, e.g. real-time scanner or indexer handle contention on Windows). Any
+/// failure removes the `.partial` file and leaves any previous file at `path` untouched.
 fn atomic_write(path: &Path, bytes: &[u8], io_lock: Option<&Mutex<()>>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -162,11 +163,22 @@ fn atomic_write(path: &Path, bytes: &[u8], io_lock: Option<&Mutex<()>>) -> std::
         return Err(err);
     }
     let _guard = io_lock.map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
-    if let Err(err) = std::fs::rename(&partial, path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(err);
+    let mut delay_ms = 2u64;
+    for attempt in 0..5u8 {
+        match std::fs::rename(&partial, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 4 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms *= 2;
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(err);
+            }
+        }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&partial);
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename remained locked after retries"))
 }
 
 /// Removes any leftover `.partial` files in `folder` left behind if an earlier process was killed
@@ -195,12 +207,18 @@ fn manifest_path(folder: &Path) -> PathBuf {
 
 struct PendingSaveRegion {
     slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
+    hash: u64,
     bytes: usize,
 }
 
 struct SaverQueue {
     supersample: Option<u8>,
+    saved_hashes: BTreeMap<ChunkKey, u64>,
+    in_flight_hashes: BTreeMap<ChunkKey, u64>,
+    manifest_written: bool,
     pending: BTreeMap<ChunkKey, PendingSaveRegion>,
+    pending_remove: BTreeSet<ChunkKey>,
+    sync_manifest: bool,
     bytes: usize,
     writing: bool,
     closed: bool,
@@ -217,6 +235,25 @@ struct SaverShared {
     wake_flush: Condvar,
     /// Serialises synchronous control writes with any worker activity on the same folder.
     writer_lock: Mutex<Option<Manifest>>,
+}
+
+fn seed_saver_manifest(folder: &Path) -> (Option<u8>, BTreeMap<ChunkKey, u64>, bool) {
+    let path = manifest_path(folder);
+    if !path.is_file() {
+        return (None, BTreeMap::new(), false);
+    }
+    let max_len = (MANIFEST_HEADER_BYTES + MAX_MANIFEST_REGIONS * 32) as u64;
+    let Ok(meta) = std::fs::metadata(&path) else { return (None, BTreeMap::new(), false) };
+    if meta.len() > max_len {
+        return (None, BTreeMap::new(), false);
+    }
+    let Ok(bytes) = std::fs::read(&path) else { return (None, BTreeMap::new(), false) };
+    let Ok(manifest) = Manifest::decode(&bytes) else { return (None, BTreeMap::new(), false) };
+    if manifest.regions.keys().all(|&rk| saved_region_path(folder, rk).is_file()) {
+        (Some(manifest.supersample), manifest.regions, true)
+    } else {
+        (Some(manifest.supersample), BTreeMap::new(), false)
+    }
 }
 
 /// Writes and updates a [`WorldSave`]'s compressed region files (`r.<x>.<y>.<z>.cavr` and
@@ -246,12 +283,18 @@ impl RegionSaver {
     /// A region saver with explicit [`SaverOptions`] (for tests of the queue cap and control arms).
     #[must_use]
     pub fn with_options(folder: PathBuf, options: SaverOptions) -> Self {
+        let (supersample, saved_hashes, manifest_written) = seed_saver_manifest(&folder);
         let shared = Arc::new(SaverShared {
             folder,
             options,
             queue: Mutex::new(SaverQueue {
-                supersample: None,
+                supersample,
+                saved_hashes,
+                in_flight_hashes: BTreeMap::new(),
+                manifest_written,
                 pending: BTreeMap::new(),
+                pending_remove: BTreeSet::new(),
+                sync_manifest: false,
                 bytes: 0,
                 writing: false,
                 closed: false,
@@ -280,9 +323,10 @@ impl RegionSaver {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).gate = gate;
     }
 
-    /// Submits `world`'s dirty regions (or all regions when `rewrite_unchanged` is set) for
-    /// writing, clearing `dirty` on every region accepted into the bounded queue. Returns how many
-    /// regions were submitted.
+    /// Submits `world`'s dirty or not-yet-saved regions (or all regions when `rewrite_unchanged`
+    /// is set) and any vacated-region removals for writing, clearing `dirty` only on regions
+    /// accepted into the bounded queue (or written on the synchronous control path). Returns how
+    /// many regions were submitted.
     ///
     /// Off the frame (the default), this copies only `Arc` slice handles under a short mutex lock
     /// and returns without touching the file system.
@@ -294,9 +338,9 @@ impl RegionSaver {
         let k = world.grid().supersample;
         let cap = self.shared.options.cap();
         let rewrite_all = self.shared.options.rewrite_unchanged;
-        let mut batch = BTreeMap::new();
+        let sync_mode = self.shared.options.synchronous || self.worker.is_none();
 
-        {
+        let (batch, removals, force_manifest, hit_cap) = {
             let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(err) = &q.error {
                 return Err(err.clone());
@@ -308,55 +352,141 @@ impl RegionSaver {
             }
             q.supersample = Some(k);
 
-            let keys: Vec<ChunkKey> =
-                world.regions.iter().filter(|(_, r)| rewrite_all || r.dirty).map(|(&key, _)| key).collect();
-
-            let mut accepted = 0usize;
-            for key in keys {
-                let Some(region_data) = world.regions.get_mut(&key) else { continue };
-                let region_bytes = region_data.bytes.max(1);
-                let old_queued = q.pending.get(&key).map_or(0, |p| p.bytes);
-                let next_bytes = q.bytes - old_queued + region_bytes;
-                if next_bytes > cap {
-                    if accepted > 0 && !self.shared.options.synchronous && self.worker.is_some() {
-                        self.shared.wake_worker.notify_one();
-                    }
-                    return Err(format!(
-                        "world save queue reached its {} byte cap ({accepted} region(s) queued; flush before queuing more)",
-                        cap
-                    ));
-                }
-                let snapshot = PendingSaveRegion { slots: region_data.slots.clone(), bytes: region_bytes };
-                region_data.dirty = false;
-                accepted += 1;
-                if self.shared.options.synchronous || self.worker.is_none() {
-                    batch.insert(key, snapshot);
-                } else {
-                    q.pending.insert(key, snapshot);
-                    q.bytes = next_bytes;
+            // Drop any queued snapshots of regions that have since been vacated in `world`.
+            let stale_queued: Vec<ChunkKey> =
+                q.pending.keys().copied().filter(|rk| !world.regions.contains_key(rk)).collect();
+            for rk in stale_queued {
+                if let Some(removed) = q.pending.remove(&rk) {
+                    q.bytes -= removed.bytes;
                 }
             }
 
-            if !self.shared.options.synchronous && self.worker.is_some() {
-                if accepted > 0 {
+            let to_remove: BTreeSet<ChunkKey> = q
+                .saved_hashes
+                .keys()
+                .chain(q.in_flight_hashes.keys())
+                .copied()
+                .filter(|rk| !world.regions.contains_key(rk))
+                .collect();
+            let need_empty_manifest = !q.manifest_written && world.regions.is_empty();
+
+            let keys: Vec<ChunkKey> = world
+                .regions
+                .iter()
+                .filter(|&(key, r)| {
+                    if rewrite_all || r.dirty {
+                        return true;
+                    }
+                    let effective = q.pending.get(key).map(|p| p.hash).or_else(|| {
+                        q.in_flight_hashes.get(key).copied().or_else(|| {
+                            if q.pending_remove.contains(key) || to_remove.contains(key) {
+                                None
+                            } else {
+                                q.saved_hashes.get(key).copied()
+                            }
+                        })
+                    });
+                    effective != Some(r.hash)
+                })
+                .map(|(&key, _)| key)
+                .collect();
+
+            if !sync_mode {
+                if !to_remove.is_empty() || need_empty_manifest {
+                    q.pending_remove.extend(to_remove);
+                    q.sync_manifest = true;
+                }
+                world.vacated_dirty.clear();
+
+                let mut accepted = 0usize;
+                for key in keys {
+                    let Some(region_data) = world.regions.get_mut(&key) else { continue };
+                    let region_bytes = region_data.bytes.max(1);
+                    let old_queued = q.pending.get(&key).map_or(0, |p| p.bytes);
+                    let next_bytes = q.bytes - old_queued + region_bytes;
+                    if next_bytes > cap {
+                        if accepted > 0 || q.sync_manifest || !q.pending_remove.is_empty() {
+                            self.shared.wake_worker.notify_one();
+                        }
+                        return Err(format!(
+                            "world save queue reached its {cap} byte cap ({accepted} region(s) queued; flush before queuing more)"
+                        ));
+                    }
+                    let snapshot = PendingSaveRegion {
+                        slots: region_data.slots.clone(),
+                        hash: region_data.hash,
+                        bytes: region_bytes,
+                    };
+                    q.pending_remove.remove(&key);
+                    q.pending.insert(key, snapshot);
+                    q.bytes = next_bytes;
+                    region_data.dirty = false;
+                    accepted += 1;
+                }
+                if accepted > 0 || q.sync_manifest || !q.pending_remove.is_empty() {
                     self.shared.wake_worker.notify_one();
                 }
                 return Ok(accepted);
             }
+
+            let mut batch = BTreeMap::new();
+            let mut batch_bytes = 0usize;
+            let mut hit_cap = false;
+            for key in keys {
+                let Some(region_data) = world.regions.get(&key) else { continue };
+                let region_bytes = region_data.bytes.max(1);
+                if batch_bytes + region_bytes > cap {
+                    hit_cap = true;
+                    break;
+                }
+                batch_bytes += region_bytes;
+                batch.insert(
+                    key,
+                    PendingSaveRegion {
+                        slots: region_data.slots.clone(),
+                        hash: region_data.hash,
+                        bytes: region_bytes,
+                    },
+                );
+            }
+            let removals: BTreeSet<ChunkKey> =
+                to_remove.into_iter().filter(|k| !batch.contains_key(k)).collect();
+            let force_manifest = need_empty_manifest || !removals.is_empty();
+            (batch, removals, force_manifest, hit_cap)
+        };
+
+        let accepted_keys: Vec<ChunkKey> = batch.keys().copied().collect();
+        if !batch.is_empty() || !removals.is_empty() || force_manifest {
+            write_saver_batch(&self.shared, k, batch, &removals, force_manifest)?;
+            for key in &accepted_keys {
+                if let Some(r) = world.regions.get_mut(key) {
+                    r.dirty = false;
+                }
+            }
+            for rk in &removals {
+                world.vacated_dirty.remove(rk);
+            }
+            if !hit_cap {
+                world.vacated_dirty.clear();
+            }
+        } else if !hit_cap {
+            world.vacated_dirty.clear();
         }
 
-        let count = batch.len();
-        if count > 0 {
-            write_saver_batch(&self.shared, k, batch)?;
+        if hit_cap {
+            return Err(format!(
+                "world save queue reached its {cap} byte cap ({} region(s) written; flush before queuing more)",
+                accepted_keys.len()
+            ));
         }
-        Ok(count)
+        Ok(accepted_keys.len())
     }
 
-    /// Whether the background writer has regions queued or is currently writing to disk.
+    /// Whether the background writer has work queued or is currently writing to disk.
     #[must_use]
     pub fn is_saving(&self) -> bool {
         let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.writing || !q.pending.is_empty()
+        q.writing || !q.pending.is_empty() || !q.pending_remove.is_empty() || q.sync_manifest
     }
 
     /// Bytes of region snapshots currently waiting in the background queue.
@@ -381,7 +511,10 @@ impl RegionSaver {
         let guard = self
             .shared
             .wake_flush
-            .wait_while(guard, |q| (q.writing || !q.pending.is_empty()) && q.error.is_none())
+            .wait_while(guard, |q| {
+                (q.writing || !q.pending.is_empty() || !q.pending_remove.is_empty() || q.sync_manifest)
+                    && q.error.is_none()
+            })
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(err) = &guard.error {
             return Err(err.clone());
@@ -408,30 +541,34 @@ impl Drop for RegionSaver {
 
 fn saver_loop(shared: &SaverShared) {
     loop {
-        let (supersample, batch) = {
+        let (supersample, batch, removals, force_manifest) = {
             let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            while q.pending.is_empty() && !q.closed {
+            while q.pending.is_empty() && q.pending_remove.is_empty() && !q.sync_manifest && !q.closed {
                 q = shared.wake_worker.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
-            if q.pending.is_empty() && q.closed {
+            if q.pending.is_empty() && q.pending_remove.is_empty() && !q.sync_manifest && q.closed {
                 shared.wake_flush.notify_all();
                 return;
             }
             let batch = std::mem::take(&mut q.pending);
+            let removals = std::mem::take(&mut q.pending_remove);
+            let force_manifest = std::mem::replace(&mut q.sync_manifest, false);
+            q.in_flight_hashes = batch.iter().map(|(&k, p)| (k, p.hash)).collect();
             q.bytes = 0;
             q.writing = true;
-            (q.supersample.unwrap_or(1), batch)
+            (q.supersample.unwrap_or(1), batch, removals, force_manifest)
         };
 
-        let outcome = write_saver_batch(shared, supersample, batch);
+        let outcome = write_saver_batch(shared, supersample, batch, &removals, force_manifest);
         let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.in_flight_hashes.clear();
         q.writing = false;
         if let Err(err) = outcome
             && q.error.is_none()
         {
             q.error = Some(err);
         }
-        if q.pending.is_empty() || q.error.is_some() {
+        if (q.pending.is_empty() && q.pending_remove.is_empty() && !q.sync_manifest) || q.error.is_some() {
             shared.wake_flush.notify_all();
         }
     }
@@ -465,6 +602,8 @@ fn write_saver_batch(
     shared: &SaverShared,
     supersample: u8,
     batch: BTreeMap<ChunkKey, PendingSaveRegion>,
+    removals: &BTreeSet<ChunkKey>,
+    force_manifest: bool,
 ) -> Result<(), String> {
     let mut manifest_guard = shared.writer_lock.lock().unwrap_or_else(PoisonError::into_inner);
     if manifest_guard.is_none() {
@@ -475,18 +614,33 @@ fn write_saver_batch(
 
     let (mut written, mut skipped, mut bytes_written) = (0u64, 0u64, 0u64);
     let mut manifest_changed = false;
+    let mut confirmed: Vec<(ChunkKey, u64)> = Vec::with_capacity(batch.len());
+
+    for &dead_key in removals {
+        if batch.contains_key(&dead_key) {
+            continue;
+        }
+        let path = saved_region_path(&shared.folder, dead_key);
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        if manifest.regions.remove(&dead_key).is_some() {
+            manifest_changed = true;
+        }
+    }
 
     for (region_key, pending) in batch {
         if let Some(gate) = &gate {
             gate.enter();
         }
-        let hash = region_hash(region_key, &pending.slots);
+        let hash = pending.hash;
         let path = saved_region_path(&shared.folder, region_key);
         if !shared.options.rewrite_unchanged
             && manifest.regions.get(&region_key) == Some(&hash)
             && path.is_file()
         {
             skipped += 1;
+            confirmed.push((region_key, hash));
             continue;
         }
         let sealed_slots: [Option<Vec<u8>>; SLOTS] =
@@ -499,30 +653,43 @@ fn write_saver_batch(
         if manifest.regions.insert(region_key, hash) != Some(hash) {
             manifest_changed = true;
         }
+        confirmed.push((region_key, hash));
     }
 
-    if manifest_changed || (written > 0 && !manifest_path(&shared.folder).is_file()) {
-        let path = manifest_path(&shared.folder);
-        let encoded = manifest.encode().map_err(|e| format!("{}: {e}", path.display()))?;
-        atomic_write(&path, &encoded, None).map_err(|e| format!("{}: {e}", path.display()))?;
+    let manifest_file = manifest_path(&shared.folder);
+    if force_manifest || manifest_changed || !manifest_file.is_file() {
+        let encoded = manifest.encode().map_err(|e| format!("{}: {e}", manifest_file.display()))?;
+        atomic_write(&manifest_file, &encoded, None)
+            .map_err(|e| format!("{}: {e}", manifest_file.display()))?;
         bytes_written += encoded.len() as u64;
     }
 
     let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    for &dead_key in removals {
+        if !q.pending.contains_key(&dead_key) {
+            q.saved_hashes.remove(&dead_key);
+        }
+    }
+    for (rk, h) in confirmed {
+        q.saved_hashes.insert(rk, h);
+    }
+    q.manifest_written = true;
     q.report.regions_written += written;
     q.report.regions_skipped += skipped;
     q.report.bytes_written += bytes_written;
     Ok(())
 }
 
-/// Reloads a [`WorldSave`] written by [`RegionSaver`] from `folder` onto `grid`, verifying the
-/// manifest and every region's header, sealed records and canonical [`region_hash`]. Every loaded
-/// region starts clean (`dirty == false`).
+/// Reloads a [`WorldSave`] written by [`RegionSaver`] from `folder` onto `grid` within `cap` bytes
+/// of canonical packed chunk records, verifying the manifest and every region's header, sealed
+/// records, key bounds, and canonical [`region_hash`]. Every loaded region starts clean
+/// (`dirty == false`).
 ///
 /// # Errors
 /// When `manifest.cavr` or any listed `.cavr` file is missing, past its cap, damaged, or of
-/// another `supersample` or hash.
-pub fn load_world_save(folder: &Path, grid: &WorldGrid) -> Result<WorldSave, String> {
+/// another `supersample` or hash, or when total packed bytes pass `cap`.
+pub fn load_world_save(folder: &Path, grid: &WorldGrid, cap: usize) -> Result<WorldSave, String> {
+    let cap = cap.min(MAX_WORLD_SAVE_BYTES);
     let manifest_file = manifest_path(folder);
     let max_manifest = (MANIFEST_HEADER_BYTES + MAX_MANIFEST_REGIONS * 32) as u64;
     let meta = std::fs::metadata(&manifest_file).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
@@ -541,7 +708,8 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid) -> Result<WorldSave, Str
             grid.supersample
         ));
     }
-    let mut out = WorldSave::new(*grid);
+    let mut regions = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for (&region_key, &expected_hash) in &manifest.regions {
         let path = saved_region_path(folder, region_key);
         let len = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
@@ -553,14 +721,22 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid) -> Result<WorldSave, Str
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
         let mut region_bytes = 0usize;
+        let mut present = 0usize;
         for slot in 0..SLOTS {
             if let Some(raw) = region.get(slot) {
-                let key = chunk_of_slot(region_key, slot);
+                let key = checked_chunk_of_slot(region_key, slot)
+                    .ok_or_else(|| format!("{}: slot {slot} chunk key out of range", path.display()))?;
                 let plain = sealed::unseal(raw).map_err(|e| format!("{}: {e}", path.display()))?;
+                let next_total =
+                    total_bytes.checked_add(plain.len()).filter(|&n| n <= cap).ok_or_else(|| {
+                        format!("{}: saved world exceeds its {cap} byte memory cap", folder.display())
+                    })?;
                 packed::decode_cells(&plain, grid.supersample, key)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 let arc: Arc<[u8]> = Arc::from(plain.into_owned());
                 region_bytes += arc.len();
+                present += 1;
+                total_bytes = next_total;
                 slots[slot] = Some(arc);
             }
         }
@@ -571,41 +747,22 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid) -> Result<WorldSave, Str
                 path.display()
             ));
         }
-        if out.bytes() + region_bytes > MAX_WORLD_SAVE_BYTES_CAP {
-            return Err(format!("{}: saved world exceeds memory cap", folder.display()));
+        if present > 0 {
+            regions.insert(
+                region_key,
+                RegionSlots { slots, dirty: false, bytes: region_bytes, present, hash: actual_hash },
+            );
         }
-        let total = out.bytes() + region_bytes;
-        out.regions.insert(region_key, RegionSlots { slots, dirty: false, bytes: region_bytes });
-        // Keep `WorldSave::bytes` exact via `put_packed` invariant:
-        let _ = total;
     }
-    // Recompute exact byte total across loaded regions:
-    recompute_bytes(&mut out);
-    Ok(out)
-}
-
-const MAX_WORLD_SAVE_BYTES_CAP: usize = super::save::MAX_WORLD_SAVE_BYTES;
-
-fn recompute_bytes(save: &mut WorldSave) {
-    let entries: Vec<(ChunkKey, usize, Vec<u8>)> = save
-        .regions
-        .iter()
-        .flat_map(|(&r, d)| {
-            d.slots.iter().enumerate().filter_map(move |(s, b)| Some((r, s, b.as_ref()?.to_vec())))
-        })
-        .collect();
-    let grid = *save.grid();
-    *save = WorldSave::new(grid);
-    for (r, s, bytes) in entries {
-        let _ = save.put_packed(chunk_of_slot(r, s), bytes, false);
-    }
+    Ok(WorldSave::from_loaded_regions(*grid, cap, regions, total_bytes))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Streaming's region-file cache (`Cache`), compressed and written behind the frame
 
 struct CachedRegion {
-    /// Compressed (`packed` or `sealed`) record per slot.
+    /// Canonical `packed` record per slot (validated on load/store so `load` and `write` never
+    /// repeat `unseal` or trip over a damaged slot).
     slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
     bytes: usize,
 }
@@ -620,6 +777,7 @@ struct PendingCacheRegion {
 
 struct CacheQueue {
     pending: BTreeMap<(u64, ChunkKey), PendingCacheRegion>,
+    in_flight: HashSet<(u64, ChunkKey)>,
     /// Canonical hash of the last snapshot written to disk per `(world, region)`.
     on_disk: HashMap<(u64, ChunkKey), u64>,
     bytes: usize,
@@ -627,6 +785,7 @@ struct CacheQueue {
     closed: bool,
     report: SaveReport,
     error: Option<String>,
+    gate: Option<Arc<WriteGate>>,
 }
 
 struct CacheShared {
@@ -643,6 +802,8 @@ pub struct Cache {
     voxeliser: u32,
     regions: HashMap<(u64, ChunkKey), CachedRegion>,
     passed_over: HashSet<(u64, ChunkKey)>,
+    skipped_regions: HashSet<(u64, ChunkKey)>,
+    swept_worlds: HashSet<u64>,
     stopped: bool,
     note: Option<String>,
     converted: usize,
@@ -658,15 +819,18 @@ impl Cache {
     }
 
     fn of_voxeliser(folder: PathBuf, voxeliser: u32) -> Self {
+        sweep_stale_partials(&folder);
         let shared = Arc::new(CacheShared {
             queue: Mutex::new(CacheQueue {
                 pending: BTreeMap::new(),
+                in_flight: HashSet::new(),
                 on_disk: HashMap::new(),
                 bytes: 0,
                 writing: false,
                 closed: false,
                 report: SaveReport::default(),
                 error: None,
+                gate: None,
             }),
             wake_worker: Condvar::new(),
             wake_flush: Condvar::new(),
@@ -682,6 +846,8 @@ impl Cache {
             voxeliser,
             regions: HashMap::new(),
             passed_over: HashSet::new(),
+            skipped_regions: HashSet::new(),
+            swept_worlds: HashSet::new(),
             stopped: false,
             note: None,
             converted: 0,
@@ -790,6 +956,14 @@ impl Cache {
             return true;
         }
         let path = self.path(world, region);
+        if self.swept_worlds.len() >= MAX_PASSED_OVER {
+            self.swept_worlds.clear();
+        }
+        if self.swept_worlds.insert(world)
+            && let Some(dir) = path.parent()
+        {
+            sweep_stale_partials(dir);
+        }
         let exists = {
             let _guard = self.shared.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
             path.exists()
@@ -816,45 +990,48 @@ impl Cache {
             return false;
         };
         let mut slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
-        let mut packed_for_hash: [Option<Vec<u8>>; SLOTS] = std::array::from_fn(|_| None);
         let mut region_bytes = 0usize;
         for slot in 0..SLOTS {
             if let Some(raw) = decoded.get(slot) {
-                if let Ok(plain) = sealed::unseal(raw) {
-                    packed_for_hash[slot] = Some(plain.into_owned());
+                let Some(chunk_key) = checked_chunk_of_slot(region, slot) else {
+                    self.pass_over(world, region, &path);
+                    return false;
+                };
+                let Ok(plain) = sealed::unseal(raw) else {
+                    self.pass_over(world, region, &path);
+                    return false;
+                };
+                if packed::decode_cells(&plain, grid.supersample, chunk_key).is_err() {
+                    self.pass_over(world, region, &path);
+                    return false;
                 }
-                let arc: Arc<[u8]> = Arc::from(raw);
+                let arc: Arc<[u8]> = Arc::from(plain.into_owned());
                 region_bytes += arc.len();
                 slots[slot] = Some(arc);
             }
         }
-        let disk_hash = region_hash(region, &packed_for_hash);
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .on_disk
-            .insert((world, region), disk_hash);
-        if self.regions.len() >= MAX_CACHED_REGIONS {
-            let queued: HashSet<(u64, ChunkKey)> = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending
-                .keys()
-                .copied()
-                .collect();
-            self.regions.retain(|k, _| queued.contains(k));
-            if self.regions.len() >= MAX_CACHED_REGIONS {
-                self.regions.clear();
-            }
+        let disk_hash = region_hash(region, &slots);
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.on_disk.insert((world, region), disk_hash);
         }
+        self.evict_if_full();
         self.regions.insert((world, region), CachedRegion { slots, bytes: region_bytes });
         true
     }
 
-    /// Compressed (`packed` or `sealed`) bytes of chunk `key` if held on disk or staged in memory.
+    fn evict_if_full(&mut self) {
+        if self.regions.len() < MAX_CACHED_REGIONS {
+            return;
+        }
+        let protected: HashSet<(u64, ChunkKey)> = {
+            let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.pending.keys().chain(q.in_flight.iter()).copied().collect()
+        };
+        self.regions.retain(|k, _| protected.contains(k));
+    }
+
+    /// Canonical [`packed`] bytes of chunk `key` if held on disk or staged in memory.
     pub(super) fn load_record(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Arc<[u8]>> {
         self.check_worker_error();
         let (region, slot) = region_of(key);
@@ -868,7 +1045,7 @@ impl Cache {
     /// empty, `None` when it is not there (or cannot be decoded).
     pub fn load(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Option<ChunkCells>> {
         let record = self.load_record(world, grid, key)?;
-        sealed::decode_cells(&record, grid.supersample, key).ok()
+        packed::decode_cells(&record, grid.supersample, key).ok()
     }
 
     /// Stages chunk `key`'s record (`None` for one made empty) in memory and queues its region to
@@ -887,10 +1064,19 @@ impl Cache {
             return;
         };
         if let Some(existing) = self.regions.get(&(world, region)).and_then(|r| r.slots[slot].as_deref())
-            && sealed::unseal(existing).is_ok_and(|plain| plain.as_ref() == packed_record.as_slice())
+            && existing == packed_record.as_slice()
         {
-            self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report.regions_skipped += 1;
+            if self.skipped_regions.len() >= MAX_CACHED_REGIONS {
+                self.skipped_regions.clear();
+            }
+            if self.skipped_regions.insert((world, region)) {
+                self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report.regions_skipped += 1;
+            }
             return;
+        }
+        self.skipped_regions.remove(&(world, region));
+        if !self.regions.contains_key(&(world, region)) {
+            self.evict_if_full();
         }
         let entry = self
             .regions
@@ -946,6 +1132,9 @@ impl Drop for Cache {
         {
             let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             q.closed = true;
+            if let Some(gate) = &q.gate {
+                gate.release();
+            }
             self.shared.wake_worker.notify_all();
         }
         if let Some(handle) = self.worker.take() {
@@ -966,21 +1155,28 @@ fn cache_writer_loop(shared: &CacheShared) {
                 return;
             }
             let batch = std::mem::take(&mut q.pending);
+            q.in_flight = batch.keys().copied().collect();
             q.bytes = 0;
             q.writing = true;
             batch
         };
 
+        let gate = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).gate.clone();
         let mut first_err: Option<String> = None;
-        for (_, item) in batch {
+        for (key, item) in batch {
+            if let Some(gate) = &gate {
+                gate.enter();
+            }
             if let Err(err) = write_cache_region(shared, item)
                 && first_err.is_none()
             {
                 first_err = Some(err);
             }
+            shared.queue.lock().unwrap_or_else(PoisonError::into_inner).in_flight.remove(&key);
         }
 
         let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.in_flight.clear();
         q.writing = false;
         if let Some(err) = first_err
             && q.error.is_none()
@@ -994,14 +1190,7 @@ fn cache_writer_loop(shared: &CacheShared) {
 }
 
 fn write_cache_region(shared: &CacheShared, item: PendingCacheRegion) -> Result<(), String> {
-    let mut packed_slots: [Option<Vec<u8>>; SLOTS] = std::array::from_fn(|_| None);
-    for (slot, entry) in item.slots.iter().enumerate() {
-        if let Some(raw) = entry {
-            let plain = sealed::unseal(raw).map_err(|e| e.0)?;
-            packed_slots[slot] = Some(plain.into_owned());
-        }
-    }
-    let hash = region_hash(item.region, &packed_slots);
+    let hash = region_hash(item.region, &item.slots);
     let already_same = {
         let q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.on_disk.get(&(item.world, item.region)) == Some(&hash)
@@ -1030,7 +1219,7 @@ fn write_cache_region(shared: &CacheShared, item: PendingCacheRegion) -> Result<
         }
     }
     let sealed_slots: [Option<Vec<u8>>; SLOTS] =
-        std::array::from_fn(|slot| packed_slots[slot].as_deref().map(sealed::seal));
+        std::array::from_fn(|slot| item.slots[slot].as_deref().map(sealed::seal));
     let region = Region::from_slots(item.world, item.region, &sealed_slots).map_err(|e| e.0)?;
     atomic_write(&item.path, &region.bytes, Some(&shared.io_lock)).map_err(|e| e.to_string())?;
     let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1043,6 +1232,7 @@ fn write_cache_region(shared: &CacheShared, item: PendingCacheRegion) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cav_core::voxel::region::chunk_of_slot;
     use cav_sim::world::World;
 
     #[test]
@@ -1074,20 +1264,37 @@ mod tests {
             let made = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
             assert_eq!(again.load(hash, &world.grid, key), Some(made), "{key:?}");
         }
-        // Storing an unchanged chunk again rewrites nothing.
-        let same_cells = world.chunk(keys[0]).unwrap().as_ref().map(ChunkCells::of);
-        again.store(hash, &world.grid, keys[0], same_cells.as_ref());
+        // Storing all 4 unchanged chunks in that single region rewrites nothing and counts 1
+        // skipped region (Minor 2: per region, not 4 per chunk).
+        for key in keys {
+            let same_cells = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
+            again.store(hash, &world.grid, key, same_cells.as_ref());
+        }
         let second = again.flush();
         assert_eq!(second.regions_written, 0);
-        assert!(second.regions_skipped >= 1);
-        // Control: another world's hash finds nothing; a damaged file is passed over.
+        assert_eq!(second.regions_skipped, 1, "counted once per skipped region, not once per chunk");
+        // Control: another world's hash finds nothing; a damaged file or damaged slot payload is
+        // passed over without halting the rest of the cache (I4.3).
         assert_eq!(again.load(hash ^ 1, &world.grid, keys[0]), None);
         let file = again.path(hash, ChunkKey::new(0, 0, 0));
         drop(again);
-        let mut bytes = std::fs::read(&file).unwrap();
-        bytes[0] = b'X';
-        std::fs::write(&file, bytes).unwrap();
-        assert_eq!(Cache::new(folder.clone()).load(hash, &world.grid, keys[0]), None);
+        let mut damaged_slot = std::fs::read(&file).unwrap();
+        let last_byte = damaged_slot.len() - 1;
+        damaged_slot[last_byte] ^= 0xFF;
+        std::fs::write(&file, &damaged_slot).unwrap();
+        let mut over_damaged = Cache::new(folder.clone());
+        assert_eq!(over_damaged.load(hash, &world.grid, keys[0]), None);
+        // Storing into the passed-over region leaves the file untouched and does NOT stop the cache
+        // from serving/storing other regions!
+        let cells_0 = world.chunk(keys[0]).unwrap().as_ref().map(ChunkCells::of);
+        over_damaged.store(hash, &world.grid, keys[0], cells_0.as_ref());
+        let far_key = ChunkKey::new(8, 0, 0);
+        over_damaged.store(hash, &world.grid, far_key, None);
+        over_damaged.flush();
+        assert!(!over_damaged.stopped, "a damaged slot passes over its region without stopping Cache");
+        assert_eq!(std::fs::read(&file).unwrap(), damaged_slot, "passed-over region left untouched");
+        assert_eq!(over_damaged.load(hash, &world.grid, far_key), Some(None), "healthy regions keep working");
+        drop(over_damaged);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -1149,6 +1356,54 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_regions_are_not_evicted_while_writer_is_busy() {
+        // Review I4.2: if `MAX_CACHED_REGIONS` is reached while `cav-cache-save` has popped a
+        // multi-slot region into its in-flight batch, `evict_if_full` must retain that region so a
+        // concurrent `store` to another slot of the same region appends to its prior slots rather
+        // than overwriting the region with 1 slot.
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cache/inflight-evict");
+        let _ = std::fs::remove_dir_all(&folder);
+        let spec = cav_sim::dev::world_box().world.unwrap();
+        let world = World::new(&spec);
+        let hash = spec.hash();
+        let mut cache = Cache::new(folder.clone());
+        let shared = Arc::clone(&cache.shared);
+
+        let (k0, k1) = (ChunkKey::new(0, 0, 0), ChunkKey::new(1, 0, 0));
+        let c0 = world.chunk(k0).unwrap().as_ref().map(ChunkCells::of);
+        let c1 = world.chunk(k1).unwrap().as_ref().map(ChunkCells::of);
+
+        // Install a `WriteGate` (no mutex held across `store`) so `cav-cache-save` pops
+        // `(hash, (0,0,0))` into `in_flight` and pauses cleanly before writing.
+        let gate = WriteGate::new();
+        shared.queue.lock().unwrap_or_else(PoisonError::into_inner).gate = Some(Arc::clone(&gate));
+        cache.store(hash, &world.grid, k0, c0.as_ref());
+        assert!(gate.wait_entered(Duration::from_secs(5)), "writer entered gate with region in flight");
+
+        // Insert `MAX_CACHED_REGIONS + 8` dummy regions to force `evict_if_full`, then store `k1`
+        // into `(0, 0, 0)` while `(0, 0, 0)` is in `in_flight`.
+        for r in 2..(MAX_CACHED_REGIONS as i64 + 10) {
+            cache.regions.insert(
+                (hash, ChunkKey::new(r, 0, 0)),
+                CachedRegion { slots: Box::new(std::array::from_fn(|_| None)), bytes: 0 },
+            );
+        }
+        cache.evict_if_full();
+        assert!(cache.regions.contains_key(&(hash, ChunkKey::new(0, 0, 0))), "in-flight region retained");
+        cache.store(hash, &world.grid, k1, c1.as_ref());
+        gate.release();
+        cache.flush();
+        drop(cache);
+
+        let mut reloaded = Cache::new(folder.clone());
+        assert_eq!(reloaded.load(hash, &world.grid, k0), Some(c0), "slot 0 preserved across eviction");
+        assert_eq!(reloaded.load(hash, &world.grid, k1), Some(c1), "slot 1 preserved across eviction");
+        drop(reloaded);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn s5_s_region_files_are_read_and_converted() {
         // TASK-S24-02 (S25 K1): a region file S5's build wrote (format 1, `i32` keys; made by the
         // baseline binary's `cav bench flythrough --scene world-box --cache`) is read, converted to
@@ -1202,8 +1457,10 @@ mod tests {
         // material index) is not converted, and nothing of it is served.
         let mut damaged = old.clone();
         let last = damaged.len() - 1;
-        damaged[last] = 0xFF;
-        let (converted, found, written) = run("convert-damaged", &damaged);
-        assert_eq!((converted, found.len(), written), (0, 0, false));
+        damaged[last] = 99;
+        let (converted, found, written) = run("damaged", &damaged);
+        assert_eq!(converted, 0);
+        assert!(!written);
+        assert!(found.is_empty());
     }
 }

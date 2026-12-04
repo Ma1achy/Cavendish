@@ -1,11 +1,11 @@
-//! An edited world's chunks held by region in memory, with per-region dirty tracking (`S25`,
-//! `TASK-S25-14`, row `K7`).
+//! An edited world's chunks held by region in memory, with per-region dirty and content-hash
+//! tracking (`S25`, `TASK-S25-14`, row `K7`).
 //!
 //! Pure bytes and memory (no threads or file system here, so native and `wasm32` share this code):
 //! chunks are stored in their region's 512 slots ([`cav_core::voxel::region::SLOTS`]) as canonical
-//! [`cav_core::voxel::packed`] records. Editing one chunk re-packs that slot alone and marks only
-//! its 8³-chunk region dirty; unchanged regions keep `dirty == false` and are never queued or
-//! rewritten when [`super::RegionSaver`] saves behind the frame.
+//! [`cav_core::voxel::packed`] records. Editing one chunk re-packs that slot alone, refreshes its
+//! 8³-chunk region's canonical [`region_hash`], and marks that region dirty; unchanged regions keep
+//! their cached hash and `dirty == false`, so [`super::RegionSaver`] never rewrites them on disk.
 //!
 //! Units and frames: [`ChunkKey`] coordinates are integer chunk indices on [`WorldGrid`] (whose
 //! `origin` and `pitch` are in metres in the world frame).
@@ -15,25 +15,30 @@ use std::sync::Arc;
 
 use cav_core::voxel::VoxelError;
 use cav_core::voxel::packed;
-use cav_core::voxel::region::{SLOTS, chunk_of_slot, region_hash, region_of};
-use cav_core::voxel::world::{Chunk, ChunkCells, ChunkKey, WorldGrid};
+use cav_core::voxel::region::{SLOTS, checked_chunk_of_slot, chunk_of_slot, region_hash, region_of};
+use cav_core::voxel::world::{Chunk, ChunkCells, ChunkKey, MAX_KEY, WorldGrid};
+use cav_sim::world::octree::chunk_keys;
 use cav_sim::world::store::WorldKeys;
 use cav_sim::world::{World, WorldSpec};
 
 /// The most bytes of canonical packed chunk records a [`WorldSave`] holds at once (512 MiB).
 pub const MAX_WORLD_SAVE_BYTES: usize = 512 << 20;
 
-/// One 8³-chunk region's canonical packed records and dirty state.
+/// One 8³-chunk region's canonical packed records, cached content hash, and dirty state.
 #[derive(Clone, Debug)]
 pub(crate) struct RegionSlots {
     pub(crate) slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
     pub(crate) dirty: bool,
     pub(crate) bytes: usize,
+    pub(crate) present: usize,
+    pub(crate) hash: u64,
 }
 
 impl RegionSlots {
-    pub(crate) fn empty() -> Self {
-        Self { slots: Box::new(std::array::from_fn(|_| None)), dirty: false, bytes: 0 }
+    pub(crate) fn empty(region: ChunkKey) -> Self {
+        let slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
+        let hash = region_hash(region, &slots);
+        Self { slots, dirty: false, bytes: 0, present: 0, hash }
     }
 }
 
@@ -42,6 +47,7 @@ impl RegionSlots {
 pub struct WorldSave {
     grid: WorldGrid,
     pub(crate) regions: BTreeMap<ChunkKey, RegionData>,
+    pub(crate) vacated_dirty: BTreeSet<ChunkKey>,
     bytes: usize,
     cap: usize,
 }
@@ -52,7 +58,13 @@ impl WorldSave {
     /// An empty world save on `grid`, held to [`MAX_WORLD_SAVE_BYTES`].
     #[must_use]
     pub fn new(grid: WorldGrid) -> Self {
-        Self { grid, regions: BTreeMap::new(), bytes: 0, cap: MAX_WORLD_SAVE_BYTES }
+        Self {
+            grid,
+            regions: BTreeMap::new(),
+            vacated_dirty: BTreeSet::new(),
+            bytes: 0,
+            cap: MAX_WORLD_SAVE_BYTES,
+        }
     }
 
     /// An empty world save held to at most `cap` bytes (clamped to [`MAX_WORLD_SAVE_BYTES`]): for
@@ -62,26 +74,29 @@ impl WorldSave {
         Self { cap: cap.min(MAX_WORLD_SAVE_BYTES), ..Self::new(grid) }
     }
 
-    /// Builds a [`WorldSave`] from every chunk in `world`'s extent whose box `world` reaches
-    /// (solid chunks and chunks voxelised empty alike), marking each populated region dirty ready
-    /// for its first save.
+    #[allow(dead_code)] // called by `cache_native::load_world_save`; `cache_web` refuses path loads
+    pub(crate) fn from_loaded_regions(
+        grid: WorldGrid,
+        cap: usize,
+        regions: BTreeMap<ChunkKey, RegionData>,
+        bytes: usize,
+    ) -> Self {
+        Self { grid, regions, vacated_dirty: BTreeSet::new(), bytes, cap: cap.min(MAX_WORLD_SAVE_BYTES) }
+    }
+
+    /// Builds a [`WorldSave`] from every chunk `world` reaches (discovered top-down via
+    /// [`chunk_keys`], bounded by [`cav_sim::world::octree::MAX_READ_CHUNKS_WHOLE`]), marking each
+    /// populated region dirty ready for its first save.
     ///
     /// # Errors
-    /// When voxelising or packing a chunk fails, or the world's packed bytes pass the cap.
+    /// When the octree chunk search, voxelising, or packing fails, or the world's packed bytes pass
+    /// the cap.
     pub fn from_world(world: &World) -> Result<Self, VoxelError> {
         let mut out = Self::new(world.grid);
-        let Some(extent) = world.extent() else { return Ok(out) };
-        let (lo, hi) = world.grid.bricks_of(0, &extent);
-        for z in lo.z..=hi.z {
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let key = ChunkKey::new(x, y, z);
-                    if world.reaches(&world.grid.chunk_box(key)) {
-                        let chunk = world.chunk(key).map_err(VoxelError)?;
-                        out.edit_chunk(key, chunk.as_ref())?;
-                    }
-                }
-            }
+        let keys = chunk_keys(world, &|| false).map_err(VoxelError)?.unwrap_or_default();
+        for key in keys {
+            let chunk = world.chunk(key).map_err(VoxelError)?;
+            out.edit_chunk(key, chunk.as_ref())?;
         }
         Ok(out)
     }
@@ -104,10 +119,11 @@ impl WorldSave {
         self.regions.len()
     }
 
-    /// How many regions have unsaved chunk edits (`dirty == true`).
+    /// How many regions have unsaved chunk edits (including regions whose last recorded chunk was
+    /// cleared since the previous save).
     #[must_use]
     pub fn dirty_region_count(&self) -> usize {
-        self.regions.values().filter(|r| r.dirty).count()
+        self.regions.values().filter(|r| r.dirty).count() + self.vacated_dirty.len()
     }
 
     /// Every region key currently held, in ascending [`ChunkKey`] order.
@@ -116,17 +132,17 @@ impl WorldSave {
         self.regions.keys().copied().collect()
     }
 
-    /// Whether `region` is currently marked dirty.
+    /// Whether `region` is currently marked dirty (modified or newly vacated).
     #[must_use]
     pub fn is_region_dirty(&self, region: ChunkKey) -> bool {
-        self.regions.get(&region).is_some_and(|r| r.dirty)
+        self.regions.get(&region).is_some_and(|r| r.dirty) || self.vacated_dirty.contains(&region)
     }
 
     /// Canonical 64-bit content hash ([`region_hash`]) of `region`, or `None` if `region` is not
     /// held.
     #[must_use]
     pub fn hash_of_region(&self, region: ChunkKey) -> Option<u64> {
-        self.regions.get(&region).map(|r| region_hash(region, &r.slots))
+        self.regions.get(&region).map(|r| r.hash)
     }
 
     /// Stores `chunk` (`None` for a chunk known to be empty) at `key`. Marks only `key`'s region
@@ -134,8 +150,12 @@ impl WorldSave {
     /// changed and `Ok(false)` when the slot already held identical bytes.
     ///
     /// # Errors
-    /// When `chunk` fails [`packed::encode_chunk`] or the save would pass its byte cap.
+    /// When `key` is outside `±MAX_KEY`, `chunk` fails [`packed::encode_chunk`], or the save would
+    /// pass its byte cap.
     pub fn edit_chunk(&mut self, key: ChunkKey, chunk: Option<&Chunk>) -> Result<bool, VoxelError> {
+        if ChunkKey::checked(key.x, key.y, key.z).is_none() {
+            return Err(VoxelError(format!("world save: key {:?} is outside ±{MAX_KEY}", key.to_array())));
+        }
         let record = packed::encode_chunk(key, self.grid.supersample, chunk)?;
         self.put_packed(key, record, true)
     }
@@ -146,17 +166,41 @@ impl WorldSave {
     /// # Errors
     /// As [`Self::edit_chunk`].
     pub fn edit_cells(&mut self, key: ChunkKey, cells: Option<&ChunkCells>) -> Result<bool, VoxelError> {
+        if ChunkKey::checked(key.x, key.y, key.z).is_none() {
+            return Err(VoxelError(format!("world save: key {:?} is outside ±{MAX_KEY}", key.to_array())));
+        }
         let record = packed::encode_cells(key, self.grid.supersample, cells)?;
         self.put_packed(key, record, true)
     }
 
+    /// Clears chunk `key`'s slot back to unrecorded (`None`), removing its 8³-chunk region if no
+    /// recorded slots remain in that region. Returns `true` when `key` held a recorded slot.
+    pub fn clear_chunk(&mut self, key: ChunkKey) -> bool {
+        let (region, slot) = region_of(key);
+        let Some(entry) = self.regions.get_mut(&region) else { return false };
+        let Some(old) = entry.slots[slot].take() else { return false };
+        let old_len = old.len();
+        entry.bytes -= old_len;
+        entry.present -= 1;
+        self.bytes -= old_len;
+        if entry.present == 0 {
+            self.regions.remove(&region);
+            self.vacated_dirty.insert(region);
+        } else {
+            entry.hash = region_hash(region, &entry.slots);
+            entry.dirty = true;
+        }
+        true
+    }
+
     /// Updates this save in place from `before` (`WorldKeys` of the world before an edit) to
-    /// `after_spec` (on the same [`WorldGrid`]), re-voxelising only chunks whose [`WorldKeys::tree`]
-    /// hash changed and marking only regions whose packed bytes changed as dirty. Returns how many
-    /// chunks were re-voxelised.
+    /// `after_spec` (on the same [`WorldGrid`]), discovering reached chunks sparsely via
+    /// [`chunk_keys`], re-voxelising only chunks whose [`WorldKeys::tree`] hash changed, clearing
+    /// slots no longer reached by any piece, and marking only changed regions dirty. Returns how
+    /// many chunks were updated.
     ///
     /// # Errors
-    /// When `after_spec`'s grid differs from `self.grid`, or voxelising/packing a chunk fails.
+    /// When `after_spec`'s grid differs from `self.grid`, or chunk search/voxelising/packing fails.
     pub fn update_from_spec(
         &mut self,
         before: &WorldKeys,
@@ -169,31 +213,23 @@ impl WorldSave {
         let after = WorldKeys::of(after_spec);
         let old_world = World::new(before.spec());
         let new_world = World::new(after_spec);
-        let mut candidates = BTreeSet::new();
-        for w in [&old_world, &new_world] {
-            if let Some(extent) = w.extent() {
-                let (lo, hi) = self.grid.bricks_of(0, &extent);
-                for z in lo.z..=hi.z {
-                    for y in lo.y..=hi.y {
-                        for x in lo.x..=hi.x {
-                            let key = ChunkKey::new(x, y, z);
-                            if w.reaches(&self.grid.chunk_box(key)) {
-                                candidates.insert(key);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let old_keys = chunk_keys(&old_world, &|| false).map_err(VoxelError)?.unwrap_or_default();
+        let new_keys = chunk_keys(&new_world, &|| false).map_err(VoxelError)?.unwrap_or_default();
+        let new_reached: BTreeSet<ChunkKey> = new_keys.iter().copied().collect();
+        let mut candidates: BTreeSet<ChunkKey> = old_keys.into_iter().collect();
+        candidates.extend(new_keys);
+
         let mut remade = 0usize;
         for key in candidates {
-            if before.tree(&self.grid, key) != after.tree(&self.grid, key) {
+            let was_present = self.packed_record(key).is_some();
+            let now_reached = new_reached.contains(&key);
+            if before.tree(&self.grid, key) != after.tree(&self.grid, key) || was_present != now_reached {
                 remade += 1;
-                if new_world.reaches(&self.grid.chunk_box(key)) {
+                if now_reached {
                     let chunk = new_world.chunk(key).map_err(VoxelError)?;
                     self.edit_chunk(key, chunk.as_ref())?;
                 } else {
-                    self.edit_chunk(key, None)?;
+                    self.clear_chunk(key);
                 }
             }
         }
@@ -235,7 +271,17 @@ impl WorldSave {
     /// When `folder` cannot be read (including in a browser page), or any file is missing, past its
     /// cap, damaged, or mismatched.
     pub fn load(folder: &std::path::Path, grid: &WorldGrid) -> Result<Self, String> {
-        super::cache::load_world_save(folder, grid)
+        Self::load_with_cap(folder, grid, MAX_WORLD_SAVE_BYTES)
+    }
+
+    /// [`Self::load`] held to at most `cap` bytes of canonical packed chunk records (clamped to
+    /// [`MAX_WORLD_SAVE_BYTES`]), refusing before `cap` is exceeded without silent truncation: for
+    /// tests that exercise the load cap on small worlds.
+    ///
+    /// # Errors
+    /// As [`Self::load`], or when the saved world's packed records exceed `cap`.
+    pub fn load_with_cap(folder: &std::path::Path, grid: &WorldGrid, cap: usize) -> Result<Self, String> {
+        super::cache::load_world_save(folder, grid, cap.min(MAX_WORLD_SAVE_BYTES))
     }
 
     /// Every recorded chunk key and its decoded [`Chunk`], in ascending [`ChunkKey`] order.
@@ -247,7 +293,8 @@ impl WorldSave {
         for (&region, data) in &self.regions {
             for (slot, entry) in data.slots.iter().enumerate() {
                 if let Some(bytes) = entry {
-                    let key = chunk_of_slot(region, slot);
+                    let key =
+                        checked_chunk_of_slot(region, slot).unwrap_or_else(|| chunk_of_slot(region, slot));
                     out.insert(key, packed::decode_chunk(bytes, &self.grid, key)?);
                 }
             }
@@ -261,23 +308,37 @@ impl WorldSave {
         record: Vec<u8>,
         mark_dirty: bool,
     ) -> Result<bool, VoxelError> {
+        if ChunkKey::checked(key.x, key.y, key.z).is_none() {
+            return Err(VoxelError(format!("world save: key {:?} is outside ±{MAX_KEY}", key.to_array())));
+        }
         let (region, slot) = region_of(key);
         if let Some(existing) = self.regions.get(&region).and_then(|r| r.slots[slot].as_deref())
             && existing == record.as_slice()
         {
             return Ok(false);
         }
+        let was_present = self.regions.get(&region).is_some_and(|r| r.slots[slot].is_some());
         let old_len = self.regions.get(&region).and_then(|r| r.slots[slot].as_ref()).map_or(0, |b| b.len());
-        let next_bytes = self.bytes - old_len + record.len();
-        if next_bytes > self.cap {
-            return Err(VoxelError(format!(
-                "world save: {next_bytes} bytes exceeds its {} byte cap",
-                self.cap
-            )));
-        }
-        let entry = self.regions.entry(region).or_insert_with(RegionSlots::empty);
+        let next_bytes = self
+            .bytes
+            .checked_sub(old_len)
+            .and_then(|b| b.checked_add(record.len()))
+            .filter(|&b| b <= self.cap)
+            .ok_or_else(|| {
+                VoxelError(format!(
+                    "world save: {} bytes exceeds its {} byte cap",
+                    self.bytes.saturating_sub(old_len).saturating_add(record.len()),
+                    self.cap
+                ))
+            })?;
+        self.vacated_dirty.remove(&region);
+        let entry = self.regions.entry(region).or_insert_with(|| RegionSlots::empty(region));
         entry.bytes = entry.bytes - old_len + record.len();
+        if !was_present {
+            entry.present += 1;
+        }
         entry.slots[slot] = Some(Arc::from(record));
+        entry.hash = region_hash(region, &entry.slots);
         if mark_dirty {
             entry.dirty = true;
         }

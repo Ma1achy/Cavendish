@@ -18,8 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cav_core::voxel::region::{VERSION, region_of};
-use cav_core::voxel::world::{ChunkCells, ChunkKey};
+use cav_core::voxel::packed;
+use cav_core::voxel::region::{
+    HEADER_BYTES, MANIFEST_VERSION, MAX_REGION_KEY, Manifest, Region, VERSION, region_hash, region_of,
+    slot_position,
+};
+use cav_core::voxel::world::{ChunkCells, ChunkKey, MAX_KEY};
 use cav_engine::world::{RegionSaver, SaverOptions, WorldSave, WriteGate};
 use cav_engine::{Command, Engine, ViewCommand};
 use cav_sim::world::store::WorldKeys;
@@ -473,4 +477,285 @@ fn updating_from_an_edited_spec_and_streaming_cache_skip_unchanged_regions() {
     let warm_chunks: BTreeMap<ChunkKey, ChunkCells> =
         warm.streaming().frame().unwrap().chunks.iter().map(|(&k, c)| (k, (**c).clone())).collect();
     assert_eq!(warm_chunks, cold_chunks);
+}
+
+#[test]
+fn load_cap_empty_world_save_as_retry_and_out_of_range_keys() {
+    let dir = TempDir::new("load-cap-save-as-retry");
+    let spec = four_region_spec();
+    let built = World::new(&spec);
+    let mut world = WorldSave::from_world(&built).unwrap();
+    let total_bytes = world.bytes();
+    assert!(total_bytes > 40);
+
+    let main_dir = dir.path().join("main-save");
+    let saver = RegionSaver::new(main_dir.clone());
+    assert_eq!(saver.save(&mut world).unwrap(), 4);
+    saver.flush().unwrap();
+
+    // 1. Review I1: `load_with_cap` accumulates bytes across all regions and refuses before
+    //    exceeding `cap` (never silently dropping overflow chunks), while exact `total_bytes`
+    //    loads every chunk cleanly.
+    let tight_cap = total_bytes * 3 / 4;
+    let err = WorldSave::load_with_cap(&main_dir, &built.grid, tight_cap).unwrap_err();
+    assert!(err.contains("cap"), "tight cap must fail instead of truncating: {err}");
+    let exact = WorldSave::load_with_cap(&main_dir, &built.grid, total_bytes).unwrap();
+    assert_eq!(exact.bytes(), total_bytes);
+    assert_eq!(exact.region_count(), 4);
+    assert_eq!(exact.all_chunks().unwrap(), world.all_chunks().unwrap());
+
+    // 2. Review I2 (empty world): saving a 0-region `WorldSave` writes an empty `manifest.cavr`
+    //    and round-trips through `WorldSave::load` in both async and sync modes.
+    for (sub, sync) in [("empty-async", false), ("empty-sync", true)] {
+        let empty_dir = dir.path().join(sub);
+        let mut empty = WorldSave::new(built.grid);
+        let empty_saver = RegionSaver::with_options(
+            empty_dir.clone(),
+            SaverOptions { synchronous: sync, ..SaverOptions::default() },
+        );
+        assert_eq!(empty_saver.save(&mut empty).unwrap(), 0);
+        let r1 = empty_saver.flush().unwrap();
+        assert!(r1.bytes_written > 0, "empty manifest written on first save ({sub})");
+        let loaded_empty = WorldSave::load(&empty_dir, &built.grid).unwrap();
+        assert_eq!(loaded_empty.region_count(), 0);
+        assert_eq!(loaded_empty.bytes(), 0);
+        // Re-saving an already-synced empty world writes 0 additional bytes.
+        assert_eq!(empty_saver.save(&mut empty).unwrap(), 0);
+        let r2 = empty_saver.flush().unwrap();
+        assert_eq!(r2.bytes_written, r1.bytes_written);
+    }
+
+    // 3. Review I2 (Save-As): reload (`dirty == false` on all 4 regions), edit 1 chunk (`1` dirty
+    //    region + `3` clean regions), and save to a fresh `save_as_dir` — all 4 regions must be
+    //    written so `save_as_dir` is a complete save!
+    let mut reloaded = WorldSave::load(&main_dir, &built.grid).unwrap();
+    assert_eq!(reloaded.dirty_region_count(), 0);
+    let one_key = ChunkKey::new(0, 0, 0);
+    let mut c0 = reloaded.cells(one_key).unwrap().unwrap().unwrap();
+    c0.leaves[0].count = c0.leaves[0].count.saturating_sub(1).max(1);
+    c0.palette = vec![0, 1, 2];
+    c0.leaves[0].material = 2;
+    assert!(reloaded.edit_cells(one_key, Some(&c0)).unwrap());
+    assert_eq!(reloaded.dirty_region_count(), 1);
+
+    let save_as_dir = dir.path().join("save-as-copy");
+    let save_as = RegionSaver::new(save_as_dir.clone());
+    assert_eq!(save_as.save(&mut reloaded).unwrap(), 4, "Save-As queues all 4 regions into new folder");
+    let save_as_report = save_as.flush().unwrap();
+    assert_eq!(save_as_report.regions_written, 4);
+    let save_as_loaded = WorldSave::load(&save_as_dir, &built.grid).unwrap();
+    assert_eq!(save_as_loaded.region_count(), 4);
+    assert_eq!(save_as_loaded.all_chunks().unwrap(), reloaded.all_chunks().unwrap());
+
+    // Reopening a new `RegionSaver` over `save_as_dir` seeds its on-disk manifest hashes and
+    // submits 0 regions when nothing changed!
+    let reopened = RegionSaver::new(save_as_dir);
+    assert_eq!(reopened.save(&mut reloaded).unwrap(), 0);
+    assert_eq!(reopened.flush().unwrap().regions_written, 0);
+
+    // 4. Review I2 (failed-write retry): placing a regular file at `blocker` makes directory
+    //    creation inside `blocker` fail; sync mode keeps `dirty == true`, and retrying onto a
+    //    valid directory writes all 4 regions in both sync and async modes.
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"file blocking create_dir_all").unwrap();
+
+    let mut sync_w = WorldSave::from_world(&built).unwrap();
+    let bad_sync = RegionSaver::with_options(
+        blocker.clone(),
+        SaverOptions { synchronous: true, ..SaverOptions::default() },
+    );
+    assert!(bad_sync.save(&mut sync_w).is_err());
+    assert_eq!(sync_w.dirty_region_count(), 4, "sync write failure must not clear dirty flags");
+    let retry_sync_dir = dir.path().join("retry-sync");
+    let good_sync = RegionSaver::with_options(
+        retry_sync_dir.clone(),
+        SaverOptions { synchronous: true, ..SaverOptions::default() },
+    );
+    assert_eq!(good_sync.save(&mut sync_w).unwrap(), 4);
+    assert_eq!(WorldSave::load(&retry_sync_dir, &built.grid).unwrap().region_count(), 4);
+
+    let mut async_w = WorldSave::from_world(&built).unwrap();
+    let bad_async = RegionSaver::new(blocker);
+    let _ = bad_async.save(&mut async_w);
+    assert!(bad_async.flush().is_err());
+    let retry_async_dir = dir.path().join("retry-async");
+    let good_async = RegionSaver::new(retry_async_dir.clone());
+    assert_eq!(good_async.save(&mut async_w).unwrap(), 4, "fresh saver retries all unwritten regions");
+    good_async.flush().unwrap();
+    assert_eq!(
+        WorldSave::load(&retry_async_dir, &built.grid).unwrap().all_chunks().unwrap(),
+        async_w.all_chunks().unwrap()
+    );
+
+    // 5. Review I5 (`WorldSave::load` refuses crafted out-of-range region and slot keys):
+    //    (a) manifest with `region = (MAX_KEY, 0, 0)` (> `MAX_REGION_KEY`),
+    //    (b) manifest with `region = (MAX_REGION_KEY, 0, 0)` and `.cavr` slot 1 (`x = MAX_KEY + 1`).
+    let oob_manifest_dir = dir.path().join("oob-manifest");
+    std::fs::create_dir_all(&oob_manifest_dir).unwrap();
+    let mut raw_man = Vec::new();
+    raw_man.extend(b"CAVM");
+    raw_man.extend(MANIFEST_VERSION.to_le_bytes());
+    raw_man.extend([built.grid.supersample, 0, 0, 0]);
+    raw_man.extend(1u32.to_le_bytes());
+    for c in [MAX_KEY, 0, 0] {
+        raw_man.extend(c.to_le_bytes());
+    }
+    raw_man.extend(0x1234u64.to_le_bytes());
+    std::fs::write(oob_manifest_dir.join("manifest.cavr"), &raw_man).unwrap();
+    assert!(WorldSave::load(&oob_manifest_dir, &built.grid).is_err());
+
+    let oob_slot_dir = dir.path().join("oob-slot");
+    std::fs::create_dir_all(&oob_slot_dir).unwrap();
+    let edge_reg = ChunkKey::new(MAX_REGION_KEY, 0, 0);
+    let mut slots_arr: [Option<Vec<u8>>; 512] = std::array::from_fn(|_| None);
+    let dummy_rec = packed::encode_chunk(ChunkKey::new(MAX_KEY, 0, 0), built.grid.supersample, None).unwrap();
+    slots_arr[1] = Some(dummy_rec.clone());
+    let edge_hash = region_hash(edge_reg, &slots_arr);
+    let mut m = Manifest::new(built.grid.supersample);
+    m.regions.insert(edge_reg, edge_hash);
+    std::fs::write(oob_slot_dir.join("manifest.cavr"), m.encode().unwrap()).unwrap();
+    // Hand-craft a raw v3 `.cavr` header with slot 1 pointing at `dummy_rec`.
+    let mut raw_reg = Region::new(edge_hash, edge_reg).bytes;
+    let at = slot_position(1) as usize;
+    raw_reg[at..at + 4].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
+    raw_reg[at + 4..at + 8].copy_from_slice(&(dummy_rec.len() as u32).to_le_bytes());
+    raw_reg.extend(&dummy_rec);
+    std::fs::write(region_file(&oob_slot_dir, edge_reg), &raw_reg).unwrap();
+    assert!(WorldSave::load(&oob_slot_dir, &built.grid).is_err(), "slot 1 at +MAX_REGION_KEY > MAX_KEY");
+}
+
+#[test]
+fn vacated_chunks_sparse_far_pieces_and_engine_drop_flush() {
+    let dir = TempDir::new("vacated-sparse-and-drop");
+
+    // 1. Review I3 + I2 pruning: add an elevated "sky tower" at z = 72 m (chunk z = 9, inside
+    //    region `(0, 0, 1)`, completely outside "ground"'s chunks in `z = 0`). Moving it to
+    //    region `(1, 0, 1)` and then deleting it must clear vacated slots to `None` (matching
+    //    `WorldSave::from_world` bit for bit) and prune vacated `.cavr` files and manifest entries!
+    let mut spec = four_region_spec();
+    spec.pieces.push(PieceSpec {
+        label: "sky tower".into(),
+        material: 1,
+        kind: PieceKind::Box { centre: [4.0, 4.0, 75.0], size: [3.0, 3.0, 4.0] },
+    });
+    let save_dir = dir.path().join("vacated-save");
+    let keys_0 = WorldKeys::of(&spec);
+    let mut save = WorldSave::from_world(&World::new(&spec)).unwrap();
+    assert!(save.region_keys().contains(&ChunkKey::new(0, 0, 1)));
+
+    let saver = RegionSaver::new(save_dir.clone());
+    assert_eq!(saver.save(&mut save).unwrap(), 5);
+    saver.flush().unwrap();
+    assert!(region_file(&save_dir, ChunkKey::new(0, 0, 1)).is_file());
+
+    let sentinel = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for r in
+        [ChunkKey::new(-1, -1, 0), ChunkKey::new(-1, 0, 0), ChunkKey::new(0, -1, 0), ChunkKey::new(0, 0, 0)]
+    {
+        stamp_mtime(&region_file(&save_dir, r), sentinel);
+    }
+
+    // Move "sky tower" to x = 76 m (region `(1, 0, 1)`), vacating region `(0, 0, 1)`.
+    if let PieceKind::Box { centre, .. } = &mut spec.pieces.last_mut().unwrap().kind {
+        centre[0] = 76.0;
+    }
+    let keys_1 = WorldKeys::of(&spec);
+    save.update_from_spec(&keys_0, &spec).unwrap();
+    let fresh_1 = WorldSave::from_world(&World::new(&spec)).unwrap();
+    assert_eq!(save.region_keys(), fresh_1.region_keys(), "vacated region dropped in memory");
+    assert_eq!(save.all_chunks().unwrap(), fresh_1.all_chunks().unwrap());
+    for r in save.region_keys() {
+        assert_eq!(save.hash_of_region(r), fresh_1.hash_of_region(r), "hash matches at {r:?}");
+    }
+
+    assert_eq!(saver.save(&mut save).unwrap(), 1);
+    saver.flush().unwrap();
+    assert!(!region_file(&save_dir, ChunkKey::new(0, 0, 1)).exists(), "vacated region removed from disk");
+    assert!(region_file(&save_dir, ChunkKey::new(1, 0, 1)).is_file());
+    for untouched in
+        [ChunkKey::new(-1, -1, 0), ChunkKey::new(-1, 0, 0), ChunkKey::new(0, -1, 0), ChunkKey::new(0, 0, 0)]
+    {
+        assert_eq!(mtime(&region_file(&save_dir, untouched)), sentinel);
+    }
+    let on_disk_1 = Manifest::decode(&std::fs::read(save_dir.join("manifest.cavr")).unwrap()).unwrap();
+    assert!(!on_disk_1.regions.contains_key(&ChunkKey::new(0, 0, 1)), "pruned from manifest.cavr");
+    assert_eq!(
+        WorldSave::load(&save_dir, save.grid()).unwrap().all_chunks().unwrap(),
+        fresh_1.all_chunks().unwrap()
+    );
+
+    // Delete "sky tower" altogether: `saver.save` returns 0 new regions and prunes `(1, 0, 1)`.
+    spec.pieces.pop();
+    save.update_from_spec(&keys_1, &spec).unwrap();
+    let fresh_2 = WorldSave::from_world(&World::new(&spec)).unwrap();
+    assert_eq!(save.region_keys(), fresh_2.region_keys());
+    assert_eq!(save.all_chunks().unwrap(), fresh_2.all_chunks().unwrap());
+    assert_eq!(saver.save(&mut save).unwrap(), 0);
+    saver.flush().unwrap();
+    assert!(!region_file(&save_dir, ChunkKey::new(1, 0, 1)).exists());
+    assert_eq!(
+        WorldSave::load(&save_dir, save.grid()).unwrap().all_chunks().unwrap(),
+        fresh_2.all_chunks().unwrap()
+    );
+
+    // 2. Review I3 sparse octree discovery: two small boxes separated by 10^6 m (bounding volume
+    //    ~10^15 chunks!) are discovered sparsely in milliseconds without iterating empty space.
+    let mut far_spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![mat("rock", 2600.0, "#777777")],
+        pieces: vec![
+            PieceSpec {
+                label: "west".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [-500_004.0, 4.0, 2.0], size: [2.0, 2.0, 2.0] },
+            },
+            PieceSpec {
+                label: "east".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [500_004.0, 4.0, 2.0], size: [2.0, 2.0, 2.0] },
+            },
+        ],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+    };
+    let far_before = WorldKeys::of(&far_spec);
+    let mut far_save = WorldSave::from_world(&World::new(&far_spec)).unwrap();
+    assert_eq!(far_save.region_count(), 2);
+    if let PieceKind::Box { centre, .. } = &mut far_spec.pieces[1].kind {
+        centre[0] += 1.0;
+    }
+    far_save.update_from_spec(&far_before, &far_spec).unwrap();
+    assert_eq!(
+        far_save.all_chunks().unwrap(),
+        WorldSave::from_world(&World::new(&far_spec)).unwrap().all_chunks().unwrap()
+    );
+
+    // 3. Review I4.1: dropping `Engine` WITHOUT calling `flush_world_cache()` joins `Maker`
+    //    threads first and then runs `Cache::drop`, flushing all compressed region files cleanly.
+    let drop_cache_dir = dir.path().join("engine-drop-cache");
+    let expected_chunks: BTreeMap<ChunkKey, ChunkCells> = {
+        let mut engine = Engine::new();
+        engine.hold_workers(true);
+        engine.set_world_cache(Some(drop_cache_dir.clone()));
+        engine.apply(Command::load(cav_sim::dev::world_box())).unwrap();
+        assert!(engine.settle_world(Duration::from_secs(30)));
+        engine.streaming().frame().unwrap().chunks.iter().map(|(&k, c)| (k, (**c).clone())).collect()
+        // `engine` drops here without `flush_world_cache()`!
+    };
+    assert!(!expected_chunks.is_empty());
+
+    let mut warm = Engine::new();
+    warm.hold_workers(true);
+    warm.set_world_cache(Some(drop_cache_dir));
+    warm.apply(Command::load(cav_sim::dev::world_box())).unwrap();
+    assert!(warm.settle_world(Duration::from_secs(30)));
+    assert_eq!(warm.flush_world_cache().regions_written, 0, "Engine::drop already flushed all regions");
+    assert!(warm.streaming().cached > 0);
+    let warm_chunks: BTreeMap<ChunkKey, ChunkCells> =
+        warm.streaming().frame().unwrap().chunks.iter().map(|(&k, c)| (k, (**c).clone())).collect();
+    assert_eq!(warm_chunks, expected_chunks);
 }

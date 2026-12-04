@@ -60,10 +60,24 @@ Branch `task/TASK-S25-14`. Record: `docs/slices/S25.md` §7.37. Exit row `K7`.
   (`crates/cav-engine/tests/world_saving.rs`): moving 1 building in `WorldSpec` re-voxelises only
   its chunks and rewrites 1 region; `Engine` streaming cache writes compressed v3 regions on cold
   run and rewrites 0 regions on warm run with bit-equal resident chunks.
-- `the_region_manifest_and_hash_round_trip_and_refuse_damage` and
-  `a_version_1_region_is_converted_to_the_same_chunks` (`cav-core`),
-  `s5_s_region_files_are_read_and_converted` (`cav-engine`), and hostile `Manifest` allocation
-  guard in `reading_a_region_is_bounded` (`cav-memtest`).
+- `load_cap_empty_world_save_as_retry_and_out_of_range_keys`
+  (`crates/cav-engine/tests/world_saving.rs`, PR #365 review I1/I2/I5): `WorldSave::load_with_cap`
+  tracks cumulative slot bytes and refuses before exceeding `cap` without silent truncation (control:
+  exact byte budget loads all 4 regions); 0-region empty `WorldSave` writes `manifest.cavr` and
+  round-trips in async and sync modes; Save-As (`RegionSaver::new(dir_b)`) after a 1-chunk edit
+  writes all 4 regions; sync/async I/O failures preserve unsaved state for retry; crafted
+  out-of-range manifest/slot keys (`> MAX_KEY`) are refused.
+- `vacated_chunks_sparse_far_pieces_and_engine_drop_flush`
+  (`crates/cav-engine/tests/world_saving.rs`, PR #365 review I2/I3/I4): moving and deleting an
+  elevated piece clears vacated slots to `None`, matches `WorldSave::from_world` bit for bit, and
+  prunes vacated `.cavr` files and manifest entries; two small boxes `10^6 m` apart are discovered
+  sparsely via `octree::chunk_keys`; dropping `Engine` without `flush_world_cache()` joins `Maker`
+  workers first and flushes all regions via `Cache::drop`.
+- `in_flight_regions_are_not_evicted_while_writer_is_busy` (`cav-engine`, PR #365 review I4),
+  `the_region_manifest_and_hash_round_trip_and_refuse_damage` and
+  `a_version_1_region_is_converted_to_the_same_chunks` (`cav-core`, including `MAX_REGION_KEY` /
+  `MAX_KEY` bounds), `s5_s_region_files_are_read_and_converted` (`cav-engine`), and hostile
+  `Manifest` allocation guard in `reading_a_region_is_bounded` (`cav-memtest`).
 
 ## GPU / flythrough checks for the coordinator (build PC quiet window)
 Per single-GPU-user rules, no GPU benchmark was run in this builder session. To measure `K7`'s
@@ -73,4 +87,6 @@ flythrough frame-time exit on the build PC:
    — check `ms` p99 against §7.1's `15.42 ms` baseline and note `# region cache (off the frame): N region(s) written, …`.
 2. Warm flythrough over the same cache folder:
    `target\release\cav.exe bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off --cache target\tmp\k7-fly-cache`
-   — check `0 region(s) written` and `0 made` (all chunks read from compressed format-3 cache).
+   — check `0 region(s) written` and `> 0 from the cache` (`Streaming::made` counts coarse
+   `level > 0` bricks, which are not stored in `.cavr` region files, while all `level == 0` chunks
+   come from the compressed format-3 cache).
