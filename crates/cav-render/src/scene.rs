@@ -245,6 +245,583 @@ pub fn local(world: Vec3, origin: Vec3) -> [f32; 3] {
     (world - origin).to_f32()
 }
 
+/// Maximum number of body-local greedy meshes retained in the LRU cache (`TASK-S25-46`, `WL-M4`).
+pub const MAX_BODY_MESH_CACHE_ENTRIES: usize = 64;
+
+/// Maximum total byte footprint of cached body-local greedy meshes (`16 MiB`; `TASK-S25-46`).
+pub const MAX_BODY_MESH_CACHE_BYTES: usize = 16 << 20;
+
+/// Diagnostic counters for the body-local greedy mesh cache (`TASK-S25-46`, `WL-M4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BodyMeshCacheStats {
+    /// Lookups served from the cache without re-meshing the body's leaves.
+    pub hits: u64,
+    /// Lookups that built a new body-local greedy mesh.
+    pub misses: u64,
+    /// Number of body-local meshes currently resident in the cache.
+    pub entries: usize,
+    /// Total bytes held by resident body-local meshes (at most [`MAX_BODY_MESH_CACHE_BYTES`]).
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyMeshKey {
+    grid_origin: [u64; 3],
+    grid_pitch: u64,
+    cut: u8,
+    len: u32,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BodyQuad {
+    plane: u16,
+    u0: u16,
+    v0: u16,
+    u1: u16,
+    v1: u16,
+    /// `0..6` in face order `-X, +X, -Y, +Y, -Z, +Z`.
+    face: u8,
+    colour: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+struct BodyLocalMesh {
+    /// Corner `[0, 0, 0]` of the shifted integer mesh lattice in the body's frame, metres.
+    origin: Vec3,
+    /// Lattice step of one integer unit in `quads`, metres (`grid.pitch * 2^min_level`).
+    pitch: f64,
+    quads: Vec<BodyQuad>,
+}
+
+impl BodyLocalMesh {
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.quads.capacity() * size_of::<BodyQuad>()
+    }
+}
+
+#[derive(Default)]
+struct BodyMeshCache {
+    /// Oldest-used first, most-recently-used last.
+    entries: Vec<(BodyMeshKey, std::sync::Arc<BodyLocalMesh>)>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl BodyMeshCache {
+    fn stats(&self) -> BodyMeshCacheStats {
+        BodyMeshCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            entries: self.entries.len(),
+            bytes: self.bytes,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    fn get(&mut self, key: &BodyMeshKey) -> Option<std::sync::Arc<BodyLocalMesh>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let mesh = std::sync::Arc::clone(&entry.1);
+        self.entries.push(entry);
+        self.hits += 1;
+        Some(mesh)
+    }
+
+    fn insert(&mut self, key: BodyMeshKey, mesh: std::sync::Arc<BodyLocalMesh>) {
+        self.misses += 1;
+        let weight = mesh.bytes();
+        if weight > MAX_BODY_MESH_CACHE_BYTES {
+            return;
+        }
+        while (!self.entries.is_empty() && self.entries.len() >= MAX_BODY_MESH_CACHE_ENTRIES)
+            || (!self.entries.is_empty() && self.bytes + weight > MAX_BODY_MESH_CACHE_BYTES)
+        {
+            let (_, evicted) = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes());
+        }
+        self.bytes += weight;
+        self.entries.push((key, mesh));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BodyBlock {
+    lo: [u16; 3],
+    hi: [u16; 3],
+    hex: u32,
+}
+
+/// Reusable thread-local scratch buffers for [`build_body_local_mesh`], avoiding temporary heap
+/// allocations on cache misses when scrubbing dynamic fields (`Phase`) over time.
+#[derive(Default)]
+struct BodyMesherScratch {
+    blocks: Vec<BodyBlock>,
+    starts_next: Vec<u32>,
+    ends_next: Vec<u32>,
+    starts_head: Vec<u32>,
+    ends_head: Vec<u32>,
+    plane_entries: Vec<(u32, u32)>,
+    occ_bits: Vec<u64>,
+    mat_bits: Vec<u64>,
+}
+
+std::thread_local! {
+    static BODY_MESH_CACHE: std::cell::RefCell<BodyMeshCache> =
+        std::cell::RefCell::new(BodyMeshCache::default());
+    static BODY_MESHER_SCRATCH: std::cell::RefCell<BodyMesherScratch> =
+        std::cell::RefCell::new(BodyMesherScratch::default());
+    static BODY_GREEDY_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Current hit, miss and memory statistics of the current thread's body-local greedy mesh cache.
+#[must_use]
+pub fn body_mesh_cache_stats() -> BodyMeshCacheStats {
+    BODY_MESH_CACHE.with(|c| c.borrow().stats())
+}
+
+/// Clears the current thread's body-local greedy mesh cache and resets its counters.
+pub fn clear_body_mesh_cache() {
+    BODY_MESH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// For `WL-M4` tests: toggles body-local greedy meshing (`true`, default) against the pre-S25-46
+/// naive per-leaf cuboid loop (`false`) on the calling thread. Never set `false` in the app.
+#[doc(hidden)]
+pub fn set_body_greedy_meshing_for_test(enabled: bool) {
+    BODY_GREEDY_ENABLED.with(|flag| flag.set(enabled));
+}
+
+#[inline]
+fn paint_span(plane: &mut [u64], words_per_row: usize, u0: usize, u1: usize, v0: usize, v1: usize) {
+    let w0 = u0 >> 6;
+    let w1 = (u1 - 1) >> 6;
+    if w0 == w1 {
+        let width = u1 - u0;
+        let mask = (u64::MAX >> (64 - width)) << (u0 & 63);
+        for r in v0..v1 {
+            plane[r * words_per_row + w0] |= mask;
+        }
+    } else {
+        let first_mask = u64::MAX << (u0 & 63);
+        let last_bits = ((u1 - 1) & 63) + 1;
+        let last_mask = u64::MAX >> (64 - last_bits);
+        for r in v0..v1 {
+            let row = &mut plane[r * words_per_row..(r + 1) * words_per_row];
+            row[w0] |= first_mask;
+            row[w0 + 1..w1].fill(u64::MAX);
+            row[w1] |= last_mask;
+        }
+    }
+}
+
+#[inline]
+fn has_span(row: &[u64], u0: usize, u1: usize) -> bool {
+    let w0 = u0 >> 6;
+    let w1 = (u1 - 1) >> 6;
+    if w0 == w1 {
+        let width = u1 - u0;
+        let mask = (u64::MAX >> (64 - width)) << (u0 & 63);
+        (row[w0] & mask) == mask
+    } else {
+        let first_mask = u64::MAX << (u0 & 63);
+        let last_bits = ((u1 - 1) & 63) + 1;
+        let last_mask = u64::MAX >> (64 - last_bits);
+        (row[w0] & first_mask) == first_mask
+            && row[w0 + 1..w1].iter().all(|&w| w == u64::MAX)
+            && (row[w1] & last_mask) == last_mask
+    }
+}
+
+#[inline]
+fn clear_span(row: &mut [u64], u0: usize, u1: usize) {
+    let w0 = u0 >> 6;
+    let w1 = (u1 - 1) >> 6;
+    if w0 == w1 {
+        let width = u1 - u0;
+        let mask = (u64::MAX >> (64 - width)) << (u0 & 63);
+        row[w0] &= !mask;
+    } else {
+        let first_mask = u64::MAX << (u0 & 63);
+        let last_bits = ((u1 - 1) & 63) + 1;
+        let last_mask = u64::MAX >> (64 - last_bits);
+        row[w0] &= !first_mask;
+        row[w0 + 1..w1].fill(0);
+        row[w1] &= !last_mask;
+    }
+}
+
+fn compute_body_mesh_key(
+    cubes: &cav_sim::voxel_view::BodyCubes,
+    range: (f64, f64),
+    diverging: bool,
+    dark: bool,
+) -> BodyMeshKey {
+    let mut hash_a = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash_b = 0x9e37_79b9_7f4a_7c15u64;
+    for cube in &cubes.cubes {
+        let rgb = cube.colour.unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
+        let packed = (u64::from(cube.key) << 32)
+            | (u64::from(cube.level) << 24)
+            | (u64::from(rgb[0]) << 16)
+            | (u64::from(rgb[1]) << 8)
+            | u64::from(rgb[2]);
+        hash_a = (hash_a ^ packed).wrapping_mul(0x0000_0100_0000_01b3);
+        let mut z = hash_b.wrapping_add(packed.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        z = (z ^ (z >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        hash_b = z ^ (z >> 31);
+    }
+    BodyMeshKey {
+        grid_origin: cubes.grid.origin.to_array().map(f64::to_bits),
+        grid_pitch: cubes.grid.pitch.to_bits(),
+        cut: cubes.cut,
+        len: cubes.cubes.len() as u32,
+        hash_a,
+        hash_b,
+    }
+}
+
+/// Bitwise plane-sweep greedy mesher over a voxel body's disjoint octree blocks (`cubes.cubes`,
+/// any tree depth `0..=10`), culling 100 % of interior faces between adjacent octree blocks and
+/// greedy-merging coplanar exposed rectangles of equal sRGB colour (`TASK-S25-46`, `WL-M4`).
+fn build_body_local_mesh(
+    cubes: &cav_sim::voxel_view::BodyCubes,
+    range: (f64, f64),
+    diverging: bool,
+    dark: bool,
+) -> BodyLocalMesh {
+    if cubes.cubes.is_empty() {
+        return BodyLocalMesh { origin: cubes.grid.origin, pitch: cubes.grid.pitch, quads: Vec::new() };
+    }
+    BODY_MESHER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let BodyMesherScratch {
+            blocks,
+            starts_next,
+            ends_next,
+            starts_head,
+            ends_head,
+            plane_entries,
+            occ_bits,
+            mat_bits,
+        } = &mut *scratch;
+
+        let min_level = cubes.cubes.iter().map(|c| c.level).min().unwrap_or(0).min(10);
+        let unit_pitch = cubes.grid.pitch * f64::from(1u32 << min_level);
+        let mut min_c = [u16::MAX; 3];
+        let mut max_c = [0u16; 3];
+        blocks.clear();
+        blocks.reserve(cubes.cubes.len());
+        for cube in &cubes.cubes {
+            let [rx, ry, rz] = cav_core::voxel::morton::decode(cube.key);
+            let lo = [(rx >> min_level) as u16, (ry >> min_level) as u16, (rz >> min_level) as u16];
+            let span = 1u16 << (cube.level - min_level);
+            let hi = [lo[0] + span, lo[1] + span, lo[2] + span];
+            for k in 0..3 {
+                min_c[k] = min_c[k].min(lo[k]);
+                max_c[k] = max_c[k].max(hi[k]);
+            }
+            let rgb =
+                cube.colour.unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
+            let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            blocks.push(BodyBlock { lo, hi, hex });
+        }
+        for blk in blocks.iter_mut() {
+            for k in 0..3 {
+                blk.lo[k] -= min_c[k];
+                blk.hi[k] -= min_c[k];
+            }
+        }
+        let dim = [
+            usize::from(max_c[0] - min_c[0]),
+            usize::from(max_c[1] - min_c[1]),
+            usize::from(max_c[2] - min_c[2]),
+        ];
+        let origin = cubes.grid.origin
+            + Vec3::new(f64::from(min_c[0]), f64::from(min_c[1]), f64::from(min_c[2])) * unit_pitch;
+
+        let n = blocks.len();
+        starts_next.clear();
+        starts_next.resize(n, u32::MAX);
+        ends_next.clear();
+        ends_next.resize(n, u32::MAX);
+        let mut quads: Vec<BodyQuad> = Vec::new();
+
+        for axis in 0..3usize {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (na, nu, nv) = (dim[axis], dim[u], dim[v]);
+            if na == 0 || nu == 0 || nv == 0 {
+                continue;
+            }
+            let words_per_row = nu.div_ceil(64);
+            let plane_words = nv * words_per_row;
+            if occ_bits.len() < plane_words {
+                occ_bits.resize(plane_words, 0);
+            }
+            if mat_bits.len() < plane_words {
+                mat_bits.resize(plane_words, 0);
+            }
+            starts_head.clear();
+            starts_head.resize(na + 1, u32::MAX);
+            ends_head.clear();
+            ends_head.resize(na + 1, u32::MAX);
+            for i in (0..n).rev() {
+                let s = usize::from(blocks[i].lo[axis]);
+                starts_next[i] = starts_head[s];
+                starts_head[s] = i as u32;
+                let e = usize::from(blocks[i].hi[axis]);
+                ends_next[i] = ends_head[e];
+                ends_head[e] = i as u32;
+            }
+            for dir in 0..2usize {
+                let face = (2 * axis + dir) as u8;
+                for p in 0..=na {
+                    let emit_head = if dir == 0 { starts_head[p] } else { ends_head[p] };
+                    if emit_head == u32::MAX {
+                        continue;
+                    }
+                    let occ_head = if dir == 0 { ends_head[p] } else { starts_head[p] };
+                    let mut occ_v_min = nv;
+                    let mut occ_v_max = 0usize;
+                    if occ_head != u32::MAX {
+                        let mut cur = occ_head;
+                        while cur != u32::MAX {
+                            let b = &blocks[cur as usize];
+                            occ_v_min = occ_v_min.min(usize::from(b.lo[v]));
+                            occ_v_max = occ_v_max.max(usize::from(b.hi[v]));
+                            cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
+                        }
+                        occ_bits[occ_v_min * words_per_row..occ_v_max * words_per_row].fill(0);
+                        let mut cur = occ_head;
+                        while cur != u32::MAX {
+                            let b = &blocks[cur as usize];
+                            paint_span(
+                                occ_bits,
+                                words_per_row,
+                                usize::from(b.lo[u]),
+                                usize::from(b.hi[u]),
+                                usize::from(b.lo[v]),
+                                usize::from(b.hi[v]),
+                            );
+                            cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
+                        }
+                    }
+
+                    plane_entries.clear();
+                    let mut cur = emit_head;
+                    while cur != u32::MAX {
+                        plane_entries.push((blocks[cur as usize].hex, cur));
+                        cur = if dir == 0 { starts_next[cur as usize] } else { ends_next[cur as usize] };
+                    }
+                    if plane_entries.len() > 1 {
+                        plane_entries.sort_unstable_by_key(|&(hex, idx)| (hex, idx));
+                    }
+
+                    let mut run_start = 0usize;
+                    while run_start < plane_entries.len() {
+                        let hex = plane_entries[run_start].0;
+                        let mut run_end = run_start + 1;
+                        while run_end < plane_entries.len() && plane_entries[run_end].0 == hex {
+                            run_end += 1;
+                        }
+                        let mut v_min = nv;
+                        let mut v_max = 0usize;
+                        for &(_, idx) in &plane_entries[run_start..run_end] {
+                            let b = &blocks[idx as usize];
+                            v_min = v_min.min(usize::from(b.lo[v]));
+                            v_max = v_max.max(usize::from(b.hi[v]));
+                        }
+                        mat_bits[v_min * words_per_row..v_max * words_per_row].fill(0);
+                        for &(_, idx) in &plane_entries[run_start..run_end] {
+                            let b = &blocks[idx as usize];
+                            paint_span(
+                                mat_bits,
+                                words_per_row,
+                                usize::from(b.lo[u]),
+                                usize::from(b.hi[u]),
+                                usize::from(b.lo[v]),
+                                usize::from(b.hi[v]),
+                            );
+                        }
+                        if occ_head != u32::MAX {
+                            let clip_lo = v_min.max(occ_v_min);
+                            let clip_hi = v_max.min(occ_v_max);
+                            if clip_lo < clip_hi {
+                                for w in clip_lo * words_per_row..clip_hi * words_per_row {
+                                    mat_bits[w] &= !occ_bits[w];
+                                }
+                            }
+                        }
+
+                        let colour = linear(hex, 1.0);
+                        if words_per_row == 1 {
+                            for r in v_min..v_max {
+                                let mut row = mat_bits[r];
+                                while row != 0 {
+                                    let a = row.trailing_zeros() as usize;
+                                    let width = (row >> a).trailing_ones() as usize;
+                                    let w_mask = (u64::MAX >> (64 - width)) << a;
+                                    row &= !w_mask;
+                                    mat_bits[r] = row;
+                                    let mut height = 1usize;
+                                    while r + height < v_max && (mat_bits[r + height] & w_mask) == w_mask {
+                                        mat_bits[r + height] &= !w_mask;
+                                        height += 1;
+                                    }
+                                    quads.push(BodyQuad {
+                                        plane: p as u16,
+                                        u0: a as u16,
+                                        v0: r as u16,
+                                        u1: (a + width) as u16,
+                                        v1: (r + height) as u16,
+                                        face,
+                                        colour,
+                                    });
+                                }
+                            }
+                        } else {
+                            for r in v_min..v_max {
+                                let mut w_idx = 0usize;
+                                while w_idx < words_per_row {
+                                    let first_word = mat_bits[r * words_per_row + w_idx];
+                                    if first_word == 0 {
+                                        w_idx += 1;
+                                        continue;
+                                    }
+                                    let bit = first_word.trailing_zeros() as usize;
+                                    let a = w_idx * 64 + bit;
+                                    let mut width = (first_word >> bit).trailing_ones() as usize;
+                                    if bit + width == 64 {
+                                        let mut nw = w_idx + 1;
+                                        while nw < words_per_row {
+                                            let more =
+                                                mat_bits[r * words_per_row + nw].trailing_ones() as usize;
+                                            width += more;
+                                            if more < 64 {
+                                                break;
+                                            }
+                                            nw += 1;
+                                        }
+                                    }
+                                    clear_span(
+                                        &mut mat_bits[r * words_per_row..(r + 1) * words_per_row],
+                                        a,
+                                        a + width,
+                                    );
+                                    let mut height = 1usize;
+                                    while r + height < v_max
+                                        && has_span(
+                                            &mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        )
+                                    {
+                                        clear_span(
+                                            &mut mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        );
+                                        height += 1;
+                                    }
+                                    quads.push(BodyQuad {
+                                        plane: p as u16,
+                                        u0: a as u16,
+                                        v0: r as u16,
+                                        u1: (a + width) as u16,
+                                        v1: (r + height) as u16,
+                                        face,
+                                        colour,
+                                    });
+                                }
+                            }
+                        }
+                        run_start = run_end;
+                    }
+                }
+            }
+        }
+        quads.shrink_to_fit();
+        BodyLocalMesh { origin, pitch: unit_pitch, quads }
+    })
+}
+
+fn emit_body_local_mesh(b: &mut Builder, at: Vec3, mesh: &BodyLocalMesh) {
+    if mesh.quads.is_empty() {
+        return;
+    }
+    const FACE_NORMALS: [Vec3; 6] = [
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    let normals: [[f32; 3]; 6] = FACE_NORMALS.map(|n| b.turned_direction(n).to_f32());
+    let pitch = mesh.pitch;
+    b.out.triangles.reserve(mesh.quads.len() * 6);
+    match b.turn {
+        None => {
+            // Subtract `b.origin` in f64 before adding body-local offsets so precision holds far
+            // from the world origin (REBUILD §3.4).
+            let base = ((at - b.origin) + mesh.origin).to_array();
+            for q in &mesh.quads {
+                let face = usize::from(q.face);
+                let axis = face / 2;
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let normal = normals[face];
+                let corner = |cu: u16, cv: u16| {
+                    let mut p = [0.0f32; 3];
+                    p[axis] = (base[axis] + pitch * f64::from(q.plane)) as f32;
+                    p[u] = (base[u] + pitch * f64::from(cu)) as f32;
+                    p[v] = (base[v] + pitch * f64::from(cv)) as f32;
+                    Vertex { position: p, normal, colour: q.colour }
+                };
+                let (c0, c1, c2, c3) = if face & 1 == 1 {
+                    (corner(q.u0, q.v0), corner(q.u1, q.v0), corner(q.u1, q.v1), corner(q.u0, q.v1))
+                } else {
+                    (corner(q.u0, q.v0), corner(q.u0, q.v1), corner(q.u1, q.v1), corner(q.u1, q.v0))
+                };
+                b.out.triangles.extend([c0, c1, c2, c0, c2, c3]);
+            }
+        }
+        Some((about, rot)) => {
+            let about_rel = about - b.origin;
+            let body_from_about = ((at - about) + mesh.origin).to_array();
+            for q in &mesh.quads {
+                let face = usize::from(q.face);
+                let axis = face / 2;
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let normal = normals[face];
+                let corner = |cu: u16, cv: u16| {
+                    let mut rel = [0.0f64; 3];
+                    rel[axis] = body_from_about[axis] + pitch * f64::from(q.plane);
+                    rel[u] = body_from_about[u] + pitch * f64::from(cu);
+                    rel[v] = body_from_about[v] + pitch * f64::from(cv);
+                    let world_rel = about_rel + rot.rotate(Vec3::from_array(rel));
+                    Vertex { position: world_rel.to_f32(), normal, colour: q.colour }
+                };
+                let (c0, c1, c2, c3) = if face & 1 == 1 {
+                    (corner(q.u0, q.v0), corner(q.u1, q.v0), corner(q.u1, q.v1), corner(q.u0, q.v1))
+                } else {
+                    (corner(q.u0, q.v0), corner(q.u0, q.v1), corner(q.u1, q.v1), corner(q.u1, q.v0))
+                };
+                b.out.triangles.extend([c0, c1, c2, c0, c2, c3]);
+            }
+        }
+    }
+}
+
 /// How long the axes drawn on a turning body are, metres.
 const AXES_LENGTH: f64 = 0.3;
 
@@ -637,16 +1214,41 @@ pub fn drawables_hiding(
             let draw = frame.draw;
             let solid_cubes = filled && draw != BodyDraw::MeshOverVoxels;
             if draw.draws_voxels() {
-                for cube in &cubes.cubes {
-                    let rgb = cube
-                        .colour
-                        .unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
-                    let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
-                    let h = 0.5 * cube.side;
-                    let d = Vec3::new(h, h, h);
-                    if solid_cubes {
-                        b.cuboid(cube.centre - d, cube.centre + d, linear(hex, 1.0));
-                    } else {
+                if solid_cubes {
+                    if !cubes.cubes.is_empty() {
+                        if BODY_GREEDY_ENABLED.with(std::cell::Cell::get) {
+                            let key = compute_body_mesh_key(cubes, range, diverging, dark);
+                            let mesh = BODY_MESH_CACHE.with(|cache| {
+                                if let Some(hit) = cache.borrow_mut().get(&key) {
+                                    return hit;
+                                }
+                                let built =
+                                    std::sync::Arc::new(build_body_local_mesh(cubes, range, diverging, dark));
+                                cache.borrow_mut().insert(key, std::sync::Arc::clone(&built));
+                                built
+                            });
+                            emit_body_local_mesh(&mut b, cubes.at, &mesh);
+                        } else {
+                            for cube in &cubes.cubes {
+                                let rgb = cube.colour.unwrap_or_else(|| {
+                                    crate::colour::of_value(cube.value, range, diverging, dark)
+                                });
+                                let hex =
+                                    (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+                                let h = 0.5 * cube.side;
+                                let d = Vec3::new(h, h, h);
+                                b.cuboid(cube.centre - d, cube.centre + d, linear(hex, 1.0));
+                            }
+                        }
+                    }
+                } else {
+                    for cube in &cubes.cubes {
+                        let rgb = cube
+                            .colour
+                            .unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
+                        let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+                        let h = 0.5 * cube.side;
+                        let d = Vec3::new(h, h, h);
                         b.box_edges(cube.centre - d, cube.centre + d, 1.0, linear(hex, 1.0));
                     }
                 }
@@ -1259,8 +1861,15 @@ mod tests {
             0.0,
         );
         let d = drawables_with(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&frame));
-        // Twelve triangles a leaf, and the analytic sphere still a sphere.
-        assert_eq!(body(&d, 0).len(), 36 * leaves);
+        // Exposed faces only, greedy-merged (`TASK-S25-46`, `WL-M4`): strictly fewer than 12
+        // triangles (36 corners) a leaf, at least 3× fewer on the sphere, and the analytic sphere
+        // still a sphere.
+        assert_eq!(body(&d, 0).len() % 3, 0);
+        assert!(
+            !body(&d, 0).is_empty() && body(&d, 0).len() * 3 <= 36 * leaves,
+            "{} corners for {leaves} leaves",
+            body(&d, 0).len()
+        );
         assert_eq!(body(&d, 1).len(), 8 * 16 * 3);
         // Coloured by the field: the highest leaf and the lowest are not the same colour.
         let colours: std::collections::HashSet<[u32; 4]> =
@@ -1612,5 +2221,393 @@ mod tests {
         assert_eq!(towers(&d), 0);
         assert!(has_room(&d) && d.parts.iter().any(|(p, ..)| *p == Part::Body(0)));
         assert!(d.lines.iter().all(|l| l.a.iter().chain(&l.b).all(|v| v.is_finite())));
+    }
+
+    /// Pre-`TASK-S25-46` naive per-leaf `b.cuboid` triangle emitter: `WL-M4`'s control arm.
+    fn naive_cuboid_body_triangles(
+        cubes: &cav_sim::voxel_view::BodyCubes,
+        range: (f64, f64),
+        diverging: bool,
+        dark: bool,
+        origin: Vec3,
+    ) -> Vec<Vertex> {
+        let mut b = Builder { origin, out: Drawables::default(), turn: None };
+        for cube in &cubes.cubes {
+            let rgb =
+                cube.colour.unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
+            let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            let h = 0.5 * cube.side;
+            let d = Vec3::new(h, h, h);
+            b.cuboid(cube.centre - d, cube.centre + d, linear(hex, 1.0));
+        }
+        b.out.triangles
+    }
+
+    #[test]
+    fn wl_m4_voxel_body_greedy_mesh_reduces_triangles_and_preserves_exact_boundary() {
+        use cav_sim::voxel_view::{Colouring, LeafField, Overlay, voxel_frame};
+        let scene = dev::sphere();
+        let trees: Vec<_> = scene
+            .bodies
+            .iter()
+            .map(|b| b.shape.as_ref().map(|s| std::sync::Arc::new(s.tree(b.mass, &scene.materials).unwrap())))
+            .collect();
+        let body_verts = |d: &Drawables| -> Vec<Vertex> {
+            let at = d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
+            let (start, end) = (if at == 0 { 0 } else { d.parts[at - 1].2 }, d.parts[at].2);
+            d.triangles[start..end].to_vec()
+        };
+
+        // 1. Phase colouring (>= 3.0x triangle reduction) and Material colouring (>= 8.0x).
+        for (field, min_gain) in [(LeafField::Phase, 3.0), (LeafField::Material, 8.0)] {
+            let frame = voxel_frame(&scene, &trees, Colouring { field, tower: 0 }, Overlay::default(), 0.0);
+            let cubes = &frame.bodies[0];
+            let range = frame.range.unwrap_or((0.0, 1.0));
+            let diverging = field.diverging();
+            let d = drawables_with(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&frame));
+            let greedy = body_verts(&d);
+            let naive = naive_cuboid_body_triangles(cubes, range, diverging, true, Vec3::ZERO);
+
+            let greedy_tris = greedy.len() / 3;
+            let naive_tris = naive.len() / 3;
+            let gain = naive_tris as f64 / greedy_tris.max(1) as f64;
+            eprintln!(
+                "WL-M4 sphere ({}): naive_tris={naive_tris}, greedy_tris={greedy_tris}, gain={gain:.2}x",
+                field.name()
+            );
+            assert!(gain >= min_gain, "WL-M4 {} gain {gain:.2}x < {min_gain:.1}x", field.name());
+            // Control arm: naive per-leaf `b.cuboid` gives 1.0x (< 3.0x) and includes buried faces.
+            assert_eq!(naive_tris, 12 * cubes.cubes.len());
+            assert!((naive_tris as f64 / naive_tris as f64) < min_gain);
+
+            // Exact exposed-boundary bijective check: expand every octree cube onto finest unit
+            // faces (cancelling opposite internal faces shared by adjacent cubes) and verify that
+            // `build_body_local_mesh` covers the exact same unit faces with zero overlaps, zero
+            // holes, and identical linear RGBA colours.
+            let min_lvl = cubes.cubes.iter().map(|c| c.level).min().unwrap_or(0);
+            let mut min_c = [u32::MAX; 3];
+            for c in &cubes.cubes {
+                let p = cav_core::voxel::morton::decode(c.key).map(|v| v >> min_lvl);
+                for k in 0..3 {
+                    min_c[k] = min_c[k].min(p[k]);
+                }
+            }
+            let mut occupied = std::collections::HashSet::<[i32; 3]>::new();
+            let mut cell_col = std::collections::HashMap::<[i32; 3], [u32; 4]>::new();
+            for c in &cubes.cubes {
+                let lo = cav_core::voxel::morton::decode(c.key).map(|v| (v >> min_lvl) as i32);
+                let lo = [lo[0] - min_c[0] as i32, lo[1] - min_c[1] as i32, lo[2] - min_c[2] as i32];
+                let s = 1i32 << (c.level - min_lvl);
+                let rgb =
+                    c.colour.unwrap_or_else(|| crate::colour::of_value(c.value, range, diverging, true));
+                let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+                let col = linear(hex, 1.0).map(f32::to_bits);
+                for dz in 0..s {
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            let pt = [lo[0] + dx, lo[1] + dy, lo[2] + dz];
+                            assert!(occupied.insert(pt), "overlapping octree leaves at {pt:?}");
+                            cell_col.insert(pt, col);
+                        }
+                    }
+                }
+            }
+            let mut want_faces = std::collections::HashMap::<(u8, i32, i32, i32), [u32; 4]>::new();
+            let mut buried_faces = 0usize;
+            for (&pt, &col) in &cell_col {
+                for face in 0..6u8 {
+                    let axis = usize::from(face / 2);
+                    let pos = face & 1 == 1;
+                    let mut nb = pt;
+                    nb[axis] += if pos { 1 } else { -1 };
+                    if occupied.contains(&nb) {
+                        buried_faces += 1;
+                    } else {
+                        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                        let plane = pt[axis] + i32::from(pos);
+                        want_faces.insert((face, plane, pt[u], pt[v]), col);
+                    }
+                }
+            }
+            assert!(buried_faces > 1000, "sphere must have buried faces: {buried_faces}");
+
+            let local_mesh = build_body_local_mesh(cubes, range, diverging, true);
+            let mut got_faces = std::collections::HashMap::<(u8, i32, i32, i32), [u32; 4]>::new();
+            for q in &local_mesh.quads {
+                let col = q.colour.map(f32::to_bits);
+                for cv in q.v0..q.v1 {
+                    for cu in q.u0..q.u1 {
+                        let key = (q.face, i32::from(q.plane), i32::from(cu), i32::from(cv));
+                        assert!(got_faces.insert(key, col).is_none(), "overlapping greedy quad at {key:?}");
+                    }
+                }
+            }
+            assert_eq!(got_faces, want_faces, "greedy surface differs from exact exterior boundary");
+        }
+
+        // 2. Multi-word (> 64 cells wide) cuboid with a corner notch (`words_per_row = 2`).
+        let mut wide_scene = dev::void();
+        let mut shape =
+            cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Cuboid { size: [0.80, 0.40, 0.20] }, 0.01, 1);
+        shape.material = Some("concrete".into());
+        shape.parts = vec![cav_sim::shape::PartSpec {
+            mode: cav_sim::shape::PartMode::Erase,
+            material: None,
+            at: [0.39, 0.19, 0.09],
+            kind: cav_sim::shape::PartKind::Solid {
+                shape: cav_sim::ShapeKind::Cuboid { size: [0.02, 0.02, 0.02] },
+            },
+        }];
+        wide_scene.bodies = vec![cav_sim::BodySpec::shaped(
+            "wide",
+            100.0,
+            shape,
+            cav_sim::Motion::Static { position: [0.0, 0.0, 1.0] },
+        )];
+        let wide_trees = vec![Some(std::sync::Arc::new(
+            wide_scene.bodies[0].shape.as_ref().unwrap().tree(100.0, &wide_scene.materials).unwrap(),
+        ))];
+        let wide_frame = voxel_frame(
+            &wide_scene,
+            &wide_trees,
+            Colouring { field: LeafField::Material, tower: 0 },
+            Overlay::default(),
+            0.0,
+        );
+        let wide_d = drawables_with(&wide_scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&wide_frame));
+        let wide_tris = body_verts(&wide_d).len() / 3;
+        let wide_leaves = wide_frame.bodies[0].cubes.len();
+        assert!(
+            wide_leaves > 50 && wide_tris <= 36,
+            "80x40x20 notched cuboid: {wide_tris} tris, {wide_leaves} leaves"
+        );
+    }
+
+    #[test]
+    fn wl_m4_body_mesh_cache_hits_on_rigid_poses_and_preserves_wireframe_and_section_insets() {
+        use cav_sim::voxel_view::{
+            BodyDraw, Colouring, Cutting, Extras, LeafField, Look, Overlay, Section, voxel_frame_drawn,
+        };
+        clear_body_mesh_cache();
+        let mut scene = dev::void();
+        let shape = cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Sphere { radius: 0.35 }, 0.05, 2);
+        let mut body = cav_sim::BodySpec::shaped(
+            "orbiter",
+            25.0,
+            shape.clone(),
+            cav_sim::Motion::Circular {
+                centre: [2.0, -1.0, 3.0],
+                u: [1.2, 0.0, 0.0],
+                v: [0.0, 1.2, 0.0],
+                frequency: 0.5,
+                phase: 0.0,
+            },
+        );
+        body.orientation = Some(cav_sim::Orientation::Spin {
+            axis: [0.3, -0.4, 0.866_025_403_784_438_6],
+            frequency: 0.8,
+            phase: 0.1,
+            pivot: [0.0; 3],
+        });
+        scene.bodies = vec![body];
+        let tree = std::sync::Arc::new(shape.tree(25.0, &scene.materials).unwrap());
+        let trees = vec![Some(std::sync::Arc::clone(&tree))];
+        let look = Look {
+            colouring: Colouring { field: LeafField::Material, tower: 0 },
+            overlay: Overlay::default(),
+            cutting: None,
+            draw: BodyDraw::Voxels,
+        };
+
+        // 8 frames across rigid translation, spin rotation and camera shifts (including 10 km):
+        // 1 cold miss + 7 warm cache hits, each bit-identical to a freshly built mesh.
+        for (step, &(t, shift)) in [
+            (0.0, Vec3::ZERO),
+            (0.25, Vec3::new(1.0, 2.0, 0.5)),
+            (0.6, Vec3::new(-3.0, 4.0, 2.0)),
+            (1.1, Vec3::new(10_000.0, -7_000.0, 300.0)),
+            (1.7, Vec3::ZERO),
+            (2.3, Vec3::new(0.5, -0.5, 1.0)),
+            (3.1, Vec3::ZERO),
+            (4.0, Vec3::new(50.0, 50.0, 10.0)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let frame = voxel_frame_drawn(&scene, &trees, &[], look, t);
+            let warm = drawables_with(&scene, DrawStyle::Shaded, None, shift, t, Some(&frame));
+            let stats = body_mesh_cache_stats();
+            assert_eq!(stats.misses, 1, "step {step}: unexpected re-mesh");
+            assert_eq!(stats.hits, step as u64, "step {step}: expected cache hit");
+            assert!(stats.bytes <= MAX_BODY_MESH_CACHE_BYTES && stats.entries == 1);
+
+            // Verify bit-for-bit equality against a cold build without perturbing `stats` after.
+            let uncached =
+                build_body_local_mesh(&frame.bodies[0], frame.range.unwrap_or((0.0, 1.0)), false, true);
+            let mut b = Builder { origin: shift, out: Drawables::default(), turn: None };
+            let pose = scene.bodies[0].pose(cav_core::time::Time::from(t), scene.array.instrument.gravity);
+            if !pose.rotation.is_identity() {
+                b.turn = Some((pose.position, pose.rotation));
+            }
+            emit_body_local_mesh(&mut b, frame.bodies[0].at, &uncached);
+            let at = warm.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
+            let (s0, e0) = (if at == 0 { 0 } else { warm.parts[at - 1].2 }, warm.parts[at].2);
+            assert_eq!(&warm.triangles[s0..e0], &b.out.triangles[..], "step {step}");
+        }
+
+        // Control: changing `cut` level misses the cache cleanly rather than serving the old cut.
+        let mut coarse_frame = voxel_frame_drawn(&scene, &trees, &[], look, 0.0);
+        coarse_frame.bodies[0].cut = 1;
+        let _ = drawables_with(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&coarse_frame));
+        assert_eq!(body_mesh_cache_stats().misses, 2);
+
+        // `MeshOverVoxels` and `DrawStyle::Wireframe` keep exact per-leaf `box_edges` (12 a cube).
+        let surface = std::sync::Arc::new(cav_sim::body_draw::surface(&shape.kind).unwrap());
+        let mov_frame = voxel_frame_drawn(
+            &scene,
+            &trees,
+            &[Extras { surface: Some(surface), pieces: None }],
+            Look { draw: BodyDraw::MeshOverVoxels, ..look },
+            0.0,
+        );
+        let base_lines = drawables_with(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, None).lines.len();
+        let mov_d = drawables_with(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&mov_frame));
+        assert_eq!(mov_d.lines.len() - base_lines, 12 * mov_frame.bodies[0].cubes.len());
+
+        let vox_frame = voxel_frame_drawn(&scene, &trees, &[], look, 0.0);
+        let wire_d = drawables_with(&scene, DrawStyle::Wireframe, None, Vec3::ZERO, 0.0, Some(&vox_frame));
+        assert!(wire_d.triangles.is_empty());
+        assert_eq!(wire_d.lines.len() - base_lines, 12 * vox_frame.bodies[0].cubes.len());
+
+        // 3-D oblique `CutAway` (`!cubes.cubes.is_empty()` with cut-plane `cells` present) also
+        // caches its remaining `cubes.cubes` mesh across camera orbits on the same side of the cut.
+        let mut still = scene.clone();
+        still.bodies[0].motion = cav_sim::Motion::Static { position: [0.0, 0.0, 2.0] };
+        still.bodies[0].orientation = None;
+        clear_body_mesh_cache();
+        let cutaway_a = voxel_frame_drawn(
+            &still,
+            &trees,
+            &[],
+            Look {
+                cutting: Some(Cutting {
+                    section: Section { axis: cav_sim::shape::Axis::Z, offset: 2.0 },
+                    eye: Vec3::new(1.0, 1.0, 1.0).normalised(),
+                }),
+                ..look
+            },
+            0.0,
+        );
+        let cutaway_b = voxel_frame_drawn(
+            &still,
+            &trees,
+            &[],
+            Look {
+                cutting: Some(Cutting {
+                    section: Section { axis: cav_sim::shape::Axis::Z, offset: 2.0 },
+                    eye: Vec3::new(-1.0, 0.5, 1.2).normalised(),
+                }),
+                ..look
+            },
+            0.0,
+        );
+        assert!(!cutaway_a.bodies[0].cubes.is_empty() && !cutaway_a.bodies[0].cells.is_empty());
+        let _ = drawables_with(&still, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&cutaway_a));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 0));
+        let _ =
+            drawables_with(&still, DrawStyle::Shaded, None, Vec3::new(2.0, -1.0, 0.5), 0.0, Some(&cutaway_b));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 1));
+
+        // 2-D plan `Section` (`scene.rs:705`) keeps `SECTION_GAP` insets on `cubes.cells` and
+        // leaves `BODY_MESH_CACHE` untouched because `cubes.cubes` is empty.
+        let sec_frame = voxel_frame_drawn(
+            &still,
+            &trees,
+            &[],
+            Look {
+                cutting: Some(Cutting {
+                    section: Section { axis: cav_sim::shape::Axis::Z, offset: 2.0 },
+                    eye: Vec3::Z,
+                }),
+                ..look
+            },
+            0.0,
+        );
+        assert!(sec_frame.bodies[0].cubes.is_empty() && !sec_frame.bodies[0].cells.is_empty());
+        let sec_d = drawables_with(&still, DrawStyle::Flat, None, Vec3::ZERO, 0.0, Some(&sec_frame));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 1));
+        let at = sec_d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
+        let (s0, e0) = (if at == 0 { 0 } else { sec_d.parts[at - 1].2 }, sec_d.parts[at].2);
+        assert_eq!(e0 - s0, 36 * sec_frame.bodies[0].cells.len());
+        let c0 = &sec_frame.bodies[0].cells[0];
+        let side = (c0.hi.x - c0.lo.x) as f32;
+        let drawn_span = sec_d.triangles[s0 + 1].position[0] - sec_d.triangles[s0].position[0];
+        assert!((drawn_span - side * (1.0 - 2.0 * SECTION_GAP as f32)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wl_m4_body_mesh_cache_evicts_by_byte_budget_and_refuses_oversized_entry() {
+        // S25 §3.1 X9 (`MAX_BODY_MESH_CACHE_BYTES = 16 MiB`, `MAX_BODY_MESH_CACHE_ENTRIES = 64`):
+        // 1. Inserting 20 ~1.07 MiB meshes (~21.4 MiB total, well below 64 entries) evicts oldest
+        //    meshes by byte weight so `bytes <= MAX_BODY_MESH_CACHE_BYTES` and `entries < 64`.
+        // 2. Touching an older entry via `get` promotes it to MRU so it survives subsequent byte
+        //    eviction while an unpromoted older sibling is evicted.
+        // 3. A single mesh exceeding `MAX_BODY_MESH_CACHE_BYTES` is refused without evicting the
+        //    already-cached meshes.
+        let make_key = |id: u64| BodyMeshKey {
+            grid_origin: [0; 3],
+            grid_pitch: 1.0f64.to_bits(),
+            cut: 0,
+            len: id as u32,
+            hash_a: id,
+            hash_b: id.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        };
+        let make_mesh = |cap_quads: usize| {
+            std::sync::Arc::new(BodyLocalMesh {
+                origin: Vec3::ZERO,
+                pitch: 0.125,
+                quads: Vec::with_capacity(cap_quads),
+            })
+        };
+
+        let mut cache = BodyMeshCache::default();
+        let per_entry = make_mesh(40_000).bytes();
+        assert!(per_entry > 1_000_000 && per_entry < 2_000_000, "per_entry={per_entry}");
+        let mut unbounded_bytes = 0usize;
+        for id in 0..20u64 {
+            let mesh = make_mesh(40_000);
+            unbounded_bytes += mesh.bytes();
+            cache.insert(make_key(id), mesh);
+            assert!(cache.stats().bytes <= MAX_BODY_MESH_CACHE_BYTES);
+            assert!(cache.stats().entries < MAX_BODY_MESH_CACHE_ENTRIES);
+        }
+        // Control: without byte-budget eviction, 20 entries (< 64) exceed `MAX_BODY_MESH_CACHE_BYTES`.
+        assert!(unbounded_bytes > MAX_BODY_MESH_CACHE_BYTES, "unbounded_bytes={unbounded_bytes}");
+
+        let stats_after_20 = cache.stats();
+        let expected_kept = MAX_BODY_MESH_CACHE_BYTES / per_entry;
+        assert_eq!(stats_after_20.entries, expected_kept);
+        assert!(stats_after_20.entries < 20);
+        let first_surviving = 20 - expected_kept as u64;
+        assert!(cache.get(&make_key(0)).is_none(), "oldest entry 0 should have been evicted");
+        // Promote `first_surviving` to MRU, leaving `first_surviving + 1` as the oldest resident.
+        assert!(cache.get(&make_key(first_surviving)).is_some());
+        cache.insert(make_key(20), make_mesh(40_000));
+        assert!(cache.stats().bytes <= MAX_BODY_MESH_CACHE_BYTES);
+        assert!(cache.get(&make_key(first_surviving)).is_some(), "promoted MRU entry must survive");
+        assert!(
+            cache.get(&make_key(first_surviving + 1)).is_none(),
+            "oldest unpromoted entry should have been evicted for byte room"
+        );
+
+        // Oversized entry (> 16 MiB) is refused cleanly without evicting resident entries.
+        let before = cache.stats();
+        let oversized = make_mesh(650_000);
+        assert!(oversized.bytes() > MAX_BODY_MESH_CACHE_BYTES);
+        cache.insert(make_key(999), oversized);
+        assert!(cache.get(&make_key(999)).is_none());
+        assert_eq!(cache.stats().entries, before.entries);
+        assert_eq!(cache.stats().bytes, before.bytes);
+        assert!(cache.get(&make_key(20)).is_some());
     }
 }
