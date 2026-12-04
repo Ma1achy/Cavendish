@@ -110,7 +110,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         out.push((format!("{name}/signal.lower"), signal.lower.clone()));
         out.push((format!("{name}/signal.upper"), signal.upper.clone()));
         out.push((format!("{name}/signal.gradiometer"), signal.gradiometer.clone()));
-        out.push((format!("{name}/signal.clock"), signal.clock.clone()));
+        out.push((format!("{name}/signal.clock"), signal.clock.iter().map(|t| t.seconds()).collect()));
         let Ok(Reply::Reading(reading)) =
             engine.query(&Query::Reading(Some(cav_core::time::Time::from_seconds(1.0))))
         else {

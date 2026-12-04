@@ -107,10 +107,12 @@ fn the_engine_assembles_the_channels_and_the_tone() {
 fn an_injection_or_a_channel_edit_recomputes_no_body() {
     let mut engine = Engine::new();
     engine.apply(Command::load(scene())).unwrap();
+    assert!(engine.settle(LONG), "initial load settles");
+    assert_eq!(engine.contributions_computed(), 2, "two bodies, two contributions");
     engine.apply(Command::Insert { path: "injections".into(), index: None, value: tone() }).unwrap();
     let first = agrees_with_a_cold_read(&mut engine, "first");
     let computed = engine.contributions_computed();
-    assert_eq!(computed, 2, "two bodies, two contributions");
+    assert_eq!(computed, 2, "inserting a tone after settling recomputes no body");
 
     engine.apply(Command::set("injections[0].Tone.amplitude", json!(0.005))).unwrap();
     let louder = agrees_with_a_cold_read(&mut engine, "louder tone");

@@ -136,7 +136,7 @@ fn the_signal_is_computed_on_the_worker_and_arrives() {
     let Reply::Signal(reply) = engine.query(&query).unwrap() else { panic!("a signal") };
     assert_eq!((reply.state.as_str(), reply.tower), ("refined", 2));
     assert_eq!(bits(&reply.values), bits(cold.channel(1, cav_core::forward::Channel::Lower)));
-    assert_eq!(reply.times, cold.times(1));
+    assert_eq!(reply.times, cold.times(1).iter().map(|t| t.seconds()).collect::<Vec<f64>>());
     assert!(reply.estimate <= 1e-10);
     // The log says a signal arrived.
     let said = engine.log().select(&LogFilter {
@@ -1213,9 +1213,9 @@ cav_validate::case! {
         rushed.set_patience(LONG);
         exit_session(&mut rushed, &dirs[4], false);
         // The replays put their exports under file names alone, so the layouts are the same:
-        // two bundles of twenty files and a scene.
+        // two bundles of twenty-four files (nineteen, the four of bundle version 5, and `channel.npy` of version 6) and a scene.
         let files = files_of(&dirs[0]);
-        assert_eq!(files.len(), 41, "{:?}", files.keys().collect::<Vec<_>>());
+        assert_eq!(files.len(), 49, "{:?}", files.keys().collect::<Vec<_>>());
         assert!(files.contains_key("first/signal.npy") && files.contains_key("second/manifest.json"));
         let differing: usize = dirs[1..].iter().map(|dir| files_differing(&dirs[0], dir)).sum();
         // The provenance in particular: each manifest's bytes are the session's in every replay,
@@ -1295,7 +1295,7 @@ fn a_bundle_waits_for_a_refined_signal() {
             .collect::<Vec<_>>()
     );
     assert_eq!(engine.journal().len(), journal + 1);
-    assert!(engine.log().iter().next_back().unwrap().message.contains("(20 files)"));
+    assert!(engine.log().iter().next_back().unwrap().message.contains("(24 files)"));
     // The manifest names the engine's revision: the build's, a commit or `unknown`.
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("stale").join("manifest.json")).unwrap())

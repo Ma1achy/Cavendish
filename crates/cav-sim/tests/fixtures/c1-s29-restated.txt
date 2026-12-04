@@ -1,0 +1,2 @@
+# Made at 778d5e2 (S6's schedule, TASK-S6-12 merged): the scene file, offsets, flights and taken shots of the scenes whose schedule TASK-S29-03 rounds once (short_scenes.rs, RESTATED).
+cadence-lab 11225283c179070b

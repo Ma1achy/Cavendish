@@ -132,7 +132,7 @@ fn slow_a_figure_is_bounded_in_series_and_its_data_is_streamed() {
     };
     let channel = cav_core::forward::Channel::Gradiometer;
     for (row, tower) in [(0, 0), (1, 999), (3999, 249), (2500, 613)] {
-        assert_eq!(at(row, 3 * tower).to_bits(), signal.readout(tower, row).to_bits());
+        assert_eq!(at(row, 3 * tower).to_bits(), signal.readout(tower, row).seconds().to_bits());
         assert_eq!(at(row, 3 * tower + 1).to_bits(), signal.channel(tower, channel)[row].to_bits());
         assert_eq!(at(row, 3 * tower + 2), 1.0);
     }

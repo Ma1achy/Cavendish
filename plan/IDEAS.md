@@ -598,6 +598,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A sweep along an S6 `Path`** (TASK-S6-10): `SweepPath` takes points and a curve today; when `Path` is in `main`, sweep its flattened points with the speed profile ignored.
 - **A bin over a sweep's segments and a polygon's edges**: `Swept::contains` and `Profile::rect` are linear in them (at most 512 segments, 4,096 corners). A grid of boxes would make a long pipe or a fine outline read in constant time per sample.
 - **Rounded bends in a sweep** (a bend radius instead of a mitre, a true pipe): the mitre's outside is a sharp edge.
+- **Build a walk's checkpoints in parallel** (TASK-S29-03): the walk's sum is exact integer addition, which is associative, so each 2¹⁶-shot block's increments can be summed on its own thread and the blocks joined by a prefix sum: the same bits, and T5's 5.3 s for thirty years (one core) divided by the cores. Bounded by `MAX_WALK_SHOTS` today.
+- **The spectral window and the cadence plots on `Time`** (TASK-S29-03): `schedule::window` and `cav_core::cadence::window` take `f64` seconds (the readouts are turned to seconds at the call), exact to 6e-8 s at thirty years; a phase in turns by `time::turns` would hold the alias lines of a decades-long window.
+- **Spec fields and the plots' axes as `Time`** (TASK-S29-03): `duration`, `appears`, `Pass.start`, the timeline's and the plots' axes stay `f64` seconds (`1e12` at most): a time a person types is a round number, but a window's ends at year 29 are held to 6e-8 s by it.
 
 ## From TASK-S11-11 (channels and the ULDM tone)
 - **A `channel` on the floor and the world, and on S6's populations.** Only bodies declare a channel today
