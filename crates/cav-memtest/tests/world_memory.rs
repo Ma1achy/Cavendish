@@ -53,6 +53,15 @@ fn reading_a_region_is_bounded() {
     let (refused, peak) = peak_during(|| decode_chunk(&lying, &grid, key));
     assert!(refused.is_err());
     assert!(peak < 4096, "{peak} bytes reserved for a refused record");
+    // A saved world's region manifest checks its region count and byte length before reserving.
+    let mut bad_manifest = Vec::new();
+    bad_manifest.extend(b"CAVM");
+    bad_manifest.extend(1u32.to_le_bytes());
+    bad_manifest.extend([grid.supersample, 0, 0, 0]);
+    bad_manifest.extend((cav_core::voxel::region::MAX_MANIFEST_REGIONS as u32 + 1).to_le_bytes());
+    let (refused, peak) = peak_during(|| cav_core::voxel::region::Manifest::decode(&bad_manifest));
+    assert!(refused.is_err());
+    assert!(peak < 4096, "{peak} bytes reserved for a refused manifest");
 }
 
 /// Streams `stress-1e10` for a camera 300 m east of the array, held to `caps`, until nothing is

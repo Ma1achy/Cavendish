@@ -1,13 +1,16 @@
 //! The background threads of the world's streaming, natively (TASK-S25-10): each takes the next
 //! thing wanted from one channel, reads it from the region cache or makes it (`make_one`) and
 //! writes it there, and sends it back on another, so that the frame never touches a file. Made
-//! for one world; dropped (and its threads let go as they finish what they hold) when the world
-//! changes. In a page there are none (`maker_web.rs`).
+//! for one world; stopped and joined on drop before `Streaming` drops `Cache` (`TASK-S25-14`). In
+//! a page there are none (`maker_web.rs`).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 
+use cav_core::voxel::packed;
 use cav_sim::world::World;
 
 use super::{Cache, Made, Want, make_one};
@@ -23,27 +26,40 @@ pub(super) struct Maker {
     pub threads: usize,
     /// Handed out, not yet taken in.
     pub in_flight: HashSet<Want>,
-    jobs: Sender<Want>,
+    stopped: Arc<AtomicBool>,
+    jobs: Option<Sender<Want>>,
     done: Receiver<(Want, Made)>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl Maker {
     /// `threads` threads (at least one) making `world`'s chunks and bricks, reading each chunk
-    /// from `cache` first when there is one and writing each one made to it.
+    /// from `cache` first when there is one and writing each one made to it. Workers hold only a
+    /// [`Weak`] reference to `cache` and join cleanly on [`Drop`].
     pub fn new(hash: u64, world: Arc<World>, cache: Option<Arc<Mutex<Cache>>>, threads: usize) -> Self {
         let threads = threads.max(1);
         let (jobs, wanted) = channel::<Want>();
         let wanted = Arc::new(Mutex::new(wanted));
         let (sent, done) = channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let weak_cache = cache.as_ref().map(Arc::downgrade);
+        let mut handles = Vec::with_capacity(threads);
         for n in 0..threads {
             let (wanted, sent, world) = (Arc::clone(&wanted), sent.clone(), Arc::clone(&world));
-            let cache = cache.clone();
+            let worker_stop = Arc::clone(&stopped);
+            let cache = weak_cache.clone();
             // A thread that cannot be made leaves the others to do the work.
-            let _ = std::thread::Builder::new().name(format!("cav-world-{n}")).spawn(move || {
+            if let Ok(handle) = std::thread::Builder::new().name(format!("cav-world-{n}")).spawn(move || {
                 loop {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
                     let Ok(Ok(want)) = next else { return };
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     // A panic making one thing is that thing refused, not a job left in flight
                     // for good (the S25 interim review's M9).
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -59,14 +75,18 @@ impl Maker {
                         return;
                     }
                 }
-            });
+            }) {
+                handles.push(handle);
+            }
         }
-        Self { hash, threads, in_flight: HashSet::new(), jobs, done }
+        Self { hash, threads, in_flight: HashSet::new(), stopped, jobs: Some(jobs), done, handles }
     }
 
     /// Hands `want` to the threads.
     pub fn send(&mut self, want: Want) {
-        if self.jobs.send(want).is_ok() {
+        if let Some(jobs) = &self.jobs
+            && jobs.send(want).is_ok()
+        {
             self.in_flight.insert(want);
         }
     }
@@ -89,21 +109,35 @@ impl Maker {
     }
 }
 
-/// One thing wanted, made: a chunk read from `cache` when it is there, else made and written to
-/// it; a brick made.
-fn made(world: &World, cache: Option<&Arc<Mutex<Cache>>>, hash: u64, want: Want) -> Made {
+impl Drop for Maker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.jobs.take();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// One thing wanted, made: a chunk read from `cache` when it is there, else made and staged for
+/// background writing; a brick made.
+fn made(world: &World, cache: Option<&Weak<Mutex<Cache>>>, hash: u64, want: Want) -> Made {
     let (level, key) = want;
-    let cached = if level == 0 {
-        cache
+    let strong_cache = cache.and_then(Weak::upgrade);
+    let record = if level == 0 {
+        strong_cache
+            .as_ref()
             .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-            .and_then(|mut c| c.load(hash, &world.grid, key))
+            .and_then(|mut c| c.load_record(hash, &world.grid, key))
     } else {
         None
     };
-    if let Some(cells) = cached {
+    if let Some(bytes) = record
+        && let Ok(cells) = packed::decode_cells(&bytes, world.grid.supersample, key)
+    {
         return Made::Cached(cells);
     }
-    match (make_one(world, want), cache) {
+    match (make_one(world, want), strong_cache) {
         (Made::Chunk(cells), Some(cache)) => {
             // A cache poisoned by a panic elsewhere is still used (it holds only files).
             cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).store(

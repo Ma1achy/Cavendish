@@ -1,6 +1,6 @@
 # TASK-S25-35 report: `cav-prof`, the profiler's facade
 
-Branch `task/TASK-S25-35`. Notes: `docs/slices/S25.md` §7.37 (design: `docs/research/profiler.md`
+Branch `task/TASK-S25-35`. Notes: `docs/slices/S25.md` §7.38 (design: `docs/research/profiler.md`
 §§2, 6.2, 11 `PR-P1` to `PR-P3`). Row `20l`.
 
 ## What was built
