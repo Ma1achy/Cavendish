@@ -1,6 +1,6 @@
 # TASK-S25-31 report: the walk camera on the shared ray query's sweep
 
-Branch `task/TASK-S25-31`. Notes: `docs/slices/S25.md` §7.32.
+Branch `task/TASK-S25-31`. Notes: `docs/slices/S25.md` §7.33.
 
 ## Done
 - `cav_core::voxel::ray::Occupancy::overlapping(min, max)` (top-down in `z`, breaking out of
@@ -23,7 +23,7 @@ Branch `task/TASK-S25-31`. Notes: `docs/slices/S25.md` §7.32.
   `plan/IDEAS.md` describe `Matter`, the leading-face sweep, the fine-pitch cap, and the current
   scope limits (`WorldSpec::base` omitted, zero-density carvings solid, `pose.rotation` ignored).
 
-## Criteria and results (written first; `docs/slices/S25.md` §7.32)
+## Criteria and results (written first; `docs/slices/S25.md` §7.33)
 - Ten scripted walks (town, a world box, a room) against a fixture made from S20's own code at
   `d825c9e`: 336 samples, **0 m apart**; control (the voxels taken away) is more than 0.1 m off.
 - The walker's own ten tasks, boxes against cells: worst frame **0.00e0**; controls: cells cleared

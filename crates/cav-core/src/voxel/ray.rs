@@ -333,7 +333,7 @@ impl Occupancy {
     #[must_use]
     pub fn overlapping(&self, min: Vec3, max: Vec3) -> Vec<[i64; 3]> {
         let (min, max) = (min.to_array(), max.to_array());
-        if (0..3).any(|a| !(min[a] < max[a])) {
+        if !(0..3).all(|a| min[a] < max[a]) {
             return Vec::new();
         }
         let g = self.grid.origin.to_array();
@@ -363,7 +363,7 @@ impl Occupancy {
     #[must_use]
     pub fn highest_overlapping(&self, min: Vec3, max: Vec3) -> Option<i64> {
         let (min, max) = (min.to_array(), max.to_array());
-        if (0..3).any(|a| !(min[a] < max[a])) {
+        if !(0..3).all(|a| min[a] < max[a]) {
             return None;
         }
         let (blo, bhi) = self.bounds?;
@@ -387,12 +387,7 @@ impl Occupancy {
     /// Every occupied finest cell within `lo..=hi` (finest indices), to `visit`, found through
     /// the levels (an empty chunk or sub-block costs one test), stopping as soon as `visit`
     /// returns [`ControlFlow::Break`].
-    fn visit_under(
-        &self,
-        lo: [i64; 3],
-        hi: [i64; 3],
-        visit: &mut dyn FnMut([i64; 3]) -> ControlFlow<()>,
-    ) {
+    fn visit_under(&self, lo: [i64; 3], hi: [i64; 3], visit: &mut dyn FnMut([i64; 3]) -> ControlFlow<()>) {
         let shifts = self.shifts();
         if let Some((blo, bhi)) = self.bounds {
             // The top level's cells under the bounds, within the world's.
@@ -527,13 +522,12 @@ impl Occupancy {
                             if best.is_some_and(|bz| cz <= bz) {
                                 break;
                             }
-                            if !(plane(&self.grid, 2, cz) < max[2] && plane(&self.grid, 2, cz + 1) > min[2])
-                            {
+                            if plane(&self.grid, 2, cz) >= max[2] || plane(&self.grid, 2, cz + 1) <= min[2] {
                                 continue;
                             }
                             for cy in child_lo[1]..=child_hi[1] {
-                                if !(plane(&self.grid, 1, cy) < max[1]
-                                    && plane(&self.grid, 1, cy + 1) > min[1])
+                                if plane(&self.grid, 1, cy) >= max[1]
+                                    || plane(&self.grid, 1, cy + 1) <= min[1]
                                 {
                                     continue;
                                 }

@@ -118,9 +118,7 @@ fn cell_count(lo: [i64; 3], hi: [i64; 3]) -> u64 {
     if (0..3).any(|a| lo[a] >= hi[a]) {
         return 0;
     }
-    ((hi[0] - lo[0]) as u64)
-        .saturating_mul((hi[1] - lo[1]) as u64)
-        .saturating_mul((hi[2] - lo[2]) as u64)
+    ((hi[0] - lo[0]) as u64).saturating_mul((hi[1] - lo[1]) as u64).saturating_mul((hi[2] - lo[2]) as u64)
 }
 
 /// [`cell_span`] as the two faces, metres.
@@ -226,7 +224,7 @@ impl<'a> Matter<'a> {
         region: &Aabb,
         mut solids_out: Option<&mut Vec<Solid>>,
     ) -> Option<ray::Occupancy> {
-        if world.pieces.is_empty() || (0..3).any(|a| !(region.min[a] <= region.max[a])) {
+        if world.pieces.is_empty() || !(0..3).all(|a| region.min[a] <= region.max[a]) {
             return None;
         }
         let (pitch, k, o) = (world.pitch, f64::from(world.supersample.max(1)), world.origin);
@@ -330,7 +328,13 @@ impl<'a> Matter<'a> {
         let floor_cell = clamp_cell(((terrain.bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil());
         let stride = (((i1 - i0 + 1.0) * (j1 - j0 + 1.0)) / MAX_COLUMNS).sqrt().ceil().max(1.0);
         let (x_cap, y_cap) = (clamp_cell(i1 + 1.0), clamp_cell(j1 + 1.0));
-        let mut columns: Vec<([i64; 3], [i64; 3], [i64; 3], [i64; 3])> = Vec::new();
+        struct ColumnSpan {
+            lo: [i64; 3],
+            hi: [i64; 3],
+            col_lo: [i64; 3],
+            col_hi: [i64; 3],
+        }
+        let mut columns = Vec::new();
         let mut total = 0u64;
         let mut i = i0;
         while i <= i1 {
@@ -343,12 +347,18 @@ impl<'a> Matter<'a> {
                 let top = clamp_cell(((surface - o[2]) / pitch - 0.5 / k).floor() + 1.0);
                 if top > floor_cell {
                     let (ci, cj) = (clamp_cell(i), clamp_cell(j));
-                    let (ci_hi, cj_hi) = (clamp_cell(i + stride).min(x_cap), clamp_cell(j + stride).min(y_cap));
+                    let (ci_hi, cj_hi) =
+                        (clamp_cell(i + stride).min(x_cap), clamp_cell(j + stride).min(y_cap));
                     // Only the cells of the region's height are made: nothing asks below it.
                     let lo = [ci.max(from[0]), cj.max(from[1]), floor_cell.max(from[2])];
                     let hi = [ci_hi.min(to[0]), cj_hi.min(to[1]), top.min(to[2])];
                     total = total.saturating_add(cell_count(lo, hi));
-                    columns.push((lo, hi, [ci, cj, floor_cell], [ci_hi, cj_hi, top]));
+                    columns.push(ColumnSpan {
+                        lo,
+                        hi,
+                        col_lo: [ci, cj, floor_cell],
+                        col_hi: [ci_hi, cj_hi, top],
+                    });
                 }
                 j += stride;
             }
@@ -360,17 +370,17 @@ impl<'a> Matter<'a> {
         if used.saturating_add(total) <= MAX_COVER_CELLS {
             *used += total;
             if solids_out.is_none() {
-                for (lo, hi, _, _) in columns {
-                    cells.fill(lo, hi);
+                for c in columns {
+                    cells.fill(c.lo, c.hi);
                 }
             }
         } else if let Some(out) = solids_out {
-            for (_, _, col_lo, col_hi) in columns {
-                if (0..3).all(|a| col_lo[a] < col_hi[a]) {
+            for c in columns {
+                if (0..3).all(|a| c.col_lo[a] < c.col_hi[a]) {
                     out.push(Solid {
                         bounds: Aabb {
-                            min: [0, 1, 2].map(|a| o[a] + col_lo[a] as f64 * pitch),
-                            max: [0, 1, 2].map(|a| o[a] + col_hi[a] as f64 * pitch),
+                            min: [0, 1, 2].map(|a| o[a] + c.col_lo[a] as f64 * pitch),
+                            max: [0, 1, 2].map(|a| o[a] + c.col_hi[a] as f64 * pitch),
                         },
                         voxel: pitch,
                     });
@@ -763,11 +773,11 @@ mod tests {
         ];
         let s = crate::camera::Settings::from_data().walk;
         let env = Env { gravity: 9.81, easing: 0.08 };
-        let mut engine = Engine::new();
-        engine.apply(cav_engine::Command::load(scene)).unwrap();
+        // Build `Matter` directly on `&scene` so no background `Forward` octree job is spawned
+        // across a 4×10¹⁰-cell 1 mm world during `quick`.
+        let matter = Matter { spec: &scene, bodies: Vec::new(), net: -1.99, room: false };
 
         let region = Aabb { min: [-0.5, -0.5, -0.5], max: [3.0, 10.0, 2.5] };
-        let matter = Matter::new(&engine, 0.0, &region);
         let mut boxes = Vec::new();
         matter.solids(&region, &mut boxes);
         // Net + slab + wall-3mm + terrain columns (`<= MAX_COLUMNS`) go to `solids`; the 0.4 × 0.6
@@ -781,14 +791,12 @@ mod tests {
         // not coarsened to centimetres).
         let mut w = Walker { feet: [0.0, 0.0, 0.05], flying: false, ..Walker::default() };
         for _ in 0..60 {
-            let m = Matter::new(&engine, 0.0, &w.bounds(&s));
-            w.step(1.0 / 60.0, &Wish::default(), &m, &s, env);
+            w.step(1.0 / 60.0, &Wish::default(), &matter, &s, env);
         }
         assert!(w.on_ground && (w.feet[2] - 0.01).abs() < 1e-9 && w.stood_on == MIN_PITCH, "{w:?}");
         let east = Wish { along: [2.0, 0.0], ..Wish::default() };
         for _ in 0..120 {
-            let m = Matter::new(&engine, 0.0, &w.bounds(&s));
-            w.step(1.0 / 60.0, &east, &m, &s, env);
+            w.step(1.0 / 60.0, &east, &matter, &s, env);
         }
         assert!((w.feet[2] - 0.01).abs() < 1e-9, "walked onto and off the 1 mm step: {w:?}");
         assert!((2.25 - w.bounds(&s).max[0]).abs() < 1e-3, "stopped by the 3 mm (3-voxel) ledge: {w:?}");
