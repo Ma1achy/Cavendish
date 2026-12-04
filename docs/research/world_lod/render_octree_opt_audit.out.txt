@@ -24,5 +24,5 @@ rich-town-3d         |          2835/891/51 |       2,877,660 |     34,531,920 |
 stress-1e10-dense    |         3342/1058/19 |       3,403,800 |     40,845,600 |            21,888 | 155.51x |     0 / 0    
 
 ## 3. Octree & Summary Build Optimisations
-Summary::add_cube (200,000 leaves): branchy loop = 1651.17 ms vs unrolled+const (2x f64x4 SIMD sqrt ready) = 694.58 ms (2.38x Python loop speedup, rel_delta = 1.656e-16)
+Summary::add_cube (200,000 leaves): branchy loop = 1284.45 ms vs unrolled+const (2x f64x4 SIMD sqrt ready) = 599.34 ms (2.14x Python loop speedup, bit_delta = 0.0e+00)
 3D Town Chunk Summary Dedup (256x256x64 m, 0.2 m pitch): non_empty=10,450 chunks, uniform_full=6,360 (60.9% O(1) closed-form), unique_patterns=693 (15.1x hash-cache reuse)

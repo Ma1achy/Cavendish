@@ -11,7 +11,7 @@ Rich-town L2 (65 bricks)    13551   3729     23    184     240    22.7x    36.4%
 Rich-town L3 (66 bricks)     7519   2121     17    136     200    30.6x    49.4%    35.7x
 
 M3 verified: 8^3 sub-block material smearing corrupts up to 49.4% of coarse faces (S5 L0 baseline 0.6%), vs 0.0% for per-cell greedy quads.
-M2 GPU budget: 8,192 slots x 30 buddy quads = 245,760 quads (1.88 MiB) inside 48.00 MiB QuadArena, retiring the 34.14 MB brick store + 0.13 MB around table.
+M2 GPU budget: 8,192 slots x 30 buddy quads = 245,760 quads (1.88 MiB; with B3 8-cell split + conditional risers: 299 buddy quads/slot = 18.69 MiB) inside 48.00 MiB QuadArena, retiring the 34.14 MB brick store + 0.13 MB around table.
 
 === AUDIT 1B: VOXEL BODY MESHING IN scene.rs ===
 Body                    Leaves  CuboidTris  CulledTris  GreedyTris  PhaseGain   MatGain   SavedKB

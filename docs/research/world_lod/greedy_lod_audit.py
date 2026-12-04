@@ -578,6 +578,7 @@ def main() -> None:
 
     print("=== AUDIT 1A: WORLD CHUNK & LOD BRICK GREEDY MESHING (LEVELS 0..3) ===")
     rows: list[BrickStats] = []
+    rich_l2_sealed_arena = 0
     for rich, tag in ((False, "S5-town"), (True, "Rich-town")):
         for level in (0, 1, 2, 3):
             cell   = 0.1 * float(1 << level)
@@ -600,7 +601,7 @@ def main() -> None:
                     vol_map[key] = b
 
             occ_sum = faces_sum = qc_sum = qb_sum = arena_sum = wrong_sum = 0
-            sops_sum = bops_sum = count = 0
+            sops_sum = bops_sum = sealed_arena_sum = count = 0
             for (bx, by, bz), cells in vol_map.items():
                 # Neighbours at the SAME LOD level (watertight boundary rule: None if absent)
                 nbs_same: list[NDArray[np.uint8] | None] = [
@@ -622,11 +623,32 @@ def main() -> None:
                 qc_sum    += len(qc)
                 qb_sum    += len(qb)
                 arena_sum += _buddy_quads(len(qb))
+                if level >= 1:
+                    # B3 sealed stand-in capability: split quads at 8-cell sub-block planes +
+                    # emit conditional internal risers on sl in (8, 16, 24) where both sides solid
+                    split_q = sum(
+                        (((a + w - 1) >> 3) - (a >> 3) + 1) * (((b_c + h - 1) >> 3) - (b_c >> 3) + 1)
+                        for (_f, _p, a, b_c, w, h, _m) in qb
+                    )
+                    riser_q = 0
+                    c = cells
+                    for sb in (8, 16, 24):
+                        for u0 in (0, 8, 16, 24):
+                            for v0 in (0, 8, 16, 24):
+                                u1, v1 = u0 + 8, v0 + 8
+                                rx = (c[sb - 1, u0:u1, v0:v1] != 0) & (c[sb, u0:u1, v0:v1] != 0)
+                                ry = (c[u0:u1, sb - 1, v0:v1] != 0) & (c[u0:u1, sb, v0:v1] != 0)
+                                rz = (c[u0:u1, v0:v1, sb - 1] != 0) & (c[u0:u1, v0:v1, sb] != 0)
+                                riser_q += 2 * (int(np.any(rx)) + int(np.any(ry)) + int(np.any(rz)))
+                    sealed_arena_sum += _buddy_quads(split_q + riser_q)
+                else:
+                    sealed_arena_sum += _buddy_quads(len(qb))
                 wrong_sum += _subblock_wrong_faces(cells, ufaces)
                 sops_sum  += sops
                 bops_sum  += bops
 
-            assert count > 0
+            if rich and level == 2:
+                rich_l2_sealed_arena = sealed_arena_sum // count
             rows.append(BrickStats(
                 label          = f"{tag} L{level} ({count} bricks)",
                 occupied       = occ_sum // count,
@@ -677,7 +699,9 @@ def main() -> None:
     total_8k_quads   = MAX_BRICK_SLOTS * mean_arena_quads
     print(
         f"M2 GPU budget: 8,192 slots x {mean_arena_quads} buddy quads = "
-        f"{total_8k_quads:,} quads ({total_8k_quads * 8 / (1024 * 1024):.2f} MiB) "
+        f"{total_8k_quads:,} quads ({total_8k_quads * 8 / (1024 * 1024):.2f} MiB; "
+        f"with B3 8-cell split + conditional risers: {rich_l2_sealed_arena} buddy quads/slot = "
+        f"{MAX_BRICK_SLOTS * rich_l2_sealed_arena * 8 / (1024 * 1024):.2f} MiB) "
         f"inside 48.00 MiB QuadArena, retiring the 34.14 MB brick store + 0.13 MB around table."
     )
     assert total_8k_quads < MAX_WORLD_QUADS

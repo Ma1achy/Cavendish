@@ -1,10 +1,10 @@
 """Audit 4 measurements: S5 `town` vs upgraded multi-material 3D `town` mass, geometry & invariants.
 
 Quantifies:
-1. Current `dev::town()` (`crates/cav-sim/src/dev.rs:344-441`) defects: solid concrete/brick cuboid
-   buildings (`5,760 - 7,200 kg/m^2` per storey vs realistic `850 - 1,450 kg/m^2` GFA in Heeren &
-   Fishman 2019), zero subterranean layers/tunnels, zero windows/rooms/roofs, zero 3D bridge/underpass,
-   and hardcoded `MAX_PIECES = 256` / no-carve constraint.
+1. Current `dev::town()` (`crates/cav-sim/src/dev.rs:744-795`, `0.1 m` pitch) defects: solid
+   concrete/brick cuboid buildings (`6,144 - 7,680 kg/m^2` GFA vs realistic `850 - 1,650 kg/m^2` GFA
+   in Heeren & Fishman 2019), zero subterranean layers/tunnels, zero windows/rooms/roofs, zero 3D
+   bridge/underpass, and `WorldSpec`'s `MAX_PIECES = 256` (`crates/cav-sim/src/world.rs:59, 70`).
 2. Upgraded deterministic 3D `town` via `TASK-S24-05` recipe + structures:
    - Layered geology (granite bedrock, limestone, clay subsoil, gravel aquifer/water table),
    - Subterranean bored service tunnel + sunken underpass beneath an elevated road/footbridge
@@ -60,113 +60,154 @@ def _solid_box_mass_stats(b: BuildingSpec3D) -> tuple[float, float, float]:
 def _hollow_building_voxel_stats(
     b:     BuildingSpec3D,
     pitch: float = 0.2,
-) -> tuple[float, float, float, int, bool, bool]:
-    """Exact 0.2 m voxel count, mass, kg/m^2 GFA, and S20/S25 `"building 3"` pick-contract checks."""
+) -> tuple[float, float, float, float, bool, bool, bool]:
+    """Exact voxel mass, kg/m^2 GFA, air fraction, and all S20/S25 `"building 3"` contract checks."""
     nx = round(b.width_x / pitch)
     ny = round(b.depth_y / pitch)
     storey_cells = round(b.storey_h / pitch)
     above_cells = b.storeys * storey_cells
-    base_cells = storey_cells if b.has_basement else 3  # 3.0 m basement or 0.6 m strip foundation
-    roof_extra = (min(nx, ny) // 4) if b.pitched_roof else 2  # pitched gable vs 0.4 m parapet
+    base_cells = storey_cells if b.has_basement else round(0.6 / pitch)
+    roof_extra = (min(nx, ny) // 4) if b.pitched_roof else round(0.4 / pitch)
 
     mass = 0.0
     solid_voxels = 0
+    above_solid = 0
     cell_vol = pitch ** 3
+    w_wall = max(2, round(0.4 / pitch))
 
-    # Track `"building 3"` contract: west face (ix == 0) at midpoint y and z = 2.0 m (iz == 10),
-    # plus roof top hit 5 cm under `hi.z` and miss 5 cm over `hi.z`.
+    # Track `"building 3"` contracts (`s20.rs:2796-2820, 3212-3233`, `s25.rs:49-71`, `bench.rs:604`):
+    # 1. West face (`ix == 0`) solid at `mid_iy` and `z = 2.0 m`.
+    # 2. Flat parapet/roof top solid `5 cm` under `hi.z` (`top_iz_expected`).
+    # 3. SW structural lift/service core (`x in [0, 4.5 m], y in [mid_y - 4.5 m, mid_y - 1.0 m]`)
+    #    solid continuously up to `hi.z` so `s20.rs:2817-2820` (`noclip` at `face + 2.0..4.0 m`,
+    #    `y < mid_y - 2.0 m`) has `in_matter == True` and lifts straight to `hi[2]`!
     mid_iy = ny // 2
     z2_iz = round(2.0 / pitch) - 1
     west_z2_solid = False
     top_iz_expected = above_cells + roof_extra - 1
     roof_top_solid = False
+    noclip_ix = round(2.6 / pitch)
+    noclip_iy = mid_iy - round(2.5 / pitch)
+    noclip_column_solid = 0
+
+    sw_lo_x = round(2.0 / pitch)
+    sw_hi_x = round(3.8 / pitch)
+    sw_lo_y = mid_iy - round(3.4 / pitch)
+    sw_hi_y = mid_iy - round(1.6 / pitch)
 
     for iz in range(-base_cells, above_cells + roof_extra):
         for iy in range(ny):
             for ix in range(nx):
-                on_outer_x = ix < 2 or ix >= nx - 2  # 0.4 m (2-voxel) structural exterior wall
-                on_outer_y = iy < 2 or iy >= ny - 2
+                on_outer_x = ix < w_wall or ix >= nx - w_wall
+                on_outer_y = iy < w_wall or iy >= ny - w_wall
                 on_perimeter = on_outer_x or on_outer_y
+                in_sw_core = (
+                    b.preserve_west_z2
+                    and sw_lo_x <= ix <= sw_hi_x
+                    and sw_lo_y <= iy <= sw_hi_y
+                )
 
                 rho = 0.0
-                if iz < 0:
+                if in_sw_core:
+                    rho = 1920.0  # solid masonry elevator/service pier to roof (`s20.rs:2817-2820`)
+                elif iz < 0:
                     if not b.has_basement:
-                        # Concrete strip foundation under perimeter + central spine wall
                         if on_perimeter or abs(ix - nx // 2) <= 1:
                             rho = 2400.0
                     else:
-                        # Basement slab (bottom 2 cells) + retaining perimeter walls
-                        if iz < -base_cells + 2 or on_perimeter:
+                        if iz < -base_cells + w_wall or on_perimeter:
                             rho = 2400.0
                 elif iz < above_cells:
                     in_storey = iz % storey_cells
-                    # 0.2 m floor/ceiling slab at bottom of each storey (except stairwell opening)
-                    in_stair_void = (nx // 2 - 3 <= ix < nx // 2 + 3) and (2 <= iy < 8)
-                    is_slab = (in_storey == 0) and (iz == 0 or not in_stair_void)
-                    # Internal 0.2 m partition wall along mid-span with internal doorway
-                    door_z = 1 <= in_storey <= 10
-                    is_part_x = (ix == nx // 2) and not (mid_iy - 2 <= iy <= mid_iy + 2 and door_z)
-                    is_part_y = (iy == ny // 2) and not (nx // 4 - 2 <= ix <= nx // 4 + 2 and door_z)
+                    s_th = max(1, round(0.2 / pitch))
+                    in_stair_void = (
+                        abs(ix - nx // 2) < round(0.6 / pitch)
+                        and w_wall <= iy < w_wall + round(1.2 / pitch)
+                    )
+                    is_slab = (in_storey < s_th) and (iz == 0 or not in_stair_void)
+                    door_z = s_th <= in_storey <= round(2.1 / pitch)
+                    p_th = max(1, round(0.2 / pitch))
+                    is_part_x = (
+                        0 <= ix - nx // 2 < p_th
+                        and not (abs(iy - mid_iy) <= round(0.5 / pitch) and door_z)
+                    )
+                    is_part_y = (
+                        0 <= iy - ny // 2 < p_th
+                        and not (abs(ix - nx // 4) <= round(0.5 / pitch) and door_z)
+                    )
 
                     if on_perimeter:
                         rho = b.wall_density
-                        # Window openings on upper/ground walls (4..11 cells above floor = 0.8..2.2 m)
-                        if 4 <= in_storey <= 11:
+                        if round(0.8 / pitch) <= in_storey <= round(2.2 / pitch):
                             along = iy if on_outer_x else ix
                             span = ny if on_outer_x else nx
-                            # Keep corners solid (4 cells) and repeat 4-cell window every 10 cells
-                            if 4 <= along < span - 4 and ((along - 4) % 10) < 4:
-                                # Preserve west wall at z=2.0m on `"building 3"` if requested
-                                if not (b.preserve_west_z2 and ix < 2 and abs(iy - mid_iy) <= 3):
-                                    rho = 0.0  # glazed / open window reveal (or thin glass pane)
-                        # Ground-floor doorway on south street frontage (never west midpoint!)
+                            margin = round(0.8 / pitch)
+                            period = round(2.0 / pitch)
+                            win_w = round(0.8 / pitch)
+                            if margin <= along < span - margin and ((along - margin) % period) < win_w:
+                                if not (
+                                    b.preserve_west_z2
+                                    and ix < w_wall
+                                    and abs(iy - mid_iy) <= round(4.5 / pitch)
+                                ):
+                                    rho = 0.0
                         if (
                             iz < storey_cells
-                            and 1 <= in_storey <= 11
-                            and iy < 2
-                            and abs(ix - nx // 2) <= 2
+                            and s_th <= in_storey <= round(2.2 / pitch)
+                            and iy < w_wall
+                            and abs(ix - nx // 2) <= round(0.5 / pitch)
                         ):
                             rho = 0.0
                     elif is_slab:
                         rho = b.slab_density
                     elif is_part_x or is_part_y:
                         rho = 1600.0
-                    elif in_stair_void and (in_storey == (iy - 2) * 2 or in_storey == (iy - 2) * 2 + 1):
-                        rho = 2400.0  # stepped concrete stair flight
+                    elif in_stair_void and (
+                        abs(in_storey - (iy - w_wall) * 2) <= 1
+                    ):
+                        rho = 2400.0
                 else:
-                    # Roof zone (`iz >= above_cells`)
                     rel_z = iz - above_cells
                     if not b.pitched_roof:
-                        # Flat roof deck (bottom 1 cell) + solid perimeter parapet up to `hi.z`
-                        # Flat roof deck + solid perimeter parapet / plant deck up to `hi.z`:
                         if rel_z < roof_extra:
                             if on_perimeter or rel_z == 0 or b.preserve_west_z2:
                                 rho = b.slab_density
                     else:
-                        # Pitched gable roof sloping inward along shorter axis (clay 1900 kg/m^3)
                         inset = rel_z * 2
                         if nx <= ny:
                             if inset <= ix < nx - inset and (
-                                ix < inset + 2 or ix >= nx - inset - 2 or iy < 2 or iy >= ny - 2
+                                ix < inset + w_wall
+                                or ix >= nx - inset - w_wall
+                                or iy < w_wall
+                                or iy >= ny - w_wall
                             ):
                                 rho = 1900.0
                         else:
                             if inset <= iy < ny - inset and (
-                                iy < inset + 2 or iy >= ny - inset - 2 or ix < 2 or ix >= nx - 2
+                                iy < inset + w_wall
+                                or iy >= ny - inset - w_wall
+                                or ix < w_wall
+                                or ix >= nx - w_wall
                             ):
                                 rho = 1900.0
 
                 if rho > 0.0:
                     solid_voxels += 1
+                    if 0 <= iz < above_cells:
+                        above_solid += 1
                     mass += rho * cell_vol
                     if ix == 0 and iy == mid_iy and iz == z2_iz:
                         west_z2_solid = True
                     if ix == nx // 2 and iy == mid_iy and iz == top_iz_expected:
                         roof_top_solid = True
+                    if ix == noclip_ix and iy == noclip_iy and z2_iz <= iz <= top_iz_expected:
+                        noclip_column_solid += 1
 
     floors = b.storeys + (1 if b.has_basement else 0)
     gfa = b.width_x * b.depth_y * floors
-    return mass, gfa, mass / gfa, solid_voxels, west_z2_solid, roof_top_solid
+    air_frac = 1.0 - (above_solid / max(1, nx * ny * above_cells))
+    sw_core_ok = noclip_column_solid == (top_iz_expected - z2_iz + 1)
+    return mass, gfa, mass / gfa, air_frac, west_z2_solid, roof_top_solid, sw_core_ok
 
 
 # ================== 2. 3D GRAVITY GRADIOMETER ANOMALY (TUNNEL & BRIDGE) ===================
@@ -228,9 +269,10 @@ def _estimate_town_octree_budget(
     depth_z_m:   float,
     top_z_m:     float,
     fill_above:  float,
+    pitch:       float,
 ) -> tuple[int, int, float]:
-    """Estimate level-0 non-empty `6.4 m` chunks and total octree nodes (`Summary` 336 B/node)."""
-    chunk_m = 6.4
+    """Estimate level-0 non-empty `32 * pitch` chunks and octree RAM (`Octree::NODE_BYTES = 664 B`)."""
+    chunk_m = 32.0 * pitch
     nx = math.ceil(extent_xy_m / chunk_m)
     ny = math.ceil(extent_xy_m / chunk_m)
     nz_below = math.ceil(depth_z_m / chunk_m)
@@ -240,7 +282,8 @@ def _estimate_town_octree_budget(
     l0_chunks = nx * ny * nz_below + round(nx * ny * nz_above * fill_above)
     # Octree geometric series: N_total ≈ L0 * (8/7), slightly higher (~1.22x) for sparse building tops.
     total_nodes = round(l0_chunks * 1.22)
-    ram_mib = (total_nodes * 336) / (1024.0 * 1024.0)
+    # Since TASK-S25-16 (`S25.md` §7.25.1), `Summary` is 624 B and `Octree::NODE_BYTES` is 664 B.
+    ram_mib = (total_nodes * 664) / (1024.0 * 1024.0)
     return l0_chunks, total_nodes, ram_mib
 
 
@@ -296,49 +339,60 @@ def main() -> None:
         ),
     ]
 
-    print("## 1. Solid S5 Cuboids vs Hollow Multi-Storey Voxel Buildings (0.2 m pitch)")
+    print("## 1. Solid S5 Cuboids vs Hollow Multi-Storey Voxel Buildings (0.1 m town pitch)")
     print("Reference range (Heeren & Fishman 2019, masonry/RC): 850 - 1,650 kg/m^2 GFA")
     b_hdr = (
-        f"{'Building':<48} | {'S5 Solid (t)':>12} | {'S5 kg/m^2':>9} | "
-        f"{'Hollow 3D (t)':>13} | {'3D kg/m^2':>9} | {'Mass Cut':>8}"
+        f"{'Building':<48} | {'S5 (t)':>8} | {'S5 kg/m2':>8} | "
+        f"{'3D (t)':>8} | {'3D kg/m2':>8} | {'Air %':>6} | {'Cut':>6}"
     )
     print(b_hdr)
     print("-" * len(b_hdr))
     for b in buildings:
         m_sol, _gfa_s, int_sol = _solid_box_mass_stats(b = b)
-        m_hol, _gfa_h, int_hol, _vox, west_ok, roof_ok = _hollow_building_voxel_stats(b = b)
-        print(
-            f"{b.label:<48} | {m_sol / 1e3:12.1f} | {int_sol:9.0f} | "
-            f"{m_hol / 1e3:13.1f} | {int_hol:9.0f} | {m_sol / m_hol:7.2f}x"
+        m_hol, _gfa_h, int_hol, air_f, west_ok, roof_ok, sw_ok = _hollow_building_voxel_stats(
+            b     = b,
+            pitch = 0.1,
         )
+        print(
+            f"{b.label:<48} | {m_sol / 1e3:8.1f} | {int_sol:8.0f} | "
+            f"{m_hol / 1e3:8.1f} | {int_hol:8.0f} | {100.0 * air_f:5.1f}% | {m_sol / m_hol:5.2f}x"
+        )
+        assert 850.0 <= int_hol <= 1650.0 and air_f >= 0.65
         if b.preserve_west_z2:
             print(
-                f"  -> S20/S25 `\"building 3\"` pick contract check: "
-                f"west_wall_z2_solid={west_ok}, parapet_roof_top_solid={roof_ok}"
+                f"  -> S20/S25 `\"building 3\"` contracts: west_wall_z2={west_ok}, "
+                f"roof_top={roof_ok}, sw_noclip_core_to_roof={sw_ok}"
             )
+            assert west_ok and roof_ok and sw_ok
     print()
 
     print("## 2. Octree Chunk & Node Budgets (`MAX_READ_CHUNKS_WHOLE=131,072`, `NODES=180,000`)")
     o_hdr = (
-        f"{'Town Configuration':<40} | {'L0 Chunks':>10} | "
-        f"{'Octree Nodes':>13} | {'Summary RAM':>12}"
+        f"{'Town Configuration (`NODE_BYTES=664 B`)':<42} | {'L0 Chunks':>10} | "
+        f"{'Octree Nodes':>13} | {'Octree RAM':>12}"
     )
     print(o_hdr)
     print("-" * len(o_hdr))
-    # Actual S5 town has 5,350 L0 chunks (`walk/tests.rs:563`)
-    print(f"{'Current S5 dev::town() (200x200x10m)':<40} | {5350:10,d} | {6115:13,d} | {'1.96 MiB':>12}")
-    for label, xy, dz, tz, fill in (
-        ("Upgraded Town (256x256m, 19.2m deep)", 256.0, 19.2, 25.6, 0.34),
-        ("Upgraded Town (320x320m, 19.2m deep)", 320.0, 19.2, 25.6, 0.32),
-        ("Extended District (512x512m, 25.6m)",  512.0, 25.6, 32.0, 0.28),
+    # Actual S5 town at 0.1 m pitch has 5,350 L0 chunks (`walk/tests.rs:563`), 6,115 nodes * 664 B
+    s5_ram = (6115 * 664) / (1024.0 * 1024.0)
+    print(
+        f"{'Current S5 dev::town() (200m, 0.1m pitch)':<42} | "
+        f"{5350:10,d} | {6115:13,d} | {s5_ram:8.2f} MiB"
+    )
+    for label, xy, dz, tz, fill, p_m in (
+        ("Upgraded Town (224x224m, 16m, 0.1m pitch)", 224.0, 16.0, 22.4, 0.28, 0.1),
+        ("Upgraded Town (256x256m, 19.2m, 0.2m)",     256.0, 19.2, 25.6, 0.34, 0.2),
+        ("Extended District (512x512m, 25.6m, 0.2m)", 512.0, 25.6, 32.0, 0.28, 0.2),
     ):
         l0, nodes, ram = _estimate_town_octree_budget(
             extent_xy_m = xy,
             depth_z_m   = dz,
             top_z_m     = tz,
             fill_above  = fill,
+            pitch       = p_m,
         )
-        print(f"{label:<40} | {l0:10,d} | {nodes:13,d} | {ram:8.2f} MiB")
+        print(f"{label:<42} | {l0:10,d} | {nodes:13,d} | {ram:8.2f} MiB")
+        assert l0 < 131_072 and nodes < 180_000
     print()
 
     print("## 3. 3D Gradiometer (`Gamma_zz`) Across Tunnel + Overhead Bridge (`z_obs = 1.2 m`)")

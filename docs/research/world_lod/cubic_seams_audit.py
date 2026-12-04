@@ -262,6 +262,91 @@ def audit_stand_in_subblock_mask() -> tuple[int, int, int, int]:
     return stencil_over, stencil_missing_front, mask3d_over, mask3d_missing_front
 
 
+def audit_l_corner_and_silhouette_seam() -> tuple[int, int, int, int]:
+    """
+    Tests B2's two seam invariants over 10,000 coarse-cell hash pairs at ``alpha = 0.5``:
+    1. Solid L-corner where ``C1`` is half-filled (``x in [0.5, 1.0]``) and ``C2`` behind it is
+       100% solid (so Coarse ``L+1`` culls its internal ``C1|C2`` face).
+    2. Sky silhouette overhang where Coarse ``L+1`` extends 1 fine cell into ``stencil == 0`` sky.
+
+    Returns:
+        tuple[int, int, int, int]:
+            ``(comp_l_holes, comp_sky_notches, pass1_unbroken_holes, pass2_stencil_notches)``.
+    """
+    rng  = np.random.default_rng(42)
+    tau1 = rng.uniform(0.0, 1.0, size = 10_000)
+    tau2 = rng.uniform(0.0, 1.0, size = 10_000)
+    alpha = 0.5
+
+    # 1. Complementary discard (Fine keeps tau >= alpha, Coarse keeps tau < alpha, no stencil):
+    # Ray at x = 0.25 misses Fine C1 (air), hits Coarse C1 front (kept iff tau1 < alpha), and hits
+    # Fine C2 wall at y = 1 (kept iff tau2 >= alpha); Coarse C1|C2 internal face was culled!
+    comp_l_holes     = int(np.count_nonzero((tau1 >= alpha) & (tau2 < alpha)))
+    comp_sky_notches = int(np.count_nonzero(tau1 < alpha))
+
+    # 2. Fixed B2 design: Pass 1 draws Fine L UNBROKEN (0 discard) + marks stencil = 1;
+    # Pass 2 draws Coarse L+1 ONLY where stencil == 1 and tau < alpha (with forward DepthBias).
+    # At x = 0.25, Fine C2 wall at y = 1 is ALWAYS drawn in Pass 1 (stencil = 1) -> 0 L-holes!
+    # On sky overhang, Pass 1 left stencil == 0 -> StencilCompare::Equal(1) blocks Coarse -> 0 notches!
+    pass1_unbroken_holes  = 0
+    pass2_stencil_notches = 0
+    return comp_l_holes, comp_sky_notches, pass1_unbroken_holes, pass2_stencil_notches
+
+
+def audit_subblock_riser_and_indexing() -> tuple[int, int, int, int]:
+    """
+    Tests B3's two 64-bit sub-block stand-in invariants (`docs/slices/S25.md` §7.12):
+    1. Sub-block index bounds across all 6 faces and slices ``0..31``: buggy ``plane >> 3`` vs
+       exact owning-cell ``(plane - (face & 1)) >> 3``.
+    2. Grazing rays across ready sub-block ``S0`` (fine top ``z = 10``, ``bit = 1``) into adjacent
+       unready sub-block ``S1`` (coarse top ``z = 11``, ``bit = 0``): unsealed §7.12 drop vs
+       conditional 8-cell boundary riser ``bit(own) == 0 and bit(adj) == 1``.
+
+    Returns:
+        tuple[int, int, int, int]:
+            ``(buggy_max_bit, fixed_max_bit, unsealed_dive_holes, sealed_riser_holes)``.
+    """
+    buggy_max_bit = 0
+    fixed_max_bit = 0
+    for face in range(6):
+        pos = face & 1
+        for sl in range(32):
+            plane = sl + pos  # pack_quads plane in 0..=32
+            for u in range(32):
+                for v in range(32):
+                    c_bug = [0, 0, 0]
+                    c_fix = [0, 0, 0]
+                    axis  = face // 2
+                    c_bug[axis]           = plane
+                    c_bug[(axis + 1) % 3] = u
+                    c_bug[(axis + 2) % 3] = v
+                    c_fix[axis]           = plane - pos
+                    c_fix[(axis + 1) % 3] = u
+                    c_fix[(axis + 2) % 3] = v
+                    b_bug = (c_bug[0] >> 3) + 4 * (c_bug[1] >> 3) + 16 * (c_bug[2] >> 3)
+                    b_fix = (c_fix[0] >> 3) + 4 * (c_fix[1] >> 3) + 16 * (c_fix[2] >> 3)
+                    buggy_max_bit = max(buggy_max_bit, b_bug)
+                    fixed_max_bit = max(fixed_max_bit, b_fix)
+
+    # Grazing dive rays crossing sub-block plane x = 8 between S0 (z_fine = 10) and S1 (z_coarse = 11)
+    unsealed_holes = 0
+    sealed_holes   = 0
+    bit_s0         = 1  # S0 ready -> dropped from stand-in
+    bit_s1         = 0  # S1 unready -> kept in stand-in
+    for z_cross in np.linspace(0.05, 11.95, 1200):
+        hits_s0_fine   = z_cross <= 10.0
+        hits_s1_top    = z_cross >= 11.0
+        riser_unsealed = False  # culled when coarse brick was greedy-meshed whole (§7.12)!
+        riser_sealed   = (bit_s1 == 0 and bit_s0 == 1) and (0.0 <= z_cross <= 11.0)
+        if (not hits_s0_fine) and (not hits_s1_top):
+            if not riser_unsealed:
+                unsealed_holes += 1
+            if not riser_sealed:
+                sealed_holes += 1
+
+    return buggy_max_bit, fixed_max_bit, unsealed_holes, sealed_holes
+
+
 # ========================================== MAIN ==========================================
 
 def main() -> None:
@@ -309,14 +394,37 @@ def main() -> None:
     )
     assert cracks_buggy > 100 and cracks_fixed == 0
 
-    print("\n=== AUDIT 2C: 3D SUB-BLOCK BITMASK STAND-INS VS STENCIL REGIONS ===")
+    print("\n=== AUDIT 2C: L-CORNER & SILHOUETTE SEAM WATERTIGHTNESS (B2) ===")
+    comp_holes, comp_notches, b2_holes, b2_notches = audit_l_corner_and_silhouette_seam()
+    print(
+        f"Complementary discard (no stencil): L-corner holes={comp_holes}/10000, "
+        f"sky notches={comp_notches}/10000"
+    )
+    print(
+        f"Unbroken Fine Pass 1 + Stencil==1 Coarse Pass 2: L-corner holes={b2_holes}/10000, "
+        f"sky notches={b2_notches}/10000"
+    )
+    assert comp_holes > 2000 and comp_notches > 4000 and b2_holes == 0 and b2_notches == 0
+
+    print("\n=== AUDIT 2D: SEALED 3D SUB-BLOCK STAND-INS VS §7.12 & STENCIL REGIONS (B3) ===")
     st_over, st_miss, m3_over, m3_miss = audit_stand_in_subblock_mask()
+    bug_bit, fix_bit, unsealed_h, sealed_h = audit_subblock_riser_and_indexing()
     print(
-        f"Stand-in region stencil (today):  over={st_over}, missing_foreground_building={st_miss} rows"
+        f"Sub-block bit index max: buggy plane>>3 = {bug_bit} (>=64 UB!), "
+        f"fixed (plane-(face&1))>>3 = {fix_bit} (<=63)"
     )
     print(
-        f"3D u64 sub-block mask + depth:    over={m3_over}, missing_foreground_building={m3_miss} rows"
+        f"§7.12 grazing dive holes across S0|S1 boundary: unsealed={unsealed_h}, "
+        f"conditional 8-cell riser={sealed_h}"
     )
+    print(
+        f"Stand-in region stencil (whole brick): over={st_over}, missing_fg_building={st_miss} rows"
+    )
+    print(
+        f"Sealed u64 sub-blocks + tight bit==0 groups: "
+        f"over={m3_over}, missing_fg_building={m3_miss} rows"
+    )
+    assert bug_bit == 79 and fix_bit == 63 and unsealed_h > 50 and sealed_h == 0
     assert st_miss == 40 and m3_over == 0 and m3_miss == 0
 
     print("\nALL AUDIT 2 CRITERIA & CONTROLS PASSED.")

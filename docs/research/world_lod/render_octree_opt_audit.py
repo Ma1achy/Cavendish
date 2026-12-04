@@ -1,8 +1,8 @@
 """Audit 3 measurements: Reversed-Z f32 precision, cluster + Hi-Z culling, and Octree/Summary speedups.
 
 Quantifies:
-1. IEEE-754 binary32 depth ULP spacing for standard [0, 1] Forward-Z (current `Mat4::perspective_wgpu`
-   with `near = 0.02 m`, `far = 5_000 m` / `10_000 km`) vs Reversed-Z (`d = near / z`), plus minimum
+1. IEEE-754 binary32 depth ULP spacing for standard [0, 1] Forward-Z (current `Mat4::perspective`
+   in `maths.rs:154` with `near = 0.02 m`, `far = 5_000 m` / `10_000 km`) vs Reversed-Z, plus minimum
    coplanar coarse-vs-fine depth-bias clearance across 0.05 m .. 10,000 km.
 2. Hidden `vs_quad` binary-search vertex waste (`pass.draw(6 * start..6 * end, 0..1)` launching vertices
    for frustum-culled chunks) vs 64-quad cluster compaction (`draw_indirect` with `384` verts/instance)
@@ -39,7 +39,7 @@ def _f32_ulp(val: float) -> float:
 
 
 def _forward_z_depth(z: float, near: float, far: float) -> float:
-    """WebGPU [0, 1] perspective depth matching `Mat4::perspective_wgpu` (`maths.rs:155`)."""
+    """WebGPU [0, 1] perspective depth matching `Mat4::perspective` (`maths.rs:154`)."""
     a = _f32(far / (near - far))
     b = _f32((near * far) / (near - far))
     # z_eye = -z in right-handed camera space; clip_w = z, ndc_z = (-a*z + b) / z = -a + b/z
@@ -213,11 +213,11 @@ def _simulate_culling_pipeline(
     # Populate occluder depth pyramids from opaque street-front buildings & terrain ridge
     for cx, cy, cz, half, _quads, disocc in sorted_frustum:
         d_front = max(0.2, math.hypot(cx, cy) - half)
-        d_center = max(0.4, cy)
-        az_lo = max(0, min(n_az - 1, int(((cx - half) / d_center + 1.05) / 2.10 * n_az)))
-        az_hi = max(0, min(n_az - 1, int(((cx + half) / d_center + 1.05) / 2.10 * n_az)))
-        el_lo = max(0, min(n_el - 1, int(((cz - half - cam_z) / d_center + 0.72) / 1.44 * n_el)))
-        el_hi = max(0, min(n_el - 1, int(((cz + half - cam_z) / d_center + 0.72) / 1.44 * n_el)))
+        d_centre = max(0.4, cy)
+        az_lo = max(0, min(n_az - 1, int(((cx - half) / d_centre + 1.05) / 2.10 * n_az)))
+        az_hi = max(0, min(n_az - 1, int(((cx + half) / d_centre + 1.05) / 2.10 * n_az)))
+        el_lo = max(0, min(n_el - 1, int(((cz - half - cam_z) / d_centre + 0.72) / 1.44 * n_el)))
+        el_hi = max(0, min(n_el - 1, int(((cz + half - cam_z) / d_centre + 0.72) / 1.44 * n_el)))
         # Solid near buildings & ground contribute conservative back-depth to pyramid
         d_opaque = d_front + 1.6 * half
         for a in range(az_lo, az_hi + 1):
@@ -241,11 +241,11 @@ def _simulate_culling_pipeline(
         cluster_verts_fr += n_clusters * 384
 
         d_front = max(0.1, math.hypot(cx, cy) - half)
-        d_center = max(0.4, cy)
-        az_lo = max(0, min(n_az - 1, int(((cx - half) / d_center + 1.05) / 2.10 * n_az)))
-        az_hi = max(0, min(n_az - 1, int(((cx + half) / d_center + 1.05) / 2.10 * n_az)))
-        el_lo = max(0, min(n_el - 1, int(((cz - half - cam_z) / d_center + 0.72) / 1.44 * n_el)))
-        el_hi = max(0, min(n_el - 1, int(((cz + half - cam_z) / d_center + 0.72) / 1.44 * n_el)))
+        d_centre = max(0.4, cy)
+        az_lo = max(0, min(n_az - 1, int(((cx - half) / d_centre + 1.05) / 2.10 * n_az)))
+        az_hi = max(0, min(n_az - 1, int(((cx + half) / d_centre + 1.05) / 2.10 * n_az)))
+        el_lo = max(0, min(n_el - 1, int(((cz - half - cam_z) / d_centre + 0.72) / 1.44 * n_el)))
+        el_hi = max(0, min(n_el - 1, int(((cz + half - cam_z) / d_centre + 0.72) / 1.44 * n_el)))
 
         # Conservative Hi-Z test: occluded iff MAX occluder depth across footprint < box front depth
         # (In Reversed-Z, min(ndc_z) across footprint < box_front_ndc_z)
@@ -351,18 +351,17 @@ def _legacy_add_cube_loop(n_cubes: int) -> tuple[float, float]:
     return elapsed, sum(absolute)
 
 
-HALF_SQRT_3 = 0.5 * math.sqrt(3.0)
+SQRT_3 = math.sqrt(3.0)
 
 
 def _fast_add_cube_loop(n_cubes: int) -> tuple[float, float]:
-    """Bit-identical unrolled `Summary::add_cube`: const `HALF_SQRT_3`, unrolled & SIMD-ready."""
+    """0-ULP bit-identical unrolled `Summary::add_cube`: exact IEEE-754 op order & SIMD-ready."""
     a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = a8 = 0.0
     a9 = a10 = a11 = a12 = a13 = a14 = a15 = a16 = 0.0
     side = 0.2
     h2 = side * side
-    c_half_s3 = side * HALF_SQRT_3
+    c_half_s3 = 0.5 * side * SQRT_3
     c_h2_q = 0.25 * h2
-    c_h2_5_6 = 5.0 * h2 / 6.0
     c_h4_19 = 19.0 * h2 * h2 / 240.0
     t0 = time.perf_counter()
     for i in range(n_cubes):
@@ -371,48 +370,52 @@ def _fast_add_cube_loop(n_cubes: int) -> tuple[float, float]:
         uz = ((i >> 10) & 31) * 0.2 - 3.1
         w = 2400.0 * 0.008
         d2 = ux * ux + uy * uy + uz * uz
-        # In Rust (`_mm256_sqrt_pd` / `vsqrtq_f64`), `[e0*e1, e1*e2, e2*e3, e3*e4]` and
-        # `[e4*e5, e5*e6, e6*e7, e7*e8]` execute as TWO IEEE-754 0.5-ULP-exact SIMD instructions!
+        # Keep exact IEEE-754 left-to-right `5.0 * d2 * h2 / 6.0` and `p *= far` so 0 ULPs drift!
         far = math.sqrt(d2) + c_half_s3
         e1 = d2 + c_h2_q
-        e2 = d2 * d2 + d2 * c_h2_5_6 + c_h4_19
+        e2 = d2 * d2 + 5.0 * d2 * h2 / 6.0 + c_h4_19
         e3 = e2 * e1
         e4 = e2 * e2
         e5 = e4 * e1
         e6 = e4 * e2
         e7 = e6 * e1
         e8 = e4 * e4
-        f2 = far * far
-        f3 = f2 * far
-        f4 = f2 * f2
-        f5 = f4 * far
-        f7 = f4 * f3
-        f9 = f4 * f5
-        f11 = f4 * f7
-        f13 = f4 * f9
-        f15 = f4 * f11
-        a0 += w
-        a1 += min(w * far, w * math.sqrt(e1))
+        p = w
+        a0 += p
+        p *= far
+        a1 += min(p, w * math.sqrt(e1))
+        p *= far
         a2 += w * e1
-        a3 += min(w * f3, w * math.sqrt(e1 * e2))
+        p *= far
+        a3 += min(p, w * math.sqrt(e1 * e2))
+        p *= far
         a4 += w * e2
-        a5 += min(w * f5, w * math.sqrt(e2 * e3))
+        p *= far
+        a5 += min(p, w * math.sqrt(e2 * e3))
+        p *= far
         a6 += w * e3
-        a7 += min(w * f7, w * math.sqrt(e3 * e4))
+        p *= far
+        a7 += min(p, w * math.sqrt(e3 * e4))
+        p *= far
         a8 += w * e4
-        a9 += min(w * f9, w * math.sqrt(e4 * e5))
+        p *= far
+        a9 += min(p, w * math.sqrt(e4 * e5))
+        p *= far
         a10 += w * e5
-        a11 += min(w * f11, w * math.sqrt(e5 * e6))
+        p *= far
+        a11 += min(p, w * math.sqrt(e5 * e6))
+        p *= far
         a12 += w * e6
-        a13 += min(w * f13, w * math.sqrt(e6 * e7))
+        p *= far
+        a13 += min(p, w * math.sqrt(e6 * e7))
+        p *= far
         a14 += w * e7
-        a15 += min(w * f15, w * math.sqrt(e7 * e8))
+        p *= far
+        a15 += min(p, w * math.sqrt(e7 * e8))
+        p *= far
         a16 += w * e8
     elapsed = time.perf_counter() - t0
-    total = (
-        a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8
-        + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16
-    )
+    total = sum((a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16))
     return elapsed, total
 
 
@@ -539,12 +542,12 @@ def main() -> None:
     t_fast, chk_fast = _fast_add_cube_loop(n_cubes = n_bench)
     non_empty, uniform_full, unique_sigs = _audit_chunk_summary_dedup()
     print("## 3. Octree & Summary Build Optimisations")
-    rel_delta = abs(chk_leg - chk_fast) / max(abs(chk_leg), 1e-30)
-    assert rel_delta < 1e-15, f"Expected IEEE-754 precision identity, got {rel_delta}"
+    bit_delta = abs(chk_leg - chk_fast)
+    assert bit_delta == 0.0, f"Expected exact 0-ULP IEEE-754 identity, got {bit_delta}"
     print(
         f"Summary::add_cube ({n_bench:,d} leaves): branchy loop = {t_leg * 1e3:.2f} ms "
         f"vs unrolled+const (2x f64x4 SIMD sqrt ready) = {t_fast * 1e3:.2f} ms "
-        f"({t_leg / max(t_fast, 1e-9):.2f}x Python loop speedup, rel_delta = {rel_delta:.3e})"
+        f"({t_leg / max(t_fast, 1e-9):.2f}x Python loop speedup, bit_delta = {bit_delta:.1e})"
     )
     print(
         f"3D Town Chunk Summary Dedup (256x256x64 m, 0.2 m pitch): "
