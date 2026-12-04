@@ -213,7 +213,14 @@ pub struct Forward {
     kept_count: u64,
     /// The keys the current scene's signal is made of, in summing order.
     wanted: Vec<u64>,
+    /// The channel each of `wanted` is part of (TASK-S11-11), in the same order.
+    wanted_channels: Vec<cav_sim::SourceChannel>,
+    /// The scene's injections, put on the signal after its sources (TASK-S11-11).
+    injections: Vec<cav_sim::Injection>,
     shots: Arc<Shots>,
+    /// The window of a long run the signal is of (`[from, to)`, launch times), or `None` for the
+    /// whole run. A reading setting, not part of the scene: it is in every contribution's key.
+    window: Option<[Time; 2]>,
     signal: Option<Arc<Signal>>,
     state: SignalState,
     /// Why there is no signal, when there cannot be one.
@@ -262,16 +269,16 @@ fn hash(text: &str) -> u64 {
 /// What every source's contribution depends on besides the source itself: the array (instrument
 /// and towers), the timeline and the cap on shots, hashed once for a scene. (Written out again
 /// for each of a thousand sources it was a quarter of a gigabyte of text an edit.)
-fn common(spec: &SceneSpec) -> u64 {
+fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     let json = |value: &dyn erased::Json| value.text();
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
     if spec.array.towers.iter().any(|t| t.folder.is_some()) {
         let mut array = spec.array.clone();
         array.towers.iter_mut().for_each(|t| t.folder = None);
-        return hash(&format!("{} {} {}", json(&array), spec.duration, read::MAX_SHOTS));
+        return hash(&format!("{} {} {} {window:?}", json(&array), spec.duration, read::MAX_SHOTS));
     }
-    hash(&format!("{} {} {}", json(&spec.array), spec.duration, read::MAX_SHOTS))
+    hash(&format!("{} {} {} {window:?}", json(&spec.array), spec.duration, read::MAX_SHOTS))
 }
 
 /// The key of one source's contribution: everything it depends on, and nothing else. serde_json
@@ -292,9 +299,14 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
         SourceId::Body(n) => {
             // The body's folder is the scene tree's, not the read's: left out of the key, so
             // that a body moved into a folder keeps its contribution.
+            // Nor is its channel: the contribution is the same whichever channel it is summed into.
             let unfiled;
-            let body = if spec.bodies[n].folder.is_some() {
-                unfiled = cav_sim::BodySpec { folder: None, ..spec.bodies[n].clone() };
+            let body = if spec.bodies[n].folder.is_some() || !spec.bodies[n].channel.is_default() {
+                unfiled = cav_sim::BodySpec {
+                    folder: None,
+                    channel: cav_sim::SourceChannel::Target,
+                    ..spec.bodies[n].clone()
+                };
                 &unfiled
             } else {
                 &spec.bodies[n]
@@ -364,7 +376,10 @@ impl Forward {
             kept_bytes: 0,
             kept_count: 0,
             wanted: Vec::new(),
+            wanted_channels: Vec::new(),
+            injections: Vec::new(),
             shots: Arc::new(Shots::default()),
+            window: None,
             signal: None,
             state: SignalState::None,
             why: None,
@@ -405,6 +420,12 @@ impl Forward {
         self.kept_bytes
     }
 
+    /// The window of the run the signal is of, `[from, to)` on the launch times, or `None` for the
+    /// whole run; takes effect at the next [`Self::schedule`].
+    pub const fn set_window(&mut self, window: Option<[Time; 2]>) {
+        self.window = window;
+    }
+
     /// The scene has changed (or `fresh` asks for everything again): works out which
     /// contributions are already here and asks the worker for the rest. Returns at once.
     pub fn schedule(&mut self, spec: &SceneSpec, fresh: bool) {
@@ -419,7 +440,11 @@ impl Forward {
             self.kept_bytes = 0;
         }
         let sources = read::sources(spec);
-        let planned = read::shots(spec).and_then(|readouts| {
+        let made = match self.window {
+            None => read::shots(spec),
+            Some(window) => Shots::window(spec, window),
+        };
+        let planned = made.and_then(|readouts| {
             // The scene's own contributions must fit in the store, or it would never be whole.
             let values = readouts.total();
             let need = values.saturating_mul(sources.len()).saturating_mul(BYTES_PER_VALUE);
@@ -446,8 +471,11 @@ impl Forward {
                 return;
             }
         };
-        let common = common(spec);
+        let common = common(spec, self.window);
         self.wanted = sources.iter().map(|&source| key(common, spec, source)).collect();
+        self.wanted_channels =
+            sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
+        self.injections.clone_from(&spec.injections);
         (self.shots, self.why) = (readouts, None);
         let work: Vec<(SourceId, u64)> = sources
             .iter()
@@ -495,9 +523,10 @@ impl Forward {
             return false;
         }
         let mut signal = Signal::silent(&self.shots);
-        for key in &self.wanted {
-            signal.add(&self.kept[key].contribution);
+        for (key, channel) in self.wanted.iter().zip(&self.wanted_channels) {
+            signal.add_in(&self.kept[key].contribution, *channel);
         }
+        signal.inject_all(&self.injections);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
         self.took = Some(self.started.elapsed());
@@ -709,7 +738,7 @@ mod tests {
             .folder_edit(&FolderEdit::Move { items: vec![FolderItem::Tower(2)], to: Some("g".into()) })
             .unwrap();
         assert!(filed.bodies[0].folder.is_some() && filed.array.towers[1].folder.is_some());
-        let keys = |spec: &SceneSpec| (common(spec), key(common(spec), spec, SourceId::Body(0)));
+        let keys = |spec: &SceneSpec| (common(spec, None), key(common(spec, None), spec, SourceId::Body(0)));
         assert_eq!(keys(&filed), keys(&plain));
         let mut heavier = filed.clone();
         heavier.bodies[0].mass = 101.0;

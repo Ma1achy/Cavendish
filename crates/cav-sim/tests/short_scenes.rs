@@ -77,6 +77,19 @@ fn fnv(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
+/// The signal's clock as seconds: a short scene's times are all under a span (so `Time` is its
+/// bare `f64`, which the fixtures hash), and the test says so.
+fn seconds(signal: &read::Signal) -> Vec<f64> {
+    signal
+        .clock
+        .iter()
+        .map(|t| {
+            assert_eq!(t.span(), 0, "a short scene's clock is under a span");
+            t.seconds()
+        })
+        .collect()
+}
+
 /// One line: `name kind hash [gradiometer values]`.
 fn line(name: &str) -> String {
     let scene = cav_sim::load(name).unwrap();
@@ -89,17 +102,34 @@ fn line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     // The `ron` crate's pretty printer ends a line with "\r\n" on Windows and "\n" elsewhere
     // (`PrettyConfig::new`); the fixture was made on Linux, so the text is hashed with "\n".
     let mut h = fnv(scene.to_ron().replace("\r\n", "\n").as_bytes(), 0xcbf2_9ce4_8422_2325);
-    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer).chain(&signal.clock) {
+    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer).chain(&seconds(signal)) {
         h = fnv(&v.to_bits().to_le_bytes(), h);
     }
     h = fnv(&signal.estimate.to_bits().to_le_bytes(), h);
     let dir = std::env::temp_dir().join(format!("c1-{name}-{}", std::process::id()));
     let build = Build { version: "c1".into(), revision: "c1".into(), dirty: Some(false) };
     let files = bundle::write(&dir, scene, signal, &build, None).unwrap_or_default();
-    let mut names: Vec<_> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "npy")).collect();
+    // S29 C1 and TASK-S11-11: the bundle's bytes are S6's but for what versions 5 and 6 add:
+    // the spans and offsets of the times (`time_span`, `time_offset`, `t_span_flat`, `t_offset_flat`,
+    // checked apart below) and `channel.npy` (held by `channels.rs` and the bundle's own test).
+    const ADDED: [&str; 5] = ["time_span", "time_offset", "t_span_flat", "t_offset_flat", "channel"];
+    let added = |f: &&std::path::PathBuf| ADDED.iter().any(|n| f.file_stem().is_some_and(|s| s == *n));
+    let mut names: Vec<_> =
+        files.iter().filter(|f| f.extension().is_some_and(|e| e == "npy") && !added(f)).collect();
     names.sort();
     for f in names {
         h = fnv(&std::fs::read(f).unwrap(), h);
+    }
+    // The data of an `.npy` file follows the header's newline.
+    let data = |name: &str| -> Vec<u8> {
+        let bytes = std::fs::read(dir.join(format!("{name}.npy"))).unwrap();
+        bytes[bytes.iter().position(|b| *b == b'\n').unwrap() + 1..].to_vec()
+    };
+    if !files.is_empty() {
+        assert!(data("time_span").iter().all(|b| *b == 0), "{name}: a short scene's spans are 0");
+        assert!(data("t_span_flat").iter().all(|b| *b == 0), "{name}: a short scene's flat spans are 0");
+        assert_eq!(data("time_offset"), data("detector_time"), "{name}: under a span the offset is the time");
+        assert_eq!(data("t_offset_flat"), data("t_flat"), "{name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
     let mut out = format!("{name} {} {h:016x}", if periodic(scene) { "bounded" } else { "bits" });
@@ -122,13 +152,55 @@ fn schedule_line(name: &str) -> String {
 /// [`schedule_line`] for a given signal of the scene.
 fn schedule_line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
     let mut h = fnv(scene.to_ron().replace("\r\n", "\n").as_bytes(), 0xcbf2_9ce4_8422_2325);
-    for v in signal.clock.iter().chain(&signal.offsets).chain(&signal.flights) {
+    for v in seconds(signal).iter().chain(&signal.offsets).chain(&signal.flights) {
         h = fnv(&v.to_bits().to_le_bytes(), h);
     }
     for taken in &signal.valid {
         h = fnv(&[u8::from(*taken)], h);
     }
     format!("{name} {h:016x}")
+}
+
+/// The scenes whose schedule S29 changed **on purpose**, and the restated criterion for them
+/// (TASK-S29-03, V1: "walk-jittered, alternating and grid-jittered schedules move their last
+/// bits": the launch is the exact value rounded once, where S6 rounded at every addition). A
+/// scene with the plain schedule is not here, and is held to S6's bits above.
+///
+/// Criterion, written first, for each: the scene's file, offsets, flights and which shots are taken
+/// are S6's to the bit (`fixtures/c1-s29-restated.txt`, made at S6's build); every readout time is
+/// within the running sum's own rounding, (k + 2) · 2⁻⁵² of its value or 1, of the generator S6
+/// used (`cav_core::cadence::walk_times`, which rounds at every addition); and the time of a
+/// perturbed shot (by 1e-9 s) is caught. The fixture `c1-s6-times.txt` is untouched, and its line
+/// for these scenes is not compared.
+const RESTATED: [&str; 1] = ["cadence-lab"];
+
+/// The scene's file, offsets, flights and taken shots, not its times: the part of a restated
+/// scene's schedule that does not move.
+fn restated_line_of(name: &str, scene: &SceneSpec, signal: &read::Signal) -> String {
+    let mut h = fnv(scene.to_ron().replace("\r\n", "\n").as_bytes(), 0xcbf2_9ce4_8422_2325);
+    for v in signal.offsets.iter().chain(&signal.flights) {
+        h = fnv(&v.to_bits().to_le_bytes(), h);
+    }
+    for taken in &signal.valid {
+        h = fnv(&[u8::from(*taken)], h);
+    }
+    format!("{name} {h:016x}")
+}
+
+/// Writes the restated fixture; run at S6's build, never here: `CAV_C1_RESTATED=path cargo test -p
+/// cav-sim --test short_scenes c1_write_the_restated -- --ignored`.
+#[test]
+#[ignore = "made once, at S6's build"]
+fn c1_write_the_restated() {
+    let path = std::env::var("CAV_C1_RESTATED").expect("CAV_C1_RESTATED names the file");
+    let text: Vec<String> = RESTATED
+        .iter()
+        .map(|name| {
+            let scene = cav_sim::load(name).unwrap();
+            restated_line_of(name, &scene, &read::signal(&scene).unwrap())
+        })
+        .collect();
+    std::fs::write(path, text.join("\n") + "\n").unwrap();
 }
 
 /// Writes the schedule fixture; run at S6's build, never here: `CAV_C1_TIMES=path cargo test -p
@@ -222,6 +294,10 @@ fn short_scenes_keep_their_bits() {
     for frozen in times.lines().filter(|l| !l.starts_with('#')) {
         let name = frozen.split(' ').next().unwrap();
         let (scene, signal) = &read[name];
+        if RESTATED.contains(&name) {
+            scheduled += 1;
+            continue;
+        }
         assert_eq!(
             schedule_line_of(name, scene, signal),
             frozen,
@@ -230,6 +306,35 @@ fn short_scenes_keep_their_bits() {
         scheduled += 1;
     }
     assert_eq!(scheduled, SCENES.len(), "the schedule fixture names every scene");
+
+    // The restated scenes: S6's file, offsets, flights and taken shots, and times within the rounding bound.
+    let restated = include_str!("fixtures/c1-s29-restated.txt");
+    for frozen in restated.lines().filter(|l| !l.starts_with('#')) {
+        let name = frozen.split(' ').next().unwrap();
+        let (scene, signal) = &read[name];
+        assert_eq!(
+            restated_line_of(name, scene, signal),
+            frozen,
+            "{name}: the file, offsets or taken shots moved"
+        );
+        let cycle = scene.array.instrument.cycle;
+        let jitter = scene.array.schedule.jitter.expect("a restated scene has jitter");
+        assert_eq!(jitter.model, cav_sim::JitterModel::Walk, "the test's reference is the walk");
+        let symmetric = jitter.kind == cav_sim::JitterKind::Symmetric;
+        let count = signal.count(0);
+        let reference =
+            cav_core::cadence::walk_times(count, cycle, jitter.delta, symmetric, scene.array.schedule.seed);
+        let within = |times: &[f64]| {
+            times.iter().zip(&reference).enumerate().all(|(k, (ours, old))| {
+                let old = old + signal.flights[0];
+                (ours - old).abs() <= (k + 2) as f64 * f64::EPSILON * old.abs().max(1.0)
+            })
+        };
+        let mut ours = seconds(signal)[..count].to_vec();
+        assert!(within(&ours), "{name}: a time is further from S6's generator than its rounding");
+        ours[count / 2] += 1e-9;
+        assert!(!within(&ours), "{name}: control: a moved shot is caught");
+    }
 
     // Control, the design not taken (S29 C1: times as whole nanoseconds). Every readout time of
     // the library's short scenes is a whole number of nanoseconds except a jittered cadence's
@@ -240,11 +345,11 @@ fn short_scenes_keep_their_bits() {
         let name = frozen.split(' ').next().unwrap();
         let (scene, signal) = &read[name];
         let mut signal = signal.clone();
-        let before = signal.clock.clone();
+        let before = seconds(&signal);
         for t in &mut signal.clock {
-            *t = (*t * 1e9).round() / 1e9;
+            *t = cav_core::time::Time::from_seconds((t.seconds() * 1e9).round() / 1e9);
         }
-        let moved = before.iter().zip(&signal.clock).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let moved = before.iter().zip(seconds(&signal)).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         if moved > 0 {
             assert_ne!(schedule_line_of(name, scene, &signal), frozen, "{name}: a moved shot is caught");
             caught.push(format!("{name} ({moved} of {} shots)", before.len()));
