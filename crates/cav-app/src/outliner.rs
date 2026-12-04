@@ -1041,8 +1041,18 @@ fn world_row(shell: &mut Shell, ui: &mut egui::Ui, scene: &str, has_pieces: bool
     let id = crate::panels::row_id(target);
     let mut folded = !shell.tree_open("tree/world");
     let open = filtering || !folded;
-    let (response, _) =
-        row(shell, ui, "tree/surroundings", &id, 2, RowKind::Surroundings, "world", selected, Kind::Button, Sense::click());
+    let (response, _) = row(
+        shell,
+        ui,
+        "tree/surroundings",
+        &id,
+        2,
+        RowKind::Surroundings,
+        "world",
+        selected,
+        Kind::Button,
+        Sense::click(),
+    );
     let response = response.on_hover_text("world");
     shell.layout.outline.push((target, response.rect));
     let painted = shell

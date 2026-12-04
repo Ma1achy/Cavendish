@@ -48,7 +48,8 @@
 //! Units and frames: cell and Morton keys are integers in the chunk's own frame (`morton`); a
 //! chunk's key is [`ChunkKey`]'s. No metres appear here. The version is the format's: a new layout
 //! is a new number, and a record of another is refused, never half read. This module is bytes
-//! only (as [`region`](super::region) is); the region files still hold the unpacked records.
+//! only, as [`region`](super::region) is (version-3 region files hold these records, or ones
+//! deflated by `cav-engine::sealed`).
 
 use super::region::build_chunk;
 use super::tree::Leaf;

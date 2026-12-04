@@ -457,9 +457,7 @@ fn put_words(path: &str, value: &serde_json::Value, spec: &SceneSpec) -> String 
     // review, UX 4: it read "Set ball's mass to 5 kg", and "Set mass's mass" for a body called
     // mass).
     if let Some(who) = owner(path, spec).filter(|_| {
-        path.starts_with("bodies[")
-            || path.starts_with("array.towers[")
-            || path.starts_with("world.pieces[")
+        path.starts_with("bodies[") || path.starts_with("array.towers[") || path.starts_with("world.pieces[")
     }) {
         let field = lower_first(&field_name(path));
         return format!("Set {field} to {} on “{who}”", value_words(value, unit));

@@ -691,9 +691,8 @@ fn picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern(
         rig.shell.engine.streaming().frame().is_none_or(|f| f.chunks.is_empty()),
         "before streaming steps, 0 chunks of the edited world are resident"
     );
-    let cold_resident_hit = cav_app::tools::world_occupancy(&rig.shell.engine).and_then(|occ| {
-        occ.cast(cav_core::Vec3::new(0.0, 95.0, 8.0), cav_core::Vec3::X, 1_000.0).hit
-    });
+    let cold_resident_hit = cav_app::tools::world_occupancy(&rig.shell.engine)
+        .and_then(|occ| occ.cast(cav_core::Vec3::new(0.0, 95.0, 8.0), cav_core::Vec3::X, 1_000.0).hit);
     assert_eq!(cold_resident_hit, None, "control: with 0 resident chunks, resident-only cast misses");
     let cold_hit = cav_app::tools::world_hit(&rig.shell.engine, [0.0, 95.0, 8.0], [1.0, 0.0, 0.0], 1_000.0);
     let (cold_cell, cold_piece) = cold_hit.expect("cold world_hit still finds watchtower from cover");
@@ -717,11 +716,7 @@ fn picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern(
 
     // Control: resident-only `world_occupancy` misses the distant non-resident `watchtower`.
     let resident_occ = cav_app::tools::world_occupancy(&rig.shell.engine).expect("resident occupancy");
-    let resident_cast = resident_occ.cast(
-        cav_core::Vec3::new(0.0, 95.0, 8.0),
-        cav_core::Vec3::X,
-        1_000.0,
-    );
+    let resident_cast = resident_occ.cast(cav_core::Vec3::new(0.0, 95.0, 8.0), cav_core::Vec3::X, 1_000.0);
     assert_eq!(resident_cast.hit, None, "control: resident-only ray misses non-resident watchtower");
 
     // Viewport click (`rig.click`) hits `watchtower`, selects `Target::WorldPiece(watchtower + 1)`,
@@ -860,7 +855,10 @@ fn world_pieces_are_selectable_in_outliner_inspector_console_and_replay() {
     rig.frames(vec![vec![]; 2]);
     let filtered_targets: Vec<Target> = rig.shell.layout().outline.iter().map(|(t, _)| *t).collect();
     assert!(filtered_targets.contains(&Target::WorldPiece(b3 + 1)));
-    assert!(!filtered_targets.contains(&Target::WorldPiece(b1 + 1)), "control: filter hides non-matching piece");
+    assert!(
+        !filtered_targets.contains(&Target::WorldPiece(b1 + 1)),
+        "control: filter hides non-matching piece"
+    );
     rig.shell.tree_filter.clear();
     rig.shell.run("tree-fold world").unwrap();
     rig.frames(vec![vec![]; 2]);
@@ -879,8 +877,7 @@ fn world_pieces_are_selectable_in_outliner_inspector_console_and_replay() {
     // Control: `select none` clears selection and changes both `Stats` and `digest()`.
     let digest_selected = rig.shell.engine.digest();
     rig.shell.run("select none").unwrap();
-    let cav_engine::Reply::Stats(cleared) = rig.shell.engine.query(&cav_engine::Query::Stats).unwrap()
-    else {
+    let cav_engine::Reply::Stats(cleared) = rig.shell.engine.query(&cav_engine::Query::Stats).unwrap() else {
         panic!("stats");
     };
     assert_eq!(cleared.selection, None);

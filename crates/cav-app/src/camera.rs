@@ -67,9 +67,7 @@ pub fn bounds_of(spec: &SceneSpec, target: Option<Target>, t: f64) -> ([f64; 3],
             let s = room.size;
             (add(room.origin, scaled(s, 0.5)), 0.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt())
         }
-        Some(Target::WorldPiece(n))
-            if n >= 1 && spec.world.as_ref().is_some_and(|w| n <= w.pieces.len()) =>
-        {
+        Some(Target::WorldPiece(n)) if n >= 1 && spec.world.as_ref().is_some_and(|w| n <= w.pieces.len()) => {
             let boxed = spec.world.as_ref().expect("checked").pieces[n - 1].bounds();
             let centre = boxed.centre().to_array();
             let size = boxed.size();

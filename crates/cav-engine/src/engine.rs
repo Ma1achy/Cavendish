@@ -1079,9 +1079,7 @@ impl Engine {
             Target::World | Target::WorldPiece(_) if self.spec.world.is_none() => {
                 Err("the scene has no world".into())
             }
-            Target::WorldPiece(_)
-                if self.spec.world.as_ref().is_some_and(|w| w.pieces.is_empty()) =>
-            {
+            Target::WorldPiece(_) if self.spec.world.as_ref().is_some_and(|w| w.pieces.is_empty()) => {
                 Err("the world has no pieces".into())
             }
             Target::WorldPiece(n) => {
@@ -1762,6 +1760,16 @@ impl Engine {
     /// no cache for `None`.
     pub fn set_world_cache(&mut self, folder: Option<std::path::PathBuf>) {
         self.world.set_cache(folder);
+    }
+
+    /// Waits for all queued background writes of the world's region cache to land on disk, logs
+    /// any warning from the cache, and returns the cumulative [`crate::world::SaveReport`].
+    pub fn flush_world_cache(&mut self) -> crate::world::SaveReport {
+        let report = self.world.flush_cache();
+        for note in self.world.take_notes() {
+            self.log.push(Level::Warn, Subsystem::Render, note);
+        }
+        report
     }
 
     /// Waits, at most `patience`, for the reading alone to be the one asked for: a reading that

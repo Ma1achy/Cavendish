@@ -39,7 +39,17 @@ pub fn tier(root: &Path) -> Result<(), String> {
         cargo(
             root,
             &[
-                "clippy", "--target", TARGET, "-p", "cav-app", "--lib", "--bins", "--quiet", "--", "-D",
+                "clippy",
+                "--target",
+                TARGET,
+                "-p",
+                "cav-app",
+                "--no-default-features",
+                "--lib",
+                "--bins",
+                "--quiet",
+                "--",
+                "-D",
                 "warnings",
             ],
         ),
@@ -97,7 +107,21 @@ pub fn build(root: &Path) -> Result<(), String> {
     )?;
     step(
         "build (wasm32, profile web)",
-        cargo(root, &["build", "--profile", "web", "--target", TARGET, "-p", "cav-app", "--bin", "cav-web"]),
+        cargo(
+            root,
+            &[
+                "build",
+                "--profile",
+                "web",
+                "--target",
+                TARGET,
+                "-p",
+                "cav-app",
+                "--no-default-features",
+                "--bin",
+                "cav-web",
+            ],
+        ),
     )?;
     let dist = root.join(DIST);
     if dist.exists() {

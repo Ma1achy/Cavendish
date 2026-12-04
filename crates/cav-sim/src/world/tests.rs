@@ -1111,8 +1111,8 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
     // `World::cast` with all chunks non-resident (`ChunkLookup::Missing`) hits the bottom cell
     // (`z = 0..0.1`) of piece 1 and `piece_at` names piece 1 (not piece 0 touching `z = 0` from
     // below), and a ray past piece 1 hits piece 2 at `x = 498.0` m naming piece 2. Where two
-    // overlapping pieces share one boundary cell unequally (piece 1 holds 2 of 8 samples, piece 2
-    // holds 6 of 8), `piece_at` names piece 2 (matching `voxelise_chunk`'s majority rule).
+    // overlapping pieces share one boundary cell unequally (piece 0 holds 2 of 8 samples, piece 1
+    // holds 6 of 8), `piece_at` names piece 1 (matching `voxelise_chunk`'s majority rule).
     // Control: testing full cell-plane boxes `plane(cell)..plane(cell+1)` instead of `sample_box`
     // misnames the bottom cell `z = 0` of piece 1 as piece 0 (the road underneath).
     use cav_core::voxel::ray::{ChunkLookup, plane};
@@ -1165,10 +1165,8 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
         Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a]))),
         Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a] + 1))),
     );
-    let naive = world
-        .pieces()
-        .iter()
-        .position(|p| p.solid.cover(&plane_box) != cav_core::voxel::Cover::Outside);
+    let naive =
+        world.pieces().iter().position(|p| p.solid.cover(&plane_box) != cav_core::voxel::Cover::Outside);
     assert_eq!(naive, Some(0), "control: full plane-box check misnames the flush bottom cell as `road`");
 
     // Aim above `hall` (`z = 9.0` m) at `far keep` 500 m away (`x = 498.0` m).
@@ -1179,4 +1177,396 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
     assert_eq!(far.cell, [4980, 0, 90]);
     assert!((far.t - 498.0).abs() < 1e-12);
     assert_eq!(world.piece_at(far.cell), Some(2));
+
+    // Unequal overlap on cell `[0, 0, 0]` (`{0.025, 0.075}³`): piece 0 holds 2 of 8 samples
+    // (`x = 0.025, y = 0.025`), piece 1 holds the remaining 6 of 8; majority names piece 1.
+    let mut overlap_spec = spec;
+    overlap_spec.pieces = vec![
+        PieceSpec {
+            label: "corner".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [-0.48, -0.48, 0.5], size: [1.04, 1.04, 1.0] },
+        },
+        PieceSpec {
+            label: "main".into(),
+            material: 1,
+            kind: PieceKind::Box { centre: [0.5, 0.5, 0.5], size: [1.0, 1.0, 1.0] },
+        },
+    ];
+    overlap_spec.validate().unwrap();
+    let overlap_world = World::new(&overlap_spec);
+    let chunk0 = overlap_world.chunk(ChunkKey::new(0, 0, 0)).unwrap().expect("occupied chunk");
+    assert_eq!(chunk0.expand().1[0], 1, "voxeliser assigns majority material 1");
+    assert_eq!(overlap_world.piece_at([0, 0, 0]), Some(1), "piece_at matches voxeliser majority");
+}
+
+/// Hashes of `(signal, bundle, ledger)` produced by reading and bundling `spec` (`PR-P1`,
+/// `docs/research/profiler.md` §2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrP1Hashes {
+    signal: u64,
+    bundle: u64,
+    ledger: u64,
+    leaves: u64,
+}
+
+fn fnv64(bytes: &[u8], mut h: u64) -> u64 {
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn compute_pr_p1_hashes(spec: &SceneSpec, tag: &str) -> PrP1Hashes {
+    let signal = crate::read::signal(spec).expect("PR-P1 scene reads");
+    // 1. Signal hash (`59fc4145077f10b7` style: FNV-1a over lower, upper, gradiometer, estimate).
+    let mut sig_h = 0xcbf2_9ce4_8422_2325_u64;
+    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer) {
+        sig_h = fnv64(&v.to_bits().to_le_bytes(), sig_h);
+    }
+    sig_h = fnv64(&signal.estimate.to_bits().to_le_bytes(), sig_h);
+
+    // 2. Ledger hash (every tower's ledger f64 bits, audit bits, leaves, accepted, opened, blocks).
+    let world_ledger = signal.world.as_ref().expect("PR-P1 scene has a world ledger");
+    let mut led_h = fnv64(&world_ledger.tolerance.to_bits().to_le_bytes(), 0xcbf2_9ce4_8422_2325);
+    let mut total_leaves = 0u64;
+    for t in &world_ledger.towers {
+        led_h = fnv64(&t.ledger.to_bits().to_le_bytes(), led_h);
+        led_h = fnv64(&t.audit.to_bits().to_le_bytes(), led_h);
+        led_h = fnv64(&t.leaves.to_le_bytes(), led_h);
+        led_h = fnv64(&(t.accepted as u64).to_le_bytes(), led_h);
+        led_h = fnv64(&(t.opened as u64).to_le_bytes(), led_h);
+        led_h = fnv64(&(t.blocks as u64).to_le_bytes(), led_h);
+        total_leaves += t.leaves;
+    }
+
+    // 3. Bundle hash (every `.npy` file and `manifest.json` written by `bundle::write`).
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("pr-p1-{tag}-{}-{nonce}", std::process::id()));
+    let build =
+        crate::bundle::Build { version: "pr-p1".into(), revision: "pr-p1".into(), dirty: Some(false) };
+    let files = crate::bundle::write(&dir, spec, &signal, &build, None).expect("bundle writes");
+    let mut sorted_files: Vec<_> = files
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "npy" || ext == "json"))
+        .collect();
+    sorted_files.sort();
+    assert!(!sorted_files.is_empty(), "bundle produced files");
+    let mut bun_h = 0xcbf2_9ce4_8422_2325_u64;
+    for path in &sorted_files {
+        bun_h = fnv64(&std::fs::read(path).expect("bundle file readable"), bun_h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    PrP1Hashes { signal: sig_h, bundle: bun_h, ledger: led_h, leaves: total_leaves }
+}
+
+/// Multi-block world scene (`> LEAF_BLOCK` leaves opened at tower 0, plus a distant box accepted
+/// by the walk so `ledger > 0`), fast enough for `quick`.
+fn multi_block_world_scene() -> SceneSpec {
+    let terrain = PieceSpec {
+        label: "hills".into(),
+        material: 0,
+        kind: PieceKind::Terrain {
+            lo: [-4.0, -4.0],
+            hi: [4.0, 4.0],
+            bottom: -2.0,
+            level: -0.5,
+            relief: 0.4,
+            wavelength: 1.4,
+            seed: 7,
+        },
+    };
+    let far_box = PieceSpec {
+        label: "far".into(),
+        material: 0,
+        kind: PieceKind::Box { centre: [45.0, 0.0, -1.0], size: [4.0, 4.0, 2.0] },
+    };
+    let mut world = world_of(0.05, vec![terrain, far_box]);
+    world.read.radius = 6.0;
+    world.read.tolerance = 1e-2;
+    let mut spec = scene(world);
+    spec.duration = 2.5;
+    spec.array.towers.truncate(1);
+    spec
+}
+
+/// Runs the `PR-P1` bit-identity check on `spec` across `State::{Off, Counters, Spans, Detail}` at
+/// 1 and 8 threads, returning `Err` naming every hash component that moved.
+fn check_pr_p1_scene(spec: &SceneSpec, label: &str) -> Result<PrP1Hashes, String> {
+    let baseline = cav_prof::with_state(cav_prof::State::Off, || {
+        crate::pool::on_threads(1, || compute_pr_p1_hashes(spec, &format!("{label}-base")))
+    });
+    for state in
+        [cav_prof::State::Off, cav_prof::State::Counters, cav_prof::State::Spans, cav_prof::State::Detail]
+    {
+        for threads in [1usize, 8] {
+            if state == cav_prof::State::Off && threads == 1 {
+                continue;
+            }
+            cav_prof::reset();
+            let got = cav_prof::with_state(state, || {
+                crate::pool::on_threads(threads, || {
+                    compute_pr_p1_hashes(spec, &format!("{label}-{state:?}-{threads}t"))
+                })
+            });
+            #[cfg(feature = "prof")]
+            if state != cav_prof::State::Off {
+                let snap = cav_prof::snapshot();
+                let leaves_cnt =
+                    snap.counters.iter().find(|c| c.name == "read.leaves_read").unwrap_or_else(|| {
+                        panic!("{label} {state:?}/{threads}t: read.leaves_read did not fire")
+                    });
+                let expected_towers = spec.array.towers.len() as u64;
+                if leaves_cnt.adds == expected_towers {
+                    // Isolated process (`cargo nextest` / `cargo xtask quick`) or uncontended window:
+                    // `read.leaves_read` equals `WorldLedger` `t.leaves` to the exact integer.
+                    assert_eq!(
+                        leaves_cnt.value, baseline.leaves,
+                        "{label} {state:?}/{threads}t: read.leaves_read must equal WorldLedger leaves"
+                    );
+                } else {
+                    // Under unfiltered `cargo test` (single-process multi-threaded libtest), a sibling
+                    // test thread may concurrently call `read_tower` while global `PROF_STATE` is on.
+                    assert!(
+                        leaves_cnt.adds > expected_towers && leaves_cnt.value >= baseline.leaves,
+                        "{label} {state:?}/{threads}t: unexpected leaves counter {leaves_cnt:?} vs {}",
+                        baseline.leaves
+                    );
+                }
+                assert!(
+                    snap.counters.iter().any(|c| c.name == "read.kernel_calls" && c.value > 0),
+                    "{label} {state:?}/{threads}t: read.kernel_calls counter did not fire"
+                );
+                if state >= cav_prof::State::Spans {
+                    assert!(
+                        snap.spans.iter().any(|s| s.meta.name == "read.tower" && s.count > 0),
+                        "{label} {state:?}/{threads}t: read.tower L1 span did not fire"
+                    );
+                }
+                if state >= cav_prof::State::Detail {
+                    assert!(
+                        snap.spans.iter().any(|s| s.meta.name == "read.leaf_block" && s.count > 0),
+                        "{label} {state:?}/{threads}t: read.leaf_block L2 span did not fire"
+                    );
+                }
+            }
+            let mut moved = Vec::new();
+            if got.signal != baseline.signal {
+                moved.push("signal");
+            }
+            if got.bundle != baseline.bundle {
+                moved.push("bundle");
+            }
+            if got.ledger != baseline.ledger {
+                moved.push("ledger");
+            }
+            if !moved.is_empty() {
+                return Err(format!(
+                    "{label} at {state:?} on {threads} threads moved {}: baseline={baseline:x?}, got={got:x?}",
+                    moved.join("+")
+                ));
+            }
+        }
+    }
+    Ok(baseline)
+}
+
+static PROF_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn pr_p1_profiling_changes_no_bit_of_signal_bundle_or_ledger() {
+    let _guard = PROF_STATE_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // 1. `<= LEAF_BLOCK` path (`world-box`: 5 towers, world + body, < 4,096 leaves per tower).
+    let small = crate::load("world-box").expect("world-box loads");
+    let small_base = check_pr_p1_scene(&small, "world-box")
+        .unwrap_or_else(|why| panic!("PR-P1 failed on world-box (<= LEAF_BLOCK): {why}"));
+    assert!(small_base.leaves > 0 && small_base.leaves <= (LEAF_BLOCK as u64) * 5);
+
+    // 2. `> LEAF_BLOCK` chunked path (`multi_block_world_scene`: > 4,096 leaves on 1 tower).
+    let multi = multi_block_world_scene();
+    let multi_base = check_pr_p1_scene(&multi, "multi-block")
+        .unwrap_or_else(|why| panic!("PR-P1 failed on multi-block (> LEAF_BLOCK): {why}"));
+    assert!(
+        multi_base.leaves > LEAF_BLOCK as u64,
+        "multi-block scene must exceed LEAF_BLOCK ({LEAF_BLOCK}), got {}",
+        multi_base.leaves
+    );
+
+    // 3. Control arm A (poison): adding 1 ulp to leaf-block sums and tower ledgers when profiling
+    // is active MUST turn PR-P1 red on BOTH `<= LEAF_BLOCK` and `> LEAF_BLOCK`, moving signal,
+    // bundle, AND ledger hashes.
+    #[cfg(not(feature = "prof-poison"))]
+    for (name, spec) in [("world-box", &small), ("multi-block", &multi)] {
+        let poisoned = crate::pool::with_fault(SumFault::ProfPoison as u8, || {
+            check_pr_p1_scene(spec, &format!("{name}-poisoned"))
+        });
+        let err = poisoned.expect_err("PR-P1 must go red under 1-ulp profiler poison");
+        assert!(
+            err.contains("signal") && err.contains("bundle") && err.contains("ledger"),
+            "{name} poison control must move signal, bundle, and ledger: {err}"
+        );
+    }
+
+    // 4. Control arm B (scene sensitivity): moving a world piece changes signal, bundle, and ledger.
+    let mut shifted = small.clone();
+    if let PieceKind::Box { centre, .. } = &mut shifted.world.as_mut().unwrap().pieces[0].kind {
+        centre[0] += 1.5;
+    }
+    let shifted_hashes = cav_prof::with_state(cav_prof::State::Off, || {
+        crate::pool::on_threads(1, || compute_pr_p1_hashes(&shifted, "shifted"))
+    });
+    assert_ne!(shifted_hashes.signal, small_base.signal, "scene control: signal hash must differ");
+    assert_ne!(shifted_hashes.bundle, small_base.bundle, "scene control: bundle hash must differ");
+    assert_ne!(shifted_hashes.ledger, small_base.ledger, "scene control: ledger hash must differ");
+}
+
+fn scan_engine_source_for_prof_leaks(raw_text: &str) -> Vec<String> {
+    let text = raw_text.replace("\r\n", "\n");
+    let prod = if text.starts_with("#[cfg(test)]\nmod ") {
+        ""
+    } else {
+        text.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&text)
+    };
+
+    let mut faults = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut cfg_test_brace_depth: Option<i32> = None;
+    let mut pending_cfg_poison = false;
+    let mut cfg_poison_brace_depth: Option<i32> = None;
+    let mut brace_depth: i32 = 0;
+
+    for (idx, raw_line) in prod.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with("#[cfg(test)]") || code.starts_with("#[cfg(all(test,") {
+            pending_cfg_test = true;
+            continue;
+        }
+        if code.starts_with("#[cfg(feature = \"prof-poison\")]") {
+            pending_cfg_poison = true;
+            continue;
+        }
+
+        let opens = code.chars().filter(|&c| c == '{').count() as i32;
+        let closes = code.chars().filter(|&c| c == '}').count() as i32;
+
+        // Track multi-line `#[cfg(test)]` item/expression blocks.
+        if pending_cfg_test {
+            if opens > closes {
+                cfg_test_brace_depth = Some(brace_depth);
+                pending_cfg_test = false;
+            } else if code.ends_with(';') || (opens > 0 && opens == closes) {
+                pending_cfg_test = false;
+            }
+            brace_depth += opens - closes;
+            continue;
+        }
+        if let Some(entry_depth) = cfg_test_brace_depth {
+            brace_depth += opens - closes;
+            if brace_depth <= entry_depth {
+                cfg_test_brace_depth = None;
+            }
+            continue;
+        }
+
+        // Track `#[cfg(feature = "prof-poison")]` statement or `{ ... }` block.
+        let poison_guarded_here = pending_cfg_poison || cfg_poison_brace_depth.is_some();
+        if pending_cfg_poison {
+            if opens > closes {
+                cfg_poison_brace_depth = Some(brace_depth);
+                pending_cfg_poison = false;
+            } else if code.ends_with(';') || (opens > 0 && opens == closes) {
+                pending_cfg_poison = false;
+            }
+        }
+        brace_depth += opens - closes;
+        if let Some(entry_depth) = cfg_poison_brace_depth
+            && brace_depth <= entry_depth
+        {
+            cfg_poison_brace_depth = None;
+        }
+
+        let imports_from_cav_prof = |sym: &str| code.contains("use cav_prof") && code.contains(sym);
+
+        if code.contains("cav_prof::snapshot") || imports_from_cav_prof("snapshot") {
+            faults.push(format!("line {line_no}: reads profiler snapshot (`{code}`)"));
+        }
+        if code.contains("cav_prof::state(") || imports_from_cav_prof("state") {
+            faults.push(format!("line {line_no}: reads profiler state (`{code}`)"));
+        }
+        if code.contains("__private") {
+            faults.push(format!("line {line_no}: accesses cav_prof::__private (`{code}`)"));
+        }
+        if code.contains("with_planted_fault") {
+            faults.push(format!("line {line_no}: calls with_planted_fault in engine code (`{code}`)"));
+        }
+        if (code.contains("cav_prof::poison(") || imports_from_cav_prof("poison")) && !poison_guarded_here {
+            faults.push(format!(
+                "line {line_no}: unguarded cav_prof::poison outside #[cfg(feature = \"prof-poison\")] (`{code}`)"
+            ));
+        }
+    }
+    faults
+}
+
+#[test]
+fn pr_p1_engine_sources_never_read_profiler_values() {
+    // `docs/research/profiler.md` §2.6 point 1: no engine source reads a counter, state, or
+    // snapshot back, touches `__private` / `with_planted_fault`, or calls `cav_prof::poison`
+    // outside `#[cfg(feature = "prof-poison")]`.
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let engine_crates =
+        ["cav-core", "cav-sim", "cav-infer", "cav-data", "cav-gpu", "cav-render", "cav-plot", "cav-engine"];
+    let mut checked = 0usize;
+    let mut violations = Vec::new();
+    for krate in engine_crates {
+        let mut stack = vec![crates_dir.join(krate).join("src")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "tests" {
+                        stack.push(path);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") && !name.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for v in scan_engine_source_for_prof_leaks(&text) {
+                        violations.push(format!("{}: {v}", path.display()));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 70, "engine sources scanned across 8 crates: {checked}");
+    assert!(violations.is_empty(), "PR-P1 source scan violations:\n{}", violations.join("\n"));
+
+    // Positive control: guarded `prof-poison`, `count!(state, ...)`, and CRLF `#[cfg(test)]` pass.
+    let valid_crlf = "fn ok(x: f64) -> f64 {\r\n    cav_prof::count!(state, \"s.hit\", 1);\r\n    #[cfg(feature = \"prof-poison\")]\r\n    let x = cav_prof::poison(x);\r\n    x\r\n}\r\n#[cfg(test)]\r\nmod tests {\r\n    fn t() { let _ = cav_prof::snapshot(); }\r\n}\r\n";
+    assert!(scan_engine_source_for_prof_leaks(valid_crlf).is_empty());
+
+    // Failing control arms: every forbidden pattern is caught.
+    for bad in [
+        "fn bad() { let _ = cav_prof::snapshot(); }",
+        "use cav_prof::{State, snapshot};\r\nfn bad() {}\r\n",
+        "fn bad() { let _ = cav_prof::state(); }",
+        "use cav_prof::state;\nfn bad() {}",
+        "fn bad() { let _ = &cav_prof::__private::PROF_STATE; }",
+        "fn bad() { cav_prof::with_planted_fault(cav_prof::PlantedFault::None, || {}); }",
+        "fn bad(x: f64) -> f64 { cav_prof::poison(x) }",
+        "use cav_prof::poison;\nfn bad(x: f64) -> f64 { poison(x) }",
+    ] {
+        assert!(
+            !scan_engine_source_for_prof_leaks(bad).is_empty(),
+            "control failed to flag forbidden snippet: {bad}"
+        );
+    }
 }
