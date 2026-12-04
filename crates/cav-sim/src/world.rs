@@ -854,6 +854,7 @@ pub const LEAF_BLOCK: usize = 1 << 12;
 /// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
 /// order of `orders` (the same length, or empty: every one the kernel's own way).
 fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
+    cav_prof::count!(work, "read.kernel_calls", cubes.len() as u64);
     let mut sum = 0.0;
     for (i, &(centre, mass, side)) in cubes.iter().enumerate() {
         let at = centre - tower;
@@ -871,6 +872,17 @@ fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64
             _ => cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper),
         };
     }
+    #[cfg(feature = "prof-poison")]
+    let sum = cav_prof::poison(sum);
+    #[cfg(all(test, not(feature = "prof-poison")))]
+    let sum = if SumFault::asked() == SumFault::ProfPoison
+        && cav_prof::state() != cav_prof::State::Off
+        && sum.is_finite()
+    {
+        sum.next_up()
+    } else {
+        sum
+    };
     sum
 }
 
@@ -889,13 +901,16 @@ pub(crate) enum SumFault {
     /// The last block's sum left out whenever more than one thread reads: the control of
     /// `the_read_is_the_same_on_any_thread_count`, a fault the read's bits must show.
     LastLost,
+    /// Adds 1 ulp (`next_up`) to each leaf-block sum and tower ledger when `PROF_STATE != Off`:
+    /// the in-process control arm of `PR-P1` (`TASK-S25-35`, `docs/research/profiler.md` §2.6).
+    ProfPoison,
 }
 
 #[cfg(test)]
 impl SumFault {
     /// The fault asked for on this thread ([`crate::pool::fault`]).
     fn asked() -> Self {
-        [Self::None, Self::ByWorker, Self::LastLost]
+        [Self::None, Self::ByWorker, Self::LastLost, Self::ProfPoison]
             .into_iter()
             .find(|f| *f as u8 == crate::pool::fault())
             .unwrap_or(Self::None)
@@ -906,6 +921,7 @@ impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
         heights.map(|height| {
             let leaves = if self.cubes.len() <= LEAF_BLOCK {
+                cav_prof::span!(L2, "read.leaf_block", self.cubes.len() as u32);
                 leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
             } else {
                 let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
@@ -915,6 +931,7 @@ impl Source for WorldSource {
                     loop {
                         let at = next.fetch_add(1, AtomicOrdering::Relaxed);
                         let Some(block) = blocks.get(at) else { break };
+                        cav_prof::span!(L2, "read.leaf_block", block.len() as u32);
                         let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
                         let orders = &orders[..orders.len().min(block.len())];
                         let sum = leaves_at(block, orders, tower, height, lower, upper);
@@ -930,7 +947,7 @@ impl Source for WorldSource {
                     .collect();
                 #[cfg(test)]
                 match SumFault::asked() {
-                    SumFault::None => {}
+                    SumFault::None | SumFault::ProfPoison => {}
                     SumFault::ByWorker => {
                         let by_worker =
                             (0..workers).map(|w| sums.iter().skip(w).step_by(workers).sum::<f64>());
@@ -1169,6 +1186,20 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     source.orders = near.orders;
     ledger[0] += series + split;
     ledger[1] += series + split;
+    #[cfg(feature = "prof-poison")]
+    {
+        ledger[0] = cav_prof::poison(ledger[0]);
+        ledger[1] = cav_prof::poison(ledger[1]);
+    }
+    #[cfg(all(test, not(feature = "prof-poison")))]
+    if SumFault::asked() == SumFault::ProfPoison && cav_prof::state() != cav_prof::State::Off {
+        if ledger[0].is_finite() {
+            ledger[0] = ledger[0].next_up();
+        }
+        if ledger[1].is_finite() {
+            ledger[1] = ledger[1].next_up();
+        }
+    }
     // Each flight node evaluates every cube, and the far field (an accepted node read directly
     // counted as four cubes, the series by its terms), at two points for each of two
     // interferometers.
@@ -1188,6 +1219,7 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
     // tolerance: a scene that asks for its world within 1e-3 rad does not pay for 1e-10.
     let audited =
         reader.read_to_within(aim.base, &source, readout, PHASE_TOLERANCE.max(tolerance), max_nodes);
+    cav_prof::count!(work, "read.leaves_read", cut.leaves);
     let gradiometer = audited.reading.lower - audited.reading.upper;
     Ok(TowerRead {
         audited,
@@ -1446,6 +1478,7 @@ pub fn read_world_in(
     // it; the reads come back in tower order, the first error by tower, whatever the threads.
     let cuts: Vec<Mutex<Option<walk::Cut>>> = cuts.into_iter().map(Mutex::new).collect();
     let read_one = |at: usize| -> Result<Option<TowerRead>, String> {
+        cav_prof::span!(L1, "read.tower", at as u32);
         if cancelled() {
             return Ok(None);
         }
