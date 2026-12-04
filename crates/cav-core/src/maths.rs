@@ -147,35 +147,37 @@ impl Mat4 {
         }
     }
 
-    /// A perspective projection from view space to wgpu's clip space (depth 0 at `near`, 1 at
-    /// `far`). `fov_y` is the full vertical angle in radians; `aspect` is width over height;
-    /// `near` and `far` are positive distances ahead of the eye, metres.
+    /// An infinite Reversed-Z perspective projection from view space to wgpu's `[0, 1]` clip space
+    /// (`ndc_z = near / (-z)`: depth `1` at `near`, approaching `0` at infinity; `TASK-S25-47`,
+    /// `WL-R1`). `fov_y` is the full vertical angle in radians; `aspect` is width over height;
+    /// `near` is the positive distance ahead of the eye, metres (`_far` is kept in the signature
+    /// for symmetry with [`Self::orthographic`]; no far plane clips).
     #[must_use]
-    pub fn perspective(fov_y: f64, aspect: f64, near: f64, far: f64) -> Self {
+    pub fn perspective(fov_y: f64, aspect: f64, near: f64, _far: f64) -> Self {
         let f = 1.0 / (0.5 * fov_y).tan();
-        let r = far / (near - far);
         Self {
             m: [
                 [f / aspect, 0.0, 0.0, 0.0],
                 [0.0, f, 0.0, 0.0],
-                [0.0, 0.0, r, -1.0],
-                [0.0, 0.0, r * near, 0.0],
+                [0.0, 0.0, 0.0, -1.0],
+                [0.0, 0.0, near, 0.0],
             ],
         }
     }
 
-    /// An orthographic projection from view space to wgpu's clip space. `half_height` is half the
-    /// visible height in metres; `aspect` is width over height; `near` and `far` are distances
-    /// ahead of the eye, metres (depth 0 at `near`, 1 at `far`).
+    /// A Reversed-Z orthographic projection from view space to wgpu's `[0, 1]` clip space
+    /// (`TASK-S25-47`, `WL-R1`). `half_height` is half the visible height in metres; `aspect` is
+    /// width over height; `near` and `far` are signed distances ahead of the eye, metres (depth `1`
+    /// at `near`, `0` at `far`, matching [`Self::perspective`]'s `GreaterEqual` depth order).
     #[must_use]
     pub fn orthographic(half_height: f64, aspect: f64, near: f64, far: f64) -> Self {
-        let r = 1.0 / (near - far);
+        let r = 1.0 / (far - near);
         Self {
             m: [
                 [1.0 / (half_height * aspect), 0.0, 0.0, 0.0],
                 [0.0, 1.0 / half_height, 0.0, 0.0],
                 [0.0, 0.0, r, 0.0],
-                [0.0, 0.0, r * near, 1.0],
+                [0.0, 0.0, r * far, 1.0],
             ],
         }
     }
@@ -194,8 +196,9 @@ impl Mat4 {
 
     /// A point taken to normalised device coordinates, or `None` when it is not in front of the
     /// camera. In the result `x` runs −1…1 from the left edge to the right, `y` −1…1 from the
-    /// bottom to the top, and `z` is depth, 0 at the near plane and 1 at the far; values outside
-    /// those ranges are off the screen. Meaningful when `self` is a projection times a view.
+    /// bottom to the top, and `z` is Reversed-Z depth, `1` at the near plane and `0` at the far
+    /// plane (or infinity in perspective); values outside those ranges are off the screen.
+    /// Meaningful when `self` is a projection times a view.
     #[must_use]
     pub fn project(&self, p: Vec3) -> Option<Vec3> {
         let [x, y, z, w] = self.transform(p);
@@ -448,10 +451,17 @@ mod tests {
 
     #[test]
     fn perspective_maps_near_and_far_to_depth_zero_and_one() {
+        // Infinite Reversed-Z (`TASK-S25-47`, `WL-R1`): `near` maps to depth 1, distance -> inf
+        // maps towards depth 0 (`ndc_z = near / d`), and Reversed-Z orthographic maps `near -> 1`
+        // and `far -> 0`.
         let p = Mat4::perspective(1.0, 1.5, 0.1, 100.0);
         let near = p.project(Vec3::new(0.0, 0.0, -0.1)).unwrap();
         let far = p.project(Vec3::new(0.0, 0.0, -100.0)).unwrap();
-        assert!(close(near.z, 0.0) && close(far.z, 1.0));
+        let horizon = p.project(Vec3::new(0.0, 0.0, -1.0e12)).unwrap();
+        assert!(close(near.z, 1.0) && close(far.z, 1e-3) && horizon.z > 0.0 && horizon.z <= 1e-12);
+        let o = Mat4::orthographic(5.0, 1.5, 0.1, 100.0);
+        assert!(close(o.project(Vec3::new(0.0, 0.0, -0.1)).unwrap().z, 1.0));
+        assert!(close(o.project(Vec3::new(0.0, 0.0, -100.0)).unwrap().z, 0.0));
         // A point behind the camera does not project.
         assert!(p.project(Vec3::new(0.0, 0.0, 1.0)).is_none());
     }
@@ -499,5 +509,201 @@ mod tests {
             let far = projection.project(Vec3::new(1.0, 1.0, -20.0)).unwrap().x;
             cav_validate::Measured::Error((near / far / 10.0 - 1.0).abs())
         },
+    }
+
+    /// Standard `[0, 1]` Forward-Z perspective matrix (`maths.rs:154` before `TASK-S25-47`), kept
+    /// only in tests as the deterministic failing control for `WL-R1`.
+    fn forward_z_perspective(fov_y: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+        let f = 1.0 / (0.5 * fov_y).tan();
+        let r = far / (near - far);
+        Mat4 {
+            m: [
+                [f / aspect, 0.0, 0.0, 0.0],
+                [0.0, f, 0.0, 0.0],
+                [0.0, 0.0, r, -1.0],
+                [0.0, 0.0, r * near, 0.0],
+            ],
+        }
+    }
+
+    /// Standard `[0, 1]` Forward-Z orthographic matrix (`maths.rs:171` before `TASK-S25-47`), kept
+    /// only in tests as the deterministic failing control for `WL-R1`.
+    fn forward_z_orthographic(half_height: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+        let r = 1.0 / (near - far);
+        Mat4 {
+            m: [
+                [1.0 / (half_height * aspect), 0.0, 0.0, 0.0],
+                [0.0, 1.0 / half_height, 0.0, 0.0],
+                [0.0, 0.0, r, 0.0],
+                [0.0, 0.0, r * near, 1.0],
+            ],
+        }
+    }
+
+    /// Projects `[0, 0, -z]` through a column-major `f32` matrix (`Mat4::to_f32`) exactly as the
+    /// vertex shader + hardware perspective divide do on `Depth32Float` / `Depth32FloatStencil8`.
+    fn project_f32_depth(m: &[[f32; 4]; 4], z: f32) -> f32 {
+        let vz = -z;
+        let clip_z = m[2][2] * vz + m[3][2];
+        let clip_w = m[2][3] * vz + m[3][3];
+        clip_z / clip_w
+    }
+
+    fn f32_ulp(v: f32) -> f32 {
+        let a = v.abs();
+        let bits = a.to_bits();
+        assert!(bits < 0x7F80_0000, "non-finite f32 depth {v}");
+        (f32::from_bits(bits + 1) - a).abs()
+    }
+
+    #[test]
+    fn wl_r1_infinite_reversed_z_f32_ulp_bound_and_forward_z_control() {
+        // WL-R1 (`docs/research/world-lod-and-town.md` §4.1, §6):
+        // 1. On `Depth32Float` / `Depth32FloatStencil8`, Infinite Reversed-Z `Mat4::perspective`
+        //    with `near = 0.02 m` keeps the 1-ULP world depth step `dz <= 1.25e-7 * z` across the
+        //    entire 8.3-decade span `0.05 m .. 10,000 km` (`1.0e7 m`), with zero far-plane
+        //    clipping (`0.0 < ndc_z < 1.0` everywhere).
+        // 2. Coplanar fine-vs-coarse grazing interpolation across `2 m .. 4,500 m` produces
+        //    `0 / 1,000` z-fights under Reversed-Z + 2-ULP bias.
+        // 3. Control: Forward-Z `perspective` (`near = 0.02 m`, `far = 5,000 m` and `10,000 km`)
+        //    suffers catastrophic `1.0 - near / z` mantissa cancellation (`2.98 m` per ULP at
+        //    `1 km`, `> 30,000×` coarser than Reversed-Z at `1 km`, missing the `WL-R1` bound by
+        //    `> 23,000×` at `1 km` and `> 30,000×` from `1.25 km` onwards, and z-fighting on
+        //    `> 400 / 1,000` coplanar trials).
+        let near = 0.02;
+        let rev = Mat4::perspective(0.8, 16.0 / 9.0, near, 5_000.0).to_f32();
+        let fwd_5km = forward_z_perspective(0.8, 16.0 / 9.0, near, 5_000.0).to_f32();
+        let fwd_10mm = forward_z_perspective(0.8, 16.0 / 9.0, near, 1.0e7).to_f32();
+
+        let rev_step_m = |z: f64| -> f64 {
+            let d = project_f32_depth(&rev, z as f32);
+            assert!(d > 0.0 && d < 1.0, "z={z}: ndc_z={d} outside (0, 1)");
+            let deriv = near / (z * z);
+            let by_deriv = f64::from(f32_ulp(d)) / deriv;
+            // Also check exact world-space separation between adjacent `f32` depth buckets `d` and `prev_d`.
+            let near_f32_as_f64 = f64::from(rev[3][2]);
+            let prev_d = f32::from_bits(d.to_bits() - 1);
+            let by_inv = (near_f32_as_f64 / f64::from(prev_d) - near_f32_as_f64 / f64::from(d)).abs();
+            by_deriv.max(by_inv)
+        };
+        let fwd_step_m = |m: &[[f32; 4]; 4], far: f64, z: f64| -> f64 {
+            let d = project_f32_depth(m, z as f32);
+            if !(0.0..1.0).contains(&d) {
+                return f64::INFINITY;
+            }
+            let deriv = (near * far / (far - near)) / (z * z);
+            f64::from(f32_ulp(d)) / deriv
+        };
+
+        let mut distances: Vec<f64> = vec![
+            0.05,
+            0.1,
+            1.0,
+            10.0,
+            100.0,
+            1_000.0,
+            1_500.0,
+            4_500.0,
+            100_000.0,
+            6_371_000.0,
+            10_000_000.0,
+        ];
+        for i in 0..=256 {
+            let t = f64::from(i) / 256.0;
+            distances.push(0.05 * (1.0e7 / 0.05f64).powf(t));
+        }
+
+        let mut worst_ratio = 0.0f64;
+        for z in distances {
+            let dz = rev_step_m(z);
+            let bound = 1.25e-7 * z;
+            worst_ratio = worst_ratio.max(dz / z);
+            assert!(dz <= bound, "WL-R1 ULP bound violated at z={z} m: dz={dz:e} m > {bound:e} m");
+        }
+
+        let dz_rev_1km = rev_step_m(1_000.0);
+        let dz_fwd_1km = fwd_step_m(&fwd_5km, 5_000.0, 1_000.0);
+        let dz_fwd_1500m = fwd_step_m(&fwd_5km, 5_000.0, 1_500.0);
+        let dz_fwd_4500m = fwd_step_m(&fwd_5km, 5_000.0, 4_500.0);
+        let dz_fwd_10mm_1km = fwd_step_m(&fwd_10mm, 1.0e7, 1_000.0);
+        assert!(
+            dz_fwd_1km / dz_rev_1km > 30_000.0 && dz_fwd_10mm_1km / dz_rev_1km > 30_000.0,
+            "control: Forward-Z at 1 km ({dz_fwd_1km} m) should be > 30,000x coarser than Reversed-Z ({dz_rev_1km} m)"
+        );
+        assert!(
+            dz_fwd_1500m / (1.25e-7 * 1_500.0) > 30_000.0 && dz_fwd_4500m / (1.25e-7 * 4_500.0) > 100_000.0,
+            "control: Forward-Z misses WL-R1 bound by > 30,000x ({dz_fwd_1500m} m, {dz_fwd_4500m} m)"
+        );
+        assert!(
+            fwd_step_m(&fwd_5km, 5_000.0, 100_000.0).is_infinite(),
+            "control: finite 5 km Forward-Z clips 100 km horizon"
+        );
+
+        // 1,000-sample coplanar fine-vs-coarse z-fighting audit (`render_octree_opt_audit.py`).
+        let mut fwd_fights = 0usize;
+        let mut rev_biased_fights = 0usize;
+        for base_z in [2.0f32, 20.0, 200.0, 1_500.0, 4_500.0] {
+            for i in 0..200u32 {
+                let frac = (i as f32 + 0.5) / 200.0;
+                let z_fine = base_z + (frac * 0.25);
+                let z_coarse = (base_z - 0.25) + ((frac + 0.5) * 0.5);
+                let d_fwd_fine = project_f32_depth(&fwd_5km, z_fine);
+                let d_fwd_coarse = project_f32_depth(&fwd_5km, z_coarse);
+                if d_fwd_coarse <= d_fwd_fine {
+                    fwd_fights += 1;
+                }
+                let d_rev_fine = project_f32_depth(&rev, z_fine);
+                let d_rev_coarse = project_f32_depth(&rev, z_coarse);
+                let d_rev_coarse_pushed_back = d_rev_coarse - 2.0 * f32_ulp(d_rev_coarse);
+                if d_rev_coarse_pushed_back >= d_rev_fine {
+                    rev_biased_fights += 1;
+                }
+            }
+        }
+        eprintln!(
+            "WL-R1 f32 depth: worst dz/z={worst_ratio:.3e} (<= 1.25e-7), 1 km rev={:.5} mm vs fwd={:.2} mm ({:.1}x); \
+             coplanar fights rev={rev_biased_fights}/1000 vs fwd={fwd_fights}/1000",
+            dz_rev_1km * 1e3,
+            dz_fwd_1km * 1e3,
+            dz_fwd_1km / dz_rev_1km
+        );
+        assert_eq!(rev_biased_fights, 0);
+        assert!(fwd_fights > 400, "control: Forward-Z z-fought on only {fwd_fights}/1000 samples");
+    }
+
+    #[test]
+    fn wl_r1_reversed_z_orthographic_maps_near_one_far_zero_and_preserves_occlusion() {
+        // WL-R1 (`docs/research/world-lod-and-town.md` §4.1 item 2, §6):
+        // Reversed-Z `Mat4::orthographic` maps `near -> 1.0`, `far -> 0.0`, and orders nearer
+        // surfaces strictly above farther ones under `CompareFunction::GreaterEqual` + clear `0.0`.
+        // Control: un-reversed `orthographic` inverts depth order under `GreaterEqual`.
+        for (near, far) in [(0.1, 500.0), (-5_000.0, 5_000.0)] {
+            let rev = Mat4::orthographic(12.0, 1.5, near, far);
+            let fwd = forward_z_orthographic(12.0, 1.5, near, far);
+            let p_near = rev.project(Vec3::new(3.0, -2.0, -near)).unwrap();
+            let p_far = rev.project(Vec3::new(3.0, -2.0, -far)).unwrap();
+            assert!(close(p_near.z, 1.0), "near={near}: got {}", p_near.z);
+            assert!(close(p_far.z, 0.0), "far={far}: got {}", p_far.z);
+
+            let rev_f32 = rev.to_f32();
+            let fwd_f32 = fwd.to_f32();
+            let d_front = near + 0.25 * (far - near);
+            let d_back = near + 0.75 * (far - near);
+            let z_rev_front = project_f32_depth(&rev_f32, d_front as f32);
+            let z_rev_back = project_f32_depth(&rev_f32, d_back as f32);
+            assert!(
+                z_rev_front > z_rev_back && z_rev_back > 0.0 && z_rev_front < 1.0,
+                "Reversed-Z ortho GreaterEqual failed: front={z_rev_front}, back={z_rev_back}"
+            );
+
+            // Control: Forward-Z ortho under `GreaterEqual` gives `z_fwd_back > z_fwd_front`,
+            // letting the farther surface overwrite the nearer one.
+            let z_fwd_front = project_f32_depth(&fwd_f32, d_front as f32);
+            let z_fwd_back = project_f32_depth(&fwd_f32, d_back as f32);
+            assert!(
+                z_fwd_front < z_fwd_back,
+                "control: un-reversed ortho did not invert GreaterEqual order ({z_fwd_front} vs {z_fwd_back})"
+            );
+        }
     }
 }

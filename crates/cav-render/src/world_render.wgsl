@@ -279,21 +279,23 @@ fn vs_full(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
 }
 
-// The nearest depth where nothing drew, before the seams' band pass (no colour written).
+// The nearest depth where nothing drew, before the seams' band pass (no colour written):
+// 1.0 in Reversed-Z (TASK-S25-47), so no band sample (kept at or below MAX_BAND_DEPTH < 1.0)
+// passes `GreaterEqual` where nothing ready drew.
 @fragment
 fn fs_depth_near() -> FragOut {
     var out: FragOut;
     out.colour = vec4<f32>(0.0);
-    out.depth = 0.0;
+    out.depth = 1.0;
     return out;
 }
 
-// The cleared farthest depth again, after it.
+// The cleared farthest depth again (0.0 in Reversed-Z), after the seams' band pass.
 @fragment
 fn fs_depth_far() -> FragOut {
     var out: FragOut;
     out.colour = vec4<f32>(0.0);
-    out.depth = 1.0;
+    out.depth = 0.0;
     return out;
 }
 
@@ -488,7 +490,6 @@ fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
         }
     }
     let at = ray_from + dir * (enter + hit.t);
-    let clip = w.view_proj * vec4<f32>(at, 1.0);
     // The seams' cross-fade (`docs/slices/S5.md` §2 "Seams"): over the band inside the finer
     // ring's edge this coarser level keeps a sample by a dither on α, its share there, measured
     // from the camera's continuous place so that a snap changes nothing; the finer level is drawn
@@ -558,15 +559,20 @@ fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
     if w.draws.w > 0u {
         out.colour = vec4<f32>(region_colour(u32(in.params.w), w.draws.w), 1.0);
     }
+    let dither_band = band_pass || (w.band.w < 0.5 && w.seams.w > 0.5 && level >= 1u && in.params.z < 0.5);
+    let depth_at = select(at, at - dir * (0.01 * cell), dither_band);
+    let clip = w.view_proj * vec4<f32>(depth_at, 1.0);
     out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
     if band_pass {
-        // Kept off 0, the depth `fs_depth_near` gives where nothing drew (TASK-S25-27).
-        out.depth = max(out.depth, MIN_BAND_DEPTH);
+        // Kept strictly below 1.0, the nearest depth `fs_depth_near` gives where nothing drew
+        // (TASK-S25-27, Reversed-Z in TASK-S25-47).
+        out.depth = min(out.depth, MAX_BAND_DEPTH);
     }
     return out;
 }
 
-// The least depth a sample of the seams' band pass has: above `fs_depth_near`'s 0, so that the
-// pass, tested less or equal, never draws where nothing else drew.
-const MIN_BAND_DEPTH: f32 = 1.0e-7;
+// The greatest depth a sample of the seams' band pass has in Reversed-Z: strictly below
+// `fs_depth_near`'s 1.0 (in both f32 and 24-bit fixed-point), so that the pass, tested
+// `GreaterEqual`, never draws where nothing else drew.
+const MAX_BAND_DEPTH: f32 = 1.0 - 1.0e-6;
 

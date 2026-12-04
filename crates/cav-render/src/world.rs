@@ -1428,7 +1428,9 @@ fn greedy_mesh_bitwise_counted<const CLEAR_HEIGHT: bool>(
 
 /// The frustum's six planes, `[a, b, c, d]` with `a x + b y + c z + d ≥ 0` inside, in the frame
 /// `view_proj` takes (offsets from the view's target), each normalised; from the matrix's rows
-/// (Gribb and Hartmann), for wgpu's clip depth from 0 to 1.
+/// (Gribb and Hartmann), for wgpu's `[0, 1]` clip depth (`TASK-S25-47`, `WL-R1`: under infinite
+/// Reversed-Z, `r2` is the degenerate infinite far plane `[0, 0, 0, near]` whose spatial normal
+/// has zero length, normalised here to finite `[0, 0, 0, ±1]` instead of overflowing `f32`).
 #[must_use]
 pub fn frustum_planes(view_proj: &Mat4) -> [[f64; 4]; 6] {
     let row = |r: usize| [view_proj.m[0][r], view_proj.m[1][r], view_proj.m[2][r], view_proj.m[3][r]];
@@ -1439,8 +1441,13 @@ pub fn frustum_planes(view_proj: &Mat4) -> [[f64; 4]; 6] {
     let planes =
         [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), r2, add(r3, r2, -1.0)];
     planes.map(|p| {
-        let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-300);
-        p.map(|v| v / length)
+        let norm_sq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+        if norm_sq <= 1e-60 {
+            [0.0, 0.0, 0.0, if p[3] >= 0.0 { 1.0 } else { -1.0 }]
+        } else {
+            let inv = 1.0 / norm_sq.sqrt();
+            p.map(|v| v * inv)
+        }
     })
 }
 
@@ -1866,9 +1873,17 @@ impl WorldPipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &vertex_attributes,
         };
-        let (less_equal, all) = (wgpu::CompareFunction::LessEqual, wgpu::ColorWrites::ALL);
-        let chunk =
-            pipeline("world chunks", "vs_chunk", "fs_chunk", Some(vertices()), None, &marks, less_equal, all);
+        let (greater_equal, all) = (wgpu::CompareFunction::GreaterEqual, wgpu::ColorWrites::ALL);
+        let chunk = pipeline(
+            "world chunks",
+            "vs_chunk",
+            "fs_chunk",
+            Some(vertices()),
+            None,
+            &marks,
+            greater_equal,
+            all,
+        );
         let chunk_stand_in = pipeline(
             "world chunks, stand-ins",
             "vs_chunk",
@@ -1876,13 +1891,21 @@ impl WorldPipelines {
             Some(vertices()),
             None,
             &unmarked,
-            less_equal,
+            greater_equal,
             all,
         );
         // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
-        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks, less_equal, all);
-        let quads_stand_in =
-            pipeline("world quads, stand-ins", "vs_quad", "fs_chunk", None, None, &unmarked, less_equal, all);
+        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks, greater_equal, all);
+        let quads_stand_in = pipeline(
+            "world quads, stand-ins",
+            "vs_quad",
+            "fs_chunk",
+            None,
+            None,
+            &unmarked,
+            greater_equal,
+            all,
+        );
         // Back faces: the march starts where the ray enters the box, or at the eye inside it.
         let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
         let instances = || wgpu::VertexBufferLayout {
@@ -1897,7 +1920,7 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &marks,
-            less_equal,
+            greater_equal,
             all,
         );
         let brick_stand_in = pipeline(
@@ -1907,11 +1930,12 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &unmarked,
-            less_equal,
+            greater_equal,
             all,
         );
-        // Less or equal, as the ready pass (a coarse level's flat ground at the finer one's depth
-        // is dithered over it); never over `depth_near`'s 0, as the band's samples are kept off 0.
+        // Greater or equal in Reversed-Z, as the ready pass (a coarse level's flat ground at the
+        // finer one's depth is dithered over it); never over `depth_near`'s 1.0, as the band's
+        // samples are clamped at or below `MAX_BAND_DEPTH < 1.0`.
         let brick_band = pipeline(
             "world bricks, the seams' band",
             "vs_brick",
@@ -1919,7 +1943,7 @@ impl WorldPipelines {
             Some(instances()),
             Some(wgpu::Face::Front),
             &marks,
-            less_equal,
+            greater_equal,
             all,
         );
         let (none, always) = (wgpu::ColorWrites::empty(), wgpu::CompareFunction::Always);
@@ -3917,6 +3941,88 @@ mod tests {
                 assert!(visible(&planes, lo, 1.0), "box at {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn wl_r1_frustum_planes_guard_infinite_far_and_cull_accurately() {
+        // WL-R1 (`docs/research/world-lod-and-town.md` §4.1 item 3, §6):
+        // Under Infinite Reversed-Z, row `r2` of `view_proj` is `[0, 0, 0, near]` (spatial normal
+        // length `0`). `frustum_planes` must emit finite `f64` and `f32` planes (`[0, 0, 0, 1]` on
+        // the infinite far plane), cull boxes behind `near` and outside the side/top/bottom
+        // planes, and retain boxes out to `10,000 km` (`1.0e7 m`).
+        // Control: unguarded `.max(1e-300)` normalisation yields `near * 1e300`, overflowing `f32`
+        // to `f32::INFINITY`.
+        for projection in [cav_sim::Projection::Perspective, cav_sim::Projection::Orthographic] {
+            let mut view = ViewSpec::framing(
+                &cav_sim::SceneSpec::room(),
+                cav_sim::NamedView::Iso,
+                projection,
+                cav_sim::DrawStyle::Shaded,
+            );
+            view.distance = 25.0;
+            let camera = Camera::new(&view, 16.0 / 9.0);
+            let planes_f64 = frustum_planes(&camera.view_proj);
+            let planes = planes_f64.map(|p| p.map(|v| v as f32));
+            assert!(
+                planes.iter().flatten().all(|v| v.is_finite()),
+                "{projection:?}: non-finite f32 frustum plane in {planes:?}"
+            );
+
+            let box_at = |along_m: f64, right_m: f64, up_m: f64, side: f64| -> ([f32; 3], f32) {
+                let centre =
+                    camera.eye + camera.forward * along_m + camera.right * right_m + camera.up * up_m;
+                let half = 0.5 * side;
+                (
+                    [
+                        centre.x as f32 - half as f32,
+                        centre.y as f32 - half as f32,
+                        centre.z as f32 - half as f32,
+                    ],
+                    side as f32,
+                )
+            };
+
+            match projection {
+                cav_sim::Projection::Perspective => {
+                    assert_eq!(planes[4], [0.0, 0.0, 0.0, 1.0], "infinite far plane");
+                    // Strictly behind near plane (`camera.near = 0.25 m`) -> culled.
+                    let (lo_behind_eye, s) = box_at(-5.0, 0.0, 0.0, 1.0);
+                    assert!(!visible(&planes, lo_behind_eye, s));
+                    let (lo_before_near, s) = box_at(0.10, 0.0, 0.0, 0.05);
+                    assert!(!visible(&planes, lo_before_near, s));
+                    // Ahead of near plane all the way to planetary horizon (`10,000 km`) -> kept!
+                    for d in [0.5, 25.0, 5_000.0, 100_000.0, 10_000_000.0] {
+                        let (lo_on_axis, s) = box_at(d, 0.0, 0.0, (d * 1e-3).max(0.2));
+                        assert!(visible(&planes, lo_on_axis, s), "falsely culled at d={d} m");
+                    }
+                    // Far outside side / top planes -> culled.
+                    let (lo_side, s) = box_at(20.0, 80.0, 0.0, 1.0);
+                    assert!(!visible(&planes, lo_side, s));
+                    let (lo_top, s) = box_at(20.0, 0.0, -80.0, 1.0);
+                    assert!(!visible(&planes, lo_top, s));
+                }
+                cav_sim::Projection::Orthographic => {
+                    let (lo_target, s) = box_at(25.0, 0.0, 0.0, 1.0);
+                    assert!(visible(&planes, lo_target, s));
+                    let (lo_past_far, s) = box_at(camera.far + 50.0, 0.0, 0.0, 1.0);
+                    assert!(!visible(&planes, lo_past_far, s), "ortho box past +far must be culled");
+                    let (lo_before_near, s) = box_at(-camera.far - 50.0, 0.0, 0.0, 1.0);
+                    assert!(!visible(&planes, lo_before_near, s), "ortho box behind -far must be culled");
+                }
+            }
+        }
+
+        // Control: pre-S25-47 `.max(1e-300)` normalisation on Infinite Reversed-Z `r2` overflows `f32`.
+        let persp = Camera::new(&ViewSpec::home(&cav_sim::SceneSpec::room()), 1.5);
+        let r2 = [
+            persp.view_proj.m[0][2],
+            persp.view_proj.m[1][2],
+            persp.view_proj.m[2][2],
+            persp.view_proj.m[3][2],
+        ];
+        let unguarded_len = (r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]).sqrt().max(1e-300);
+        let unguarded_f32 = r2.map(|v| (v / unguarded_len) as f32);
+        assert!(unguarded_f32[3].is_infinite(), "control expected f32::INFINITY, got {unguarded_f32:?}");
     }
 
     #[test]

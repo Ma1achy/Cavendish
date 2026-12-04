@@ -56,6 +56,48 @@ fn holes(rgba: &[u8], size: [u32; 2], sky: [u8; 3]) -> Vec<bool> {
     (0..w * h).map(|i| !world(i % w, i / w) && left[i] && right[i] && up[i] && down[i]).collect()
 }
 
+/// Reversed-Z depth-buffer hole detector (`TASK-S25-47`, `WL-R1`): sky / infinite far plane is
+/// cleared to `0.0` (with conservative `min` MSAA resolve preserving `0.0` whenever any sample is
+/// uncovered), so a depth hole is a `depth <= 0.0` pixel enclosed left, right, above and below by
+/// `depth > 0.0` world pixels.
+fn depth_holes_where(depth: &[f32], size: [u32; 2], is_world: impl Fn(f32) -> bool) -> Vec<bool> {
+    let [w, h] = size.map(|v| v as usize);
+    let world = |x: usize, y: usize| is_world(depth[y * w + x]);
+    let mut left = vec![false; w * h];
+    let mut right = vec![false; w * h];
+    let mut up = vec![false; w * h];
+    let mut down = vec![false; w * h];
+    for y in 0..h {
+        let mut seen = false;
+        for x in 0..w {
+            left[y * w + x] = seen;
+            seen |= world(x, y);
+        }
+        seen = false;
+        for x in (0..w).rev() {
+            right[y * w + x] = seen;
+            seen |= world(x, y);
+        }
+    }
+    for x in 0..w {
+        let mut seen = false;
+        for y in 0..h {
+            up[y * w + x] = seen;
+            seen |= world(x, y);
+        }
+        seen = false;
+        for y in (0..h).rev() {
+            down[y * w + x] = seen;
+            seen |= world(x, y);
+        }
+    }
+    (0..w * h).map(|i| !world(i % w, i / w) && left[i] && right[i] && up[i] && down[i]).collect()
+}
+
+fn depth_holes(depth: &[f32], size: [u32; 2]) -> Vec<bool> {
+    depth_holes_where(depth, size, |d| d > 0.0)
+}
+
 #[test]
 fn the_detector_finds_a_hole_and_not_the_sky() {
     // A 9×7 picture: a world block with one background pixel inside it (a hole), a notch open to
@@ -63,19 +105,34 @@ fn the_detector_finds_a_hole_and_not_the_sky() {
     let sky = [10, 20, 30];
     let size = [9u32, 7];
     let mut rgba = vec![0u8; 9 * 7 * 4];
+    let mut depth = vec![0.0f32; 9 * 7];
     for y in 0..7 {
         for x in 0..9 {
             let inside = (1..8).contains(&x) && (1..6).contains(&y);
             let hole = (x, y) == (4, 3);
             let notch = x == 6 && y == 1;
-            let c = if inside && !hole && !notch { [200, 100, 50] } else { sky };
+            let hit = inside && !hole && !notch;
+            let c = if hit { [200, 100, 50] } else { sky };
             rgba[(y * 9 + x) * 4..(y * 9 + x) * 4 + 3].copy_from_slice(&c);
+            depth[y * 9 + x] = if hit { 0.02 / 50.0 } else { 0.0 };
         }
     }
     let mask = holes(&rgba, size, sky);
     assert_eq!(mask.iter().filter(|h| **h).count(), 1);
     assert!(mask[3 * 9 + 4]);
     assert!(!mask[9 + 6], "a notch open to the sky is the silhouette's edge");
+
+    // Reversed-Z depth detector (`sky == 0.0`, world `> 0.0`) agrees pixel-for-pixel; control:
+    // legacy Forward-Z sky check (`d < 1.0` treated as world) mistakes `0.0` sky for foreground
+    // geometry and misses the interior hole.
+    let dmask = depth_holes(&depth, size);
+    assert_eq!(dmask, mask);
+    let legacy_fwd_mask = depth_holes_where(&depth, size, |d| d < 1.0);
+    assert_eq!(
+        legacy_fwd_mask.iter().filter(|h| **h).count(),
+        0,
+        "control: Forward-Z sky=1.0 misses 0.0 hole"
+    );
 }
 
 /// A camera's path: along a circle of `radius` metres round the array, looking along the way
