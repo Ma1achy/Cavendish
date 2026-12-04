@@ -215,12 +215,17 @@
 # scene.rs and persistent SceneBuffers in renderer.rs; WL-M1, WL-M4): 8 new quick tests
 # (cav-render: 2 in world::tests, 3 in scene::tests, 1 in renderer::tests, 2 in
 # tests/greedy_memory.rs); merged with main after TASK-S25-35: quick 1221 + 8 = 1229.
-quick 1229
+# TASK-S25-47 (Infinite Reversed-Z f32 projection across maths.rs, camera.rs, shaders.wgsl,
+# depth_resolve.wgsl, world.rs, renderer.rs and gpu_holes.rs; WL-R1): 5 new quick tests
+# (cav-core: 2 in maths::tests; cav-render: 1 in camera::tests, 1 in world::tests, 1 in
+# renderer::tests); merged with main after TASK-S25-46: quick 1229 + 5 = 1234.
+quick 1234
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
 # in cav-render): gpu 82 + 2 = 84.
-gpu 84
+# TASK-S25-47 (gpu_wl_r1_reversed_z_precision_and_zero_z_fighting in cav-render): gpu 84 + 1 = 85.
+gpu 85
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

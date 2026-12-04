@@ -5,7 +5,49 @@
 //! the world origin is drawn with the same `f32` numbers as one at it.
 
 use cav_core::{Mat4, Vec3};
-use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, Projection, ViewSpec};
+use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, Projection, SceneSpec, ViewSpec};
+
+/// Altitude-to-near-plane ratio used when an adapter lacks `DEPTH32FLOAT_STENCIL8` and falls back
+/// to 24-bit fixed-point `Depth24PlusStencil8` (`docs/research/world-lod-and-town.md` §4.1): keeps
+/// `near / z >= 1e-4 >> 2^-24` at the planetary horizon so distant terrain never underflows fixed
+/// `unorm24` depth to `0` (sky).
+pub const DEPTH24_ALTITUDE_NEAR_SCALE: f64 = 1.0e-4;
+
+/// Cancellation-free radial altitude of `eye_world` (metres, world frame) above a sphere of
+/// `radius` metres centred at `(0, 0, −radius)` (`BaseSpec::Sphere`, whose north pole touches the
+/// world origin; clamped to `>= 0`).
+#[must_use]
+pub fn planet_altitude(radius: f64, eye_world: Vec3) -> f64 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let r_xy2 = eye_world.x * eye_world.x + eye_world.y * eye_world.y;
+    let z = eye_world.z;
+    let denom = (r_xy2 + (z + radius) * (z + radius)).sqrt() + radius;
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    ((r_xy2 + z * (2.0 * radius + z)) / denom).max(0.0)
+}
+
+/// Camera altitude (metres, `>= 0`) above the world's planetary sphere or infinite plane base for
+/// `Depth24PlusStencil8` adaptive-`near` scaling (`0.0` on finite `Patch` or baseless scenes so
+/// local-frame invariance far from the world origin is preserved).
+#[must_use]
+pub fn scene_camera_altitude(scene: &SceneSpec, eye_world: Vec3) -> f64 {
+    match scene.world.as_ref().map(|w| &w.base) {
+        Some(cav_sim::world::BaseSpec::Sphere { radius, .. }) => planet_altitude(*radius, eye_world),
+        Some(cav_sim::world::BaseSpec::Plane { surface, .. }) => (eye_world.z - surface).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Near-plane distance (metres) on 24-bit fixed-point `Depth24PlusStencil8` targets given the
+/// standard `base_near` and camera `altitude` above the planet/plane surface.
+#[must_use]
+pub fn adaptive_near_depth24(base_near: f64, altitude: f64) -> f64 {
+    base_near.max(altitude * DEPTH24_ALTITUDE_NEAR_SCALE)
+}
 
 /// A camera for one view at one aspect ratio.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,19 +64,44 @@ pub struct Camera {
     pub right: Vec3,
     /// Unit vector up the picture, in the world's axes.
     pub up: Vec3,
-    /// Local offsets (metres from `origin`) → wgpu's clip space. Not for world positions: take
-    /// `origin` off first, in `f64`.
+    /// Local offsets (metres from `origin`) → wgpu's Reversed-Z `[0, 1]` clip space (`1` at
+    /// `near`, `0` at infinity / `far`). Not for world positions: take `origin` off first, in
+    /// `f64`.
     pub view_proj: Mat4,
-    /// Distance from the camera to the far plane, metres.
+    /// Distance from the camera to the near plane, metres (`-far` for the orthographic slab).
+    pub near: f64,
+    /// Slab reach, metres (`max(5000, 100 · distance)`): the orthographic slab half-depth and the
+    /// ground grid's fade bound (`perspective` has an infinite far plane at depth `0`).
     pub far: f64,
     /// Half the height of the picture at the target's depth, metres.
     pub half_height: f64,
 }
 
 impl Camera {
-    /// The camera of `view` for a picture `aspect` times as wide as it is high.
+    /// The camera of `view` for a picture `aspect` times as wide as it is high, on a 32-bit float
+    /// depth target.
     #[must_use]
     pub fn new(view: &ViewSpec, aspect: f64) -> Self {
+        Self::with_depth24_altitude(view, aspect, None)
+    }
+
+    /// The camera of `view` for `scene`: identical to [`Self::new`] when `float_depth` is true
+    /// (`Depth32Float` / `Depth32FloatStencil8`), and scaling `near` with planetary/plane camera
+    /// altitude when `float_depth` is false (`Depth24PlusStencil8` fallback; `TASK-S25-47`,
+    /// `WL-R1`).
+    #[must_use]
+    pub fn for_scene(view: &ViewSpec, aspect: f64, scene: &SceneSpec, float_depth: bool) -> Self {
+        let altitude = (!float_depth).then(|| {
+            let to_eye = Vec3::from_array(view.basis().0);
+            let eye_world = Vec3::from_array(view.target) + to_eye * view.distance;
+            scene_camera_altitude(scene, eye_world)
+        });
+        Self::with_depth24_altitude(view, aspect, altitude)
+    }
+
+    /// [`Self::new`] with optional `Depth24PlusStencil8` planetary/plane `altitude` (metres).
+    #[must_use]
+    pub fn with_depth24_altitude(view: &ViewSpec, aspect: f64, altitude: Option<f64>) -> Self {
         // The basis comes from the angles, not from a look-at with a fixed "up", so that the views
         // from straight above and below are well defined: yaw then says which way is up.
         let (to_eye, right, up) = view.basis();
@@ -55,15 +122,16 @@ impl Camera {
         // cut off, so what a view frames is in the picture whatever the picture's shape.
         let slope = (0.5 * FOV_Y_DEGREES).to_radians().tan() * (FRAMING_ASPECT / aspect).max(1.0);
         let half_height = view.distance * slope;
-        let projection = match view.projection {
+        let (near, projection) = match view.projection {
             Projection::Perspective => {
-                let near = (view.distance * 0.01).max(0.02);
-                Mat4::perspective(2.0 * slope.atan(), aspect, near, far)
+                let base_near = (view.distance * 0.01).max(0.02);
+                let near = altitude.map_or(base_near, |h| adaptive_near_depth24(base_near, h));
+                (near, Mat4::perspective(2.0 * slope.atan(), aspect, near, far))
             }
             // The same apparent size at the target as the perspective camera, so switching
             // projection does not jump. The slab reaches behind the camera too: nothing in an
             // orthographic drawing should vanish because the camera stands inside it.
-            Projection::Orthographic => Mat4::orthographic(half_height, aspect, -far, far),
+            Projection::Orthographic => (-far, Mat4::orthographic(half_height, aspect, -far, far)),
         };
         Self {
             origin: Vec3::from_array(view.target),
@@ -72,6 +140,7 @@ impl Camera {
             right,
             up,
             view_proj: projection * view_matrix,
+            near,
             far,
             half_height,
         }
@@ -328,5 +397,77 @@ mod tests {
     #[should_panic(expected = "1, 2 or 4 panes")]
     fn three_panes_is_not_a_layout() {
         let _ = pane_rects(3, [100, 100], 0);
+    }
+
+    #[test]
+    fn wl_r1_depth24_adaptive_near_prevents_planetary_sky_underflow() {
+        // WL-R1 (`docs/research/world-lod-and-town.md` §4.1 item 4, §6):
+        // Where `DEPTH32FLOAT_STENCIL8` is unavailable and WebGPU falls back to 24-bit fixed-point
+        // `Depth24PlusStencil8` (`unorm24`, uniform step `2^-24`), `Camera::for_scene(..., false)`
+        // scales `near = max(base_near, altitude * 1e-4)` on planetary/plane worlds so the horizon
+        // never underflows `unorm24` to `0` (sky), even in first-person flight (`distance = 1.0 m`,
+        // `base_near = 0.02 m`).
+        // Control: fixed `near = 0.02 m` underflows `floor(2^24 * near / z)` past `335.5 km` and
+        // `round((2^24 - 1) * near / z)` past `671.1 km` (turning planetary horizons to sky `0`).
+        let earth_radius = 6_371_000.0;
+        let mut planet = cav_sim::dev::planet();
+        if let Some(cav_sim::world::BaseSpec::Sphere { radius, layers }) =
+            planet.world.as_mut().map(|w| &mut w.base)
+        {
+            *radius = earth_radius;
+            layers[0].thickness = 1_000.0;
+        }
+        let u24_max = f64::from((1u32 << 24) - 1);
+        let quantise_round = |ndc_z: f64| (ndc_z.clamp(0.0, 1.0) * u24_max).round() as u32;
+        let quantise_floor = |ndc_z: f64| (ndc_z.clamp(0.0, 1.0) * f64::from(1u32 << 24)).floor() as u32;
+
+        // Cancellation-free `planet_altitude` holds to sub-nanometre accuracy at the pole and equator.
+        assert!((planet_altitude(earth_radius, Vec3::new(0.0, 0.0, 0.05)) - 0.05).abs() < 1e-12);
+        assert!(
+            (planet_altitude(earth_radius, Vec3::new(earth_radius + 12.5, 0.0, -earth_radius)) - 12.5).abs()
+                < 1e-9
+        );
+
+        let base_view =
+            ViewSpec::framing(&planet, NamedView::North, Projection::Perspective, DrawStyle::Shaded);
+        for altitude in
+            [0.5, 10.0, 200.0, 1_000.0, 20_000.0, 200_000.0, 1_000_000.0, 6_371_000.0, 10_000_000.0]
+        {
+            // First-person session shape: eye at `(0, 0, altitude)`, `distance = 1.0 m` (`base_near = 0.02 m`).
+            let mut view = base_view.clone();
+            view.yaw = 90.0;
+            view.pitch = 0.0;
+            view.distance = 1.0;
+            let to_eye = Vec3::from_array(view.basis().0);
+            let eye_world = Vec3::new(0.0, 0.0, altitude);
+            view.target = (eye_world - to_eye * view.distance).to_array();
+
+            let cam_d24 = Camera::for_scene(&view, 16.0 / 9.0, &planet, false);
+            let cam_f32 = Camera::for_scene(&view, 16.0 / 9.0, &planet, true);
+            assert_eq!(cam_f32, Camera::new(&view, 16.0 / 9.0), "float depth keeps Camera::new untouched");
+
+            let d_horizon = (2.0 * earth_radius * altitude + altitude * altitude).sqrt();
+            let horizon_pt = eye_world + cam_d24.forward * d_horizon;
+            let ndc_d24 = cam_d24.view_proj.project(horizon_pt - cam_d24.origin).expect("ahead").z;
+            assert!(
+                quantise_floor(ndc_d24) >= 6 && quantise_round(ndc_d24) >= 6,
+                "altitude={altitude} m, horizon={d_horizon} m: d24 ndc_z={ndc_d24:e} underflowed u24"
+            );
+        }
+
+        // Non-planetary `Patch` scenes far from the origin keep `altitude == 0` (`K2` invariance).
+        let mut patch = SceneSpec::room();
+        let mut far_view = ViewSpec::home(&patch);
+        far_view.target = [990_000.0, -700_000.0, 990_000.0];
+        far_view.distance = 1.0;
+        patch.world = None;
+        assert_eq!(Camera::for_scene(&far_view, 1.5, &patch, false).near, 0.02);
+
+        // Control: fixed `near = 0.02 m` underflows 24-bit depth past `335.5 km` (`floor`) and
+        // `671.1 km` (`round`), collapsing distant planetary horizons to `0` (sky).
+        assert_eq!(quantise_floor(0.02 / 350_000.0), 0);
+        assert_eq!(quantise_round(0.02 / 1_000_000.0), 0);
+        let d_horizon_1000km = (2.0 * earth_radius * 1_000_000.0 + 1.0e12_f64).sqrt();
+        assert_eq!(quantise_round(0.02 / d_horizon_1000km), 0);
     }
 }
