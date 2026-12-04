@@ -559,7 +559,7 @@ fn the_radians_ledger_is_both_channels_and_bounds_each_against_a_fine_reference(
             assert!(bound.lower > 0.0 && bound.upper > 0.0, "{bound:?}: both channels are in play");
             assert_eq!(ledger.to_bits(), (bound.lower.abs() + bound.upper.abs()).to_bits(), "both channels");
             // Against a fine-step reference (the same law at 2⁻¹⁰): each channel's true change.
-            let read = |p: &Poses<'_>| {
+            let read = |p: &Poses| {
                 let place = |t: Time| p.position(0, t);
                 reader.read(*tower, &Mass::point(1.0, place), readout)
             };

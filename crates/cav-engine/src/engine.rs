@@ -1567,12 +1567,14 @@ impl Engine {
                         cav_core::spectrum::Spectrum { frequencies, power: power[1..].to_vec() },
                     )
                 };
+                let poses = self.spec.poses();
                 let combs = self
                     .spec
                     .bodies
                     .iter()
-                    .filter_map(|body| {
-                        let fundamental = body.motion.frequency(instrument.gravity)?;
+                    .enumerate()
+                    .filter_map(|(k, body)| {
+                        let fundamental = poses.frequency(k)?;
                         let harmonics = (1..=COMB_HARMONICS)
                             .map(|n| {
                                 let frequency = f64::from(n) * fundamental;

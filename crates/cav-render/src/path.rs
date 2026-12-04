@@ -24,7 +24,7 @@
 //! coarse.
 
 use cav_core::Vec3;
-use cav_sim::{BodySpec, Motion, SceneSpec};
+use cav_sim::{BodySpec, Cycle, Motion, Poses, SceneSpec};
 
 /// The most straight pieces one body's path is drawn in.
 pub const PATH_PIECES: usize = 4096;
@@ -76,11 +76,33 @@ impl Path {
     }
 }
 
-/// Whether a body has a path to draw: its motion goes somewhere (it repeats, or it has a pass's
-/// start and stop). A body at rest has none.
+/// Whether body `n` of `scene` has a path to draw: its motion goes somewhere (it repeats, or it
+/// has a pass's start and stop, or it is a tree that is not at rest). A body at rest has none.
+/// Builds the scene's [`Poses`]; [`has_path_with`] takes them.
 #[must_use]
-pub fn has_path(body: &BodySpec, gravity: f64) -> bool {
-    body.motion.frequency(gravity).is_some() || !body.motion.breaks().is_empty() || orbit_rate(body).is_some()
+pub fn has_path(scene: &SceneSpec, n: usize) -> bool {
+    has_path_with(scene, &Poses::of(scene, n), n)
+}
+
+/// [`has_path`] with the scene's poses given (made once for every body).
+#[must_use]
+pub fn has_path_with(scene: &SceneSpec, poses: &Poses, n: usize) -> bool {
+    let body = &scene.bodies[n];
+    if body.motion.as_live().is_some() || orbit_rate(body).is_some() {
+        return true;
+    }
+    if body.motion.is_plain() && !is_in_a_frame(poses, n) {
+        let (from, to) = Poses::window(scene.duration);
+        poses.frequency(n).is_some() || !poses.breaks(n, from, to).is_empty()
+    } else {
+        // A tree: it goes somewhere unless it stays where it is.
+        poses.cycle(n) != Cycle::Still
+    }
+}
+
+/// Whether body `n` is in another body's frame (so that its path is not its motion's alone).
+fn is_in_a_frame(poses: &Poses, n: usize) -> bool {
+    poses.frames_of(n) > 0
 }
 
 /// How often a body's centre goes round the pivot it turns about, hertz: `Some` for a body on a
@@ -102,8 +124,13 @@ pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
 /// [`SCENE_PATH_PIECES`] when the scene has so many paths that that is less.
 #[must_use]
 pub fn allowance(scene: &SceneSpec) -> usize {
-    let gravity = scene.array.instrument.gravity;
-    let paths = scene.bodies.iter().filter(|b| has_path(b, gravity)).count().max(1);
+    allowance_with(scene, &Poses::new(scene))
+}
+
+/// [`allowance`] with the scene's poses given (made once for every body).
+#[must_use]
+pub fn allowance_with(scene: &SceneSpec, poses: &Poses) -> usize {
+    let paths = (0..scene.bodies.len()).filter(|&n| has_path_with(scene, poses, n)).count().max(1);
     PATH_PIECES.min(SCENE_PATH_PIECES / paths)
 }
 
@@ -111,7 +138,8 @@ pub fn allowance(scene: &SceneSpec) -> usize {
 /// the timeline of `duration` seconds, at most [`PATH_SPAN`] long, and one period of a motion
 /// that repeats in less. `None` when the body is never there within the timeline.
 #[must_use]
-pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> {
+pub fn span(scene: &SceneSpec, poses: &Poses, n: usize) -> Option<(f64, f64)> {
+    let (body, duration) = (&scene.bodies[n], scene.duration);
     let (appears, vanishes) = body.exists();
     // Drawn over a stretch of at most PATH_SPAN: plain seconds resolve it to 1e-7 s even at 1e9 s.
     let (appears, vanishes) = (appears.seconds(), vanishes.seconds());
@@ -122,7 +150,7 @@ pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> 
     let period = match (orbit_rate(body), &body.motion) {
         (Some(rate), Motion::Static { .. }) => Some(1.0 / rate),
         (Some(_), _) => None,
-        (None, motion) => motion.period(gravity),
+        (None, _) => poses.period(n),
     };
     if let Some(period) = period
         && period < to - from
@@ -134,8 +162,8 @@ pub fn span(body: &BodySpec, gravity: f64, duration: f64) -> Option<(f64, f64)> 
 
 /// A motion's kinks as plain seconds: a path is cut over a short stretch, which `f64` seconds
 /// resolve.
-fn break_seconds(motion: &Motion) -> Vec<f64> {
-    motion.breaks().iter().map(|b| b.seconds()).collect()
+fn seconds(times: &[cav_core::time::Time]) -> Vec<f64> {
+    times.iter().map(|b| b.seconds()).collect()
 }
 
 /// How far `p` is from the segment `a`–`b`, metres.
@@ -179,8 +207,15 @@ struct Piece {
 /// module's notes for the rule and its bound.
 #[must_use]
 pub fn path_of(motion: &Motion, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
-    let place = |t: f64| Vec3::from_array(motion.position(t, gravity));
-    path_through(&place, &break_seconds(motion), motion.fastest(gravity), span, allowance)
+    let placed = motion.placed(gravity);
+    let place = |t: f64| Vec3::from_array(placed(t));
+    path_through(
+        &place,
+        &seconds(&motion.breaks_within(span.0, span.1)),
+        motion.fastest(gravity),
+        span,
+        allowance,
+    )
 }
 
 /// The path of a point that is at `place(t)` at `t` seconds, from `from` to `to` (`span`), in at
@@ -279,72 +314,40 @@ pub fn path_through(
     Path { knots, capped }
 }
 
-/// The path of body `body` of a scene with this `gravity` (metres per second squared) and
-/// `duration` (seconds), in at most `allowance` pieces ([`allowance`]). Empty for a body with no
-/// path, or one that is never there.
+/// The path of body `n` of `scene`, in at most `allowance` pieces ([`allowance`]). Empty for a
+/// body with no path, or one that is never there. Builds the scene's [`Poses`]; [`path_with`]
+/// takes them.
 #[must_use]
-pub fn path(body: &BodySpec, gravity: f64, duration: f64, allowance: usize) -> Path {
-    path_with_materials(body, &[], gravity, duration, allowance)
+pub fn path(scene: &SceneSpec, n: usize, allowance: usize) -> Path {
+    path_with(scene, &Poses::of(scene, n), n, allowance)
 }
 
-/// [`path`] in `scene`, using `scene`'s custom materials, gravity and duration.
+/// [`path`] with the scene's poses given (made once for every body).
 #[must_use]
-pub fn path_in(scene: &SceneSpec, body: &BodySpec, allowance: usize) -> Path {
-    path_with_materials(body, &scene.materials, scene.array.instrument.gravity, scene.duration, allowance)
-}
-
-/// [`path`] given a scene's custom `materials` list (`&[]` when only library materials are named).
-#[must_use]
-pub fn path_with_materials(
-    body: &BodySpec,
-    materials: &[cav_sim::materials::MaterialSpec],
-    gravity: f64,
-    duration: f64,
-    allowance: usize,
-) -> Path {
-    if !has_path(body, gravity) {
+pub fn path_with(scene: &SceneSpec, poses: &Poses, n: usize, allowance: usize) -> Path {
+    if !has_path_with(scene, poses, n) {
         return Path::default();
     }
-    match span(body, gravity, duration) {
-        Some(stretch) => path_of_body(body, materials, gravity, stretch, allowance),
+    match span(scene, poses, n) {
+        Some(stretch) => path_of_body(scene, poses, n, stretch, allowance),
         None => Path::default(),
     }
 }
 
-/// The path of body's centre over `span`: its motion's, or, for a body going round a pivot, where
-/// its pose puts it ([`BodySpec::position`]).
-fn path_of_body(
-    body: &BodySpec,
-    materials: &[cav_sim::materials::MaterialSpec],
-    gravity: f64,
-    span: (f64, f64),
-    allowance: usize,
-) -> Path {
-    // A live body on a stepped law (TASK-S6-13) is sampled through one track, run once: asked
-    // piece by piece through `motion.position` it would be integrated from its spawn each time.
-    if let Some(live) = body.motion.as_live().filter(|l| l.is_stepped()) {
-        if let Ok(mass) = body.mass_from(materials)
-            && mass.is_finite()
-            && mass > 0.0
-            && let Some(tracks) = cav_sim::live::Tracks::solo(live, gravity, mass)
-        {
-            let place = |t: f64| {
-                let at = cav_core::time::Time::from_seconds(t);
-                tracks.sample(0, at).map_or(Vec3::ZERO, |s| s.position)
-            };
-            return path_through(&place, &break_seconds(&body.motion), live.fastest(mass), span, allowance);
-        }
+/// The path of body `n`'s centre over `span`: where its pose puts it (a stepped live body through
+/// the single track `poses` holds, run once), through its motion's kinks and those of every frame
+/// it is in, at the quickest part of its motion and of its turn about a pivot.
+fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), allowance: usize) -> Path {
+    if let Some(live) = scene.bodies[n].motion.as_live().filter(|l| l.is_stepped())
+        && !scene.bodies[n].mass_in(scene).is_ok_and(|m| m.is_finite() && m > 0.0)
+    {
         let place = |_: f64| Vec3::from_array(live.state.position);
-        return path_through(&place, &break_seconds(&body.motion), 0.0, span, allowance);
+        return path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), 0.0, span, allowance);
     }
-    match orbit_rate(body) {
-        None => path_of(&body.motion, gravity, span, allowance),
-        Some(rate) => {
-            let place = |t: f64| body.pose_with_materials(materials, t, gravity).position;
-            let fastest = body.motion.fastest(gravity).max(rate);
-            path_through(&place, &break_seconds(&body.motion), fastest, span, allowance)
-        }
-    }
+    let place = |t: f64| poses.position(n, t);
+    let rate = orbit_rate(&scene.bodies[n]).unwrap_or(0.0);
+    let fastest = poses.fastest(n).max(rate);
+    path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), fastest, span, allowance)
 }
 
 /// The labels of the bodies whose paths meet their cap in `scene` and are drawn coarser than
@@ -352,18 +355,18 @@ fn path_of_body(
 /// [`MAX_DEPTH`] times, still fit its allowance cannot meet it, and is not cut to find out.
 #[must_use]
 pub fn capped(scene: &SceneSpec) -> Vec<String> {
-    let gravity = scene.array.instrument.gravity;
-    let allowance = allowance(scene);
+    let poses = Poses::new(scene);
+    let allowance = allowance_with(scene, &poses);
     let mut labels = Vec::new();
-    for body in scene.bodies.iter().filter(|b| has_path(b, gravity)) {
-        let Some((from, to)) = span(body, gravity, scene.duration) else { continue };
-        let stretches = 1.0 + body.motion.breaks().len() as f64;
-        let fastest = body.motion.fastest(gravity).max(orbit_rate(body).unwrap_or(0.0));
+    for (n, body) in scene.bodies.iter().enumerate().filter(|(n, _)| has_path_with(scene, &poses, *n)) {
+        let Some((from, to)) = span(scene, &poses, n) else { continue };
+        let stretches = 1.0 + poses.breaks(n, from, to).len() as f64;
+        let fastest = poses.fastest(n).max(orbit_rate(body).unwrap_or(0.0));
         let seeds = (to - from) * fastest.max(0.0) * SEEDS_PER_PERIOD + stretches;
         if seeds * f64::from(1_u32 << MAX_DEPTH) <= allowance as f64 {
             continue;
         }
-        if path_of_body(body, &scene.materials, gravity, (from, to), allowance).capped {
+        if path_of_body(scene, &poses, n, (from, to), allowance).capped {
             labels.push(body.label.clone());
         }
     }
@@ -376,6 +379,10 @@ mod tests {
     use std::f64::consts::TAU;
 
     const G: f64 = 9.81;
+
+    fn pts(points: &[[f64; 3]]) -> Vec<cav_sim::Point> {
+        points.iter().map(|p| cav_sim::Point(*p)).collect()
+    }
 
     fn circle(radius: f64, frequency: f64) -> Motion {
         Motion::Circular {
@@ -427,6 +434,131 @@ mod tests {
             },
             Motion::Pass { from: [-8.0, 3.0, 1.0], to: [8.0, 3.0, 1.0], start: 2.0, speed: 2.0 },
         ];
+        // TASK-S6-10 (M6): every new primitive and combinator, in the same loop. Appended, so that
+        // the indices used below stay.
+        let swing = circle(1.5, 0.25);
+        let square = [[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 6.0, 0.0], [0.0, 6.0, 0.0]];
+        let trees = vec![
+            Motion::Path {
+                points: pts(&square),
+                curve: cav_sim::CurveKind::Polyline,
+                corners: 1.5,
+                speed: 3.0,
+                ramp: 0.5,
+                start: 1.0,
+            },
+            Motion::Path {
+                points: pts(&square),
+                curve: cav_sim::CurveKind::Polyline,
+                corners: 0.0,
+                speed: 3.0,
+                ramp: 0.0,
+                start: 1.0,
+            },
+            Motion::Path {
+                points: pts(&[
+                    [0.0, 0.0, 0.0],
+                    [3.0, 2.0, 0.0],
+                    [6.0, -1.0, 1.0],
+                    [9.0, 3.0, 2.0],
+                    [12.0, 0.0, 0.0],
+                ]),
+                curve: cav_sim::CurveKind::CatmullRom,
+                corners: 0.0,
+                speed: 2.0,
+                ramp: 0.0,
+                start: 0.5,
+            },
+            Motion::Path {
+                points: pts(&[
+                    [0.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                    [6.0, 4.0, 0.0],
+                    [8.0, 4.0, 1.0],
+                    [10.0, 4.0, 3.0],
+                    [14.0, 2.0, 3.0],
+                    [15.0, 0.0, 2.0],
+                ]),
+                curve: cav_sim::CurveKind::Bezier,
+                corners: 0.0,
+                speed: 2.0,
+                ramp: 0.0,
+                start: 0.0,
+            },
+            Motion::Waypoints {
+                stops: vec![
+                    cav_sim::Stop { at: [0.0; 3], dwell: 1.0 },
+                    cav_sim::Stop { at: [6.0, 0.0, 0.0], dwell: 0.0 },
+                    cav_sim::Stop { at: [6.0, 5.0, 0.0], dwell: 2.0 },
+                    cav_sim::Stop { at: [0.0, 5.0, 0.0], dwell: 0.0 },
+                ],
+                speed: 1.5,
+                corners: 1.0,
+                start: 0.0,
+            },
+            Motion::Keys {
+                keys: vec![
+                    cav_sim::Key { t: 1.0, at: [0.0; 3] },
+                    cav_sim::Key { t: 4.0, at: [4.0, 3.0, 0.0] },
+                    cav_sim::Key { t: 9.0, at: [8.0, -2.0, 1.0] },
+                ],
+                between: cav_sim::Between::Cubic,
+            },
+            Motion::Keys {
+                keys: vec![
+                    cav_sim::Key { t: 1.0, at: [0.0; 3] },
+                    cav_sim::Key { t: 4.0, at: [4.0, 3.0, 0.0] },
+                    cav_sim::Key { t: 9.0, at: [8.0, -2.0, 1.0] },
+                ],
+                between: cav_sim::Between::Linear,
+            },
+            Motion::Sum(vec![
+                Motion::Static { position: [2.0, 0.0, 0.0] },
+                swing.clone(),
+                Motion::Linear { centre: [0.0; 3], amplitude: [0.0, 0.0, 0.3], frequency: 1.5, phase: 0.0 },
+            ]),
+            Motion::Sequence(vec![
+                cav_sim::Piece {
+                    until: 4.0,
+                    motion: Motion::Pass { from: [0.0; 3], to: [6.0, 0.0, 0.0], start: 1.0, speed: 2.0 },
+                },
+                cav_sim::Piece {
+                    until: 9.0,
+                    motion: Motion::Pass {
+                        from: [6.0, 0.0, 0.0],
+                        to: [6.0, 8.0, 0.0],
+                        start: 5.0,
+                        speed: 2.0,
+                    },
+                },
+            ]),
+            Motion::Repeat { period: 4.0, motion: Box::new(swing.clone()) },
+            Motion::Warp {
+                map: cav_sim::TimeMap::Eased { from: 2.0, until: 8.0, ease: cav_sim::Ease::Smoothstep },
+                motion: Box::new(Motion::Pass {
+                    from: [0.0; 3],
+                    to: [6.0, 0.0, 0.0],
+                    start: 3.0,
+                    speed: 1.0,
+                }),
+            },
+            Motion::Warp {
+                map: cav_sim::TimeMap::Rate { rate: 3.0, offset: 0.0 },
+                motion: Box::new(swing.clone()),
+            },
+            Motion::Reverse {
+                about: 6.0,
+                motion: Box::new(Motion::Pass {
+                    from: [0.0; 3],
+                    to: [6.0, 0.0, 0.0],
+                    start: 2.0,
+                    speed: 1.0,
+                }),
+            },
+            Motion::Mirror { point: [0.0; 3], normal: [1.0, 1.0, 0.0], motion: Box::new(swing.clone()) },
+            Motion::Scale { about: [0.0; 3], factor: -2.0, motion: Box::new(swing) },
+        ];
+        let motions: Vec<Motion> = motions.into_iter().chain(trees).collect();
         for motion in &motions {
             let path = path_of(motion, G, (0.0, 12.0), PATH_PIECES);
             assert!(
@@ -460,6 +592,73 @@ mod tests {
         let quick = path_of(&motions[4], G, (0.0, 12.0), 64);
         assert!(quick.capped && quick.pieces() <= 64, "{} pieces", quick.pieces());
         assert!(worst_sag(&motions[4], &quick) > 0.05, "control: capped, it is coarse");
+        // A body in a frame is drawn through it, kinks of the frame's motion included: a train that
+        // sets off at 2 s and stops at 12 s (kinks there), and a walker whose own pass runs 5 to 8.
+        let mut scene = cav_sim::dev::void();
+        scene.duration = 14.0;
+        scene.bodies = vec![
+            cav_sim::BodySpec::moving(
+                "train",
+                1.0,
+                Motion::Pass { from: [0.0; 3], to: [100.0, 0.0, 0.0], start: 2.0, speed: 10.0 },
+            ),
+            cav_sim::BodySpec::moving(
+                "walker",
+                1.0,
+                Motion::In {
+                    frame: "train".into(),
+                    motion: Box::new(Motion::Pass {
+                        from: [0.0; 3],
+                        to: [0.0, 3.0, 0.0],
+                        start: 5.0,
+                        speed: 1.0,
+                    }),
+                },
+            ),
+        ];
+        assert_eq!(scene.validate(), Ok(()));
+        assert!(has_path(&scene, 1));
+        let drawn = path(&scene, 1, PATH_PIECES);
+        assert!(!drawn.capped);
+        let poses = scene.poses();
+        for knot in &drawn.knots {
+            assert_eq!(knot.at, poses.position(1, knot.t), "a vertex off the path");
+        }
+        for kink in [2.0, 5.0, 8.0, 12.0] {
+            assert!(drawn.knots.iter().any(|k| k.t == kink), "no vertex at the kink at {kink} s");
+        }
+        // Control: a vertex at the kink is what cuts it. The sharp-cornered polyline in 8 pieces is
+        // exact with its kinks listed, and coarse (flagged) with them left out.
+        let sharp = &motions[motions.len() - 14];
+        assert!(matches!(sharp, Motion::Path { corners, .. } if *corners == 0.0), "{}", sharp.kind());
+        let placed = sharp.placed(G);
+        let place = |t: f64| Vec3::from_array(placed(t));
+        let listed =
+            path_through(&place, &seconds(&sharp.breaks_within(0.0, 12.0)), sharp.fastest(G), (0.0, 12.0), 8);
+        assert!(!listed.capped && worst_sag(sharp, &listed) <= SAG_FLOOR, "{} pieces", listed.pieces());
+        let unlisted = path_through(&place, &[], 0.0, (0.0, 12.0), 8);
+        assert!(
+            worst_sag(sharp, &unlisted) > 5.0 * SAG_FLOOR,
+            "control: the corner is cut: {} m",
+            worst_sag(sharp, &unlisted)
+        );
+        // Control: a repeat that states half its period is refused, and drawn over its stated period it
+        // is a half circle and the jump back across it (the diameter): not the circle it repeats.
+        let ring = circle(1.5, 0.25);
+        let liar = Motion::Repeat { period: 2.0, motion: Box::new(ring.clone()) };
+        let honest = Motion::Repeat { period: 4.0, motion: Box::new(ring.clone()) };
+        scene.bodies = vec![cav_sim::BodySpec::moving("liar", 1.0, liar.clone())];
+        let why = scene.validate().unwrap_err().to_string();
+        assert!(why.contains("seam"), "{why}");
+        let length = |m: &Motion| {
+            let p = path_of(m, G, (0.0, m.period(G).unwrap()), PATH_PIECES);
+            p.knots.windows(2).map(|w| (w[1].at - w[0].at).length()).sum::<f64>()
+        };
+        // (Chords fall short of the arc by up to a centimetre of sag a piece: a few per cent.)
+        assert!(
+            (length(&honest) - TAU * 1.5).abs() < 0.2
+                && (length(&liar) - (0.5 * TAU + 2.0) * 1.5).abs() < 0.2
+        );
         // And a circle is closed: it ends where it began.
         let ring = path_of(&circle(0.4, 13.0), G, (0.0, 1.0 / 13.0), PATH_PIECES);
         assert!((ring.knots[0].at - ring.knots[ring.pieces()].at).length() < 1e-12);
@@ -495,8 +694,12 @@ mod tests {
             step: 1.0 / 256.0,
         };
         let body = BodySpec::moving("spring", 1.0, Motion::Live(live.clone()));
+        let mut scene = cav_sim::dev::void();
+        scene.duration = 2000.0;
+        scene.array.instrument.gravity = G;
+        scene.bodies = vec![body];
         let start = std::time::Instant::now();
-        let drawn = path(&body, G, 2000.0, 4096);
+        let drawn = path(&scene, 0, 4096);
         let took = start.elapsed().as_secs_f64();
         assert!(took < 5.0, "the path took {took} s");
         assert!(drawn.pieces() > 8, "{} pieces", drawn.pieces());
@@ -547,16 +750,23 @@ mod tests {
             },
             step: 1.0 / 64.0,
         };
+        let scene_for = |body: BodySpec| {
+            let mut s = cav_sim::dev::void();
+            s.duration = 10.0;
+            s.array.instrument.gravity = G;
+            s.bodies = vec![body];
+            s
+        };
         let twin = BodySpec::moving("twin", m_steel, Motion::Live(live.clone()));
-        let expected = path(&twin, G, 10.0, 4096);
+        let expected = path(&scene_for(twin), 0, 4096);
         assert!(expected.pieces() > 8);
         for placeholder in [0.0, 1.0] {
             let steel = BodySpec::shaped("steel", placeholder, shape.clone(), Motion::Live(live.clone()));
-            let got = path(&steel, G, 10.0, 4096);
+            let got = path(&scene_for(steel), 0, 4096);
             assert_eq!(got, expected, "placeholder {placeholder} draws as m_steel");
         }
         // Control: drawing with the placeholder mass 1.0 gives a different path.
         let wrong = BodySpec::moving("wrong", 1.0, Motion::Live(live));
-        assert_ne!(path(&wrong, G, 10.0, 4096), expected);
+        assert_ne!(path(&scene_for(wrong), 0, 4096), expected);
     }
 }

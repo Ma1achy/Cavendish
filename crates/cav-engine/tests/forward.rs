@@ -1557,3 +1557,235 @@ fn slow_a_tower_s_lod_view_is_the_read_s_cut() {
     // Control: a tower the scene has not is refused in words.
     assert!(engine.run_line("lod-view tower 9").unwrap_err().contains("not a tower"));
 }
+
+#[test]
+fn editing_a_frame_body_recomputes_every_body_in_its_frame() {
+    // I1 (TASK-S6-10 review): a body whose motion uses `Motion::In` (directly or through a chain of
+    // frames) depends on every reachable frame body's motion and orientation. Moving or turning the
+    // frame body must invalidate the rider's cached contribution so the settled signal equals a
+    // cold `read::signal` bit for bit. Control: summing the moved frame body's new contribution with
+    // the riders' un-invalidated contributions (what happened when `forward::key` hashed only
+    // `spec.bodies[n]`) misses `read::signal` by > 1e-6 rad.
+    use cav_sim::{BodySpec, Motion};
+    let mut scene = dev::point();
+    scene.bodies = vec![
+        BodySpec::moving("ship", 1.0, Motion::Static { position: [0.0, 0.0, 1.0] }),
+        BodySpec::moving(
+            "train",
+            1.0,
+            Motion::In {
+                frame: "ship".into(),
+                motion: Box::new(Motion::Static { position: [0.5, 0.0, 0.0] }),
+            },
+        ),
+        BodySpec::moving(
+            "walker",
+            500.0,
+            Motion::In {
+                frame: "train".into(),
+                motion: Box::new(Motion::Static { position: [1.5, 0.0, 0.0] }),
+            },
+        ),
+    ];
+    let shots = read::shots(&scene).unwrap();
+    let old_train = read::contribution(&scene, read::SourceId::Body(1), &shots, &|| false).unwrap();
+    let old_walker = read::contribution(&scene, read::SourceId::Body(2), &shots, &|| false).unwrap();
+
+    let mut engine = loaded(scene);
+    assert!(engine.settle(LONG));
+    let before = read::signal(engine.spec()).unwrap();
+    assert_eq!(bits(&engine.signal().1.unwrap().gradiometer), bits(&before.gradiometer));
+
+    // Move the root frame body ("ship") 100 m away: "train" and "walker" ride with it.
+    set(&mut engine, "bodies[0].motion.Static.position", json!([100.0, 0.0, 1.0])).unwrap();
+    assert!(engine.settle(LONG));
+    let cold_moved = read::signal(engine.spec()).unwrap();
+    let settled_moved = engine.signal().1.unwrap().clone();
+    assert_eq!(bits(&settled_moved.gradiometer), bits(&cold_moved.gradiometer));
+
+    // Control: keeping the stale rider contributions misses the moved scene's signal by > 1e-6 rad.
+    let new_ship = read::contribution(engine.spec(), read::SourceId::Body(0), &shots, &|| false).unwrap();
+    let stale_sum = new_ship.gradiometer[0] + old_train.gradiometer[0] + old_walker.gradiometer[0];
+    assert!(
+        (stale_sum - cold_moved.gradiometer[0]).abs() > 1.0e-6,
+        "control: stale rider cache must miss cold read ({stale_sum:e} vs {:e})",
+        cold_moved.gradiometer[0]
+    );
+
+    // Turn the root frame body by 90° about z (moving "walker" from [2, 0, 1] to [0, 2, 1] near
+    // tower 2 at [0, 6.5, 0]): the settled signal again matches a cold read bit for bit.
+    set(&mut engine, "bodies[0].motion.Static.position", json!([0.0, 0.0, 1.0])).unwrap();
+    assert!(engine.settle(LONG));
+    let unturned = engine.signal().1.unwrap().clone();
+    set(&mut engine, "bodies[0].orientation", json!({"Fixed": {"axis": [0.0, 0.0, 1.0], "angle": 90.0}}))
+        .unwrap();
+    assert!(engine.settle(LONG));
+    let cold_turned = read::signal(engine.spec()).unwrap();
+    let settled_turned = engine.signal().1.unwrap().clone();
+    assert_eq!(bits(&settled_turned.gradiometer), bits(&cold_turned.gradiometer));
+    assert_ne!(
+        bits(&settled_turned.gradiometer),
+        bits(&unturned.gradiometer),
+        "control: turning the frame moves the rider across the array"
+    );
+}
+
+#[test]
+fn editing_a_live_frame_or_its_coupled_partner_recomputes_a_rider() {
+    // Round-3 I1.1: when a body rides `In` a stepped `Motion::Live` carrier (or a live body is
+    // coupled by `SpringEnd::Body` to another live body), editing the carrier's mass, material
+    // density, or spring-coupled partner invalidates the rider's forward contribution cache so
+    // `Engine`'s settled signal matches a cold `read::signal` bit for bit.
+    use cav_core::time::Time;
+    use cav_sim::live::{Force, Law, Live, LiveState, Spring, SpringEnd, TimeFunction};
+    use cav_sim::shape::{ShapeKind, ShapeSpec};
+    use cav_sim::{BodySpec, Motion};
+
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let mut scene = dev::point();
+    scene.duration = 4.0;
+    let step = 1.0 / 64.0;
+    let anchor_live = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([2.0, 0.0, 1.0]),
+        law: Law {
+            gravity: false,
+            springs: vec![Spring {
+                to: SpringEnd::Body { body: 1 },
+                stiffness: 20.0,
+                rest: 2.0,
+                damping: 0.5,
+            }],
+            ..Law::default()
+        },
+        step,
+    };
+    let raft_coupled = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([4.0, 0.0, 1.0]),
+        law: Law {
+            gravity: false,
+            springs: vec![Spring {
+                to: SpringEnd::Body { body: 0 },
+                stiffness: 20.0,
+                rest: 2.0,
+                damping: 0.5,
+            }],
+            forces: vec![Force { vector: [12.0, 0.0, 0.0], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step,
+    };
+    let raft_solo = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([4.0, 0.0, 1.0]),
+        law: Law {
+            gravity: false,
+            forces: vec![Force { vector: [12.0, 0.0, 0.0], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step,
+    };
+    scene.bodies = vec![
+        BodySpec::moving("anchor", 1.0, Motion::Live(anchor_live)),
+        BodySpec::moving("raft", 1.0, Motion::Live(raft_coupled)),
+        BodySpec::moving(
+            "rider",
+            500.0,
+            Motion::In {
+                frame: "raft".into(),
+                motion: Box::new(Motion::Static { position: [0.0, 0.0, 0.5] }),
+            },
+        ),
+    ];
+    assert_eq!(scene.validate(), Ok(()));
+
+    let shots = read::shots(&scene).unwrap();
+    let old_raft = read::contribution(&scene, read::SourceId::Body(1), &shots, &|| false).unwrap();
+    let old_rider = read::contribution(&scene, read::SourceId::Body(2), &shots, &|| false).unwrap();
+
+    let mut engine = loaded(scene);
+    assert!(engine.settle(LONG));
+    let cold0 = read::signal(engine.spec()).unwrap();
+    assert_eq!(bits(&engine.signal().1.unwrap().gradiometer), bits(&cold0.gradiometer));
+
+    // 1. Editing the live carrier's `mass` (from 1 kg to 100 kg) slows the raft and rider: the
+    // rider's cached contribution must invalidate and match `read::signal`.
+    set(&mut engine, "bodies[1].mass", json!(100.0)).unwrap();
+    assert!(engine.settle(LONG));
+    let cold_heavy_raft = read::signal(engine.spec()).unwrap();
+    let settled_heavy_raft = engine.signal().1.unwrap().clone();
+    assert_eq!(bits(&settled_heavy_raft.gradiometer), bits(&cold_heavy_raft.gradiometer));
+
+    // Control 1: serving `old_rider` with updated `anchor` and `raft` misses by orders of magnitude.
+    let new_anchor = read::contribution(engine.spec(), read::SourceId::Body(0), &shots, &|| false).unwrap();
+    let new_raft = read::contribution(engine.spec(), read::SourceId::Body(1), &shots, &|| false).unwrap();
+    let last = cold_heavy_raft.gradiometer.len() - 1;
+    let stale_rider_sum =
+        new_anchor.gradiometer[last] + new_raft.gradiometer[last] + old_rider.gradiometer[last];
+    assert!(
+        (stale_rider_sum - cold_heavy_raft.gradiometer[last]).abs() > 1.0e-7,
+        "control: stale rider contribution must miss cold read ({stale_rider_sum:e} vs {:e})",
+        cold_heavy_raft.gradiometer[last]
+    );
+
+    // 2. Editing the spring-coupled partner `anchor` (`bodies[0]`: moving its initial position so
+    // the spring pulls harder on `raft`) invalidates BOTH `raft` (`Body(1)`) and `rider` (`Body(2)`).
+    set(&mut engine, "bodies[1].mass", json!(1.0)).unwrap();
+    assert!(engine.settle(LONG));
+    set(&mut engine, "bodies[0].motion.Live.state.position", json!([-10.0, 0.0, 1.0])).unwrap();
+    set(&mut engine, "bodies[0].mass", json!(50.0)).unwrap();
+    assert!(engine.settle(LONG));
+    let cold_coupled = read::signal(engine.spec()).unwrap();
+    let settled_coupled = engine.signal().1.unwrap().clone();
+    assert_eq!(bits(&settled_coupled.gradiometer), bits(&cold_coupled.gradiometer));
+
+    // Control 2: keeping `old_raft` + `old_rider` misses `cold_coupled`.
+    let moved_anchor = read::contribution(engine.spec(), read::SourceId::Body(0), &shots, &|| false).unwrap();
+    let stale_coupled_sum =
+        moved_anchor.gradiometer[last] + old_raft.gradiometer[last] + old_rider.gradiometer[last];
+    assert!(
+        (stale_coupled_sum - cold_coupled.gradiometer[last]).abs() > 1.0e-7,
+        "control: stale coupled raft/rider must miss cold read ({stale_coupled_sum:e} vs {:e})",
+        cold_coupled.gradiometer[last]
+    );
+
+    // 3. Material-weighed live carrier: editing custom material density recomputes the rider.
+    let mut mat_scene = dev::point();
+    mat_scene.duration = 4.0;
+    mat_scene.materials = vec![cav_sim::materials::MaterialSpec {
+        label: "carrier_alloy".into(),
+        density: 1_000.0,
+        colour: "#808080".into(),
+        young: None,
+        poisson: None,
+        conductivity: None,
+        heat_capacity: None,
+        expansion: None,
+        source: None,
+        field: None,
+    }];
+    let mut cube = ShapeSpec::new(ShapeKind::Cuboid { size: [0.5; 3] }, 0.25, 2);
+    cube.material = Some("carrier_alloy".into());
+    mat_scene.bodies = vec![
+        BodySpec::shaped("raft", 1.0, cube, Motion::Live(raft_solo)),
+        BodySpec::moving(
+            "rider",
+            500.0,
+            Motion::In {
+                frame: "raft".into(),
+                motion: Box::new(Motion::Static { position: [0.0, 0.0, 0.6] }),
+            },
+        ),
+    ];
+    assert_eq!(mat_scene.validate(), Ok(()));
+    let mut mat_engine = loaded(mat_scene);
+    assert!(mat_engine.settle(LONG));
+    let before_mat = mat_engine.signal().1.unwrap().clone();
+    set(&mut mat_engine, "materials[0].density", json!(10_000.0)).unwrap();
+    assert!(mat_engine.settle(LONG));
+    let cold_mat = read::signal(mat_engine.spec()).unwrap();
+    let settled_mat = mat_engine.signal().1.unwrap().clone();
+    assert_eq!(bits(&settled_mat.gradiometer), bits(&cold_mat.gradiometer));
+    assert_ne!(bits(&settled_mat.gradiometer), bits(&before_mat.gradiometer));
+}
