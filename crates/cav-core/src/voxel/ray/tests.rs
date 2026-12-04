@@ -401,3 +401,184 @@ fn stopped_queries_exit_early_and_infinite_or_huge_bounds_hold() {
     assert!(o.overlapping(Vec3::from_array([-1.0e20; 3]), Vec3::from_array([-0.9e20; 3])).is_empty());
     assert_eq!(o.highest_overlapping(Vec3::from_array([f64::NAN; 3]), Vec3::from_array([1.0; 3])), None);
 }
+
+#[test]
+fn cast_world_respects_resident_chunks_and_falls_back_to_cover() {
+    // TASK-S25-33 (`cast_world`). Criterion (written before measuring):
+    // (1) On a world of box pieces on an off-origin grid (`pitch = 0.25`, `supersample = 2`), over
+    //     4,000 rays (any direction, axis-aligned, and lattice-aligned) with *every* chunk missing
+    //     (`ChunkLookup::Missing`), `cast_world` returns the exact same `Hit` (cell and `t.to_bits()`)
+    //     as voxelising all chunks and running `Occupancy::cast`, hitting on >= 500 rays.
+    // (2) With a near chunk `[0, 0, 0]` resident (`ChunkLookup::Occupied`) holding a 4-cell hole
+    //     carved through its middle (`y = 4..8, z = 4..8`) even though piece 0's solid box covers
+    //     the whole chunk, AND a far chunk `[20, 0, 0]` (`x = 157.5..165.5` m) non-resident
+    //     (`ChunkLookup::Missing`), a ray through that hole passes straight through the resident
+    //     chunk and hits the far non-resident piece at `x = 157.5` m (`cell[0] = 640`, exact `t`).
+    // (3) With a chunk marked `ChunkLookup::Empty` where a sloped `Terrain`'s conservative `cover`
+    //     is `Cover::Mixed` above the surface, the ray skims past without hitting the conservative
+    //     cover.
+    // Controls:
+    // - Disabling the non-resident fallback (returning `ChunkLookup::Empty` for missing chunks)
+    //   misses on all >= 500 hits in (1) and misses the far piece in (2) (`None`).
+    // - Ignoring the resident chunk (`ChunkLookup::Missing` everywhere) stops at the front wall of
+    //   chunk `[0, 0, 0]` instead of passing through the carved hole, and hits the conservative
+    //   terrain cover in (3).
+    use crate::voxel::Shape;
+    use crate::voxel::morton;
+    use crate::voxel::shape::Cuboid;
+    use crate::voxel::world::{ChunkCells, Piece, Terrain, voxelise_chunk};
+    let g = WorldGrid { origin: Vec3::new(-2.5, 0.75, -1.0), pitch: 0.25, supersample: 2 };
+    let boxes = [
+        Cuboid { centre: Vec3::new(1.5, 4.75, 3.0), half: Vec3::new(4.0, 4.0, 4.0) },
+        Cuboid { centre: Vec3::new(-6.0, 2.25, 1.0), half: Vec3::new(2.5, 3.0, 3.0) },
+        Cuboid { centre: Vec3::new(9.0, 6.25, -0.5), half: Vec3::new(3.0, 3.0, 3.5) },
+        Cuboid { centre: Vec3::new(2.0, 12.0, -4.0), half: Vec3::new(4.5, 3.5, 3.0) },
+        Cuboid { centre: Vec3::new(161.5, 4.75, 3.0), half: Vec3::new(4.0, 4.0, 4.0) },
+    ];
+    let pieces: Vec<Piece<'_>> =
+        boxes.iter().enumerate().map(|(i, b)| Piece { solid: b, material: i as u8 }).collect();
+
+    // Voxelise all chunks of the first four near boxes as the exact reference.
+    let near_pieces = &pieces[..4];
+    let extent = boxes[..4].iter().map(Shape::bounds).reduce(|a, b| a.union(&b)).unwrap();
+    let (lo, hi) = g.bricks_of(0, &extent);
+    let mut bricks = Vec::new();
+    for kz in lo.z..=hi.z {
+        for ky in lo.y..=hi.y {
+            for kx in lo.x..=hi.x {
+                let key = ChunkKey::new(kx, ky, kz);
+                if let Some(chunk) = voxelise_chunk(near_pieces, &g, key).unwrap() {
+                    bricks.push(Brick::of_chunk(&chunk));
+                }
+            }
+        }
+    }
+    let exact = Occupancy::new(g, bricks);
+    let mut rng = Rng(0x7F4A_7C15_9E37_79B9);
+    let mut hits = 0usize;
+    let mut disabled_misses = 0usize;
+    for k in 0..4_000u32 {
+        let (origin, direction, max_t) = ray(&mut rng, k % 4);
+        let got = cast_world(&g, near_pieces, None, |_| ChunkLookup::Missing, origin, direction, max_t);
+        let want = exact.cast(origin, direction, max_t);
+        assert!(!got.stopped && !want.stopped);
+        assert_eq!(
+            got.hit.map(|h| (h.cell, h.t.to_bits())),
+            want.hit.map(|h| (h.cell, h.t.to_bits())),
+            "ray {k} from {origin:?} along {direction:?} to {max_t}"
+        );
+        if want.hit.is_some() {
+            hits += 1;
+            let no_cover =
+                cast_world(&g, near_pieces, None, |_| ChunkLookup::Empty, origin, direction, max_t);
+            disabled_misses += usize::from(no_cover.hit.is_none());
+        }
+    }
+    println!("cast_world vs voxelised Occupancy::cast: {hits} of 4,000 rays hit (all bit-equal)");
+    assert!(hits >= 500, "enough rays hit the world: {hits}");
+    assert_eq!(disabled_misses, hits, "control: disabling non-resident cover misses all {hits} hits");
+
+    // (2) Carved hole in resident chunk [0, 0, 0] (`x = -2.5..5.5`, `y = 0.75..8.75`, `z = -1.0..7.0`)
+    // in front of non-resident far box 4 (`x = 157.5..165.5` = chunk [20, 0, 0]).
+    let corridor = [pieces[0], pieces[4]];
+    let key0 = ChunkKey::new(0, 0, 0);
+    let mut leaves = Vec::new();
+    let full = g.chunk_grid(key0).samples_per_cell() as u8;
+    for z in 0..32u32 {
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                if !(4..8).contains(&y) || !(4..8).contains(&z) {
+                    leaves.push(crate::voxel::Leaf {
+                        key: morton::encode([x, y, z]),
+                        level: 0,
+                        count: full,
+                        material: 0,
+                    });
+                }
+            }
+        }
+    }
+    let carved = ChunkCells { key: key0, leaves, palette: vec![0] };
+    let through_hole = Vec3::new(-10.0, 0.75 + 6.5 * 0.25, -1.0 + 6.5 * 0.25);
+    let got = cast_world(
+        &g,
+        &corridor,
+        None,
+        |k| if k == key0 { ChunkLookup::Occupied(&carved) } else { ChunkLookup::Missing },
+        through_hole,
+        Vec3::X,
+        500.0,
+    );
+    let far_hit = got.hit.expect("passes through resident hole and hits far non-resident piece");
+    assert_eq!(far_hit.cell[0], 640, "far box starts at cell 640 (x = -2.5 + 640 * 0.25 = 157.5)");
+    assert!((far_hit.t - 167.5).abs() < 1e-12, "from x = -10 to 157.5 is 167.5 m: {far_hit:?}");
+
+    // Control A: resident-only (missing -> Empty) misses the far piece completely.
+    let resident_only = cast_world(
+        &g,
+        &corridor,
+        None,
+        |k| if k == key0 { ChunkLookup::Occupied(&carved) } else { ChunkLookup::Empty },
+        through_hole,
+        Vec3::X,
+        500.0,
+    );
+    assert_eq!(resident_only.hit, None, "control: without cover fallback, far piece is missed");
+
+    // Control B: ignoring the resident chunk (`Missing` everywhere) stops at chunk [0, 0, 0]'s front
+    // face (`cell[0] = 0`, `t = 7.5` m) instead of passing through the resident hole.
+    let cover_only = cast_world(&g, &corridor, None, |_| ChunkLookup::Missing, through_hole, Vec3::X, 500.0);
+    assert_eq!(cover_only.hit.map(|h| h.cell[0]), Some(0), "control: cover alone hits front wall");
+    assert!((cover_only.hit.unwrap().t - 7.5).abs() < 1e-12);
+
+    // Control C: off the hole (`y` in solid part of resident chunk [0, 0, 0]), the resident wall stops it.
+    let into_wall = Vec3::new(-10.0, 0.75 + 12.5 * 0.25, -1.0 + 6.5 * 0.25);
+    let wall_hit = cast_world(
+        &g,
+        &corridor,
+        None,
+        |k| if k == key0 { ChunkLookup::Occupied(&carved) } else { ChunkLookup::Missing },
+        into_wall,
+        Vec3::X,
+        500.0,
+    )
+    .hit
+    .expect("hits resident wall");
+    assert_eq!(wall_hit.cell[0], 0);
+
+    // (3) Steep rolling terrain: find a ray skimming just above the surface where `Missing` cover is
+    // conservative (`Some`), while `ChunkLookup::Empty` (known empty after voxelisation) passes cleanly (`None`).
+    let hills = Terrain {
+        lo: [-8.0, -8.0],
+        hi: [8.0, 8.0],
+        bottom: -4.0,
+        level: 0.0,
+        relief: 1.5,
+        wavelength: 4.0,
+        seed: 7,
+    };
+    let hill_pieces = [Piece { solid: &hills, material: 0 }];
+    let mut found_conservative = false;
+    for step in 0..80 {
+        let z = 0.02 + 0.02 * f64::from(step);
+        let origin = Vec3::new(-10.0, 1.1, z);
+        let as_missing = cast_world(&g, &hill_pieces, None, |_| ChunkLookup::Missing, origin, Vec3::X, 30.0);
+        let as_exact = cast_world(
+            &g,
+            &hill_pieces,
+            None,
+            |k| match voxelise_chunk(&hill_pieces, &g, k).unwrap() {
+                Some(c) => ChunkLookup::Occupied(Box::leak(Box::new(ChunkCells::of(&c)))),
+                None => ChunkLookup::Empty,
+            },
+            origin,
+            Vec3::X,
+            30.0,
+        );
+        if as_missing.hit.is_some() && as_exact.hit.is_none() {
+            found_conservative = true;
+            break;
+        }
+    }
+    assert!(found_conservative, "resident Empty suppresses conservative terrain cover above the surface");
+}

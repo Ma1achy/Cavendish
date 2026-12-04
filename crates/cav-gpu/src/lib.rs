@@ -104,7 +104,7 @@ impl Gpu {
         AdapterReport::of(&self.adapter.get_info())
     }
 
-    /// Copies a single-sample `R32Float` texture (such as [`cav_render::PaneTarget`]'s resolved
+    /// Copies a single-sample `R32Float` texture (such as `cav_render::PaneTarget`'s resolved
     /// conservative `min`-depth texture) back to the CPU as `width × height` `f32` values, rows
     /// top to bottom (`0.0` at the Reversed-Z infinite far plane / sky, `1.0` at the near plane).
     /// The texture must have been created with `COPY_SRC`. Waits for the GPU: for tests and

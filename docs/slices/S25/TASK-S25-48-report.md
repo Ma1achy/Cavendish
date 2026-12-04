@@ -3,7 +3,7 @@
 ## Summary
 
 Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md` §2.1–2.4, §6;
-`docs/slices/S25.md` §7.35, §7.41):
+`docs/slices/S25.md` §7.35, §7.43):
 
 1. **Exact octree-merged per-cell coarse `Brick::cells` (`crates/cav-core/src/voxel/{world.rs,ray.rs}`,
    `crates/cav-engine/src/world.rs`; `WL-M3`):**
@@ -33,12 +33,18 @@ Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md
      opaque on the shared face so `whole` bricks never expose unready finer regions behind dithered
      hole-rim bricks), never against resident-but-undrawn chunks or bricks across an LOD step.
    - Preserved intermediate `main` green sequencing (`docs/research/world-lod-and-town.md:270-274`):
-     `shade_quad` shades `band(level)` across all levels `0..11`, `fs_quad_band_ready` (`+2` forward
-     Reversed-Z `DepthBiasState`, `GreaterEqual`) and `fs_quad_band` (`+4` forward bias, `Greater`
-     between fixed-function clip-Z `1.0` `depth_near` and `0.0` `depth_far` sky masks, preserving
-     `BandSkip` `AsBuilt`/`Never`/planted faults) port 2D column seam dithering onto unified quads
-     with **zero `@builtin(frag_depth)`**, and `stand_in_groups` region stencil continues across all
-     levels `0..11`.
+     `shade_quad` shades `band(level)` across all levels `0..11`, `BandMode` (`Opaque`, `SeamOpaque`,
+     `BandReadyOnly`, `BandBoth`) separates Pass 1 (`alpha < 1` `fs_quad_band_ready` with `+2`
+     forward Reversed-Z `DepthBiasState` vs `alpha == 1` `fs_chunk` with `0` or `+2` bias) from Pass 2
+     (`0 < alpha < 1` `fs_quad_band` with `+4` forward bias and `Greater` between fixed-function
+     clip-Z `1.0` `depth_near` and `0.0` `depth_far` sky masks, preserving `BandSkip`
+     `AsBuilt`/`Never`/planted faults with zero pixel difference, including under-camera `blends`
+     bricks during dives/climbs: PR #370 `I1`), and `stand_in_groups` region stencil continues across
+     all levels `0..11`.
+   - PR #370 review fixes (`I1`, `M1`, `M2`): split Pass 1 / Pass 2 `BandMode` with deterministic CPU
+     verification on under-camera `blends` bricks at `[30, 0, 85]` over `town` (`I1`), evicted idle
+     retired/unseen coarse bricks on `QuadArena::take` exhaustion while keeping `gb.count = u32::MAX`
+     when full (`M1`), and reused `WorldGpu::slots_buf` across frames and world resets (`M2`).
    - Retired `fs_brick`, `fs_brick_band`, `@builtin(frag_depth)` (`100 %` hardware Early-Z on
      `fs_chunk`), `MAX_BRICK_OVERDRAW`, `MAX_BURIED_STEPS`, and the `34.14 MB` `store` + `0.13 MB`
      `around` GPU buffers; raised `MAX_CHUNK_SLOTS` and `MAX_BRICK_SLOTS` from `8,192` to `16,384`
@@ -53,6 +59,7 @@ Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md
 | `WL-M2` Early-Z & GPU store (`wl_m2_zero_frag_depth_backface_cull_and_arena_footprint`) | `0` `frag_depth` / `fs_brick` / `MAX_BURIED_STEPS` / `MAX_BRICK_OVERDRAW`; `0 B` brick store; `8,192` slots `<= 20 MiB` in `QuadArena` | **`0`** occurrences; `brick_store_bytes() == 0`; `8,192` `L0..L3` `town` slots = **`334,856` quads = `2,678,848 B` (`2.55 MiB`, `12.8×` smaller)** | Planted `@builtin(frag_depth)` caught; retired `8,192`-slot `store + around` = **`34,275,328 B` (`32.69 MiB > 20 MiB`)** |
 | `WL-M2` CCW winding & `Face::Back` (`wl_m2_all_six_faces_wind_ccw_and_cw_negative_control_culls_walls`) | All 6 faces wind outward CCW (`> 0` normal dot & 2D NDC signed area in persp & ortho across `L0..L11`, `< 0` from behind) | **`100 %` (`96 / 96`)** front-facing triangles positive, **`100 %` (`96 / 96`)** back-facing triangles negative across `L0, L1, L5, L11` | Legacy CW `-axis` (`flip_neg = false`) yields negative NDC area on **`48 / 48` (`100 %`)** `-X, -Y, -Z` triangles |
 | `WL-M2` same-level-drawn neighbour culling (`wl_m2_same_level_drawn_neighbour_culling_seals_lod_steps`) | `0` leaked rays across `L0 \| L1` step with resident-but-undrawn `L1` neighbour | **`0 / 512` (`0.0 %`)** leaked rays | Culling against resident-but-undrawn `L1` `(0, 0, 0)` leaks **`380 / 512` (`74.2 %`)** T-junction rays |
+| `WL-M2` under-camera `blends` split (`wl_m2_under_camera_blend_bricks_never_route_to_opaque_fs_chunk`, PR #370 `I1`) | `0` under-camera `blends` bricks in `!band_ready` (`fs_chunk`) runs under `AsBuilt`, and `0` in `band_runs` (`Pass 2`) | Eye `[30, 0, 85]` over `town`: **`0 / 220`** under-camera `blends` bricks in `fs_chunk` (`220 / 220` in `fs_quad_band_ready`), **`0 / 220`** in `band_runs` (`BandMode::BandReadyOnly`) | Un-split `near_d < end && far_d > start` control misroutes **`220 / 220` (`100 %`)** (`180 / 220` under pre-fix half-brick margin) to `fs_chunk` |
 | `WL-M3` exact coarse `Brick::cells` (`wl_m3_coarse_bricks_preserve_exact_per_cell_materials_and_subblock_control_smears`) | `0.0 %` per-cell mismatch vs `Solid::cover` oracle across `L1, L2, L3`; octree leaf compression | **`0` mismatches (`0.0 %`)** across `2,939,584` L1 (`381,630` leaves, `7.70×`), `399,744` L2 (`105,800` leaves, `3.78×`) and `55,156` L3 (`20,870` leaves, `2.64×`) occupied cells | `4×4×4` (`8³`-cell) sub-block table smears **`16.6 %`** of L1, **`23.7 %`** of L2 and **`35.6 %`** of L3 exposed faces (`>= 15 %`) |
 | `WL-M3` coarse greedy quads (`wl_m3_coarse_greedy_quads_match_per_cell_reference_without_subblock_smear`) | `0.0 %` unit-face material mismatch vs `greedy_mesh_by_cells` on `L1..L3` | **`0` wrong unit faces (`0.0 %`)** across `56,764` L1, `31,436` L2 and `7,124` L3 unit faces | `8³` sub-block table smears **`24.2 %`** of L1, **`23.5 %`** of L2 and **`30.1 %`** of L3 greedy unit faces (`>= 15 %`) |
 | `WL-M2` & `WL-M3` GPU (`gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials` + `gpu_no_lines_at_the_bricks_edges_grazing`) | `Face::Back`, 6-axis `L0..L2` `vs_quad == per_chunk == by_cells`, `0` LOD-step depth holes, `0` grazing lines at `3°–5°`, `0` L2 smeared px | Ready for GPU verification in `wt-verify` | `cw_negative_faces` culls `West/South/Bottom`; `cull_against_undrawn_resident` leaks depth holes; `buried_faces_drawn` draws lines; `smear_coarse_subblock_materials` smears `>= 15 %` L2 px |

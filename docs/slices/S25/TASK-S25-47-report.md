@@ -3,7 +3,7 @@
 ## Summary
 
 Built `TASK-S25-47` (`WL-R1` of `docs/research/world-lod-and-town.md` §4.1, §6;
-`docs/slices/S25.md` §7.38):
+`docs/slices/S25.md` §7.40):
 
 1. **Infinite Reversed-Z `Mat4::perspective` & Reversed-Z `Mat4::orthographic`
    (`crates/cav-core/src/maths.rs`):**
@@ -49,7 +49,7 @@ Built `TASK-S25-47` (`WL-R1` of `docs/research/world-lod-and-town.md` §4.1, §6
 | `WL-R1` `vs_line` near clip (`wl_r1_vs_line_near_clip_handles_behind_camera_endpoints`) | Clean clip across behind-camera endpoints (`w > 0`, `ndc_z == 1.0`, exact `ndc_x`) | Exact within `1e-4` across `d = -0.5 m`, `0.0 m` and `-10,000 km` in perspective & ortho | Legacy `a.z < 0.0` leaves `w <= 0`, dividing by zero at `d = 0` and mirroring `ndc_x < 0` |
 | `WL-R1` `frustum_planes` (`wl_r1_frustum_planes_guard_infinite_far_and_cull_accurately`) | Finite `f32` planes; culls behind `near` & off-axis; keeps to `10,000 km` | All 6 planes finite `f32` (`planes[4] == [0, 0, 0, 1]`), keeps `0.5 m … 10,000 km` | Unguarded `.max(1e-300)` on `r2` overflows `f32` to `INFINITY` |
 | `WL-R1` `Depth24PlusStencil8` fallback (`wl_r1_depth24_adaptive_near_prevents_planetary_sky_underflow`) | `u24 > 0` at planetary horizon across `0.5 m … 10,000 km` altitude | `u24 >= 6 > 0` across all altitudes on `R = 6,371 km`; `K2` `Patch` untouched | Fixed `near = 0.02 m` underflows `u24` to `0` past `335.5 km` / `671.1 km` |
-| `WL-R1` GPU (`gpu_wl_r1_reversed_z_precision_and_zero_z_fighting`) | `0` z-fighting px at `5 km` (`5 cm` gap & forward `DepthBiasState`), ortho occlusion, behind-camera line clip, `0.0` MSAA `min` silhouette resolve | Ready for GPU verification in `wt-verify` | Forward-Z `5 km` overwrites `> 5,000` px; negative `DepthBiasState` draws `0` px; un-reversed ortho inverts `> 5,000` px |
+| `WL-R1` GPU (`gpu_wl_r1_reversed_z_precision_and_zero_z_fighting`) | `0` z-fighting px at `5 km` (`5 cm` gap & forward `DepthBiasState`), ortho occlusion, behind-camera line clip, `0.0` MSAA `min` silhouette resolve | **`0` z-fighting px** (`85 / 85` workspace `gpu_` tests green on `GTX 1660 SUPER`, Vulkan) | Forward-Z `5 km` overwrites `> 5,000` px; negative `DepthBiasState` draws `0` px; un-reversed ortho inverts `> 5,000` px |
 
 ## GPU Tests for Coordinator Verification
 

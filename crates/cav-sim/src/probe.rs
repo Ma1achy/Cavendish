@@ -171,6 +171,7 @@ pub fn probe(
 ) -> Probe {
     let time = time.into();
     let p = Vec3::from_array(point);
+    let poses = crate::Poses::new(scene);
     let mut g = Vec3::ZERO;
     let mut cell: Option<(CellProbe, Arc<VoxTree>)> = None;
     let mut not_counted = Vec::new();
@@ -180,7 +181,7 @@ pub fn probe(
         if time < from || time >= until {
             continue;
         }
-        let pose = body.pose_in(scene, time);
+        let pose = poses.pose(n, time);
         let at = pose.position;
         let Some(shape) = &body.shape else {
             let d = p - at;
@@ -283,7 +284,7 @@ pub fn probe(
         .map(|(t, tower)| {
             let distance = (point[0] - tower.position[0]).hypot(point[1] - tower.position[1]);
             let read = cell.as_ref().map(|(c, tree)| {
-                let at = Vec3::from_array(scene.bodies[c.body].position_in(scene, time));
+                let at = poses.position(c.body, time);
                 crate::voxel_view::leaf_phase_of(scene, c.body, tree, &c.leaf, at, t, time)
             });
             let (phase, why) = match read {

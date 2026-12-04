@@ -84,14 +84,8 @@ pub struct Summary {
     pub reach: f64,
 }
 
-/// `C(n, k)` as a float, for the small `n` used here (at most 32: exact in `f64`).
-fn binomial(n: usize, k: usize) -> f64 {
-    let mut out = 1.0;
-    for i in 0..k {
-        out = out * (n - i) as f64 / (i + 1) as f64;
-    }
-    out
-}
+/// `√3`, rounded to the nearest `f64` (checked bit-for-bit against `3f64.sqrt()` in tests).
+const SQRT_3: f64 = 1.732_050_807_568_877_293_527_446_341_505_872_367;
 
 impl Summary {
     /// No matter, about `centre`.
@@ -136,6 +130,7 @@ impl Summary {
     /// 19h⁴/240)` exactly, the other even `A_k` exactly ([`cube_even_powers`]) and each odd one
     /// the smaller of all its mass at its far corner, `d + h√3/2`, and `√(A_{k−1} A_{k+1})`.
     /// Nothing is added for a mass of 0.
+    #[inline]
     pub fn add_cube(&mut self, at: Vec3, mass: f64, side: f64) {
         if mass == 0.0 {
             return;
@@ -144,50 +139,88 @@ impl Summary {
         let u = [u.x, u.y, u.z];
         let own = mass * side * side / 12.0;
         self.mass += mass;
-        for a in 0..3 {
-            self.first[a] += mass * u[a];
-            for b in a..3 {
-                let delta = if a == b { own } else { 0.0 };
-                self.second[second_index(a, b)] += mass * u[a] * u[b] + delta;
-            }
-        }
-        for (a, b, c) in THIRD {
+        self.first[0] += mass * u[0];
+        self.first[1] += mass * u[1];
+        self.first[2] += mass * u[2];
+        self.second[0] += mass * u[0] * u[0] + own;
+        self.second[3] += mass * u[0] * u[1] + 0.0;
+        self.second[4] += mass * u[0] * u[2] + 0.0;
+        self.second[1] += mass * u[1] * u[1] + own;
+        self.second[5] += mass * u[1] * u[2] + 0.0;
+        self.second[2] += mass * u[2] * u[2] + own;
+        for (slot, &(a, b, c)) in THIRD.iter().enumerate() {
             let spread = |p: usize, q: usize, r: usize| if p == q { own * u[r] } else { 0.0 };
-            self.third[third_index(a, b, c)] +=
+            self.third[slot] +=
                 mass * u[a] * u[b] * u[c] + spread(a, b, c) + spread(a, c, b) + spread(b, c, a);
         }
         // The fourth and fifth, and the even absolute moments below, from each axis's means `E(u_a + v_a)^n`
         // over the cube (`v` the offset within it): its three axes are independent, so a moment
-        // with `n_a` places on axis `a` is `m Π_a E(u_a + v_a)^{n_a}` (TASK-S25-16: one product
-        // a slot, as this is made for every leaf).
-        let means = axis_means(u, side);
-        for (o, n) in self.fourth.iter_mut().zip(FOURTH_COUNTS) {
-            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
-        }
-        for (o, n) in self.fifth.iter_mut().zip(FIFTH_COUNTS) {
-            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
-        }
+        // with `n_a` places on axis `a` is `m Π_a E(u_a + v_a)^{n_a}` (TASK-S25-16, TASK-S25-52).
+        let (low, even_means) = axis_means_split(u, side);
+        add_fourth_and_fifth(&mut self.fourth, &mut self.fifth, mass, &low);
         let weight = mass.abs();
         let d2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
-        let far = d2.sqrt() + 0.5 * side * 3f64.sqrt();
+        let far = d2.sqrt() + 0.5 * side * SQRT_3;
         let h2 = side * side;
         // The even orders exact (`cube_even_powers`; 2 and 4 in closed form), and each odd one
         // the smaller of the far corner's and Cauchy–Schwarz's `√(A_{k−1} A_{k+1})` of the exact
-        // even ones: both hold for the cube alone, so their sum over cubes holds (TASK-S25-16: the
-        // far corner's `A_6` of a cell in a block of two cells a side is about 15 times the truth).
-        let even = if side > 0.0 { even_powers(&means) } else { [0.0; EVEN_POWERS] };
-        let mut power = weight;
-        for (k, a) in self.absolute.iter_mut().enumerate() {
-            *a += match k {
-                0 => weight,
-                2 => weight * (d2 + 0.25 * h2),
-                4 => weight * (d2 * d2 + 5.0 * d2 * h2 / 6.0 + 19.0 * h2 * h2 / 240.0),
-                _ if side == 0.0 => power,
-                _ if k % 2 == 0 => weight * even[k / 2],
-                _ if k + 1 < ABSOLUTE_ORDERS => power.min(weight * (even[k / 2] * even[k / 2 + 1]).sqrt()),
-                _ => power,
-            };
+        // even ones: both hold for the cube alone, so their sum over cubes holds (TASK-S25-16).
+        // TASK-S25-52: keep exact IEEE-754 left-to-right op order while batching the 8 odd
+        // `f64::sqrt` calls into two `[f64; 4]` chunks so LLVM lowers them to SIMD `sqrtpd` /
+        // `vsqrtpd` / `fsqrt` / `f64x2.sqrt` with 0-ULP bit identity.
+        if side > 0.0 {
+            let even = even_powers_from(&even_means);
+            let r0 =
+                [even[0] * even[1], even[1] * even[2], even[2] * even[3], even[3] * even[4]].map(f64::sqrt);
+            let r1 =
+                [even[4] * even[5], even[5] * even[6], even[6] * even[7], even[7] * even[8]].map(f64::sqrt);
+            let mut power = weight;
+            self.absolute[0] += weight;
             power *= far;
+            self.absolute[1] += power.min(weight * r0[0]);
+            power *= far;
+            self.absolute[2] += weight * (d2 + 0.25 * h2);
+            power *= far;
+            self.absolute[3] += power.min(weight * r0[1]);
+            power *= far;
+            self.absolute[4] += weight * (d2 * d2 + 5.0 * d2 * h2 / 6.0 + 19.0 * h2 * h2 / 240.0);
+            power *= far;
+            self.absolute[5] += power.min(weight * r0[2]);
+            power *= far;
+            self.absolute[6] += weight * even[3];
+            power *= far;
+            self.absolute[7] += power.min(weight * r0[3]);
+            power *= far;
+            self.absolute[8] += weight * even[4];
+            power *= far;
+            self.absolute[9] += power.min(weight * r1[0]);
+            power *= far;
+            self.absolute[10] += weight * even[5];
+            power *= far;
+            self.absolute[11] += power.min(weight * r1[1]);
+            power *= far;
+            self.absolute[12] += weight * even[6];
+            power *= far;
+            self.absolute[13] += power.min(weight * r1[2]);
+            power *= far;
+            self.absolute[14] += weight * even[7];
+            power *= far;
+            self.absolute[15] += power.min(weight * r1[3]);
+            self.absolute[16] += weight * even[8];
+        } else {
+            let mut power = weight;
+            for (k, a) in self.absolute.iter_mut().enumerate() {
+                *a += match k {
+                    0 => weight,
+                    2 => weight * (d2 + 0.25 * h2),
+                    4 => weight * (d2 * d2 + 5.0 * d2 * h2 / 6.0 + 19.0 * h2 * h2 / 240.0),
+                    _ if side == 0.0 => power,
+                    _ if k % 2 == 0 => weight * 0.0,
+                    _ if k + 1 < ABSOLUTE_ORDERS => power.min(weight * 0.0f64.sqrt()),
+                    _ => power,
+                };
+                power *= far;
+            }
         }
         self.reach = self.reach.max(far);
     }
@@ -210,18 +243,6 @@ impl Summary {
         self.fifth[fifth_slot(x)]
     }
 
-    /// The raw moment of the axes `x` (none to four of them; the mass for none), about the centre.
-    fn raw(&self, x: &[usize]) -> f64 {
-        match *x {
-            [] => self.mass,
-            [a] => self.first[a],
-            [a, b] => self.second_at(a, b),
-            [a, b, c] => self.third_at(a, b, c),
-            [a, b, c, d] => self.fourth_at(a, b, c, d),
-            _ => unreachable!("raw moments to the fourth"),
-        }
-    }
-
     /// The fourth moment `abcd`, raw, about the centre.
     #[must_use]
     pub const fn fourth_at(&self, a: usize, b: usize, c: usize, d: usize) -> f64 {
@@ -239,6 +260,20 @@ impl Summary {
         let d = [step.x, step.y, step.z];
         let m = self.mass;
         let mut out = Self::empty(to);
+        out.kept = self.kept;
+        if self.is_empty()
+            && m == 0.0
+            && self.first == [0.0; 3]
+            && self.second == [0.0; 6]
+            && self.third == [0.0; 10]
+            && self.fourth == [0.0; 15]
+            && self.fifth == [0.0; 21]
+            && d[0].is_finite()
+            && d[1].is_finite()
+            && d[2].is_finite()
+        {
+            return out;
+        }
         out.mass = m;
         for a in 0..3 {
             out.first[a] = self.first[a] - m * d[a];
@@ -256,7 +291,7 @@ impl Summary {
         // The fourth: Π(u_i − δ_i) expanded, each term once for each choice of its axes.
         for (slot, &(a, b, c, e)) in FOURTH.iter().enumerate() {
             let x = [a, b, c, e];
-            let mut v = self.fourth_at(a, b, c, e);
+            let mut v = self.fourth[slot];
             for skip in 0..4 {
                 let [p, q, r] = others3(x, skip);
                 v -= self.third_at(p, q, r) * d[x[skip]];
@@ -271,25 +306,22 @@ impl Summary {
             }
             out.fourth[slot] = v + m * d[a] * d[b] * d[c] * d[e];
         }
-        // The fifth: Π(u_i − δ_i) expanded over the 32 choices of the places that take `−δ`.
-        for (slot, x) in FIFTH.iter().enumerate() {
+        // The fifth: Π(u_i − δ_i) expanded over the 31 non-empty subsets of `1..32` in exact mask
+        // order (TASK-S25-52: precomputed `-δ` products and raw-moment indices, 0-ULP identical).
+        let neg_d = neg_step_products(d);
+        let mut raw = [0.0f64; 35];
+        raw[0] = m;
+        raw[1..4].copy_from_slice(&self.first);
+        raw[4..10].copy_from_slice(&self.second);
+        raw[10..20].copy_from_slice(&self.third);
+        raw[20..35].copy_from_slice(&self.fourth);
+        for (slot, terms) in FIFTH_SHIFT_TERMS.iter().enumerate() {
             let mut v = self.fifth[slot];
-            for mask in 1u32..32 {
-                let mut rest = [0usize; 4];
-                let (mut n, mut factor) = (0, 1.0);
-                for (k, &axis) in x.iter().enumerate() {
-                    if mask >> k & 1 == 1 {
-                        factor *= -d[axis];
-                    } else {
-                        rest[n] = axis;
-                        n += 1;
-                    }
-                }
-                v += factor * self.raw(&rest[..n]);
+            for &(prod_idx, raw_idx) in terms {
+                v += neg_d[prod_idx as usize] * raw[raw_idx as usize];
             }
             out.fifth[slot] = v;
         }
-        out.kept = self.kept;
         if self.is_empty() {
             return out;
         }
@@ -303,14 +335,17 @@ impl Summary {
     fn carried(&self, delta: f64, reach: f64) -> [f64; ABSOLUTE_ORDERS] {
         let mut out = [0.0; ABSOLUTE_ORDERS];
         out[0] = self.absolute[0];
+        let mut powers = [1.0; ABSOLUTE_ORDERS];
+        for m in 1..ABSOLUTE_ORDERS {
+            powers[m] = powers[m - 1] * delta;
+        }
         let mut cap = self.absolute[0];
         for (l, slot) in out.iter_mut().enumerate().skip(1) {
             cap *= reach;
+            let row = &CHOOSE[l];
             let mut sum = 0.0;
-            let mut power = 1.0;
             for k in (0..=l).rev() {
-                sum += binomial(l, k) * self.absolute[k] * power;
-                power *= delta;
+                sum += row[k] * self.absolute[k] * powers[l - k];
             }
             *slot = sum.min(cap);
         }
@@ -602,6 +637,7 @@ const FIFTH_TIMES: [f64; 21] = {
 };
 
 /// How many places each axis holds in each of [`FOURTH`]'s sets.
+#[cfg(test)]
 const FOURTH_COUNTS: [[usize; 3]; 15] = {
     let mut out = [[0; 3]; 15];
     let mut slot = 0;
@@ -614,6 +650,7 @@ const FOURTH_COUNTS: [[usize; 3]; 15] = {
 };
 
 /// How many places each axis holds in each of [`FIFTH`]'s sets.
+#[cfg(test)]
 const FIFTH_COUNTS: [[usize; 3]; 21] = {
     let mut out = [[0; 3]; 21];
     let mut slot = 0;
@@ -660,6 +697,128 @@ pub const fn fifth_slot(x: [usize; 5]) -> usize {
     FIFTH_AT[x[0] * 81 + x[1] * 27 + x[2] * 9 + x[3] * 3 + x[4]]
 }
 
+/// For each of [`FIFTH`]'s 21 slots and each mask `1..32` in ascending order, `(prod_idx, raw_idx)`
+/// into [`neg_step_products`] (`55` sorted products of `−δ`) and the 35-slot raw-moment buffer
+/// (`[mass, first(3), second(6), third(10), fourth(15)]`), matching the exact `mask = 1..32` order.
+const FIFTH_SHIFT_TERMS: [[(u8, u8); 31]; 21] = {
+    let mut out = [[(0u8, 0u8); 31]; 21];
+    let mut slot = 0;
+    while slot < 21 {
+        let x = FIFTH[slot];
+        let mut mask = 1u32;
+        while mask < 32 {
+            let mut picked = [0usize; 5];
+            let mut rest = [0usize; 4];
+            let (mut np, mut nr) = (0, 0);
+            let mut k = 0;
+            while k < 5 {
+                if (mask >> k) & 1 == 1 {
+                    picked[np] = x[k];
+                    np += 1;
+                } else {
+                    rest[nr] = x[k];
+                    nr += 1;
+                }
+                k += 1;
+            }
+            let prod_idx = match np {
+                1 => picked[0],
+                2 => 3 + second_index(picked[0], picked[1]),
+                3 => 9 + third_index(picked[0], picked[1], picked[2]),
+                4 => 19 + fourth_slot(picked[0], picked[1], picked[2], picked[3]),
+                _ => 34 + fifth_slot(picked),
+            };
+            let raw_idx = match nr {
+                0 => 0,
+                1 => 1 + rest[0],
+                2 => 4 + second_index(rest[0], rest[1]),
+                3 => 10 + third_index(rest[0], rest[1], rest[2]),
+                _ => 20 + fourth_slot(rest[0], rest[1], rest[2], rest[3]),
+            };
+            out[slot][(mask - 1) as usize] = (prod_idx as u8, raw_idx as u8);
+            mask += 1;
+        }
+        slot += 1;
+    }
+    out
+};
+
+/// All 55 non-empty sorted products of `[-d[0], -d[1], -d[2]]` of degree `1..=5`, formed in exact
+/// left-to-right order `(((1.0 * (-d[a0])) * (-d[a1])) * ...)` to match [`FIFTH_SHIFT_TERMS`].
+#[inline]
+fn neg_step_products(d: [f64; 3]) -> [f64; 55] {
+    const SECOND_AXES: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+    let nd = [-d[0], -d[1], -d[2]];
+    let mut out = [0.0f64; 55];
+    out[0] = nd[0];
+    out[1] = nd[1];
+    out[2] = nd[2];
+    for (i, &(a, b)) in SECOND_AXES.iter().enumerate() {
+        out[3 + i] = nd[a] * nd[b];
+    }
+    for (i, &(a, b, c)) in THIRD.iter().enumerate() {
+        out[9 + i] = out[3 + second_index(a, b)] * nd[c];
+    }
+    for (i, &(a, b, c, e)) in FOURTH.iter().enumerate() {
+        out[19 + i] = out[9 + third_index(a, b, c)] * nd[e];
+    }
+    for (i, &[a, b, c, e, f]) in FIFTH.iter().enumerate() {
+        out[34 + i] = out[19 + fourth_slot(a, b, c, e)] * nd[f];
+    }
+    out
+}
+
+/// Unrolled fourth and fifth moment updates from `low[a][n] = E(u_a + v_a)^n` (`n = 0..=5`),
+/// preserving exact left-to-right `(((mass * mx) * my) * mz)` association without dynamic stack loads.
+#[inline(always)]
+fn add_fourth_and_fifth(fourth: &mut [f64; 15], fifth: &mut [f64; 21], mass: f64, low: &[[f64; 6]; 3]) {
+    let [mx, my, mz] = low;
+    macro_rules! prod {
+        ($nx:literal, $ny:literal, $nz:literal) => {
+            mass * mx[$nx] * my[$ny] * mz[$nz]
+        };
+    }
+    // `FOURTH` in exact slot order (`FOURTH_COUNTS`).
+    fourth[0] += prod!(4, 0, 0);
+    fourth[1] += prod!(0, 4, 0);
+    fourth[2] += prod!(0, 0, 4);
+    fourth[3] += prod!(3, 1, 0);
+    fourth[4] += prod!(3, 0, 1);
+    fourth[5] += prod!(1, 3, 0);
+    fourth[6] += prod!(0, 3, 1);
+    fourth[7] += prod!(1, 0, 3);
+    fourth[8] += prod!(0, 1, 3);
+    fourth[9] += prod!(2, 2, 0);
+    fourth[10] += prod!(2, 0, 2);
+    fourth[11] += prod!(0, 2, 2);
+    fourth[12] += prod!(2, 1, 1);
+    fourth[13] += prod!(1, 2, 1);
+    fourth[14] += prod!(1, 1, 2);
+
+    // `FIFTH` in exact lexicographic slot order (`FIFTH_COUNTS`).
+    fifth[0] += prod!(5, 0, 0); // [0,0,0,0,0]
+    fifth[1] += prod!(4, 1, 0); // [0,0,0,0,1]
+    fifth[2] += prod!(4, 0, 1); // [0,0,0,0,2]
+    fifth[3] += prod!(3, 2, 0); // [0,0,0,1,1]
+    fifth[4] += prod!(3, 1, 1); // [0,0,0,1,2]
+    fifth[5] += prod!(3, 0, 2); // [0,0,0,2,2]
+    fifth[6] += prod!(2, 3, 0); // [0,0,1,1,1]
+    fifth[7] += prod!(2, 2, 1); // [0,0,1,1,2]
+    fifth[8] += prod!(2, 1, 2); // [0,0,1,2,2]
+    fifth[9] += prod!(2, 0, 3); // [0,0,2,2,2]
+    fifth[10] += prod!(1, 4, 0); // [0,1,1,1,1]
+    fifth[11] += prod!(1, 3, 1); // [0,1,1,1,2]
+    fifth[12] += prod!(1, 2, 2); // [0,1,1,2,2]
+    fifth[13] += prod!(1, 1, 3); // [0,1,2,2,2]
+    fifth[14] += prod!(1, 0, 4); // [0,2,2,2,2]
+    fifth[15] += prod!(0, 5, 0); // [1,1,1,1,1]
+    fifth[16] += prod!(0, 4, 1); // [1,1,1,1,2]
+    fifth[17] += prod!(0, 3, 2); // [1,1,1,2,2]
+    fifth[18] += prod!(0, 2, 3); // [1,1,2,2,2]
+    fifth[19] += prod!(0, 1, 4); // [1,2,2,2,2]
+    fifth[20] += prod!(0, 0, 5); // [2,2,2,2,2]
+}
+
 /// The six pairs of four places.
 const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 
@@ -696,36 +855,111 @@ pub const EVEN_POWERS: usize = ABSOLUTE_ORDERS / 2 + 1;
 /// moments' bounds (and for tightening them: `plan/IDEAS.md`).
 #[must_use]
 pub fn cube_even_powers(u: Vec3, side: f64) -> [f64; EVEN_POWERS] {
-    even_powers(&axis_means([u.x, u.y, u.z], side))
+    even_powers_from(&axis_even_means([u.x, u.y, u.z], side))
 }
 
-/// For each axis `a`, `E(x + v)^n` with `x = u[a]` for `n = 0 … 16`, `v` uniform on `[−h/2, h/2]`,
-/// `h = side`: `Σ_{j even} C(n, j) x^{n−j} (h/2)^j/(j + 1)`. Every even `n`, and the odd ones to
-/// 5 (all that [`Summary::add_cube`] reads); the odd ones past 5 are left 0.
-fn axis_means(u: [f64; 3], side: f64) -> [[f64; 17]; 3] {
-    // The three axes side by side in the inner loops, and `j` outside `n`, so that no sum waits
-    // on another (TASK-S25-16: made for every leaf; the odd `n` past 5 have no terms).
-    let mut powers = [[1.0f64; 3]; 17];
-    let mut halves = [1.0f64; 17];
+/// Computes `E(u_a + v_a)^n` over `v_a` uniform on `[−h/2, h/2]` (`h = side`) for all three axes
+/// in 4-wide `[f64; 4]` SIMD-friendly lanes, skipping all 90 zero-weight odd orders `n ∈ {7, 9,
+/// 11, 13, 15}` while preserving exact IEEE-754 left-to-right `j = 0, 2, …, n & !1` rounding order.
+/// Returns `(low[a][0..6], even[a][0..9])` (`even[a][i] = E(u_a + v_a)^{2i}`).
+#[inline(always)]
+fn axis_means_split(u: [f64; 3], side: f64) -> ([[f64; 6]; 3], [[f64; EVEN_POWERS]; 3]) {
+    let u4 = [u[0], u[1], u[2], 0.0];
+    let mut p = [[1.0f64; 4]; 17];
+    let mut h = [1.0f64; 17];
     for k in 1..17 {
-        for a in 0..3 {
-            powers[k][a] = powers[k - 1][a] * u[a];
-        }
-        halves[k] = halves[k - 1] * 0.5 * side;
+        p[k] = [p[k - 1][0] * u4[0], p[k - 1][1] * u4[1], p[k - 1][2] * u4[2], p[k - 1][3] * u4[3]];
+        h[k] = h[k - 1] * 0.5 * side;
     }
-    let mut out = [[0.0f64; 3]; 17];
-    for j in (0..17).step_by(2) {
-        for n in j..17 {
-            let w = MEAN_TERMS[n][j] * halves[j];
-            for a in 0..3 {
-                out[n][a] += w * powers[n - j][a];
-            }
-        }
+    macro_rules! mean4 {
+        ($n:literal; 0) => {
+            [0.0 + p[$n][0], 0.0 + p[$n][1], 0.0 + p[$n][2], 0.0 + p[$n][3]]
+        };
+        ($n:literal; 0, $($j:literal),+ $(,)?) => {{
+            let mut acc = [0.0 + p[$n][0], 0.0 + p[$n][1], 0.0 + p[$n][2], 0.0 + p[$n][3]];
+            $(
+                let w = MEAN_TERMS[$n][$j] * h[$j];
+                acc = [
+                    acc[0] + w * p[$n - $j][0],
+                    acc[1] + w * p[$n - $j][1],
+                    acc[2] + w * p[$n - $j][2],
+                    acc[3] + w * p[$n - $j][3],
+                ];
+            )+
+            acc
+        }};
     }
-    std::array::from_fn(|a| std::array::from_fn(|n| out[n][a]))
+    let m0 = mean4!(0; 0);
+    let m1 = mean4!(1; 0);
+    let m2 = mean4!(2; 0, 2);
+    let m3 = mean4!(3; 0, 2);
+    let m4 = mean4!(4; 0, 2, 4);
+    let m5 = mean4!(5; 0, 2, 4);
+    let m6 = mean4!(6; 0, 2, 4, 6);
+    let m8 = mean4!(8; 0, 2, 4, 6, 8);
+    let m10 = mean4!(10; 0, 2, 4, 6, 8, 10);
+    let m12 = mean4!(12; 0, 2, 4, 6, 8, 10, 12);
+    let m14 = mean4!(14; 0, 2, 4, 6, 8, 10, 12, 14);
+    let m16 = mean4!(16; 0, 2, 4, 6, 8, 10, 12, 14, 16);
+    let low = [
+        [m0[0], m1[0], m2[0], m3[0], m4[0], m5[0]],
+        [m0[1], m1[1], m2[1], m3[1], m4[1], m5[1]],
+        [m0[2], m1[2], m2[2], m3[2], m4[2], m5[2]],
+    ];
+    let even = [
+        [m0[0], m2[0], m4[0], m6[0], m8[0], m10[0], m12[0], m14[0], m16[0]],
+        [m0[1], m2[1], m4[1], m6[1], m8[1], m10[1], m12[1], m14[1], m16[1]],
+        [m0[2], m2[2], m4[2], m6[2], m8[2], m10[2], m12[2], m14[2], m16[2]],
+    ];
+    (low, even)
 }
 
-/// `C(n, j)/(j + 1)`: the weight of `x^{n−j} (h/2)^j` in [`axis_means`].
+/// Even-order axis means only (`n = 0, 2, …, 16`), for [`cube_even_powers`] where odd `n = 1, 3, 5`
+/// are not read.
+#[inline(always)]
+fn axis_even_means(u: [f64; 3], side: f64) -> [[f64; EVEN_POWERS]; 3] {
+    let u4 = [u[0], u[1], u[2], 0.0];
+    let mut p = [[1.0f64; 4]; 17];
+    let mut h = [1.0f64; 17];
+    for k in 1..17 {
+        p[k] = [p[k - 1][0] * u4[0], p[k - 1][1] * u4[1], p[k - 1][2] * u4[2], p[k - 1][3] * u4[3]];
+        h[k] = h[k - 1] * 0.5 * side;
+    }
+    macro_rules! mean4 {
+        ($n:literal; 0) => {
+            [0.0 + p[$n][0], 0.0 + p[$n][1], 0.0 + p[$n][2], 0.0 + p[$n][3]]
+        };
+        ($n:literal; 0, $($j:literal),+ $(,)?) => {{
+            let mut acc = [0.0 + p[$n][0], 0.0 + p[$n][1], 0.0 + p[$n][2], 0.0 + p[$n][3]];
+            $(
+                let w = MEAN_TERMS[$n][$j] * h[$j];
+                acc = [
+                    acc[0] + w * p[$n - $j][0],
+                    acc[1] + w * p[$n - $j][1],
+                    acc[2] + w * p[$n - $j][2],
+                    acc[3] + w * p[$n - $j][3],
+                ];
+            )+
+            acc
+        }};
+    }
+    let m0 = mean4!(0; 0);
+    let m2 = mean4!(2; 0, 2);
+    let m4 = mean4!(4; 0, 2, 4);
+    let m6 = mean4!(6; 0, 2, 4, 6);
+    let m8 = mean4!(8; 0, 2, 4, 6, 8);
+    let m10 = mean4!(10; 0, 2, 4, 6, 8, 10);
+    let m12 = mean4!(12; 0, 2, 4, 6, 8, 10, 12);
+    let m14 = mean4!(14; 0, 2, 4, 6, 8, 10, 12, 14);
+    let m16 = mean4!(16; 0, 2, 4, 6, 8, 10, 12, 14, 16);
+    [
+        [m0[0], m2[0], m4[0], m6[0], m8[0], m10[0], m12[0], m14[0], m16[0]],
+        [m0[1], m2[1], m4[1], m6[1], m8[1], m10[1], m12[1], m14[1], m16[1]],
+        [m0[2], m2[2], m4[2], m6[2], m8[2], m10[2], m12[2], m14[2], m16[2]],
+    ]
+}
+
+/// `C(n, j)/(j + 1)`: the weight of `x^{n−j} (h/2)^j` in [`axis_means_split`].
 const MEAN_TERMS: [[f64; 17]; 17] = {
     let mut out = [[0.0f64; 17]; 17];
     let mut n: usize = 0;
@@ -743,28 +977,51 @@ const MEAN_TERMS: [[f64; 17]; 17] = {
     out
 };
 
-/// The means of `s^{2n}` from each axis's [`axis_means`]: by the multinomial theorem and the
-/// axes' independence, `Σ_{i+j+k=n} n!/(i!j!k!) X_i Y_j Z_k` with `X_i` the x axis's mean of its
-/// `2i`-th power, as two convolutions of `X_i/i!`.
-fn even_powers(means: &[[f64; 17]; 3]) -> [f64; EVEN_POWERS] {
-    let scaled =
-        |a: usize| -> [f64; EVEN_POWERS] { std::array::from_fn(|i| means[a][2 * i] * INVERSE_FACTORIAL[i]) };
-    let (xs, ys, zs) = (scaled(0), scaled(1), scaled(2));
-    let (mut xy, mut out) = ([0.0f64; EVEN_POWERS], [0.0f64; EVEN_POWERS]);
-    for i in 0..EVEN_POWERS {
-        for n in i..EVEN_POWERS {
-            xy[n] += xs[i] * ys[n - i];
-        }
+/// The means of `s^{2n}` from each axis's even means `even_means[a][i] = E(u_a + v_a)^{2i}`: by
+/// the multinomial theorem and the axes' independence, `Σ_{i+j+k=n} n!/(i!j!k!) X_i Y_j Z_k` as
+/// two unrolled convolutions of `X_i/i!` in exact `i = 0..=n` and `k = 0..=n` order.
+#[inline(always)]
+fn even_powers_from(even_means: &[[f64; EVEN_POWERS]; 3]) -> [f64; EVEN_POWERS] {
+    let scale = |m: &[f64; EVEN_POWERS]| -> [f64; EVEN_POWERS] {
+        std::array::from_fn(|i| m[i] * INVERSE_FACTORIAL[i])
+    };
+    let (xs, ys, zs) = (scale(&even_means[0]), scale(&even_means[1]), scale(&even_means[2]));
+    macro_rules! conv_xy {
+        ($n:literal; $($i:literal),+ $(,)?) => {{
+            let mut acc = 0.0f64;
+            $( acc += xs[$i] * ys[$n - $i]; )+
+            acc
+        }};
     }
-    for k in 0..EVEN_POWERS {
-        for n in k..EVEN_POWERS {
-            out[n] += xy[n - k] * zs[k];
-        }
+    let xy = [
+        conv_xy!(0; 0),
+        conv_xy!(1; 0, 1),
+        conv_xy!(2; 0, 1, 2),
+        conv_xy!(3; 0, 1, 2, 3),
+        conv_xy!(4; 0, 1, 2, 3, 4),
+        conv_xy!(5; 0, 1, 2, 3, 4, 5),
+        conv_xy!(6; 0, 1, 2, 3, 4, 5, 6),
+        conv_xy!(7; 0, 1, 2, 3, 4, 5, 6, 7),
+        conv_xy!(8; 0, 1, 2, 3, 4, 5, 6, 7, 8),
+    ];
+    macro_rules! conv_xyz {
+        ($n:literal; $($k:literal),+ $(,)?) => {{
+            let mut acc = 0.0f64;
+            $( acc += xy[$n - $k] * zs[$k]; )+
+            acc * FACTORIAL[$n]
+        }};
     }
-    for (o, f) in out.iter_mut().zip(FACTORIAL) {
-        *o *= f;
-    }
-    out
+    [
+        conv_xyz!(0; 0),
+        conv_xyz!(1; 0, 1),
+        conv_xyz!(2; 0, 1, 2),
+        conv_xyz!(3; 0, 1, 2, 3),
+        conv_xyz!(4; 0, 1, 2, 3, 4),
+        conv_xyz!(5; 0, 1, 2, 3, 4, 5),
+        conv_xyz!(6; 0, 1, 2, 3, 4, 5, 6),
+        conv_xyz!(7; 0, 1, 2, 3, 4, 5, 6, 7),
+        conv_xyz!(8; 0, 1, 2, 3, 4, 5, 6, 7, 8),
+    ]
 }
 
 /// `n!` for `n = 0 … 8`, exact in `f64`.

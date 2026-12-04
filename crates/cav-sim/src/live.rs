@@ -1034,10 +1034,12 @@ pub fn impulse(
     impulse_with_materials(body, &[], t, gravity, impulse, point, law)
 }
 
-/// [`impulse`] given `scene`'s custom materials and gravity.
+/// [`impulse`] in `scene`: resolves `In` frames, orientations, spring-coupled live tracks, custom
+/// materials and gravity through [`crate::Poses`].
 ///
 /// # Errors
-/// As [`impulse`].
+/// As [`impulse`], plus a zero or non-finite mass, an unvoxelisable material body, or a reachable
+/// live frame whose rotation is stepped.
 pub fn impulse_in(
     scene: &crate::spec::SceneSpec,
     body: &BodySpec,
@@ -1046,7 +1048,65 @@ pub fn impulse_in(
     point: [f64; 3],
     law: Law,
 ) -> Result<BodySpec, String> {
+    let mass = body.mass_in(scene).map_err(|e| format!("`{}`: {e}", body.label))?;
+    if !(mass.is_finite() && mass > 0.0) {
+        return Err(format!("`{}`: an impulse needs a body of positive mass (got {mass} kg)", body.label));
+    }
+    if let Some(n) = scene
+        .bodies
+        .iter()
+        .position(|b| std::ptr::eq(b, body))
+        .or_else(|| scene.bodies.iter().position(|b| b == body))
+    {
+        return impulse_from_poses(scene, n, body, mass, t, impulse, point, law);
+    }
+    if !body.motion.frame_labels().is_empty() {
+        let mut extended = scene.clone();
+        extended.bodies.push(body.clone());
+        let n = extended.bodies.len() - 1;
+        return impulse_from_poses(&extended, n, body, mass, t, impulse, point, law);
+    }
     impulse_with_materials(body, &scene.materials, t, scene.array.instrument.gravity, impulse, point, law)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn impulse_from_poses(
+    scene: &crate::spec::SceneSpec,
+    n: usize,
+    body: &BodySpec,
+    mass: f64,
+    t: Time,
+    impulse: [f64; 3],
+    point: [f64; 3],
+    law: Law,
+) -> Result<BodySpec, String> {
+    let poses = crate::Poses::of(scene, n);
+    for u in poses.reachable_bodies(n) {
+        if scene.bodies[u].motion.as_live().is_some_and(|l| !l.is_constant_spin()) {
+            return if u == n {
+                Err(format!(
+                    "`{}`: an impulse on a live body that turns under an inertia is not built yet (its spin \
+                     at the instant is not read back from the track)",
+                    body.label
+                ))
+            } else {
+                Err(format!(
+                    "`{}`: an impulse on a body in the frame of live body `{}` that turns under an inertia \
+                     is not built yet (its spin at the instant is not read back from the track)",
+                    body.label, scene.bodies[u].label
+                ))
+            };
+        }
+    }
+    let (pose, velocity, spin0) = match body.motion.as_live() {
+        Some(l) if t < l.at => (poses.pose(n, t), l.state.velocity, l.state.spin),
+        _ => {
+            let (p, v, w) = poses.kinematics(n, t);
+            (p, v.to_array(), w.to_array())
+        }
+    };
+    let law = body.motion.as_live().map_or(law, |l| l.law.clone());
+    apply_impulse(body, mass, t, pose, velocity, spin0, impulse, point, law)
 }
 
 /// [`impulse`] given a scene's custom `materials` slice (`&[]` when only library materials are
@@ -1068,7 +1128,6 @@ pub fn impulse_with_materials(
         return Err(format!("`{}`: an impulse needs a body of positive mass (got {mass} kg)", body.label));
     }
     let pose = body.pose_with_materials(materials, t, gravity);
-    let velocity = body.velocity_with_materials(materials, t, gravity);
     let live = body.motion.as_live();
     if live.is_some_and(|l| !l.is_constant_spin()) {
         return Err(format!(
@@ -1077,10 +1136,40 @@ pub fn impulse_with_materials(
             body.label
         ));
     }
-    let (law, spin0) = match live {
-        Some(l) => (l.law.clone(), l.state.spin),
-        None => (law, [0.0; 3]),
+    let (law, velocity, spin0) = match live {
+        Some(l) => (l.law.clone(), body.velocity_with_materials(materials, t, gravity), l.state.spin),
+        None => {
+            let v_anchor = body.velocity_with_materials(materials, t, gravity);
+            match &body.orientation {
+                None => (law, v_anchor, [0.0; 3]),
+                Some(ori) => {
+                    let w = ori.angular_velocity(t);
+                    let pivot = ori.pivot();
+                    let v = if pivot == Vec3::ZERO {
+                        v_anchor
+                    } else {
+                        (Vec3::from_array(v_anchor) - w.cross(pose.rotation.rotate(pivot))).to_array()
+                    };
+                    (law, v, w.to_array())
+                }
+            }
+        }
     };
+    apply_impulse(body, mass, t, pose, velocity, spin0, impulse, point, law)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_impulse(
+    body: &BodySpec,
+    mass: f64,
+    t: Time,
+    pose: Pose,
+    velocity: [f64; 3],
+    spin0: [f64; 3],
+    impulse: [f64; 3],
+    point: [f64; 3],
+    law: Law,
+) -> Result<BodySpec, String> {
     let r = [point[0] - pose.position.x, point[1] - pose.position.y, point[2] - pose.position.z];
     let arm = [
         r[1] * impulse[2] - r[2] * impulse[1],
@@ -1113,7 +1202,7 @@ pub fn impulse_with_materials(
         orientation: [pose.rotation.w, pose.rotation.x, pose.rotation.y, pose.rotation.z],
         spin,
     };
-    let step = live.map_or(STEP_DEFAULT, |l| l.step);
+    let step = body.motion.as_live().map_or(STEP_DEFAULT, |l| l.step);
     let mut made = body.clone();
     made.motion = Motion::Live(Live { at: t, state, law, step });
     made.orientation = None;
@@ -1178,6 +1267,9 @@ impl Law {
 pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
     let live: Vec<(usize, &Live)> =
         spec.bodies.iter().enumerate().filter_map(|(n, b)| b.motion.as_live().map(|l| (n, l))).collect();
+    if live.is_empty() {
+        return Ok(());
+    }
     if live.len() > MAX_LIVE_BODIES {
         return Err(format!("bodies: {} live bodies; at most {MAX_LIVE_BODIES}", live.len()));
     }
@@ -1218,12 +1310,47 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
             parent[a.max(b)] = a.min(b);
         }
     }
+    let own_end: Vec<f64> =
+        spec.bodies.iter().map(|b| b.vanishes.map_or(spec.duration, |v| v.min(spec.duration))).collect();
+    let mut by_label: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(body_count);
+    for (idx, b) in spec.bodies.iter().enumerate() {
+        by_label.entry(b.label.as_str()).or_insert(idx);
+    }
+    let mut used_by: Vec<Vec<usize>> = vec![Vec::new(); body_count];
+    for (cur, b) in spec.bodies.iter().enumerate() {
+        for label in b.motion.frame_labels() {
+            if let Some(&f) = by_label.get(label) {
+                used_by[f].push(cur);
+            }
+        }
+    }
+    let mut active_until = own_end.clone();
+    let mut seen = vec![false; body_count];
+    let mut queue = std::collections::VecDeque::new();
+    for &(n, _) in &live {
+        if used_by[n].is_empty() {
+            continue;
+        }
+        seen.fill(false);
+        seen[n] = true;
+        queue.push_back(n);
+        let mut end = own_end[n];
+        while let Some(cur) = queue.pop_front() {
+            for &rider in &used_by[cur] {
+                if !std::mem::replace(&mut seen[rider], true) {
+                    end = end.max(own_end[rider]);
+                    queue.push_back(rider);
+                }
+            }
+        }
+        active_until[n] = end;
+    }
     let mut own_steps = vec![0.0_f64; body_count];
     let mut own_span = vec![0.0_f64; body_count];
     let mut group_steps = vec![0.0_f64; body_count];
     for &(n, l) in &live {
-        let body = &spec.bodies[n];
-        let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
+        let end = active_until[n];
         let span = Time::from_seconds(end).since(l.at).max(0.0);
         let steps = span / l.step;
         own_steps[n] = steps;
@@ -1273,8 +1400,7 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
             continue;
         }
         let at = format!("bodies[{n}].motion.Live");
-        let body = &spec.bodies[n];
-        let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
+        let end = active_until[n];
         let trans_steps = if coupled[n] { group_steps[root(&mut parent, n)] } else { own_steps[n] };
         let steps_needed = own_steps[n].max(if trans_stepped { trans_steps } else { 0.0 });
         if steps_needed > MAX_TRACK_STEPS as f64 {

@@ -324,7 +324,8 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         Some(Target::Body(n)) => (spec.bodies[n - 1].label.clone(), theme::STRONG),
         Some(Target::Room) => ("room".to_owned(), theme::STRONG),
         Some(Target::Floor) => ("floor".to_owned(), theme::STRONG),
-        // The world: the piece and cell a click picked, when one did (TASK-S25-13).
+        // The world or one of its pieces: with the cell a click picked, when one did
+        // (TASK-S25-13, TASK-S25-33).
         Some(Target::World) => match (shell.world_pick, spec.world.as_ref()) {
             (Some((cell, Some(p))), Some(w)) if p < w.pieces.len() => (
                 format!("world: {} · cell {} {} {}", w.pieces[p].label, cell[0], cell[1], cell[2]),
@@ -335,6 +336,19 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
             }
             _ => ("world".to_owned(), theme::STRONG),
         },
+        Some(Target::WorldPiece(n)) => {
+            let label = spec
+                .world
+                .as_ref()
+                .and_then(|w| w.pieces.get(n - 1))
+                .map_or_else(|| format!("piece {n}"), |p| p.label.clone());
+            match shell.world_pick {
+                Some((cell, Some(p))) if p + 1 == n => {
+                    (format!("{label} · cell {} {} {}", cell[0], cell[1], cell[2]), theme::STRONG)
+                }
+                _ => (label, theme::STRONG),
+            }
+        }
         None => ("nothing selected".to_owned(), theme::WEAK),
     };
     let mut instrument =
@@ -874,6 +888,7 @@ pub(crate) fn rename_field_at(shell: &mut Shell, ui: &mut egui::Ui, target: Targ
         let path = match target {
             Target::Body(n) => format!("bodies[{}].label", n - 1),
             Target::Tower(n) => format!("array.towers[{}].label", n - 1),
+            Target::WorldPiece(n) => format!("world.pieces[{}].label", n - 1),
             _ => return,
         };
         if keep {
@@ -960,6 +975,7 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
         Some(Target::Room) => ("Room", "room".to_owned()),
         Some(Target::Floor) => ("Floor", "floor".to_owned()),
         Some(Target::World) => ("World", "world".to_owned()),
+        Some(Target::WorldPiece(n)) => ("Piece", format!("world.pieces[{}]", n - 1)),
         Some(Target::Body(n)) => ("Body", format!("bodies[{}]", n - 1)),
     };
     // Every target in the panel the theme's side (S19's review, I6; 20 pt since S20): boxes,
@@ -1216,7 +1232,8 @@ fn draw_gizmo(
     body: usize,
 ) -> Option<crate::tools::Gizmo> {
     let spec = shell.engine.spec();
-    let at = spec.bodies.get(body)?.position(shell.engine.time(), spec.array.instrument.gravity);
+    spec.bodies.get(body)?;
+    let at = spec.body_position(body, shell.engine.time());
     let gizmo = crate::tools::gizmo(shell.engine.view(pane), rect.size(), at)?;
     // Over the pane's picture (painted before it, in the same layer), under any window.
     let painter = ui.painter_at(rect);
@@ -1789,8 +1806,9 @@ fn canvas(
             asked.commands.push(Command::Select(Some(Target::Body(n + 1))));
             shell.world_pick = None;
         } else {
-            if picked.world.is_some() {
-                asked.commands.push(Command::Select(Some(Target::World)));
+            if let Some((_, piece)) = picked.world {
+                let target = piece.map_or(Target::World, |p| Target::WorldPiece(p + 1));
+                asked.commands.push(Command::Select(Some(target)));
             }
             shell.world_pick = picked.world;
         }

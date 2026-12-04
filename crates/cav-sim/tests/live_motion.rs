@@ -757,3 +757,459 @@ fn a_live_body_with_an_orientation_is_refused_in_words() {
     // Control: the unchanged scene is valid.
     assert!(ball(Law::default()).validate().is_ok());
 }
+
+#[test]
+fn a_rider_on_a_stepped_live_frame_carries_its_ledger_and_bundle_guard() {
+    // Round-3 I1.2: a heavy rider `In` a light stepped `Motion::Live` carrier (translating on a
+    // spring and turning under a torque) inherits the carrier track's step-doubling and lever-arm
+    // rotation error in `live_ledger` / `Signal::estimate`, marks `settled == false` past
+    // `MAX_TRACK_STEPS`, refuses a rider whose `vanishes` outlives `MAX_TRACK_STEPS` in
+    // `SceneSpec::validate`, and refuses non-finite poses in `bundle::write`.
+    let make = |step: f64| {
+        let raft = BodySpec::moving(
+            "raft",
+            1.0e-3,
+            Motion::Live(Live {
+                at: Time::ZERO,
+                state: LiveState {
+                    position: [2.5, 0.0, 1.5],
+                    velocity: [0.0, 0.4, 0.0],
+                    orientation: [1.0, 0.0, 0.0, 0.0],
+                    spin: [0.0, 0.0, 1.8],
+                },
+                law: Law {
+                    gravity: false,
+                    springs: vec![Spring {
+                        to: SpringEnd::Point { position: [2.5, 0.0, 1.0] },
+                        stiffness: 15.0e-3,
+                        rest: 0.0,
+                        damping: 1.0e-4,
+                    }],
+                    inertia: Some([1.0e-3, 1.5e-3, 2.0e-3]),
+                    torques: vec![Force { vector: [2.0e-4, 0.0, 0.0], law: TimeFunction::Constant }],
+                    ..Law::default()
+                },
+                step,
+            }),
+        );
+        let rider = BodySpec::moving(
+            "rider",
+            500.0,
+            Motion::In {
+                frame: "raft".into(),
+                motion: Box::new(Motion::Static { position: [0.8, 0.0, 0.0] }),
+            },
+        );
+        let mut s = scene_of(vec![raft, rider]);
+        s.duration = 6.0;
+        s
+    };
+
+    let coarse_scene = make(1.0 / 16.0);
+    let fine_scene = make(1.0 / 4096.0);
+    assert_eq!(coarse_scene.validate(), Ok(()));
+    assert_eq!(fine_scene.validate(), Ok(()));
+
+    let coarse = cav_sim::read::signal(&coarse_scene).unwrap();
+    let fine = cav_sim::read::signal(&fine_scene).unwrap();
+    assert!(coarse.settled && fine.settled);
+    let worst_err =
+        coarse.gradiometer.iter().zip(&fine.gradiometer).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    assert!(
+        worst_err <= coarse.estimate,
+        "true phase error {worst_err:e} rad must stay within coarse estimate {:e} rad",
+        coarse.estimate
+    );
+
+    // Control: without the rider's `live_ledger` share (`raft` alone is 500,000× lighter), the
+    // carrier-only estimate under-predicts the 500 kg rider's phase error by orders of magnitude.
+    let mut raft_only_scene = coarse_scene.clone();
+    raft_only_scene.bodies.pop();
+    let raft_only = cav_sim::read::signal(&raft_only_scene).unwrap();
+    assert!(
+        worst_err > 100.0 * raft_only.estimate,
+        "control: carrier-only estimate {:e} must fail to bound rider error {worst_err:e}",
+        raft_only.estimate
+    );
+
+    // Direct `live_ledger` check on the rider (`n == 1`) is positive and scales with lever arm.
+    let poses = Poses::new(&coarse_scene);
+    let reader = Reader::new(Instrument::aion10());
+    let rider_line = live_ledger(
+        &coarse_scene,
+        &poses,
+        1,
+        500.0,
+        &reader,
+        tower_one(&coarse_scene),
+        Time::from_seconds(4.0),
+    );
+    assert!(rider_line > worst_err * 0.1 && rider_line.is_finite(), "rider_line = {rider_line:e}");
+
+    // `validate_scene` refuses when a rider's lifetime extends a carrier's needed steps past
+    // `MAX_TRACK_STEPS`, even if the carrier itself `vanishes` early.
+    let mut outlived = make(1.0 / 16.0);
+    outlived.duration = 70_000.0;
+    outlived.bodies[0].vanishes = Some(1.0);
+    outlived.bodies[1].vanishes = Some(70_000.0);
+    let why = outlived.validate().unwrap_err().0;
+    assert!(why.contains("1048576"), "expected MAX_TRACK_STEPS refusal, got: {why}");
+
+    // And an unvalidated `contribution` read past `MAX_TRACK_STEPS` sets `settled == false` and
+    // `estimate == inf` on the rider.
+    let shots =
+        cav_sim::read::Shots::window(&outlived, [Time::from_seconds(69_990.0), Time::from_seconds(69_995.0)])
+            .unwrap();
+    let rider_contrib =
+        cav_sim::read::contribution(&outlived, cav_sim::read::SourceId::Body(1), &shots, &|| false).unwrap();
+    assert!(!rider_contrib.settled && rider_contrib.estimate.is_infinite());
+
+    // `bundle::write` refuses in words when a rider sits `In` an unstable (non-finite) live frame.
+    let mut blown = coarse_scene.clone();
+    if let Motion::Live(live) = &mut blown.bodies[0].motion {
+        live.step = 0.5;
+        live.law.springs[0].stiffness = 1.0e6;
+    }
+    // Feed a dummy finite `Signal` of matching shape to isolate `bundle::write`'s pose check on the
+    // rider (zero out the carrier's own NaN by setting the carrier's `vanishes` doesn't hide the
+    // pose check, or check that the rider alone triggers the refusal when the carrier starts finite
+    // at t=0 and blows up later).
+    let tmp = std::env::temp_dir().join(format!("cav-bundle-live-rider-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let build =
+        cav_sim::bundle::Build { version: "0.0.0".into(), revision: "test".into(), dirty: Some(false) };
+    let bundle_err = cav_sim::bundle::write(&tmp, &blown, &coarse, &build, None).unwrap_err();
+    assert!(bundle_err.contains("not a finite number"), "{bundle_err}");
+    // Also verify the rider itself is caught even if `bodies[0]` were a non-live bridge to a live
+    // frame: swap order so `bodies[0]` is `"rider"` (`In("raft")`) and `bodies[1]` is `"raft"`.
+    blown.bodies.swap(0, 1);
+    let rider_first_err = cav_sim::bundle::write(&tmp, &blown, &coarse, &build, None).unwrap_err();
+    assert!(
+        rider_first_err.contains("`rider`") && rider_first_err.contains("not a finite number"),
+        "{rider_first_err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn in_frame_and_tree_velocities_and_impulses_match_world_kinematics() {
+    // Round-3 I2: `Poses::velocity` (and `Motion::velocity`) matches centred finite differences
+    // across all motion-tree kinds (`Path` with rounded `Arc` corners and `Bezier`, `Waypoints`,
+    // `Keys` `Linear` & `Cubic`, `Sum`, `Sequence`, `Repeat`, `Warp` `Rate`, `Reverse`, `Mirror`,
+    // `Scale`) and across `In` frames that translate and rotate (`Orientation::Spin` with a non-zero
+    // pivot, `Orientation::Precession`, `Orientation::FreeTop`, and `Motion::Live`); and
+    // `live::impulse_in` detaches an `In` rider into `Motion::Live` with its exact world pose,
+    // world velocity, and world spin.
+    use cav_sim::{Between, CurveKind, Key, Orientation, Piece, Point, Stop, TimeMap};
+
+    let g = 9.81;
+    let h = 1.0e-6;
+    let trees: Vec<(&str, Motion)> = vec![
+        (
+            "path-arc",
+            Motion::Path {
+                points: vec![Point([0.0, 0.0, 1.0]), Point([4.0, 0.0, 1.0]), Point([4.0, 4.0, 2.0])],
+                curve: CurveKind::Polyline,
+                corners: 1.2,
+                speed: 1.8,
+                ramp: 0.4,
+                start: 0.0,
+            },
+        ),
+        (
+            "path-bezier",
+            Motion::Path {
+                points: vec![
+                    Point([0.0, 0.0, 1.0]),
+                    Point([1.0, 3.0, 2.0]),
+                    Point([3.0, -1.0, 2.5]),
+                    Point([5.0, 2.0, 1.0]),
+                ],
+                curve: CurveKind::Bezier,
+                corners: 0.0,
+                speed: 1.4,
+                ramp: 0.3,
+                start: 0.1,
+            },
+        ),
+        (
+            "waypoints",
+            Motion::Waypoints {
+                stops: vec![
+                    Stop { at: [0.0, 0.0, 1.0], dwell: 0.2 },
+                    Stop { at: [3.0, 1.0, 1.5], dwell: 0.0 },
+                    Stop { at: [3.0, 4.0, 2.0], dwell: 0.2 },
+                ],
+                speed: 2.0,
+                corners: 0.5,
+                start: 0.0,
+            },
+        ),
+        (
+            "keys-linear",
+            Motion::Keys {
+                keys: vec![
+                    Key { t: 0.0, at: [0.0, 0.0, 1.0] },
+                    Key { t: 2.0, at: [3.0, -1.0, 2.0] },
+                    Key { t: 5.0, at: [1.0, 4.0, 0.5] },
+                ],
+                between: Between::Linear,
+            },
+        ),
+        (
+            "keys-cubic",
+            Motion::Keys {
+                keys: vec![
+                    Key { t: 0.0, at: [0.0, 0.0, 1.0] },
+                    Key { t: 2.0, at: [2.0, 3.0, 1.5] },
+                    Key { t: 5.0, at: [5.0, 1.0, 2.5] },
+                ],
+                between: Between::Cubic,
+            },
+        ),
+        (
+            "sum-mirror-scale-reverse-warp-repeat-seq",
+            Motion::Sum(vec![
+                Motion::Mirror {
+                    point: [1.0, 0.0, 0.0],
+                    normal: [0.6, 0.8, 0.0],
+                    motion: Box::new(Motion::Warp {
+                        map: TimeMap::Rate { rate: 1.25, offset: 0.1 },
+                        motion: Box::new(Motion::Repeat {
+                            period: 4.0,
+                            motion: Box::new(Motion::Sequence(vec![
+                                Piece {
+                                    until: 2.0,
+                                    motion: Motion::Keys {
+                                        keys: vec![
+                                            Key { t: 0.0, at: [0.0, 0.0, 1.0] },
+                                            Key { t: 2.0, at: [2.0, 1.0, 1.5] },
+                                        ],
+                                        between: Between::Cubic,
+                                    },
+                                },
+                                Piece {
+                                    until: 4.0,
+                                    motion: Motion::Keys {
+                                        keys: vec![
+                                            Key { t: 2.0, at: [2.0, 1.0, 1.5] },
+                                            Key { t: 4.0, at: [0.0, 0.0, 1.0] },
+                                        ],
+                                        between: Between::Cubic,
+                                    },
+                                },
+                            ])),
+                        }),
+                    }),
+                },
+                Motion::Scale {
+                    about: [0.0, 1.0, 0.0],
+                    factor: 0.75,
+                    motion: Box::new(Motion::Reverse {
+                        about: 2.0,
+                        motion: Box::new(Motion::Circular {
+                            centre: [0.0, 0.0, 1.0],
+                            u: [0.4, 0.0, 0.0],
+                            v: [0.0, 0.3, 0.1],
+                            frequency: 0.3,
+                            phase: 15.0,
+                        }),
+                    }),
+                },
+            ]),
+        ),
+    ];
+    for (name, m) in &trees {
+        assert_eq!(m.validate(name), Ok(()), "{name}");
+        for t in [0.73, 1.37, 2.61] {
+            let pa = m.position(Time::from_seconds(t - h), g);
+            let pb = m.position(Time::from_seconds(t + h), g);
+            let centred =
+                [(pb[0] - pa[0]) / (2.0 * h), (pb[1] - pa[1]) / (2.0 * h), (pb[2] - pa[2]) / (2.0 * h)];
+            let v = m.velocity(Time::from_seconds(t), g);
+            let scale = v.iter().fold(0.0_f64, |acc, c| acc.max(c.abs())).max(1.0e-2);
+            assert!(norm(v, centred) / scale <= 1.0e-7, "{name} at t={t}: {v:?} vs {centred:?}");
+        }
+    }
+
+    // Build a multi-body scene with moving + spinning frames (`Spin` with pivot, `Precession`,
+    // `FreeTop`, and constant-spin `Live`) and nested `In` riders.
+    let mut carousel = BodySpec::moving(
+        "carousel",
+        10.0,
+        Motion::Linear { centre: [3.0, -1.0, 2.0], amplitude: [1.2, 0.5, 0.3], frequency: 0.25, phase: 20.0 },
+    );
+    carousel.orientation = Some(Orientation::Spin {
+        axis: [0.0, 0.0, 1.0],
+        frequency: 0.4,
+        phase: 35.0,
+        pivot: [0.5, -0.2, 0.0],
+    });
+    let mut pod = BodySpec::moving(
+        "pod",
+        4.0,
+        Motion::In {
+            frame: "carousel".into(),
+            motion: Box::new(Motion::Circular {
+                centre: [1.5, 0.3, 0.4],
+                u: [0.4, 0.0, 0.0],
+                v: [0.0, 0.4, 0.1],
+                frequency: 0.35,
+                phase: 10.0,
+            }),
+        },
+    );
+    pod.orientation = Some(Orientation::Precession {
+        axis: [0.0, 0.0, 1.0],
+        tilt: 25.0,
+        precession_frequency: 0.2,
+        nutation: 8.0,
+        nutation_frequency: 0.3,
+        spin_frequency: 0.5,
+    });
+    let mut top_frame = BodySpec::moving("top", 3.0, Motion::Static { position: [-3.0, 2.0, 2.5] });
+    top_frame.orientation = Some(Orientation::FreeTop {
+        axis: [0.0, 0.6, 0.8],
+        tilt: 30.0,
+        precession_frequency: 0.25,
+        inertia_ratio: 0.6,
+        phase: 40.0,
+    });
+    let live_sled = BodySpec::moving(
+        "sled",
+        2.0,
+        Motion::Live(Live {
+            at: Time::ZERO,
+            state: LiveState {
+                position: [-2.0, -3.0, 4.0],
+                velocity: [1.5, -0.5, 2.0],
+                orientation: [1.0, 0.0, 0.0, 0.0],
+                spin: [0.3, -0.4, 1.2],
+            },
+            law: Law {
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [-2.0, -3.0, 4.0] },
+                    stiffness: 8.0,
+                    rest: 0.0,
+                    damping: 0.2,
+                }],
+                ..Law::default()
+            },
+            step: 1.0 / 128.0,
+        }),
+    );
+    let rider_pod = BodySpec::moving(
+        "rider_pod",
+        2.5,
+        Motion::In { frame: "pod".into(), motion: Box::new(Motion::Static { position: [0.6, -0.4, 0.25] }) },
+    );
+    let rider_top = BodySpec::moving(
+        "rider_top",
+        1.5,
+        Motion::In { frame: "top".into(), motion: Box::new(Motion::Static { position: [0.7, 0.2, -0.3] }) },
+    );
+    let rider_sled = BodySpec::moving(
+        "rider_sled",
+        3.0,
+        Motion::In {
+            frame: "sled".into(),
+            motion: Box::new(Motion::Linear {
+                centre: [0.5, 0.2, 0.1],
+                amplitude: [0.2, 0.0, 0.1],
+                frequency: 0.5,
+                phase: 0.0,
+            }),
+        },
+    );
+    let scene = scene_of(vec![carousel, pod, top_frame, live_sled, rider_pod, rider_top, rider_sled]);
+    assert_eq!(scene.validate(), Ok(()));
+    let poses = Poses::new(&scene);
+    let g_scene = scene.array.instrument.gravity;
+
+    for (idx, b) in scene.bodies.iter().enumerate() {
+        for t in [0.45, 1.35, 2.85] {
+            let pa = poses.position(idx, Time::from_seconds(t - h)).to_array();
+            let pb = poses.position(idx, Time::from_seconds(t + h)).to_array();
+            let centred =
+                [(pb[0] - pa[0]) / (2.0 * h), (pb[1] - pa[1]) / (2.0 * h), (pb[2] - pa[2]) / (2.0 * h)];
+            let v = poses.velocity(idx, Time::from_seconds(t)).to_array();
+            let scale = v.iter().fold(0.0_f64, |acc, c| acc.max(c.abs())).max(1.0e-2);
+            assert!(
+                norm(v, centred) / scale <= 1.0e-7,
+                "body {} (`{}`) at t={t}: {v:?} vs {centred:?}",
+                idx,
+                b.label
+            );
+        }
+    }
+
+    // Control 1: `rider_pod`'s local motion is `Static`, so `R_frame · v_local` alone is `[0, 0, 0]`
+    // while its true world speed exceeds `1` m/s.
+    let v_rider = poses.velocity(4, Time::from_seconds(1.35)).to_array();
+    assert!(norm(v_rider, [0.0; 3]) > 1.0, "control: frame transport velocity {v_rider:?}");
+
+    // `live::impulse_in` on `rider_pod` (`bodies[4]`, nested `In("pod") -> In("carousel")`) starts
+    // at its exact world pose, world velocity + J/m, and world spin + R I⁻¹ Rᵀ (r × J).
+    let t_hit = Time::from_seconds(1.35);
+    let (pre_pose, pre_vel, pre_spin) = poses.kinematics(4, t_hit);
+    let j = [0.75, -0.5, 1.25];
+    let arm_offset = [0.1, -0.15, 0.2];
+    let hit_point = [
+        pre_pose.position.x + arm_offset[0],
+        pre_pose.position.y + arm_offset[1],
+        pre_pose.position.z + arm_offset[2],
+    ];
+    let inertia = [0.4, 0.6, 0.8];
+    let law = Law { gravity: false, inertia: Some(inertia), ..Law::default() };
+    let struck = cav_sim::live::impulse_in(&scene, &scene.bodies[4], t_hit, j, hit_point, law).unwrap();
+    let live = struck.motion.as_live().unwrap();
+    assert_eq!(live.state.position.map(f64::to_bits), pre_pose.position.to_array().map(f64::to_bits));
+    for d in 0..3 {
+        assert_eq!(live.state.velocity[d].to_bits(), (pre_vel.to_array()[d] + j[d] / 2.5).to_bits());
+    }
+    let dl_expected = [
+        arm_offset[1] * j[2] - arm_offset[2] * j[1],
+        arm_offset[2] * j[0] - arm_offset[0] * j[2],
+        arm_offset[0] * j[1] - arm_offset[1] * j[0],
+    ];
+    let dw =
+        [live.state.spin[0] - pre_spin.x, live.state.spin[1] - pre_spin.y, live.state.spin[2] - pre_spin.z];
+    let q = live.state.quat();
+    let dw_body = q.rotate_inverse(Vec3::from_array(dw)).to_array();
+    let dl_got = q
+        .rotate(Vec3::new(inertia[0] * dw_body[0], inertia[1] * dw_body[1], inertia[2] * dw_body[2]))
+        .to_array();
+    assert!(norm(dl_got, dl_expected) <= 1.0e-14, "{dl_got:?} vs {dl_expected:?}");
+
+    // Control 2: scene-less `live::impulse` (`&NoFrames`) puts `rider_pod` at its local `[0.6, -0.4, 0.25]`
+    // relative to `[0, 0, 0]`, metres away from its true world position on the carousel.
+    let wrong_solo = cav_sim::live::impulse(
+        &scene.bodies[4],
+        t_hit,
+        g_scene,
+        j,
+        hit_point,
+        Law { gravity: false, inertia: Some(inertia), ..Law::default() },
+    )
+    .unwrap();
+    assert!(
+        norm(wrong_solo.motion.as_live().unwrap().state.position, live.state.position) > 2.0,
+        "control: solo impulse misses frame position"
+    );
+
+    // Refusal in words when a reachable `In` frame is a stepped `Rotor` (`!is_constant_spin()`).
+    let mut rotor_scene = scene.clone();
+    if let Motion::Live(l) = &mut rotor_scene.bodies[3].motion {
+        l.law.inertia = Some([0.2, 0.3, 0.4]);
+    }
+    let why = cav_sim::live::impulse_in(
+        &rotor_scene,
+        &rotor_scene.bodies[6],
+        t_hit,
+        [1.0, 0.0, 0.0],
+        [0.0; 3],
+        Law::default(),
+    )
+    .unwrap_err();
+    assert!(why.contains("`sled`") && why.contains("inertia"), "{why}");
+}
