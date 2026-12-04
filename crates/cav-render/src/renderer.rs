@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use cav_gpu::Gpu;
-use cav_gpu::wgpu::{self, util::DeviceExt};
+use cav_gpu::wgpu;
 use cav_sim::DrawStyle;
 
 use crate::camera::Camera;
@@ -138,16 +138,134 @@ impl PaneTarget {
     }
 }
 
+/// Minimum byte capacity allocated when a grow-only scene vertex buffer is first created.
+const MIN_SCENE_BUFFER_BYTES: u64 = 4096;
+
+/// Buffer allocation and upload counters for [`Renderer`]'s persistent scene buffers
+/// (`TASK-S25-46`, `WL-M4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneBufferStats {
+    /// Number of `wgpu::Buffer` creations for the scene globals uniform (`1` per [`Renderer`]).
+    pub globals_allocs: u64,
+    /// Number of `wgpu::BindGroup` creations for the scene globals (`1` per [`Renderer`]).
+    pub bind_group_allocs: u64,
+    /// Number of `wgpu::Buffer` creations (initial + power-of-two growth) for triangle vertices.
+    pub triangle_allocs: u64,
+    /// Number of `wgpu::Buffer` creations (initial + power-of-two growth) for thick-line instances.
+    pub line_allocs: u64,
+    /// Current capacity in bytes of the persistent triangle vertex buffer.
+    pub triangle_capacity: u64,
+    /// Current capacity in bytes of the persistent line instance buffer.
+    pub line_capacity: u64,
+    /// Total `queue.write_buffer` uploads issued to the scene buffers.
+    pub writes: u64,
+}
+
+/// Computes the new capacity when a grow-only scene buffer of `current` bytes needs `needed`
+/// bytes within `max_buffer_size`; returns `None` when the existing buffer already fits.
+fn grow_capacity(needed: u64, current: u64, max_buffer_size: u64) -> Option<u64> {
+    if needed == 0 || needed <= current {
+        return None;
+    }
+    let grown = needed
+        .max(MIN_SCENE_BUFFER_BYTES)
+        .checked_next_power_of_two()
+        .map_or(max_buffer_size, |p| p.min(max_buffer_size))
+        .max(needed);
+    Some(grown)
+}
+
+#[derive(Debug)]
+struct GrowBuffer {
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+    allocs: u64,
+}
+
+impl GrowBuffer {
+    const fn new() -> Self {
+        Self { buffer: None, capacity: 0, allocs: 0 }
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        contents: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> Option<(&wgpu::Buffer, u64)> {
+        let needed = contents.len() as u64;
+        if needed == 0 {
+            return None;
+        }
+        if let Some(new_cap) = grow_capacity(needed, self.capacity, device.limits().max_buffer_size) {
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: new_cap,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity = new_cap;
+            self.allocs += 1;
+        }
+        let buf = self.buffer.as_ref().expect("allocated above");
+        queue.write_buffer(buf, 0, contents);
+        Some((buf, needed))
+    }
+}
+
+/// Persistent grow-only scene uniform and vertex buffers (`TASK-S25-46`, `WL-M4`), replacing
+/// per-frame `create_buffer_init` and `create_bind_group` allocations.
+#[derive(Debug)]
+struct SceneBuffers {
+    globals: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    triangles: GrowBuffer,
+    lines: GrowBuffer,
+    writes: u64,
+}
+
+impl SceneBuffers {
+    fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: globals_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
+        Self { globals, bind_group, triangles: GrowBuffer::new(), lines: GrowBuffer::new(), writes: 0 }
+    }
+
+    const fn stats(&self) -> SceneBufferStats {
+        SceneBufferStats {
+            globals_allocs: 1,
+            bind_group_allocs: 1,
+            triangle_allocs: self.triangles.allocs,
+            line_allocs: self.lines.allocs,
+            triangle_capacity: self.triangles.capacity,
+            line_capacity: self.lines.capacity,
+            writes: self.writes,
+        }
+    }
+}
+
 /// The pipelines. Make one per device and keep it.
 #[derive(Debug)]
 pub struct Renderer {
-    globals_layout: wgpu::BindGroupLayout,
     mesh: wgpu::RenderPipeline,
     mesh_xray: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     line_xray: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
     world: crate::world::WorldPipelines,
+    /// Persistent grow-only uniform and vertex buffers for scene geometry (`TASK-S25-46`).
+    scene_buffers: std::sync::Mutex<SceneBuffers>,
     /// The world's GPU copies (chunk meshes, the brick store), kept between frames.
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// Profiling only: the last frame's GPU times, ms (cull, ground and bodies, chunks, bricks,
@@ -269,6 +387,7 @@ impl Renderer {
                 cache: None,
             })
         };
+        let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(device, &globals_layout));
         Self {
             mesh: pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false),
             mesh_xray: pipeline("mesh, x-ray", "vs_mesh", "fs_mesh", Some(&mesh_buffer), true),
@@ -276,10 +395,10 @@ impl Renderer {
             line_xray: pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true),
             ground: pipeline("ground", "vs_ground", "fs_ground", None, false),
             world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
+            scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             gpu_times: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
-            globals_layout,
             samples,
         }
     }
@@ -414,6 +533,13 @@ impl Renderer {
         *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = colour;
     }
 
+    /// Allocation and `write_buffer` upload counters of this renderer's persistent scene buffers
+    /// (`TASK-S25-46`, `WL-M4`).
+    #[must_use]
+    pub fn scene_buffer_stats(&self) -> SceneBufferStats {
+        self.scene_buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
+    }
+
     /// The world's pipelines and GPU copies, for tests of the culling against its CPU twin.
     pub fn world_parts(&self) -> (&crate::world::WorldPipelines, &std::sync::Mutex<crate::world::WorldGpu>) {
         (&self.world, &self.world_gpu)
@@ -450,24 +576,39 @@ impl Renderer {
             background: [r, g, b, 1.0],
         };
         let device = &gpu.device;
-        let buffer = |label, contents: &[u8], usage| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
+        let queue = &gpu.queue;
+        // Held through `queue.submit` so staged `write_buffer` uploads and command submission stay
+        // paired in queue order even if multiple panes or threads share one `Renderer`.
+        let mut scene_buffers = self.scene_buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sb = &mut *scene_buffers;
+        queue.write_buffer(&sb.globals, 0, bytemuck::bytes_of(&globals));
+        sb.writes += 1;
+        let triangle_bytes = if !things.triangles.is_empty() {
+            let out = sb.triangles.upload(
+                device,
+                queue,
+                "triangles",
+                bytemuck::cast_slice(&things.triangles),
+                wgpu::BufferUsages::VERTEX,
+            );
+            sb.writes += u64::from(out.is_some());
+            out.map(|(_, bytes)| bytes)
+        } else {
+            None
         };
-        let globals_buffer = buffer("globals", bytemuck::bytes_of(&globals), wgpu::BufferUsages::UNIFORM);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &self.globals_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_buffer.as_entire_binding() }],
-        });
-        let triangles = (!things.triangles.is_empty()).then(|| {
-            buffer("triangles", bytemuck::cast_slice(&things.triangles), wgpu::BufferUsages::VERTEX)
-        });
-        let lines = (!things.lines.is_empty())
-            .then(|| buffer("lines", bytemuck::cast_slice(&things.lines), wgpu::BufferUsages::VERTEX));
+        let line_bytes = if !things.lines.is_empty() {
+            let out = sb.lines.upload(
+                device,
+                queue,
+                "lines",
+                bytemuck::cast_slice(&things.lines),
+                wgpu::BufferUsages::VERTEX,
+            );
+            sb.writes += u64::from(out.is_some());
+            out.map(|(_, bytes)| bytes)
+        } else {
+            None
+        };
 
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pane") });
@@ -521,15 +662,17 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &sb.bind_group, &[]);
             pass.set_stencil_reference(crate::world::READY_STENCIL);
             if ground.is_some() {
                 pass.set_pipeline(&self.ground);
                 pass.draw(0..6, 0..1);
             }
-            if let Some(triangles) = &triangles {
+            if let Some(bytes) = triangle_bytes
+                && let Some(triangles) = &sb.triangles.buffer
+            {
                 pass.set_pipeline(if xray { &self.mesh_xray } else { &self.mesh });
-                pass.set_vertex_buffer(0, triangles.slice(..));
+                pass.set_vertex_buffer(0, triangles.slice(..bytes));
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
             if let Some(q) = &queries {
@@ -537,14 +680,16 @@ impl Renderer {
             }
             if let Some((gpu_world, draw)) = world {
                 gpu_world.draw(&self.world, &mut pass, draw, queries.as_ref());
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             if let Some(q) = &queries {
                 pass.write_timestamp(q, 4);
             }
-            if let Some(lines) = &lines {
+            if let Some(bytes) = line_bytes
+                && let Some(lines) = &sb.lines.buffer
+            {
                 pass.set_pipeline(if xray { &self.line_xray } else { &self.line });
-                pass.set_vertex_buffer(0, lines.slice(..));
+                pass.set_vertex_buffer(0, lines.slice(..bytes));
                 pass.draw(0..6, 0..things.lines.len() as u32);
             }
             if let Some(q) = &queries {
@@ -569,6 +714,7 @@ impl Renderer {
             read
         });
         gpu.queue.submit([encoder.finish()]);
+        drop(scene_buffers);
         if let Some(read) = readback {
             let slice = read.slice(..);
             slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -699,5 +845,49 @@ mod tests {
         assert_ne!(decode_png(&encode_png(&other, size).unwrap()).unwrap().0, rgba);
         assert!(encode_png(&rgba, [5, 4]).is_err());
         assert!(decode_png(b"not a png").is_err());
+    }
+
+    #[test]
+    fn wl_m4_scene_buffers_grow_only_and_retire_per_frame_buffer_init() {
+        // WL-M4 (`docs/research/world-lod-and-town.md` §2.4, §6):
+        // Persistent `SceneBuffers` grow by powers of two within `max_buffer_size` and allocate
+        // 0 buffers on steady, smaller or empty frames.
+        let max_buf = 256 << 20;
+        let mut cap = 0u64;
+        let mut allocs = 0u64;
+        let mut control_per_frame_allocs = 0u64;
+        for frame in 0..500u64 {
+            let needed = match frame {
+                0 => 2_400,
+                100 => 0,
+                250 => 9_000,
+                _ => 1_800 + (frame % 600),
+            };
+            if needed > 0 {
+                control_per_frame_allocs += 1;
+            }
+            if let Some(new_cap) = grow_capacity(needed, cap, max_buf) {
+                assert!(new_cap >= needed && new_cap <= max_buf);
+                assert!(new_cap > cap);
+                cap = new_cap;
+                allocs += 1;
+            }
+        }
+        assert_eq!(allocs, 2, "expected 1 initial + 1 growth allocation across 500 frames");
+        assert_eq!(cap, 16_384);
+        // Control: per-frame `create_buffer_init` allocates on every non-empty frame (499 >> 2).
+        assert_eq!(control_per_frame_allocs, 499);
+
+        // Non-power-of-two `max_buffer_size` clamps cleanly without overflowing it.
+        assert_eq!(grow_capacity(9_000, 4_096, 12_000), Some(12_000));
+        assert_eq!(grow_capacity(12_000, 12_000, 12_000), None);
+
+        // Source guard: production `renderer.rs` has zero `create_buffer_init` calls.
+        let src = include_str!("renderer.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("production half");
+        let has_init = |s: &str| s.contains(".create_buffer_init(");
+        assert!(!has_init(prod), "production renderer.rs still calls create_buffer_init");
+        // Control: a planted call is caught.
+        assert!(has_init("device.create_buffer_init(&desc)"));
     }
 }
