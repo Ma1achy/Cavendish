@@ -155,7 +155,10 @@ pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-render", &["cav-core", "cav-sim", "cav-gpu"]),
     ("cav-plot", &["cav-core", "cav-sim", "cav-engine", "cav-gpu", "cav-render"]),
     ("cav-app", &["cav-core", "cav-sim", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
-    ("cav", &["cav-core", "cav-sim", "cav-data", "cav-infer", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
+    (
+        "cav",
+        &["cav-core", "cav-sim", "cav-data", "cav-infer", "cav-engine", "cav-gpu", "cav-render", "cav-plot"],
+    ),
     ("cav-validate", &[]),
     ("cav-memtest", &[]),
     ("xtask", &[]),

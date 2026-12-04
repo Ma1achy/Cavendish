@@ -79,7 +79,9 @@ impl Matrix {
     #[must_use]
     pub fn mul_vec(&self, x: &[f64]) -> Vec<f64> {
         assert_eq!(x.len(), self.cols);
-        (0..self.rows).map(|r| self.data[r * self.cols..(r + 1) * self.cols].iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+        (0..self.rows)
+            .map(|r| self.data[r * self.cols..(r + 1) * self.cols].iter().zip(x).map(|(a, b)| a * b).sum())
+            .collect()
     }
 
     /// The Gram matrix `AᵀA` (`cols × cols`), symmetric.
@@ -104,9 +106,9 @@ impl Matrix {
     pub fn mul_t_vec(&self, y: &[f64]) -> Vec<f64> {
         assert_eq!(y.len(), self.rows);
         let mut out = vec![0.0; self.cols];
-        for r in 0..self.rows {
+        for (r, &yr) in y.iter().enumerate().take(self.rows) {
             for (c, o) in out.iter_mut().enumerate() {
-                *o += self.get(r, c) * y[r];
+                *o += self.get(r, c) * yr;
             }
         }
         out
@@ -122,7 +124,9 @@ impl Matrix {
 /// [`InferError::NotPositiveDefinite`] when `a` is not square or not positive definite.
 pub fn cholesky(a: &Matrix) -> Result<Matrix, InferError> {
     if a.rows != a.cols {
-        return Err(InferError::NotPositiveDefinite { detail: format!("{}×{} is not square", a.rows, a.cols) });
+        return Err(InferError::NotPositiveDefinite {
+            detail: format!("{}×{} is not square", a.rows, a.cols),
+        });
     }
     let n = a.rows;
     let biggest = (0..n).map(|i| a.get(i, i)).fold(0.0_f64, f64::max);
@@ -132,7 +136,7 @@ pub fn cholesky(a: &Matrix) -> Result<Matrix, InferError> {
         for k in 0..j {
             d -= l.get(j, k) * l.get(j, k);
         }
-        if !(d > 1e-14 * biggest) || !d.is_finite() {
+        if !d.is_finite() || d <= 1e-14 * biggest {
             return Err(InferError::NotPositiveDefinite { detail: format!("pivot {j} is {d:e}") });
         }
         let ljj = d.sqrt();
@@ -155,8 +159,8 @@ pub fn solve_lower(l: &Matrix, b: &[f64]) -> Vec<f64> {
     let mut x = vec![0.0; n];
     for i in 0..n {
         let mut s = b[i];
-        for k in 0..i {
-            s -= l.get(i, k) * x[k];
+        for (k, &xk) in x.iter().enumerate().take(i) {
+            s -= l.get(i, k) * xk;
         }
         x[i] = s / l.get(i, i);
     }

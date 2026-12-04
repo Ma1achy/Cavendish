@@ -24,7 +24,7 @@ use crate::sigma::Sigma;
 use crate::{InferError, MAX_PARAMETERS};
 use cav_sim::SceneSpec;
 use cav_sim::motion::Motion;
-use cav_sim::read::{Shots, signal_of, shots};
+use cav_sim::read::{Shots, shots, signal_of};
 use cav_sim::spec::BodySpec;
 
 /// What a straight track's height is.
@@ -71,11 +71,14 @@ pub struct Parameter {
 #[derive(Clone, Debug)]
 pub struct Model {
     spec: SceneSpec,
+    stage: SceneSpec,
     shots: Shots,
     family: Family,
     t_ref: f64,
     /// For each tower, the shots it took, in order: the layout of every phase vector.
     counts: Vec<usize>,
+    /// The phase of the scene's own known matter and tones (`None` when the scene is empty).
+    background: Option<Vec<f64>>,
     f32_phases: bool,
 }
 
@@ -118,8 +121,27 @@ impl Model {
     pub fn new(scene: &SceneSpec, family: Family, t_ref: f64) -> Result<Self, InferError> {
         let spec = scene.clone();
         let shots = shots(&spec).map_err(InferError::Read)?;
-        let counts = (0..shots.towers()).map(|d| shots.taken_all(d).iter().filter(|t| **t).count()).collect();
-        Ok(Self { spec, shots, family, t_ref, counts, f32_phases: false })
+        let counts: Vec<usize> =
+            (0..shots.towers()).map(|d| shots.taken_all(d).iter().filter(|t| **t).count()).collect();
+        let mut stage = spec.clone();
+        stage.room = None;
+        stage.floor = None;
+        stage.bodies.clear();
+        stage.world = None;
+        stage.materials.clear();
+        stage.folders.clear();
+        stage.injections.clear();
+        let has_matter = spec.floor.is_some()
+            || !spec.bodies.is_empty()
+            || spec.world.is_some()
+            || !spec.injections.is_empty();
+        let background = if has_matter {
+            let bg = taken_phases(&spec, &shots, false)?;
+            bg.iter().any(|x| *x != 0.0).then_some(bg)
+        } else {
+            None
+        };
+        Ok(Self { spec, stage, shots, family, t_ref, counts, background, f32_phases: false })
     }
 
     /// The same model with every phase rounded to `f32` before anything is done with it. For the
@@ -127,7 +149,18 @@ impl Model {
     #[must_use]
     pub fn rounded_to_f32(mut self) -> Self {
         self.f32_phases = true;
+        if let Some(bg) = &mut self.background {
+            for v in bg {
+                *v = f64::from(*v as f32);
+            }
+        }
         self
+    }
+
+    /// The phases of the scene's own known sources (excluding the parametrised body), if any.
+    #[must_use]
+    pub fn background(&self) -> Option<&[f64]> {
+        self.background.as_deref()
     }
 
     /// The scene the model reads (without the parametrised body).
@@ -219,7 +252,11 @@ impl Model {
     fn body(&self, theta: &[f64], mass: f64) -> Result<BodySpec, InferError> {
         let p = self.parameters();
         if theta.len() != p.len() {
-            return Err(InferError::BadParameters(format!("{} parameters given, the family has {}", theta.len(), p.len())));
+            return Err(InferError::BadParameters(format!(
+                "{} parameters given, the family has {}",
+                theta.len(),
+                p.len()
+            )));
         }
         if theta.iter().any(|x| !x.is_finite()) {
             return Err(InferError::BadParameters("a parameter is not finite".into()));
@@ -235,18 +272,25 @@ impl Model {
                 if speed == 0.0 {
                     return Err(InferError::BadParameters("a straight track with speed 0".into()));
                 }
-                // The body is at `from` at t = 0 and runs along the line far beyond the window.
-                let from = [x0 - vx * self.t_ref, y0 - vy * self.t_ref, z];
-                let run = 4.0 * speed * self.spec.duration + 1.0;
-                let to = [from[0] + vx / speed * run, from[1] + vy / speed * run, z];
-                Motion::Pass { from, to, start: 0.0, speed }
+                // Span well before 0 and well after `duration` so no shot's flight meets an end.
+                let half = self.spec.duration.abs() + self.t_ref.abs() + 60.0;
+                let from = [x0 - vx * half, y0 - vy * half, z];
+                let to = [x0 + vx * half, y0 + vy * half, z];
+                Motion::Pass { from, to, start: self.t_ref - half, speed }
             }
             Family::Oscillator { centre } => {
-                let (f0, a, tilt, phase) = (theta[1], theta[2], theta[3].to_radians(), theta[4]);
+                let (f0, a, tilt, phase) = (theta[1], theta[2], theta[3], theta[4]);
+                if f0 <= 0.0 {
+                    return Err(InferError::BadParameters("an oscillator with frequency <= 0".into()));
+                }
+                if a <= 0.0 {
+                    return Err(InferError::BadParameters("an oscillator with amplitude <= 0".into()));
+                }
+                let (sin, cos) = cav_core::trig::sin_cos_turns(tilt / 360.0);
                 Motion::Circular {
                     centre,
                     u: [a, 0.0, 0.0],
-                    v: [0.0, a * tilt.cos(), a * tilt.sin()],
+                    v: [0.0, a * cos, a * sin],
                     frequency: f0,
                     phase,
                 }
@@ -255,45 +299,41 @@ impl Model {
         Ok(BodySpec::moving("target", mass, motion))
     }
 
-    /// The engine's read of the body at mass `mass`, every taken shot of every tower, radians.
-    fn read(&self, theta: &[f64], mass: f64) -> Result<Vec<f64>, InferError> {
-        let mut spec = self.spec.clone();
+    /// The engine's read of `base_scene` with the parametrised body at `mass` added, radians.
+    fn read_on(&self, base_scene: &SceneSpec, theta: &[f64], mass: f64) -> Result<Vec<f64>, InferError> {
+        let mut spec = base_scene.clone();
         spec.bodies.push(self.body(theta, mass)?);
-        let signal = signal_of(&spec, &self.shots).map_err(InferError::Read)?;
-        let mut out = Vec::with_capacity(self.len());
-        for d in 0..signal.towers {
-            let values = signal.channel(d, cav_core::forward::Channel::Gradiometer);
-            for (v, taken) in values.iter().zip(signal.taken(d)) {
-                if *taken {
-                    out.push(if self.f32_phases { f64::from(*v as f32) } else { *v });
-                }
-            }
-        }
-        Ok(out)
+        taken_phases(&spec, &self.shots, self.f32_phases)
     }
 
-    /// The phases of a body of 1 kg on the track `theta[1..]` (`theta[0]` is ignored): `u(θ′)`.
+    /// The phases of a body of 1 kg on the track `theta[1..]` (`theta[0]` is ignored): `u(θ′)`,
+    /// with the scene's own background excluded.
     ///
     /// # Errors
     /// For parameters the family cannot use, or a scene the read refuses.
     pub fn unit_phase(&self, theta: &[f64]) -> Result<Vec<f64>, InferError> {
-        self.read(theta, 1.0)
+        self.read_on(&self.stage, theta, 1.0)
     }
 
-    /// The phases `φ(θ) = M·u(θ′)`: what every tower reads at every taken shot, tower after
-    /// tower, radians, from the scene's other bodies excluded. A negative mass is allowed (the
-    /// read is linear: it is the algebraic continuation Vallisneri's check steps into).
+    /// The phases `φ(θ) = φ_bg + M·u(θ′)`: what every tower reads at every taken shot, tower
+    /// after tower, radians, including any known background in [`Self::scene`]. A negative mass is
+    /// allowed (the read is linear: it is the algebraic continuation Vallisneri's check steps
+    /// into).
     ///
     /// # Errors
     /// For parameters the family cannot use, or a scene the read refuses.
     pub fn phase(&self, theta: &[f64]) -> Result<Vec<f64>, InferError> {
         let u = self.unit_phase(theta)?;
-        Ok(u.into_iter().map(|x| x * theta[0]).collect())
+        let out: Vec<f64> = match &self.background {
+            Some(bg) => u.into_iter().zip(bg).map(|(x, b)| b + x * theta[0]).collect(),
+            None => u.into_iter().map(|x| x * theta[0]).collect(),
+        };
+        if self.f32_phases { Ok(out.into_iter().map(|v| f64::from(v as f32)).collect()) } else { Ok(out) }
     }
 
-    /// The phases from the engine's read of a body of mass `theta[0]` itself (which must be
-    /// positive), not scaled from 1 kg. The same as [`Self::phase`] to the read's own rounding;
-    /// the difference is what B1 measures.
+    /// The phases from the engine's read of [`Self::scene`] with a body of mass `theta[0]` itself
+    /// (which must be positive), not scaled from 1 kg. The same as [`Self::phase`] to the read's
+    /// own rounding; the difference is what B1 measures.
     ///
     /// # Errors
     /// As [`Self::phase`], and for a mass at or below zero.
@@ -301,7 +341,7 @@ impl Model {
         if theta[0] <= 0.0 {
             return Err(InferError::BadParameters("the engine reads positive masses".into()));
         }
-        self.read(theta, theta[0])
+        self.read_on(&self.spec, theta, theta[0])
     }
 
     /// The Jacobian `J = ∂φ/∂θ` (`data × P`): the mass column exactly `φ/M`, the others central
@@ -322,7 +362,7 @@ impl Model {
         let mut columns = Vec::with_capacity(p);
         columns.push(self.unit_phase(theta)?);
         for j in 1..p {
-            if !(steps[j] > 0.0) {
+            if !steps[j].is_finite() || steps[j] <= 0.0 {
                 return Err(InferError::BadParameters(format!("the step of parameter {j} is not positive")));
             }
             let mut up = theta.to_vec();
@@ -331,12 +371,6 @@ impl Model {
             down[j] -= steps[j];
             let (a, b) = (self.unit_phase(&up)?, self.unit_phase(&down)?);
             columns.push(a.iter().zip(&b).map(|(a, b)| theta[0] * (a - b) / (2.0 * steps[j])).collect());
-        }
-        let mass = theta[0];
-        columns[0].iter_mut().for_each(|x| *x *= mass);
-        // The mass column is φ/M: the unit phase, as read, times 1 (M·u / M).
-        for x in &mut columns[0] {
-            *x /= mass;
         }
         Ok(Matrix::from_columns(&columns))
     }
@@ -385,7 +419,8 @@ impl Model {
         let mut worst = 0.0_f64;
         for k in 0..p {
             // Axis k in the parameters' units: v_k / (s_k · norm_j), the 1σ semi-axis.
-            let axis: Vec<f64> = (0..p).map(|i| f.directions.get(i, k) / (f.singular_values[k] * f.norms[i])).collect();
+            let axis: Vec<f64> =
+                (0..p).map(|i| f.directions.get(i, k) / (f.singular_values[k] * f.norms[i])).collect();
             for sign in [1.0, -1.0] {
                 let delta: Vec<f64> = axis.iter().map(|a| sign * a).collect();
                 let moved: Vec<f64> = theta.iter().zip(&delta).map(|(t, d)| t + d).collect();
@@ -399,29 +434,41 @@ impl Model {
     }
 }
 
+/// Reads every taken shot's gradiometer phase of `spec` on `shots`, tower after tower.
+fn taken_phases(spec: &SceneSpec, shots: &Shots, f32_phases: bool) -> Result<Vec<f64>, InferError> {
+    let signal = signal_of(spec, shots).map_err(InferError::Read)?;
+    let mut out = Vec::new();
+    for d in 0..signal.towers {
+        let values = signal.channel(d, cav_core::forward::Channel::Gradiometer);
+        for (v, taken) in values.iter().zip(signal.taken(d)) {
+            if *taken {
+                out.push(if f32_phases { f64::from(*v as f32) } else { *v });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The Fisher matrix and its SVD for a Jacobian `j` and noise `sigma`.
 ///
 /// # Errors
 /// When `sigma`'s length is not `j`'s rows.
 pub fn fisher_of(j: &Matrix, sigma: &Sigma) -> Result<Fisher, InferError> {
     if sigma.len() != j.rows {
-        return Err(InferError::Mismatch(format!("Σ is of {} data and the Jacobian has {} rows", sigma.len(), j.rows)));
+        return Err(InferError::Mismatch(format!(
+            "Σ is of {} data and the Jacobian has {} rows",
+            sigma.len(),
+            j.rows
+        )));
     }
     let w = sigma.whiten_matrix(j);
     let p = w.cols;
     let norms: Vec<f64> = (0..p).map(|c| w.column(c).iter().map(|x| x * x).sum::<f64>().sqrt()).collect();
     let matrix = w.gram();
-    if norms.iter().any(|n| !(*n > 0.0)) {
-        // A parameter that moves no datum: its column is zero and the matrix is singular in it.
-        let mut crb = vec![f64::INFINITY; p];
-        for (c, n) in norms.iter().enumerate() {
-            if *n > 0.0 {
-                crb[c] = f64::NAN;
-            }
-        }
+    if p == 0 || norms.iter().all(|n| !n.is_finite() || *n <= 0.0) {
         return Ok(Fisher {
             matrix,
-            crb: crb.iter().map(|_| f64::INFINITY).collect(),
+            crb: vec![f64::INFINITY; p],
             singular_values: vec![0.0; p],
             condition: f64::INFINITY,
             directions: Matrix::identity(p),
@@ -429,15 +476,30 @@ pub fn fisher_of(j: &Matrix, sigma: &Sigma) -> Result<Fisher, InferError> {
             singular: true,
         });
     }
-    let unit = Matrix::from_columns(&(0..p).map(|c| w.column(c).iter().map(|x| x / norms[c]).collect()).collect::<Vec<Vec<f64>>>());
+    let unit = Matrix::from_columns(
+        &(0..p)
+            .map(|c| {
+                if norms[c] > 0.0 {
+                    w.column(c).iter().map(|x| x / norms[c]).collect()
+                } else {
+                    vec![0.0; w.rows]
+                }
+            })
+            .collect::<Vec<Vec<f64>>>(),
+    );
     let d = svd(&unit);
     let (smax, smin) = (d.s[0], d.s[p - 1]);
     let singular = smin <= SINGULAR_BELOW * smax;
+    let condition = if smin <= 0.0 { f64::INFINITY } else { (smax / smin).powi(2) };
     // F̃⁻¹ = V S⁻² Vᵀ over the determined directions; F⁻¹ = C⁻¹ F̃⁻¹ C⁻¹.
     let determined: Vec<usize> = (0..p).filter(|&k| d.s[k] > SINGULAR_BELOW * smax).collect();
     let crb = (0..p)
         .map(|i| {
-            let null_weight: f64 = (0..p).filter(|k| !determined.contains(k)).map(|k| d.v.get(i, k).powi(2)).sum();
+            if !norms[i].is_finite() || norms[i] <= 0.0 {
+                return f64::INFINITY;
+            }
+            let null_weight: f64 =
+                (0..p).filter(|k| !determined.contains(k)).map(|k| d.v.get(i, k).powi(2)).sum();
             if null_weight > 1e-6 {
                 return f64::INFINITY;
             }
@@ -445,5 +507,5 @@ pub fn fisher_of(j: &Matrix, sigma: &Sigma) -> Result<Fisher, InferError> {
             var.sqrt() / norms[i]
         })
         .collect();
-    Ok(Fisher { matrix, crb, singular_values: d.s, condition: (smax / smin).powi(2), directions: d.v, norms, singular })
+    Ok(Fisher { matrix, crb, singular_values: d.s, condition, directions: d.v, norms, singular })
 }

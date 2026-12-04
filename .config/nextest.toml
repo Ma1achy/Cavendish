@@ -85,3 +85,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 5 }
+# The CRB Monte-Carlo studies (TASK-S11-05: B4, B5, B6's whitening algebra): each builds a
+# 5,525-template bank and fits 300 to 2,000 noisy draws across `cav_sim::pool`. One at a time.
+[[profile.default.overrides]]
+filter = 'test(validation_slow_the_baseline_attains_the_crb) | test(slow_the_bank_finds_the_global_optimum) | test(slow_the_bound_with_correlated_noise)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 5 }

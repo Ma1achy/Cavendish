@@ -65,7 +65,11 @@ impl Sigma {
     /// [`MAX_DENSE`] data.
     pub fn dense(covariance: &Matrix) -> Result<Self, InferError> {
         if covariance.rows > MAX_DENSE {
-            return Err(InferError::TooMany { what: "data in a dense covariance", got: covariance.rows, max: MAX_DENSE });
+            return Err(InferError::TooMany {
+                what: "data in a dense covariance",
+                got: covariance.rows,
+                max: MAX_DENSE,
+            });
         }
         Ok(Self::Dense(cholesky(covariance)?))
     }
@@ -78,10 +82,13 @@ impl Sigma {
     /// [`MAX_DENSE`].
     pub fn from_cholesky(l: Matrix) -> Result<Self, InferError> {
         if l.rows != l.cols || l.rows > MAX_DENSE {
-            return Err(InferError::NotPositiveDefinite { detail: format!("a {}×{} factor", l.rows, l.cols) });
+            return Err(InferError::NotPositiveDefinite {
+                detail: format!("a {}×{} factor", l.rows, l.cols),
+            });
         }
         for i in 0..l.rows {
-            if !(l.get(i, i) > 0.0) || (i + 1..l.cols).any(|j| l.get(i, j) != 0.0) {
+            let diag = l.get(i, i);
+            if !diag.is_finite() || diag <= 0.0 || (i + 1..l.cols).any(|j| l.get(i, j) != 0.0) {
                 return Err(InferError::NotPositiveDefinite { detail: format!("row {i} of the factor") });
             }
         }
@@ -168,7 +175,11 @@ impl Sigma {
         match self {
             Self::White { n, sigma } => Self::White { n: *n, sigma: sigma * k },
             Self::Diagonal(s) => Self::Diagonal(s.iter().map(|x| x * k).collect()),
-            Self::Dense(l) => Self::Dense(Matrix { rows: l.rows, cols: l.cols, data: l.data.iter().map(|x| x * k).collect() }),
+            Self::Dense(l) => Self::Dense(Matrix {
+                rows: l.rows,
+                cols: l.cols,
+                data: l.data.iter().map(|x| x * k).collect(),
+            }),
         }
     }
 

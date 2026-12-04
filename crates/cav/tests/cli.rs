@@ -901,3 +901,65 @@ fn cli_runs_a_scene_with_no_towers_and_a_mixed_array() {
         stderr(&bad)
     );
 }
+
+#[test]
+fn cli_bench_crb_prints_table_and_shares() {
+    let out_file = scratch("crb-table.md");
+    let done = cav(&[
+        "bench",
+        "crb",
+        "--draws",
+        "1",
+        "--preset",
+        "aion10",
+        "--y0",
+        "8",
+        "--coarse",
+        "12",
+        "--threads",
+        "2",
+    ]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    let text = stdout(&done);
+    assert!(text.contains("### AION-10") && text.contains("| 8 |"), "{text}");
+    assert!(
+        text.contains("# shares: bank ")
+            && text.contains("Fisher+|log r|")
+            && text.contains("MF+Gauss-Newton"),
+        "{text}"
+    );
+
+    let written = cav(&[
+        "bench",
+        "crb",
+        "--draws",
+        "1",
+        "--preset",
+        "aion10",
+        "--y0",
+        "8",
+        "--coarse",
+        "12",
+        "--threads",
+        "2",
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert!(written.status.success(), "{}", stderr(&written));
+    assert!(stdout(&written).starts_with("# crb:"), "{}", stdout(&written));
+    let saved = std::fs::read_to_string(&out_file).unwrap();
+    assert!(saved.contains("### AION-10") && saved.contains("# shares: bank "), "{saved}");
+
+    // Controls: invalid draws, presets, distances and threads are refused without writing.
+    let never = scratch("crb-never.md");
+    for (args, expected) in [
+        (vec!["bench", "crb", "--draws", "0", "--out", never.to_str().unwrap()], "--draws 0"),
+        (vec!["bench", "crb", "--preset", "ligo", "--out", never.to_str().unwrap()], "--preset ligo"),
+        (vec!["bench", "crb", "--y0", "-5", "--out", never.to_str().unwrap()], "--y0 -5"),
+        (vec!["bench", "crb", "--threads", "0", "--out", never.to_str().unwrap()], "--threads 0"),
+    ] {
+        let bad = cav(&args);
+        assert!(!bad.status.success() && stderr(&bad).contains(expected), "{args:?}: {}", stderr(&bad));
+    }
+    assert!(!never.exists());
+}

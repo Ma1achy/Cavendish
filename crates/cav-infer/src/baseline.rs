@@ -36,7 +36,18 @@ impl Prior {
     }
 }
 
-/// One axis of a bank: `count` points evenly from `low` to `high` (the midpoint when 1).
+/// How an [`Axis`] spaces its points between `low` and `high`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scale {
+    /// Evenly in the parameter itself (`low + (high − low) · i / (count − 1)`).
+    #[default]
+    Linear,
+    /// Evenly in `ln` (`low · (high / low)^{i / (count − 1)}`, requiring `0 < low <= high`),
+    /// matching the `1/r` Fisher metric of an `r⁻³` gradiometer (`gradar-inference.md` §2.4).
+    Log,
+}
+
+/// One axis of a bank: `count` points from `low` to `high` (the midpoint when 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Axis {
     /// The first point.
@@ -45,19 +56,59 @@ pub struct Axis {
     pub high: f64,
     /// How many points, at least 1.
     pub count: usize,
+    /// Linear or logarithmic spacing.
+    pub scale: Scale,
 }
 
 impl Axis {
+    /// `count` linearly spaced points from `low` to `high`.
+    #[must_use]
+    pub const fn linear(low: f64, high: f64, count: usize) -> Self {
+        Self { low, high, count, scale: Scale::Linear }
+    }
+
+    /// `count` logarithmically spaced points from `low` to `high` (`0 < low <= high`).
+    #[must_use]
+    pub const fn log(low: f64, high: f64, count: usize) -> Self {
+        Self { low, high, count, scale: Scale::Log }
+    }
+
     /// The `i`-th point.
     #[must_use]
     pub fn at(&self, i: usize) -> f64 {
-        if self.count == 1 { 0.5 * (self.low + self.high) } else { self.low + (self.high - self.low) * i as f64 / (self.count - 1) as f64 }
+        match (self.scale, self.count) {
+            (Scale::Linear, 1) => 0.5 * (self.low + self.high),
+            (Scale::Log, 1) => (self.low * self.high).sqrt(),
+            (Scale::Linear, n) => self.low + (self.high - self.low) * i as f64 / (n - 1) as f64,
+            (Scale::Log, n) => {
+                let steps = n - 1;
+                if steps.is_power_of_two() {
+                    let mut ratio = self.high / self.low;
+                    for _ in 0..steps.trailing_zeros() {
+                        ratio = ratio.sqrt();
+                    }
+                    let mut p = self.low;
+                    for _ in 0..i {
+                        p *= ratio;
+                    }
+                    p
+                } else {
+                    self.low * (self.high / self.low).powf(i as f64 / steps as f64)
+                }
+            }
+        }
     }
 
-    /// The spacing between neighbouring points (the whole width when there is one).
+    /// The linear spacing between endpoints divided by intervals (for [`Scale::Log`], the
+    /// geometric step ratio `high / low` to the `1 / (count − 1)` power).
     #[must_use]
     pub fn spacing(&self) -> f64 {
-        if self.count == 1 { self.high - self.low } else { (self.high - self.low) / (self.count - 1) as f64 }
+        match (self.scale, self.count) {
+            (Scale::Linear, 1) => self.high - self.low,
+            (Scale::Linear, n) => (self.high - self.low) / (n - 1) as f64,
+            (Scale::Log, 1) => self.high / self.low,
+            (Scale::Log, _) => self.at(1) / self.low,
+        }
     }
 }
 
@@ -79,7 +130,14 @@ impl BankSpec {
     /// `factor`, which is B5's control ("a bank at 4× the spacing").
     #[must_use]
     pub fn coarser(&self, factor: usize) -> Self {
-        Self { axes: self.axes.iter().map(|a| Axis { count: (a.count - 1) / factor + 1, ..*a }).collect() }
+        let factor = factor.max(1);
+        Self {
+            axes: self
+                .axes
+                .iter()
+                .map(|a| Axis { count: (a.count.saturating_sub(1)) / factor + 1, ..*a })
+                .collect(),
+        }
     }
 }
 
@@ -101,14 +159,25 @@ impl Bank {
     /// a grid that does not match the model's parameters, or a failed read.
     pub fn build(model: &Model, spec: &BankSpec, threads: usize) -> Result<Self, InferError> {
         let p = model.parameters().len();
-        if spec.axes.len() + 1 != p || spec.axes.iter().any(|a| a.count == 0) {
-            return Err(InferError::Mismatch(format!("{} axes for {} non-mass parameters", spec.axes.len(), p - 1)));
+        if spec.axes.len() + 1 != p
+            || spec.axes.iter().any(|a| {
+                a.count == 0
+                    || (a.scale == Scale::Log
+                        && (!a.low.is_finite() || !a.high.is_finite() || a.low <= 0.0 || a.low > a.high))
+            })
+        {
+            return Err(InferError::Mismatch(format!(
+                "{} axes for {} non-mass parameters",
+                spec.axes.len(),
+                p - 1
+            )));
         }
-        let total = spec.templates().filter(|n| *n <= MAX_BANK_TEMPLATES).ok_or_else(|| InferError::TooMany {
-            what: "bank templates",
-            got: spec.templates().unwrap_or(usize::MAX),
-            max: MAX_BANK_TEMPLATES,
-        })?;
+        let total =
+            spec.templates().filter(|n| *n <= MAX_BANK_TEMPLATES).ok_or_else(|| InferError::TooMany {
+                what: "bank templates",
+                got: spec.templates().unwrap_or(usize::MAX),
+                max: MAX_BANK_TEMPLATES,
+            })?;
         let points: Vec<Vec<f64>> = (0..total)
             .map(|mut k| {
                 let mut q = vec![0.0; p - 1];
@@ -141,40 +210,37 @@ impl Bank {
     }
 }
 
-/// Maps `f` over `items` on `threads` threads, in order, stopping at the first error.
+/// Maps `f` over `items` on `threads` threads of [`cav_sim::pool`], in order, stopping after the
+/// earliest error in item order. Each item runs its own forward reads single-threaded so the
+/// outer items share the pool cleanly without nested contention, and wasm runs on its caller.
 ///
 /// # Errors
 /// The first error of `f` in item order.
-pub fn parallel_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> Result<R, InferError> + Sync) -> Result<Vec<R>, InferError> {
+pub fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<R, InferError> + Sync,
+) -> Result<Vec<R>, InferError> {
     let threads = threads.clamp(1, items.len().max(1));
-    if threads == 1 {
-        return items.iter().map(&f).collect();
+    if threads == 1 || items.len() <= 1 {
+        return cav_sim::pool::on_threads(1, || items.iter().map(&f).collect());
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<Vec<(usize, Result<R, InferError>)>> = Vec::new();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= items.len() {
-                            break;
-                        }
-                        mine.push((i, f(&items[i])));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        for h in handles {
-            parts.push(h.join().expect("a worker panicked"));
-        }
+    let first_err = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let results = cav_sim::pool::on_threads(threads, || {
+        cav_sim::pool::map(threads, items.len(), &|i| {
+            if i > first_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(None);
+            }
+            match cav_sim::pool::on_threads(1, || f(&items[i])) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) => {
+                    first_err.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                    Err(e)
+                }
+            }
+        })
     });
-    let mut all: Vec<(usize, Result<R, InferError>)> = parts.into_iter().flatten().collect();
-    all.sort_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, r)| r).collect()
+    results.into_iter().map(|r| r.map(|v| v.expect("every item up to the first error ran"))).collect()
 }
 
 /// A bank whitened by one Σ, ready to score data: `√⟨u,u⟩` precomputed per template.
@@ -217,6 +283,8 @@ impl WhitenedBank {
     /// On an empty bank.
     #[must_use]
     pub fn best(&self, d_w: &[f64]) -> Match {
+        assert!(!self.templates.is_empty(), "a template bank is not empty");
+        assert_eq!(d_w.len(), self.templates[0].len(), "whitened data of the templates' length");
         let mut best = Match { index: 0, mass: 0.0, score: f64::NEG_INFINITY };
         for (i, u) in self.templates.iter().enumerate() {
             let dot: f64 = u.iter().zip(d_w).map(|(a, b)| a * b).sum();
@@ -277,10 +345,41 @@ pub struct Fit {
 ///
 /// # Errors
 /// For a failed read or mismatched lengths.
-pub fn refine(model: &Model, d: &[f64], sigma: &Sigma, start: &[f64], prior: &Prior, options: Options) -> Result<Fit, InferError> {
+pub fn refine(
+    model: &Model,
+    d: &[f64],
+    sigma: &Sigma,
+    start: &[f64],
+    prior: &Prior,
+    options: Options,
+) -> Result<Fit, InferError> {
     let p = start.len();
     if p > MAX_PARAMETERS {
         return Err(InferError::TooMany { what: "parameters", got: p, max: MAX_PARAMETERS });
+    }
+    if p != model.parameters().len() {
+        return Err(InferError::BadParameters(format!(
+            "{p} start parameters, the model has {}",
+            model.parameters().len()
+        )));
+    }
+    if d.len() != model.len() || sigma.len() != model.len() {
+        return Err(InferError::Mismatch(format!(
+            "data ({}) and Σ ({}) must match the model's {} data",
+            d.len(),
+            sigma.len(),
+            model.len()
+        )));
+    }
+    if prior.low.len() != p || prior.high.len() != p {
+        return Err(InferError::Mismatch(format!(
+            "prior bounds ({}, {}) for {p} parameters",
+            prior.low.len(),
+            prior.high.len()
+        )));
+    }
+    if prior.low.iter().zip(&prior.high).any(|(l, h)| !l.is_finite() || !h.is_finite() || l > h) {
+        return Err(InferError::BadParameters("prior bounds must be finite with low <= high".into()));
     }
     let steps = model.default_steps();
     let d_w = sigma.whiten(d);
@@ -300,7 +399,8 @@ pub fn refine(model: &Model, d: &[f64], sigma: &Sigma, start: &[f64], prior: &Pr
         iterations += 1;
         let j = sigma.whiten_matrix(&model.jacobian(&theta, &steps)?);
         reads += 2 * (p - 1) + 1;
-        let norms: Vec<f64> = (0..p).map(|c| j.column(c).iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300)).collect();
+        let norms: Vec<f64> =
+            (0..p).map(|c| j.column(c).iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300)).collect();
         let gram = j.gram();
         let mut h = Matrix::zeros(p, p);
         for a in 0..p {
@@ -342,8 +442,16 @@ pub fn refine(model: &Model, d: &[f64], sigma: &Sigma, start: &[f64], prior: &Pr
                 theta = trial;
                 r = r_new;
                 chi2 = chi2_new;
+                let accepted_lambda = lambda;
                 lambda = (lambda / 5.0).max(1e-12);
-                if fisher_step < options.tolerance {
+                // Only stop when the step was not artificially shrunk by heavy trust-region
+                // damping inside a curved valley AND no free coordinate still has a large score.
+                let grad_small = (0..p).all(|i| {
+                    let on_low = theta[i] <= prior.low[i] && g[i] <= 0.0;
+                    let on_high = theta[i] >= prior.high[i] && g[i] >= 0.0;
+                    on_low || on_high || g[i].abs() < options.tolerance.sqrt()
+                });
+                if fisher_step < options.tolerance && accepted_lambda <= 1.0 && grad_small {
                     converged = true;
                     break 'outer;
                 }
@@ -351,8 +459,12 @@ pub fn refine(model: &Model, d: &[f64], sigma: &Sigma, start: &[f64], prior: &Pr
             }
             lambda *= 5.0;
             if lambda > 1e12 {
-                // Nothing downhill: at a minimum (or on a bound it cannot leave).
-                converged = true;
+                let grad_small = (0..p).all(|i| {
+                    let on_low = theta[i] <= prior.low[i] && g[i] <= 0.0;
+                    let on_high = theta[i] >= prior.high[i] && g[i] >= 0.0;
+                    on_low || on_high || g[i].abs() < options.tolerance.sqrt()
+                });
+                converged = grad_small;
                 break 'outer;
             }
         }
@@ -373,8 +485,8 @@ fn solve_upper_t(l: &Matrix, z: &[f64]) -> Vec<f64> {
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut s = z[i];
-        for k in (i + 1)..n {
-            s -= l.get(k, i) * x[k];
+        for (k, &xk) in x.iter().enumerate().take(n).skip(i + 1) {
+            s -= l.get(k, i) * xk;
         }
         x[i] = s / l.get(i, i);
     }
@@ -396,7 +508,22 @@ pub fn fit(
     prior: &Prior,
     options: Options,
 ) -> Result<(Fit, Match), InferError> {
-    let found = whitened.best(&sigma.whiten(d));
+    if d.len() != model.len() || sigma.len() != model.len() {
+        return Err(InferError::Mismatch(format!(
+            "data ({}) and Σ ({}) must match the model's {} data",
+            d.len(),
+            sigma.len(),
+            model.len()
+        )));
+    }
+    let target_w = match model.background() {
+        Some(bg) => {
+            let sub: Vec<f64> = d.iter().zip(bg).map(|(a, b)| a - b).collect();
+            sigma.whiten(&sub)
+        }
+        None => sigma.whiten(d),
+    };
+    let found = whitened.best(&target_w);
     let mut start = vec![found.mass.max(prior.low[0])];
     start.extend_from_slice(&bank.points[found.index]);
     let fit = refine(model, d, sigma, &start, prior, options)?;

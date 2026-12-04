@@ -90,6 +90,10 @@ opt-level = 3
 # cav-sim, the build included.
 [profile.dev.package.cav-sim]
 opt-level = 1
+[profile.dev.package.cav-infer]
+# Dense Cholesky, Jacobi SVD and template-bank inner products over hundreds of Monte-Carlo draws
+# in the slow/oracle tiers (`nextest` runs the dev profile).
+opt-level = 2
 [profile.dev.package.cav-engine]
 opt-level = 1
 [profile.dev.package.cav-plot]

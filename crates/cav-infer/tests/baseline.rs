@@ -16,13 +16,18 @@ use cav_infer::stats::{ONE_SIGMA, chi2_cdf, chi2_quantile};
 const THETA: [f64; 5] = [75.0, 0.0, 8.0, 1.0, 0.0];
 
 fn model(preset: Preset) -> Model {
-    Model::new(&walker_scene(preset, Towers::Five, 60.0), Family::StraightTrack { z: Height::Fixed(1.0) }, 30.0).unwrap()
+    Model::new(
+        &walker_scene(preset, Towers::Five, 60.0),
+        Family::StraightTrack { z: Height::Fixed(1.0) },
+        30.0,
+    )
+    .unwrap()
 }
 
 /// A bank of 3 points on each non-mass axis about `centre`, spaced `step`: 81 templates.
 fn small_bank(model: &Model, centre: &[f64], step: [f64; 4]) -> (Bank, BankSpec) {
     let spec = BankSpec {
-        axes: (0..4).map(|i| Axis { low: centre[i + 1] - step[i], high: centre[i + 1] + step[i], count: 3 }).collect(),
+        axes: (0..4).map(|i| Axis::linear(centre[i + 1] - step[i], centre[i + 1] + step[i], 3)).collect(),
     };
     (Bank::build(model, &spec, 2).unwrap(), spec)
 }
@@ -86,7 +91,11 @@ fn the_bank_profiles_the_mass() {
     let mut cov = Matrix::zeros(n, n);
     for i in 0..n {
         for j in 0..n {
-            cov.set(i, j, 1e-9 * (-((i as f64) - (j as f64)).abs() / 5.0).exp() + if i == j { 4e-9 } else { 0.0 });
+            cov.set(
+                i,
+                j,
+                1e-9 * (-((i as f64) - (j as f64)).abs() / 5.0).exp() + if i == j { 4e-9 } else { 0.0 },
+            );
         }
     }
     let dense = Sigma::dense(&cov).unwrap();
@@ -122,7 +131,12 @@ fn gauss_newton_reaches_the_truth_inside_its_box() {
     let f = refine(&m, &d, &sigma, &start, &prior(), Options::default()).unwrap();
     assert!(f.converged && f.iterations <= 100, "{} iterations", f.iterations);
     for i in 0..5 {
-        assert!((f.theta[i] - truth[i]).abs() < 1e-3 * crb[i], "parameter {i}: {} against {}", f.theta[i], truth[i]);
+        assert!(
+            (f.theta[i] - truth[i]).abs() < 1e-3 * crb[i],
+            "parameter {i}: {} against {}",
+            f.theta[i],
+            truth[i]
+        );
     }
     assert!(f.chi2 < 1e-9, "χ² = {:e}", f.chi2);
     assert!(f.at_bound.iter().all(|b| !b));
@@ -133,7 +147,8 @@ fn gauss_newton_reaches_the_truth_inside_its_box() {
     assert!((b.theta[1] - 0.2).abs() < 1e-12 && b.at_bound[1] && !b.at_bound[2]);
     assert!(b.chi2 > 1.0, "a box that excludes the truth must leave a residual ({})", b.chi2);
     // Control: one iteration.
-    let one = refine(&m, &d, &sigma, &start, &prior(), Options { max_iterations: 1, ..Options::default() }).unwrap();
+    let one = refine(&m, &d, &sigma, &start, &prior(), Options { max_iterations: 1, ..Options::default() })
+        .unwrap();
     assert!(!one.converged);
     assert!((0..5).any(|i| (one.theta[i] - truth[i]).abs() > 0.1 * crb[i]));
 }
@@ -178,23 +193,26 @@ fn a_study_is_the_same_on_any_thread_count() {
     s.draws = 6;
     s.bank = Some(BankSpec {
         axes: vec![
-            Axis { low: -4.3, high: 4.7, count: 3 },
-            Axis { low: 6.1, high: 10.1, count: 3 },
-            Axis { low: 0.6, high: 1.6, count: 3 },
-            Axis { low: -0.5, high: 0.5, count: 3 },
+            Axis::linear(-4.3, 4.7, 3),
+            Axis::linear(6.1, 10.1, 3),
+            Axis::linear(0.6, 1.6, 3),
+            Axis::linear(-0.5, 0.5, 3),
         ],
     });
     let one = s.run().unwrap();
     s.threads = 3;
     let three = s.run().unwrap();
-    assert_eq!((one.rmse.clone(), one.bias.clone(), one.coverage), (three.rmse.clone(), three.bias.clone(), three.coverage));
+    assert_eq!(
+        (one.rmse.clone(), one.bias.clone(), one.coverage),
+        (three.rmse.clone(), three.bias.clone(), three.coverage)
+    );
     assert_eq!(one.crb, three.crb);
     assert_eq!(one.converged, 6);
     for (a, b) in one.crb.iter().zip(&one.crb_half_sigma) {
         assert!((b / a - 0.5).abs() < 1e-9);
     }
     assert!(gated(&one));
-    let table = markdown(&[one.clone()]);
+    let table = markdown(std::slice::from_ref(&one));
     assert!(table.contains("AION-10") && table.contains("gated") && table.contains("| 8 |"), "{table}");
     s.seed += 1;
     let other = s.run().unwrap();
@@ -203,42 +221,54 @@ fn a_study_is_the_same_on_any_thread_count() {
 
 /// B5: the bank finds the global optimum.
 ///
-/// **Criterion:** 300 noise draws at SNR 40 (AION-10, the walker at 15 m, σ set to make the
-/// optimal SNR 40), each fitted from the bank's best template and again from the truth: the fit from
-/// the bank is never worse in χ² than the one from the truth (misses = 0). **Control:** a bank at 4×
-/// the spacing misses in at least one draw of the same 300.
+/// **Criterion:** 300 noise draws at SNR 40 (AION-10, B4's walker at `y0 = 8` m, σ set to make
+/// the optimal SNR 40), each fitted from the truth-independent bank's best template and again from
+/// the truth: the fit from the bank is never worse in χ² than the one from the truth (misses = 0).
+/// **Control:** a bank at 4× the spacing (20 m in `x0`, 40 m in `y0`, 4.8 m/s in velocity, wider
+/// than the 8 m pass pulse) misses in at least one draw of the same 300.
 #[test]
 fn slow_the_bank_finds_the_global_optimum() {
-    let threads = std::thread::available_parallelism().map_or(2, usize::from);
-    let mut s = Study::walker(Preset::Aion10, 15.0);
+    let threads = cav_sim::read::threads();
+    let mut s = Study::walker(Preset::Aion10, 8.0);
+    assert_eq!(
+        s.default_bank(),
+        Study::walker(Preset::Aion10, 60.0).default_bank(),
+        "the bank must not depend on the truth"
+    );
     s.draws = 300;
     s.threads = threads;
     s.compare_truth_start = true;
-    let high = s.run().unwrap();
+    let base_snr = s.snr().unwrap();
     // Set σ so that the optimal SNR is 40.
-    s.sigma *= high.snr / 40.0;
+    s.sigma *= base_snr / 40.0;
     let row = s.run().unwrap();
     assert!((row.snr - 40.0).abs() < 1e-6 * 40.0, "SNR {}", row.snr);
-    assert_eq!(row.bank_misses, Some(0), "the bank missed the global optimum in {:?} of 300 draws", row.bank_misses);
+    assert_eq!(
+        row.bank_misses,
+        Some(0),
+        "the bank missed the global optimum in {:?} of 300 draws",
+        row.bank_misses
+    );
     s.bank = Some(s.default_bank().coarser(4));
     let coarse = s.run().unwrap();
     assert!(coarse.templates < row.templates);
-    assert!(coarse.bank_misses.unwrap() >= 1, "the 4× coarser bank ({} templates) did not miss", coarse.templates);
+    eprintln!(
+        "B5: full {} tpl -> {:?}/300 misses; 4x coarse {} tpl -> {:?}/300 misses",
+        row.templates, row.bank_misses, coarse.templates, coarse.bank_misses
+    );
+    assert!(
+        coarse.bank_misses.unwrap() >= 1,
+        "the 4× coarser bank ({} templates) did not miss",
+        coarse.templates
+    );
 }
 
-/// B4: the baseline attains the bound.
-///
-/// **Criterion** (the plan's exit as restated, `docs/slices/S11.md` §6): the walker family
-/// (75 kg, 1 m/s, 1 m high, 60 s, σ = 10⁻⁴ rad/√Hz per shot) at `y0` = 8 and 15 m on AION-10 and on
-/// AICE, through Cavendish's read. First \|log r\| ≤ 0.1 at the truth (the gate; a scene outside it
-/// is reported, not gated, and these four must be inside). Then 500 noise draws: RMSE / `√[F⁻¹]ᵢᵢ`
-/// in [0.8, 1.25] for every parameter; \|bias\| ≤ 0.1 `√[F⁻¹]ᵢᵢ`; the coverage of the χ²₅ 68 %
-/// ellipsoid in [0.63, 0.73]; every fit converged and none ends on the prior box. **Control:** the
-/// bound computed with σ/2 puts every parameter's ratio outside the band (it is about twice).
-/// The three further distances of the study (30, 45, 60 m, \|log r\| above 0.1) are `cav bench crb`'s.
-#[test]
-fn slow_validation_the_baseline_attains_the_crb() {
-    let threads = std::thread::available_parallelism().map_or(2, usize::from);
+/// Runs B4's four gated walker studies (AION-10 and AICE at y₀ = 8 and 15 m, 500 draws each),
+/// asserts every requirement and the σ/2 control, and returns the worst multiplicative excursion
+/// `max(r, 1/r) − 1` of `r = RMSE/√[F⁻¹]ᵢᵢ` (which is ≤ 0.25 iff `r ∈ [0.8, 1.25]`).
+fn baseline_attains_crb_excursion() -> f64 {
+    let threads = cav_sim::read::threads();
+    let mut worst = 0.0_f64;
     for preset in [Preset::Aion10, Preset::Aice] {
         for y0 in [8.0, 15.0] {
             let mut s = Study::walker(preset, y0);
@@ -249,20 +279,47 @@ fn slow_validation_the_baseline_attains_the_crb() {
             assert_eq!(row.draws, 500);
             let ratio = row.ratio();
             let bias = row.bias_ratio();
-            eprintln!("{tag}: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias/CRB {bias:.3?} coverage {:.3}", row.snr, row.log_r, row.coverage);
+            eprintln!(
+                "{tag}: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias/CRB {bias:.3?} coverage {:.3}",
+                row.snr, row.log_r, row.coverage
+            );
             for (i, (name, _)) in row.parameters.iter().enumerate() {
-                assert!((0.8..=1.25).contains(&ratio[i]), "{tag}: RMSE/CRB of {name} is {}", ratio[i]);
+                let r = ratio[i];
+                assert!((0.8..=1.25).contains(&r), "{tag}: RMSE/CRB of {name} is {r}");
                 assert!(bias[i] <= 0.1, "{tag}: |bias|/CRB of {name} is {}", bias[i]);
+                worst = worst.max(r.max(1.0 / r) - 1.0);
             }
             assert!((0.63..=0.73).contains(&row.coverage), "{tag}: coverage {}", row.coverage);
             assert_eq!(row.converged, 500, "{tag}: not every fit converged");
             assert_eq!(row.on_the_box, 0, "{tag}: a fit ended on the prior box");
-            // Control: the wrong Fisher matrix.
-            for (i, r) in row.ratio_half_sigma().iter().enumerate() {
-                assert!(!(0.8..=1.25).contains(r), "{tag}: the σ/2 control passed for {} ({r})", row.parameters[i].0);
+            // Control: the wrong Fisher matrix (σ/2) puts every parameter outside [0.8, 1.25].
+            for (i, &r) in row.ratio_half_sigma().iter().enumerate() {
+                assert!(
+                    !(0.8..=1.25).contains(&r),
+                    "{tag}: the σ/2 control passed for {} ({r})",
+                    row.parameters[i].0
+                );
+                assert!(
+                    r.max(1.0 / r) - 1.0 > 0.25,
+                    "{tag}: control excursion <= 0.25 for {}",
+                    row.parameters[i].0
+                );
             }
         }
     }
+    worst
+}
+
+cav_validate::case! {
+    test: validation_slow_the_baseline_attains_the_crb,
+    name: "infer.baseline_attains_crb",
+    subsystem: "infer",
+    slice: "S11",
+    reference: ClosedForm,
+    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, y0 = 8 and 15 m on AION-10 and AICE (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) across all 20 parameter-scene pairs (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion()),
 }
 
 /// B6's algebra: the bound with correlated noise, and a baseline that whitens by the same Σ.
@@ -277,26 +334,34 @@ fn slow_validation_the_baseline_attains_the_crb() {
 /// (the same marginal variances, correlations dropped) misses the band for some parameter.
 #[test]
 fn slow_the_bound_with_correlated_noise() {
-    let threads = std::thread::available_parallelism().map_or(2, usize::from);
+    let threads = cav_sim::read::threads();
     let mut s = Study::walker(Preset::Aion10, 8.0);
     s.threads = threads;
     let m = s.model().unwrap();
     let n = m.len();
     let times = m.readout_times();
-    let towers: Vec<usize> = m.counts().iter().enumerate().flat_map(|(d, c)| std::iter::repeat_n(d, *c)).collect();
+    let towers: Vec<usize> =
+        m.counts().iter().enumerate().flat_map(|(d, c)| std::iter::repeat_n(d, *c)).collect();
     let (w, a, rho, tau) = (s.sigma, 5.0 * s.sigma, 0.5, 30.0);
     let mut cov = Matrix::zeros(n, n);
     for i in 0..n {
         for j in 0..n {
             let share = if towers[i] == towers[j] { 1.0 } else { rho };
-            cov.set(i, j, a * a * share * (-(times[i] - times[j]).abs() / tau).exp() + if i == j { w * w } else { 0.0 });
+            cov.set(
+                i,
+                j,
+                a * a * share * (-(times[i] - times[j]).abs() / tau).exp() + if i == j { w * w } else { 0.0 },
+            );
         }
     }
     s.noise = Some(Sigma::dense(&cov).unwrap());
     let row = s.run().unwrap();
     let ratio = row.ratio();
     let bias = row.bias_ratio();
-    eprintln!("coloured: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias {bias:.3?} coverage {:.3}", row.snr, row.log_r, row.coverage);
+    eprintln!(
+        "coloured: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias {bias:.3?} coverage {:.3}",
+        row.snr, row.log_r, row.coverage
+    );
     for i in 0..5 {
         assert!((0.8..=1.25).contains(&ratio[i]), "RMSE/CRB of {} is {}", row.parameters[i].0, ratio[i]);
         assert!(bias[i] <= 0.1, "|bias|/CRB of {} is {}", row.parameters[i].0, bias[i]);

@@ -13,7 +13,8 @@ use cav_infer::sigma::{MAX_DENSE, Sigma};
 const THETA: [f64; 5] = [75.0, 0.0, 8.0, 1.0, 0.0];
 
 fn walker(preset: Preset, towers: Towers) -> Model {
-    Model::new(&walker_scene(preset, towers, 60.0), Family::StraightTrack { z: Height::Fixed(1.0) }, 30.0).expect("the scene reads")
+    Model::new(&walker_scene(preset, towers, 60.0), Family::StraightTrack { z: Height::Fixed(1.0) }, 30.0)
+        .expect("the scene reads")
 }
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -113,7 +114,10 @@ fn fisher_differences_converge() {
             assert!((3.6..=4.4).contains(r), "{preset:?} column {}: ratio {r}", j + 1);
         }
         let control = ratios(&model.clone().rounded_to_f32());
-        assert!(control.iter().any(|r| !(3.6..=4.4).contains(r)), "{preset:?}: f32 converged too: {control:?}");
+        assert!(
+            control.iter().any(|r| !(3.6..=4.4).contains(r)),
+            "{preset:?}: f32 converged too: {control:?}"
+        );
     }
 }
 
@@ -129,7 +133,8 @@ fn fisher_differences_converge() {
 fn one_tower_s_fisher_is_singular_along_rotation() {
     let angle = |a: &[f64], b: &[f64]| {
         let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-        let (na, nb) = (a.iter().map(|x| x * x).sum::<f64>().sqrt(), b.iter().map(|x| x * x).sum::<f64>().sqrt());
+        let (na, nb) =
+            (a.iter().map(|x| x * x).sum::<f64>().sqrt(), b.iter().map(|x| x * x).sum::<f64>().sqrt());
         (dot / (na * nb)).abs().clamp(0.0, 1.0).acos().to_degrees()
     };
     let rotation = [0.0, -THETA[2], THETA[1], -THETA[4], THETA[3]];
@@ -144,7 +149,10 @@ fn one_tower_s_fisher_is_singular_along_rotation() {
         let normalised: Vec<f64> = rotation.iter().zip(&f.norms).map(|(r, n)| r * n).collect();
         let a = angle(&null, &normalised);
         assert!(a < 1.0, "{preset:?}: the null vector is {a}° from the rotation");
-        assert!(f.crb[1].is_infinite() && f.crb[4].is_infinite(), "the bound along the rotation must be infinite");
+        assert!(
+            f.crb[1].is_infinite() && f.crb[4].is_infinite(),
+            "the bound along the rotation must be infinite"
+        );
 
         let five = walker(preset, Towers::Five);
         let g = five.fisher(&THETA, &Sigma::white(five.len(), 7e-5)).unwrap();
@@ -172,7 +180,11 @@ fn the_crb_is_the_inverse_diagonal() {
     let mut worst_ratio = 1.0_f64;
     for i in 0..5 {
         let by_inverse = inverse.get(i, i).sqrt();
-        assert!(((f.crb[i] - by_inverse) / by_inverse).abs() < 1e-6, "parameter {i}: {} against {by_inverse}", f.crb[i]);
+        assert!(
+            ((f.crb[i] - by_inverse) / by_inverse).abs() < 1e-6,
+            "parameter {i}: {} against {by_inverse}",
+            f.crb[i]
+        );
         let conditional = 1.0 / f.matrix.get(i, i).sqrt();
         worst_ratio = worst_ratio.max(f.crb[i] / conditional);
     }
@@ -202,7 +214,10 @@ fn the_bound_scales_with_sigma() {
     let with_floor = model.fisher(&THETA, &Sigma::white(n, 7e-5 * factor)).unwrap();
     for i in 0..5 {
         assert!(((with_floor.crb[i] / a.crb[i]) - factor).abs() < 1e-9);
-        assert!((with_floor.crb[i] / a.crb[i] - 1.0).abs() > 0.5, "control: the shot-only bound is the same as the full one");
+        assert!(
+            (with_floor.crb[i] / a.crb[i] - 1.0).abs() > 0.5,
+            "control: the shot-only bound is the same as the full one"
+        );
     }
 }
 
@@ -266,11 +281,17 @@ fn whitening_is_the_inverse_covariance() {
     let explicit: f64 = (0..n).map(|i| (0..n).map(|j| v[i] * inverse.get(i, j) * v[j]).sum::<f64>()).sum();
     assert!(((sigma.norm_sq(&v) - explicit) / explicit).abs() < 1e-12);
     // The Fisher matrix of a 3-parameter toy Jacobian.
-    let j = Matrix::from_columns(&[vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0], vec![0.5, -1.0, 2.0, 1.5, 0.0, -2.0], vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0]]);
+    let j = Matrix::from_columns(&[
+        vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
+        vec![0.5, -1.0, 2.0, 1.5, 0.0, -2.0],
+        vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+    ]);
     let f = fisher_of(&j, &sigma).unwrap();
     for a in 0..3 {
         for b in 0..3 {
-            let explicit: f64 = (0..n).map(|r| (0..n).map(|c| j.get(r, a) * inverse.get(r, c) * j.get(c, b)).sum::<f64>()).sum();
+            let explicit: f64 = (0..n)
+                .map(|r| (0..n).map(|c| j.get(r, a) * inverse.get(r, c) * j.get(c, b)).sum::<f64>())
+                .sum();
             assert!(((f.matrix.get(a, b) - explicit) / explicit).abs() < 1e-12, "F[{a}][{b}]");
         }
     }
@@ -292,7 +313,8 @@ fn whitening_is_the_inverse_covariance() {
         }
     }
     let sub_inverse = invert(&sub_cov);
-    let explicit: f64 = (0..4).map(|a| (0..4).map(|b| vk[a] * sub_inverse.get(a, b) * vk[b]).sum::<f64>()).sum();
+    let explicit: f64 =
+        (0..4).map(|a| (0..4).map(|b| vk[a] * sub_inverse.get(a, b) * vk[b]).sum::<f64>()).sum();
     assert!(((sub.norm_sq(&vk) - explicit) / explicit).abs() < 1e-10);
     // The cheap shapes.
     let diagonal: Vec<f64> = (0..n).map(|i| cov.get(i, i).sqrt()).collect();
@@ -308,7 +330,9 @@ fn whitening_is_the_inverse_covariance() {
     assert_eq!(Sigma::per_tower(&[2, 1], &[1.0, 3.0]), Sigma::diagonal(vec![1.0, 1.0, 3.0]));
     // Control: the diagonal of Σ is a different, wrong, Fisher matrix.
     let wrong = fisher_of(&j, &a).unwrap();
-    let off = (0..3).any(|r| (0..3).any(|c| ((wrong.matrix.get(r, c) - f.matrix.get(r, c)) / f.matrix.get(r, c)).abs() > 0.01));
+    let off = (0..3).any(|r| {
+        (0..3).any(|c| ((wrong.matrix.get(r, c) - f.matrix.get(r, c)) / f.matrix.get(r, c)).abs() > 0.01)
+    });
     assert!(off, "the diagonal approximation matched the full Σ");
     let mut bad = cov.clone();
     bad.set(0, 0, -1.0);
@@ -372,7 +396,12 @@ fn the_svd_keeps_small_singular_values() {
     }
     let d = svd(&a);
     for k in 0..3 {
-        assert!(((d.s[k] - s[k]) / s[k]).abs() < (10.0 * f64::EPSILON * s[0] / s[k]).max(1e-6), "s[{k}] = {:e}, expected {:e}", d.s[k], s[k]);
+        assert!(
+            ((d.s[k] - s[k]) / s[k]).abs() < (10.0 * f64::EPSILON * s[0] / s[k]).max(1e-6),
+            "s[{k}] = {:e}, expected {:e}",
+            d.s[k],
+            s[k]
+        );
         let dot: f64 = (0..3).map(|i| d.v.get(i, k) * v.get(i, k)).sum();
         assert!((dot.abs() - 1.0).abs() < 1e-6, "v[{k}] is {dot} of the construction's");
         let av = a.mul_vec(&d.v.column(k));
@@ -401,11 +430,15 @@ fn sizes_are_bounded() {
     use cav_infer::{MAX_BANK_TEMPLATES, MAX_PARAMETERS};
     let model = walker(Preset::Aion10, Towers::One);
     let theta = vec![1.0; MAX_PARAMETERS + 1];
-    assert!(matches!(model.jacobian(&theta, &vec![1e-4; MAX_PARAMETERS + 1]), Err(InferError::TooMany { got, max, .. }) if got == MAX_PARAMETERS + 1 && max == MAX_PARAMETERS));
-    let axis = |count| Axis { low: 0.0, high: 1.0, count };
+    assert!(
+        matches!(model.jacobian(&theta, &vec![1e-4; MAX_PARAMETERS + 1]), Err(InferError::TooMany { got, max, .. }) if got == MAX_PARAMETERS + 1 && max == MAX_PARAMETERS)
+    );
+    let axis = |count| Axis::linear(0.0, 1.0, count);
     let big = BankSpec { axes: vec![axis(101), axis(101), axis(101), axis(2)] };
     assert!(big.templates().unwrap() > MAX_BANK_TEMPLATES);
-    assert!(matches!(Bank::build(&model, &big, 1), Err(InferError::TooMany { max, .. }) if max == MAX_BANK_TEMPLATES));
+    assert!(
+        matches!(Bank::build(&model, &big, 1), Err(InferError::TooMany { max, .. }) if max == MAX_BANK_TEMPLATES)
+    );
     let overflow = BankSpec { axes: vec![axis(usize::MAX / 2), axis(4), axis(1), axis(1)] };
     assert_eq!(overflow.templates(), None);
     assert!(matches!(Bank::build(&model, &overflow, 1), Err(InferError::TooMany { .. })));
@@ -432,8 +465,70 @@ fn bad_parameters_are_refused() {
     assert!(matches!(model.phase(&[75.0, f64::NAN, 8.0, 1.0, 0.0]), Err(InferError::BadParameters(_))));
     assert!(matches!(model.phase_by_the_read(&[0.0, 0.0, 8.0, 1.0, 0.0]), Err(InferError::BadParameters(_))));
     assert!(matches!(model.fisher(&THETA, &Sigma::white(3, 1e-4)), Err(InferError::Mismatch(_))));
-    assert!(matches!(model.jacobian(&THETA, &[0.0, 1e-4, 1e-4, 1e-4, 1e-4]), Err(InferError::Mismatch(_)) | Ok(_)));
-    assert!(matches!(model.jacobian(&THETA, &[0.0, 0.0, 1e-4, 1e-4, 1e-4]), Err(InferError::BadParameters(_))));
+    assert!(model.jacobian(&THETA, &[0.0, 1e-4, 1e-4, 1e-4, 1e-4]).is_ok());
+    assert!(matches!(model.jacobian(&THETA, &[0.0, 1e-4, 1e-4, 1e-4]), Err(InferError::Mismatch(_))));
+    assert!(matches!(
+        model.jacobian(&THETA, &[0.0, 0.0, 1e-4, 1e-4, 1e-4]),
+        Err(InferError::BadParameters(_))
+    ));
+    let osc = Model::new(
+        &walker_scene(Preset::Aion10, Towers::One, 60.0),
+        Family::Oscillator { centre: [3.0, 0.0, 1.0] },
+        0.0,
+    )
+    .unwrap();
+    assert!(matches!(osc.phase(&[1.0, 0.0, 0.5, 90.0, 0.0]), Err(InferError::BadParameters(_))));
+    assert!(matches!(osc.phase(&[1.0, 0.05, 0.0, 90.0, 0.0]), Err(InferError::BadParameters(_))));
+}
+
+/// A scene's own known bodies and tones enter the data, never the Jacobian or the unit-mass bank.
+///
+/// **Criterion:** adding a 500 kg static body at `(3, 2, 1)` m to the walker scene leaves
+/// `unit_phase`, `jacobian` and `fisher` bit-for-bit identical to the empty scene's; `phase(θ)`
+/// matches `phase_by_the_read(θ)` (the engine reading both bodies together) within 1e-12 of peak;
+/// and `baseline::fit` on noiseless `d = phase(θ)` recovers the walker's 75 kg mass within 1e-3
+/// CRB. **Control:** profiling `d` against the unit-mass bank *without* subtracting
+/// `model.background()` biases `M̂` by more than 10 kg.
+#[test]
+fn a_known_background_changes_the_data_not_the_jacobian() {
+    use cav_infer::baseline::{Axis, Bank, BankSpec, Options, Prior, WhitenedBank, fit};
+    use cav_sim::motion::Motion;
+    use cav_sim::spec::BodySpec;
+
+    let empty = walker(Preset::Aion10, Towers::Five);
+    let mut with_static = walker_scene(Preset::Aion10, Towers::Five, 60.0);
+    with_static.bodies.push(BodySpec::moving("pillar", 500.0, Motion::Static { position: [3.0, 2.0, 1.0] }));
+    let bg_model = Model::new(&with_static, Family::StraightTrack { z: Height::Fixed(1.0) }, 30.0).unwrap();
+    assert!(empty.background().is_none() && bg_model.background().is_some());
+    assert_eq!(bg_model.unit_phase(&THETA).unwrap(), empty.unit_phase(&THETA).unwrap());
+    assert_eq!(
+        bg_model.jacobian(&THETA, &bg_model.default_steps()).unwrap(),
+        empty.jacobian(&THETA, &empty.default_steps()).unwrap()
+    );
+    let sigma = Sigma::white(bg_model.len(), 7e-5);
+    assert_eq!(bg_model.fisher(&THETA, &sigma).unwrap(), empty.fisher(&THETA, &sigma).unwrap());
+
+    let scaled = bg_model.phase(&THETA).unwrap();
+    let direct = bg_model.phase_by_the_read(&THETA).unwrap();
+    let peak = max_abs(&direct);
+    let diff = scaled.iter().zip(&direct).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / peak;
+    assert!(diff < 1e-12, "scaled + background differs from full read by {diff:e}");
+
+    let steps = [2.0, 1.0, 0.25, 0.25];
+    let spec = BankSpec {
+        axes: (0..4).map(|i| Axis::linear(THETA[i + 1] - steps[i], THETA[i + 1] + steps[i], 3)).collect(),
+    };
+    let bank = Bank::build(&bg_model, &spec, 1).unwrap();
+    let wb = WhitenedBank::new(&bank, &sigma).unwrap();
+    let prior =
+        Prior { low: vec![0.0, -150.0, -150.0, -5.0, -5.0], high: vec![5000.0, 150.0, 150.0, 5.0, 5.0] };
+    let (fitted, matched) = fit(&bg_model, &bank, &wb, &direct, &sigma, &prior, Options::default()).unwrap();
+    let crb = bg_model.fisher(&THETA, &sigma).unwrap().crb;
+    assert!((matched.mass - 75.0).abs() < 1e-6);
+    assert!((0..5).all(|i| (fitted.theta[i] - THETA[i]).abs() < 1e-3 * crb[i]));
+    // Control: matching the unsubtracted data mixes the 500 kg pillar into the profiled mass.
+    let unsubtracted = wb.best(&sigma.whiten(&direct));
+    assert!((unsubtracted.mass - 75.0).abs() > 10.0, "control did not bias mass: {}", unsubtracted.mass);
 }
 
 /// A negative mass is the algebraic continuation, a free height is a sixth parameter, and the
@@ -453,7 +548,12 @@ fn families_read_and_differentiate() {
     let b = model.phase(&neg).unwrap();
     assert!(a.iter().zip(&b).all(|(x, y)| *x == -*y));
 
-    let free = Model::new(&walker_scene(Preset::Aion10, Towers::Five, 60.0), Family::StraightTrack { z: Height::Free }, 30.0).unwrap();
+    let free = Model::new(
+        &walker_scene(Preset::Aion10, Towers::Five, 60.0),
+        Family::StraightTrack { z: Height::Free },
+        30.0,
+    )
+    .unwrap();
     assert_eq!(free.parameters().len(), 6);
     let t6 = [75.0, 0.0, 8.0, 1.0, 0.0, 1.0];
     let j = free.jacobian(&t6, &free.default_steps()).unwrap();

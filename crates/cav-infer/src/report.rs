@@ -11,13 +11,15 @@
 //! Draw `k`'s noise depends only on `(seed, k)`, so a study gives the same rows on any number of
 //! threads.
 
-use crate::baseline::{Axis, Bank, BankSpec, Fit, Match, Options, Prior, WhitenedBank, fit, parallel_map, refine};
+use crate::baseline::{
+    Axis, Bank, BankSpec, Fit, Match, Options, Prior, WhitenedBank, fit, parallel_map, refine,
+};
 use crate::likelihood::{Family, Fisher, Height, Model, fisher_of};
 use crate::sigma::Sigma;
 use crate::stats::{ONE_SIGMA, chi2_quantile};
 use crate::{InferError, normal};
 use cav_sim::SceneSpec;
-use std::time::Instant;
+use web_time::Instant;
 
 /// The stream of keyed numbers the studies draw noise from (distinct from the cadence's two).
 pub const STREAM_STUDY_NOISE: u64 = 0x1f_0001;
@@ -137,21 +139,50 @@ impl Study {
         vec![self.mass, 0.0, self.y0, self.speed, 0.0]
     }
 
-    /// The default bank: 13 × 9 × 5 × 5 = 2925 templates, x0 over ±24 m (4 m apart), y0 over
-    /// 0.5–1.5 × y0, the velocity components ±1 m/s about the truth (0.5 m/s apart). The box is
-    /// shifted by 0.37 of a spacing on every axis so that the truth is *between* grid points, as
-    /// it will be in any real search: a bank that contains the truth proves nothing.
+    /// The default walker bank: 13 × 17 × 5 × 5 = 5,525 templates over a corridor outside the
+    /// `10 m × 10 m` instrument room (`x0 ∈ [-8.6, 9.4]` m at 1.5 m spacing, `y0` log-spaced on
+    /// `[5.2, 65.2]` m across the `5–60` m benchmark range of `docs/slices/S11.md` §2 at a 1.171×
+    /// ratio, `vx ∈ [-0.28, 2.12]` m/s at 0.6 m/s spacing, `vy ∈ [-0.72, 0.88]` m/s at 0.4 m/s
+    /// spacing). Log-spacing in `y0` matches the `dy/y` Fisher metric of an `r⁻³` gradiometer
+    /// (`gradar-inference.md` §2.4) without touching [`Study::truth`], and every benchmark truth
+    /// (`0`, `8..60` m, `1` and `0` m/s) sits strictly between grid points. Every axis has
+    /// `count − 1` a power-of-two multiple of 4 (`12, 16, 4, 4`), so `coarser(4)` (`4 × 5 × 2 × 2
+    /// = 80` templates) has 4× the step on every axis.
     #[must_use]
     pub fn default_bank(&self) -> BankSpec {
-        let t = self.truth();
-        let axis = |centre: f64, half: f64, count: usize| {
-            let spacing = 2.0 * half / (count - 1) as f64;
-            let shift = 0.37 * spacing;
-            Axis { low: centre - half + shift, high: centre + half + shift, count }
-        };
+        Self::walker_bank()
+    }
+
+    /// The truth-independent template bank for a walker passing outside the array room in a 60 s
+    /// window.
+    #[must_use]
+    pub fn walker_bank() -> BankSpec {
         BankSpec {
-            axes: vec![axis(t[1], 24.0, 13), axis(t[2], 0.5 * self.y0, 9), axis(t[3], 1.0, 5), axis(t[4], 1.0, 5)],
+            axes: vec![
+                Axis::linear(-8.6, 9.4, 13),
+                Axis::log(5.2, 65.2, 17),
+                Axis::linear(-0.28, 2.12, 5),
+                Axis::linear(-0.72, 0.88, 5),
+            ],
         }
+    }
+
+    /// The optimal signal-to-noise ratio `‖φ(θ_true)‖_Σ` at the truth (one forward read).
+    ///
+    /// # Errors
+    /// When the scene cannot be read or `noise` has the wrong length.
+    pub fn snr(&self) -> Result<f64, InferError> {
+        let model = self.model()?;
+        let sigma = self.noise.clone().unwrap_or_else(|| Sigma::white(model.len(), self.sigma));
+        if sigma.len() != model.len() {
+            return Err(InferError::Mismatch(format!(
+                "Σ is of {} data, the model has {}",
+                sigma.len(),
+                model.len()
+            )));
+        }
+        let phi = model.phase(&self.truth())?;
+        Ok(sigma.norm_sq(&phi).sqrt())
     }
 
     /// The prior box of the fit: mass 0–5000 kg, positions within ±150 m, velocities within ±5 m/s.
@@ -258,7 +289,11 @@ impl Study {
         let params = model.parameters();
         let sigma = self.noise.clone().unwrap_or_else(|| Sigma::white(model.len(), self.sigma));
         if sigma.len() != model.len() {
-            return Err(InferError::Mismatch(format!("Σ is of {} data, the model has {}", sigma.len(), model.len())));
+            return Err(InferError::Mismatch(format!(
+                "Σ is of {} data, the model has {}",
+                sigma.len(),
+                model.len()
+            )));
         }
         let clock = Instant::now();
         let jacobian = model.jacobian(&truth, &model.default_steps())?;
@@ -280,10 +315,15 @@ impl Study {
         let clock = Instant::now();
         let run_one = |k: &usize| -> Result<(Fit, Match, Option<Fit>), InferError> {
             let n = model.len() as u64;
-            let z: Vec<f64> = (0..n).map(|i| normal(self.seed, STREAM_STUDY_NOISE, *k as u64 * n + i)).collect();
+            let z: Vec<f64> =
+                (0..n).map(|i| normal(self.seed, STREAM_STUDY_NOISE, *k as u64 * n + i)).collect();
             let data: Vec<f64> = phi.iter().zip(sigma.colour(&z)).map(|(a, b)| a + b).collect();
             let (f, m) = fit(&model, &bank, &whitened, &data, &sigma, &prior, options)?;
-            let from_truth = if self.compare_truth_start { Some(refine(&model, &data, &sigma, &truth, &prior, options)?) } else { None };
+            let from_truth = if self.compare_truth_start {
+                Some(refine(&model, &data, &sigma, &truth, &prior, options)?)
+            } else {
+                None
+            };
             Ok((f, m, from_truth))
         };
         let results = parallel_map(&draws, self.threads, run_one)?;
@@ -320,10 +360,10 @@ impl Study {
             for (t, c) in chi2_towers.iter_mut().zip(&f.chi2_per_tower) {
                 *t += c / n;
             }
-            if let Some(g) = from_truth {
-                if f.chi2 > g.chi2 + 1e-6 * g.chi2.abs().max(1.0) {
-                    misses += 1;
-                }
+            if let Some(g) = from_truth
+                && f.chi2 > g.chi2 + 1e-6 * g.chi2.abs().max(1.0)
+            {
+                misses += 1;
             }
         }
         Ok(Row {
@@ -369,14 +409,18 @@ pub fn markdown(rows: &[Row]) -> String {
         if these.is_empty() {
             continue;
         }
-        out.push_str(&format!("### {}\n\n", match preset {
-            Preset::Aion10 => "AION-10",
-            Preset::Aice => "AICE 140 m",
-        }));
+        out.push_str(&format!(
+            "### {}\n\n",
+            match preset {
+                Preset::Aion10 => "AION-10",
+                Preset::Aice => "AICE 140 m",
+            }
+        ));
         out.push_str("| y₀ (m) | SNR | \\|log r\\| | gate | CRB σ (M kg, x₀ m, y₀ m, vₓ m/s, v_y m/s) | RMSE/CRB | \\|bias\\|/CRB | 68 % coverage | model RMSE/CRB | model coverage |\n");
         out.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
         for r in these {
-            let join = |v: Vec<f64>, f: &dyn Fn(f64) -> String| v.into_iter().map(f).collect::<Vec<_>>().join(", ");
+            let join =
+                |v: Vec<f64>, f: &dyn Fn(f64) -> String| v.into_iter().map(f).collect::<Vec<_>>().join(", ");
             out.push_str(&format!(
                 "| {} | {:.0} | {:.3} | {} | {} | {} | {} | {:.2} | — | — |\n",
                 r.y0,

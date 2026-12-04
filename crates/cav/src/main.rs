@@ -37,6 +37,11 @@ cav <command>
   bench lod-radii [--scene town]  measure each octree level's nearest acceptance by the ledger walk at
                                  1e-2, 1e-4, 1e-6 rad, and check the rings tier at those radii and the
                                  stored ones against the leaf-exact read
+  bench crb [--draws 500] [--preset aion10|aice|both] [--y0 8,15,30,45,60] [--threads <n>]
+            [--coarse <n>] [--out <table.md>]
+                                 B4's Cramér–Rao bound and matched-filter + Gauss–Newton study on the
+                                 walker family: prints the Markdown CRB table and the time shares
+                                 (bank, Fisher + |log r|, Gauss–Newton)
   scenes                         list the built-in scene library
   schema [path]                  print the JSON Schema of the scene spec, or of the field at a path
   get <scene> [path]             print a scene, or the value at a path of it, as JSON
@@ -410,7 +415,7 @@ fn set(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `cav bench flythrough`, `read`, `tower` and `lod-radii`: see `bench.rs`.
+/// `cav bench flythrough`, `read`, `tower`, `lod-radii` and `crb`: see `bench.rs`.
 fn bench(rest: &[String]) -> Result<(), String> {
     let options = [
         "scene",
@@ -425,6 +430,10 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "edit",
         "tower",
         "tolerance",
+        "draws",
+        "preset",
+        "y0",
+        "coarse",
     ];
     let mut args = Args::parse_with_flags(rest, &options, &["twice"])?;
     let twice = args.flag("twice");
@@ -465,12 +474,49 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
         })
         .transpose()?;
+    let draws = args
+        .option("draws")
+        .map_or(Ok(500), |d| d.parse::<usize>().map_err(|_| format!("--draws {d} is not a count")))?;
+    if !(1..=100_000).contains(&draws) {
+        return Err(format!("--draws {draws}: from 1 to 100000"));
+    }
+    let preset = args.option("preset");
+    let y0 = args.option("y0");
+    let coarse = args
+        .option("coarse")
+        .map_or(Ok(1), |c| c.parse::<usize>().map_err(|_| format!("--coarse {c} is not a factor")))?;
+    if !(1..=64).contains(&coarse) {
+        return Err(format!("--coarse {coarse}: from 1 to 64"));
+    }
     let out = args.option("out");
     let [what] = args
         .finish(1)?
         .try_into()
-        .map_err(|_| "bench takes what to run: flythrough, read, tower or lod-radii")?;
+        .map_err(|_| "bench takes what to run: flythrough, read, tower, lod-radii or crb")?;
     match what.as_str() {
+        "crb" => {
+            let presets = bench::parse_crb_presets(preset.as_deref())?;
+            let distances = bench::parse_crb_distances(y0.as_deref())?;
+            let threads = match threads.as_deref() {
+                None => cav_sim::read::threads(),
+                Some(t) => t
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or_else(|| format!("--threads {t}: from 1 to 64"))?,
+            };
+            let table = bench::crb(&bench::CrbBench { draws, presets, distances, threads, coarse })?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &table).map_err(|e| format!("writing {path}: {e}"))?;
+                    for line in table.lines().filter(|l| l.starts_with("# ")) {
+                        println!("{line}");
+                    }
+                }
+                None => print!("{table}"),
+            }
+            return Ok(());
+        }
         "lod-radii" => {
             print!("{}", bench::lod_radii(asked.as_deref().unwrap_or("town"))?);
             return Ok(());
@@ -495,7 +541,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "flythrough" => {}
         _ => {
             return Err(format!(
-                "`{what}` is not a bench; there are `flythrough`, `read`, `tower` and `lod-radii`"
+                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `lod-radii` and `crb`"
             ));
         }
     }

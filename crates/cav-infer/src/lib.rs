@@ -22,8 +22,9 @@
 //!
 //! ## What it may depend on
 //! Of the workspace: `cav-core`, `cav-sim` and `cav-data` (the scene, its read, and the dataset
-//! windows the benchmark sets use), and nothing else. Outside it: nothing so far (the dense
-//! algebra a few-parameter Fisher matrix needs is in [`linalg`]). It must not depend on the engine,
+//! windows the benchmark sets use), and nothing else. Outside it: `web-time` only (so timings in
+//! [`report`] work in wasm too; the dense algebra a few-parameter Fisher matrix needs is in
+//! [`linalg`]). It must not depend on the engine,
 //! the renderer, the plots, the window or the GPU: the toolkit reads on the CPU in `f64`, because
 //! `f32` derivatives are wrong in the third digit (`gradar-inference.md` §3.2).
 //!
@@ -79,7 +80,9 @@ impl std::fmt::Display for InferError {
         match self {
             Self::Read(s) => write!(f, "the scene could not be read: {s}"),
             Self::BadParameters(s) => write!(f, "bad parameters: {s}"),
-            Self::NotPositiveDefinite { detail } => write!(f, "the covariance is not positive definite ({detail})"),
+            Self::NotPositiveDefinite { detail } => {
+                write!(f, "the covariance is not positive definite ({detail})")
+            }
             Self::TooMany { what, got, max } => write!(f, "{got} {what} is more than the {max} allowed"),
             Self::Mismatch(s) => write!(f, "mismatch: {s}"),
         }
@@ -96,5 +99,5 @@ impl std::error::Error for InferError {}
 pub fn normal(seed: u64, stream: u64, index: u64) -> f64 {
     let u1 = 1.0 - cav_core::cadence::unit(seed, stream, 0, 2 * index);
     let u2 = cav_core::cadence::unit(seed, stream, 0, 2 * index + 1);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    (-2.0 * u1.ln()).sqrt() * cav_core::trig::cos_turns(u2)
 }
