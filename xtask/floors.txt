@@ -237,7 +237,11 @@
 # 7 new quick tests (cav-core: 1 in voxel::kernel::edge_tests; cav-prof: 2 in check::tests;
 # cav-app: 1 in headless::tests; cav: 3 in prof_tests); merged with main after TASK-S25-33:
 # quick 1274 + 7 = 1281.
-quick 1281
+# fix/pages-wasm-load (resilient web loader + revision cache-busting across index.html, start.js,
+# worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
+# (start_js_falls_back_from_streaming_and_retries_transient_loads and
+# web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1281 + 2 = 1283.
+quick 1283
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

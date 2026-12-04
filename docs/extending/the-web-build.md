@@ -48,7 +48,7 @@ Most code needs nothing for the web. A change needs care when it does something 
 | write or read a file by its path | a file the person asked for goes through `cav_engine::files` (`write`, `create`, `read`, `is_file`): natively a file, in a page a download; a folder is refused (`FOLDERS`). Test that a writer uses it with `files::capture` (natively the seam's double: every file kept, none on disc) | `crates/cav-engine/src/files.rs` |
 | wait for the GPU (`pollster`, mapping a buffer, an error scope) | the device is eframe's (`Gpu::from_parts`); read-back is refused with the reason | `crates/cav-gpu/src/web.rs` |
 | trust its address | `#exec` is capped (4 KiB, 32 commands); files a link makes wait behind a button; download names are made a plain basename with `.ron .json .svg .pdf .csv .npy` | `crates/cav-app/src/address.rs` |
-| run inline script (the page's Content-Security-Policy) | the page's script is a file (`web/start.js`); a new file the page needs is copied in `xtask::web::build` | `crates/cav-app/web/` |
+| run inline script (the page's Content-Security-Policy) | the page's script is a file (`web/start.js`); `xtask::web::build` stamps `{{revision}}` and `{{wasm_bytes}}` across `STAMPED_FILES` (`index.html`, `start.js`, `worker.js`), copies the dark and light animated icons from `LOGO_GIFS`, and copies static assets from `STATIC_FILES` | `crates/cav-app/web/`, `xtask/src/web.rs` |
 
 ## If your change needs a new seam
 
@@ -67,6 +67,13 @@ Most code needs nothing for the web. A change needs care when it does something 
 
 ## What then holds it
 
+- `start.js` and revision stamping (`cargo xtask quick`): `scripts/web_start_test.mjs` and
+  `xtask/src/web.rs` hold `start.js` to streaming `.wasm` bytes with monotonic `0%` to `100%`
+  progress against stamped `{{wasm_bytes}}` (even under `Content-Encoding: gzip`) and compiling
+  with `WebAssembly.compile` (avoiding Safari/WebKit's `WebAssembly.compileStreaming` failures),
+  retrying transient `fetch` and dynamic `import(…)` resets with cache-busting, naming the stage,
+  asset and reload hint if every attempt fails, and staging `LOGO_GIFS` plus matching `?v=<commit>`
+  stamps across `index.html`, `start.js` and `worker.js` with no `{{…}}` placeholder left over.
 - WGSL: the page's shaders are compiled by the browser (Tint in Chrome and Edge), which holds
   them to the WGSL specification where naga, natively, does not (`a ^ b * c` passes naga and is
   refused by Tint: S25's second interim review, I1). `cargo xtask quick` holds every
