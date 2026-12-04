@@ -1484,6 +1484,7 @@ impl Engine {
     /// # Errors
     /// The failing line and why; the lines before it have been applied.
     pub fn run_script(&mut self, script: &str) -> Result<Vec<String>, String> {
+        cav_prof::span!(L1, "console.script");
         statements(script)
             .into_iter()
             .map(|line| self.run_line(line).map_err(|why| format!("`{line}`: {why}")))

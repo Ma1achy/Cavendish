@@ -1,0 +1,197 @@
+//! Script-dependent counter determinism rules (`docs/research/profiler.md` §5, `TASK-S25-36`).
+//!
+//! Whether a counter is exact (`work.*`, compared for bit-equality across thread counts and host
+//! loads) or schedule-dependent (`state.*`, compared statistically) depends on the script mode:
+//! - Read, octree, world-voxelisation, bake, and command counters are deterministic (`Work`) in
+//!   every script mode.
+//! - Streaming, meshing, and GPU draw/upload counters are deterministic (`Work`) when the script
+//!   drains asynchronous queues before each frame (`flythrough --drain` and synchronous `exec`),
+//!   and schedule-dependent (`State`) in asynchronous `flythrough` where camera motion races
+//!   background chunk makers and meshers.
+//! - Worker steals, cache hit/miss splits, evictions, and disk region I/O bytes depend on thread
+//!   scheduling or warm-cache state and are `State` in every script mode.
+
+use std::collections::BTreeMap;
+
+use crate::{CounterClass, CounterSnapshot, Snapshot};
+
+/// Profiling script execution mode (`docs/research/profiler.md` §§5, 6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScriptMode {
+    /// Forward world read (`cav bench tower` / `cav profile run --script read`).
+    Read,
+    /// Full forward signal bake (`cav run` / `cav profile run --script bake`).
+    Bake,
+    /// Synchronous drained flythrough (`flythrough --drain`: streaming and meshing queues drained
+    /// before each frame, background read off).
+    FlythroughDrain,
+    /// Asynchronous flythrough (`flythrough`, as the interactive app runs).
+    FlythroughAsync,
+    /// Deterministic console/script execution (`exec`).
+    Exec,
+}
+
+impl ScriptMode {
+    /// Canonical CLI/catalogue label for this script mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Bake => "bake",
+            Self::FlythroughDrain => "flythrough --drain",
+            Self::FlythroughAsync => "flythrough",
+            Self::Exec => "exec",
+        }
+    }
+}
+
+/// Per-script determinism rule for one named engine counter (`docs/profile/spans.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterRule {
+    /// Stable `subsystem.metric` counter name.
+    pub name: &'static str,
+    /// Owning subsystem label in `docs/profile/spans.md`.
+    pub subsystem: &'static str,
+    /// Physical or count unit (`leaves`, `nodes`, `bytes`, `draws`, …).
+    pub unit: &'static str,
+    /// Class under [`ScriptMode::Read`].
+    pub read: CounterClass,
+    /// Class under [`ScriptMode::Bake`].
+    pub bake: CounterClass,
+    /// Class under [`ScriptMode::FlythroughDrain`].
+    pub flythrough_drain: CounterClass,
+    /// Class under [`ScriptMode::FlythroughAsync`].
+    pub flythrough_async: CounterClass,
+    /// Class under [`ScriptMode::Exec`].
+    pub exec: CounterClass,
+}
+
+impl CounterRule {
+    /// Returns this counter's [`CounterClass`] for `mode`.
+    #[inline]
+    #[must_use]
+    pub const fn class_for(&self, mode: ScriptMode) -> CounterClass {
+        match mode {
+            ScriptMode::Read => self.read,
+            ScriptMode::Bake => self.bake,
+            ScriptMode::FlythroughDrain => self.flythrough_drain,
+            ScriptMode::FlythroughAsync => self.flythrough_async,
+            ScriptMode::Exec => self.exec,
+        }
+    }
+}
+
+const fn always_work(name: &'static str, subsystem: &'static str, unit: &'static str) -> CounterRule {
+    CounterRule {
+        name,
+        subsystem,
+        unit,
+        read: CounterClass::Work,
+        bake: CounterClass::Work,
+        flythrough_drain: CounterClass::Work,
+        flythrough_async: CounterClass::Work,
+        exec: CounterClass::Work,
+    }
+}
+
+const fn work_when_drained(name: &'static str, subsystem: &'static str, unit: &'static str) -> CounterRule {
+    CounterRule {
+        name,
+        subsystem,
+        unit,
+        read: CounterClass::State,
+        bake: CounterClass::State,
+        flythrough_drain: CounterClass::Work,
+        flythrough_async: CounterClass::State,
+        exec: CounterClass::Work,
+    }
+}
+
+const fn always_state(name: &'static str, subsystem: &'static str, unit: &'static str) -> CounterRule {
+    CounterRule {
+        name,
+        subsystem,
+        unit,
+        read: CounterClass::State,
+        bake: CounterClass::State,
+        flythrough_drain: CounterClass::State,
+        flythrough_async: CounterClass::State,
+        exec: CounterClass::State,
+    }
+}
+
+/// Complete per-script classification table for all engine counters (`docs/research/profiler.md` §5).
+///
+/// Cross-checked against `docs/profile/spans.md` and workspace `count!` callsites by `PR-P4`.
+pub const COUNTER_RULES: &[CounterRule] = &[
+    // Forward read, walk, kernel, octree, world voxelisation (deterministic everywhere)
+    always_work("read.leaves_read", "read", "leaves"),
+    always_work("read.nodes_visited", "read", "nodes"),
+    always_work("read.chunks_opened", "read", "chunks"),
+    always_work("read.kernel_calls", "kernel", "calls"),
+    always_work("read.kernel_series", "kernel", "calls"),
+    always_work("read.kernel_split", "kernel", "calls"),
+    always_work("read.kernel_prism", "kernel", "calls"),
+    always_work("read.series_terms", "kernel", "terms"),
+    always_work("octree.nodes_built", "octree", "nodes"),
+    always_work("world.chunks_made", "world", "chunks"),
+    // Signal bake (deterministic everywhere)
+    always_work("bake.shots", "bake", "shots"),
+    always_work("bake.steps", "bake", "steps"),
+    // Engine commands (deterministic for any fixed script)
+    always_work("engine.commands", "engine", "commands"),
+    // Streaming, meshing, and GPU draw/upload (deterministic when drained, state when async)
+    work_when_drained("stream.made", "stream", "chunks"),
+    work_when_drained("mesh.chunks_meshed", "mesh", "chunks"),
+    work_when_drained("mesh.vertices", "mesh", "vertices"),
+    work_when_drained("gpu.passes", "gpu", "passes"),
+    work_when_drained("gpu.dispatches", "gpu", "dispatches"),
+    work_when_drained("gpu.draw_calls", "gpu", "draws"),
+    work_when_drained("gpu.indirect_draws", "gpu", "draws"),
+    work_when_drained("gpu.bytes_uploaded", "gpu", "bytes"),
+    work_when_drained("gpu.buffers_created", "gpu", "buffers"),
+    work_when_drained("gpu.chunks_drawn", "gpu", "chunks"),
+    work_when_drained("gpu.bricks_marched", "gpu", "bricks"),
+    // Schedule- and cache-dependent state counters (statistical everywhere)
+    always_state("pool.steals", "pool", "steals"),
+    always_state("stream.cache_hits", "stream", "chunks"),
+    always_state("stream.cache_misses", "stream", "chunks"),
+    always_state("stream.let_go", "stream", "chunks"),
+    always_state("store.bytes_read", "store", "bytes"),
+    always_state("store.bytes_written", "store", "bytes"),
+];
+
+/// Looks up the [`CounterRule`] for `name` in [`COUNTER_RULES`].
+#[must_use]
+pub fn rule_for_counter(name: &str) -> Option<&'static CounterRule> {
+    COUNTER_RULES.iter().find(|r| r.name == name)
+}
+
+/// Classifies `counter` under `mode`: uses [`COUNTER_RULES`] when catalogued, falling back to the
+/// counter's registered `class` for synthetic/test-only counters.
+#[must_use]
+pub fn classify_for_script(mode: ScriptMode, counter: &CounterSnapshot) -> CounterClass {
+    rule_for_counter(counter.name).map_or(counter.class, |r| r.class_for(mode))
+}
+
+/// Extracts all counters classified as [`CounterClass::Work`] under `mode` in deterministic key order.
+#[must_use]
+pub fn work_counters(snapshot: &Snapshot, mode: ScriptMode) -> BTreeMap<&'static str, u64> {
+    snapshot
+        .counters
+        .iter()
+        .filter(|c| classify_for_script(mode, c) == CounterClass::Work)
+        .map(|c| (c.name, c.value))
+        .collect()
+}
+
+/// Extracts all counters classified as [`CounterClass::State`] under `mode` in deterministic key order.
+#[must_use]
+pub fn state_counters(snapshot: &Snapshot, mode: ScriptMode) -> BTreeMap<&'static str, u64> {
+    snapshot
+        .counters
+        .iter()
+        .filter(|c| classify_for_script(mode, c) == CounterClass::State)
+        .map(|c| (c.name, c.value))
+        .collect()
+}

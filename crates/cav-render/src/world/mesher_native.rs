@@ -17,8 +17,9 @@ pub const AVAILABLE: bool = true;
 /// How many chunks a thread may have handed to it and not yet taken back.
 pub const IN_FLIGHT_PER_THREAD: usize = 16;
 
-/// One chunk to mesh: its key, cells, its six neighbours (face order) and which were resident.
-type Job = (ChunkKey, Arc<ChunkCells>, [Option<Arc<ChunkCells>>; 6], [bool; 6]);
+/// One chunk to mesh: its key, cells, its six neighbours (face order), which were resident, and
+/// its caller's profiler context.
+type Job = (ChunkKey, Arc<ChunkCells>, [Option<Arc<ChunkCells>>; 6], [bool; 6], cav_prof::Context);
 /// One chunk meshed.
 type Done = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh);
 
@@ -40,11 +41,16 @@ impl Mesher {
             let (wanted, sent) = (Arc::clone(&wanted), sent.clone());
             // A thread that cannot be made leaves the others to do the work.
             let _ = std::thread::Builder::new().name(format!("cav-mesh-{n}")).spawn(move || {
+                cav_prof::register_thread(&format!("cav-mesh-{n}"));
                 loop {
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
-                    let Ok(Ok((key, cells, neighbours, around))) = next else { return };
-                    let mesh = greedy_mesh_chunk(&cells, neighbours.each_ref().map(Option::as_deref), 0);
+                    let Ok(Ok((key, cells, neighbours, around, prof_ctx))) = next else { return };
+                    let mesh = {
+                        let _adopted = cav_prof::adopt(prof_ctx);
+                        cav_prof::span!(L2, "chunk.mesh");
+                        greedy_mesh_chunk(&cells, neighbours.each_ref().map(Option::as_deref), 0)
+                    };
                     if sent.send((key, cells, around, mesh)).is_err() {
                         return;
                     }
@@ -61,8 +67,9 @@ impl Mesher {
         cells: Arc<ChunkCells>,
         neighbours: [Option<Arc<ChunkCells>>; 6],
         around: [bool; 6],
+        prof_ctx: cav_prof::Context,
     ) {
-        if self.jobs.send((key, cells, neighbours, around)).is_ok() {
+        if self.jobs.send((key, cells, neighbours, around, prof_ctx)).is_ok() {
             self.in_flight.insert(key);
         }
     }

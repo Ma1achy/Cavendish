@@ -511,6 +511,7 @@ impl WorldStore {
     /// Drops everything it holds.
     pub fn clear(&self) {
         *self.lock() = Entries::default();
+        cav_prof::gauge!("gauge.store_bytes", 0.0);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
@@ -543,7 +544,12 @@ impl WorldStore {
     /// Keeps `read` under `key` ([`WorldKeys::tower`]).
     pub fn keep_tower(&self, key: u64, read: Arc<TowerRead>) {
         let bytes = read.bytes();
-        self.lock().put(Key::Tower(key), Value::Tower(read), bytes, self.cap);
+        let total = {
+            let mut held = self.lock();
+            held.put(Key::Tower(key), Value::Tower(read), bytes, self.cap);
+            held.bytes
+        };
+        cav_prof::gauge!("gauge.store_bytes", total as f64);
     }
 
     fn tree(&self, key: u64, chunk: ChunkKey) -> Option<Arc<ChunkTree>> {
@@ -559,13 +565,17 @@ impl WorldStore {
         if !self.keeps() {
             return;
         }
-        let mut held = self.lock();
-        for tree in trees {
-            let key = Key::Tree(keys.tree(grid, tree.key), tree.key);
-            if !held.entries.contains_key(&key) {
-                held.put(key, Value::Tree(Arc::clone(tree)), tree.bytes(), self.cap);
+        let total = {
+            let mut held = self.lock();
+            for tree in trees {
+                let key = Key::Tree(keys.tree(grid, tree.key), tree.key);
+                if !held.entries.contains_key(&key) {
+                    held.put(key, Value::Tree(Arc::clone(tree)), tree.bytes(), self.cap);
+                }
             }
-        }
+            held.bytes
+        };
+        cav_prof::gauge!("gauge.store_bytes", total as f64);
     }
 
     /// The octree of `world` (whose keys are `keys`) and the trees held of its chunks (sorted by
@@ -650,7 +660,12 @@ impl WorldStore {
         let trees = self.held_trees(&octree, keys, &made);
         let built = Built { octree: Arc::clone(&octree), keys: keys.clone(), searched };
         let bytes = built.bytes();
-        self.lock().put(Key::Octree(keys.octree), Value::Octree(Arc::new(built)), bytes, self.cap);
+        let total = {
+            let mut held = self.lock();
+            held.put(Key::Octree(keys.octree), Value::Octree(Arc::new(built)), bytes, self.cap);
+            held.bytes
+        };
+        cav_prof::gauge!("gauge.store_bytes", total as f64);
         Ok(Some((octree, trees)))
     }
 

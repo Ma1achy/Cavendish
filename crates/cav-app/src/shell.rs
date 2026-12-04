@@ -2462,6 +2462,13 @@ impl Shell {
 
     /// Draws one frame of the application into `ui` and handles its input.
     pub fn ui(&mut self, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {
+        cav_prof::begin_frame();
+        self.ui_inner(ui, surface);
+        cav_prof::end_frame();
+    }
+
+    fn ui_inner(&mut self, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {
+        cav_prof::span!(L0, "frame");
         let ctx = ui.ctx().clone();
         // The keys walk what the last frame registered and laid out (F frames the active pane as
         // it was last drawn: S18's review, U5, found it framing for no pane at all); this frame
