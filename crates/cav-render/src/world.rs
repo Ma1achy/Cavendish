@@ -119,7 +119,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::maths::Mat4;
-use cav_core::voxel::world::{BRICK_SIDE, Brick, CHUNK_SIDE, ChunkCells, ChunkKey, cell_index};
+use cav_core::voxel::world::{BRICK_SIDE, Brick, CHUNK_CELLS, CHUNK_SIDE, ChunkCells, ChunkKey, cell_index};
 use cav_gpu::Gpu;
 use cav_gpu::wgpu::{self, util::DeviceExt};
 use cav_sim::ViewSpec;
@@ -450,11 +450,672 @@ struct Persistent {
 }
 
 /// The unit step along axis `axis` (0 x, 1 y, 2 z): the reference mesher's.
-#[cfg(test)]
 const fn along(axis: usize) -> [i32; 3] {
     let mut v = [0; 3];
     v[axis] = 1;
     v
+}
+
+/// Reusable per-thread buffers for bitwise binary greedy meshing (`TASK-S25-46`, `WL-M1`).
+///
+/// Allocated once per thread (boxed so unoptimised debug and `wasm32` call stacks stay tiny) and
+/// reused across every [`greedy_mesh`], [`greedy_mesh_into`] and [`greedy_mesh_chunk_into`] call
+/// with zero warm heap allocations.
+struct MesherScratch {
+    /// Expanded `32³` chunk materials (`material + 1`, 0 empty) for [`greedy_mesh_chunk_into`],
+    /// kept in its own field so `&self.cells` and `&mut self.state` borrow disjointly.
+    cells: Box<[u8; CHUNK_CELLS]>,
+    state: MesherState,
+}
+
+struct MesherState {
+    /// Padded occupancy columns: `occ[z][y]` (`y, z` in `0..34`, interior `1..=32`) holds bit
+    /// `x + 1` when chunk cell `(x, y - 1, z - 1)` is occupied, with `-x` rim at bit 0 and `+x`
+    /// rim at bit 33.
+    occ: Box<[[u64; 34]; 34]>,
+    /// Exposed cells of the active face: `exposed[z][y]` has bit `x` (`0..32`) set.
+    exposed: Box<[[u32; 32]; 32]>,
+    /// Bitwise transpose of `exposed` per `z`-layer for `±x` faces: `exposed_t[z][x]` has bit `y`.
+    exposed_t: Box<[[u32; 32]; 32]>,
+    /// Exposed row bitmasks in the active `(u, v)` slice (`bit a` along `u`, index `b` along `v`).
+    active_rows: [u32; 32],
+    /// Local palette index (`0..palette_len`) for each exposed `(a, b)` cell in the active slice.
+    slice_mat: Box<[[u8; 32]; 32]>,
+    /// Maps non-zero `material + 1` (`1..=255`) to its local palette index (`u16::MAX` = absent).
+    mat_to_local: [u16; 256],
+    /// Distinct `material + 1` values present in the active slice (`0..palette_len`).
+    used_mats: [u8; 256],
+    /// Per-local-material `u32` row bitmasks in the active slice.
+    mat_rows: Box<[[u32; 32]; 256]>,
+    /// Number of active entries in `used_mats` for the current slice.
+    palette_len: usize,
+}
+
+impl MesherScratch {
+    fn new() -> Self {
+        Self {
+            cells: vec![0u8; CHUNK_CELLS].into_boxed_slice().try_into().expect("CHUNK_CELLS"),
+            state: MesherState {
+                occ: vec![[0u64; 34]; 34].into_boxed_slice().try_into().expect("34 rows"),
+                exposed: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+                exposed_t: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+                active_rows: [0u32; 32],
+                slice_mat: vec![[0u8; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+                mat_to_local: [u16::MAX; 256],
+                used_mats: [0u8; 256],
+                mat_rows: vec![[0u32; 32]; 256].into_boxed_slice().try_into().expect("256 materials"),
+                palette_len: 0,
+            },
+        }
+    }
+}
+
+impl MesherState {
+    #[inline]
+    fn local_material(&mut self, m: u8) -> usize {
+        let idx = usize::from(m);
+        let existing = self.mat_to_local[idx];
+        if existing != u16::MAX {
+            return usize::from(existing);
+        }
+        let next = self.palette_len;
+        self.mat_to_local[idx] = next as u16;
+        self.used_mats[next] = m;
+        self.mat_rows[next] = [0u32; 32];
+        self.palette_len = next + 1;
+        next
+    }
+
+    #[inline]
+    fn reset_slice_palette(&mut self) {
+        for i in 0..self.palette_len {
+            self.mat_to_local[usize::from(self.used_mats[i])] = u16::MAX;
+        }
+        self.palette_len = 0;
+    }
+}
+
+std::thread_local! {
+    static MESHER_SCRATCH: std::cell::RefCell<MesherScratch> =
+        std::cell::RefCell::new(MesherScratch::new());
+}
+
+/// Packs the 8 non-zero-byte flags of little-endian `w` into bits `0..8` (`bit i = 1` iff byte
+/// `i != 0`) using carry-free SWAR byte-MSB detection and a bijection multiply.
+#[inline]
+fn pack_u64_nz(w: u64) -> u32 {
+    let mask01 = ((((w & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | w) & 0x8080_8080_8080_8080) >> 7;
+    (mask01.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32
+}
+
+/// [`pack_u64_nz`] that also updates `uniform` (`0` = empty so far, `1..=255` = single material+1,
+/// `u16::MAX` = more than one non-zero material byte seen).
+#[inline]
+fn pack_u64_nz_uniform(w: u64, uniform: &mut u16) -> u32 {
+    if w == 0 {
+        return 0;
+    }
+    let mask01 = ((((w & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | w) & 0x8080_8080_8080_8080) >> 7;
+    let u = *uniform;
+    if u != u16::MAX {
+        let m = if u == 0 {
+            let first = ((w >> (w.trailing_zeros() & !7)) & 0xFF) as u16;
+            *uniform = first;
+            first
+        } else {
+            u
+        };
+        if w != mask01.wrapping_mul(u64::from(m)) {
+            *uniform = u16::MAX;
+        }
+    }
+    (mask01.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32
+}
+
+/// Packs 32 contiguous material bytes (`0` empty, non-zero occupied) into a 32-bit occupancy mask.
+#[inline]
+fn pack_row32(row: &[u8; 32]) -> u32 {
+    let w0 = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+    let w1 = u64::from_le_bytes([row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]]);
+    let w2 = u64::from_le_bytes([row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+    let w3 = u64::from_le_bytes([row[24], row[25], row[26], row[27], row[28], row[29], row[30], row[31]]);
+    if (w0 | w1 | w2 | w3) == 0 {
+        return 0;
+    }
+    pack_u64_nz(w0) | (pack_u64_nz(w1) << 8) | (pack_u64_nz(w2) << 16) | (pack_u64_nz(w3) << 24)
+}
+
+/// [`pack_row32`] while tracking whether all non-zero bytes equal one material (`uniform`).
+#[inline]
+fn pack_row32_uniform(row: &[u8; 32], uniform: &mut u16) -> u32 {
+    let w0 = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+    let w1 = u64::from_le_bytes([row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]]);
+    let w2 = u64::from_le_bytes([row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+    let w3 = u64::from_le_bytes([row[24], row[25], row[26], row[27], row[28], row[29], row[30], row[31]]);
+    if (w0 | w1 | w2 | w3) == 0 {
+        return 0;
+    }
+    let u = *uniform;
+    if u != u16::MAX {
+        let cand = if u != 0 { u } else { (w0 & 0xFF) as u16 };
+        if cand != 0 {
+            let rep = u64::from(cand) * 0x0101_0101_0101_0101;
+            if ((w0 ^ rep) | (w1 ^ rep) | (w2 ^ rep) | (w3 ^ rep)) == 0 {
+                *uniform = cand;
+                return u32::MAX;
+            }
+        }
+    }
+    let b0 = pack_u64_nz_uniform(w0, uniform);
+    let b1 = pack_u64_nz_uniform(w1, uniform);
+    let b2 = pack_u64_nz_uniform(w2, uniform);
+    let b3 = pack_u64_nz_uniform(w3, uniform);
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Transposes a `32 × 32` bit matrix in 5 log-steps (Warren, *Hacker's Delight* §7-3): bit `c` of
+/// `m[r]` becomes bit `r` of the returned `[u32; 32][c]`.
+#[inline]
+fn transpose32(mut m: [u32; 32]) -> [u32; 32] {
+    for (k, mask) in
+        [(16usize, 0x0000_FFFFu32), (8, 0x00FF_00FF), (4, 0x0F0F_0F0F), (2, 0x3333_3333), (1, 0x5555_5555)]
+    {
+        let mut base = 0usize;
+        while base < 32 {
+            for i in 0..k {
+                let r = base + i;
+                let (x, y) = (m[r], m[r + k]);
+                let t = ((x >> k) ^ y) & mask;
+                m[r + k] = y ^ t;
+                m[r] = x ^ (t << k);
+            }
+            base += 2 * k;
+        }
+    }
+    m
+}
+
+/// Appends one greedy-merged quad (`4` [`ChunkVertex`]es and `6` indices) to `out`.
+///
+/// Corner order matches [`pack_quads`] and [`unpack_quad`] (`TASK-S25-48` flips negative-axis
+/// winding across `emit_quad`, `pack_quads`, `unpack_quad`, `vs_chunk` and `vs_quad` together).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_quad(
+    out: &mut Mesh,
+    face: usize,
+    axis: usize,
+    u: usize,
+    v: usize,
+    plane: u16,
+    a: u16,
+    b: u16,
+    width: u16,
+    height: u16,
+    material: u8,
+    slot: u16,
+) {
+    let corner = |du: u16, dv: u16| {
+        let mut p = [0u16; 4];
+        p[axis] = plane;
+        p[u] = a + du;
+        p[v] = b + dv;
+        p[3] = slot;
+        ChunkVertex { cell: p, attributes: [face as u8, material, 0, 0] }
+    };
+    let first = out.vertices.len() as u32;
+    out.vertices.extend([corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]);
+    out.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+}
+
+/// Core 32-bit bitwise binary greedy mesher over `scratch.occ` and `materials` (`material + 1`).
+///
+/// `occ_z_mask` marks which `z` planes (`0..32`) hold at least one occupied cell; `face_skip` marks
+/// faces (`0..6`) occluded across their entire `32 × 32` rim by a solid neighbour chunk.
+/// When `uniform_mat` is `Some(m_plus_1)`, every occupied cell in the chunk carries `m_plus_1`, so
+/// exposed slices merge directly on their `u32` bitmasks without per-cell material scatter.
+/// `CLEAR_HEIGHT` is `true` in production; `false` is `WL-M1`'s test control arm, which omits
+/// clearing `rows[b + height] &= !w_mask` and therefore emits duplicate overlapping quads.
+fn mesh_from_occ<const CLEAR_HEIGHT: bool>(
+    materials: &[u8; CHUNK_CELLS],
+    uniform_mat: Option<u8>,
+    occ_z_mask: u32,
+    face_skip: u8,
+    scratch: &mut MesherState,
+    slot: u16,
+    out: &mut Mesh,
+) -> u64 {
+    let mut ops = 0u64;
+    for face in 0..6usize {
+        if (face_skip >> face) & 1 != 0 {
+            continue;
+        }
+        let axis = face / 2;
+        let positive = face % 2 == 1;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut any = 0u32;
+        let mut z_mask = 0u32;
+        let mut oz = occ_z_mask;
+        while oz != 0 {
+            let z = oz.trailing_zeros() as usize;
+            oz &= oz - 1;
+            let mut z_any = 0u32;
+            let row_here = &scratch.occ[z + 1];
+            let exp_z = &mut scratch.exposed[z];
+            match (axis, positive) {
+                (0, true) => {
+                    for y in 0..32usize {
+                        ops += 1;
+                        let h = row_here[y + 1];
+                        let bits = ((h & !(h >> 1)) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+                (0, false) => {
+                    for y in 0..32usize {
+                        ops += 1;
+                        let h = row_here[y + 1];
+                        let bits = ((h & !(h << 1)) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+                (1, true) => {
+                    for y in 0..32usize {
+                        ops += 1;
+                        let bits = ((row_here[y + 1] & !row_here[y + 2]) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+                (1, false) => {
+                    for y in 0..32usize {
+                        ops += 1;
+                        let bits = ((row_here[y + 1] & !row_here[y]) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+                (_, true) => {
+                    let row_beyond = &scratch.occ[z + 2];
+                    for y in 0..32usize {
+                        ops += 1;
+                        let bits = ((row_here[y + 1] & !row_beyond[y + 1]) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+                (_, false) => {
+                    let row_beyond = &scratch.occ[z];
+                    for y in 0..32usize {
+                        ops += 1;
+                        let bits = ((row_here[y + 1] & !row_beyond[y + 1]) >> 1) as u32;
+                        exp_z[y] = bits;
+                        z_any |= bits;
+                    }
+                }
+            }
+            any |= z_any;
+            z_mask |= u32::from(z_any != 0) << z;
+        }
+        if any == 0 {
+            continue;
+        }
+        if axis == 0 {
+            let mut zm = z_mask;
+            while zm != 0 {
+                let z = zm.trailing_zeros() as usize;
+                zm &= zm - 1;
+                scratch.exposed_t[z] = transpose32(scratch.exposed[z]);
+            }
+        }
+        for slice in 0..32usize {
+            let rows_b: [u32; 32] = match axis {
+                0 => {
+                    if (any >> slice) & 1 == 0 {
+                        continue;
+                    }
+                    let mut rows = [0u32; 32];
+                    let mut zm = z_mask;
+                    while zm != 0 {
+                        let b = zm.trailing_zeros() as usize;
+                        zm &= zm - 1;
+                        rows[b] = scratch.exposed_t[b][slice];
+                    }
+                    rows
+                }
+                1 => {
+                    let mut col = [0u32; 32];
+                    let mut slice_any = 0u32;
+                    let mut zm = z_mask;
+                    while zm != 0 {
+                        let a = zm.trailing_zeros() as usize;
+                        zm &= zm - 1;
+                        let w = scratch.exposed[a][slice];
+                        col[a] = w;
+                        slice_any |= w;
+                    }
+                    if slice_any == 0 {
+                        continue;
+                    }
+                    transpose32(col)
+                }
+                _ => {
+                    if (z_mask >> slice) & 1 == 0 {
+                        continue;
+                    }
+                    scratch.exposed[slice]
+                }
+            };
+            scratch.active_rows = rows_b;
+            let plane = (slice + usize::from(positive)) as u16;
+            if let Some(m_plus_1) = uniform_mat {
+                let material = m_plus_1 - 1;
+                for b in 0..32usize {
+                    let mut row = scratch.active_rows[b];
+                    while row != 0 {
+                        ops += 1;
+                        let a = row.trailing_zeros() as usize;
+                        let width = (row >> a).trailing_ones() as usize;
+                        let w_mask = (u32::MAX >> (32 - width)) << a;
+                        row &= !w_mask;
+                        scratch.active_rows[b] = row;
+                        let mut height = 1usize;
+                        while b + height < 32 && (scratch.active_rows[b + height] & w_mask) == w_mask {
+                            ops += 1;
+                            if CLEAR_HEIGHT {
+                                scratch.active_rows[b + height] &= !w_mask;
+                            }
+                            height += 1;
+                        }
+                        emit_quad(
+                            out,
+                            face,
+                            axis,
+                            u,
+                            v,
+                            plane,
+                            a as u16,
+                            b as u16,
+                            width as u16,
+                            height as u16,
+                            material,
+                            slot,
+                        );
+                    }
+                }
+                continue;
+            }
+            for (b, &row_bits) in rows_b.iter().enumerate() {
+                let mut bits = row_bits;
+                if bits != 0 {
+                    ops += 1;
+                }
+                while bits != 0 {
+                    ops += 1;
+                    let a = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = match axis {
+                        0 => slice + 32 * (a + 32 * b),
+                        1 => b + 32 * (slice + 32 * a),
+                        _ => a + 32 * (b + 32 * slice),
+                    };
+                    let m = materials[idx];
+                    let p = scratch.local_material(m);
+                    scratch.mat_rows[p][b] |= 1u32 << a;
+                    scratch.slice_mat[b][a] = p as u8;
+                }
+            }
+            if scratch.palette_len == 0 {
+                continue;
+            }
+            if scratch.palette_len == 1 {
+                let material = scratch.used_mats[0] - 1;
+                for b in 0..32usize {
+                    let mut row = scratch.active_rows[b];
+                    while row != 0 {
+                        ops += 1;
+                        let a = row.trailing_zeros() as usize;
+                        let width = (row >> a).trailing_ones() as usize;
+                        let w_mask = (u32::MAX >> (32 - width)) << a;
+                        row &= !w_mask;
+                        scratch.active_rows[b] = row;
+                        let mut height = 1usize;
+                        while b + height < 32 && (scratch.active_rows[b + height] & w_mask) == w_mask {
+                            ops += 1;
+                            if CLEAR_HEIGHT {
+                                scratch.active_rows[b + height] &= !w_mask;
+                            }
+                            height += 1;
+                        }
+                        emit_quad(
+                            out,
+                            face,
+                            axis,
+                            u,
+                            v,
+                            plane,
+                            a as u16,
+                            b as u16,
+                            width as u16,
+                            height as u16,
+                            material,
+                            slot,
+                        );
+                    }
+                }
+            } else {
+                for b in 0..32usize {
+                    let mut rem = scratch.active_rows[b];
+                    while rem != 0 {
+                        ops += 1;
+                        let a = rem.trailing_zeros() as usize;
+                        let p = usize::from(scratch.slice_mat[b][a]);
+                        let material = scratch.used_mats[p] - 1;
+                        let m_rows = &mut scratch.mat_rows[p];
+                        let width = (m_rows[b] >> a).trailing_ones() as usize;
+                        let w_mask = (u32::MAX >> (32 - width)) << a;
+                        m_rows[b] &= !w_mask;
+                        rem &= !w_mask;
+                        let mut height = 1usize;
+                        while b + height < 32 && (m_rows[b + height] & w_mask) == w_mask {
+                            ops += 1;
+                            if CLEAR_HEIGHT {
+                                m_rows[b + height] &= !w_mask;
+                                scratch.active_rows[b + height] &= !w_mask;
+                            }
+                            height += 1;
+                        }
+                        emit_quad(
+                            out,
+                            face,
+                            axis,
+                            u,
+                            v,
+                            plane,
+                            a as u16,
+                            b as u16,
+                            width as u16,
+                            height as u16,
+                            material,
+                            slot,
+                        );
+                    }
+                    scratch.active_rows[b] = 0;
+                }
+            }
+            scratch.reset_slice_palette();
+        }
+    }
+    ops
+}
+
+/// Populates `scratch.occ` from `materials` (`32³` bytes, `x` fastest) and `neighbours` (`-x, +x,
+/// -y, +y, -z, +z`). Returns `None` when the chunk has no occupied cells, or `Some((uniform_mat,
+/// occ_z_mask))` where `occ_z_mask` marks non-empty `z` planes.
+fn populate_occ_from_slices(
+    materials: &[u8; CHUNK_CELLS],
+    neighbours: [Option<&[u8]>; 6],
+    scratch: &mut MesherState,
+) -> Option<(Option<u8>, u32)> {
+    for nb in neighbours.iter().flatten() {
+        assert!(nb.len() >= CHUNK_CELLS, "neighbour slice shorter than CHUNK_CELLS");
+    }
+    let mut any_occ = 0u32;
+    let mut occ_z_mask = 0u32;
+    let mut touch_neg_y_z = 0u32;
+    let mut touch_pos_y_z = 0u32;
+    let mut uniform = 0u16;
+    for z in 0..32usize {
+        let mut z_occ = 0u32;
+        for y in 0..32usize {
+            let at = (y + 32 * z) * 32;
+            let row: &[u8; 32] = materials[at..at + 32].try_into().expect("32 cells");
+            let bits = pack_row32_uniform(row, &mut uniform);
+            z_occ |= bits;
+            scratch.occ[z + 1][y + 1] = u64::from(bits) << 1;
+        }
+        if z_occ != 0 {
+            any_occ |= z_occ;
+            occ_z_mask |= 1u32 << z;
+            touch_neg_y_z |= u32::from(scratch.occ[z + 1][1] != 0) << z;
+            touch_pos_y_z |= u32::from(scratch.occ[z + 1][32] != 0) << z;
+        }
+    }
+    if any_occ == 0 {
+        return None;
+    }
+    // Note: if `z + 1` is non-empty, `-z` or `+z` faces inside `z` may inspect `scratch.occ[z]` or
+    // `scratch.occ[z + 2]`. Ensure interior empty `z` planes adjacent to occupied `z` planes were
+    // zeroed above (they were: every `z in 0..32` wrote `scratch.occ[z + 1][1..=32]`).
+    if (any_occ & 1) != 0
+        && let Some(nb) = neighbours[0]
+    {
+        let mut zm = occ_z_mask;
+        while zm != 0 {
+            let z = zm.trailing_zeros() as usize;
+            zm &= zm - 1;
+            for y in 0..32usize {
+                if (scratch.occ[z + 1][y + 1] & 2) != 0 {
+                    scratch.occ[z + 1][y + 1] |= u64::from(nb[31 + 32 * (y + 32 * z)] != 0);
+                }
+            }
+        }
+    }
+    if (any_occ & (1 << 31)) != 0
+        && let Some(nb) = neighbours[1]
+    {
+        let mut zm = occ_z_mask;
+        while zm != 0 {
+            let z = zm.trailing_zeros() as usize;
+            zm &= zm - 1;
+            for y in 0..32usize {
+                if (scratch.occ[z + 1][y + 1] & (1u64 << 32)) != 0 {
+                    scratch.occ[z + 1][y + 1] |= u64::from(nb[32 * (y + 32 * z)] != 0) << 33;
+                }
+            }
+        }
+    }
+    if touch_neg_y_z != 0 {
+        let mut zm = touch_neg_y_z;
+        match neighbours[2] {
+            Some(nb) => {
+                while zm != 0 {
+                    let z = zm.trailing_zeros() as usize;
+                    zm &= zm - 1;
+                    let at = (31 + 32 * z) * 32;
+                    let row: &[u8; 32] = nb[at..at + 32].try_into().expect("32 cells");
+                    scratch.occ[z + 1][0] = u64::from(pack_row32(row)) << 1;
+                }
+            }
+            None => {
+                while zm != 0 {
+                    let z = zm.trailing_zeros() as usize;
+                    zm &= zm - 1;
+                    scratch.occ[z + 1][0] = 0;
+                }
+            }
+        }
+    }
+    if touch_pos_y_z != 0 {
+        let mut zm = touch_pos_y_z;
+        match neighbours[3] {
+            Some(nb) => {
+                while zm != 0 {
+                    let z = zm.trailing_zeros() as usize;
+                    zm &= zm - 1;
+                    let at = (32 * z) * 32;
+                    let row: &[u8; 32] = nb[at..at + 32].try_into().expect("32 cells");
+                    scratch.occ[z + 1][33] = u64::from(pack_row32(row)) << 1;
+                }
+            }
+            None => {
+                while zm != 0 {
+                    let z = zm.trailing_zeros() as usize;
+                    zm &= zm - 1;
+                    scratch.occ[z + 1][33] = 0;
+                }
+            }
+        }
+    }
+    if (occ_z_mask & 1) != 0 {
+        match neighbours[4] {
+            Some(nb) => {
+                for y in 0..32usize {
+                    if scratch.occ[1][y + 1] != 0 {
+                        let at = (y + 32 * 31) * 32;
+                        let row: &[u8; 32] = nb[at..at + 32].try_into().expect("32 cells");
+                        scratch.occ[0][y + 1] = u64::from(pack_row32(row)) << 1;
+                    }
+                }
+            }
+            None => {
+                scratch.occ[0] = [0u64; 34];
+            }
+        }
+    }
+    if (occ_z_mask & (1 << 31)) != 0 {
+        match neighbours[5] {
+            Some(nb) => {
+                for y in 0..32usize {
+                    if scratch.occ[32][y + 1] != 0 {
+                        let at = y * 32;
+                        let row: &[u8; 32] = nb[at..at + 32].try_into().expect("32 cells");
+                        scratch.occ[33][y + 1] = u64::from(pack_row32(row)) << 1;
+                    }
+                }
+            }
+            None => {
+                scratch.occ[33] = [0u64; 34];
+            }
+        }
+    }
+    Some(((uniform != u16::MAX).then_some(uniform as u8), occ_z_mask))
+}
+
+/// [`greedy_mesh`] writing into a caller-supplied [`Mesh`] (clearing its vectors while keeping
+/// their capacity), using thread-local [`MesherScratch`] so a warm call makes **zero** heap
+/// allocations (`WL-M1`).
+///
+/// # Panics
+/// When `materials` or any present neighbour slice has fewer than [`CHUNK_CELLS`] bytes.
+pub fn greedy_mesh_into(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16, out: &mut Mesh) {
+    out.vertices.clear();
+    out.indices.clear();
+    let materials: &[u8; CHUNK_CELLS] = materials
+        .get(..CHUNK_CELLS)
+        .and_then(|s| s.try_into().ok())
+        .expect("materials must hold CHUNK_CELLS");
+    MESHER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if let Some((uniform_mat, occ_z_mask)) =
+            populate_occ_from_slices(materials, neighbours, &mut scratch.state)
+        {
+            let _ =
+                mesh_from_occ::<true>(materials, uniform_mat, occ_z_mask, 0, &mut scratch.state, slot, out);
+        }
+    });
 }
 
 /// The chunk's exposed faces as rectangles, merged greedily per slice and material: a face of an
@@ -464,186 +1125,155 @@ const fn along(axis: usize) -> [i32; 3] {
 /// `materials` is the chunk's cells as [`ChunkCells::materials`] gives them (material + 1, 0
 /// empty); every vertex carries `slot`.
 ///
-/// Which faces are exposed is found 34 cells at a time, as bits (TASK-S4-27): a row of the padded
-/// chunk along x is one `u64`, and a row's exposed faces are its occupied bits without the
-/// occupied bits beyond them. Only the slices and rows with an exposed face are then merged, cell
-/// by cell, in the same order as before, so the rectangles are the same, in the same order, as
-/// the cell-by-cell mesher's (held by `the_bit_mesher_is_the_cell_mesher`).
+/// Exposed faces are culled 32 cells at a time via `u64` occupancy columns and merged per slice
+/// via `u32::trailing_zeros` / `trailing_ones` bit-run height masks on thread-local scratch
+/// (`TASK-S25-46`, `WL-M1`), emitting the exact same rectangles in the exact same order as the
+/// cell-by-cell reference mesher (`the_bit_mesher_is_the_cell_mesher`).
+///
+/// # Panics
+/// When `materials` or any present neighbour slice has fewer than [`CHUNK_CELLS`] bytes.
 #[must_use]
 pub fn greedy_mesh(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> Mesh {
-    let n = CHUNK_SIDE as i32;
-    let nu = CHUNK_SIDE as usize;
-    // The chunk with a one-cell rim from its neighbours (34³, x fastest), so that every look-up
-    // below is one index.
-    const P: i32 = CHUNK_SIDE as i32 + 2;
-    const PU: usize = P as usize;
-    let mut padded = vec![0u8; PU * PU * PU];
-    let pad = |c: [i32; 3]| ((c[0] + 1) + P * ((c[1] + 1) + P * (c[2] + 1))) as usize;
-    for z in 0..n {
-        for y in 0..n {
-            let row = cell_index([0, y as u32, z as u32]);
-            let at = pad([0, y, z]);
-            padded[at..at + nu].copy_from_slice(&materials[row..row + nu]);
-        }
-    }
-    for (face, cells) in neighbours.iter().enumerate() {
-        let Some(cells) = cells else { continue };
-        let axis = face / 2;
-        let (inside, outside) = if face % 2 == 1 { (0, n) } else { (n - 1, -1) };
-        for b in 0..n {
-            for a in 0..n {
-                let (mut from, mut to) = ([0; 3], [0; 3]);
-                from[axis] = inside;
-                to[axis] = outside;
-                from[(axis + 1) % 3] = a;
-                to[(axis + 1) % 3] = a;
-                from[(axis + 2) % 3] = b;
-                to[(axis + 2) % 3] = b;
-                padded[pad(to)] = cells[cell_index(from.map(|v| v as u32))];
-            }
-        }
-    }
-    // Occupancy as bits: `occupied[y + P z]` has bit `x` set when padded cell (x, y, z) holds
-    // matter (padded coordinates, 0 to 33: chunk cell c is padded c + 1).
-    let mut occupied = vec![0u64; PU * PU];
-    for (at, bits) in occupied.iter_mut().enumerate() {
-        let cells = &padded[at * PU..at * PU + PU];
-        *bits = cells.iter().enumerate().fold(0u64, |acc, (x, &m)| acc | (u64::from(m != 0) << x));
-    }
-    let row = |y: usize, z: usize| occupied[y + PU * z];
-    // The chunk's own cells in a row: padded bits 1 to 32.
-    const INSIDE: u64 = 0xFFFF_FFFF << 1;
     let mut mesh = Mesh::default();
-    let mut mask = vec![0u8; nu * nu];
-    let mut exposed = vec![0u64; PU * PU];
-    for face in 0..6usize {
-        let axis = face / 2;
-        let positive = face % 2 == 1;
-        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-        // This face's exposed cells, as rows along x (padded rows 1 to 32 only).
-        let mut any = 0u64;
-        for z in 1..=nu {
-            for y in 1..=nu {
-                let here = row(y, z);
-                let beyond = match (axis, positive) {
-                    (0, true) => here >> 1,
-                    (0, false) => here << 1,
-                    (1, true) => row(y + 1, z),
-                    (1, false) => row(y - 1, z),
-                    (_, true) => row(y, z + 1),
-                    (_, false) => row(y, z - 1),
-                };
-                let bits = here & !beyond & INSIDE;
-                exposed[y + PU * z] = bits;
-                any |= bits;
-            }
+    greedy_mesh_into(materials, neighbours, slot, &mut mesh);
+    mesh
+}
+
+/// Whether `cells` is a single wholly solid `32³` chunk leaf (`level == 5` at `[0, 0, 0]`).
+#[inline]
+fn is_solid_chunk(cells: &ChunkCells) -> bool {
+    cells.leaves.len() == 1 && cells.leaves[0].key == 0 && cells.leaves[0].level >= 5
+}
+
+/// [`greedy_mesh_into`] directly over [`ChunkCells`] and its six [`ChunkCells`] neighbours,
+/// expanding leaves into thread-local [`MesherScratch`] without allocating `32 KiB` material
+/// vectors per chunk or neighbour (`TASK-S25-46`, `WL-M1`).
+pub fn greedy_mesh_chunk_into(
+    cells: &ChunkCells,
+    neighbours: [Option<&ChunkCells>; 6],
+    slot: u16,
+    out: &mut Mesh,
+) {
+    out.vertices.clear();
+    out.indices.clear();
+    if cells.leaves.is_empty() {
+        return;
+    }
+    let mut face_skip = 0u8;
+    for (face, nb) in neighbours.iter().enumerate() {
+        if nb.is_some_and(is_solid_chunk) {
+            face_skip |= 1u8 << face;
         }
-        if any == 0 {
-            continue;
-        }
-        // Chunk cell (x, y, z): whether its face is exposed, and its material.
-        let bit = |x: usize, y: usize, z: usize| (exposed[(y + 1) + PU * (z + 1)] >> (x + 1)) & 1 == 1;
-        let material = |x: usize, y: usize, z: usize| padded[(x + 1) + PU * ((y + 1) + PU * (z + 1))];
-        for slice in 0..nu {
-            // The slice's mask (a along u, b along v), and which of its rows b hold a face.
-            let mut rows = [false; CHUNK_SIDE as usize];
-            match axis {
-                // u = y, v = z: the slice is x = slice.
-                0 => {
-                    if (any >> (slice + 1)) & 1 == 0 {
-                        continue;
-                    }
-                    for b in 0..nu {
-                        for a in 0..nu {
-                            if bit(slice, a, b) {
-                                mask[a + nu * b] = material(slice, a, b);
-                                rows[b] = true;
-                            }
-                        }
-                    }
-                }
-                // u = z, v = x: the slice is y = slice; a row of bits runs along x, which is v.
-                1 => {
-                    for a in 0..nu {
-                        let mut bits = exposed[(slice + 1) + PU * (a + 1)] >> 1;
-                        while bits != 0 {
-                            let b = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            mask[a + nu * b] = material(b, slice, a);
-                            rows[b] = true;
-                        }
-                    }
-                }
-                // u = x, v = y: the slice is z = slice; a row of bits runs along x, which is u.
-                _ => {
-                    for (b, filled) in rows.iter_mut().enumerate() {
-                        let mut bits = exposed[(b + 1) + PU * (slice + 1)] >> 1;
-                        *filled = bits != 0;
-                        while bits != 0 {
-                            let a = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            mask[a + nu * b] = material(a, b, slice);
-                        }
-                    }
-                }
-            }
-            if !rows.contains(&true) {
-                continue;
-            }
-            // Greedy rectangles: widest first along u, then as tall as the row allows along v.
-            // Every set cell of the mask is taken, so the mask is all zero again after.
-            let slice = slice as i32;
-            for b in 0..n {
-                if !rows[b as usize] {
+    }
+    if face_skip == 0b0011_1111 && is_solid_chunk(cells) {
+        return;
+    }
+    MESHER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let MesherScratch { cells: cells_buf, state } = &mut *scratch;
+        let uniform_mat = (cells.palette.len() == 1).then(|| cells.palette[0].saturating_add(1));
+        state.occ.fill([0u64; 34]);
+        let mut occ_z_mask = 0u32;
+        let mut touch_rim = [false; 6];
+        if uniform_mat.is_some() {
+            for leaf in &cells.leaves {
+                let [cx, cy, cz] = cav_core::voxel::morton::decode(leaf.key);
+                let side = (1u32 << leaf.level).min(CHUNK_SIDE - cx.max(cy).max(cz));
+                if side == 0 {
                     continue;
                 }
-                let mut a = 0;
-                while a < n {
-                    let m = mask[(a + n * b) as usize];
-                    if m == 0 {
-                        a += 1;
-                        continue;
+                touch_rim[0] |= cx == 0;
+                touch_rim[1] |= cx + side == CHUNK_SIDE;
+                touch_rim[2] |= cy == 0;
+                touch_rim[3] |= cy + side == CHUNK_SIDE;
+                touch_rim[4] |= cz == 0;
+                touch_rim[5] |= cz + side == CHUNK_SIDE;
+                occ_z_mask |= (u32::MAX >> (32 - side)) << cz;
+                let x_bits = (u64::MAX >> (64 - side)) << (cx + 1);
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        state.occ[(z + 1) as usize][(y + 1) as usize] |= x_bits;
                     }
-                    let mut width = 1;
-                    while a + width < n && mask[(a + width + n * b) as usize] == m {
-                        width += 1;
+                }
+            }
+        } else {
+            for leaf in &cells.leaves {
+                let [cx, cy, cz] = cav_core::voxel::morton::decode(leaf.key);
+                let side = (1u32 << leaf.level).min(CHUNK_SIDE - cx.max(cy).max(cz));
+                if side == 0 {
+                    continue;
+                }
+                touch_rim[0] |= cx == 0;
+                touch_rim[1] |= cx + side == CHUNK_SIDE;
+                touch_rim[2] |= cy == 0;
+                touch_rim[3] |= cy + side == CHUNK_SIDE;
+                touch_rim[4] |= cz == 0;
+                touch_rim[5] |= cz + side == CHUNK_SIDE;
+                occ_z_mask |= (u32::MAX >> (32 - side)) << cz;
+                let m = cells.palette[usize::from(leaf.material)].saturating_add(1);
+                let x_bits = (u64::MAX >> (64 - side)) << (cx + 1);
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        state.occ[(z + 1) as usize][(y + 1) as usize] |= x_bits;
+                        let base = cell_index([cx, y, z]);
+                        cells_buf[base..base + side as usize].fill(m);
                     }
-                    let mut height = 1;
-                    'grow: while b + height < n {
-                        for k in 0..width {
-                            if mask[(a + k + n * (b + height)) as usize] != m {
-                                break 'grow;
-                            }
-                        }
-                        height += 1;
-                    }
-                    for h in 0..height {
-                        for k in 0..width {
-                            mask[(a + k + n * (b + h)) as usize] = 0;
-                        }
-                    }
-                    let plane = slice + i32::from(positive);
-                    let corner = |du: i32, dv: i32| {
-                        let mut p = [0u16; 4];
-                        p[axis] = plane as u16;
-                        p[u] = (a + du) as u16;
-                        p[v] = (b + dv) as u16;
-                        p[3] = slot;
-                        ChunkVertex { cell: p, attributes: [face as u8, m - 1, 0, 0] }
-                    };
-                    let first = mesh.vertices.len() as u32;
-                    mesh.vertices.extend([
-                        corner(0, 0),
-                        corner(width, 0),
-                        corner(width, height),
-                        corner(0, height),
-                    ]);
-                    mesh.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
-                    a += width;
                 }
             }
         }
-    }
+        if occ_z_mask == 0 {
+            return;
+        }
+        for (face, nb) in neighbours.iter().enumerate() {
+            if !touch_rim[face] || (face_skip >> face) & 1 != 0 {
+                continue;
+            }
+            let Some(nb) = nb else { continue };
+            let axis = face / 2;
+            let layer = facing_layer(face);
+            for leaf in &nb.leaves {
+                let lo = cav_core::voxel::morton::decode(leaf.key);
+                let side = 1u32 << leaf.level;
+                if layer < lo[axis] || layer >= lo[axis] + side {
+                    continue;
+                }
+                match axis {
+                    0 => {
+                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                                state.occ[(z + 1) as usize][(y + 1) as usize] |= bit;
+                            }
+                        }
+                    }
+                    1 => {
+                        let rim_y = if face == 2 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            state.occ[(z + 1) as usize][rim_y] |= x_bits;
+                        }
+                    }
+                    _ => {
+                        let rim_z = if face == 4 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                            state.occ[rim_z][(y + 1) as usize] |= x_bits;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = mesh_from_occ::<true>(cells_buf, uniform_mat, occ_z_mask, face_skip, state, slot, out);
+    });
+}
+
+/// [`greedy_mesh_chunk_into`] returning a new [`Mesh`].
+#[must_use]
+pub fn greedy_mesh_chunk(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6], slot: u16) -> Mesh {
+    let mut mesh = Mesh::default();
+    greedy_mesh_chunk_into(cells, neighbours, slot, &mut mesh);
     mesh
 }
 
@@ -653,13 +1283,14 @@ pub fn greedy_mesh(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) 
 /// across the chunk's side (`neighbours`, in face order −x, +x, −y, +y, −z, +z; a missing one is
 /// air). `materials` is the chunk's cells as [`ChunkCells::materials`] gives them (material + 1,
 /// 0 empty); every vertex carries `slot`.
-#[cfg(test)]
 #[must_use]
 fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> Mesh {
+    greedy_mesh_by_cells_counted(materials, neighbours, slot).0
+}
+
+#[must_use]
+fn greedy_mesh_by_cells_counted(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> (Mesh, u64) {
     let n = CHUNK_SIDE as i32;
-    // The chunk with a one-cell rim from its neighbours (34³, x fastest), so that every look-up
-    // below is one index: what made this 10 to 20 times faster than a look-up that asked which
-    // chunk a cell is in.
     const P: i32 = CHUNK_SIDE as i32 + 2;
     let mut padded = vec![0u8; (P * P * P) as usize];
     let pad = |c: [i32; 3]| ((c[0] + 1) + P * ((c[1] + 1) + P * (c[2] + 1))) as usize;
@@ -689,6 +1320,7 @@ fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
     }
     let at = |c: [i32; 3]| -> u8 { padded[pad(c)] };
     let mut mesh = Mesh::default();
+    let mut ops = 0u64;
     let mut mask = vec![0u8; (n * n) as usize];
     for face in 0..6usize {
         let axis = face / 2;
@@ -699,6 +1331,7 @@ fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
             // Which faces of this slice are exposed, by material.
             for b in 0..n {
                 for a in 0..n {
+                    ops += 1;
                     let mut c = [0; 3];
                     c[axis] = slice;
                     c[u] = a;
@@ -713,6 +1346,7 @@ fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
             for b in 0..n {
                 let mut a = 0;
                 while a < n {
+                    ops += 1;
                     let m = mask[(a + n * b) as usize];
                     if m == 0 {
                         a += 1;
@@ -720,11 +1354,13 @@ fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
                     }
                     let mut width = 1;
                     while a + width < n && mask[(a + width + n * b) as usize] == m {
+                        ops += 1;
                         width += 1;
                     }
                     let mut height = 1;
                     'grow: while b + height < n {
                         for k in 0..width {
+                            ops += 1;
                             if mask[(a + k + n * (b + height)) as usize] != m {
                                 break 'grow;
                             }
@@ -758,7 +1394,36 @@ fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
             }
         }
     }
-    mesh
+    (mesh, ops)
+}
+
+#[cfg(test)]
+fn greedy_mesh_bitwise_counted<const CLEAR_HEIGHT: bool>(
+    materials: &[u8],
+    neighbours: [Option<&[u8]>; 6],
+    slot: u16,
+) -> (Mesh, u64) {
+    let mut out = Mesh::default();
+    let materials: &[u8; CHUNK_CELLS] = materials[..CHUNK_CELLS].try_into().expect("CHUNK_CELLS");
+    let ops = MESHER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if let Some((uniform_mat, occ_z_mask)) =
+            populate_occ_from_slices(materials, neighbours, &mut scratch.state)
+        {
+            mesh_from_occ::<CLEAR_HEIGHT>(
+                materials,
+                uniform_mat,
+                occ_z_mask,
+                0,
+                &mut scratch.state,
+                slot,
+                &mut out,
+            )
+        } else {
+            0
+        }
+    });
+    (out, ops)
 }
 
 /// The frustum's six planes, `[a, b, c, d]` with `a x + b y + c z + d ≥ 0` inside, in the frame
@@ -1360,6 +2025,10 @@ pub struct WorldGpu {
     /// did: the reference of `gpu_the_world_draws_the_same_from_one_buffer` (TASK-S25-11). Set
     /// before anything is drawn; never in the application.
     pub per_chunk_draw: bool,
+    /// True to build chunk meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
+    /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`
+    /// (`WL-M1`). Set before anything is drawn; never in the application.
+    pub cell_mesher_reference: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -1744,6 +2413,7 @@ impl WorldGpu {
                 arena: self.arena.take(),
                 persistent: self.persistent.take(),
                 per_chunk_draw: self.per_chunk_draw,
+                cell_mesher_reference: self.cell_mesher_reference,
                 caps: self.caps,
                 without_stand_ins: self.without_stand_ins,
                 without_resident_stand_ins: self.without_resident_stand_ins,
@@ -1937,15 +2607,17 @@ impl WorldGpu {
                     .cloned()
             })
         };
-        let layers_around = |key: ChunkKey| -> [Option<Vec<u8>>; 6] {
-            let around = neighbours_of(key);
-            std::array::from_fn(|face| {
-                around[face].as_ref().map(|c| c.materials_layer(face / 2, facing_layer(face)))
-            })
-        };
+        let use_cell_ref = self.cell_mesher_reference;
         let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
-            let cells_around = layers_around(key);
-            greedy_mesh(&cells.materials(), cells_around.each_ref().map(|n| n.as_deref()), 0)
+            let around = neighbours_of(key);
+            if use_cell_ref {
+                let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                    around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                });
+                greedy_mesh_by_cells(&cells.materials(), layers.each_ref().map(Option::as_deref), 0)
+            } else {
+                greedy_mesh_chunk(cells, around.each_ref().map(Option::as_deref), 0)
+            }
         };
         let meshing = web_time::Instant::now();
         // What is meshed this frame: each chunk with its cells and its neighbours as they were.
@@ -3245,5 +3917,450 @@ mod tests {
                 assert!(visible(&planes, lo, 1.0), "box at {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn transpose32_is_involutory_and_transposes_every_bit() {
+        for seed in 0..16u64 {
+            let m: [u32; 32] =
+                std::array::from_fn(|r| ((unit(seed, r as u64) * f64::from(u32::MAX)) as u32) ^ (r as u32));
+            let t = transpose32(m);
+            for (r, &mr) in m.iter().enumerate() {
+                for (c, &tc) in t.iter().enumerate() {
+                    assert_eq!((tc >> r) & 1, (mr >> c) & 1, "seed {seed}, ({r}, {c})");
+                }
+            }
+            assert_eq!(transpose32(t), m);
+        }
+        // Control: flipping one input bit flips the transposed bit.
+        let mut m = [0u32; 32];
+        m[7] = 1 << 23;
+        let t = transpose32(m);
+        assert_eq!(t[23], 1 << 7);
+        assert_ne!(t, m);
+
+        // SWAR non-zero byte packing and uniform-material detection across boundary byte values.
+        for &val in &[0u8, 1, 2, 0x7F, 0x80, 0xFE, 0xFF] {
+            for mask8 in 0..=255u32 {
+                let mut bytes = [0u8; 8];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    if (mask8 >> i) & 1 != 0 {
+                        *b = val;
+                    }
+                }
+                let w = u64::from_le_bytes(bytes);
+                let want = if val == 0 { 0 } else { mask8 };
+                let mut uniform = 0u16;
+                assert_eq!(pack_u64_nz(w), want);
+                assert_eq!(pack_u64_nz_uniform(w, &mut uniform), want);
+                assert_eq!(uniform, if want == 0 { 0 } else { u16::from(val) });
+            }
+        }
+        let mixed = u64::from_le_bytes([0, 3, 0, 3, 0, 4, 0, 0]);
+        let mut uniform = 0u16;
+        assert_eq!(pack_u64_nz_uniform(mixed, &mut uniform), 0b0010_1010);
+        assert_eq!(uniform, u16::MAX);
+    }
+
+    #[test]
+    fn wl_m1_bitwise_greedy_mesh_matches_by_cells_on_town_and_catches_height_clear_fault() {
+        // WL-M1 (`docs/research/world-lod-and-town.md` §2.3, §6):
+        // 1. Exact bit-for-bit vertex, index and `pack_quads` identity against `greedy_mesh_by_cells`
+        //    across `town`'s L0 terrain/road/building chunks (both `greedy_mesh` and
+        //    `greedy_mesh_chunk`), guaranteeing 0 differing colour or depth pixels across all views.
+        // 2. Deterministic inner-loop work reduction >= 20× (`scalar_ops / bitwise_ops`).
+        // 3. Control arm: omitting `rows[b + height] &= !w_mask` (`CLEAR_HEIGHT = false`) emits
+        //    duplicate overlapping quads whose summed quad area exceeds the exposed face count.
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        // Sample a 6×6×2 block of L0 chunks covering terrain, road and building 3.
+        let mut chunk_map: HashMap<ChunkKey, ChunkCells> = HashMap::default();
+        for kz in -1..=1 {
+            for ky in -18..=-12 {
+                for kx in 9..=16 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Some(c) = world.chunk(key).expect("voxelise") {
+                        chunk_map.insert(key, ChunkCells { key, leaves: c.tree.leaves, palette: c.palette });
+                    }
+                }
+            }
+        }
+        assert!(chunk_map.len() >= 20, "sampled {} non-empty town chunks", chunk_map.len());
+
+        let mut total_scalar_ops = 0u64;
+        let mut total_bitwise_ops = 0u64;
+        let mut total_quads = 0usize;
+        let mut control_extra_quads = 0usize;
+        let mut control_overlaps = 0usize;
+
+        let keys: Vec<ChunkKey> = chunk_map.keys().copied().collect();
+        for (idx, &key) in keys.iter().enumerate() {
+            let cells = &chunk_map[&key];
+            let nb_cells: [Option<&ChunkCells>; 6] = std::array::from_fn(|face| {
+                let d = AROUND[face];
+                chunk_map.get(&ChunkKey::new(
+                    key.x + i64::from(d[0]),
+                    key.y + i64::from(d[1]),
+                    key.z + i64::from(d[2]),
+                ))
+            });
+            let nb_layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                nb_cells[face].map(|c| c.materials_layer(face / 2, facing_layer(face)))
+            });
+            let nb_slices = nb_layers.each_ref().map(Option::as_deref);
+            let mats = cells.materials();
+            let slot = (idx % 1024) as u16;
+
+            let (want, s_ops) = greedy_mesh_by_cells_counted(&mats, nb_slices, slot);
+            let (got_slice, b_ops) = greedy_mesh_bitwise_counted::<true>(&mats, nb_slices, slot);
+            let got_chunk = greedy_mesh_chunk(cells, nb_cells, slot);
+
+            assert_eq!(got_slice, want, "slice mesher mismatch at {key:?}");
+            assert_eq!(got_chunk, want, "chunk mesher mismatch at {key:?}");
+            assert_eq!(pack_quads(&got_chunk, u32::from(slot)), pack_quads(&want, u32::from(slot)));
+
+            total_scalar_ops += s_ops;
+            total_bitwise_ops += b_ops;
+            total_quads += want.vertices.len() / 4;
+
+            // Control arm (`CLEAR_HEIGHT = false`): check duplicate quad count & unit-face overlap.
+            let (broken, _) = greedy_mesh_bitwise_counted::<false>(&mats, nb_slices, slot);
+            if broken.vertices.len() > want.vertices.len() {
+                control_extra_quads += (broken.vertices.len() - want.vertices.len()) / 4;
+            }
+            let quad_area = |mesh: &Mesh| -> u32 {
+                mesh.vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|q| {
+                        let axis = usize::from(q[0].attributes[0] / 2);
+                        (0..3)
+                            .filter(|&k| k != axis)
+                            .map(|k| u32::from(q[2].cell[k].abs_diff(q[0].cell[k])))
+                            .product::<u32>()
+                    })
+                    .sum()
+            };
+            if quad_area(&broken) > quad_area(&want) {
+                control_overlaps += (quad_area(&broken) - quad_area(&want)) as usize;
+            }
+        }
+
+        let op_ratio = total_scalar_ops as f64 / total_bitwise_ops.max(1) as f64;
+        eprintln!(
+            "WL-M1 ({} town L0 chunks, {total_quads} quads): scalar_ops={total_scalar_ops}, \
+             bitwise_ops={total_bitwise_ops}, op_ratio={op_ratio:.1}x; control extra_quads={control_extra_quads}, \
+             overdrawn_unit_faces={control_overlaps}",
+            keys.len()
+        );
+        assert!(total_quads >= 50, "expected >= 50 quads, got {total_quads}");
+        assert!(op_ratio >= 20.0, "expected >= 20x fewer inner ops, got {op_ratio:.2}x");
+        assert!(
+            control_extra_quads > 0 && control_overlaps > 0,
+            "WL-M1 control failed to emit duplicate overlapping quads"
+        );
+    }
+
+    /// Pre-`TASK-S25-46` heap-allocating hybrid mesher (`world.rs` at `origin/main` `00a3dd6e`),
+    /// kept in tests to measure `WL-M1`'s release wall-clock speedup on `town` L0 chunks.
+    fn legacy_heap_greedy_mesh(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> Mesh {
+        let n = CHUNK_SIDE as i32;
+        let nu = CHUNK_SIDE as usize;
+        const P: i32 = CHUNK_SIDE as i32 + 2;
+        const PU: usize = P as usize;
+        let mut padded = vec![0u8; PU * PU * PU];
+        let pad = |c: [i32; 3]| ((c[0] + 1) + P * ((c[1] + 1) + P * (c[2] + 1))) as usize;
+        for z in 0..n {
+            for y in 0..n {
+                let row = cell_index([0, y as u32, z as u32]);
+                let at = pad([0, y, z]);
+                padded[at..at + nu].copy_from_slice(&materials[row..row + nu]);
+            }
+        }
+        for (face, cells) in neighbours.iter().enumerate() {
+            let Some(cells) = cells else { continue };
+            let axis = face / 2;
+            let (inside, outside) = if face % 2 == 1 { (0, n) } else { (n - 1, -1) };
+            for b in 0..n {
+                for a in 0..n {
+                    let (mut from, mut to) = ([0; 3], [0; 3]);
+                    from[axis] = inside;
+                    to[axis] = outside;
+                    from[(axis + 1) % 3] = a;
+                    to[(axis + 1) % 3] = a;
+                    from[(axis + 2) % 3] = b;
+                    to[(axis + 2) % 3] = b;
+                    padded[pad(to)] = cells[cell_index(from.map(|v| v as u32))];
+                }
+            }
+        }
+        let mut occupied = vec![0u64; PU * PU];
+        for (at, bits) in occupied.iter_mut().enumerate() {
+            let cells = &padded[at * PU..at * PU + PU];
+            *bits = cells.iter().enumerate().fold(0u64, |acc, (x, &m)| acc | (u64::from(m != 0) << x));
+        }
+        let row = |y: usize, z: usize| occupied[y + PU * z];
+        const INSIDE: u64 = 0xFFFF_FFFF << 1;
+        let mut mesh = Mesh::default();
+        let mut mask = vec![0u8; nu * nu];
+        let mut exposed = vec![0u64; PU * PU];
+        for face in 0..6usize {
+            let axis = face / 2;
+            let positive = face % 2 == 1;
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut any = 0u64;
+            for z in 1..=nu {
+                for y in 1..=nu {
+                    let here = row(y, z);
+                    let beyond = match (axis, positive) {
+                        (0, true) => here >> 1,
+                        (0, false) => here << 1,
+                        (1, true) => row(y + 1, z),
+                        (1, false) => row(y - 1, z),
+                        (_, true) => row(y, z + 1),
+                        (_, false) => row(y, z - 1),
+                    };
+                    let bits = here & !beyond & INSIDE;
+                    exposed[y + PU * z] = bits;
+                    any |= bits;
+                }
+            }
+            if any == 0 {
+                continue;
+            }
+            let bit = |x: usize, y: usize, z: usize| (exposed[(y + 1) + PU * (z + 1)] >> (x + 1)) & 1 == 1;
+            let material = |x: usize, y: usize, z: usize| padded[(x + 1) + PU * ((y + 1) + PU * (z + 1))];
+            for slice in 0..nu {
+                let mut rows = [false; CHUNK_SIDE as usize];
+                match axis {
+                    0 => {
+                        if (any >> (slice + 1)) & 1 == 0 {
+                            continue;
+                        }
+                        for b in 0..nu {
+                            for a in 0..nu {
+                                if bit(slice, a, b) {
+                                    mask[a + nu * b] = material(slice, a, b);
+                                    rows[b] = true;
+                                }
+                            }
+                        }
+                    }
+                    1 => {
+                        for a in 0..nu {
+                            let mut bits = exposed[(slice + 1) + PU * (a + 1)] >> 1;
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                mask[a + nu * b] = material(b, slice, a);
+                                rows[b] = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        for (b, filled) in rows.iter_mut().enumerate() {
+                            let mut bits = exposed[(b + 1) + PU * (slice + 1)] >> 1;
+                            *filled = bits != 0;
+                            while bits != 0 {
+                                let a = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                mask[a + nu * b] = material(a, b, slice);
+                            }
+                        }
+                    }
+                }
+                if !rows.contains(&true) {
+                    continue;
+                }
+                let slice = slice as i32;
+                for b in 0..n {
+                    if !rows[b as usize] {
+                        continue;
+                    }
+                    let mut a = 0;
+                    while a < n {
+                        let m = mask[(a + n * b) as usize];
+                        if m == 0 {
+                            a += 1;
+                            continue;
+                        }
+                        let mut width = 1;
+                        while a + width < n && mask[(a + width + n * b) as usize] == m {
+                            width += 1;
+                        }
+                        let mut height = 1;
+                        'grow: while b + height < n {
+                            for k in 0..width {
+                                if mask[(a + k + n * (b + height)) as usize] != m {
+                                    break 'grow;
+                                }
+                            }
+                            height += 1;
+                        }
+                        for h in 0..height {
+                            for k in 0..width {
+                                mask[(a + k + n * (b + h)) as usize] = 0;
+                            }
+                        }
+                        emit_quad(
+                            &mut mesh,
+                            face,
+                            axis,
+                            u,
+                            v,
+                            (slice + i32::from(positive)) as u16,
+                            a as u16,
+                            b as u16,
+                            width as u16,
+                            height as u16,
+                            m - 1,
+                            slot,
+                        );
+                        a += width;
+                    }
+                }
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    #[ignore = "release throughput measurement for WL-M1"]
+    fn measure_wl_m1_town_meshing_throughput() {
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        // Sample a 3D column block of 128 non-empty `town` L0 chunks spanning subterranean
+        // ground (`kz = -1`), terrain + roads (`kz = 0`) and buildings (`kz = 1..=3`), fitting
+        // within L3 cache so the measurement reflects CPU meshing throughput rather than DRAM bus.
+        let mut chunk_map: HashMap<ChunkKey, ChunkCells> = HashMap::default();
+        for ky in -18..=18 {
+            for kx in -18..=18 {
+                for kz in -1..=3 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Some(c) = world.chunk(key).expect("voxelise") {
+                        chunk_map.insert(key, ChunkCells { key, leaves: c.tree.leaves, palette: c.palette });
+                    }
+                    if chunk_map.len() >= 128 {
+                        break;
+                    }
+                }
+                if chunk_map.len() >= 128 {
+                    break;
+                }
+            }
+            if chunk_map.len() >= 128 {
+                break;
+            }
+        }
+        type ExpandedChunk = (Vec<u8>, [Option<Vec<u8>>; 6]);
+        let keys: Vec<ChunkKey> = chunk_map.keys().copied().collect();
+        let expanded: Vec<ExpandedChunk> = keys
+            .iter()
+            .map(|&key| {
+                let c = &chunk_map[&key];
+                let layers = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    chunk_map
+                        .get(&ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        ))
+                        .map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                });
+                (c.materials(), layers)
+            })
+            .collect();
+
+        let mut out = Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144) };
+        // Warm up
+        for (mats, nbs) in &expanded {
+            greedy_mesh_into(mats, nbs.each_ref().map(Option::as_deref), 0, &mut out);
+        }
+
+        // Alternate 7 rounds to cancel host load drift:
+        // (a) legacy `cells.materials()` + `materials_layer` + `legacy_heap_greedy_mesh` (full WorldGpu path)
+        // (b) new `greedy_mesh_chunk_into` (full WorldGpu path)
+        // (c) legacy `legacy_heap_greedy_mesh` on pre-expanded slices
+        // (d) new `greedy_mesh_into` on pre-expanded slices
+        let mut t_legacy_full = Vec::new();
+        let mut t_bitwise_chunk = Vec::new();
+        let mut t_legacy_slice = Vec::new();
+        let mut t_bitwise_slice = Vec::new();
+        for _ in 0..7 {
+            let t0 = std::time::Instant::now();
+            let mut q0 = 0usize;
+            for &key in &keys {
+                let c = &chunk_map[&key];
+                let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    chunk_map
+                        .get(&ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        ))
+                        .map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                });
+                let m = legacy_heap_greedy_mesh(&c.materials(), layers.each_ref().map(Option::as_deref), 0);
+                q0 += m.vertices.len();
+            }
+            t_legacy_full.push(t0.elapsed().as_secs_f64());
+
+            let t1 = std::time::Instant::now();
+            let mut q1 = 0usize;
+            for &key in &keys {
+                let c = &chunk_map[&key];
+                let nbs: [Option<&ChunkCells>; 6] = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    chunk_map.get(&ChunkKey::new(
+                        key.x + i64::from(d[0]),
+                        key.y + i64::from(d[1]),
+                        key.z + i64::from(d[2]),
+                    ))
+                });
+                greedy_mesh_chunk_into(c, nbs, 0, &mut out);
+                q1 += out.vertices.len();
+            }
+            t_bitwise_chunk.push(t1.elapsed().as_secs_f64());
+            assert_eq!(q0, q1);
+
+            let t2 = std::time::Instant::now();
+            let mut q2 = 0usize;
+            for (mats, nbs) in &expanded {
+                let m = legacy_heap_greedy_mesh(mats, nbs.each_ref().map(Option::as_deref), 0);
+                q2 += m.vertices.len();
+            }
+            t_legacy_slice.push(t2.elapsed().as_secs_f64());
+
+            let t3 = std::time::Instant::now();
+            let mut q3 = 0usize;
+            for (mats, nbs) in &expanded {
+                greedy_mesh_into(mats, nbs.each_ref().map(Option::as_deref), 0, &mut out);
+                q3 += out.vertices.len();
+            }
+            t_bitwise_slice.push(t3.elapsed().as_secs_f64());
+            assert_eq!(q2, q3);
+        }
+        t_legacy_full.sort_by(f64::total_cmp);
+        t_bitwise_chunk.sort_by(f64::total_cmp);
+        t_legacy_slice.sort_by(f64::total_cmp);
+        t_bitwise_slice.sort_by(f64::total_cmp);
+        let slice_gain = t_legacy_slice[3] / t_bitwise_slice[3];
+        let full_gain = t_legacy_full[3] / t_bitwise_chunk[3];
+        eprintln!(
+            "WL-M1 release ({} town L0 chunks): slice {:.3} ms -> {:.3} ms ({slice_gain:.2}x); \
+             full ChunkCells {:.3} ms -> {:.3} ms ({full_gain:.2}x)",
+            keys.len(),
+            t_legacy_slice[3] * 1e3,
+            t_bitwise_slice[3] * 1e3,
+            t_legacy_full[3] * 1e3,
+            t_bitwise_chunk[3] * 1e3,
+        );
+        assert!(
+            slice_gain >= 3.0 && full_gain >= 3.0,
+            "expected >= 3.0x speedup on both slice ({slice_gain:.2}x) and ChunkCells ({full_gain:.2}x)"
+        );
     }
 }

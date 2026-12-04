@@ -161,6 +161,7 @@ pub fn flythrough(
     read: ReadMode,
 ) -> Result<String, String> {
     let mut engine = Engine::new();
+    let has_cache = cache.is_some();
     engine.set_world_cache(cache);
     // Held before the load schedules the read: the workers never start it. Nothing else of the
     // engine changes, so the frame's own work is the same either way.
@@ -312,6 +313,14 @@ pub fn flythrough(
         if let Some([p50, p99]) = p50_p99(values) {
             let _ = writeln!(out, "#   {name:14} {p50:9.3} {p99:9.3}");
         }
+    }
+    if has_cache {
+        let saved = engine.flush_world_cache();
+        let _ = writeln!(
+            out,
+            "# region cache (off the frame): {} region(s) written, {} unchanged not rewritten ({} bytes)",
+            saved.regions_written, saved.regions_skipped, saved.bytes_written
+        );
     }
     Ok(out)
 }

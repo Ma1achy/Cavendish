@@ -1751,6 +1751,16 @@ impl Engine {
         self.world.set_cache(folder);
     }
 
+    /// Waits for all queued background writes of the world's region cache to land on disk, logs
+    /// any warning from the cache, and returns the cumulative [`crate::world::SaveReport`].
+    pub fn flush_world_cache(&mut self) -> crate::world::SaveReport {
+        let report = self.world.flush_cache();
+        for note in self.world.take_notes() {
+            self.log.push(Level::Warn, Subsystem::Render, note);
+        }
+        report
+    }
+
     /// Waits, at most `patience`, for the reading alone to be the one asked for: a reading that
     /// is ready in milliseconds is not held up by a series that takes a minute. True when it is.
     pub fn settle_reading(&mut self, patience: std::time::Duration) -> bool {
