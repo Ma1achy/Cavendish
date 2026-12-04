@@ -357,6 +357,14 @@ fn owner(path: &str, spec: &SceneSpec) -> Option<String> {
             spec.array.towers.get(n).map_or_else(|| format!("tower {}", n + 1), |t| t.label.clone()),
         );
     }
+    if let Some(n) = path.strip_prefix("world.pieces").and_then(index) {
+        return Some(
+            spec.world
+                .as_ref()
+                .and_then(|w| w.pieces.get(n))
+                .map_or_else(|| format!("piece {}", n + 1), |p| p.label.clone()),
+        );
+    }
     let parts = [
         ("array.instrument", "the instrument"),
         ("array.schedule", "the cadence"),
@@ -433,16 +441,26 @@ fn put_words(path: &str, value: &serde_json::Value, spec: &SceneSpec) -> String 
     if last == "label"
         && let Some(text) = value.as_str()
     {
-        return format!("Renamed {} “{text}”", if path.starts_with("bodies") { "a body" } else { "a tower" });
+        let what = if path.starts_with("bodies") {
+            "a body"
+        } else if path.starts_with("world.pieces") {
+            "a piece"
+        } else {
+            "a tower"
+        };
+        return format!("Renamed {what} “{text}”");
     }
     if value.is_null() {
         return format!("Took away {}", place(path, spec));
     }
-    // A field of a body or a tower: "Set mass to 5 kg on “ball”" (S18's second review, UX 4: it
-    // read "Set ball's mass to 5 kg", and "Set mass's mass" for a body called mass).
-    if let Some(who) =
-        owner(path, spec).filter(|_| path.starts_with("bodies[") || path.starts_with("array.towers["))
-    {
+    // A field of a body, a tower or a world piece: "Set mass to 5 kg on “ball”" (S18's second
+    // review, UX 4: it read "Set ball's mass to 5 kg", and "Set mass's mass" for a body called
+    // mass).
+    if let Some(who) = owner(path, spec).filter(|_| {
+        path.starts_with("bodies[")
+            || path.starts_with("array.towers[")
+            || path.starts_with("world.pieces[")
+    }) {
         let field = lower_first(&field_name(path));
         return format!("Set {field} to {} on “{who}”", value_words(value, unit));
     }

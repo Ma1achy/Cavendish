@@ -87,6 +87,22 @@ pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&st
     {
         return serde_json::to_value(kind).ok();
     }
+    if path.starts_with("world.pieces[") && path.ends_with("].kind") {
+        return match variant {
+            Some("Terrain") => Some(json!({
+                "Terrain": {
+                    "lo": [-10.0, -10.0],
+                    "hi": [10.0, 10.0],
+                    "bottom": -2.0,
+                    "level": 0.0,
+                    "relief": 0.0,
+                    "wavelength": 10.0,
+                    "seed": 1
+                }
+            })),
+            _ => Some(json!({"Box": {"centre": [0.0, 0.0, 1.0], "size": [2.0, 2.0, 2.0]}})),
+        };
+    }
     // A body's first part: a ball of its own material on its surface, two cells across.
     if let Some(shape) = path.strip_suffix(".parts[]") {
         let pitch = paths::get(&spec.to_value(), &format!("{shape}.pitch")).ok()?.as_f64()?;

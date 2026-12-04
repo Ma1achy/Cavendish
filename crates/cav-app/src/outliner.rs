@@ -201,6 +201,14 @@ pub(crate) fn body_kind(body: &cav_sim::BodySpec) -> (RowKind, String) {
     }
 }
 
+/// The kind of world piece `piece` is, for its icon and its row's tooltip.
+pub(crate) const fn piece_kind(piece: &cav_sim::world::PieceSpec) -> (RowKind, &'static str) {
+    match piece.kind {
+        cav_sim::world::PieceKind::Box { .. } => (RowKind::Voxels, "world box"),
+        cav_sim::world::PieceKind::Terrain { .. } => (RowKind::Surroundings, "world terrain"),
+    }
+}
+
 /// How far a row's depth indents it, points.
 const INDENT: f32 = 3.0 * theme::GRID;
 /// Where a row's fold triangle, its icon and its name stand from its indented left edge, points.
@@ -431,6 +439,7 @@ fn row_target(id: &str) -> Option<Target> {
     match parts.next()? {
         "body" => n(parts.next()).map(Target::Body),
         "tower" => n(parts.next()).map(Target::Tower),
+        "piece" => n(parts.next()).map(Target::WorldPiece),
         _ => None,
     }
 }
@@ -652,14 +661,17 @@ fn item(
     if response.clicked() && !on_control {
         let target = if selected && toggle { None } else { Some(target) };
         shell.tree_focus = None;
+        shell.world_pick = None;
         if shell.engine.selection() != target {
             shell.apply(Command::Select(target));
         }
     } else if keyed && !selected {
         shell.tree_focus = None;
+        shell.world_pick = None;
         shell.apply(Command::Select(Some(target)));
     }
     if response.double_clicked() && !on_control {
+        shell.world_pick = None;
         shell.apply(Command::Select(Some(target)));
         let _ = shell.run("rename");
     }
@@ -1020,6 +1032,62 @@ fn shown(count: usize, selected: Option<usize>) -> Vec<usize> {
     rows
 }
 
+/// The `"world"` row under `Surroundings`: selects [`Target::World`] when clicked (as any item row
+/// does), and when `has_pieces` carries a fold triangle on its left that shows or hides the world's
+/// piece rows below it (`tree-fold world`). Returns whether the pieces are drawn.
+fn world_row(shell: &mut Shell, ui: &mut egui::Ui, scene: &str, has_pieces: bool, filtering: bool) -> bool {
+    let target = Target::World;
+    let selected = shell.engine.selection() == Some(target);
+    let id = crate::panels::row_id(target);
+    let mut folded = !shell.tree_open("tree/world");
+    let open = filtering || !folded;
+    let (response, _) =
+        row(shell, ui, "tree/surroundings", &id, 2, RowKind::Surroundings, "world", selected, Kind::Button, Sense::click());
+    let response = response.on_hover_text("world");
+    shell.layout.outline.push((target, response.rect));
+    let painted = shell
+        .layout
+        .row_texts
+        .iter()
+        .rev()
+        .find(|(row, _)| *row == id)
+        .map_or(String::new(), |(_, t)| t.clone());
+    shell.layout.outline_words.push((target, "world".to_owned(), painted));
+    let rect = response.rect;
+    let left = rect.left() + INDENT * 2.0;
+    let mut on_fold = false;
+    if has_pieces {
+        triangle(ui.painter(), pos2(left + FOLD_AT, rect.center().y), open);
+        let fold = Rect::from_min_max(pos2(left, rect.top()), pos2(left + ICON_AT - 7.0, rect.bottom()));
+        shell.layout.buttons.push(("fold world".to_owned(), fold));
+        on_fold = response.interact_pointer_pos().is_some_and(|p| fold.contains(p));
+    }
+    let keyed = shell.take_click(&id);
+    if response.clicked() && on_fold && !filtering {
+        folded = !folded;
+        let key = (scene.to_owned(), "tree/world".to_owned());
+        if folded {
+            shell.tree_folded.insert(key);
+        } else {
+            shell.tree_folded.remove(&key);
+        }
+    } else if response.clicked() {
+        let toggle = ui.input(|i| i.modifiers.command);
+        let next = if selected && toggle { None } else { Some(target) };
+        shell.tree_focus = None;
+        shell.world_pick = None;
+        if shell.engine.selection() != next {
+            shell.apply(Command::Select(next));
+        }
+    } else if keyed && !selected {
+        shell.tree_focus = None;
+        shell.world_pick = None;
+        shell.apply(Command::Select(Some(target)));
+    }
+    crate::panels::row_menu(shell, &response, target, selected);
+    filtering || !folded
+}
+
 /// The outliner: a header (the scene's name, `+` to add, a filter), then the tree.
 pub fn outliner(shell: &mut Shell, ui: &mut egui::Ui) {
     // Every target the theme's side (S19's review, I6; S20: 20 pt), the rows touching.
@@ -1078,6 +1146,7 @@ pub fn outliner(shell: &mut Shell, ui: &mut egui::Ui) {
     );
     if scene_row.clicked() || shell.take_click("tree/scene") {
         shell.tree_focus = None;
+        shell.world_pick = None;
         shell.apply(Command::Select(None));
     }
     if group(shell, ui, "tree/array", "Array", Some("add tower"), None, Some(FolderGroup::Array)) {
@@ -1104,14 +1173,43 @@ pub fn outliner(shell: &mut Shell, ui: &mut egui::Ui) {
         }
     }
     if group(shell, ui, "tree/surroundings", "Surroundings", None, None, None) {
-        let rows = [
-            (spec.room.is_some(), Target::Room, "room"),
-            (spec.floor.is_some(), Target::Floor, "floor"),
-            (spec.world.is_some(), Target::World, "world"),
-        ];
-        for (present, target, label) in rows {
+        for (present, target, label) in
+            [(spec.room.is_some(), Target::Room, "room"), (spec.floor.is_some(), Target::Floor, "floor")]
+        {
             if present && wanted(label) {
                 item(shell, ui, "tree/surroundings", 2, target, RowKind::Surroundings, label, label, None);
+            }
+        }
+        if let Some(world) = &spec.world {
+            let selected_piece = match shell.engine.selection() {
+                Some(Target::WorldPiece(n)) => Some(n - 1),
+                _ => None,
+            };
+            let piece_rows = shown(world.pieces.len(), selected_piece);
+            let world_matches = wanted("world");
+            let piece_matches = piece_rows.iter().any(|&i| wanted(&world.pieces[i].label));
+            if world_matches || piece_matches {
+                let filtering = !filter.is_empty();
+                let open = world_row(shell, ui, &spec.name, !world.pieces.is_empty(), filtering);
+                if open {
+                    for i in piece_rows {
+                        let piece = &world.pieces[i];
+                        if world_matches || wanted(&piece.label) {
+                            let (kind, words) = piece_kind(piece);
+                            item(
+                                shell,
+                                ui,
+                                "tree/surroundings",
+                                3,
+                                Target::WorldPiece(i + 1),
+                                kind,
+                                &piece.label,
+                                words,
+                                None,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

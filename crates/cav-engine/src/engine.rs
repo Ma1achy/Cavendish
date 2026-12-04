@@ -1076,7 +1076,22 @@ impl Engine {
             Target::Tower(n) if n == 0 || n > towers => Err(no_tower(n, towers)),
             Target::Room if self.spec.room.is_none() => Err("the scene has no room".into()),
             Target::Floor if self.spec.floor.is_none() => Err("the scene has no floor".into()),
-            Target::World if self.spec.world.is_none() => Err("the scene has no world".into()),
+            Target::World | Target::WorldPiece(_) if self.spec.world.is_none() => {
+                Err("the scene has no world".into())
+            }
+            Target::WorldPiece(_)
+                if self.spec.world.as_ref().is_some_and(|w| w.pieces.is_empty()) =>
+            {
+                Err("the world has no pieces".into())
+            }
+            Target::WorldPiece(n) => {
+                let count = self.spec.world.as_ref().map_or(0, |w| w.pieces.len());
+                if n == 0 || n > count {
+                    Err(format!("there is no world piece {n}; the world has pieces 1 to {count}"))
+                } else {
+                    Ok(())
+                }
+            }
             Target::Body(_) if self.spec.bodies.is_empty() => Err("the scene has no bodies".into()),
             Target::Body(n) if n == 0 || n > self.spec.bodies.len() => {
                 Err(format!("there is no body {n}; the scene has bodies 1 to {}", self.spec.bodies.len()))
@@ -2893,5 +2908,65 @@ mod tests {
         let south =
             ViewSpec::framing(engine.spec(), NamedView::South, Projection::Orthographic, DrawStyle::Flat);
         assert_eq!(engine.view(0), &south);
+    }
+
+    #[test]
+    fn world_pieces_select_round_trip_and_refuse_invalid_targets() {
+        // TASK-S25-33: `Target::WorldPiece(n)` in console, `Stats`, `SceneView.highlight`,
+        // `duplicate`, `remove`, undo/redo, `restart_journal` and `Engine::replay`.
+        // Criterion (written before measuring): `select piece N` and `select world piece N`
+        // select `Target::WorldPiece(N)`, round-trip through `describe`, `Query::Stats`,
+        // `Engine::frame`, `restart_journal` and `Engine::replay` with identical `digest()`, and
+        // clear cleanly when the selected piece is removed. Controls: `piece 0`, `piece 999`, and
+        // `piece 1` in a worldless or pieceless scene are refused without mutating state; another
+        // piece or `select none` gives a different `Stats.selection` and `digest()`.
+        let mut engine = Engine::new();
+        assert!(engine.run_line("select piece 1").unwrap_err().contains("no world"));
+
+        engine.run_line("load town").unwrap();
+        let count = engine.spec().world.as_ref().unwrap().pieces.len();
+        assert!(count >= 4);
+        let before = (engine.digest(), engine.journal().len());
+        assert!(engine.run_line("select piece 0").unwrap_err().contains("no world piece 0"));
+        assert!(
+            engine
+                .run_line(&format!("select piece {}", count + 1))
+                .unwrap_err()
+                .contains(&format!("pieces 1 to {count}"))
+        );
+        assert_eq!((engine.digest(), engine.journal().len()), before, "control: refusals mutate nothing");
+
+        engine.run_line("select piece 4").unwrap();
+        assert_eq!(engine.selection(), Some(Target::WorldPiece(4)));
+        assert_eq!(engine.frame(0).unwrap().highlight, Some(Target::WorldPiece(4)));
+        let crate::Reply::Stats(stats) = engine.query(&crate::Query::Stats).unwrap() else {
+            panic!("expected stats");
+        };
+        assert_eq!(stats.selection, Some(Target::WorldPiece(4)));
+        let digest_4 = engine.digest();
+
+        // `select world piece N` is an accepted alias and `describe` prints `select piece N`.
+        engine.run_line("select world piece 2").unwrap();
+        assert_eq!(engine.selection(), Some(Target::WorldPiece(2)));
+        assert_eq!(console::describe(&Command::Select(Some(Target::WorldPiece(2))), 0), "select piece 2");
+        assert_ne!(engine.digest(), digest_4, "control: another piece differs");
+
+        // Replay and `restart_journal` preserve `Target::WorldPiece`.
+        engine.run_line("select piece 4").unwrap();
+        let replayed = Engine::replay(engine.journal()).unwrap();
+        assert_eq!(replayed.selection(), Some(Target::WorldPiece(4)));
+        assert_eq!(replayed.digest(), engine.digest());
+        engine.restart_journal().unwrap();
+        let restarted = Engine::replay(engine.journal()).unwrap();
+        assert_eq!(restarted.selection(), Some(Target::WorldPiece(4)));
+
+        // Duplicating a piece adds one; removing the last piece while selected clears selection.
+        engine.run_line("duplicate world.pieces[0]").unwrap();
+        assert_eq!(engine.spec().world.as_ref().unwrap().pieces.len(), count + 1);
+        engine.run_line(&format!("select piece {}", count + 1)).unwrap();
+        engine.run_line(&format!("remove world.pieces[{count}]")).unwrap();
+        assert_eq!(engine.selection(), None, "removing the selected tail piece clears selection");
+        engine.run_line("undo").unwrap();
+        assert_eq!(engine.spec().world.as_ref().unwrap().pieces.len(), count + 1);
     }
 }

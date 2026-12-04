@@ -1102,3 +1102,81 @@ fn the_leaves_sum_the_same_on_any_thread_count_control() {
         assert!(differ > 0, "the sum by worker on {threads} threads is caught");
     }
 }
+
+#[test]
+fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
+    // TASK-S25-33 (`World::cast` and `World::piece_at`). Criterion (written before measuring):
+    // In a world with piece 0 = road (`z ∈ [-0.5, 0.0]`), piece 1 = near building sitting flush on
+    // the road (`z ∈ [0.0, 8.0]`), and piece 2 = distant building 500 m east (`x ∈ [498, 502]`),
+    // `World::cast` with all chunks non-resident (`ChunkLookup::Missing`) hits the bottom cell
+    // (`z = 0..0.1`) of piece 1 and `piece_at` names piece 1 (not piece 0 touching `z = 0` from
+    // below), and a ray past piece 1 hits piece 2 at `x = 498.0` m naming piece 2. Where two
+    // overlapping pieces share one boundary cell unequally (piece 1 holds 2 of 8 samples, piece 2
+    // holds 6 of 8), `piece_at` names piece 2 (matching `voxelise_chunk`'s majority rule).
+    // Control: testing full cell-plane boxes `plane(cell)..plane(cell+1)` instead of `sample_box`
+    // misnames the bottom cell `z = 0` of piece 1 as piece 0 (the road underneath).
+    use cav_core::voxel::ray::{ChunkLookup, plane};
+    let spec = WorldSpec {
+        pitch: 0.1,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("asphalt", 2300.0, "#333333"),
+            MaterialSpec::plain("brick", 1800.0, "#aa5533"),
+            MaterialSpec::plain("stone", 2600.0, "#888888"),
+        ],
+        pieces: vec![
+            PieceSpec {
+                label: "road".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [0.0, 0.0, -0.25], size: [40.0, 20.0, 0.5] },
+            },
+            PieceSpec {
+                label: "hall".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [10.0, 0.0, 4.0], size: [4.0, 4.0, 8.0] },
+            },
+            PieceSpec {
+                label: "far keep".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [500.0, 0.0, 5.0], size: [4.0, 4.0, 10.0] },
+            },
+        ],
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+    };
+    spec.validate().unwrap();
+    let world = World::new(&spec);
+
+    // Hit the very bottom cell (`z = 0.05` -> `cell[2] = 0`) of `hall` sitting flush on `road`.
+    let near = world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(0.0, 0.0, 0.05), Vec3::X, 1000.0)
+        .hit
+        .expect("hits hall");
+    assert_eq!(near.cell, [80, 0, 0], "hall west face at x = 8.0 m -> cell 80");
+    assert!((near.t - 8.0).abs() < 1e-12);
+    assert_eq!(world.piece_at(near.cell), Some(1), "names `hall` (1), not `road` (0) touching z = 0");
+
+    // Control: full cell-plane box `[8.0..8.1, 0.0..0.1, 0.0..0.1]` touches `road` (`hi.z = 0.0`),
+    // so `road.cover` is `Mixed` and a naive plane-box check wrongly returns `Some(0)`.
+    let plane_box = Aabb::new(
+        Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a]))),
+        Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a] + 1))),
+    );
+    let naive = world
+        .pieces()
+        .iter()
+        .position(|p| p.solid.cover(&plane_box) != cav_core::voxel::Cover::Outside);
+    assert_eq!(naive, Some(0), "control: full plane-box check misnames the flush bottom cell as `road`");
+
+    // Aim above `hall` (`z = 9.0` m) at `far keep` 500 m away (`x = 498.0` m).
+    let far = world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(0.0, 0.0, 9.0), Vec3::X, 1000.0)
+        .hit
+        .expect("hits far keep");
+    assert_eq!(far.cell, [4980, 0, 90]);
+    assert!((far.t - 498.0).abs() < 1e-12);
+    assert_eq!(world.piece_at(far.cell), Some(2));
+}

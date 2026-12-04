@@ -1051,6 +1051,7 @@ impl Shell {
             Some(Target::Room) => ("room".to_owned(), 0),
             Some(Target::Floor) => ("floor".to_owned(), 0),
             Some(Target::World) => ("world".to_owned(), 0),
+            Some(Target::WorldPiece(n)) => (format!("world.pieces[{}]", n - 1), n),
             None => (String::new(), 0),
         };
         line.replace("{selection}", &path)
@@ -1068,10 +1069,15 @@ impl Shell {
             Needs::Undo => can_undo,
             Needs::Redo => can_redo,
             Needs::Selection => self.engine.selection().is_some(),
-            Needs::Item => matches!(self.engine.selection(), Some(Target::Body(_) | Target::Tower(_))),
+            Needs::Item => matches!(
+                self.engine.selection(),
+                Some(Target::Body(_) | Target::Tower(_) | Target::WorldPiece(_))
+            ),
             Needs::Named => {
-                matches!(self.engine.selection(), Some(Target::Body(_) | Target::Tower(_)))
-                    || self.tree_focus.is_some()
+                matches!(
+                    self.engine.selection(),
+                    Some(Target::Body(_) | Target::Tower(_) | Target::WorldPiece(_))
+                ) || self.tree_focus.is_some()
             }
             Needs::Body => matches!(self.engine.selection(), Some(Target::Body(_))),
             Needs::Tower(n) => n >= 1 && n <= spec.array.towers.len(),
@@ -1253,6 +1259,9 @@ impl Shell {
         // A scene saved, or another opened, is no longer the wizard's unsaved one.
         if outcome.is_ok() && matches!(line.split_whitespace().next(), Some("save" | "load")) {
             self.untitled = false;
+        }
+        if outcome.is_ok() && matches!(line.split_whitespace().next(), Some("select" | "load")) {
+            self.world_pick = None;
         }
         match &outcome {
             // An answer to a question is shown where it was asked: in the console.
@@ -1752,6 +1761,7 @@ impl Shell {
                     "array" => Some("tree/array".to_owned()),
                     "bodies" => Some("tree/sources".to_owned()),
                     "surroundings" => Some("tree/surroundings".to_owned()),
+                    "world" if self.engine.spec().world.is_some() => Some("tree/world".to_owned()),
                     _ => self.engine.spec().folder(rest).map(|f| crate::outliner::folder_id(&f.label)),
                 };
                 let Some(id) = id else {
@@ -1778,16 +1788,21 @@ impl Shell {
                 self.renaming_folder = Some((label.clone(), label));
             }
             "rename" => match self.engine.selection() {
-                Some(target @ (Target::Body(n) | Target::Tower(n))) => {
+                Some(target @ (Target::Body(n) | Target::Tower(n) | Target::WorldPiece(n))) => {
                     let spec = self.engine.spec();
                     let label = match target {
                         Target::Body(_) => spec.bodies[n - 1].label.clone(),
-                        _ => spec.array.towers[n - 1].label.clone(),
+                        Target::Tower(_) => spec.array.towers[n - 1].label.clone(),
+                        _ => spec
+                            .world
+                            .as_ref()
+                            .and_then(|w| w.pieces.get(n - 1))
+                            .map_or_else(String::new, |p| p.label.clone()),
                     };
                     self.renaming = Some((target, label));
                 }
                 _ => {
-                    let why = "select a body or a tower to rename".to_owned();
+                    let why = "select a body, a tower or a world piece to rename".to_owned();
                     self.engine.note(Level::Error, Subsystem::App, why.clone());
                     return Err(why);
                 }

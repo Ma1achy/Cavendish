@@ -313,14 +313,42 @@ pub struct Picked {
 pub const MAX_PICK: f64 = 1.0e4;
 
 /// The world's resident chunks as the shared ray query reads them (TASK-S25-13): the chunks the
-/// streaming holds, as level-0 bricks. Matter not resident is not picked (it is what the
-/// panes draw far away as bricks); `None` when there is no world or nothing resident.
+/// streaming holds for the current world, as level-0 bricks. Matter not resident is left out
+/// here (for a ray that falls back to non-resident pieces' cover, see [`world_hit`]); `None`
+/// when there is no world or nothing of it is resident.
 pub fn world_occupancy(engine: &cav_engine::Engine) -> Option<cav_core::voxel::ray::Occupancy> {
-    engine.spec().world.as_ref()?;
-    let frame = engine.streaming().frame()?;
+    let spec = engine.spec().world.as_ref()?;
+    let frame = engine.streaming().frame().filter(|f| f.world == spec.hash())?;
     let grid = frame.grid?;
     let bricks = frame.chunks.values().map(|c| cav_core::voxel::world::Brick::of_cells(c));
     Some(cav_core::voxel::ray::Occupancy::new(grid, bricks))
+}
+
+/// Casts `origin + t·direction` (`0 ≤ t ≤ max_t`, `t` in the direction's units) against the
+/// scene's world (TASK-S25-33): resident chunks (and chunks voxelised empty) govern where they
+/// are held by streaming, and non-resident chunks fall back to the pieces' conservative `cover`
+/// on the grid's sample boxes, returning the first cell met and its piece index in `world.pieces`.
+#[must_use]
+pub fn world_hit(
+    engine: &cav_engine::Engine,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    max_t: f64,
+) -> Option<(cav_core::voxel::ray::Hit, Option<usize>)> {
+    let world_spec = engine.spec().world.as_ref()?;
+    let hash = world_spec.hash();
+    let streaming = engine.streaming();
+    let owned;
+    let world = match streaming.world() {
+        Some((h, w)) if h == hash => w.as_ref(),
+        _ => {
+            owned = cav_sim::world::World::new(world_spec);
+            &owned
+        }
+    };
+    let (o, d) = (cav_core::Vec3::from_array(origin), cav_core::Vec3::from_array(direction));
+    let hit = world.cast(None, |key| streaming.chunk_lookup(hash, key), o, d, max_t).hit?;
+    Some((hit, world.piece_at(hit.cell)))
 }
 
 /// The first voxel body a ray meets: which, the finest cell of its tree, and where along the ray.
@@ -384,8 +412,8 @@ fn body_hit_visible(
 }
 
 /// The ray through `pointer` against every visible, present voxel body's leaves ([`body_hit`],
-/// skipping `view.hidden`) and the world's resident chunks, nearest first; the ground
-/// (z = `ground`) if it meets none.
+/// skipping `view.hidden`) and the world ([`world_hit`]: resident chunks, or the pieces' cover
+/// where not resident), nearest first; the ground (z = `ground`) if it meets none.
 #[must_use]
 pub fn pick(
     view: &ViewSpec,
@@ -395,24 +423,17 @@ pub fn pick(
     ground: f64,
 ) -> Picked {
     let (origin, direction, _) = ray(view, size, pointer);
-    let spec = engine.spec();
     // `t` is in the direction's units: a perspective ray's direction runs from the eye to the
     // target (the view's distance long), so the limit in metres is divided by its length.
     let limit = MAX_PICK / cav_core::Vec3::from_array(direction).length();
     let best = body_hit_visible(engine, &view.hidden, origin, direction, limit).map(|b| (b.t, b.body));
     let at = |t: f64| std::array::from_fn(|a| origin[a] + t * direction[a]);
-    let world = world_occupancy(engine).and_then(|occupancy| {
-        let d = cav_core::Vec3::from_array(direction);
-        occupancy.cast(cav_core::Vec3::from_array(origin), d, limit).hit
-    });
+    let world = world_hit(engine, origin, direction, limit);
     match (best, world) {
-        (Some((t, n)), w) if w.is_none_or(|w| t <= w.t) => {
+        (Some((t, n)), w) if w.is_none_or(|(hit, _)| t <= hit.t) => {
             Picked { point: at(t), body: Some(n), world: None }
         }
-        (_, Some(hit)) => {
-            let piece = spec.world.as_ref().and_then(|w| cav_sim::world::World::new(w).piece_at(hit.cell));
-            Picked { point: at(hit.t), body: None, world: Some((hit.cell, piece)) }
-        }
+        (_, Some((hit, piece))) => Picked { point: at(hit.t), body: None, world: Some((hit.cell, piece)) },
         _ => Picked { point: on_ground(view, size, pointer, ground), body: None, world: None },
     }
 }

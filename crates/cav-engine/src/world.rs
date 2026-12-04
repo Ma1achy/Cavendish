@@ -198,6 +198,30 @@ impl Streaming {
         self.world.as_ref().map(|_| &self.frame)
     }
 
+    /// The world made ready to voxelise and its hash, when streaming has built it.
+    #[must_use]
+    pub fn world(&self) -> Option<(u64, &Arc<World>)> {
+        self.world.as_ref().map(|(h, w)| (*h, w))
+    }
+
+    /// What streaming knows of level-0 chunk `key` for a world of `hash` (TASK-S25-33): its
+    /// resident cells, that it was voxelised empty, or [`cav_core::voxel::ray::ChunkLookup::Missing`]
+    /// when `key` is not resident (or streaming holds another world).
+    #[must_use]
+    pub fn chunk_lookup(&self, hash: u64, key: ChunkKey) -> cav_core::voxel::ray::ChunkLookup<'_> {
+        use cav_core::voxel::ray::ChunkLookup;
+        if self.world.as_ref().is_none_or(|(h, _)| *h != hash) || self.frame.world != hash {
+            return ChunkLookup::Missing;
+        }
+        if let Some(cells) = self.frame.chunks.get(&key) {
+            ChunkLookup::Occupied(cells)
+        } else if self.known_empty.contains(&(0, key)) {
+            ChunkLookup::Empty
+        } else {
+            ChunkLookup::Missing
+        }
+    }
+
     /// What streaming has said since it was last asked; taken once.
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
