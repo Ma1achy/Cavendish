@@ -87,15 +87,18 @@ fn slow_the_forward_store_stays_within_its_budget() {
         engine.settle(LONG)
     });
     assert!(whole, "the signal arrived");
-    // Since S3 each tower keeps its own readout times (towers may fly their own instruments):
-    // 8 bytes a value, not a shot, so the times are 32 MiB here where they were 16.
-    let signal = MAX_SIGNAL_VALUES * 24 + MAX_SIGNAL_VALUES * 8;
+    // Since S3 each tower keeps its own readout times (towers may fly their own instruments), and
+    // since S29 (TASK-S29-03) each time is a 16-byte `Time` (`span` + `offset`), so `clock` is
+    // 64 MB (61 MiB) where `Vec<f64>` was 32 MB. Still well within the brief's 0.6 GiB ceiling.
+    let phases = MAX_SIGNAL_VALUES * 24;
+    let times = MAX_SIGNAL_VALUES * std::mem::size_of::<cav_core::time::Time>();
+    let signal = phases + times;
     eprintln!("the largest signal: peak {} MiB, kept {} MiB", peak / MIB, engine.forward_bytes() / MIB);
     assert!(engine.forward_bytes() <= FORWARD_STORE_BYTES);
-    assert!(engine.forward_bytes() >= MAX_SIGNAL_VALUES * 24, "the contribution is kept, and counted");
-    // The contribution, the signal, the times twice more (the plan's and the worker's), and a
-    // few megabytes of scene.
-    assert!(peak <= 2 * signal + 48 * MIB, "{} MiB at once", peak / MIB);
+    assert!(engine.forward_bytes() >= phases, "the contribution is kept, and counted");
+    // The contribution (`phases`), the signal (`phases + times`), the times twice more (the plan's
+    // `Forward.shots` and the worker's `Shots`), `valid`, and a few megabytes of scene.
+    assert!(peak <= 2 * phases + 3 * times + 24 * MIB, "{} MiB at once", peak / MIB);
     assert!(live() - before <= 2 * signal + 16 * MIB, "{} MiB held", (live() - before) / MIB);
 
     // Earlier scenes' contributions are kept while there is room and dropped, oldest first, when

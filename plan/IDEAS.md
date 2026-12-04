@@ -270,7 +270,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   could be a view-side convenience (a gap the camera passes) or scene data.
 - **Riding and being pushed** (TASK-S20-11): the camera is not carried by a body it stands on
   nor pushed by one that moves into it (it is lifted out upward). A platform that carries its
-  rider needs the body's velocity at the playhead in `SceneOccupancy`.
+  rider needs the body's velocity at the playhead in `Matter` (S20's `SceneOccupancy`).
 - **The mode's mark in the canvas** (TASK-S20-11): only `noclip` and the speed are marked; a
   small "walk" or "fly" beside them would say which the double tap left you in.
 - **First-person settings are the session's** (TASK-S20-11): `camera-set` is not saved; a user
@@ -615,6 +615,28 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **More injections** (a chirp, a transient glitch, a steady offset) are further `Injection` variants in
   `channels.rs` with their own `uldm`-style channel or a fifth one; the stored `(T_max, D, 4)` axis is
   fixed by bundle version 6.
+
+## From TASK-S25-31 (the walk camera on the ray query's sweep)
+- **Keep the walk's cover across frames**: `Matter::cover` makes the cells of the move's region each
+  step (one terrain height a column). The walker moves centimetres a frame: a cover made for a region
+  a metre bigger and reused while the next regions lie inside it would cost a tenth, with the spec
+  compared by value to know when it changed.
+- **Prune a sweep before the exact test**: `Occupancy::sweep` runs `first_contact` on every occupied
+  cell under the leading face's swept bounds (a cell more all round); a test of the cell's planes
+  against the box's perpendicular range first would drop the margin cells at a few comparisons each.
+- **Only the terrain's surface shell as cells**: `Matter::terrain` fills columns down to the bottom of
+  the region; a shell of a metre would fill fewer cells, though `highest_overlapping` and the
+  leading-face sweep already skip deeper cells unless the camera is below the shell.
+- **Resident chunks for the walk where they are resident** (the plan's §2 wording): the walk uses the
+  cover alone, as S20's did. It differs from the drawn cells by one cell at supersample ≥ 2 on terrain;
+  the cover would follow the drawing at a price in determinism (the walk would change as streaming fills).
+- **Collide with `WorldSpec::base` (`Plane`, `Sphere`) and zero-density carvings**: `Matter` leaves
+  `world.base` out and treats every piece as solid whatever its density, so in `plane` the ground slab
+  is passed through and the `"air"` ditch is solid. Supporting the base where no zero-density piece
+  carves it out would match what is drawn and read.
+- **Turn voxel-body collision with `pose.rotation`**: `Matter` places `VoxTree` leaves at
+  `body.position` in unrotated axes; sweeping the walker in the body's oriented frame (once
+  TASK-S25-32 puts bodies on `ray::Occupancy`) would collide with turned bodies where they are drawn.
 
 ## From TASK-S6-13 (live motion)
 - **Windowed tracks with checkpoints** (the brief's design): a track held whole to 2²⁰ steps (176 MB a body) refuses a long stepped run in words. A track that keeps the steps still to be read and a checkpoint (the full state, exact) every 2¹² steps, so a seek back restores and integrates forward to the same bits, would run an hour or a day of a stepped body in bounded memory (and is what `AtEnd::Forever` needs).

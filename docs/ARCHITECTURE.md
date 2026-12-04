@@ -210,14 +210,23 @@ heading laid flat, Space and Shift along z; a velocity eases toward the wanted o
 constant, integrated in closed form for the frame's time (`camera::ease`), so 30 and 144 frames
 a second agree. The body is `cav-app/src/walk.rs`: `Walker`, a player-sized box (0.6 × 0.6 ×
 1.8 m, the eye 1.62 m up) with gravity, a jump, a step up over one voxel, sliding along walls,
-sneaking, and flying with the same box; it moves one axis at a time by swept tests against an
-`Occupancy` (the solid boxes in a region), so it ends touching what stopped it and nothing is
-skipped at any speed. It is pure: it knows nothing of the engine. What is solid in a scene is
-`cav-app/src/occupancy.rs`: `SceneOccupancy`, made each frame by borrowing the engine — the
-world's pieces on the world's lattice (analytic: nothing is streamed or generated), the voxel
-bodies' leaves (`Engine::body_tree`) where each body is at the playhead, spheres, the floor,
-the room's shells (solid only to a camera wholly inside the room, which is drawn as an outline:
-it keeps the camera in, never out), and a net under everything. **It reads the scene and never writes it**: the
+sneaking, and flying with the same box; it moves one axis at a time by swept tests against a
+`walk::Occupancy` (the matter in a region: solid boxes, and the world's voxels as the shared ray
+query's occupancy, which it sweeps its leading face through with `ray::Occupancy::sweep` and
+subdivides if `MAX_SWEEP_CELLS` is reached, asking `ray::Occupancy::highest_overlapping` for what
+it is inside: TASK-S25-31), so it ends touching what stopped it and nothing is skipped at any
+speed. It is pure: it knows nothing of the engine. What is solid in a scene is
+`cav-app/src/occupancy.rs`: `Matter` (S20's `SceneOccupancy`, retired), made each frame by
+borrowing the engine — the world's pieces on the world's lattice as cells of a brick of
+`cav-core::voxel::ray::Occupancy` up to `MAX_COVER_CELLS` finest cells per region, and exact
+finest-lattice boxes in `solids` past it at millimetre pitches (analytic, only the region asked
+for: nothing is streamed or generated, so the walk is the same whatever is resident; every piece is
+solid whatever its density, so zero-density `"air"` carvings are solid, and `WorldSpec::base` is
+omitted), the voxel bodies' leaves (`Engine::body_tree`) at `body.position` at the playhead
+(boxes in unrotated axes: `pose.rotation` is ignored, and bodies are off the world's lattice),
+spheres, the floor, the room's shells (solid only to a camera wholly inside the room, which is
+drawn as an outline: it keeps the camera in, never out), and a net under everything. **It reads
+the scene and never writes it**: the
 camera has no mass and is in no scene, journal edit, undo step or reading. The settings are
 data (`ui/camera.ron`, `camera::Settings`; `camera-set` changes one for the session).
 
@@ -334,8 +343,8 @@ whose `Edit::View` step undo takes back. The engine keeps the scene as last open
 | A viewport as drawn: its picture or plot, its pointer, its right-click menu; the splitters; a floating viewport and its empty place | `cav-app/src/panels.rs` (`viewport`, `canvas`, `splitters`, `floating_viewport`, `figure`); the window's own state in `shell.rs` (`Shell::floating`, `Shell::maximised`; `viewport <close\|swap\|pop-out\|dock\|type\|camera\|overlays> [N]` in `Shell::viewport_command`) | [a view or a layout](extending/a-view-or-a-layout.md) |
 | The camera's arithmetic: frame, zoom toward the pointer, the first-person camera (look, eased movement) and its settings | `cav-app/src/camera.rs`, `cav-app/ui/camera.ron`; `ViewCommand::Camera` in `cav-engine/src/command.rs` | — |
 | A first-person session in the window (fly, walk, noclip): its keys, its frame, the pointer's capture, the marks in the canvas | `cav-app/src/first_person.rs`; the platform's half in `cav-app/src/platform/{native,web}.rs` (`capture`, `motion`, `capture_lost`) | — |
-| The physical camera's box: gravity, jump, step-up, sliding, swept collision (pure) | `cav-app/src/walk.rs` (`Walker`, `Occupancy`) | — |
-| What the camera collides with in a scene (read only) | `cav-app/src/occupancy.rs` (`SceneOccupancy`) | [something the camera collides with](extending/something-the-camera-collides-with.md) |
+| The physical camera's box: gravity, jump, step-up, sliding, swept collision (pure); the world's voxels swept through the shared ray query | `cav-app/src/walk.rs` (`Walker`, `Occupancy`, `Near`) | — |
+| What the camera collides with in a scene (read only): the world's voxels as the ray query's occupancy (up to `MAX_COVER_CELLS`, exact lattice boxes past it), the rest as boxes | `cav-app/src/occupancy.rs` (`Matter`, `Matter::world_region`) | [something the camera collides with](extending/something-the-camera-collides-with.md) |
 | The editor's windows: history, new-scene wizard, Open, Save | `cav-app/src/dialogs.rs` | [the window](extending/a-tool-or-panel.md) |
 | What Add adds (starters) | `scenes/starters.ron`, `cav-sim/src/starters.rs` (`add <name> [at x y z]`, `duplicate <path>`) | [the window](extending/a-tool-or-panel.md) |
 | A CLI subcommand, an MCP tool | `cav/src/main.rs`, `mcp.rs` | [a command](extending/a-command.md) |
@@ -365,7 +374,7 @@ whose `Edit::View` step undo takes back. The engine keeps the scene as last open
 | A scene's world: its spec, its pieces made solids, its read: the whole world, through the octree and each tower's walk, the opened chunks leaf by leaf, each leaf at its series order from the read's budget (`budgeted_orders`, `SERIES_SHARE`, S25: the orders' bound in the ledger), a near leaf halved once for the flight where its halves' series then fit the budget (`split_near`, `SPLIT_SHARE`, S25: its bound in the ledger too), the ledger added to the estimate (`read_world`, `read_world_in` through the world store, `read_tower`, `open`); `world.read.radius` is the bubble, read leaf by leaf; a world past the octree's caps is not read (`truncated` 0) | `cav-sim/src/world.rs`; source `SourceId::World` and its `WorldLedger` in `read.rs`; the badge `world_text` in `cav-engine/src/engine.rs` | [a world piece](extending/a-world-piece.md) |
 | A node's summary of its matter (raw moments to the fifth about its own centre, signed and additive; absolute moments `A_0 … A_16`, the even ones exact for a cube; reach), moved and summed by the upward rule; its expansion to order 5 (`kept`: the octupole for an analytic body's) and the bound on the rest, the smaller of its gradient's and its value's form order by order (S25) | `cav-core/src/voxel/summary.rs` (`Summary`) | — |
 | The world as one octree (S5): chunks with matter found top-down, summarised in parallel, merged upward to at most eight roots, each node with its leaf count; after an edit made again only where the changed chunks reach (`update_with`, S25); keys `NodeKey (level, ChunkKey)` as S4's bricks; `MAX_READ_CHUNKS_WHOLE`, `MAX_WORLD_NODES` | `cav-sim/src/world/octree.rs` (`Octree`, `chunk_cubes`, `Remade`) | — |
-| The shared voxel ray query (S25, TASK-S25-13): a world's occupancy as level-0 bricks (32³ bits, the 4³ sub-block mask) and the bricks of `2^l` chunks above; `cast` (a hierarchical Amanatides & Woo DDA, crossings made from their planes, the same first hit bit for bit as a brute force) and `sweep` (a box's first contact); `MAX_RAY_STEPS`; used by the app's pick (the resident chunks; `World::piece_at` names the piece). Never for the gravity read | `cav-core/src/voxel/ray.rs` (`Occupancy`, `Hit`, `plane`, `first_contact`); `Brick::of_cells`; `pick` in `cav-app/src/tools.rs` | — |
+| The shared voxel ray query (S25, TASK-S25-13): a world's occupancy as level-0 bricks (32³ bits, the 4³ sub-block mask) and the bricks of `2^l` chunks above; `cast` (a hierarchical Amanatides & Woo DDA, crossings made from their planes, the same first hit bit for bit as a brute force) and `sweep` (a box's first contact); `MAX_RAY_STEPS`, `MAX_SWEEP_CELLS`; used by the app's pick (the resident chunks; `World::piece_at` names the piece) and by the walk camera (`sweep` of its leading face for its move, `highest_overlapping` for what it is inside; the cells made from the spec for the region of the move, `Matter::world_region`). Never for the gravity read | `cav-core/src/voxel/ray.rs` (`Occupancy`, `Hit`, `plane`, `first_contact`, `overlapping`, `highest_overlapping`); `Brick::of_cells`; `pick` in `cav-app/src/tools.rs` | — |
 | The walk (S5): per tower, the Sum MAC on one global ledger (a priority queue on each node's bound, ties by key; `Q_MAX`; the bubble opened), capped by `MAX_CUT_NODES` and the read's work, a stopped walk not settled; the far field of a cut (`far_field`) and its ledger read through the flight (`LedgerSource`) | `cav-sim/src/world/walk.rs` (`walk`, `Cut`, `Aim`, `Far`) | — |
 | A chunk opened into its own tree (S5, TASK-S5-27): its blocks of 2 to 16 cells with two leaves or more as nodes, each summarised from its leaves; the walk queues them like the octree's nodes (`walk_with`), `walk_into` makes the trees of the chunks a walk opens (shared by the towers of one read) and walks again until none is read whole; the cut's accepted blocks and runs of leaves | `cav-sim/src/world/inner.rs` (`ChunkTree`, `InnerKey`, `Part`); `walk_with`, `walk_into` in `world/walk.rs` | — |
 | The world's base (S5, TASK-S5-13): `world.base: Patch | Plane | Sphere`; a plane is S1's slab and a planet its layers as one point mass, read in closed form beside the departures (`TowerRead::base`, `departures`), the planet's gradiometer differenced node by node (`Planet::gradiometer_difference`, `Differenced`, `TowerRead::gradiometer`); a chunk's read matter is its pieces' leaves and their overlap with the base at minus its density, merged cell by cell into signed leaves (`World::read_leaves`, `base::merge`); towers on or above the surface, pieces of a planet above its top layer; drawn as the ground (plane) or a curved grid (planet) | `cav-sim/src/world/base.rs` (`BaseSpec`, `Base`, `Overlap`, `merge`, `Planet`); the drawing in `cav-render/src/scene.rs` (`planet_grid`) | [a world piece](extending/a-world-piece.md) |

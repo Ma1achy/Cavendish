@@ -187,7 +187,24 @@ impl Shots {
     /// When the window holds more shots than that (with the counts), or a walk-jittered run is too
     /// long to sum to ([`crate::timing::MAX_WALK_SHOTS`]).
     pub fn window(spec: &SceneSpec, [from, to]: [Time; 2]) -> Result<Self, String> {
-        build(spec, from, to)
+        build(spec, from, to, |_| Ok(()))
+    }
+
+    /// As [`shots`] (when `window` is `None`) or [`Self::window`], running `check(total)` on the
+    /// exact shot count **before** reserving `clock` and `valid` so a caller with its own byte cap
+    /// (`cav-engine`'s contribution store) refuses without allocating the arrays first.
+    ///
+    /// # Errors
+    /// As [`shots`] / [`Self::window`], or whatever `check` refuses.
+    pub fn checked(
+        spec: &SceneSpec,
+        window: Option<[Time; 2]>,
+        check: impl FnOnce(usize) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        match window {
+            None => shots_checked(spec, check),
+            Some([from, to]) => build(spec, from, to, check),
+        }
     }
 
     /// How many towers there are.
@@ -344,6 +361,10 @@ pub fn readouts(spec: &SceneSpec) -> Result<Vec<Time>, String> {
 /// the schedule allows at its cycle, and their sum checked, before anything is reserved. A run
 /// longer than that is read in windows ([`Shots::window`]).
 pub fn shots(spec: &SceneSpec) -> Result<Shots, String> {
+    shots_checked(spec, |_| Ok(()))
+}
+
+fn shots_checked(spec: &SceneSpec, check: impl FnOnce(usize) -> Result<(), String>) -> Result<Shots, String> {
     let instruments = spec.array.instruments();
     // Each tower's most, and their sum, before anything is made.
     let mut most = Vec::with_capacity(instruments.len());
@@ -358,11 +379,16 @@ pub fn shots(spec: &SceneSpec) -> Result<Shots, String> {
             instruments.len()
         ));
     }
-    build(spec, Time::ZERO, Time::MAX)
+    build(spec, Time::ZERO, Time::MAX, check)
 }
 
 /// The shots launched in `[from, to)`: [`Shots::window`], and [`shots`] over the whole run.
-fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
+fn build(
+    spec: &SceneSpec,
+    from: Time,
+    to: Time,
+    check: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<Shots, String> {
     use crate::timing::TowerClock;
     let instruments = spec.array.instruments();
     let offsets: Vec<f64> = spec.array.towers.iter().map(|tower| tower.timing.offset).collect();
@@ -411,6 +437,7 @@ fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
             instruments.len()
         ));
     }
+    check(budget)?;
     let (mut clock, mut valid) = (Vec::with_capacity(budget), Vec::with_capacity(budget));
     let (mut starts, mut first, mut run) = (vec![0], Vec::new(), Vec::new());
     let mut flights = Vec::with_capacity(instruments.len());

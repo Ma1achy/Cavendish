@@ -156,4 +156,4 @@ and `short_scenes_keep_their_bits` (`exact-solids`) fail identically without thi
   `MAX_TRACK_BYTES` (`coupled_pure_flight_partners_are_held_to_step_and_memory_caps`); `live.rs`
   module doc updated to match `track.rs` and `ARCHITECTURE.md`. `cav_engine::log::MAX_MESSAGE_BYTES`
   raised from 128 to 256 KiB as `SceneSpec`'s schema crossed 128 KiB with `Motion::Live` and
-  `injections`. `quick` floor raised from 1096 to 1143 (+47 tests).
+  `injections`. `quick` floor raised from 1105 to 1152 (+47 tests).
