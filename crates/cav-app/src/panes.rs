@@ -44,6 +44,12 @@ pub trait PaneSurface {
     fn world_levels(&self, _pane: usize) -> Vec<u8> {
         Vec::new()
     }
+
+    /// Whether this surface draws 3D scene panes via [`Renderer`] (which opens `render.*` `L1`
+    /// spans directly under `frame`).
+    fn uses_gpu(&self) -> bool {
+        false
+    }
 }
 
 /// No GPU: the shell draws an empty pane. For tests of layout and input.
@@ -164,6 +170,10 @@ impl PaneSurface for GpuPanes {
 
     fn world_levels(&self, pane: usize) -> Vec<u8> {
         self.slots.get(pane).and_then(Option::as_ref).map(|s| s.levels.clone()).unwrap_or_default()
+    }
+
+    fn uses_gpu(&self) -> bool {
+        true
     }
 }
 

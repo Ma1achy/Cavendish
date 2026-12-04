@@ -256,9 +256,12 @@ pub fn rings_into<T: Borrow<ChunkTree> + From<ChunkTree>>(
     radii: &Radii,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Cut>, String> {
+    cav_prof::span!(L1, "read.walk");
     loop {
         let cut = rings_with(octree, aim, trees, radii);
         if cut.whole.is_empty() {
+            cav_prof::count!(work, "read.nodes_visited", cut.nodes() as u64);
+            cav_prof::count!(work, "read.chunks_opened", cut.opened.len() as u64);
             return Ok(Some(cut));
         }
         let Some(made) = super::open(world, &cut.whole, cancelled)? else { return Ok(None) };

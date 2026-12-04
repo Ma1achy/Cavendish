@@ -1505,8 +1505,12 @@ fn scan_engine_source_for_prof_leaks(raw_text: &str) -> Vec<String> {
         if code.contains("__private") {
             faults.push(format!("line {line_no}: accesses cav_prof::__private (`{code}`)"));
         }
-        if code.contains("with_planted_fault") {
-            faults.push(format!("line {line_no}: calls with_planted_fault in engine code (`{code}`)"));
+        if code.contains("with_planted_fault")
+            || code.contains("with_muted_callsites")
+            || code.contains("enter_manual_span_for_test")
+        {
+            faults
+                .push(format!("line {line_no}: calls test-only cav_prof control in engine code (`{code}`)"));
         }
         if (code.contains("cav_prof::poison(") || imports_from_cav_prof("poison")) && !poison_guarded_here {
             faults.push(format!(
