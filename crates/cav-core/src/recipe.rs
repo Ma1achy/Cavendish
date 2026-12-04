@@ -36,8 +36,8 @@
 //! Frames and units: the world's frame (x east, y north, z up), metres; a height field's
 //! expression is a height in metres of a point `(x, y)`; materials are the world's indices.
 //!
-//! Not here: the compressed form of a chunk (TASK-S24-06), the saved delta (TASK-S24-07), the
-//! mass-consistent levels of detail (TASK-S24-08), the Minecraft-style stages (TASK-S24-09).
+//! Not here: the saved delta container (`cav-sim::world::saved`, `cav-engine::world`, TASK-S24-07),
+//! the mass-consistent levels of detail (TASK-S24-08), the Minecraft-style stages (TASK-S24-09).
 //! Those stages are further layers and expressions on this format.
 
 use crate::Vec3;
@@ -694,6 +694,39 @@ impl Expr {
             }
         }
     }
+
+    /// Reads one expression node from `cur`, checking [`MAX_EXPRESSION_DEPTH`] and
+    /// [`MAX_EXPRESSION_NODES`] before recursing or reserving heap nodes.
+    fn read(cur: &mut RecipeCursor<'_>, depth: usize, nodes: &mut usize) -> Result<Self, String> {
+        if depth > MAX_EXPRESSION_DEPTH {
+            return Err(format!("expression nests deeper than {MAX_EXPRESSION_DEPTH}"));
+        }
+        *nodes += 1;
+        if *nodes > MAX_EXPRESSION_NODES {
+            return Err(format!("expression has more than {MAX_EXPRESSION_NODES} nodes"));
+        }
+        match cur.byte()? {
+            0 => Ok(Self::Const(cur.f64()?)),
+            1 => Ok(Self::Value {
+                spacing_log2: cur.i32()?,
+                amplitude: cur.f64()?,
+                salt: cur.u32()?,
+            }),
+            2 => Ok(Self::Sines { wavelength: cur.f64()?, salt: cur.u32()? }),
+            tag @ 3..=6 => {
+                let a = Box::new(Self::read(cur, depth + 1, nodes)?);
+                let b = Box::new(Self::read(cur, depth + 1, nodes)?);
+                Ok(match tag {
+                    3 => Self::Add(a, b),
+                    4 => Self::Mul(a, b),
+                    5 => Self::Min(a, b),
+                    _ => Self::Max(a, b),
+                })
+            }
+            7 => Ok(Self::Abs(Box::new(Self::read(cur, depth + 1, nodes)?))),
+            tag => Err(format!("expression node tag {tag} is not 0..=7")),
+        }
+    }
 }
 
 impl Recipe {
@@ -783,6 +816,60 @@ impl Recipe {
             .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
     }
 
+    /// Reads a recipe from canonical bytes written by [`Self::to_bytes`], checking the format
+    /// version, layer count, expression depth and node count before reserving anything, and
+    /// validating every numerical bound before returning.
+    ///
+    /// # Errors
+    /// When `bytes` is cut short, has bytes left over, names another version, passes any structural
+    /// cap, or fails [`Self::validate`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VoxelError> {
+        let mut cur = RecipeCursor { bytes };
+        let parsed = (|| -> Result<Self, String> {
+            let version = cur.u32()?;
+            if version != RECIPE_VERSION {
+                return Err(format!("version {version} is not this build's {RECIPE_VERSION}"));
+            }
+            let seed = cur.u64()?;
+            let count = cur.u32()? as usize;
+            if count > MAX_RECIPE_LAYERS {
+                return Err(format!("{count} layers; at most {MAX_RECIPE_LAYERS}"));
+            }
+            // Every layer is at least tag + material + 5 floats = 42 bytes: check before reserving.
+            if count.saturating_mul(42) > cur.bytes.len() {
+                return Err("the recipe bytes are cut short".into());
+            }
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                match cur.byte()? {
+                    0 => {
+                        let material = cur.byte()?;
+                        let lo = [cur.f64()?, cur.f64()?, cur.f64()?];
+                        let hi = [cur.f64()?, cur.f64()?, cur.f64()?];
+                        layers.push(Layer::Slab { material, lo, hi });
+                    }
+                    1 => {
+                        let material = cur.byte()?;
+                        let lo = [cur.f64()?, cur.f64()?];
+                        let hi = [cur.f64()?, cur.f64()?];
+                        let bottom = cur.f64()?;
+                        let mut nodes = 0usize;
+                        let height = Expr::read(&mut cur, 1, &mut nodes)?;
+                        layers.push(Layer::HeightField { material, lo, hi, bottom, height });
+                    }
+                    tag => return Err(format!("layer tag {tag} is not 0 or 1")),
+                }
+            }
+            if !cur.bytes.is_empty() {
+                return Err(format!("{} trailing byte(s) after recipe", cur.bytes.len()));
+            }
+            Ok(Self { seed, layers })
+        })()
+        .map_err(|why| VoxelError(format!("recipe: {why}")))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
     /// The recipe of one `Terrain`'s hills: the rectangle's surface `level + relief·sines`, the
     /// recipe's seed the terrain's (salt 0), so the same bits as the `Terrain` solid.
     #[must_use]
@@ -819,6 +906,44 @@ fn check_box<'a>(at: &str, numbers: impl Iterator<Item = &'a f64>) -> Result<(),
         }
     }
     Ok(())
+}
+
+struct RecipeCursor<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> RecipeCursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if n > self.bytes.len() {
+            return Err("the recipe bytes are cut short".into());
+        }
+        let (head, tail) = self.bytes.split_at(n);
+        self.bytes = tail;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn i32(&mut self) -> Result<i32, String> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    fn f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_bits(self.u64()?))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -975,7 +1100,53 @@ impl Generator {
     /// When `key` is outside ±[`MAX_KEY`], `grid` is not positive/finite or `supersample` is out
     /// of `1..=MAX_SUPERSAMPLE`, or the chunk passes [`MAX_CHUNK_WORK`].
     pub fn chunk(&self, grid: &WorldGrid, key: ChunkKey) -> Result<Option<Chunk>, VoxelError> {
-        self.chunk_by(grid, key, &|local, sub| global_sample(grid, key, local, sub))
+        self.chunk_with_pieces(&[], grid, key)
+    }
+
+    /// Chunk `key` on `grid` with `before` (explicit world pieces in order of precedence) placed
+    /// ahead of this recipe's layers, evaluated on the same global `i64` cell indices
+    /// ([`sample_coordinate`]) so a world combining pieces and a recipe has no chunk-boundary float
+    /// seam.
+    ///
+    /// # Errors
+    /// As [`Self::chunk`], or when any piece in `before` has a material at or above
+    /// [`MAX_MATERIALS`].
+    pub fn chunk_with_pieces(
+        &self,
+        before: &[Piece<'_>],
+        grid: &WorldGrid,
+        key: ChunkKey,
+    ) -> Result<Option<Chunk>, VoxelError> {
+        if before.is_empty() {
+            return Self::chunk_of_pieces(&self.pieces(), grid, key, &|local, sub| {
+                global_sample(grid, key, local, sub)
+            });
+        }
+        let own = self.pieces();
+        let mut combined = Vec::with_capacity(before.len() + own.len());
+        combined.extend_from_slice(before);
+        combined.extend_from_slice(&own);
+        Self::voxelise_pieces(&combined, grid, key)
+    }
+
+    /// Voxelises `pieces` (in order of precedence) for chunk `key` on `grid` using global `i64`
+    /// cell sample coordinates ([`sample_coordinate`]).
+    ///
+    /// # Errors
+    /// When `key` is outside ±[`MAX_KEY`], `grid` is invalid, a piece's material is at or above
+    /// [`MAX_MATERIALS`], or the chunk passes [`MAX_CHUNK_WORK`].
+    pub fn voxelise_pieces(
+        pieces: &[Piece<'_>],
+        grid: &WorldGrid,
+        key: ChunkKey,
+    ) -> Result<Option<Chunk>, VoxelError> {
+        if let Some(p) = pieces.iter().find(|p| usize::from(p.material) >= MAX_MATERIALS) {
+            return Err(VoxelError(format!(
+                "material {} is past the {MAX_MATERIALS} a world holds",
+                p.material
+            )));
+        }
+        Self::chunk_of_pieces(pieces, grid, key, &|local, sub| global_sample(grid, key, local, sub))
     }
 
     /// [`Self::chunk`] with sample points computed from the chunk's own corner
@@ -985,24 +1156,26 @@ impl Generator {
     /// As [`Self::chunk`].
     pub fn chunk_local(&self, grid: &WorldGrid, key: ChunkKey) -> Result<Option<Chunk>, VoxelError> {
         let corner = grid.chunk_box(key).lo;
-        self.chunk_by(grid, key, &|local, sub| local_sample(corner, grid.pitch, grid.supersample, local, sub))
+        Self::chunk_of_pieces(&self.pieces(), grid, key, &|local, sub| {
+            local_sample(corner, grid.pitch, grid.supersample, local, sub)
+        })
     }
 
-    fn chunk_by(
-        &self,
+    fn chunk_of_pieces(
+        pieces: &[Piece<'_>],
         grid: &WorldGrid,
         key: ChunkKey,
         sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
     ) -> Result<Option<Chunk>, VoxelError> {
         check_chunk_inputs(grid, key)?;
-        let pieces = self.pieces();
         let whole = sample_box_by(grid.supersample, [0; 3], CHUNK_SIDE, sample_at);
         let near: Vec<Piece<'_>> =
             pieces.iter().copied().filter(|p| p.solid.bounds().overlaps(&whole)).collect();
         if near.is_empty() {
             return Ok(None);
         }
-        let full = u32::from(grid.supersample).pow(3) as u8;
+        let k3 = u32::from(grid.supersample);
+        let full = (k3 * k3 * k3) as u8;
         let mut walk = GlobalChunkWalk {
             supersample: grid.supersample,
             full,

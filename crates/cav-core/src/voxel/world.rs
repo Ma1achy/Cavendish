@@ -394,6 +394,34 @@ impl ChunkCells {
     pub fn bytes(&self) -> usize {
         self.leaves.len() * size_of::<Leaf>() + self.palette.len() + size_of::<Self>()
     }
+
+    /// Rebuilds the full [`Chunk`] (including its [`VoxTree`] internal nodes and moments) on
+    /// `grid` from these leaves and palette, checking every invariant of [`super::packed::decode_chunk`].
+    ///
+    /// # Errors
+    /// When the palette or leaves are invalid on `grid`.
+    pub fn to_chunk(&self, grid: &WorldGrid) -> Result<Chunk, VoxelError> {
+        let bad = |what: &str| VoxelError(format!("chunk {:?}: {what}", self.key.to_array()));
+        if self.leaves.is_empty() {
+            return Err(bad("an empty chunk has no leaves"));
+        }
+        if self.palette.is_empty()
+            || self.palette.len() > MAX_MATERIALS
+            || self.palette.windows(2).any(|w| w[0] >= w[1])
+            || self.palette.iter().any(|&m| usize::from(m) >= MAX_MATERIALS)
+        {
+            return Err(bad("the palette is not ascending world materials"));
+        }
+        for leaf in &self.leaves {
+            if usize::from(leaf.material) >= self.palette.len() {
+                return Err(bad("a leaf names a palette entry past the palette"));
+            }
+            if leaf.key >= morton::span(CHUNK_DEPTH) {
+                return Err(bad("a leaf lies outside the chunk"));
+            }
+        }
+        super::region::build_chunk(grid, self.key, self.palette.clone(), self.leaves.clone())
+    }
 }
 
 /// The index of chunk cell `[x, y, z]` in an expanded chunk: x fastest, then y, then z.

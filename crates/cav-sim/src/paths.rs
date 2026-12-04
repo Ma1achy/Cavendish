@@ -474,7 +474,10 @@ fn child_schema<'a>(root: &'a Value, body: &'a Value, seg: &Seg) -> Option<&'a V
                 variants(body).into_iter().find(|(variant, _)| variant == name).and_then(|(_, data)| data)
             })
         }
-        Seg::Index(_) => body.get("items").map(|items| deref(root, items)).or(body.get("items")),
+        Seg::Index(i) => body
+            .get("items")
+            .or_else(|| body.get("prefixItems").and_then(Value::as_array).and_then(|p| p.get(*i)))
+            .map(|items| deref(root, items)),
     }
 }
 
@@ -544,9 +547,14 @@ fn kind_of(body: &Value) -> Kind {
         "string" => Kind::Text,
         "boolean" => Kind::Flag,
         "array" => {
+            let of_numbers = body
+                .get("items")
+                .and_then(|items| items.get("type"))
+                .and_then(Value::as_str)
+                == Some("number");
             match (body.get("minItems").and_then(Value::as_u64), body.get("maxItems").and_then(Value::as_u64))
             {
-                (Some(least), Some(most)) if least == most => Kind::Vector(most as usize),
+                (Some(least), Some(most)) if least == most && of_numbers => Kind::Vector(most as usize),
                 _ => Kind::List,
             }
         }
@@ -858,6 +866,11 @@ pub fn fields_without_a_unit(root: &Value) -> Vec<String> {
                     && !(unit.is_some() && numbers)
                 {
                     walk(root, items, &format!("{at}[]"), out, depth + 1);
+                }
+                if let Some(prefix) = body.get("prefixItems").and_then(Value::as_array) {
+                    for (i, item) in prefix.iter().enumerate() {
+                        walk(root, item, &format!("{at}[{i}]"), out, depth + 1);
+                    }
                 }
             }
             Kind::Choice(_) => {

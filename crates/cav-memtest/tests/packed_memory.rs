@@ -279,3 +279,92 @@ fn a_decode_reserves_in_proportion_to_its_claim() {
     }
     assert!(peaks[3] > 4 * peaks[1], "the reserve follows the claim: {peaks:?}");
 }
+
+/// Row X6 / K6 (`TASK-S24-07`): hostile `"CAVW"` saved-world headers and `CELL_DELTA_VERSION`
+/// records claiming maximum counts (`MAX_DELTA_CHUNKS = 65,536`, `u32::MAX`, `MAX_WORLD_SPEC_BYTES`,
+/// or `CHUNK_CELLS = 32,768` per-cell edits) on tiny slices are refused before reserving memory.
+/// Control: a naive `Vec::with_capacity(MAX_DELTA_CHUNKS)` allocates megabytes.
+#[test]
+fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
+    use cav_core::recipe::{Expr, Layer, Recipe};
+    use cav_core::voxel::delta::decode_cell_delta;
+    use cav_engine::world::{MAX_DELTA_CHUNKS, SavedWorld, decode_saved_world, encode_saved_world};
+    use cav_sim::world::{
+        BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec,
+    };
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let recipe = Recipe {
+        seed: 0x1234_5678,
+        layers: vec![Layer::HeightField {
+            material: 0,
+            lo: [-32.0, -32.0],
+            hi: [32.0, 32.0],
+            bottom: -4.0,
+            height: Expr::Const(1.0),
+        }],
+    };
+    let spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![MaterialSpec::plain("stone", 2600.0, "#8c8c8c")],
+        pieces: Vec::new(),
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: Some(RecipeSpec::from(&recipe)),
+    };
+    let unedited = SavedWorld::new(spec).unwrap();
+    let valid = encode_saved_world(&unedited).unwrap();
+    let delta_count_at = valid.len() - 4;
+
+    // Control: trusting `MAX_DELTA_CHUNKS` upfront reserves > 3 MiB.
+    let (_, naive_peak) = peak_during(|| {
+        let v: Vec<(ChunkKey, Vec<u8>)> = Vec::with_capacity(MAX_DELTA_CHUNKS);
+        v.capacity()
+    });
+    assert!(naive_peak >= 2 << 20, "naive_peak = {naive_peak}");
+
+    // 1. Hostile `delta_count` (`MAX_DELTA_CHUNKS` and `u32::MAX`) at the end of a ~140-byte file.
+    for claimed in [MAX_DELTA_CHUNKS as u32, u32::MAX] {
+        let mut hostile_world = valid.clone();
+        hostile_world[delta_count_at..].copy_from_slice(&claimed.to_le_bytes());
+        let (res, peak) = peak_during(|| decode_saved_world(&hostile_world));
+        assert!(res.is_err(), "claimed delta_count = {claimed} must be refused");
+        assert!(
+            peak <= 16 << 10 && peak * 100 < naive_peak,
+            "claimed delta_count = {claimed} reserved {peak} bytes"
+        );
+    }
+
+    // 2. Hostile `recipe_len` (`256 KiB`, `u32::MAX`) right after the 1-material table.
+    let mat_end = 60 + 2 + "stone".len() + 8 + 2 + "#8c8c8c".len() + 1;
+    for claimed_len in [256u32 << 10, u32::MAX] {
+        let mut hostile_recipe = valid[..mat_end].to_vec();
+        hostile_recipe.extend_from_slice(&claimed_len.to_le_bytes());
+        hostile_recipe.extend_from_slice(&[0u8; 16]);
+        let (res, peak) = peak_during(|| decode_saved_world(&hostile_recipe));
+        assert!(res.is_err());
+        assert!(peak <= 8 << 10, "claimed recipe_len = {claimed_len} reserved {peak} bytes");
+    }
+
+    // 3. Hostile `CELL_DELTA_VERSION` record claiming `32,768` or `u32::MAX` cell edits on a tiny
+    //    slice.
+    let key = ChunkKey::new(0, 0, 0);
+    for claimed_edits in [CHUNK_CELLS as u64, u64::from(u32::MAX)] {
+        let mut rec = vec![packed::CELL_DELTA_VERSION, 0, 0, 0, 2];
+        let mut n = claimed_edits;
+        while n >= 0x80 {
+            rec.push((n & 0x7F) as u8 | 0x80);
+            n >>= 7;
+        }
+        rec.push(n as u8);
+        rec.extend_from_slice(&[0u8; 4]);
+        let (res, peak) = peak_during(|| decode_cell_delta(&rec, 2, key, None));
+        assert!(res.is_err());
+        assert!(peak <= 4 << 10, "claimed cell edits = {claimed_edits} reserved {peak} bytes");
+    }
+}

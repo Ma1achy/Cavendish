@@ -1,10 +1,14 @@
 # Adding a layer, an expression or a noise to a world recipe
 
 **Example to read:** `cav_core::recipe` (`crates/cav-core/src/recipe.rs`): `Layer::HeightField`,
-`Expr::Value` and `Expr::Sines`; the file form is `crates/cav-sim/src/world/recipe.rs`; the tests
-that hold it are `crates/cav-core/src/recipe/tests.rs` and `crates/cav-sim/src/world/tests/recipe.rs`.
-The design is `docs/research/worlds.md` §1 (the recipe), §2 (determinism) and §4 (seams); the
-slice rows are K4 and X7 of `docs/slices/S25.md`.
+`Expr::Value` and `Expr::Sines`; the file form is `crates/cav-sim/src/world/recipe.rs` (wired into
+`WorldSpec.recipe`) and saved recipe+delta files live in `crates/cav-sim/src/world/saved.rs` and
+`crates/cav-engine/src/world/save.rs`; the tests that hold them are
+`crates/cav-core/src/recipe/tests.rs`, `crates/cav-sim/src/world/tests/recipe.rs`,
+`crates/cav-sim/src/world/tests.rs` (`a_saved_world_reloads_its_bytes`) and
+`crates/cav-engine/tests/recipe_delta_saving.rs`.
+The design is `docs/research/worlds.md` §1 (the recipe and saved deltas), §2 (determinism) and §4
+(seams); the slice rows are K4, K6, X6 and X7 of `docs/slices/S25.md`.
 
 A **recipe** is a seed and an ordered list of layers (a box, or a height field whose surface is an
 expression); the first layer that holds a point owns it. A chunk of the world is a pure function
@@ -44,10 +48,12 @@ recipe is data (`RecipeSpec`, JSON, with a schema), bounded (`MAX_RECIPE_LAYERS`
 
 1. A variant of `Expr` in `crates/cav-core/src/recipe.rs`; documented, with units and the range
    it can take.
-2. Its arm in `eval`, `range`, `slope`, `summary`, `check_tree`, `check_coordinates` and `write`
-   (the canonical bytes `Recipe::hash` covers: a new tag byte, every number as its bits). The
-   compiler finds each `match`.
-3. The same variant in `ExprSpec` (`crates/cav-sim/src/world/recipe.rs`) and its `From` arm.
+2. Its arm in `eval`, `range`, `slope`, `summary`, `check_tree`, `check_coordinates`, `write`
+   (the canonical bytes `Recipe::hash` covers: a new tag byte, every number as its bits) and
+   `read_expr` (`Recipe::from_bytes`, checking bounds before reserving). The compiler finds each
+   `match`.
+3. The same variant in `ExprSpec` (`crates/cav-sim/src/world/recipe.rs`), both `From<&ExprSpec> for Expr`
+   and `From<&Expr> for ExprSpec` (used when decoding `"CAVW"` saved worlds).
 4. A test that holds its range and slope, and a line in `reference_recipe` if it should be held
    to the bit in the page (`reference_digest` then changes: pin the new value in
    `the_expression_digest_is_pinned` and say why in the slice notes).
@@ -70,5 +76,6 @@ example: `town`'s terrain replaced `f64::sin` with the portable sine).
 ## The web tier
 
 `cargo xtask web` holds the page to the native numbers (`web_equivalence`): the recipe's
-`reference_digest` and a digest of the chunks of `reference_recipe`. Add a new node to the
-reference recipe when it uses arithmetic the others do not.
+`reference_digest`, a digest of the chunks of `reference_recipe`, and `saved_world`'s `"CAVW"`
+bytes and reloaded chunk digest. Add a new node to the reference recipe when it uses arithmetic the
+others do not.

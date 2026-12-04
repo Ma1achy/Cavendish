@@ -59,7 +59,15 @@ mod save;
 pub use cache::{
     Cache, MAX_SAVE_QUEUE_BYTES, RegionSaver, SaveReport, SaverOptions, WriteGate, load_world_save,
 };
-pub use save::{MAX_WORLD_SAVE_BYTES, WorldSave};
+pub use cav_sim::world::saved::{
+    DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, MAX_WORLD_FILE_BYTES, SavedWorld, WORLD_FILE_MAGIC,
+    WORLD_FILE_VERSION,
+};
+pub use save::{
+    MAX_WORLD_SAVE_BYTES, WorldSave, decode_saved_world, decode_saved_world_with_cap,
+    decode_saved_world_with_control, encode_saved_world, encode_saved_world_with_control, load_world_file,
+    load_world_file_with_cap, save_world_file,
+};
 
 /// The most chunks and bricks resident together.
 pub const MAX_RESIDENT: usize = 24_576;

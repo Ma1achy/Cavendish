@@ -757,6 +757,22 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid, cap: usize) -> Result<Wo
     Ok(WorldSave::from_loaded_regions(*grid, cap, regions, total_bytes))
 }
 
+/// Atomically writes an encoded `"CAVW"` saved world file to `path` via `.partial` + `sync_all` +
+/// `rename` (`TASK-S24-07`, `K6`).
+pub(super) fn write_world_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write(path, bytes, None).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads an encoded `"CAVW"` saved world file from `path`, checking `metadata().len() <= max_bytes`
+/// **before** allocating or reading (`TASK-S24-07`, `X6`).
+pub(super) fn read_world_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("{}: {} bytes exceeds the {max_bytes} byte cap", path.display(), meta.len()));
+    }
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Streaming's region-file cache (`Cache`), compressed and written behind the frame
 
