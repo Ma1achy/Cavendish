@@ -33,24 +33,29 @@
   <style>
     :root {
       --loader-bg: #0d0710;
-      --loader-fg: #d6dae2;
-      --loader-muted: #9aa0ac;
-      --loader-track: #26232d;
-      --loader-border: #383244;
-      --loader-fill: #8ab4f8;
-      --loader-link: #8ab4f8;
+      --loader-fg: #f2f0f5;
+      --loader-ink: #ffffff;
+      --loader-muted: rgba(255, 255, 255, 0.62);
+      --loader-frame: rgba(255, 255, 255, 0.32);
+      --loader-tick: rgba(255, 255, 255, 0.85);
+      --loader-grid: rgba(255, 255, 255, 0.10);
+      --loader-track: rgba(255, 255, 255, 0.04);
+      --loader-link: #ffffff;
     }
     @media (prefers-color-scheme: light) {
       :root {
         --loader-bg: #f5f0e4;
-        --loader-fg: #1e1b18;
-        --loader-muted: #575148;
-        --loader-track: #ddd6c5;
-        --loader-border: #c5bcab;
-        --loader-fill: #2558a8;
-        --loader-link: #1f4f9c;
+        --loader-fg: #14110f;
+        --loader-ink: #0d0710;
+        --loader-muted: rgba(13, 7, 16, 0.62);
+        --loader-frame: rgba(13, 7, 16, 0.30);
+        --loader-tick: rgba(13, 7, 16, 0.88);
+        --loader-grid: rgba(13, 7, 16, 0.10);
+        --loader-track: rgba(13, 7, 16, 0.04);
+        --loader-link: #0d0710;
       }
     }
+    *, *::before, *::after { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; overflow: hidden; background: var(--loader-bg);
                  color: var(--loader-fg); font: 15px/1.5 system-ui, sans-serif; }
     /* eframe sizes the canvas to its parent. */
@@ -60,23 +65,41 @@
     #message { position: absolute; inset: 0; display: flex; flex-direction: column;
                align-items: center; justify-content: center; padding: 24px 16px;
                background: var(--loader-bg); color: var(--loader-fg); text-align: center; }
-    #message p { max-width: 36em; margin: 0; }
-    .loader { display: flex; flex-direction: column; align-items: center; width: min(360px, 88vw); }
-    .loader picture { display: block; line-height: 0; margin-bottom: 24px; }
-    .loading-logo { width: min(232px, 44vmin); height: min(232px, 44vmin); object-fit: contain;
-                    border-radius: 18px; user-select: none; }
-    .loader-bar-wrap { display: flex; align-items: center; justify-content: center; gap: 10px;
-                       width: 100%; margin-bottom: 10px; }
-    .loader-spacer, .loader-percent { width: 3.2em; font-size: 13px; flex-shrink: 0; }
-    .loader-track { width: min(260px, 64vw); height: 7px; background: var(--loader-track);
-                    border: 1px solid var(--loader-border); border-radius: 999px; overflow: hidden; }
-    .loader-fill { width: 0%; height: 100%; background: var(--loader-fill); border-radius: 999px;
-                   transition: width 120ms ease-out; }
-    .loader-percent { text-align: left; font-weight: 600;
-                      color: var(--loader-fg); font-variant-numeric: tabular-nums; }
-    #loading-status { font-size: 13.5px; color: var(--loader-muted); font-variant-numeric: tabular-nums;
-                      min-height: 1.5em; }
-    a { color: var(--loader-link); }
+    #message > p { max-width: 36em; margin: 0; }
+    .loader { display: flex; flex-direction: column; align-items: center; width: min(384px, 88vw); }
+    .loader picture { display: block; line-height: 0; margin-bottom: 28px; }
+    .loading-logo { width: min(240px, 44vmin); height: min(240px, 44vmin); object-fit: contain;
+                    border-radius: 0; user-select: none; }
+    .loader-gauge { position: relative; width: 100%; padding: 3px;
+                    border: 1px solid var(--loader-frame); background: var(--loader-track); }
+    .loader-gauge::before {
+      content: ""; position: absolute; inset: -1px; pointer-events: none;
+      background:
+        linear-gradient(var(--loader-tick), var(--loader-tick)) left top / 8px 1px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) left top / 1px 8px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) right top / 8px 1px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) right top / 1px 8px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) left bottom / 8px 1px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) left bottom / 1px 8px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) right bottom / 8px 1px no-repeat,
+        linear-gradient(var(--loader-tick), var(--loader-tick)) right bottom / 1px 8px no-repeat;
+    }
+    .loader-track { position: relative; width: 100%; height: 9px; overflow: hidden;
+                    background:
+                      linear-gradient(to right, transparent calc(25% - 0.5px), var(--loader-grid) calc(25% - 0.5px), var(--loader-grid) calc(25% + 0.5px), transparent calc(25% + 0.5px)),
+                      linear-gradient(to right, transparent calc(50% - 0.5px), var(--loader-grid) calc(50% - 0.5px), var(--loader-grid) calc(50% + 0.5px), transparent calc(50% + 0.5px)),
+                      linear-gradient(to right, transparent calc(75% - 0.5px), var(--loader-grid) calc(75% - 0.5px), var(--loader-grid) calc(75% + 0.5px), transparent calc(75% + 0.5px)); }
+    .loader-fill { width: 0%; height: 100%; background: var(--loader-ink);
+                   transition: width 90ms linear; }
+    .loader-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+                   width: 100%; margin-top: 10px;
+                   font: 11.5px/1.4 ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+                   font-variant-numeric: tabular-nums; }
+    #loading-status { margin: 0; text-align: left; color: var(--loader-muted);
+                      letter-spacing: 0.01em; min-height: 1.4em; }
+    .loader-percent { flex-shrink: 0; text-align: right; font-weight: 600;
+                      letter-spacing: 0.04em; color: var(--loader-ink); }
+    a { color: var(--loader-link); text-underline-offset: 2px; }
   </style>
 </head>
 <body>
@@ -87,15 +110,16 @@
         <source media="(prefers-color-scheme: light)" srcset="logo-anim-light.gif?v={{revision}}">
         <img id="loading-logo" class="loading-logo" src="logo-anim-dark.gif?v={{revision}}" width="256" height="256" alt="Cavendish">
       </picture>
-      <div class="loader-bar-wrap">
-        <span class="loader-spacer" aria-hidden="true"></span>
+      <div class="loader-gauge">
         <div id="loading-bar" class="loader-track" role="progressbar" aria-label="Loading Cavendish"
              aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div id="loading-fill" class="loader-fill"></div>
         </div>
+      </div>
+      <div class="loader-meta">
+        <p id="loading-status">Checking WebGPU adapter…</p>
         <div id="loading-percent" class="loader-percent">0%</div>
       </div>
-      <p id="loading-status">Checking WebGPU adapter…</p>
     </div>
   </div>
   <noscript><p>Cavendish needs JavaScript and WebGPU.</p></noscript>
