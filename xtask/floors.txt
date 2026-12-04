@@ -228,15 +228,24 @@
 # controls in voxel::summary::tests; cav-sim: WL-O3 world/cut controls and WL-O4 scoped reaches cap,
 # bit-identity, post-only and unscoped controls in world::octree::edit_tests); merged with main after
 # TASK-S6-10: quick 1266 + 3 = 1269.
+# TASK-S25-33 (picking matter not resident from piece cover, and Target::WorldPiece selection, E8b):
+# 5 new quick tests (cav-core: cast_world resident precedence and cover fallback; cav-sim: World::cast
+# and sample-majority piece_at; cav-engine: select piece round-trip and validation; cav-app: distant
+# non-resident piece pick and outliner/inspector/console/replay selection); merged with main after
+# TASK-S25-52: quick 1269 + 5 = 1274.
 # TASK-S24-07 (saved worlds as recipe + canonical sparse edit delta, and RecipeSpec in WorldSpec;
-# K6, X6): 7 new quick tests (cav-core: recipe_bytes_round_trip_and_refuse_corrupt_headers,
+# K6, X6): 11 new quick tests (cav-core: recipe_bytes_round_trip_and_refuse_corrupt_headers,
 # canonical_cells_and_per_cell_deltas_round_trip_and_elide_reverts; cav-sim:
-# world_spec_wires_recipe_validation_paths_and_incremental_store, a_saved_world_reloads_its_bytes;
-# cav-engine: a_saved_world_reloads_its_bytes and
+# world_spec_wires_recipe_validation_paths_and_incremental_store, a_saved_world_reloads_its_bytes,
+# non_dyadic_store_keys_distinguish_recipe_presence_bit_for_bit,
+# world_brick_and_cast_respect_air_carvings_repaints_and_max_key; cav-engine:
+# a_saved_world_reloads_its_bytes and
 # saved_world_refuses_corrupt_headers_caps_and_non_canonical_deltas in tests/recipe_delta_saving.rs;
-# cav-memtest: a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice); merged with
-# main after TASK-S25-52: quick 1269 + 7 = 1276.
-quick 1276
+# cav-memtest: a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice; cav-app:
+# recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
+# paper_draws_recipe_and_overridden_world_outlines); merged with main after TASK-S25-33:
+# quick 1274 + 11 = 1285.
+quick 1285
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

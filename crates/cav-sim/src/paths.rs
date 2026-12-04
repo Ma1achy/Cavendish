@@ -482,10 +482,11 @@ fn child_schema<'a>(root: &'a Value, body: &'a Value, seg: &Seg) -> Option<&'a V
                     .find_map(|arm| deref(root, arm).get("properties")?.get(name.as_str()))
             }),
         Seg::Index(i) => body
-            .get("items")
-            .or_else(|| body.get("prefixItems").and_then(Value::as_array).and_then(|p| p.get(*i)))
-            .map(|items| deref(root, items))
-            .or(body.get("items")),
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .and_then(|p| p.get(*i))
+            .or_else(|| body.get("items").filter(|v| v.is_object()))
+            .map(|items| deref(root, items)),
     }
 }
 

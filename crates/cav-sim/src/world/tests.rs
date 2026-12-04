@@ -1104,6 +1104,104 @@ fn the_leaves_sum_the_same_on_any_thread_count_control() {
     }
 }
 
+#[test]
+fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
+    // TASK-S25-33 (`World::cast` and `World::piece_at`). Criterion (written before measuring):
+    // In a world with piece 0 = road (`z ∈ [-0.5, 0.0]`), piece 1 = near building sitting flush on
+    // the road (`z ∈ [0.0, 8.0]`), and piece 2 = distant building 500 m east (`x ∈ [498, 502]`),
+    // `World::cast` with all chunks non-resident (`ChunkLookup::Missing`) hits the bottom cell
+    // (`z = 0..0.1`) of piece 1 and `piece_at` names piece 1 (not piece 0 touching `z = 0` from
+    // below), and a ray past piece 1 hits piece 2 at `x = 498.0` m naming piece 2. Where two
+    // overlapping pieces share one boundary cell unequally (piece 0 holds 2 of 8 samples, piece 1
+    // holds 6 of 8), `piece_at` names piece 1 (matching `voxelise_chunk`'s majority rule).
+    // Control: testing full cell-plane boxes `plane(cell)..plane(cell+1)` instead of `sample_box`
+    // misnames the bottom cell `z = 0` of piece 1 as piece 0 (the road underneath).
+    use cav_core::voxel::ray::{ChunkLookup, plane};
+    let spec = WorldSpec {
+        pitch: 0.1,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("asphalt", 2300.0, "#333333"),
+            MaterialSpec::plain("brick", 1800.0, "#aa5533"),
+            MaterialSpec::plain("stone", 2600.0, "#888888"),
+        ],
+        pieces: vec![
+            PieceSpec {
+                label: "road".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [0.0, 0.0, -0.25], size: [40.0, 20.0, 0.5] },
+            },
+            PieceSpec {
+                label: "hall".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [10.0, 0.0, 4.0], size: [4.0, 4.0, 8.0] },
+            },
+            PieceSpec {
+                label: "far keep".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [500.0, 0.0, 5.0], size: [4.0, 4.0, 10.0] },
+            },
+        ],
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: None,
+    };
+    spec.validate().unwrap();
+    let world = World::new(&spec);
+
+    // Hit the very bottom cell (`z = 0.05` -> `cell[2] = 0`) of `hall` sitting flush on `road`.
+    let near = world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(0.0, 0.0, 0.05), Vec3::X, 1000.0)
+        .hit
+        .expect("hits hall");
+    assert_eq!(near.cell, [80, 0, 0], "hall west face at x = 8.0 m -> cell 80");
+    assert!((near.t - 8.0).abs() < 1e-12);
+    assert_eq!(world.piece_at(near.cell), Some(1), "names `hall` (1), not `road` (0) touching z = 0");
+
+    // Control: full cell-plane box `[8.0..8.1, 0.0..0.1, 0.0..0.1]` touches `road` (`hi.z = 0.0`),
+    // so `road.cover` is `Mixed` and a naive plane-box check wrongly returns `Some(0)`.
+    let plane_box = Aabb::new(
+        Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a]))),
+        Vec3::from_array(std::array::from_fn(|a| plane(&world.grid, a, near.cell[a] + 1))),
+    );
+    let naive =
+        world.pieces().iter().position(|p| p.solid.cover(&plane_box) != cav_core::voxel::Cover::Outside);
+    assert_eq!(naive, Some(0), "control: full plane-box check misnames the flush bottom cell as `road`");
+
+    // Aim above `hall` (`z = 9.0` m) at `far keep` 500 m away (`x = 498.0` m).
+    let far = world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(0.0, 0.0, 9.0), Vec3::X, 1000.0)
+        .hit
+        .expect("hits far keep");
+    assert_eq!(far.cell, [4980, 0, 90]);
+    assert!((far.t - 498.0).abs() < 1e-12);
+    assert_eq!(world.piece_at(far.cell), Some(2));
+
+    // Unequal overlap on cell `[0, 0, 0]` (`{0.025, 0.075}³`): piece 0 holds 2 of 8 samples
+    // (`x = 0.025, y = 0.025`), piece 1 holds the remaining 6 of 8; majority names piece 1.
+    let mut overlap_spec = spec;
+    overlap_spec.pieces = vec![
+        PieceSpec {
+            label: "corner".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [-0.48, -0.48, 0.5], size: [1.04, 1.04, 1.0] },
+        },
+        PieceSpec {
+            label: "main".into(),
+            material: 1,
+            kind: PieceKind::Box { centre: [0.5, 0.5, 0.5], size: [1.0, 1.0, 1.0] },
+        },
+    ];
+    overlap_spec.validate().unwrap();
+    let overlap_world = World::new(&overlap_spec);
+    let chunk0 = overlap_world.chunk(ChunkKey::new(0, 0, 0)).unwrap().expect("occupied chunk");
+    assert_eq!(chunk0.expand().1[0], 1, "voxeliser assigns majority material 1");
+    assert_eq!(overlap_world.piece_at([0, 0, 0]), Some(1), "piece_at matches voxeliser majority");
+}
+
 /// Hashes of `(signal, bundle, ledger)` produced by reading and bundling `spec` (`PR-P1`,
 /// `docs/research/profiler.md` §2.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1547,9 +1645,11 @@ fn world_spec_wires_recipe_validation_paths_and_incremental_store() {
         lo[2] = -25.0; // reaches below the 10 m top layer of the planet
     }
     let err = bad_planet.validate().unwrap_err().0;
+    assert!(err.starts_with("world.recipe.layers[0]:"), "{err}");
     assert!(err.contains("top layer") || err.contains("below"), "{err}");
 
-    // `paths` reaches `world.recipe.seed` cleanly and moving the seed moves `WorldSpec::hash`.
+    // `paths` reaches `world.recipe.seed` AND nested `ExprSpec` tuple elements (`Add[0]`) cleanly,
+    // refusing out-of-bounds tuple indices in `schema_at`, and moving the seed moves `WorldSpec::hash`.
     spec.pieces.push(PieceSpec {
         label: "building 1".into(),
         material: 2,
@@ -1558,8 +1658,18 @@ fn world_spec_wires_recipe_validation_paths_and_incremental_store() {
     let sc = scene(spec.clone());
     let listed = crate::paths::ls(&sc, "world.recipe").expect("ls world.recipe");
     assert!(listed.iter().any(|e| e.path == "world.recipe.seed"), "{listed:?}");
+    let add_path = "world.recipe.layers[1].HeightField.height.Add";
+    let add_ls = crate::paths::ls(&sc, add_path).expect("ls ExprSpec::Add tuple");
+    assert_eq!(add_ls.len(), 2, "{add_ls:?}");
+    let elem0 = format!("{add_path}[0]");
+    let schema0 = crate::paths::schema_at(&elem0).expect("schema_at Add[0]");
+    assert!(schema0.is_object(), "{schema0}");
+    assert!(crate::paths::schema_at(&format!("{add_path}[2]")).is_err(), "tuple index 2 out of bounds");
     let h0 = sc.world.as_ref().unwrap().hash();
     let mut root = serde_json::to_value(&sc).unwrap();
+    assert_eq!(crate::paths::get(&root, &elem0).unwrap(), &serde_json::json!({ "Const": 1.25 }));
+    crate::paths::set(&mut root, &format!("{elem0}.Const"), serde_json::json!(2.0)).expect("set Add[0]");
+    assert_eq!(crate::paths::get(&root, &elem0).unwrap(), &serde_json::json!({ "Const": 2.0 }));
     crate::paths::set(&mut root, "world.recipe.seed", serde_json::json!(42u64)).expect("set seed");
     assert_eq!(crate::paths::get(&root, "world.recipe.seed").unwrap(), &serde_json::json!(42u64));
     let sc_after: crate::SceneSpec = serde_json::from_value(root).unwrap();
@@ -1766,4 +1876,170 @@ fn a_saved_world_reloads_its_bytes() {
         read_e.towers[0].gradiometer.to_bits(),
         "skip_delta control misses gravity change of edited chunk"
     );
+}
+
+#[test]
+fn non_dyadic_store_keys_distinguish_recipe_presence_bit_for_bit() {
+    use cav_core::recipe::{Layer, Recipe};
+
+    // At non-dyadic `pitch = 0.1` m, `World::generated_chunk` switches explicit `pieces` between
+    // chunk-local `voxelise_chunk` (`recipe: None`) and global-index `Generator::chunk_with_pieces`
+    // (`recipe: Some`), so `WorldKeys::ground` must hash `spec.recipe.is_some()` lest `WorldStore`
+    // reuse stale chunk trees across `None <-> Some`.
+    let spec_none = WorldSpec {
+        pitch: 0.1,
+        supersample: 2,
+        origin: [0.3, -0.7, 0.1],
+        materials: vec![
+            MaterialSpec::plain("stone", 2600.0, "#777777"),
+            MaterialSpec::plain("brick", 2200.0, "#aa5544"),
+        ],
+        pieces: vec![PieceSpec {
+            label: "boundary-box".into(),
+            material: 1,
+            // Faces placed directly on 0.025 m sample coordinates (`origin + (gi + 0.5) * 0.05`) in
+            // non-zero chunks so chunk-local vs global IEEE-754 rounding differs by 1 ULP on at
+            // least one boundary sample.
+            kind: PieceKind::Box { centre: [7.525, -4.475, 2.0], size: [3.2, 3.2, 2.4] },
+        }],
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: None,
+    };
+    spec_none.validate().unwrap();
+
+    let mut spec_empty_recipe = spec_none.clone();
+    spec_empty_recipe.recipe = Some(super::RecipeSpec::from(&Recipe { seed: 1, layers: Vec::new() }));
+    spec_empty_recipe.validate().unwrap();
+
+    let mut spec_far_recipe = spec_none.clone();
+    spec_far_recipe.recipe = Some(super::RecipeSpec::from(&Recipe {
+        seed: 1,
+        layers: vec![Layer::Slab { material: 0, lo: [90.0, 90.0, 0.0], hi: [96.0, 96.0, 2.0] }],
+    }));
+    spec_far_recipe.validate().unwrap();
+
+    assert_ne!(
+        super::store::WorldKeys::of(&spec_none).octree(),
+        super::store::WorldKeys::of(&spec_empty_recipe).octree(),
+        "WorldKeys must distinguish recipe: None from recipe: Some(empty)"
+    );
+
+    let store = super::store::WorldStore::new(64 << 20);
+    for candidate in [&spec_none, &spec_empty_recipe, &spec_far_recipe, &spec_none] {
+        let keys = super::store::WorldKeys::of(candidate);
+        let world = World::new(candidate);
+        let (oct_store, _) = store.octree_of(&world, &keys, &|| false).unwrap().unwrap();
+        let oct_fresh = Octree::build(&world, &|| false).unwrap().unwrap();
+        assert_eq!(&*oct_store, &oct_fresh, "store octree must match fresh build bit for bit");
+        for id in 0..oct_fresh.len() {
+            assert_eq!(oct_store.summary(id).mass.to_bits(), oct_fresh.summary(id).mass.to_bits());
+        }
+    }
+}
+
+#[test]
+fn world_brick_and_cast_respect_air_carvings_repaints_and_max_key() {
+    use super::saved::SavedWorld;
+    use cav_core::recipe::{Layer, Recipe};
+    use cav_core::voxel::ray::ChunkLookup;
+    use cav_core::voxel::world::{MAX_KEY, sub_index};
+
+    // A single chunk `(0, 0, 0)` holding an interior recipe slab (`material = 0`, `[1, 15]³` m
+    // strictly inside `[0, 16]³` m at `pitch = 0.5` m so no neighbouring chunk's box grazes its face).
+    let recipe = Recipe {
+        seed: 7,
+        layers: vec![Layer::Slab { material: 0, lo: [1.0, 1.0, 1.0], hi: [15.0, 15.0, 15.0] }],
+    };
+    let spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("stone", 2700.0, "#707070"),
+            MaterialSpec::plain("copper", 8900.0, "#c87533"),
+        ],
+        pieces: Vec::new(),
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: Some(super::RecipeSpec::from(&recipe)),
+    };
+
+    // Unedited: chunk `(0, 0, 0)` and coarse bricks at levels `1..=6` hold matter, and `World::cast`
+    // hits the non-resident recipe slab at cell `[0, 16, 16]`.
+    let base_world = World::new(&spec);
+    assert!(base_world.chunk(ChunkKey::new(0, 0, 0)).unwrap().is_some());
+    for lvl in 1..=6 {
+        assert!(base_world.brick(lvl, ChunkKey::new(0, 0, 0)).is_some(), "unedited level {lvl}");
+    }
+    let hit0 = base_world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(-4.0, 8.25, 8.25), Vec3::new(1.0, 0.0, 0.0), 50.0)
+        .hit
+        .expect("cast hits non-resident recipe slab");
+    assert_eq!(hit0.cell, [2, 16, 16]);
+    assert_eq!(base_world.piece_at(hit0.cell), None, "recipe layer is not an explicit piece index");
+
+    // 1. Whole-chunk air carving (`override = None`): `World::chunk`, `World::brick` (`1..=6`), and
+    //    `World::cast` all see empty air, preserved across `SavedWorld` reload!
+    let mut carved_all = SavedWorld::new(spec.clone()).unwrap();
+    carved_all.edit_cells(ChunkKey::new(0, 0, 0), None).unwrap();
+    let carved_all_reloaded = SavedWorld::from_bytes(&carved_all.to_bytes().unwrap()).unwrap();
+    for w in [carved_all.to_world(), carved_all_reloaded.to_world()] {
+        assert_eq!(w.chunk(ChunkKey::new(0, 0, 0)).unwrap(), None);
+        for lvl in 1..=6 {
+            assert_eq!(w.brick(lvl, ChunkKey::new(0, 0, 0)), None, "carved level {lvl} must be None");
+        }
+        let miss = w.cast(
+            None,
+            |_| ChunkLookup::Missing,
+            Vec3::new(-4.0, 8.25, 8.25),
+            Vec3::new(1.0, 0.0, 0.0),
+            50.0,
+        );
+        assert_eq!(miss.hit, None, "cast passes straight through chunk carved to None");
+
+        // Signed `i64` overflow regression at `±MAX_KEY` across all coarse levels `1..=30`.
+        for lvl in 1..=30 {
+            assert_eq!(w.brick(lvl, ChunkKey::new(MAX_KEY, -MAX_KEY, MAX_KEY)), None);
+            assert_eq!(w.brick(lvl, ChunkKey::new(-MAX_KEY, MAX_KEY, -MAX_KEY)), None);
+        }
+    }
+
+    // 2. Partial tunnel carving + material repaint (`0 -> 1`) + airborne override chunk `(4, 0, 0)`
+    //    preserved across reload in both `World::brick` and `World::cast`.
+    let mut tunnel_and_repaint = SavedWorld::new(spec).unwrap();
+    // Repaint the whole chunk `(0, 0, 0)` to copper (`material = 1`), then carve an `8×8×32` tunnel
+    // along `x = 0..31, y = 0..7, z = 0..7` (clearing sub-blocks `[0..2, 0, 0]` at level 1!).
+    tunnel_and_repaint.fill_cells([0, 0, 0], [31, 31, 31], Some((8, 1))).unwrap();
+    tunnel_and_repaint.fill_cells([0, 0, 0], [31, 7, 7], None).unwrap();
+    // Paint an airborne copper block in chunk `(4, 0, 0)` (`x = 128..131, y = 2..5, z = 2..5`) right
+    // behind the carved tunnel!
+    tunnel_and_repaint.fill_cells([128, 2, 2], [131, 5, 5], Some((8, 1))).unwrap();
+
+    let reloaded = SavedWorld::from_bytes(&tunnel_and_repaint.to_bytes().unwrap()).unwrap();
+    let w_edit = tunnel_and_repaint.to_world();
+    let w_load = reloaded.to_world();
+    for lvl in 1..=6 {
+        assert_eq!(w_load.brick(lvl, ChunkKey::new(0, 0, 0)), w_edit.brick(lvl, ChunkKey::new(0, 0, 0)));
+    }
+    let b1 = w_load.brick(1, ChunkKey::new(0, 0, 0)).expect("level-1 brick");
+    // At level 1 (`2` finest cells per brick cell), `y = 0..3, z = 0..3, x = 0..15` was carved to air:
+    for bx in 0..16 {
+        assert!(!b1.get([bx, 0, 0]), "tunnel cell [{bx}, 0, 0] must be cleared in level-1 brick");
+    }
+    // Occupied cells at `[0, 8, 8]` (`finest [0, 16, 16]`) were repainted to `material = 1`:
+    assert!(b1.get([0, 8, 8]));
+    assert_eq!(b1.materials[sub_index([0, 8, 8])], 1, "sub-block material updated from 0 to 1");
+
+    // Ray along the carved tunnel (`y = 2.25` m -> cell `4`, `z = 2.25` m -> cell `4`) passes right
+    // through chunk `(0, 0, 0)` and hits the airborne override block in chunk `(4, 0, 0)` at `x = 128`!
+    let through = w_load
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(-4.0, 2.25, 2.25), Vec3::new(1.0, 0.0, 0.0), 200.0)
+        .hit
+        .expect("ray passes through carved tunnel to hit airborne override chunk");
+    assert_eq!(through.cell, [128, 4, 4]);
 }

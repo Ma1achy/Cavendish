@@ -523,4 +523,30 @@ fn saved_world_refuses_corrupt_headers_caps_and_non_canonical_deltas() {
     redundant.extend_from_slice(&(redundant_rec.len() as u32).to_le_bytes());
     redundant.extend_from_slice(&redundant_rec);
     assert!(decode_saved_world(&redundant).unwrap_err().contains("equals what the recipe generates"));
+
+    // Non-canonical `PACKED_VERSION` and `SEALED_VERSION` delta records (8 unmerged identical sibling
+    // level-0 leaves at Morton keys `0..8` that `packed::decode_cells` accepts and that differ from
+    // `base_0`, yet collapse to 1 level-1 leaf under `canonicalise`) are refused before `content_hash`.
+    let unmerged = cav_core::voxel::world::ChunkCells {
+        key: ChunkKey::new(0, 0, 0),
+        palette: vec![2],
+        leaves: (0..8u32)
+            .map(|m| cav_core::voxel::Leaf { key: m, level: 0, count: 8, material: 0 })
+            .collect(),
+    };
+    let unmerged_packed =
+        cav_core::voxel::packed::encode_cells(ChunkKey::new(0, 0, 0), spec.supersample, Some(&unmerged))
+            .unwrap();
+    let unmerged_sealed = cav_engine::sealed::seal(&unmerged_packed);
+    for bad_rec in [&unmerged_packed, &unmerged_sealed] {
+        let mut non_canon = unedited_bytes.clone();
+        non_canon[delta_count_offset..].copy_from_slice(&1u32.to_le_bytes());
+        for c in [0i64, 0, 0] {
+            non_canon.extend_from_slice(&c.to_le_bytes());
+        }
+        non_canon.extend_from_slice(&(bad_rec.len() as u32).to_le_bytes());
+        non_canon.extend_from_slice(bad_rec);
+        let err = decode_saved_world(&non_canon).unwrap_err();
+        assert!(err.contains("not canonical"), "expected canonicality refusal, got: {err}");
+    }
 }

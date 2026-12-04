@@ -764,7 +764,15 @@ impl SavedWorld {
                     .map_err(|e| bad(&e.0))?,
                 PACKED_VERSION | SEALED_VERSION => {
                     let plain = unseal_fn(rec_bytes).map_err(|e| bad(&e.0))?;
-                    packed::decode_cells(&plain, supersample, key).map_err(|e| bad(&e.0))?
+                    let cells = packed::decode_cells(&plain, supersample, key).map_err(|e| bad(&e.0))?;
+                    let canon = canonicalise(key, supersample, cells.as_ref()).map_err(|e| bad(&e.0))?;
+                    if cells != canon {
+                        return Err(bad(&format!(
+                            "chunk {:?} is not canonical (unmerged octants or unused palette entry)",
+                            key.to_array()
+                        )));
+                    }
+                    cells
                 }
                 ver => return Err(bad(&format!("unknown delta record version {ver}"))),
             };

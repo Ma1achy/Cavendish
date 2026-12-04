@@ -1438,6 +1438,13 @@ pub fn drawables_hiding(
         }
         _ => {}
     }
+    if let (Some(Target::WorldPiece(n)), Some(world)) = (highlight, &scene.world)
+        && let Some(piece) = n.checked_sub(1).and_then(|i| world.pieces.get(i))
+    {
+        let boxed = piece.bounds();
+        b.box_edges(boxed.lo, boxed.hi, 2.0, linear(palette.selection, 1.0));
+        b.end_part(Part::Overlay);
+    }
     b.out
 }
 
@@ -2043,6 +2050,21 @@ mod tests {
         assert_eq!(build(DrawStyle::Shaded, None), shaded);
         // A highlight for something the scene lacks changes nothing.
         assert_eq!(build(DrawStyle::Shaded, Some(Target::Floor)), shaded);
+
+        // Selecting a world piece adds its 12 selection-coloured box edges; `Target::World` or an
+        // out-of-range piece adds none (controls).
+        let world_scene = dev::world_box();
+        let base_world = drawables(&world_scene, DrawStyle::Shaded, None, Vec3::ZERO);
+        let piece_lit = drawables(&world_scene, DrawStyle::Shaded, Some(Target::WorldPiece(1)), Vec3::ZERO);
+        assert_eq!(piece_lit.lines.len(), base_world.lines.len() + 12);
+        assert_eq!(
+            drawables(&world_scene, DrawStyle::Shaded, Some(Target::World), Vec3::ZERO).lines,
+            base_world.lines
+        );
+        assert_eq!(
+            drawables(&world_scene, DrawStyle::Shaded, Some(Target::WorldPiece(99)), Vec3::ZERO).lines,
+            base_world.lines
+        );
     }
 
     #[test]

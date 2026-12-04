@@ -67,6 +67,12 @@ pub fn bounds_of(spec: &SceneSpec, target: Option<Target>, t: f64) -> ([f64; 3],
             let s = room.size;
             (add(room.origin, scaled(s, 0.5)), 0.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt())
         }
+        Some(Target::WorldPiece(n)) if n >= 1 && spec.world.as_ref().is_some_and(|w| n <= w.pieces.len()) => {
+            let boxed = spec.world.as_ref().expect("checked").pieces[n - 1].bounds();
+            let centre = boxed.centre().to_array();
+            let size = boxed.size();
+            (centre, (0.5 * size.length()).max(0.5))
+        }
         _ => whole(),
     }
 }
@@ -101,6 +107,11 @@ pub fn cage_of(spec: &SceneSpec, target: Option<Target>) -> Option<f64> {
     match target {
         Some(Target::Body(n)) => {
             spec.bodies.get(n.checked_sub(1)?).filter(|b| b.shape.is_some()).map(cav_sim::starters::reach)
+        }
+        Some(Target::WorldPiece(n)) => {
+            let piece = spec.world.as_ref()?.pieces.get(n.checked_sub(1)?)?;
+            let size = piece.bounds().size();
+            Some(0.5 * size.x.max(size.y).max(size.z))
         }
         _ => None,
     }

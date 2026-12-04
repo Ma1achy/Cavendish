@@ -501,5 +501,39 @@ mod tests {
                 .contains("non-canonical"),
             "applying delta to already-edited chunk must detect no-op cell"
         );
+
+        // `ChunkCells::to_chunk` enforces level bounds, Morton alignment, ascending non-overlapping
+        // order, and `1..=k³` sample counts.
+        assert!(edited.to_chunk(&grid).is_ok());
+        let bad_unaligned = ChunkCells {
+            key,
+            palette: vec![0],
+            leaves: vec![Leaf { key: 1, level: 1, count: 8, material: 0 }],
+        };
+        assert!(bad_unaligned.to_chunk(&grid).unwrap_err().0.contains("not aligned"));
+        let bad_overlap = ChunkCells {
+            key,
+            palette: vec![0],
+            leaves: vec![
+                Leaf { key: 0, level: 1, count: 8, material: 0 },
+                Leaf { key: 4, level: 0, count: 8, material: 0 },
+            ],
+        };
+        assert!(bad_overlap.to_chunk(&grid).unwrap_err().0.contains("strictly ascending"));
+        let bad_order = ChunkCells {
+            key,
+            palette: vec![0],
+            leaves: vec![
+                Leaf { key: 2, level: 0, count: 8, material: 0 },
+                Leaf { key: 1, level: 0, count: 8, material: 0 },
+            ],
+        };
+        assert!(bad_order.to_chunk(&grid).unwrap_err().0.contains("strictly ascending"));
+        let bad_count = ChunkCells {
+            key,
+            palette: vec![0],
+            leaves: vec![Leaf { key: 0, level: 1, count: 9, material: 0 }],
+        };
+        assert!(bad_count.to_chunk(&grid).unwrap_err().0.contains("1..=full"));
     }
 }

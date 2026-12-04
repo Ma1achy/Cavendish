@@ -349,11 +349,13 @@ fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
         assert!(peak <= 8 << 10, "claimed recipe_len = {claimed_len} reserved {peak} bytes");
     }
 
-    // 3. Hostile `CELL_DELTA_VERSION` record claiming `32,768` or `u32::MAX` cell edits on a tiny
-    //    slice.
+    // 3. Hostile `CELL_DELTA_VERSION` records:
+    //    (a) Valid `palette_len = 1, palette = [0]` followed by illegal `edit_count` (`0`,
+    //        `CHUNK_CELLS + 1`, `u32::MAX`) so `decode_cell_delta` genuinely reaches the `edit_count`
+    //        check and refuses before reserving.
     let key = ChunkKey::new(0, 0, 0);
-    for claimed_edits in [CHUNK_CELLS as u64, u64::from(u32::MAX)] {
-        let mut rec = vec![packed::CELL_DELTA_VERSION, 0, 0, 0, 2];
+    for claimed_edits in [0u64, CHUNK_CELLS as u64 + 1, u64::from(u32::MAX)] {
+        let mut rec = vec![packed::CELL_DELTA_VERSION, 0, 0, 0, 2, 1, 0];
         let mut n = claimed_edits;
         while n >= 0x80 {
             rec.push((n & 0x7F) as u8 | 0x80);
@@ -362,7 +364,24 @@ fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
         rec.push(n as u8);
         rec.extend_from_slice(&[0u8; 4]);
         let (res, peak) = peak_during(|| decode_cell_delta(&rec, 2, key, None));
-        assert!(res.is_err());
+        let err = res.expect_err("illegal edit_count must be refused");
+        assert!(err.0.contains("edit count"), "unexpected error for {claimed_edits}: {err:?}");
         assert!(peak <= 4 << 10, "claimed cell edits = {claimed_edits} reserved {peak} bytes");
     }
+
+    //    (b) Maximum legal `edit_count = CHUNK_CELLS` (`32,768`) with a truncated bit-packed `gaps`
+    //        column (`MODE_PACKED = 1`, needing `61,440` slice bytes) is refused before reserving
+    //        the `gaps` `Vec<u32>`.
+    let mut rec_packed_trunc = vec![packed::CELL_DELTA_VERSION, 0, 0, 0, 2, 1, 0];
+    let mut n = CHUNK_CELLS as u64;
+    while n >= 0x80 {
+        rec_packed_trunc.push((n & 0x7F) as u8 | 0x80);
+        n >>= 7;
+    }
+    rec_packed_trunc.push(n as u8);
+    rec_packed_trunc.extend_from_slice(&[1, 0, 0, 0]);
+    let (res, peak) = peak_during(|| decode_cell_delta(&rec_packed_trunc, 2, key, None));
+    let err = res.expect_err("truncated packed gaps column must be refused");
+    assert!(err.0.contains("gaps"), "unexpected error: {err:?}");
+    assert!(peak <= 4 << 10, "truncated packed gaps at CHUNK_CELLS reserved {peak} bytes");
 }

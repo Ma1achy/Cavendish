@@ -50,7 +50,7 @@ recipe is data (`RecipeSpec`, JSON, with a schema), bounded (`MAX_RECIPE_LAYERS`
    it can take.
 2. Its arm in `eval`, `range`, `slope`, `summary`, `check_tree`, `check_coordinates`, `write`
    (the canonical bytes `Recipe::hash` covers: a new tag byte, every number as its bits) and
-   `read_expr` (`Recipe::from_bytes`, checking bounds before reserving). The compiler finds each
+   `Expr::read` (`Recipe::from_bytes`, checking bounds before reserving). The compiler finds each
    `match`.
 3. The same variant in `ExprSpec` (`crates/cav-sim/src/world/recipe.rs`), both `From<&ExprSpec> for Expr`
    and `From<&Expr> for ExprSpec` (used when decoding `"CAVW"` saved worlds).

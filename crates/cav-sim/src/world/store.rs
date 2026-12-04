@@ -118,7 +118,7 @@ pub struct WorldKeys {
 }
 
 /// The version of what the keys hash: a change of what a key covers is a new number.
-const KEYS_VERSION: u64 = 1;
+const KEYS_VERSION: u64 = 2;
 
 impl WorldKeys {
     /// The keys of `spec` (which [`WorldSpec::validate`] has passed).
@@ -131,6 +131,7 @@ impl WorldKeys {
         }
         ground.float(spec.pitch).word(u64::from(spec.supersample));
         ground.bytes(serde_json::to_string(&spec.base).unwrap_or_default().as_bytes());
+        ground.word(u64::from(spec.recipe.is_some()));
         let ground = ground.0;
         let world = World::new(spec);
         let mut pieces: Vec<(Aabb, u64)> = spec

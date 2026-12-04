@@ -178,11 +178,22 @@ impl<'a> Matter<'a> {
                 })
             })
             .collect();
-        let underside = spec.world.as_ref().into_iter().flat_map(|w| &w.pieces).map(|p| match &p.kind {
-            PieceKind::Box { centre, size } => centre[2] - 0.5 * size[2],
-            PieceKind::Terrain { bottom, .. } => *bottom,
-        });
-        let net = underside.fold(ground, f64::min);
+        let piece_underside =
+            spec.world.as_ref().into_iter().flat_map(|w| &w.pieces).map(|p| match &p.kind {
+                PieceKind::Box { centre, size } => centre[2] - 0.5 * size[2],
+                PieceKind::Terrain { bottom, .. } => *bottom,
+            });
+        let recipe_underside = spec
+            .world
+            .as_ref()
+            .and_then(|w| w.recipe.as_ref())
+            .into_iter()
+            .flat_map(|r| r.recipe().layers)
+            .map(|l| match l {
+                cav_core::recipe::Layer::Slab { lo, .. } => lo[2],
+                cav_core::recipe::Layer::HeightField { bottom, .. } => bottom,
+            });
+        let net = piece_underside.chain(recipe_underside).fold(ground, f64::min);
         let room = spec.room.as_ref().is_some_and(|room| {
             let hi = [0, 1, 2].map(|a| room.origin[a] + room.size[a]);
             let eps = crate::walk::EPS;
@@ -838,5 +849,59 @@ mod tests {
         let mut far_boxes = Vec::new();
         matter.solids(&far, &mut far_boxes);
         assert!(matter.voxels(&far).is_none());
+    }
+
+    #[test]
+    fn recipe_world_underside_lowers_walk_net_below_zero() {
+        use crate::walk::{Env, Walker, Wish};
+        use cav_core::recipe::{Expr, Layer, Recipe};
+        use cav_sim::world::{
+            BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec,
+        };
+
+        // A recipe valley whose floor sits at `z = -4.0` m with underside `bottom = -8.0` m, and no
+        // explicit `pieces`, `floor`, or `room`: `Matter::new` must lower `self.net` to `-8.0` m so
+        // the walker can descend below `z = 0.0` m onto the `-4.0` m valley floor!
+        let mut scene = cav_sim::load("world-box").unwrap();
+        scene.room = None;
+        scene.floor = None;
+        let recipe = Recipe {
+            seed: 99,
+            layers: vec![Layer::HeightField {
+                material: 0,
+                lo: [-16.0, -16.0],
+                hi: [16.0, 16.0],
+                bottom: -8.0,
+                height: Expr::Const(-4.0),
+            }],
+        };
+        scene.world = Some(WorldSpec {
+            pitch: 0.5,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![MaterialSpec::plain("stone", 2600.0, "#808080")],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: BaseSpec::Patch,
+            recipe: Some(RecipeSpec::from(&recipe)),
+        });
+        let mut engine = Engine::new();
+        engine.apply(cav_engine::Command::load(scene)).unwrap();
+
+        let s = crate::camera::Settings::from_data().walk;
+        let env = Env { gravity: 9.81, easing: 0.08 };
+        let mut w = Walker { feet: [0.0, 0.0, 1.0], flying: false, ..Walker::default() };
+        let matter = Matter::new(&engine, 0.0, &w.bounds(&s));
+        assert_eq!(matter.net(), -8.0, "recipe underside lowers safety net from 0.0 to -8.0 m");
+
+        for _ in 0..180 {
+            w.step(1.0 / 60.0, &Wish::default(), &matter, &s, env);
+        }
+        assert!(
+            w.on_ground && (w.feet[2] - -4.0).abs() < 1e-6,
+            "walker descended below z = 0 onto the z = -4.0 m recipe valley floor: {w:?}"
+        );
     }
 }

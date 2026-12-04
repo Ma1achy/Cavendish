@@ -402,6 +402,13 @@ impl ChunkCells {
     /// When the palette or leaves are invalid on `grid`.
     pub fn to_chunk(&self, grid: &WorldGrid) -> Result<Chunk, VoxelError> {
         let bad = |what: &str| VoxelError(format!("chunk {:?}: {what}", self.key.to_array()));
+        if !(1..=super::MAX_SUPERSAMPLE).contains(&grid.supersample) {
+            return Err(bad(&format!(
+                "supersample {} is not from 1 to {}",
+                grid.supersample,
+                super::MAX_SUPERSAMPLE
+            )));
+        }
         if self.leaves.is_empty() {
             return Err(bad("an empty chunk has no leaves"));
         }
@@ -412,12 +419,29 @@ impl ChunkCells {
         {
             return Err(bad("the palette is not ascending world materials"));
         }
+        let full = u32::from(grid.supersample).pow(3);
+        let chunk_span = morton::span(CHUNK_DEPTH);
+        let mut cursor = 0u32;
         for leaf in &self.leaves {
+            if leaf.level > CHUNK_DEPTH {
+                return Err(bad("a leaf level exceeds chunk depth"));
+            }
             if usize::from(leaf.material) >= self.palette.len() {
                 return Err(bad("a leaf names a palette entry past the palette"));
             }
-            if leaf.key >= morton::span(CHUNK_DEPTH) {
+            let span = morton::span(leaf.level);
+            if leaf.key & (span - 1) != 0 {
+                return Err(bad("a leaf key is not aligned to its level"));
+            }
+            if leaf.key < cursor {
+                return Err(bad("leaves are not in strictly ascending non-overlapping Morton order"));
+            }
+            cursor = leaf.key.saturating_add(span);
+            if cursor > chunk_span {
                 return Err(bad("a leaf lies outside the chunk"));
+            }
+            if leaf.count == 0 || u32::from(leaf.count) > full {
+                return Err(bad("a leaf sample count is outside 1..=full"));
             }
         }
         super::region::build_chunk(grid, self.key, self.palette.clone(), self.leaves.clone())
