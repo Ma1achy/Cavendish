@@ -276,6 +276,8 @@ pub struct Cube {
     pub side: f64,
     /// Its value of the field, in the field's unit.
     pub value: f64,
+    /// The Morton key of its first finest cell in the body's tree.
+    pub key: u32,
     /// Its level in the tree.
     pub level: u8,
     /// Its own colour, sRGB, when the field names one (a material's, [`LeafField::Material`]);
@@ -447,6 +449,8 @@ pub struct BodyCubes {
     /// Where the body is at the frame's time: its tree's origin and its surface's, metres, the
     /// world's frame.
     pub at: Vec3,
+    /// The body's voxel grid, in the body's frame.
+    pub grid: cav_core::voxel::Grid,
     /// Its shape's surface, in the body's frame (add [`Self::at`]), when the view's draw mode
     /// draws it ([`BodyDraw::draws_surface`]); None otherwise, and for a body whose surface could
     /// not be made or did not fit (the frame's notes say why).
@@ -902,7 +906,7 @@ pub fn voxel_frame_drawn(
                 Some(Some(cell)) if cell != whole => {
                     cells.push(Cell { lo: cell.0, hi: cell.1, value, level: lvl, colour });
                 }
-                _ => cubes.push(Cube { centre, side, value, level: lvl, colour }),
+                _ => cubes.push(Cube { centre, side, value, key, level: lvl, colour }),
             }
         }
         if overlay.centroids && level == 0 {
@@ -960,7 +964,16 @@ pub fn voxel_frame_drawn(
             None
         };
         let pieces = pieces.map(|surfaces| DrawnPieces { surfaces, drawn: drawn_pieces });
-        frame.bodies.push(BodyCubes { body: n, at, surface, pieces, cubes, cells, cut: level });
+        frame.bodies.push(BodyCubes {
+            body: n,
+            at,
+            grid: tree.grid,
+            surface,
+            pieces,
+            cubes,
+            cells,
+            cut: level,
+        });
     }
     if frame.boxes.len() >= MAX_OVERLAY_BOXES {
         frame.notes.push(format!("the overlay stops at {MAX_OVERLAY_BOXES} boxes"));

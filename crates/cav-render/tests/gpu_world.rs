@@ -949,3 +949,96 @@ fn gpu_ring_seams_are_hidden() {
     assert!(dithered <= 0.5 * cut, "dithered {dithered} against cut {cut}");
     assert!(control >= 0.8 * cut, "the control {control} against cut {cut}");
 }
+
+#[test]
+fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
+    // WL-M1 GPU check: render a multi-material L0 world chunk assembly across all 6 axis views
+    // (`Top`, `Bottom`, `North`, `South`, `East`, `West`) and verify 0 differing pixels between
+    // packed `QuadArena` (`vs_quad`) and indexed `ChunkVertex` (`vs_chunk`) draws.
+    let gpu = gpu();
+    let spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        materials: vec![
+            MaterialSpec::plain("stone", 2400.0, "#888890"),
+            MaterialSpec::plain("brick", 1900.0, "#b85c44"),
+            MaterialSpec::plain("turf", 1600.0, "#48a048"),
+        ],
+        pieces: vec![
+            PieceSpec {
+                label: "slab".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [0.0, 0.0, -1.0], size: [12.0, 12.0, 2.0] },
+            },
+            PieceSpec {
+                label: "house".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [1.5, -1.0, 1.5], size: [5.0, 4.0, 3.0] },
+            },
+            PieceSpec {
+                label: "lawn".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [-2.5, 2.0, 0.25], size: [4.0, 4.0, 0.5] },
+            },
+        ],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        base: Default::default(),
+    };
+    let world = World::new(&spec);
+    let mut wframe = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 16,
+        levels: 1,
+        world: 99,
+        ..WorldFrame::default()
+    };
+    for kz in -1..=1 {
+        for ky in -2..=2 {
+            for kx in -2..=2 {
+                let key = ChunkKey::new(kx, ky, kz);
+                if let Some(c) = world.chunk(key).unwrap() {
+                    wframe
+                        .chunks
+                        .insert(key, Arc::new(ChunkCells { key, leaves: c.tree.leaves, palette: c.palette }));
+                }
+            }
+        }
+    }
+    let renderer = Renderer::new(&gpu);
+    let size = [320, 240];
+    for named in [
+        NamedView::Top,
+        NamedView::Bottom,
+        NamedView::North,
+        NamedView::South,
+        NamedView::East,
+        NamedView::West,
+    ] {
+        let mut v = ViewSpec::framing(&SceneSpec::room(), named, Projection::Orthographic, DrawStyle::Shaded);
+        v.target = [0.0, 0.0, 0.5];
+        v.distance = 18.0;
+        let render_mode = |per_chunk: bool| {
+            renderer.world_parts().1.lock().unwrap().per_chunk_draw = per_chunk;
+            let f = Frame {
+                scene: &SceneSpec::room(),
+                view: &v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&wframe),
+                lod: None,
+            };
+            renderer.render_rgba(&gpu, f, size).unwrap()
+        };
+        let one_buf = render_mode(false);
+        let per_chunk = render_mode(true);
+        assert_eq!(one_buf, per_chunk, "6-axis view {named:?} differed");
+    }
+    renderer.world_parts().1.lock().unwrap().per_chunk_draw = false;
+}

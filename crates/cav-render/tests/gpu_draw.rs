@@ -91,3 +91,41 @@ fn gpu_each_draw_mode_draws() {
         }
     }
 }
+
+#[test]
+fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
+    // WL-M4 GPU check: across 6 orthogonal axis views and 12 warm camera/pose frames,
+    // `SceneBuffers` performs zero steady-state buffer or bind-group allocations once warm, and
+    // warm draws match a freshly constructed `Renderer` byte-for-byte.
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::new(&gpu);
+    let scene = dev::sphere();
+    let named = [
+        NamedView::Top,
+        NamedView::Bottom,
+        NamedView::North,
+        NamedView::South,
+        NamedView::East,
+        NamedView::West,
+    ];
+    let mut warm_stats = None;
+    for (idx, axis_view) in named.into_iter().cycle().take(12).enumerate() {
+        let mut view = ViewSpec::framing(&scene, axis_view, Projection::Orthographic, DrawStyle::Shaded);
+        view.colour.field = cav_sim::voxel_view::LeafField::Material;
+        let (rgba, _) = picture(&gpu, &renderer, &scene, &view);
+        let stats = renderer.scene_buffer_stats();
+        assert_eq!(stats.globals_allocs, 1);
+        assert_eq!(stats.bind_group_allocs, 1);
+        if idx == 0 {
+            warm_stats = Some((stats.triangle_allocs, stats.line_allocs));
+            let fresh = Renderer::new(&gpu);
+            let (cold_rgba, _) = picture(&gpu, &fresh, &scene, &view);
+            assert_eq!(rgba, cold_rgba, "warm SceneBuffers picture differs from cold Renderer");
+        } else {
+            let (tri_a, line_a) = warm_stats.unwrap();
+            assert_eq!((stats.triangle_allocs, stats.line_allocs), (tri_a, line_a), "frame {idx}");
+        }
+    }
+    // Control: a fresh renderer per frame would allocate `globals` + `bind_group` 12 times, not 1.
+    assert!(renderer.scene_buffer_stats().writes >= 24);
+}

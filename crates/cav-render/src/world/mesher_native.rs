@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 
-use super::{Mesh, facing_layer, greedy_mesh};
+use super::{Mesh, greedy_mesh_chunk};
 
 /// Whether chunks can be meshed on threads of their own here.
 pub const AVAILABLE: bool = true;
@@ -44,11 +44,7 @@ impl Mesher {
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
                     let Ok(Ok((key, cells, neighbours, around))) = next else { return };
-                    // Of each neighbour only the layer against this chunk.
-                    let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
-                        neighbours[face].as_ref().map(|c| c.materials_layer(face / 2, facing_layer(face)))
-                    });
-                    let mesh = greedy_mesh(&cells.materials(), layers.each_ref().map(|n| n.as_deref()), 0);
+                    let mesh = greedy_mesh_chunk(&cells, neighbours.each_ref().map(Option::as_deref), 0);
                     if sent.send((key, cells, around, mesh)).is_err() {
                         return;
                     }
