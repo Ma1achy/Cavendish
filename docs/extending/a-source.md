@@ -38,7 +38,8 @@ is the difference of its potential between the upper and the lower arm of each i
    signal the same bits every time: add to the end unless there is a reason.
 6. Read it in `contribution()`: for each tower and each of its own shots (`shots.count(tower)`:
    towers may have different numbers) that it takes, `readers.of(tower).read_to(…)` at
-   `shots.readout(tower, k)`, written at `shots.starts[tower] + k`; untaken shots are exactly
+   `shots.readout(tower, k)` (a `Time`; `k` is the position in these shots, which for a window of a
+   long run is `shots.global(tower, k)` in the run: key any random draw by the run's number), written at `shots.starts[tower] + k`; untaken shots are exactly
    zero. Each tower's reader is its own instrument's. Ask the `cancelled` closure between shots.
    Report the estimate per tower, and a `Warning::about(tower, …)` for anything a person should
    know. If your source is the same for every shot (as the slab is), read it once per tower.

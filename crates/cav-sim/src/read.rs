@@ -95,12 +95,20 @@ pub fn sources(spec: &SceneSpec) -> Vec<SourceId> {
 /// lanes, the flight diagram, the signal plot and every caption that counts shots go by it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shots {
-    /// When the array's clock reads each shot out, seconds, tower after tower (see `starts`):
-    /// the launch plus the tower's 2T. They rise within a tower.
-    pub clock: Vec<f64>,
+    /// When the array's clock reads each shot out, tower after tower (see `starts`): the launch
+    /// plus the tower's 2T, on the scene's clock, however late. They rise within a tower.
+    pub clock: Vec<Time>,
     /// Where each tower's shots begin in `clock` and `valid`, and, last, where the last tower's
     /// end: one more entry than there are towers, the first 0.
     pub starts: Vec<usize>,
+    /// The run's shot that is each tower's first here, from 0, in the towers' order: 0 for the
+    /// whole run, and the first of a window ([`Shots::window`]). Shot indices are the tower's own
+    /// **in the run**, so a window numbers its shots as the run does: jitter, loss and noise are
+    /// keyed by them.
+    pub first: Vec<u64>,
+    /// How many shots each tower's whole run has, in the towers' order (those in this window are
+    /// [`Shots::count`]); `None` for towers whose run is not counted (shots made [`Shots::together`]).
+    pub run: Vec<Option<u64>>,
     /// How much later than its clock each tower reads out, seconds, in the towers' order.
     pub offsets: Vec<f64>,
     /// Whether each tower takes each of its shots, laid out as `clock`.
@@ -118,6 +126,8 @@ impl Default for Shots {
         Self {
             clock: Vec::new(),
             starts: vec![0],
+            first: Vec::new(),
+            run: Vec::new(),
             offsets: Vec::new(),
             valid: Vec::new(),
             flights: Vec::new(),
@@ -129,23 +139,24 @@ impl Default for Shots {
 /// One shot of one tower, as it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flown {
-    /// Which shot of the tower's schedule it is, from 0.
-    pub k: usize,
-    /// When the tower launches it, seconds.
-    pub launch: f64,
-    /// When the tower reads it out, seconds: the launch and the tower's 2T.
-    pub readout: f64,
+    /// Which shot of the tower's run it is, from 0 (global: a window's first shot is not 0).
+    pub k: u64,
+    /// When the tower launches it.
+    pub launch: Time,
+    /// When the tower reads it out: the launch and the tower's 2T.
+    pub readout: Time,
     /// Whether the tower takes it.
     pub taken: bool,
 }
 
 impl Shots {
-    /// Shots that every tower reads out at `times` (readout times, seconds on the scene's clock,
-    /// in the order given), all of them taken: the towers of `spec` with no offsets, whatever the
+    /// Shots that every tower reads out at `times` (readout times on the scene's clock, in the
+    /// order given), all of them taken: the towers of `spec` with no offsets, whatever the
     /// scene's own schedule and offsets are. For reading a scene at times of one's choosing; not
     /// the scene's own shots, which are [`shots`].
     #[must_use]
-    pub fn together(spec: &SceneSpec, times: Vec<f64>) -> Self {
+    pub fn together<T: Into<Time>>(spec: &SceneSpec, times: Vec<T>) -> Self {
+        let times: Vec<Time> = times.into_iter().map(Into::into).collect();
         let towers = spec.array.towers.len();
         let count = times.len();
         let mut clock = Vec::with_capacity(towers * count);
@@ -155,11 +166,28 @@ impl Shots {
         Self {
             valid: vec![true; towers * count],
             starts: (0..=towers).map(|d| d * count).collect(),
+            first: vec![0; towers],
+            run: vec![None; towers],
             offsets: vec![0.0; towers],
             clock,
             flights: (0..towers).map(|d| 2.0 * spec.array.instrument_of(d).half_sequence).collect(),
             warnings: Vec::new(),
         }
+    }
+
+    /// The shots of the run launched in `window = [from, to)` on the scene's clock, every tower's,
+    /// as they are in the whole run: the same times, the same shots taken, bit for bit, and
+    /// numbered as the run numbers them ([`Self::first`]), so a window is a slice of the whole
+    /// (`a_window_is_the_run_s_shots`). A run of decades is read this way, never whole.
+    ///
+    /// The same bounds as [`shots`], on the window: each tower's shots at most [`MAX_SHOTS`], and
+    /// all the towers' at most [`MAX_SIGNAL_VALUES`].
+    ///
+    /// # Errors
+    /// When the window holds more shots than that (with the counts), or a walk-jittered run is too
+    /// long to sum to ([`crate::timing::MAX_WALK_SHOTS`]).
+    pub fn window(spec: &SceneSpec, [from, to]: [Time; 2]) -> Result<Self, String> {
+        build(spec, from, to)
     }
 
     /// How many towers there are.
@@ -168,7 +196,7 @@ impl Shots {
         self.offsets.len()
     }
 
-    /// How many shots tower `tower` (from 0) has, taken or not.
+    /// How many shots tower `tower` (from 0) has here, taken or not.
     #[must_use]
     pub fn count(&self, tower: usize) -> usize {
         self.starts[tower + 1] - self.starts[tower]
@@ -187,9 +215,9 @@ impl Shots {
         (0..self.towers()).map(|d| self.count(d)).max().unwrap_or(0)
     }
 
-    /// Tower `tower`'s shots read out on the array's clock (before its offset), seconds.
+    /// Tower `tower`'s shots read out on the array's clock (before its offset).
     #[must_use]
-    pub fn times(&self, tower: usize) -> &[f64] {
+    pub fn times(&self, tower: usize) -> &[Time] {
         &self.clock[self.starts[tower]..self.starts[tower + 1]]
     }
 
@@ -199,14 +227,20 @@ impl Shots {
         self.flights[tower]
     }
 
-    /// When tower `tower` (from 0) reads its shot `k` out, seconds. With no offset this is its
+    /// The run's index of tower `tower`'s `k`th shot here: [`Self::first`] and `k`.
+    #[must_use]
+    pub fn global(&self, tower: usize, k: usize) -> u64 {
+        self.first[tower] + k as u64
+    }
+
+    /// When tower `tower` (from 0) reads its `k`th shot here out. With no offset this is its
     /// clock's time to the bit: adding 0.0 changes nothing.
     #[must_use]
-    pub fn readout(&self, tower: usize, k: usize) -> f64 {
+    pub fn readout(&self, tower: usize, k: usize) -> Time {
         self.clock[self.starts[tower] + k] + self.offsets[tower]
     }
 
-    /// Whether tower `tower` takes its shot `k`.
+    /// Whether tower `tower` takes its `k`th shot here.
     #[must_use]
     pub fn taken(&self, tower: usize, k: usize) -> bool {
         self.valid[self.starts[tower] + k]
@@ -218,41 +252,50 @@ impl Shots {
         &self.valid[self.starts[tower]..self.starts[tower + 1]]
     }
 
-    /// When tower `tower` (from 0) launches its shot `k`, seconds: its readout less its 2T.
+    /// When tower `tower` (from 0) launches its `k`th shot here: its readout less its 2T.
     #[must_use]
-    pub fn launch(&self, tower: usize, k: usize) -> f64 {
+    pub fn launch(&self, tower: usize, k: usize) -> Time {
         self.readout(tower, k) - self.flights[tower]
     }
 
-    /// Shot `k` of tower `tower` (from 0), as it is drawn.
+    /// The `k`th shot here of tower `tower` (from 0), as it is drawn.
     #[must_use]
     pub fn flown(&self, tower: usize, k: usize) -> Flown {
         let readout = self.readout(tower, k);
-        Flown { k, launch: readout - self.flights[tower], readout, taken: self.taken(tower, k) }
+        Flown {
+            k: self.global(tower, k),
+            launch: readout - self.flights[tower],
+            readout,
+            taken: self.taken(tower, k),
+        }
     }
 
-    /// The shots of tower `tower` (from 0) any part of whose flight is inside `[from, to]`
-    /// seconds: launched at or before `to` and read out at or after `from`. One stretch, since
-    /// the times rise; found by bisection, so it costs the same for six shots and two million.
+    /// The shots of tower `tower` (from 0) any part of whose flight is inside `[from, to]`:
+    /// launched at or before `to` and read out at or after `from`. One stretch, since the times
+    /// rise; found by bisection, so it costs the same for six shots and two million.
     #[must_use]
-    pub fn touching(&self, tower: usize, [from, to]: [f64; 2]) -> std::ops::Range<usize> {
+    pub fn touching(&self, tower: usize, [from, to]: [Time; 2]) -> std::ops::Range<usize> {
         let (offset, flight) = (self.offsets[tower], self.flights[tower]);
         let times = self.times(tower);
-        let first = times.partition_point(|time| time + offset < from);
-        let end = times.partition_point(|time| time + offset - flight <= to);
+        let first = times.partition_point(|time| *time + offset < from);
+        let end = times.partition_point(|time| *time + offset - flight <= to);
         first..end.max(first)
     }
 }
 
-/// When the array's clock launches each shot, seconds, by the scene's schedule at the array's
-/// own cycle: [`launches_at`] with `spec.array.instrument.cycle`.
+/// When the array's clock launches each shot of the run, by the scene's schedule at the array's
+/// own cycle: a [`crate::timing::TowerClock`]'s launches, made whole (so for a run of at most
+/// [`MAX_SHOTS`] shots).
 ///
 /// # Errors
-/// As [`launches_at`].
-pub fn launches(spec: &SceneSpec) -> Result<Vec<f64>, String> {
-    let most = most_launches(spec, spec.array.instrument.cycle)?;
+/// As [`most_launches`], or when the run has more shots than the bound.
+pub fn launches(spec: &SceneSpec) -> Result<Vec<Time>, String> {
+    let cycle = spec.array.instrument.cycle;
+    let most = most_launches(spec, cycle)?;
     fits(spec.array.towers.len().max(1), most)?;
-    Ok(launches_at(spec, spec.array.instrument.cycle, most))
+    let clock = crate::timing::TowerClock::new(&spec.array.schedule, cycle, spec.duration);
+    // One seek and a carried sum: `launch(k)` in a loop would seek from a checkpoint every time.
+    Ok(clock.launches(0..clock.count()?).map(|(_, launch)| launch).collect())
 }
 
 /// The most shots the schedule can launch on the timeline at a cycle of `cycle` seconds: one
@@ -266,7 +309,7 @@ pub fn most_launches(spec: &SceneSpec, cycle: f64) -> Result<usize, String> {
     if !(most.is_finite() && most <= MAX_SHOTS as f64) {
         return Err(format!(
             "the timeline holds {most} shots ({} s at one every {} s); a signal is computed for at most \
-             {MAX_SHOTS}",
+             {MAX_SHOTS}; read a window of it (`Shots::window`, `cav run --from --to`)",
             spec.duration,
             schedule.shortest_cycle(cycle)
         ));
@@ -274,78 +317,12 @@ pub fn most_launches(spec: &SceneSpec, cycle: f64) -> Result<usize, String> {
     Ok(most as usize)
 }
 
-/// When the array's clock launches each shot of a tower whose cycle is `cycle` seconds, by the
-/// scene's schedule: one every cycle from time zero, or as the alternation and the jitter have
-/// it, while the shot's place on the clock is before the end of the timeline. With the plain
-/// schedule these are `k·cycle` exactly, as S1 had them. At most `most` of them
-/// ([`most_launches`], which the caller has counted against its budget). The jitter is keyed by
-/// the seed and the shot alone, so towers of one cycle launch together.
-///
-/// **No launch is before time zero.** The clock starts at zero and nothing is launched before
-/// it starts. Jitter that can only delay never does that; symmetric jitter about a grid would
-/// (shot 0 drawn early), so there the grid stands `delta` after zero: shot `k` is launched at
-/// `k·cycle + delta + delta·(2u − 1)`, in `[k·cycle, k·cycle + 2·delta)`. A shift of every shot
-/// alike changes no height of the spectral window. A shot's launch may be later than the end of
-/// the timeline by its jitter, and its readout by 2T more: it is the timeline's shot because its
-/// place on the grid is.
-#[must_use]
-pub fn launches_at(spec: &SceneSpec, cycle: f64, most: usize) -> Vec<f64> {
-    use crate::{JitterKind, JitterModel};
-    use cav_core::cadence::{STREAM_JITTER, unit};
-    let schedule = &spec.array.schedule;
-    // The launch of shot k on a clock that keeps time: k·cycle, or the two cycle times in turn.
-    // A product, not a running sum, so the thousandth shot is as exact as the first.
-    let grid = |k: usize| match schedule.alternate {
-        None => k as f64 * cycle,
-        Some(other) => (k / 2) as f64 * (cycle + other) + (k % 2) as f64 * cycle,
-    };
-    let draw = |k: usize, kind: JitterKind| {
-        let u = unit(schedule.seed, STREAM_JITTER, 0, k as u64);
-        if kind == JitterKind::Symmetric { 2.0 * u - 1.0 } else { u }
-    };
-    let mut times = Vec::with_capacity(most);
-    match schedule.jitter {
-        Some(jitter) if jitter.model == JitterModel::Walk => {
-            // Each cycle is drawn afresh and the launches are their running sum: a late shot
-            // delays every later one. Summed in shot order, so the bits are the same anywhere.
-            let mut now = 0.0;
-            for k in 0..most {
-                if now >= spec.duration {
-                    break;
-                }
-                times.push(now);
-                let own = if k % 2 == 1 { schedule.alternate.unwrap_or(cycle) } else { cycle };
-                now += own + jitter.delta * draw(k, jitter.kind);
-            }
-        }
-        jitter => {
-            for k in 0..most {
-                let late = jitter.map_or(0.0, |j| j.delta * draw(k, j.kind));
-                // A shot is one of the timeline's if its place on the clock is before the end.
-                if grid(k) >= spec.duration {
-                    break;
-                }
-                // The symmetric grid stands `delta` late (see above): the unshifted time first,
-                // as `cav_core::cadence::grid_times` has it, and then the shift.
-                let shift = jitter.filter(|j| j.kind == JitterKind::Symmetric).map_or(0.0, |j| j.delta);
-                times.push(match (late == 0.0, shift == 0.0) {
-                    (true, true) => grid(k),
-                    (_, true) => grid(k) + late,
-                    _ => (grid(k) + late) + shift,
-                });
-            }
-        }
-    }
-    times
-}
-
-/// When the array's clock reads each shot of the array's own instrument out, seconds: its
-/// launch ([`launches`]) and 2T. A tower with an instrument of its own has its own
-/// ([`Shots::times`]).
+/// When the array's clock reads each shot of the array's own instrument out: its launch
+/// ([`launches`]) and 2T. A tower with an instrument of its own has its own ([`Shots::times`]).
 ///
 /// # Errors
 /// As [`launches`].
-pub fn readouts(spec: &SceneSpec) -> Result<Vec<f64>, String> {
+pub fn readouts(spec: &SceneSpec) -> Result<Vec<Time>, String> {
     let flight = 2.0 * spec.array.instrument.half_sequence;
     Ok(launches(spec)?.into_iter().map(|launch| launch + flight).collect())
 }
@@ -364,10 +341,9 @@ pub fn readouts(spec: &SceneSpec) -> Result<Vec<f64>, String> {
 /// # Errors
 /// When a tower could have more than [`MAX_SHOTS`] shots, or the towers together more than
 /// [`MAX_SIGNAL_VALUES`]. Every tower's count is taken from the shortest time between launches
-/// the schedule allows at its cycle, and their sum checked, before anything is reserved.
+/// the schedule allows at its cycle, and their sum checked, before anything is reserved. A run
+/// longer than that is read in windows ([`Shots::window`]).
 pub fn shots(spec: &SceneSpec) -> Result<Shots, String> {
-    use cav_core::cadence::{STREAM_LOSS, unit};
-    let schedule = &spec.array.schedule;
     let instruments = spec.array.instruments();
     // Each tower's most, and their sum, before anything is made.
     let mut most = Vec::with_capacity(instruments.len());
@@ -382,72 +358,112 @@ pub fn shots(spec: &SceneSpec) -> Result<Shots, String> {
             instruments.len()
         ));
     }
+    build(spec, Time::ZERO, Time::MAX)
+}
+
+/// The shots launched in `[from, to)`: [`Shots::window`], and [`shots`] over the whole run.
+fn build(spec: &SceneSpec, from: Time, to: Time) -> Result<Shots, String> {
+    use crate::timing::TowerClock;
+    let instruments = spec.array.instruments();
     let offsets: Vec<f64> = spec.array.towers.iter().map(|tower| tower.timing.offset).collect();
+    // Towers of one cycle launch together: one clock a cycle, by its bits.
+    let mut clocks: Vec<(u64, TowerClock)> = Vec::new();
+    let mut ranges = Vec::with_capacity(instruments.len());
+    let mut budget = 0usize;
+    for instrument in &instruments {
+        let key = instrument.cycle.to_bits();
+        let at = clocks.iter().position(|(cycle, _)| *cycle == key).unwrap_or_else(|| {
+            clocks.push((key, TowerClock::new(&spec.array.schedule, instrument.cycle, spec.duration)));
+            clocks.len() - 1
+        });
+        // A walk is summed shot by shot: refuse a run that could pass the bound before summing.
+        if matches!(spec.array.schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
+            let most = (spec.duration
+                / spec.array.schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE))
+            .ceil();
+            if !(most.is_finite() && most <= crate::timing::MAX_WALK_SHOTS as f64) {
+                return Err(format!(
+                    "a walk-jittered schedule is summed shot by shot, and a timeline of {} s at one shot every {} s \
+                     may hold {most} shots, more than the {} that can be reached; shorten the timeline or use jitter \
+                     about a grid",
+                    spec.duration,
+                    spec.array.schedule.shortest_cycle(instrument.cycle),
+                    crate::timing::MAX_WALK_SHOTS
+                ));
+            }
+        }
+        let range = clocks[at].1.range(from, to)?;
+        let n = range.end - range.start;
+        if n > MAX_SHOTS as u64 {
+            return Err(format!(
+                "the window holds {n} shots of a tower at a cycle of {} s; a signal is computed for at most \
+                 {MAX_SHOTS}: read a shorter window",
+                instrument.cycle
+            ));
+        }
+        budget += n as usize;
+        ranges.push((at, range));
+    }
+    if budget > MAX_SIGNAL_VALUES {
+        return Err(format!(
+            "{} tower(s) with {budget} shot(s) between them in the window is more than the {MAX_SIGNAL_VALUES} \
+             values a signal holds; read a shorter window",
+            instruments.len()
+        ));
+    }
     let (mut clock, mut valid) = (Vec::with_capacity(budget), Vec::with_capacity(budget));
-    let mut starts = Vec::with_capacity(instruments.len() + 1);
-    starts.push(0);
+    let (mut starts, mut first, mut run) = (vec![0], Vec::new(), Vec::new());
     let mut flights = Vec::with_capacity(instruments.len());
     let mut warnings = Vec::new();
-    // Towers of one cycle launch together: the launches are made once a cycle, by its bits.
-    let mut made: Vec<(u64, Vec<f64>)> = Vec::new();
     for (tower, instrument) in instruments.iter().enumerate() {
-        let key = instrument.cycle.to_bits();
-        if !made.iter().any(|(cycle, _)| *cycle == key) {
-            made.push((key, launches_at(spec, instrument.cycle, most[tower])));
-        }
-        let launches = &made.iter().find(|(cycle, _)| *cycle == key).expect("made above").1;
+        let (at, range) = &ranges[tower];
+        let tower_clock = &clocks[*at].1;
         let flight = 2.0 * instrument.half_sequence;
-        // What the plan itself leaves out, the same for every tower of this cycle.
-        let planned = |k: usize| {
-            let in_pattern = schedule.gaps.is_none_or(|gaps| (k % gaps.period as usize) < gaps.on as usize);
-            let in_window = schedule.window.is_none_or(|window| {
-                let phase = launches[k].rem_euclid(window.period) - window.start;
-                // The window may run past the end of the period into the next.
-                (0.0..window.length).contains(&phase) || phase + window.period < window.length
-            });
-            in_pattern && in_window
-        };
-        valid.extend((0..launches.len()).map(|k| {
-            planned(k)
-                && (schedule.loss == 0.0
-                    || unit(schedule.seed, STREAM_LOSS, tower as u64, k as u64) >= schedule.loss)
-        }));
-        clock.extend(launches.iter().map(|launch| launch + flight));
+        for (k, launch) in tower_clock.launches(range.clone()) {
+            valid.push(tower_clock.taken_at(tower, k, launch));
+            clock.push(launch + flight);
+        }
         starts.push(clock.len());
+        first.push(range.start);
+        run.push(tower_clock.count().ok());
         flights.push(flight);
         let offset = offsets[tower];
         if offset != 0.0 {
             let label = &spec.array.towers[tower].label;
-            // The launches rise, so those an offset puts outside are a stretch at one end.
-            let early = launches.partition_point(|launch| launch + offset < 0.0);
+            // The launches rise, so those an offset puts outside are a stretch at one end of the
+            // run, found by bisection (the run's, not the window's: one text for every window).
+            let (Ok(count), Some(zero), Some(end)) =
+                (tower_clock.count(), Some(Time::ZERO), Some(Time::from_seconds(spec.duration)))
+            else {
+                continue;
+            };
+            let early = tower_clock.first_where(|launch| launch + offset < zero)?;
             if early > 0 {
                 warnings.push(Warning::about(
                     tower,
                     format!(
-                        "{label}'s clock is offset by {offset} s: {early} of its {} shot(s) are launched before \
+                        "{label}'s clock is offset by {offset} s: {early} of its {count} shot(s) are launched before \
                          the timeline begins, the first at {} s",
-                        launches.len(),
-                        launches[0] + offset
+                        tower_clock.launch(0) + offset
                     ),
                 ));
             }
-            let inside = launches.partition_point(|launch| *launch < spec.duration);
-            let late = inside - launches[..inside].partition_point(|launch| launch + offset < spec.duration);
+            let inside = tower_clock.first_where(|launch| launch < end)?;
+            let late = inside - tower_clock.first_where(|launch| launch + offset < end)?.min(inside);
             if late > 0 {
                 warnings.push(Warning::about(
                     tower,
                     format!(
-                        "{label}'s clock is offset by {offset} s: {late} of its {} shot(s) are launched at or after \
+                        "{label}'s clock is offset by {offset} s: {late} of its {count} shot(s) are launched at or after \
                          the end of the timeline ({} s), the last at {} s",
-                        launches.len(),
                         spec.duration,
-                        launches[inside - 1] + offset
+                        tower_clock.launch(inside - 1) + offset
                     ),
                 ));
             }
         }
     }
-    Ok(Shots { clock, starts, offsets, valid, flights, warnings })
+    Ok(Shots { clock, starts, first, run, offsets, valid, flights, warnings })
 }
 
 /// Something a person should know about a reading, and the tower it is about.
@@ -918,7 +934,7 @@ fn contribution_with(
             };
             // What one shot of one tower reads, and whether the body crossed the atoms' path.
             let read_one =
-                |reader: &Reader, tower: Vec3, readout: f64| -> (cav_core::forward::Audited, bool) {
+                |reader: &Reader, tower: Vec3, readout: Time| -> (cav_core::forward::Audited, bool) {
                     match &voxels {
                         Some(voxels) => (voxels.read(reader, tower, readout), false),
                         None => {
@@ -1104,8 +1120,10 @@ fn world_contribution(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<()> {
     let world_spec = spec.world.as_ref()?;
+    // A static world's read does not depend on the readout (it is in no key), so a nearest-seconds
+    // number is all the world is told.
     let readouts: Vec<f64> = (0..spec.array.towers.len())
-        .map(|at| if shots.count(at) > 0 { shots.readout(at, 0) } else { 0.0 })
+        .map(|at| if shots.count(at) > 0 { shots.readout(at, 0).seconds() } else { 0.0 })
         .collect();
     let (reads, view) = match crate::world::read_world_in(store, spec, readers, &readouts, cancelled) {
         Ok(Some(read)) => (read.towers, read.view),
@@ -1207,7 +1225,7 @@ enum Shaped<'a> {
 type StillReadings = Vec<(Vec<u64>, cav_core::forward::Audited)>;
 
 impl VoxelBody<'_> {
-    fn read(&self, reader: &Reader, tower: Vec3, readout: f64) -> cav_core::forward::Audited {
+    fn read(&self, reader: &Reader, tower: Vec3, readout: Time) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
                 let mut audited =
@@ -1438,14 +1456,17 @@ impl<P: Fn(Time) -> Vec3 + Sync> cav_core::forward::Source for Watched<'_, P> {
 /// [`Self::times`], [`Self::readouts`] and [`Self::taken`] give one tower's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signal {
-    /// When the array's clock reads each shot out, seconds, tower after tower. A tower with an
+    /// When the array's clock reads each shot out, tower after tower. A tower with an
     /// offset reads out that much later: [`Self::readout`].
-    pub clock: Vec<f64>,
+    pub clock: Vec<Time>,
     /// Where each tower's shots begin in every per-shot array, and where the last tower's end:
     /// one more entry than there are towers, the first 0.
     pub starts: Vec<usize>,
     /// How many towers there are.
     pub towers: usize,
+    /// The run's shot that is each tower's first, from 0 ([`Shots::first`]): 0 unless the
+    /// signal is of a window.
+    pub first: Vec<u64>,
     /// How much later than its clock each tower reads out, seconds, in the towers' order.
     pub offsets: Vec<f64>,
     /// Each tower's 2T, seconds, in the towers' order.
@@ -1502,6 +1523,7 @@ impl Signal {
             clock: shots.clock.clone(),
             starts: shots.starts.clone(),
             towers,
+            first: shots.first.clone(),
             offsets: shots.offsets.clone(),
             flights: shots.flights.clone(),
             valid: shots.valid.clone(),
@@ -1652,7 +1674,7 @@ impl Signal {
             for k in 0..self.count(tower) {
                 let at = self.starts[tower] + k;
                 self.uldm[at] = if self.valid[at] {
-                    let readout = Time::from_seconds(self.readout(tower, k));
+                    let readout = self.readout(tower, k);
                     injections.iter().fold(0.0, |sum, injection| sum + injection.phase(tower, readout))
                 } else {
                     0.0
@@ -1691,23 +1713,23 @@ impl Signal {
         (0..self.towers).map(|d| self.count(d)).max().unwrap_or(0)
     }
 
-    /// Tower `tower`'s shots on the array's clock (before its offset), seconds.
+    /// Tower `tower`'s shots on the array's clock (before its offset).
     #[must_use]
-    pub fn times(&self, tower: usize) -> &[f64] {
+    pub fn times(&self, tower: usize) -> &[Time] {
         &self.clock[self.starts[tower]..self.starts[tower + 1]]
     }
 
-    /// When tower `tower` (from 0) read its shot `k` out, seconds.
+    /// When tower `tower` (from 0) read its shot `k` out.
     #[must_use]
-    pub fn readout(&self, tower: usize, k: usize) -> f64 {
+    pub fn readout(&self, tower: usize, k: usize) -> Time {
         self.clock[self.starts[tower] + k] + self.offsets[tower]
     }
 
-    /// Tower `tower`'s own readout times, seconds, one for each of its shots.
+    /// Tower `tower`'s own readout times, one for each of its shots.
     #[must_use]
-    pub fn readouts(&self, tower: usize) -> Vec<f64> {
+    pub fn readouts(&self, tower: usize) -> Vec<Time> {
         let offset = self.offsets[tower];
-        self.times(tower).iter().map(|time| time + offset).collect()
+        self.times(tower).iter().map(|time| *time + offset).collect()
     }
 
     /// Whether tower `tower` took each of its shots.
@@ -1764,7 +1786,7 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
 ///
 /// # Errors
 /// When towers × shots is more than [`MAX_SIGNAL_VALUES`].
-pub fn signal_at(spec: &SceneSpec, times: Vec<f64>) -> Result<Signal, String> {
+pub fn signal_at<T: Into<Time>>(spec: &SceneSpec, times: Vec<T>) -> Result<Signal, String> {
     fits(spec.array.towers.len(), times.len())?;
     signal_of(spec, &Shots::together(spec, times))
 }
@@ -1812,8 +1834,7 @@ pub fn reading_in(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<ReadingAt> {
     let time = time.into();
-    // A shot's readout is seconds below a span until the schedule is windowed (TASK-S29-03).
-    let shot = Shots::together(spec, vec![time.seconds()]);
+    let shot = Shots::together(spec, vec![time]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {
         total.add_for(spec, source, &contribution_in(store, spec, source, &shot, cancelled)?);
@@ -2235,7 +2256,7 @@ mod tests {
                 (words.next().unwrap().parse().unwrap(), words.next().unwrap().parse().unwrap());
             let k = compared % ours.times(0).len();
             let here = ours.channel(tower - 1, Channel::Gradiometer)[k];
-            if ours.times(0)[k].to_bits() != time.to_bits() {
+            if ours.times(0)[k].seconds().to_bits() != time.to_bits() {
                 return Err(format!("line {compared}: the schedule is not the tag's"));
             }
             worst_phase = worst_phase.max((here - phase).abs());
@@ -2348,7 +2369,7 @@ mod tests {
             late.array.towers[2].timing.offset = delta;
             let (ours, together) = (signal(&late).unwrap(), signal(&sync).unwrap());
             // The synchronous scene read at the shifted times.
-            let shifted = signal_at(&sync, together.times(0).iter().map(|t| t + delta).collect()).unwrap();
+            let shifted = signal_at(&sync, together.times(0).iter().map(|t| *t + delta).collect()).unwrap();
             for tower in [0, 1, 3, 4] {
                 for channel in CHANNELS {
                     assert_eq!(bits_differing(ours.channel(tower, channel), together.channel(tower, channel)), 0, "tower {}", tower + 1);
@@ -2421,13 +2442,35 @@ mod tests {
         let jitter = |model, kind, delta| Some(JitterSpec { model, kind, delta });
         // The plain schedule: k·cycle, to the bit, all taken.
         let plain = launches(&scheduled(|_| {})).unwrap();
-        assert_eq!(plain, cadence::uniform_times(200, 2.0));
+        assert_eq!(plain.iter().map(|t| t.seconds()).collect::<Vec<_>>(), cadence::uniform_times(200, 2.0));
         // Cycle jitter is the reference scripts' random walk, and is the generator the closed
         // forms were checked against, shot for shot.
         for (kind, symmetric) in [(JitterKind::Positive, false), (JitterKind::Symmetric, true)] {
             let scene = scheduled(|s| (s.jitter, s.seed) = (jitter(JitterModel::Walk, kind, 0.3), 9));
             let walk = launches(&scene).unwrap();
-            assert_eq!(walk[..], cadence::walk_times(walk.len(), 2.0, 0.3, symmetric, 9)[..]);
+            // TASK-S29-03 restates this oracle. It pinned the walk to the generator's `f64`
+            // running sum, which rounds at every addition; the clock's launch is the exact sum
+            // of the same increments rounded once (S29 §2). Criterion, written first: shot k's
+            // launch is the exact sum, formed here in `i128` ticks of 2⁻⁶⁴ s and rounded once,
+            // bit for bit; and it is within the running sum's own rounding bound, (k + 1) · 2⁻⁵²
+            // of the larger of its value and 1, of the generator's. Control: the generator's
+            // sum is not the exact one's bits for some shot, so the old assertion was pinning
+            // the double rounding.
+            let reference = cadence::walk_times(walk.len(), 2.0, 0.3, symmetric, 9);
+            let (mut ticks, mut moved) = (0i128, 0usize);
+            for (k, (ours, old)) in walk.iter().zip(&reference).enumerate() {
+                let exact = ticks as f64 * 2f64.powi(-64);
+                assert_eq!(ours.seconds().to_bits(), exact.to_bits(), "shot {k}");
+                assert!(
+                    (ours.seconds() - old).abs() <= (k + 1) as f64 * f64::EPSILON * old.max(1.0),
+                    "shot {k}"
+                );
+                moved += usize::from(old.to_bits() != exact.to_bits());
+                let draw = cadence::unit(9, cadence::STREAM_JITTER, 0, k as u64);
+                let draw = if symmetric { 2.0 * draw - 1.0 } else { draw };
+                ticks += ((2.0 + 0.3 * draw) * 2f64.powi(64)) as i128;
+            }
+            assert!(moved > 0, "control: the running sum is not the exact one");
             assert!(
                 walk.windows(2)
                     .all(|w| w[1] - w[0] >= if symmetric { 1.7 } else { 2.0 } && w[1] - w[0] <= 2.3)
@@ -2439,14 +2482,30 @@ mod tests {
             // The generator's times; the symmetric grid stands δ after zero (finding 22 of S2's
             // review: no shot is launched before the clock starts), to the bit.
             let shift = if symmetric { 0.2 } else { 0.0 };
+            // Restated by TASK-S29-03 as the walk's is: the launch is `k·2 + ε` (and `+ δ`) summed
+            // exactly and rounded once, where the generator rounds each of the two sums; so it
+            // is the exact value's bits, and within one ulp of the generator's.
             let expected: Vec<f64> = cadence::grid_times(200, 2.0, 0.2, symmetric, 9)
                 .into_iter()
                 .map(|time| if symmetric { time + shift } else { time })
                 .collect();
-            assert_eq!(grid, expected);
+            let mut moved = 0;
+            for (k, (ours, old)) in grid.iter().zip(&expected).enumerate() {
+                let draw = cadence::unit(9, cadence::STREAM_JITTER, 0, k as u64);
+                let late = 0.2 * if symmetric { 2.0 * draw - 1.0 } else { draw };
+                let exact = ((2.0 * k as f64 * 2f64.powi(64)).round() as i128
+                    + (late * 2f64.powi(64)).round() as i128
+                    + (shift * 2f64.powi(64)).round() as i128) as f64
+                    * 2f64.powi(-64);
+                assert_eq!(ours.seconds().to_bits(), exact.to_bits(), "shot {k}");
+                assert!((ours.seconds() - old).abs() <= 2.0 * f64::EPSILON * old.abs().max(1.0), "shot {k}");
+                moved += usize::from(old.to_bits() != exact.to_bits());
+            }
+            let _ = moved; // some seeds agree to the bit with the double rounding, some do not
         }
         // Alternation: the two cycle times in turn.
         let alternating = launches(&scheduled(|s| s.alternate = Some(2.5))).unwrap();
+        let alternating: Vec<f64> = alternating.iter().map(|t| t.seconds()).collect();
         assert_eq!(alternating[..5], [0.0, 2.0, 4.5, 6.5, 9.0]);
         assert_eq!(alternating, cadence::alternating_times(alternating.len(), 2.0, 2.5));
         // Planned gaps and the window say which shots are fired; the times are still all there.
@@ -2800,12 +2859,19 @@ mod tests {
                 s.jitter = Some(JitterSpec { model: JitterModel::Grid, kind: JitterKind::Symmetric, delta });
                 s.seed = seed;
             });
-            let ours = launches(&scene).unwrap();
+            let ours: Vec<f64> = launches(&scene).unwrap().iter().map(|t| t.seconds()).collect();
             let least = ours.iter().fold(f64::INFINITY, |m, t| m.min(*t));
             assert!(least >= 0.0, "seed {seed}: a shot is launched at {least} s");
             // The generator the closed forms were held to, and the grid standing δ late.
             let unshifted = cadence::grid_times(ours.len(), 2.0, delta, true, seed);
-            assert!(ours.iter().zip(&unshifted).all(|(a, b)| a.to_bits() == (b + delta).to_bits()));
+            // Restated by TASK-S29-03: one rounding of the exact sum where the generator rounds
+            // twice, so each launch is within one ulp of the generator's `b + δ` (S29 §2).
+            assert!(
+                ours.iter()
+                    .zip(&unshifted)
+                    .all(|(a, b)| (a - (b + delta)).abs() <= 2.0 * f64::EPSILON * a.abs().max(1.0)),
+                "seed {seed}"
+            );
             // Control: without the shift the same schedule launches shot 0 before zero.
             early += usize::from(unshifted[0] < 0.0);
         }
@@ -2824,11 +2890,15 @@ mod tests {
     /// The least time from one launch to the next, and the largest departure of a shot's length
     /// (readout less launch) from 2T, over the array's clock.
     fn spacing_and_length(scene: &SceneSpec) -> (f64, f64) {
-        let (launched, all) = (launches(scene).unwrap(), shots(scene).unwrap());
+        let launched: Vec<f64> = launches(scene).unwrap().iter().map(|t| t.seconds()).collect();
+        let all = shots(scene).unwrap();
         let flight = 2.0 * scene.array.instrument.half_sequence;
         assert_eq!((all.flight(0), all.times(0).len()), (flight, launched.len()));
         let least = launched.windows(2).fold(f64::INFINITY, |m, w| m.min(w[1] - w[0]));
-        let off = launched.iter().zip(all.times(0)).fold(0.0f64, |m, (l, r)| m.max((r - l - flight).abs()));
+        let off = launched
+            .iter()
+            .zip(all.times(0))
+            .fold(0.0f64, |m, (l, r)| m.max((r.seconds() - l - flight).abs()));
         (least, off)
     }
 
@@ -2944,25 +3014,31 @@ mod tests {
                 let found: Vec<usize> = (0..all.times(0).len())
                     .filter(|&k| all.launch(tower, k) <= to && all.readout(tower, k) >= from)
                     .collect();
-                let stretch: Vec<usize> = all.touching(tower, [from, to]).collect();
+                let stretch: Vec<usize> = all.touching(tower, [from.into(), to.into()]).collect();
                 assert_eq!(stretch, found, "tower {tower}, {from} to {to} s");
                 for k in stretch {
                     let shot = all.flown(tower, k);
                     assert_eq!(
                         (shot.k, shot.readout, shot.taken),
-                        (k, all.readout(tower, k), all.taken(tower, k))
+                        (k as u64, all.readout(tower, k), all.taken(tower, k))
                     );
                     assert_eq!(shot.launch, shot.readout - 1.46);
                 }
             }
         }
-        assert!(all.touching(0, [1000.0, 1100.0]).is_empty() && !all.touching(0, [10.0, 20.0]).is_empty());
+        assert!(
+            all.touching(0, [1000.0.into(), 1100.0.into()]).is_empty()
+                && !all.touching(0, [10.0.into(), 20.0.into()]).is_empty()
+        );
         // Control: these are the schedule's shots, not the plain one's: by 300 s the walk is
         // tens of seconds behind an even clock, and other shots touch the span.
         let even = shots(&scheduled(|_| {})).unwrap();
-        assert_ne!(all.touching(0, [300.0, 320.0]), even.touching(0, [300.0, 320.0]));
+        assert_ne!(
+            all.touching(0, [300.0.into(), 320.0.into()]),
+            even.touching(0, [300.0.into(), 320.0.into()])
+        );
         // And the tower with the offset has its own.
-        assert_ne!(all.touching(2, [50.0, 50.0]), all.touching(0, [50.0, 50.0]));
+        assert_ne!(all.touching(2, [50.0.into(), 50.0.into()]), all.touching(0, [50.0.into(), 50.0.into()]));
     }
 
     /// Four towers that do not share an instrument (AION-10; AICE, late by 0.3 s; AION-10 with
@@ -3022,7 +3098,7 @@ mod tests {
                     for channel in CHANNELS {
                         wrong += bits_differing(mixed.channel(d, channel), single.channel(0, channel));
                     }
-                    wrong += bits_differing(&mixed.readouts(d), &single.readouts(0));
+                    wrong += usize::from(mixed.readouts(d) != single.readouts(0));
                     wrong += mixed.taken(d).iter().zip(single.taken(0)).filter(|(a, b)| a != b).count();
                 }
                 wrong
@@ -3106,12 +3182,12 @@ mod tests {
         // are tower 1's to the bit, on another instrument) tower 1's numbers: the comparison
         // with each tower alone sees it.
         let shots = shots(&scene).unwrap();
-        assert_eq!(bits_differing(shots.times(3), shots.times(0)), 0, "the two towers' shots coincide");
+        assert_eq!(shots.times(3), shots.times(0), "the two towers' shots coincide");
         let mut cached = whole.clone();
         let mut cache: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
         for d in [0, 3] {
             for k in 0..cached.count(d) {
-                let key = cached.readout(d, k).to_bits();
+                let key = cached.readout(d, k).seconds().to_bits();
                 let at = cached.starts[d] + k;
                 let value = *cache.entry(key).or_insert(whole.gradiometer[at]);
                 cached.gradiometer[at] = value;

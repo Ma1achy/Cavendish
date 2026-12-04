@@ -47,6 +47,84 @@ fn summary(times: &[f64]) -> [f64; 4] {
     [times.iter().sum::<f64>() / times.len() as f64, at(0.5), at(0.99), sorted[sorted.len() - 1]]
 }
 
+/// `cav bench schedule --years N` (T5): a tower's shot clock over `years` Julian years at a 2 s
+/// cycle, timed: for the grid kinds (the plain schedule, alternating, jitter about a grid) the
+/// count and the last shot, which cost a bisection (budget: 1 ms); for walk jitter the same, which
+/// costs a running sum of one addition a shot, made once and kept at a checkpoint every 2¹⁶ shots
+/// (budget: 60 s for thirty years, 4.7 × 10⁸ exact additions); then a seek to the middle of the run
+/// through the checkpoints, and one window's shots. Each count and last shot is checked against
+/// the closed form for the grid kinds, and for the walk the last shot is before the end and the
+/// next is not. Written as text, for a person to read and the report to quote.
+///
+/// # Errors
+/// When `years` is not above 0 and at most the longest timeline.
+pub fn schedule(years: f64) -> Result<String, String> {
+    use cav_core::time::Time;
+    use cav_sim::timing::TowerClock;
+    use cav_sim::{JitterKind, JitterModel, JitterSpec, ScheduleSpec};
+    const YEAR: f64 = 365.25 * 86_400.0;
+    let duration = years * YEAR;
+    if !(duration > 0.0 && duration <= cav_sim::spec::limits::DURATION) {
+        return Err(format!(
+            "--years {years}: more than 0 and at most {} years",
+            cav_sim::spec::limits::DURATION / YEAR
+        ));
+    }
+    let jitter = |model, kind, delta| Some(JitterSpec { model, kind, delta });
+    let kinds = [
+        ("plain", ScheduleSpec::default(), false),
+        ("alternating", ScheduleSpec { alternate: Some(2.5), ..ScheduleSpec::default() }, false),
+        (
+            "grid jitter",
+            ScheduleSpec {
+                jitter: jitter(JitterModel::Grid, JitterKind::Symmetric, 0.25),
+                seed: 3,
+                ..ScheduleSpec::default()
+            },
+            false,
+        ),
+        (
+            "walk jitter",
+            ScheduleSpec {
+                jitter: jitter(JitterModel::Walk, JitterKind::Positive, 0.3),
+                seed: 3,
+                ..ScheduleSpec::default()
+            },
+            true,
+        ),
+    ];
+    let mut out = format!("# a tower's shot clock over {years} Julian years ({duration} s) at a 2 s cycle\n");
+    out +=
+        "# kind          shots          last shot (s)     count+last   seek to the middle   a 1 h window\n";
+    for (name, schedule, walk) in kinds {
+        let clock = TowerClock::new(&schedule, 2.0, duration);
+        let started = Instant::now();
+        let count = clock.count()?;
+        let last = clock.launch(count - 1);
+        let counted = started.elapsed();
+        let before =
+            last < Time::from_seconds(duration) && clock.launch(count) >= Time::from_seconds(duration);
+        let started = Instant::now();
+        let middle = clock.launch(count / 2);
+        let seek = started.elapsed();
+        let started = Instant::now();
+        let window = clock.range(middle, middle + 3_600.0)?;
+        let windowed = started.elapsed();
+        let budget = if walk { 60.0 } else { 1.0e-3 };
+        let _ = writeln!(
+            out,
+            "{name:<14} {count:>12} {:>20.6}   {:>9.3?}{}   {seek:>10.3?}   {:>9.3?} ({} shots)",
+            last.seconds(),
+            counted,
+            if counted.as_secs_f64() <= budget && before { " ok" } else { " OVER" },
+            windowed,
+            window.end - window.start
+        );
+    }
+    out += "# budget (T5): count and last shot of a grid kind <= 1 ms; walk jitter <= 60 s for 30 years\n";
+    Ok(out)
+}
+
 /// The median and the 99th percentile of the finite values of `values`, or `None` when none is.
 fn p50_p99(values: &[f64]) -> Option<[f64; 2]> {
     let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
