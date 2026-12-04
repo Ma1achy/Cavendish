@@ -462,10 +462,10 @@ impl Streaming {
             }
             stays
         });
-        self.frame.bricks.retain(|want, _| {
+        self.frame.bricks.retain(|want, brick| {
             let stays = keep.contains(want);
             if !stays {
-                freed += BRICK_BYTES;
+                freed += brick.bytes();
             }
             stays
         });
@@ -595,8 +595,8 @@ impl Streaming {
             Made::Brick(brick) => {
                 self.made += 1;
                 match brick {
-                    Some(brick) if self.fits(BRICK_BYTES) => {
-                        self.bytes += BRICK_BYTES;
+                    Some(brick) if self.fits(brick.bytes()) => {
+                        self.bytes += brick.bytes();
                         self.frame.bricks.insert((level, key), Arc::new(brick));
                         true
                     }
@@ -698,7 +698,7 @@ impl Streaming {
             let freed = if want.0 == 0 {
                 self.frame.chunks.remove(&want.1).map_or(0, |c| c.bytes())
             } else {
-                self.frame.bricks.remove(want).map_or(0, |_| BRICK_BYTES)
+                self.frame.bricks.remove(want).map_or(0, |b| b.bytes())
             };
             self.bytes -= freed.min(self.bytes);
         }
@@ -760,9 +760,6 @@ fn make_one(world: &World, (level, key): Want) -> Made {
         Made::Brick(world.brick(level, key))
     }
 }
-
-/// What a resident brick weighs: its bits, mask and materials.
-const BRICK_BYTES: usize = cav_core::voxel::world::Brick::WORDS * 4 + 8 + 64 + 64;
 
 #[cfg(test)]
 mod tests {

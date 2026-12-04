@@ -612,8 +612,9 @@ impl Renderer {
         })
     }
 
-    /// The bricks' boxes the last frame marched, in pixels over the pane's (at most
-    /// [`crate::world::MAX_BRICK_OVERDRAW`]).
+    /// Legacy ray-marched brick overdraw metric (`0.0` since `TASK-S25-48` unified all world LOD
+    /// levels onto greedy-meshed `QuadArena` quads), kept so `cav bench flythrough` CSV columns
+    /// remain unchanged.
     #[must_use]
     pub fn world_marched(&self) -> f64 {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).marched
