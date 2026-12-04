@@ -212,6 +212,99 @@ impl WorldKeys {
         hash.word(share);
         hash.0
     }
+
+    /// Pre-edit ∪ post-edit AABBs of the pieces that differ between `self` (before the edit) and
+    /// `after` (after the edit), preserving relative piece precedence via longest common
+    /// subsequence and merging boxes within `merge_gap` metres of one another. Returns `None` when
+    /// `ground` differs (pitch, origin, supersample or base changed) or when every piece in a
+    /// non-empty world changed at once (falling back to full [`super::octree::chunk_keys`]).
+    #[must_use]
+    pub fn dirty_regions(&self, after: &Self, merge_gap: f64) -> Option<Vec<Aabb>> {
+        if self.ground != after.ground {
+            return None;
+        }
+        let same = |(ba, ha): &(Aabb, u64), (bb, hb): &(Aabb, u64)| {
+            ha == hb
+                && ba.lo.to_array().map(f64::to_bits) == bb.lo.to_array().map(f64::to_bits)
+                && ba.hi.to_array().map(f64::to_bits) == bb.hi.to_array().map(f64::to_bits)
+        };
+        let (a, b) = (&self.pieces, &after.pieces);
+        let mut pre = 0;
+        while pre < a.len() && pre < b.len() && same(&a[pre], &b[pre]) {
+            pre += 1;
+        }
+        let mut a_end = a.len();
+        let mut b_end = b.len();
+        while a_end > pre && b_end > pre && same(&a[a_end - 1], &b[b_end - 1]) {
+            a_end -= 1;
+            b_end -= 1;
+        }
+        let (a_mid, b_mid) = (&a[pre..a_end], &b[pre..b_end]);
+        if a_mid.is_empty() && b_mid.is_empty() {
+            return Some(Vec::new());
+        }
+        let (m, n) = (a_mid.len(), b_mid.len());
+        let cols = n + 1;
+        let mut dp = vec![0u16; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if same(&a_mid[i], &b_mid[j]) {
+                    dp[(i + 1) * cols + j + 1] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                };
+            }
+        }
+        // Global material/world rewrite where nothing from before survived: fall back to full scan.
+        if pre == 0 && a_end == a.len() && b_end == b.len() && !a.is_empty() && !b.is_empty() && dp[0] == 0 {
+            return None;
+        }
+        let mut raw_boxes = Vec::with_capacity(m + n);
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if same(&a_mid[i], &b_mid[j]) {
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                raw_boxes.push(a_mid[i].0);
+                i += 1;
+            } else {
+                raw_boxes.push(b_mid[j].0);
+                j += 1;
+            }
+        }
+        while i < m {
+            raw_boxes.push(a_mid[i].0);
+            i += 1;
+        }
+        while j < n {
+            raw_boxes.push(b_mid[j].0);
+            j += 1;
+        }
+        Some(merge_boxes(raw_boxes, merge_gap))
+    }
+}
+
+/// Merges AABBs that overlap when grown by `gap * 0.5` (`a.grown(gap).overlaps(&b)`).
+fn merge_boxes(mut boxes: Vec<Aabb>, gap: f64) -> Vec<Aabb> {
+    let mut i = 0;
+    while i < boxes.len() {
+        let mut merged = false;
+        let mut j = i + 1;
+        while j < boxes.len() {
+            if boxes[i].grown(gap).overlaps(&boxes[j]) {
+                boxes[i] = boxes[i].union(&boxes[j]);
+                boxes.swap_remove(j);
+                merged = true;
+            } else {
+                j += 1;
+            }
+        }
+        if !merged {
+            i += 1;
+        }
+    }
+    boxes
 }
 
 /// The keys of the towers' reads of `spec`'s world, in the towers' order, as
@@ -523,9 +616,11 @@ impl WorldStore {
             // An edit of a world held: the chunks whose tree key changed made again, their
             // ancestors summed again, the rest taken from the octree before.
             Some(before) => {
+                let dirty = before.keys.dirty_regions(keys, grid.chunk_side());
                 let unchanged = |chunk: ChunkKey| before.keys.tree(&grid, chunk) == keys.tree(&grid, chunk);
                 let Some((octree, searched, remade)) = before.octree.update_with(
                     &before.searched,
+                    dirty.as_deref(),
                     threads,
                     world,
                     cancelled,
@@ -609,7 +704,18 @@ impl WorldStore {
                 .map(|(_, built)| built)?
         };
         let grid = *octree.grid();
-        let chunks = |o: &Octree| o.level(0).filter_map(|id| o.chunk(id)).collect::<Vec<_>>();
+        let dirty = before.keys.dirty_regions(keys, grid.chunk_side());
+        let ranges: Option<Vec<(ChunkKey, ChunkKey)>> =
+            dirty.map(|rs| rs.iter().filter_map(|r| super::octree::chunks_overlapping(&grid, r)).collect());
+        let may_differ = |c: ChunkKey| match &ranges {
+            Some(rs) => rs.iter().any(|&(lo, hi)| {
+                lo.x <= c.x && c.x <= hi.x && lo.y <= c.y && c.y <= hi.y && lo.z <= c.z && c.z <= hi.z
+            }),
+            None => true,
+        };
+        let chunks = |o: &Octree| {
+            o.level(0).filter_map(|id| o.chunk(id)).filter(|&c| may_differ(c)).collect::<Vec<_>>()
+        };
         let mut all: Vec<ChunkKey> = chunks(octree);
         all.extend(chunks(&before.octree));
         all.sort_unstable();

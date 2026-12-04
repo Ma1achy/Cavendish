@@ -443,10 +443,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   be patched bit for bit), so E2b's re-read is the five reads; a read at fixed flight nodes kept
   per chunk could be patched (old chunk out, new in) at the cost of new bits, or the towers read
   side by side (TASK-S25-08) shortens it as it shortens a fresh read.
-- **Compare only the chunks a changed piece reaches** (TASK-S25-04): `update_with` asks every
-  searched chunk whether its tree key changed (chunks × pieces box tests, inside the 19 ms an
-  update of `town` takes); the changed pieces' boxes would name the candidates first for a world
-  of thousands of pieces.
+- **Compare only the chunks a changed piece reaches** (TASK-S25-04): done in TASK-S25-52
+  (`WorldKeys::dirty_regions` + `chunk_keys_within` in `Octree::update_with` and `edited_from`:
+  only the pre-edit ∪ post-edit AABBs of changed pieces are searched and compared).
 - **Skirts at level changes, if a crack is ever found** (TASK-S25-17): the depth-hole detector
   found no crack between a level's meshes and the next level's bricks on any scripted flight, so
   no skirts were built; if a world with cliffs at a ring's edge shows one, skirts on the near
