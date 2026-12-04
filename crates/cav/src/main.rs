@@ -53,7 +53,7 @@ cav <command>
   set <scene> <path> <value> [--out <file.ron>]
                                  set the value at a path (JSON, or a bare word for text) and save the
                                  scene: over the file it came from, or to --out (needed for a library scene)
-  spawn <scene> "<starter> at x y z [v vx vy vz] [spin wx wy wz]" [--time <s>] [--out <file.ron>]
+  spawn <scene> \"<starter> at x y z [v vx vy vz] [spin wx wy wz]\" [--time <s>] [--out <file.ron>]
                                  throw a live body at --time (0 by default) and save the scene
   exec \"<commands>\"              run console commands (separated by `;`) and print what each answers;
                                  `cav exec help` lists them
