@@ -6,11 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = ["prof"]
+prof = ["cav-prof/prof", "cav-sim/prof"]
+
 [dependencies]
 bytemuck.workspace = true
 cav-core.workspace = true
 cav-gpu.workspace = true
-cav-sim.workspace = true
+cav-prof = { workspace = true, default-features = false }
+cav-sim = { workspace = true, default-features = false }
 png.workspace = true
 web-time.workspace = true
 wgpu.workspace = true

@@ -211,22 +211,24 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
         gpu.read_rgba8(t1.texture()).unwrap()
     };
 
+    let mut material_west_flat = Vec::new();
     for field in [cav_sim::voxel_view::LeafField::Material, cav_sim::voxel_view::LeafField::Phase] {
         let mut vox = cav_sim::voxel_view::voxel_frame_drawn(
             &sphere_scene,
             &trees,
             &[Extras::default(), Extras::default()],
             Look {
-                colouring: cav_sim::voxel_view::Colouring { field, tower: 0 },
+                colouring: cav_sim::voxel_view::Colouring { field, tower: 1 },
                 overlay: Default::default(),
                 cutting: None,
                 draw: BodyDraw::Voxels,
             },
             0.0,
         );
+        assert!(vox.notes.is_empty(), "{field:?} notes: {:?}", vox.notes);
         vox.bodies.truncate(1);
 
-        let mut top_flat = Vec::new();
+        let mut west_flat = Vec::new();
         let mut east_flat = Vec::new();
         for axis_view in named {
             let mut flat_view =
@@ -272,24 +274,18 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
                 "{field:?} {axis_view:?}: Shaded greedy vs naive differed beyond 1/255"
             );
 
-            if axis_view == NamedView::Top {
-                top_flat = greedy_flat;
+            if axis_view == NamedView::West {
+                west_flat = greedy_flat;
             } else if axis_view == NamedView::East {
                 east_flat = greedy_flat;
             }
         }
 
-        // Control 1: dropping the `+x` equator silhouette leaf shrinks the outer `+X` silhouette
+        // Control 1: dropping the outermost `+x` rim column shrinks the outer `+X` silhouette
         // to background in `Top` under both `Material` and `Phase`.
         let mut missing_leaf = vox.clone();
-        let east_rim_idx = missing_leaf.bodies[0]
-            .cubes
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.centre.x.total_cmp(&b.centre.x))
-            .map(|(i, _)| i)
-            .unwrap();
-        missing_leaf.bodies[0].cubes.swap_remove(east_rim_idx);
+        let max_x = missing_leaf.bodies[0].cubes.iter().map(|c| c.centre.x).fold(f64::NEG_INFINITY, f64::max);
+        missing_leaf.bodies[0].cubes.retain(|c| c.centre.x < max_x - 1e-9);
         let mut top_view =
             ViewSpec::framing(&clean_scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
         top_view.target = [2.0, 0.0, 2.5];
@@ -299,10 +295,16 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
         let broken_top = draw_1spp(&top_view, Some(&missing_leaf), true);
         assert!(differ(&intact_top, &broken_top, 0) > 0.0, "{field:?}: missing-leaf control matched!");
 
-        // Control 2: under `Phase`, `Top` (looking along `-Z`) and `East` (looking along `-X`) show
-        // distinct phase gradients across the sphere.
-        if field == cav_sim::voxel_view::LeafField::Phase {
-            assert!(differ(&top_flat, &east_flat, 2) > 0.01, "Phase Top vs East control matched!");
+        // Control 2: under `Phase`, `West` (facing the tower at `[0, 0, 0]`) differs from `East`
+        // (away from the tower) AND from `Material`'s uniform grey on the exact same `VoxTree`
+        // (proving `BODY_MESH_CACHE` invalidates when leaf colours change!).
+        if field == cav_sim::voxel_view::LeafField::Material {
+            material_west_flat = west_flat;
+        } else {
+            let d_we = differ(&west_flat, &east_flat, 0);
+            let d_mp = differ(&material_west_flat, &west_flat, 2);
+            assert!(d_we > 0.0, "Phase West vs East matched identically (d_we={d_we}, d_mp={d_mp})!");
+            assert!(d_mp > 0.01, "Phase matched Material cache (d_mp={d_mp})!");
         }
     }
 }

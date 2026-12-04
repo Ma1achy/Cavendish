@@ -53,7 +53,13 @@ mod maker;
 #[path = "world/maker_web.rs"]
 mod maker;
 
-pub use cache::Cache;
+#[path = "world/save.rs"]
+mod save;
+
+pub use cache::{
+    Cache, MAX_SAVE_QUEUE_BYTES, RegionSaver, SaveReport, SaverOptions, WriteGate, load_world_save,
+};
+pub use save::{MAX_WORLD_SAVE_BYTES, WorldSave};
 
 /// The most chunks and bricks resident together.
 pub const MAX_RESIDENT: usize = 24_576;
@@ -115,8 +121,11 @@ pub struct Streaming {
     known_empty: HashSet<Want>,
     queue: VecDeque<Want>,
     bytes: usize,
+    /// Those threads, for the world being streamed (natively, when `background`). Declared before
+    /// `cache` so dropping `Streaming` stops and joins maker workers before dropping `Cache`.
+    maker: Option<maker::Maker>,
     /// The region cache, shared with the background threads, which read and write it off the
-    /// frame (TASK-S25-10).
+    /// frame (TASK-S25-10, TASK-S25-14).
     cache: Option<Arc<std::sync::Mutex<Cache>>>,
     /// What streaming has to say once: a cut, a refusal.
     notes: Vec<String>,
@@ -151,8 +160,6 @@ pub struct Streaming {
     /// level, and the seams' band it fades to, comes into being at a snap over the world. Never set
     /// it in the application.
     pub levels_to_the_edge: bool,
-    /// Those threads, for the world being streamed (natively, when `background`).
-    maker: Option<maker::Maker>,
     /// What the last refresh wanted (and kept standing): something made after the camera moved on
     /// is let go when it arrives.
     keep: HashSet<Want>,
@@ -189,7 +196,25 @@ impl Streaming {
     /// Reads and writes chunks through the region files under `folder` from now on (natively;
     /// in a page, nothing). `None` for no cache.
     pub fn set_cache(&mut self, folder: Option<std::path::PathBuf>) {
+        self.maker.take();
         self.cache = folder.map(|f| Arc::new(std::sync::Mutex::new(Cache::new(f))));
+    }
+
+    /// Cumulative region-write report of the streaming cache (`0` when no cache is configured).
+    #[must_use]
+    pub fn cache_report(&self) -> SaveReport {
+        self.cache.as_ref().and_then(|c| c.lock().ok().map(|c| c.report())).unwrap_or_default()
+    }
+
+    /// Flushes all queued background region writes of the streaming cache to disk and returns the
+    /// cumulative [`SaveReport`].
+    pub fn flush_cache(&mut self) -> SaveReport {
+        let Some(Ok(mut cache)) = self.cache.as_ref().map(|c| c.lock()) else {
+            return SaveReport::default();
+        };
+        let report = cache.flush();
+        self.notes.extend(cache.note());
+        report
     }
 
     /// The resident world, when the scene has one.
@@ -239,6 +264,7 @@ impl Streaming {
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
         let Some(world_spec) = &spec.world else {
+            self.maker.take();
             let (without_stand_ins, background) = (self.without_stand_ins, self.background);
             let stand_ins_go_when_handed_out = self.stand_ins_go_when_handed_out;
             let levels_to_the_edge = self.levels_to_the_edge;
@@ -255,6 +281,7 @@ impl Streaming {
         };
         let hash = world_spec.hash();
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
+            self.maker.take();
             let cache = self.cache.take();
             *self = Self {
                 cache,

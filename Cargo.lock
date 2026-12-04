@@ -228,6 +228,7 @@ dependencies = [
  "cav-gpu",
  "cav-infer",
  "cav-plot",
+ "cav-prof",
  "cav-render",
  "cav-sim",
  "rmcp",
@@ -245,6 +246,7 @@ dependencies = [
  "cav-engine",
  "cav-gpu",
  "cav-plot",
+ "cav-prof",
  "cav-render",
  "cav-sim",
  "eframe",
@@ -279,6 +281,7 @@ name = "cav-engine"
 version = "0.0.0"
 dependencies = [
  "cav-core",
+ "cav-prof",
  "cav-sim",
  "cav-validate",
  "miniz_oxide 0.9.1",
@@ -336,6 +339,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cav-prof"
+version = "0.0.0"
+dependencies = [
+ "web-time",
+]
+
+[[package]]
 name = "cav-render"
 version = "0.0.0"
 dependencies = [
@@ -343,6 +353,7 @@ dependencies = [
  "cav-core",
  "cav-gpu",
  "cav-memtest",
+ "cav-prof",
  "cav-sim",
  "cav-validate",
  "png",
@@ -355,6 +366,7 @@ name = "cav-sim"
 version = "0.0.0"
 dependencies = [
  "cav-core",
+ "cav-prof",
  "cav-validate",
  "rayon",
  "ron",

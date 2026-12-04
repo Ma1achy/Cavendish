@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use cav_core::voxel::VoxelError;
 pub use cav_core::voxel::packed::SEALED_VERSION;
 use cav_core::voxel::packed::{self, MAX_PACKED_BYTES, PACKED_VERSION};
-use cav_core::voxel::world::{Chunk, ChunkKey, WorldGrid};
+use cav_core::voxel::world::{Chunk, ChunkCells, ChunkKey, WorldGrid};
 use miniz_oxide::deflate::compress_to_vec;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{
@@ -121,12 +121,33 @@ pub fn encode_chunk(key: ChunkKey, supersample: u8, chunk: Option<&Chunk>) -> Re
     Ok(seal(&packed::encode_chunk(key, supersample, chunk)?))
 }
 
+/// [`encode_chunk`] from what streaming keeps of a chunk ([`ChunkCells`]): the same bytes.
+///
+/// # Errors
+/// As [`packed::encode_cells`].
+pub fn encode_cells(
+    key: ChunkKey,
+    supersample: u8,
+    cells: Option<&ChunkCells>,
+) -> Result<Vec<u8>, VoxelError> {
+    Ok(seal(&packed::encode_cells(key, supersample, cells)?))
+}
+
 /// Reads chunk `key`'s record of either version: [`unseal`] then [`packed::decode_chunk`].
 ///
 /// # Errors
 /// As [`unseal`] and [`packed::decode_chunk`].
 pub fn decode_chunk(bytes: &[u8], grid: &WorldGrid, key: ChunkKey) -> Result<Option<Chunk>, VoxelError> {
     packed::decode_chunk(&unseal(bytes)?, grid, key)
+}
+
+/// [`decode_chunk`] without building the voxel tree's moments: what streaming and region caches
+/// need of a chunk. Every structural check of [`packed::decode_cells`] and [`unseal`] runs.
+///
+/// # Errors
+/// As [`unseal`] and [`packed::decode_cells`].
+pub fn decode_cells(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<ChunkCells>, VoxelError> {
+    packed::decode_cells(&unseal(bytes)?, supersample, key)
 }
 
 #[cfg(test)]
@@ -168,10 +189,14 @@ mod tests {
         for (key, chunk) in &chunks {
             let plain = packed::encode_chunk(*key, grid.supersample, chunk.as_ref()).unwrap();
             let bytes = encode_chunk(*key, grid.supersample, chunk.as_ref()).unwrap();
+            let cells = chunk.as_ref().map(ChunkCells::of);
+            assert_eq!(encode_cells(*key, grid.supersample, cells.as_ref()).unwrap(), bytes);
             assert!(bytes.len() <= plain.len());
             assert_eq!(&decode_chunk(&bytes, &grid, *key).unwrap(), chunk, "{key:?}");
+            assert_eq!(decode_cells(&bytes, grid.supersample, *key).unwrap(), cells, "{key:?}");
             // Either version goes through the same reader.
             assert_eq!(&decode_chunk(&plain, &grid, *key).unwrap(), chunk);
+            assert_eq!(decode_cells(&plain, grid.supersample, *key).unwrap(), cells);
             assert_eq!(unseal(&bytes).unwrap().as_ref(), plain.as_slice());
             packed_bytes += plain.len();
             sealed_bytes += bytes.len();
