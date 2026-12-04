@@ -305,16 +305,18 @@ fn the_cells_a_box_overlaps_are_brute_force() {
             [0, 1, 2].map(|_| if n % 2 == 0 { g.pitch * f64::from(rng.below(6)) } else { rng.unit() * 1.5 });
         let max = [0, 1, 2].map(|a| min[a] + size[a]);
         let mut got = o.overlapping(Vec3::from_array(min), Vec3::from_array(max));
+        let top = o.highest_overlapping(Vec3::from_array(min), Vec3::from_array(max));
         got.sort_unstable();
         let want = brute(&o, min, max);
         assert_eq!(got, want, "box {min:?} to {max:?}");
+        assert_eq!(top, want.iter().map(|c| c[2]).max(), "highest in {min:?} to {max:?}");
         found += usize::from(!want.is_empty());
         boxes.push((min, max, want));
     }
     assert!(found > 500, "{found} of 5,000 boxes overlap matter");
     // Control: clear one overlapped cell's bit.
     let (min, max, want) = boxes.iter().find(|b| !b.2.is_empty()).unwrap().clone();
-    let cell = want[0];
+    let cell = *want.iter().max_by_key(|c| c[2]).unwrap();
     let key = ChunkKey::new(cell[0].div_euclid(32), cell[1].div_euclid(32), cell[2].div_euclid(32));
     let local = cell.map(|v| v.rem_euclid(32) as u32);
     let brick = o.brick_mut(key).unwrap();
@@ -324,4 +326,77 @@ fn the_cells_a_box_overlaps_are_brute_force() {
     after.sort_unstable();
     assert!(!after.contains(&cell), "the cleared cell is not overlapped");
     assert_eq!(after, brute(&o, min, max));
+    assert_eq!(
+        o.highest_overlapping(Vec3::from_array(min), Vec3::from_array(max)),
+        after.iter().map(|c| c[2]).max()
+    );
+}
+
+#[test]
+fn stopped_queries_exit_early_and_infinite_or_huge_bounds_hold() {
+    // Blocking 1 (`ray.rs`): (1) `sweep` and `overlapping` break out of `cells_under` as soon as
+    // `MAX_SWEEP_CELLS` is reached instead of scanning every remaining brick; (2) `overlapping`
+    // visits high `z` first and `highest_overlapping` returns the true top `z` even with more than
+    // `MAX_SWEEP_CELLS` occupied cells beneath it; (3) infinite `max_t` (where `0.0 * INFINITY`
+    // would be `NaN`), `NaN` inputs and `±1e20` m coordinates never panic or overflow `i64`.
+    let fine = WorldGrid { origin: Vec3::ZERO, pitch: 0.005, supersample: 1 };
+    let full_brick = |key: ChunkKey| Brick {
+        level: 0,
+        key,
+        bits: vec![u32::MAX; Brick::WORDS],
+        mask: u64::MAX,
+        materials: [1; 64],
+    };
+    // 4 × 4 × 11 = 176 full bricks = 5,767,168 > MAX_SWEEP_CELLS (4,194,304) occupied cells,
+    // spanning z cells 0..352 (`z = 0.0..1.76` m).
+    let mut bricks = Vec::new();
+    for kz in 0..11 {
+        for ky in 0..4 {
+            for kx in 0..4 {
+                bricks.push(full_brick(ChunkKey::new(kx, ky, kz)));
+            }
+        }
+    }
+    let dense = Occupancy::new(fine, bricks);
+    let stopped = dense.sweep(Vec3::new(0.32, 0.32, 2.0), Vec3::new(0.0, 0.0, -1.0), [0.3; 3], 2.5);
+    assert!(stopped.stopped && stopped.hit.is_none(), "{stopped:?}");
+    assert_eq!(stopped.steps, MAX_SWEEP_CELLS + 1, "cells_under broke immediately at the cap");
+    // Control: a shorter sweep over the top brick layer stays well below `MAX_SWEEP_CELLS` and
+    // hits the top cell plane `z = 1.76` m (`t = 2.3 - 0.3 - 1.76 = 0.24` m).
+    let short = dense.sweep(Vec3::new(0.32, 0.32, 2.3), Vec3::new(0.0, 0.0, -1.0), [0.3; 3], 0.3);
+    assert!(!short.stopped && (short.hit.unwrap().t - 0.24).abs() < 1e-12, "{short:?}");
+
+    // `overlapping` and `highest_overlapping` over all 5.77M cells keep the top cell `z = 351`.
+    let min = Vec3::new(0.01, 0.01, 0.01);
+    let max = Vec3::new(0.6, 0.6, 1.76);
+    let capped = dense.overlapping(min, max);
+    assert_eq!(capped.len() as u64, MAX_SWEEP_CELLS);
+    assert_eq!(capped[0][2], 351, "top-down order keeps the highest z at the cap");
+    assert_eq!(dense.highest_overlapping(min, max), Some(351));
+    // Control: a box reaching only to `z = 1.755` m (`cell 350`'s top) reports `350`, not `351`.
+    assert_eq!(dense.highest_overlapping(min, Vec3::new(0.6, 0.6, 1.755)), Some(350));
+
+    // Infinite `max_t` along an axis (so stationary axes have `d[a] == 0.0` beside `INFINITY`)
+    // agrees bit for bit with a finite `max_t`, and huge / NaN coordinates do not overflow `i64`.
+    let o = world(0x5DEE_CE66_D1CE_4E5B);
+    let from = Vec3::new(-20.0, 2.1, -0.3);
+    assert_eq!(
+        o.cast(from, Vec3::X, f64::INFINITY).hit,
+        o.cast(from, Vec3::X, 100.0).hit,
+        "cast with infinite reach"
+    );
+    assert_eq!(
+        o.sweep(from, Vec3::X, [0.0, 0.3, 0.9], f64::INFINITY).hit,
+        o.sweep(from, Vec3::X, [0.0, 0.3, 0.9], 100.0).hit,
+        "axis-aligned sweep with infinite reach must not NaN on 0 * inf"
+    );
+    assert_eq!(o.cast(Vec3::from_array([1.0e20; 3]), Vec3::X, 1.0e20).hit, None);
+    assert_eq!(
+        o.sweep(Vec3::from_array([-1.0e20; 3]), Vec3::new(-1.0, 0.0, 0.0), [1.0; 3], 1.0e20).hit,
+        None
+    );
+    assert_eq!(o.cast(Vec3::from_array([f64::NAN; 3]), Vec3::X, 1.0).hit, None);
+    assert_eq!(o.sweep(Vec3::ZERO, Vec3::X, [0.5; 3], f64::NAN).hit, None);
+    assert!(o.overlapping(Vec3::from_array([-1.0e20; 3]), Vec3::from_array([-0.9e20; 3])).is_empty());
+    assert_eq!(o.highest_overlapping(Vec3::from_array([f64::NAN; 3]), Vec3::from_array([1.0; 3])), None);
 }

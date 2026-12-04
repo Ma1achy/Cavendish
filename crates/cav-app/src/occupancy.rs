@@ -13,11 +13,19 @@
 //!   region asked for are made, nothing is voxelised, streamed or waited for, so the walk is the
 //!   same whatever is resident or drawn coarsely far away. A box piece is the block of finest
 //!   cells with a sample point in it (its faces on the world's lattice, as it is voxelised and
-//!   drawn); terrain is a column a cell, up to the last cell whose lowest sample is under the
-//!   surface at the column's middle (the voxeliser asks every sample of the column: the two can
-//!   differ by one cell where the surface crosses a cell boundary inside the column).
+//!   drawn); terrain is a column a cell (at most [`MAX_COLUMNS`] columns, wider when a region is
+//!   many cells across), up to the last cell whose lowest sample is under the surface at the
+//!   column's middle (the voxeliser asks every sample of the column: the two can differ by one
+//!   cell where the surface crosses a cell boundary inside the column). When a very fine world
+//!   pitch (down to `MIN_PITCH = 1` mm) would make a piece fill past [`MAX_COVER_CELLS`] finest
+//!   cells in one region, that piece is answered in [`Matter::solids`] instead as its exact
+//!   finest-lattice box or columns (`voxel = pitch`), so the frame's work stays bounded. Every
+//!   piece is solid whatever its material's density (a zero-density `"air"` carving is solid here,
+//!   not a void), and [`cav_sim::world::WorldSpec::base`] (`Plane`, `Sphere`) is not in the walk's
+//!   matter.
 //! - **Voxel bodies**: the leaves of the engine's tree ([`cav_engine::Engine::body_tree`]) in
-//!   the body's frame, moved to where the body is at the playhead. A leaf is solid whatever its
+//!   the body's frame, moved to `body.position` at the playhead without turning (`pose.rotation`
+//!   is ignored: a turned non-spherical body collides unrotated). A leaf is solid whatever its
 //!   fill. A body moves; the camera is not pushed by it: one that moves onto the camera lifts it
 //!   out upward ([`crate::walk::Walker::lift`]).
 //! - **Point masses with a radius**: the sphere, as columns about a sixth of its radius across.
@@ -40,7 +48,7 @@ use std::collections::HashMap;
 use cav_core::voxel::VoxTree;
 use cav_core::voxel::ray;
 use cav_core::voxel::tree::Child;
-use cav_core::voxel::world::{BRICK_SIDE, Brick, ChunkKey, Terrain};
+use cav_core::voxel::world::{BRICK_SIDE, Brick, ChunkKey, MAX_KEY, Terrain};
 use cav_engine::Engine;
 use cav_sim::world::{PieceKind, WorldSpec};
 use cav_sim::{FloorKind, SceneSpec};
@@ -63,6 +71,16 @@ const DEEP: f64 = 1.0e7;
 /// columns several cells across.
 const MAX_COLUMNS: f64 = 4096.0;
 
+/// The most finest cells of the world `Matter::cover` fills across one region (`64³`, at most ~64
+/// bricks); any piece whose cells in the region would push the count past this is answered in
+/// `Matter::solids` as its exact finest-lattice box or [`MAX_COLUMNS`] terrain columns instead.
+const MAX_COVER_CELLS: u64 = 64 * 64 * 64;
+
+/// The furthest finest-cell index a [`ChunkKey`] within ±[`MAX_KEY`] can hold: clamping region
+/// and piece bounds to ±`MAX_CELL` keeps every cell index exact in `f64` and safe from `i64`
+/// overflow even far from the origin.
+const MAX_CELL: f64 = (MAX_KEY * (BRICK_SIDE as i64)) as f64;
+
 /// One body as the camera meets it now.
 struct Body<'a> {
     /// Where it is at the playhead, metres.
@@ -83,13 +101,26 @@ pub struct Matter<'a> {
 }
 
 /// The block of finest cells along one axis that have a sample point within `lo..=hi`, as
-/// `(first, one past the last)` indices from `origin`: cells of `pitch`, `k` samples a cell.
-/// `None` when no cell has.
+/// `(first, one past the last)` indices from `origin` clamped to ±[`MAX_CELL`]: cells of `pitch`,
+/// `k` samples a cell. `None` when no cell has.
 fn cell_span(lo: f64, hi: f64, origin: f64, pitch: f64, k: f64) -> Option<(i64, i64)> {
     // Cell c's samples are origin + pitch·(c + (s + ½)/k), s from 0 to k − 1.
-    let first = ((lo - origin) / pitch - 1.0 + 0.5 / k).ceil();
-    let last = ((hi - origin) / pitch - 0.5 / k).floor();
+    let first = ((lo - origin) / pitch - 1.0 + 0.5 / k).ceil().max(-MAX_CELL);
+    let last = ((hi - origin) / pitch - 0.5 / k).floor().min(MAX_CELL - 1.0);
     (last >= first).then_some((first as i64, last as i64 + 1))
+}
+
+fn clamp_cell(v: f64) -> i64 {
+    v.clamp(-MAX_CELL, MAX_CELL) as i64
+}
+
+fn cell_count(lo: [i64; 3], hi: [i64; 3]) -> u64 {
+    if (0..3).any(|a| lo[a] >= hi[a]) {
+        return 0;
+    }
+    ((hi[0] - lo[0]) as u64)
+        .saturating_mul((hi[1] - lo[1]) as u64)
+        .saturating_mul((hi[2] - lo[2]) as u64)
 }
 
 /// [`cell_span`] as the two faces, metres.
@@ -177,14 +208,41 @@ impl<'a> Matter<'a> {
     }
 
     /// The world's voxels that may be in `region`, as the ray query's occupancy: every cell of
-    /// the world's pieces within the region (and a cell round it), from the spec alone.
-    /// `None` when the scene has no world or none of it is there.
+    /// the world's pieces within the region (and a cell round it), from the spec alone, up to
+    /// [`MAX_COVER_CELLS`] finest cells (pieces past the cap are answered as boxes by
+    /// [`Self::world_region`]). `None` when the scene has no world or none of its cell-covered
+    /// pieces is there.
     fn cover(world: &WorldSpec, region: &Aabb) -> Option<ray::Occupancy> {
-        let grid = world.grid();
+        Self::world_region(world, region, None)
+    }
+
+    /// Splits `world`'s pieces in `region` deterministically between the ray query's cells (up to
+    /// [`MAX_COVER_CELLS`] finest cells across the region) and exact finest-lattice [`Solid`]s
+    /// (for any piece whose cells in `region` would push the total past [`MAX_COVER_CELLS`]).
+    /// When `solids_out` is `Some`, only the over-cap boxes are appended; when `None`, only the
+    /// within-cap cells are filled and returned.
+    fn world_region(
+        world: &WorldSpec,
+        region: &Aabb,
+        mut solids_out: Option<&mut Vec<Solid>>,
+    ) -> Option<ray::Occupancy> {
+        if world.pieces.is_empty() || (0..3).any(|a| !(region.min[a] <= region.max[a])) {
+            return None;
+        }
         let (pitch, k, o) = (world.pitch, f64::from(world.supersample.max(1)), world.origin);
         // The region's cells, a cell more all round (exclusive at the top).
-        let from: [i64; 3] = std::array::from_fn(|a| ((region.min[a] - o[a]) / pitch).floor() as i64 - 1);
-        let to: [i64; 3] = std::array::from_fn(|a| ((region.max[a] - o[a]) / pitch).floor() as i64 + 2);
+        let from: [i64; 3] =
+            std::array::from_fn(|a| clamp_cell(((region.min[a] - o[a]) / pitch).floor() - 1.0));
+        let to: [i64; 3] =
+            std::array::from_fn(|a| clamp_cell(((region.max[a] - o[a]) / pitch).floor() + 2.0));
+        if solids_out.is_some()
+            && cell_count(from, to).saturating_mul(world.pieces.len() as u64) <= MAX_COVER_CELLS
+        {
+            // Every piece in this region is guaranteed to fit inside `MAX_COVER_CELLS`: none goes
+            // to `solids`.
+            return None;
+        }
+        let mut used = 0u64;
         let mut cells = Cells { bricks: HashMap::new() };
         for piece in &world.pieces {
             match &piece.kind {
@@ -193,9 +251,27 @@ impl<'a> Matter<'a> {
                         cell_span(centre[a] - 0.5 * size[a], centre[a] + 0.5 * size[a], o[a], pitch, k)
                     };
                     if let (Some(x), Some(y), Some(z)) = (side(0), side(1), side(2)) {
-                        let lo = [0, 1, 2].map(|a| [x, y, z][a].0.max(from[a]));
-                        let hi = [0, 1, 2].map(|a| [x, y, z][a].1.min(to[a]));
-                        cells.fill(lo, hi);
+                        let spans = [x, y, z];
+                        let lo = [0, 1, 2].map(|a| spans[a].0.max(from[a]));
+                        let hi = [0, 1, 2].map(|a| spans[a].1.min(to[a]));
+                        let count = cell_count(lo, hi);
+                        if count == 0 {
+                            continue;
+                        }
+                        if used.saturating_add(count) <= MAX_COVER_CELLS {
+                            used += count;
+                            if solids_out.is_none() {
+                                cells.fill(lo, hi);
+                            }
+                        } else if let Some(out) = solids_out.as_deref_mut() {
+                            out.push(Solid {
+                                bounds: Aabb {
+                                    min: [0, 1, 2].map(|a| o[a] + spans[a].0 as f64 * pitch),
+                                    max: [0, 1, 2].map(|a| o[a] + spans[a].1 as f64 * pitch),
+                                },
+                                voxel: pitch,
+                            });
+                        }
                     }
                 }
                 PieceKind::Terrain { lo, hi, bottom, level, relief, wavelength, seed } => {
@@ -208,22 +284,33 @@ impl<'a> Matter<'a> {
                         wavelength: *wavelength,
                         seed: u64::from(*seed),
                     };
-                    Self::terrain(&terrain, region, (from, to), (o, pitch, k), &mut cells);
+                    Self::terrain(
+                        &terrain,
+                        region,
+                        (from, to),
+                        (o, pitch, k),
+                        &mut used,
+                        &mut cells,
+                        solids_out.as_deref_mut(),
+                    );
                 }
             }
         }
-        (!cells.bricks.is_empty()).then(|| ray::Occupancy::new(grid, cells.bricks.into_values()))
+        (!cells.bricks.is_empty()).then(|| ray::Occupancy::new(world.grid(), cells.bricks.into_values()))
     }
 
     /// The terrain's columns under `region`: one a cell (or a square of cells, where the region
     /// holds more than [`MAX_COLUMNS`] of them), from the floor to the surface, within `span`
-    /// (cell indices, exclusive at the top).
+    /// (cell indices, exclusive at the top). Filled as cells when within [`MAX_COVER_CELLS`], or
+    /// pushed as [`Solid`] columns on the finest lattice when past it.
     fn terrain(
         terrain: &Terrain,
         region: &Aabb,
         (from, to): ([i64; 3], [i64; 3]),
         (o, pitch, k): ([f64; 3], f64, f64),
+        used: &mut u64,
         cells: &mut Cells,
+        solids_out: Option<&mut Vec<Solid>>,
     ) {
         if region.min[2] > terrain.level + terrain.relief.abs() + pitch
             || region.max[2] < terrain.bottom - pitch
@@ -234,14 +321,17 @@ impl<'a> Matter<'a> {
         // The cells of the region that have a sample within the terrain's rectangle.
         let range = |a: usize| {
             let (first, last) = cells_within(terrain.lo[a], terrain.hi[a], o[a], pitch, k)?;
-            let from = cell(a, region.min[a]).max(cell(a, first + 0.5 * pitch));
-            let to = cell(a, region.max[a]).min(cell(a, last - 0.5 * pitch));
+            let from = cell(a, region.min[a]).max(cell(a, first + 0.5 * pitch)).max(-MAX_CELL);
+            let to = cell(a, region.max[a]).min(cell(a, last - 0.5 * pitch)).min(MAX_CELL - 1.0);
             (to >= from).then_some((from, to))
         };
         let (Some((i0, i1)), Some((j0, j1))) = (range(0), range(1)) else { return };
         // The lowest cell with a sample at or above the bottom.
-        let floor_cell = ((terrain.bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil() as i64;
+        let floor_cell = clamp_cell(((terrain.bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil());
         let stride = (((i1 - i0 + 1.0) * (j1 - j0 + 1.0)) / MAX_COLUMNS).sqrt().ceil().max(1.0);
+        let (x_cap, y_cap) = (clamp_cell(i1 + 1.0), clamp_cell(j1 + 1.0));
+        let mut columns: Vec<([i64; 3], [i64; 3], [i64; 3], [i64; 3])> = Vec::new();
+        let mut total = 0u64;
         let mut i = i0;
         while i <= i1 {
             let mut j = j0;
@@ -250,17 +340,42 @@ impl<'a> Matter<'a> {
                 let across = stride * pitch;
                 let surface = terrain.height(x + 0.5 * across, y + 0.5 * across);
                 // The last cell whose lowest sample is under the surface.
-                let top = (((surface - o[2]) / pitch - 0.5 / k).floor() as i64) + 1;
+                let top = clamp_cell(((surface - o[2]) / pitch - 0.5 / k).floor() + 1.0);
                 if top > floor_cell {
-                    let (i, j, s) = (i as i64, j as i64, stride as i64);
+                    let (ci, cj) = (clamp_cell(i), clamp_cell(j));
+                    let (ci_hi, cj_hi) = (clamp_cell(i + stride).min(x_cap), clamp_cell(j + stride).min(y_cap));
                     // Only the cells of the region's height are made: nothing asks below it.
-                    let lo = [i.max(from[0]), j.max(from[1]), floor_cell.max(from[2])];
-                    let hi = [(i + s).min(to[0]), (j + s).min(to[1]), top.min(to[2])];
-                    cells.fill(lo, hi);
+                    let lo = [ci.max(from[0]), cj.max(from[1]), floor_cell.max(from[2])];
+                    let hi = [ci_hi.min(to[0]), cj_hi.min(to[1]), top.min(to[2])];
+                    total = total.saturating_add(cell_count(lo, hi));
+                    columns.push((lo, hi, [ci, cj, floor_cell], [ci_hi, cj_hi, top]));
                 }
                 j += stride;
             }
             i += stride;
+        }
+        if total == 0 {
+            return;
+        }
+        if used.saturating_add(total) <= MAX_COVER_CELLS {
+            *used += total;
+            if solids_out.is_none() {
+                for (lo, hi, _, _) in columns {
+                    cells.fill(lo, hi);
+                }
+            }
+        } else if let Some(out) = solids_out {
+            for (_, _, col_lo, col_hi) in columns {
+                if (0..3).all(|a| col_lo[a] < col_hi[a]) {
+                    out.push(Solid {
+                        bounds: Aabb {
+                            min: [0, 1, 2].map(|a| o[a] + col_lo[a] as f64 * pitch),
+                            max: [0, 1, 2].map(|a| o[a] + col_hi[a] as f64 * pitch),
+                        },
+                        voxel: pitch,
+                    });
+                }
+            }
         }
     }
 
@@ -368,6 +483,9 @@ impl Occupancy for Matter<'_> {
             } else if body.radius > 0.0 {
                 Self::sphere(body.at, body.radius, region, out);
             }
+        }
+        if let Some(world) = &self.spec.world {
+            Self::world_region(world, region, Some(out));
         }
     }
 
@@ -506,7 +624,7 @@ mod tests {
 
     /// The scripted walks of `tests/fixtures/s20_walk_trace.txt`, one line for every twentieth
     /// frame of each: scene, frame, feet (x, y, z), on the ground, the voxel stood on.
-    fn trace(voxels: bool) -> String {
+    fn trace(engines: &HashMap<&str, Engine>, voxels: bool) -> String {
         use crate::walk::{Env, Walker, Wish};
         let s = crate::camera::Settings::from_data().walk;
         // Scene, eye, wish along (x, y), flying, seconds, jumping: through the town's terrain and
@@ -527,8 +645,7 @@ mod tests {
         ];
         let mut out = String::new();
         for (scene, eye, along, flying, seconds, jump) in cases {
-            let mut engine = Engine::new();
-            engine.run_line(&format!("load {scene}")).unwrap();
+            let engine = &engines[scene];
             let mut w = Walker { flying, ..Walker::at_eye(eye, &s) };
             let env = Env { gravity: 9.81, easing: 0.08 };
             for n in 0..(seconds * 60.0) as usize {
@@ -538,7 +655,7 @@ mod tests {
                     sneak: n % 200 > 150,
                     up: if flying { 1.0 } else { 0.0 },
                 };
-                let m = Matter::new(&engine, 0.0, &w.bounds(&s));
+                let m = Matter::new(engine, 0.0, &w.bounds(&s));
                 if voxels {
                     w.step(1.0 / 60.0, &wish, &m, &s, env);
                 } else {
@@ -583,12 +700,103 @@ mod tests {
         // same on_ground and the same voxel stood on. The fixture is that run's output, made
         // from S20's code, not from this one. Control: the same walks with the world's voxels
         // taken away (the boxes only) are not that trace.
+        let engines: HashMap<&str, Engine> = ["town", "world-box", "point"]
+            .into_iter()
+            .map(|scene| {
+                let mut engine = Engine::new();
+                engine.run_line(&format!("load {scene}")).unwrap();
+                (scene, engine)
+            })
+            .collect();
         let want = include_str!("../tests/fixtures/s20_walk_trace.txt");
-        let got = trace(true);
+        let got = trace(&engines, true);
         let gap = apart(want, &got);
         println!("the walks differ from S20's by {gap:.1e} m over {} samples", want.lines().count());
         assert!(gap < 1e-9, "the walks differ from S20's by {gap} m");
-        let without = apart(want, &trace(false));
+        let without = apart(want, &trace(&engines, false));
         assert!(without > 0.1, "control: without the voxels the walks differ by only {without}");
+    }
+
+    #[test]
+    fn millimetre_pitch_worlds_and_far_coordinates_stay_bounded() {
+        // Blocking 1 (`occupancy.rs`): at `MIN_PITCH = 1` mm, a walker-sized region spans > 10⁹
+        // finest cells, so `Matter` caps filled cells at `MAX_COVER_CELLS` and hands larger box
+        // and terrain pieces to `solids` on the exact finest lattice (`voxel = 0.001` m), while
+        // keeping small pieces on `voxels`; coordinates past `i64::MAX * pitch` never overflow.
+        use crate::walk::{Env, Walker, Wish};
+        use cav_sim::world::{MIN_PITCH, PieceSpec};
+        let mut scene = cav_sim::load("world-box").unwrap();
+        scene.room = None;
+        scene.floor = None;
+        let world = scene.world.as_mut().unwrap();
+        world.pitch = MIN_PITCH;
+        world.origin = [0.0; 3];
+        world.pieces = vec![
+            PieceSpec {
+                label: "slab".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [0.0, 0.0, -0.99], size: [10.0, 10.0, 2.0] },
+            },
+            PieceSpec {
+                label: "step-1mm".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [1.0, 0.0, 0.0105], size: [0.4, 0.6, 0.001] },
+            },
+            PieceSpec {
+                label: "wall-3mm".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [2.5, 0.0, 0.0115], size: [0.5, 1.0, 0.003] },
+            },
+            PieceSpec {
+                label: "hill".into(),
+                material: 0,
+                kind: PieceKind::Terrain {
+                    lo: [-10.0, 5.0],
+                    hi: [10.0, 25.0],
+                    bottom: -1.0,
+                    level: 0.2,
+                    relief: 0.05,
+                    wavelength: 8.0,
+                    seed: 3,
+                },
+            },
+        ];
+        let s = crate::camera::Settings::from_data().walk;
+        let env = Env { gravity: 9.81, easing: 0.08 };
+        let mut engine = Engine::new();
+        engine.apply(cav_engine::Command::load(scene)).unwrap();
+
+        let region = Aabb { min: [-0.5, -0.5, -0.5], max: [3.0, 10.0, 2.5] };
+        let matter = Matter::new(&engine, 0.0, &region);
+        let mut boxes = Vec::new();
+        matter.solids(&region, &mut boxes);
+        // Net + slab + wall-3mm + terrain columns (`<= MAX_COLUMNS`) go to `solids`; the 0.4 × 0.6
+        // × 0.001 m step (`240,000 <= MAX_COVER_CELLS` cells) stays in `voxels`.
+        assert!(boxes.len() <= 4_200, "bounded boxes: {}", boxes.len());
+        let occ = matter.voxels(&region).expect("the 1 mm step fits in MAX_COVER_CELLS");
+        assert_eq!(occ.cells().len() as u64, 400 * 600);
+
+        // Landing on the 1 mm slab (`top = 0.01` m), climbing the 1 mm step (`0.011` m), and
+        // stopping at the 3 mm (3-voxel) step (`x = 2.25` m: control proving `voxel = 0.001` m was
+        // not coarsened to centimetres).
+        let mut w = Walker { feet: [0.0, 0.0, 0.05], flying: false, ..Walker::default() };
+        for _ in 0..60 {
+            let m = Matter::new(&engine, 0.0, &w.bounds(&s));
+            w.step(1.0 / 60.0, &Wish::default(), &m, &s, env);
+        }
+        assert!(w.on_ground && (w.feet[2] - 0.01).abs() < 1e-9 && w.stood_on == MIN_PITCH, "{w:?}");
+        let east = Wish { along: [2.0, 0.0], ..Wish::default() };
+        for _ in 0..120 {
+            let m = Matter::new(&engine, 0.0, &w.bounds(&s));
+            w.step(1.0 / 60.0, &east, &m, &s, env);
+        }
+        assert!((w.feet[2] - 0.01).abs() < 1e-9, "walked onto and off the 1 mm step: {w:?}");
+        assert!((2.25 - w.bounds(&s).max[0]).abs() < 1e-3, "stopped by the 3 mm (3-voxel) ledge: {w:?}");
+
+        // Far `noclip` coordinates (`10¹⁸` m at 1 mm pitch) clamp cleanly without `i64` overflow.
+        let far = Aabb { min: [1.0e18; 3], max: [1.0e18 + 2.0; 3] };
+        let mut far_boxes = Vec::new();
+        matter.solids(&far, &mut far_boxes);
+        assert!(matter.voxels(&far).is_none());
     }
 }

@@ -601,17 +601,23 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 
 ## From TASK-S25-31 (the walk camera on the ray query's sweep)
 - **Keep the walk's cover across frames**: `Matter::cover` makes the cells of the move's region each
-  step (10 to 20 µs of a 47 to 56 µs step in `town`, one terrain height a column). The walker moves
-  centimetres a frame: a cover made for a region a metre bigger and reused while the next regions lie
-  inside it would cost a tenth, with the spec compared by value to know when it changed.
+  step (one terrain height a column). The walker moves centimetres a frame: a cover made for a region
+  a metre bigger and reused while the next regions lie inside it would cost a tenth, with the spec
+  compared by value to know when it changed.
 - **Prune a sweep before the exact test**: `Occupancy::sweep` runs `first_contact` on every occupied
-  cell under the swept bounds (a cell more all round); a test of the cell's planes against the box's
-  perpendicular range first would drop the margin cells at a few comparisons each.
-- **Only the terrain's surface shell as cells**: the walk's columns go down to the bottom of the
-  region (7 cells under the feet) and every sweep visits them; a shell of a metre would halve that,
-  but a camera buried deeper than the shell would no longer be lifted (S20 lifts it): decide with the
-  noclip-off case in mind.
+  cell under the leading face's swept bounds (a cell more all round); a test of the cell's planes
+  against the box's perpendicular range first would drop the margin cells at a few comparisons each.
+- **Only the terrain's surface shell as cells**: `Matter::terrain` fills columns down to the bottom of
+  the region; a shell of a metre would fill fewer cells, though `highest_overlapping` and the
+  leading-face sweep already skip deeper cells unless the camera is below the shell.
 - **Resident chunks for the walk where they are resident** (the plan's §2 wording): the walk uses the
   cover alone, as S20's did. It differs from the drawn cells by one cell at supersample ≥ 2 on terrain;
   the cover would follow the drawing at a price in determinism (the walk would change as streaming fills).
+- **Collide with `WorldSpec::base` (`Plane`, `Sphere`) and zero-density carvings**: `Matter` leaves
+  `world.base` out and treats every piece as solid whatever its density, so in `plane` the ground slab
+  is passed through and the `"air"` ditch is solid. Supporting the base where no zero-density piece
+  carves it out would match what is drawn and read.
+- **Turn voxel-body collision with `pose.rotation`**: `Matter` places `VoxTree` leaves at
+  `body.position` in unrotated axes; sweeping the walker in the body's oriented frame (once
+  TASK-S25-32 puts bodies on `ray::Occupancy`) would collide with turned bodies where they are drawn.
 

@@ -130,10 +130,9 @@ struct Near {
     voxels: Option<ray::Occupancy>,
 }
 
-/// How far ahead of a box's face along its move the sweep starts, metres: a face the box is
-/// resting against to rounding (inside it by less than this) is not in the way of a move away from
-/// it. Half of [`EPS`].
-const AHEAD: f64 = 0.5 * EPS;
+/// The most sub-sweeps [`Near::clip_voxels`] runs when a single sweep hits
+/// [`ray::MAX_SWEEP_CELLS`], before halting safely at the furthest verified empty distance.
+const MAX_SUB_SWEEPS: u32 = 64;
 
 fn vec3(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
@@ -156,13 +155,10 @@ impl Near {
     /// The highest top of the matter `b` overlaps by more than [`EPS`], if any.
     fn top(&self, b: &Aabb) -> Option<f64> {
         let boxes = self.solids.iter().filter(|s| s.bounds.overlaps(b)).map(|s| s.bounds.max[2]);
-        let cells = self.voxels.iter().flat_map(|occupancy| {
+        let cells = self.voxels.iter().filter_map(|occupancy| {
             let inner = b.grown([-EPS; 3]);
-            let grid = *occupancy.grid();
-            occupancy
-                .overlapping(vec3(inner.min), vec3(inner.max))
-                .into_iter()
-                .map(move |cell| ray::plane(&grid, 2, cell[2] + 1))
+            let z = occupancy.highest_overlapping(vec3(inner.min), vec3(inner.max))?;
+            Some(ray::plane(occupancy.grid(), 2, z + 1))
         });
         boxes.chain(cells).fold(None, |top, z| Some(top.map_or(z, |t: f64| t.max(z))))
     }
@@ -183,29 +179,88 @@ impl Near {
         (best, by)
     }
 
-    /// The world's voxels' part of [`Self::clip`]: the move cut short at the first cell the swept
-    /// box meets, and the cell's side. The box is shrunk by [`EPS`] across the move, so that what
-    /// it overlaps by no more is beside it (as [`clip`] has it), and starts [`AHEAD`] ahead.
+    /// The world's voxels' part of [`Self::clip`]: the move cut short at the first cell the
+    /// leading face of `b` meets (`docs/slices/S25.md` §2), and the cell's side. Across the move
+    /// `b` is shrunk by [`EPS`] so that what it overlaps by no more is beside it (as [`clip`] has
+    /// it); along the move only the leading face (`half[axis] = 0`) is swept, starting `back`
+    /// ([`EPS`], or one ulp far from the origin where [`EPS`] is below half an ulp) behind the
+    /// leading face so a resting overlap up to [`EPS`] ahead stops at 0 while trailing cells
+    /// behind the box are never touched. When a sweep hits [`ray::MAX_SWEEP_CELLS`], its reach is
+    /// subdivided and never treated as clear.
     fn clip_voxels(&self, b: &Aabb, axis: usize, d: f64) -> Option<(f64, f64)> {
         let occupancy = self.voxels.as_ref()?;
         if d == 0.0 {
             return None;
         }
         let sign = d.signum();
-        let centre = [0, 1, 2].map(|a| 0.5 * (b.min[a] + b.max[a]));
-        let half = [0, 1, 2].map(|a| 0.5 * (b.max[a] - b.min[a]) - if a == axis { 0.0 } else { EPS });
-        let mut origin = centre;
-        origin[axis] += sign * AHEAD;
+        let mut origin = [0.0; 3];
+        let mut half = [0.0; 3];
+        for a in 0..3 {
+            if a == axis {
+                continue;
+            }
+            let lo = b.min[a] + EPS;
+            let hi = (b.max[a] - EPS).min(b.max[a].next_down());
+            if lo >= hi {
+                return None;
+            }
+            origin[a] = 0.5 * (lo + hi);
+            half[a] = (origin[a] - lo).min(hi - origin[a]).max(0.0);
+        }
+        let lead = if d > 0.0 { b.max[axis] } else { b.min[axis] };
+        let step_back = EPS.min(0.25 * (b.max[axis] - b.min[axis]).max(0.0));
+        origin[axis] = if d > 0.0 {
+            (lead - step_back).min(lead.next_down())
+        } else {
+            (lead + step_back).max(lead.next_up())
+        };
+        let back = (lead - origin[axis]).abs();
         let mut direction = [0.0; 3];
         direction[axis] = sign;
-        let reach = d.abs() - AHEAD;
-        if reach <= 0.0 {
-            return None;
+        let reach = d.abs() + 2.0 * back;
+        let pitch = occupancy.grid().pitch;
+        let finish = |t: f64| {
+            let moved = (t - back).max(0.0).min(d.abs());
+            (moved < d.abs()).then_some((sign * moved, pitch))
+        };
+        let first = occupancy.sweep(vec3(origin), vec3(direction), half, reach);
+        if !first.stopped {
+            return first.hit.and_then(|hit| finish(hit.t));
         }
-        let hit = occupancy.sweep(vec3(origin), vec3(direction), half, reach).hit?;
-        // A hit at time 0 is a face the box already touches (or is within `AHEAD` of): no move.
-        let moved = if hit.t > 0.0 { (hit.t + AHEAD).min(d.abs()) } else { 0.0 };
-        (moved < d.abs()).then_some((sign * moved, occupancy.grid().pitch))
+        // `MAX_SWEEP_CELLS` reached: walk `reach` in adaptive parts; if even a sub-cell slice or
+        // the call budget is exhausted, halt safely at the furthest verified empty distance.
+        let mut cursor = 0.0;
+        let mut seg = 0.5 * reach;
+        let mut calls = 0u32;
+        while cursor < reach {
+            if calls >= MAX_SUB_SWEEPS {
+                return finish(cursor);
+            }
+            let step = seg.min(reach - cursor);
+            let mut sub_origin = origin;
+            sub_origin[axis] += sign * cursor;
+            calls += 1;
+            let cast = occupancy.sweep(vec3(sub_origin), vec3(direction), half, step);
+            if cast.stopped {
+                let next_seg = 0.5 * step;
+                if step <= 0.5 * pitch || next_seg == 0.0 || next_seg == step {
+                    return finish(cursor);
+                }
+                seg = next_seg;
+                continue;
+            }
+            if let Some(hit) = cast.hit {
+                return finish(cursor + hit.t);
+            }
+            cursor += step;
+            if cursor + step == cursor {
+                break;
+            }
+            if cast.steps < ray::MAX_SWEEP_CELLS / 4 {
+                seg = (seg * 2.0).min(reach - cursor);
+            }
+        }
+        None
     }
 }
 
@@ -913,5 +968,243 @@ mod tests {
         assert_eq!(walker.feet[2], 7.0);
         assert!(!walker.inside(&world, &s), "on the top, touching");
         assert!(!standing([0.0, 0.0, 1.0]).inside(&Cells::of(&[]), &s), "control: nothing to be inside");
+    }
+
+    #[test]
+    fn coasting_and_grazing_against_voxel_walls_never_climb_roofs() {
+        // Blocking 2a: an exponentially easing velocity (`wish.along = [0, 1.5]` after releasing W
+        // near a wall, so the `< 1e-4` snap does not fire) or a grazing velocity (`<= 3e-8` m/s)
+        // takes sub-`0.5 * EPS` steps toward a voxel wall. Every non-zero move must still clip to
+        // 0 against the wall so `b.max` never drifts past `wall + EPS` and triggers `lift_through`
+        // onto the roof. Control: leaving moves with `|dx| <= 0.5 * EPS` unclipped pushes `b.max`
+        // past `3.0 + EPS` and lifts the walker to `z = 5.0` m.
+        let s = settings();
+        let wall = solid([3.0, -12.0, 0.0], [4.0, 12.0, 5.0]);
+        let world = Cells::of(&[small_floor(), wall]);
+        let half_w = 0.5 * s.width;
+
+        // Releasing W `v₀·τ − 2·EPS` before the wall while strafing north (`wish.along = [0, 1.5]`):
+        // the easing tail reaches the wall with `dx ≤ 0.5 * EPS` and would coast to `3.0 + 2·EPS`.
+        let start_x = 3.0 - half_w - s.speed * ENV.easing + 2.0 * EPS;
+        let mut coasting = Walker {
+            feet: [start_x, 0.0, 0.0],
+            velocity: [s.speed, 1.5, 0.0],
+            flying: false,
+            on_ground: true,
+            stood_on: VOXEL,
+            noclip: false,
+        };
+        let strafe = Wish { along: [0.0, 1.5], ..Wish::default() };
+        run(&mut coasting, &world, strafe, 5.0, DT);
+        assert!(coasting.feet[2].abs() < 1e-9 && coasting.bounds(&s).max[0] <= 3.0 + EPS, "{coasting:?}");
+        assert_eq!(coasting.velocity[0], 0.0);
+
+        // Grazing walk right at the wall face (`vx = 2e-8` m/s -> `dx ≈ 3.3e-10 < 0.5 * EPS`).
+        let mut grazing = standing([3.0 - half_w, 0.0, 0.0]);
+        run(&mut grazing, &world, Wish { along: [2.0e-8, 1.5], ..Wish::default() }, 5.0, DT);
+        assert!(grazing.feet[2].abs() < 1e-9 && grazing.bounds(&s).max[0] <= 3.0 + EPS, "{grazing:?}");
+        assert_eq!(grazing.velocity[0], 0.0);
+
+        // Control: the old `|dx| <= 0.5 * EPS` bypass lets the coasting tail cross `3.0 + EPS`,
+        // putting the box inside the wall so `lift` teleports it onto the 5 m roof.
+        let mut bypassed = Walker {
+            feet: [start_x, 0.0, 0.0],
+            velocity: [s.speed, 1.5, 0.0],
+            flying: false,
+            on_ground: true,
+            stood_on: VOXEL,
+            noclip: false,
+        };
+        let mut near = Near::default();
+        near.fill(&world, &Aabb { min: [-2.0, -2.0, -1.0], max: [5.0, 10.0, 6.0] });
+        for _ in 0..300 {
+            let (vx, dx) = ease(bypassed.velocity[0], 0.0, DT, ENV.easing);
+            bypassed.velocity[0] = vx;
+            if dx.abs() <= 0.5 * EPS {
+                bypassed.feet[0] += dx;
+            } else {
+                let (mx, _) = near.clip(&bypassed.bounds(&s), 0, dx);
+                bypassed.feet[0] += mx;
+                if mx != dx {
+                    bypassed.velocity[0] = 0.0;
+                }
+            }
+            if bypassed.inside(&world, &s) {
+                bypassed.lift(&world, &s);
+                break;
+            }
+        }
+        assert_eq!(bypassed.feet[2], 5.0, "control: sub-AHEAD bypass teleports onto the roof");
+    }
+
+    #[test]
+    fn leading_face_sweep_walks_away_from_resting_walls_and_far_from_origin() {
+        // Blocking 2b: (1) a box resting against a trailing voxel wall within `(0.5 * EPS, EPS]`
+        // walks away cleanly on the first step because only its leading face is swept; (2) the
+        // same walk at K2's `2²⁴` m (`16,777,216` m) offset agrees with the origin walk, neither
+        // sticking to trailing walls nor catching on perpendicular floors or ceilings where `EPS`
+        // is below half an ulp (`1 ulp = 3.73e-9` m). Control: sweeping the full box depth from
+        // `0.5 * EPS` ahead hits the trailing wall cell at `t = 0`.
+        use cav_core::voxel::world::{BRICK_SIDE, Brick, ChunkKey, WorldGrid};
+        let s = settings();
+        let half_w = 0.5 * s.width;
+        let west_wall = solid([-1.0, -4.0, 0.0], [0.0, 4.0, 5.0]);
+        let east_wall = solid([3.0, -4.0, 0.0], [4.0, 4.0, 5.0]);
+        let ceiling = solid([-4.0, -4.0, 3.0], [4.0, 4.0, 4.0]);
+        let floor = solid([-4.0, -4.0, -1.0], [4.0, 4.0, 0.0]);
+        let boxes = [floor, west_wall, east_wall, ceiling];
+        let world = Cells::of(&boxes);
+
+        // Resting overlap of `0.8 * EPS` (`> 0.5 * EPS`, `<= EPS`) against `west_wall` (`x = 0`).
+        let mut resting = standing([half_w - 0.8 * EPS, 0.0, 0.0]);
+        assert!(!resting.inside(&world, &s), "within EPS is touching, not inside");
+        resting.step(DT, &Wish { along: [s.speed, 0.0], ..Wish::default() }, &world, &s, ENV);
+        assert!(resting.feet[0] > half_w + 1.0e-3, "walked away on the first step: {resting:?}");
+
+        // Control: a full-box sweep starting `0.5 * EPS` ahead hits `west_wall` at `t = 0`.
+        let b = standing([half_w - 0.8 * EPS, 0.0, 0.0]).bounds(&s);
+        let full_half = [0, 1, 2].map(|a| 0.5 * (b.max[a] - b.min[a]) - if a == 0 { 0.0 } else { EPS });
+        let full_origin = Vec3::new(0.5 * (b.min[0] + b.max[0]) + 0.5 * EPS, 0.0, 0.9);
+        let pinned = world.0.sweep(full_origin, Vec3::X, full_half, 0.1).hit;
+        assert_eq!(pinned.map(|h| h.t), Some(0.0), "control: full-box sweep hits trailing wall at t = 0");
+
+        // At `2²⁴` m (`16,777,216` m) on every axis: walk into west wall, walk away to east wall,
+        // and fly up into the ceiling while sliding east.
+        let shift = 16_777_216.0_f64;
+        let side = i64::from(BRICK_SIDE);
+        let mut far_bricks: std::collections::HashMap<ChunkKey, Brick> = std::collections::HashMap::new();
+        for bx in &boxes {
+            let lo = bx.bounds.min.map(|v| (v / VOXEL).round() as i64);
+            let hi = bx.bounds.max.map(|v| (v / VOXEL).round() as i64);
+            for z in lo[2]..hi[2] {
+                for y in lo[1]..hi[1] {
+                    for x in lo[0]..hi[0] {
+                        let key = ChunkKey::new(x.div_euclid(side), y.div_euclid(side), z.div_euclid(side));
+                        far_bricks.entry(key).or_insert_with(|| Brick::empty(0, key)).set([
+                            x.rem_euclid(side) as u32,
+                            y.rem_euclid(side) as u32,
+                            z.rem_euclid(side) as u32,
+                        ]);
+                    }
+                }
+            }
+        }
+        let far_grid = WorldGrid { origin: Vec3::from_array([shift; 3]), pitch: VOXEL, supersample: 1 };
+        let far_world = Cells(ray::Occupancy::new(far_grid, far_bricks.into_values()));
+
+        let mut near_w = standing([1.0, 0.0, 0.0]);
+        let mut far_w = standing([shift + 1.0, shift, shift]);
+        for (wish, secs) in [
+            (Wish { along: [-s.speed, 0.0], ..Wish::default() }, 1.0),
+            (Wish { along: [s.speed, 0.5], ..Wish::default() }, 1.5),
+        ] {
+            run(&mut near_w, &world, wish, secs, DT);
+            run(&mut far_w, &far_world, wish, secs, DT);
+            for a in 0..3 {
+                assert!(
+                    ((far_w.feet[a] - shift) - near_w.feet[a]).abs() < 1e-6,
+                    "axis {a}: far {:?} vs near {:?}",
+                    far_w.feet,
+                    near_w.feet
+                );
+            }
+        }
+        // Flying up into the ceiling at `shift + 3.0` while sliding north must not snag on the
+        // ceiling face once `b.max[2] == shift + 3.0`.
+        let mut flyer = Walker { feet: [shift + 1.0, shift, shift + 1.0], ..Walker::default() };
+        run(&mut flyer, &far_world, Wish { up: 4.0, along: [0.0, 2.0], ..Wish::default() }, 1.5, DT);
+        assert!(((flyer.bounds(&s).max[2] - shift) - 3.0).abs() < 1e-6, "{flyer:?}");
+        assert!((flyer.feet[1] - shift) > 2.0, "slid along the ceiling at 2^24 m: {flyer:?}");
+    }
+
+    #[test]
+    fn dense_fine_pitch_sweeps_and_mixed_solids_and_voxels_hold() {
+        // Blocking 1 (`walk.rs`) & Non-blocking 2: (1) when a single `sweep` exceeds
+        // `MAX_SWEEP_CELLS` (`stopped == true`, `hit == None`), `Near::clip_voxels` subdivides the
+        // reach and lands on the floor instead of passing through it; (2) when `solids` and
+        // `voxels` coexist at different pitches, `Near::clip` takes the nearer stop and breaks a
+        // tie in favour of the larger voxel height.
+        use cav_core::voxel::world::{Brick, ChunkKey, WorldGrid};
+        let s = settings();
+
+        // 5 mm pitch solid floor `z = -1.60..0.0` (`[0..0.64, 0..0.64, -1.60..0.0]` = 4 × 4 × 10
+        // full bricks = 5,242,880 > MAX_SWEEP_CELLS cells): a 2.0 m downward sweep from `z = 0.4`
+        // saturates `MAX_SWEEP_CELLS` in one call, so subdivision must catch `z = 0.0`.
+        let pitch = 0.005;
+        let grid = WorldGrid { origin: Vec3::new(-0.32, -0.32, 0.0), pitch, supersample: 1 };
+        let mut bricks = Vec::new();
+        for kz in -10..0 {
+            for ky in 0..4 {
+                for kx in 0..4 {
+                    bricks.push(Brick {
+                        level: 0,
+                        key: ChunkKey::new(kx, ky, kz),
+                        bits: vec![u32::MAX; Brick::WORDS],
+                        mask: u64::MAX,
+                        materials: [1; 64],
+                    });
+                }
+            }
+        }
+        let dense = Cells(ray::Occupancy::new(grid, bricks));
+        // Confirm a raw 2.0 m sweep genuinely hits `MAX_SWEEP_CELLS` (`stopped == true`, `hit == None`).
+        let raw = dense.0.sweep(
+            Vec3::new(0.0, 0.0, 0.4),
+            Vec3::new(0.0, 0.0, -1.0),
+            [0.3 - EPS, 0.3 - EPS, 0.0],
+            2.0,
+        );
+        assert!(raw.stopped && raw.hit.is_none(), "precondition: single sweep saturates cap: {raw:?}");
+
+        let mut falling = Walker {
+            feet: [0.0, 0.0, 0.4],
+            velocity: [0.0, 0.0, -50.0],
+            flying: false,
+            on_ground: false,
+            stood_on: 0.0,
+            noclip: false,
+        };
+        falling.step(0.04, &Wish::default(), &dense, &s, ENV);
+        assert!(
+            falling.on_ground && falling.feet[2].abs() < 1e-9 && falling.stood_on == pitch,
+            "landed on z = 0 instead of passing through on Cast::stopped: {falling:?}"
+        );
+
+        // Mixed `solids` + `voxels`: a 0.5 m step at `x = 2.0` shared at the exact same face by a
+        // 0.25 m voxel block (2 voxels tall alone: unclimbed) and a 0.5 m `Solid` (1 voxel tall:
+        // climbed via `Near::clip`'s tie-break `voxel.max(pitch)`), followed by a voxel wall at
+        // `x = 4.0`. Control: without the `Solid`, the 0.5 m voxel ledge is not climbed.
+        struct Mixed {
+            solids: Vec<Solid>,
+            voxels: ray::Occupancy,
+        }
+        impl Occupancy for Mixed {
+            fn solids(&self, region: &Aabb, out: &mut Vec<Solid>) {
+                out.extend(self.solids.iter().filter(|s| s.bounds.grown([EPS; 3]).overlaps(region)));
+            }
+            fn voxels(&self, _region: &Aabb) -> Option<ray::Occupancy> {
+                Some(self.voxels.clone())
+            }
+        }
+        let ledge_vox = solid([2.0, -4.0, 0.0], [5.0, 4.0, 0.5]);
+        let wall_vox = solid([4.0, -4.0, 0.0], [5.0, 4.0, 3.0]);
+        let vox_only = Cells::of(&[small_floor(), ledge_vox, wall_vox]);
+        let mixed = Mixed {
+            solids: vec![Solid { bounds: Aabb { min: [2.0, -4.0, 0.0], max: [3.5, 4.0, 0.5] }, voxel: 0.5 }],
+            voxels: vox_only.0.clone(),
+        };
+        let east = Wish { along: [s.speed, 0.0], ..Wish::default() };
+        let mut on_mixed = standing([0.0, 0.0, 0.0]);
+        run(&mut on_mixed, &mixed, east, 2.0, DT);
+        assert!(
+            (on_mixed.feet[2] - 0.5).abs() < 1e-9 && (4.0 - on_mixed.bounds(&s).max[0]).abs() < 1e-3,
+            "climbed the tied 0.5 m step and stopped at the voxel wall: {on_mixed:?}"
+        );
+        let mut on_vox_only = standing([0.0, 0.0, 0.0]);
+        run(&mut on_vox_only, &vox_only, east, 2.0, DT);
+        assert!(
+            on_vox_only.feet[2].abs() < 1e-9 && (2.0 - on_vox_only.bounds(&s).max[0]).abs() < 1e-3,
+            "control: 0.5 m of 0.25 m voxels alone is 2 voxels tall and not climbed: {on_vox_only:?}"
+        );
     }
 }
