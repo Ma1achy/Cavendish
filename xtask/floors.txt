@@ -194,12 +194,15 @@
 # quick tests (cav-infer: 12 in tests/likelihood.rs, 6 in tests/baseline.rs; cav: bench option
 # parsing and cli_bench_crb_prints_table_and_shares); merged with main after TASK-S25-32:
 # quick 1132 + 20 = 1152.
+# TASK-S6-13 (live motion, plus PR 356 review fixes): 47 new quick tests (cav-sim: 9 in live::tests,
+# 11 in tests/live_motion.rs, 20 in tests/live_review.rs; cav-render: 2 in path::tests; cav: 5 in
+# tests/spawn.rs and bench::tests); merged with main after TASK-S11-05: quick 1152 + 47 = 1199.
 # TASK-S25-35 (cav-prof, the profiler's facade): 12 new quick tests (cav-prof: 2 of histogram, 1 of
 # ring, 2 of overhead, PR-P3 probe/poison, PE .text parser, spans/counters/gauges/tags/self-time,
 # cross-thread context/adopt and thread-exit flush, PR-P2a-e overhead bounds and planted controls;
 # cav-sim: PR-P1 bit-identity with poison and scene controls, source scan); merged with main after
-# TASK-S11-05: quick 1152 + 12 = 1164.
-quick 1164
+# TASK-S6-13: quick 1199 + 12 = 1211.
+quick 1211
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

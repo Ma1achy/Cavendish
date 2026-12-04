@@ -163,21 +163,36 @@ fn flat(signal: &Signal) -> impl Iterator<Item = (usize, usize)> + '_ {
     (0..signal.towers).flat_map(move |d| (0..signal.count(d)).map(move |k| (d, k)))
 }
 
-/// The first value of the signal that is not a number, as a place a person can find.
-fn first_nan(signal: &Signal) -> Option<String> {
-    for (name, values) in [("ΔΦ", &signal.gradiometer), ("δφ₁", &signal.lower), ("δφ₂", &signal.upper)]
-    {
-        if let Some(at) = values.iter().position(|value| value.is_nan()) {
+/// The first value of the signal that is not a valid finite number (or `+∞` where a half-space
+/// floor or a capped walk allows it), as a place a person can find.
+fn first_bad(spec: &SceneSpec, signal: &Signal) -> Option<String> {
+    let half_space = spec.floor.as_ref().is_some_and(|f| f.kind == crate::FloorKind::HalfSpace);
+    for (name, values, allow_pos_inf) in [
+        ("ΔΦ", &signal.gradiometer, false),
+        ("δφ₁", &signal.lower, half_space),
+        ("δφ₂", &signal.upper, half_space),
+    ] {
+        let bad = values
+            .iter()
+            .position(|v| if allow_pos_inf { v.is_nan() || *v == f64::NEG_INFINITY } else { !v.is_finite() });
+        if let Some(at) = bad {
             // The tower whose stretch holds it, and the shot within that tower's.
             let tower = signal.starts.partition_point(|start| *start <= at) - 1;
             let k = at - signal.starts[tower];
+            let why = if values[at].is_nan() { "is not a number" } else { "is infinite" };
             return Some(format!(
-                "{name} of tower {} at shot {} (read out at {} s) is not a number",
+                "{name} of tower {} at shot {} (read out at {} s) {why}",
                 tower + 1,
                 k + 1,
                 signal.readout(tower, k)
             ));
         }
+    }
+    if signal.estimate.is_nan() || signal.estimate < 0.0 {
+        return Some("the signal's error estimate is not a number".into());
+    }
+    if let Some(d) = signal.estimates.iter().position(|e| e.is_nan() || *e < 0.0) {
+        return Some(format!("the error estimate of tower {} is not a number", d + 1));
     }
     None
 }
@@ -228,9 +243,9 @@ pub fn write_with(
             spec.array.towers.len()
         ));
     }
-    if let Some(place) = first_nan(signal) {
+    if let Some(place) = first_bad(spec, signal) {
         return Err(format!(
-            "{place}; a bundle is never written with one (its bits would differ from run to run)"
+            "{place}; a bundle is never written with one (its bits would differ from run to run, or a law blew up)"
         ));
     }
     // The nominal clock: the array's own instrument's readouts, on which the tracks are given. A
@@ -258,6 +273,28 @@ pub fn write_with(
             body.mass_with(lent).map_or_else(|| body.mass_in(spec), Ok)
         })
         .collect::<Result<Vec<f64>, String>>()?;
+    if let Some(n) = masses.iter().position(|m| !m.is_finite()) {
+        return Err(format!("`{}`: mass is not a finite number", spec.bodies[n].label));
+    }
+    let poses = crate::Poses::new(spec);
+    if poses.tracks().is_some() {
+        for (n, body) in spec.bodies.iter().enumerate() {
+            if body.motion.as_live().is_none() {
+                continue;
+            }
+            for &t in time.iter() {
+                let pose = poses.pose(n, t);
+                let pos = pose.position.to_array();
+                let rot = [pose.rotation.w, pose.rotation.x, pose.rotation.y, pose.rotation.z];
+                if !pos.iter().all(|v| v.is_finite()) || !rot.iter().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "`{}` at {} s: pose is not a finite number (an unstable live law)",
+                        body.label, t
+                    ));
+                }
+            }
+        }
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut listed: Vec<Listed> = Vec::new();
     let mut list = |name, shape: &[usize], dtype, unit, about| {
@@ -472,10 +509,11 @@ pub fn write_with(
         "each tower's base x, y, z, then the quaternion w, x, y, z of its axis (upright)",
     );
 
-    let gravity = spec.array.instrument.gravity;
     let mut file = create(dir, "source_position.npy")?;
-    let positions =
-        spec.bodies.iter().flat_map(|body| time.iter().flat_map(move |time| body.position(*time, gravity)));
+    let positions = (0..bodies).flat_map(|n| {
+        let poses = &poses;
+        time.iter().flat_map(move |time| poses.position(n, *time).to_array())
+    });
     let written = npy::write_f64(&mut file, &[bodies, nominal, 3], positions);
     finish(dir, "source_position.npy", written, file)?;
     list(
@@ -489,9 +527,10 @@ pub fn write_with(
     // How each body is turned at each of those times, a unit quaternion w, x, y, z (body frame to
     // world frame): the identity for a body that does not turn (TASK-S6-09).
     let mut file = create(dir, "source_orientation.npy")?;
-    let rotations = spec.bodies.iter().flat_map(|body| {
+    let rotations = (0..bodies).flat_map(|n| {
+        let poses = &poses;
         time.iter().flat_map(move |time| {
-            let q = body.pose(*time, gravity).rotation;
+            let q = poses.rotation(n, *time);
             [q.w, q.x, q.y, q.z]
         })
     });
