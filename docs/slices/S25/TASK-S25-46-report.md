@@ -53,8 +53,15 @@ Built `TASK-S25-46` (`WL-M1` and `WL-M4` of `docs/research/world-lod-and-town.md
 | `WL-M4` pose/`CutAway` cache, `MeshOverVoxels`, `Section` & LRU caps (`scene.rs`, `greedy_memory.rs`) | Rigid pose & `CutAway` hit cache; wireframe & `Section` insets intact; `≤ 64` entries & `≤ 16 MiB` | `1` miss + `7` hits across pose/`10 km` shifts; `1` miss + `1` hit on 3D `CutAway`; `84` colourings stay `≤ 64` entries; `20 × ~1.07 MiB` meshes evict to `14` (`≤ 16 MiB`) & `> 16 MiB` entry refused | Uncached rebuild misses every frame; unbounded byte sum (`~21.4 MiB`) exceeds `MAX_BODY_MESH_CACHE_BYTES` |
 | `WL-M4` persistent `SceneBuffers` (`renderer.rs`, `gpu_draw.rs`) | `0` `create_buffer_init` in `renderer.rs`; `0` warm steady-frame buffer/bind-group creations | `0` `.create_buffer_init(` sites; `2` grow-only allocs across `500` frames; 12 GPU frames + `sphere` → `unit_cube` tail test match cold `Renderer` byte-for-byte | Per-frame `create_buffer_init` allocates `499` buffers across `500` frames |
 
-## GPU Tests for Coordinator Verification
+## GPU Verification on Build PC (`GTX 1660 SUPER`, Vulkan)
 
-- `cargo test -p cav-render --test gpu_world gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`
-- `cargo test -p cav-render --test gpu_draw gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views`
-- Existing regression checks in `cav-render`: `gpu_each_draw_mode_draws`, `gpu_a_turned_body_draws_turned`, `gpu_the_world_draws_the_same_from_one_buffer`, `gpu_world_culling_matches_the_cpu`
+- **84 / 84** `gpu_` tests pass (`gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`,
+  `gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views` with `tower: 1` `Phase` and
+  `Material`-vs-`Phase` cache invalidation control, all G1 flight/stand-in/band/flicker tests,
+  `gpu_the_world_draws_the_same_from_one_buffer`, `gpu_each_draw_mode_draws`, and
+  `gpu_a_turned_body_draws_turned`).
+- **Golden image note (`crates/cav-render/tests/golden/turned-box-60.png`):** greedy-merging the
+  `1.6 × 0.6 × 0.4 m` cuboid's 24 coplanar top-face leaf quads into one straight `1.6 × 0.6 m`
+  quad removed 7 intermediate `f32`/subpixel vertex snaps along the 60°-turned oblique edge,
+  changing **1 of 480,000** (`800 × 600`) pixels at `(591, 275)` from `(15, 41, 78, 255)` to
+  `(10, 10, 10, 255)`. Visually inspected and re-recorded per `gpu_turned.rs:120-124`.
