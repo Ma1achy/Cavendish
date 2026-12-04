@@ -1,0 +1,28 @@
+﻿# ==========================================================================================
+# AUDIT 3: REVERSED-Z DEPTH, CLUSTER + TWO-PHASE HI-Z CULLING & OCTREE OPTIMISATIONS
+# ==========================================================================================
+
+## 1. IEEE-754 f32 Depth Precision (`near = 0.02 m`)
+  Distance z |  Fwd-Z (far=5km) |  Fwd-Z (far=10Mm) |  Inf Reversed-Z |  Gain vs 5km
+------------------------------------------------------------------------------------
+      0.05 m |       0.0000 mm |        0.0000 mm |     0.00000 mm |        2.0x
+      1.00 m |       0.0030 mm |        0.0030 mm |     0.00009 mm |       32.0x
+     10.00 m |       0.2980 mm |        0.2980 mm |     0.00116 mm |      256.0x
+    100.00 m |      29.8022 mm |       29.8023 mm |     0.00728 mm |     4096.0x
+   1000.00 m |    2980.2203 mm |     2980.2322 mm |     0.09095 mm |    32767.9x
+   4500.00 m |   60349.4614 mm |    60349.7027 mm |     0.46043 mm |   131071.5x
+ 100000.00 m |      CLIPPED/INF |       29802.3 m  |     7.10543 mm |        INFx
+6371000.00 m |      CLIPPED/INF |           inf m  |   450.63554 mm |        INFx
+
+Coplanar fine-vs-coarse z-fight samples (1,000 trials across 2 m .. 4.5 km): Forward-Z=451/1000, Reversed-Z unbiased=0/1000, Reversed-Z + 2-ULP slope bias=0/1000
+
+## 2. 64-Quad Cluster Compaction + Two-Phase Reversed-Z Hi-Z Occlusion Culling
+Scene                |   Slots (Res/Fr/HiZ) | Legacy VS Verts |  BSearch Loads | Cluster+HiZ Verts |  VS Cut | Holes (1P/2P)
+----------------------------------------------------------------------------------------------------------------------------
+s5-town (surface)    |          1353/428/82 |       1,496,340 |     16,459,740 |            89,088 |  16.80x |     0 / 0    
+rich-town-3d         |          2835/891/51 |       2,877,660 |     34,531,920 |            59,520 |  48.35x |     1 / 0    
+stress-1e10-dense    |         3342/1058/19 |       3,403,800 |     40,845,600 |            21,888 | 155.51x |     0 / 0    
+
+## 3. Octree & Summary Build Optimisations
+Summary::add_cube (200,000 leaves): branchy loop = 1284.45 ms vs unrolled+const (2x f64x4 SIMD sqrt ready) = 599.34 ms (2.14x Python loop speedup, bit_delta = 0.0e+00)
+3D Town Chunk Summary Dedup (256x256x64 m, 0.2 m pitch): non_empty=10,450 chunks, uniform_full=6,360 (60.9% O(1) closed-form), unique_patterns=693 (15.1x hash-cache reuse)

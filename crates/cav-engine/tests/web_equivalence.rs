@@ -177,6 +177,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
         out.push((format!("{name}/periodogram.power"), periodogram.power));
     }
     out.extend(trig());
+    out.extend(recipe());
     out
 }
 
@@ -202,6 +203,57 @@ fn trig() -> Vec<(String, Vec<f64>)> {
     }
     let halves = vec![(digest >> 32) as f64, (digest & 0xffff_ffff) as f64];
     vec![("trig/sin_cos_turns.digest".to_owned(), halves), ("trig/sin_cos_turns.sample".to_owned(), sample)]
+}
+
+/// The recipe's generated world (`cav_core::recipe`, row K4 of `docs/slices/S25.md`): the digest
+/// of the reference recipe's expression at 4,096 points, and a digest of the chunks it makes (every
+/// leaf's key, level, count and material, and each palette) over a region of 5 × 5 × 3 chunks on a
+/// dyadic grid and on a 10 cm one. Held to the bit: the generator uses only integers and exactly
+/// rounded operations and the portable sine, so the page makes the same chunks.
+fn recipe() -> Vec<(String, Vec<f64>)> {
+    use cav_core::Vec3;
+    use cav_core::recipe::{Generator, reference_digest, reference_recipe};
+    use cav_core::voxel::world::{ChunkKey, WorldGrid};
+    let halves = |digest: u64| vec![(digest >> 32) as f64, (digest & 0xffff_ffff) as f64];
+    let generator = Generator::new(&reference_recipe()).expect("the reference recipe is valid");
+    let mut out = vec![("recipe/reference.digest".to_owned(), halves(reference_digest()))];
+    for (name, pitch) in [("dyadic", 0.25), ("tenth", 0.1)] {
+        let grid = WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch, supersample: 2 };
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut held = 0.0;
+        for z in -1..=1 {
+            for y in -2..=2 {
+                for x in -2..=2 {
+                    let key = ChunkKey::new(x, y, z);
+                    let Some(chunk) = generator.chunk(&grid, key).expect("a chunk") else { continue };
+                    held += 1.0;
+                    let mut feed = |v: u64| {
+                        for byte in v.to_le_bytes() {
+                            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                        }
+                    };
+                    for v in key.to_array() {
+                        feed(v as u64);
+                    }
+                    for leaf in &chunk.tree.leaves {
+                        feed(
+                            u64::from(leaf.key) << 32
+                                | u64::from(leaf.level) << 16
+                                | u64::from(leaf.count) << 8
+                                | u64::from(leaf.material),
+                        );
+                    }
+                    for m in &chunk.palette {
+                        feed(u64::from(*m));
+                    }
+                }
+            }
+        }
+        assert!(held >= 20.0, "{name}: only {held} chunks hold matter");
+        out.push((format!("recipe/{name}.chunks.digest"), halves(digest)));
+        out.push((format!("recipe/{name}.chunks.held"), vec![held]));
+    }
+    out
 }
 
 /// The numbers as text: one line `label index bits` a number, bits in hexadecimal.
