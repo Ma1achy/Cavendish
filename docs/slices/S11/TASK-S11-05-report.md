@@ -14,7 +14,7 @@ Branch `task/TASK-S11-05`. Full record: `docs/slices/S11.md` §7, "TASK-S11-05".
 - **Tests, validation case and docs**:
   - B4 declared with `cav_validate::case!` as `validation_slow_the_baseline_attains_the_crb` (`infer.baseline_attains_crb`), grouped in `.config/nextest.toml`'s `whole-machine` test group alongside B5 and B6's whitening test; `[profile.dev.package.cav-infer] opt-level = 2` in `Cargo.toml`.
   - Removed throwaway `crates/cav-infer/examples/probe.rs`.
-  - Added `docs/extending/a-baseline.md` (held by `xtask`'s `the_recipes_name_things_that_exist`), updated `docs/extending/README.md`, `docs/ARCHITECTURE.md`, `docs/slices/S11.md` §7, and `xtask/floors.txt` (`quick 1116`, `slow 80`).
+  - Added `docs/extending/a-baseline.md` (held by `xtask`'s `the_recipes_name_things_that_exist`), updated `docs/extending/README.md`, `docs/ARCHITECTURE.md`, `docs/slices/S11.md` §7, and `xtask/floors.txt` (`quick 1125`, `slow 80`).
 
 ## Key measurements (`cav bench crb --draws 500 --threads 8`, release)
 
