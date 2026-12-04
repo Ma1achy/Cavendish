@@ -290,7 +290,7 @@ fn bodies_are_picked_through_the_shared_ray_query() {
 /// The brute force over a world's resident chunks: every finest cell of every leaf, each by its
 /// own slabs (`first_contact`, the cell grown by `half`), the least entry, ties to the least
 /// cell. Chunks and leaves the segment misses are passed over (exact: a cell the ray meets is in
-/// a chunk and a leaf it meets), and in a leaf the met only the cells under the segment's bounds
+/// a chunk and a leaf it meets), and in a leaf it meets, only the cells under the segment's bounds
 /// (grown by `half` and a cell) are tried.
 fn brute_world(
     chunks: &[&cav_core::voxel::world::ChunkCells],
@@ -456,26 +456,44 @@ fn rays_and_sweeps_over_town_are_brute_force() {
 
 #[test]
 fn the_nearer_of_a_body_and_the_world_is_picked() {
-    // TASK-S25-32 through `tools::pick`. Criterion (written before measuring): in `town`, looking
-    // east at building 3's west face from 6 m west, a click in the middle of the view picks the
-    // world (control: no body); with a 0.4 m voxel box 3 m in front of the face, on the ray, it
-    // picks the body (body 0 here: `town` has none) at a point on the box's west face (x within
-    // one finest cell of the box's), and not the world; with the box inside the building, behind
-    // the face, it picks the world again, and not the body.
+    // TASK-S25-32 through viewport clicks (`rig.click`) and `tools::pick`. Criterion (written
+    // before measuring): in `town`, looking east at building 3's west face from 6 m west, a click
+    // in the middle of viewport 0 selects `Target::World` (control: no body); with a 0.4 m voxel
+    // box 3 m in front of the face, on the ray, `rig.click` selects `Target::Body(1)` and clears
+    // `world_pick`, and `tools::pick` lands on the box's west face (x within one finest cell);
+    // with the box inside the building (behind the face, at 0 pt screen distance from the centre),
+    // `rig.click` selects `Target::World` again and not the occluded body; and the same holds for
+    // a non-voxel point mass in front of vs behind the building's wall.
     let mut rig = Rig::new();
     rig.shell.run("load town").unwrap();
     let (lo, hi) = piece_box(&rig, "building 3");
     let (face, y) = (lo[0], 0.5 * (lo[1] + hi[1]));
+    let building = rig
+        .shell
+        .engine
+        .spec()
+        .world
+        .as_ref()
+        .unwrap()
+        .pieces
+        .iter()
+        .position(|p| p.label == "building 3")
+        .unwrap();
     rig.shell.run(&format!("eye {} {y} 2 0 0", face - 6.0)).unwrap();
     rig.frames(vec![vec![]; 2]);
     assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "the world is resident");
     rig.frames(vec![vec![]; 2]);
-    let click = |rig: &Rig| {
-        cav_app::tools::pick(rig.shell.engine.view(0), [800.0, 600.0], [400.0, 300.0], &rig.shell.engine, 0.0)
+    let click_centre = |rig: &mut Rig| {
+        rig.shell.run("select none").unwrap();
+        let canvas = rig.shell.layout().canvases[0];
+        rig.click(canvas.center());
+        (rig.shell.engine.selection(), rig.shell.world_pick)
     };
-    let alone = click(&rig);
-    assert!(alone.world.is_some() && alone.body.is_none(), "no body: the world is picked {alone:?}");
-    let add = |rig: &mut Rig, x: f64| {
+    let (sel, wp) = click_centre(&mut rig);
+    assert_eq!(sel, Some(Target::World), "no body: clicking selects the world");
+    assert_eq!(wp.and_then(|(_, p)| p), Some(building));
+
+    let add_box = |rig: &mut Rig, x: f64| {
         rig.shell
             .run(&format!(
                 r#"add bodies {{"label":"box","mass":1.0,"shape":{{"kind":{{"Cuboid":{{"size":[0.4,0.4,0.4]}}}},"pitch":0.05,"supersample":1,"material":"steel"}},"motion":{{"Static":{{"position":[{x},{y},2.0]}}}}}}"#
@@ -483,8 +501,16 @@ fn the_nearer_of_a_body_and_the_world_is_picked() {
             .unwrap();
         rig.frames(vec![vec![]; 2]);
     };
-    add(&mut rig, face - 3.0);
-    let front = click(&rig);
+    add_box(&mut rig, face - 3.0);
+    let canvas = rig.shell.layout().canvases[0];
+    let size = [f64::from(canvas.width()), f64::from(canvas.height())];
+    let front = cav_app::tools::pick(
+        rig.shell.engine.view(0),
+        size,
+        [0.5 * size[0], 0.5 * size[1]],
+        &rig.shell.engine,
+        0.0,
+    );
     assert_eq!(front.body, Some(0), "the box in front is picked: {front:?}");
     assert!(front.world.is_none(), "and not the world");
     assert!(
@@ -492,11 +518,121 @@ fn the_nearer_of_a_body_and_the_world_is_picked() {
         "on the box's west face: {:?}",
         front.point
     );
+    let (sel, wp) = click_centre(&mut rig);
+    assert_eq!(sel, Some(Target::Body(1)), "rig.click selects the box in front");
+    assert_eq!(wp, None, "and clears world_pick");
+
     rig.shell.run("remove bodies[0]").unwrap();
-    add(&mut rig, face + 1.0);
-    let behind = click(&rig);
+    add_box(&mut rig, face + 1.0);
+    let (sel, wp) = click_centre(&mut rig);
+    assert_eq!(sel, Some(Target::World), "the building wall blocks selecting the voxel box behind it");
+    assert_eq!(wp.and_then(|(_, p)| p), Some(building));
+
+    // Non-voxel point mass: selectable within GRAB_RADIUS in front of the wall, occluded behind it.
+    rig.shell.run("remove bodies[0]").unwrap();
+    rig.shell
+        .run(&format!(
+            r#"add bodies {{"label":"dot","mass":1.0,"motion":{{"Static":{{"position":[{},{y},2.0]}}}}}}"#,
+            face - 3.0
+        ))
+        .unwrap();
+    rig.frames(vec![vec![]; 2]);
+    let (sel, wp) = click_centre(&mut rig);
+    assert_eq!(sel, Some(Target::Body(1)), "a point mass in front of the wall is selected");
+    assert_eq!(wp, None);
+
+    rig.shell.run(&format!("set bodies[0].motion.Static.position [{},{y},2.0]", face + 1.0)).unwrap();
+    rig.frames(vec![vec![]; 2]);
+    let (sel, wp) = click_centre(&mut rig);
+    assert_eq!(sel, Some(Target::World), "the building wall blocks selecting the point mass behind it");
+    assert_eq!(wp.and_then(|(_, p)| p), Some(building));
+}
+
+#[test]
+fn clicking_and_probing_a_turned_hidden_or_absent_body_follows_what_is_drawn() {
+    // I2 (TASK-S25-32), driven through `rig.click`. (1) On an elongated voxel bar (2.0 × 0.25 ×
+    // 0.25 m) at [4, 2, 1] viewed from [0, 2, 1], the screen projection of [4, 2.8, 1] is far
+    // outside `GRAB_RADIUS` (14 pt): clicking there while the bar is unturned (along x) selects
+    // nothing (control); turning the bar +90° about +z puts its voxels at [4, 2.8, 1], and
+    // clicking that same pixel selects `Target::Body(1)`, while clicking there with the Probe tool
+    // reads a `Probe::cell` on body 0. (2) With a second voxel box behind the bar at [6, 2, 1],
+    // hiding the front bar (`hide bar`) or seeking past its `vanishes` time (`seek 3`) lets a
+    // central click select `Target::Body(2)` behind it rather than hitting the hidden/absent bar.
+    let mut rig = Rig::new();
+    rig.shell.run("load void").unwrap();
+    rig.shell.run("eye 0 2 1 0 0").unwrap();
+    rig.shell
+        .run(
+            r#"add bodies {"label":"bar","mass":1.0,"shape":{"kind":{"Cuboid":{"size":[2.0,0.25,0.25]}},"pitch":0.05,"supersample":1,"material":"steel"},"motion":{"Static":{"position":[4.0,2.0,1.0]}}}"#,
+        )
+        .unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+
+    let canvas = rig.shell.layout().canvases[0];
+    let origin_px = canvas.min + rig.shell.body_point(0, 0, canvas.size()).unwrap().to_vec2();
+    let end_px = canvas.min + rig.shell.point_on_screen(0, [4.0, 2.8, 1.0], canvas.size()).unwrap().to_vec2();
     assert!(
-        behind.body.is_none() && behind.world.is_some(),
-        "the box inside the building is hidden: {behind:?}"
+        origin_px.distance(end_px) > 60.0,
+        "the turned end is {} pt from the body's origin (far outside 14 pt GRAB_RADIUS)",
+        origin_px.distance(end_px)
+    );
+
+    // Control: unturned (bar runs along x), [4, 2.8, 1] is empty air — clicking selects nothing.
+    rig.click(end_px);
+    assert_eq!(rig.shell.engine.selection(), None, "control: unturned bar is not at +y");
+
+    // Turn the bar +90° about +z: now its end stands at [4, 2.8, 1].
+    rig.shell.run(r#"set bodies[0].orientation {"Fixed":{"axis":[0.0,0.0,1.0],"angle":90.0}}"#).unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(end_px);
+    assert_eq!(rig.shell.engine.selection(), Some(Target::Body(1)), "clicking the turned end selects bar");
+
+    // Probe tool on the turned end hits the bar's face and `cav_sim::probe` finds its cell.
+    rig.shell.run("tool probe").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(end_px);
+    let probed = rig.shell.probed.clone().expect("probe reading");
+    assert_eq!(
+        probed.cell.as_ref().map(|c| c.body),
+        Some(0),
+        "probe found the turned bar's cell: {probed:?}"
+    );
+
+    // Place a second voxel box behind `bar` on the central ray; test `hide` and `vanishes`.
+    rig.shell.run("tool select").unwrap();
+    rig.shell
+        .run(
+            r#"add bodies {"label":"back","mass":1.0,"shape":{"kind":{"Cuboid":{"size":[0.5,0.5,0.5]}},"pitch":0.05,"supersample":1,"material":"steel"},"motion":{"Static":{"position":[6.0,2.0,1.0]}}}"#,
+        )
+        .unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+
+    rig.click(origin_px);
+    assert_eq!(rig.shell.engine.selection(), Some(Target::Body(1)), "visible front bar is picked first");
+
+    rig.shell.run("hide bar").unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(origin_px);
+    assert_eq!(rig.shell.engine.selection(), Some(Target::Body(2)), "hidden bar does not block `back`");
+
+    rig.shell.run("unhide bar").unwrap();
+    rig.shell.run("set bodies[0].vanishes 2.0").unwrap();
+    rig.shell.run("seek 3").unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(origin_px);
+    assert_eq!(rig.shell.engine.selection(), Some(Target::Body(2)), "vanished bar does not block `back`");
+
+    rig.shell.run("seek 1").unwrap();
+    rig.shell.run("select none").unwrap();
+    rig.frames(vec![vec![]; 2]);
+    rig.click(origin_px);
+    assert_eq!(
+        rig.shell.engine.selection(),
+        Some(Target::Body(1)),
+        "control: before `vanishes`, `bar` is picked"
     );
 }

@@ -1,9 +1,11 @@
-//! A body's occupancy for the shared ray query (TASK-S25-32, `docs/slices/S25.md` §7.31).
+//! A body's occupancy for the shared ray query (TASK-S25-32, `docs/slices/S25.md` §7.33).
 //!
 //! A body's [`VoxTree`] is on its own [`Grid`](crate::voxel::Grid) in the body's frame, and its
 //! leaves are aligned cubes of `2^level` finest cells. [`Occupancy::of_tree`] marks every finest
 //! cell of every leaf (the tree's matter, whatever its material or sample count), on a
-//! [`WorldGrid`] with the tree's origin and pitch, so the body's chunks are keyed from zero. A
+//! [`WorldGrid`] with the tree's origin and pitch, so the body's chunks are keyed from zero:
+//! leaves smaller than a chunk fill a [`Brick`] a `u32` row mask at a time, and leaves of a chunk
+//! or larger (`level ≥ 5`) record one wholly occupied block without allocating 4 KiB bricks. A
 //! posed body is then asked through [`Occupancy::cast_posed`]: the ray is taken into the body's
 //! frame (translated by the body's position and turned back by its rotation), where the query is
 //! exactly the one the world is asked. A body with no turn is only translated, so its ray is
@@ -13,24 +15,28 @@
 //! that holds it. The distance `t` is in the direction's units, the same for the body's frame and
 //! the world's (a turn and a translation do not scale a ray).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::voxel::VoxTree;
-use crate::voxel::morton::{decode, encode};
+use crate::voxel::morton::{SIDE, decode, encode};
 use crate::voxel::tree::Leaf;
 use crate::voxel::world::{BRICK_SIDE, Brick, ChunkKey, SUB_SIDE, WorldGrid};
 use crate::{Quat, Vec3};
 
-use super::{Cast, Occupancy};
+use super::{CHUNK_SHIFT, Cast, Occupancy};
 
-/// Marks cells `lo` to `hi` inclusive (each within `0..32`) of `brick`: whole rows of bits at a
-/// time, and the sub-blocks they touch.
+/// Marks cells `lo` to `hi` inclusive (each within `0..32`) of `brick`: one `u32` word mask per
+/// `(y, z)` row, and the sub-blocks they touch.
 fn fill(brick: &mut Brick, lo: [u32; 3], hi: [u32; 3]) {
+    if lo == [0; 3] && hi == [BRICK_SIDE - 1; 3] {
+        brick.bits.fill(u32::MAX);
+        brick.mask = u64::MAX;
+        return;
+    }
+    let word = (u32::MAX >> (BRICK_SIDE - 1 - (hi[0] - lo[0]))) << lo[0];
     for z in lo[2]..=hi[2] {
         for y in lo[1]..=hi[1] {
-            let row = BRICK_SIDE * (y + BRICK_SIDE * z);
-            for x in lo[0]..=hi[0] {
-                let i = row + x;
-                brick.bits[(i / 32) as usize] |= 1 << (i % 32);
-            }
+            brick.bits[(y + BRICK_SIDE * z) as usize] |= word;
         }
     }
     for c in lo[2] / SUB_SIDE..=hi[2] / SUB_SIDE {
@@ -44,8 +50,8 @@ fn fill(brick: &mut Brick, lo: [u32; 3], hi: [u32; 3]) {
 
 impl Occupancy {
     /// The occupancy of a body's tree: every finest cell of every leaf, on a grid with the tree's
-    /// origin and pitch (the body's frame, metres). A leaf is filled a run of cells at a time, so
-    /// a coarse leaf costs its rows, not its cells.
+    /// origin and pitch (the body's frame, metres). A sub-chunk leaf is filled a row word at a
+    /// time; a leaf of a chunk or larger (`level ≥ 5`) is kept as one wholly occupied block.
     #[must_use]
     pub fn of_tree(tree: &VoxTree) -> Self {
         let grid = WorldGrid {
@@ -54,10 +60,24 @@ impl Occupancy {
             supersample: tree.grid.supersample,
         };
         let side = i64::from(BRICK_SIDE);
-        let mut bricks: std::collections::BTreeMap<ChunkKey, Brick> = std::collections::BTreeMap::new();
+        let chunk_shift = CHUNK_SHIFT as u8;
+        let mut bricks: HashMap<ChunkKey, Brick> = HashMap::new();
+        let mut full: Vec<HashSet<ChunkKey>> = Vec::new();
         for leaf in &tree.leaves {
             let first = decode(leaf.key).map(i64::from);
             let span = 1i64 << leaf.level;
+            if leaf.level >= chunk_shift && first.iter().all(|&v| v & (span - 1) == 0) {
+                let u = (leaf.level - chunk_shift) as usize;
+                if full.len() <= u {
+                    full.resize_with(u + 1, HashSet::new);
+                }
+                full[u].insert(ChunkKey::new(
+                    first[0] >> leaf.level,
+                    first[1] >> leaf.level,
+                    first[2] >> leaf.level,
+                ));
+                continue;
+            }
             let (lo, hi) = (first, first.map(|c| c + span - 1));
             // The chunks the leaf touches (one, for a leaf under a chunk's side).
             let chunk = |c: [i64; 3]| c.map(|v| v.div_euclid(side));
@@ -76,7 +96,7 @@ impl Occupancy {
                 }
             }
         }
-        Self::new(grid, bricks.into_values())
+        Self::from_parts(grid, bricks, full)
     }
 
     /// The first cell a ray meets in a body at `position` turned by `rotation` (body frame to
@@ -105,14 +125,16 @@ impl Occupancy {
 /// The leaf of `tree` that holds finest cell `cell` (indices from the tree's origin), if any.
 #[must_use]
 pub fn leaf_of(tree: &VoxTree, cell: [i64; 3]) -> Option<Leaf> {
-    let c = cell.map(|v| u32::try_from(v).ok());
-    let [Some(x), Some(y), Some(z)] = c else { return None };
-    let key = encode([x, y, z]);
+    let side = i64::from(SIDE);
+    if cell.iter().any(|&v| v < 0 || v >= side) {
+        return None;
+    }
+    let key = encode(cell.map(|v| v as u32));
     // Leaves are sorted by key and do not overlap: the one that holds the cell is the last whose
     // first cell is not past it.
     let n = tree.leaves.partition_point(|l| l.key <= key);
     let leaf = *tree.leaves.get(n.checked_sub(1)?)?;
-    (key < leaf.key + leaf.cells()).then_some(leaf)
+    (u64::from(key) < leaf.end()).then_some(leaf)
 }
 
 #[cfg(test)]
@@ -203,8 +225,21 @@ mod tests {
             }
         }
         assert_eq!(leaf_of(&tree, [-1, 0, 0]), None, "a negative index has no leaf");
+        assert_eq!(leaf_of(&tree, [0, -1, 0]), None, "a negative y index has no leaf");
+        assert_eq!(leaf_of(&tree, [0, 0, -1]), None, "a negative z index has no leaf");
         let outside = [1023, 1023, 1023];
         assert_eq!(leaf_of(&tree, outside), None, "a cell past the body has no leaf");
+        // I1: `morton::encode` masks each axis with `0x3ff` (`SIDE = 1024`), so without a range
+        // check `[1024 + 15, 15, 15]` aliases the occupied centre cell `[15, 15, 15]`.
+        assert!(leaf_of(&tree, [15, 15, 15]).is_some(), "cell [15, 15, 15] is occupied");
+        assert_eq!(
+            encode([1024 + 15, 15, 15]),
+            encode([15, 15, 15]),
+            "control: morton::encode wraps modulo 1024 without leaf_of's guard"
+        );
+        assert_eq!(leaf_of(&tree, [1024 + 15, 15, 15]), None, "x >= SIDE does not wrap onto [15, 15, 15]");
+        assert_eq!(leaf_of(&tree, [15, 1024 + 15, 15]), None, "y >= SIDE does not wrap onto [15, 15, 15]");
+        assert_eq!(leaf_of(&tree, [15, 15, 1024 + 15]), None, "z >= SIDE does not wrap onto [15, 15, 15]");
         // One leaf across eight chunks: a cube of 64 cells a side.
         let cube = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.64, 0.64, 0.64) };
         let g = grid([-0.64; 3], [0.64; 3], 0.02, 1);
@@ -215,6 +250,28 @@ mod tests {
         let mut cells = o.cells();
         cells.sort_unstable();
         assert_eq!(cells, leaf_cells(&big));
+        // A 1024³ root-leaf tree (`level = 10`): `leaf_of` holds at the boundary `1023` vs `1024`
+        // on every axis, and `of_tree` keeps the leaf as one coarse block (< 4 KiB, not 138 MiB).
+        let root_leaf = Leaf { key: 0, level: 10, count: 1, material: 0 };
+        let root_grid = Grid { origin: Vec3::ZERO, pitch: 0.01, depth: 10, cells: [SIDE; 3], supersample: 1 };
+        let root_tree = VoxTree::build_within(root_grid, vec![root_leaf], 1.0, Budget::DEFAULT).unwrap();
+        assert_eq!(leaf_of(&root_tree, [0, 0, 0]), Some(root_leaf));
+        assert_eq!(leaf_of(&root_tree, [1023, 1023, 1023]), Some(root_leaf));
+        assert_eq!(leaf_of(&root_tree, [1024, 0, 0]), None);
+        assert_eq!(leaf_of(&root_tree, [0, 1024, 0]), None);
+        assert_eq!(leaf_of(&root_tree, [0, 0, 1024]), None);
+        let root_occ = Occupancy::of_tree(&root_tree);
+        assert!(
+            root_occ.bytes() < 4_096,
+            "a 1024³ root leaf stays compact ({} bytes, not 138 MiB)",
+            root_occ.bytes()
+        );
+        let hit =
+            root_occ.cast_posed(Vec3::ZERO, Quat::IDENTITY, Vec3::new(-1.0, 5.005, 5.005), Vec3::X, 2.0);
+        assert_eq!(hit.hit, Some(Hit { cell: [0, 500, 500], t: 1.0 }));
+        let miss =
+            root_occ.cast_posed(Vec3::ZERO, Quat::IDENTITY, Vec3::new(-1.0, 10.25, 5.005), Vec3::X, 20.0);
+        assert_eq!(miss.hit, None);
     }
 
     /// The brute force: every finest cell of every leaf (or of the leaves that the ray meets at
@@ -269,15 +326,22 @@ mod tests {
             0 => {
                 let from = Vec3::new(rng.signed(), rng.signed(), rng.signed()) * 1.2;
                 let at = to_world(inside(rng));
-                let d = at - (pose.position + from);
-                (pose.position + from, d * (1.0 / d.length()), 3.0)
+                let span = at - (pose.position + from);
+                let dist = span.length();
+                let unit = span * (1.0 / dist);
+                // Half unit, half non-unit speed; a third cut off near `at` (before or mid-body).
+                let speed = if rng.unit() < 0.5 { 1.0 } else { 0.25 + 3.0 * rng.unit() };
+                let reach = if rng.unit() < 0.35 { dist * (0.65 + 0.5 * rng.unit()) } else { 3.0 };
+                (pose.position + from, unit * speed, reach / speed)
             }
             1 => {
                 let mut d = [0.0; 3];
                 d[(rng.unit() * 3.0) as usize % 3] = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
                 let at = to_world(inside(rng));
+                let speed = if rng.unit() < 0.5 { 1.0 } else { 0.25 + 3.0 * rng.unit() };
+                let reach = if rng.unit() < 0.35 { 1.5 * (0.75 + 0.4 * rng.unit()) } else { 3.0 };
                 // An origin on a line through a point of the body, parallel to the axis.
-                (at - turn(Vec3::from_array(d)) * 1.5, turn(Vec3::from_array(d)), 3.0)
+                (at - turn(Vec3::from_array(d)) * 1.5, turn(Vec3::from_array(d)) * speed, reach / speed)
             }
             _ => {
                 let lattice = |a: usize, rng: &mut Rng| {
@@ -427,5 +491,67 @@ mod tests {
             differ += usize::from(a.map(|h| (h.cell, h.t.to_bits())) != b.map(|h| (h.cell, h.t.to_bits())));
         }
         assert!(differ > 100, "{differ}");
+    }
+
+    #[test]
+    fn cast_posed_respects_rotation_sign_and_non_unit_max_t() {
+        // M3: (1) Direct world-space handedness check on `poses()[1]` (a +0.25-turn about +z),
+        // independent of `rotate_inverse`: the +x lead block (material 1) in body space stands at
+        // +y in world space (`at + [0, 0.35, 0]`), while `+x` (`[0.35, 0, 0]`) and `-y`
+        // (`[0, -0.35, 0]`) are empty air. Control: turning by the inverse rotation hits `-y` and
+        // misses `+y`. (2) Non-unit ray directions (`|d| = 0.4` and `|d| = 2.5`) cut off at
+        // `max_t` in `direction`'s units: just short of `hit.t` misses, just past hits with the
+        // same cell and `t` bits. Control: passing unscaled metres when `|d| = 0.4` misses.
+        let tree = body();
+        let o = Occupancy::of_tree(&tree);
+        let pose = poses()[1];
+        let at = pose.position;
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let plus_y = o.cast_posed(at, pose.rotation, at + Vec3::new(0.0, 0.35, 1.0), down, 3.0).hit;
+        let hit = plus_y.expect("the +x lead block turned +90° about +z stands at +y");
+        assert_eq!(leaf_of(&tree, hit.cell).map(|l| l.material), Some(1), "hit the lead block");
+        assert_eq!(
+            o.cast_posed(at, pose.rotation, at + Vec3::new(0.35, 0.0, 1.0), down, 3.0).hit,
+            None,
+            "the unturned +x place is empty after the quarter turn"
+        );
+        assert_eq!(
+            o.cast_posed(at, pose.rotation, at + Vec3::new(0.0, -0.35, 1.0), down, 3.0).hit,
+            None,
+            "-y is empty (a reversed rotation sign would put the +x block there)"
+        );
+        let wrong_sign = pose.rotation.conjugate();
+        assert_eq!(o.cast_posed(at, wrong_sign, at + Vec3::new(0.0, 0.35, 1.0), down, 3.0).hit, None);
+        assert!(
+            o.cast_posed(at, wrong_sign, at + Vec3::new(0.0, -0.35, 1.0), down, 3.0).hit.is_some(),
+            "control: the opposite rotation sign hits -y instead"
+        );
+
+        let awkward = poses()[2];
+        let from = awkward.position + Vec3::new(-1.2, 0.4, -0.3);
+        let unit = (awkward.position - from).normalised();
+        for speed in [0.4, 2.5] {
+            let dir = unit * speed;
+            let full = o
+                .cast_posed(awkward.position, awkward.rotation, from, dir, 10.0)
+                .hit
+                .expect("aimed at the body's centre");
+            let short = o.cast_posed(awkward.position, awkward.rotation, from, dir, full.t - 1e-9).hit;
+            assert_eq!(short, None, "speed {speed}: max_t just before hit.t misses");
+            let reach = o
+                .cast_posed(awkward.position, awkward.rotation, from, dir, full.t + 1e-9)
+                .hit
+                .expect("speed {speed}: max_t just past hit.t hits");
+            assert_eq!((reach.cell, reach.t.to_bits()), (full.cell, full.t.to_bits()));
+            if speed < 1.0 {
+                let metres = full.t * speed;
+                assert_eq!(
+                    o.cast_posed(awkward.position, awkward.rotation, from, dir, metres).hit,
+                    None,
+                    "control: unscaled metres ({metres}) is short of hit.t ({}) when |d| = {speed}",
+                    full.t
+                );
+            }
+        }
     }
 }

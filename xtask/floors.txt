@@ -179,7 +179,10 @@
 # TASK-S29-03 (long runs read in windows): 15 new quick tests (cav-sim: tests/long_runs.rs; cav:
 # cli_run_reads_a_window; cav-app: timeline/transport long-run window tests); merged with main after
 # TASK-S11-11 and TASK-S25-34: quick 1081 + 15 = 1096.
-quick 1096
+# TASK-S25-32 (bodies through the shared ray query, and its review fixes): 10 new quick tests
+# (cav-core: 4 in voxel::ray::body; cav-sim: 1 in probe; cav-engine: 1 in voxels; cav-app: 4 in
+# tests/editor/s25.rs); merged with main after TASK-S29-03: quick 1096 + 10 = 1106.
+quick 1106
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

@@ -142,9 +142,13 @@ pub fn first_contact(
 #[derive(Clone, Debug)]
 pub struct Occupancy {
     grid: WorldGrid,
-    /// Level-0 bricks of the chunks that hold matter.
+    /// Level-0 bricks of the chunks that hold matter (and are not recorded in `full`).
     bricks: HashMap<ChunkKey, Brick>,
-    /// `above[l − 1]`: the bricks of level `l` (`2^l` chunks a side) that hold matter.
+    /// `full[u]`: aligned blocks of `2^u` chunks a side whose every finest cell is occupied (so a
+    /// coarse body leaf of level `5 + u` is one key rather than `8^u` 4 KiB bricks).
+    full: Vec<HashSet<ChunkKey>>,
+    /// `above[l − 1]`: the bricks of level `l` (`2^l` chunks a side) that hold matter from finer
+    /// levels (`bricks` or `full[..l]`).
     above: Vec<HashSet<ChunkKey>>,
     /// The chunks' bounds, inclusive, when there are any.
     bounds: Option<(ChunkKey, ChunkKey)>,
@@ -158,25 +162,54 @@ impl Occupancy {
     pub fn new(grid: WorldGrid, bricks: impl IntoIterator<Item = Brick>) -> Self {
         let bricks: HashMap<ChunkKey, Brick> =
             bricks.into_iter().filter(|b| b.level == 0 && b.mask != 0).map(|b| (b.key, b)).collect();
+        Self::from_parts(grid, bricks, Vec::new())
+    }
+
+    /// Builds the coarser levels and bounds over `bricks` and `full` (`full[u]` holding wholly
+    /// occupied blocks of `2^u` chunks a side).
+    pub(crate) fn from_parts(
+        grid: WorldGrid,
+        bricks: HashMap<ChunkKey, Brick>,
+        full: Vec<HashSet<ChunkKey>>,
+    ) -> Self {
         let mut bounds: Option<(ChunkKey, ChunkKey)> = None;
-        for k in bricks.keys() {
-            let (lo, hi) = bounds.get_or_insert((*k, *k));
-            *lo = ChunkKey::new(lo.x.min(k.x), lo.y.min(k.y), lo.z.min(k.z));
-            *hi = ChunkKey::new(hi.x.max(k.x), hi.y.max(k.y), hi.z.max(k.z));
+        let mut grow = |a: ChunkKey, b: ChunkKey| {
+            let (lo, hi) = bounds.get_or_insert((a, b));
+            *lo = ChunkKey::new(lo.x.min(a.x), lo.y.min(a.y), lo.z.min(a.z));
+            *hi = ChunkKey::new(hi.x.max(b.x), hi.y.max(b.y), hi.z.max(b.z));
+        };
+        for &k in bricks.keys() {
+            grow(k, k);
+        }
+        for (u, set) in full.iter().enumerate() {
+            let span = 1i64 << u;
+            for &k in set {
+                let first = ChunkKey::new(k.x << u, k.y << u, k.z << u);
+                let last = ChunkKey::new(first.x + span - 1, first.y + span - 1, first.z + span - 1);
+                grow(first, last);
+            }
         }
         let mut above = Vec::new();
         if let Some((lo, hi)) = bounds {
-            let mut level = 0u32;
-            let mut keys: HashSet<ChunkKey> = bricks.keys().copied().collect();
+            let mut top = 0usize;
             // Up to where at most two bricks a side hold them all (keys of either sign never
             // share one ancestor: the top level is walked as a range of cells).
-            while (0..3).any(|a| (hi.to_array()[a] >> level) - (lo.to_array()[a] >> level) > 1) {
-                level += 1;
+            while (0..3).any(|a| (hi.to_array()[a] >> top) - (lo.to_array()[a] >> top) > 1) {
+                top += 1;
+            }
+            let mut keys: HashSet<ChunkKey> = bricks.keys().copied().collect();
+            if let Some(f0) = full.first() {
+                keys.extend(f0.iter().copied());
+            }
+            for l in 1..=top {
                 keys = keys.iter().map(|k| ChunkKey::new(k.x >> 1, k.y >> 1, k.z >> 1)).collect();
                 above.push(keys.clone());
+                if let Some(fl) = full.get(l) {
+                    keys.extend(fl.iter().copied());
+                }
             }
         }
-        Self { grid, bricks, above, bounds }
+        Self { grid, bricks, full, above, bounds }
     }
 
     /// The grid it is on.
@@ -185,16 +218,66 @@ impl Occupancy {
         &self.grid
     }
 
-    /// The level-0 brick of chunk `key`, if it holds matter.
+    /// The struct and heap bytes this occupancy holds (bricks, full-block sets and coarser levels).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let brick_bytes = size_of::<(ChunkKey, Brick)>() + Brick::WORDS * size_of::<u32>();
+        let set_bytes =
+            |s: &HashSet<ChunkKey>| size_of::<HashSet<ChunkKey>>() + s.capacity() * size_of::<ChunkKey>();
+        size_of::<Self>()
+            + self.bricks.capacity() * brick_bytes
+            + self.full.iter().map(set_bytes).sum::<usize>()
+            + self.above.iter().map(set_bytes).sum::<usize>()
+    }
+
+    /// The level-0 brick of chunk `key`, if it holds matter as an explicit brick.
     #[must_use]
     pub fn brick(&self, key: ChunkKey) -> Option<&Brick> {
         self.bricks.get(&key)
     }
 
     /// The bricks, mutable: for tests that clear a bit (the mask and the levels above are left as
-    /// they were).
+    /// they were; a chunk held in `full` is split down into an explicit brick first).
     #[cfg(test)]
     pub(crate) fn brick_mut(&mut self, key: ChunkKey) -> Option<&mut Brick> {
+        if !self.bricks.contains_key(&key) {
+            let found = (0..self.full.len())
+                .rev()
+                .find(|&u| self.full[u].remove(&ChunkKey::new(key.x >> u, key.y >> u, key.z >> u)));
+            if let Some(top_u) = found {
+                for u in (1..=top_u).rev() {
+                    let parent = [key.x >> u, key.y >> u, key.z >> u];
+                    let chosen = [key.x >> (u - 1), key.y >> (u - 1), key.z >> (u - 1)];
+                    for octant in 0..8i64 {
+                        let child = [
+                            2 * parent[0] + (octant & 1),
+                            2 * parent[1] + ((octant >> 1) & 1),
+                            2 * parent[2] + ((octant >> 2) & 1),
+                        ];
+                        if child != chosen {
+                            let ck = ChunkKey::new(child[0], child[1], child[2]);
+                            self.full[u - 1].insert(ck);
+                            for l in u..=self.above.len() {
+                                let s = l - (u - 1);
+                                self.above[l - 1].insert(ChunkKey::new(
+                                    child[0] >> s,
+                                    child[1] >> s,
+                                    child[2] >> s,
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut brick = Brick::empty(0, key);
+                brick.bits.fill(u32::MAX);
+                brick.mask = u64::MAX;
+                self.bricks.insert(key, brick);
+                for (i, set) in self.above.iter_mut().enumerate() {
+                    let l = i + 1;
+                    set.insert(ChunkKey::new(key.x >> l, key.y >> l, key.z >> l));
+                }
+            }
+        }
         self.bricks.get_mut(&key)
     }
 
@@ -218,7 +301,21 @@ impl Occupancy {
                 }
             }
         }
+        for (u, set) in self.full.iter().enumerate() {
+            let side = i64::from(BRICK_SIDE) << u;
+            for key in set {
+                let base = key.to_array().map(|k| k * side);
+                for z in 0..side {
+                    for y in 0..side {
+                        for x in 0..side {
+                            out.push([base[0] + x, base[1] + y, base[2] + z]);
+                        }
+                    }
+                }
+            }
+        }
         out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -229,23 +326,42 @@ impl Occupancy {
         s
     }
 
+    /// Whether the block `c` of `2^level` chunks a side lies inside (or is) a wholly full block.
+    fn in_full(&self, level: usize, c: [i64; 3]) -> bool {
+        self.full.iter().enumerate().skip(level).any(|(u, set)| {
+            !set.is_empty() && {
+                let s = u - level;
+                set.contains(&ChunkKey::new(c[0] >> s, c[1] >> s, c[2] >> s))
+            }
+        })
+    }
+
     /// Whether the cell `c` of shift `shift` (indices in cells of `2^shift` finest cells) is
     /// marked.
     fn marked(&self, shift: u32, c: [i64; 3]) -> bool {
         match shift {
             CELL_SHIFT => {
-                let key = ChunkKey::new(c[0] >> CHUNK_SHIFT, c[1] >> CHUNK_SHIFT, c[2] >> CHUNK_SHIFT);
-                let side = i64::from(BRICK_SIDE);
-                self.bricks.get(&key).is_some_and(|b| b.get(c.map(|v| v.rem_euclid(side) as u32)))
+                let k = [c[0] >> CHUNK_SHIFT, c[1] >> CHUNK_SHIFT, c[2] >> CHUNK_SHIFT];
+                self.in_full(0, k) || {
+                    let key = ChunkKey::new(k[0], k[1], k[2]);
+                    let side = i64::from(BRICK_SIDE);
+                    self.bricks.get(&key).is_some_and(|b| b.get(c.map(|v| v.rem_euclid(side) as u32)))
+                }
             }
             SUB_SHIFT => {
                 let per = i64::from(BRICK_SIDE / SUB_SIDE);
-                let key = ChunkKey::new(c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per));
-                let s = c.map(|v| v.rem_euclid(per));
-                self.bricks.get(&key).is_some_and(|b| b.mask >> (s[0] + 4 * s[1] + 16 * s[2]) & 1 == 1)
+                let k = [c[0].div_euclid(per), c[1].div_euclid(per), c[2].div_euclid(per)];
+                self.in_full(0, k) || {
+                    let key = ChunkKey::new(k[0], k[1], k[2]);
+                    let s = c.map(|v| v.rem_euclid(per));
+                    self.bricks.get(&key).is_some_and(|b| b.mask >> (s[0] + 4 * s[1] + 16 * s[2]) & 1 == 1)
+                }
             }
-            CHUNK_SHIFT => self.bricks.contains_key(&ChunkKey::new(c[0], c[1], c[2])),
-            s => self.above[(s - CHUNK_SHIFT - 1) as usize].contains(&ChunkKey::new(c[0], c[1], c[2])),
+            CHUNK_SHIFT => self.in_full(0, c) || self.bricks.contains_key(&ChunkKey::new(c[0], c[1], c[2])),
+            s => {
+                let l = (s - CHUNK_SHIFT) as usize;
+                self.in_full(l, c) || self.above[l - 1].contains(&ChunkKey::new(c[0], c[1], c[2]))
+            }
         }
     }
 
