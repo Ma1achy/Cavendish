@@ -179,10 +179,15 @@
 # TASK-S29-03 (long runs read in windows): 15 new quick tests (cav-sim: tests/long_runs.rs; cav:
 # cli_run_reads_a_window; cav-app: timeline/transport long-run window tests); merged with main after
 # TASK-S11-11 and TASK-S25-34: quick 1081 + 15 = 1096.
+# TASK-S25-31 (the walk camera on the shared ray query's sweep, and PR #359's review fixes): 9 new
+# quick tests (cav-core: overlapping/highest_overlapping against brute force, stopped/infinite/huge
+# bounds; cav-app: the voxel world against boxes, lift/inside, S20's walk trace, 1 mm pitch cap,
+# sub-EPS coasting/grazing, leading-face walk-away and 2^24 m offset, dense sweep subdivision and
+# mixed solids + voxels); merged with main after TASK-S29-03: quick 1096 + 9 = 1105.
 # TASK-S24-05 (recipe format and deterministic chunk generation): 17 new quick tests (cav-core: 12 in
-# recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S29-03:
-# quick 1096 + 17 = 1113.
-quick 1113
+# recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S25-31:
+# quick 1105 + 17 = 1122.
+quick 1122
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

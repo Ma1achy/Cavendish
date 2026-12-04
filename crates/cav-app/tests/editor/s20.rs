@@ -2767,11 +2767,8 @@ fn piece_box(rig: &Rig, label: &str) -> ([f64; 3], [f64; 3]) {
 fn in_matter(rig: &Rig) -> bool {
     let settings = &rig.shell.camera.walk;
     let walker = cav_app::walk::Walker::at_eye(eye_of(rig), settings);
-    let world = cav_app::occupancy::SceneOccupancy::new(
-        &rig.shell.engine,
-        rig.shell.ground(),
-        &walker.bounds(settings),
-    );
+    let world =
+        cav_app::occupancy::Matter::new(&rig.shell.engine, rig.shell.ground(), &walker.bounds(settings));
     walker.inside(&world, settings)
 }
 
@@ -3221,8 +3218,7 @@ fn slow_a_walker_step_in_town_is_timed() {
     let steps = 2000;
     let started = std::time::Instant::now();
     for _ in 0..steps {
-        let world =
-            cav_app::occupancy::SceneOccupancy::new(&rig.shell.engine, ground, &walker.bounds(&settings));
+        let world = cav_app::occupancy::Matter::new(&rig.shell.engine, ground, &walker.bounds(&settings));
         walker.step(1.0 / 60.0, &wish, &world, &settings, env);
     }
     let each = started.elapsed().as_secs_f64() / f64::from(steps) * 1e6;

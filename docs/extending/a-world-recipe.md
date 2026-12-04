@@ -64,7 +64,7 @@ voxeliser skips pieces whose bounds do not reach the chunk).
 
 A change that makes any chunk come out differently bumps `RECIPE_VERSION` (recipes) and
 `VOXELISER_VERSION` (`crates/cav-core/src/voxel/world.rs`; cached chunks are keyed by it). Never
-regenerate a validation fixture to pass: list what moved in the slice notes (S25 §7.33 is the
+regenerate a validation fixture to pass: list what moved in the slice notes (S25 §7.34 is the
 example: `town`'s terrain replaced `f64::sin` with the portable sine).
 
 ## The web tier
