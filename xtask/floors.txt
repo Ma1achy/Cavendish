@@ -223,7 +223,12 @@
 # 7 review 2 + 3 review 3 + 3 review 4: live-frame rider forward cache invalidation, live-frame
 # rider ledger/bundle guard, and In-frame/tree velocities & impulse_in); merged with main after
 # TASK-S25-47: quick 1234 + 32 = 1266.
-quick 1266
+# TASK-S25-52 (0-ULP bit-identical Summary SIMD/unroll and old-union-new AABB Octree::update_with):
+# 3 new quick tests (cav-core: WL-O3 constants, 0-ULP bit-identity and reassociation/translated
+# controls in voxel::summary::tests; cav-sim: WL-O3 world/cut controls and WL-O4 scoped reaches cap,
+# bit-identity, post-only and unscoped controls in world::octree::edit_tests); merged with main after
+# TASK-S6-10: quick 1266 + 3 = 1269.
+quick 1269
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
