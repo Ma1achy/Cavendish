@@ -353,9 +353,33 @@ impl BodyMeshCache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BodyBlock {
+    lo: [u16; 3],
+    hi: [u16; 3],
+    hex: u32,
+}
+
+/// Reusable thread-local scratch buffers for [`build_body_local_mesh`], avoiding temporary heap
+/// allocations on cache misses when scrubbing dynamic fields (`Phase`) over time.
+#[derive(Default)]
+struct BodyMesherScratch {
+    blocks: Vec<BodyBlock>,
+    starts_next: Vec<u32>,
+    ends_next: Vec<u32>,
+    starts_head: Vec<u32>,
+    ends_head: Vec<u32>,
+    plane_entries: Vec<(u32, u32)>,
+    occ_bits: Vec<u64>,
+    mat_bits: Vec<u64>,
+}
+
 std::thread_local! {
     static BODY_MESH_CACHE: std::cell::RefCell<BodyMeshCache> =
         std::cell::RefCell::new(BodyMeshCache::default());
+    static BODY_MESHER_SCRATCH: std::cell::RefCell<BodyMesherScratch> =
+        std::cell::RefCell::new(BodyMesherScratch::default());
+    static BODY_GREEDY_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Current hit, miss and memory statistics of the current thread's body-local greedy mesh cache.
@@ -367,6 +391,13 @@ pub fn body_mesh_cache_stats() -> BodyMeshCacheStats {
 /// Clears the current thread's body-local greedy mesh cache and resets its counters.
 pub fn clear_body_mesh_cache() {
     BODY_MESH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// For `WL-M4` tests: toggles body-local greedy meshing (`true`, default) against the pre-S25-46
+/// naive per-leaf cuboid loop (`false`) on the calling thread. Never set `false` in the app.
+#[doc(hidden)]
+pub fn set_body_greedy_meshing_for_test(enabled: bool) {
+    BODY_GREEDY_ENABLED.with(|flag| flag.set(enabled));
 }
 
 #[inline]
@@ -467,250 +498,261 @@ fn build_body_local_mesh(
     diverging: bool,
     dark: bool,
 ) -> BodyLocalMesh {
-    #[derive(Clone, Copy)]
-    struct Block {
-        lo: [u16; 3],
-        hi: [u16; 3],
-        hex: u32,
-    }
-
     if cubes.cubes.is_empty() {
         return BodyLocalMesh { origin: cubes.grid.origin, pitch: cubes.grid.pitch, quads: Vec::new() };
     }
-    let min_level = cubes.cubes.iter().map(|c| c.level).min().unwrap_or(0).min(10);
-    let unit_pitch = cubes.grid.pitch * f64::from(1u32 << min_level);
-    let mut min_c = [u16::MAX; 3];
-    let mut max_c = [0u16; 3];
-    let mut blocks = Vec::with_capacity(cubes.cubes.len());
-    for cube in &cubes.cubes {
-        let [rx, ry, rz] = cav_core::voxel::morton::decode(cube.key);
-        let lo = [(rx >> min_level) as u16, (ry >> min_level) as u16, (rz >> min_level) as u16];
-        let span = 1u16 << (cube.level - min_level);
-        let hi = [lo[0] + span, lo[1] + span, lo[2] + span];
-        for k in 0..3 {
-            min_c[k] = min_c[k].min(lo[k]);
-            max_c[k] = max_c[k].max(hi[k]);
-        }
-        let rgb = cube.colour.unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
-        let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
-        blocks.push(Block { lo, hi, hex });
-    }
-    for blk in &mut blocks {
-        for k in 0..3 {
-            blk.lo[k] -= min_c[k];
-            blk.hi[k] -= min_c[k];
-        }
-    }
-    let dim = [
-        usize::from(max_c[0] - min_c[0]),
-        usize::from(max_c[1] - min_c[1]),
-        usize::from(max_c[2] - min_c[2]),
-    ];
-    let origin = cubes.grid.origin
-        + Vec3::new(f64::from(min_c[0]), f64::from(min_c[1]), f64::from(min_c[2])) * unit_pitch;
+    BODY_MESHER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let BodyMesherScratch {
+            blocks,
+            starts_next,
+            ends_next,
+            starts_head,
+            ends_head,
+            plane_entries,
+            occ_bits,
+            mat_bits,
+        } = &mut *scratch;
 
-    let n = blocks.len();
-    let mut starts_next = vec![u32::MAX; n];
-    let mut ends_next = vec![u32::MAX; n];
-    let mut plane_entries: Vec<(u32, u32)> = Vec::new();
-    let mut occ_bits: Vec<u64> = Vec::new();
-    let mut mat_bits: Vec<u64> = Vec::new();
-    let mut quads: Vec<BodyQuad> = Vec::new();
+        let min_level = cubes.cubes.iter().map(|c| c.level).min().unwrap_or(0).min(10);
+        let unit_pitch = cubes.grid.pitch * f64::from(1u32 << min_level);
+        let mut min_c = [u16::MAX; 3];
+        let mut max_c = [0u16; 3];
+        blocks.clear();
+        blocks.reserve(cubes.cubes.len());
+        for cube in &cubes.cubes {
+            let [rx, ry, rz] = cav_core::voxel::morton::decode(cube.key);
+            let lo = [(rx >> min_level) as u16, (ry >> min_level) as u16, (rz >> min_level) as u16];
+            let span = 1u16 << (cube.level - min_level);
+            let hi = [lo[0] + span, lo[1] + span, lo[2] + span];
+            for k in 0..3 {
+                min_c[k] = min_c[k].min(lo[k]);
+                max_c[k] = max_c[k].max(hi[k]);
+            }
+            let rgb =
+                cube.colour.unwrap_or_else(|| crate::colour::of_value(cube.value, range, diverging, dark));
+            let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            blocks.push(BodyBlock { lo, hi, hex });
+        }
+        for blk in blocks.iter_mut() {
+            for k in 0..3 {
+                blk.lo[k] -= min_c[k];
+                blk.hi[k] -= min_c[k];
+            }
+        }
+        let dim = [
+            usize::from(max_c[0] - min_c[0]),
+            usize::from(max_c[1] - min_c[1]),
+            usize::from(max_c[2] - min_c[2]),
+        ];
+        let origin = cubes.grid.origin
+            + Vec3::new(f64::from(min_c[0]), f64::from(min_c[1]), f64::from(min_c[2])) * unit_pitch;
 
-    for axis in 0..3usize {
-        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-        let (na, nu, nv) = (dim[axis], dim[u], dim[v]);
-        if na == 0 || nu == 0 || nv == 0 {
-            continue;
-        }
-        let words_per_row = nu.div_ceil(64);
-        let plane_words = nv * words_per_row;
-        if occ_bits.len() < plane_words {
-            occ_bits.resize(plane_words, 0);
-        }
-        if mat_bits.len() < plane_words {
-            mat_bits.resize(plane_words, 0);
-        }
-        let mut starts_head = vec![u32::MAX; na + 1];
-        let mut ends_head = vec![u32::MAX; na + 1];
-        for i in (0..n).rev() {
-            let s = usize::from(blocks[i].lo[axis]);
-            starts_next[i] = starts_head[s];
-            starts_head[s] = i as u32;
-            let e = usize::from(blocks[i].hi[axis]);
-            ends_next[i] = ends_head[e];
-            ends_head[e] = i as u32;
-        }
-        for dir in 0..2usize {
-            let face = (2 * axis + dir) as u8;
-            for p in 0..=na {
-                let emit_head = if dir == 0 { starts_head[p] } else { ends_head[p] };
-                if emit_head == u32::MAX {
-                    continue;
-                }
-                let occ_head = if dir == 0 { ends_head[p] } else { starts_head[p] };
-                let mut occ_v_min = nv;
-                let mut occ_v_max = 0usize;
-                if occ_head != u32::MAX {
-                    let mut cur = occ_head;
-                    while cur != u32::MAX {
-                        let b = &blocks[cur as usize];
-                        occ_v_min = occ_v_min.min(usize::from(b.lo[v]));
-                        occ_v_max = occ_v_max.max(usize::from(b.hi[v]));
-                        cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
-                    }
-                    occ_bits[occ_v_min * words_per_row..occ_v_max * words_per_row].fill(0);
-                    let mut cur = occ_head;
-                    while cur != u32::MAX {
-                        let b = &blocks[cur as usize];
-                        paint_span(
-                            &mut occ_bits,
-                            words_per_row,
-                            usize::from(b.lo[u]),
-                            usize::from(b.hi[u]),
-                            usize::from(b.lo[v]),
-                            usize::from(b.hi[v]),
-                        );
-                        cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
-                    }
-                }
+        let n = blocks.len();
+        starts_next.clear();
+        starts_next.resize(n, u32::MAX);
+        ends_next.clear();
+        ends_next.resize(n, u32::MAX);
+        let mut quads: Vec<BodyQuad> = Vec::new();
 
-                plane_entries.clear();
-                let mut cur = emit_head;
-                while cur != u32::MAX {
-                    plane_entries.push((blocks[cur as usize].hex, cur));
-                    cur = if dir == 0 { starts_next[cur as usize] } else { ends_next[cur as usize] };
-                }
-                if plane_entries.len() > 1 {
-                    plane_entries.sort_unstable_by_key(|&(hex, idx)| (hex, idx));
-                }
-
-                let mut run_start = 0usize;
-                while run_start < plane_entries.len() {
-                    let hex = plane_entries[run_start].0;
-                    let mut run_end = run_start + 1;
-                    while run_end < plane_entries.len() && plane_entries[run_end].0 == hex {
-                        run_end += 1;
+        for axis in 0..3usize {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (na, nu, nv) = (dim[axis], dim[u], dim[v]);
+            if na == 0 || nu == 0 || nv == 0 {
+                continue;
+            }
+            let words_per_row = nu.div_ceil(64);
+            let plane_words = nv * words_per_row;
+            if occ_bits.len() < plane_words {
+                occ_bits.resize(plane_words, 0);
+            }
+            if mat_bits.len() < plane_words {
+                mat_bits.resize(plane_words, 0);
+            }
+            starts_head.clear();
+            starts_head.resize(na + 1, u32::MAX);
+            ends_head.clear();
+            ends_head.resize(na + 1, u32::MAX);
+            for i in (0..n).rev() {
+                let s = usize::from(blocks[i].lo[axis]);
+                starts_next[i] = starts_head[s];
+                starts_head[s] = i as u32;
+                let e = usize::from(blocks[i].hi[axis]);
+                ends_next[i] = ends_head[e];
+                ends_head[e] = i as u32;
+            }
+            for dir in 0..2usize {
+                let face = (2 * axis + dir) as u8;
+                for p in 0..=na {
+                    let emit_head = if dir == 0 { starts_head[p] } else { ends_head[p] };
+                    if emit_head == u32::MAX {
+                        continue;
                     }
-                    let mut v_min = nv;
-                    let mut v_max = 0usize;
-                    for &(_, idx) in &plane_entries[run_start..run_end] {
-                        let b = &blocks[idx as usize];
-                        v_min = v_min.min(usize::from(b.lo[v]));
-                        v_max = v_max.max(usize::from(b.hi[v]));
-                    }
-                    mat_bits[v_min * words_per_row..v_max * words_per_row].fill(0);
-                    for &(_, idx) in &plane_entries[run_start..run_end] {
-                        let b = &blocks[idx as usize];
-                        paint_span(
-                            &mut mat_bits,
-                            words_per_row,
-                            usize::from(b.lo[u]),
-                            usize::from(b.hi[u]),
-                            usize::from(b.lo[v]),
-                            usize::from(b.hi[v]),
-                        );
-                    }
+                    let occ_head = if dir == 0 { ends_head[p] } else { starts_head[p] };
+                    let mut occ_v_min = nv;
+                    let mut occ_v_max = 0usize;
                     if occ_head != u32::MAX {
-                        let clip_lo = v_min.max(occ_v_min);
-                        let clip_hi = v_max.min(occ_v_max);
-                        if clip_lo < clip_hi {
-                            for w in clip_lo * words_per_row..clip_hi * words_per_row {
-                                mat_bits[w] &= !occ_bits[w];
-                            }
+                        let mut cur = occ_head;
+                        while cur != u32::MAX {
+                            let b = &blocks[cur as usize];
+                            occ_v_min = occ_v_min.min(usize::from(b.lo[v]));
+                            occ_v_max = occ_v_max.max(usize::from(b.hi[v]));
+                            cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
+                        }
+                        occ_bits[occ_v_min * words_per_row..occ_v_max * words_per_row].fill(0);
+                        let mut cur = occ_head;
+                        while cur != u32::MAX {
+                            let b = &blocks[cur as usize];
+                            paint_span(
+                                occ_bits,
+                                words_per_row,
+                                usize::from(b.lo[u]),
+                                usize::from(b.hi[u]),
+                                usize::from(b.lo[v]),
+                                usize::from(b.hi[v]),
+                            );
+                            cur = if dir == 0 { ends_next[cur as usize] } else { starts_next[cur as usize] };
                         }
                     }
 
-                    let colour = linear(hex, 1.0);
-                    if words_per_row == 1 {
-                        for r in v_min..v_max {
-                            let mut row = mat_bits[r];
-                            while row != 0 {
-                                let a = row.trailing_zeros() as usize;
-                                let width = (row >> a).trailing_ones() as usize;
-                                let w_mask = (u64::MAX >> (64 - width)) << a;
-                                row &= !w_mask;
-                                mat_bits[r] = row;
-                                let mut height = 1usize;
-                                while r + height < v_max && (mat_bits[r + height] & w_mask) == w_mask {
-                                    mat_bits[r + height] &= !w_mask;
-                                    height += 1;
+                    plane_entries.clear();
+                    let mut cur = emit_head;
+                    while cur != u32::MAX {
+                        plane_entries.push((blocks[cur as usize].hex, cur));
+                        cur = if dir == 0 { starts_next[cur as usize] } else { ends_next[cur as usize] };
+                    }
+                    if plane_entries.len() > 1 {
+                        plane_entries.sort_unstable_by_key(|&(hex, idx)| (hex, idx));
+                    }
+
+                    let mut run_start = 0usize;
+                    while run_start < plane_entries.len() {
+                        let hex = plane_entries[run_start].0;
+                        let mut run_end = run_start + 1;
+                        while run_end < plane_entries.len() && plane_entries[run_end].0 == hex {
+                            run_end += 1;
+                        }
+                        let mut v_min = nv;
+                        let mut v_max = 0usize;
+                        for &(_, idx) in &plane_entries[run_start..run_end] {
+                            let b = &blocks[idx as usize];
+                            v_min = v_min.min(usize::from(b.lo[v]));
+                            v_max = v_max.max(usize::from(b.hi[v]));
+                        }
+                        mat_bits[v_min * words_per_row..v_max * words_per_row].fill(0);
+                        for &(_, idx) in &plane_entries[run_start..run_end] {
+                            let b = &blocks[idx as usize];
+                            paint_span(
+                                mat_bits,
+                                words_per_row,
+                                usize::from(b.lo[u]),
+                                usize::from(b.hi[u]),
+                                usize::from(b.lo[v]),
+                                usize::from(b.hi[v]),
+                            );
+                        }
+                        if occ_head != u32::MAX {
+                            let clip_lo = v_min.max(occ_v_min);
+                            let clip_hi = v_max.min(occ_v_max);
+                            if clip_lo < clip_hi {
+                                for w in clip_lo * words_per_row..clip_hi * words_per_row {
+                                    mat_bits[w] &= !occ_bits[w];
                                 }
-                                quads.push(BodyQuad {
-                                    plane: p as u16,
-                                    u0: a as u16,
-                                    v0: r as u16,
-                                    u1: (a + width) as u16,
-                                    v1: (r + height) as u16,
-                                    face,
-                                    colour,
-                                });
                             }
                         }
-                    } else {
-                        for r in v_min..v_max {
-                            let mut w_idx = 0usize;
-                            while w_idx < words_per_row {
-                                let first_word = mat_bits[r * words_per_row + w_idx];
-                                if first_word == 0 {
-                                    w_idx += 1;
-                                    continue;
-                                }
-                                let bit = first_word.trailing_zeros() as usize;
-                                let a = w_idx * 64 + bit;
-                                let mut width = (first_word >> bit).trailing_ones() as usize;
-                                if bit + width == 64 {
-                                    let mut nw = w_idx + 1;
-                                    while nw < words_per_row {
-                                        let more = mat_bits[r * words_per_row + nw].trailing_ones() as usize;
-                                        width += more;
-                                        if more < 64 {
-                                            break;
-                                        }
-                                        nw += 1;
+
+                        let colour = linear(hex, 1.0);
+                        if words_per_row == 1 {
+                            for r in v_min..v_max {
+                                let mut row = mat_bits[r];
+                                while row != 0 {
+                                    let a = row.trailing_zeros() as usize;
+                                    let width = (row >> a).trailing_ones() as usize;
+                                    let w_mask = (u64::MAX >> (64 - width)) << a;
+                                    row &= !w_mask;
+                                    mat_bits[r] = row;
+                                    let mut height = 1usize;
+                                    while r + height < v_max && (mat_bits[r + height] & w_mask) == w_mask {
+                                        mat_bits[r + height] &= !w_mask;
+                                        height += 1;
                                     }
+                                    quads.push(BodyQuad {
+                                        plane: p as u16,
+                                        u0: a as u16,
+                                        v0: r as u16,
+                                        u1: (a + width) as u16,
+                                        v1: (r + height) as u16,
+                                        face,
+                                        colour,
+                                    });
                                 }
-                                clear_span(
-                                    &mut mat_bits[r * words_per_row..(r + 1) * words_per_row],
-                                    a,
-                                    a + width,
-                                );
-                                let mut height = 1usize;
-                                while r + height < v_max
-                                    && has_span(
-                                        &mat_bits
-                                            [(r + height) * words_per_row..(r + height + 1) * words_per_row],
-                                        a,
-                                        a + width,
-                                    )
-                                {
+                            }
+                        } else {
+                            for r in v_min..v_max {
+                                let mut w_idx = 0usize;
+                                while w_idx < words_per_row {
+                                    let first_word = mat_bits[r * words_per_row + w_idx];
+                                    if first_word == 0 {
+                                        w_idx += 1;
+                                        continue;
+                                    }
+                                    let bit = first_word.trailing_zeros() as usize;
+                                    let a = w_idx * 64 + bit;
+                                    let mut width = (first_word >> bit).trailing_ones() as usize;
+                                    if bit + width == 64 {
+                                        let mut nw = w_idx + 1;
+                                        while nw < words_per_row {
+                                            let more =
+                                                mat_bits[r * words_per_row + nw].trailing_ones() as usize;
+                                            width += more;
+                                            if more < 64 {
+                                                break;
+                                            }
+                                            nw += 1;
+                                        }
+                                    }
                                     clear_span(
-                                        &mut mat_bits
-                                            [(r + height) * words_per_row..(r + height + 1) * words_per_row],
+                                        &mut mat_bits[r * words_per_row..(r + 1) * words_per_row],
                                         a,
                                         a + width,
                                     );
-                                    height += 1;
+                                    let mut height = 1usize;
+                                    while r + height < v_max
+                                        && has_span(
+                                            &mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        )
+                                    {
+                                        clear_span(
+                                            &mut mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        );
+                                        height += 1;
+                                    }
+                                    quads.push(BodyQuad {
+                                        plane: p as u16,
+                                        u0: a as u16,
+                                        v0: r as u16,
+                                        u1: (a + width) as u16,
+                                        v1: (r + height) as u16,
+                                        face,
+                                        colour,
+                                    });
                                 }
-                                quads.push(BodyQuad {
-                                    plane: p as u16,
-                                    u0: a as u16,
-                                    v0: r as u16,
-                                    u1: (a + width) as u16,
-                                    v1: (r + height) as u16,
-                                    face,
-                                    colour,
-                                });
                             }
                         }
+                        run_start = run_end;
                     }
-                    run_start = run_end;
                 }
             }
         }
-    }
-    quads.shrink_to_fit();
-    BodyLocalMesh { origin, pitch: unit_pitch, quads }
+        quads.shrink_to_fit();
+        BodyLocalMesh { origin, pitch: unit_pitch, quads }
+    })
 }
 
 fn emit_body_local_mesh(b: &mut Builder, at: Vec3, mesh: &BodyLocalMesh) {
@@ -1173,21 +1215,31 @@ pub fn drawables_hiding(
             let solid_cubes = filled && draw != BodyDraw::MeshOverVoxels;
             if draw.draws_voxels() {
                 if solid_cubes {
-                    if cubes.cells.is_empty() && frame.section.is_none() {
-                        let key = compute_body_mesh_key(cubes, range, diverging, dark);
-                        let mesh = BODY_MESH_CACHE.with(|cache| {
-                            if let Some(hit) = cache.borrow_mut().get(&key) {
-                                return hit;
+                    if !cubes.cubes.is_empty() {
+                        if BODY_GREEDY_ENABLED.with(std::cell::Cell::get) {
+                            let key = compute_body_mesh_key(cubes, range, diverging, dark);
+                            let mesh = BODY_MESH_CACHE.with(|cache| {
+                                if let Some(hit) = cache.borrow_mut().get(&key) {
+                                    return hit;
+                                }
+                                let built =
+                                    std::sync::Arc::new(build_body_local_mesh(cubes, range, diverging, dark));
+                                cache.borrow_mut().insert(key, std::sync::Arc::clone(&built));
+                                built
+                            });
+                            emit_body_local_mesh(&mut b, cubes.at, &mesh);
+                        } else {
+                            for cube in &cubes.cubes {
+                                let rgb = cube.colour.unwrap_or_else(|| {
+                                    crate::colour::of_value(cube.value, range, diverging, dark)
+                                });
+                                let hex =
+                                    (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+                                let h = 0.5 * cube.side;
+                                let d = Vec3::new(h, h, h);
+                                b.cuboid(cube.centre - d, cube.centre + d, linear(hex, 1.0));
                             }
-                            let built =
-                                std::sync::Arc::new(build_body_local_mesh(cubes, range, diverging, dark));
-                            cache.borrow_mut().insert(key, std::sync::Arc::clone(&built));
-                            built
-                        });
-                        emit_body_local_mesh(&mut b, cubes.at, &mesh);
-                    } else {
-                        let mesh = build_body_local_mesh(cubes, range, diverging, dark);
-                        emit_body_local_mesh(&mut b, cubes.at, &mesh);
+                        }
                     }
                 } else {
                     for cube in &cubes.cubes {
@@ -2427,10 +2479,47 @@ mod tests {
         assert!(wire_d.triangles.is_empty());
         assert_eq!(wire_d.lines.len() - base_lines, 12 * vox_frame.bodies[0].cubes.len());
 
-        // 2-D plan `Section` (`scene.rs:705`) keeps `SECTION_GAP` insets on `cubes.cells`.
+        // 3-D oblique `CutAway` (`!cubes.cubes.is_empty()` with cut-plane `cells` present) also
+        // caches its remaining `cubes.cubes` mesh across camera orbits on the same side of the cut.
         let mut still = scene.clone();
         still.bodies[0].motion = cav_sim::Motion::Static { position: [0.0, 0.0, 2.0] };
         still.bodies[0].orientation = None;
+        clear_body_mesh_cache();
+        let cutaway_a = voxel_frame_drawn(
+            &still,
+            &trees,
+            &[],
+            Look {
+                cutting: Some(Cutting {
+                    section: Section { axis: cav_sim::shape::Axis::Z, offset: 2.0 },
+                    eye: Vec3::new(1.0, 1.0, 1.0).normalised(),
+                }),
+                ..look
+            },
+            0.0,
+        );
+        let cutaway_b = voxel_frame_drawn(
+            &still,
+            &trees,
+            &[],
+            Look {
+                cutting: Some(Cutting {
+                    section: Section { axis: cav_sim::shape::Axis::Z, offset: 2.0 },
+                    eye: Vec3::new(-1.0, 0.5, 1.2).normalised(),
+                }),
+                ..look
+            },
+            0.0,
+        );
+        assert!(!cutaway_a.bodies[0].cubes.is_empty() && !cutaway_a.bodies[0].cells.is_empty());
+        let _ = drawables_with(&still, DrawStyle::Shaded, None, Vec3::ZERO, 0.0, Some(&cutaway_a));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 0));
+        let _ =
+            drawables_with(&still, DrawStyle::Shaded, None, Vec3::new(2.0, -1.0, 0.5), 0.0, Some(&cutaway_b));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 1));
+
+        // 2-D plan `Section` (`scene.rs:705`) keeps `SECTION_GAP` insets on `cubes.cells` and
+        // leaves `BODY_MESH_CACHE` untouched because `cubes.cubes` is empty.
         let sec_frame = voxel_frame_drawn(
             &still,
             &trees,
@@ -2446,6 +2535,7 @@ mod tests {
         );
         assert!(sec_frame.bodies[0].cubes.is_empty() && !sec_frame.bodies[0].cells.is_empty());
         let sec_d = drawables_with(&still, DrawStyle::Flat, None, Vec3::ZERO, 0.0, Some(&sec_frame));
+        assert_eq!((body_mesh_cache_stats().misses, body_mesh_cache_stats().hits), (1, 1));
         let at = sec_d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
         let (s0, e0) = (if at == 0 { 0 } else { sec_d.parts[at - 1].2 }, sec_d.parts[at].2);
         assert_eq!(e0 - s0, 36 * sec_frame.bodies[0].cells.len());
@@ -2453,5 +2543,71 @@ mod tests {
         let side = (c0.hi.x - c0.lo.x) as f32;
         let drawn_span = sec_d.triangles[s0 + 1].position[0] - sec_d.triangles[s0].position[0];
         assert!((drawn_span - side * (1.0 - 2.0 * SECTION_GAP as f32)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wl_m4_body_mesh_cache_evicts_by_byte_budget_and_refuses_oversized_entry() {
+        // S25 §3.1 X9 (`MAX_BODY_MESH_CACHE_BYTES = 16 MiB`, `MAX_BODY_MESH_CACHE_ENTRIES = 64`):
+        // 1. Inserting 20 ~1.07 MiB meshes (~21.4 MiB total, well below 64 entries) evicts oldest
+        //    meshes by byte weight so `bytes <= MAX_BODY_MESH_CACHE_BYTES` and `entries < 64`.
+        // 2. Touching an older entry via `get` promotes it to MRU so it survives subsequent byte
+        //    eviction while an unpromoted older sibling is evicted.
+        // 3. A single mesh exceeding `MAX_BODY_MESH_CACHE_BYTES` is refused without evicting the
+        //    already-cached meshes.
+        let make_key = |id: u64| BodyMeshKey {
+            grid_origin: [0; 3],
+            grid_pitch: 1.0f64.to_bits(),
+            cut: 0,
+            len: id as u32,
+            hash_a: id,
+            hash_b: id.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        };
+        let make_mesh = |cap_quads: usize| {
+            std::sync::Arc::new(BodyLocalMesh {
+                origin: Vec3::ZERO,
+                pitch: 0.125,
+                quads: Vec::with_capacity(cap_quads),
+            })
+        };
+
+        let mut cache = BodyMeshCache::default();
+        let per_entry = make_mesh(40_000).bytes();
+        assert!(per_entry > 1_000_000 && per_entry < 2_000_000, "per_entry={per_entry}");
+        let mut unbounded_bytes = 0usize;
+        for id in 0..20u64 {
+            let mesh = make_mesh(40_000);
+            unbounded_bytes += mesh.bytes();
+            cache.insert(make_key(id), mesh);
+            assert!(cache.stats().bytes <= MAX_BODY_MESH_CACHE_BYTES);
+            assert!(cache.stats().entries < MAX_BODY_MESH_CACHE_ENTRIES);
+        }
+        // Control: without byte-budget eviction, 20 entries (< 64) exceed `MAX_BODY_MESH_CACHE_BYTES`.
+        assert!(unbounded_bytes > MAX_BODY_MESH_CACHE_BYTES, "unbounded_bytes={unbounded_bytes}");
+
+        let stats_after_20 = cache.stats();
+        let expected_kept = MAX_BODY_MESH_CACHE_BYTES / per_entry;
+        assert_eq!(stats_after_20.entries, expected_kept);
+        assert!(stats_after_20.entries < 20);
+        let first_surviving = 20 - expected_kept as u64;
+        assert!(cache.get(&make_key(0)).is_none(), "oldest entry 0 should have been evicted");
+        // Promote `first_surviving` to MRU, leaving `first_surviving + 1` as the oldest resident.
+        assert!(cache.get(&make_key(first_surviving)).is_some());
+        cache.insert(make_key(20), make_mesh(40_000));
+        assert!(cache.stats().bytes <= MAX_BODY_MESH_CACHE_BYTES);
+        assert!(cache.get(&make_key(first_surviving)).is_some(), "promoted MRU entry must survive");
+        assert!(
+            cache.get(&make_key(first_surviving + 1)).is_none(),
+            "oldest unpromoted entry should have been evicted for byte room"
+        );
+
+        // Oversized entry (> 16 MiB) is refused cleanly without evicting resident entries.
+        let before = cache.stats();
+        let oversized = make_mesh(650_000);
+        assert!(oversized.bytes() > MAX_BODY_MESH_CACHE_BYTES);
+        cache.insert(make_key(999), oversized);
+        assert!(cache.get(&make_key(999)).is_none());
+        assert_eq!(cache.stats().entries, before.entries);
+        assert_eq!(cache.stats().bytes, before.bytes);
+        assert!(cache.get(&make_key(20)).is_some());
     }
 }

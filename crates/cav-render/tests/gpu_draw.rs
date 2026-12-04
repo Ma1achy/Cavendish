@@ -94,12 +94,32 @@ fn gpu_each_draw_mode_draws() {
 
 #[test]
 fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
-    // WL-M4 GPU check: across 6 orthogonal axis views and 12 warm camera/pose frames,
-    // `SceneBuffers` performs zero steady-state buffer or bind-group allocations once warm, and
-    // warm draws match a freshly constructed `Renderer` byte-for-byte.
+    // WL-M4 GPU check (`docs/research/world-lod-and-town.md` §2.4, §2.5, §6):
+    // 1. Warm `SceneBuffers` reuse: across 12 frames (2 full cycles of all 6 axis views) AND a
+    //    large-scene -> small-scene transition (`sphere` -> `unit_cube`), `SceneBuffers` allocates
+    //    `globals` + `bind_group` once, grows `triangles`/`lines` only on high-water marks (zero
+    //    allocations once warm), and every warm frame matches a cold `Renderer` byte-for-byte
+    //    (proving leftover tail bytes in `GrowBuffer` are never drawn).
+    // 2. Greedy `BodyLocalMesh` vs naive per-leaf `b.cuboid` (`1` sample/pixel): across all 6
+    //    axis-aligned orthographic views (`Top`, `Bottom`, `North`, `South`, `East`, `West`) under
+    //    both `LeafField::Material` and `LeafField::Phase`, solid `DrawStyle::Flat` views match
+    //    with 0 differing pixels (`tolerance == 0`), lit `DrawStyle::Shaded` views match within at
+    //    most 1/255 hardware barycentric rounding with 0 silhouette mismatches, and every view
+    //    draws thousands of body pixels.
+    // 3. Deterministic pixel controls: dropping an exposed front leaf cube and comparing distinct
+    //    axis views both produce non-zero pixel differences.
+    struct GreedyGuard;
+    impl Drop for GreedyGuard {
+        fn drop(&mut self) {
+            cav_render::scene::set_body_greedy_meshing_for_test(true);
+        }
+    }
+    let _reset = GreedyGuard;
+
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
-    let scene = dev::sphere();
+    let sphere_scene = dev::sphere();
+    let small_scene = dev::unit_cube();
     let named = [
         NamedView::Top,
         NamedView::Bottom,
@@ -108,24 +128,180 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
         NamedView::East,
         NamedView::West,
     ];
-    let mut warm_stats = None;
+
+    // Part A: Warm vs cold `SceneBuffers` across all 12 frames + large-to-small buffer tail check.
+    let mut warm_allocs = None;
+    let mut cold_refs: Vec<Vec<u8>> = Vec::with_capacity(6);
     for (idx, axis_view) in named.into_iter().cycle().take(12).enumerate() {
-        let mut view = ViewSpec::framing(&scene, axis_view, Projection::Orthographic, DrawStyle::Shaded);
+        let mut view =
+            ViewSpec::framing(&sphere_scene, axis_view, Projection::Orthographic, DrawStyle::Shaded);
         view.colour.field = cav_sim::voxel_view::LeafField::Material;
-        let (rgba, _) = picture(&gpu, &renderer, &scene, &view);
+        let (rgba, _) = picture(&gpu, &renderer, &sphere_scene, &view);
+        if idx < 6 {
+            let fresh = Renderer::new(&gpu);
+            let (cold_rgba, _) = picture(&gpu, &fresh, &sphere_scene, &view);
+            assert_eq!(rgba, cold_rgba, "frame {idx} ({axis_view:?}): SceneBuffers != cold Renderer");
+            cold_refs.push(cold_rgba);
+        } else {
+            assert_eq!(
+                rgba,
+                cold_refs[idx - 6],
+                "frame {idx} ({axis_view:?}): warm reused SceneBuffers != cold Renderer"
+            );
+        }
+
         let stats = renderer.scene_buffer_stats();
         assert_eq!(stats.globals_allocs, 1);
         assert_eq!(stats.bind_group_allocs, 1);
         if idx == 0 {
-            warm_stats = Some((stats.triangle_allocs, stats.line_allocs));
-            let fresh = Renderer::new(&gpu);
-            let (cold_rgba, _) = picture(&gpu, &fresh, &scene, &view);
-            assert_eq!(rgba, cold_rgba, "warm SceneBuffers picture differs from cold Renderer");
+            warm_allocs = Some((stats.triangle_allocs, stats.line_allocs, stats.triangle_capacity));
         } else {
-            let (tri_a, line_a) = warm_stats.unwrap();
-            assert_eq!((stats.triangle_allocs, stats.line_allocs), (tri_a, line_a), "frame {idx}");
+            let (tri_a, line_a, tri_cap) = warm_allocs.unwrap();
+            assert_eq!(
+                (stats.triangle_allocs, stats.line_allocs, stats.triangle_capacity),
+                (tri_a, line_a, tri_cap),
+                "frame {idx}: unexpected SceneBuffers growth on warm frame"
+            );
         }
     }
-    // Control: a fresh renderer per frame would allocate `globals` + `bind_group` 12 times, not 1.
-    assert!(renderer.scene_buffer_stats().writes >= 24);
+    // Large -> small transition: `unit_cube` has far fewer vertices than `sphere`; `SceneBuffers`
+    // must slice `0..needed` cleanly without drawing stale tail vertices from `sphere`.
+    let small_view =
+        ViewSpec::framing(&small_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    let (warm_small, _) = picture(&gpu, &renderer, &small_scene, &small_view);
+    let (cold_small, _) = picture(&gpu, &Renderer::new(&gpu), &small_scene, &small_view);
+    assert_eq!(warm_small, cold_small, "stale GrowBuffer tail leaked into smaller scene");
+    assert_eq!(
+        (renderer.scene_buffer_stats().triangle_allocs, renderer.scene_buffer_stats().line_allocs),
+        (warm_allocs.unwrap().0, warm_allocs.unwrap().1)
+    );
+    assert!(renderer.scene_buffer_stats().writes >= 26);
+
+    // Part B: 6-axis pixel parity between greedy `BodyLocalMesh` and naive per-leaf `b.cuboid`
+    // at 1 sample/pixel across both `LeafField::Material` and `LeafField::Phase`.
+    // Compute voxel frames on the full `dev::sphere()` scene (so `Phase` reflects all 5 towers),
+    // then strip the analytic companion sphere, floor and tower gizmos so all 6 axis views frame
+    // the voxel sphere at `[2.0, 0.0, 2.5]` with zero occlusion.
+    let trees: Vec<_> = sphere_scene
+        .bodies
+        .iter()
+        .map(|b| b.shape.as_ref().map(|s| Arc::new(s.tree(b.mass, &sphere_scene.materials).unwrap())))
+        .collect();
+    let mut clean_scene = sphere_scene.clone();
+    clean_scene.bodies.truncate(1);
+    clean_scene.floor = None;
+    clean_scene.array.towers.clear();
+
+    let r1 = Renderer::with_samples(&gpu, 1);
+    let t1 = cav_render::PaneTarget::with_samples(&gpu, SIZE, 1);
+    let draw_1spp = |view: &ViewSpec, vox: Option<&VoxelFrame>, greedy: bool| -> Vec<u8> {
+        cav_render::scene::set_body_greedy_meshing_for_test(greedy);
+        let f = Frame {
+            scene: &clean_scene,
+            view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: cav_sim::PaneContent::Scene,
+            span: None,
+            voxels: vox,
+            world: None,
+            lod: None,
+        };
+        r1.draw(&gpu, &t1, f).expect("draw 1spp");
+        gpu.read_rgba8(t1.texture()).unwrap()
+    };
+
+    for field in [cav_sim::voxel_view::LeafField::Material, cav_sim::voxel_view::LeafField::Phase] {
+        let mut vox = cav_sim::voxel_view::voxel_frame_drawn(
+            &sphere_scene,
+            &trees,
+            &[Extras::default(), Extras::default()],
+            Look {
+                colouring: cav_sim::voxel_view::Colouring { field, tower: 0 },
+                overlay: Default::default(),
+                cutting: None,
+                draw: BodyDraw::Voxels,
+            },
+            0.0,
+        );
+        vox.bodies.truncate(1);
+
+        let mut top_flat = Vec::new();
+        let mut east_flat = Vec::new();
+        for axis_view in named {
+            let mut flat_view =
+                ViewSpec::framing(&clean_scene, axis_view, Projection::Orthographic, DrawStyle::Flat);
+            flat_view.target = [2.0, 0.0, 2.5];
+            flat_view.distance = 2.2;
+            flat_view.colour.field = field;
+
+            let empty_bg = draw_1spp(&flat_view, None, true);
+            let greedy_flat = draw_1spp(&flat_view, Some(&vox), true);
+            let naive_flat = draw_1spp(&flat_view, Some(&vox), false);
+            let covered = greedy_flat
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(empty_bg.as_chunks::<4>().0.iter())
+                .filter(|(px, bg)| px != bg)
+                .count();
+            assert!(covered >= 20_000, "{field:?} {axis_view:?}: covered={covered}");
+            assert_eq!(
+                greedy_flat, naive_flat,
+                "{field:?} {axis_view:?}: Flat solid greedy != naive per-leaf cuboids"
+            );
+
+            // Also verify `DrawStyle::Shaded` silhouette identity and <= 1/255 barycentric FMA match.
+            let mut shaded_view = flat_view.clone();
+            shaded_view.style = DrawStyle::Shaded;
+            let empty_shaded = draw_1spp(&shaded_view, None, true);
+            let greedy_shaded = draw_1spp(&shaded_view, Some(&vox), true);
+            let naive_shaded = draw_1spp(&shaded_view, Some(&vox), false);
+            for ((gp, np), bg) in greedy_shaded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(naive_shaded.as_chunks::<4>().0.iter())
+                .zip(empty_shaded.as_chunks::<4>().0.iter())
+            {
+                assert_eq!(gp == bg, np == bg, "{field:?} {axis_view:?}: Shaded silhouette pixel mismatch");
+            }
+            assert_eq!(
+                differ(&greedy_shaded, &naive_shaded, 1),
+                0.0,
+                "{field:?} {axis_view:?}: Shaded greedy vs naive differed beyond 1/255"
+            );
+
+            if axis_view == NamedView::Top {
+                top_flat = greedy_flat;
+            } else if axis_view == NamedView::East {
+                east_flat = greedy_flat;
+            }
+        }
+
+        // Control 1: dropping the frontmost `+z` leaf cube changes rendered `Top` pixels.
+        let mut missing_leaf = vox.clone();
+        let top_idx = missing_leaf.bodies[0]
+            .cubes
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.centre.z.total_cmp(&b.centre.z))
+            .map(|(i, _)| i)
+            .unwrap();
+        missing_leaf.bodies[0].cubes.swap_remove(top_idx);
+        let mut top_view =
+            ViewSpec::framing(&clean_scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+        top_view.target = [2.0, 0.0, 2.5];
+        top_view.distance = 2.2;
+        top_view.colour.field = field;
+        let intact_top = draw_1spp(&top_view, Some(&vox), true);
+        let broken_top = draw_1spp(&top_view, Some(&missing_leaf), true);
+        assert!(differ(&intact_top, &broken_top, 0) > 0.0, "{field:?}: missing-leaf control matched!");
+
+        // Control 2: under `Phase`, `Top` (looking along `-Z`) and `East` (looking along `-X`) show
+        // distinct phase gradients across the sphere.
+        if field == cav_sim::voxel_view::LeafField::Phase {
+            assert!(differ(&top_flat, &east_flat, 2) > 0.01, "Phase Top vs East control matched!");
+        }
+    }
 }

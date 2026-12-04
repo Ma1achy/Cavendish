@@ -450,7 +450,6 @@ struct Persistent {
 }
 
 /// The unit step along axis `axis` (0 x, 1 y, 2 z): the reference mesher's.
-#[cfg(test)]
 const fn along(axis: usize) -> [i32; 3] {
     let mut v = [0; 3];
     v[axis] = 1;
@@ -1284,13 +1283,11 @@ pub fn greedy_mesh_chunk(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6
 /// across the chunk's side (`neighbours`, in face order −x, +x, −y, +y, −z, +z; a missing one is
 /// air). `materials` is the chunk's cells as [`ChunkCells::materials`] gives them (material + 1,
 /// 0 empty); every vertex carries `slot`.
-#[cfg(test)]
 #[must_use]
 fn greedy_mesh_by_cells(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> Mesh {
     greedy_mesh_by_cells_counted(materials, neighbours, slot).0
 }
 
-#[cfg(test)]
 #[must_use]
 fn greedy_mesh_by_cells_counted(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: u16) -> (Mesh, u64) {
     let n = CHUNK_SIDE as i32;
@@ -2028,6 +2025,10 @@ pub struct WorldGpu {
     /// did: the reference of `gpu_the_world_draws_the_same_from_one_buffer` (TASK-S25-11). Set
     /// before anything is drawn; never in the application.
     pub per_chunk_draw: bool,
+    /// True to build chunk meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
+    /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`
+    /// (`WL-M1`). Set before anything is drawn; never in the application.
+    pub cell_mesher_reference: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -2412,6 +2413,7 @@ impl WorldGpu {
                 arena: self.arena.take(),
                 persistent: self.persistent.take(),
                 per_chunk_draw: self.per_chunk_draw,
+                cell_mesher_reference: self.cell_mesher_reference,
                 caps: self.caps,
                 without_stand_ins: self.without_stand_ins,
                 without_resident_stand_ins: self.without_resident_stand_ins,
@@ -2605,9 +2607,17 @@ impl WorldGpu {
                     .cloned()
             })
         };
+        let use_cell_ref = self.cell_mesher_reference;
         let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
             let around = neighbours_of(key);
-            greedy_mesh_chunk(cells, around.each_ref().map(Option::as_deref), 0)
+            if use_cell_ref {
+                let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                    around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                });
+                greedy_mesh_by_cells(&cells.materials(), layers.each_ref().map(Option::as_deref), 0)
+            } else {
+                greedy_mesh_chunk(cells, around.each_ref().map(Option::as_deref), 0)
+            }
         };
         let meshing = web_time::Instant::now();
         // What is meshed this frame: each chunk with its cells and its neighbours as they were.

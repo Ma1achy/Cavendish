@@ -952,9 +952,16 @@ fn gpu_ring_seams_are_hidden() {
 
 #[test]
 fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
-    // WL-M1 GPU check: render a multi-material L0 world chunk assembly across all 6 axis views
-    // (`Top`, `Bottom`, `North`, `South`, `East`, `West`) and verify 0 differing pixels between
-    // packed `QuadArena` (`vs_quad`) and indexed `ChunkVertex` (`vs_chunk`) draws.
+    // WL-M1 GPU check (`docs/research/world-lod-and-town.md` §2.3, §6):
+    // 1. Render a multi-material L0 world chunk assembly across all 6 axis-aligned orthographic
+    //    views (`Top`, `Bottom`, `North`, `South`, `East`, `West`) at 1 sample/pixel and verify
+    //    0 differing bytes between:
+    //    (a) bitwise `greedy_mesh_chunk` drawn from one `QuadArena` (`vs_quad`),
+    //    (b) the cell-by-cell reference `greedy_mesh_by_cells` (`WorldGpu::cell_mesher_reference`),
+    //    (c) bitwise `greedy_mesh_chunk` drawn per chunk (`WorldGpu::per_chunk_draw`, `vs_chunk`).
+    // 2. Assert every axis view draws substantial non-background world coverage.
+    // 3. Deterministic pixel controls: shifting `QuadArena` offsets by 1 quad
+    //    (`draw_offsets_off_by_one`) and comparing distinct axis views both fail pixel equality.
     let gpu = gpu();
     let spec = WorldSpec {
         pitch: 0.25,
@@ -1008,8 +1015,49 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
             }
         }
     }
-    let renderer = Renderer::new(&gpu);
+
+    // Clear the room's floor and towers so `Bottom` and all 4 horizontal views see the world
+    // chunks directly without floor-grid occlusion.
+    let mut scene = SceneSpec::room();
+    scene.floor = None;
+    scene.array.towers.clear();
+
     let size = [320, 240];
+    let target = cav_render::PaneTarget::with_samples(&gpu, size, 1);
+
+    let make_renderer = |per_chunk: bool, cell_ref: bool, offset_fault: bool| {
+        let r = Renderer::with_samples(&gpu, 1);
+        {
+            let mut wg = r.world_parts().1.lock().unwrap();
+            wg.per_chunk_draw = per_chunk;
+            wg.cell_mesher_reference = cell_ref;
+            wg.draw_offsets_off_by_one = offset_fault;
+        }
+        r
+    };
+    let r_bitwise_quads = make_renderer(false, false, false);
+    let r_cell_ref = make_renderer(false, true, false);
+    let r_per_chunk = make_renderer(true, false, false);
+    let r_fault = make_renderer(false, false, true);
+
+    let render_on = |r: &Renderer, view: &ViewSpec, wf: Option<&WorldFrame>| -> Vec<u8> {
+        let f = Frame {
+            scene: &scene,
+            view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: wf,
+            lod: None,
+        };
+        r.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+
+    let mut top_picture = Vec::new();
+    let mut north_picture = Vec::new();
     for named in [
         NamedView::Top,
         NamedView::Bottom,
@@ -1018,27 +1066,36 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         NamedView::East,
         NamedView::West,
     ] {
-        let mut v = ViewSpec::framing(&SceneSpec::room(), named, Projection::Orthographic, DrawStyle::Shaded);
+        let mut v = ViewSpec::framing(&scene, named, Projection::Orthographic, DrawStyle::Shaded);
         v.target = [0.0, 0.0, 0.5];
         v.distance = 18.0;
-        let render_mode = |per_chunk: bool| {
-            renderer.world_parts().1.lock().unwrap().per_chunk_draw = per_chunk;
-            let f = Frame {
-                scene: &SceneSpec::room(),
-                view: &v,
-                highlight: None,
-                time: cav_core::time::Time::ZERO,
-                content: PaneContent::Scene,
-                span: None,
-                voxels: None,
-                world: Some(&wframe),
-                lod: None,
-            };
-            renderer.render_rgba(&gpu, f, size).unwrap()
-        };
-        let one_buf = render_mode(false);
-        let per_chunk = render_mode(true);
-        assert_eq!(one_buf, per_chunk, "6-axis view {named:?} differed");
+
+        let empty_bg = render_on(&r_bitwise_quads, &v, None);
+        let got_quads = render_on(&r_bitwise_quads, &v, Some(&wframe));
+        let got_cell_ref = render_on(&r_cell_ref, &v, Some(&wframe));
+        let got_per_chunk = render_on(&r_per_chunk, &v, Some(&wframe));
+
+        let non_bg = got_quads
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty_bg.as_chunks::<4>().0.iter())
+            .filter(|(px, bg)| px != bg)
+            .count();
+        assert!(non_bg >= 2_000, "6-axis view {named:?} drew only {non_bg} world pixels");
+        assert_eq!(got_quads, got_cell_ref, "6-axis view {named:?}: bitwise mesher != by_cells reference");
+        assert_eq!(got_quads, got_per_chunk, "6-axis view {named:?}: vs_quad != per-chunk vs_chunk");
+
+        // Control 1: `draw_offsets_off_by_one` shifts quad indices and must fail pixel equality.
+        let broken = render_on(&r_fault, &v, Some(&wframe));
+        assert_ne!(broken, got_quads, "6-axis view {named:?}: offset fault control matched!");
+
+        if named == NamedView::Top {
+            top_picture = got_quads;
+        } else if named == NamedView::North {
+            north_picture = got_quads;
+        }
     }
-    renderer.world_parts().1.lock().unwrap().per_chunk_draw = false;
+    // Control 2: distinct axis views of the asymmetric multi-material scene produce distinct images.
+    assert_ne!(top_picture, north_picture, "Top and North views must differ");
 }

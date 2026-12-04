@@ -198,10 +198,10 @@
 # 11 in tests/live_motion.rs, 20 in tests/live_review.rs; cav-render: 2 in path::tests; cav: 5 in
 # tests/spawn.rs and bench::tests); merged with main after TASK-S11-05: quick 1152 + 47 = 1199.
 # TASK-S25-46 (bitwise binary greedy meshing in world.rs, cached voxel-body greedy meshing in
-# scene.rs and persistent SceneBuffers in renderer.rs; WL-M1, WL-M4): 7 new quick tests
-# (cav-render: 2 in world::tests, 2 in scene::tests, 1 in renderer::tests, 2 in
-# tests/greedy_memory.rs); merged with main after TASK-S6-13: quick 1199 + 7 = 1206.
-quick 1206
+# scene.rs and persistent SceneBuffers in renderer.rs; WL-M1, WL-M4): 8 new quick tests
+# (cav-render: 2 in world::tests, 3 in scene::tests, 1 in renderer::tests, 2 in
+# tests/greedy_memory.rs); merged with main after TASK-S6-13: quick 1199 + 8 = 1207.
+quick 1207
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
