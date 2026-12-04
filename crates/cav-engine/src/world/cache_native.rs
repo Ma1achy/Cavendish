@@ -1,72 +1,692 @@
-//! The region-file cache, natively: chunks written to and read from files under a folder, one
-//! file a region of 8³ chunks (`cav_core::voxel::region`). The files are under
-//! `<folder>/v<format>-x<voxeliser>/<world hash>/`: the region format's [`VERSION`], the
-//! voxeliser's [`VOXELISER_VERSION`] and the world's spec, so a changed world, file format or way
-//! of making chunks never reads another's chunks. Append-only: a chunk's record is written once at
-//! the end of its region's file and its slot set in the header.
+//! Region files and background off-frame saving, natively (`S25`, `TASK-S25-14`, row `K7`).
 //!
-//! **S5's files.** Region format 1 (S5) keyed chunks by `i32`; format 2 by 64-bit keys. A region
-//! with no format-2 file but a format-1 file under `v1-x<voxeliser>/` is converted on first use
-//! (`cav_core::voxel::region::convert_v1`: every record checked, the same chunks) and written as
-//! a format-2 file; the old file is left as it was. One that cannot be converted is made afresh.
+//! Two consumers share one compressed region format (`cav_core::voxel::region` version 3, each
+//! slot sealed by [`crate::sealed`]) and one atomic write-behind discipline:
 //!
-//! A region file is made with `create_new` (never over one that is there). A file that is there
-//! but cannot be read as a region of this world (another version, half written by another
-//! process, damaged) is left alone: its chunks are made again and not cached, and that is said
-//! once. One that cannot be written stops the cache for the session. Two processes writing the
-//! same region at once are not coordinated; a record a reader cannot decode is passed over. Must
-//! not be used for anything but chunks: the engine's own state is never kept here.
+//! 1. **[`Cache`]**: streaming's on-disk chunk cache under
+//!    `<folder>/v<format>-x<voxeliser>/<world hash>/r.<x>.<y>.<z>.cavr`. [`Cache::store`] packs a
+//!    chunk's columns in memory (so [`Cache::load`] sees it at once) and hands the region's slots
+//!    to a dedicated background thread (`cav-cache-save`), coalescing multiple chunks of one
+//!    region into a single deflated, atomic `.partial` + `rename` write. An unchanged slot or
+//!    region is never rewritten. Format-1 (S5) and format-2 (`TASK-S24-02`) files are converted to
+//!    format 3 on first use and left untouched at their old paths.
+//! 2. **[`RegionSaver`] + [`WorldSave`]**: saving and reloading an edited world's regions under a
+//!    folder (`manifest.cavr` + `r.<x>.<y>.<z>.cavr`) behind the frame (`cav-world-save`). Only
+//!    regions marked dirty in [`WorldSave`] are queued, repeated edits to the same region coalesce
+//!    in place under [`MAX_SAVE_QUEUE_BYTES`], and the background writer compares each region's
+//!    canonical [`region_hash`] against `manifest.cavr` so an unchanged region file is never
+//!    touched or rewritten. [`RegionSaver::flush`] and `Drop` drain and join cleanly.
+//!
+//! In a browser page (`cache_web.rs`) there is no file system or background thread; `WorldSave`
+//! itself lives in `world/save.rs` and compiles identically on both targets.
 
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
+use cav_core::voxel::packed;
 use cav_core::voxel::region::{
-    HEADER_BYTES, Header, MAX_REGION_BYTES, VERSION, convert_v1, decode_chunk, encode_cells, region_of,
-    slot_position,
+    MANIFEST_HEADER_BYTES, MAX_MANIFEST_REGIONS, MAX_REGION_BYTES, Manifest, Region, SLOTS, VERSION,
+    chunk_of_slot, convert_v1, convert_v2, region_hash, region_of,
 };
 use cav_core::voxel::world::{ChunkCells, ChunkKey, VOXELISER_VERSION, WorldGrid};
 
-/// The most region headers held at once.
-const MAX_HEADERS: usize = 256;
+use super::save::{RegionSlots, WorldSave};
+use crate::sealed;
 
-/// The most regions remembered as there but unreadable (past it they are forgotten, and looked
-/// at again).
+/// The most bytes of pending region snapshots a [`RegionSaver`] or [`Cache`] queues behind the
+/// frame at once (64 MiB). Updates to a region already queued replace its snapshot in place.
+pub const MAX_SAVE_QUEUE_BYTES: usize = 64 << 20;
+
+/// The most region tables held in [`Cache`]'s memory at once.
+const MAX_CACHED_REGIONS: usize = 256;
+
+/// The most unreadable foreign region files remembered at once before re-checking.
 const MAX_PASSED_OVER: usize = 4096;
 
-/// Region files under a folder.
+/// Cumulative counts of region writes performed by a [`RegionSaver`] or [`Cache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveReport {
+    /// Region files created or rewritten on disk.
+    pub regions_written: u64,
+    /// Candidate regions skipped because their canonical hash matched what was already on disk.
+    pub regions_skipped: u64,
+    /// Total bytes written across region files and manifests.
+    pub bytes_written: u64,
+}
+
+/// Configuration of a [`RegionSaver`]; the default is production off-frame saving with dirty and
+/// manifest skipping enabled. The boolean overrides exist solely as failing-control arms for `K7`'s
+/// tests and must never be enabled by application code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaverOptions {
+    /// Control arm for `K7`: ignore dirty flags and manifest hashes and rewrite every region file.
+    pub rewrite_unchanged: bool,
+    /// Control arm for `K7`: write on the caller's thread instead of the background thread.
+    pub synchronous: bool,
+    /// Queue byte cap (`0` selects [`MAX_SAVE_QUEUE_BYTES`]; clamped to at most
+    /// [`MAX_SAVE_QUEUE_BYTES`]).
+    pub queue_cap_bytes: usize,
+}
+
+impl SaverOptions {
+    fn cap(&self) -> usize {
+        if self.queue_cap_bytes == 0 {
+            MAX_SAVE_QUEUE_BYTES
+        } else {
+            self.queue_cap_bytes.min(MAX_SAVE_QUEUE_BYTES)
+        }
+    }
+}
+
+/// Deterministic synchronisation gate for tests that verify off-frame saving does not block the
+/// engine/UI step while a region write is mid-flight (and that synchronous saving does).
+#[derive(Debug, Default)]
+pub struct WriteGate {
+    state: Mutex<GateState>,
+    on_enter: Condvar,
+    on_release: Condvar,
+}
+
+#[derive(Debug)]
+struct GateState {
+    entered: usize,
+    held: bool,
+}
+
+impl Default for GateState {
+    fn default() -> Self {
+        Self { entered: 0, held: true }
+    }
+}
+
+impl WriteGate {
+    /// A closed gate: the first write that reaches it pauses until [`Self::release`] is called.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// How many region writes have reached the gate.
+    #[must_use]
+    pub fn entered(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).entered
+    }
+
+    /// Waits (up to `timeout`) until at least one region write has entered the gate.
+    #[must_use]
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .on_enter
+            .wait_timeout_while(guard, timeout, |s| s.entered == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.entered > 0
+    }
+
+    /// Opens the gate so paused and subsequent writes proceed.
+    pub fn release(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.held = false;
+        self.on_release.notify_all();
+    }
+
+    fn enter(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entered += 1;
+        self.on_enter.notify_all();
+        guard = self.on_release.wait_while(guard, |s| s.held).unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+    }
+}
+
+/// Writes `bytes` to a unique `.partial.<pid>.<seq>` sibling of `path`, syncs it to disk, closes
+/// the handle and renames it atomically onto `path`. Any failure removes the `.partial` file and
+/// leaves any previous file at `path` untouched.
+fn atomic_write(path: &Path, bytes: &[u8], io_lock: Option<&Mutex<()>>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    static NEXT_PARTIAL: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_PARTIAL.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("region.cavr");
+    let partial = path.with_file_name(format!("{name}.partial.{}.{seq}", std::process::id()));
+    let wrote =
+        { std::fs::File::create(&partial).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all())) };
+    if let Err(err) = wrote {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
+    let _guard = io_lock.map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Err(err) = std::fs::rename(&partial, path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Removes any leftover `.partial` files in `folder` left behind if an earlier process was killed
+/// mid-write.
+fn sweep_stale_partials(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.contains(".cavr.partial") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn saved_region_path(folder: &Path, region: ChunkKey) -> PathBuf {
+    folder.join(format!("r.{}.{}.{}.cavr", region.x, region.y, region.z))
+}
+
+fn manifest_path(folder: &Path) -> PathBuf {
+    folder.join("manifest.cavr")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Off-frame world region saver (`RegionSaver` + `load_world_save`)
+
+struct PendingSaveRegion {
+    slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
+    bytes: usize,
+}
+
+struct SaverQueue {
+    supersample: Option<u8>,
+    pending: BTreeMap<ChunkKey, PendingSaveRegion>,
+    bytes: usize,
+    writing: bool,
+    closed: bool,
+    report: SaveReport,
+    error: Option<String>,
+    gate: Option<Arc<WriteGate>>,
+}
+
+struct SaverShared {
+    folder: PathBuf,
+    options: SaverOptions,
+    queue: Mutex<SaverQueue>,
+    wake_worker: Condvar,
+    wake_flush: Condvar,
+    /// Serialises synchronous control writes with any worker activity on the same folder.
+    writer_lock: Mutex<Option<Manifest>>,
+}
+
+/// Writes and updates a [`WorldSave`]'s compressed region files (`r.<x>.<y>.<z>.cavr` and
+/// `manifest.cavr`) under a folder on a background thread, leaving unchanged regions untouched.
+pub struct RegionSaver {
+    shared: Arc<SaverShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RegionSaver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegionSaver")
+            .field("folder", &self.shared.folder)
+            .field("queued_bytes", &self.queued_bytes())
+            .field("report", &self.report())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RegionSaver {
+    /// A background region saver writing into `folder`.
+    #[must_use]
+    pub fn new(folder: PathBuf) -> Self {
+        Self::with_options(folder, SaverOptions::default())
+    }
+
+    /// A region saver with explicit [`SaverOptions`] (for tests of the queue cap and control arms).
+    #[must_use]
+    pub fn with_options(folder: PathBuf, options: SaverOptions) -> Self {
+        let shared = Arc::new(SaverShared {
+            folder,
+            options,
+            queue: Mutex::new(SaverQueue {
+                supersample: None,
+                pending: BTreeMap::new(),
+                bytes: 0,
+                writing: false,
+                closed: false,
+                report: SaveReport::default(),
+                error: None,
+                gate: None,
+            }),
+            wake_worker: Condvar::new(),
+            wake_flush: Condvar::new(),
+            writer_lock: Mutex::new(None),
+        });
+        let worker = if options.synchronous {
+            None
+        } else {
+            let worker_shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("cav-world-save".into())
+                .spawn(move || saver_loop(&worker_shared))
+                .ok()
+        };
+        Self { shared, worker }
+    }
+
+    /// Installs or clears a [`WriteGate`] for deterministic non-blocking tests.
+    pub fn set_write_gate(&self, gate: Option<Arc<WriteGate>>) {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).gate = gate;
+    }
+
+    /// Submits `world`'s dirty regions (or all regions when `rewrite_unchanged` is set) for
+    /// writing, clearing `dirty` on every region accepted into the bounded queue. Returns how many
+    /// regions were submitted.
+    ///
+    /// Off the frame (the default), this copies only `Arc` slice handles under a short mutex lock
+    /// and returns without touching the file system.
+    ///
+    /// # Errors
+    /// When a previous background write failed, `world`'s `supersample` conflicts with the
+    /// saver's, or queuing another region would pass the queue's byte cap.
+    pub fn save(&self, world: &mut WorldSave) -> Result<usize, String> {
+        let k = world.grid().supersample;
+        let cap = self.shared.options.cap();
+        let rewrite_all = self.shared.options.rewrite_unchanged;
+        let mut batch = BTreeMap::new();
+
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(err) = &q.error {
+                return Err(err.clone());
+            }
+            if let Some(prev) = q.supersample
+                && prev != k
+            {
+                return Err(format!("world save: supersample {k} differs from the folder's {prev}"));
+            }
+            q.supersample = Some(k);
+
+            let keys: Vec<ChunkKey> =
+                world.regions.iter().filter(|(_, r)| rewrite_all || r.dirty).map(|(&key, _)| key).collect();
+
+            let mut accepted = 0usize;
+            for key in keys {
+                let Some(region_data) = world.regions.get_mut(&key) else { continue };
+                let region_bytes = region_data.bytes.max(1);
+                let old_queued = q.pending.get(&key).map_or(0, |p| p.bytes);
+                let next_bytes = q.bytes - old_queued + region_bytes;
+                if next_bytes > cap {
+                    if accepted > 0 && !self.shared.options.synchronous && self.worker.is_some() {
+                        self.shared.wake_worker.notify_one();
+                    }
+                    return Err(format!(
+                        "world save queue reached its {} byte cap ({accepted} region(s) queued; flush before queuing more)",
+                        cap
+                    ));
+                }
+                let snapshot = PendingSaveRegion { slots: region_data.slots.clone(), bytes: region_bytes };
+                region_data.dirty = false;
+                accepted += 1;
+                if self.shared.options.synchronous || self.worker.is_none() {
+                    batch.insert(key, snapshot);
+                } else {
+                    q.pending.insert(key, snapshot);
+                    q.bytes = next_bytes;
+                }
+            }
+
+            if !self.shared.options.synchronous && self.worker.is_some() {
+                if accepted > 0 {
+                    self.shared.wake_worker.notify_one();
+                }
+                return Ok(accepted);
+            }
+        }
+
+        let count = batch.len();
+        if count > 0 {
+            write_saver_batch(&self.shared, k, batch)?;
+        }
+        Ok(count)
+    }
+
+    /// Whether the background writer has regions queued or is currently writing to disk.
+    #[must_use]
+    pub fn is_saving(&self) -> bool {
+        let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.writing || !q.pending.is_empty()
+    }
+
+    /// Bytes of region snapshots currently waiting in the background queue.
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).bytes
+    }
+
+    /// Cumulative [`SaveReport`] recorded so far, without waiting.
+    #[must_use]
+    pub fn report(&self) -> SaveReport {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report
+    }
+
+    /// Waits until all queued region saves and `manifest.cavr` have been written and synced to
+    /// disk, returning the cumulative [`SaveReport`].
+    ///
+    /// # Errors
+    /// If writing or renaming any region file or the manifest failed.
+    pub fn flush(&self) -> Result<SaveReport, String> {
+        let guard = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self
+            .shared
+            .wake_flush
+            .wait_while(guard, |q| (q.writing || !q.pending.is_empty()) && q.error.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = &guard.error {
+            return Err(err.clone());
+        }
+        Ok(guard.report)
+    }
+}
+
+impl Drop for RegionSaver {
+    fn drop(&mut self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.closed = true;
+            if let Some(gate) = &q.gate {
+                gate.release();
+            }
+            self.shared.wake_worker.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn saver_loop(shared: &SaverShared) {
+    loop {
+        let (supersample, batch) = {
+            let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while q.pending.is_empty() && !q.closed {
+                q = shared.wake_worker.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.pending.is_empty() && q.closed {
+                shared.wake_flush.notify_all();
+                return;
+            }
+            let batch = std::mem::take(&mut q.pending);
+            q.bytes = 0;
+            q.writing = true;
+            (q.supersample.unwrap_or(1), batch)
+        };
+
+        let outcome = write_saver_batch(shared, supersample, batch);
+        let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.writing = false;
+        if let Err(err) = outcome
+            && q.error.is_none()
+        {
+            q.error = Some(err);
+        }
+        if q.pending.is_empty() || q.error.is_some() {
+            shared.wake_flush.notify_all();
+        }
+    }
+}
+
+fn load_or_init_manifest(folder: &Path, supersample: u8) -> Result<Manifest, String> {
+    let path = manifest_path(folder);
+    if !path.exists() {
+        sweep_stale_partials(folder);
+        return Ok(Manifest::new(supersample));
+    }
+    let max_len = (MANIFEST_HEADER_BYTES + MAX_MANIFEST_REGIONS * 32) as u64;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > max_len {
+        return Err(format!("{}: {} bytes exceeds the manifest cap", path.display(), meta.len()));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    sweep_stale_partials(folder);
+    let manifest = Manifest::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if manifest.supersample != supersample {
+        return Err(format!(
+            "{}: manifest supersample {} is not the world's {supersample}",
+            path.display(),
+            manifest.supersample
+        ));
+    }
+    Ok(manifest)
+}
+
+fn write_saver_batch(
+    shared: &SaverShared,
+    supersample: u8,
+    batch: BTreeMap<ChunkKey, PendingSaveRegion>,
+) -> Result<(), String> {
+    let mut manifest_guard = shared.writer_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if manifest_guard.is_none() {
+        *manifest_guard = Some(load_or_init_manifest(&shared.folder, supersample)?);
+    }
+    let manifest = manifest_guard.as_mut().expect("initialised above");
+    let gate = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).gate.clone();
+
+    let (mut written, mut skipped, mut bytes_written) = (0u64, 0u64, 0u64);
+    let mut manifest_changed = false;
+
+    for (region_key, pending) in batch {
+        if let Some(gate) = &gate {
+            gate.enter();
+        }
+        let hash = region_hash(region_key, &pending.slots);
+        let path = saved_region_path(&shared.folder, region_key);
+        if !shared.options.rewrite_unchanged
+            && manifest.regions.get(&region_key) == Some(&hash)
+            && path.is_file()
+        {
+            skipped += 1;
+            continue;
+        }
+        let sealed_slots: [Option<Vec<u8>>; SLOTS] =
+            std::array::from_fn(|slot| pending.slots[slot].as_deref().map(sealed::seal));
+        let region = Region::from_slots(hash, region_key, &sealed_slots)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        atomic_write(&path, &region.bytes, None).map_err(|e| format!("{}: {e}", path.display()))?;
+        bytes_written += region.bytes.len() as u64;
+        written += 1;
+        if manifest.regions.insert(region_key, hash) != Some(hash) {
+            manifest_changed = true;
+        }
+    }
+
+    if manifest_changed || (written > 0 && !manifest_path(&shared.folder).is_file()) {
+        let path = manifest_path(&shared.folder);
+        let encoded = manifest.encode().map_err(|e| format!("{}: {e}", path.display()))?;
+        atomic_write(&path, &encoded, None).map_err(|e| format!("{}: {e}", path.display()))?;
+        bytes_written += encoded.len() as u64;
+    }
+
+    let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    q.report.regions_written += written;
+    q.report.regions_skipped += skipped;
+    q.report.bytes_written += bytes_written;
+    Ok(())
+}
+
+/// Reloads a [`WorldSave`] written by [`RegionSaver`] from `folder` onto `grid`, verifying the
+/// manifest and every region's header, sealed records and canonical [`region_hash`]. Every loaded
+/// region starts clean (`dirty == false`).
+///
+/// # Errors
+/// When `manifest.cavr` or any listed `.cavr` file is missing, past its cap, damaged, or of
+/// another `supersample` or hash.
+pub fn load_world_save(folder: &Path, grid: &WorldGrid) -> Result<WorldSave, String> {
+    let manifest_file = manifest_path(folder);
+    let max_manifest = (MANIFEST_HEADER_BYTES + MAX_MANIFEST_REGIONS * 32) as u64;
+    let meta = std::fs::metadata(&manifest_file).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
+    if meta.len() > max_manifest {
+        return Err(format!("{}: {} bytes exceeds the manifest cap", manifest_file.display(), meta.len()));
+    }
+    let raw_manifest =
+        std::fs::read(&manifest_file).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
+    let manifest =
+        Manifest::decode(&raw_manifest).map_err(|e| format!("{}: {e}", manifest_file.display()))?;
+    if manifest.supersample != grid.supersample {
+        return Err(format!(
+            "{}: saved supersample {} is not grid's {}",
+            manifest_file.display(),
+            manifest.supersample,
+            grid.supersample
+        ));
+    }
+    let mut out = WorldSave::new(*grid);
+    for (&region_key, &expected_hash) in &manifest.regions {
+        let path = saved_region_path(folder, region_key);
+        let len = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+        if len > MAX_REGION_BYTES as u64 {
+            return Err(format!("{}: {len} bytes exceeds {MAX_REGION_BYTES}", path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let region = Region::decode(bytes, expected_hash, region_key)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
+        let mut region_bytes = 0usize;
+        for slot in 0..SLOTS {
+            if let Some(raw) = region.get(slot) {
+                let key = chunk_of_slot(region_key, slot);
+                let plain = sealed::unseal(raw).map_err(|e| format!("{}: {e}", path.display()))?;
+                packed::decode_cells(&plain, grid.supersample, key)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let arc: Arc<[u8]> = Arc::from(plain.into_owned());
+                region_bytes += arc.len();
+                slots[slot] = Some(arc);
+            }
+        }
+        let actual_hash = region_hash(region_key, &slots);
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "{}: region content hash {actual_hash:016x} does not match manifest's {expected_hash:016x}",
+                path.display()
+            ));
+        }
+        if out.bytes() + region_bytes > MAX_WORLD_SAVE_BYTES_CAP {
+            return Err(format!("{}: saved world exceeds memory cap", folder.display()));
+        }
+        let total = out.bytes() + region_bytes;
+        out.regions.insert(region_key, RegionSlots { slots, dirty: false, bytes: region_bytes });
+        // Keep `WorldSave::bytes` exact via `put_packed` invariant:
+        let _ = total;
+    }
+    // Recompute exact byte total across loaded regions:
+    recompute_bytes(&mut out);
+    Ok(out)
+}
+
+const MAX_WORLD_SAVE_BYTES_CAP: usize = super::save::MAX_WORLD_SAVE_BYTES;
+
+fn recompute_bytes(save: &mut WorldSave) {
+    let entries: Vec<(ChunkKey, usize, Vec<u8>)> = save
+        .regions
+        .iter()
+        .flat_map(|(&r, d)| {
+            d.slots.iter().enumerate().filter_map(move |(s, b)| Some((r, s, b.as_ref()?.to_vec())))
+        })
+        .collect();
+    let grid = *save.grid();
+    *save = WorldSave::new(grid);
+    for (r, s, bytes) in entries {
+        let _ = save.put_packed(chunk_of_slot(r, s), bytes, false);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming's region-file cache (`Cache`), compressed and written behind the frame
+
+struct CachedRegion {
+    /// Compressed (`packed` or `sealed`) record per slot.
+    slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
+    bytes: usize,
+}
+
+struct PendingCacheRegion {
+    path: PathBuf,
+    world: u64,
+    region: ChunkKey,
+    slots: Box<[Option<Arc<[u8]>>; SLOTS]>,
+    bytes: usize,
+}
+
+struct CacheQueue {
+    pending: BTreeMap<(u64, ChunkKey), PendingCacheRegion>,
+    /// Canonical hash of the last snapshot written to disk per `(world, region)`.
+    on_disk: HashMap<(u64, ChunkKey), u64>,
+    bytes: usize,
+    writing: bool,
+    closed: bool,
+    report: SaveReport,
+    error: Option<String>,
+}
+
+struct CacheShared {
+    queue: Mutex<CacheQueue>,
+    wake_worker: Condvar,
+    wake_flush: Condvar,
+    io_lock: Mutex<()>,
+}
+
+/// Streaming's region-file cache under a folder: reads compressed version-3 regions (converting
+/// format 1 and format 2 on first use) and writes new chunks behind the frame on `cav-cache-save`.
 pub struct Cache {
     folder: PathBuf,
-    /// The voxeliser's version the folder is keyed by ([`VOXELISER_VERSION`]; another only in
-    /// tests).
     voxeliser: u32,
-    headers: HashMap<(u64, ChunkKey), Header>,
-    /// Regions whose file is there but cannot be read: never written over, never read.
-    passed_over: std::collections::HashSet<(u64, ChunkKey)>,
+    regions: HashMap<(u64, ChunkKey), CachedRegion>,
+    passed_over: HashSet<(u64, ChunkKey)>,
     stopped: bool,
     note: Option<String>,
-    /// Format-1 (S5) region files converted to format 2 this session.
     converted: usize,
+    shared: Arc<CacheShared>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Cache {
-    /// The cache under `folder` (made when the first chunk is written).
+    /// The cache under `folder` (created when the first region is written).
     #[must_use]
     pub fn new(folder: PathBuf) -> Self {
         Self::of_voxeliser(folder, VOXELISER_VERSION)
     }
 
-    /// The cache under `folder` as a voxeliser of version `voxeliser` keys it: for tests that a
-    /// changed voxeliser reads nothing cached by the old one.
     fn of_voxeliser(folder: PathBuf, voxeliser: u32) -> Self {
+        let shared = Arc::new(CacheShared {
+            queue: Mutex::new(CacheQueue {
+                pending: BTreeMap::new(),
+                on_disk: HashMap::new(),
+                bytes: 0,
+                writing: false,
+                closed: false,
+                report: SaveReport::default(),
+                error: None,
+            }),
+            wake_worker: Condvar::new(),
+            wake_flush: Condvar::new(),
+            io_lock: Mutex::new(()),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("cav-cache-save".into())
+            .spawn(move || cache_writer_loop(&worker_shared))
+            .ok();
         Self {
             folder,
             voxeliser,
-            headers: HashMap::new(),
-            passed_over: std::collections::HashSet::new(),
+            regions: HashMap::new(),
+            passed_over: HashSet::new(),
             stopped: false,
             note: None,
             converted: 0,
+            shared,
+            worker,
         }
     }
 
@@ -74,7 +694,6 @@ impl Cache {
         self.path_of(VERSION, world, region)
     }
 
-    /// Where format `version`'s file of the region is.
     fn path_of(&self, version: u32, world: u64, region: ChunkKey) -> PathBuf {
         self.folder
             .join(format!("v{version}-x{}", self.voxeliser))
@@ -82,94 +701,71 @@ impl Cache {
             .join(format!("r.{}.{}.{}.cavr", region.x, region.y, region.z))
     }
 
-    /// How many format-1 (S5) region files this cache has converted.
+    /// How many format-1 (S5) or format-2 region files this cache has converted to format 3.
     #[must_use]
     pub const fn converted(&self) -> usize {
         self.converted
     }
 
-    /// Converts the region's format-1 file, when there is one and no format-2 file, into a new
-    /// format-2 file; `None` when there is nothing to convert or it cannot be (then the region is
-    /// made afresh).
-    fn convert(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> Option<()> {
-        let old = self.path_of(1, world, region);
-        let length = std::fs::metadata(&old).ok()?.len();
-        if length > MAX_REGION_BYTES as u64 {
-            return None;
-        }
-        let bytes = std::fs::read(&old).ok()?;
-        let converted = convert_v1(&bytes, world, region, grid).ok()?;
-        let path = self.path(world, region);
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        // Written under a temporary name and renamed, so that a conversion cut short (the process
-        // killed, the disk full) leaves no truncated format-2 file that would stop the region
-        // from ever being converted or cached again (the S25 interim review's M10).
-        let partial = path.with_extension("cavr.partial");
-        let written = std::fs::File::create(&partial)
-            .and_then(|mut f| f.write_all(&converted.bytes).and_then(|()| f.sync_all()));
-        if written.is_err() || std::fs::rename(&partial, &path).is_err() {
-            let _ = std::fs::remove_file(&partial);
-            return None;
-        }
-        self.converted += 1;
-        Some(())
+    /// Non-blocking cumulative [`SaveReport`] of background region writes and skips.
+    #[must_use]
+    pub fn report(&self) -> SaveReport {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report
     }
 
-    /// The region's header, read from its file if it is not held (converting S5's file first
-    /// when only that is there).
-    fn header(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> Option<&Header> {
-        if !self.headers.contains_key(&(world, region)) {
-            if !self.path(world, region).exists() {
-                self.convert(world, grid, region)?;
-            }
-            let mut file = std::fs::File::open(self.path(world, region)).ok()?;
-            let length = file.metadata().ok()?.len();
-            let mut head = vec![0u8; HEADER_BYTES];
-            file.read_exact(&mut head).ok()?;
-            let header = Header::decode(&head, world, region, length).ok()?;
-            if self.headers.len() >= MAX_HEADERS {
-                self.headers.clear();
-            }
-            self.headers.insert((world, region), header);
+    /// Waits for all queued background region writes to land on disk and returns the cumulative
+    /// [`SaveReport`].
+    pub fn flush(&mut self) -> SaveReport {
+        let (report, err) = {
+            let guard = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .shared
+                .wake_flush
+                .wait_while(guard, |q| q.writing || !q.pending.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            (guard.report, guard.error.take())
+        };
+        if let Some(why) = err {
+            self.stop_with(&why);
         }
-        self.headers.get(&(world, region))
+        report
     }
 
-    /// Chunk `key` of world `world` if its record is in the cache: `Some(None)` for a chunk made
-    /// empty, `None` when it is not there (or cannot be read).
-    pub fn load(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Option<ChunkCells>> {
-        let (region, slot) = region_of(key);
-        let (offset, length) = self.header(world, grid, region)?.slots[slot];
-        if length == 0 {
-            return None;
-        }
-        let mut file = std::fs::File::open(self.path(world, region)).ok()?;
-        file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
-        let mut record = vec![0u8; length as usize];
-        file.read_exact(&mut record).ok()?;
-        let chunk = decode_chunk(&record, grid, key).ok()?;
-        Some(chunk.as_ref().map(ChunkCells::of))
-    }
-
-    /// Writes chunk `key`'s record (`None` for one made empty) if its slot is free.
-    pub fn store(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey, cells: Option<&ChunkCells>) {
-        if self.stopped {
-            return;
-        }
-        if let Err(why) = self.write(world, grid, key, cells) {
+    fn stop_with(&mut self, why: &str) {
+        if !self.stopped {
             self.note = Some(format!("the world's chunk cache under {} stops: {why}", self.folder.display()));
             self.stopped = true;
         }
     }
 
-    /// What the cache has to say (that it stopped, or passed over a file, and why), once.
-    pub fn note(&mut self) -> Option<String> {
-        self.note.take()
+    fn convert(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> Option<()> {
+        for old_version in [2u32, 1u32] {
+            let old = self.path_of(old_version, world, region);
+            let Ok(meta) = std::fs::metadata(&old) else { continue };
+            if meta.len() > MAX_REGION_BYTES as u64 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&old) else { continue };
+            let converted = if old_version == 2 {
+                convert_v2(&bytes, world, region, grid).ok()
+            } else {
+                convert_v1(&bytes, world, region, grid).ok()
+            };
+            let Some(converted) = converted else { continue };
+            let sealed_slots: [Option<Vec<u8>>; SLOTS] =
+                std::array::from_fn(|slot| converted.get(slot).map(sealed::seal));
+            let compact = Region::from_slots(world, region, &sealed_slots).ok()?;
+            let path = self.path(world, region);
+            if atomic_write(&path, &compact.bytes, Some(&self.shared.io_lock)).is_err() {
+                return None;
+            }
+            self.converted += 1;
+            return Some(());
+        }
+        None
     }
 
-    /// Remembers that the region's file is there and cannot be read: it is neither read nor
-    /// written again (until forgotten), and that is said for the first such file.
-    fn pass_over(&mut self, world: u64, region: ChunkKey, path: &std::path::Path) {
+    fn pass_over(&mut self, world: u64, region: ChunkKey, path: &Path) {
         if self.passed_over.len() >= MAX_PASSED_OVER {
             self.passed_over.clear();
         }
@@ -183,54 +779,265 @@ impl Cache {
         self.passed_over.insert((world, region));
     }
 
-    fn write(
-        &mut self,
-        world: u64,
-        grid: &WorldGrid,
-        key: ChunkKey,
-        cells: Option<&ChunkCells>,
-    ) -> std::io::Result<()> {
-        let (region, slot) = region_of(key);
-        let path = self.path(world, region);
+    /// Loads `(world, region)` into `self.regions` if a readable file is on disk (converting v1/v2
+    /// first if needed), or marks it `passed_over` if a foreign/damaged file stands at its path.
+    /// Returns `false` when `passed_over`.
+    fn ensure_region(&mut self, world: u64, grid: &WorldGrid, region: ChunkKey) -> bool {
         if self.passed_over.contains(&(world, region)) {
-            return Ok(());
+            return false;
         }
-        if self.header(world, grid, region).is_none() {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            // Never over a file that is there: one this cache cannot read is another's (another
-            // version, or one being written) and is left alone.
-            let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
-            let mut file = match made {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    self.pass_over(world, region, &path);
-                    return Ok(());
+        if self.regions.contains_key(&(world, region)) {
+            return true;
+        }
+        let path = self.path(world, region);
+        let exists = {
+            let _guard = self.shared.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            path.exists()
+        };
+        if !exists {
+            let _ = self.convert(world, grid, region);
+        }
+        let read_bytes = {
+            let _guard = self.shared.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !path.exists() {
+                None
+            } else {
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() <= MAX_REGION_BYTES as u64 => std::fs::read(&path).ok(),
+                    _ => Some(Vec::new()), // forces decode failure -> pass_over
                 }
-                Err(e) => return Err(e),
-            };
-            let header = Header::new(world, region);
-            file.write_all(&header.encode())?;
-            self.headers.insert((world, region), header);
+            }
+        };
+        let Some(bytes) = read_bytes else {
+            return true;
+        };
+        let Ok(decoded) = Region::decode(bytes, world, region) else {
+            self.pass_over(world, region, &path);
+            return false;
+        };
+        let mut slots: Box<[Option<Arc<[u8]>>; SLOTS]> = Box::new(std::array::from_fn(|_| None));
+        let mut packed_for_hash: [Option<Vec<u8>>; SLOTS] = std::array::from_fn(|_| None);
+        let mut region_bytes = 0usize;
+        for slot in 0..SLOTS {
+            if let Some(raw) = decoded.get(slot) {
+                if let Ok(plain) = sealed::unseal(raw) {
+                    packed_for_hash[slot] = Some(plain.into_owned());
+                }
+                let arc: Arc<[u8]> = Arc::from(raw);
+                region_bytes += arc.len();
+                slots[slot] = Some(arc);
+            }
         }
-        let Some(header) = self.headers.get_mut(&(world, region)) else { return Ok(()) };
-        if header.slots[slot].1 != 0 {
-            return Ok(());
+        let disk_hash = region_hash(region, &packed_for_hash);
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .on_disk
+            .insert((world, region), disk_hash);
+        if self.regions.len() >= MAX_CACHED_REGIONS {
+            let queued: HashSet<(u64, ChunkKey)> = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .keys()
+                .copied()
+                .collect();
+            self.regions.retain(|k, _| queued.contains(k));
+            if self.regions.len() >= MAX_CACHED_REGIONS {
+                self.regions.clear();
+            }
         }
-        let record = encode_cells(key, grid.supersample, cells);
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        let end = file.seek(SeekFrom::End(0))?;
-        if end as usize + record.len() > MAX_REGION_BYTES {
-            return Ok(());
-        }
-        file.write_all(&record)?;
-        let entry = (end as u32, record.len() as u32);
-        file.seek(SeekFrom::Start(slot_position(slot)))?;
-        file.write_all(&[entry.0.to_le_bytes(), entry.1.to_le_bytes()].concat())?;
-        header.slots[slot] = entry;
-        Ok(())
+        self.regions.insert((world, region), CachedRegion { slots, bytes: region_bytes });
+        true
     }
+
+    /// Compressed (`packed` or `sealed`) bytes of chunk `key` if held on disk or staged in memory.
+    pub(super) fn load_record(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Arc<[u8]>> {
+        self.check_worker_error();
+        let (region, slot) = region_of(key);
+        if !self.ensure_region(world, grid, region) {
+            return None;
+        }
+        self.regions.get(&(world, region))?.slots[slot].clone()
+    }
+
+    /// Chunk `key` of world `world` if its record is in the cache: `Some(None)` for a chunk made
+    /// empty, `None` when it is not there (or cannot be decoded).
+    pub fn load(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey) -> Option<Option<ChunkCells>> {
+        let record = self.load_record(world, grid, key)?;
+        sealed::decode_cells(&record, grid.supersample, key).ok()
+    }
+
+    /// Stages chunk `key`'s record (`None` for one made empty) in memory and queues its region to
+    /// the background writer thread (`cav-cache-save`) if the slot changed. Never blocks on disk
+    /// writes on the caller's thread.
+    pub fn store(&mut self, world: u64, grid: &WorldGrid, key: ChunkKey, cells: Option<&ChunkCells>) {
+        self.check_worker_error();
+        if self.stopped {
+            return;
+        }
+        let (region, slot) = region_of(key);
+        if !self.ensure_region(world, grid, region) {
+            return;
+        }
+        let Ok(packed_record) = packed::encode_cells(key, grid.supersample, cells) else {
+            return;
+        };
+        if let Some(existing) = self.regions.get(&(world, region)).and_then(|r| r.slots[slot].as_deref())
+            && sealed::unseal(existing).is_ok_and(|plain| plain.as_ref() == packed_record.as_slice())
+        {
+            self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report.regions_skipped += 1;
+            return;
+        }
+        let entry = self
+            .regions
+            .entry((world, region))
+            .or_insert_with(|| CachedRegion { slots: Box::new(std::array::from_fn(|_| None)), bytes: 0 });
+        let old_slot_len = entry.slots[slot].as_ref().map_or(0, |b| b.len());
+        let arc: Arc<[u8]> = Arc::from(packed_record);
+        entry.bytes = entry.bytes - old_slot_len + arc.len();
+        entry.slots[slot] = Some(arc);
+        let snapshot_slots = entry.slots.clone();
+        let region_bytes = entry.bytes.max(1);
+        let path = self.path(world, region);
+
+        if self.worker.is_none() {
+            if let Err(why) = write_cache_region(
+                &self.shared,
+                PendingCacheRegion { path, world, region, slots: snapshot_slots, bytes: region_bytes },
+            ) {
+                self.stop_with(&why);
+            }
+            return;
+        }
+
+        let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let old_queued = q.pending.get(&(world, region)).map_or(0, |p| p.bytes);
+        let next_bytes = q.bytes - old_queued + region_bytes;
+        if next_bytes <= MAX_SAVE_QUEUE_BYTES {
+            q.pending.insert(
+                (world, region),
+                PendingCacheRegion { path, world, region, slots: snapshot_slots, bytes: region_bytes },
+            );
+            q.bytes = next_bytes;
+            self.shared.wake_worker.notify_one();
+        }
+    }
+
+    fn check_worker_error(&mut self) {
+        let err = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).error.take();
+        if let Some(why) = err {
+            self.stop_with(&why);
+        }
+    }
+
+    /// What the cache has to say (that it stopped, or passed over a file, and why), once.
+    pub fn note(&mut self) -> Option<String> {
+        self.check_worker_error();
+        self.note.take()
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.closed = true;
+            self.shared.wake_worker.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn cache_writer_loop(shared: &CacheShared) {
+    loop {
+        let batch = {
+            let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while q.pending.is_empty() && !q.closed {
+                q = shared.wake_worker.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.pending.is_empty() && q.closed {
+                shared.wake_flush.notify_all();
+                return;
+            }
+            let batch = std::mem::take(&mut q.pending);
+            q.bytes = 0;
+            q.writing = true;
+            batch
+        };
+
+        let mut first_err: Option<String> = None;
+        for (_, item) in batch {
+            if let Err(err) = write_cache_region(shared, item)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.writing = false;
+        if let Some(err) = first_err
+            && q.error.is_none()
+        {
+            q.error = Some(err);
+        }
+        if q.pending.is_empty() {
+            shared.wake_flush.notify_all();
+        }
+    }
+}
+
+fn write_cache_region(shared: &CacheShared, item: PendingCacheRegion) -> Result<(), String> {
+    let mut packed_slots: [Option<Vec<u8>>; SLOTS] = std::array::from_fn(|_| None);
+    for (slot, entry) in item.slots.iter().enumerate() {
+        if let Some(raw) = entry {
+            let plain = sealed::unseal(raw).map_err(|e| e.0)?;
+            packed_slots[slot] = Some(plain.into_owned());
+        }
+    }
+    let hash = region_hash(item.region, &packed_slots);
+    let already_same = {
+        let q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.on_disk.get(&(item.world, item.region)) == Some(&hash)
+    };
+    let exists = {
+        let _guard = shared.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        item.path.is_file()
+    };
+    if already_same && exists {
+        shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report.regions_skipped += 1;
+        return Ok(());
+    }
+    // Never overwrite a foreign file that appeared after `ensure_region` checked.
+    {
+        let _guard = shared.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if item.path.exists() {
+            let ok = std::fs::metadata(&item.path)
+                .ok()
+                .filter(|m| m.len() <= MAX_REGION_BYTES as u64)
+                .and_then(|_| std::fs::read(&item.path).ok())
+                .and_then(|b| Region::decode(b, item.world, item.region).ok())
+                .is_some();
+            if !ok {
+                return Ok(());
+            }
+        }
+    }
+    let sealed_slots: [Option<Vec<u8>>; SLOTS] =
+        std::array::from_fn(|slot| packed_slots[slot].as_deref().map(sealed::seal));
+    let region = Region::from_slots(item.world, item.region, &sealed_slots).map_err(|e| e.0)?;
+    atomic_write(&item.path, &region.bytes, Some(&shared.io_lock)).map_err(|e| e.to_string())?;
+    let mut q = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    q.on_disk.insert((item.world, item.region), hash);
+    q.report.regions_written += 1;
+    q.report.bytes_written += region.bytes.len() as u64;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -252,16 +1059,27 @@ mod tests {
             assert_eq!(cache.load(hash, &world.grid, key), None, "nothing there yet");
             let cells = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
             cache.store(hash, &world.grid, key, cells.as_ref());
+            // Staged in memory immediately, before the background thread even finishes.
+            assert_eq!(cache.load(hash, &world.grid, key), Some(cells), "{key:?}");
         }
+        let report = cache.flush();
+        assert_eq!(report.regions_written, 1, "coalesced into one region write");
         // A new cache over the same folder reads every one back, empty ones as empty.
         let mut again = Cache::new(folder.clone());
         for key in keys {
             let made = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
             assert_eq!(again.load(hash, &world.grid, key), Some(made), "{key:?}");
         }
+        // Storing an unchanged chunk again rewrites nothing.
+        let same_cells = world.chunk(keys[0]).unwrap().as_ref().map(ChunkCells::of);
+        again.store(hash, &world.grid, keys[0], same_cells.as_ref());
+        let second = again.flush();
+        assert_eq!(second.regions_written, 0);
+        assert!(second.regions_skipped >= 1);
         // Control: another world's hash finds nothing; a damaged file is passed over.
         assert_eq!(again.load(hash ^ 1, &world.grid, keys[0]), None);
         let file = again.path(hash, ChunkKey::new(0, 0, 0));
+        drop(again);
         let mut bytes = std::fs::read(&file).unwrap();
         bytes[0] = b'X';
         std::fs::write(&file, bytes).unwrap();
@@ -281,7 +1099,7 @@ mod tests {
         let key = ChunkKey::new(0, 0, 0);
         let cells = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
         Cache::new(folder.clone()).store(hash, &world.grid, key, cells.as_ref());
-        // Control: the same voxeliser reads it back.
+        // Control: the same voxeliser reads it back (Drop flushed the background write).
         assert_eq!(Cache::new(folder.clone()).load(hash, &world.grid, key), Some(cells));
         let mut next = Cache::of_voxeliser(folder.clone(), VOXELISER_VERSION + 1);
         assert_eq!(next.load(hash, &world.grid, key), None);
@@ -310,15 +1128,18 @@ mod tests {
             cache.store(hash, &world.grid, k, cells.as_ref());
             assert_eq!(cache.load(hash, &world.grid, k), None);
         }
+        cache.flush();
         assert_eq!(std::fs::read(&path).unwrap(), foreign, "the file is as it was");
         assert!(cache.note().is_some_and(|n| n.contains("leaves") && n.contains("alone")));
         assert!(!cache.stopped, "the rest of the cache goes on");
         // Control: with the file gone, the region is made and its chunks cached.
+        drop(cache);
         std::fs::remove_file(&path).unwrap();
         let mut fresh = Cache::new(folder.clone());
         let cells = world.chunk(key).unwrap().as_ref().map(ChunkCells::of);
         fresh.store(hash, &world.grid, key, cells.as_ref());
         assert_eq!(fresh.load(hash, &world.grid, key), Some(cells));
+        fresh.flush();
         assert_ne!(std::fs::read(&path).unwrap(), foreign);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -327,7 +1148,7 @@ mod tests {
     fn s5_s_region_files_are_read_and_converted() {
         // TASK-S24-02 (S25 K1): a region file S5's build wrote (format 1, `i32` keys; made by the
         // baseline binary's `cav bench flythrough --scene world-box --cache`) is read, converted to
-        // format 2 and gives the same chunks as making them now.
+        // format 3 (compressed) and gives the same chunks as making them now.
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/s5-region-v1/world-box.0609dcfa06c12c93.r.0.0.0.cavr");
         let old = std::fs::read(&fixture).unwrap();
@@ -346,21 +1167,27 @@ mod tests {
             std::fs::create_dir_all(v1.parent().unwrap()).unwrap();
             std::fs::write(&v1, bytes).unwrap();
             let mut found = Vec::new();
-            for slot in 0..cav_core::voxel::region::SLOTS {
-                let r = cav_core::voxel::region::REGION_SIDE as usize;
-                let key = ChunkKey::new((slot % r) as i64, (slot / r % r) as i64, (slot / (r * r)) as i64);
+            for slot in 0..SLOTS {
+                let key = chunk_of_slot(region, slot);
                 if let Some(cells) = cache.load(hash, &world.grid, key) {
                     found.push((key, cells));
                 }
             }
-            let written = cache.path(hash, region).exists();
+            let v3_path = cache.path(hash, region);
+            let written = v3_path.exists();
+            if written {
+                let v3_len = std::fs::metadata(&v3_path).unwrap().len();
+                assert!(v3_len < old.len() as u64, "compressed v3 ({v3_len} B) is smaller than v1");
+            }
             assert_eq!(std::fs::read(&v1).unwrap(), bytes, "the old file is left as it was");
+            let converted = cache.converted();
+            drop(cache);
             let _ = std::fs::remove_dir_all(&folder);
-            (cache.converted(), found, written)
+            (converted, found, written)
         };
         let (converted, found, written) = run("convert", &old);
         assert_eq!(converted, 1);
-        assert!(written, "the converted region is written in format 2");
+        assert!(written, "the converted region is written in format 3");
         assert!(found.iter().filter(|(_, c)| c.is_some()).count() >= 1, "{} chunks", found.len());
         for (key, cells) in &found {
             let made = world.chunk(*key).unwrap().as_ref().map(ChunkCells::of);

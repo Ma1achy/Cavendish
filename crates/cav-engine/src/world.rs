@@ -53,7 +53,13 @@ mod maker;
 #[path = "world/maker_web.rs"]
 mod maker;
 
-pub use cache::Cache;
+#[path = "world/save.rs"]
+mod save;
+
+pub use cache::{
+    Cache, MAX_SAVE_QUEUE_BYTES, RegionSaver, SaveReport, SaverOptions, WriteGate, load_world_save,
+};
+pub use save::{MAX_WORLD_SAVE_BYTES, WorldSave};
 
 /// The most chunks and bricks resident together.
 pub const MAX_RESIDENT: usize = 24_576;
@@ -190,6 +196,23 @@ impl Streaming {
     /// in a page, nothing). `None` for no cache.
     pub fn set_cache(&mut self, folder: Option<std::path::PathBuf>) {
         self.cache = folder.map(|f| Arc::new(std::sync::Mutex::new(Cache::new(f))));
+    }
+
+    /// Cumulative region-write report of the streaming cache (`0` when no cache is configured).
+    #[must_use]
+    pub fn cache_report(&self) -> SaveReport {
+        self.cache.as_ref().and_then(|c| c.lock().ok().map(|c| c.report())).unwrap_or_default()
+    }
+
+    /// Flushes all queued background region writes of the streaming cache to disk and returns the
+    /// cumulative [`SaveReport`].
+    pub fn flush_cache(&mut self) -> SaveReport {
+        let Some(Ok(mut cache)) = self.cache.as_ref().map(|c| c.lock()) else {
+            return SaveReport::default();
+        };
+        let report = cache.flush();
+        self.notes.extend(cache.note());
+        report
     }
 
     /// The resident world, when the scene has one.

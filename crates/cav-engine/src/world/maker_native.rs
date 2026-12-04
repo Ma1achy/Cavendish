@@ -89,18 +89,20 @@ impl Maker {
     }
 }
 
-/// One thing wanted, made: a chunk read from `cache` when it is there, else made and written to
-/// it; a brick made.
+/// One thing wanted, made: a chunk read from `cache` when it is there, else made and staged for
+/// background writing; a brick made.
 fn made(world: &World, cache: Option<&Arc<Mutex<Cache>>>, hash: u64, want: Want) -> Made {
     let (level, key) = want;
-    let cached = if level == 0 {
+    let record = if level == 0 {
         cache
             .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-            .and_then(|mut c| c.load(hash, &world.grid, key))
+            .and_then(|mut c| c.load_record(hash, &world.grid, key))
     } else {
         None
     };
-    if let Some(cells) = cached {
+    if let Some(bytes) = record
+        && let Ok(cells) = crate::sealed::decode_cells(&bytes, world.grid.supersample, key)
+    {
         return Made::Cached(cells);
     }
     match (make_one(world, want), cache) {
