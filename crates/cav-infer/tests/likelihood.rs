@@ -267,11 +267,11 @@ fn whitening_is_the_inverse_covariance() {
     let n = 6;
     let mut cov = Matrix::zeros(n, n);
     let towers = [0, 0, 0, 1, 1, 1];
-    let time = [0.0, 2.0, 4.0, 0.0, 2.0, 4.0];
+    let time = [0.0_f64, 2.0, 4.0, 0.0, 2.0, 4.0];
     for i in 0..n {
         for j in 0..n {
             let shared = if towers[i] == towers[j] { 1.0 } else { 0.5 };
-            let temporal = (-((time[i] - time[j]) as f64).abs() / 3.0).exp();
+            let temporal = (-(time[i] - time[j]).abs() / 3.0).exp();
             cov.set(i, j, 4e-8 * shared * temporal + if i == j { 1e-8 } else { 0.0 });
         }
     }
@@ -389,9 +389,9 @@ fn the_svd_keeps_small_singular_values() {
     }
     // A = Σ_k s_k u_k v_kᵀ.
     let mut a = Matrix::zeros(40, 3);
-    for r in 0..40 {
-        for c in 0..3 {
-            a.set(r, c, (0..3).map(|k| s[k] * u[k][r] * v.get(c, k)).sum());
+    for r in 0..a.rows {
+        for c in 0..a.cols {
+            a.set(r, c, s.iter().zip(&u).enumerate().map(|(k, (&sk, uk))| sk * uk[r] * v.get(c, k)).sum());
         }
     }
     let d = svd(&a);
@@ -414,7 +414,7 @@ fn the_svd_keeps_small_singular_values() {
     worse[2] *= 1.01;
     assert!(((worse[2] - s[2]) / s[2]).abs() > (10.0 * f64::EPSILON * s[0] / s[2]).max(1e-6));
     assert!(cholesky(&a.gram()).is_err(), "control: the Gram matrix should be numerically singular");
-    assert!(SINGULAR_BELOW > 1e-12);
+    const { assert!(SINGULAR_BELOW > 1e-12) };
 }
 
 /// X8: sizes are bounded before anything is reserved.

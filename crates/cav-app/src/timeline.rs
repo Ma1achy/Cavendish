@@ -293,19 +293,19 @@ pub fn lanes(
         // The tower's own times: the array's clock and the tower's offset.
         for shot in drawn(shots, n) {
             let whole = Rect::from_min_max(
-                pos2(x_of(shot.launch), lane.top()),
-                pos2(x_of(shot.readout), lane.bottom()),
+                pos2(x_of(shot.launch.seconds()), lane.top()),
+                pos2(x_of(shot.readout.seconds()), lane.bottom()),
             );
             if shot.k == 0 {
                 response.bars.push((n, whole));
             }
-            let recorded = Bar { tower: n, k: shot.k, rect: whole, filled: shot.taken };
+            let recorded = Bar { tower: n, k: shot.k as usize, rect: whole, filled: shot.taken };
             response.shots.push(recorded);
             let bar = whole.intersect(lane);
             if bar.width() <= 0.0 {
                 continue;
             }
-            let flying = time >= shot.launch && time <= shot.readout;
+            let flying = shot.launch <= time && shot.readout >= time;
             painter.add(recorded.shape(bar, colour, flying));
         }
     }
@@ -365,21 +365,21 @@ mod tests {
         // A 2 s cycle over 12 s: launches at 0, 2, …, 10.
         assert_eq!((all.count(0), drawn(&all, 0).count(), decimated(&all)), (6, 6, false));
         for (k, shot) in drawn(&all, 0).enumerate() {
-            assert!((shot.launch - 2.0 * k as f64).abs() < 1e-12);
-            assert_eq!(shot.readout, 2.0 * k as f64 + 1.46, "a shot lasts 2T = 1.46 s");
-            assert!(shot.taken && shot.k == k);
+            assert!((shot.launch.seconds() - 2.0 * k as f64).abs() < 1e-12);
+            assert_eq!(shot.readout.seconds(), 2.0 * k as f64 + 1.46, "a shot lasts 2T = 1.46 s");
+            assert!(shot.taken && shot.k == k as u64);
         }
         // No drift: the 334th readout is exactly 333 cycles and 2T after zero.
         let slow = InstrumentSpec { cycle: 0.1 + 0.2, half_sequence: 0.1, ..instrument.clone() };
         let many = shots(slow, 100.0);
-        assert_eq!(drawn(&many, 0).nth(333).unwrap().readout, 333.0 * (0.1 + 0.2) + 0.2);
+        assert_eq!(drawn(&many, 0).nth(333).unwrap().readout.seconds(), 333.0 * (0.1 + 0.2) + 0.2);
         // A shot launched just before the end is listed; one that would launch at the end is not.
         assert_eq!(shots(instrument.clone(), 10.5).count(0), 6);
         assert_eq!(shots(instrument.clone(), 10.0).count(0), 5);
         // Control: another cycle gives other shots, so the lanes do follow the instrument.
         let faster = shots(InstrumentSpec { cycle: 1.5, ..instrument }, 12.0);
         assert_eq!(faster.count(0), 8);
-        assert!((drawn(&faster, 0).nth(1).unwrap().launch - 1.5).abs() < 1e-12);
+        assert!((drawn(&faster, 0).nth(1).unwrap().launch.seconds() - 1.5).abs() < 1e-12);
     }
 
     #[test]

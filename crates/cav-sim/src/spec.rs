@@ -32,8 +32,14 @@ pub mod limits {
     /// instruments interrogate for hundreds of seconds. A thousand holds all of them, and keeps the
     /// work of one read (which grows with the time the atoms are in the air) inside its budget.
     pub const HALF_SEQUENCE_MAX: f64 = 1.0e3;
-    /// The longest timeline, seconds.
-    pub const DURATION: f64 = 1.0e6;
+    /// The longest timeline, seconds: 1e12 s, 31,700 years (S29: a long run is read in windows,
+    /// [`crate::read::Shots::window`]; it was 1e6 s before).
+    pub const DURATION: f64 = 1.0e12;
+    /// The longest a timeline the transport grows by running on may become, seconds: 1e6 s, what
+    /// the longest timeline was before S29. The forever mode (TASK-S22-01) is what plays past it.
+    pub const RUN_ON: f64 = 1.0e6;
+    /// The longest period or length of a repeating window of a schedule, seconds.
+    pub const WINDOW: f64 = 1.0e6;
     /// The fastest launch, metres per second.
     pub const LAUNCH_VELOCITY: f64 = 1.0e4;
     /// The densest floor, kilograms per cubic metre.
@@ -84,7 +90,7 @@ pub struct SceneSpec {
     #[schemars(extend("x-stage" = "nothing"))]
     pub description: String,
     /// Length of the timeline, seconds.
-    #[schemars(range(max = 1.0e6), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0))]
     #[schemars(extend("x-stage" = "forward", "x-unit" = "s"))]
     pub duration: f64,
     /// The towers and the instrument they share.
@@ -437,12 +443,12 @@ pub struct BodySpec {
     pub orientation: Option<crate::orientation::Orientation>,
     /// When it comes into being, seconds; from the start if absent.
     #[serde(default)]
-    #[schemars(range(min = -1.0e6, max = 1.0e6))]
+    #[schemars(range(min = -1.0e12, max = 1.0e12))]
     #[schemars(extend("x-unit" = "s"))]
     pub appears: Option<f64>,
     /// When it ceases to be, seconds; never if absent. Later than `appears`.
     #[serde(default)]
-    #[schemars(range(min = -1.0e6, max = 1.0e6))]
+    #[schemars(range(min = -1.0e12, max = 1.0e12))]
     #[schemars(extend("x-unit" = "s"))]
     pub vanishes: Option<f64>,
     /// The label of the folder of the scene tree it is in (one of the Bodies' folders,
@@ -1169,8 +1175,8 @@ impl SceneSpec {
             ));
         }
         if let Some(window) = schedule.window {
-            positive(&format!("{at}.window.period"), window.period, limits::DURATION)?;
-            positive(&format!("{at}.window.length"), window.length, limits::DURATION)?;
+            positive(&format!("{at}.window.period"), window.period, limits::WINDOW)?;
+            positive(&format!("{at}.window.length"), window.length, limits::WINDOW)?;
             if window.length > window.period {
                 return fail(format!(
                     "{at}.window.length: {} s must be at most the period, {} s",
@@ -1878,7 +1884,7 @@ mod tests {
                 s.array.instrument.tower_height = 3e6;
                 s.array.instrument.ifo_separation = 5.0;
             }),
-            ("duration", |s| s.duration = 1e9),
+            ("duration", |s| s.duration = 1e13),
             ("array.instrument.cycle", |s| s.array.instrument.cycle = 1e5),
             ("array.instrument.half_sequence", |s| s.array.instrument.half_sequence = 1e-6),
             ("array.instrument.launch_velocity", |s| s.array.instrument.launch_velocity = 1e9),
@@ -1925,7 +1931,7 @@ mod tests {
         assert_eq!(edge.validate(), Ok(()));
         // The schema states the ranges.
         let schema = SceneSpec::schema();
-        assert_eq!(schema["properties"]["duration"]["maximum"], 1.0e6);
+        assert_eq!(schema["properties"]["duration"]["maximum"], 1.0e12);
         assert_eq!(schema["$defs"]["InstrumentSpec"]["properties"]["tower_height"]["maximum"], 1.0e3);
         assert!(schema.to_string().contains("each above 0 and at most 1e4"));
         assert_eq!(schema["properties"]["name"]["maxLength"], limits::LABEL);

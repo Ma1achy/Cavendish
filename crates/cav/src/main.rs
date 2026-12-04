@@ -34,6 +34,8 @@ cav <command>
   bench tower [--scene town] [--tower 1] [--tolerance 1e-2]
                                  one tower's world read: the octree's, the walk's and the read's times,
                                  the chunks opened, the leaves read one by one, and whether it settled
+  bench schedule [--years 30]   a tower's shot clock over that many years at a 2 s cycle: the count and
+                                 last shot, a seek and a window, timed for each kind of schedule (T5)
   bench lod-radii [--scene town]  measure each octree level's nearest acceptance by the ledger walk at
                                  1e-2, 1e-4, 1e-6 rad, and check the rings tier at those radii and the
                                  stored ones against the leaf-exact read
@@ -52,8 +54,14 @@ cav <command>
   exec \"<commands>\"              run console commands (separated by `;`) and print what each answers;
                                  `cav exec help` lists them
   run <scene> --out <dir> [--preset aion10|aice|file.ron] [--exec \"<commands>\"] [--patience <seconds>]
+      [--from <time>] [--to <time>]
                                  compute the scene's signal and write its bundle: .npy arrays, each tower's
-                                 readout times, the numerics and the error estimate (see the manifest)
+                                 readout times, the numerics and the error estimate (see the manifest).
+                                 --from and --to read a window of a long run: the shots launched from <from>
+                                 up to <to>, numbered as the whole run numbers them (`first_shot` in the
+                                 manifest, which is the record of the window: a journal does not hold
+                                 it); a time is seconds, or a number and s, h, d or y (365.25 days):
+                                 `--from 29y --to 29y12h`
   figure <scene> <signal|periodogram|cadence|flight|view|paper> --out <file.svg|.pdf|.png>
          [--preset paper-column|paper-full|slide|poster|screen] [--tower <n>]
          [--channel gradiometer|lower|upper] [--span <from>,<to>] [--size <W>x<H>] [--dpi <n>]
@@ -195,8 +203,17 @@ fn fonts(rest: &[String]) -> Result<(), String> {
 /// `cav run`: load, any edits asked for, wait for the signal, write the bundle. Each step is the
 /// console command a person would type, so the run is a short session like any other.
 fn run_scene(rest: &[String]) -> Result<(), String> {
-    let mut args = Args::parse(rest, &["out", "preset", "exec", "patience"])?;
+    let mut args = Args::parse(rest, &["out", "preset", "exec", "patience", "from", "to"])?;
     let out = args.option("out").ok_or("run needs --out <directory> for the bundle")?;
+    let (from, to) = (args.option("from"), args.option("to"));
+    let window = (from.is_some() || to.is_some())
+        .then(|| {
+            Ok::<_, String>((
+                from.as_deref().map(time_of).transpose()?,
+                to.as_deref().map(time_of).transpose()?,
+            ))
+        })
+        .transpose()?;
     let preset = args.option("preset");
     let exec = args.option("exec");
     let patience = patience_of(args.option("patience"))?;
@@ -210,6 +227,15 @@ fn run_scene(rest: &[String]) -> Result<(), String> {
     }
     if let Some(script) = exec {
         session.engine.run_script(&script)?;
+    }
+    if let Some((from, to)) = window {
+        // A missing end is the run's: from its start, or to the timeline's end.
+        let end = cav_core::time::Time::from_seconds(session.engine.spec().duration);
+        let (from, to) = (from.unwrap_or(cav_core::time::Time::ZERO), to.unwrap_or(end));
+        if from.partial_cmp(&to) != Some(std::cmp::Ordering::Less) {
+            return Err(format!("--from {from} s must be before --to {to} s"));
+        }
+        session.engine.set_window(Some([from, to]));
     }
     session
         .engine
@@ -225,6 +251,30 @@ fn run_scene(rest: &[String]) -> Result<(), String> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// A time as `--from` and `--to` give it: seconds, or a number and `s`, `h` (3,600 s), `d`
+/// (86,400 s) or `y` (a Julian year of 365.25 days, 31,557,600 s). A decade is
+/// 3.2 × 10⁸ s, so it is held to `f64`'s own resolution there (6e-8 s): a window's ends are
+/// not shots.
+fn time_of(text: &str) -> Result<cav_core::time::Time, String> {
+    let (number, unit) = match text.char_indices().last() {
+        Some((at, 's')) => (&text[..at], 1.0),
+        Some((at, 'h')) => (&text[..at], 3_600.0),
+        Some((at, 'd')) => (&text[..at], 86_400.0),
+        Some((at, 'y')) => (&text[..at], 31_557_600.0),
+        _ => (text, 1.0),
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|n| n * unit)
+        .filter(|seconds| seconds.is_finite() && seconds.abs() <= 1.0e12)
+        .map(cav_core::time::Time::from_seconds)
+        .ok_or_else(|| {
+            format!("`{text}` is not a time: seconds, or a number and s, h, d or y (up to 1e12 s)")
+        })
 }
 
 /// A patience as `--patience` gives it: seconds, from 0 to a day; ten minutes if not given.
@@ -415,7 +465,7 @@ fn set(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `cav bench flythrough`, `read`, `tower`, `lod-radii` and `crb`: see `bench.rs`.
+/// `cav bench flythrough`, `read`, `tower`, `schedule`, `lod-radii` and `crb`: see `bench.rs`.
 fn bench(rest: &[String]) -> Result<(), String> {
     let options = [
         "scene",
@@ -430,6 +480,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "edit",
         "tower",
         "tolerance",
+        "years",
         "draws",
         "preset",
         "y0",
@@ -474,6 +525,9 @@ fn bench(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--tolerance {t}: radians, more than 0"))
         })
         .transpose()?;
+    let years = args
+        .option("years")
+        .map_or(Ok(30.0), |y| y.parse::<f64>().map_err(|_| format!("--years {y} is not a number")))?;
     let draws = args
         .option("draws")
         .map_or(Ok(500), |d| d.parse::<usize>().map_err(|_| format!("--draws {d} is not a count")))?;
@@ -492,8 +546,12 @@ fn bench(rest: &[String]) -> Result<(), String> {
     let [what] = args
         .finish(1)?
         .try_into()
-        .map_err(|_| "bench takes what to run: flythrough, read, tower, lod-radii or crb")?;
+        .map_err(|_| "bench takes what to run: flythrough, read, tower, schedule, lod-radii or crb")?;
     match what.as_str() {
+        "schedule" => {
+            print!("{}", bench::schedule(years)?);
+            return Ok(());
+        }
         "crb" => {
             let presets = bench::parse_crb_presets(preset.as_deref())?;
             let distances = bench::parse_crb_distances(y0.as_deref())?;
@@ -541,7 +599,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
         "flythrough" => {}
         _ => {
             return Err(format!(
-                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `lod-radii` and `crb`"
+                "`{what}` is not a bench; there are `flythrough`, `read`, `tower`, `schedule`, `lod-radii` and `crb`"
             ));
         }
     }

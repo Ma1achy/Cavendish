@@ -350,7 +350,8 @@ fn slow_the_bound_with_correlated_noise() {
             cov.set(
                 i,
                 j,
-                a * a * share * (-(times[i] - times[j]).abs() / tau).exp() + if i == j { w * w } else { 0.0 },
+                a * a * share * (-times[i].since(times[j]).abs() / tau).exp()
+                    + if i == j { w * w } else { 0.0 },
             );
         }
     }

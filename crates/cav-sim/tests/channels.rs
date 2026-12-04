@@ -123,7 +123,7 @@ fn channels_sum_to_the_phase() {
             for k in 0..signal.count(tower) {
                 let at = signal.starts[tower] + k;
                 let expected = if signal.valid[at] {
-                    scene.injections[0].phase(tower, Time::from_seconds(signal.readout(tower, k)))
+                    scene.injections[0].phase(tower, signal.readout(tower, k))
                 } else {
                     0.0
                 };
@@ -242,7 +242,7 @@ fn uldm_has_no_comb() {
     let scene =
         tone_scene(2048, Injection::Tone { amplitude, frequency: f0, phase: 0.125, towers: Towers::All });
     let signal = read::signal(&scene).unwrap();
-    let times = signal.readouts(0);
+    let times: Vec<f64> = signal.readouts(0).iter().map(|t| t.seconds()).collect();
     let values = signal.channel(0, cav_core::forward::Channel::Gradiometer).to_vec();
     assert_eq!(values.len(), 2048);
     assert!(bits(&values) == bits(&signal.part(Part::Uldm)), "the tone is the whole signal of a void");

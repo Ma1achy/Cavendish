@@ -187,10 +187,10 @@ impl Model {
         &self.counts
     }
 
-    /// When each datum is read out, seconds on the scene's clock, in the order of the phases:
-    /// what a covariance in time (coloured noise) is built from.
+    /// When each datum is read out on the scene's clock (`cav_core::time::Time`), in the order of
+    /// the phases: what a covariance in time (coloured noise, `t_i.since(t_j)`) is built from.
     #[must_use]
-    pub fn readout_times(&self) -> Vec<f64> {
+    pub fn readout_times(&self) -> Vec<cav_core::time::Time> {
         let mut out = Vec::with_capacity(self.len());
         for d in 0..self.shots.towers() {
             for k in 0..self.shots.count(d) {

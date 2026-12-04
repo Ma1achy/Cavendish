@@ -9,8 +9,12 @@
 //! Every bit of a value survives, a NaN's sign and payload included. Whether a NaN may be stored
 //! at all is for the caller to decide (a bundle refuses one); this module only keeps bits.
 //!
-//! It must not be used for anything else `numpy.save` can write: other dtypes (`'<f4'`, integers,
-//! strings, structured or pickled arrays), big-endian data, Fortran order, or `.npz` archives.
+//! It also **writes** little-endian `i64` ([`write_i64`], `numpy.save`'s `'<i8'`, for a bundle's
+//! `time_span`), but does not read them: [`parse`] refuses `'<i8'` by name, as it always has.
+//!
+//! It must not be used for anything else `numpy.save` can write: other dtypes (`'<f4'`, other
+//! integers, strings, structured or pickled arrays), big-endian data, Fortran order, or `.npz`
+//! archives.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -21,6 +25,8 @@ const MAGIC: &[u8; 6] = b"\x93NUMPY";
 pub const F64: &str = "<f8";
 /// The dtype of a `bool` array as the header names it: one byte each, 0 or 1.
 pub const BOOL: &str = "|b1";
+/// The dtype of an `i64` array as the header names it: little-endian int64. Written, not read.
+pub const I64: &str = "<i8";
 
 /// numpy's `ARRAY_ALIGN`: the data starts on a multiple of this many bytes.
 const ALIGN: usize = 64;
@@ -166,6 +172,18 @@ pub fn write_f64(
     values: impl IntoIterator<Item = f64>,
 ) -> io::Result<()> {
     stream(writer, F64, shape, values.into_iter().map(f64::to_le_bytes))
+}
+
+/// Writes an `i64` array as `.npy` through `writer`, as [`write_f64`] does for `f64`.
+///
+/// # Errors
+/// As [`write_f64`].
+pub fn write_i64(
+    writer: &mut impl Write,
+    shape: &[usize],
+    values: impl IntoIterator<Item = i64>,
+) -> io::Result<()> {
+    stream(writer, I64, shape, values.into_iter().map(i64::to_le_bytes))
 }
 
 /// Writes a `bool` array as `.npy` through `writer`, as [`write_f64`] does for `f64`.

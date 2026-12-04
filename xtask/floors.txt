@@ -176,10 +176,13 @@
 # TASK-S11-11 (channels, the tone): 9 new quick tests (cav-sim: 5 in tests/channels.rs, the bundle's
 # channel.npy, the path insert into an empty list; cav-engine: 2 in tests/channels.rs); merged with
 # main after TASK-S12-07: quick 1072 + 9 = 1081.
+# TASK-S29-03 (long runs read in windows): 15 new quick tests (cav-sim: tests/long_runs.rs; cav:
+# cli_run_reads_a_window; cav-app: timeline/transport long-run window tests); merged with main after
+# TASK-S11-11 and TASK-S25-34: quick 1081 + 15 = 1096.
 # TASK-S11-05 (cav-infer: likelihood, Fisher/CRB, baseline (a), CRB table, cav bench crb): 20 new
 # quick tests (cav-infer: 12 in tests/likelihood.rs, 6 in tests/baseline.rs; cav: bench option
-# parsing and cli_bench_crb_prints_table_and_shares); merged with main: quick 1081 + 20 = 1101.
-quick 1101
+# parsing and cli_bench_crb_prints_table_and_shares); merged with main: quick 1096 + 20 = 1116.
+quick 1116
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

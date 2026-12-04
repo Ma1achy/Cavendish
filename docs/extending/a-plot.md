@@ -55,7 +55,11 @@ the steps below name each such place.
    a time out from `k·cycle` (each tower has its own cycle and 2T, and its own count of shots):
    `Engine::shots()` (the scene's `cav_sim::read::Shots`, made once
    an edit: `touching` finds those in a span, `flown` gives a shot's launch, readout and whether
-   the tower takes it), or the signal's own `taken` flags for what was read. A shot not taken
+   the tower takes it), or the signal's own `taken` flags for what was read. Times are
+   `cav_core::time::Time` (a shot at year 29 is exact to 1.2e-10 s; an `f64` of seconds is 1e-7
+   there): keep them as `Time` until the last step, and turn them to seconds (`.seconds()`) only to
+   place a mark on the page. A run longer than `MAX_SHOTS` is drawn from a window
+   (`Shots::window`), whose shots keep the run's numbers (`Shots::first`). A shot not taken
    is not a measurement: it is drawn as not taken (a gap in a line, a dashed arc, an outline),
    never as its slot's zero, and the caption counts the shots taken.
 6. **In a pane.** Choices made by content, each with a default that is some other plot's:
