@@ -197,7 +197,15 @@
 # TASK-S6-13 (live motion, plus PR 356 review fixes): 47 new quick tests (cav-sim: 9 in live::tests,
 # 11 in tests/live_motion.rs, 20 in tests/live_review.rs; cav-render: 2 in path::tests; cav: 5 in
 # tests/spawn.rs and bench::tests); merged with main after TASK-S11-05: quick 1152 + 47 = 1199.
-quick 1199
+# TASK-S25-14 (saving off the frame: format-3 compressed region files, manifest, background
+# coalescing writers, K7, plus PR #365 review fixes): 8 new quick tests (cav-core: region manifest,
+# hash and MAX_REGION_KEY/MAX_KEY refusals; cav-engine: in-flight cache eviction guard and 6 in
+# tests/world_saving.rs — reload + dirty-only rewrite with rewrite-all control, non-blocking
+# off-frame save with synchronous control, queue coalescing + cap + Drop flush, spec edit + warm
+# cache, load cap + empty world + Save-As + retry + out-of-range keys, vacated-region pruning +
+# sparse octree discovery + Engine drop flush); merged with main after TASK-S6-13:
+# quick 1199 + 8 = 1207.
+quick 1207
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82
