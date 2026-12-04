@@ -279,16 +279,17 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
             }
         }
 
-        // Control 1: dropping the frontmost `+z` leaf cube changes rendered `Top` pixels.
+        // Control 1: dropping the `+x` equator silhouette leaf shrinks the outer `+X` silhouette
+        // to background in `Top` under both `Material` and `Phase`.
         let mut missing_leaf = vox.clone();
-        let top_idx = missing_leaf.bodies[0]
+        let east_rim_idx = missing_leaf.bodies[0]
             .cubes
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| a.centre.z.total_cmp(&b.centre.z))
+            .max_by(|(_, a), (_, b)| a.centre.x.total_cmp(&b.centre.x))
             .map(|(i, _)| i)
             .unwrap();
-        missing_leaf.bodies[0].cubes.swap_remove(top_idx);
+        missing_leaf.bodies[0].cubes.swap_remove(east_rim_idx);
         let mut top_view =
             ViewSpec::framing(&clean_scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
         top_view.target = [2.0, 0.0, 2.5];
