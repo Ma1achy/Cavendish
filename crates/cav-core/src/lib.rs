@@ -27,7 +27,8 @@
 //! a material's density field, its noise and hashes, and the exact moments of each leaf under it
 //! (`density`), read by `voxel::graded`; the fundamental Rayleigh wave of a homogeneous half-space
 //! (speed, `γ`, the traction-free field) and the potential, acceleration and vertical gradient it
-//! makes in closed form (`rayleigh`, S12).
+//! makes in closed form (`rayleigh`, S12); a world as a recipe of layers, as data, made into chunks
+//! that are the same bits on every platform (`recipe`, S25).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -48,6 +49,7 @@ pub mod maths;
 pub mod npy;
 pub mod polyhedral;
 pub mod rayleigh;
+pub mod recipe;
 pub mod spectrum;
 pub mod time;
 pub mod trig;
