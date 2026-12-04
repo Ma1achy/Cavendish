@@ -181,7 +181,8 @@ pub fn probe(
         if time < from || time >= until {
             continue;
         }
-        let at = poses.position(n, time);
+        let pose = poses.pose(n, time);
+        let at = pose.position;
         let Some(shape) = &body.shape else {
             let d = p - at;
             let r = d.length();
@@ -204,6 +205,8 @@ pub fn probe(
             },
         };
         counted += 1;
+        let turned = !pose.rotation.is_identity();
+        let local_p = if turned { pose.rotation.rotate_inverse(p - at) } else { p - at };
         // An `Exact` body's field is its solid's, as the forward model reads it; its tree still
         // says which cell the point is in.
         let exact = if shape.representation == crate::Representation::Exact {
@@ -213,7 +216,8 @@ pub fn probe(
                 .and_then(|solid| Ok((crate::read::exact_density(scene, n, solid.as_ref())?, solid)))
             {
                 Ok((density, solid)) => {
-                    g = g + solid.attraction(density, p - at) * G;
+                    let field = solid.attraction(density, local_p) * G;
+                    g = g + if turned { pose.rotation.rotate(field) } else { field };
                     true
                 }
                 Err(why) => {
@@ -225,20 +229,26 @@ pub fn probe(
         } else {
             false
         };
+        let mut body_g = Vec3::ZERO;
         for (l, leaf) in tree.leaves.iter().enumerate() {
-            let centre = at + tree.block_centre(leaf.key, leaf.level);
+            let block = tree.block_centre(leaf.key, leaf.level);
             let side = tree.side(leaf.level);
+            let d = if turned { local_p - block } else { p - (at + block) };
             if !exact {
-                g = g + cube_field(tree.leaf_mass(leaf), side, p - centre);
+                let mut leaf_g = cube_field(tree.leaf_mass(leaf), side, d);
                 if let Some(m) = tree.graded_of(leaf) {
-                    let first = (m.centre - tree.block_centre(leaf.key, leaf.level)) * m.mass;
-                    g = g + dipole_field(first, side, p - centre);
+                    let first = (m.centre - block) * m.mass;
+                    leaf_g = leaf_g + dipole_field(first, side, d);
+                }
+                if turned {
+                    body_g = body_g + leaf_g;
+                } else {
+                    g = g + leaf_g;
                 }
             }
-            let off = p - centre;
             let reach = 0.5 * side * (1.0 + 1e-6);
-            if cell.is_none() && off.x.abs() <= reach && off.y.abs() <= reach && off.z.abs() <= reach {
-                let finest = finest_cell(&tree, leaf, p - at);
+            if cell.is_none() && d.x.abs() <= reach && d.y.abs() <= reach && d.z.abs() <= reach {
+                let finest = finest_cell(&tree, leaf, local_p);
                 let palette = shape.palette();
                 let found = CellProbe {
                     body: n,
@@ -250,6 +260,9 @@ pub fn probe(
                 };
                 cell = Some((found, Arc::clone(&tree)));
             }
+        }
+        if turned {
+            g = g + pose.rotation.rotate(body_g);
         }
     }
     let floor = floor_field(scene, point[2]).map(|gz| [0.0, 0.0, gz]);
@@ -497,6 +510,53 @@ mod tests {
         scene.world = None;
         let empty = probe(&scene, &[], 0.0, point);
         assert!(!empty.reads_nothing() && empty.words(&scene).contains("g from the bodies: 0"));
+    }
+
+    #[test]
+    fn a_turned_body_is_probed_where_it_is_turned() {
+        // I2.3 (TASK-S25-32): on an elongated bar (1.6 × 0.2 × 0.2 m) turned +90° about +z at
+        // [2, 2, 1], probing its turned +y end [2.0, 2.7, 1.0] finds a cell of the bar, and its
+        // gravitational field at [2.0, 3.2, 1.0] equals the unturned bar's field at [3.2, 2.0, 1.0]
+        // turned +90° about +z. Control: the unturned +x place [2.7, 2.0, 1.0] is empty air once
+        // the bar is turned, while on the unturned bar it holds a cell.
+        let mut unturned = crate::dev::void();
+        unturned.array.towers = vec![TowerSpec::at("tower 1", [0.0, 0.0, 0.0])];
+        let shape = ShapeSpec::new(ShapeKind::Cuboid { size: [1.6, 0.2, 0.2] }, 0.05, 1);
+        unturned.bodies =
+            vec![BodySpec::shaped("bar", 80.0, shape, Motion::Static { position: [2.0, 2.0, 1.0] })];
+        let tree = Arc::new(unturned.bodies[0].shape.as_ref().unwrap().tree(80.0, &[]).unwrap());
+        let trees = vec![Some(Arc::clone(&tree))];
+
+        let mut turned = unturned.clone();
+        turned.bodies[0].orientation = Some(crate::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 90.0 });
+
+        let hit_turned = probe(&turned, &trees, 0.0, [2.0, 2.7, 1.0]);
+        assert!(hit_turned.cell.is_some(), "the turned +y end holds a cell of the bar");
+        assert!(hit_turned.towers[0].phase.is_some(), "and reports its share of tower 1");
+        let miss_turned = probe(&turned, &trees, 0.0, [2.7, 2.0, 1.0]);
+        assert!(miss_turned.cell.is_none(), "the unturned +x place is empty air on the turned bar");
+        assert!(
+            probe(&unturned, &trees, 0.0, [2.7, 2.0, 1.0]).cell.is_some(),
+            "control: on the unturned bar [2.7, 2.0, 1.0] is inside the bar"
+        );
+
+        let g_unturned = probe(&unturned, &trees, 0.0, [3.2, 2.0, 1.0]).g;
+        let g_turned = probe(&turned, &trees, 0.0, [2.0, 3.2, 1.0]).g;
+        // +90° about +z maps (gx, gy, gz) -> (-gy, gx, gz). `Orientation::Fixed` converts degrees
+        // to radians in `f64` (~1e-16 rad) and `cube_field` differences `cube_potential` across
+        // `2h = 2e-5 · side`, amplifying 1-ulp coordinate rounding by ~ε/h ≈ 1e-10 of |g|.
+        let rotated = [-g_unturned[1], g_unturned[0], g_unturned[2]];
+        for a in 0..3 {
+            assert!(
+                (g_turned[a] - rotated[a]).abs() <= 1e-9 * g_unturned[0].abs(),
+                "axis {a}: turned {g_turned:?} vs rotated {rotated:?}"
+            );
+        }
+        let g_unturned_there = probe(&unturned, &trees, 0.0, [2.0, 3.2, 1.0]).g;
+        assert!(
+            (g_turned[1] - g_unturned_there[1]).abs() > 0.3 * g_unturned[0].abs(),
+            "control: ignoring the turn at [2, 3.2, 1] misses |g_y| by > 30 % ({g_turned:?} vs {g_unturned_there:?})"
+        );
     }
 
     const BIG_G_TEST: f64 = cav_core::constants::BIG_G;

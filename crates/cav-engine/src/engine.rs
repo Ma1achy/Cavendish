@@ -2004,6 +2004,14 @@ impl Engine {
         self.voxels.trees().get(n).and_then(Option::as_ref)
     }
 
+    /// Body `n`'s ray occupancy (from 0) for picking: built on demand from [`Self::body_tree`] and
+    /// kept within [`crate::voxels::OCCUPANCY_CACHE_BYTES`], pruned when the body is removed or
+    /// its tree changes. `None` when body `n` has no voxel tree.
+    #[must_use]
+    pub fn body_occupancy(&self, n: usize) -> Option<std::sync::Arc<cav_core::voxel::ray::Occupancy>> {
+        self.voxels.occupancy(n)
+    }
+
     /// How many panes (viewports) the figure shows: the mosaic's labels, 1 to [`MAX_PANES`].
     #[must_use]
     pub const fn panes(&self) -> usize {

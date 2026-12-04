@@ -565,6 +565,127 @@ pub fn lod_radii(scene: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The five walker distances of B4's study (`docs/slices/S11.md` §3 row B4, `gradar-inference.md` §8), metres.
+pub const CRB_DISTANCES: [f64; 5] = [8.0, 15.0, 30.0, 45.0, 60.0];
+
+/// What `cav bench crb` runs (`docs/slices/S11.md` §3 row T6).
+pub struct CrbBench {
+    /// Noise draws per row (500 in B4/T6).
+    pub draws: usize,
+    /// Instrument presets (`aion10`, `aice`).
+    pub presets: Vec<cav_infer::report::Preset>,
+    /// Closest-approach distances `y0`, metres.
+    pub distances: Vec<f64>,
+    /// Worker threads for the template bank and draws.
+    pub threads: usize,
+    /// Optional bank decimation factor (1 = the full bank; > 1 = `BankSpec::coarser`).
+    pub coarse: usize,
+}
+
+/// Parses `--preset` for `cav bench crb`: `both` (default), `aion10` or `aice`.
+pub fn parse_crb_presets(given: Option<&str>) -> Result<Vec<cav_infer::report::Preset>, String> {
+    use cav_infer::report::Preset;
+    match given {
+        None | Some("both") => Ok(vec![Preset::Aion10, Preset::Aice]),
+        Some("aion10") => Ok(vec![Preset::Aion10]),
+        Some("aice") => Ok(vec![Preset::Aice]),
+        Some(other) => Err(format!("--preset {other}: aion10, aice or both")),
+    }
+}
+
+/// Parses `--y0` for `cav bench crb`: comma-separated positive distances in metres.
+pub fn parse_crb_distances(given: Option<&str>) -> Result<Vec<f64>, String> {
+    let Some(text) = given else {
+        return Ok(CRB_DISTANCES.to_vec());
+    };
+    let values: Option<Vec<f64>> = text
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 10_000.0))
+        .collect();
+    values.filter(|v| !v.is_empty()).ok_or_else(|| {
+        format!("--y0 {text}: positive distances in metres (up to 10000), separated by commas")
+    })
+}
+
+/// `cav bench crb`: B4's Cramér–Rao bound and matched-filter + Gauss–Newton study over the asked
+/// presets and distances (`docs/slices/S11.md` §3 row T6, §5). Prints the Markdown CRB table
+/// followed by `#` timing and share lines (bank, Fisher + `|log r|`, matched filter +
+/// Gauss–Newton, templates/s, reads/window, reads/draw and the `σ/2` control ratios).
+///
+/// # Errors
+/// When any study scene or bank cannot be read.
+pub fn crb(asked: &CrbBench) -> Result<String, String> {
+    let started = Instant::now();
+    let mut rows = Vec::with_capacity(asked.presets.len() * asked.distances.len());
+    for &preset in &asked.presets {
+        for &y0 in &asked.distances {
+            let mut study = cav_infer::report::Study::walker(preset, y0);
+            study.draws = asked.draws;
+            study.threads = asked.threads;
+            if asked.coarse > 1 {
+                study.bank = Some(study.default_bank().coarser(asked.coarse));
+            }
+            rows.push(study.run().map_err(|e| e.to_string())?);
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let mut out = cav_infer::report::markdown(&rows);
+    let bank_s: f64 = rows.iter().map(|r| r.seconds.bank).sum();
+    let fisher_s: f64 = rows.iter().map(|r| r.seconds.fisher).sum();
+    let fit_s: f64 = rows.iter().map(|r| r.seconds.fit).sum();
+    let accounted = (bank_s + fisher_s + fit_s).max(1e-12);
+    let templates_total: usize = rows.iter().map(|r| r.templates).sum();
+    let templates_per_s = templates_total as f64 / bank_s.max(1e-9);
+    // Fisher takes 2(P - 1) + 1 reads and |log r| takes another 2(P - 1) + 1 + 1 + 2P reads.
+    // Wait: in Study::run, jacobian is 2(P - 1) + 1 reads, log_r_max does jacobian + phase + 2P
+    // reads = 4P reads; together 6P - 1 reads (29 at P = 5; 9 for Fisher alone).
+    let p = rows.first().map_or(5, |r| r.parameters.len());
+    let fisher_only_reads = 2 * p.saturating_sub(1) + 1;
+    let fisher_and_logr_reads = fisher_only_reads + (2 * p.saturating_sub(1) + 1 + 1 + 2 * p);
+    let total_draws: usize = rows.iter().map(|r| r.draws).sum();
+    let mean_reads_per_draw = if total_draws > 0 {
+        rows.iter().map(|r| r.reads_per_draw * r.draws as f64).sum::<f64>() / total_draws as f64
+    } else {
+        0.0
+    };
+    let _ = writeln!(
+        out,
+        "# crb: {} draw(s) a row on {} thread(s), {} row(s) in {wall:.2} s",
+        asked.draws,
+        asked.threads,
+        rows.len()
+    );
+    let _ = writeln!(
+        out,
+        "# shares: bank {bank_s:.2} s ({:.1}%, {templates_per_s:.0} templates/s), Fisher+|log r| {fisher_s:.3} s ({:.1}%, {fisher_only_reads} Fisher reads/window, {fisher_and_logr_reads} with |log r|), MF+Gauss-Newton {fit_s:.2} s ({:.1}%, {mean_reads_per_draw:.1} reads/draw)",
+        100.0 * bank_s / accounted,
+        100.0 * fisher_s / accounted,
+        100.0 * fit_s / accounted,
+    );
+    for r in &rows {
+        let gate = if cav_infer::report::gated(r) { "gated" } else { "reported" };
+        let half: Vec<String> = r.ratio_half_sigma().into_iter().map(|x| format!("{x:.2}")).collect();
+        let _ = writeln!(
+            out,
+            "#   {:6} y0={:>2.0} m  SNR {:>6.0}  |log r| {:>8.2e}  {gate:8}  bank {:.2}s ({} tpl)  fisher {:.3}s  fit {:.2}s  conv {}/{}  box {}  reads/draw {:.1}  sigma/2 [{}]",
+            r.preset.name(),
+            r.y0,
+            r.snr,
+            r.log_r,
+            r.seconds.bank,
+            r.templates,
+            r.seconds.fisher,
+            r.seconds.fit,
+            r.converged,
+            r.draws,
+            r.on_the_box,
+            r.reads_per_draw,
+            half.join(", ")
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +746,21 @@ mod tests {
         let why = tower("town", 9, 1e-2).unwrap_err();
         assert!(why.contains("towers 1 to 5"), "{why}");
         assert!(tower("town", 0, 1e-2).is_err());
+    }
+
+    #[test]
+    fn crb_bench_options_parse_and_refuse_bad_values() {
+        use cav_infer::report::Preset;
+        assert_eq!(parse_crb_presets(None).unwrap(), [Preset::Aion10, Preset::Aice]);
+        assert_eq!(parse_crb_presets(Some("both")).unwrap(), [Preset::Aion10, Preset::Aice]);
+        assert_eq!(parse_crb_presets(Some("aion10")).unwrap(), [Preset::Aion10]);
+        assert_eq!(parse_crb_presets(Some("aice")).unwrap(), [Preset::Aice]);
+        assert_eq!(parse_crb_distances(None).unwrap(), CRB_DISTANCES);
+        assert_eq!(parse_crb_distances(Some("8, 15")).unwrap(), [8.0, 15.0]);
+        // Controls: unknown presets and non-positive or malformed distances are refused.
+        assert!(parse_crb_presets(Some("ligo")).unwrap_err().contains("aion10, aice or both"));
+        for bad in ["", "0", "-5", "8,nan", "20000", "abc"] {
+            assert!(parse_crb_distances(Some(bad)).is_err(), "{bad} was accepted");
+        }
     }
 }

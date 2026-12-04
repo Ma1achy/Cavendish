@@ -8,10 +8,11 @@
 //! applies the command: that is milliseconds for the dev scenes and at most the voxeliser's work
 //! cap for any scene (a call worth a second look: it could move to a worker).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use cav_core::time::Time;
 use cav_core::voxel::VoxTree;
+use cav_core::voxel::ray::Occupancy;
 use cav_sim::voxel_view::{BodyDraw, Extras, Look, PieceSurface, Surface, VoxelFrame, voxel_frame_drawn};
 use cav_sim::{SceneSpec, ShapeSpec, ViewSpec};
 
@@ -21,15 +22,23 @@ use crate::MAX_PANES;
 /// and any kept from before, together.
 pub const TREE_CACHE_BYTES: usize = cav_sim::shape::MAX_SCENE_TREE_BYTES;
 
+/// The most bytes of body ray occupancies kept for picking (`docs/slices/S25.md` §3.1, X8).
+pub const OCCUPANCY_CACHE_BYTES: usize = 64 << 20;
+
 /// The voxel bodies' trees and the panes' frames of them.
 #[derive(Debug)]
 pub struct Voxels {
     /// The most bytes of trees kept: [`TREE_CACHE_BYTES`], or less for a test.
     budget: usize,
+    /// The most bytes of body ray occupancies kept: [`OCCUPANCY_CACHE_BYTES`], or less for a test.
+    occupancy_budget: usize,
     /// Trees by what they were made from (the shape and the mass, as JSON), oldest first.
     cache: Vec<(String, Arc<VoxTree>)>,
     /// Each body's tree, in the scene's order; None for a body that is not made of voxels.
     trees: Vec<Option<Arc<VoxTree>>>,
+    /// Ray occupancies built on demand for the scene's voxel bodies, oldest first, keyed by
+    /// `Weak<VoxTree>` so this cache never keeps an evicted or removed `VoxTree` alive.
+    occupancies: Mutex<Vec<(Weak<VoxTree>, Arc<Occupancy>)>>,
     /// Each pane's frame, when the scene has voxel bodies.
     frames: [Option<VoxelFrame>; MAX_PANES],
     /// Shapes already said to be refused, so that a drag does not say it every step.
@@ -67,10 +76,18 @@ impl Voxels {
     /// (the engine's is [`TREE_CACHE_BYTES`]; a smaller one is for tests of the budget).
     #[must_use]
     pub fn with_budget(budget: usize) -> Self {
+        Self::with_budgets(budget, OCCUPANCY_CACHE_BYTES)
+    }
+
+    /// [`Self::with_budget`], also setting the byte cap on kept body ray occupancies.
+    #[must_use]
+    pub fn with_budgets(budget: usize, occupancy_budget: usize) -> Self {
         Self {
             budget,
+            occupancy_budget,
             cache: Vec::new(),
             trees: Vec::new(),
+            occupancies: Mutex::new(Vec::new()),
             frames: Default::default(),
             said: Vec::new(),
             refused: Vec::new(),
@@ -204,6 +221,12 @@ impl Voxels {
             };
             bytes -= self.cache.remove(at).1.bytes();
         }
+        // Prune ray occupancies of bodies removed, changed to point masses, or replaced by a load
+        // or shape edit, so stale occupancies never linger after the scene moves on.
+        self.occupancies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(w, _)| self.trees.iter().flatten().any(|t| Weak::ptr_eq(w, &Arc::downgrade(t))));
         let any = self.trees.iter().any(Option::is_some);
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             *slot = match views.get(pane) {
@@ -377,6 +400,52 @@ impl Voxels {
         &self.trees
     }
 
+    /// Body `n`'s ray occupancy (built on demand from its tree and kept within
+    /// [`OCCUPANCY_CACHE_BYTES`], oldest dropped first); `None` when body `n` has no voxel tree.
+    #[must_use]
+    pub fn occupancy(&self, n: usize) -> Option<Arc<Occupancy>> {
+        let tree = self.trees.get(n)?.as_ref()?;
+        let weak = Arc::downgrade(tree);
+        let mut kept = self.occupancies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(w, _)| w.strong_count() > 0);
+        if let Some(at) = kept.iter().position(|(w, _)| Weak::ptr_eq(w, &weak)) {
+            let entry = kept.remove(at);
+            let out = Arc::clone(&entry.1);
+            kept.push(entry);
+            return Some(out);
+        }
+        drop(kept);
+        let made = Arc::new(Occupancy::of_tree(tree));
+        let cost = made.bytes();
+        if cost <= self.occupancy_budget {
+            let mut kept = self.occupancies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.retain(|(w, _)| w.strong_count() > 0 && !Weak::ptr_eq(w, &weak));
+            let mut bytes: usize = kept.iter().map(|(_, o)| o.bytes()).sum();
+            while bytes + cost > self.occupancy_budget && !kept.is_empty() {
+                bytes -= kept.remove(0).1.bytes();
+            }
+            kept.push((weak, Arc::clone(&made)));
+        }
+        Some(made)
+    }
+
+    /// How many body ray occupancies are kept.
+    #[must_use]
+    pub fn kept_occupancies(&self) -> usize {
+        self.occupancies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// The bytes of body ray occupancies kept.
+    #[must_use]
+    pub fn cached_occupancy_bytes(&self) -> usize {
+        self.occupancies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(_, o)| o.bytes())
+            .sum()
+    }
+
     /// The bytes of trees kept.
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
@@ -482,5 +551,57 @@ mod tests {
         roomy.refresh(&large, 0.0, &views);
         assert_eq!(roomy.kept(), 2);
         assert_eq!(roomy.cached_bytes(), large_bytes + small_bytes);
+    }
+
+    #[test]
+    fn the_occupancy_cache_prunes_stale_trees_and_stays_within_its_budget() {
+        // I3 (TASK-S25-32): (1) Body occupancies are keyed by `Weak<VoxTree>`, pruned when bodies
+        // leave the scene (removed, made a point mass, or replaced by loading `void`), and never
+        // keep an evicted `VoxTree` alive past `TREE_CACHE_BYTES`. Control: a strong `Arc` held
+        // outside `Voxels` keeps the `VoxTree` alive. (2) Kept occupancies stay within
+        // `occupancy_budget`, oldest dropped first.
+        let views = [ViewSpec::home(&dev::void())];
+        let (small, large) = (ball(0.25), ball(0.6));
+        let mut probe = Voxels::default();
+        probe.refresh(&small, 0.0, &views);
+        let small_tree_bytes = probe.cached_bytes();
+        let small_occ_bytes = probe.occupancy(0).unwrap().bytes();
+        probe.refresh(&large, 0.0, &views);
+        let large_tree_bytes = probe.cached_bytes() - small_tree_bytes;
+        let large_occ_bytes = probe.occupancy(0).unwrap().bytes();
+        assert_eq!(probe.kept_occupancies(), 1, "replacing the scene pruned the old body's occupancy");
+
+        // `Weak<VoxTree>` never defeats `TREE_CACHE_BYTES` eviction.
+        let mut bounded = Voxels::with_budget(large_tree_bytes + small_tree_bytes / 2);
+        bounded.refresh(&small, 0.0, &views);
+        let weak_small = Arc::downgrade(bounded.trees()[0].as_ref().unwrap());
+        let strong_control = Arc::clone(bounded.trees()[0].as_ref().unwrap());
+        let _ = bounded.occupancy(0).unwrap();
+        bounded.refresh(&large, 0.0, &views);
+        assert_eq!(bounded.kept_occupancies(), 0, "pruned when `small` left the scene");
+        assert!(weak_small.upgrade().is_some(), "control: a strong Arc keeps the evicted VoxTree alive");
+        drop(strong_control);
+        assert!(weak_small.upgrade().is_none(), "without a strong Arc, the evicted VoxTree is freed");
+
+        // Loading `void` (0 bodies) drops all cached occupancies immediately.
+        let _ = bounded.occupancy(0).unwrap();
+        assert_eq!(bounded.kept_occupancies(), 1);
+        bounded.refresh(&dev::void(), 0.0, &views);
+        assert_eq!((bounded.kept_occupancies(), bounded.cached_occupancy_bytes()), (0, 0));
+
+        // Occupancy byte cap: two bodies in one scene, budget fits the larger plus half the smaller.
+        let mut both = small.clone();
+        both.bodies.push(large.bodies[0].clone());
+        both.bodies[1].label = "big".into();
+        let occ_cap = large_occ_bytes.max(small_occ_bytes) + small_occ_bytes.min(large_occ_bytes) / 2;
+        assert!(occ_cap < small_occ_bytes + large_occ_bytes);
+        let mut capped = Voxels::with_budgets(TREE_CACHE_BYTES, occ_cap);
+        capped.refresh(&both, 0.0, &views);
+        let first = capped.occupancy(0).unwrap();
+        let again = capped.occupancy(0).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "reused while within the cap");
+        let _ = capped.occupancy(1).unwrap();
+        assert_eq!(capped.kept_occupancies(), 1, "the older occupancy was evicted to stay within cap");
+        assert!(capped.cached_occupancy_bytes() <= occ_cap);
     }
 }
