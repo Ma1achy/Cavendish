@@ -79,14 +79,15 @@ Branch `task/TASK-S25-14`. Record: `docs/slices/S25.md` §7.37. Exit row `K7`.
   `MAX_KEY` bounds), `s5_s_region_files_are_read_and_converted` (`cav-engine`), and hostile
   `Manifest` allocation guard in `reading_a_region_is_bounded` (`cav-memtest`).
 
-## GPU / flythrough checks for the coordinator (build PC quiet window)
-Per single-GPU-user rules, no GPU benchmark was run in this builder session. To measure `K7`'s
-flythrough frame-time exit on the build PC:
-1. Cold off-frame save during flythrough (remove `target/tmp/k7-fly-cache` first):
-   `target\release\cav.exe bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off --cache target\tmp\k7-fly-cache`
-   — check `ms` p99 against §7.1's `15.42 ms` baseline and note `# region cache (off the frame): N region(s) written, …`.
-2. Warm flythrough over the same cache folder:
-   `target\release\cav.exe bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off --cache target\tmp\k7-fly-cache`
-   — check `0 region(s) written` and `> 0 from the cache` (`Streaming::made` counts coarse
-   `level > 0` bricks, which are not stored in `.cavr` region files, while all `level == 0` chunks
-   come from the compressed format-3 cache).
+## GPU / flythrough measurement on the build PC (`K7`, GTX 1660 SUPER, release `cav`)
+1. **Cold off-frame save during flythrough** (`cav bench flythrough --scene town --frames 600 --size 1280x720 --max-frame-ms 1000 --read off --cache`):
+   - First view resident in **0.52 s** (`2,529` made, `0` from the cache); **600 of 600** frames:
+     mean **3.4 ms** (`297 fps`), median **2.971 ms**, 99th percentile **7.637 ms**, **worst frame
+     13.5 ms** — every single frame strictly below `S25.md` §7.1's `15.42 ms` baseline `p99`.
+   - `# region cache (off the frame): 429 region(s) written, 0 unchanged not rewritten (3068878 bytes)`.
+2. **Warm flythrough over the same cache folder:**
+   - First view resident in **0.22 s** (`1,243` `level == 0` chunks read from the compressed
+     format-3 cache, `1,286` coarse `level > 0` bricks made); **600 of 600** frames: mean **3.1 ms**
+     (`319 fps`), median **2.765 ms**, 99th percentile **7.360 ms**, worst **13.5 ms**.
+   - `# region cache (off the frame): 0 region(s) written, 0 unchanged not rewritten (0 bytes)`.
+- **`K7` met.**
