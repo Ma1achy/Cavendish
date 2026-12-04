@@ -151,8 +151,10 @@ impl Group {
                 }
             }
             let mut a = [0.0; 3];
-            for d in 0..3 {
-                a[d] = (force[d] + applied[i][d]) / member.mass;
+            if member.mass.is_finite() && member.mass > 0.0 {
+                for d in 0..3 {
+                    a[d] = (force[d] + applied[i][d]) / member.mass;
+                }
             }
             if member.gravity {
                 a[2] += -self.gravity;
@@ -172,6 +174,19 @@ impl Group {
     /// One RK4 step of `h` seconds. The stages live in buffers the group keeps, so a step
     /// allocates nothing.
     pub fn step(&mut self, h: f64) {
+        self.advance(h, self.tau + h);
+    }
+
+    /// One RK4 step from the group's current time to `next_tau` seconds (for sub-stepping up to an
+    /// interior keyframe knot or the end of a grid step without rounding drift in `tau`).
+    pub fn step_to(&mut self, next_tau: f64) {
+        let h = next_tau - self.tau;
+        if h > 0.0 {
+            self.advance(h, next_tau);
+        }
+    }
+
+    fn advance(&mut self, h: f64, next_tau: f64) {
         let n = self.members.len();
         let (tau, half) = (self.tau, 0.5 * h);
         let mut st = std::mem::take(&mut self.stages);
@@ -181,7 +196,7 @@ impl Group {
         let mut middle = std::mem::take(&mut st.middle);
         self.applied(tau + half, &mut middle);
         let mut end = std::mem::take(&mut st.end);
-        self.applied(tau + h, &mut end);
+        self.applied(next_tau, &mut end);
         self.accelerations(&self.now, &self.x, &self.v, &mut st.a1);
         for i in 0..n {
             for d in 0..3 {
@@ -219,7 +234,7 @@ impl Group {
         st.middle = middle;
         st.end = end;
         self.stages = st;
-        self.tau = tau + h;
+        self.tau = next_tau;
     }
 }
 
@@ -339,6 +354,19 @@ impl Rotor {
 
     /// One step of `h` seconds: a half kick, the free rotation, a half kick.
     pub fn step(&mut self, h: f64) {
+        self.advance(h, self.tau + h);
+    }
+
+    /// One step from the rotor's current time to `next_tau` seconds (for sub-stepping up to an
+    /// interior keyframe knot or the end of a grid step).
+    pub fn step_to(&mut self, next_tau: f64) {
+        let h = next_tau - self.tau;
+        if h > 0.0 {
+            self.advance(h, next_tau);
+        }
+    }
+
+    fn advance(&mut self, h: f64, next_tau: f64) {
         let half = 0.5 * h;
         self.kick(half, self.tau);
         for (axis, share) in [(0, 0.5), (1, 0.5), (2, 1.0), (1, 0.5), (0, 0.5)] {
@@ -346,8 +374,8 @@ impl Rotor {
             self.turn(axis, phi);
         }
         self.q = self.q.normalised();
-        self.kick(half, self.tau + h);
-        self.tau += h;
+        self.kick(half, next_tau);
+        self.tau = next_tau;
     }
 
     /// The kinetic energy, J.

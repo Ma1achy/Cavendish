@@ -130,3 +130,30 @@ and `short_scenes_keep_their_bits` (`exact-solids`) fail identically without thi
   "wayland-dlopen"] }` under `cav-app`'s native dependencies) was not committed.
 - `xtask/floors.txt` was not raised: the quick count cannot be measured here (the app's tests need a
   window); 15 new quick tests in `live_review.rs`, 1 in `live/tests.rs`, to raise it on the PC.
+
+## After the second review (PR 356, head 494898a4): what was done on the build PC
+
+- **IMPORTANT 1 (rotational resolved-rate and inertia floor).** `INERTIA_MIN` (`1e-18` kg m²) bounds
+  `Law.inertia` away from zero, `Live::validate` checks `(|L₀| / I_min) · h ≤ 0.5` and single-step
+  `((|L₀| + T_peak · h) / I_min) · h ≤ 0.5`, and `validate_scene` holds `(|L_max| / I_min) · h ≤ 0.5`
+  with `|L_max| = |L₀| + T_peak · span`. Guarded with controls on torqued spin-up, slender free top
+  and tiny inertias (`torqued_slender_and_tiny_inertia_rotors_are_refused_with_controls`).
+- **IMPORTANT 2 (summed/coupled damping, driven quadratic drag, non-finite channels).** Spring
+  damping (`2c` for `Body`, `c` for `Point`) and `Drag::Linear` are summed in `Live::resolved`;
+  `Drag::Quadratic` bounds speed from initial velocity, spring energy/pull, applied forces and
+  single-step gain; `signal_of` and `bundle::write` check `!is_finite()` across all channels and
+  estimates (`summed_damping_and_driven_quadratic_drag_are_refused_before_blow_up`).
+- **IMPORTANT 3 (off-grid `Keyframes` kinks).** `TransTrack` and `RotTrack` split any coarse step
+  strictly containing keyframe instants (`Group::step_to`, `Rotor::step_to`) and interpolate on the
+  smooth sub-segments (`Live::breaks` also lists positive keyframe instants). Guarded on the exact
+  `[[0.175, 0.0], [0.575, 1.0]]` repro and nonlinear spring/rotor laws with an unsplit RK4 control
+  (`off_grid_keyframe_kinks_are_sub_stepped_and_hold_the_ledger`).
+- **IMPORTANT 4 (material-weighed live bodies & zero mass).** `BodySpec::pose`/`velocity`,
+  `cav_render::path`, `live::impulse` and `bundle::write` resolve material mass (`mass_from` /
+  `Poses`, memoised in `live::SOLO`); `validate_scene` propagates `mass_in(spec)?` and refuses
+  `mass ≤ 0` (`material_weighed_live_bodies_use_their_material_mass_everywhere`).
+- **MINOR 1 & NIT 1.** Coupled pure-flight partners are counted against `MAX_TRACK_STEPS` and
+  `MAX_TRACK_BYTES` (`coupled_pure_flight_partners_are_held_to_step_and_memory_caps`); `live.rs`
+  module doc updated to match `track.rs` and `ARCHITECTURE.md`. `cav_engine::log::MAX_MESSAGE_BYTES`
+  raised from 128 to 256 KiB as `SceneSpec`'s schema crossed 128 KiB with `Motion::Live` and
+  `injections`. `quick` floor raised from 1096 to 1143 (+47 tests).

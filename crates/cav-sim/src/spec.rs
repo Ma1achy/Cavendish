@@ -796,16 +796,35 @@ impl BodySpec {
 
     /// Where the body is and how it is turned at `t` seconds on the scene's clock: its motion's
     /// position and its orientation's turn (TASK-S6-09). `gravity` is the site's, metres per
-    /// second squared (only the pendulum uses it). A body with no orientation is its motion's
-    /// position, the same bits, with no turn. Every place that put a body by `motion.position`
-    /// asks this (or [`crate::Poses`], which asks it for each body of a scene).
+    /// second squared (only the pendulum and a live body use it). A body with no orientation is
+    /// its motion's position, the same bits, with no turn. Every place that put a body by
+    /// `motion.position` asks this (or [`crate::Poses`], which asks it for each body of a scene).
     #[must_use]
     pub fn pose(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> cav_core::Pose {
+        self.pose_with_materials(&[], t, gravity)
+    }
+
+    /// [`Self::pose`] given `scene`'s custom materials and gravity.
+    #[must_use]
+    pub fn pose_in(&self, scene: &SceneSpec, t: impl Into<cav_core::time::Time>) -> cav_core::Pose {
+        self.pose_with_materials(&scene.materials, t, scene.array.instrument.gravity)
+    }
+
+    /// [`Self::pose`] given a scene's custom `materials` list (`&[]` when only library materials
+    /// are used), so a live body of materials weighs its materials rather than `self.mass`.
+    #[must_use]
+    pub fn pose_with_materials(
+        &self,
+        materials: &[crate::materials::MaterialSpec],
+        t: impl Into<cav_core::time::Time>,
+        gravity: f64,
+    ) -> cav_core::Pose {
         let t = t.into();
         // A live body takes its whole pose from its law (alone: a scene's `Poses` solves the
         // springs between live bodies).
         if let Some(live) = self.motion.as_live() {
-            return live.pose(t, gravity, self.mass);
+            let s = live.solo_body(self, materials, t, gravity);
+            return cav_core::Pose { position: s.position, rotation: s.rotation };
         }
         let anchor = cav_core::Vec3::from_array(self.motion.position(t, gravity));
         match &self.orientation {
@@ -816,12 +835,24 @@ impl BodySpec {
 
     /// How fast the body's centre moves at `t`, metres per second, the world's frame: its
     /// motion's exact velocity ([`crate::Motion::velocity`]), or a live body's own with the body's
-    /// mass. (A `Spin` orientation's pivot, which moves the centre, is not read.)
+    /// mass (from its materials when [`Self::weighs_its_materials`]). (A `Spin` orientation's
+    /// pivot, which moves the centre, is not read.)
     #[must_use]
     pub fn velocity(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> [f64; 3] {
+        self.velocity_with_materials(&[], t, gravity)
+    }
+
+    /// [`Self::velocity`] given a scene's custom `materials` list.
+    #[must_use]
+    pub fn velocity_with_materials(
+        &self,
+        materials: &[crate::materials::MaterialSpec],
+        t: impl Into<cav_core::time::Time>,
+        gravity: f64,
+    ) -> [f64; 3] {
         let t = t.into();
         match self.motion.as_live() {
-            Some(live) => live.solo(t, gravity, self.mass).velocity.to_array(),
+            Some(live) => live.solo_body(self, materials, t, gravity).velocity.to_array(),
             None => self.motion.velocity(t, gravity),
         }
     }
@@ -831,6 +862,12 @@ impl BodySpec {
     #[must_use]
     pub fn position(&self, t: impl Into<cav_core::time::Time>, gravity: f64) -> [f64; 3] {
         self.pose(t, gravity).position.to_array()
+    }
+
+    /// [`Self::position`] in `scene` (with `scene`'s custom materials and gravity).
+    #[must_use]
+    pub fn position_in(&self, scene: &SceneSpec, t: impl Into<cav_core::time::Time>) -> [f64; 3] {
+        self.pose_in(scene, t).position.to_array()
     }
 
     /// A body of `mass` kilograms that is `shape`, voxelised, on `motion`, there for the whole
@@ -879,18 +916,24 @@ impl BodySpec {
     /// When a body of materials cannot be voxelised (a material not found, a mesh's file not
     /// there, too fine), in the voxeliser's words.
     pub fn mass_in(&self, scene: &SceneSpec) -> Result<f64, String> {
+        self.mass_from(&scene.materials)
+    }
+
+    /// [`Self::mass_in`] given the scene's `materials` slice (`&[]` when only library materials
+    /// are named).
+    ///
+    /// # Errors
+    /// As [`Self::mass_in`].
+    pub fn mass_from(&self, materials: &[crate::materials::MaterialSpec]) -> Result<f64, String> {
         match &self.shape {
             // An `Exact` body of a material weighs its density times the solid's exact volume.
             Some(shape)
                 if shape.material.is_some() && shape.representation == crate::Representation::Exact =>
             {
-                let density =
-                    shape.materials(&scene.materials, "material")?.first().map_or(0.0, |m| m.density);
+                let density = shape.materials(materials, "material")?.first().map_or(0.0, |m| m.density);
                 Ok(density * shape.kind.analytic()?.measure())
             }
-            Some(shape) if shape.material.is_some() => {
-                Ok(shape.tree(self.mass, &scene.materials)?.body().mass)
-            }
+            Some(shape) if shape.material.is_some() => Ok(shape.tree(self.mass, materials)?.body().mass),
             _ => Ok(self.mass),
         }
     }
@@ -1289,9 +1332,7 @@ impl SceneSpec {
         for body in &self.bodies {
             for step in 0..=8 {
                 let time = self.duration * f64::from(step) / 8.0;
-                include(
-                    body.position(cav_core::time::Time::from_seconds(time), self.array.instrument.gravity),
-                );
+                include(body.position_in(self, cav_core::time::Time::from_seconds(time)));
             }
         }
         // A scene that places nothing (no towers, no room, no bodies) is a box about the origin,

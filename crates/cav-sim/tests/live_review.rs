@@ -575,3 +575,557 @@ fn the_radians_ledger_is_both_channels_and_bounds_each_against_a_fine_reference(
     // Control: the true change is not zero (a zero ledger could not hold it).
     assert!(worst_ratio > 1e-4, "the ledger is read against a real difference: {worst_ratio:e}");
 }
+
+// --------------------------------------------------------------------------------------------
+// Second review findings (PR 356, head 494898a4): rotational rate bounds, summed damping and
+// driven quadratic drag, off-grid keyframe kinks, material-weighed live bodies, coupled pure
+// flights.
+
+#[test]
+fn torqued_slender_and_tiny_inertia_rotors_are_refused_with_controls() {
+    // (a) Torqued spin-up: I = [1, 2, 2.5], spin = 0, T = [0, 0, 5], h = 0.25, duration = 10 s.
+    let torqued_spin_up = |step: f64| Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0, 0.0, 2.0]),
+        law: Law {
+            gravity: false,
+            inertia: Some([1.0, 2.0, 2.5]),
+            torques: vec![Force { vector: [0.0, 0.0, 5.0], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step,
+    };
+    let mut bad = scene_of(vec![(1.0, torqued_spin_up(0.25))]);
+    bad.duration = 10.0;
+    bad.bodies[0].radius = 0.5;
+    let why = refusal(&bad);
+    assert!(why.contains("torques"), "{why}");
+    // Resolved when the step resolves |L_max| / I_min (50 rad/s at 2^-7 = 0.39 rad/step).
+    let mut fine = scene_of(vec![(1.0, torqued_spin_up(1.0 / 128.0))]);
+    fine.duration = 10.0;
+    assert!(fine.validate().is_ok());
+    // Control: unvalidated at h = 0.25, spin reaches 20 rad/s (5 rad/step) by 10 s and true_angle
+    // exceeds parts.rotation by > 2x.
+    let coarse_t = Tracks::solo(&torqued_spin_up(0.25), 9.81, 1.0).unwrap();
+    let ref_t = Tracks::solo(&torqued_spin_up(1.0 / 4096.0), 9.81, 1.0).unwrap();
+    let mut worst_torqued: f64 = 0.0;
+    for j in 1..=2500 {
+        let t = Time::from_seconds(0.004 * f64::from(j));
+        let angle =
+            angle_between(coarse_t.sample(0, t).unwrap().rotation, ref_t.sample(0, t).unwrap().rotation);
+        let line = coarse_t.error_parts(0, t).unwrap().rotation;
+        if line > 0.0 {
+            worst_torqued = worst_torqued.max(angle / line);
+        }
+    }
+    assert!(
+        worst_torqued > 1.5,
+        "control: torqued spin-up exceeds its rotation ledger ({worst_torqued:.2}x > 1.0)"
+    );
+
+    // (b) Slender torque-free top: I = [0.01, 1.0, 1.009], spin = [0.01, 1.99, 0.01], h = 0.25.
+    let slender = |step: f64| Live {
+        at: Time::ZERO,
+        state: LiveState {
+            orientation: [0.9, 0.2, -0.3, 0.1],
+            spin: [0.01, 1.99, 0.01],
+            ..LiveState::at_rest([1.0, 0.0, 2.0])
+        },
+        law: Law { gravity: false, inertia: Some([0.01, 1.0, 1.009]), ..Law::default() },
+        step,
+    };
+    assert!(slender(0.25).validate("m").unwrap_err().contains("state.spin"));
+    assert!(refusal(&scene_of(vec![(1.0, slender(0.25))])).contains("state.spin"));
+    assert!(scene_of(vec![(1.0, slender(1.0 / 512.0))]).validate().is_ok());
+    // Control: unvalidated at h = 0.25, |L0|/I_min * h ~ 50 and true_angle exceeds parts.rotation.
+    let coarse_s = Tracks::solo(&slender(0.25), 9.81, 1.0).unwrap();
+    let ref_s = Tracks::solo(&slender(1.0 / 4096.0), 9.81, 1.0).unwrap();
+    let t17 = Time::from_seconds(17.0);
+    let angle_s =
+        angle_between(coarse_s.sample(0, t17).unwrap().rotation, ref_s.sample(0, t17).unwrap().rotation);
+    let line_s = coarse_s.error_parts(0, t17).unwrap().rotation;
+    assert!(angle_s / line_s > 2.0, "control: slender free top is {:.2}x over line", angle_s / line_s);
+
+    // (c) Tiny principal moments of inertia: refused in Live::validate; control: Rotor turns NaN.
+    let tiny_torqued = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([0.0; 3]),
+        law: Law {
+            gravity: false,
+            inertia: Some([1.0e-200; 3]),
+            torques: vec![Force { vector: [1.0, 0.0, 0.0], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(tiny_torqued.validate("m").unwrap_err().contains("law.inertia"));
+    let mut r1 = Rotor::new(&tiny_torqued);
+    r1.step(0.25);
+    assert!(r1.q.w.is_nan() || r1.pi.iter().any(|x| x.is_nan()), "control: tiny torqued inertia NaNs");
+
+    let tiny_free = Live {
+        at: Time::ZERO,
+        state: LiveState {
+            orientation: [0.9, 0.2, -0.3, 0.1],
+            spin: [0.0, 1.0, 0.0],
+            ..LiveState::at_rest([0.0; 3])
+        },
+        law: Law { gravity: false, inertia: Some([1.0e-160, 1.0, 1.0]), ..Law::default() },
+        step: 0.25,
+    };
+    assert!(tiny_free.validate("m").unwrap_err().contains("law.inertia"));
+    let mut r2 = Rotor::new(&tiny_free);
+    r2.step(0.25);
+    r2.step(0.25);
+    assert!(r2.q.w.is_nan() || r2.pi.iter().any(|x| x.is_nan()), "control: tiny free inertia NaNs");
+}
+
+#[test]
+fn summed_damping_and_driven_quadratic_drag_are_refused_before_blow_up() {
+    // (a) Eight springs each at 0.49/step (damping 1.96 on 1 kg at h = 0.25): total 3.92 > 2.785.
+    let eight_damped = Live {
+        at: Time::ZERO,
+        state: LiveState { velocity: [1.0, 0.0, 0.0], ..LiveState::at_rest([1.0, 0.0, 2.0]) },
+        law: Law {
+            gravity: false,
+            springs: (0..8)
+                .map(|_| Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                    stiffness: 0.0,
+                    rest: 0.0,
+                    damping: 1.96,
+                })
+                .collect(),
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(refusal(&scene_of(vec![(1.0, eight_damped.clone())])).contains("damping"));
+    // Three reciprocal damped springs between a 1 kg pair (2 * 3 * 0.49 = 2.94 > 2.785).
+    let pair_member = |other: usize| Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([if other == 1 { 0.5 } else { -0.5 }, 0.0, 2.0]),
+        law: Law {
+            gravity: false,
+            springs: (0..3)
+                .map(|_| Spring {
+                    to: SpringEnd::Body { body: other },
+                    stiffness: 0.0,
+                    rest: 0.0,
+                    damping: 1.96,
+                })
+                .collect(),
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(refusal(&scene_of(vec![(1.0, pair_member(1)), (1.0, pair_member(0))])).contains("damping"));
+    // Linear drag + spring damping combined (0.30 + 0.30 = 0.60 > 0.50).
+    let combined = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0, 0.0, 2.0]),
+        law: Law {
+            gravity: false,
+            drag: Some(Drag::Linear { b: 1.2 }),
+            springs: vec![Spring {
+                to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                stiffness: 0.0,
+                rest: 0.0,
+                damping: 1.2,
+            }],
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(refusal(&scene_of(vec![(1.0, combined)])).contains("damping and drag"));
+    // Control: the 8-spring law run through Tracks::solo blows up outside RK4's stability region.
+    let unstable = Tracks::solo(&eight_damped, 9.81, 1.0).unwrap();
+    let blown = unstable.sample(0, Time::from_seconds(30.0)).unwrap().position.x;
+    assert!(!blown.is_finite() || blown.abs() > 1.0e40, "control: 8 damped springs blow up ({blown:e})");
+
+    // (b) Force-driven and stretched-spring-driven quadratic drag.
+    let force_drag = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([0.0, 0.0, 2.0]),
+        law: Law {
+            gravity: false,
+            drag: Some(Drag::Quadratic { c: 0.005 }),
+            forces: vec![Force { vector: [0.0, 0.0, 1.0e6], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(refusal(&scene_of(vec![(1.0, force_drag.clone())])).contains("drag"));
+    let ctrl_f = Tracks::solo(&force_drag, 9.81, 1.0).unwrap();
+    assert!(!ctrl_f.sample(0, Time::from_seconds(0.75)).unwrap().position.z.is_finite());
+
+    let stretch_drag = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0e5, 0.0, 0.0]),
+        law: Law {
+            gravity: false,
+            drag: Some(Drag::Quadratic { c: 0.005 }),
+            springs: vec![Spring {
+                to: SpringEnd::Point { position: [0.0; 3] },
+                stiffness: 1.0,
+                rest: 0.0,
+                damping: 0.0,
+            }],
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    assert!(refusal(&scene_of(vec![(1.0, stretch_drag.clone())])).contains("drag"));
+    let ctrl_s = Tracks::solo(&stretch_drag, 9.81, 1.0).unwrap();
+    assert!(!ctrl_s.sample(0, Time::from_seconds(0.75)).unwrap().position.x.is_finite());
+
+    // (c) Non-finite channel and bundle checks across lower, upper, gradiometer and estimates.
+    let mut floor_ok = cav_sim::dev::infinite_floor();
+    floor_ok.duration = 5.0;
+    let inf_sig = cav_sim::read::signal(&floor_ok).unwrap();
+    assert!(inf_sig.lower.contains(&f64::INFINITY) && inf_sig.gradiometer.iter().all(|v| v.is_finite()));
+    let sane = scene_of(vec![(1.0, spring_live(4.0, 1.0 / 64.0))]);
+    let base_sig = cav_sim::read::signal(&sane).unwrap();
+    let build =
+        cav_sim::bundle::Build { version: "0.0.0".into(), revision: "test".into(), dirty: Some(false) };
+    let tmp = std::env::temp_dir().join("cav_live_review_bundle_non_finite");
+    let _ = std::fs::remove_dir_all(&tmp);
+    type Mutate = fn(&mut cav_sim::read::Signal);
+    let mutations: [(&str, Mutate); 4] = [
+        ("lower +inf", |s| s.lower[0] = f64::INFINITY),
+        ("upper -inf", |s| s.upper[0] = f64::NEG_INFINITY),
+        ("gradiometer +inf", |s| s.gradiometer[0] = f64::INFINITY),
+        ("estimate nan", |s| s.estimates[0] = f64::NAN),
+    ];
+    for (label, mutate) in mutations {
+        let mut bad_sig = base_sig.clone();
+        mutate(&mut bad_sig);
+        assert!(
+            cav_sim::bundle::write(&tmp.join(label), &sane, &bad_sig, &build, None).is_err(),
+            "{label} should be refused by bundle::write"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn off_grid_keyframe_kinks_are_sub_stepped_and_hold_the_ledger() {
+    use cav_sim::live::Keyframe;
+    use cav_sim::live::integrate::{Group, Member};
+    // Exact repro: 1 kg, no gravity, step 0.25, ramp [[0.175, 0.0], [0.575, 1.0]] (and 100 N).
+    for peak in [1.0, 100.0] {
+        let live = Live {
+            at: Time::ZERO,
+            state: LiveState::at_rest([0.0; 3]),
+            law: Law {
+                gravity: false,
+                forces: vec![Force {
+                    vector: [0.0, 0.0, peak],
+                    law: TimeFunction::Keyframes {
+                        points: vec![Keyframe([0.175, 0.0]), Keyframe([0.575, 1.0])],
+                    },
+                }],
+                ..Law::default()
+            },
+            step: 0.25,
+        };
+        let mut scene = scene_of(vec![(1.0, live.clone())]);
+        scene.duration = 60.0;
+        assert_eq!(scene.validate(), Ok(()));
+        let poses = Poses::new(&scene);
+        let tracks = poses.tracks().unwrap();
+        let exact_z = |tau: f64| -> f64 {
+            if tau <= 0.175 {
+                0.0
+            } else if tau <= 0.575 {
+                let dt = tau - 0.175;
+                peak * (dt * dt * dt) / (6.0 * 0.4)
+            } else {
+                let z1 = peak * (0.4_f64.powi(3)) / (6.0 * 0.4);
+                let v1 = peak * (0.4_f64.powi(2)) / (2.0 * 0.4);
+                let dt = tau - 0.575;
+                z1 + v1 * dt + 0.5 * peak * dt * dt
+            }
+        };
+        for j in 0..=1200 {
+            let tau = if j == 1201 { 0.175 } else { 0.05 * f64::from(j) };
+            let t = Time::from_seconds(tau);
+            let err = (poses.position(0, t).z - exact_z(tau)).abs();
+            let line = tracks.error(0, t).unwrap();
+            assert!(err <= line, "peak {peak} N, τ = {tau}: error {err:e} m exceeds ledger {line:e} m");
+        }
+        for &tau in &[0.175, 0.21, 0.54, 0.575, 5.0, 60.0] {
+            let t = Time::from_seconds(tau);
+            let err = (poses.position(0, t).z - exact_z(tau)).abs();
+            let line = tracks.error(0, t).unwrap();
+            assert!(err <= line, "peak {peak} N, τ = {tau}: error {err:e} > {line:e}");
+        }
+        // Control: unsplit RK4 at h = 0.25 and h/2 = 0.125 agree to the bit at τ = 5 s while
+        // missing exact_z(5.0) by 1.5625e-4 * peak (10^9x the rounding floor).
+        if peak == 1.0 {
+            let mut coarse = Group::new(vec![Member::new(&live, 1.0, &|_| None)], 9.81);
+            let mut fine = coarse.clone();
+            for _ in 0..20 {
+                coarse.step(0.25);
+                fine.step(0.125);
+                fine.step(0.125);
+            }
+            assert_eq!(
+                coarse.x[0][2].to_bits(),
+                fine.x[0][2].to_bits(),
+                "control: unsplit doubling is blind"
+            );
+            let miss = (coarse.x[0][2] - exact_z(5.0)).abs();
+            assert!((miss - 1.5625e-4).abs() < 1e-12, "control: unsplit error is {miss:e} m");
+        }
+    }
+    // Nonlinear damped spring + off-grid keyframe force, and torqued rotor + off-grid keyframe
+    // torque: error <= ledger against a 2^-12 reference across interior and post-kink instants.
+    let nonlinear = |step: f64| Live {
+        at: Time::ZERO,
+        state: LiveState { orientation: [0.9, 0.2, -0.3, 0.1], ..LiveState::at_rest([0.0, 0.0, 2.0]) },
+        law: Law {
+            gravity: false,
+            drag: Some(Drag::Quadratic { c: 0.005 }),
+            springs: vec![Spring {
+                to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                stiffness: 0.5,
+                rest: 0.0,
+                damping: 0.1,
+            }],
+            forces: vec![Force {
+                vector: [0.0, 0.0, 2.0],
+                law: TimeFunction::Keyframes { points: vec![Keyframe([0.175, 0.0]), Keyframe([0.575, 1.0])] },
+            }],
+            inertia: Some([1.0, 2.0, 2.5]),
+            torques: vec![Force {
+                vector: [0.05, -0.03, 0.08],
+                law: TimeFunction::Keyframes { points: vec![Keyframe([0.175, 0.0]), Keyframe([0.575, 1.0])] },
+            }],
+        },
+        step,
+    };
+    let mut scene = scene_of(vec![(1.0, nonlinear(0.25))]);
+    scene.duration = 10.0;
+    scene.bodies[0].radius = 0.5;
+    assert_eq!(scene.validate(), Ok(()));
+    let poses = Poses::new(&scene);
+    let tracks = poses.tracks().unwrap();
+    let ref_tracks = Tracks::solo(&nonlinear(1.0 / 4096.0), 9.81, 1.0).unwrap();
+    for j in 0..400 {
+        let tau = 0.025 * f64::from(j) + 0.007;
+        let t = Time::from_seconds(tau);
+        let got = poses.pose(0, t);
+        let truth = ref_tracks.sample(0, t).unwrap();
+        let pos_err = (got.position - truth.position).length();
+        let rot_err = angle_between(got.rotation, truth.rotation);
+        let parts = tracks.error_parts(0, t).unwrap();
+        assert!(pos_err <= parts.translation(), "τ = {tau}: pos {pos_err:e} > {:e}", parts.translation());
+        assert!(rot_err <= parts.rotation, "τ = {tau}: rot {rot_err:e} > {:e}", parts.rotation);
+    }
+}
+
+#[test]
+fn material_weighed_live_bodies_use_their_material_mass_everywhere() {
+    use cav_sim::shape::{ShapeKind, ShapeSpec};
+    // A 0.4 m steel cuboid (pitch 0.1, exact cell faces): mass_in = rho_steel * 0.064 = 502.4 kg.
+    let rho = cav_sim::materials::find(&[], "steel").unwrap().density;
+    let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
+    shape.material = Some("steel".into());
+    let m_steel = shape.tree(0.0, &[]).unwrap().body().mass;
+    assert!((m_steel - rho * 0.4 * 0.4 * 0.4).abs() <= 1e-12 * m_steel);
+    let k = m_steel * 4.0; // omega = 2 rad/s
+    let live = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0, 0.0, 2.5]),
+        law: Law {
+            gravity: false,
+            springs: vec![Spring {
+                to: SpringEnd::Point { position: [1.0, 0.0, 2.0] },
+                stiffness: k,
+                rest: 0.0,
+                damping: 0.1 * m_steel,
+            }],
+            ..Law::default()
+        },
+        step: 1.0 / 64.0,
+    };
+    // Both placeholder 0.0 and non-zero placeholder 1.0 must use m_steel everywhere, never 0.0 or 1.0.
+    for placeholder in [0.0, 1.0] {
+        let steel_body = BodySpec::shaped("steel", placeholder, shape.clone(), Motion::Live(live.clone()));
+        let twin_body = BodySpec::moving("twin", m_steel, Motion::Live(live.clone()));
+        let mut scene = SceneSpec::room();
+        scene.duration = 10.0;
+        scene.bodies = vec![steel_body.clone(), twin_body.clone()];
+        assert_eq!(scene.validate(), Ok(()), "placeholder {placeholder}");
+        let poses = Poses::new(&scene);
+        for tau in [0.0, 0.37, 1.5, 4.25] {
+            let t = Time::from_seconds(tau);
+            let p_scene = poses.position(0, t).to_array();
+            let p_solo = steel_body.position(t, 9.81);
+            let p_twin = twin_body.position(t, 9.81);
+            let v_solo = steel_body.velocity(t, 9.81);
+            let v_twin = twin_body.velocity(t, 9.81);
+            assert!(p_solo.iter().all(|x| x.is_finite()), "placeholder {placeholder} solo finite");
+            assert_eq!(p_scene.map(f64::to_bits), p_twin.map(f64::to_bits));
+            assert_eq!(p_solo.map(f64::to_bits), p_twin.map(f64::to_bits));
+            assert_eq!(v_solo.map(f64::to_bits), v_twin.map(f64::to_bits));
+        }
+        // Impulse uses m_steel, not placeholder (both on the live body through its centre and
+        // off-centre on a pre-baked body).
+        let t_imp = Time::from_seconds(1.5);
+        let j = [502.4, 0.0, -251.2];
+        let at_centre = steel_body.position(t_imp, 9.81);
+        let struck = cav_sim::live::impulse(&steel_body, t_imp, 9.81, j, at_centre, Law::default()).unwrap();
+        let struck_twin =
+            cav_sim::live::impulse(&twin_body, t_imp, 9.81, j, at_centre, Law::default()).unwrap();
+        assert_eq!(
+            struck.motion.as_live().unwrap().state.velocity.map(f64::to_bits),
+            struck_twin.motion.as_live().unwrap().state.velocity.map(f64::to_bits)
+        );
+        let imp_law = Law { inertia: Some([10.0, 20.0, 25.0]), ..Law::default() };
+        let pre_steel = BodySpec::shaped(
+            "pre_steel",
+            placeholder,
+            shape.clone(),
+            Motion::Static { position: [1.0, 0.0, 2.0] },
+        );
+        let pre_twin = BodySpec::moving("pre_twin", m_steel, Motion::Static { position: [1.0, 0.0, 2.0] });
+        let off_s =
+            cav_sim::live::impulse(&pre_steel, t_imp, 9.81, j, [1.0, 0.2, 2.3], imp_law.clone()).unwrap();
+        let off_t = cav_sim::live::impulse(&pre_twin, t_imp, 9.81, j, [1.0, 0.2, 2.3], imp_law).unwrap();
+        assert_eq!(
+            off_s.motion.as_live().unwrap().state.velocity.map(f64::to_bits),
+            off_t.motion.as_live().unwrap().state.velocity.map(f64::to_bits)
+        );
+    }
+    // Control 1: using placeholder mass 1.0 directly gives a completely different trajectory (and is
+    // unresolved: omega = sqrt(4 * 502.4) = 44.8 rad/s -> omega * h = 0.70 > 0.5).
+    let wrong_mass = BodySpec::moving("wrong", 1.0, Motion::Live(live.clone()));
+    assert!(
+        (wrong_mass.position(Time::from_seconds(1.5), 9.81)[2]
+            - BodySpec::moving("twin", m_steel, Motion::Live(live)).position(Time::from_seconds(1.5), 9.81)
+                [2])
+        .abs()
+            > 0.05
+    );
+
+    // Control 2: a zero-mass material body (zero-density custom material, or empty Sampled shape)
+    // on a stepped law is refused in validate_scene and never produces NaN in Poses or BodySpec::pose.
+    let mut zero_scene = SceneSpec::room();
+    zero_scene.materials.push(cav_sim::materials::MaterialSpec {
+        label: "weightless".into(),
+        density: 0.0,
+        colour: "#888888".into(),
+        young: None,
+        poisson: None,
+        conductivity: None,
+        heat_capacity: None,
+        expansion: None,
+        source: None,
+        field: None,
+    });
+    let mut ghost_shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
+    ghost_shape.material = Some("weightless".into());
+    let forced = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0, 0.0, 2.0]),
+        law: Law {
+            gravity: false,
+            forces: vec![Force { vector: [0.0, 0.0, 1.0], law: TimeFunction::Constant }],
+            ..Law::default()
+        },
+        step: 0.25,
+    };
+    zero_scene.bodies =
+        vec![BodySpec::shaped("ghost", 0.0, ghost_shape.clone(), Motion::Live(forced.clone()))];
+    let why = refusal(&zero_scene);
+    assert!(why.contains("weigh 0 kg"), "{why}");
+    let mut exact_ghost = ghost_shape;
+    exact_ghost.representation = cav_sim::Representation::Exact;
+    let mut zero_exact = zero_scene.clone();
+    zero_exact.bodies = vec![BodySpec::shaped("ghost", 0.0, exact_ghost, Motion::Live(forced))];
+    let why_exact = refusal(&zero_exact);
+    assert!(why_exact.contains("positive mass"), "{why_exact}");
+    let ghost_poses = Poses::new(&zero_scene);
+    assert!(ghost_poses.position(0, Time::from_seconds(1.0)).x.is_finite());
+    assert_eq!(ghost_poses.tracks().unwrap().error(0, Time::from_seconds(1.0)), Some(f64::INFINITY));
+    assert!(zero_scene.bodies[0].pose_in(&zero_scene, Time::from_seconds(1.0)).position.x.is_finite());
+    let exact_poses = Poses::new(&zero_exact);
+    assert!(exact_poses.position(0, Time::from_seconds(1.0)).x.is_finite());
+    assert_eq!(exact_poses.tracks().unwrap().error(0, Time::from_seconds(1.0)), Some(f64::INFINITY));
+    assert!(zero_exact.bodies[0].pose_in(&zero_exact, Time::from_seconds(1.0)).position.x.is_finite());
+}
+
+#[test]
+fn coupled_pure_flight_partners_are_held_to_step_and_memory_caps() {
+    // (1) B vanishes at 1 s at step 2^-16 with a spring to pure-flight A, which lives to 1000 s.
+    let h = 1.0 / 65_536.0;
+    let a = Live { at: Time::ZERO, state: LiveState::at_rest([0.0, 0.0, 5.0]), law: Law::default(), step: h };
+    let b = Live {
+        at: Time::ZERO,
+        state: LiveState::at_rest([1.0, 0.0, 5.0]),
+        law: Law {
+            springs: vec![Spring {
+                to: SpringEnd::Body { body: 0 },
+                stiffness: 1.0,
+                rest: 1.0,
+                damping: 0.0,
+            }],
+            ..Law::default()
+        },
+        step: h,
+    };
+    let mut scene = scene_of(vec![(1.0, a.clone()), (1.0, b)]);
+    scene.duration = 1000.0;
+    scene.bodies[1].vanishes = Some(1.0);
+    let why = refusal(&scene);
+    assert!(why.contains("steps from the spawn"), "{why}");
+    // Control: pure-flight A alone in 1000 s has no recorded steps and validates Ok.
+    let mut solo_flight = scene_of(vec![(1.0, a)]);
+    solo_flight.duration = 1000.0;
+    assert_eq!(solo_flight.validate(), Ok(()));
+
+    // (2) 4 spring-holding bodies coupling 252 pure-flight bodies at 2^20 steps (~21.5 GB > 1 GiB).
+    let step = 1.0 / 256.0;
+    let mut bodies = Vec::with_capacity(256);
+    for idx in 0..4 {
+        let springs = (0..63)
+            .map(|k| Spring {
+                to: SpringEnd::Body { body: 4 + idx * 63 + k },
+                stiffness: 0.01,
+                rest: 0.0,
+                damping: 0.0,
+            })
+            .collect();
+        bodies.push((
+            1.0,
+            Live {
+                at: Time::ZERO,
+                state: LiveState::at_rest([0.0, 0.0, 2.0]),
+                law: Law { gravity: false, springs, ..Law::default() },
+                step,
+            },
+        ));
+    }
+    for _ in 4..256 {
+        bodies.push((
+            1.0,
+            Live { at: Time::ZERO, state: LiveState::at_rest([0.0, 0.0, 2.0]), law: Law::default(), step },
+        ));
+    }
+    let mut huge = scene_of(bodies);
+    huge.duration = 4096.0; // 2^20 steps
+    let why = refusal(&huge);
+    assert!(why.contains("tracks would hold") && why.contains("GB"), "{why}");
+    // Control: when the 4 bodies join fixed points instead of the 252 pure-flight bodies, only 4
+    // tracks exist (0.34 GB <= 1 GiB) and the scene validates Ok.
+    for body in huge.bodies.iter_mut().take(4) {
+        if let Motion::Live(l) = &mut body.motion {
+            for s in &mut l.law.springs {
+                s.to = SpringEnd::Point { position: [0.0, 0.0, 2.0] };
+            }
+        }
+    }
+    assert_eq!(huge.validate(), Ok(()));
+}

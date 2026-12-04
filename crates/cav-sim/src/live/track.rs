@@ -44,60 +44,178 @@ struct RotNode {
     qdd: [f64; 4],
 }
 
+/// Sorted positive keyframe times (`τ > 0`) across `forces`, without duplicates.
+fn collect_knots<'a>(forces: impl Iterator<Item = &'a super::Force>) -> Vec<f64> {
+    let mut knots: Vec<f64> = forces
+        .filter_map(|f| match &f.law {
+            super::TimeFunction::Keyframes { points } => Some(points.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .map(|p| p.0[0])
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .collect();
+    knots.sort_by(f64::total_cmp);
+    knots.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    knots
+}
+
+/// Sub-stepped nodes inside one coarse step `[k·h, (k+1)·h]` that holds interior keyframe kinks.
+struct TransKink {
+    times: Vec<f64>,
+    /// `nodes[member][sub_index]`, matching `times`.
+    nodes: Vec<Vec<Node>>,
+    /// `error[member][sub_index]`, metres.
+    error: Vec<Vec<f64>>,
+    /// Total extra sub-steps taken up to the end of this step, for the rounding floor.
+    extra_steps: usize,
+}
+
 /// The translation track of one group of bodies.
 struct TransTrack {
     h: f64,
+    valid_mass: Vec<bool>,
+    knots: Vec<f64>,
+    next_knot: usize,
+    extra_steps: usize,
     coarse: Group,
     fine: Group,
     /// `nodes[member][n]`.
     nodes: Vec<Vec<Node>>,
     /// The integration error at node `n` of each member, metres.
     error: Vec<Vec<f64>>,
+    /// Sorted `(step_k, sub_segments)` for coarse steps split at interior keyframe kinks.
+    kinks: Vec<(usize, TransKink)>,
 }
 
 impl TransTrack {
     fn new(members: Vec<Member>, gravity: f64, h: f64) -> Self {
+        let valid_mass: Vec<bool> = members.iter().map(|m| m.mass.is_finite() && m.mass > 0.0).collect();
+        let knots = collect_knots(members.iter().flat_map(|m| m.forces.iter()));
         let coarse = Group::new(members, gravity);
         let fine = coarse.clone();
         let a = coarse.acceleration_now();
         let nodes =
             (0..coarse.len()).map(|i| vec![Node { x: coarse.x[i], v: coarse.v[i], a: a[i] }]).collect();
         let error = (0..coarse.len()).map(|_| vec![0.0]).collect();
-        Self { h, coarse, fine, nodes, error }
+        Self {
+            h,
+            valid_mass,
+            knots,
+            next_knot: 0,
+            extra_steps: 0,
+            coarse,
+            fine,
+            nodes,
+            error,
+            kinks: Vec::new(),
+        }
     }
 
     fn built(&self) -> usize {
         self.nodes.first().map_or(usize::MAX, Vec::len)
     }
 
+    fn member_error(&self, i: usize) -> f64 {
+        if !self.valid_mass[i] {
+            return f64::INFINITY;
+        }
+        let d = [
+            self.coarse.x[i][0] - self.fine.x[i][0],
+            self.coarse.x[i][1] - self.fine.x[i][1],
+            self.coarse.x[i][2] - self.fine.x[i][2],
+        ];
+        DOUBLING_FACTOR * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    }
+
     fn extend_to(&mut self, count: usize) {
         let count = count.min(MAX_TRACK_STEPS + 1);
+        let n = self.coarse.len();
         while self.built() < count {
-            self.coarse.step(self.h);
-            self.fine.step(0.5 * self.h);
-            self.fine.step(0.5 * self.h);
-            let a = self.coarse.acceleration_now();
-            for i in 0..self.coarse.len() {
-                self.nodes[i].push(Node { x: self.coarse.x[i], v: self.coarse.v[i], a: a[i] });
-                let d = [
-                    self.coarse.x[i][0] - self.fine.x[i][0],
-                    self.coarse.x[i][1] - self.fine.x[i][1],
-                    self.coarse.x[i][2] - self.fine.x[i][2],
-                ];
-                self.error[i].push(DOUBLING_FACTOR * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            let k = self.built() - 1;
+            let (t0, t1) = (k as f64 * self.h, (k + 1) as f64 * self.h);
+            while self.next_knot < self.knots.len() && self.knots[self.next_knot] <= t0 {
+                self.next_knot += 1;
+            }
+            if self.next_knot >= self.knots.len() || self.knots[self.next_knot] >= t1 {
+                self.coarse.step(self.h);
+                self.fine.step(0.5 * self.h);
+                self.fine.step(0.5 * self.h);
+                let a = self.coarse.acceleration_now();
+                for i in 0..n {
+                    let err = self.member_error(i);
+                    self.nodes[i].push(Node { x: self.coarse.x[i], v: self.coarse.v[i], a: a[i] });
+                    self.error[i].push(err);
+                }
+            } else {
+                let mut cuts = vec![t0];
+                while self.next_knot < self.knots.len() && self.knots[self.next_knot] < t1 {
+                    let knot = self.knots[self.next_knot];
+                    self.next_knot += 1;
+                    if knot > *cuts.last().unwrap() {
+                        cuts.push(knot);
+                    }
+                }
+                if t1 > *cuts.last().unwrap() {
+                    cuts.push(t1);
+                }
+                let mut sub_nodes: Vec<Vec<Node>> = (0..n).map(|i| vec![self.nodes[i][k]]).collect();
+                let mut sub_err: Vec<Vec<f64>> = (0..n).map(|i| vec![self.error[i][k]]).collect();
+                for w in cuts.windows(2) {
+                    let (u0, u1) = (w[0], w[1]);
+                    let mid = u0 + 0.5 * (u1 - u0);
+                    self.coarse.step_to(u1);
+                    if mid > u0 && mid < u1 {
+                        self.fine.step_to(mid);
+                    }
+                    self.fine.step_to(u1);
+                    let a = self.coarse.acceleration_now();
+                    for i in 0..n {
+                        sub_nodes[i].push(Node { x: self.coarse.x[i], v: self.coarse.v[i], a: a[i] });
+                        sub_err[i].push(self.member_error(i));
+                    }
+                }
+                for i in 0..n {
+                    self.nodes[i].push(*sub_nodes[i].last().unwrap());
+                    self.error[i].push(*sub_err[i].last().unwrap());
+                }
+                self.extra_steps += cuts.len().saturating_sub(2);
+                if cuts.len() > 2 {
+                    self.kinks.push((
+                        k,
+                        TransKink {
+                            times: cuts,
+                            nodes: sub_nodes,
+                            error: sub_err,
+                            extra_steps: self.extra_steps,
+                        },
+                    ));
+                }
             }
         }
     }
 }
 
+/// Sub-stepped nodes inside one coarse rotation step `[k·h, (k+1)·h]` holding interior torque kinks.
+struct RotKink {
+    times: Vec<f64>,
+    nodes: Vec<RotNode>,
+    error: Vec<f64>,
+    extra_steps: usize,
+}
+
 /// The rotation track of one body.
 struct RotTrack {
     h: f64,
+    knots: Vec<f64>,
+    next_knot: usize,
+    extra_steps: usize,
     coarse: Rotor,
     fine: Rotor,
     nodes: Vec<RotNode>,
     /// The integration error at node `n`, radians.
     error: Vec<f64>,
+    kinks: Vec<(usize, RotKink)>,
 }
 
 fn rot_node(rotor: &Rotor) -> RotNode {
@@ -115,23 +233,85 @@ fn rot_node(rotor: &Rotor) -> RotNode {
 
 impl RotTrack {
     fn new(live: &Live) -> Self {
+        let knots = collect_knots(live.law.torques.iter());
         let coarse = Rotor::new(live);
         let fine = coarse.clone();
         let nodes = vec![rot_node(&coarse)];
-        Self { h: live.step, coarse, fine, nodes, error: vec![0.0] }
+        Self {
+            h: live.step,
+            knots,
+            next_knot: 0,
+            extra_steps: 0,
+            coarse,
+            fine,
+            nodes,
+            error: vec![0.0],
+            kinks: Vec::new(),
+        }
+    }
+
+    fn angle_error(&self) -> f64 {
+        // The angle between the two: 2 |vector part| of q_fine ⊗ q_coarse⁻¹, the short way.
+        let d = self.fine.q.mul(self.coarse.q.conjugate());
+        let v = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        DOUBLING_FACTOR * 2.0 * v
     }
 
     fn extend_to(&mut self, count: usize) {
         let count = count.min(MAX_TRACK_STEPS + 1);
         while self.nodes.len() < count {
-            self.coarse.step(self.h);
-            self.fine.step(0.5 * self.h);
-            self.fine.step(0.5 * self.h);
-            self.nodes.push(rot_node(&self.coarse));
-            // The angle between the two: 2 |vector part| of q_fine ⊗ q_coarse⁻¹, the short way.
-            let d = self.fine.q.mul(self.coarse.q.conjugate());
-            let v = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
-            self.error.push(DOUBLING_FACTOR * 2.0 * v);
+            let k = self.nodes.len() - 1;
+            let (t0, t1) = (k as f64 * self.h, (k + 1) as f64 * self.h);
+            while self.next_knot < self.knots.len() && self.knots[self.next_knot] <= t0 {
+                self.next_knot += 1;
+            }
+            if self.next_knot >= self.knots.len() || self.knots[self.next_knot] >= t1 {
+                self.coarse.step(self.h);
+                self.fine.step(0.5 * self.h);
+                self.fine.step(0.5 * self.h);
+                let err = self.angle_error();
+                self.nodes.push(rot_node(&self.coarse));
+                self.error.push(err);
+            } else {
+                let mut cuts = vec![t0];
+                while self.next_knot < self.knots.len() && self.knots[self.next_knot] < t1 {
+                    let knot = self.knots[self.next_knot];
+                    self.next_knot += 1;
+                    if knot > *cuts.last().unwrap() {
+                        cuts.push(knot);
+                    }
+                }
+                if t1 > *cuts.last().unwrap() {
+                    cuts.push(t1);
+                }
+                let mut sub_nodes = vec![self.nodes[k]];
+                let mut sub_err = vec![self.error[k]];
+                for w in cuts.windows(2) {
+                    let (u0, u1) = (w[0], w[1]);
+                    let mid = u0 + 0.5 * (u1 - u0);
+                    self.coarse.step_to(u1);
+                    if mid > u0 && mid < u1 {
+                        self.fine.step_to(mid);
+                    }
+                    self.fine.step_to(u1);
+                    sub_nodes.push(rot_node(&self.coarse));
+                    sub_err.push(self.angle_error());
+                }
+                self.nodes.push(*sub_nodes.last().unwrap());
+                self.error.push(*sub_err.last().unwrap());
+                self.extra_steps += cuts.len().saturating_sub(2);
+                if cuts.len() > 2 {
+                    self.kinks.push((
+                        k,
+                        RotKink {
+                            times: cuts,
+                            nodes: sub_nodes,
+                            error: sub_err,
+                            extra_steps: self.extra_steps,
+                        },
+                    ));
+                }
+            }
         }
     }
 }
@@ -411,9 +591,18 @@ impl Tracks {
             Some((index, member)) => {
                 self.ensure_trans(index, k + 2);
                 let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (a, b) = (track.nodes[member][k], track.nodes[member][k + 1]);
-                let (w, r) = (basis(s), basis_rate(s));
-                let h = track.h;
+                let (a, b, h, frac) = if let Ok(pos) = track.kinks.binary_search_by_key(&k, |(step, _)| *step)
+                {
+                    let kink = &track.kinks[pos].1;
+                    let j =
+                        kink.times.partition_point(|&u| u <= tau).saturating_sub(1).min(kink.times.len() - 2);
+                    let (u0, u1) = (kink.times[j], kink.times[j + 1]);
+                    let dh = u1 - u0;
+                    (kink.nodes[member][j], kink.nodes[member][j + 1], dh, ((tau - u0) / dh).clamp(0.0, 1.0))
+                } else {
+                    (track.nodes[member][k], track.nodes[member][k + 1], track.h, s)
+                };
+                let (w, r) = (basis(frac), basis_rate(frac));
                 let (mut x, mut v) = ([0.0; 3], [0.0; 3]);
                 for d in 0..3 {
                     let args = ([a.x[d], b.x[d]], [a.v[d], b.v[d]], [a.a[d], b.a[d]]);
@@ -434,11 +623,21 @@ impl Tracks {
             Some(index) => {
                 self.ensure_rot(index, k + 2);
                 let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (a, b) = (track.nodes[k], track.nodes[k + 1]);
-                let w = basis(s);
+                let (a, b, h, frac) = if let Ok(pos) = track.kinks.binary_search_by_key(&k, |(step, _)| *step)
+                {
+                    let kink = &track.kinks[pos].1;
+                    let j =
+                        kink.times.partition_point(|&u| u <= tau).saturating_sub(1).min(kink.times.len() - 2);
+                    let (u0, u1) = (kink.times[j], kink.times[j + 1]);
+                    let dh = u1 - u0;
+                    (kink.nodes[j], kink.nodes[j + 1], dh, ((tau - u0) / dh).clamp(0.0, 1.0))
+                } else {
+                    (track.nodes[k], track.nodes[k + 1], track.h, s)
+                };
+                let w = basis(frac);
                 let mut q = [0.0; 4];
                 for d in 0..4 {
-                    q[d] = hermite(&w, track.h, [a.q[d], b.q[d]], [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]);
+                    q[d] = hermite(&w, h, [a.q[d], b.q[d]], [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]);
                 }
                 Quat { w: q[0], x: q[1], y: q[2], z: q[3] }.normalised()
             }
@@ -475,10 +674,36 @@ impl Tracks {
         if let Some((index, member)) = entry.translation {
             self.ensure_trans(index, k + 2);
             let track = self.trans[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (a, b) = (track.nodes[member][k], track.nodes[member][k + 1]);
-            parts.integration = track.error[member][k].max(track.error[member][k + 1]);
+            let (a, b, h, integration, extra) = if let Ok(pos) =
+                track.kinks.binary_search_by_key(&k, |(step, _)| *step)
+            {
+                let kink = &track.kinks[pos].1;
+                let j = kink.times.partition_point(|&u| u <= tau).saturating_sub(1).min(kink.times.len() - 2);
+                let dh = kink.times[j + 1] - kink.times[j];
+                (
+                    kink.nodes[member][j],
+                    kink.nodes[member][j + 1],
+                    dh,
+                    kink.error[member][j].max(kink.error[member][j + 1]),
+                    kink.extra_steps,
+                )
+            } else {
+                let extra = match track.kinks.binary_search_by_key(&k, |(step, _)| *step) {
+                    Ok(pos) => track.kinks[pos].1.extra_steps,
+                    Err(0) => 0,
+                    Err(pos) => track.kinks[pos - 1].1.extra_steps,
+                };
+                (
+                    track.nodes[member][k],
+                    track.nodes[member][k + 1],
+                    track.h,
+                    track.error[member][k].max(track.error[member][k + 1]),
+                    extra,
+                )
+            };
+            parts.integration = integration;
             parts.interpolation =
-                (0..3).map(|d| middle_gap(track.h, [a.v[d], b.v[d]], [a.a[d], b.a[d]])).fold(0.0, f64::max)
+                (0..3).map(|d| middle_gap(h, [a.v[d], b.v[d]], [a.a[d], b.a[d]])).fold(0.0, f64::max)
                     * 3.0_f64.sqrt();
             // The rounding of the additions, linear in the steps: each adds at most half an ulp of
             // the position, and the velocity's, carried over the time since the spawn. (A
@@ -486,18 +711,38 @@ impl Tracks {
             // 0.05 % optimistic on a fall from 10 km, where the same fraction is added at every
             // step and the rounding does not average out: B1's secular drift.)
             let size = |p: V3| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-            parts.rounding = f64::EPSILON * ((k + 1) as f64) * (size(a.x) + tau.max(0.0) * size(a.v));
+            let x_scale = size(a.x).max(size(b.x));
+            let v_scale = size(a.v).max(size(b.v));
+            parts.rounding = f64::EPSILON * ((k + 1 + extra) as f64) * (x_scale + tau.max(h) * v_scale);
         }
         if let Some(index) = entry.rotation {
             self.ensure_rot(index, k + 2);
             let track = self.rots[index].read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (a, b) = (track.nodes[k], track.nodes[k + 1]);
-            let integration = track.error[k].max(track.error[k + 1]);
-            let gap = (0..4)
-                .map(|d| middle_gap(track.h, [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]).powi(2))
-                .sum::<f64>();
-            // A gap of `g` in the quaternion is an angle of 2 g.
-            parts.rotation = integration + 2.0 * gap.sqrt();
+            let (a, b, h, integration, extra) = if let Ok(pos) =
+                track.kinks.binary_search_by_key(&k, |(step, _)| *step)
+            {
+                let kink = &track.kinks[pos].1;
+                let j = kink.times.partition_point(|&u| u <= tau).saturating_sub(1).min(kink.times.len() - 2);
+                (
+                    kink.nodes[j],
+                    kink.nodes[j + 1],
+                    kink.times[j + 1] - kink.times[j],
+                    kink.error[j].max(kink.error[j + 1]),
+                    kink.extra_steps,
+                )
+            } else {
+                let extra = match track.kinks.binary_search_by_key(&k, |(step, _)| *step) {
+                    Ok(pos) => track.kinks[pos].1.extra_steps,
+                    Err(0) => 0,
+                    Err(pos) => track.kinks[pos - 1].1.extra_steps,
+                };
+                (track.nodes[k], track.nodes[k + 1], track.h, track.error[k].max(track.error[k + 1]), extra)
+            };
+            let gap =
+                (0..4).map(|d| middle_gap(h, [a.qd[d], b.qd[d]], [a.qdd[d], b.qdd[d]]).powi(2)).sum::<f64>();
+            // A gap of `g` in the quaternion is an angle of 2 g; each step also normalises the
+            // unit quaternion, adding an ulp-level angle floor linear in the steps.
+            parts.rotation = integration + 2.0 * gap.sqrt() + f64::EPSILON * ((k + 1 + extra) as f64);
         }
         Some(parts)
     }

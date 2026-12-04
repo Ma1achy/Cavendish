@@ -590,7 +590,7 @@ pub fn drawables_hiding(
             continue;
         }
         let selected = highlight == Some(Target::Body(n + 1));
-        let pose = body.pose(time, gravity);
+        let pose = body.pose_in(scene, time);
         let at = pose.position;
         let radius = body.radius.max(BODY_RADIUS);
         let (from, until) = body.exists();
@@ -601,7 +601,7 @@ pub fn drawables_hiding(
         let mut knots = Vec::new();
         if crate::path::has_path(body, gravity) {
             let trail = linear(palette.trail, 1.0);
-            let path = crate::path::path(body, gravity, scene.duration, path_pieces);
+            let path = crate::path::path_in(scene, body, path_pieces);
             for piece in path.knots.windows(2) {
                 b.line(piece[0].at, piece[1].at, 1.0, trail);
             }
@@ -618,7 +618,7 @@ pub fn drawables_hiding(
             };
             let every = knots.len().div_ceil(AXES_AT_KNOTS).max(1);
             for knot in knots.iter().step_by(every) {
-                axes(&mut b, knot.at, body.pose(knot.t, gravity).rotation);
+                axes(&mut b, knot.at, body.pose_in(scene, knot.t).rotation);
             }
             axes(&mut b, at, pose.rotation);
         }

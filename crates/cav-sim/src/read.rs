@@ -991,8 +991,14 @@ fn contribution_with(
                         }
                     };
                     let bound = live_bound(reader, tower, readout);
-                    if bound > 0.0 {
+                    if bound.is_nan() {
+                        audited.estimate = Some(f64::INFINITY);
+                        audited.settled = false;
+                    } else if bound > 0.0 {
                         audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                        if !bound.is_finite() {
+                            audited.settled = false;
+                        }
                     }
                     (audited, crossed)
                 };
@@ -1836,19 +1842,56 @@ pub fn signal(spec: &SceneSpec) -> Result<Signal, String> {
 /// When the towers' shots together are more than [`MAX_SIGNAL_VALUES`].
 pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     fits(1, shots.total())?;
+    let half_space = spec.floor.as_ref().is_some_and(|f| f.kind == FloorKind::HalfSpace);
     let mut total = Signal::silent(shots);
     for source in sources(spec) {
         let part = contribution(spec, source, shots, &|| false).expect("not cancelled");
+        let allow_pos_inf = half_space && source == SourceId::Floor;
+        for (name, values) in [
+            ("gradiometer", &part.gradiometer),
+            ("lower interferometer", &part.lower),
+            ("upper interferometer", &part.upper),
+        ] {
+            let bad = if allow_pos_inf && name != "gradiometer" {
+                values.iter().position(|v| v.is_nan() || *v == f64::NEG_INFINITY)
+            } else {
+                values.iter().position(|v| !v.is_finite())
+            };
+            if let Some(at) = bad {
+                return Err(format!(
+                    "the {name}'s value {at} is not a number (or is infinite): a live body's law is \
+                     unstable at its step (a smaller step, a softer spring or less drag), or another \
+                     source is singular"
+                ));
+            }
+        }
         total.add_for(spec, source, &part);
     }
     total.inject(spec);
-    // A channel that is not a number is refused, not returned as `Ok`: a live body whose law blew
-    // up (a law the step does not resolve, `Live::resolved`) is the way one gets here.
-    if let Some(at) = total.gradiometer.iter().position(|g| g.is_nan()) {
-        return Err(format!(
-            "the gradiometer's value {at} is not a number: a live body's law is unstable at its step \
-             (a smaller step, a softer spring or less drag), or another source is singular"
-        ));
+    // Every channel of the summed signal must also be finite (except the two interferometers' own
+    // +∞ over a half-space floor), and no estimate may be NaN or negative.
+    for (name, values) in [
+        ("gradiometer", &total.gradiometer),
+        ("lower interferometer", &total.lower),
+        ("upper interferometer", &total.upper),
+    ] {
+        let bad = if half_space && name != "gradiometer" {
+            values.iter().position(|v| v.is_nan() || *v == f64::NEG_INFINITY)
+        } else {
+            values.iter().position(|v| !v.is_finite())
+        };
+        if let Some(at) = bad {
+            return Err(format!(
+                "the {name}'s value {at} is not a number (or is infinite): a live body's law is unstable \
+                 at its step (a smaller step, a softer spring or less drag), or another source is singular"
+            ));
+        }
+    }
+    if total.estimate.is_nan() || total.estimate < 0.0 {
+        return Err("the signal's error estimate is not a number".into());
+    }
+    if let Some(d) = total.estimates.iter().position(|e| e.is_nan() || *e < 0.0) {
+        return Err(format!("tower {}'s error estimate is not a number", d + 1));
     }
     Ok(total)
 }

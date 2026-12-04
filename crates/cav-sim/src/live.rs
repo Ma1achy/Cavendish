@@ -21,9 +21,10 @@
 //! **How the read sees it.** A [`Track`](track) records `(x, v, a, q, ω, α)` at each step's end
 //! and the pose between steps is a quintic Hermite in time (C², so a Gauss panel needs no cut at
 //! a step). The error is carried in the ledger ([`LiveBound`]): the integration error by step
-//! doubling (the track run at `step` and `step/2`, the largest difference at a node) plus the
-//! interpolation error (the quintic's distance from the cubic Hermite at the step's middle), each
-//! turned into radians by the point-mass bound (below).
+//! doubling (the track run at `step` and `step/2`, twice their difference at the step's bounding
+//! nodes, plus a rounding floor linear in the steps) and the interpolation error (the quintic's
+//! distance from the cubic Hermite at the step's middle), each turned into radians by the
+//! point-mass bound (below).
 //!
 //! **The point-mass bound.** A source of mass `m` moved by `δx` changes the potential at a point
 //! `r` away by at most `G m δx / r²`; so the radians the flight reads from a live body are
@@ -77,6 +78,8 @@ pub const MAX_TRACK_STEPS: usize = 1 << 20;
 /// The most bytes all of a scene's live tracks may hold together, 1 GiB: [`MAX_TRACK_STEPS`] a body
 /// bounds one body, this bounds the scene (256 bodies at 2²⁰ steps would be 45 GB).
 pub const MAX_TRACK_BYTES: usize = 1 << 30;
+/// The least principal moment of inertia a stepped rotation may take, kg m².
+pub const INERTIA_MIN: f64 = 1.0e-18;
 
 /// How a time function varies: a pure number of one, from 0, or a number from a table or a wave.
 ///
@@ -439,10 +442,29 @@ impl Live {
         springs.chain(waves).fold(0.0, f64::max)
     }
 
-    /// The times at which the motion is not smooth: the spawn.
+    /// The times at which the motion is not smooth: the spawn, and any positive keyframe instants
+    /// of its forces and torques (where the third derivative jumps).
     #[must_use]
     pub fn breaks(&self) -> Vec<Time> {
-        vec![self.at]
+        let mut knots: Vec<f64> = self
+            .law
+            .forces
+            .iter()
+            .chain(&self.law.torques)
+            .filter_map(|f| match &f.law {
+                TimeFunction::Keyframes { points } => Some(points.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .map(|p| p.0[0])
+            .filter(|tau| tau.is_finite() && *tau > 0.0)
+            .collect();
+        knots.sort_by(f64::total_cmp);
+        knots.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        let mut out = Vec::with_capacity(1 + knots.len());
+        out.push(self.at);
+        out.extend(knots.into_iter().map(|tau| self.at + tau));
+        out
     }
 
     /// The pose of the body alone at `t` (`gravity`, m/s², the site's; `mass`, kg): its state at
@@ -456,9 +478,36 @@ impl Live {
         if !self.is_stepped() {
             return self.sample_closed(t, gravity);
         }
-        solo_memo(self, gravity, mass, |tracks| {
+        if !(mass.is_finite() && mass > 0.0) {
+            return self.sample_closed(self.at, gravity);
+        }
+        solo_memo_mass(self, gravity, mass, |tracks| {
             tracks.sample(0, t).unwrap_or_else(|| self.sample_closed(t, gravity))
         })
+    }
+
+    /// [`Self::solo`] for `body`, resolving `body.mass_from(materials)` at most once per memoized
+    /// track when `body.weighs_its_materials()`.
+    pub(crate) fn solo_body(
+        &self,
+        body: &BodySpec,
+        materials: &[crate::materials::MaterialSpec],
+        t: Time,
+        gravity: f64,
+    ) -> Sample {
+        if !self.is_stepped() {
+            return self.sample_closed(t, gravity);
+        }
+        if !body.weighs_its_materials() {
+            return self.solo(t, gravity, body.mass);
+        }
+        let Some(shape) = body.shape.as_ref() else {
+            return self.solo(t, gravity, body.mass);
+        };
+        solo_memo_shaped(self, gravity, shape, materials, body.mass, |tracks| {
+            tracks.sample(0, t).unwrap_or_else(|| self.sample_closed(t, gravity))
+        })
+        .unwrap_or_else(|| self.sample_closed(self.at, gravity))
     }
 
     /// The closed-form sample (a flight and a constant spin); a stepped part is its state at the
@@ -563,8 +612,11 @@ impl Live {
             }
         }
         if let Some(inertia) = law.inertia {
-            if !inertia.iter().all(|i| i.is_finite() && *i > 0.0 && *i <= 1.0e15) {
-                return Err(format!("{}: {inertia:?} must be above 0 and at most 1e15", here("law.inertia")));
+            if !inertia.iter().all(|i| i.is_finite() && (INERTIA_MIN..=1.0e15).contains(i)) {
+                return Err(format!(
+                    "{}: {inertia:?} must be from {INERTIA_MIN:e} to 1e15 kg m²",
+                    here("law.inertia")
+                ));
             }
             // A body can be no more spread on one axis than the other two together allow.
             let [a, b, c] = inertia;
@@ -587,8 +639,8 @@ impl Live {
     /// 2.8 the run blows up.
     pub const RESOLVED: f64 = 0.5;
 
-    /// The checks of [`Self::validate`] that need no mass: a periodic force or torque, a spin, and
-    /// a keyframed one's spacing, each against the step.
+    /// The checks of [`Self::validate`] that need no mass: a periodic force or torque, a spin and
+    /// single-step torque under an inertia, and a keyframed law's spacing, each against the step.
     fn resolved_in_time(&self, at: &str) -> Result<(), String> {
         let here = |name: &str| format!("{at}.Live.{name}");
         let h = self.step;
@@ -623,14 +675,29 @@ impl Live {
                 }
             }
         }
-        if !law.is_constant_spin_law() {
-            let spin = self.state.spin;
-            let rate = (spin[0] * spin[0] + spin[1] * spin[1] + spin[2] * spin[2]).sqrt() * h;
-            if rate > Self::RESOLVED {
+        if let Some(inertia) = law.inertia {
+            let i_min = inertia[0].min(inertia[1]).min(inertia[2]);
+            let l0 = initial_angular_momentum(&self.state, inertia);
+            let spin_rate = (l0 / i_min) * h;
+            if spin_rate > Self::RESOLVED {
                 return Err(format!(
-                    "{}: {:?} rad/s at a step of {h} s is {rate:.2} radians a step (at most {}); use a smaller step",
+                    "{}: {:?} rad/s with inertia {inertia:?} kg m² can turn up to {:.2} rad/s about its \
+                     lightest axis ({spin_rate:.2} radians a step of {h} s, at most {}); use a step of at \
+                     most {} s",
                     here("state.spin"),
-                    spin,
+                    self.state.spin,
+                    l0 / i_min,
+                    Self::RESOLVED,
+                    largest_step(Self::RESOLVED * i_min / l0.max(f64::MIN_POSITIVE))
+                ));
+            }
+            let t_peak = peak_force_sum(&law.torques);
+            let step_rate = ((l0 + t_peak * h) / i_min) * h;
+            if step_rate > Self::RESOLVED {
+                return Err(format!(
+                    "{}: peak torque {t_peak} N m on inertia {inertia:?} kg m² spins up to {step_rate:.2} \
+                     radians in one step of {h} s (at most {}); use a smaller step or less torque",
+                    here("law.torques"),
                     Self::RESOLVED
                 ));
             }
@@ -638,30 +705,83 @@ impl Live {
         Ok(())
     }
 
-    /// The checks that need the body's mass (kilograms): the rates of its springs, its damping and
-    /// its drag against the step ([`Self::RESOLVED`]), and that a spring to another body, whose
-    /// own mass is not here, is bounded by twice the sum of its stiffnesses (Gershgorin).
+    /// The checks that need the body's mass (kilograms): the rates of its springs, its summed
+    /// damping and linear drag, and its quadratic drag against the step ([`Self::RESOLVED`]). A
+    /// spring to another body, whose own mass is not here, is bounded by twice its stiffness and
+    /// damping (row-Gershgorin).
     ///
     /// # Errors
     /// The law and the number that is too fast for the step, in words.
     pub fn resolved(&self, at: &str, mass: f64) -> Result<(), String> {
+        self.resolved_with(at, mass, self.step, &|_| None, (0.0, 0.0))
+    }
+
+    fn resolved_with(
+        &self,
+        at: &str,
+        mass: f64,
+        span: f64,
+        partner_pos: &dyn Fn(usize) -> Option<[f64; 3]>,
+        group_extra: (f64, f64),
+    ) -> Result<(), String> {
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(format!(
+                "{at}: a stepped live body must have positive mass (got {mass} kg; check its material \
+                 density and pitch, or its `mass`)"
+            ));
+        }
         let h = self.step;
         let law = &self.law;
         let name = |field: &str| format!("{at}.Live.law.{field}");
-        let mut stiffness = 0.0;
-        for spring in &law.springs {
-            stiffness += spring.stiffness;
-            // Damping along a spring: its own rate, `c/m`.
-            let rate = spring.damping / mass * h;
+        if let Some(inertia) = law.inertia {
+            let i_min = inertia[0].min(inertia[1]).min(inertia[2]);
+            let l0 = initial_angular_momentum(&self.state, inertia);
+            let l_max = l0 + integrated_impulse(&law.torques, span.max(h));
+            let rate = (l_max / i_min) * h;
             if rate > Self::RESOLVED {
+                let target = if (l0 / i_min) * h > Self::RESOLVED {
+                    format!("{at}.Live.state.spin")
+                } else {
+                    name("torques")
+                };
                 return Err(format!(
-                    "{}: damping {} N s/m on {mass} kg at a step of {h} s is {rate:.2} a step (at most {}); a larger \
-                     mass, less damping or a smaller step",
-                    name("springs"),
-                    spring.damping,
-                    Self::RESOLVED
+                    "{target}: angular momentum up to {l_max:.3} kg m²/s on inertia {inertia:?} kg m² \
+                     turns up to {:.2} rad/s ({rate:.2} radians a step of {h} s, at most {}): the step \
+                     does not resolve the rotation; use a step of at most {} s, less torque, or an earlier \
+                     `vanishes`",
+                    l_max / i_min,
+                    Self::RESOLVED,
+                    largest_step(Self::RESOLVED * i_min / l_max.max(f64::MIN_POSITIVE))
                 ));
             }
+        }
+        let stiffness: f64 = law.springs.iter().map(|s| s.stiffness).sum();
+        let spring_damping: f64 = law
+            .springs
+            .iter()
+            .map(|s| (if matches!(s.to, SpringEnd::Body { .. }) { 2.0 } else { 1.0 }) * s.damping)
+            .sum();
+        let linear_drag = match law.drag {
+            Some(Drag::Linear { b }) => b,
+            _ => 0.0,
+        };
+        let damping_total = linear_drag + spring_damping;
+        let damping_rate = damping_total / mass * h;
+        if damping_rate > Self::RESOLVED {
+            let what = match (spring_damping > 0.0, linear_drag > 0.0) {
+                (true, false) => format!("{}: damping {spring_damping} N s/m", name("springs")),
+                (false, true) => format!("{}: drag {:?}", name("drag"), law.drag.unwrap()),
+                (true, true) => {
+                    format!("{}: damping and drag ({damping_total} N s/m)", name("springs"))
+                }
+                (false, false) => unreachable!(),
+            };
+            return Err(format!(
+                "{what} on {mass} kg at a step of {h} s slows the body {damping_rate:.2} a step \
+                 (at most {}): a larger mass, less damping or drag, or a step of at most {} s",
+                Self::RESOLVED,
+                largest_step(Self::RESOLVED * mass / damping_total.max(f64::MIN_POSITIVE))
+            ));
         }
         // A body's own springs, and the springs of the bodies joined to it (each at most the same
         // sum), make a rate of at most `√(2 Σk / m)`.
@@ -678,28 +798,51 @@ impl Live {
                 largest_step(Self::RESOLVED / omega.max(f64::MIN_POSITIVE))
             ));
         }
-        if let Some(drag) = law.drag {
-            // The rate of the slowing: `b/m`, or `2 c |v| / m` at the fastest the body can go (its
-            // throw, or the terminal speed under the strongest gravity there is, 100 m/s²).
-            let speed = self.state.velocity.iter().map(|c| c * c).sum::<f64>().sqrt();
-            let rate = match drag {
-                Drag::Linear { b } => b / mass * h,
-                Drag::Quadratic { c } if c > 0.0 => {
-                    let terminal = (mass * crate::spec::limits::GRAVITY.1 / c).sqrt();
-                    2.0 * c * speed.max(terminal) / mass * h
-                }
-                Drag::Quadratic { .. } => 0.0,
-            };
+        if let Some(Drag::Quadratic { c }) = law.drag
+            && c > 0.0
+        {
+            let (own_pe2, own_pull) = self.spring_energy_and_pull(partner_pos);
+            let v0 = vec_norm(self.state.velocity);
+            let energy2 = mass * v0 * v0 + own_pe2 + group_extra.0;
+            let v_energy = (energy2 / mass).sqrt();
+            let f_peak = mass * crate::spec::limits::GRAVITY.1
+                + peak_force_sum(&law.forces)
+                + own_pull
+                + group_extra.1;
+            let v_terminal = (f_peak / c).sqrt();
+            let v_step = (f_peak / mass) * h;
+            let v_bound = (v_energy + v_terminal).max(v_step);
+            let rate = 2.0 * c * v_bound / mass * h;
             if rate > Self::RESOLVED {
                 return Err(format!(
-                    "{}: drag {drag:?} on {mass} kg at a step of {h} s slows the body {rate:.2} a step (at most {}); \
-                     less drag, a heavier body or a smaller step",
+                    "{}: drag {:?} on {mass} kg at a step of {h} s slows the body {rate:.2} a step \
+                     (at most {}): less drag, weaker driving force or spring stretch, a heavier body or a \
+                     step of at most {} s",
                     name("drag"),
-                    Self::RESOLVED
+                    law.drag.unwrap(),
+                    Self::RESOLVED,
+                    largest_step(Self::RESOLVED * mass / (2.0 * c * v_bound).max(f64::MIN_POSITIVE))
                 ));
             }
         }
         Ok(())
+    }
+
+    fn spring_energy_and_pull(&self, partner_pos: &dyn Fn(usize) -> Option<[f64; 3]>) -> (f64, f64) {
+        let mut pe2 = 0.0;
+        let mut pull = 0.0;
+        for s in &self.law.springs {
+            let delta = match s.to {
+                SpringEnd::Point { position } => (dist3(self.state.position, position) - s.rest).abs(),
+                SpringEnd::Body { body } => match partner_pos(body) {
+                    Some(p) => (dist3(self.state.position, p) - s.rest).abs(),
+                    None => (vec_norm(self.state.position) + crate::spec::limits::POSITION).max(s.rest),
+                },
+            };
+            pe2 += s.stiffness * delta * delta;
+            pull += s.stiffness * delta;
+        }
+        (pe2, pull)
     }
 
     /// The velocity of the body, m/s, at `t`: [`Self::solo`]'s.
@@ -709,12 +852,18 @@ impl Live {
     }
 }
 
+#[derive(PartialEq)]
+enum SoloKey {
+    Mass(u64),
+    Shaped(Box<(crate::shape::ShapeSpec, Vec<crate::materials::MaterialSpec>, u64)>),
+}
+
 thread_local! {
-    /// The solo tracks this thread asked for lately: `(live, gravity, mass, tracks)`, newest
+    /// The solo tracks this thread asked for lately: `(live, gravity, key, tracks)`, newest
     /// first. A memo of a pure function, so that a drawing that asks a stepped body's pose every
-    /// frame runs its law once, not once a frame; what it holds never changes an answer (a track
-    /// is the same bits however far it has been run; a test holds it).
-    static SOLO: std::cell::RefCell<Vec<(Live, f64, f64, Tracks)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// frame runs its law (and weighs a material body) once, not once a frame; what it holds never
+    /// changes an answer (a track is the same bits however far it has been run; a test holds it).
+    static SOLO: std::cell::RefCell<Vec<(Live, f64, SoloKey, Tracks)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The solo tracks a thread keeps: at most this many bodies, each at most [`SOLO_STEPS`] steps.
@@ -722,17 +871,15 @@ const SOLO_KEPT: usize = 4;
 /// The most steps a solo track may have run and still be kept.
 const SOLO_STEPS: usize = 1 << 18;
 
-/// Runs `ask` on the solo tracks of `live` (made here the first time, then kept for the next call
-/// of this thread, newest first).
-fn solo_memo<R>(live: &Live, gravity: f64, mass: f64, ask: impl Fn(&Tracks) -> R) -> R {
+fn solo_memo_mass<R>(live: &Live, gravity: f64, mass: f64, ask: impl Fn(&Tracks) -> R) -> R {
+    let key = SoloKey::Mass(mass.to_bits());
     SOLO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        let found = memo.iter().position(|(l, g, m, _)| {
-            g.to_bits() == gravity.to_bits() && m.to_bits() == mass.to_bits() && l == live
-        });
+        let found =
+            memo.iter().position(|(l, g, k, _)| g.to_bits() == gravity.to_bits() && *k == key && l == live);
         let index = found.unwrap_or_else(|| {
             let tracks = Tracks::solo(live, gravity, mass).expect("a stepped body has tracks");
-            memo.insert(0, (live.clone(), gravity, mass, tracks));
+            memo.insert(0, (live.clone(), gravity, key, tracks));
             memo.truncate(SOLO_KEPT);
             0
         });
@@ -743,6 +890,123 @@ fn solo_memo<R>(live: &Live, gravity: f64, mass: f64, ask: impl Fn(&Tracks) -> R
         }
         answer
     })
+}
+
+fn solo_memo_shaped<R>(
+    live: &Live,
+    gravity: f64,
+    shape: &crate::shape::ShapeSpec,
+    materials: &[crate::materials::MaterialSpec],
+    placeholder_mass: f64,
+    ask: impl Fn(&Tracks) -> R,
+) -> Option<R> {
+    SOLO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let found = memo.iter().position(|(l, g, k, _)| {
+            g.to_bits() == gravity.to_bits()
+                && matches!(k, SoloKey::Shaped(b) if &b.0 == shape && b.1.as_slice() == materials && b.2 == placeholder_mass.to_bits())
+                && l == live
+        });
+        let index = match found {
+            Some(i) => i,
+            None => {
+                let mass = if shape.representation == crate::Representation::Exact {
+                    let density =
+                        shape.materials(materials, "material").ok()?.first().map_or(0.0, |m| m.density);
+                    density * shape.kind.analytic().ok()?.measure()
+                } else {
+                    shape.tree(placeholder_mass, materials).ok()?.body().mass
+                };
+                if !(mass.is_finite() && mass > 0.0) {
+                    return None;
+                }
+                let tracks = Tracks::solo(live, gravity, mass)?;
+                let key = SoloKey::Shaped(Box::new((
+                    shape.clone(),
+                    materials.to_vec(),
+                    placeholder_mass.to_bits(),
+                )));
+                memo.insert(0, (live.clone(), gravity, key, tracks));
+                memo.truncate(SOLO_KEPT);
+                0
+            }
+        };
+        let answer = ask(&memo[index].3);
+        if memo[index].3.built_steps(0) > SOLO_STEPS {
+            memo.remove(index);
+        }
+        Some(answer)
+    })
+}
+
+fn vec_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    vec_norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]])
+}
+
+fn peak_force_sum(forces: &[Force]) -> f64 {
+    forces
+        .iter()
+        .map(|f| {
+            let v = vec_norm(f.vector);
+            let scale = match &f.law {
+                TimeFunction::Constant | TimeFunction::Periodic { .. } => 1.0,
+                TimeFunction::Keyframes { points } => points.iter().map(|p| p.0[1].abs()).fold(0.0, f64::max),
+            };
+            v * scale
+        })
+        .sum()
+}
+
+fn initial_angular_momentum(state: &LiveState, inertia: [f64; 3]) -> f64 {
+    let w = state.quat().rotate_inverse(Vec3::from_array(state.spin)).to_array();
+    vec_norm([inertia[0] * w[0], inertia[1] * w[1], inertia[2] * w[2]])
+}
+
+/// Upper bound on `|∫₀^span F(τ) dτ|` across `forces`: linear in `span` for a constant, capped at
+/// `2 / (2π f)` for a periodic wave of frequency `f > 0`, and integrated piecewise over `[0, span]`
+/// for keyframes.
+fn integrated_impulse(forces: &[Force], span: f64) -> f64 {
+    let span = span.max(0.0);
+    forces
+        .iter()
+        .map(|f| {
+            let v = vec_norm(f.vector);
+            let area = match &f.law {
+                TimeFunction::Constant => span,
+                TimeFunction::Periodic { frequency, .. } if *frequency > 0.0 => {
+                    span.min(2.0 / (std::f64::consts::TAU * frequency))
+                }
+                TimeFunction::Periodic { .. } => span,
+                TimeFunction::Keyframes { points } => {
+                    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+                        return 0.0;
+                    };
+                    let mut sum = 0.0;
+                    if first.0[0] > 0.0 {
+                        sum += first.0[0].min(span) * first.0[1].abs();
+                    }
+                    for w in points.windows(2) {
+                        let (t0, y0) = (w[0].0[0], w[0].0[1].abs());
+                        let (t1, y1) = (w[1].0[0], w[1].0[1].abs());
+                        let lo = t0.max(0.0);
+                        let hi = t1.min(span);
+                        if hi > lo {
+                            sum += (hi - lo) * y0.max(y1);
+                        }
+                    }
+                    if span > last.0[0] {
+                        sum += (span - last.0[0].max(0.0)) * last.0[1].abs();
+                    }
+                    sum
+                }
+            };
+            v * area
+        })
+        .sum()
 }
 
 /// Gives a body an impulse at an instant: the body becomes live there, with the state it had
@@ -767,8 +1031,44 @@ pub fn impulse(
     point: [f64; 3],
     law: Law,
 ) -> Result<BodySpec, String> {
-    let pose = body.pose(t, gravity);
-    let velocity = body.velocity(t, gravity);
+    impulse_with_materials(body, &[], t, gravity, impulse, point, law)
+}
+
+/// [`impulse`] given `scene`'s custom materials and gravity.
+///
+/// # Errors
+/// As [`impulse`].
+pub fn impulse_in(
+    scene: &crate::spec::SceneSpec,
+    body: &BodySpec,
+    t: Time,
+    impulse: [f64; 3],
+    point: [f64; 3],
+    law: Law,
+) -> Result<BodySpec, String> {
+    impulse_with_materials(body, &scene.materials, t, scene.array.instrument.gravity, impulse, point, law)
+}
+
+/// [`impulse`] given a scene's custom `materials` slice (`&[]` when only library materials are
+/// used), so a material-weighed body weighs its materials rather than `body.mass`.
+///
+/// # Errors
+/// As [`impulse`], plus a zero or non-finite mass or an unvoxelisable material body.
+pub fn impulse_with_materials(
+    body: &BodySpec,
+    materials: &[crate::materials::MaterialSpec],
+    t: Time,
+    gravity: f64,
+    impulse: [f64; 3],
+    point: [f64; 3],
+    law: Law,
+) -> Result<BodySpec, String> {
+    let mass = body.mass_from(materials).map_err(|e| format!("`{}`: {e}", body.label))?;
+    if !(mass.is_finite() && mass > 0.0) {
+        return Err(format!("`{}`: an impulse needs a body of positive mass (got {mass} kg)", body.label));
+    }
+    let pose = body.pose_with_materials(materials, t, gravity);
+    let velocity = body.velocity_with_materials(materials, t, gravity);
     let live = body.motion.as_live();
     if live.is_some_and(|l| !l.is_constant_spin()) {
         return Err(format!(
@@ -806,9 +1106,9 @@ pub fn impulse(
     let state = LiveState {
         position: pose.position.to_array(),
         velocity: [
-            velocity[0] + impulse[0] / body.mass,
-            velocity[1] + impulse[1] / body.mass,
-            velocity[2] + impulse[2] / body.mass,
+            velocity[0] + impulse[0] / mass,
+            velocity[1] + impulse[1] / mass,
+            velocity[2] + impulse[2] / mass,
         ],
         orientation: [pose.rotation.w, pose.rotation.x, pose.rotation.y, pose.rotation.z],
         spin,
@@ -881,7 +1181,16 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
     if live.len() > MAX_LIVE_BODIES {
         return Err(format!("bodies: {} live bodies; at most {MAX_LIVE_BODIES}", live.len()));
     }
-    let mut held = 0.0_f64;
+    let body_count = spec.bodies.len();
+    let mut parent: Vec<usize> = (0..body_count).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut coupled = vec![false; body_count];
     for &(n, l) in &live {
         let at = format!("bodies[{n}].motion.Live");
         for (k, spring) in l.law.springs.iter().enumerate() {
@@ -903,24 +1212,97 @@ pub fn validate_scene(spec: &crate::spec::SceneSpec) -> Result<(), String> {
                     other.step
                 ));
             }
+            coupled[n] = true;
+            coupled[body] = true;
+            let (a, b) = (root(&mut parent, n), root(&mut parent, body));
+            parent[a.max(b)] = a.min(b);
         }
-        if l.is_stepped() {
-            let body = &spec.bodies[n];
-            let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
-            let steps = ((end - l.at.seconds()) / l.step).max(0.0);
-            if steps > MAX_TRACK_STEPS as f64 {
-                return Err(format!(
-                    "{at}.step: {steps:.0} steps from the spawn to {end} s; a stepped body holds at most \
-                     {MAX_TRACK_STEPS} (a coarser step, a `vanishes`, or gravity alone, which is a closed form \
-                     with no steps)"
-                ));
-            }
-            held += steps * l.track_bytes_a_step() as f64;
-            // The step must resolve the law, and for that the body's mass is wanted.
-            let mass =
-                if body.weighs_its_materials() { body.mass_in(spec).unwrap_or(body.mass) } else { body.mass };
-            l.resolved(&format!("bodies[{n}].motion"), mass.max(f64::MIN_POSITIVE))?;
+    }
+    let mut own_steps = vec![0.0_f64; body_count];
+    let mut own_span = vec![0.0_f64; body_count];
+    let mut group_steps = vec![0.0_f64; body_count];
+    for &(n, l) in &live {
+        let body = &spec.bodies[n];
+        let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
+        let span = Time::from_seconds(end).since(l.at).max(0.0);
+        let steps = span / l.step;
+        own_steps[n] = steps;
+        own_span[n] = span;
+        if coupled[n] {
+            let r = root(&mut parent, n);
+            group_steps[r] = group_steps[r].max(steps);
         }
+    }
+    let partner_pos =
+        |j: usize| spec.bodies.get(j).and_then(|b| b.motion.as_live()).map(|l| l.state.position);
+    let mut masses = vec![0.0_f64; body_count];
+    let mut group_energy2 = vec![0.0_f64; body_count];
+    let mut group_force = vec![0.0_f64; body_count];
+    let mut own_energy2 = vec![0.0_f64; body_count];
+    let mut own_force = vec![0.0_f64; body_count];
+    for &(n, l) in &live {
+        if !(l.is_stepped() || coupled[n]) {
+            continue;
+        }
+        let body = &spec.bodies[n];
+        let mass = body.mass_in(spec).map_err(|e| format!("bodies[{n}]: {e}"))?;
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(format!(
+                "bodies[{n}]: a stepped live body must have positive mass (got {mass} kg; check its \
+                 material density and pitch, or its `mass`)"
+            ));
+        }
+        masses[n] = mass;
+        if coupled[n] {
+            let r = root(&mut parent, n);
+            let (pe2, pull) = l.spring_energy_and_pull(&partner_pos);
+            let v0 = vec_norm(l.state.velocity);
+            let e2 = mass * v0 * v0 + pe2;
+            let f = mass * crate::spec::limits::GRAVITY.1 + peak_force_sum(&l.law.forces) + pull;
+            own_energy2[n] = e2;
+            own_force[n] = f;
+            group_energy2[r] += e2;
+            group_force[r] += f;
+        }
+    }
+    let mut held = 0.0_f64;
+    for &(n, l) in &live {
+        let trans_stepped = !l.is_flight() || coupled[n];
+        let rot_stepped = !l.is_constant_spin();
+        if !(trans_stepped || rot_stepped) {
+            continue;
+        }
+        let at = format!("bodies[{n}].motion.Live");
+        let body = &spec.bodies[n];
+        let end = body.vanishes.map_or(spec.duration, |v| v.min(spec.duration));
+        let trans_steps = if coupled[n] { group_steps[root(&mut parent, n)] } else { own_steps[n] };
+        let steps_needed = own_steps[n].max(if trans_stepped { trans_steps } else { 0.0 });
+        if steps_needed > MAX_TRACK_STEPS as f64 {
+            return Err(format!(
+                "{at}.step: {steps_needed:.0} steps from the spawn to {end} s; a stepped body holds at \
+                 most {MAX_TRACK_STEPS} (a coarser step, a `vanishes`, or gravity alone, which is a closed \
+                 form with no steps)"
+            ));
+        }
+        if trans_stepped {
+            held += trans_steps * 80.0;
+        }
+        if rot_stepped {
+            held += own_steps[n] * 104.0;
+        }
+        let extra = if coupled[n] {
+            let r = root(&mut parent, n);
+            ((group_energy2[r] - own_energy2[n]).max(0.0), (group_force[r] - own_force[n]).max(0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        l.resolved_with(
+            &format!("bodies[{n}].motion"),
+            masses[n],
+            own_span[n].max(l.step),
+            &partner_pos,
+            extra,
+        )?;
     }
     if held > MAX_TRACK_BYTES as f64 {
         return Err(format!(

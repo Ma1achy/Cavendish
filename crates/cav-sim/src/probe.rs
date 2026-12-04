@@ -181,7 +181,7 @@ pub fn probe(
         if time < from || time >= until {
             continue;
         }
-        let at = Vec3::from_array(body.position(time, gravity));
+        let at = Vec3::from_array(body.position_in(scene, time));
         let Some(shape) = &body.shape else {
             let d = p - at;
             let r = d.length();

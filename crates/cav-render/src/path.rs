@@ -284,33 +284,63 @@ pub fn path_through(
 /// path, or one that is never there.
 #[must_use]
 pub fn path(body: &BodySpec, gravity: f64, duration: f64, allowance: usize) -> Path {
+    path_with_materials(body, &[], gravity, duration, allowance)
+}
+
+/// [`path`] in `scene`, using `scene`'s custom materials, gravity and duration.
+#[must_use]
+pub fn path_in(scene: &SceneSpec, body: &BodySpec, allowance: usize) -> Path {
+    path_with_materials(body, &scene.materials, scene.array.instrument.gravity, scene.duration, allowance)
+}
+
+/// [`path`] given a scene's custom `materials` list (`&[]` when only library materials are named).
+#[must_use]
+pub fn path_with_materials(
+    body: &BodySpec,
+    materials: &[cav_sim::materials::MaterialSpec],
+    gravity: f64,
+    duration: f64,
+    allowance: usize,
+) -> Path {
     if !has_path(body, gravity) {
         return Path::default();
     }
     match span(body, gravity, duration) {
-        Some(stretch) => path_of_body(body, gravity, stretch, allowance),
+        Some(stretch) => path_of_body(body, materials, gravity, stretch, allowance),
         None => Path::default(),
     }
 }
 
 /// The path of body's centre over `span`: its motion's, or, for a body going round a pivot, where
 /// its pose puts it ([`BodySpec::position`]).
-fn path_of_body(body: &BodySpec, gravity: f64, span: (f64, f64), allowance: usize) -> Path {
+fn path_of_body(
+    body: &BodySpec,
+    materials: &[cav_sim::materials::MaterialSpec],
+    gravity: f64,
+    span: (f64, f64),
+    allowance: usize,
+) -> Path {
     // A live body on a stepped law (TASK-S6-13) is sampled through one track, run once: asked
     // piece by piece through `motion.position` it would be integrated from its spawn each time.
-    if let Some(live) = body.motion.as_live().filter(|l| l.is_stepped())
-        && let Some(tracks) = cav_sim::live::Tracks::solo(live, gravity, body.mass)
-    {
-        let place = |t: f64| {
-            let at = cav_core::time::Time::from_seconds(t);
-            tracks.sample(0, at).map_or(Vec3::ZERO, |s| s.position)
-        };
-        return path_through(&place, &break_seconds(&body.motion), live.fastest(body.mass), span, allowance);
+    if let Some(live) = body.motion.as_live().filter(|l| l.is_stepped()) {
+        if let Ok(mass) = body.mass_from(materials)
+            && mass.is_finite()
+            && mass > 0.0
+            && let Some(tracks) = cav_sim::live::Tracks::solo(live, gravity, mass)
+        {
+            let place = |t: f64| {
+                let at = cav_core::time::Time::from_seconds(t);
+                tracks.sample(0, at).map_or(Vec3::ZERO, |s| s.position)
+            };
+            return path_through(&place, &break_seconds(&body.motion), live.fastest(mass), span, allowance);
+        }
+        let place = |_: f64| Vec3::from_array(live.state.position);
+        return path_through(&place, &break_seconds(&body.motion), 0.0, span, allowance);
     }
     match orbit_rate(body) {
         None => path_of(&body.motion, gravity, span, allowance),
         Some(rate) => {
-            let place = |t: f64| Vec3::from_array(body.position(t, gravity));
+            let place = |t: f64| body.pose_with_materials(materials, t, gravity).position;
             let fastest = body.motion.fastest(gravity).max(rate);
             path_through(&place, &break_seconds(&body.motion), fastest, span, allowance)
         }
@@ -333,7 +363,7 @@ pub fn capped(scene: &SceneSpec) -> Vec<String> {
         if seeds * f64::from(1_u32 << MAX_DEPTH) <= allowance as f64 {
             continue;
         }
-        if path_of_body(body, gravity, (from, to), allowance).capped {
+        if path_of_body(body, &scene.materials, gravity, (from, to), allowance).capped {
             labels.push(body.label.clone());
         }
     }
@@ -491,5 +521,42 @@ mod tests {
         let fast = took / drawn.knots.len() as f64;
         assert!(slow >= 10.0 * fast, "a fresh track a knot {slow:e} s against the path's {fast:e} s a knot");
         eprintln!("live path: {took:.3} s for {} knots; a fresh track a knot {slow:.3} s", drawn.knots.len());
+    }
+
+    #[test]
+    fn a_material_weighed_live_body_draws_its_path_with_its_material_mass() {
+        use cav_sim::live::{Law, Live, LiveState, Spring, SpringEnd};
+        use cav_sim::shape::{ShapeKind, ShapeSpec};
+        let rho = cav_sim::materials::find(&[], "steel").unwrap().density;
+        let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
+        shape.material = Some("steel".into());
+        let m_steel = shape.tree(0.0, &[]).unwrap().body().mass;
+        assert!((m_steel - rho * 0.4 * 0.4 * 0.4).abs() <= 1e-12 * m_steel);
+        let live = Live {
+            at: cav_core::time::Time::ZERO,
+            state: LiveState { velocity: [0.4, 0.0, 0.0], ..LiveState::at_rest([1.0, 0.0, 2.0]) },
+            law: Law {
+                gravity: false,
+                springs: vec![Spring {
+                    to: SpringEnd::Point { position: [0.0, 0.0, 2.0] },
+                    stiffness: m_steel * 4.0,
+                    rest: 0.0,
+                    damping: 0.0,
+                }],
+                ..Law::default()
+            },
+            step: 1.0 / 64.0,
+        };
+        let twin = BodySpec::moving("twin", m_steel, Motion::Live(live.clone()));
+        let expected = path(&twin, G, 10.0, 4096);
+        assert!(expected.pieces() > 8);
+        for placeholder in [0.0, 1.0] {
+            let steel = BodySpec::shaped("steel", placeholder, shape.clone(), Motion::Live(live.clone()));
+            let got = path(&steel, G, 10.0, 4096);
+            assert_eq!(got, expected, "placeholder {placeholder} draws as m_steel");
+        }
+        // Control: drawing with the placeholder mass 1.0 gives a different path.
+        let wrong = BodySpec::moving("wrong", 1.0, Motion::Live(live));
+        assert_ne!(path(&wrong, G, 10.0, 4096), expected);
     }
 }
