@@ -352,6 +352,7 @@ dependencies = [
  "bytemuck",
  "cav-core",
  "cav-gpu",
+ "cav-memtest",
  "cav-prof",
  "cav-sim",
  "cav-validate",

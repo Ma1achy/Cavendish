@@ -1,6 +1,6 @@
 # TASK-S25-33 report: picking matter not resident; a world piece as its own selection target
 
-Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.39.
+Branch `task/TASK-S25-33`. Full record: `docs/slices/S25.md` §7.40.
 
 ## Done
 - **`cav-core::voxel::ray` (`cast_world`, `ChunkLookup`)**:

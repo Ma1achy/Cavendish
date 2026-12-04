@@ -949,3 +949,159 @@ fn gpu_ring_seams_are_hidden() {
     assert!(dithered <= 0.5 * cut, "dithered {dithered} against cut {cut}");
     assert!(control >= 0.8 * cut, "the control {control} against cut {cut}");
 }
+
+#[test]
+fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
+    // WL-M1 GPU check (`docs/research/world-lod-and-town.md` §2.3, §6):
+    // 1. Render a multi-material L0 world chunk assembly across all 6 axis-aligned orthographic
+    //    views (`Top`, `Bottom`, `North`, `South`, `East`, `West`) at 1 sample/pixel and verify
+    //    0 differing bytes between:
+    //    (a) bitwise `greedy_mesh_chunk` drawn from one `QuadArena` (`vs_quad`),
+    //    (b) the cell-by-cell reference `greedy_mesh_by_cells` (`WorldGpu::cell_mesher_reference`),
+    //    (c) bitwise `greedy_mesh_chunk` drawn per chunk (`WorldGpu::per_chunk_draw`, `vs_chunk`).
+    // 2. Assert every axis view draws substantial non-background world coverage.
+    // 3. Deterministic pixel controls: shifting `QuadArena` offsets by 1 quad
+    //    (`draw_offsets_off_by_one`) and comparing distinct axis views both fail pixel equality.
+    let gpu = gpu();
+    let spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        materials: vec![
+            MaterialSpec::plain("stone", 2400.0, "#888890"),
+            MaterialSpec::plain("brick", 1900.0, "#b85c44"),
+            MaterialSpec::plain("turf", 1600.0, "#48a048"),
+        ],
+        pieces: vec![
+            PieceSpec {
+                label: "slab".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [0.0, 0.0, -1.0], size: [12.0, 12.0, 2.0] },
+            },
+            PieceSpec {
+                label: "house".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [1.5, -1.0, 1.5], size: [5.0, 4.0, 3.0] },
+            },
+            PieceSpec {
+                label: "lawn".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [-2.5, 2.0, 0.25], size: [4.0, 4.0, 0.5] },
+            },
+        ],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        base: Default::default(),
+    };
+    let world = World::new(&spec);
+    let mut wframe = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 16,
+        levels: 1,
+        world: 99,
+        ..WorldFrame::default()
+    };
+    for kz in -1..=1 {
+        for ky in -2..=2 {
+            for kx in -2..=2 {
+                let key = ChunkKey::new(kx, ky, kz);
+                if let Some(c) = world.chunk(key).unwrap() {
+                    wframe
+                        .chunks
+                        .insert(key, Arc::new(ChunkCells { key, leaves: c.tree.leaves, palette: c.palette }));
+                }
+            }
+        }
+    }
+
+    // Clear the room's floor and towers so `Bottom` and all 4 horizontal views see the world
+    // chunks directly without floor-grid occlusion.
+    let mut scene = SceneSpec::room();
+    scene.floor = None;
+    scene.array.towers.clear();
+
+    let size = [320, 240];
+    let target = cav_render::PaneTarget::with_samples(&gpu, size, 1);
+
+    let make_renderer = |per_chunk: bool, cell_ref: bool, offset_fault: bool| {
+        let r = Renderer::with_samples(&gpu, 1);
+        {
+            let mut wg = r.world_parts().1.lock().unwrap();
+            wg.per_chunk_draw = per_chunk;
+            wg.cell_mesher_reference = cell_ref;
+            wg.draw_offsets_off_by_one = offset_fault;
+        }
+        r
+    };
+    let r_bitwise_quads = make_renderer(false, false, false);
+    let r_cell_ref = make_renderer(false, true, false);
+    let r_per_chunk = make_renderer(true, false, false);
+    let r_fault = make_renderer(false, false, true);
+
+    let render_on = |r: &Renderer, view: &ViewSpec, wf: Option<&WorldFrame>| -> Vec<u8> {
+        let f = Frame {
+            scene: &scene,
+            view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: wf,
+            lod: None,
+        };
+        r.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+
+    let mut top_picture = Vec::new();
+    let mut north_picture = Vec::new();
+    let mut offset_fault_diff_views = 0usize;
+    for named in [
+        NamedView::Top,
+        NamedView::Bottom,
+        NamedView::North,
+        NamedView::South,
+        NamedView::East,
+        NamedView::West,
+    ] {
+        let mut v = ViewSpec::framing(&scene, named, Projection::Orthographic, DrawStyle::Shaded);
+        v.target = [0.0, 0.0, 0.5];
+        v.distance = 18.0;
+
+        let empty_bg = render_on(&r_bitwise_quads, &v, None);
+        let got_quads = render_on(&r_bitwise_quads, &v, Some(&wframe));
+        let got_cell_ref = render_on(&r_cell_ref, &v, Some(&wframe));
+        let got_per_chunk = render_on(&r_per_chunk, &v, Some(&wframe));
+
+        let non_bg = got_quads
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty_bg.as_chunks::<4>().0.iter())
+            .filter(|(px, bg)| px != bg)
+            .count();
+        assert!(non_bg >= 2_000, "6-axis view {named:?} drew only {non_bg} world pixels");
+        assert_eq!(got_quads, got_cell_ref, "6-axis view {named:?}: bitwise mesher != by_cells reference");
+        assert_eq!(got_quads, got_per_chunk, "6-axis view {named:?}: vs_quad != per-chunk vs_chunk");
+
+        // Control 1: `draw_offsets_off_by_one` skips quad 0 (`-X` vertical wall, edge-on in `Top`/
+        // `Bottom`) and must fail pixel equality on the horizontal views where `-X` faces show.
+        let broken = render_on(&r_fault, &v, Some(&wframe));
+        offset_fault_diff_views += usize::from(broken != got_quads);
+
+        if named == NamedView::Top {
+            top_picture = got_quads;
+        } else if named == NamedView::North {
+            north_picture = got_quads;
+        }
+    }
+    assert!(
+        offset_fault_diff_views >= 2,
+        "offset fault control differed on only {offset_fault_diff_views} of 6 axis views"
+    );
+    // Control 2: distinct axis views of the asymmetric multi-material scene produce distinct images.
+    assert_ne!(top_picture, north_picture, "Top and North views must differ");
+}

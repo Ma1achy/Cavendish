@@ -21,6 +21,7 @@ web-time.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+cav-memtest.workspace = true
 cav-validate.workspace = true
 
 [lints]
