@@ -67,12 +67,12 @@
                     border-radius: 18px; user-select: none; }
     .loader-bar-wrap { display: flex; align-items: center; justify-content: center; gap: 10px;
                        width: 100%; margin-bottom: 10px; }
-    .loader-spacer, .loader-percent { width: 3.2em; flex-shrink: 0; }
+    .loader-spacer, .loader-percent { width: 3.2em; font-size: 13px; flex-shrink: 0; }
     .loader-track { width: min(260px, 64vw); height: 7px; background: var(--loader-track);
                     border: 1px solid var(--loader-border); border-radius: 999px; overflow: hidden; }
     .loader-fill { width: 0%; height: 100%; background: var(--loader-fill); border-radius: 999px;
                    transition: width 120ms ease-out; }
-    .loader-percent { text-align: left; font-size: 13px; font-weight: 600;
+    .loader-percent { text-align: left; font-weight: 600;
                       color: var(--loader-fg); font-variant-numeric: tabular-nums; }
     #loading-status { font-size: 13.5px; color: var(--loader-muted); font-variant-numeric: tabular-nums;
                       min-height: 1.5em; }
@@ -85,7 +85,7 @@
     <div class="loader">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="logo-anim-light.gif?v={{revision}}">
-        <img id="loading-logo" class="loading-logo" src="logo-anim-dark.gif?v={{revision}}" width="224" height="224" alt="Cavendish">
+        <img id="loading-logo" class="loading-logo" src="logo-anim-dark.gif?v={{revision}}" width="256" height="256" alt="Cavendish">
       </picture>
       <div class="loader-bar-wrap">
         <span class="loader-spacer" aria-hidden="true"></span>
