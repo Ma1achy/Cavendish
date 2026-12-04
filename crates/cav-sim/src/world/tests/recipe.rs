@@ -1,12 +1,14 @@
 //! Rows K4 and X7 of `docs/slices/S25.md` (TASK-S24-05): generated chunks are the same bytes on any
-//! thread count and in any order, neighbours agree on every shared face, and the recipe file is
-//! bounded. Each test states its criterion before its number and has a control arm.
+//! thread count and in any order, neighbours agree on every shared face (cells, materials, fills
+//! and vertices, near the origin and at planet-scale `i64` / cube-sphere keys), and the recipe file
+//! is strictly checked. Each test states its criterion before its number and has a control arm.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cav_core::Vec3;
-use cav_core::recipe::{Generator, Recipe, is_dyadic};
-use cav_core::voxel::world::{ChunkCells, ChunkKey, WorldGrid};
+use cav_core::recipe::{Expr, Generator, Layer, Recipe, is_dyadic, sample_coordinate};
+use cav_core::voxel::surface::{Side, Surface, TileKey};
+use cav_core::voxel::world::{CHUNK_SIDE, Chunk, ChunkCells, ChunkKey, WorldGrid, cell_index};
 
 use crate::world::recipe::RecipeSpec;
 
@@ -48,7 +50,7 @@ fn dyadic() -> WorldGrid {
     WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch: 0.25, supersample: 2 }
 }
 
-/// Town's grid: 10 cm, which is not a power of two.
+/// A 10 cm grid with supersample 2 (non-dyadic pitch).
 fn tenth() -> WorldGrid {
     WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch: 0.1, supersample: 2 }
 }
@@ -61,16 +63,16 @@ fn shuffled<T: Copy>(items: &[T], salt: u64) -> Vec<T> {
     tagged.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Every key's chunk, made on `threads` threads that take keys from a shuffled queue: `make` is
-/// given the key and a running count of calls (a generator that should not depend on it).
-fn on_threads<T: Send>(
+/// Every item made on `threads` threads that pull from a shuffled queue: `make` is given the item
+/// and a running count of calls (which a pure generator never reads).
+fn on_threads<K: Copy + Ord + Send + Sync, T: Send>(
     threads: usize,
-    order: &[ChunkKey],
-    make: &(dyn Fn(ChunkKey, u64) -> T + Sync),
-) -> Vec<(ChunkKey, T)> {
+    order: &[K],
+    make: &(dyn Fn(K, u64) -> T + Sync),
+) -> Vec<(K, T)> {
     let next = AtomicUsize::new(0);
     let calls = AtomicU64::new(0);
-    let mut parts: Vec<Vec<(ChunkKey, T)>> = Vec::new();
+    let mut parts: Vec<Vec<(K, T)>> = Vec::new();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
@@ -87,14 +89,37 @@ fn on_threads<T: Send>(
             .collect();
         parts = handles.into_iter().map(|h| h.join().expect("a worker")).collect();
     });
-    let mut all: Vec<(ChunkKey, T)> = parts.into_iter().flatten().collect();
+    let mut all: Vec<(K, T)> = parts.into_iter().flatten().collect();
     all.sort_by_key(|(k, _)| *k);
     all
 }
 
 /// A chunk as bytes the way a region file keeps it: its leaves and palette (`ChunkCells`).
-fn cells(chunk: Option<cav_core::voxel::world::Chunk>) -> Option<ChunkCells> {
+fn cells(chunk: Option<Chunk>) -> Option<ChunkCells> {
     chunk.as_ref().map(ChunkCells::of)
+}
+
+/// Extracts the `32 × 32` `(count, world_material)` cells on `chunk`'s low face `local[axis] == 0`,
+/// in the exact `(a, b)` order of [`Generator::shared_face`].
+fn low_face_of_chunk(chunk: Option<&Chunk>, axis: usize) -> Vec<(u8, u8)> {
+    let Some(c) = chunk else {
+        return vec![(0, 0); (CHUNK_SIDE * CHUNK_SIDE) as usize];
+    };
+    let (counts, materials) = c.expand();
+    let mut out = Vec::with_capacity((CHUNK_SIDE * CHUNK_SIDE) as usize);
+    for b in 0..CHUNK_SIDE {
+        for a in 0..CHUNK_SIDE {
+            let cell = match axis {
+                0 => [0, a, b],
+                1 => [a, 0, b],
+                _ => [a, b, 0],
+            };
+            let idx = cell_index(cell);
+            let count = counts[idx];
+            out.push(if count == 0 { (0, 0) } else { (count, materials[idx]) });
+        }
+    }
+    out
 }
 
 /// K4. Criterion, written first: the chunks of a 108-chunk region of a noise terrain made on 1, 2
@@ -141,72 +166,231 @@ fn generated_chunks_are_deterministic() {
     eprintln!("{} chunks, the same on 1, 2 and 6 threads, in shuffled orders", all.len());
 }
 
-/// K4. Criterion, written first, for a grid of 10 cm with an origin off every lattice (so no
-/// coordinate is exact): over all 108 chunks of the region, every vertex of every shared face
-/// (x, y and z neighbours; `33 × 33` surface heights a chunk) has the same bits in both chunks,
-/// when each chunk's vertex heights are made apart on threads in shuffled order. Control: the
-/// same with each vertex's position made from the chunk's own corner (`corner + pitch × i`)
-/// mismatches at least once, and at least a hundredth of the pairs (the test can see the fault).
+/// K4 (B1). Criterion, written first: on an off-lattice 10 cm grid (`!is_dyadic`), when chunks and
+/// their shared boundary faces are generated apart on 4 threads in independent shuffled orders via
+/// `Generator::chunk` and `Generator::shared_face`, every shared face's `32 × 32` `(count,
+/// material)` cells and `33 × 33` vertex heights agree bit for bit across:
+/// 1. all 252 `(x, y, z)` neighbour pairs of the `6 × 6 × 3` region around the origin (covering
+///    negative keys, `Slab`, `HeightField`, three-layer precedence, multiple materials and partial
+///    cell fills), and
+/// 2. planet-scale `i64` keys around `6.4 × 10⁶` m (`key ≈ ±2,000,000`) plus adjacent chunks from
+///    `Surface::CubeSphere` cross-face tile neighbours (`TASK-S24-04`), with no `i64` overflow.
+///
+/// Control: chunk-local float sample positions (`Generator::chunk_local` /
+/// `shared_face_chunk_local`, and `vertex_heights_chunk_local`) mismatch actual `(count, material)`
+/// chunk faces as well as vertex heights.
 #[test]
 fn neighbours_agree_on_shared_faces() {
-    let spec = recipe();
-    let generator = spec.generator().unwrap();
     let grid = WorldGrid { origin: Vec3::new(3.7, -1.3, 0.05), pitch: 0.1, supersample: 2 };
     assert!(!is_dyadic(&grid));
+
+    // A slab wall placed on a boundary sample coordinate (chunk 2's first x-sample) plus hills and
+    // a stratum: global integer indices classify the boundary identically from chunk 1 (`local=32`)
+    // and chunk 2 (`local=0`), whereas chunk-local float rounds differently on the wall.
+    let wall_x = sample_coordinate(grid.origin.x, grid.pitch, 2 * i64::from(CHUNK_SIDE), 0, grid.supersample);
+    let hills_layer = recipe().recipe().layers.remove(1);
+    let near_recipe = Recipe {
+        seed: recipe().seed,
+        layers: vec![
+            Layer::Slab { material: 2, lo: [-4.0, -4.0, -2.0], hi: [wall_x, 5.0, 3.3] },
+            Layer::HeightField {
+                material: 1,
+                lo: [-48.0, -48.0],
+                hi: [48.0, 48.0],
+                bottom: -12.0,
+                height: Expr::Const(0.4),
+            },
+            hills_layer,
+        ],
+    };
+    let generator = Generator::new(&near_recipe).unwrap();
+
     let all = keys();
-    let order = shuffled(&all, 31);
-    let heights = |local: bool| {
-        on_threads(4, &order, &|k, _| {
-            if local {
-                generator.vertex_heights_chunk_local(1, &grid, k)
-            } else {
-                generator.vertex_heights(1, &grid, k)
+    let chunk_order = shuffled(&all, 31);
+    let chunks_global = on_threads(4, &chunk_order, &|k, _| generator.chunk(&grid, k).unwrap());
+    let chunks_local = on_threads(4, &shuffled(&all, 32), &|k, _| generator.chunk_local(&grid, k).unwrap());
+
+    let mut pairs: Vec<(ChunkKey, ChunkKey, usize)> = Vec::new();
+    for &key in &all {
+        for axis in 0..3 {
+            let mut next = key.to_array();
+            next[axis] += 1;
+            let next = ChunkKey::new(next[0], next[1], next[2]);
+            if all.binary_search(&next).is_ok() {
+                pairs.push((key, next, axis));
             }
-            .expect("layer 1 is a height field")
-        })
-    };
-    let (global, local) = (heights(false), heights(true));
-    let find = |set: &[(ChunkKey, Vec<f64>)], key: ChunkKey| {
-        set.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
-    };
+        }
+    }
+    assert_eq!(pairs.len(), 90 + 90 + 72);
+
+    let face_jobs: Vec<(ChunkKey, usize)> = pairs.iter().map(|&(k, _, a)| (k, a)).collect();
+    let faces_global =
+        on_threads(4, &shuffled(&face_jobs, 41), &|(k, a), _| generator.shared_face(&grid, k, a).unwrap());
+    let faces_local = on_threads(4, &shuffled(&face_jobs, 42), &|(k, a), _| {
+        generator.shared_face_chunk_local(&grid, k, a).unwrap()
+    });
+
+    fn lookup_chunk(set: &[(ChunkKey, Option<Chunk>)], key: ChunkKey) -> Option<&Chunk> {
+        let idx = set.binary_search_by_key(&key, |(k, _)| *k).expect("key present");
+        set[idx].1.as_ref()
+    }
+    type FaceEntry = ((ChunkKey, usize), Vec<(u8, u8)>);
+    fn lookup_face(set: &[FaceEntry], key: ChunkKey, axis: usize) -> &[(u8, u8)] {
+        let idx = set.binary_search_by_key(&(key, axis), |(ka, _)| *ka).expect("face present");
+        &set[idx].1
+    }
+
+    let mut seen_materials = [false; 3];
+    let mut partial_cells = 0usize;
+    let mut full_cells = 0usize;
+    let mut local_face_mismatches = 0usize;
+    let mut local_mismatched_pairs = 0usize;
+
+    for &(key, next, axis) in &pairs {
+        let upper_from_key = lookup_face(&faces_global, key, axis);
+        let lower_from_next = low_face_of_chunk(lookup_chunk(&chunks_global, next), axis);
+        assert_eq!(upper_from_key, lower_from_next.as_slice(), "{key:?} vs {next:?} on axis {axis}");
+        for &(count, mat) in upper_from_key {
+            if count > 0 {
+                if usize::from(mat) < seen_materials.len() {
+                    seen_materials[usize::from(mat)] = true;
+                }
+                if count < 8 {
+                    partial_cells += 1;
+                } else {
+                    full_cells += 1;
+                }
+            }
+        }
+
+        let local_upper = lookup_face(&faces_local, key, axis);
+        let local_lower = low_face_of_chunk(lookup_chunk(&chunks_local, next), axis);
+        let bad = local_upper.iter().zip(&local_lower).filter(|(p, q)| p != q).count();
+        local_face_mismatches += bad;
+        local_mismatched_pairs += usize::from(bad > 0);
+    }
+    assert_eq!(seen_materials, [true, true, true], "all three materials must appear on shared faces");
+    assert!(
+        partial_cells > 0 && full_cells > 0,
+        "both partial ({partial_cells}) and full ({full_cells}) cells must appear"
+    );
+    assert!(
+        local_face_mismatches > 0 && local_mismatched_pairs > 0,
+        "chunk-local float control must mismatch at least one shared chunk face"
+    );
+
+    // Also hold the 33 × 33 vertex height lattice on layer 2 (the hills HeightField) across all 252 pairs.
+    let v_global = on_threads(4, &shuffled(&all, 51), &|k, _| {
+        generator.vertex_heights(2, &grid, k).expect("layer 2 is a height field")
+    });
+    let v_local = on_threads(4, &shuffled(&all, 52), &|k, _| {
+        generator.vertex_heights_chunk_local(2, &grid, k).expect("layer 2 is a height field")
+    });
     let n = cav_core::recipe::FACE_VERTICES;
-    let face = |axis: usize, side: usize, v: &[f64]| -> Vec<u64> {
-        // The 33 × 33 vertices are the chunk's footprint: the x and y faces are a row or a column,
-        // the z faces are the whole lattice (every z neighbour shares the footprint).
+    let v_face = |axis: usize, side: usize, v: &[f64]| -> Vec<u64> {
         match axis {
             0 => (0..n).map(|j| v[j * n + side * (n - 1)].to_bits()).collect(),
             1 => (0..n).map(|i| v[side * (n - 1) * n + i].to_bits()).collect(),
             _ => v.iter().map(|h| h.to_bits()).collect(),
         }
     };
-    let (mut pairs, mut compared, mut local_mismatched_pairs, mut local_mismatches) = (0, 0usize, 0, 0usize);
-    for key in &all {
+    let mut local_vertex_mismatches = 0usize;
+    for &(key, next, axis) in &pairs {
+        let a = &v_global[v_global.binary_search_by_key(&key, |(k, _)| *k).unwrap()].1;
+        let b = &v_global[v_global.binary_search_by_key(&next, |(k, _)| *k).unwrap()].1;
+        assert_eq!(v_face(axis, 1, a), v_face(axis, 0, b), "vertex face {key:?} vs {next:?}");
+        let la = &v_local[v_local.binary_search_by_key(&key, |(k, _)| *k).unwrap()].1;
+        let lb = &v_local[v_local.binary_search_by_key(&next, |(k, _)| *k).unwrap()].1;
+        local_vertex_mismatches +=
+            v_face(axis, 1, la).iter().zip(&v_face(axis, 0, lb)).filter(|(p, q)| p != q).count();
+    }
+    assert!(local_vertex_mismatches > 0);
+
+    // Planet-scale `i64` keys (~6.4 × 10⁶ m) and `Surface::CubeSphere` cross-face tile neighbours.
+    let planet_base = ChunkKey::new(2_000_001, -2_000_003, 2_000_001);
+    let p_lo = grid.chunk_box(planet_base).lo;
+    let boundary_sample = |origin: f64, chunk_idx: i64| {
+        sample_coordinate(origin, grid.pitch, chunk_idx * i64::from(CHUNK_SIDE), 0, grid.supersample)
+    };
+    let planet_recipe = Recipe {
+        seed: 99,
+        layers: vec![
+            Layer::Slab {
+                material: 2,
+                lo: [p_lo.x - 10.0, p_lo.y - 10.0, p_lo.z - 10.0],
+                hi: [
+                    boundary_sample(grid.origin.x, planet_base.x + 1),
+                    boundary_sample(grid.origin.y, planet_base.y + 1),
+                    boundary_sample(grid.origin.z, planet_base.z + 1),
+                ],
+            },
+            Layer::Slab {
+                material: 1,
+                lo: [p_lo.x - 10.0, p_lo.y - 10.0, p_lo.z - 10.0],
+                hi: [boundary_sample(grid.origin.x, planet_base.x + 2), p_lo.y + 10.0, p_lo.z + 5.0],
+            },
+            Layer::HeightField {
+                material: 0,
+                lo: [p_lo.x - 20.0, p_lo.y - 20.0],
+                hi: [p_lo.x + 20.0, p_lo.y + 20.0],
+                bottom: p_lo.z - 20.0,
+                height: Expr::Add(
+                    Box::new(Expr::Const(p_lo.z + 2.5)),
+                    Box::new(Expr::Value { spacing_log2: 1, amplitude: 2.0, salt: 3 }),
+                ),
+            },
+        ],
+    };
+    let pg = Generator::new(&planet_recipe).unwrap();
+    let mut planet_keys: Vec<ChunkKey> = (0..2)
+        .flat_map(|dz| {
+            (0..2).flat_map(move |dy| {
+                (0..3)
+                    .map(move |dx| ChunkKey::new(planet_base.x + dx, planet_base.y + dy, planet_base.z + dz))
+            })
+        })
+        .collect();
+
+    // Add chunks from a `Surface::CubeSphere` tile on face 0's `+u` edge and its neighbour across the seam.
+    let level = 20u8;
+    let last = (1u32 << level) - 1;
+    let edge_tile = TileKey::new(0, level, last, 1u32 << (level - 1)).unwrap();
+    let across_tile = Surface::CubeSphere.neighbour(edge_tile, Side::PlusU).unwrap();
+    assert_ne!(edge_tile.face(), across_tile.face());
+    let shell = 1_048_576i64;
+    let mut seam_chunks = Surface::CubeSphere.chunks_under(edge_tile, shell..=shell, 1024).unwrap();
+    seam_chunks.extend(Surface::CubeSphere.chunks_under(across_tile, shell..=shell, 1024).unwrap());
+    planet_keys.extend(seam_chunks);
+    planet_keys.sort();
+    planet_keys.dedup();
+
+    let p_chunks = on_threads(4, &shuffled(&planet_keys, 61), &|k, _| pg.chunk(&grid, k).unwrap());
+    let mut planet_pairs = 0usize;
+    let mut planet_local_bad = 0usize;
+    for &k in &planet_keys {
         for axis in 0..3 {
-            let mut next = key.to_array();
+            let mut next = k.to_array();
             next[axis] += 1;
             let next = ChunkKey::new(next[0], next[1], next[2]);
-            let (Some(a), Some(b)) = (find(&global, *key), find(&global, next)) else { continue };
-            pairs += 1;
-            // The high face of `key` is the low face of `next`.
-            let (fa, fb) = (face(axis, 1, &a), face(axis, 0, &b));
-            compared += fa.len();
-            assert_eq!(fa, fb, "{key:?} and {next:?} disagree on axis {axis}");
-            let (la, lb) = (find(&local, *key).unwrap(), find(&local, next).unwrap());
-            let (ga, gb) = (face(axis, 1, &la), face(axis, 0, &lb));
-            let bad = ga.iter().zip(&gb).filter(|(p, q)| p != q).count();
-            local_mismatches += bad;
-            local_mismatched_pairs += usize::from(bad > 0);
+            if let Ok(idx) = p_chunks.binary_search_by_key(&next, |(ck, _)| *ck) {
+                planet_pairs += 1;
+                let upper = pg.shared_face(&grid, k, axis).unwrap();
+                let lower = low_face_of_chunk(p_chunks[idx].1.as_ref(), axis);
+                assert_eq!(upper, lower, "planet face mismatch at {k:?} vs {next:?} axis {axis}");
+                let lu = pg.shared_face_chunk_local(&grid, k, axis).unwrap();
+                let ll = low_face_of_chunk(pg.chunk_local(&grid, next).unwrap().as_ref(), axis);
+                planet_local_bad += lu.iter().zip(&ll).filter(|(p, q)| p != q).count();
+            }
         }
     }
-    // 6 × 6 × 3 chunks: 5·6·3 pairs along x, 6·5·3 along y, 6·6·2 along z.
-    assert_eq!(pairs, 90 + 90 + 72, "{pairs} pairs");
+    assert!(planet_pairs >= 12, "tested {planet_pairs} planet/cube-sphere neighbour pairs");
+    assert!(planet_local_bad > 0, "planet chunk-local control must mismatch");
+
     eprintln!(
-        "{pairs} neighbour pairs, {compared} vertices compared: all bit-equal; chunk-local positions: \
-         {local_mismatches} vertices in {local_mismatched_pairs} pairs mismatch"
-    );
-    assert!(
-        local_mismatches > 0 && local_mismatched_pairs * 100 >= pairs,
-        "the control does not see the fault"
+        "{} near pairs + {planet_pairs} planet/seam pairs: all shared faces & vertices bit-equal; \
+         chunk-local control mismatched {local_face_mismatches} near cells ({local_mismatched_pairs} pairs), \
+         {planet_local_bad} planet cells, {local_vertex_mismatches} vertices",
+        pairs.len()
     );
 }
 
@@ -219,8 +403,7 @@ fn a_chunk_is_the_same_wherever_the_grid_starts() {
     let generator = recipe().generator().unwrap();
     let grid = dyadic();
     let side = grid.chunk_side();
-    let bare =
-        |c: Option<cav_core::voxel::world::Chunk>| c.map(|c| (c.tree.leaves.clone(), c.palette.clone()));
+    let bare = |c: Option<Chunk>| c.map(|c| (c.tree.leaves.clone(), c.palette.clone()));
     let mut held = 0;
     for key in keys().into_iter().step_by(5) {
         for m in [[1i64, 0, 0], [0, -2, 0], [0, 0, 1], [3, 3, -1]] {
@@ -244,11 +427,12 @@ fn a_chunk_is_the_same_wherever_the_grid_starts() {
     assert!(differs);
 }
 
-/// X7. Criterion, written first: a recipe file is read, checked and made into a generator when it
-/// is within the bounds; a 65th layer, an expression nested 17 deep, a 257th node, a wrong
-/// version, an unknown field and a layer whose underside is above its surface are each refused
-/// with a message naming the field; and it round-trips through JSON to the same recipe and hash.
-/// Control: the bounded recipe itself loads.
+/// X7 & B4. Criterion, written first: a recipe file is read, checked and made into a generator when
+/// it is within the bounds; a 65th layer, an expression nested 17 deep, a wrong version, unknown or
+/// misspelt fields on `RecipeSpec`, `LayerSpec` (`Slab`, `HeightField`) and `ExprSpec` (`Value`,
+/// `Sines` — including `"saltt"` beside `#[serde(default)]`), and a layer whose underside is above
+/// its surface are each refused; and valid JSON round-trips to the same recipe and hash. Control:
+/// the bounded recipe itself loads.
 #[test]
 fn a_recipe_file_is_checked() {
     let good = recipe();
@@ -277,9 +461,29 @@ fn a_recipe_file_is_checked() {
     let mut old = good.clone();
     old.version = 0;
     assert!(old.validate().unwrap_err().0.contains("version"));
+
+    // B4: `deny_unknown_fields` on `RecipeSpec`, `LayerSpec` and `ExprSpec` variants.
     assert!(RecipeSpec::from_json(&TERRAIN.replace("\"seed\"", "\"sede\"")).is_err());
     assert!(
         RecipeSpec::from_json(&TERRAIN.replace("\"version\": 1,", "\"version\": 1, \"extra\": 1,")).is_err()
+    );
+    assert!(
+        RecipeSpec::from_json(&TERRAIN.replace("\"material\": 2,", "\"material\": 2, \"bogus\": 1,"))
+            .is_err(),
+        "unknown field inside LayerSpec::Slab must be refused"
+    );
+    assert!(
+        RecipeSpec::from_json(&TERRAIN.replace("\"bottom\": -12.0,", "\"bottom\": -12.0, \"bogus\": 1,"))
+            .is_err(),
+        "unknown field inside LayerSpec::HeightField must be refused"
+    );
+    assert!(
+        RecipeSpec::from_json(&TERRAIN.replace("\"salt\": 1", "\"saltt\": 1")).is_err(),
+        "misspelt salt inside ExprSpec::Value must be refused"
+    );
+    assert!(
+        RecipeSpec::from_json(&TERRAIN.replace("\"salt\": 2", "\"saltt\": 2")).is_err(),
+        "misspelt salt inside ExprSpec::Sines must be refused"
     );
 
     let mut buried = good;
@@ -361,15 +565,12 @@ impl cav_core::voxel::world::Solid for OldTerrain {
     }
 }
 
-/// K4, "`town`'s terrain reads within its ledger of S5's". Criterion, written first: over the
-/// 2,048 chunks of `town`'s ground nearest the array (its pitch 10 cm, wavelength 60 m, relief
-/// 0.25 m), the chunks made with the portable sine differ from the old platform-sine ones in at
-/// most 1 cell in 10⁵, each such cell by at most one sample of its eight (a surface sample within
-/// rounding of the surface), so the mass moved is at most `cells × one sample × ρ`; the
-/// resulting change of a tower's phase, at `1.6 δm / R³` rad (docs/research/worlds.md §3.1) from
-/// the nearest differing cell, is below the scene's read tolerance of 1e-2 rad. Control: a
-/// terrain whose height is moved by 1 mm differs in far more than that. The counts are printed
-/// for S25 §7.
+/// K4 & M1, "`town`'s terrain as a recipe layer reads within its ledger of S5's". Criterion,
+/// written first: over all 8,192 chunks of `town`'s full `[-100, 100]` m footprint (`x, y ∈
+/// -32..32`, `z ∈ -1..=0`) at `town`'s actual `pitch: 0.1`, `supersample: 1`, chunks generated via
+/// `Generator::new(&Recipe::of_terrain(&t, 0))` differ from S5's platform-sine `voxelise_chunk` in
+/// at most 1 cell in 10⁵, each by at most 1 sample, keeping any phase shift at `1.6 δm / R³` rad
+/// far below `town`'s `1e-2` rad tolerance. Control: raising the surface by 1 mm moves far more.
 #[test]
 fn town_s_terrain_moves_by_rounding_only() {
     use cav_core::voxel::world::{Piece, voxelise_chunk};
@@ -383,16 +584,17 @@ fn town_s_terrain_moves_by_rounding_only() {
         seed: 1,
     };
     let old = OldTerrain(t);
-    let grid = tenth();
+    let generator = Generator::new(&Recipe::of_terrain(&t, 0)).unwrap();
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.1, supersample: 1 };
     let (mut cells, mut differing, mut chunks_differing, mut nearest) = (0u64, 0u64, 0u64, f64::INFINITY);
     let mut moved_samples = 0u64;
     for z in -1..=0 {
-        for y in -16..16 {
-            for x in -16..16 {
+        for y in -32..32 {
+            for x in -32..32 {
                 let key = ChunkKey::new(x, y, z);
-                let new = voxelise_chunk(&[Piece { solid: &t, material: 0 }], &grid, key).unwrap();
+                let new = generator.chunk(&grid, key).unwrap();
                 let was = voxelise_chunk(&[Piece { solid: &old, material: 0 }], &grid, key).unwrap();
-                let expand = |c: &Option<cav_core::voxel::world::Chunk>| c.as_ref().map(|c| c.expand().0);
+                let expand = |c: &Option<Chunk>| c.as_ref().map(|c| c.expand().0);
                 let (a, b) = (expand(&new), expand(&was));
                 cells += u64::from(a.is_some()) * 32768;
                 if a != b {
@@ -415,21 +617,28 @@ fn town_s_terrain_moves_by_rounding_only() {
             }
         }
     }
+    assert!(cells > 100_000_000, "full town footprint has {cells} occupied-chunk cells");
     let mass_moved = moved_samples as f64 * grid.sample_volume() * 1800.0;
     let phase = 1.6 * mass_moved / nearest.max(1.0).powi(3);
     eprintln!(
-        "town ground, 2048 chunks: {differing} of {cells} cells differ ({chunks_differing} chunks), {moved_samples} \
-         samples moved, ≤ {mass_moved:.3e} kg (at 1800 kg/m³), nearest differing cell {nearest:.1} m: ≤ {phase:.2e} rad"
+        "town ground, 8192 chunks (supersample 1): {differing} of {cells} cells differ ({chunks_differing} chunks), \
+         {moved_samples} samples moved, ≤ {mass_moved:.3e} kg (at 1800 kg/m³), nearest differing cell {nearest:.1} m: \
+         ≤ {phase:.2e} rad"
     );
     assert!(differing as f64 <= 1e-5 * cells as f64, "{differing} of {cells}");
     assert!(moved_samples <= differing, "a cell moved by more than one sample");
     assert!(phase < 1e-2, "{phase}");
     // Control: a surface 1 mm higher moves far more.
     let raised = cav_core::voxel::world::Terrain { level: t.level + 1e-3, ..t };
-    let key = ChunkKey::new(0, 0, -1);
-    let a = voxelise_chunk(&[Piece { solid: &t, material: 0 }], &grid, key).unwrap().map(|c| c.expand().0);
-    let b =
-        voxelise_chunk(&[Piece { solid: &raised, material: 0 }], &grid, key).unwrap().map(|c| c.expand().0);
-    let moved = a.iter().flatten().zip(b.iter().flatten()).filter(|(p, q)| p != q).count();
-    assert!(moved as f64 > 1e-3 * 32768.0, "the control moved {moved} cells");
+    let raised_gen = Generator::new(&Recipe::of_terrain(&raised, 0)).unwrap();
+    let mut moved = 0usize;
+    for y in -4..4 {
+        for x in -4..4 {
+            let key = ChunkKey::new(x, y, -1);
+            let a = generator.chunk(&grid, key).unwrap().map(|c| c.expand().0).unwrap_or_default();
+            let b = raised_gen.chunk(&grid, key).unwrap().map(|c| c.expand().0).unwrap_or_default();
+            moved += a.iter().zip(&b).filter(|(p, q)| p != q).count();
+        }
+    }
+    assert!(moved > 32, "the 1 mm control moved only {moved} cells");
 }

@@ -71,7 +71,7 @@ fn a_recipe_is_bounded() {
     let message = chain(MAX_EXPRESSION_DEPTH + 1).validate("e").unwrap_err().0;
     assert!(message.contains(&MAX_EXPRESSION_DEPTH.to_string()), "{message}");
 
-    // A balanced tree of 255 nodes passes (depth 8); 257 nodes do not.
+    // A balanced tree of 255 nodes passes (depth 8); 259 nodes do not.
     let tree = |levels: usize| {
         let mut e = Expr::Const(1.0);
         for _ in 1..levels {
@@ -85,12 +85,235 @@ fn a_recipe_is_bounded() {
     assert_eq!(wide.size().0, 255 + 3 + 1);
     let message = wide.validate("e").unwrap_err().0;
     assert!(message.contains(&MAX_EXPRESSION_NODES.to_string()), "{message}");
-    // A bound that is a number must be a finite one.
     assert!(Expr::Const(f64::NAN).validate("e").is_err());
     assert!(
         Expr::Value { spacing_log2: MAX_SPACING_LOG2 + 1, amplitude: 1.0, salt: 0 }.validate("e").is_err()
     );
     assert!(Expr::Sines { wavelength: 0.0, salt: 0 }.validate("e").is_err());
+}
+
+/// B2. Criterion, written first: hostile expressions and layers (overflowing constants and
+/// intermediate products, `0 × inf` / `inf − inf` NaN ranges, negative `Value` amplitude, tiny or
+/// huge `Sines` wavelength, amplified cancellation step jumps, lattice/phase coordinates past
+/// `2⁴⁴`, and chunk keys outside ±`MAX_KEY`) are all refused by `validate` / `Generator`, and
+/// `Expr::range()` never produces an inverted interval even on unvalidated NaN inputs. Controls:
+/// each shape with numbers inside the stated bounds is accepted.
+#[test]
+fn hostile_recipes_are_refused() {
+    let wrap_height = |lo: [f64; 2], hi: [f64; 2], bottom: f64, height: Expr| Recipe {
+        seed: 1,
+        layers: vec![Layer::HeightField { material: 0, lo, hi, bottom, height }],
+    };
+
+    // 1. Constants and intermediate sub-expression ranges.
+    assert!(Expr::Const(MAX_EXPRESSION_MAGNITUDE).validate("e").is_ok());
+    assert!(Expr::Const(-MAX_EXPRESSION_MAGNITUDE).validate("e").is_ok());
+    assert!(Expr::Const(MAX_EXPRESSION_MAGNITUDE * 1.01).validate("e").is_err());
+    assert!(Expr::Const(1.0e200).validate("e").is_err());
+    assert!(Expr::Const(f64::INFINITY).validate("e").is_err());
+
+    // Leaves within ±1e8 whose intermediate product exceeds ±1e8 even though multiplied by 0 at root.
+    let sneaky_mul = Expr::Mul(
+        boxed(Expr::Const(0.0)),
+        boxed(Expr::Mul(boxed(Expr::Const(1.0e6)), boxed(Expr::Const(1.0e6)))),
+    );
+    assert!(sneaky_mul.validate("e").is_err(), "intermediate 1e12 range must be refused");
+    let ok_mul = Expr::Mul(
+        boxed(Expr::Const(0.0)),
+        boxed(Expr::Mul(boxed(Expr::Const(1.0e4)), boxed(Expr::Const(1.0e4)))),
+    );
+    assert!(ok_mul.validate("e").is_ok(), "intermediate 1e8 range is allowed");
+
+    // Unvalidated NaN expressions propagate `(NaN, NaN)` rather than inverted `(+inf, -inf)`, and
+    // `Recipe::validate` refuses them.
+    let zero_times_inf = Expr::Mul(
+        boxed(Expr::Const(0.0)),
+        boxed(Expr::Mul(boxed(Expr::Const(1.0e200)), boxed(Expr::Const(1.0e200)))),
+    );
+    let (lo, hi) = zero_times_inf.range();
+    assert!(lo.is_nan() && hi.is_nan(), "expected (NaN, NaN), got ({lo}, {hi})");
+    assert!(wrap_height([-1.0, -1.0], [1.0, 1.0], -10.0, zero_times_inf).validate().is_err());
+
+    let inf_minus_inf = Expr::Add(
+        boxed(Expr::Mul(boxed(Expr::Const(1.0e200)), boxed(Expr::Const(1.0e200)))),
+        boxed(Expr::Mul(boxed(Expr::Const(-1.0e200)), boxed(Expr::Const(1.0e200)))),
+    );
+    let (lo, hi) = inf_minus_inf.range();
+    assert!(lo.is_nan() && hi.is_nan(), "expected (NaN, NaN), got ({lo}, {hi})");
+    assert!(wrap_height([-1.0, -1.0], [1.0, 1.0], -10.0, inf_minus_inf).validate().is_err());
+
+    // 2. Non-negative bounded `Value.amplitude`.
+    assert!(Expr::Value { spacing_log2: 2, amplitude: 0.0, salt: 0 }.validate("e").is_ok());
+    assert!(
+        Expr::Value { spacing_log2: 2, amplitude: MAX_EXPRESSION_MAGNITUDE, salt: 0 }.validate("e").is_ok()
+    );
+    assert!(Expr::Value { spacing_log2: 2, amplitude: -1.0e-12, salt: 0 }.validate("e").is_err());
+    assert!(Expr::Value { spacing_log2: 2, amplitude: -5.0, salt: 0 }.validate("e").is_err());
+    assert!(
+        Expr::Value { spacing_log2: 2, amplitude: MAX_EXPRESSION_MAGNITUDE * 2.0, salt: 0 }
+            .validate("e")
+            .is_err()
+    );
+
+    // 3. `Sines.wavelength` lower and upper bounds.
+    assert!(Expr::Sines { wavelength: MIN_WAVELENGTH, salt: 0 }.validate("e").is_ok());
+    assert!(Expr::Sines { wavelength: MAX_WAVELENGTH, salt: 0 }.validate("e").is_ok());
+    assert!(Expr::Sines { wavelength: 1.0e-308, salt: 0 }.validate("e").is_err());
+    assert!(Expr::Sines { wavelength: 0.5 * MIN_WAVELENGTH, salt: 0 }.validate("e").is_err());
+    assert!(Expr::Sines { wavelength: -10.0, salt: 0 }.validate("e").is_err());
+    assert!(Expr::Sines { wavelength: 2.0 * MAX_WAVELENGTH, salt: 0 }.validate("e").is_err());
+
+    // 4. Catastrophic cancellation (`(1e16 + Value) - 1e16` and nested amplification where every
+    //    sub-expression's range stays inside ±5e7 yet rounding amplifies to > 0.5 m).
+    let huge_cancel = Expr::Add(
+        boxed(Expr::Add(
+            boxed(Expr::Const(1.0e16)),
+            boxed(Expr::Value { spacing_log2: 6, amplitude: 1.1, salt: 0 }),
+        )),
+        boxed(Expr::Const(-1.0e16)),
+    );
+    assert!(huge_cancel.validate("e").is_err());
+
+    let inner_cancel = Expr::Add(
+        boxed(Expr::Add(
+            boxed(Expr::Const(1.0)),
+            boxed(Expr::Value { spacing_log2: 6, amplitude: 1.0e-16, salt: 0 }),
+        )),
+        boxed(Expr::Const(-1.0)),
+    );
+    let amplified = Expr::Mul(
+        boxed(Expr::Const(5.0e7)),
+        boxed(Expr::Mul(boxed(Expr::Const(5.0e7)), boxed(inner_cancel))),
+    );
+    assert!(amplified.validate("e").is_err(), "amplified rounding jump must be refused");
+
+    // 5. Coordinate-to-spacing / wavelength precision over `lo..hi`.
+    let fine_noise = Expr::Value { spacing_log2: MIN_SPACING_LOG2, amplitude: 1.0, salt: 0 };
+    assert!(wrap_height([-100.0, -100.0], [100.0, 100.0], -10.0, fine_noise.clone()).validate().is_ok());
+    assert!(
+        wrap_height([1.0e14, 1.0e14], [1.0e14 + 10.0, 1.0e14 + 10.0], -10.0, fine_noise).validate().is_err(),
+        "2^-16 m lattice at 1e14 m saturates lattice() and loses fraction"
+    );
+    let coarse_noise = Expr::Value { spacing_log2: 20, amplitude: 1.0, salt: 0 };
+    assert!(
+        wrap_height([1.0e14, 1.0e14], [1.0e14 + 10.0, 1.0e14 + 10.0], -10.0, coarse_noise).validate().is_ok()
+    );
+
+    let short_wave = Expr::Sines { wavelength: 1.0, salt: 0 };
+    assert!(
+        wrap_height([1.0e14, 1.0e14], [1.0e14 + 10.0, 1.0e14 + 10.0], -10.0, short_wave).validate().is_err(),
+        "1 m wavelength at 1e14 m exceeds turn precision"
+    );
+
+    // 6. Chunk keys outside ±MAX_KEY are refused without overflow.
+    let g = Generator::new(&recipe()).unwrap();
+    let w = grid();
+    assert!(g.chunk(&w, ChunkKey::new(MAX_KEY + 1, 0, 0)).is_err());
+    assert!(g.chunk(&w, ChunkKey::new(i64::MIN, 0, 0)).is_err());
+    assert!(g.shared_face(&w, ChunkKey::new(0, -MAX_KEY - 1, 0), 0).is_err());
+    assert!(g.vertex_heights(0, &w, ChunkKey::new(i64::MAX, 0, 0)).is_none());
+    assert!(g.chunk(&w, ChunkKey::new(MAX_KEY, -MAX_KEY, 0)).is_ok());
+    assert!(g.vertex_heights(0, &w, ChunkKey::new(MAX_KEY, -MAX_KEY, 0)).is_some());
+}
+
+/// B1 & B2. Criterion, written first: `Generator::chunk` (top-down `cover` pruning + leaf merging)
+/// equals `Generator::raster_chunk` (no `cover`, every finest cell classified sample by sample)
+/// bit for bit across all chunks of `reference_recipe` (both on a dyadic grid, where it also
+/// equals `voxel::world::raster_chunk`, and on an off-lattice 10 cm grid) and on an in-bounds
+/// cancellation recipe `(5e7 + Value) − 5e7`. Control: a solid whose `cover` understates its slope
+/// misclassifies a mixed block and disagrees with `raster_chunk`.
+#[test]
+fn generated_chunks_equal_the_raster_oracle() {
+    let g = Generator::new(&reference_recipe()).unwrap();
+    let dyadic_grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 2 };
+    let off_grid = WorldGrid { origin: Vec3::new(3.7, -1.3, 0.05), pitch: 0.1, supersample: 2 };
+    let empty = || (vec![0u8; CHUNK_CELLS], vec![0u8; CHUNK_CELLS]);
+
+    let mut non_empty = 0usize;
+    for (is_dyadic_case, w) in [(true, &dyadic_grid), (false, &off_grid)] {
+        for z in -1..=1 {
+            for y in -2..=2 {
+                for x in -2..=2 {
+                    let key = ChunkKey::new(x, y, z);
+                    let chunk = g.chunk(w, key).unwrap();
+                    non_empty += usize::from(chunk.is_some());
+                    let got = chunk.as_ref().map_or_else(empty, Chunk::expand);
+                    let expected = g.raster_chunk(w, key).unwrap();
+                    assert_eq!(got, expected, "raster mismatch at {key:?} (dyadic={is_dyadic_case})");
+                    if is_dyadic_case {
+                        let legacy = crate::voxel::world::raster_chunk(&g.pieces(), w, key);
+                        assert_eq!(got, legacy, "dyadic world::raster_chunk mismatch at {key:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(non_empty >= 40, "only {non_empty} non-empty chunks tested");
+
+    // In-bounds cancellation `(5e7 + Value) - 5e7`: `max_mag` keeps `height_field_cover` sound.
+    let cancel_recipe = Recipe {
+        seed: 42,
+        layers: vec![Layer::HeightField {
+            material: 3,
+            lo: [-16.0, -16.0],
+            hi: [16.0, 16.0],
+            bottom: -10.0,
+            height: Expr::Add(
+                boxed(Expr::Add(
+                    boxed(Expr::Const(5.0e7)),
+                    boxed(Expr::Value { spacing_log2: 3, amplitude: 1.7, salt: 0 }),
+                )),
+                boxed(Expr::Const(-5.0e7)),
+            ),
+        }],
+    };
+    let cg = Generator::new(&cancel_recipe).unwrap();
+    let mut cancel_matter = 0usize;
+    for z in -1..=0 {
+        for y in -2..2 {
+            for x in -2..2 {
+                let key = ChunkKey::new(x, y, z);
+                let got = cg.chunk(&off_grid, key).unwrap().as_ref().map_or_else(empty, Chunk::expand);
+                let expected = cg.raster_chunk(&off_grid, key).unwrap();
+                cancel_matter += usize::from(expected.0.iter().any(|&c| c > 0));
+                assert_eq!(got, expected, "cancellation cover unsound at {key:?}");
+            }
+        }
+    }
+    assert!(cancel_matter >= 8, "cancellation test hit {cancel_matter} occupied chunks");
+
+    // Control: a solid whose `cover` claims `slope = 0` on a steep wave disagrees with `raster_chunk`.
+    struct LyingWave;
+    impl Solid for LyingWave {
+        fn bounds(&self) -> Aabb {
+            Aabb::new(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0))
+        }
+        fn contains(&self, p: Vec3) -> bool {
+            p.x.abs() <= 8.0 && p.y.abs() <= 8.0 && p.z >= -8.0 && p.z <= 2.0 * sines(p.x, p.y, 1.5, 9)
+        }
+        fn cover(&self, b: &Aabb) -> Cover {
+            height_field_cover(
+                b,
+                &HeightField {
+                    lo: [-8.0, -8.0],
+                    hi: [8.0, 8.0],
+                    bottom: -8.0,
+                    top: 2.0,
+                    slope: 0.0,
+                    amplitude: 0.0,
+                },
+                |x, y| 2.0 * sines(x, y, 1.5, 9),
+            )
+        }
+    }
+    let lying = [Piece { solid: &LyingWave, material: 0 }];
+    let key = ChunkKey::new(0, 0, 0);
+    let top_down = crate::voxel::world::voxelise_chunk(&lying, &dyadic_grid, key)
+        .unwrap()
+        .as_ref()
+        .map_or_else(empty, Chunk::expand);
+    let brute = crate::voxel::world::raster_chunk(&lying, &dyadic_grid, key);
+    assert_ne!(top_down, brute, "lying slope=0 cover control went unseen");
 }
 
 /// Criterion, written first: the hash is the same for the same recipe and different for every
@@ -136,10 +359,11 @@ fn the_hash_follows_every_field() {
     assert_eq!(hashes.len(), changed.len(), "two changes gave one hash");
 }
 
-/// Criterion, written first: over 2×10⁵ points an expression stays inside its stated `range`, and
-/// over 10⁵ pairs of points its change is at most `slope × distance` (+ 1e-12 for rounding).
-/// Control: the same pairs against a slope of a fifth of the bound are broken by some pair (the
-/// test can see a slope that is too small).
+/// Criterion, written first: over 2.5×10⁵ points each expression (including `Mul(f, g)` where both
+/// factors vary, exercising both terms of Leibniz's rule) stays inside its stated `range`, and over
+/// 2.5×10⁵ pairs of points with per-sample directions and step lengths from ~10⁻⁴ m to ~0.1 m
+/// (finer than the 0.125 m lattice) its change is at most `slope × distance` (+ 1e-12 for
+/// rounding). Control: the same pairs against a fifth of the bound are broken on every expression.
 #[test]
 fn an_expression_keeps_its_range_and_slope() {
     let exprs = [
@@ -150,18 +374,28 @@ fn an_expression_keeps_its_range_and_slope() {
             boxed(Expr::Abs(boxed(Expr::Sines { wavelength: 9.0, salt: 2 }))),
             boxed(Expr::Value { spacing_log2: -3, amplitude: 0.5, salt: 0 }),
         ),
+        Expr::Mul(
+            boxed(Expr::Value { spacing_log2: 2, amplitude: 3.0, salt: 1 }),
+            boxed(Expr::Sines { wavelength: 19.0, salt: 4 }),
+        ),
     ];
     for (n, e) in exprs.iter().enumerate() {
         let (lo, hi) = e.range();
         let slope = e.slope();
         let mut worst: f64 = 0.0;
         let mut broken_small = 0;
-        for (x, y) in points(50_000, 300.0) {
+        for (i, (x, y)) in points(50_000, 300.0).enumerate() {
             let v = e.eval(x, y, 3);
             assert!(v >= lo - 1e-12 && v <= hi + 1e-12, "expr {n}: {v} outside [{lo}, {hi}]");
-            // A partner a short way off, in a direction from the same stream.
-            let (dx, dy) = (unit_from(5, n as u64) - 0.5, unit_from(6, n as u64) - 0.5);
-            let (dx, dy) = (dx * 0.37, dy * 0.37);
+            let idx = (n as u64) * 100_000 + i as u64;
+            let (mut ux, uy) = (unit_from(5, idx) - 0.5, unit_from(6, idx) - 0.5);
+            if ux == 0.0 && uy == 0.0 {
+                ux = 0.5;
+            }
+            // Step scales from 2^-4 (0.0625 m) down to 2^-13 (~1.2e-4 m), all below 0.125 m.
+            let step_scale = exp2i(-4 - (i % 10) as i32);
+            let norm = (ux * ux + uy * uy).sqrt();
+            let (dx, dy) = (ux / norm * step_scale, uy / norm * step_scale);
             let w = e.eval(x + dx, y + dy, 3);
             let distance = (dx * dx + dy * dy).sqrt();
             let ratio = (w - v).abs() / distance;
@@ -289,7 +523,6 @@ fn value_noise_is_bounded_continuous_and_keyed() {
     assert!(correlation.abs() < 0.05, "two salts correlate: {correlation}");
     let variance = aa / count - (a / count).powi(2);
     assert!(variance > 0.05, "variance {variance}");
-    // Control: salt 0 is the seed itself, so the same salt correlates fully.
     assert_eq!(keyed(9, 0), 9);
     assert_ne!(keyed(9, 1), keyed(9, 2));
 }
@@ -316,36 +549,69 @@ fn the_expression_digest_is_pinned() {
             }
         }
     }
-    assert_ne!(h, 0);
+    assert_ne!(h, EXPRESSION_DIGEST);
 }
 
 /// The digest `reference_digest` must give on every platform.
-const EXPRESSION_DIGEST: u64 = 0xc7d7_bf0c_6f8c_666d;
+const EXPRESSION_DIGEST: u64 = 0x483c_7ff2_c7eb_498f;
 
-/// K4's lint. Criterion, written first: the sources of this module (this file's `recipe.rs`, with
-/// its tests left out) contain no call in [`BANNED_CALLS`]; the density noise and hashes and the
-/// portable sine it builds on contain none either. Controls: a planted call of each banned name,
-/// as a method and as a path, is found with its line; the same text in a comment, a doc comment
-/// and a string is not a call; a name that is only part of another (`sin_turns`, `fn sin`) is not.
+/// K4's lint (B3). Criterion, written first: `recipe.rs`, the production slice of `voxel/world.rs`
+/// (`voxelise_chunk`, `height_field_cover`, …), `voxel/mod.rs`, the density noise/hash slice and
+/// `trig.rs` contain no call or function-item reference in [`BANNED_CALLS`] (27 names including
+/// `mul_add`). Controls: every banned name is caught as `.name()`, `.name::<f64>()`, `f64::name(x)`
+/// and `.map(f64::name)`; calls after `'"'`, escaped char literals, raw strings, nested block
+/// comments and lifetimes are caught while text inside comments and string literals is ignored.
 #[test]
 fn generators_call_no_transcendentals() {
+    let world_prod = production_part(include_str!("../voxel/world.rs"));
+    assert!(world_prod.contains("pub fn voxelise_chunk") && world_prod.contains("pub fn height_field_cover"));
     for (file, source) in [
         ("recipe.rs", include_str!("../recipe.rs")),
+        ("voxel/world.rs (production)", world_prod),
+        ("voxel/mod.rs", include_str!("../voxel/mod.rs")),
         ("density.rs (noise and hash part)", noise_part(include_str!("../density.rs"))),
         ("trig.rs", include_str!("../trig.rs")),
     ] {
         let found = banned_calls(source);
-        assert!(found.is_empty(), "{file} calls a platform transcendental: {found:?}");
+        assert!(found.is_empty(), "{file} calls a banned function: {found:?}");
     }
+    assert!(BANNED_CALLS.contains(&"mul_add"));
     for name in BANNED_CALLS {
         let method = format!("fn f(x: f64) -> f64 {{\n    x.{name}()\n}}\n");
         assert_eq!(banned_calls(&method), vec![(2, name)], "method .{name}()");
+        let turbofish = format!("fn f(x: f64) -> f64 {{\n    x.{name}::<f64>()\n}}\n");
+        assert_eq!(banned_calls(&turbofish), vec![(2, name)], "turbofish .{name}::<f64>()");
         let path = format!("fn f(x: f64) -> f64 {{\n    f64::{name}(x)\n}}\n");
         assert_eq!(banned_calls(&path), vec![(2, name)], "path f64::{name}(x)");
+        let fn_ptr = format!("fn f(v: &[f64]) {{\n    let _ = v.iter().copied().map(f64::{name});\n}}\n");
+        assert_eq!(banned_calls(&fn_ptr), vec![(2, name)], "fn item f64::{name}");
     }
+    // Char literal containing `"`, escaped char literals, raw strings, nested block comments, lifetimes.
+    assert_eq!(banned_calls("let q = '\"'; let y = x.sin();\n"), vec![(1, "sin")]);
+    assert_eq!(
+        banned_calls("let a = '\\''; let b = '\\\\'; let y = x.mul_add(1.0, 2.0);\n"),
+        vec![(1, "mul_add")]
+    );
+    assert_eq!(
+        banned_calls("let s = r#\"not \"code\" x.cos()\"#;\nlet b = br#\"y.exp()\"#; let z = f64::sin;\n"),
+        vec![(2, "sin")]
+    );
+    assert_eq!(
+        banned_calls("/* outer /* inner x.cos() */ still comment y.exp() */ let z = x.hypot(1.0);\n"),
+        vec![(1, "hypot")]
+    );
+    assert_eq!(
+        banned_calls("fn g<'a>(s: &'a str, x: f64) -> f64 {\n    let _ = s;\n    x.powi(3)\n}\n"),
+        vec![(3, "powi")]
+    );
     let harmless = "// x.sin() in a comment\n/// y.exp(1.0) in a doc comment\nlet s = \"z.cos()\";\n/* a.ln()\n b.powf(2.0) */ let t = 1.0;\nfn sin(x: f64) -> f64 { x }\nlet u = sin_turns(0.5) + x.sqrt() + x.floor() + x.abs();\n";
     assert_eq!(banned_calls(harmless), vec![], "{harmless}");
     assert_eq!(banned_calls("let a = x.sin(); let b = y.exp();\nlet c = z.hypot(1.0);\n").len(), 3);
+}
+
+fn production_part(source: &'static str) -> &'static str {
+    let end = source.find("\n#[cfg(test)]").expect("voxel/world.rs has #[cfg(test)]");
+    &source[..end]
 }
 
 /// The part of `density.rs` that is the noise and the hashes: from `fn lattice` to `noise_digest_bytes`.

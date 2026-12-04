@@ -221,7 +221,7 @@ impl WorldGrid {
     /// The volume a sample point stands for, cubic metres: `pitch³ / k³`.
     #[must_use]
     pub fn sample_volume(&self) -> f64 {
-        self.pitch.powi(3) / f64::from(u32::from(self.supersample).pow(3))
+        self.pitch * self.pitch * self.pitch / f64::from(u32::from(self.supersample).pow(3))
     }
 }
 
@@ -884,7 +884,10 @@ pub fn height_field_cover(b: &Aabb, f: &HeightField, height_at: impl Fn(f64, f64
     let (dx, dy) = (b.hi.x - b.lo.x, b.hi.y - b.lo.y);
     let reach = 0.5 * (dx * dx + dy * dy).sqrt();
     let h = height_at(cx, cy);
-    let spread = f.slope * reach + 1e-9 * (f.amplitude + slack) + slack;
+    let spread = f.slope * (reach + 1e-14 * scale) + 1e-9 * (f.amplitude + slack) + slack;
+    if !h.is_finite() || !spread.is_finite() {
+        return Cover::Mixed;
+    }
     if b.lo.z > h + spread {
         return Cover::Outside;
     }

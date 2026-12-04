@@ -18,30 +18,35 @@ recipe is data (`RecipeSpec`, JSON, with a schema), bounded (`MAX_RECIPE_LAYERS`
 
 1. **Randomness is an integer hash** (`cav_core::density::hash3`, `recipe::unit_from`,
    `recipe::keyed`), never a clock, a counter, a thread id or `rand`.
-2. **Only exactly rounded operations**: `+ − × ÷ √`, `floor`, `abs`, `min`, `max`, integer
+2. **Only exactly rounded operations**: `+ − × ÷ √`, `floor`, `ceil`, `abs`, `min`, `max`, integer
    arithmetic, and the portable sine of turns (`cav_core::trig::sin_turns`). **No platform
-   transcendental**: `sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 ln log log2 log10
-   powf powi hypot cbrt` (`BANNED_CALLS`), whose last bits Rust documents as able to differ by
-   platform and version. `generators_call_no_transcendentals` reads the sources of `recipe.rs`,
-   the noise and hash part of `density.rs` and `trig.rs` and refuses any. A power of two is
-   `exp2i` (built from the exponent bits), not `powi`.
-3. **Positions from integer cell indices** (`vertex_coordinate`: `origin + pitch × (32·key + i)`
-   with an `i64` index), never from the chunk's own corner (`chunk_local_coordinate` is the wrong
-   way, kept as a control). Neighbours then compute a shared vertex alike
+   transcendental or fused multiply-add**: `sin cos tan sin_cos asin acos atan atan2 sinh cosh tanh
+   asinh acosh atanh exp exp2 exp_m1 ln ln_1p log log2 log10 powf powi hypot cbrt mul_add`
+   (`BANNED_CALLS`), whose last bits differ across platforms or wasm32.
+   `generators_call_no_transcendentals` scans `recipe.rs`, the production code of `voxel/world.rs`
+   and `voxel/mod.rs`, the noise and hash part of `density.rs` and `trig.rs` and refuses any call or
+   function-item reference. A power of two is `exp2i` (built from the exponent bits), not `powi`.
+3. **Positions from global integer cell indices** (`sample_coordinate`:
+   `origin + pitch × ((32·key + local) + (sub + ½)/k)` and `vertex_coordinate`:
+   `origin + pitch × (32·key + i)` with an `i64` global index), never from the chunk's own corner
+   (`chunk_local_sample_coordinate` and `chunk_local_coordinate` are the wrong way, kept as
+   controls). Neighbours then compute shared faces and vertices alike bit for bit
    (`neighbours_agree_on_shared_faces`). A lattice of a noise has a spacing of `2^k` metres
    (`spacing_log2`), so `x · 2⁻ᵏ` is exact.
-4. **A new node declares its `range` and `slope`** (interval arithmetic and a bound on the
-   gradient's length): the layer's `cover` says Inside, Outside or Mixed from them, so a wrong
-   bound is a wrong chunk. `an_expression_keeps_its_range_and_slope` samples both, with a control
-   that a slope of a fifth of the bound is broken.
+4. **A new node declares its `range`, `slope` and forward rounding bound** (interval arithmetic,
+   every sub-expression within ±`MAX_EXPRESSION_MAGNITUDE`, and a bound on the gradient's length):
+   the layer's `cover` says Inside, Outside or Mixed from them, so a wrong bound is a wrong chunk.
+   `an_expression_keeps_its_range_and_slope` samples both, with a control that a slope of a fifth
+   of the bound is broken, and `generated_chunks_equal_the_raster_oracle` holds `Generator::chunk`
+   bit for bit against `Generator::raster_chunk`.
 
 ## A new kind of node (`Expr`)
 
 1. A variant of `Expr` in `crates/cav-core/src/recipe.rs`; documented, with units and the range
    it can take.
-2. Its arm in `eval`, `range`, `slope`, `size`, `validate_at` and `write` (the canonical bytes
-   `Recipe::hash` covers: a new tag byte, every number as its bits). The compiler finds each
-   `match`.
+2. Its arm in `eval`, `range`, `slope`, `summary`, `check_tree`, `check_coordinates` and `write`
+   (the canonical bytes `Recipe::hash` covers: a new tag byte, every number as its bits). The
+   compiler finds each `match`.
 3. The same variant in `ExprSpec` (`crates/cav-sim/src/world/recipe.rs`) and its `From` arm.
 4. A test that holds its range and slope, and a line in `reference_recipe` if it should be held
    to the bit in the page (`reference_digest` then changes: pin the new value in
@@ -59,8 +64,8 @@ voxeliser skips pieces whose bounds do not reach the chunk).
 
 A change that makes any chunk come out differently bumps `RECIPE_VERSION` (recipes) and
 `VOXELISER_VERSION` (`crates/cav-core/src/voxel/world.rs`; cached chunks are keyed by it). Never
-regenerate a validation fixture to pass: list what moved in the slice notes (S25 §7.31 is the
-example: `town`'s terrain moved when its `f64::sin` became the portable one).
+regenerate a validation fixture to pass: list what moved in the slice notes (S25 §7.33 is the
+example: `town`'s terrain replaced `f64::sin` with the portable sine).
 
 ## The web tier
 

@@ -179,7 +179,10 @@
 # TASK-S29-03 (long runs read in windows): 15 new quick tests (cav-sim: tests/long_runs.rs; cav:
 # cli_run_reads_a_window; cav-app: timeline/transport long-run window tests); merged with main after
 # TASK-S11-11 and TASK-S25-34: quick 1081 + 15 = 1096.
-quick 1096
+# TASK-S24-05 (recipe format and deterministic chunk generation): 17 new quick tests (cav-core: 12 in
+# recipe::tests; cav-sim: 5 in world::tests::recipe); merged with main after TASK-S29-03:
+# quick 1096 + 17 = 1113.
+quick 1113
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 gpu 82

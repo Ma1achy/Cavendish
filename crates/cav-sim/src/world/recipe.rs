@@ -19,14 +19,15 @@ use crate::spec::SpecError;
 
 /// A height as a function of horizontal position, as data; see [`Expr`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub enum ExprSpec {
-    /// A constant, metres (or a dimensionless factor).
+    /// A constant, metres (or a dimensionless factor), within ±1e8.
     Const(f64),
     /// Value noise on a lattice of spacing `2^spacing_log2` metres, in `[−amplitude, amplitude]`.
     Value {
         /// Base-2 logarithm of the lattice spacing, metres, −16 to 40.
         spacing_log2: i32,
-        /// The largest magnitude, metres.
+        /// The largest magnitude, metres (`0` to `1e8`).
         #[schemars(extend("x-unit" = "m"))]
         amplitude: f64,
         /// Keys the lattice values with the recipe's seed; 0 is the seed itself.
@@ -35,7 +36,7 @@ pub enum ExprSpec {
     },
     /// Three octaves of crossed sines, in `[−1, 1]`: the rolling hills.
     Sines {
-        /// The longest wavelength, metres; positive.
+        /// The longest wavelength, metres, `1e-6` to `1e12`.
         #[schemars(extend("x-unit" = "m"))]
         wavelength: f64,
         /// Keys the phases with the recipe's seed; 0 is the seed itself.
@@ -56,6 +57,7 @@ pub enum ExprSpec {
 
 /// One layer of a recipe; see [`Layer`]. Earlier layers take precedence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub enum LayerSpec {
     /// A box with its faces along the axes.
     Slab {

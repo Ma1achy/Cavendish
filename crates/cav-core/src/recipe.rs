@@ -4,8 +4,9 @@
 //! A **recipe** is data: a seed and an ordered list of [`Layer`]s, each a box ([`Layer::Slab`]) or
 //! a height field whose surface is an expression ([`Layer::HeightField`], [`Expr`]). The first
 //! layer that holds a point owns it, as the world's pieces always did. A recipe is bounded
-//! ([`MAX_RECIPE_LAYERS`], [`MAX_EXPRESSION_DEPTH`], [`MAX_EXPRESSION_NODES`], row X7 of
-//! `docs/slices/S25.md`), versioned ([`RECIPE_VERSION`]) and hashed ([`Recipe::hash`]).
+//! ([`MAX_RECIPE_LAYERS`], [`MAX_EXPRESSION_DEPTH`], [`MAX_EXPRESSION_NODES`],
+//! [`MAX_EXPRESSION_MAGNITUDE`], row X7 of `docs/slices/S25.md`), versioned ([`RECIPE_VERSION`])
+//! and hashed ([`Recipe::hash`]).
 //!
 //! **A chunk is a pure function of `(recipe, grid, key)`.** [`Generator::chunk`] makes the chunk
 //! `key` from the layers alone: no state, no clock, no order. So the same chunk comes out on any
@@ -16,18 +17,21 @@
 //!    (splitmix64's finaliser on integers), and the phases of [`Expr::Sines`] from [`unit_from`].
 //! 2. **Only exactly-rounded operations.** `+ − × ÷`, `sqrt`, `floor`, `abs`, `min` and `max`
 //!    of `f64`, which IEEE 754 fixes to the last bit, and the portable sine
-//!    ([`crate::trig::sin_turns`], itself only `+ − ×`). **No platform transcendental** (`sin`,
-//!    `cos`, `exp`, `ln`, `powf`, `powi`, `hypot`, …): Rust documents their last bits as able to
-//!    differ between platforms and versions. The source check [`banned_calls`] refuses them in
-//!    this module (`generators_call_no_transcendentals`).
-//! 3. **Positions from integer cell indices.** A vertex of the chunk lattice is
-//!    `origin + pitch × (32·key + i)` with the index an `i64` ([`vertex_coordinate`]), so the two
-//!    chunks that share a face compute the same number for the same vertex. A position built from
-//!    the chunk's own corner (`corner + pitch × i`, [`chunk_local_coordinate`]) rounds differently
-//!    in each and the face disagrees. The voxeliser's own sample points are made from the chunk's
-//!    corner (`Grid::coordinate`); they are exact, and so equal in every chunk, whenever the
-//!    grid's origin and pitch are dyadic (`2⁻ᵏ` m, [`is_dyadic`]); for any other pitch each
-//!    chunk is still the same bits on every platform, which is what the determinism rows hold.
+//!    ([`crate::trig::sin_turns`], itself only `+ − ×`). **No platform transcendental or fused
+//!    multiply-add** (`sin`, `cos`, `exp`, `ln`, `powf`, `powi`, `hypot`, `mul_add`, …): Rust
+//!    documents transcendentals' last bits as able to differ between platforms and versions, and
+//!    `mul_add` uses software `fma` on wasm32 without FMA. The source check [`banned_calls`]
+//!    refuses them across this module and the voxeliser helpers it reaches
+//!    (`generators_call_no_transcendentals`).
+//! 3. **Positions from global integer cell indices.** Every sample point in [`Generator::chunk`]
+//!    is [`sample_coordinate`] (`origin + pitch × ((32·key + local) + (sub + ½)/k)` with the
+//!    global cell index in `i64`), and every vertex of the chunk lattice is [`vertex_coordinate`]
+//!    (`origin + pitch × (32·key + i)`). Because `32·key + 32 == 32·(key + 1) + 0` as integers
+//!    and every index within ±[`MAX_KEY`] converts to `f64` without rounding, two chunks sharing a
+//!    boundary compute the same coordinate bit for bit on any grid. Building positions from a
+//!    chunk's own corner (`corner + pitch × local`, [`chunk_local_coordinate`] /
+//!    [`chunk_local_sample_coordinate`]) rounds differently on non-dyadic pitches and is kept only
+//!    as the control arm in tests.
 //!
 //! Frames and units: the world's frame (x east, y north, z up), metres; a height field's
 //! expression is a height in metres of a point `(x, y)`; materials are the world's indices.
@@ -39,12 +43,13 @@
 use crate::Vec3;
 use crate::density::{fade, hash3};
 use crate::trig::sin_turns;
+use crate::voxel::morton::{self, decode, span};
 use crate::voxel::shape::Cover;
 use crate::voxel::world::{
-    CHUNK_SIDE, Chunk, ChunkKey, HeightField, MAX_MATERIALS, Piece, Solid, WorldGrid, height_field_cover,
-    voxelise_chunk,
+    CHUNK_CELLS, CHUNK_DEPTH, CHUNK_SIDE, Chunk, ChunkKey, HeightField, MAX_CHUNK_WORK, MAX_KEY,
+    MAX_MATERIALS, Piece, Solid, WorldGrid, cell_index, height_field_cover,
 };
-use crate::voxel::{Aabb, VoxelError};
+use crate::voxel::{Aabb, Budget, Leaf, MAX_SUPERSAMPLE, VoxTree, VoxelError};
 
 /// The most layers a recipe may have (row X7).
 pub const MAX_RECIPE_LAYERS: usize = 64;
@@ -60,15 +65,30 @@ pub const RECIPE_VERSION: u32 = 1;
 pub const MIN_SPACING_LOG2: i32 = -16;
 /// The coarsest lattice spacing of [`Expr::Value`]: `2^MAX_SPACING_LOG2` metres.
 pub const MAX_SPACING_LOG2: i32 = 40;
+/// The largest magnitude a constant, an amplitude or any sub-expression's range may take, metres
+/// (or dimensionless): reaches past a planet's radius while keeping interval products finite and
+/// rounding far below a millimetre.
+pub const MAX_EXPRESSION_MAGNITUDE: f64 = 1.0e8;
+/// The shortest wavelength of [`Expr::Sines`], metres (1 µm).
+pub const MIN_WAVELENGTH: f64 = 1.0e-6;
+/// The longest wavelength of [`Expr::Sines`], metres.
+pub const MAX_WAVELENGTH: f64 = 1.0e12;
+/// The most floating-point rounding an expression may accumulate from its real-valued formula,
+/// metres: refuses cancellation-then-amplification chains whose step jumps could rival a cell.
+pub const MAX_EXPRESSION_ROUNDING: f64 = 1.0e-3;
 /// Vertices along each side of a chunk's lattice: `32 + 1`, the last shared with the neighbour.
 pub const FACE_VERTICES: usize = CHUNK_SIDE as usize + 1;
+
+/// `2⁴⁴`: the ceiling on `|coord| / spacing` and `4 |coord| / wavelength` over a height field's
+/// rectangle, eight bits below `2⁵²` where `f64` loses fractional lattice coordinates and turns.
+const MAX_PHASE_COORD: f64 = 17_592_186_044_416.0;
 
 /// A height as a function of horizontal position, as data. Every node has a range and a slope
 /// bound ([`Self::range`], [`Self::slope`]) so a layer's `cover` can say Inside, Outside or Mixed
 /// without sampling every cell (`docs/research/worlds.md` §1).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    /// A constant, metres (or a dimensionless factor).
+    /// A constant, metres (or a dimensionless factor), within ±[`MAX_EXPRESSION_MAGNITUDE`].
     Const(f64),
     /// Value noise on a lattice of spacing `2^spacing_log2` metres through the origin, in
     /// `[−amplitude, amplitude]` (integer-hashed lattice values blended by Perlin's quintic
@@ -76,7 +96,7 @@ pub enum Expr {
     Value {
         /// Base-2 logarithm of the lattice spacing, metres: [`MIN_SPACING_LOG2`] to [`MAX_SPACING_LOG2`].
         spacing_log2: i32,
-        /// The noise's largest magnitude, metres.
+        /// The noise's largest magnitude, metres (`0` to [`MAX_EXPRESSION_MAGNITUDE`]).
         amplitude: f64,
         /// Keys the lattice values, with the recipe's seed. 0 uses the seed itself.
         salt: u32,
@@ -85,7 +105,7 @@ pub enum Expr {
     /// `[−1, 1]`: the rolling hills of the first terrain (`Terrain`, which this is bit for bit),
     /// with the portable sine. Phases from the keyed seed.
     Sines {
-        /// The longest wavelength, metres; positive.
+        /// The longest wavelength, metres, [`MIN_WAVELENGTH`] to [`MAX_WAVELENGTH`].
         wavelength: f64,
         /// Keys the phases, with the recipe's seed. 0 uses the seed itself.
         salt: u32,
@@ -178,14 +198,15 @@ pub const fn keyed(seed: u64, salt: u32) -> u64 {
 const OCTAVES: [f64; 3] = [1.0 / 1.75, 0.5 / 1.75, 0.25 / 1.75];
 
 /// The hills: `Σ wᵢ sin(2π(x 2ⁱ/λ + pₓ)) sin(2π(y 2ⁱ/λ + p_y))` over three octaves, in `[−1, 1]`,
-/// the phases `p` (turns) from `seed`. The portable sine of an angle in turns.
+/// the phases `p` (turns) from `seed`. The portable sine of an angle in turns, symmetric in `x`
+/// and `y` (`x · 2ⁱ / λ` and `y · 2ⁱ / λ` each scale by an exact power of two before dividing).
 #[must_use]
 pub fn sines(x: f64, y: f64, wavelength: f64, seed: u64) -> f64 {
     let mut sum = 0.0;
     for (o, weight) in OCTAVES.iter().enumerate() {
-        let k = f64::from(1u32 << o) / wavelength;
+        let scale = f64::from(1u32 << o);
         let (px, py) = (unit_from(seed, 2 * o as u64), unit_from(seed, 2 * o as u64 + 1));
-        sum += weight * sin_turns(x * f64::from(1u32 << o) / wavelength + px) * sin_turns(y * k + py);
+        sum += weight * sin_turns(x * scale / wavelength + px) * sin_turns(y * scale / wavelength + py);
     }
     sum
 }
@@ -230,6 +251,15 @@ pub fn value_noise_2d(u: f64, v: f64, seed: u64) -> f64 {
 /// steepest slope `15/8` times the largest difference of two lattice values, 2.
 const VALUE_SLOPE: f64 = 3.75;
 
+#[derive(Clone, Copy)]
+struct CheckedExpr {
+    lo: f64,
+    hi: f64,
+    slope: f64,
+    max_mag: f64,
+    rounding: f64,
+}
+
 impl Expr {
     /// The expression at `(x, y)`, metres, with the recipe's `seed`.
     #[must_use]
@@ -250,11 +280,18 @@ impl Expr {
     }
 
     /// `(least, greatest)` the expression can be, for any `(x, y)` and seed: interval arithmetic.
+    /// Any `NaN` in a sub-expression propagates as `(NaN, NaN)` (never an inverted interval).
     #[must_use]
     pub fn range(&self) -> (f64, f64) {
         match self {
             Self::Const(v) => (*v, *v),
-            Self::Value { amplitude, .. } => (-amplitude.abs(), amplitude.abs()),
+            Self::Value { amplitude, .. } => {
+                if amplitude.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (-amplitude.abs(), amplitude.abs())
+                }
+            }
             Self::Sines { .. } => (-1.0, 1.0),
             Self::Add(a, b) => {
                 let ((al, ah), (bl, bh)) = (a.range(), b.range());
@@ -263,22 +300,36 @@ impl Expr {
             Self::Mul(a, b) => {
                 let ((al, ah), (bl, bh)) = (a.range(), b.range());
                 let p = [al * bl, al * bh, ah * bl, ah * bh];
-                (
-                    p.iter().copied().fold(f64::INFINITY, f64::min),
-                    p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                )
+                if p.iter().any(|v| v.is_nan()) {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (
+                        p.iter().copied().fold(f64::INFINITY, f64::min),
+                        p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    )
+                }
             }
             Self::Min(a, b) => {
                 let ((al, ah), (bl, bh)) = (a.range(), b.range());
-                (al.min(bl), ah.min(bh))
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (al.min(bl), ah.min(bh))
+                }
             }
             Self::Max(a, b) => {
                 let ((al, ah), (bl, bh)) = (a.range(), b.range());
-                (al.max(bl), ah.max(bh))
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (al.max(bl), ah.max(bh))
+                }
             }
             Self::Abs(a) => {
                 let (l, h) = a.range();
-                if l >= 0.0 {
+                if l.is_nan() || h.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else if l >= 0.0 {
                     (l, h)
                 } else if h <= 0.0 {
                     (-h, -l)
@@ -296,7 +347,10 @@ impl Expr {
         match self {
             Self::Const(_) => 0.0,
             Self::Value { spacing_log2, amplitude, .. } => {
-                std::f64::consts::SQRT_2 * VALUE_SLOPE * amplitude.abs() * exp2i(-spacing_log2)
+                std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * amplitude.abs()
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
             }
             Self::Sines { wavelength, .. } => sines_slope(*wavelength),
             Self::Add(a, b) => a.slope() + b.slope(),
@@ -309,7 +363,106 @@ impl Expr {
         }
     }
 
+    /// Summary of range, slope, peak intermediate magnitude and forward rounding error across the
+    /// tree, for [`LayerSolid`].
+    fn summary(&self) -> CheckedExpr {
+        match self {
+            Self::Const(v) => CheckedExpr { lo: *v, hi: *v, slope: 0.0, max_mag: v.abs(), rounding: 0.0 },
+            Self::Value { spacing_log2, amplitude, .. } => {
+                let mag = amplitude.abs();
+                let slope =
+                    std::f64::consts::SQRT_2 * VALUE_SLOPE * mag * exp2i((-spacing_log2).clamp(-1022, 1023));
+                CheckedExpr { lo: -mag, hi: mag, slope, max_mag: mag, rounding: 16.0 * f64::EPSILON * mag }
+            }
+            Self::Sines { wavelength, .. } => CheckedExpr {
+                lo: -1.0,
+                hi: 1.0,
+                slope: sines_slope(*wavelength),
+                max_mag: 1.0,
+                rounding: 16.0 * f64::EPSILON,
+            },
+            Self::Add(a, b) => {
+                let (ca, cb) = (a.summary(), b.summary());
+                let (lo, hi) = (ca.lo + cb.lo, ca.hi + cb.hi);
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let own_mag = lo.abs().max(hi.abs());
+                let rounding =
+                    ca.rounding + cb.rounding + f64::EPSILON * (mag_a + mag_b + ca.rounding + cb.rounding);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: ca.slope + cb.slope,
+                    max_mag: ca.max_mag.max(cb.max_mag).max(own_mag),
+                    rounding,
+                }
+            }
+            Self::Mul(a, b) => {
+                let (ca, cb) = (a.summary(), b.summary());
+                let p = [ca.lo * cb.lo, ca.lo * cb.hi, ca.hi * cb.lo, ca.hi * cb.hi];
+                let (lo, hi) = if p.iter().any(|v| v.is_nan()) {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (
+                        p.iter().copied().fold(f64::INFINITY, f64::min),
+                        p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    )
+                };
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let own_mag = lo.abs().max(hi.abs());
+                let rounding = (mag_a + ca.rounding) * cb.rounding
+                    + mag_b * ca.rounding
+                    + f64::EPSILON * (mag_a + ca.rounding) * (mag_b + cb.rounding);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: mag_a * cb.slope + mag_b * ca.slope,
+                    max_mag: ca.max_mag.max(cb.max_mag).max(own_mag),
+                    rounding,
+                }
+            }
+            Self::Min(a, b) | Self::Max(a, b) => {
+                let (ca, cb) = (a.summary(), b.summary());
+                let (lo, hi) = if ca.lo.is_nan() || ca.hi.is_nan() || cb.lo.is_nan() || cb.hi.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else if matches!(self, Self::Min(..)) {
+                    (ca.lo.min(cb.lo), ca.hi.min(cb.hi))
+                } else {
+                    (ca.lo.max(cb.lo), ca.hi.max(cb.hi))
+                };
+                let own_mag = lo.abs().max(hi.abs());
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: ca.slope.max(cb.slope),
+                    max_mag: ca.max_mag.max(cb.max_mag).max(own_mag),
+                    rounding: ca.rounding.max(cb.rounding),
+                }
+            }
+            Self::Abs(a) => {
+                let ca = a.summary();
+                let (lo, hi) = if ca.lo.is_nan() || ca.hi.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else if ca.lo >= 0.0 {
+                    (ca.lo, ca.hi)
+                } else if ca.hi <= 0.0 {
+                    (-ca.hi, -ca.lo)
+                } else {
+                    (0.0, (-ca.lo).max(ca.hi))
+                };
+                let own_mag = lo.abs().max(hi.abs());
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: ca.slope,
+                    max_mag: ca.max_mag.max(own_mag),
+                    rounding: ca.rounding,
+                }
+            }
+        }
+    }
+
     /// The nodes of the expression, and its depth (a leaf is depth 1).
+    #[cfg(test)]
     fn size(&self) -> (usize, usize) {
         match self {
             Self::Const(_) | Self::Value { .. } | Self::Sines { .. } => (1, 1),
@@ -326,51 +479,184 @@ impl Expr {
 
     /// Checks the expression's bounds and numbers; `at` names where it is, for the message.
     ///
-    /// The depth is checked before recursing into a child, so a tree built too deep is refused
-    /// at [`MAX_EXPRESSION_DEPTH`] and never walked to its end. (Building one has already used
-    /// the stack; a reader of untrusted files must bound its own nesting, as the scene loader
-    /// does.)
+    /// Both depth and node count are checked before recursing further, so a tree built too deep or
+    /// too wide is refused in `O(MAX_EXPRESSION_NODES)` steps, and every intermediate node's
+    /// `range()`, `slope()` and forward rounding bound are verified finite and in range.
     ///
     /// # Errors
     /// When it nests deeper than [`MAX_EXPRESSION_DEPTH`], has more than [`MAX_EXPRESSION_NODES`]
-    /// nodes, or a number is not finite or out of range.
+    /// nodes, or any leaf or intermediate range, slope or rounding bound is out of range.
     pub fn validate(&self, at: &str) -> Result<(), VoxelError> {
-        self.validate_at(at, 1)?;
-        let (nodes, _) = self.size();
-        if nodes > MAX_EXPRESSION_NODES {
-            return Err(VoxelError(format!("{at}: {nodes} nodes; at most {MAX_EXPRESSION_NODES}")));
-        }
+        let mut nodes = 0usize;
+        self.check_tree(at, 1, &mut nodes)?;
         Ok(())
     }
 
-    fn validate_at(&self, at: &str, depth: usize) -> Result<(), VoxelError> {
+    fn check_tree(&self, at: &str, depth: usize, nodes: &mut usize) -> Result<CheckedExpr, VoxelError> {
         if depth > MAX_EXPRESSION_DEPTH {
             return Err(VoxelError(format!("{at}: nests deeper than {MAX_EXPRESSION_DEPTH}")));
         }
-        match self {
-            Self::Const(v) if !v.is_finite() => Err(VoxelError(format!("{at}: constant {v} is not finite"))),
+        *nodes += 1;
+        if *nodes > MAX_EXPRESSION_NODES {
+            return Err(VoxelError(format!("{at}: more than {MAX_EXPRESSION_NODES} nodes")));
+        }
+        let mut checked = match self {
+            Self::Const(v) => {
+                if !(v.is_finite() && v.abs() <= MAX_EXPRESSION_MAGNITUDE) {
+                    return Err(VoxelError(format!(
+                        "{at}: constant {v} must be finite and within ±{MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                CheckedExpr { lo: *v, hi: *v, slope: 0.0, max_mag: v.abs(), rounding: 0.0 }
+            }
             Self::Value { spacing_log2, amplitude, .. } => {
                 if !(MIN_SPACING_LOG2..=MAX_SPACING_LOG2).contains(spacing_log2) {
                     return Err(VoxelError(format!(
                         "{at}: spacing_log2 {spacing_log2} must be from {MIN_SPACING_LOG2} to {MAX_SPACING_LOG2}"
                     )));
                 }
-                if !amplitude.is_finite() {
-                    return Err(VoxelError(format!("{at}: amplitude {amplitude} is not finite")));
+                if !(amplitude.is_finite() && *amplitude >= 0.0 && *amplitude <= MAX_EXPRESSION_MAGNITUDE) {
+                    return Err(VoxelError(format!(
+                        "{at}: amplitude {amplitude} m must be finite and in 0..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                let slope = std::f64::consts::SQRT_2 * VALUE_SLOPE * *amplitude * exp2i(-spacing_log2);
+                CheckedExpr {
+                    lo: -*amplitude,
+                    hi: *amplitude,
+                    slope,
+                    max_mag: *amplitude,
+                    rounding: 16.0 * f64::EPSILON * *amplitude,
+                }
+            }
+            Self::Sines { wavelength, .. } => {
+                if !(wavelength.is_finite() && (MIN_WAVELENGTH..=MAX_WAVELENGTH).contains(wavelength)) {
+                    return Err(VoxelError(format!(
+                        "{at}: wavelength {wavelength} m must be in {MIN_WAVELENGTH}..={MAX_WAVELENGTH}"
+                    )));
+                }
+                CheckedExpr {
+                    lo: -1.0,
+                    hi: 1.0,
+                    slope: sines_slope(*wavelength),
+                    max_mag: 1.0,
+                    rounding: 16.0 * f64::EPSILON,
+                }
+            }
+            Self::Add(a, b) => {
+                let ca = a.check_tree(at, depth + 1, nodes)?;
+                let cb = b.check_tree(at, depth + 1, nodes)?;
+                let (lo, hi) = (ca.lo + cb.lo, ca.hi + cb.hi);
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let rounding =
+                    ca.rounding + cb.rounding + f64::EPSILON * (mag_a + mag_b + ca.rounding + cb.rounding);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: ca.slope + cb.slope,
+                    max_mag: ca.max_mag.max(cb.max_mag),
+                    rounding,
+                }
+            }
+            Self::Mul(a, b) => {
+                let ca = a.check_tree(at, depth + 1, nodes)?;
+                let cb = b.check_tree(at, depth + 1, nodes)?;
+                let p = [ca.lo * cb.lo, ca.lo * cb.hi, ca.hi * cb.lo, ca.hi * cb.hi];
+                if p.iter().any(|v| !v.is_finite()) {
+                    return Err(VoxelError(format!("{at}: product overflows")));
+                }
+                let lo = p.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let rounding = (mag_a + ca.rounding) * cb.rounding
+                    + mag_b * ca.rounding
+                    + f64::EPSILON * (mag_a + ca.rounding) * (mag_b + cb.rounding);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: mag_a * cb.slope + mag_b * ca.slope,
+                    max_mag: ca.max_mag.max(cb.max_mag),
+                    rounding,
+                }
+            }
+            Self::Min(a, b) | Self::Max(a, b) => {
+                let ca = a.check_tree(at, depth + 1, nodes)?;
+                let cb = b.check_tree(at, depth + 1, nodes)?;
+                let (lo, hi) = if matches!(self, Self::Min(..)) {
+                    (ca.lo.min(cb.lo), ca.hi.min(cb.hi))
+                } else {
+                    (ca.lo.max(cb.lo), ca.hi.max(cb.hi))
+                };
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: ca.slope.max(cb.slope),
+                    max_mag: ca.max_mag.max(cb.max_mag),
+                    rounding: ca.rounding.max(cb.rounding),
+                }
+            }
+            Self::Abs(a) => {
+                let ca = a.check_tree(at, depth + 1, nodes)?;
+                let (lo, hi) = if ca.lo >= 0.0 {
+                    (ca.lo, ca.hi)
+                } else if ca.hi <= 0.0 {
+                    (-ca.hi, -ca.lo)
+                } else {
+                    (0.0, (-ca.lo).max(ca.hi))
+                };
+                CheckedExpr { lo, hi, slope: ca.slope, max_mag: ca.max_mag, rounding: ca.rounding }
+            }
+        };
+        let own_mag = checked.lo.abs().max(checked.hi.abs());
+        checked.max_mag = checked.max_mag.max(own_mag);
+        if !(checked.lo.is_finite()
+            && checked.hi.is_finite()
+            && checked.lo <= checked.hi
+            && own_mag <= MAX_EXPRESSION_MAGNITUDE)
+        {
+            return Err(VoxelError(format!(
+                "{at}: sub-expression range [{}, {}] must be finite and within ±{MAX_EXPRESSION_MAGNITUDE}",
+                checked.lo, checked.hi
+            )));
+        }
+        if !(checked.slope.is_finite() && checked.slope >= 0.0) {
+            return Err(VoxelError(format!("{at}: slope {} is not finite", checked.slope)));
+        }
+        if !(checked.rounding.is_finite() && checked.rounding <= MAX_EXPRESSION_ROUNDING) {
+            return Err(VoxelError(format!(
+                "{at}: rounding error {:.3e} m exceeds {MAX_EXPRESSION_ROUNDING} m",
+                checked.rounding
+            )));
+        }
+        Ok(checked)
+    }
+
+    fn check_coordinates(&self, at: &str, reach_coord: f64) -> Result<(), VoxelError> {
+        match self {
+            Self::Const(_) => Ok(()),
+            Self::Value { spacing_log2, .. } => {
+                let lattice_coord = reach_coord * exp2i(-spacing_log2);
+                if !(lattice_coord.is_finite() && lattice_coord < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at spacing 2^{spacing_log2} m exceeds lattice precision"
+                    )));
                 }
                 Ok(())
             }
-            Self::Sines { wavelength, .. }
-                if !(wavelength.is_finite() && *wavelength > 0.0 && *wavelength < 1e12) =>
-            {
-                Err(VoxelError(format!("{at}: wavelength {wavelength} m must be positive and below 1e12")))
+            Self::Sines { wavelength, .. } => {
+                let turns = 4.0 * reach_coord / *wavelength;
+                if !(turns.is_finite() && turns < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at wavelength {wavelength:e} m exceeds phase precision"
+                    )));
+                }
+                Ok(())
             }
-            Self::Const(_) | Self::Sines { .. } => Ok(()),
             Self::Add(a, b) | Self::Mul(a, b) | Self::Min(a, b) | Self::Max(a, b) => {
-                a.validate_at(at, depth + 1)?;
-                b.validate_at(at, depth + 1)
+                a.check_coordinates(at, reach_coord)?;
+                b.check_coordinates(at, reach_coord)
             }
-            Self::Abs(a) => a.validate_at(at, depth + 1),
+            Self::Abs(a) => a.check_coordinates(at, reach_coord),
         }
     }
 
@@ -416,7 +702,8 @@ impl Recipe {
     /// # Errors
     /// When there are more than [`MAX_RECIPE_LAYERS`] layers, a material is not below
     /// [`MAX_MATERIALS`], a box or rectangle is empty or not finite, a height field's underside
-    /// is not below the lowest its surface can be, or an expression is out of bounds.
+    /// is not below the lowest its surface can be, or an expression or its lattice spacing over
+    /// the rectangle is out of bounds.
     pub fn validate(&self) -> Result<(), VoxelError> {
         if self.layers.len() > MAX_RECIPE_LAYERS {
             return Err(VoxelError(format!(
@@ -440,9 +727,13 @@ impl Recipe {
                     if !(lo[0] < hi[0] && lo[1] < hi[1]) {
                         return Err(VoxelError(format!("{at}: lo {lo:?} must be south-west of hi {hi:?}")));
                     }
-                    height.validate(&format!("{at}.height"))?;
-                    let lowest = height.range().0;
-                    if *bottom >= lowest {
+                    let height_at = format!("{at}.height");
+                    let mut nodes = 0usize;
+                    let checked = height.check_tree(&height_at, 1, &mut nodes)?;
+                    let reach_coord = lo[0].abs().max(hi[0].abs()).max(lo[1].abs()).max(hi[1].abs()) + 1024.0;
+                    height.check_coordinates(&height_at, reach_coord)?;
+                    let lowest = checked.lo;
+                    if bottom.partial_cmp(&lowest) != Some(std::cmp::Ordering::Less) {
                         return Err(VoxelError(format!(
                             "{at}.bottom: {bottom} m must be below the lowest surface, {lowest} m"
                         )));
@@ -540,17 +831,22 @@ pub struct LayerSolid {
     seed: u64,
     range: (f64, f64),
     slope: f64,
+    max_mag: f64,
+    rounding: f64,
 }
 
 impl LayerSolid {
     /// The layer `layer` of a recipe with seed `seed`.
     #[must_use]
     pub fn new(layer: Layer, seed: u64) -> Self {
-        let (range, slope) = match &layer {
-            Layer::Slab { .. } => ((0.0, 0.0), 0.0),
-            Layer::HeightField { height, .. } => (height.range(), height.slope()),
+        let (range, slope, max_mag, rounding) = match &layer {
+            Layer::Slab { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0),
+            Layer::HeightField { height, .. } => {
+                let c = height.summary();
+                ((c.lo, c.hi), c.slope, c.max_mag, c.rounding)
+            }
         };
-        Self { layer, seed, range, slope }
+        Self { layer, seed, range, slope, max_mag, rounding }
     }
 
     /// The layer's surface height at `(x, y)`, metres; `None` for a slab.
@@ -575,9 +871,10 @@ impl Solid for LayerSolid {
     fn bounds(&self) -> Aabb {
         match &self.layer {
             Layer::Slab { lo, hi, .. } => Aabb::new(Vec3::from_array(*lo), Vec3::from_array(*hi)),
-            Layer::HeightField { lo, hi, bottom, .. } => {
-                Aabb::new(Vec3::new(lo[0], lo[1], *bottom), Vec3::new(hi[0], hi[1], self.range.1))
-            }
+            Layer::HeightField { lo, hi, bottom, .. } => Aabb::new(
+                Vec3::new(lo[0], lo[1], *bottom),
+                Vec3::new(hi[0], hi[1], self.range.1 + 2.0 * self.rounding),
+            ),
         }
     }
 
@@ -610,14 +907,14 @@ impl Solid for LayerSolid {
                 }
             }
             Layer::HeightField { lo, hi, bottom, height, .. } => {
-                let amplitude = self.range.0.abs().max(self.range.1.abs());
+                let amplitude = self.max_mag.max(2.0e9 * self.rounding);
                 height_field_cover(
                     b,
                     &HeightField {
                         lo: *lo,
                         hi: *hi,
                         bottom: *bottom,
-                        top: self.range.1,
+                        top: self.range.1 + 2.0 * self.rounding,
                         slope: self.slope,
                         amplitude,
                     },
@@ -629,7 +926,7 @@ impl Solid for LayerSolid {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Generating chunks.
+// Generating chunks on global integer cell coordinates.
 
 /// A recipe made ready to generate: its layers as solids and its hash. `Sync`, so threads share
 /// one.
@@ -664,27 +961,167 @@ impl Generator {
         &self.solids
     }
 
-    /// The layers as the world's pieces ([`Piece`]), for the voxeliser or a world built beside
-    /// other pieces.
+    /// The layers as the world's pieces ([`Piece`]), for a world built beside other pieces.
     #[must_use]
     pub fn pieces(&self) -> Vec<Piece<'_>> {
         self.solids.iter().map(|s| Piece { solid: s, material: s.material() }).collect()
     }
 
-    /// Chunk `key` on `grid`: a pure function of the recipe, the grid and the key. `None` when it
-    /// holds nothing.
+    /// Chunk `key` on `grid`: a pure function of the recipe, the grid and the key, with every
+    /// sample point placed from its global `i64` cell index ([`sample_coordinate`]). `None` when
+    /// it holds nothing.
     ///
     /// # Errors
-    /// As [`voxelise_chunk`].
+    /// When `key` is outside ±[`MAX_KEY`], `grid` is not positive/finite or `supersample` is out
+    /// of `1..=MAX_SUPERSAMPLE`, or the chunk passes [`MAX_CHUNK_WORK`].
     pub fn chunk(&self, grid: &WorldGrid, key: ChunkKey) -> Result<Option<Chunk>, VoxelError> {
-        voxelise_chunk(&self.pieces(), grid, key)
+        self.chunk_by(grid, key, &|local, sub| global_sample(grid, key, local, sub))
+    }
+
+    /// [`Self::chunk`] with sample points computed from the chunk's own corner
+    /// ([`chunk_local_sample_coordinate`]): the wrong way, kept for control arms in tests.
+    ///
+    /// # Errors
+    /// As [`Self::chunk`].
+    pub fn chunk_local(&self, grid: &WorldGrid, key: ChunkKey) -> Result<Option<Chunk>, VoxelError> {
+        let corner = grid.chunk_box(key).lo;
+        self.chunk_by(grid, key, &|local, sub| local_sample(corner, grid.pitch, grid.supersample, local, sub))
+    }
+
+    fn chunk_by(
+        &self,
+        grid: &WorldGrid,
+        key: ChunkKey,
+        sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    ) -> Result<Option<Chunk>, VoxelError> {
+        check_chunk_inputs(grid, key)?;
+        let pieces = self.pieces();
+        let whole = sample_box_by(grid.supersample, [0; 3], CHUNK_SIDE, sample_at);
+        let near: Vec<Piece<'_>> =
+            pieces.iter().copied().filter(|p| p.solid.bounds().overlaps(&whole)).collect();
+        if near.is_empty() {
+            return Ok(None);
+        }
+        let full = u32::from(grid.supersample).pow(3) as u8;
+        let mut walk = GlobalChunkWalk {
+            supersample: grid.supersample,
+            full,
+            sample_at,
+            leaves: Vec::new(),
+            work: 0,
+            max_work: MAX_CHUNK_WORK,
+        };
+        walk.visit(&near, 0, CHUNK_DEPTH)?;
+        if walk.leaves.is_empty() {
+            return Ok(None);
+        }
+        let mut palette: Vec<u8> = walk.leaves.iter().map(|l| l.material).collect();
+        palette.sort_unstable();
+        palette.dedup();
+        for leaf in &mut walk.leaves {
+            leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+        }
+        let samples: u64 = walk.leaves.iter().map(Leaf::samples).sum();
+        let tree = VoxTree::build_within(grid.chunk_grid(key), walk.leaves, samples as f64, Budget::DEFAULT)?;
+        Ok(Some(Chunk { key, tree, palette }))
+    }
+
+    /// The raster oracle for [`Self::chunk`]: every finest cell classified sample by sample from
+    /// the same global `i64` cell coordinates, with no `cover` pruning. Returns `(counts, world
+    /// materials)` laid out as [`Chunk::expand`].
+    ///
+    /// # Errors
+    /// When `key` is outside ±[`MAX_KEY`] or `grid` is invalid.
+    pub fn raster_chunk(&self, grid: &WorldGrid, key: ChunkKey) -> Result<(Vec<u8>, Vec<u8>), VoxelError> {
+        check_chunk_inputs(grid, key)?;
+        let pieces = self.pieces();
+        let sample_at = |local: [u32; 3], sub: [u32; 3]| global_sample(grid, key, local, sub);
+        let mut counts = vec![0u8; CHUNK_CELLS];
+        let mut materials = vec![0u8; CHUNK_CELLS];
+        let mut work = 0u64;
+        for z in 0..CHUNK_SIDE {
+            for y in 0..CHUNK_SIDE {
+                for x in 0..CHUNK_SIDE {
+                    if let Some((count, material)) =
+                        classify_cell(&pieces, grid.supersample, [x, y, z], &sample_at, &mut work)
+                    {
+                        let i = cell_index([x, y, z]);
+                        counts[i] = count;
+                        materials[i] = material;
+                    }
+                }
+            }
+        }
+        Ok((counts, materials))
+    }
+
+    /// The `32 × 32` boundary cells `(count, world_material)` on chunk `key`'s upper shared plane
+    /// `local[axis] = 32` (`axis` in `0..3`), evaluated across all layers in precedence order from
+    /// global `i64` cell indices. By construction (`32·key + 32 == 32·(key + 1) + 0`), this equals
+    /// the low face `local[axis] = 0` of `self.chunk(grid, key + unit(axis))` bit for bit.
+    ///
+    /// # Errors
+    /// When `key` is outside ±[`MAX_KEY`], `axis >= 3`, or `grid` is invalid.
+    pub fn shared_face(
+        &self,
+        grid: &WorldGrid,
+        key: ChunkKey,
+        axis: usize,
+    ) -> Result<Vec<(u8, u8)>, VoxelError> {
+        self.shared_face_by(grid, key, axis, &|local, sub| global_sample(grid, key, local, sub))
+    }
+
+    /// [`Self::shared_face`] with sample points computed from chunk `key`'s own corner
+    /// ([`chunk_local_sample_coordinate`]): the control arm for `neighbours_agree_on_shared_faces`.
+    ///
+    /// # Errors
+    /// As [`Self::shared_face`].
+    pub fn shared_face_chunk_local(
+        &self,
+        grid: &WorldGrid,
+        key: ChunkKey,
+        axis: usize,
+    ) -> Result<Vec<(u8, u8)>, VoxelError> {
+        let corner = grid.chunk_box(key).lo;
+        self.shared_face_by(grid, key, axis, &|local, sub| {
+            local_sample(corner, grid.pitch, grid.supersample, local, sub)
+        })
+    }
+
+    fn shared_face_by(
+        &self,
+        grid: &WorldGrid,
+        key: ChunkKey,
+        axis: usize,
+        sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    ) -> Result<Vec<(u8, u8)>, VoxelError> {
+        check_chunk_inputs(grid, key)?;
+        if axis >= 3 {
+            return Err(VoxelError(format!("axis {axis} must be 0, 1 or 2")));
+        }
+        let pieces = self.pieces();
+        let mut out = Vec::with_capacity((CHUNK_SIDE * CHUNK_SIDE) as usize);
+        let mut work = 0u64;
+        for b in 0..CHUNK_SIDE {
+            for a in 0..CHUNK_SIDE {
+                let cell = match axis {
+                    0 => [CHUNK_SIDE, a, b],
+                    1 => [a, CHUNK_SIDE, b],
+                    _ => [a, b, CHUNK_SIDE],
+                };
+                out.push(
+                    classify_cell(&pieces, grid.supersample, cell, sample_at, &mut work).unwrap_or((0, 0)),
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// The surface heights of height-field layer `layer` at the `33 × 33` vertices of chunk
     /// `key`'s horizontal footprint, x fastest, metres. Each vertex's position is
     /// [`vertex_coordinate`] of its global integer index, so the vertices a chunk shares with its
     /// neighbours (the last row and column are the next chunk's first) are the same bits in both.
-    /// `None` when `layer` is not a height field.
+    /// `None` when `layer` is not a height field or `key` lies outside ±[`MAX_KEY`].
     #[must_use]
     pub fn vertex_heights(&self, layer: usize, grid: &WorldGrid, key: ChunkKey) -> Option<Vec<f64>> {
         self.vertex_heights_by(layer, grid, key, |origin, pitch, _, _, global| {
@@ -716,6 +1153,7 @@ impl Generator {
         key: ChunkKey,
         position: impl Fn(f64, f64, f64, u32, i64) -> f64,
     ) -> Option<Vec<f64>> {
+        let key = ChunkKey::checked(key.x, key.y, key.z)?;
         let solid = self.solids.get(layer)?;
         solid.height(0.0, 0.0)?;
         let side = i64::from(CHUNK_SIDE);
@@ -730,6 +1168,196 @@ impl Generator {
         }
         Some(out)
     }
+}
+
+fn check_chunk_inputs(grid: &WorldGrid, key: ChunkKey) -> Result<(), VoxelError> {
+    if ChunkKey::checked(key.x, key.y, key.z).is_none() {
+        return Err(VoxelError(format!("chunk key {:?} is outside ±{MAX_KEY}", key.to_array())));
+    }
+    if !(grid.pitch.is_finite() && grid.pitch > 0.0) {
+        return Err(VoxelError(format!("pitch: {} m must be a positive number", grid.pitch)));
+    }
+    if !grid.origin.to_array().iter().all(|v| v.is_finite()) {
+        return Err(VoxelError(format!("origin {:?} is not finite", grid.origin.to_array())));
+    }
+    if !(1..=MAX_SUPERSAMPLE).contains(&grid.supersample) {
+        return Err(VoxelError(format!(
+            "supersample: {} must be from 1 to {MAX_SUPERSAMPLE}",
+            grid.supersample
+        )));
+    }
+    Ok(())
+}
+
+fn global_sample(grid: &WorldGrid, key: ChunkKey, local: [u32; 3], sub: [u32; 3]) -> Vec3 {
+    let side = i64::from(CHUNK_SIDE);
+    Vec3::new(
+        sample_coordinate(
+            grid.origin.x,
+            grid.pitch,
+            key.x * side + i64::from(local[0]),
+            sub[0],
+            grid.supersample,
+        ),
+        sample_coordinate(
+            grid.origin.y,
+            grid.pitch,
+            key.y * side + i64::from(local[1]),
+            sub[1],
+            grid.supersample,
+        ),
+        sample_coordinate(
+            grid.origin.z,
+            grid.pitch,
+            key.z * side + i64::from(local[2]),
+            sub[2],
+            grid.supersample,
+        ),
+    )
+}
+
+fn local_sample(corner: Vec3, pitch: f64, supersample: u8, local: [u32; 3], sub: [u32; 3]) -> Vec3 {
+    Vec3::new(
+        chunk_local_sample_coordinate(corner.x, pitch, local[0], sub[0], supersample),
+        chunk_local_sample_coordinate(corner.y, pitch, local[1], sub[1], supersample),
+        chunk_local_sample_coordinate(corner.z, pitch, local[2], sub[2], supersample),
+    )
+}
+
+fn sample_box_by(
+    supersample: u8,
+    corner: [u32; 3],
+    side: u32,
+    sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+) -> Aabb {
+    let last = u32::from(supersample.saturating_sub(1));
+    let end = corner.map(|c| c + side - 1);
+    Aabb::new(sample_at(corner, [0; 3]), sample_at(end, [last; 3]))
+}
+
+fn classify_cell(
+    pieces: &[Piece<'_>],
+    supersample: u8,
+    cell: [u32; 3],
+    sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    work: &mut u64,
+) -> Option<(u8, u8)> {
+    let k = u32::from(supersample);
+    let mut per = [0u16; MAX_MATERIALS + 1];
+    let mut inside = 0u8;
+    for c in 0..k {
+        for b in 0..k {
+            for a in 0..k {
+                let point = sample_at(cell, [a, b, c]);
+                for piece in pieces {
+                    *work += 1;
+                    if piece.solid.contains(point) {
+                        per[usize::from(piece.material)] += 1;
+                        inside += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if inside == 0 {
+        return None;
+    }
+    let mut best = 0usize;
+    for m in 1..per.len() {
+        if per[m] > per[best] {
+            best = m;
+        }
+    }
+    Some((inside, best as u8))
+}
+
+struct GlobalChunkWalk<'a, F> {
+    supersample: u8,
+    full: u8,
+    sample_at: &'a F,
+    leaves: Vec<Leaf>,
+    work: u64,
+    max_work: u64,
+}
+
+impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
+    fn spend(&mut self) -> Result<(), VoxelError> {
+        if self.work > self.max_work {
+            return Err(VoxelError(format!(
+                "voxelising a chunk would take more than {} box and sample tests: use fewer overlapping \
+                 pieces, a coarser pitch or less supersampling",
+                self.max_work
+            )));
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, pieces: &[Piece<'_>], key: u32, level: u8) -> Result<(), VoxelError> {
+        let corner = decode(key);
+        let side = 1u32 << level;
+        let boxed = sample_box_by(self.supersample, corner, side, self.sample_at);
+        let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            self.work += 1;
+            match piece.solid.cover(&boxed) {
+                Cover::Outside => {}
+                Cover::Inside if active.is_empty() => {
+                    self.spend()?;
+                    self.leaves.push(Leaf { key, level, count: self.full, material: piece.material });
+                    return Ok(());
+                }
+                _ => active.push(*piece),
+            }
+        }
+        self.spend()?;
+        if active.is_empty() {
+            return Ok(());
+        }
+        if level == 0 {
+            let found = classify_cell(&active, self.supersample, corner, self.sample_at, &mut self.work);
+            self.spend()?;
+            if let Some((count, material)) = found {
+                self.leaves.push(Leaf { key, level, count, material });
+            }
+            return Ok(());
+        }
+        let before = self.leaves.len();
+        for octant in 0..8 {
+            self.visit(&active, morton::child(key, level, octant), level - 1)?;
+        }
+        let new = &self.leaves[before..];
+        if new.len() == 8
+            && new
+                .iter()
+                .all(|l| l.level == level - 1 && l.count == new[0].count && l.material == new[0].material)
+        {
+            let merged = Leaf { key, level, count: new[0].count, material: new[0].material };
+            self.leaves.truncate(before);
+            self.leaves.push(merged);
+        }
+        debug_assert!(self.leaves.len() <= before + span(level) as usize);
+        Ok(())
+    }
+}
+
+/// The coordinate of sub-sample `sub` (0 to `supersample − 1`) of global cell `cell` along one
+/// axis: `origin + pitch × (cell + (sub + ½) / supersample)`, metres. `cell` is a signed 64-bit
+/// global cell index (`32·key + local`), exact in `f64` for every key within ±[`MAX_KEY`], so
+/// adjacent chunks compute identical coordinates on shared boundaries.
+#[must_use]
+pub fn sample_coordinate(origin: f64, pitch: f64, cell: i64, sub: u32, supersample: u8) -> f64 {
+    let k = f64::from(supersample);
+    origin + pitch * (cell as f64 + (f64::from(sub) + 0.5) / k)
+}
+
+/// The coordinate of sub-sample `sub` of local cell `local` built from a chunk's own `corner`:
+/// `corner + pitch × (local + (sub + ½) / supersample)`. Rounds differently in adjacent chunks
+/// unless `pitch` and `origin` are dyadic. The wrong way, kept as a control arm.
+#[must_use]
+pub fn chunk_local_sample_coordinate(corner: f64, pitch: f64, local: u32, sub: u32, supersample: u8) -> f64 {
+    let k = f64::from(supersample);
+    corner + pitch * (f64::from(local) + (f64::from(sub) + 0.5) / k)
 }
 
 /// The coordinate of vertex `index` (a global integer cell index) along one axis: `origin + pitch
@@ -821,70 +1449,245 @@ pub fn reference_digest() -> u64 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The lint: no platform transcendental in a generator.
+// The lint: no platform transcendental or fused multiply-add in a generator.
 
-/// The functions a generator may not call: Rust documents their last bits as non-deterministic
-/// across platforms and versions (`f64` docs, "Unspecified precision"). `sqrt`, `floor`, `abs`,
-/// `min`, `max`, `mul_add` and the arithmetic operators are exactly specified and not listed.
-pub const BANNED_CALLS: [&str; 26] = [
+/// The functions a generator may not call or name: Rust documents transcendentals' last bits as
+/// non-deterministic across platforms and versions (`f64` docs, "Unspecified precision"), and
+/// `mul_add` lowers to software `fma` on wasm32 without FMA (`docs/research/rigid-bodies.md` §4).
+/// `sqrt`, `floor`, `ceil`, `abs`, `min`, `max` and the arithmetic operators are fixed by IEEE 754.
+pub const BANNED_CALLS: [&str; 27] = [
     "sin", "cos", "tan", "sin_cos", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh",
     "acosh", "atanh", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log", "log2", "log10", "powf", "powi",
-    "hypot", "cbrt",
+    "hypot", "cbrt", "mul_add",
 ];
 
-/// The calls of [`BANNED_CALLS`] in Rust source `source`: `(line, name)`, 1-based lines. Comments
-/// and string literals are not code and are skipped. A call is `.name(` (a method) or `::name(` (a
-/// path), anything else (a variable `sin`, a function `fn sin_turns`) is not.
+/// The calls or function-item references of [`BANNED_CALLS`] in Rust `source`: `(line, name)`,
+/// 1-based lines. Comments (including nested `/* /* */ */` block comments), string literals, raw
+/// string literals and character literals are stripped first. Matches `.name(` / `.name::<`
+/// (method calls) and `::name` (direct calls `f64::sin(x)` as well as function-item references
+/// like `.map(f64::sin)` or `let f = f64::sin;`).
 #[must_use]
 pub fn banned_calls(source: &str) -> Vec<(usize, &'static str)> {
+    let stripped: Vec<char> = strip_source(source).chars().collect();
     let mut found = Vec::new();
-    let mut in_block = false;
-    for (n, line) in source.lines().enumerate() {
-        let code = strip_line(line, &mut in_block);
-        for name in BANNED_CALLS {
-            for needle in [format!(".{name}("), format!("::{name}("), format!(".{name}::<")] {
-                if code.contains(&needle) {
-                    found.push((n + 1, name));
+    let mut line = 1usize;
+    let mut i = 0usize;
+    while i < stripped.len() {
+        let c = stripped[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < stripped.len() && is_ident_continue(stripped[i]) {
+                i += 1;
+            }
+            let ident: String = stripped[start..i].iter().collect();
+            if let Some(&name) = BANNED_CALLS.iter().find(|&&b| b == ident) {
+                let prev = prev_non_ws(&stripped, start);
+                let next = next_non_ws(&stripped, i);
+                let after_colon_colon = prev
+                    .and_then(|p| p.checked_sub(1).map(|q| (stripped[q], stripped[p])))
+                    == Some((':', ':'));
+                let after_single_dot = prev.is_some_and(|p| {
+                    stripped[p] == '.' && p.checked_sub(1).is_none_or(|q| stripped[q] != '.')
+                });
+                let before_call_or_turbofish = next.is_some_and(|n| {
+                    stripped[n] == '(' || (stripped[n] == ':' && stripped.get(n + 1).copied() == Some(':'))
+                });
+                if after_colon_colon || (after_single_dot && before_call_or_turbofish) {
+                    found.push((line, name));
                 }
             }
+            continue;
         }
+        i += 1;
     }
     found
 }
 
-/// `line` without comments and the insides of string literals; `in_block` carries `/* */`.
-fn strip_line(line: &str, in_block: &mut bool) -> String {
-    let mut out = String::new();
-    let bytes: Vec<char> = line.chars().collect();
-    let mut i = 0;
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn prev_non_ws(chars: &[char], from: usize) -> Option<usize> {
+    let mut j = from;
+    while j > 0 {
+        j -= 1;
+        if !chars[j].is_whitespace() {
+            return Some(j);
+        }
+    }
+    None
+}
+
+fn next_non_ws(chars: &[char], from: usize) -> Option<usize> {
+    let mut j = from;
+    while j < chars.len() {
+        if !chars[j].is_whitespace() {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Replaces comments, string literals, raw string literals and character literals with spaces while
+/// keeping every `\n` in place so 1-based line numbers stay exact.
+fn strip_source(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
     let mut in_string = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if *in_block {
-            if c == '*' && next == Some('/') {
-                *in_block = false;
+    let mut raw_hashes: Option<usize> = None;
+
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '\n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if c == '/' && next == Some('*') {
+                block_depth += 1;
+                out.push_str("  ");
+                i += 2;
+            } else if c == '*' && next == Some('/') {
+                block_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+            } else {
+                out.push(' ');
                 i += 1;
             }
-        } else if in_string {
-            if c == '\\' {
+            continue;
+        }
+        if let Some(hashes) = raw_hashes {
+            if c == '"'
+                && i + 1 + hashes <= chars.len()
+                && chars[i + 1..i + 1 + hashes].iter().all(|&h| h == '#')
+            {
+                for _ in 0..=hashes {
+                    out.push(' ');
+                }
+                raw_hashes = None;
+                i += 1 + hashes;
+            } else {
+                out.push(' ');
                 i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if c == '\\' {
+                out.push(' ');
+                if next == Some('\n') {
+                    i += 1;
+                } else if next.is_some() {
+                    out.push(' ');
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             } else if c == '"' {
                 in_string = false;
+                out.push(' ');
+                i += 1;
+            } else {
+                out.push(' ');
+                i += 1;
             }
-        } else if c == '/' && next == Some('/') {
-            break;
-        } else if c == '/' && next == Some('*') {
-            *in_block = true;
-            i += 1;
-        } else if c == '"' {
-            in_string = true;
-        } else {
-            out.push(c);
+            continue;
         }
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            block_depth = 1;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if c == 'r' && is_raw_string_prefix(&chars, i) {
+            let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+            if chars.get(i + 1 + hashes).copied() == Some('"') {
+                raw_hashes = Some(hashes);
+                for _ in 0..=hashes + 1 {
+                    out.push(' ');
+                }
+                i += hashes + 2;
+                continue;
+            }
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if c == '\''
+            && let Some(end) = char_literal_end(&chars, i)
+        {
+            for _ in i..=end {
+                out.push(' ');
+            }
+            i = end + 1;
+            continue;
+        }
+        out.push(c);
         i += 1;
     }
     out
+}
+
+/// Whether `chars[i] == 'r'` can introduce a raw string (`r"..."`, `br"..."`, `cr"..."`, not the
+/// tail of an identifier such as `for` or `bar`).
+fn is_raw_string_prefix(chars: &[char], i: usize) -> bool {
+    if i == 0 || !is_ident_continue(chars[i - 1]) {
+        return true;
+    }
+    matches!(chars[i - 1], 'b' | 'c') && (i < 2 || !is_ident_continue(chars[i - 2]))
+}
+
+/// Inclusive end index of a character literal starting at `chars[i] == '\''`, or `None` when the
+/// apostrophe is a lifetime or label (`'a`, `'static`, `'_`).
+fn char_literal_end(chars: &[char], i: usize) -> Option<usize> {
+    let first = *chars.get(i + 1)?;
+    if first == '\n' || first == '\'' {
+        return None;
+    }
+    if first == '\\' {
+        let escaped = *chars.get(i + 2)?;
+        if escaped == '\n' {
+            return None;
+        }
+        let mut j = i + 3;
+        while j < chars.len() && chars[j] != '\n' {
+            if chars[j] == '\'' {
+                return Some(j);
+            }
+            j += 1;
+        }
+        None
+    } else if chars.get(i + 2).copied() == Some('\'') {
+        Some(i + 2)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
