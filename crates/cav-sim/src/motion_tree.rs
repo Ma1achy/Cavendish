@@ -462,6 +462,14 @@ impl Cycle {
 pub trait Frames {
     /// The pose of body `body` (an index into the scene's bodies) at `t` seconds.
     fn pose(&self, body: usize, t: Time) -> Pose;
+    /// The world-frame velocity (m/s) of body `body`'s centre at `t`.
+    fn velocity(&self, _body: usize, _t: Time) -> [f64; 3] {
+        [0.0; 3]
+    }
+    /// The world-frame angular velocity (rad/s) of body `body` at `t`.
+    fn spin(&self, _body: usize, _t: Time) -> [f64; 3] {
+        [0.0; 3]
+    }
     /// Adds the times in `[lo, hi]` at which body `body`'s pose has a kink.
     fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>);
     /// Whether (and how) body `body`'s pose repeats.
@@ -849,15 +857,51 @@ impl Node {
             }
             Self::Scale { factor, node, .. } => scaled(node.velocity(t, gravity, frames), *factor),
             Self::In { frame, node } => {
-                let v = node.velocity(t, gravity, frames);
-                let q = frames.pose(*frame, t).rotation;
-                if q.is_identity() { v } else { q.rotate(Vec3::from_array(v)).to_array() }
+                let local_pos = node.eval(t, gravity, frames).position;
+                let local_vel = Vec3::from_array(node.velocity(t, gravity, frames));
+                let frame_pose = frames.pose(*frame, t);
+                let v_frame = Vec3::from_array(frames.velocity(*frame, t));
+                let w_frame = Vec3::from_array(frames.spin(*frame, t));
+                let (r_world, v_rel) = if frame_pose.rotation.is_identity() {
+                    (local_pos, local_vel)
+                } else {
+                    (frame_pose.rotation.rotate(local_pos), frame_pose.rotation.rotate(local_vel))
+                };
+                (v_frame + w_frame.cross(r_world) + v_rel).to_array()
             }
         }
     }
 
-    /// Appends `(frame_body, query_time)` for every `In` node that [`Self::eval`] at `t` will ask
-    /// `frames` for, so [`crate::Poses::pose`] can evaluate reachable frames bottom-up iteratively.
+    /// World-frame angular velocity `[wx, wy, wz]` (rad/s) of [`Self::eval`]'s rotation at `t`
+    /// (zero unless the tree passes through an `In` frame that turns).
+    #[must_use]
+    pub fn spin(&self, t: Time, frames: &dyn Frames) -> V {
+        match self {
+            Self::Plain(_) | Self::Walk { .. } | Self::Keys { .. } | Self::Sum(_) => [0.0; 3],
+            Self::Sequence { ends, nodes } => {
+                let k = ends.partition_point(|&end| Time::from_seconds(end) <= t);
+                if k < nodes.len() { nodes[k].spin(t, frames) } else { [0.0; 3] }
+            }
+            Self::Repeat { period, node } => node.spin(Time::from_seconds(t.rem(*period)), frames),
+            Self::Warp { map, node } => {
+                let rate = map.rate_at(t);
+                if rate == 0.0 { [0.0; 3] } else { scaled(node.spin(map.apply(t), frames), rate) }
+            }
+            Self::Reverse { about, node } => scaled(node.spin((-t).add_exact(2.0 * about), frames), -1.0),
+            Self::Mirror { node, .. } | Self::Scale { node, .. } => node.spin(t, frames),
+            Self::In { frame, node } => {
+                let w_frame = Vec3::from_array(frames.spin(*frame, t));
+                let w_local = Vec3::from_array(node.spin(t, frames));
+                let q = frames.pose(*frame, t).rotation;
+                let w_rel = if q.is_identity() { w_local } else { q.rotate(w_local) };
+                (w_frame + w_rel).to_array()
+            }
+        }
+    }
+
+    /// Appends `(frame_body, query_time)` for every `In` node that [`Self::eval`] or
+    /// [`Self::velocity`] at `t` will ask `frames` for, so [`crate::Poses::pose`] and
+    /// [`crate::Poses::kinematics`] can evaluate reachable frames bottom-up iteratively.
     pub(crate) fn frame_queries(&self, t: Time, out: &mut Vec<(usize, Time)>) {
         match self {
             Self::Plain(_) | Self::Walk { .. } | Self::Keys { .. } => {}
@@ -868,6 +912,10 @@ impl Node {
                     nodes[k].frame_queries(t, out);
                 } else if let (Some(&end), Some(last)) = (ends.last(), nodes.last()) {
                     last.frame_queries(Time::from_seconds(end), out);
+                }
+                let kv = ends.partition_point(|&end| Time::from_seconds(end) <= t);
+                if kv != k && kv < nodes.len() {
+                    nodes[kv].frame_queries(t, out);
                 }
             }
             Self::Repeat { period, node } => node.frame_queries(Time::from_seconds(t.rem(*period)), out),

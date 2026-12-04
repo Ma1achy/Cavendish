@@ -688,10 +688,11 @@ fn mass_with<'a>(
     }
 }
 
-/// The ledger line of a live body's track at one shot, radians: what the point-mass bound
-/// (`crate::live`) says the body's recorded pose may be wrong by in the phase a tower reads out at
-/// `readout` (seconds on the scene's clock). Zero for a body that is not live, and for one whose
-/// law is a closed form (a flight is rounding). `mass` is the body's, kilograms.
+/// The ledger line of a live body's track (or of any stepped live frame it rides `In`) at one
+/// shot, radians: what the point-mass bound (`crate::live`) says the body's recorded pose may be
+/// wrong by in the phase a tower reads out at `readout` (seconds on the scene's clock). Zero when
+/// neither the body nor any frame it is in has a stepped live track. `mass` is the body's,
+/// kilograms.
 #[must_use]
 pub fn live_ledger(
     spec: &SceneSpec,
@@ -702,16 +703,44 @@ pub fn live_ledger(
     tower: Vec3,
     readout: impl Into<Time>,
 ) -> f64 {
-    let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
+    let Some(tracks) = poses.tracks() else { return 0.0 };
+    let stepped = poses.stepped_sources(n);
+    if stepped.is_empty() {
+        return 0.0;
+    }
+    let readout = readout.into();
     let place = |t: Time| poses.position(n, t);
-    let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+    let reach = crate::starters::reach(&spec.bodies[n]).max(spec.bodies[n].radius);
+    if stepped.as_slice() == [n] {
+        let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+        let source = crate::live::LiveBound {
+            mass,
+            reach: tracks.reach(n),
+            position: &place,
+            error: &error,
+            exists: spec.bodies[n].exists(),
+            breaks: spec.bodies[n].motion.breaks(),
+        };
+        let bound = reader.read(tower, &source, readout);
+        let bound = bound.lower.abs() + bound.upper.abs();
+        return if bound.is_nan() { f64::INFINITY } else { bound };
+    }
+    let error = |t: Time| {
+        let xn = poses.position(n, t);
+        stepped.iter().fold(0.0, |sum, &u| {
+            let Some(parts) = tracks.error_parts(u, t) else { return sum };
+            let arm = if u == n { reach } else { (xn - poses.position(u, t)).length() + reach };
+            sum + parts.translation() + if arm > 0.0 { arm * parts.rotation } else { 0.0 }
+        })
+    };
+    let lo = readout + (-2.0 * reader.instrument().half_sequence);
     let source = crate::live::LiveBound {
         mass,
-        reach: tracks.reach(n),
+        reach,
         position: &place,
         error: &error,
         exists: spec.bodies[n].exists(),
-        breaks: spec.bodies[n].motion.breaks(),
+        breaks: poses.breaks(n, lo, readout),
     };
     let bound = reader.read(tower, &source, readout);
     let bound = bound.lower.abs() + bound.upper.abs();

@@ -319,15 +319,41 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
             };
             // A body in another body's frame (`Motion::In`, directly or through a chain of frames)
             // is placed and turned by every reachable frame body's motion and orientation; its mass,
-            // shape, lifetime, folder and channel do not move the frame and are left out so editing
-            // them keeps the rider's cached contribution.
-            if !body.motion.frame_labels().is_empty() {
+            // shape, lifetime, folder and channel do not move a pre-baked frame and are left out so
+            // editing them keeps the rider's cached contribution. When a body or a reachable frame
+            // is `Motion::Live`, its integrated track also depends on its mass (or shape and
+            // materials when material-weighed) and on every spring-coupled live partner in its
+            // group (`cav_sim::live::Tracks::new`).
+            if !body.motion.frame_labels().is_empty() || body.motion.as_live().is_some() {
+                let live_inputs = |b: &cav_sim::BodySpec| -> String {
+                    let mass_bits = if b.mass == 0.0 { 0 } else { b.mass.to_bits() };
+                    match &b.shape {
+                        Some(shape) => match shape.materials(&spec.materials, "") {
+                            Ok(materials) => {
+                                format!("{mass_bits:016x} {} {}", json(shape), json(&materials))
+                            }
+                            Err(why) => format!("{mass_bits:016x} {} {why}", json(shape)),
+                        },
+                        None => format!("{mass_bits:016x}"),
+                    }
+                };
+                let springs_to = |l: &cav_sim::live::Live, target: usize| -> bool {
+                    l.law
+                        .springs
+                        .iter()
+                        .any(|s| matches!(s.to, cav_sim::live::SpringEnd::Body { body: b } if b == target))
+                };
+                let mut by_label: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(spec.bodies.len());
+                for (idx, b) in spec.bodies.iter().enumerate() {
+                    by_label.entry(b.label.as_str()).or_insert(idx);
+                }
                 let mut seen = vec![false; spec.bodies.len()];
                 seen[n] = true;
                 let mut queue = std::collections::VecDeque::from([n]);
                 while let Some(cur) = queue.pop_front() {
                     for label in spec.bodies[cur].motion.frame_labels() {
-                        if let Some(f) = spec.bodies.iter().position(|b| b.label == label)
+                        if let Some(&f) = by_label.get(label)
                             && !std::mem::replace(&mut seen[f], true)
                         {
                             let frame = &spec.bodies[f];
@@ -336,7 +362,31 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
                                 json(&frame.motion),
                                 json(&frame.orientation)
                             ));
+                            if frame.motion.as_live().is_some() {
+                                this.push_str(&format!(" {}", live_inputs(frame)));
+                            }
                             queue.push_back(f);
+                        }
+                    }
+                    if let Some(l) = spec.bodies[cur].motion.as_live() {
+                        for (j, other) in spec.bodies.iter().enumerate() {
+                            if j == cur {
+                                continue;
+                            }
+                            let Some(lj) = other.motion.as_live() else { continue };
+                            if lj.at == l.at
+                                && lj.step == l.step
+                                && (springs_to(l, j) || springs_to(lj, cur))
+                                && !std::mem::replace(&mut seen[j], true)
+                            {
+                                this.push_str(&format!(
+                                    " coupled {j} {} {} {}",
+                                    json(&other.motion),
+                                    json(&other.orientation),
+                                    live_inputs(other)
+                                ));
+                                queue.push_back(j);
+                            }
                         }
                     }
                 }

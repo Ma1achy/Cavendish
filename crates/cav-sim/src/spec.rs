@@ -804,9 +804,20 @@ impl BodySpec {
         self.pose_with_materials(&[], t, gravity)
     }
 
-    /// [`Self::pose`] given `scene`'s custom materials and gravity.
+    /// [`Self::pose`] in `scene`: resolves `In` frames and spring-coupled live tracks when `self`
+    /// is one of `scene.bodies` (or names a frame in `scene`), with `scene`'s custom materials and
+    /// gravity.
     #[must_use]
     pub fn pose_in(&self, scene: &SceneSpec, t: impl Into<cav_core::time::Time>) -> cav_core::Pose {
+        let t = t.into();
+        if let Some(n) = scene.bodies.iter().position(|b| std::ptr::eq(b, self)) {
+            return crate::Poses::of(scene, n).pose(n, t);
+        }
+        if !self.motion.frame_labels().is_empty()
+            && let Some(n) = scene.bodies.iter().position(|b| b == self)
+        {
+            return crate::Poses::of(scene, n).pose(n, t);
+        }
         self.pose_with_materials(&scene.materials, t, scene.array.instrument.gravity)
     }
 

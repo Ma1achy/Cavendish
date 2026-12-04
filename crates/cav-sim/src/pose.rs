@@ -399,6 +399,88 @@ impl Poses {
         }
     }
 
+    /// Body `n`'s pose, world-frame velocity (m/s), and world-frame angular velocity (rad/s) at
+    /// `t` (right-hand derivative at kinks).
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn kinematics(&self, n: usize, t: impl Into<Time>) -> (Pose, Vec3, Vec3) {
+        let t = t.into();
+        if self.uses[n].is_empty() {
+            return self.kinematics_with(n, t, &NoFrames);
+        }
+        let mut table = KinematicsFrames(HashMap::new());
+        let mut stack: Vec<(usize, Time, bool)> = vec![(n, t, false)];
+        let mut queries = Vec::new();
+        while let Some((body, tb, ready)) = stack.pop() {
+            if body >= self.nodes.len() || table.0.len() >= MAX_POSE_TABLE {
+                continue;
+            }
+            let key = (body, time_key(tb));
+            if table.0.contains_key(&key) {
+                continue;
+            }
+            if ready || self.uses[body].is_empty() {
+                let k = self.kinematics_with(body, tb, &table);
+                table.0.insert(key, k);
+                continue;
+            }
+            stack.push((body, tb, true));
+            queries.clear();
+            self.nodes[body].frame_queries(tb, &mut queries);
+            for &(frame, tf) in queries.iter().rev() {
+                if frame < self.nodes.len() && !table.0.contains_key(&(frame, time_key(tf))) {
+                    stack.push((frame, tf, false));
+                }
+            }
+        }
+        table
+            .0
+            .get(&(n, time_key(t)))
+            .copied()
+            .unwrap_or_else(|| (Pose::at(Vec3::ZERO), Vec3::ZERO, Vec3::ZERO))
+    }
+
+    fn kinematics_with(&self, n: usize, t: Time, frames: &dyn Frames) -> (Pose, Vec3, Vec3) {
+        if let Some(tracks) = &self.live
+            && let Some(sample) = tracks.sample(n, t)
+        {
+            let spin = tracks.spin(n, t).unwrap_or([0.0; 3]);
+            // Before `live.at` `Tracks::sample` holds the pre-spawn pose constant (`spin == 0`).
+            let active = self.nodes.get(n).is_none_or(|node| match node {
+                Node::Plain(m) => m.as_live().is_none_or(|l| t >= l.at),
+                _ => true,
+            });
+            let velocity = if active { sample.velocity } else { Vec3::ZERO };
+            return (
+                Pose { position: sample.position, rotation: sample.rotation },
+                velocity,
+                Vec3::from_array(spin),
+            );
+        }
+        let at = self.nodes[n].eval(t, self.gravity, frames);
+        let v_at = Vec3::from_array(self.nodes[n].velocity(t, self.gravity, frames));
+        let w_at = Vec3::from_array(self.nodes[n].spin(t, frames));
+        match &self.orientations[n] {
+            None => (at, v_at, w_at),
+            Some(orientation) => {
+                let own = orientation.rotation(t);
+                let rotation = if at.rotation.is_identity() { own } else { at.rotation.mul(own) };
+                let w_own = orientation.angular_velocity(t);
+                let spin = w_at + if at.rotation.is_identity() { w_own } else { at.rotation.rotate(w_own) };
+                let pivot = orientation.pivot();
+                let (position, velocity) = if pivot == Vec3::ZERO {
+                    (at.position, v_at)
+                } else {
+                    let r_piv = rotation.rotate(pivot);
+                    (at.position - r_piv, v_at - spin.cross(r_piv))
+                };
+                (Pose { position, rotation }, velocity, spin)
+            }
+        }
+    }
+
     /// Evaluates an arbitrary [`crate::Motion`] at `t` with this scene's frames in place (for the
     /// editor's `+` on a `Sequence` whose last piece uses `In`).
     #[must_use]
@@ -454,6 +536,49 @@ impl Poses {
     #[must_use]
     pub fn rotation(&self, n: usize, t: impl Into<Time>) -> Quat {
         self.pose(n, t).rotation
+    }
+
+    /// How fast body `n`'s centre moves at `t`, metres per second, the world's frame (including
+    /// any `In` frames' velocities and spins, and any `Spin` orientation's pivot).
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn velocity(&self, n: usize, t: impl Into<Time>) -> Vec3 {
+        self.kinematics(n, t).1
+    }
+
+    /// Body `n`'s angular velocity at `t`, radians per second, the world's frame.
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn spin(&self, n: usize, t: impl Into<Time>) -> Vec3 {
+        self.kinematics(n, t).2
+    }
+
+    /// Every body whose motion or orientation can move body `n` (`n` itself and its reachable `In`
+    /// frames, bottom-up with `n` last).
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn reachable_bodies(&self, n: usize) -> Vec<usize> {
+        if self.uses[n].is_empty() { vec![n] } else { self.post_order(n) }
+    }
+
+    /// The stepped live bodies (`Tracks::is_stepped`) whose tracks place or turn body `n`: `[n]`
+    /// for a stepped live body itself, and any stepped live `In` frame ancestors for a rider.
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn stepped_sources(&self, n: usize) -> Vec<usize> {
+        let Some(tracks) = &self.live else { return Vec::new() };
+        if self.uses[n].is_empty() {
+            return if tracks.is_stepped(n) { vec![n] } else { Vec::new() };
+        }
+        self.post_order(n).into_iter().filter(|&u| tracks.is_stepped(u)).collect()
     }
 
     /// Whether body `n` can be turned: it has an orientation, or it is in the frame of a body that
@@ -628,6 +753,28 @@ impl Frames for TableFrames {
     }
 }
 
+/// Per-call flat lookup table for [`Poses::kinematics`].
+struct KinematicsFrames(HashMap<(usize, TimeKey), (Pose, Vec3, Vec3)>);
+
+impl Frames for KinematicsFrames {
+    fn pose(&self, body: usize, t: Time) -> Pose {
+        self.0.get(&(body, time_key(t))).map_or_else(|| Pose::at(Vec3::ZERO), |(p, _, _)| *p)
+    }
+    fn velocity(&self, body: usize, t: Time) -> [f64; 3] {
+        self.0.get(&(body, time_key(t))).map_or([0.0; 3], |(_, v, _)| v.to_array())
+    }
+    fn spin(&self, body: usize, t: Time) -> [f64; 3] {
+        self.0.get(&(body, time_key(t))).map_or([0.0; 3], |(_, _, w)| w.to_array())
+    }
+    fn breaks(&self, _: usize, _: Time, _: Time, _: &mut Vec<Time>) {}
+    fn cycle(&self, _: usize) -> Cycle {
+        Cycle::Still
+    }
+    fn fastest(&self, _: usize) -> f64 {
+        0.0
+    }
+}
+
 /// Evaluates `breaks` over one root window `[root_lo, root_hi]`: each reachable frame body's
 /// sorted, 1-ns-deduped, capped kinks over `[root_lo, root_hi]` are computed once bottom-up and
 /// sliced by binary search for any `Sequence` sub-window, keeping `Memo::breaks` `O(bodies)` rather
@@ -661,6 +808,12 @@ impl WindowedFrames<'_> {
 impl Frames for WindowedFrames<'_> {
     fn pose(&self, body: usize, t: Time) -> Pose {
         self.poses.pose(body, t)
+    }
+    fn velocity(&self, body: usize, t: Time) -> [f64; 3] {
+        self.poses.velocity(body, t).to_array()
+    }
+    fn spin(&self, body: usize, t: Time) -> [f64; 3] {
+        self.poses.spin(body, t).to_array()
     }
 
     fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>) {
@@ -720,6 +873,20 @@ impl Frames for Poses {
             return Pose::at(Vec3::ZERO);
         }
         Poses::pose(self, body, t)
+    }
+
+    fn velocity(&self, body: usize, t: Time) -> [f64; 3] {
+        if body >= self.nodes.len() {
+            return [0.0; 3];
+        }
+        Poses::velocity(self, body, t).to_array()
+    }
+
+    fn spin(&self, body: usize, t: Time) -> [f64; 3] {
+        if body >= self.nodes.len() {
+            return [0.0; 3];
+        }
+        Poses::spin(self, body, t).to_array()
     }
 
     fn breaks(&self, body: usize, lo: Time, hi: Time, out: &mut Vec<Time>) {

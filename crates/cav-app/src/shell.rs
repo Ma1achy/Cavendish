@@ -2015,6 +2015,7 @@ impl Shell {
                 + (at[2] - origin[2]) * forward[2]
         };
         let solid_depth = (picked.body.is_some() || picked.world.is_some()).then(|| depth(picked.point));
+        let poses = spec.poses();
         let marker = spec
             .bodies
             .iter()
@@ -2025,13 +2026,13 @@ impl Shell {
                     time >= from && time < until
                 }
             })
-            .filter_map(|(n, body)| {
-                let screen = self.body_point(pane, n, size)?;
+            .filter_map(|(n, _)| {
+                let at = poses.position(n, time).to_array();
+                let screen = self.point_on_screen(pane, at, size)?;
                 let dist = screen.distance(point);
                 if dist > GRAB_RADIUS {
                     return None;
                 }
-                let at = body.position_in(spec, time);
                 if solid_depth.is_some_and(|d| depth(at) > d) {
                     return None;
                 }

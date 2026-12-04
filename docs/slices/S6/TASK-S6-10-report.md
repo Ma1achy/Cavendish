@@ -18,7 +18,7 @@ A motion is a tree, written in the scene file as data (`docs/slices/S6.md` §2):
   quadrature cuts and the drawn path are exact; a kink that is not listed fails a test (M2).
 - **Time:** Every node evaluates at `cav_core::time::Time` and lists `Time` kinks (`Time::rem` for
   `Repeat`, integer span scaling + Dekker `two_product` + exact `i128` `divide_time` for `Warp`,
-  `(-t).add_exact(2·about)` for `Reverse`, exact `i128` `copy_of` and `Time::from_periods` for repeat
+  `(-t).add_exact(2·about)` for `Reverse`, exact `i128` `try_copy_of` and `Time::from_periods` for repeat
   seams), held to the bit across `N = 1..10¹⁰` periods in `time_without_limit.rs` (including kink-cut
   `Repeat`s, non-power-of-two dyadic rates `1.5` and `3.0`, and `Reverse`).
 - **Refusals in words:** a jump at a joint (path, time, gap in world metres under `Scale`, site
