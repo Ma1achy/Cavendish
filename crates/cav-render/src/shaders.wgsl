@@ -67,15 +67,21 @@ fn vs_line(
     out.colour = colour;
     var a = g.view_proj * vec4<f32>(a_width.xyz, 1.0);
     var b = g.view_proj * vec4<f32>(b_pad.xyz, 1.0);
-    // Clip the segment to the near plane (z = 0 in clip space) before dividing by w.
-    if a.z < 0.0 && b.z < 0.0 {
+    // Clip the segment to the Reversed-Z near plane (z <= w in clip space, TASK-S25-47) before
+    // dividing by w, interpolating from the in-front endpoint so large behind-camera distances
+    // never cancel near-plane precision.
+    let da = a.w - a.z;
+    let db = b.w - b.z;
+    if da < 0.0 && db < 0.0 {
         out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
         return out;
     }
-    if a.z < 0.0 {
-        a = mix(a, b, a.z / (a.z - b.z));
-    } else if b.z < 0.0 {
-        b = mix(b, a, b.z / (b.z - a.z));
+    if da < 0.0 {
+        a = mix(b, a, db / (db - da));
+        a.w = a.z;
+    } else if db < 0.0 {
+        b = mix(a, b, da / (da - db));
+        b.w = b.z;
     }
     let viewport = g.viewport_ground.xy;
     let pa = a.xy / a.w * viewport;
