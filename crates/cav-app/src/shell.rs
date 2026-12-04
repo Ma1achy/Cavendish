@@ -802,7 +802,7 @@ impl Shell {
         let (_, field) = spec.motion.anchor();
         self.apply(Command::Set {
             path: format!("bodies[{body}].motion.{field}"),
-            value: serde_json::json!(anchor),
+            value: serde_json::json!(spec.motion.anchor_for(anchor)),
             continues,
         })
     }
@@ -1051,6 +1051,7 @@ impl Shell {
             Some(Target::Room) => ("room".to_owned(), 0),
             Some(Target::Floor) => ("floor".to_owned(), 0),
             Some(Target::World) => ("world".to_owned(), 0),
+            Some(Target::WorldPiece(n)) => (format!("world.pieces[{}]", n - 1), n),
             None => (String::new(), 0),
         };
         line.replace("{selection}", &path)
@@ -1068,10 +1069,15 @@ impl Shell {
             Needs::Undo => can_undo,
             Needs::Redo => can_redo,
             Needs::Selection => self.engine.selection().is_some(),
-            Needs::Item => matches!(self.engine.selection(), Some(Target::Body(_) | Target::Tower(_))),
+            Needs::Item => matches!(
+                self.engine.selection(),
+                Some(Target::Body(_) | Target::Tower(_) | Target::WorldPiece(_))
+            ),
             Needs::Named => {
-                matches!(self.engine.selection(), Some(Target::Body(_) | Target::Tower(_)))
-                    || self.tree_focus.is_some()
+                matches!(
+                    self.engine.selection(),
+                    Some(Target::Body(_) | Target::Tower(_) | Target::WorldPiece(_))
+                ) || self.tree_focus.is_some()
             }
             Needs::Body => matches!(self.engine.selection(), Some(Target::Body(_))),
             Needs::Tower(n) => n >= 1 && n <= spec.array.towers.len(),
@@ -1253,6 +1259,9 @@ impl Shell {
         // A scene saved, or another opened, is no longer the wizard's unsaved one.
         if outcome.is_ok() && matches!(line.split_whitespace().next(), Some("save" | "load")) {
             self.untitled = false;
+        }
+        if outcome.is_ok() && matches!(line.split_whitespace().next(), Some("select" | "load")) {
+            self.world_pick = None;
         }
         match &outcome {
             // An answer to a question is shown where it was asked: in the console.
@@ -1752,6 +1761,7 @@ impl Shell {
                     "array" => Some("tree/array".to_owned()),
                     "bodies" => Some("tree/sources".to_owned()),
                     "surroundings" => Some("tree/surroundings".to_owned()),
+                    "world" if self.engine.spec().world.is_some() => Some("tree/world".to_owned()),
                     _ => self.engine.spec().folder(rest).map(|f| crate::outliner::folder_id(&f.label)),
                 };
                 let Some(id) = id else {
@@ -1778,16 +1788,21 @@ impl Shell {
                 self.renaming_folder = Some((label.clone(), label));
             }
             "rename" => match self.engine.selection() {
-                Some(target @ (Target::Body(n) | Target::Tower(n))) => {
+                Some(target @ (Target::Body(n) | Target::Tower(n) | Target::WorldPiece(n))) => {
                     let spec = self.engine.spec();
                     let label = match target {
                         Target::Body(_) => spec.bodies[n - 1].label.clone(),
-                        _ => spec.array.towers[n - 1].label.clone(),
+                        Target::Tower(_) => spec.array.towers[n - 1].label.clone(),
+                        _ => spec
+                            .world
+                            .as_ref()
+                            .and_then(|w| w.pieces.get(n - 1))
+                            .map_or_else(String::new, |p| p.label.clone()),
                     };
                     self.renaming = Some((target, label));
                 }
                 _ => {
-                    let why = "select a body or a tower to rename".to_owned();
+                    let why = "select a body, a tower or a world piece to rename".to_owned();
                     self.engine.note(Level::Error, Subsystem::App, why.clone());
                     return Err(why);
                 }
@@ -1976,8 +1991,8 @@ impl Shell {
     #[must_use]
     pub fn body_point(&self, pane: usize, n: usize, size: egui::Vec2) -> Option<egui::Pos2> {
         let spec = self.engine.spec();
-        let body = spec.bodies.get(n)?;
-        let at = body.position_in(spec, self.engine.time());
+        spec.bodies.get(n)?;
+        let at = spec.body_position(n, self.engine.time());
         self.point_on_screen(pane, at, size)
     }
 
@@ -2015,6 +2030,7 @@ impl Shell {
                 + (at[2] - origin[2]) * forward[2]
         };
         let solid_depth = (picked.body.is_some() || picked.world.is_some()).then(|| depth(picked.point));
+        let poses = spec.poses();
         let marker = spec
             .bodies
             .iter()
@@ -2025,13 +2041,13 @@ impl Shell {
                     time >= from && time < until
                 }
             })
-            .filter_map(|(n, body)| {
-                let screen = self.body_point(pane, n, size)?;
+            .filter_map(|(n, _)| {
+                let at = poses.position(n, time).to_array();
+                let screen = self.point_on_screen(pane, at, size)?;
                 let dist = screen.distance(point);
                 if dist > GRAB_RADIUS {
                     return None;
                 }
-                let at = body.position_in(spec, time);
                 if solid_depth.is_some_and(|d| depth(at) > d) {
                     return None;
                 }
@@ -2060,7 +2076,7 @@ impl Shell {
         let Some(body) = spec.bodies.get(n) else { return };
         let view = self.engine.view(pane);
         let camera = cav_render::Camera::new(view, f64::from(pane_size.x / pane_size.y));
-        let at = cav_core::Vec3::from_array(body.position(self.engine.time(), spec.array.instrument.gravity));
+        let at = cav_core::Vec3::from_array(spec.body_position(n, self.engine.time()));
         // Metres per point at the body's own depth: in perspective that grows with the distance
         // from the eye; in an orthographic view it is the same everywhere.
         let at_target = 2.0 * camera.half_height / f64::from(pane_size.y);
@@ -2072,7 +2088,7 @@ impl Shell {
         };
         let moved = camera.right * (f64::from(delta.x) * scale) - camera.up * (f64::from(delta.y) * scale);
         let (anchor, field) = body.motion.anchor();
-        let value = [anchor[0] + moved.x, anchor[1] + moved.y, anchor[2] + moved.z];
+        let value = body.motion.anchor_for([anchor[0] + moved.x, anchor[1] + moved.y, anchor[2] + moved.z]);
         // The first step of a drag that is applied is an edit; the steps after it continue it. A
         // step that is refused (the body dragged out of range, say) continues nothing.
         let continues = self.drag_under_way;

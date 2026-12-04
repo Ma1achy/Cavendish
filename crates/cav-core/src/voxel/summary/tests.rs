@@ -444,16 +444,378 @@ fn the_bound_is_infinite_within_the_reach() {
 #[ignore = "a measurement: run in release"]
 fn add_cube_measured() {
     let some = cubes(1000, Vec3::ZERO, 2.0, 5);
+    let centre = Vec3::new(0.1, 0.0, 0.0);
+    // Warm up caches and branch predictors before timing.
+    let warm = Summary::of_cubes(centre, some.iter().copied());
+    let warm_ref = reference_of_cubes(centre, some.iter().copied());
+    assert_eq!(summary_bits(&warm), summary_bits(&warm_ref));
+
     let start = std::time::Instant::now();
     let mut total = 0.0;
     for _ in 0..1000 {
-        let s = Summary::of_cubes(Vec3::new(0.1, 0.0, 0.0), some.iter().copied());
-        total += s.absolute[6];
+        let s = Summary::of_cubes(centre, some.iter().copied());
+        total += std::hint::black_box(s.absolute[6]);
     }
-    println!("add_cube {:.1} ns ({total:e})", start.elapsed().as_secs_f64() * 1e9 / 1e6);
+    let fast_ns = start.elapsed().as_secs_f64() * 1e9 / 1e6;
+
+    let start = std::time::Instant::now();
+    let mut ref_total = 0.0;
+    for _ in 0..1000 {
+        let s = reference_of_cubes(centre, some.iter().copied());
+        ref_total += std::hint::black_box(s.absolute[6]);
+    }
+    let ref_ns = start.elapsed().as_secs_f64() * 1e9 / 1e6;
+    assert_eq!(total.to_bits(), ref_total.to_bits(), "0-ULP bit identity across 1,000,000 cubes");
+
     let start = std::time::Instant::now();
     for &(at, _, side) in some.iter().cycle().take(1_000_000) {
         total += cube_even_powers(at, side)[3];
     }
-    println!("cube_even_powers {:.1} ns ({total:e})", start.elapsed().as_secs_f64() * 1e9 / 1e6);
+    let even_ns = start.elapsed().as_secs_f64() * 1e9 / 1e6;
+
+    let shift_to = Vec3::new(0.9, -0.7, 0.5);
+    let start = std::time::Instant::now();
+    let mut shift_acc = 0.0;
+    for _ in 0..100_000 {
+        shift_acc += std::hint::black_box(warm).shifted(std::hint::black_box(shift_to)).fifth[12];
+    }
+    let shift_fast_ns = start.elapsed().as_secs_f64() * 1e9 / 1e5;
+
+    let start = std::time::Instant::now();
+    let mut shift_ref_acc = 0.0;
+    for _ in 0..100_000 {
+        shift_ref_acc +=
+            reference_shifted(std::hint::black_box(&warm), std::hint::black_box(shift_to)).fifth[12];
+    }
+    let shift_ref_ns = start.elapsed().as_secs_f64() * 1e9 / 1e5;
+    assert_eq!(shift_acc.to_bits(), shift_ref_acc.to_bits(), "0-ULP shifted bit identity");
+
+    let speedup = ref_ns / fast_ns;
+    let shift_speedup = shift_ref_ns / shift_fast_ns;
+    println!(
+        "add_cube {fast_ns:.1} ns vs scalar reference {ref_ns:.1} ns ({speedup:.2}x speedup, total {total:e})"
+    );
+    println!("cube_even_powers {even_ns:.1} ns ({total:e})");
+    println!(
+        "shifted {shift_fast_ns:.1} ns vs scalar binomial+mask reference {shift_ref_ns:.1} ns ({shift_speedup:.2}x speedup)"
+    );
+    assert!(
+        speedup >= 1.8,
+        "WL-O3 release gate: expected >= 1.8x Summary::of_cubes speedup over scalar reference, got {speedup:.2}x ({fast_ns:.1} ns vs {ref_ns:.1} ns)"
+    );
+    assert!(
+        shift_speedup > 1.2,
+        "WL-O3 control (b): scalar binomial+mask shifted reference must be slower than table-driven shifted, got {shift_speedup:.2}x"
+    );
+}
+
+/// Scalar pre-TASK-S25-52 binomial `C(n, k)` with runtime divisions: WL-O3 reference & control (b).
+fn reference_binomial(n: usize, k: usize) -> f64 {
+    let mut out = 1.0;
+    for i in 0..k {
+        out = out * (n - i) as f64 / (i + 1) as f64;
+    }
+    out
+}
+
+/// Scalar pre-TASK-S25-52 `axis_means`, including all 90 zero-weight odd `n > 5` iterations.
+fn reference_axis_means(u: [f64; 3], side: f64) -> [[f64; 17]; 3] {
+    let mut powers = [[1.0f64; 3]; 17];
+    let mut halves = [1.0f64; 17];
+    for k in 1..17 {
+        for a in 0..3 {
+            powers[k][a] = powers[k - 1][a] * u[a];
+        }
+        halves[k] = halves[k - 1] * 0.5 * side;
+    }
+    let mut out = [[0.0f64; 3]; 17];
+    for j in (0..17).step_by(2) {
+        for n in j..17 {
+            let w = MEAN_TERMS[n][j] * halves[j];
+            for a in 0..3 {
+                out[n][a] += w * powers[n - j][a];
+            }
+        }
+    }
+    std::array::from_fn(|a| std::array::from_fn(|n| out[n][a]))
+}
+
+/// Scalar pre-TASK-S25-52 `even_powers`.
+fn reference_even_powers(means: &[[f64; 17]; 3]) -> [f64; EVEN_POWERS] {
+    let scaled =
+        |a: usize| -> [f64; EVEN_POWERS] { std::array::from_fn(|i| means[a][2 * i] * INVERSE_FACTORIAL[i]) };
+    let (xs, ys, zs) = (scaled(0), scaled(1), scaled(2));
+    let (mut xy, mut out) = ([0.0f64; EVEN_POWERS], [0.0f64; EVEN_POWERS]);
+    for i in 0..EVEN_POWERS {
+        for n in i..EVEN_POWERS {
+            xy[n] += xs[i] * ys[n - i];
+        }
+    }
+    for k in 0..EVEN_POWERS {
+        for n in k..EVEN_POWERS {
+            out[n] += xy[n - k] * zs[k];
+        }
+    }
+    for (o, f) in out.iter_mut().zip(FACTORIAL) {
+        *o *= f;
+    }
+    out
+}
+
+/// Scalar pre-TASK-S25-52 `Summary::of_cubes` reference (runtime `3f64.sqrt()`, 90 zero FMAs,
+/// branchy 17-step scalar `sqrt` loop).
+#[inline(never)]
+fn reference_of_cubes(centre: Vec3, cubes: impl IntoIterator<Item = (Vec3, f64, f64)>) -> Summary {
+    let mut out = Summary::empty(centre);
+    for (at, mass, side) in cubes {
+        if mass == 0.0 {
+            continue;
+        }
+        let u = at - out.centre;
+        let u = [u.x, u.y, u.z];
+        let own = mass * side * side / 12.0;
+        out.mass += mass;
+        for a in 0..3 {
+            out.first[a] += mass * u[a];
+            for b in a..3 {
+                let delta = if a == b { own } else { 0.0 };
+                out.second[second_index(a, b)] += mass * u[a] * u[b] + delta;
+            }
+        }
+        for (a, b, c) in THIRD {
+            let spread = |p: usize, q: usize, r: usize| if p == q { own * u[r] } else { 0.0 };
+            out.third[third_index(a, b, c)] +=
+                mass * u[a] * u[b] * u[c] + spread(a, b, c) + spread(a, c, b) + spread(b, c, a);
+        }
+        let means = reference_axis_means(u, side);
+        for (o, n) in out.fourth.iter_mut().zip(FOURTH_COUNTS) {
+            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
+        }
+        for (o, n) in out.fifth.iter_mut().zip(FIFTH_COUNTS) {
+            *o += mass * means[0][n[0]] * means[1][n[1]] * means[2][n[2]];
+        }
+        let weight = mass.abs();
+        let d2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+        let far = d2.sqrt() + 0.5 * side * std::hint::black_box(3.0f64).sqrt();
+        let h2 = side * side;
+        let even = if side > 0.0 { reference_even_powers(&means) } else { [0.0; EVEN_POWERS] };
+        let mut power = weight;
+        for (k, a) in out.absolute.iter_mut().enumerate() {
+            *a += match k {
+                0 => weight,
+                2 => weight * (d2 + 0.25 * h2),
+                4 => weight * (d2 * d2 + 5.0 * d2 * h2 / 6.0 + 19.0 * h2 * h2 / 240.0),
+                _ if side == 0.0 => power,
+                _ if k % 2 == 0 => weight * even[k / 2],
+                _ if k + 1 < ABSOLUTE_ORDERS => power.min(weight * (even[k / 2] * even[k / 2 + 1]).sqrt()),
+                _ => power,
+            };
+            power *= far;
+        }
+        out.reach = out.reach.max(far);
+    }
+    out
+}
+
+/// Scalar pre-TASK-S25-52 `Summary::shifted` reference (`1..32` mask loop + `reference_binomial`).
+#[inline(never)]
+fn reference_shifted(s: &Summary, to: Vec3) -> Summary {
+    let step = to - s.centre;
+    let d = [step.x, step.y, step.z];
+    let m = s.mass;
+    let mut out = Summary::empty(to);
+    out.mass = m;
+    for a in 0..3 {
+        out.first[a] = s.first[a] - m * d[a];
+        for b in a..3 {
+            out.second[second_index(a, b)] =
+                s.second_at(a, b) - s.first[a] * d[b] - s.first[b] * d[a] + m * d[a] * d[b];
+        }
+    }
+    for (a, b, c) in THIRD {
+        out.third[third_index(a, b, c)] = s.third_at(a, b, c)
+            - (s.second_at(a, b) * d[c] + s.second_at(a, c) * d[b] + s.second_at(b, c) * d[a])
+            + (s.first[a] * d[b] * d[c] + s.first[b] * d[a] * d[c] + s.first[c] * d[a] * d[b])
+            - m * d[a] * d[b] * d[c];
+    }
+    for (slot, &(a, b, c, e)) in FOURTH.iter().enumerate() {
+        let x = [a, b, c, e];
+        let mut v = s.fourth_at(a, b, c, e);
+        for skip in 0..4 {
+            let [p, q, r] = others3(x, skip);
+            v -= s.third_at(p, q, r) * d[x[skip]];
+        }
+        for (i, j) in PAIRS {
+            let [p, q] = others2(x, i, j);
+            v += s.second_at(p, q) * d[x[i]] * d[x[j]];
+        }
+        for keep in 0..4 {
+            let [p, q, r] = others3(x, keep);
+            v -= s.first[x[keep]] * d[p] * d[q] * d[r];
+        }
+        out.fourth[slot] = v + m * d[a] * d[b] * d[c] * d[e];
+    }
+    let raw_of = |x: &[usize]| match *x {
+        [] => s.mass,
+        [a] => s.first[a],
+        [a, b] => s.second_at(a, b),
+        [a, b, c] => s.third_at(a, b, c),
+        [a, b, c, e] => s.fourth_at(a, b, c, e),
+        _ => unreachable!(),
+    };
+    for (slot, x) in FIFTH.iter().enumerate() {
+        let mut v = s.fifth[slot];
+        for mask in 1u32..32 {
+            let mut rest = [0usize; 4];
+            let (mut n, mut factor) = (0, 1.0);
+            for (k, &axis) in x.iter().enumerate() {
+                if mask >> k & 1 == 1 {
+                    factor *= -d[axis];
+                } else {
+                    rest[n] = axis;
+                    n += 1;
+                }
+            }
+            v += factor * raw_of(&rest[..n]);
+        }
+        out.fifth[slot] = v;
+    }
+    out.kept = s.kept;
+    if s.is_empty() {
+        return out;
+    }
+    let delta = step.length();
+    out.reach = s.reach + delta;
+    out.absolute[0] = s.absolute[0];
+    let mut cap = s.absolute[0];
+    for l in 1..ABSOLUTE_ORDERS {
+        cap *= out.reach;
+        let mut sum = 0.0;
+        let mut power = 1.0;
+        for k in (0..=l).rev() {
+            sum += reference_binomial(l, k) * s.absolute[k] * power;
+            power *= delta;
+        }
+        out.absolute[l] = sum.min(cap);
+    }
+    out
+}
+
+/// Every bit of a [`Summary`], sign bits of `±0.0` included.
+fn summary_bits(s: &Summary) -> Vec<u64> {
+    let mut out = Vec::with_capacity(78);
+    out.extend(s.centre.to_array().map(f64::to_bits));
+    out.push(s.mass.to_bits());
+    out.extend(s.first.map(f64::to_bits));
+    out.extend(s.second.map(f64::to_bits));
+    out.extend(s.third.map(f64::to_bits));
+    out.extend(s.fourth.map(f64::to_bits));
+    out.extend(s.fifth.map(f64::to_bits));
+    out.push(s.kept as u64);
+    out.extend(s.absolute.map(f64::to_bits));
+    out.push(s.reach.to_bits());
+    out
+}
+
+#[test]
+fn wl_o3_constants_and_summary_are_zero_ulp_bit_identical() {
+    // 1. `SQRT_3` and `CHOOSE` match `3f64.sqrt()` and scalar `binomial` to the bit.
+    assert_eq!(SQRT_3.to_bits(), std::hint::black_box(3.0f64).sqrt().to_bits());
+    for (l, row) in CHOOSE.iter().enumerate().take(ABSOLUTE_ORDERS) {
+        for (k, &val) in row.iter().enumerate().take(l + 1) {
+            assert_eq!(val.to_bits(), reference_binomial(l, k).to_bits(), "CHOOSE[{l}][{k}] bit mismatch");
+        }
+    }
+
+    // 2. Diverse multi-material, signed-departure, point-mass (`side = 0.0`), zero-mass, and
+    //    `±0.0`-aligned cubes: 0-ULP bit identity on `of_cubes`, `cube_even_powers`, `shifted`, `sum`.
+    let centres = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.137, -0.291, 0.053),
+        Vec3::new(-48.4, 71.2, 6.4),
+        Vec3::new(-0.0, -0.0, -0.0),
+    ];
+    for (ci, &centre) in centres.iter().enumerate() {
+        let mut batch = cubes(250, centre, 6.4, 1_000 + ci as u64);
+        // Include point masses (`side = 0.0`), zero masses (`mass = 0.0`), negative departures,
+        // and axis-aligned / `-0.0` offsets to exercise every branch and IEEE-754 sign bit.
+        batch.push((centre, 0.0, 0.2));
+        batch.push((centre + Vec3::new(-0.0, 1.25, -0.0), -42.5, 0.0));
+        batch.push((centre + Vec3::new(0.0, -0.0, 0.0), 19.2, 0.1));
+        batch.push((centre + Vec3::new(-0.8, 0.0, -0.4), -128.0, 0.4));
+
+        let got = Summary::of_cubes(centre, batch.iter().copied());
+        let want = reference_of_cubes(centre, batch.iter().copied());
+        assert_eq!(summary_bits(&got), summary_bits(&want), "of_cubes bit mismatch at centre {ci}");
+
+        for &(at, _, side) in batch.iter().take(32) {
+            if side > 0.0 {
+                let u = at - centre;
+                let e_got = cube_even_powers(u, side).map(f64::to_bits);
+                let e_want =
+                    reference_even_powers(&reference_axis_means([u.x, u.y, u.z], side)).map(f64::to_bits);
+                assert_eq!(e_got, e_want, "cube_even_powers bit mismatch");
+            }
+        }
+
+        for step in [Vec3::new(1.6, -1.6, 1.6), Vec3::new(-0.37, 0.91, -0.53), Vec3::ZERO] {
+            let to = centre + step;
+            assert_eq!(
+                summary_bits(&got.shifted(to)),
+                summary_bits(&reference_shifted(&want, to)),
+                "shifted bit mismatch at centre {ci}, step {step:?}"
+            );
+        }
+    }
+
+    // Empty summary shifted (including non-zero step with negative components: `+0.0` preserved).
+    let empty = Summary::empty(Vec3::new(1.0, -2.0, 3.0));
+    let to = Vec3::new(-4.5, 5.25, -1.75);
+    assert_eq!(summary_bits(&empty.shifted(to)), summary_bits(&reference_shifted(&empty, to)));
+
+    // 3. Control (a1): reassociating `5.0 * d2 * h2 / 6.0` into `d2 * (5.0 * h2 / 6.0)` (or
+    //    `(5.0 / 6.0) * d2 * h2`) flips IEEE-754 bits on `Summary::of_cubes`.
+    let near_centre = Vec3::new(0.137, -0.291, 0.053);
+    let sample: Vec<_> = cubes(64, near_centre, 0.8, 42)
+        .into_iter()
+        .map(|(at, m, _)| (near_centre + (at - near_centre) * 0.25, m, 0.6))
+        .collect();
+    let mut per_cube_flips = 0usize;
+    let mut flipped_single: Option<((Vec3, f64, f64), f64)> = None;
+    for &(at, mass, side) in &sample {
+        let u = at - near_centre;
+        let d2 = u.x * u.x + u.y * u.y + u.z * u.z;
+        let h2 = side * side;
+        let exact_term = mass.abs() * (d2 * d2 + 5.0 * d2 * h2 / 6.0 + 19.0 * h2 * h2 / 240.0);
+        let reassoc_term = mass.abs() * (d2 * d2 + d2 * (5.0 * h2 / 6.0) + 19.0 * h2 * h2 / 240.0);
+        if exact_term.to_bits() != reassoc_term.to_bits() {
+            per_cube_flips += 1;
+            flipped_single.get_or_insert(((at, mass, side), reassoc_term));
+        }
+    }
+    assert!(per_cube_flips > 0, "WL-O3 control (a1): per-cube `A_4` bits must flip on reassociation");
+    let (flipped_cube, reassoc_single_a4) = flipped_single.unwrap();
+    assert_ne!(
+        Summary::of_cubes(near_centre, [flipped_cube]).absolute[4].to_bits(),
+        reassoc_single_a4.to_bits(),
+        "WL-O3 control (a1): reassociating `5.0 * d2 * h2 / 6.0` flips Summary::of_cubes bits"
+    );
+
+    // 4. Control (a2): caching a canonical local `Summary` and translating via `shifted(centre)`
+    //    instead of summarising directly about `centre` flips IEEE-754 bits.
+    let chunk_centre = Vec3::new(14.4, -28.8, 4.8);
+    let local_cubes = cubes(64, Vec3::ZERO, 3.2, 77);
+    let world_cubes: Vec<_> = local_cubes.iter().map(|&(p, m, s)| (p + chunk_centre, m, s)).collect();
+    let direct = Summary::of_cubes(chunk_centre, world_cubes);
+    let cached_translated = Summary::of_cubes(Vec3::ZERO, local_cubes).shifted(chunk_centre);
+    assert_ne!(
+        summary_bits(&direct),
+        summary_bits(&cached_translated),
+        "WL-O3 control (a2): translating a cached Summary across world coordinates flips bits"
+    );
+
+    // Optional strict perf assertion when `CAV_PERF_STRICT=1` is set in release builds.
+    if cfg!(not(debug_assertions)) && std::env::var_os("CAV_PERF_STRICT").is_some() {
+        add_cube_measured();
+    }
 }

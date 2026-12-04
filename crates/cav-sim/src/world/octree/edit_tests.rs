@@ -85,7 +85,17 @@ fn bits(tree: &Octree) -> Vec<u64> {
         out.extend(n.key.key.to_array().map(i64::cast_unsigned));
         out.extend(s.centre.to_array().map(f64::to_bits));
         out.push(s.mass.to_bits());
-        out.extend(s.first.iter().chain(&s.second).chain(&s.third).chain(&s.absolute).map(|v| v.to_bits()));
+        out.extend(
+            s.first
+                .iter()
+                .chain(&s.second)
+                .chain(&s.third)
+                .chain(&s.fourth)
+                .chain(&s.fifth)
+                .chain(&s.absolute)
+                .map(|v| v.to_bits()),
+        );
+        out.push(s.kept as u64);
         out.push(s.reach.to_bits());
     }
     out
@@ -253,4 +263,359 @@ fn an_ancestor_left_stale_is_caught() {
         let (stale, _) = Octree::assemble(after.grid, chunks.clone(), Some((&before, &partial))).unwrap();
         assert_ne!(bits(&stale), bits(&after), "the ancestor {:?} left stale is seen", parent.to_array());
     }
+}
+
+/// `WL-O4`: local edits (add at front of precedence, move 2 m, move 85 m across town, shrink,
+/// grow, delete, and moving `"building 3"` 2 m) on `town` evaluate `world.reaches` on `<= 256`
+/// brick boxes (vs `> 5,000` full-world) and produce an `Octree` and `searched` key list
+/// bit-identical to a fresh `Octree::build` / `chunk_keys`; global changes (`pitch`, `origin`, all
+/// materials rewritten) fall back cleanly and remain bit-identical.
+///
+/// Controls:
+/// - (a) searching post-edit AABB alone (`post_only`) leaves stale keys/nodes on move, shrink and
+///   delete and fails bit-identity against `Octree::build`;
+/// - (b) calling full `chunk_keys` (`dirty = None`) evaluates `world.reaches` on `> 20 * 256` boxes.
+#[test]
+fn wl_o4_scoped_update_bounds_reaches_and_matches_fresh_build() {
+    let w0_spec = crate::dev::town().world.unwrap();
+    let grid = w0_spec.grid();
+    let kiosk = PieceSpec {
+        label: "kiosk".into(),
+        material: 1,
+        kind: PieceKind::Box { centre: [12.0, -18.0, 5.0], size: [2.0, 2.0, 2.0] },
+    };
+    let kiosk_box = Aabb::new(cav_core::Vec3::new(11.0, -19.0, 4.0), cav_core::Vec3::new(13.0, -17.0, 6.0));
+    let mut w1_spec = w0_spec.clone();
+    // Inserted at index 0 (ahead of every building and `ground`) to exercise LCS precedence.
+    w1_spec.pieces.insert(0, kiosk);
+
+    // Two independent fresh full-world builds (`w0` = `town`, `w1` = `town + 2 m kiosk`) serve as
+    // exact bit-for-bit oracles for all seven edit kinds while keeping `quick` under ~2 s.
+    let w0_world = World::new(&w0_spec).counting();
+    let w0_keys = WorldKeys::of(&w0_spec);
+    let (fresh_0, keys_0) = Octree::build_searched(crate::read::threads(), &w0_world, &|| false, &|k| {
+        chunk_summary(&w0_world, k)
+    })
+    .unwrap()
+    .unwrap();
+    let full_reaches = w0_world.reaches_calls();
+    assert!(
+        full_reaches > 20 * 256,
+        "WL-O4 control (b) precondition: full town search must exceed 20 * 256 reaches calls, got {full_reaches}"
+    );
+    let bits_0 = bits(&fresh_0);
+
+    let w1_world = World::new(&w1_spec);
+    let w1_keys = WorldKeys::of(&w1_spec);
+    let (fresh_1, keys_1) = Octree::build_searched(crate::read::threads(), &w1_world, &|| false, &|k| {
+        chunk_summary(&w1_world, k)
+    })
+    .unwrap()
+    .unwrap();
+    let bits_1 = bits(&fresh_1);
+    assert_ne!(bits_0, bits_1, "adding the 2 m kiosk changes the octree");
+
+    let run_scoped = |before_tree: &Octree,
+                      before_searched: &[ChunkKey],
+                      before_keys: &WorldKeys,
+                      after_spec: &WorldSpec| {
+        let after_keys = WorldKeys::of(after_spec);
+        let dirty = before_keys.dirty_regions(&after_keys, grid.chunk_side()).expect("scoped local edit");
+        let unchanged = |c: ChunkKey| before_keys.tree(&grid, c) == after_keys.tree(&grid, c);
+        let after_world = World::new(after_spec).counting();
+        let (updated, searched, _) = before_tree
+            .update_with(
+                before_searched,
+                Some(&dirty),
+                crate::read::threads(),
+                &after_world,
+                &|| false,
+                &unchanged,
+                &|k| chunk_summary(&after_world, k),
+            )
+            .unwrap()
+            .unwrap();
+        (updated, searched, after_world.reaches_calls(), after_keys)
+    };
+
+    let run_post_only = |before_tree: &Octree,
+                         before_searched: &[ChunkKey],
+                         before_keys: &WorldKeys,
+                         after_spec: &WorldSpec,
+                         post_only: &[Aabb]| {
+        let after_keys = WorldKeys::of(after_spec);
+        let unchanged = |c: ChunkKey| before_keys.tree(&grid, c) == after_keys.tree(&grid, c);
+        let after_world = World::new(after_spec);
+        let (stale, stale_keys, _) = before_tree
+            .update_with(
+                before_searched,
+                Some(post_only),
+                crate::read::threads(),
+                &after_world,
+                &|| false,
+                &unchanged,
+                &|k| chunk_summary(&after_world, k),
+            )
+            .unwrap()
+            .unwrap();
+        (stale, stale_keys)
+    };
+
+    // 1. Add `2 m` piece at index 0 (`w0 -> w1`), through `WorldStore::octree_of`.
+    {
+        let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+        let _ = through(&store, &w0_spec);
+        let counting_w1 = World::new(&w1_spec).counting();
+        let (via_store, _) = store.octree_of(&counting_w1, &w1_keys, &|| false).unwrap().unwrap();
+        let reaches = counting_w1.reaches_calls();
+        eprintln!("WL-O4 add-2m: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "add-2m reaches {reaches} > 256");
+        assert_eq!(bits(&via_store), bits_1, "add-2m bit-identical to Octree::build");
+    }
+
+    // 2. Delete `2 m` piece (`w1 -> w0`), plus Control (a) (`post_only = []`).
+    {
+        let (updated, searched, reaches, _) = run_scoped(&fresh_1, &keys_1, &w1_keys, &w0_spec);
+        eprintln!("WL-O4 delete-2m: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "delete-2m reaches {reaches} > 256");
+        assert_eq!(searched, keys_0, "delete-2m searched keys match chunk_keys");
+        assert_eq!(bits(&updated), bits_0, "delete-2m bit-identical to Octree::build");
+        let (stale, stale_keys) = run_post_only(&fresh_1, &keys_1, &w1_keys, &w0_spec, &[]);
+        assert_ne!(stale_keys, keys_0, "WL-O4 control (a): delete post-only leaves stale keys");
+        assert_ne!(bits(&stale), bits_0, "WL-O4 control (a): delete post-only fails bit-identity");
+    }
+
+    // 3. Move `2 m` piece by `+2.4 m` across a chunk boundary (`[9.6, -18, 5] -> [12.0, -18, 5]`).
+    {
+        let mut w_shifted = w0_spec.clone();
+        w_shifted.pieces.insert(
+            0,
+            PieceSpec {
+                label: "kiosk".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [9.6, -18.0, 5.0], size: [2.0, 2.0, 2.0] },
+            },
+        );
+        let (pre_tree, pre_searched, pre_reaches, pre_keys) =
+            run_scoped(&fresh_0, &keys_0, &w0_keys, &w_shifted);
+        assert!(pre_reaches <= 256);
+        let (updated, searched, reaches, _) = run_scoped(&pre_tree, &pre_searched, &pre_keys, &w1_spec);
+        eprintln!("WL-O4 move-2m: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "move-2m reaches {reaches} > 256");
+        assert_eq!(searched, keys_1, "move-2m searched keys match chunk_keys");
+        assert_eq!(bits(&updated), bits_1, "move-2m bit-identical to Octree::build");
+        let (stale, stale_keys) = run_post_only(&pre_tree, &pre_searched, &pre_keys, &w1_spec, &[kiosk_box]);
+        assert_ne!(stale_keys, keys_1, "WL-O4 control (a): move-2m post-only leaves stale keys");
+        assert_ne!(bits(&stale), bits_1, "WL-O4 control (a): move-2m post-only fails bit-identity");
+    }
+
+    // 4. Move `2 m` piece `85 m` diagonally across `town` (`[-48, 42, 5] -> [12, -18, 5]`).
+    {
+        let mut w_far = w0_spec.clone();
+        w_far.pieces.insert(
+            0,
+            PieceSpec {
+                label: "kiosk".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [-48.0, 42.0, 5.0], size: [2.0, 2.0, 2.0] },
+            },
+        );
+        let (pre_tree, pre_searched, pre_reaches, pre_keys) = run_scoped(&fresh_0, &keys_0, &w0_keys, &w_far);
+        assert!(pre_reaches <= 256);
+        let (updated, searched, reaches, _) = run_scoped(&pre_tree, &pre_searched, &pre_keys, &w1_spec);
+        eprintln!("WL-O4 move-far: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "move-far reaches {reaches} > 256");
+        assert_eq!(searched, keys_1, "move-far searched keys match chunk_keys");
+        assert_eq!(bits(&updated), bits_1, "move-far bit-identical to Octree::build");
+        let (stale, stale_keys) = run_post_only(&pre_tree, &pre_searched, &pre_keys, &w1_spec, &[kiosk_box]);
+        assert_ne!(stale_keys, keys_1, "WL-O4 control (a): move-far post-only leaves stale keys");
+        assert_ne!(bits(&stale), bits_1, "WL-O4 control (a): move-far post-only fails bit-identity");
+    }
+
+    // 5. Shrink piece across a chunk boundary (`[11.2, -18, 5] size [3.6, 2, 2]` -> `2 m` kiosk).
+    {
+        let mut w_big = w0_spec.clone();
+        w_big.pieces.insert(
+            0,
+            PieceSpec {
+                label: "kiosk".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [11.2, -18.0, 5.0], size: [3.6, 2.0, 2.0] },
+            },
+        );
+        let (pre_tree, pre_searched, pre_reaches, pre_keys) = run_scoped(&fresh_0, &keys_0, &w0_keys, &w_big);
+        assert!(pre_reaches <= 256);
+        let (updated, searched, reaches, _) = run_scoped(&pre_tree, &pre_searched, &pre_keys, &w1_spec);
+        eprintln!("WL-O4 shrink-2m: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "shrink-2m reaches {reaches} > 256");
+        assert_eq!(searched, keys_1, "shrink-2m searched keys match chunk_keys");
+        assert_eq!(bits(&updated), bits_1, "shrink-2m bit-identical to Octree::build");
+        let (stale, stale_keys) = run_post_only(&pre_tree, &pre_searched, &pre_keys, &w1_spec, &[kiosk_box]);
+        assert_ne!(stale_keys, keys_1, "WL-O4 control (a): shrink post-only leaves stale keys");
+        assert_ne!(bits(&stale), bits_1, "WL-O4 control (a): shrink post-only fails bit-identity");
+    }
+
+    // 6. Grow piece (`[12.0, -18, 5] size [0.8, 0.8, 0.8]` -> `2 m` kiosk).
+    {
+        let mut w_tiny = w0_spec.clone();
+        w_tiny.pieces.insert(
+            0,
+            PieceSpec {
+                label: "kiosk".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [12.0, -18.0, 5.0], size: [0.8, 0.8, 0.8] },
+            },
+        );
+        let (pre_tree, pre_searched, pre_reaches, pre_keys) =
+            run_scoped(&fresh_0, &keys_0, &w0_keys, &w_tiny);
+        assert!(pre_reaches <= 256);
+        let (updated, searched, reaches, _) = run_scoped(&pre_tree, &pre_searched, &pre_keys, &w1_spec);
+        eprintln!("WL-O4 grow-2m: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "grow-2m reaches {reaches} > 256");
+        assert_eq!(searched, keys_1, "grow-2m searched keys match chunk_keys");
+        assert_eq!(bits(&updated), bits_1, "grow-2m bit-identical to Octree::build");
+    }
+
+    // 7. Move `"building 3"` across chunk boundary `51.2 m` (`x + 2.3 -> x` onto canonical `town`).
+    {
+        let mut w_b3 = w0_spec.clone();
+        let b3 = w_b3.pieces.iter_mut().find(|p| p.label == "building 3").expect("building 3");
+        let PieceKind::Box { centre, size } = &mut b3.kind else { unreachable!() };
+        let b3_canon_box = Aabb::new(
+            cav_core::Vec3::new(
+                centre[0] - 0.5 * size[0],
+                centre[1] - 0.5 * size[1],
+                centre[2] - 0.5 * size[2],
+            ),
+            cav_core::Vec3::new(
+                centre[0] + 0.5 * size[0],
+                centre[1] + 0.5 * size[1],
+                centre[2] + 0.5 * size[2],
+            ),
+        );
+        centre[0] += 2.3;
+        let (pre_tree, pre_searched, pre_reaches, pre_keys) = run_scoped(&fresh_0, &keys_0, &w0_keys, &w_b3);
+        assert!(pre_reaches <= 256, "building-3 pre-move reaches {pre_reaches} > 256");
+        let (updated, searched, reaches, _) = run_scoped(&pre_tree, &pre_searched, &pre_keys, &w0_spec);
+        eprintln!("WL-O4 move-building-3: reaches={reaches} (full={full_reaches})");
+        assert!(reaches <= 256, "move-building-3 reaches {reaches} > 256");
+        assert!(searched == keys_0, "move-building-3 searched keys match chunk_keys");
+        assert!(bits(&updated) == bits_0, "move-building-3 bit-identical to Octree::build");
+        let (stale, stale_keys) =
+            run_post_only(&pre_tree, &pre_searched, &pre_keys, &w0_spec, &[b3_canon_box]);
+        assert!(stale_keys != keys_0, "WL-O4 control (a): move-building-3 post-only leaves stale keys");
+        assert!(bits(&stale) != bits_0, "WL-O4 control (a): move-building-3 post-only fails bit-identity");
+    }
+
+    // Control (b): calling `update_with` with `dirty = None` (full `chunk_keys`) exceeds `256` by `> 20x`.
+    {
+        let unchanged = |c: ChunkKey| w0_keys.tree(&grid, c) == w1_keys.tree(&grid, c);
+        let unscoped_world = World::new(&w1_spec).counting();
+        let _ = fresh_0
+            .update_with(
+                &keys_0,
+                None,
+                crate::read::threads(),
+                &unscoped_world,
+                &|| false,
+                &unchanged,
+                &|k| chunk_summary(&unscoped_world, k),
+            )
+            .unwrap()
+            .unwrap();
+        let unscoped_reaches = unscoped_world.reaches_calls();
+        assert!(
+            unscoped_reaches > 20 * 256,
+            "WL-O4 control (b): unscoped `chunk_keys` must exceed 256 by > 20x, got {unscoped_reaches}"
+        );
+    }
+
+    // Global fallback checks: changing `pitch`, `origin`, or rewriting all materials returns `None`
+    // from `dirty_regions` and `WorldStore::octree_of` still matches `Octree::build` bit-for-bit.
+    let base_wb = crate::dev::world_box().world.unwrap();
+    let mut global_pitch = base_wb.clone();
+    global_pitch.pitch *= 2.0;
+    assert!(WorldKeys::of(&base_wb).dirty_regions(&WorldKeys::of(&global_pitch), 3.2).is_none());
+    let mut global_mats = base_wb.clone();
+    for m in &mut global_mats.materials {
+        m.density *= 1.25;
+    }
+    assert!(WorldKeys::of(&base_wb).dirty_regions(&WorldKeys::of(&global_mats), 3.2).is_none());
+    let store = WorldStore::new(MAX_WORLD_STORE_BYTES);
+    let _ = through(&store, &base_wb);
+    for gs in [&global_pitch, &global_mats] {
+        let (got, _, _) = through(&store, gs);
+        let want = Octree::build(&World::new(gs), &|| false).unwrap().unwrap();
+        assert_eq!(bits(&got), bits(&want), "global fallback matches Octree::build bit-for-bit");
+    }
+}
+
+/// `WL-O3` world-octree & read control: reassociating `5.0 * d2 * h2 / 6.0` into `(5.0 / 6.0) * d2 * h2`
+/// or reusing a world-translated cached `Summary` flips octree node bits and far-tower cut/read bits.
+#[test]
+fn wl_o3_reassociation_and_translated_cache_controls_flip_world_bits() {
+    let mut spec = crate::world::tests::scene(crate::world::walk::tests::terrain_world());
+    spec.world.as_mut().unwrap().read.tolerance = 1e-2;
+    spec.array.towers.truncate(2);
+    spec.array.towers[0].position = [0.0, 0.0, 12.0];
+    spec.array.towers[1].position = [150.0, 0.0, 1.2];
+    let world_spec = spec.world.as_ref().unwrap();
+    let world = World::new(world_spec);
+    let exact_tree = Octree::build(&world, &|| false).unwrap().unwrap();
+    let exact_bits = bits(&exact_tree);
+    let exact_cuts = cuts::<ChunkTree>(&spec, &exact_tree, &[]);
+    assert!(!exact_cuts[1].0.accepted.is_empty(), "far tower accepts octree nodes");
+
+    // Control (a1): reassociate `5.0 * d2 * h2 / 6.0` -> `(5.0 / 6.0) * d2 * h2` on each chunk's A_4.
+    let reassoc_tree = Octree::build_with(1, &world, &|| false, &|key| {
+        let centre = world.grid.chunk_box(key).centre();
+        let cubes = chunk_cubes(&world, key)?;
+        let leaves = cubes.len() as u64;
+        let mut s = Summary::of_cubes(centre, cubes.iter().copied());
+        if !cubes.is_empty() {
+            let mut a4 = 0.0;
+            for &(at, mass, side) in &cubes {
+                let u = at - centre;
+                let d2 = u.x * u.x + u.y * u.y + u.z * u.z;
+                let h2 = side * side;
+                a4 += mass.abs() * (d2 * d2 + (5.0 / 6.0) * d2 * h2 + 19.0 * h2 * h2 / 240.0);
+            }
+            s.absolute[4] = a4;
+        }
+        Ok((s, leaves))
+    })
+    .unwrap()
+    .unwrap();
+    assert!(
+        bits(&reassoc_tree) != exact_bits,
+        "WL-O3 control (a1): reassociating `5.0 * d2 * h2 / 6.0` flips octree summary bits"
+    );
+
+    // Control (a2): cache a `Summary` computed at another chunk's world coordinates `(100, -75, 12)`
+    // and translate it to `centre` via `shifted(centre)`, flipping moments, cuts, and far-field read bits.
+    let translated_tree = Octree::build_with(1, &world, &|| false, &|key| {
+        let centre = world.grid.chunk_box(key).centre();
+        let cubes = chunk_cubes(&world, key)?;
+        let leaves = cubes.len() as u64;
+        if cubes.is_empty() {
+            return Ok((Summary::empty(centre), 0));
+        }
+        let origin_other = cav_core::Vec3::new(100.0, -75.0, 12.0);
+        let cached = Summary::of_cubes(
+            origin_other,
+            cubes.iter().map(|&(at, m, s)| (at - centre + origin_other, m, s)),
+        )
+        .shifted(centre);
+        Ok((cached, leaves))
+    })
+    .unwrap()
+    .unwrap();
+    assert!(
+        bits(&translated_tree) != exact_bits,
+        "WL-O3 control (a2): caching world-translated Summary structs flips octree bits"
+    );
+    assert!(
+        cuts::<ChunkTree>(&spec, &translated_tree, &[]) != exact_cuts,
+        "WL-O3 control (a2): translated Summary cache flips tower cut/ledger bits"
+    );
 }

@@ -218,11 +218,12 @@ pub fn make(spec: &SceneSpec, name: &str, at: [f64; 3]) -> Result<(&'static str,
     Ok((starter.list(), serde_json::to_value(body).expect("a body is JSON")))
 }
 
-/// The copy of the item at `path` (`bodies[2]`, `array.towers[1]`) that `duplicate <path>` adds:
-/// beside the original (half a metre east for a body, a metre for a tower), labelled anew.
+/// The copy of the item at `path` (`bodies[2]`, `array.towers[1]`, `world.pieces[0]`) that
+/// `duplicate <path>` adds: beside the original (half a metre east for a body, a metre for a
+/// tower or a box piece), labelled anew.
 ///
 /// # Errors
-/// When the path is not a body or a tower of `spec`.
+/// When the path is not a body, a tower or a world piece of `spec`.
 pub fn duplicate(spec: &SceneSpec, path: &str) -> Result<(&'static str, serde_json::Value), String> {
     let index = |prefix: &str| {
         path.strip_prefix(prefix)
@@ -247,7 +248,22 @@ pub fn duplicate(spec: &SceneSpec, path: &str) -> Result<(&'static str, serde_js
             TowerSpec { label: unique(&tower.label, taken), position: [x + 1.0, y, z], ..tower.clone() };
         return Ok(("array.towers", serde_json::to_value(copy).expect("a tower is JSON")));
     }
-    Err(format!("`{path}` is not a body or a tower: `duplicate bodies[0]`, `duplicate array.towers[2]`"))
+    if let Some(n) = index("world.pieces[") {
+        let world = spec.world.as_ref().ok_or_else(|| "the scene has no world".to_owned())?;
+        let piece = world.pieces.get(n).ok_or_else(|| format!("there is no world piece {path}"))?;
+        let taken = |label: &str| world.pieces.iter().any(|p| p.label == label);
+        let kind = match &piece.kind {
+            crate::world::PieceKind::Box { centre: [x, y, z], size } => {
+                crate::world::PieceKind::Box { centre: [x + 1.0, *y, *z], size: *size }
+            }
+            terrain => terrain.clone(),
+        };
+        let copy = crate::world::PieceSpec { label: unique(&piece.label, taken), kind, ..piece.clone() };
+        return Ok(("world.pieces", serde_json::to_value(copy).expect("a piece is JSON")));
+    }
+    Err(format!(
+        "`{path}` is not a body, a tower or a world piece: `duplicate bodies[0]`, `duplicate array.towers[2]`, `duplicate world.pieces[0]`"
+    ))
 }
 
 #[cfg(test)]

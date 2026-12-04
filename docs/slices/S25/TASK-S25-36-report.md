@@ -3,7 +3,7 @@
 ## Summary
 
 Built `TASK-S25-36` (`PR-P4`, `PR-P5`, `PR-P6a`, `PR-P6b`, `PR-P7`, and the GPU pixel extension of
-`PR-P1`; `docs/research/profiler.md` §§2.1, 2.5, 5, 11; `docs/slices/S25.md` §§7.31, 7.41):
+`PR-P1`; `docs/research/profiler.md` §§2.1, 2.5, 5, 11; `docs/slices/S25.md` §§7.31, 7.43):
 
 1. **Zero-dependency kernel regime counters (`crates/cav-core/src/voxel/kernel.rs`):**
    - `crates/cav-core/Cargo.toml` remains completely dependency-free (zero external and zero
@@ -84,7 +84,7 @@ Built `TASK-S25-36` (`PR-P4`, `PR-P5`, `PR-P6a`, `PR-P6b`, `PR-P7`, and the GPU 
 | `PR-P4` | Bidirectional match between workspace `src/` callsites, `docs/profile/spans.md`, and `COUNTER_RULES` (52 spans, 30 counters, 5 gauges) | `pr_p4_catalogue_matches_every_workspace_span_counter_and_gauge` (`cav`) | Uncatalogued span in source fails; unused span in `spans.md` fails; level or script-rule mismatch fails |
 | `PR-P5` | `work.*` counters identical at `CAV_THREADS=1`, `8`, and `8` + 2 core spinners across `read` (`world-box` & `town`), `bake` (`world-box`), and drained streaming / `flythrough --drain`, matching ledger leaves & nodes | `pr_p5_work_counters_are_thread_and_load_independent_and_match_ledger` (`cav`) + `gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ` (`cav`) | `pool.steals` declared `work` fails (`0` on 1 thread vs `> 0` on 8); `stream.made` / `gpu.draw_calls` declared `work` in async scripts fails across schedules/loads |
 | `PR-P6a` | Named-span attribution `>= 90 %` both for `median(sum(direct L1 under frame) / frame)` (headless UI & `town` flythrough `read` off) and `union(children) / read.tower` (`town` read); top 2 `L1` self-time `>= 15 %` | `pr_p6a_headless_shell_frame_attribution_and_omission_control` (`cav-app`), `pr_p6a_p6b_and_p7_on_town_read_with_controls` (`cav`), `gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule` (`cav`) | Muting the two hottest `L1` spans (`with_muted_callsites`) drops `frame` and `read.tower` attribution strictly `< 90 %` |
-| `PR-P6b` | Per-thread LIFO nesting: every child inside parent, siblings disjoint, starts non-decreasing, duration in `[0, 1 h]`, cross-thread child start `>=` parent start | `pr_p6b_clock_and_nesting_passes_valid_and_flags_out_of_order_guard_and_corruptions` (`cav-prof`) + live 8-thread `town` read & flythrough checks | Live out-of-order `ManualSpanGuard` drop, child escaping parent, overlapping siblings, clock regression, `> 1 h` duration, and pre-parent worker edge all fail |
+| `PR-P6b` | Per-thread LIFO nesting: every child inside parent, siblings disjoint, starts non-decreasing, duration in `[0, 1 h]` | `pr_p6b_clock_and_nesting_passes_valid_and_flags_out_of_order_guard_and_corruptions` (`cav-prof`) + live 8-thread `town` read & flythrough checks (`3/3` `gpu_pr_p*` green on `GTX 1660 SUPER`) | Live out-of-order `ManualSpanGuard` drop, child escaping parent, overlapping siblings, clock regression, and `> 1 h` duration all fail |
 | `PR-P7` | Grain rule: `L0`/`L1` `p50 >= 20 µs`, `L2` `p50 >= 5 µs` across `town` read and `town` flythrough (`Spans` and `Detail`) | `pr_p6a_p6b_and_p7_on_town_read_with_controls` (`cav`), `pr_p6a_headless_shell_frame_attribution_and_omission_control` (`cav-app`), `gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule` (`cav`) | Planting `span!(L1, "ctrl.planted_kernel_inner_span")` inside the inner `series_difference` cube-kernel loop (`< 5 µs`) fails `check_grain_rule` |
 
 ## GPU Tests for Coordinator Verification (`wt-verify`, `GTX 1660 SUPER`)

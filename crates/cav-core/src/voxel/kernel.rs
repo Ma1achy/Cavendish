@@ -467,17 +467,6 @@ pub const CLOSED_FORM_ROUNDING: f64 = 1.0;
 /// taken as it is. Splitting stops long before for any gap the flight has (§7.4).
 pub const MAX_SPLIT_DEPTH: u32 = 16;
 
-/// `(V(upper) − V(lower))/G` (kg/m) for a uniform cube of `mass` kg and side `side` m, the two
-/// points on a vertical line `across` (horizontal offset from the cube's centre, metres) at
-/// heights `below` and `above` metres over the centre. `gap` is `below − above` as the caller
-/// knows it exactly (the arms' rise, lower minus upper), so the monopole's difference is formed
-/// without cancellation.
-///
-/// Where the series converges to rounding at the nearer point it is taken, differenced without
-/// cancellation. Nearer, the cube is split into its eight halves (exact) until each half's series
-/// converges, or, within [`PRISM_WITHIN`] sides, until the difference of the two closed-form
-/// potentials keeps its digits: its rounding, estimated from the size of its terms, within
-/// [`DIFFERENCE_EPSILON`] of the difference's scale (at most [`MAX_SPLIT_DEPTH`] halvings).
 /// Deterministic kernel evaluation counts by regime (`docs/research/profiler.md` §5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KernelCounts {
@@ -587,9 +576,17 @@ fn difference_within_counted(
     }
 }
 
-/// Lower minus upper potential (`J kg^-1`, `G = 1`) of a uniform cube of `mass` (`kg`) and
-/// edge `side` (`m`) between two vertically separated arm points (`across` `[m; 2]`, `below`
-/// and `above` `m`, `gap = above - below` `m`).
+/// `(V(upper) − V(lower))/G` (kg/m) for a uniform cube of `mass` kg and side `side` m, the two
+/// points on a vertical line `across` (horizontal offset from the cube's centre, metres) at
+/// heights `below` and `above` metres over the centre. `gap` is `below − above` as the caller
+/// knows it exactly (the arms' rise, lower minus upper), so the monopole's difference is formed
+/// without cancellation.
+///
+/// Where the series converges to rounding at the nearer point it is taken, differenced without
+/// cancellation. Nearer, the cube is split into its eight halves (exact) until each half's series
+/// converges, or, within [`PRISM_WITHIN`] sides, until the difference of the two closed-form
+/// potentials keeps its digits: its rounding, estimated from the size of its terms, within
+/// [`DIFFERENCE_EPSILON`] of the difference's scale (at most [`MAX_SPLIT_DEPTH`] halvings).
 #[must_use]
 pub fn cube_difference(mass: f64, side: f64, across: [f64; 2], below: f64, above: f64, gap: f64) -> f64 {
     difference_within(mass, side, across, below, above, gap, DIFFERENCE_EPSILON, 0)

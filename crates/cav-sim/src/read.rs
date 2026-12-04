@@ -667,49 +667,80 @@ fn base(position: [f64; 3]) -> Vec3 {
 /// The body as the forward model takes it.
 #[cfg(test)]
 fn mass(spec: &SceneSpec, n: usize) -> Mass<impl Fn(Time) -> Vec3 + Sync + '_> {
-    mass_with(spec, n, crate::Poses::new(spec))
+    mass_with(spec, n, crate::Poses::of(spec, n))
 }
 
-/// [`mass`] with the scene's poses already made (a live body's tracks are made once, there).
+/// [`mass`] with the body's poses already made (a live body's tracks and `In` frames are made once,
+/// there).
 fn mass_with<'a>(
     spec: &'a SceneSpec,
     n: usize,
-    poses: crate::Poses<'a>,
+    poses: crate::Poses,
 ) -> Mass<impl Fn(Time) -> Vec3 + Sync + 'a> {
     let body = &spec.bodies[n];
+    let (from, to) = crate::Poses::window(spec.duration);
     Mass {
         mass: body.mass,
         radius: body.radius,
+        breaks: poses.breaks(n, from, to),
         position: move |t| poses.position(n, t),
         exists: body.exists(),
-        breaks: body.motion.breaks(),
     }
 }
 
-/// The ledger line of a live body's track at one shot, radians: what the point-mass bound
-/// (`crate::live`) says the body's recorded pose may be wrong by in the phase a tower reads out at
-/// `readout` (seconds on the scene's clock). Zero for a body that is not live, and for one whose
-/// law is a closed form (a flight is rounding). `mass` is the body's, kilograms.
+/// The ledger line of a live body's track (or of any stepped live frame it rides `In`) at one
+/// shot, radians: what the point-mass bound (`crate::live`) says the body's recorded pose may be
+/// wrong by in the phase a tower reads out at `readout` (seconds on the scene's clock). Zero when
+/// neither the body nor any frame it is in has a stepped live track. `mass` is the body's,
+/// kilograms.
 #[must_use]
 pub fn live_ledger(
     spec: &SceneSpec,
-    poses: &crate::Poses<'_>,
+    poses: &crate::Poses,
     n: usize,
     mass: f64,
     reader: &Reader,
     tower: Vec3,
     readout: impl Into<Time>,
 ) -> f64 {
-    let Some(tracks) = poses.tracks().filter(|t| t.is_stepped(n)) else { return 0.0 };
+    let Some(tracks) = poses.tracks() else { return 0.0 };
+    let stepped = poses.stepped_sources(n);
+    if stepped.is_empty() {
+        return 0.0;
+    }
+    let readout = readout.into();
     let place = |t: Time| poses.position(n, t);
-    let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+    let reach = crate::starters::reach(&spec.bodies[n]).max(spec.bodies[n].radius);
+    if stepped.as_slice() == [n] {
+        let error = |t: Time| tracks.error(n, t).unwrap_or(0.0);
+        let source = crate::live::LiveBound {
+            mass,
+            reach: tracks.reach(n),
+            position: &place,
+            error: &error,
+            exists: spec.bodies[n].exists(),
+            breaks: spec.bodies[n].motion.breaks(),
+        };
+        let bound = reader.read(tower, &source, readout);
+        let bound = bound.lower.abs() + bound.upper.abs();
+        return if bound.is_nan() { f64::INFINITY } else { bound };
+    }
+    let error = |t: Time| {
+        let xn = poses.position(n, t);
+        stepped.iter().fold(0.0, |sum, &u| {
+            let Some(parts) = tracks.error_parts(u, t) else { return sum };
+            let arm = if u == n { reach } else { (xn - poses.position(u, t)).length() + reach };
+            sum + parts.translation() + if arm > 0.0 { arm * parts.rotation } else { 0.0 }
+        })
+    };
+    let lo = readout + (-2.0 * reader.instrument().half_sequence);
     let source = crate::live::LiveBound {
         mass,
-        reach: tracks.reach(n),
+        reach,
         position: &place,
         error: &error,
         exists: spec.bodies[n].exists(),
-        breaks: spec.bodies[n].motion.breaks(),
+        breaks: poses.breaks(n, lo, readout),
     };
     let bound = reader.read(tower, &source, readout);
     let bound = bound.lower.abs() + bound.upper.abs();
@@ -984,7 +1015,7 @@ fn contribution_with(
             world_contribution(store, spec, shots, &readers, &mut out, &signed, cancelled)?;
         }
         SourceId::Body(n) => {
-            let poses = crate::Poses::new(spec);
+            let poses = crate::Poses::of(spec, n);
             let body = mass_with(spec, n, poses.clone());
             let label = &spec.bodies[n].label;
             // A body made of voxels: its tree, built here and dropped with the contribution.
@@ -1379,14 +1410,17 @@ fn voxel_body<'a>(
     spec: &'a SceneSpec,
     n: usize,
     readers: &Readers,
-    poses: &crate::Poses<'a>,
+    poses: &crate::Poses,
 ) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
     let Some(shape) = &body.shape else { return Ok(None) };
+    let (from, to) = crate::Poses::window(spec.duration);
+    let breaks = poses.breaks(n, from, to);
+    let turned = poses.is_turned(n);
     let place = poses.clone();
     let position: Place<'a> = Box::new(move |t| place.position(n, t));
-    // A live body is turned by its track; any other by its orientation's closed form.
-    let live_turn = poses.tracks().filter(|t| t.is_live(n)).cloned();
+    let rotator = poses.clone();
+    let turn = move |t: cav_core::time::Time| rotator.rotation(n, t);
     // Each flight node evaluates every cube (or triangle) at two points for each of two
     // interferometers.
     let (source, per_node, what) = if shape.representation == Representation::Exact {
@@ -1422,14 +1456,11 @@ fn voxel_body<'a>(
                 ExactBody::linear(solid, density + a, b, separation, position)?
             }
         };
-        if let Some(orientation) = body.orientation.clone() {
-            source = source.turned(move |t| orientation.rotation(t));
-        } else if let Some(turn) = live_turn.clone() {
-            source =
-                source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
+        if turned {
+            source = source.turned(turn);
         }
         source.exists = body.exists();
-        source.breaks = body.motion.breaks();
+        source.breaks = breaks;
         let faces = source.faces();
         let what = if shape.kind.is_polyhedral() {
             format!("{faces} triangles")
@@ -1439,8 +1470,10 @@ fn voxel_body<'a>(
         (Shaped::Exact(Box::new(source)), 4 * faces as u64, what)
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
-        if !tree.graded.is_empty() && (body.orientation.is_some() || live_turn.is_some()) {
-            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform.
+        if !tree.graded.is_empty() && turned {
+            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform,
+            // whether the turn is the body's own orientation, a live law's, or a frame body's
+            // (`Motion::In`).
             return Err(
                 "a turned body whose material has a density field is not read yet (read it Exact with a \
                  linear field, or leave it unturned)"
@@ -1454,14 +1487,11 @@ fn voxel_body<'a>(
         } else {
             TreeBody::read_as(&tree, shape.representation.core(), position)
         };
-        if let Some(orientation) = body.orientation.clone() {
-            source = source.turned(move |t| orientation.rotation(t));
-        } else if let Some(turn) = live_turn {
-            source =
-                source.turned(move |t| turn.sample(n, t).map_or(cav_core::Quat::IDENTITY, |s| s.rotation));
+        if turned {
+            source = source.turned(turn);
         }
         source.exists = body.exists();
-        source.breaks = body.motion.breaks();
+        source.breaks = breaks;
         let cubes = source.cubes();
         (Shaped::Leaves(Box::new(source)), 4 * cubes as u64, format!("{cubes} leaves"))
     };
