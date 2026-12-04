@@ -206,7 +206,9 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
     });
     let mut context = here;
     context.budget = Some(budget.clone());
+    let prof_context = cav_prof::context();
     let lane = || {
+        let _adopted = cav_prof::adopt(prof_context);
         within(context.clone(), || {
             loop {
                 let at = next.fetch_add(1, Ordering::Relaxed);

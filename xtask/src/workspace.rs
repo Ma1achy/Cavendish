@@ -147,14 +147,18 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 /// workspace crate has a row, so that a new crate is added here on purpose.
 pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-core", &[]),
-    ("cav-sim", &["cav-core"]),
+    ("cav-prof", &[]),
+    ("cav-sim", &["cav-core", "cav-prof"]),
     ("cav-data", &["cav-core", "cav-sim"]),
-    ("cav-gpu", &["cav-core"]),
-    ("cav-engine", &["cav-core", "cav-sim"]),
-    ("cav-render", &["cav-core", "cav-sim", "cav-gpu"]),
-    ("cav-plot", &["cav-core", "cav-sim", "cav-engine", "cav-gpu", "cav-render"]),
-    ("cav-app", &["cav-core", "cav-sim", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
-    ("cav", &["cav-core", "cav-sim", "cav-data", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
+    ("cav-gpu", &["cav-core", "cav-prof"]),
+    ("cav-engine", &["cav-core", "cav-prof", "cav-sim"]),
+    ("cav-render", &["cav-core", "cav-prof", "cav-sim", "cav-gpu"]),
+    ("cav-plot", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-gpu", "cav-render"]),
+    ("cav-app", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
+    (
+        "cav",
+        &["cav-core", "cav-prof", "cav-sim", "cav-data", "cav-engine", "cav-gpu", "cav-render", "cav-plot"],
+    ),
     ("cav-validate", &[]),
     ("cav-memtest", &[]),
     ("xtask", &[]),
@@ -238,6 +242,7 @@ pub const MUST_NOT_LINK: &[(&str, &[&str])] = &[
     ("cav-engine", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-sim", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-core", &["serde", "egui", "wgpu"]),
+    ("cav-prof", &["cav-core", "serde", "egui", "wgpu", "winit", "eframe"]),
 ];
 
 /// The workspace's members as cargo reads their manifests (`cargo metadata --format-version 1`).
@@ -546,7 +551,9 @@ cav-app = { path = "crates/cav-app" }
         let libraries: Vec<(&str, &str)> = libraries.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
         // Not vacuous: the library crates were found, and the ones this rule already holds are
         // among them.
-        for held in ["cav-core", "cav-sim", "cav-gpu", "cav-render", "cav-validate", "cav-memtest"] {
+        for held in
+            ["cav-core", "cav-prof", "cav-sim", "cav-gpu", "cav-render", "cav-validate", "cav-memtest"]
+        {
             assert!(libraries.iter().any(|(name, _)| *name == held), "{held}'s lib.rs was not found");
             assert!(!NOT_YET_DOCUMENTED.contains(&held), "{held} is documented and stays so");
         }

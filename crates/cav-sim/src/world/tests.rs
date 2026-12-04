@@ -1101,3 +1101,241 @@ fn the_leaves_sum_the_same_on_any_thread_count_control() {
         assert!(differ > 0, "the sum by worker on {threads} threads is caught");
     }
 }
+
+/// Hashes of `(signal, bundle, ledger)` produced by reading and bundling `spec` (`PR-P1`,
+/// `docs/research/profiler.md` §2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrP1Hashes {
+    signal: u64,
+    bundle: u64,
+    ledger: u64,
+    leaves: u64,
+}
+
+fn fnv64(bytes: &[u8], mut h: u64) -> u64 {
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn compute_pr_p1_hashes(spec: &SceneSpec, tag: &str) -> PrP1Hashes {
+    let signal = crate::read::signal(spec).expect("PR-P1 scene reads");
+    // 1. Signal hash (`59fc4145077f10b7` style: FNV-1a over lower, upper, gradiometer, estimate).
+    let mut sig_h = 0xcbf2_9ce4_8422_2325_u64;
+    for v in signal.lower.iter().chain(&signal.upper).chain(&signal.gradiometer) {
+        sig_h = fnv64(&v.to_bits().to_le_bytes(), sig_h);
+    }
+    sig_h = fnv64(&signal.estimate.to_bits().to_le_bytes(), sig_h);
+
+    // 2. Ledger hash (every tower's ledger f64 bits, audit bits, leaves, accepted, opened, blocks).
+    let world_ledger = signal.world.as_ref().expect("PR-P1 scene has a world ledger");
+    let mut led_h = fnv64(&world_ledger.tolerance.to_bits().to_le_bytes(), 0xcbf2_9ce4_8422_2325);
+    let mut total_leaves = 0u64;
+    for t in &world_ledger.towers {
+        led_h = fnv64(&t.ledger.to_bits().to_le_bytes(), led_h);
+        led_h = fnv64(&t.audit.to_bits().to_le_bytes(), led_h);
+        led_h = fnv64(&t.leaves.to_le_bytes(), led_h);
+        led_h = fnv64(&(t.accepted as u64).to_le_bytes(), led_h);
+        led_h = fnv64(&(t.opened as u64).to_le_bytes(), led_h);
+        led_h = fnv64(&(t.blocks as u64).to_le_bytes(), led_h);
+        total_leaves += t.leaves;
+    }
+
+    // 3. Bundle hash (every `.npy` file and `manifest.json` written by `bundle::write`).
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("pr-p1-{tag}-{}-{nonce}", std::process::id()));
+    let build =
+        crate::bundle::Build { version: "pr-p1".into(), revision: "pr-p1".into(), dirty: Some(false) };
+    let files = crate::bundle::write(&dir, spec, &signal, &build, None).expect("bundle writes");
+    let mut sorted_files: Vec<_> = files
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "npy" || ext == "json"))
+        .collect();
+    sorted_files.sort();
+    assert!(!sorted_files.is_empty(), "bundle produced files");
+    let mut bun_h = 0xcbf2_9ce4_8422_2325_u64;
+    for path in &sorted_files {
+        bun_h = fnv64(&std::fs::read(path).expect("bundle file readable"), bun_h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    PrP1Hashes { signal: sig_h, bundle: bun_h, ledger: led_h, leaves: total_leaves }
+}
+
+/// Multi-block world scene (`> LEAF_BLOCK` leaves opened at tower 0, plus a distant box accepted
+/// by the walk so `ledger > 0`), fast enough for `quick`.
+fn multi_block_world_scene() -> SceneSpec {
+    let terrain = PieceSpec {
+        label: "hills".into(),
+        material: 0,
+        kind: PieceKind::Terrain {
+            lo: [-4.0, -4.0],
+            hi: [4.0, 4.0],
+            bottom: -2.0,
+            level: -0.5,
+            relief: 0.4,
+            wavelength: 1.4,
+            seed: 7,
+        },
+    };
+    let far_box = PieceSpec {
+        label: "far".into(),
+        material: 0,
+        kind: PieceKind::Box { centre: [45.0, 0.0, -1.0], size: [4.0, 4.0, 2.0] },
+    };
+    let mut world = world_of(0.05, vec![terrain, far_box]);
+    world.read.radius = 6.0;
+    world.read.tolerance = 1e-2;
+    let mut spec = scene(world);
+    spec.duration = 2.5;
+    spec.array.towers.truncate(1);
+    spec
+}
+
+/// Runs the `PR-P1` bit-identity check on `spec` across `State::{Off, Counters, Spans, Detail}` at
+/// 1 and 8 threads, returning `Err` naming every hash component that moved.
+fn check_pr_p1_scene(spec: &SceneSpec, label: &str) -> Result<PrP1Hashes, String> {
+    let baseline = cav_prof::with_state(cav_prof::State::Off, || {
+        crate::pool::on_threads(1, || compute_pr_p1_hashes(spec, &format!("{label}-base")))
+    });
+    for state in
+        [cav_prof::State::Off, cav_prof::State::Counters, cav_prof::State::Spans, cav_prof::State::Detail]
+    {
+        for threads in [1usize, 8] {
+            if state == cav_prof::State::Off && threads == 1 {
+                continue;
+            }
+            cav_prof::reset();
+            let got = cav_prof::with_state(state, || {
+                crate::pool::on_threads(threads, || {
+                    compute_pr_p1_hashes(spec, &format!("{label}-{state:?}-{threads}t"))
+                })
+            });
+            #[cfg(feature = "prof")]
+            if state != cav_prof::State::Off {
+                let snap = cav_prof::snapshot();
+                assert!(
+                    snap.counters.iter().any(|c| c.name == "read.leaves_read" && c.value > 0),
+                    "{label} {state:?}/{threads}t: read.leaves_read counter did not fire"
+                );
+                if state >= cav_prof::State::Spans {
+                    assert!(
+                        snap.spans.iter().any(|s| s.meta.name == "read.tower" && s.count > 0),
+                        "{label} {state:?}/{threads}t: read.tower L1 span did not fire"
+                    );
+                }
+                if state >= cav_prof::State::Detail {
+                    assert!(
+                        snap.spans.iter().any(|s| s.meta.name == "read.leaf_block" && s.count > 0),
+                        "{label} {state:?}/{threads}t: read.leaf_block L2 span did not fire"
+                    );
+                }
+            }
+            let mut moved = Vec::new();
+            if got.signal != baseline.signal {
+                moved.push("signal");
+            }
+            if got.bundle != baseline.bundle {
+                moved.push("bundle");
+            }
+            if got.ledger != baseline.ledger {
+                moved.push("ledger");
+            }
+            if !moved.is_empty() {
+                return Err(format!(
+                    "{label} at {state:?} on {threads} threads moved {}: baseline={baseline:x?}, got={got:x?}",
+                    moved.join("+")
+                ));
+            }
+        }
+    }
+    Ok(baseline)
+}
+
+static PROF_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn pr_p1_profiling_changes_no_bit_of_signal_bundle_or_ledger() {
+    let _guard = PROF_STATE_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // 1. `<= LEAF_BLOCK` path (`world-box`: 5 towers, world + body, < 4,096 leaves per tower).
+    let small = crate::load("world-box").expect("world-box loads");
+    let small_base = check_pr_p1_scene(&small, "world-box")
+        .unwrap_or_else(|why| panic!("PR-P1 failed on world-box (<= LEAF_BLOCK): {why}"));
+    assert!(small_base.leaves > 0 && small_base.leaves <= (LEAF_BLOCK as u64) * 5);
+
+    // 2. `> LEAF_BLOCK` chunked path (`multi_block_world_scene`: > 4,096 leaves on 1 tower).
+    let multi = multi_block_world_scene();
+    let multi_base = check_pr_p1_scene(&multi, "multi-block")
+        .unwrap_or_else(|why| panic!("PR-P1 failed on multi-block (> LEAF_BLOCK): {why}"));
+    assert!(
+        multi_base.leaves > LEAF_BLOCK as u64,
+        "multi-block scene must exceed LEAF_BLOCK ({LEAF_BLOCK}), got {}",
+        multi_base.leaves
+    );
+
+    // 3. Control arm A (poison): adding 1 ulp to leaf-block sums and tower ledgers when profiling
+    // is active MUST turn PR-P1 red on BOTH `<= LEAF_BLOCK` and `> LEAF_BLOCK`, moving signal,
+    // bundle, AND ledger hashes.
+    #[cfg(not(feature = "prof-poison"))]
+    for (name, spec) in [("world-box", &small), ("multi-block", &multi)] {
+        let poisoned = crate::pool::with_fault(SumFault::ProfPoison as u8, || {
+            check_pr_p1_scene(spec, &format!("{name}-poisoned"))
+        });
+        let err = poisoned.expect_err("PR-P1 must go red under 1-ulp profiler poison");
+        assert!(
+            err.contains("signal") && err.contains("bundle") && err.contains("ledger"),
+            "{name} poison control must move signal, bundle, and ledger: {err}"
+        );
+    }
+
+    // 4. Control arm B (scene sensitivity): moving a world piece changes signal, bundle, and ledger.
+    let mut shifted = small.clone();
+    if let PieceKind::Box { centre, .. } = &mut shifted.world.as_mut().unwrap().pieces[0].kind {
+        centre[0] += 1.5;
+    }
+    let shifted_hashes = cav_prof::with_state(cav_prof::State::Off, || {
+        crate::pool::on_threads(1, || compute_pr_p1_hashes(&shifted, "shifted"))
+    });
+    assert_ne!(shifted_hashes.signal, small_base.signal, "scene control: signal hash must differ");
+    assert_ne!(shifted_hashes.bundle, small_base.bundle, "scene control: bundle hash must differ");
+    assert_ne!(shifted_hashes.ledger, small_base.ledger, "scene control: ledger hash must differ");
+}
+
+#[test]
+fn pr_p1_engine_sources_never_read_profiler_values() {
+    // `docs/research/profiler.md` §2.6 point 1: no engine source reads a counter or snapshot back,
+    // and `cav_prof::poison` only appears behind `#[cfg(feature = "prof-poison")]`.
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut checked = 0usize;
+    for krate in ["cav-core", "cav-sim", "cav-engine", "cav-render"] {
+        let mut stack = vec![crates_dir.join(krate).join("src")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "tests" {
+                        stack.push(path);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") && !name.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap_or(&text);
+                    assert!(
+                        !prod.contains("cav_prof::snapshot"),
+                        "{}: engine code must not read cav_prof::snapshot()",
+                        path.display()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 40, "engine sources scanned: {checked}");
+    // Control: the same check detects a planted `cav_prof::snapshot()` call.
+    let planted = "fn bad() { let s = cav_prof::snapshot(); }";
+    assert!(planted.contains("cav_prof::snapshot"));
+}

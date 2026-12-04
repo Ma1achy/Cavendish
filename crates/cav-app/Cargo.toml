@@ -6,13 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+prof = ["cav-prof/prof", "cav-sim/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
+
 [dependencies]
 cav-core.workspace = true
-cav-engine.workspace = true
+cav-engine = { workspace = true, default-features = false }
 cav-gpu.workspace = true
-cav-plot.workspace = true
-cav-render.workspace = true
-cav-sim.workspace = true
+cav-plot = { workspace = true, default-features = false }
+cav-prof = { workspace = true, default-features = false }
+cav-render = { workspace = true, default-features = false }
+cav-sim = { workspace = true, default-features = false }
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
@@ -22,6 +27,11 @@ serde_json.workspace = true
 web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cav-engine = { workspace = true, features = ["prof"] }
+cav-plot = { workspace = true, features = ["prof"] }
+cav-prof = { workspace = true, features = ["prof"] }
+cav-render = { workspace = true, features = ["prof"] }
+cav-sim = { workspace = true, features = ["prof"] }
 egui-wgpu = { workspace = true, features = ["winit"] } # the native window; eframe on the web has none
 
 # The browser build (`src/web.rs`): the runner's future, the console logger, and the page's
