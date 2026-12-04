@@ -219,13 +219,20 @@
 # depth_resolve.wgsl, world.rs, renderer.rs and gpu_holes.rs; WL-R1): 5 new quick tests
 # (cav-core: 2 in maths::tests; cav-render: 1 in camera::tests, 1 in world::tests, 1 in
 # renderer::tests); merged with main after TASK-S25-46: quick 1229 + 5 = 1234.
-quick 1234
+# TASK-S25-39 (memory profiling: cav-prof-alloc, per-span alloc_bytes/alloc_count, MemoryLedger,
+# budgets.ron, GpuLedger, owner honesty and 8-cycle leak detector; PR-M1..PR-M4): 12 new quick
+# tests (cav-prof-alloc: 3 in allocator_behaviour; cav-prof: 2 in memory::tests, 1 in span_allocs;
+# cav-gpu: 1 in memory::tests; cav-memtest: 4 in memory_profiler_exits; xtask: 1 in
+# workspace::tests); branched from main after TASK-S25-47: quick 1234 + 12 = 1246.
+quick 1246
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
 # in cav-render): gpu 82 + 2 = 84.
 # TASK-S25-47 (gpu_wl_r1_reversed_z_precision_and_zero_z_fighting in cav-render): gpu 84 + 1 = 85.
-gpu 85
+# TASK-S25-39 (gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer and
+# gpu_pr_m2a_eight_cycle_render_holds_gpu_ledger_exact in cav-render): gpu 85 + 2 = 87.
+gpu 87
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

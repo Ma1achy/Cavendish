@@ -8,6 +8,10 @@ mod session;
 
 use std::process::ExitCode;
 
+#[cfg(feature = "prof-alloc")]
+#[global_allocator]
+static ALLOCATOR: cav_prof_alloc::Counting = cav_prof_alloc::Counting;
+
 use args::Args;
 use session::Session;
 

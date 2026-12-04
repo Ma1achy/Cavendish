@@ -536,6 +536,24 @@ pub struct WorldFrame {
     pub waiting: std::collections::HashSet<(u8, ChunkKey)>,
 }
 
+impl WorldFrame {
+    /// Resident heap bytes held by this frame's chunks, bricks, colours, and waiting set.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::{btreemap_heap_bytes, hashset_heap_bytes};
+        let chunk_arc_bytes: usize =
+            self.chunks.values().map(|c| 16 + size_of::<ChunkCells>() + c.resident_bytes()).sum();
+        let brick_arc_bytes: usize =
+            self.bricks.values().map(|b| 16 + size_of::<Brick>() + b.resident_bytes()).sum();
+        self.colours.capacity() * size_of::<[u8; 3]>()
+            + btreemap_heap_bytes::<ChunkKey, Arc<ChunkCells>>(self.chunks.len())
+            + chunk_arc_bytes
+            + btreemap_heap_bytes::<(u8, ChunkKey), Arc<Brick>>(self.bricks.len())
+            + brick_arc_bytes
+            + hashset_heap_bytes::<(u8, ChunkKey)>(self.waiting.capacity())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

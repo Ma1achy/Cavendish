@@ -96,6 +96,16 @@ impl GpuPanes {
             problems: [const { None }; cav_engine::MAX_PANES],
         }
     }
+
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) into `ledger`.
+    pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.renderer.cpu_mesh_memory(ledger);
+    }
+
+    /// Reports CPU mesh caches and `self.gpu`'s GPU resource ledger into `ledger`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.renderer.memory(&self.gpu, ledger);
+    }
 }
 
 impl PaneSurface for GpuPanes {

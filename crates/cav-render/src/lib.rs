@@ -23,6 +23,7 @@ pub mod colour;
 pub mod path;
 pub mod renderer;
 pub mod scene;
+pub mod tracked;
 pub mod world;
 
 pub use camera::{Camera, PaneRect, pane_rects};

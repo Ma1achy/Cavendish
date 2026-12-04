@@ -443,6 +443,20 @@ impl Octree {
             + self.starts.len() * size_of::<usize>()
             + size_of::<Self>()
     }
+
+    /// Resident heap bytes allocated by this octree's vectors (`nodes`, `children`, and `starts`
+    /// capacities).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.nodes.capacity() * Self::NODE_BYTES
+            + self.children.capacity() * size_of::<u32>()
+            + self.starts.capacity() * size_of::<usize>()
+    }
+
+    /// Reports this octree's resident heap footprint into `ledger` under `"octree"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("octree", self.resident_bytes() as u64, None);
+    }
 }
 
 /// Chunk `key`'s leaves as uniform cubes (empty when it holds nothing), made again from the

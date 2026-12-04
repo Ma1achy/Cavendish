@@ -225,6 +225,20 @@ impl Shots {
         self.clock.len()
     }
 
+    /// Resident heap bytes owned by this schedule's vectors.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.clock.capacity() * size_of::<Time>()
+            + self.starts.capacity() * size_of::<usize>()
+            + self.first.capacity() * size_of::<u64>()
+            + self.run.capacity() * size_of::<Option<u64>>()
+            + self.offsets.capacity() * size_of::<f64>()
+            + self.valid.capacity() * size_of::<bool>()
+            + self.flights.capacity() * size_of::<f64>()
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+    }
+
     /// The most shots any one tower has: the rows of the padded view of a bundle. Zero with no
     /// towers.
     #[must_use]
@@ -649,6 +663,33 @@ pub struct Contribution {
     /// For the world: the octree's nodes and each tower's cut, for the views that draw them
     /// (`crate::world::lod_view`); not in a bundle. `None` for every other source.
     pub view: Option<std::sync::Arc<crate::world::lod_view::ReadView>>,
+}
+
+impl Contribution {
+    /// Resident heap bytes owned by this contribution (including any attached [`crate::world::lod_view::ReadView`]).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let world_bytes = self.world.as_ref().map_or(0, |w| {
+            w.towers.capacity() * size_of::<TowerLedger>()
+                + w.towers
+                    .iter()
+                    .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
+                    .sum::<usize>()
+        });
+        let view_bytes = self
+            .view
+            .as_ref()
+            .map_or(0, |v| 16 + size_of::<crate::world::lod_view::ReadView>() + v.resident_bytes());
+        (self.lower.capacity()
+            + self.upper.capacity()
+            + self.gradiometer.capacity()
+            + self.estimates.capacity())
+            * size_of::<f64>()
+            + world_bytes
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+            + view_bytes
+    }
 }
 
 /// Two truncations together: the nearer radius, when either left matter out.
@@ -1607,6 +1648,43 @@ pub struct Signal {
     pub world: Option<WorldLedger>,
     /// What a person should know about these readings.
     pub warnings: Vec<Warning>,
+}
+
+impl Signal {
+    /// Resident heap bytes owned by this signal's channel and schedule arrays.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let world_bytes = self.world.as_ref().map_or(0, |w| {
+            w.towers.capacity() * size_of::<TowerLedger>()
+                + w.towers
+                    .iter()
+                    .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
+                    .sum::<usize>()
+        });
+        self.clock.capacity() * size_of::<Time>()
+            + self.starts.capacity() * size_of::<usize>()
+            + self.first.capacity() * size_of::<u64>()
+            + (self.offsets.capacity()
+                + self.flights.capacity()
+                + self.lower.capacity()
+                + self.upper.capacity()
+                + self.gradiometer.capacity()
+                + self.targets.capacity()
+                + self.ambient.capacity()
+                + self.uldm.capacity()
+                + self.noise.capacity()
+                + self.estimates.capacity())
+                * size_of::<f64>()
+            + self.valid.capacity() * size_of::<bool>()
+            + world_bytes
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+    }
+
+    /// Reports this signal's resident bytes into `ledger` under `"forward"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("forward", self.resident_bytes() as u64, None);
+    }
 }
 
 impl Signal {

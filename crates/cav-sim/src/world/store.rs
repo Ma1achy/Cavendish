@@ -248,6 +248,18 @@ impl Built {
             + self.keys.spec.pieces.capacity() * size_of::<super::PieceSpec>()
             + size_of::<Self>()
     }
+
+    fn metadata_resident_bytes(&self) -> usize {
+        16 + size_of::<Self>()
+            + 16
+            + size_of::<Octree>()
+            + self.searched.capacity() * size_of::<ChunkKey>()
+            + self.keys.pieces.capacity() * size_of::<(Aabb, u64)>()
+            + 16
+            + size_of::<WorldSpec>()
+            + self.keys.spec.materials.capacity() * size_of::<crate::MaterialSpec>()
+            + self.keys.spec.pieces.capacity() * size_of::<super::PieceSpec>()
+    }
 }
 
 /// What an entry is kept by.
@@ -408,6 +420,51 @@ impl WorldStore {
         out
     }
 
+    /// Resident heap bytes held across this store's tables and entries (`(octree_bytes, store_bytes)`).
+    #[must_use]
+    pub fn resident_split_bytes(&self) -> (usize, usize) {
+        use cav_prof::memory::{btreemap_heap_bytes, hashmap_heap_bytes, hashset_heap_bytes};
+        let held = self.lock();
+        let busy_cap = self.busy.lock().unwrap_or_else(PoisonError::into_inner).capacity();
+        let mut octree_bytes = 0usize;
+        let mut store_bytes = hashmap_heap_bytes::<Key, Entry>(held.entries.capacity())
+            + btreemap_heap_bytes::<u64, Key>(held.order[0].len())
+            + btreemap_heap_bytes::<u64, Key>(held.order[1].len())
+            + hashset_heap_bytes::<u64>(busy_cap);
+        for entry in held.entries.values() {
+            match &entry.value {
+                Value::Octree(built) => {
+                    octree_bytes += built.octree.resident_bytes();
+                    store_bytes += built.metadata_resident_bytes();
+                }
+                Value::Tree(tree) => {
+                    store_bytes += 16 + tree.bytes();
+                }
+                Value::Tower(tower) => {
+                    store_bytes += 16 + tower.bytes();
+                }
+            }
+        }
+        (octree_bytes, store_bytes)
+    }
+
+    /// Total resident heap bytes held by this store (including any cached octrees).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let (oct, rest) = self.resident_split_bytes();
+        oct + rest
+    }
+
+    /// Reports cached octrees under `"octree"` and chunk trees / tower reads / index tables under
+    /// `"world_store"` (with cap `self.cap`, single source of truth for `PR-M4`).
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        let (oct_bytes, store_bytes) = self.resident_split_bytes();
+        if oct_bytes > 0 {
+            ledger.record("octree", oct_bytes as u64, None);
+        }
+        ledger.record("world_store", store_bytes as u64, Some(self.cap as u64));
+    }
+
     /// How many times the tower read kept under `key` ([`WorldKeys::tower`]) has been taken;
     /// `None` when it is not held.
     #[must_use]
@@ -418,6 +475,7 @@ impl WorldStore {
     /// Drops everything it holds.
     pub fn clear(&self) {
         *self.lock() = Entries::default();
+        *self.remade.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
