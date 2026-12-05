@@ -82,3 +82,13 @@ those added locally and removed, so its own tests (`cargo xtask quick` on Window
 - Pre-existing, not mine: on Linux `cargo test -p cav --bin cav` run in one process fails
   `pr_p5_work_counters…` (the profiler's process-wide state shared by tests); alone, and under
   nextest's one process per test, it passes.
+
+## Review round 1 (PR 382)
+
+Fixed, each with a test whose control fails on the stated mutant: out-of-range pane refused
+(`check_pane` always true); `profile diff` bounded to a regular file (`is_file` guard removed);
+quoted words for paths and names (`console::word` bare); all-sets `profile_counters` capped and
+stated; the window's `profile start` frame not counted (`partial` skip off); dropped-span note and
+a bounded span walk; gauges before counters; `cav debug profile` docs and its empty frame; `save`
+documented as written as named; the `cav-app` row of `plan/REBUILD.md` §3.1. PR-I3 reworded (§7.44).
+Not changed: the mixed `work-rose` verdict word, the `compiled_in()` probe, the `mcp_face` control.

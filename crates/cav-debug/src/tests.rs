@@ -90,7 +90,7 @@ fn a_counter_set_reads_its_own_counters_and_the_change_since() {
     cav_prof::set_state(cav_prof::State::Off);
     // With the profiler off the set says so and shows no number it does not have.
     let off = engine.run_line("debug dump counters.cache").unwrap();
-    assert!(off.contains("profiler=off") || off.contains("profiler=counters"), "{off}");
+    assert!(off.contains("profiler=off"), "{off}");
 }
 
 #[test]
@@ -305,4 +305,80 @@ fn stop_can_save_the_summary_to_a_file() {
     // And the diff reads it back against itself: nothing moved.
     let path = file.to_str().unwrap();
     assert!(crate::diff::files(path, path, false, None).unwrap().starts_with("DIFF work-unchanged"));
+}
+
+#[test]
+fn a_diff_reads_only_a_bounded_regular_file() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/cav-debug-bounded");
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.json");
+    std::fs::write(&big, vec![b' '; crate::MAX_SUMMARY_FILE_BYTES as usize + 1]).unwrap();
+    let start = std::time::Instant::now();
+    // Mutant: the old length-only guard reads a device without end (metadata().len() is 0).
+    for path in [
+        dir.to_str().unwrap(),
+        big.to_str().unwrap(),
+        #[cfg(unix)]
+        "/dev/zero",
+    ] {
+        let why = crate::diff::files(path, path, false, None).unwrap_err();
+        assert!(why.contains("not a regular file") || why.contains("over"), "{path}: {why}");
+    }
+    assert!(start.elapsed().as_secs() < 5, "refused slowly: {:?}", start.elapsed());
+    // Control: a file of exactly the limit is read (and then found not to be a summary).
+    let edge = dir.join("edge.json");
+    std::fs::write(&edge, vec![b' '; crate::MAX_SUMMARY_FILE_BYTES as usize]).unwrap();
+    let p = edge.to_str().unwrap();
+    assert!(crate::diff::files(p, p, false, None).unwrap_err().contains("not JSON"));
+}
+
+#[test]
+fn a_recording_started_inside_a_window_frame_does_not_count_that_frame() {
+    let (mut engine, _lock) = session();
+    // The window brackets its own frames: the frame is open (profiler off, so begin is a no-op),
+    // the console line starts the recording, and the frame ends.
+    cav_prof::begin_frame();
+    engine.run_line("profile start spans").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    cav_prof::end_frame();
+    crate::frame_ended();
+    // Mutant: without the `partial` skip this is one frame of 0 ms.
+    cav_prof::begin_frame();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cav_prof::end_frame();
+    crate::frame_ended();
+    engine.run_line("profile stop").unwrap();
+    let v = json(&mut engine, "profile summary --json");
+    assert_eq!(v["frames"]["n"], 1, "{v}");
+    assert!(v["frames"]["p50_ms"].as_f64().unwrap() >= 4.0, "{v}");
+    // Control: the headless bracket counts every frame it runs (none is partial).
+    engine.run_line("profile start spans").unwrap();
+    frame(|| ());
+    frame(|| ());
+    engine.run_line("profile stop").unwrap();
+    assert_eq!(json(&mut engine, "profile summary --json")["frames"]["n"], 2);
+}
+
+#[test]
+fn a_root_the_ring_dropped_says_so() {
+    let (mut engine, _lock) = session();
+    engine.run_line("profile start detail").unwrap();
+    frame(|| {
+        cav_prof::span!(L1, "demo.wide");
+        for _ in 0..17_000 {
+            cav_prof::span!(L2, "demo.leaf");
+        }
+    });
+    engine.run_line("profile stop").unwrap();
+    // Mutant: without `dropped_note` the answer is only "ran in no frame of the ring".
+    let why = engine.run_line("profile span demo.wide").unwrap_err();
+    assert!(why.contains("ring dropped") && why.contains("16384"), "{why}");
+    // Control: a frame that fit has no such note.
+    engine.run_line("profile start detail").unwrap();
+    frame(|| {
+        cav_prof::span!(L1, "demo.wide");
+        cav_prof::span!(L2, "demo.leaf");
+    });
+    engine.run_line("profile stop").unwrap();
+    assert!(engine.run_line("profile span demo.wide").is_ok());
 }

@@ -14,15 +14,21 @@ use crate::{MAX_SUMMARY_FILE_BYTES, MAX_SUMMARY_JSON_BYTES, MAX_SUMMARY_LINES};
 /// The most spans and counters a diff lists.
 pub const MAX_ROWS: usize = 20;
 
+/// Reads one summary file, at most [`MAX_SUMMARY_FILE_BYTES`], and only a regular file: a device
+/// or a FIFO reports a length of 0, so the length alone would not bound the read.
 fn read(path: &str) -> Result<Value, String> {
+    use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-    if meta.len() > MAX_SUMMARY_FILE_BYTES {
-        return Err(format!(
-            "{path}: {} bytes; a summary is read up to {MAX_SUMMARY_FILE_BYTES}",
-            meta.len()
-        ));
+    if !meta.is_file() {
+        return Err(format!("{path}: not a regular file"));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SUMMARY_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() as u64 > MAX_SUMMARY_FILE_BYTES {
+        return Err(format!("{path}: over {MAX_SUMMARY_FILE_BYTES} bytes; a summary is read up to that"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8 text"))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: not JSON ({e})"))?;
     match value["schema"].as_str() {
         Some(s) if s.starts_with("cav-profile/") => Ok(value),

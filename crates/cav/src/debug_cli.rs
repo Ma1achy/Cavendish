@@ -4,7 +4,7 @@
 //! `cav_engine::debug`'s, the lines are the console's, and the answers are `cav-debug/1` (or, for
 //! a recording, `cav-profile/1`) JSON or their short text. A process has one session, so what
 //! the console keeps between lines (`profile start`, `profile stop`) a one-shot command wraps:
-//! `cav debug profile` starts, runs the scene and script as one frame, stops and prints.
+//! `cav debug profile` starts, loads the scene (one frame) and runs each script line (one frame each), stops and prints.
 
 use crate::args::Args;
 use crate::session::Session;
@@ -25,7 +25,7 @@ cav debug <verb>
                                  to see it drawn: cav render <scene> --out f.png --exec \"debug show <view-id> on\"
   profile [--scene <s>] [--exec \"<commands>\"] [--level counters|spans|detail] [--top <n>]
           [--span <name> [--frame <n>]] [--save <file>] [--json] [--limit <bytes>]
-                                 start a profile, load the scene and run the commands as one frame,
+                                 start a profile, load the scene (one frame) and run each command (one frame each),
                                  stop, and print the summary (cav-profile/1: at most 40 lines, or JSON
                                  up to 16 KiB), or one span's tree with --span (at most 200 nodes);
                                  --save writes the whole summary as JSON
@@ -93,7 +93,9 @@ pub fn run(rest: &[String]) -> Result<(), String> {
 
 /// Loads the scene and runs the commands, each as a frame of any recording.
 fn prepare(session: &mut Session, scene: Option<&str>, exec: Option<&str>) -> Result<(), String> {
-    cav_debug::frame(|| scene.map_or(Ok(()), |scene| session.load(scene)))?;
+    if let Some(scene) = scene {
+        cav_debug::frame(|| session.load(scene))?;
+    }
     if let Some(script) = exec {
         for line in cav_engine::console::statements(script) {
             cav_debug::frame(|| session.engine.run_line(line)).map_err(|why| format!("`{line}`: {why}"))?;
@@ -113,15 +115,16 @@ fn profile(rest: &[String], options: &[&str]) -> Result<(), String> {
     session.engine.run_line(&format!("profile start {}", level.as_deref().unwrap_or("spans")))?;
     let ran = prepare(&mut session, scene.as_deref(), exec.as_deref());
     // Stop even when a command failed, so that what ran is reported with the failure.
-    let stopped = session.engine.run_line(&match &save {
-        Some(file) => format!("profile stop save {file}"),
-        None => "profile stop".to_owned(),
-    });
+    let stop_line = match &save {
+        Some(file) => cav_engine::console::word(file).map(|f| format!("profile stop save {f}")),
+        None => Ok("profile stop".to_owned()),
+    };
+    let stopped = stop_line.and_then(|line| session.engine.run_line(&line));
     ran?;
     eprintln!("{}", stopped?);
     let mut line = match &span {
         Some(name) => {
-            let mut line = format!("profile span {name}");
+            let mut line = format!("profile span {}", cav_engine::console::word(name)?);
             if let Some(frame) = &frame {
                 line.push_str(&format!(" frame {frame}"));
             }

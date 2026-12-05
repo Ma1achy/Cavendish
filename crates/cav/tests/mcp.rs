@@ -801,5 +801,50 @@ fn mcp_profile_answers_are_capped_and_say_so() {
     assert_eq!(raised["cap_bytes"], 16 * 1024);
     let (is_error, _) = client.call("profile_summary", json!({ "format": "xml" }));
     assert!(is_error);
+    // All the sets at once: the whole is capped and says so, as each set is (control: a set alone
+    // is within 8 KiB, the whole within 24 KiB; mutant: dropping the wrapper's `cap_json`).
+    let all: Value = serde_json::from_str(&client.text("profile_counters", json!({}))).unwrap();
+    assert_eq!(all["cap_bytes"], 3 * 8 * 1024);
+    assert_eq!(all["sets"].as_array().unwrap().len(), 3);
+    let squeezed: Value =
+        serde_json::from_str(&client.text("profile_counters", json!({ "limit": 400 }))).unwrap();
+    assert_eq!(squeezed["cap_bytes"], 400);
+    assert!(squeezed["truncated"]["dropped"]["sets"].as_u64().unwrap() >= 1, "{squeezed}");
+    assert!(client.text("profile_counters", json!({ "format": "text" })).lines().count() <= 30);
+    client.finish();
+}
+
+#[test]
+fn mcp_profile_paths_with_spaces_and_a_pane_that_does_not_exist() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("profile dir with space");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a b.json"), dir.join("b b.json"));
+    let (mut client, _) = Client::start();
+    for file in [&a, &b] {
+        let _ = std::fs::remove_file(file);
+        client.text("profile_start", json!({ "level": "counters" }));
+        client.text("command", json!({ "line": "stats" }));
+        // Mutant: splicing the path into the line bare gives "`profile stop` takes `save <file>`".
+        let said = client.text("profile_stop", json!({ "save": file.to_str().unwrap() }));
+        assert!(said.contains("summary written to") && file.exists(), "{said}");
+    }
+    let diff = client.text(
+        "profile_diff",
+        json!({ "a": a.to_str().unwrap(), "b": b.to_str().unwrap(), "format": "text" }),
+    );
+    assert!(diff.starts_with("DIFF"), "{diff}");
+    // A name carrying more words is one name, not a flag: it is looked up whole.
+    let (is_error, content) = client.call("profile_span", json!({ "name": "x --limit 5" }));
+    assert!(is_error && content[0]["text"].as_str().unwrap().contains("x --limit 5"), "{content:?}");
+    // Control: a path with a quote is refused, not spliced.
+    let (is_error, _) = client.call("profile_diff", json!({ "a": "a\"b", "b": "c" }));
+    assert!(is_error);
+    // A pane the engine does not have is a refusal, not an engine failure.
+    let (is_error, content) = client.call("debug_view", json!({ "id": "overlay.bands", "pane": 99 }));
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(
+        is_error && text.contains("does not exist") && !text.contains("failed inside the engine"),
+        "{text}"
+    );
     client.finish();
 }

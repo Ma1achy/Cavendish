@@ -74,6 +74,9 @@ struct Running {
     frames: u64,
     frames_limit: Option<u32>,
     seconds_limit: Option<f64>,
+    /// Set by `start`: the frame that is open when it runs began with the profiler off, so a
+    /// client that brackets its own frames (the window) must not count that one.
+    partial: bool,
 }
 
 static REC: Mutex<Rec> = Mutex::new(Rec { running: None, kept: None, reads: Vec::new() });
@@ -98,16 +101,33 @@ pub fn frame<R>(body: impl FnOnce() -> R) -> R {
     cav_prof::begin_frame();
     let out = body();
     cav_prof::end_frame();
-    frame_ended();
+    frame_over(true);
     out
 }
 
 /// Counts a frame that has just ended (`cav_prof::end_frame`) in the recording, if one runs, and
 /// stops the recording when its `frames` or `seconds` limit is reached. A client that brackets
 /// its own frames, as the window does, calls this after each; [`frame`] does it for its own.
+///
+/// A `profile start` typed during a frame began that frame with the profiler off, so the frame is
+/// not counted: the recording is cleared as it ends and starts clean with the next.
 pub fn frame_ended() {
+    frame_over(false);
+}
+
+fn frame_over(bracketed: bool) {
     let mut rec = rec();
     if let Some(run) = rec.running.as_mut() {
+        if !bracketed && std::mem::take(&mut run.partial) {
+            let level = run.level;
+            cav_prof::reset();
+            cav_prof::set_state(match level {
+                Level::Counters => State::Counters,
+                Level::Spans => State::Spans,
+                Level::Detail => State::Detail,
+            });
+            return;
+        }
         run.frames += 1;
         let over_frames = run.frames_limit.is_some_and(|n| run.frames >= u64::from(n));
         let over_time = run.seconds_limit.is_some_and(|s| run.started.elapsed().as_secs_f64() >= s);
@@ -262,6 +282,7 @@ fn start(level: Level, frames: Option<u32>, seconds: Option<f64>) -> Result<Stri
         frames: 0,
         frames_limit: frames,
         seconds_limit: seconds,
+        partial: true,
     });
     Ok(format!(
         "profile: recording ({level:?}{}{}); run commands, then `profile stop` and `profile summary`",

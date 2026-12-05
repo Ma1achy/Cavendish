@@ -577,15 +577,29 @@ pub fn dump(row: &Row, set: &CounterSet, reading: &Reading, json: bool, limit: u
     for (label, value, unit) in &rates {
         lines.push(value.map_or_else(|| format!("{label}: n/a"), |v| format!("{label}: {v:.4} {unit}")));
     }
+    // Gauges first: they are what a set such as `counters.stream` is for, and the line cap cuts
+    // from the end.
+    for g in &reading.gauges {
+        lines.push(format!("{} last {} p50 {} p99 {} max {}", g.name, g.last, g.p50, g.p99, g.max));
+    }
     let mut counters: Vec<&CounterReading> = reading.counters.iter().collect();
     counters.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
     for c in counters {
         lines.push(format!("{} {} ({}, +{})", c.name, c.value, c.class, c.delta));
     }
-    for g in &reading.gauges {
-        lines.push(format!("{} last {} p50 {} p99 {} max {}", g.name, g.last, g.p50, g.p99, g.max));
-    }
     cap_text(&lines.join("\n"), MAX_TEXT_LINES, MAX_JSON_BYTES)
+}
+
+/// Refuses a pane the engine does not have (the lines count panes from 1; `pane` is from 0).
+///
+/// # Errors
+/// A pane at or beyond [`crate::MAX_PANES`].
+pub fn check_pane(pane: usize) -> Result<(), String> {
+    if pane < crate::MAX_PANES {
+        Ok(())
+    } else {
+        Err(format!("pane {} does not exist; panes are 1..={}", pane + 1, crate::MAX_PANES))
+    }
 }
 
 impl Engine {
@@ -607,6 +621,7 @@ impl Engine {
                 let Kind::View(field) = &row.kind else {
                     return Err(format!("`{id}` is a {}, not a view; {}", row.kind.word(), row.line));
                 };
+                check_pane(*pane)?;
                 let on = field.is_on(&self.view(*pane).overlay);
                 Ok(format!("{id} is {} in pane {}", if on { "on" } else { "off" }, pane + 1))
             }

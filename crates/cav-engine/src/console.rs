@@ -587,6 +587,22 @@ fn quoted(path: &str) -> String {
     if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path.to_owned() }
 }
 
+/// One caller-supplied word (a path, a span name) made safe to put in a console line: always in
+/// double quotes, so a space, `--limit` or `;` in it stays inside the one word.
+///
+/// # Errors
+/// A word with a double quote, a control character, or a trailing backslash (which would escape
+/// the closing quote): none can be written as one word, so it is refused rather than spliced.
+pub fn word(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("an empty name or path".into());
+    }
+    if text.contains('"') || text.chars().any(char::is_control) || text.ends_with('\\') {
+        return Err(format!("`{text}` has a quote, a control character or a trailing backslash"));
+    }
+    Ok(format!("\"{text}\""))
+}
+
 /// Splits a console line into words. Double quotes keep what is between them together, so a path
 /// with a space is one word: `load "C:/my scenes/pass.ron"`.
 ///
@@ -1430,6 +1446,7 @@ impl Engine {
                 let crate::debug::Kind::View(field) = &row.kind else {
                     return Err(format!("`{id}` is a {}, not a view; {}", row.kind.word(), row.line));
                 };
+                crate::debug::check_pane(pane)?;
                 let overlay = field.set(self.view(pane).overlay, *state == "on");
                 view(ViewCommand::Overlay { pane, overlay })
             }
@@ -2393,6 +2410,20 @@ mod tests {
         // The journal is JSON that replays to the same state.
         let journal: Vec<Command> = serde_json::from_str(&engine.run_line("journal").unwrap()).unwrap();
         assert_eq!(Engine::replay(&journal).unwrap().digest(), engine.digest());
+    }
+
+    #[test]
+    fn a_caller_supplied_word_stays_one_word() {
+        // Mutant: `word` returning its text unquoted lets the space and the `--limit` through.
+        for text in ["C:/my dir/a b.json", "x --limit 5", "a;b"] {
+            let line = format!("profile span {}", word(text).unwrap());
+            assert_eq!(words(&line).unwrap(), ["profile", "span", text], "{line}");
+        }
+        // Control: spliced bare, the same text is several words.
+        assert_eq!(words("profile span x --limit 5").unwrap().len(), 5);
+        for bad in ["", "a\"b", "a\nb", "dir\\"] {
+            assert!(word(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

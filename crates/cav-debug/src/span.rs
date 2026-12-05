@@ -43,7 +43,8 @@ pub struct Tree {
     pub frame_ns: Option<u64>,
     /// The nodes, the root first, depth first.
     pub nodes: Vec<Node>,
-    /// How many nodes the whole tree has (more than `nodes` when it was cut).
+    /// How many nodes the whole tree has, at least (more than `nodes` when it was cut, and then a
+    /// count of what the root's interval holds, not a walk).
     pub total_nodes: usize,
     /// The counters of the span's group (its name up to the first `.`), whole run, `(name, value)`.
     pub counters: Vec<(&'static str, u64)>,
@@ -136,20 +137,40 @@ pub fn tree(snapshot: &Snapshot, name: &str, frame: Option<u64>) -> Result<Tree,
                 .iter()
                 .filter(|f| f.spans.iter().any(|r| ids.contains(&r.callsite)))
                 .max_by_key(|f| f.duration_ns)
-                .ok_or_else(|| format!("`{name}` ran in no frame of the ring"))?;
+                .ok_or_else(|| {
+                    format!("`{name}` ran in no frame of the ring{}", dropped_note(snapshot, None))
+                })?;
             (&f.spans, Some((f.index, f.duration_ns)))
         }
         None => (&snapshot.records, None),
     };
-    let root = records
-        .iter()
-        .filter(|r| ids.contains(&r.callsite))
-        .max_by_key(|r| r.duration_ns)
-        .ok_or_else(|| format!("`{name}` did not run in frame {}", chosen.map_or(0, |c| c.0)))?;
+    let root =
+        records.iter().filter(|r| ids.contains(&r.callsite)).max_by_key(|r| r.duration_ns).ok_or_else(
+            || {
+                format!(
+                    "`{name}` did not run in frame {}{}",
+                    chosen.map_or(0, |c| c.0),
+                    dropped_note(snapshot, chosen.map(|c| c.0))
+                )
+            },
+        )?;
     let cx = Context { snapshot, records };
     let mut nodes = Vec::new();
     let mut total = 0usize;
-    walk(&cx, root, root.start_ns, 0, &mut nodes, &mut total);
+    let mut stopped = false;
+    walk(&cx, root, root.start_ns, 0, &mut nodes, &mut total, &mut stopped);
+    if stopped {
+        // Not walked past the cap (each node's children cost a scan): the total is then the
+        // records the root's interval holds on its thread, at least what was visited.
+        let end = root.start_ns + root.duration_ns;
+        let inside = records
+            .iter()
+            .filter(|r| {
+                r.thread == root.thread && r.start_ns >= root.start_ns && r.start_ns + r.duration_ns <= end
+            })
+            .count();
+        total = total.max(inside);
+    }
     let group = name.split('.').next().unwrap_or(name);
     let counters = snapshot
         .counters
@@ -166,6 +187,21 @@ pub fn tree(snapshot: &Snapshot, name: &str, frame: Option<u64>) -> Result<Tree,
     })
 }
 
+/// What to add when a span is missing: a frame past the per-frame span cap drops the spans that
+/// close last, and a root closes last.
+fn dropped_note(snapshot: &Snapshot, frame: Option<u64>) -> String {
+    let dropped: u64 =
+        snapshot.frames.iter().filter(|f| frame.is_none_or(|i| f.index == i)).map(|f| f.dropped_spans).sum();
+    if dropped == 0 {
+        String::new()
+    } else {
+        format!(
+            "; the ring dropped {dropped} spans of {} (a frame keeps at most 16384, and the span that closes last, a root, is the one lost)",
+            if frame.is_some() { "that frame" } else { "its frames" }
+        )
+    }
+}
+
 fn walk(
     cx: &Context<'_>,
     record: &SpanRecord,
@@ -173,8 +209,13 @@ fn walk(
     depth: usize,
     out: &mut Vec<Node>,
     total: &mut usize,
+    stopped: &mut bool,
 ) {
     *total += 1;
+    if out.len() >= MAX_SPAN_NODES {
+        *stopped = true;
+        return;
+    }
     let children = cx.children(record);
     let same_thread: u64 = children.iter().filter(|c| c.thread == record.thread).map(|c| c.duration_ns).sum();
     if out.len() < MAX_SPAN_NODES {
@@ -197,7 +238,7 @@ fn walk(
         });
     }
     for child in children {
-        walk(cx, child, origin, depth + 1, out, total);
+        walk(cx, child, origin, depth + 1, out, total, stopped);
     }
 }
 

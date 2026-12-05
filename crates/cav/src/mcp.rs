@@ -417,14 +417,17 @@ impl Cav {
     }
 
     /// Stop the recording and keep it; optionally write its summary (`cav-profile/1` JSON) to a
-    /// file. Says how many frames, spans and counters it holds.
+    /// file (written as named, as `export` is in a live session: the path is the caller's to
+    /// choose, and an existing file is overwritten). Says how many frames, spans and counters it
+    /// holds.
     #[tool(name = "profile_stop")]
     fn profile_stop(&self, Parameters(args): Parameters<ProfileStopArgs>) -> Result<String, String> {
         answered("profile_stop", || {
             cav_prof::span!(L1, "mcp.profile_stop");
-            let line = args
-                .save
-                .map_or_else(|| "profile stop".to_owned(), |file| format!("profile stop save {file}"));
+            let line = args.save.map_or_else(
+                || Ok("profile stop".to_owned()),
+                |file| cav_engine::console::word(&file).map(|f| format!("profile stop save {f}")),
+            )?;
             self.session().engine.run_line(&line)
         })
     }
@@ -460,7 +463,7 @@ impl Cav {
     fn profile_span(&self, Parameters(args): Parameters<ProfileSpanArgs>) -> Result<String, String> {
         answered("profile_span", || {
             cav_prof::span!(L1, "mcp.profile_span");
-            let mut line = format!("profile span {}", args.name);
+            let mut line = format!("profile span {}", cav_engine::console::word(&args.name)?);
             if let Some(frame) = args.frame {
                 line.push_str(&format!(" frame {frame}"));
             }
@@ -489,28 +492,41 @@ impl Cav {
             let mut session = self.session();
             let mut answers = Vec::new();
             for set in &sets {
-                let mut line = format!("debug dump {set}");
+                let mut line = format!("debug dump {}", cav_engine::console::word(set)?);
                 line.push_str(&output_words(args.format.as_deref(), true, args.limit)?);
                 answers.push(session.engine.run_line(&line)?);
             }
-            Ok(match (answers.len(), json) {
-                (1, _) => answers.remove(0),
-                (_, true) => format!(
-                    "{{\"schema\":\"cav-debug/1\",\"what\":\"counters\",\"sets\":[{}]}}",
-                    answers.join(",")
-                ),
-                (_, false) => answers.join("\n"),
+            if answers.len() == 1 {
+                return Ok(answers.remove(0));
+            }
+            // All the sets: each is within its own cap, and the whole is within three of them,
+            // stated (`cap_bytes`, `truncated`) as every other answer is.
+            let all = 3 * cav_engine::debug::MAX_JSON_BYTES;
+            Ok(if json {
+                let sets = answers
+                    .iter()
+                    .map(|a| serde_json::from_str::<serde_json::Value>(a).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let whole = serde_json::json!({"schema": cav_engine::debug::SCHEMA, "what": "counters", "sets": sets});
+                cav_engine::debug::cap_json(whole, args.limit.unwrap_or(all).min(all), &["sets"])
+            } else {
+                cav_engine::debug::cap_text(&answers.join("\n"), 3 * cav_engine::debug::MAX_TEXT_LINES, all)
             })
         })
     }
 
     /// Compare two saved summaries: the work counters exactly (a rise is a rise), and each span's
     /// self time as a single-run change with no interval, so no time is called significant here.
+    /// Reads only regular files of at most 4 MiB.
     #[tool(name = "profile_diff")]
     fn profile_diff(&self, Parameters(args): Parameters<ProfileDiffArgs>) -> Result<String, String> {
         answered("profile_diff", || {
             cav_prof::span!(L1, "mcp.profile_diff");
-            let mut line = format!("profile diff {} {}", args.a, args.b);
+            let mut line = format!(
+                "profile diff {} {}",
+                cav_engine::console::word(&args.a)?,
+                cav_engine::console::word(&args.b)?
+            );
             line.push_str(&output_words(args.format.as_deref(), true, args.limit)?);
             self.session().engine.run_line(&line)
         })

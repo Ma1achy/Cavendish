@@ -238,6 +238,9 @@ fn a_counter_set_answers_in_ten_lines_and_in_capped_json() {
     assert!(text.contains("cache hit share: 0.9000 share"), "a hit share of 90 / 100: {text}");
     assert!(text.contains("region bytes read per s: 500.0000 per second"), "1000 bytes over 2 s: {text}");
     assert!(text.contains("… truncated"), "fifty counters do not fit ten lines: {text}");
+    // The gauges are what a set is for: the line cap cuts counters, not them. (Mutant: the gauge
+    // loop after the counter loop drops this line.)
+    assert!(text.contains("gauge.store_bytes last 1"), "{text}");
     let json = dump(r, set, &many(500), true, 3000);
     assert!(json.len() <= 3000, "{} bytes", json.len());
     let parsed: Value = serde_json::from_str(&json).unwrap();
@@ -311,4 +314,22 @@ fn profile_lines_parse_to_their_requests() {
     ] {
         assert!(engine.parse(bad).is_err(), "`{bad}` should not parse");
     }
+}
+
+#[test]
+fn a_pane_that_does_not_exist_is_refused_not_indexed() {
+    let mut engine = Engine::new();
+    let past = crate::MAX_PANES + 1;
+    // Mutant: removing `check_pane` from either arm makes these panic (index out of bounds).
+    for line in [
+        format!("debug show overlay.bands @{past}"),
+        format!("debug show overlay.bands on @{past}"),
+        "debug show overlay.bands off @99".to_owned(),
+    ] {
+        let why = engine.run_line(&line).unwrap_err();
+        assert!(why.contains("does not exist; panes are 1..="), "`{line}`: {why}");
+    }
+    // Control: the last real pane answers.
+    let line = format!("debug show overlay.bands on @{}", crate::MAX_PANES);
+    assert!(engine.run_line(&line).is_ok(), "{line}");
 }
