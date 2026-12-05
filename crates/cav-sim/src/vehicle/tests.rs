@@ -209,6 +209,7 @@ fn the_held_out_yaris_is_within_its_tolerances() {
     // a 2 cm tolerance. The miss is the target's, not the layout's (the next test pins that); the
     // tolerance is not moved. Everything else must pass.
     for (what, miss, tol) in yaris_misses() {
+        println!("Yaris {what}: miss {miss:.4} against {tol}");
         if what == "centre position (x)" {
             continue;
         }
