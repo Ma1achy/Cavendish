@@ -144,7 +144,7 @@ impl TimeFunction {
         }
     }
 
-    fn validate(&self, at: &str) -> Result<(), String> {
+    pub(crate) fn validate(&self, at: &str) -> Result<(), String> {
         match self {
             Self::Constant => Ok(()),
             Self::Keyframes { points } => {
