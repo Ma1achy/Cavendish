@@ -654,3 +654,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+
+- Profiler (S25-37): a Windows `GetProcessTimes`/`GetSystemTimes` reader for CPU time and load in the unsafe-allowed crate of S25-39 (today `typeperf` and `/proc` only); `cav profile flame` and `compare` (S25-40).
