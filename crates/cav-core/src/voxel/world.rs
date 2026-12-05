@@ -186,6 +186,24 @@ impl WorldGrid {
         Aabb::new(lo, lo + Vec3::new(side, side, side))
     }
 
+    /// The corner of brick `key` of level `level` as an offset from `from` (a point of the world's
+    /// frame, metres): `(origin − from) + key · side`, formed in `f64`, which is what a GPU number
+    /// is made of (S25, TASK-S24-03: the draw's origins, the bricks', the seams' centres). Nothing
+    /// absolute reaches an `f32`: the offset is within a view of `from`, so its rounding to `f32`
+    /// is relative to the view, not to the distance from the world's origin.
+    ///
+    /// Exact when the pitch is a dyadic rational (`m · 2⁻ᵏ`, the key, origin and `from` within 2⁵³
+    /// of it), as every sum of the three has then at most 53 bits: a world moved by a whole
+    /// number of metres draws from the same offsets, bit for bit. With another pitch (`0.1`) it is
+    /// within one rounding of the product `key · side` (at most `2⁻⁵³ · |key · side|`: 1.1 nm at
+    /// 10⁷ m, 10⁻⁸ of a cell at 10 cm) and of the sums.
+    #[must_use]
+    pub fn brick_lo_from(&self, level: u8, key: ChunkKey, from: Vec3) -> Vec3 {
+        let side = self.brick_side(level);
+        let [x, y, z] = key.to_f64();
+        (self.origin - from) + Vec3::new(x, y, z) * side
+    }
+
     /// The box of chunk `key`.
     #[must_use]
     pub fn chunk_box(&self, key: ChunkKey) -> Aabb {
@@ -796,6 +814,12 @@ pub struct Terrain {
     pub wavelength: f64,
     /// The phases' seed.
     pub seed: u64,
+    /// Where the hills' phases are counted from, `[x, y]` metres, the world's frame: the hills
+    /// are those of `(x − frame.x, y − frame.y)`. A world carries it as its grid's origin, so that
+    /// the same world moved far away (its origin, its pieces and its towers together) has the same
+    /// hills: the sine's argument is formed from an offset taken in `f64` (S25, TASK-S24-03), not
+    /// from a position a million metres out. Zero reads the hills of the world's own axes.
+    pub frame: [f64; 2],
 }
 
 impl Terrain {
@@ -805,7 +829,9 @@ impl Terrain {
         if self.relief == 0.0 {
             return self.level;
         }
-        self.level + self.relief * crate::recipe::sines(x, y, self.wavelength, self.seed)
+        self.level
+            + self.relief
+                * crate::recipe::sines(x - self.frame[0], y - self.frame[1], self.wavelength, self.seed)
     }
 
     /// The most the surface can rise per metre in any direction: `√2 · relief · Σ wᵢ·2π·2ⁱ/λ`.
@@ -923,6 +949,7 @@ mod tests {
             relief: 0.6,
             wavelength: 3.0,
             seed: 7,
+            frame: [0.0; 2],
         }
     }
 

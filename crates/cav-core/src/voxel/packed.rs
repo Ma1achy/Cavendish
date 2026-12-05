@@ -579,6 +579,7 @@ mod tests {
             relief: 0.6,
             wavelength: 6.0,
             seed: 5,
+            frame: [0.0; 2],
         };
         let house = Cuboid { centre: Vec3::new(4.0, 4.0, 2.0), half: Vec3::new(1.5, 1.2, 1.0) };
         let pieces = [Piece { solid: &house, material: 3 }, Piece { solid: &terrain, material: 1 }];

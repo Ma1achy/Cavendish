@@ -582,6 +582,7 @@ fn town_s_terrain_moves_by_rounding_only() {
         relief: 0.25,
         wavelength: 60.0,
         seed: 1,
+        frame: [0.0; 2],
     };
     let old = OldTerrain(t);
     let generator = Generator::new(&Recipe::of_terrain(&t, 0)).unwrap();

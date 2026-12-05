@@ -430,6 +430,8 @@ impl World {
                             relief: *relief,
                             wavelength: *wavelength,
                             seed: u64::from(*seed),
+                            // The hills count from the world's own origin (TASK-S24-03).
+                            frame: [spec.origin[0], spec.origin[1]],
                         })
                     }
                 };

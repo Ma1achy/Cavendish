@@ -2912,8 +2912,7 @@ impl WorldGpu {
         // stays true after the camera turns (S4's second review, minor 15).
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
         let seen = |key: &(u8, ChunkKey)| {
-            let b = grid.brick_box(key.0, key.1);
-            let lo = b.lo - camera.origin;
+            let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
             visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(key.0) as f32)
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self.bricks.keys().filter(|k| !seen(k)).copied().collect();
@@ -3081,7 +3080,7 @@ impl WorldGpu {
         for &(region, stand_in, key) in &chunk_order {
             chunk_marks.push((chunks.len(), total_quads));
             if let Some(mesh) = self.meshes.get(&key) {
-                let lo = grid.chunk_box(key).lo - origin;
+                let lo = grid.brick_lo_from(0, key, origin);
                 let tag = if self.tint_by_item {
                     self.items.len() as f32
                 } else {
@@ -3115,7 +3114,7 @@ impl WorldGpu {
                 let b = grid.brick_box(key.0, key.1);
                 let side = grid.brick_side(key.0);
                 let distance = (b.centre() - eye_world).length();
-                let lo = b.lo - origin;
+                let lo = grid.brick_lo_from(key.0, key.1, origin);
                 BrickCandidate {
                     distance,
                     pixels: brick_pixels(side, distance, camera, view, pixels[1]),
@@ -3247,9 +3246,8 @@ impl WorldGpu {
             let (region, stand_in) = brick_region(i, key);
             let tag = if self.tint_by_item { self.items.len() as u32 } else { region_tag(region, stand_in) };
             self.items.push((key.0, key.1, stand_in));
-            let b = grid.brick_box(key.0, key.1);
-            let lo = b.lo - origin;
-            let cell = b.size().x / f64::from(BRICK_SIDE);
+            let lo = grid.brick_lo_from(key.0, key.1, origin);
+            let cell = grid.brick_side(key.0) / f64::from(BRICK_SIDE);
             instances.push(BrickInstance {
                 origin: [lo.x as f32, lo.y as f32, lo.z as f32, cell as f32],
                 info: [
@@ -3285,7 +3283,7 @@ impl WorldGpu {
             if let Some(finer) = levels.get(k - 1) {
                 let side = grid.brick_side(finer.level);
                 let mid = |a: usize| 0.5 * (finer.lo[a] + finer.hi[a]) as f64 * side;
-                let at = grid.origin + cav_core::Vec3::new(mid(0), mid(1), mid(2)) - origin;
+                let at = (grid.origin - origin) + cav_core::Vec3::new(mid(0), mid(1), mid(2));
                 *ring = [at.x as f32, at.y as f32, at.z as f32, 0.0];
             }
         }
