@@ -1,5 +1,6 @@
 //! The integrators of live motion: classical RK4 for the translation of a system of bodies, and
-//! the Strang splitting of the free rigid body with Cayley rotations for the rotation.
+//! the fourth-order Yoshida composition of the Strang splitting of the free rigid body with Cayley
+//! rotations for the rotation.
 //!
 //! Only `+ − × ÷ √`, in a fixed order, no `mul_add`: the same bits on every machine and thread
 //! count (`docs/research/rigid-bodies.md` §4). A source check in `tests.rs` holds the rule.
@@ -274,12 +275,18 @@ impl Stages {
     }
 }
 
-/// The rotation of one body: the Strang splitting of the free rigid body (Dullweber, Leimkuhler
-/// and McLachlan 1997, Eq. 7: rotations about the body's axes 1, 2, 3, 2, 1 by half, half, whole,
-/// half, half of the step's turn), each rotation by the **Cayley** form (`docs/research/
-/// rigid-bodies.md` §1.1, B9: no sine or cosine, orthogonal in exact arithmetic), with the
-/// torque as half kicks of the body's angular momentum on each side. Second order; |L| is held
-/// to rounding.
+/// The first Yoshida weight, `1 / (2 − 2^{1/3})`, correct to `f64` (40-digit value in B10's note).
+const W1: f64 = 1.3512071919596575;
+/// The middle Yoshida weight, `−2^{1/3} / (2 − 2^{1/3})`: negative, and `2·W1 + W0 = 1`.
+const W0: f64 = -1.7024143839193153;
+
+/// The rotation of one body: the **fourth-order Yoshida composition** of the Strang splitting of
+/// the free rigid body (Dullweber, Leimkuhler and McLachlan 1997, Eq. 7: rotations about the
+/// body's axes 1, 2, 3, 2, 1 by half, half, whole, half, half of the step's turn), each rotation
+/// by the **Cayley** form (`docs/research/rigid-bodies.md` §1.1, B9: no sine or cosine, orthogonal
+/// in exact arithmetic), with the torque as half kicks of the body's angular momentum between
+/// the rotations. The free top agrees with the exact form of van Zon and Schofield (B10) to
+/// 3.5e-11 rad over 20 s at h = 1/240; |L| is held to rounding. Only `+ − × ÷ √`.
 #[derive(Clone, Debug)]
 pub struct Rotor {
     /// Body frame to world frame, unit.
@@ -366,15 +373,45 @@ impl Rotor {
         }
     }
 
-    fn advance(&mut self, h: f64, next_tau: f64) {
-        let half = 0.5 * h;
-        self.kick(half, self.tau);
+    /// The free rotation of the Strang splitting over `h` seconds: rotations about the body's
+    /// axes 1, 2, 3, 2, 1 by half, half, whole, half, half of the step's turn (the angle taken
+    /// from the momentum at that moment).
+    fn free(&mut self, h: f64) {
         for (axis, share) in [(0, 0.5), (1, 0.5), (2, 1.0), (1, 0.5), (0, 0.5)] {
             let phi = h * share * (self.pi[axis] / self.inertia[axis]);
             self.turn(axis, phi);
         }
+    }
+
+    /// One step of the plain second-order Strang splitting, `kick(h/2) free(h) kick(h/2)`: the
+    /// piece the composition is made of, kept public as the **control** of the free-top oracle
+    /// (`oracle/tests/free_top.rs`), which must fail where [`step`](Self::step) holds.
+    pub fn step_second_order(&mut self, h: f64) {
+        let next = self.tau + h;
+        self.kick(0.5 * h, self.tau);
+        self.free(h);
         self.q = self.q.normalised();
-        self.kick(half, next_tau);
+        self.kick(0.5 * h, next);
+        self.tau = next;
+    }
+
+    /// One step: the fourth-order Yoshida composition `S(w₁h) S(w₀h) S(w₁h)` of the Strang step
+    /// `S(τ) = kick(τ/2) free(τ) kick(τ/2)` (Yoshida 1990; Hairer, Lubich and Wanner 2006, II.4).
+    /// The kick that closes one `S` and the one that opens the next meet at the same instant and
+    /// attitude, so they are one kick of the mean of the two half steps, evaluated once; `w₀` is
+    /// negative, so the middle of the step runs the free rotation backwards.
+    fn advance(&mut self, h: f64, next_tau: f64) {
+        let t0 = self.tau;
+        let t1 = t0 + W1 * h;
+        let t2 = t1 + W0 * h;
+        self.kick(0.5 * W1 * h, t0);
+        self.free(W1 * h);
+        self.kick(0.5 * (W1 + W0) * h, t1);
+        self.free(W0 * h);
+        self.kick(0.5 * (W0 + W1) * h, t2);
+        self.free(W1 * h);
+        self.q = self.q.normalised();
+        self.kick(0.5 * W1 * h, next_tau);
         self.tau = next_tau;
     }
 

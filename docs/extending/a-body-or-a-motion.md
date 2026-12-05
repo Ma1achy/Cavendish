@@ -172,6 +172,13 @@ thrown at an instant and moved by a law. **Example to read:** `live::Law` and th
   (`live::LiveBound`): a new term needs a test like `the_live_ledger_bounds_the_error` (a closed
   form in the test, the true error at every shot against the line, the line within 100× of it)
   and a control arm that fails when the line is dropped.
+- **A torque or a rotation law** goes through `integrate::Rotor`, the fourth-order Yoshida
+  composition of the Strang–Cayley step: a torque is a half kick at a stage time, evaluated at that
+  stage's own time and attitude (a kick at the wrong time makes the whole step second order, which
+  `a_time_varying_torque_keeps_the_fourth_order` catches). Hold a change to it against
+  `oracle/tests/free_top.rs` (van Zon and Schofield's exact top, `cargo xtask oracle`); the plain
+  Strang step (`step_second_order`) is its control. Fixtures are made by
+  `scripts/free_top_fixture.py`, never regenerated to pass.
 - **A pose of a live body** is asked of `Poses` (it holds the scene's `Tracks`), not of
   `motion.position`: that integrates the body alone from its spawn for one kilogram. A spring to
   another body is joined only in `Poses`. A `Live` motion sits on the body itself, never inside a
