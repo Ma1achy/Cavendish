@@ -59,6 +59,10 @@ Idea for `plan/IDEAS.md`: a front fraction model that depends on wheelbase and o
   and the outline.
 - The bus, rigid and artic layouts carry the note's assumed masses (note §8); this task does not change them.
 
+## After the review (PR #378)
+
+See the PR comment for each finding. Code: `try_mass_properties` and `LayoutError`; `baked` returns `Option`; `VehicleSpec::outline_excess`; `Measured::verified`; the Yaris test renamed to `the_held_out_yaris_passes_all_but_its_centre_position`; new tests `a_corrupt_layout_is_refused_in_words`, `baked_knobs_exist_for_cars_only`, `fitted_shells_overshoot_the_outline_by_the_measured_amount`. V1 is **not fully met** and for the cars is a regression guard (see S6.md §7). The motorbike's and bicycle's spec heights now include the rider (1.65 m, 1.75 m, assumed).
+
 ## Not done here
 
 Part library as profiles (S6-23), wheels (S6-24), kinematics (S6-25), attitude (S6-26), loading (S6-27) are their own tasks. No speed claim
