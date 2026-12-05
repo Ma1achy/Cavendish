@@ -1,0 +1,1001 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Summary",
+  "description": "A profile run's whole result: what `summary.json` holds.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "description": "Always [`SCHEMA`] (`\"cav-profile/1\"`).",
+      "type": "string"
+    },
+    "build": {
+      "description": "The binary that ran.",
+      "$ref": "#/$defs/Build"
+    },
+    "host": {
+      "description": "The machine it ran on and how busy it was.",
+      "$ref": "#/$defs/Host"
+    },
+    "run": {
+      "description": "What was run.",
+      "$ref": "#/$defs/Run"
+    },
+    "frames": {
+      "description": "The frame-time distribution (zero frames for the scripts that draw none).",
+      "$ref": "#/$defs/Frames"
+    },
+    "spans": {
+      "description": "Every span that fired, by self time, heaviest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SpanEntry"
+      }
+    },
+    "counters": {
+      "description": "Every counter that was added to, by name.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CounterEntry"
+      }
+    },
+    "gauges": {
+      "description": "Every gauge that was sampled, by name.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GaugeEntry"
+      }
+    },
+    "trace": {
+      "description": "The trace file that was written beside this summary.",
+      "$ref": "#/$defs/TraceInfo"
+    },
+    "hotspots": {
+      "description": "The few spans worth looking at, chosen by the rules of `docs/research/profiler.md` §6.3.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Hotspot"
+      }
+    },
+    "slow_frames": {
+      "description": "What differs in the slowest frames (§6.3 (d)).",
+      "$ref": "#/$defs/SlowFrames"
+    },
+    "verdict": {
+      "description": "The verdict: one line and the exit code.",
+      "$ref": "#/$defs/Verdict"
+    }
+  },
+  "required": [
+    "schema",
+    "build",
+    "host",
+    "run",
+    "frames",
+    "spans",
+    "counters",
+    "gauges",
+    "trace",
+    "hotspots",
+    "slow_frames",
+    "verdict"
+  ],
+  "$defs": {
+    "Build": {
+      "description": "The binary that produced a summary.",
+      "type": "object",
+      "properties": {
+        "git": {
+          "description": "The commit (`git rev-parse --short HEAD` at run time), or `unknown`.",
+          "type": "string"
+        },
+        "dirty": {
+          "description": "Whether the working tree had uncommitted changes (`None` when git could not say).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "`release` or `debug` (the compiler's `debug_assertions`).",
+          "type": "string"
+        },
+        "features": {
+          "description": "The Cargo features of this binary that matter to a profile.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rustc": {
+          "description": "The compiler's version, when the build recorded it.",
+          "type": "string"
+        },
+        "wgpu": {
+          "description": "The graphics library's version (the workspace's exact pin of `wgpu`).",
+          "type": "string"
+        },
+        "os": {
+          "description": "Operating system and architecture, e.g. `windows-x86_64`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "git",
+        "profile",
+        "features",
+        "rustc",
+        "wgpu",
+        "os"
+      ]
+    },
+    "Host": {
+      "description": "The machine and its load.",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "The processor's name, or `unknown`.",
+          "type": "string"
+        },
+        "cores": {
+          "description": "Logical cores the operating system offers.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "threads_used": {
+          "description": "Threads the read's pool used (`CAV_THREADS`).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "gpu": {
+          "description": "The graphics adapter (frame scripts only).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GpuInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "load": {
+          "description": "How busy the machine was (see [`Load`]).",
+          "$ref": "#/$defs/Load"
+        }
+      },
+      "required": [
+        "cpu",
+        "cores",
+        "threads_used",
+        "load"
+      ]
+    },
+    "GpuInfo": {
+      "description": "The graphics adapter a frame script drew on.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The adapter's name as its driver gives it.",
+          "type": "string"
+        },
+        "backend": {
+          "description": "`Vulkan`, `Dx12`, ….",
+          "type": "string"
+        },
+        "driver": {
+          "description": "The driver's own name and version string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "backend",
+        "driver"
+      ]
+    },
+    "Load": {
+      "description": "Background load around the run, and a speed canary. A comparison on a loaded machine is\nreported as such (`docs/research/profiler.md` §6.4).",
+      "type": "object",
+      "properties": {
+        "basis": {
+          "description": "What the load numbers mean: `other-processes` (the system's busy share minus this\nprocess's, Linux) or `system-total` (includes this process, Windows `typeperf`), or\n`unavailable`.",
+          "type": "string"
+        },
+        "before": {
+          "description": "Busy share of all cores (0 to 1) in the half second before the run.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "during_mean": {
+          "description": "Mean busy share during the run (0 to 1).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "during_max": {
+          "description": "Largest busy share seen in one sample during the run (0 to 1).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "samples": {
+          "description": "How many samples `during_*` come from.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "canary_ms": {
+          "description": "A fixed arithmetic kernel's best time before the run, milliseconds: the same machine in the\nsame state gives about the same number, a throttled or contended one a larger one.",
+          "type": "number",
+          "format": "double"
+        },
+        "canary_after_ms": {
+          "description": "The same kernel's best time after the run, milliseconds.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "basis",
+        "samples",
+        "canary_ms",
+        "canary_after_ms"
+      ]
+    },
+    "Run": {
+      "description": "What was run.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The command line, `cav profile run …`.",
+          "type": "string"
+        },
+        "scene": {
+          "description": "The scene's name.",
+          "type": "string"
+        },
+        "script": {
+          "description": "`flythrough`, `flythrough --drain`, `read`, `bake` or `exec`.",
+          "type": "string"
+        },
+        "params": {
+          "description": "The script's parameters (tolerance, tower, frames, read mode, threads, state), as text.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "description": "The `tag!`s the run recorded.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "started_unix_s": {
+          "description": "When the run started, seconds since the Unix epoch.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wall_s": {
+          "description": "Wall time of the script, seconds.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "command",
+        "scene",
+        "script",
+        "params",
+        "tags",
+        "started_unix_s",
+        "wall_s"
+      ]
+    },
+    "Frames": {
+      "description": "The frame-time distribution of a frame script.",
+      "type": "object",
+      "properties": {
+        "n": {
+          "description": "Frames recorded (the `frame` span's count in the trace).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "budget_ms": {
+          "description": "The frame budget, milliseconds (16.7 unless `--budget-ms` says).",
+          "type": "number",
+          "format": "double"
+        },
+        "budget_enforced": {
+          "description": "Whether the budget is enforced (`--budget-ms` given): an enforced budget that more than 1 %\nof frames exceed makes the run exit 2.",
+          "type": "boolean"
+        },
+        "hist": {
+          "description": "A histogram of frame times.",
+          "$ref": "#/$defs/Hist"
+        },
+        "mean_ms": {
+          "description": "Mean frame time, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "p50_ms": {
+          "description": "Median frame time, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "p90_ms": {
+          "description": "90th percentile (nearest rank), milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "p99_ms": {
+          "description": "99th percentile (nearest rank), milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "max_ms": {
+          "description": "Longest frame, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "over_budget": {
+          "description": "Frames over the budget.",
+          "$ref": "#/$defs/OverBudget"
+        },
+        "bound": {
+          "description": "`GPU` when the `frame.submit` span (the wait for the device) is at least half the frame's\ntime, `CPU` when it is less, `unknown` when it never ran.",
+          "$ref": "#/$defs/Bound"
+        },
+        "asked": {
+          "description": "Frames the script was asked to fly (`--frames`); `0` for a script that draws none.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stopped_early": {
+          "description": "Whether the flight stopped before `asked` because a frame took longer than\n`--max-frame-ms` (so `n < asked`): the numbers are of a shortened flight.",
+          "type": "boolean"
+        },
+        "read_share": {
+          "description": "The share (0 to 1) of all instrumented self time spent in `read.*` spans.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "n",
+        "budget_ms",
+        "budget_enforced",
+        "hist",
+        "mean_ms",
+        "p50_ms",
+        "p90_ms",
+        "p99_ms",
+        "max_ms",
+        "over_budget",
+        "bound",
+        "asked",
+        "stopped_early",
+        "read_share"
+      ]
+    },
+    "Hist": {
+      "description": "A frame-time histogram: bin `i` counts the frames with `edges_ms[i] <= ms < edges_ms[i+1]`;\nthe last bin has no upper edge.",
+      "type": "object",
+      "properties": {
+        "edges_ms": {
+          "description": "Lower edges of the bins, milliseconds, ascending.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "counts": {
+          "description": "Frames in each bin (same length as `edges_ms`).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "edges_ms",
+        "counts"
+      ]
+    },
+    "OverBudget": {
+      "description": "Frames over the budget.",
+      "type": "object",
+      "properties": {
+        "n": {
+          "description": "How many.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "fraction": {
+          "description": "As a fraction of all frames (0 to 1).",
+          "type": "number",
+          "format": "double"
+        },
+        "worst": {
+          "description": "The worst few, longest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorstFrame"
+          }
+        }
+      },
+      "required": [
+        "n",
+        "fraction",
+        "worst"
+      ]
+    },
+    "WorstFrame": {
+      "description": "One over-budget frame.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "description": "Its number in the run (from 0).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ms": {
+          "description": "Its time, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "top_span": {
+          "description": "The span with the most self time in it on the frame's thread.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "frame",
+        "ms",
+        "top_span"
+      ]
+    },
+    "Bound": {
+      "description": "What a frame script waited on.",
+      "oneOf": [
+        {
+          "description": "The `frame.submit` span is at least half the frame.",
+          "type": "string",
+          "const": "GPU"
+        },
+        {
+          "description": "The `frame.submit` span is under half the frame.",
+          "type": "string",
+          "const": "CPU"
+        },
+        {
+          "description": "No `frame.submit` span ran.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "SpanEntry": {
+      "description": "One span callsite's totals over the run.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The callsite's id in this run.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "description": "The stable `subsystem.operation` name (`docs/profile/spans.md`).",
+          "type": "string"
+        },
+        "module": {
+          "description": "The Rust module of the callsite.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The source file of the callsite.",
+          "type": "string"
+        },
+        "line": {
+          "description": "The source line of the callsite.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "level": {
+          "description": "`L0`, `L1` or `L2`.",
+          "type": "string"
+        },
+        "count": {
+          "description": "How many times it ran.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_ns": {
+          "description": "Sum of inclusive durations over all threads, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "self_ns": {
+          "description": "Sum of durations less the time in spans nested on the same thread, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "work_ns": {
+          "description": "Sum of the durations over all threads from the trace records kept (equals `total_ns` unless\nthe trace was truncated), nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wall_ns": {
+          "description": "The union of the span's intervals over all threads, nanoseconds (from the records kept).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "parallelism": {
+          "description": "`work_ns / wall_ns`: how many threads were inside the span on average while it was open.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tree_work_ns": {
+          "description": "Self time of every instance of this span and of everything below it, on any thread\n(nested on the same thread or adopted by a worker), nanoseconds: the work the span set going.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "busy_threads": {
+          "description": "`tree_work_ns / wall_ns`: how many threads were busy on average while the span was open.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "p50_ns": {
+          "description": "Median duration, nanoseconds (histogram bucket, within 1 %).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "p90_ns": {
+          "description": "90th percentile, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "p99_ns": {
+          "description": "99th percentile, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_ns": {
+          "description": "Longest duration, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "self_pct": {
+          "description": "Self time as a percentage of all instrumented self time.",
+          "type": "number",
+          "format": "double"
+        },
+        "counters_per_call": {
+          "description": "Work counters per call of this span (`docs/profile/spans.md` ties each to its span).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "paths": {
+          "description": "The three call paths with the most self time (names joined with ` > `).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PathEntry"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "module",
+        "file",
+        "line",
+        "level",
+        "count",
+        "total_ns",
+        "self_ns",
+        "work_ns",
+        "wall_ns",
+        "tree_work_ns",
+        "p50_ns",
+        "p90_ns",
+        "p99_ns",
+        "max_ns",
+        "self_pct",
+        "counters_per_call",
+        "paths"
+      ]
+    },
+    "PathEntry": {
+      "description": "One call path of a span.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Names from the root to the span, joined with ` > `.",
+          "type": "string"
+        },
+        "self_ns": {
+          "description": "Self time of the span along this path, nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "count": {
+          "description": "Calls along this path.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "self_ns",
+        "count"
+      ]
+    },
+    "CounterEntry": {
+      "description": "One counter's total.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The counter's name.",
+          "type": "string"
+        },
+        "class": {
+          "description": "`work` (exact: identical at any thread count in this script) or `state` (statistical).",
+          "type": "string"
+        },
+        "unit": {
+          "description": "The unit from the catalogue (`leaves`, `bytes`, …), empty when it has none.",
+          "type": "string"
+        },
+        "value": {
+          "description": "The total over the run.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "class",
+        "unit",
+        "value"
+      ]
+    },
+    "GaugeEntry": {
+      "description": "One gauge's distribution.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The gauge's name.",
+          "type": "string"
+        },
+        "count": {
+          "description": "Samples taken.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "p50": {
+          "description": "Median.",
+          "type": "number",
+          "format": "double"
+        },
+        "p99": {
+          "description": "99th percentile.",
+          "type": "number",
+          "format": "double"
+        },
+        "max": {
+          "description": "Largest.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "name",
+        "count",
+        "p50",
+        "p99",
+        "max"
+      ]
+    },
+    "TraceInfo": {
+      "description": "The trace file written beside the summary.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "The file's name (`trace.json`), or `None` when none was written.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "description": "Events written (spans, flows, gauge samples and names).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes": {
+          "description": "Bytes written.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dropped": {
+          "description": "Span events left out because the 100 MB / 1,000,000-event cap was reached.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "records_lost": {
+          "description": "Span records the profiler's own buffers lost before they reached the trace (the registry's\ncap or the collector's), so the summary's per-path and per-frame numbers cover fewer spans.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "Whether anything was left out of the trace or the per-path and per-frame analysis.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "events",
+        "bytes",
+        "dropped",
+        "records_lost",
+        "truncated"
+      ]
+    },
+    "Hotspot": {
+      "description": "One entry of the hot-spot report.",
+      "type": "object",
+      "properties": {
+        "rank": {
+          "description": "1 for the first.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "rule": {
+          "description": "`self` (≥ 3 % of self time), `many-calls` (the same, with ≥ 10,000 calls), `serial`\n(a parallel step that kept fewer than half the threads busy), `slow-frames`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The span.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Why it is listed, one line.",
+          "type": "string"
+        },
+        "self_pct": {
+          "description": "Its share of all instrumented self time.",
+          "type": "number",
+          "format": "double"
+        },
+        "count": {
+          "description": "Its calls.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "path": {
+          "description": "Its heaviest call path.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The callsite's file.",
+          "type": "string"
+        },
+        "line": {
+          "description": "The callsite's line.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "counters_per_call": {
+          "description": "Work counters per call.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "required": [
+        "rank",
+        "rule",
+        "name",
+        "why",
+        "self_pct",
+        "count",
+        "path",
+        "file",
+        "line",
+        "counters_per_call"
+      ]
+    },
+    "SlowFrames": {
+      "description": "The slow-frame differential (§6.3 (d)).",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "`ok`, `too few frames (n)` or `slow frames not distinct: +x ms, y sigma`.",
+          "type": "string"
+        },
+        "n_slow": {
+          "description": "How many frames were taken as the slow set.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "excess_ms": {
+          "description": "The slow set's mean frame time less the other frames', milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "spread_ms": {
+          "description": "1.4826 × the median absolute deviation of the other frames' times, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "distinct": {
+          "description": "Whether the slow frames are distinct from the rest (excess ≥ max(0.5 ms, 3 spread)).",
+          "type": "boolean"
+        },
+        "entries": {
+          "description": "The spans that explain the excess, by extra time.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SlowEntry"
+          }
+        },
+        "isolated_hitches": {
+          "description": "The worst single span-frames at three times their span's median or more; never entries.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hitch"
+          }
+        }
+      },
+      "required": [
+        "status",
+        "n_slow",
+        "excess_ms",
+        "spread_ms",
+        "distinct",
+        "entries",
+        "isolated_hitches"
+      ]
+    },
+    "SlowEntry": {
+      "description": "A span that explains the slow frames.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The span (`frame` stands for the frame's own time outside any named child).",
+          "type": "string"
+        },
+        "extra_ms": {
+          "description": "Its extra self time in the slow frames over the other frames, milliseconds a frame.",
+          "type": "number",
+          "format": "double"
+        },
+        "share_of_excess": {
+          "description": "`extra_ms` as a fraction of the slow frames' excess.",
+          "type": "number",
+          "format": "double"
+        },
+        "slow_frames_led": {
+          "description": "In how many slow frames it was the largest contributor over its own median.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "extra_ms",
+        "share_of_excess",
+        "slow_frames_led"
+      ]
+    },
+    "Hitch": {
+      "description": "One span-frame that hitched.",
+      "type": "object",
+      "properties": {
+        "span": {
+          "description": "The span.",
+          "type": "string"
+        },
+        "frame": {
+          "description": "The frame it happened in.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ms": {
+          "description": "Its self time in that frame, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "ratio_to_p50": {
+          "description": "That over the span's median time per frame.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "span",
+        "frame",
+        "ms",
+        "ratio_to_p50"
+      ]
+    },
+    "Verdict": {
+      "description": "The verdict line and its exit code.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "description": "The whole line printed last (`PROFILE ok scene=… rc=0`).",
+          "type": "string"
+        },
+        "word": {
+          "description": "The word after `PROFILE`: `ok` or `over-budget`.",
+          "type": "string"
+        },
+        "exit": {
+          "description": "The process's exit code: 0 ran, 2 an enforced budget was exceeded. (1 is an error and writes\nno summary.)",
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "required": [
+        "text",
+        "word",
+        "exit"
+      ]
+    }
+  }
+}
