@@ -24,4 +24,16 @@
 
 #![warn(missing_docs)]
 
+pub mod events;
 pub mod fields;
+pub mod law;
+pub mod ledger;
+pub mod scene;
+pub mod source;
+pub mod spec;
+pub mod split;
+pub mod window;
+
+pub use scene::{Dataset, Made, scene_seed, sha256_hex};
+pub use source::WindowOut;
+pub use spec::{DatasetSpec, SpecError};
