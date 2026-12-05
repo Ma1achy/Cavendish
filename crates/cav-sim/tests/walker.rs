@@ -387,9 +387,23 @@ fn validation_a_walker_passing() {
     };
     let walking = best(&body, 3.4);
     let standing = best(&still, 3.4);
+    // Recorded, not gated: the largest shot-by-shot difference between walking and standing on the
+    // same passes, against one shot's noise.
+    let gradiometer = |walker: &BodySpec, shift: f64| {
+        let signal = read::signal(&passing(walker.clone(), 1.2, 3.0 + shift, 3.4)).unwrap();
+        signal.gradiometer[signal.starts[0]..signal.starts[1]].to_vec()
+    };
+    let limbs = [0.0, 0.5, 1.0, 1.5]
+        .iter()
+        .map(|&shift| {
+            let (a, b) = (gradiometer(&body, shift), gradiometer(&still, shift));
+            a.iter().zip(&b).fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()))
+        })
+        .fold(0.0_f64, f64::max);
     println!(
-        "walker passing 3.4 m at 1.2 m/s: peak {walking:.4} rad walking, {standing:.4} rad still; \
-         one shot's noise 250 µrad"
+        "walker passing 3.4 m at 1.2 m/s: peak {walking:.4} rad walking, {standing:.4} rad still; the limbs \
+         change a shot by up to {:.0} µrad against one shot's noise of 250 µrad",
+        limbs * 1.0e6
     );
     assert!((0.06..=6.0).contains(&walking), "peak {walking} rad");
     let far = best(&body, 34.0);
