@@ -423,6 +423,7 @@ struct State {
 pub struct GpuTimer {
     slots: Vec<SlotResources>,
     period_ns: f64,
+    quantum_ms: f64,
     inside_encoders: bool,
     inside_passes: bool,
     epoch: Instant,
@@ -486,6 +487,7 @@ impl GpuTimer {
         Self {
             slots,
             period_ns: f64::from(gpu.queue.get_timestamp_period()),
+            quantum_ms: gpu.timestamp_quantum_ms(),
             inside_encoders: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             inside_passes: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
             epoch: Instant::now(),
@@ -530,7 +532,7 @@ impl GpuTimer {
     /// (a recorded assumption: the browser does not say).
     #[must_use]
     pub fn quantum_ms(&self) -> f64 {
-        if cfg!(target_arch = "wasm32") { 0.1 } else { self.period_ns * 1e-6 }
+        self.quantum_ms
     }
 
     /// The newest frame's numbers that have been read back so far (two to three frames old).
@@ -814,16 +816,15 @@ impl<'a> FrameTiming<'a> {
         });
         let legacy = state.legacy_blocking;
         drop(state);
-        cav_prof::count!(work, "gpu.scopes_dropped", self.allocator.dropped());
-        #[cfg(not(target_arch = "wasm32"))]
+        if self.allocator.dropped() > 0 {
+            cav_prof::count!(work, "gpu.scopes_dropped", self.allocator.dropped());
+        }
         if legacy {
             // The control of PR-G1: the old behaviour, a wait for the GPU after every submit.
             let _ = gpu.wait_idle();
             let mut state = timer.lock();
             timer.collect(&mut state);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = legacy;
     }
 }
 

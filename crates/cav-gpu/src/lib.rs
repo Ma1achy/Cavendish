@@ -25,14 +25,12 @@ pub use wgpu;
 /// renderer falls back to 24-bit depth (`cav_render::renderer::depth_format`).
 #[must_use]
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let page_timing =
-        if cfg!(target_arch = "wasm32") { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
-    adapter.features() & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | page_timing)
+    adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8
 }
 
 /// What a native device is asked for beyond [`wanted_features`], all profiling (TASK-S25-38,
 /// `docs/research/profiler.md` §3). A page cannot choose: it asks for `timestamp-query` whenever
-/// its adapter offers it ([`wanted_features`]) and has no pipeline statistics.
+/// its adapter offers it (`cav-app`'s web platform) and has no pipeline statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuOptions {
     /// Timestamp queries: per pass, between passes and (where the adapter has it) inside a
@@ -56,18 +54,12 @@ impl GpuOptions {
 /// How many times a thread has waited for the GPU with a blocking poll ([`Gpu::wait_idle`]) in
 /// this process. A frame that draws must not add to it (`gpu.blocking_polls`, PR-G1); the
 /// picture-taking read-backs do, by design.
-static BLOCKING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BLOCKING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The process's count of blocking waits for the GPU so far ([`Gpu::wait_idle`]).
 #[must_use]
 pub fn blocking_polls() -> u64 {
     BLOCKING_POLLS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Counts one blocking wait (the native choke point calls it; nothing else should).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn note_blocking_poll() {
-    BLOCKING_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The instance, adapter, device and queue, kept together. Cloning is cheap: wgpu's handles are

@@ -152,6 +152,10 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     work_when_drained("gpu.buffers_created", "gpu", "buffers"),
     work_when_drained("gpu.chunks_drawn", "gpu", "chunks"),
     work_when_drained("gpu.bricks_marched", "gpu", "bricks"),
+    // GPU timing's own bookkeeping (TASK-S25-38): the blocking waits a frame made (none, by design:
+    // PR-G1) and the timing scopes that did not fit the frame's query set (none, normally).
+    always_work("gpu.blocking_polls", "gpu", "polls"),
+    always_work("gpu.scopes_dropped", "gpu", "scopes"),
     // Schedule- and cache-dependent state counters (statistical everywhere)
     always_state("pool.steals", "pool", "steals"),
     always_state("stream.cache_hits", "stream", "chunks"),

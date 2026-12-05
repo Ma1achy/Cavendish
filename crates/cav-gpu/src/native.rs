@@ -58,7 +58,7 @@ impl Gpu {
     /// # Errors
     /// When the device is lost.
     pub fn wait_idle(&self) -> Result<(), String> {
-        crate::note_blocking_poll();
+        crate::BLOCKING_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
@@ -166,5 +166,14 @@ impl Gpu {
             .map_err(|e| format!("mapping the read-back buffer: {e}"))?;
         let data = slice.get_mapped_range().map_err(|e| format!("reading the mapped buffer: {e}"))?;
         Ok(data.to_vec())
+    }
+}
+
+impl Gpu {
+    /// The smallest time two timestamps can tell apart, in milliseconds: one tick of the queue's
+    /// clock.
+    #[must_use]
+    pub fn timestamp_quantum_ms(&self) -> f64 {
+        f64::from(self.queue.get_timestamp_period()) * 1e-6
     }
 }
