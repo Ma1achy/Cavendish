@@ -251,4 +251,50 @@ mod tests {
         assert!(gaussian(0).abs() < 8.21 && gaussian(u64::MAX).abs() < 8.21);
         assert_eq!(gaussian(0), -gaussian(u64::MAX));
     }
+
+    /// Criterion (T3 of the note), written first: 10⁶ keyed Gaussians have mean, variance, skewness
+    /// and excess kurtosis each within 4 standard errors of the normal's (`1/√n`, `√(2/n)`,
+    /// `√(6/n)`, `√(24/n)`), and tail counts of `|z| > 3`, `> 4` and `> 5` within 4 standard
+    /// errors of the expected 2699.8, 63.3 and 0.57 (Poisson), the last at most 5. Controls: a
+    /// sum of 12 uniforms (Irwin–Hall) fails the kurtosis, and a 4096-level quantile table (which
+    /// matches the moments) fails the tail counts.
+    #[test]
+    fn the_gaussian_has_the_normal_distribution() {
+        let n = 1_000_000usize;
+        let words: Vec<u64> = (0..n as u64).map(|k| keyed(2026, 16, k % 5, k)).collect();
+        let zs: Vec<f64> = words.iter().map(|&w| gaussian(w)).collect();
+        // The worst standardised departure of the four moments and three tails.
+        let departure = |zs: &[f64]| {
+            let m = zs.iter().sum::<f64>() / n as f64;
+            let moment = |k: i32| zs.iter().map(|z| (z - m).powi(k)).sum::<f64>() / n as f64;
+            let (var, skew, kurt) = (moment(2), moment(3) / moment(2).powf(1.5), moment(4) / moment(2).powi(2) - 3.0);
+            let nf = n as f64;
+            let worst = [m * nf.sqrt(), (var - 1.0) / (2.0 / nf).sqrt(), skew / (6.0 / nf).sqrt(), kurt / (24.0 / nf).sqrt()]
+                .map(f64::abs);
+            // Tail expectations from the normal's survival function (A&S 26.2.17-grade constants are not
+            // needed: these are the exact values 2Φ(−3), 2Φ(−4), 2Φ(−5)).
+            let tails: Vec<f64> = [(3.0, 2.699_796_063e-3), (4.0, 6.334_248_366e-5), (5.0, 5.733_031_438e-7)]
+                .into_iter()
+                .map(|(edge, p)| {
+                    let count = zs.iter().filter(|z| z.abs() > edge).count() as f64;
+                    (count - p * nf).abs() / (p * nf).sqrt()
+                })
+                .collect();
+            (worst.into_iter().fold(0.0, f64::max), tails.into_iter().fold(0.0, f64::max))
+        };
+        let (moments, tails) = departure(&zs);
+        assert!(moments < 4.0, "moments: {moments} SE");
+        assert!(tails < 4.0, "tails: {tails} SE");
+        let beyond_5 = zs.iter().filter(|z| z.abs() > 5.0).count();
+        assert!(beyond_5 <= 5, "{beyond_5} beyond 5σ");
+        let irwin_hall: Vec<f64> = (0..n as u64)
+            .map(|i| (0..12).map(|j| (keyed(2027, 16, j, i) >> 11) as f64 / 9_007_199_254_740_992.0).sum::<f64>() - 6.0)
+            .collect();
+        let (moments, _) = departure(&irwin_hall);
+        assert!(moments > 4.0, "control: a sum of 12 uniforms is seen: {moments}");
+        let table: Vec<f64> = (0..4096).map(|i| quantile((f64::from(i) + 0.5) / 4096.0)).collect();
+        let tabled: Vec<f64> = words.iter().map(|&w| table[(w >> 52) as usize]).collect();
+        let (_, tails) = departure(&tabled);
+        assert!(tails > 4.0, "control: a 4096-level table is seen by its tails: {tails}");
+    }
 }

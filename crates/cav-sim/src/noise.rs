@@ -487,8 +487,12 @@ pub struct TowerNoise {
 /// The design of a power law as OU terms `(τ, σ²)`: `S(f) = A·f^(−α)` between `f_low` and `f_high`
 /// (note §4.3). Only the portable functions are used, so the list is the same on every platform.
 fn design(amplitude_squared: f64, alpha: f64, f_low: f64, f_high: f64) -> Vec<(f64, f64)> {
+    design_with(amplitude_squared, alpha, f_low, f_high, 1.5 / alpha.min(2.0 - alpha))
+}
+
+/// [`design`] with the band extended by `margin` decades each side.
+fn design_with(amplitude_squared: f64, alpha: f64, f_low: f64, f_high: f64, margin: f64) -> Vec<(f64, f64)> {
     let tau_of = |f: f64| 1.0 / (std::f64::consts::TAU * f);
-    let margin = 1.5 / alpha.min(2.0 - alpha);
     let widen = exp(margin * ln(10.0));
     let (tau_min, tau_max) = (tau_of(f_high) / widen, tau_of(f_low) * widen);
     let decades = ln(tau_max / tau_min) / ln(10.0);
@@ -745,6 +749,14 @@ impl NoiseModel {
     }
 }
 
+/// Takes every tower's noise (and the array's default) out of `spec`: the scene as the signal
+/// model sees it, whose phases are matter alone. A fit's model and its Jacobian are made from
+/// a scene stripped so; the noise is the data's and the covariance's, never the model's.
+pub fn strip(spec: &mut SceneSpec) {
+    spec.array.noise = None;
+    spec.array.towers.iter_mut().for_each(|tower| tower.noise = None);
+}
+
 /// Checks that the scene's noise compiles: what [`SceneSpec::validate`] calls.
 ///
 /// # Errors
@@ -918,5 +930,33 @@ mod tests {
         assert!(jump > 8.0, "control: midpoints that ignore their parents are caught: worst |z| = {jump}");
         let off = worst(&good, tau * 1.2);
         assert!(off > 4.0, "control: a τ 20 % off is caught: worst |z| = {off}");
+    }
+
+    /// Criterion (C6 of the note), written first: the term list's continuous spectrum
+    /// `Σ 4σ²τ/(1 + (2πfτ)²)` follows `A f^(−α)` within 0.3 dB over the whole band, for exponents
+    /// 0.5, 1 and 1.5 over 1e-3…0.2 Hz (the note measured 0.15 dB at a margin of 1 decade and 0.07
+    /// at 1.5, where the design sits); the terms number at most 64. Control: the same design
+    /// with no margin is off by more than 1 dB at an edge, so the margin is what holds the band.
+    #[test]
+    fn the_term_list_is_the_power_law_in_its_band() {
+        let (lo, hi, a) = (1.0e-3f64, 0.2f64, 1.0e-4f64);
+        let deviation = |terms: &[(f64, f64)], alpha: f64| {
+            (0..400)
+                .map(|i| {
+                    let f = lo * (hi / lo).powf(f64::from(i) / 399.0);
+                    let s: f64 = terms.iter().map(|&(tau, var)| 4.0 * var * tau / (1.0 + (std::f64::consts::TAU * f * tau).powi(2))).sum();
+                    (10.0 * (s / (a * a * f.powf(-alpha))).log10()).abs()
+                })
+                .fold(0.0, f64::max)
+        };
+        for alpha in [0.5, 1.0, 1.5] {
+            let terms = design(a * a, alpha, lo, hi);
+            assert!(terms.len() <= MAX_NOISE_TERMS, "alpha {alpha}: {} terms", terms.len());
+            let worst = deviation(&terms, alpha);
+            println!("alpha {alpha}: {} terms, worst deviation {worst:.3} dB", terms.len());
+            assert!(worst <= 0.3, "alpha {alpha}: {worst} dB");
+            let bare = deviation(&design_with(a * a, alpha, lo, hi, 0.0), alpha);
+            assert!(bare > 1.0, "control: no margin, alpha {alpha}: {bare} dB");
+        }
     }
 }
