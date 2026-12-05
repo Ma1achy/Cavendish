@@ -278,7 +278,8 @@ fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
     // Nor is a tower's noise, which is put on the assembled signal and changes no source's read.
-    if spec.array.towers.iter().any(|t| t.folder.is_some() || t.noise.is_some()) || spec.array.noise.is_some() {
+    if spec.array.towers.iter().any(|t| t.folder.is_some() || t.noise.is_some()) || spec.array.noise.is_some()
+    {
         let mut array = spec.array.clone();
         array.noise = None;
         array.towers.iter_mut().for_each(|t| (t.folder, t.noise) = (None, None));

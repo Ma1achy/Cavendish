@@ -50,7 +50,9 @@
 
 use crate::live::TimeFunction;
 use crate::spec::SceneSpec;
-use cav_core::cadence::{STREAM_NOISE_LINE, STREAM_NOISE_SHARED, STREAM_NOISE_TREE, STREAM_NOISE_WHITE, keyed};
+use cav_core::cadence::{
+    STREAM_NOISE_LINE, STREAM_NOISE_SHARED, STREAM_NOISE_TREE, STREAM_NOISE_WHITE, keyed,
+};
 use cav_core::portable::{exp, gaussian, ln};
 use cav_core::time::{Time, turns};
 use cav_core::trig::sin_turns;
@@ -216,14 +218,19 @@ impl NoiseSpec {
             let at = format!("{at}.colour[{n}]");
             match part {
                 Psd::Power { amplitude, exponent, f_low, f_high } => {
-                    range("amplitude", *amplitude, 0.0, 1.0e3).map_err(|e| e.replace(&format!("{at}."), &format!("{at}.Power.")))?;
+                    range("amplitude", *amplitude, 0.0, 1.0e3)
+                        .map_err(|e| e.replace(&format!("{at}."), &format!("{at}.Power.")))?;
                     if (*exponent - 2.0).abs() == 0.0 {
                         if f_low.is_some() || f_high.is_some() {
-                            return Err(format!("{at}.Power: a random walk (exponent 2) has no f_low or f_high"));
+                            return Err(format!(
+                                "{at}.Power: a random walk (exponent 2) has no f_low or f_high"
+                            ));
                         }
                     } else {
                         if !(exponent.is_finite() && (0.2..=1.8).contains(exponent)) {
-                            return Err(format!("{at}.Power.exponent: {exponent} must be from 0.2 to 1.8, or exactly 2"));
+                            return Err(format!(
+                                "{at}.Power.exponent: {exponent} must be from 0.2 to 1.8, or exactly 2"
+                            ));
                         }
                         let (Some(lo), Some(hi)) = (f_low, f_high) else {
                             return Err(format!("{at}.Power: exponent {exponent} needs f_low and f_high"));
@@ -244,7 +251,9 @@ impl NoiseSpec {
                 Psd::Line { amplitude, frequency } => {
                     range("amplitude", *amplitude, 0.0, 1.0e3)?;
                     if !(frequency.is_finite() && (1.0e-12..=1.0e3).contains(frequency)) {
-                        return Err(format!("{at}.Line.frequency: {frequency} Hz must be from 1e-12 to 1000"));
+                        return Err(format!(
+                            "{at}.Line.frequency: {frequency} Hz must be from 1e-12 to 1000"
+                        ));
                     }
                 }
             }
@@ -499,7 +508,8 @@ fn design_with(amplitude_squared: f64, alpha: f64, f_low: f64, f_high: f64, marg
     let n = (decades * TERMS_PER_DECADE).ceil() as usize + 1;
     let step = ln(tau_max / tau_min) / (n - 1) as f64;
     // c = A (2π)^α sin(πα/2) ln r / 2π, with ln r = step; σᵢ² = c τᵢ^(α−1).
-    let c = amplitude_squared * exp(alpha * ln(std::f64::consts::TAU)) * sin_turns(alpha / 4.0) * step / std::f64::consts::TAU;
+    let c = amplitude_squared * exp(alpha * ln(std::f64::consts::TAU)) * sin_turns(alpha / 4.0) * step
+        / std::f64::consts::TAU;
     (0..n)
         .map(|i| {
             let ln_tau = ln(tau_min) + i as f64 * step;
@@ -529,7 +539,9 @@ impl Psd {
 
 /// The 64-bit name of a group: FNV-1a over the label's bytes (integers only, so the same everywhere).
 fn group_id(label: &str) -> u64 {
-    label.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, byte| (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+    label
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, byte| (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 impl TowerNoise {
@@ -568,11 +580,17 @@ impl TowerNoise {
                 Psd::Lorentzian { sigma, tau } => parts.push((Geometry::ou(*tau, leaf), *sigma)),
                 Psd::Line { amplitude, frequency } => {
                     let key = keyed(spec.seed, STREAM_NOISE_LINE + ((n as u64) << 8), tower as u64, 0);
-                    lines.push(Line { amplitude: *amplitude, frequency: *frequency, phase: (key >> 11) as f64 / 9_007_199_254_740_992.0 });
+                    lines.push(Line {
+                        amplitude: *amplitude,
+                        frequency: *frequency,
+                        phase: (key >> 11) as f64 / 9_007_199_254_740_992.0,
+                    });
                 }
             }
             if parts.iter().any(|(g, _)| g.levels > MAX_LEVELS as u32) {
-                return Err(format!("noise.colour[{n}]: a tree of more than {MAX_LEVELS} levels (a cycle too short for the term)"));
+                return Err(format!(
+                    "noise.colour[{n}]: a tree of more than {MAX_LEVELS} levels (a cycle too short for the term)"
+                ));
             }
             if parts.len() > MAX_NOISE_TERMS {
                 return Err(format!(
@@ -584,7 +602,8 @@ impl TowerNoise {
             .into_iter()
             .enumerate()
             .map(|(i, (geometry, scale))| {
-                let own = Key { seed: spec.seed, stream: STREAM_NOISE_TREE + ((i as u64) << 8), who: tower as u64 };
+                let own =
+                    Key { seed: spec.seed, stream: STREAM_NOISE_TREE + ((i as u64) << 8), who: tower as u64 };
                 let groups = spec
                     .shared
                     .iter()
@@ -680,7 +699,11 @@ impl NoiseModel {
         let mut groups: BTreeMap<&str, (&[Psd], u64, usize)> = BTreeMap::new();
         let mut towers = Vec::with_capacity(array.towers.len());
         for (n, tower) in array.towers.iter().enumerate() {
-            let Some(noise) = tower.noise.as_ref().or(array.noise.as_ref()).filter(|noise| !noise.is_silent() || !noise.shared.is_empty())
+            let Some(noise) = tower
+                .noise
+                .as_ref()
+                .or(array.noise.as_ref())
+                .filter(|noise| !noise.is_silent() || !noise.shared.is_empty())
             else {
                 towers.push(None);
                 continue;
@@ -713,7 +736,10 @@ impl NoiseModel {
             }
             let instrument = array.instrument_of(n);
             let shortest = array.schedule.shortest_cycle(instrument.cycle);
-            towers.push(Some(TowerNoise::compile(n, noise, instrument.cycle, shortest).map_err(|e| format!("array.towers[{n}].{e}"))?));
+            towers.push(Some(
+                TowerNoise::compile(n, noise, instrument.cycle, shortest)
+                    .map_err(|e| format!("array.towers[{n}].{e}"))?,
+            ));
         }
         Ok(Self { towers })
     }
@@ -790,9 +816,24 @@ mod tests {
         };
         let jitter = |k: u64| 0.1 * ((keyed(9, 1, 0, k) >> 11) as f64 / 9_007_199_254_740_992.0 - 0.5);
         [
-            ou(&geometry[0], Key { seed: 2026, stream: STREAM_NOISE_TREE + (1 << 8), who: 7 }, &|k| 1.0e5 + 1.46 * k as f64 + jitter(k), 20_000),
-            ou(&geometry[1], Key { seed: 2026, stream: STREAM_NOISE_TREE + (2 << 8), who: 7 }, &|k| 9.15e8 + 1.46 * k as f64, 2_000),
-            ou(&geometry[2], Key { seed: 2026, stream: STREAM_NOISE_TREE + (3 << 8), who: 7 }, &|k| 9.15e8 + 1.46 * k as f64, 2_000),
+            ou(
+                &geometry[0],
+                Key { seed: 2026, stream: STREAM_NOISE_TREE + (1 << 8), who: 7 },
+                &|k| 1.0e5 + 1.46 * k as f64 + jitter(k),
+                20_000,
+            ),
+            ou(
+                &geometry[1],
+                Key { seed: 2026, stream: STREAM_NOISE_TREE + (2 << 8), who: 7 },
+                &|k| 9.15e8 + 1.46 * k as f64,
+                2_000,
+            ),
+            ou(
+                &geometry[2],
+                Key { seed: 2026, stream: STREAM_NOISE_TREE + (3 << 8), who: 7 },
+                &|k| 9.15e8 + 1.46 * k as f64,
+                2_000,
+            ),
         ]
     }
 
@@ -809,7 +850,10 @@ mod tests {
         assert_eq!(geometry[0].levels, 14);
         assert_eq!(geometry[1].levels, 14);
         assert_eq!(geometry[2].levels, 50);
-        assert_eq!(sequences(&geometry), [0x4ada_6b4f_3317_d011, 0x25b1_591b_d09d_9955, 0xc02f_84e6_d590_985e]);
+        assert_eq!(
+            sequences(&geometry),
+            [0x4ada_6b4f_3317_d011, 0x25b1_591b_d09d_9955, 0xc02f_84e6_d590_985e]
+        );
         let shallow = [Geometry::ou(3.0, -7), Geometry::ou(1.0e5, 8), Geometry::wiener(-9)];
         let mut flat = geometry.clone();
         for g in &mut flat {
@@ -821,7 +865,12 @@ mod tests {
         }
         for control in [shallow, flat] {
             let got = sequences(&control);
-            assert!(got.iter().zip([0x4ada_6b4f_3317_d011u64, 0x25b1_591b_d09d_9955, 0xc02f_84e6_d590_985e]).all(|(a, b)| *a != b), "{got:x?}");
+            assert!(
+                got.iter()
+                    .zip([0x4ada_6b4f_3317_d011u64, 0x25b1_591b_d09d_9955, 0xc02f_84e6_d590_985e])
+                    .all(|(a, b)| *a != b),
+                "{got:x?}"
+            );
         }
     }
 
@@ -834,18 +883,20 @@ mod tests {
     fn a_sweep_equals_a_cold_descent() {
         for g in [Geometry::ou(3.0, -9), Geometry::wiener(-9)] {
             let key = Key { seed: 5, stream: STREAM_NOISE_TREE, who: 1 };
-            let times: Vec<Time> =
-                (0..600).map(|k: u64| Time::from_seconds(12.0 + 0.731 * k as f64 + 0.3 * ((keyed(1, 1, 0, k) >> 11) as f64 / 9.0e15))).collect();
-            let cold: Vec<u64> = times.iter().map(|&t| g.value(key, t, &mut Walk::default()).to_bits()).collect();
+            let times: Vec<Time> = (0..600)
+                .map(|k: u64| {
+                    Time::from_seconds(
+                        12.0 + 0.731 * k as f64 + 0.3 * ((keyed(1, 1, 0, k) >> 11) as f64 / 9.0e15),
+                    )
+                })
+                .collect();
+            let cold: Vec<u64> =
+                times.iter().map(|&t| g.value(key, t, &mut Walk::default()).to_bits()).collect();
             let mut order: Vec<usize> = (0..times.len()).collect();
-            let routes: [Vec<usize>; 3] = [
-                order.clone(),
-                order.iter().rev().copied().collect(),
-                {
-                    order.sort_by_key(|&k| keyed(3, 3, 3, k as u64));
-                    order.clone()
-                },
-            ];
+            let routes: [Vec<usize>; 3] = [order.clone(), order.iter().rev().copied().collect(), {
+                order.sort_by_key(|&k| keyed(3, 3, 3, k as u64));
+                order.clone()
+            }];
             for route in routes {
                 let mut walk = Walk::default();
                 for &k in &route {
@@ -856,7 +907,11 @@ mod tests {
             let mut walk = Walk::default();
             let a = g.value(key, times[10], &mut walk);
             // The same walk handed to another key must be told apart by the caller (one walk a tree).
-            assert_ne!(g.value(other, times[10], &mut Walk::default()).to_bits(), a.to_bits(), "control: keys differ");
+            assert_ne!(
+                g.value(other, times[10], &mut Walk::default()).to_bits(),
+                a.to_bits(),
+                "control: keys differ"
+            );
         }
     }
 
@@ -914,7 +969,8 @@ mod tests {
                         .map(|seed| {
                             let key = Key { seed, stream: STREAM_NOISE_TREE, who: 0 };
                             let (mut w1, mut w2) = (Walk::default(), Walk::default());
-                            g.value(key, Time::from_seconds(place), &mut w1) * g.value(key, Time::from_seconds(place + lag), &mut w2)
+                            g.value(key, Time::from_seconds(place), &mut w1)
+                                * g.value(key, Time::from_seconds(place + lag), &mut w2)
                         })
                         .sum::<f64>()
                         / n as f64;
@@ -944,7 +1000,12 @@ mod tests {
             (0..400)
                 .map(|i| {
                     let f = lo * (hi / lo).powf(f64::from(i) / 399.0);
-                    let s: f64 = terms.iter().map(|&(tau, var)| 4.0 * var * tau / (1.0 + (std::f64::consts::TAU * f * tau).powi(2))).sum();
+                    let s: f64 = terms
+                        .iter()
+                        .map(|&(tau, var)| {
+                            4.0 * var * tau / (1.0 + (std::f64::consts::TAU * f * tau).powi(2))
+                        })
+                        .sum();
                     (10.0 * (s / (a * a * f.powf(-alpha))).log10()).abs()
                 })
                 .fold(0.0, f64::max)

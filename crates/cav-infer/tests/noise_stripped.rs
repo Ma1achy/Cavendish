@@ -20,8 +20,11 @@ fn the_model_leaves_the_noise_out() {
         colour: vec![Psd::Power { amplitude: 1.0e-5, exponent: 1.0, f_low: Some(1.0e-3), f_high: Some(0.2) }],
         ..NoiseSpec::default()
     });
-    noisy.array.towers[2].noise =
-        Some(NoiseSpec { seed: 2, colour: vec![Psd::Lorentzian { sigma: 1.0e-4, tau: 10.0 }], ..NoiseSpec::default() });
+    noisy.array.towers[2].noise = Some(NoiseSpec {
+        seed: 2,
+        colour: vec![Psd::Lorentzian { sigma: 1.0e-4, tau: 10.0 }],
+        ..NoiseSpec::default()
+    });
     let family = Family::StraightTrack { z: Height::Fixed(1.0) };
     let theta = [75.0, 0.0, 8.0, 1.0, 0.0];
     let (a, b) = (Model::new(&plain, family, 30.0).unwrap(), Model::new(&noisy, family, 30.0).unwrap());

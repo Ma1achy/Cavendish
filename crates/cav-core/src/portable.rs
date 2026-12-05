@@ -209,9 +209,8 @@ mod tests {
         assert_eq!(fnv(words.clone()), 0x964a_24bf_3e4b_3de1, "the keyed words");
         let digest = fnv(words.clone().map(|w| gaussian(w).to_bits()));
         assert_eq!(digest, 0xcbca_866d_17d0_8350, "the Gaussians' bits are the reference's");
-        let platform = fnv(words.map(|w| {
-            quantile_with(((w >> 12) as f64 + 0.5) / 4_503_599_627_370_496.0, f64::ln).to_bits()
-        }));
+        let platform = fnv(words
+            .map(|w| quantile_with(((w >> 12) as f64 + 0.5) / 4_503_599_627_370_496.0, f64::ln).to_bits()));
         assert_ne!(platform, digest, "control: through the platform's ln, the bits differ somewhere");
     }
 
@@ -267,10 +266,16 @@ mod tests {
         let departure = |zs: &[f64]| {
             let m = zs.iter().sum::<f64>() / n as f64;
             let moment = |k: i32| zs.iter().map(|z| (z - m).powi(k)).sum::<f64>() / n as f64;
-            let (var, skew, kurt) = (moment(2), moment(3) / moment(2).powf(1.5), moment(4) / moment(2).powi(2) - 3.0);
+            let (var, skew, kurt) =
+                (moment(2), moment(3) / moment(2).powf(1.5), moment(4) / moment(2).powi(2) - 3.0);
             let nf = n as f64;
-            let worst = [m * nf.sqrt(), (var - 1.0) / (2.0 / nf).sqrt(), skew / (6.0 / nf).sqrt(), kurt / (24.0 / nf).sqrt()]
-                .map(f64::abs);
+            let worst = [
+                m * nf.sqrt(),
+                (var - 1.0) / (2.0 / nf).sqrt(),
+                skew / (6.0 / nf).sqrt(),
+                kurt / (24.0 / nf).sqrt(),
+            ]
+            .map(f64::abs);
             // Tail expectations from the normal's survival function (A&S 26.2.17-grade constants are not
             // needed: these are the exact values 2Φ(−3), 2Φ(−4), 2Φ(−5)).
             let tails: Vec<f64> = [(3.0, 2.699_796_063e-3), (4.0, 6.334_248_366e-5), (5.0, 5.733_031_438e-7)]
@@ -288,7 +293,10 @@ mod tests {
         let beyond_5 = zs.iter().filter(|z| z.abs() > 5.0).count();
         assert!(beyond_5 <= 5, "{beyond_5} beyond 5σ");
         let irwin_hall: Vec<f64> = (0..n as u64)
-            .map(|i| (0..12).map(|j| (keyed(2027, 16, j, i) >> 11) as f64 / 9_007_199_254_740_992.0).sum::<f64>() - 6.0)
+            .map(|i| {
+                (0..12).map(|j| (keyed(2027, 16, j, i) >> 11) as f64 / 9_007_199_254_740_992.0).sum::<f64>()
+                    - 6.0
+            })
             .collect();
         let (moments, _) = departure(&irwin_hall);
         assert!(moments > 4.0, "control: a sum of 12 uniforms is seen: {moments}");

@@ -107,7 +107,9 @@ fn noise_is_keyed_by_shot() {
     let from_zero = (0..n)
         .filter(|&k| {
             let numbered_wrongly = model.phase(1, k as u64, window.readout(1, k)).to_bits();
-            window.taken(1, k) && numbered_wrongly != whole.part(Part::Noise)[whole.starts[1] + window.first[1] as usize + k].to_bits()
+            window.taken(1, k)
+                && numbered_wrongly
+                    != whole.part(Part::Noise)[whole.starts[1] + window.first[1] as usize + k].to_bits()
         })
         .count();
     assert!(from_zero > n / 2, "control: {from_zero} of {n} shots differ when numbered from 0");
@@ -118,7 +120,8 @@ fn noise_is_keyed_by_shot() {
     let shots: Vec<u64> = (0..40).chain(1_000_000..1_000_010).chain(9_999_980..10_000_020).collect();
     let alone: Vec<u64> = shots.iter().map(|&k| tower.phase(k, readout(k)).to_bits()).collect();
     let mut sweep = tower.sweep();
-    let increasing: Vec<u64> = shots.iter().map(|&k| tower.phase_with(&mut sweep, k, readout(k)).to_bits()).collect();
+    let increasing: Vec<u64> =
+        shots.iter().map(|&k| tower.phase_with(&mut sweep, k, readout(k)).to_bits()).collect();
     assert_eq!(increasing, alone, "increasing");
     let mut sweep = tower.sweep();
     let mut decreasing: Vec<u64> =
@@ -171,7 +174,11 @@ fn noise_is_keyed_by_shot() {
     default_changed.array.noise = Some(every_kind(8));
     let signal = read::signal_of(&default_changed, &whole_shots).unwrap();
     for tower in 0..5 {
-        assert_ne!(tower_noise(&signal, tower, 0, total), tower_noise(&whole, tower, 0, total), "tower {tower}");
+        assert_ne!(
+            tower_noise(&signal, tower, 0, total),
+            tower_noise(&whole, tower, 0, total),
+            "tower {tower}"
+        );
     }
 }
 
@@ -190,7 +197,10 @@ fn two_runs_with_one_seed_are_identical() {
     for part in [Part::Targets, Part::Ambient, Part::Uldm, Part::Noise] {
         assert_eq!(bits(&a.part(part)), bits(&b.part(part)), "{part:?}");
     }
-    assert_eq!((bits(&a.gradiometer), bits(&a.lower), bits(&a.upper)), (bits(&b.gradiometer), bits(&b.lower), bits(&b.upper)));
+    assert_eq!(
+        (bits(&a.gradiometer), bits(&a.lower), bits(&a.upper)),
+        (bits(&b.gradiometer), bits(&b.lower), bits(&b.upper))
+    );
     assert!(a.part(Part::Noise).iter().any(|v| *v != 0.0));
 
     let mut one = scene.clone();
@@ -230,7 +240,8 @@ fn noise_is_the_same_at_year_twenty_nine() {
     let year = 365.25 * 86_400.0;
     let (from, to) = (29.0 * year, 29.0 * year + 120.0);
     let short = Shots::window(&scene, [Time::from_seconds(from), Time::from_seconds(to)]).unwrap();
-    let long = Shots::window(&scene, [Time::from_seconds(from - 600.0), Time::from_seconds(to + 600.0)]).unwrap();
+    let long =
+        Shots::window(&scene, [Time::from_seconds(from - 600.0), Time::from_seconds(to + 600.0)]).unwrap();
     let (a, b) = (read::signal_of(&scene, &short).unwrap(), read::signal_of(&scene, &long).unwrap());
     for tower in 0..5 {
         let (n, at) = (short.count(tower), (short.first[tower] - long.first[tower]) as usize);
@@ -240,13 +251,23 @@ fn noise_is_the_same_at_year_twenty_nine() {
     assert!(short.first[0] > 400_000_000, "year 29 is shot {}", short.first[0]);
     let model = NoiseModel::compile(&scene).unwrap();
     let wrong = (0..short.count(0))
-        .filter(|&k| model.phase(0, k as u64, short.readout(0, k)).to_bits() != a.part(Part::Noise)[k].to_bits())
+        .filter(|&k| {
+            model.phase(0, k as u64, short.readout(0, k)).to_bits() != a.part(Part::Noise)[k].to_bits()
+        })
         .count();
-    assert!(wrong * 10 > short.count(0) * 9, "control: {wrong} of {} differ when numbered from 0", short.count(0));
+    assert!(
+        wrong * 10 > short.count(0) * 9,
+        "control: {wrong} of {} differ when numbered from 0",
+        short.count(0)
+    );
 
     // The covariance at year 29, through the public model.
     let tau = 20.0;
-    let lorentzian = |seed: u64| NoiseSpec { seed, colour: vec![Psd::Lorentzian { sigma: 1.0, tau }], ..NoiseSpec::default() };
+    let lorentzian = |seed: u64| NoiseSpec {
+        seed,
+        colour: vec![Psd::Lorentzian { sigma: 1.0, tau }],
+        ..NoiseSpec::default()
+    };
     let lags = [2.0, 10.0, 20.0, 40.0, 100.0];
     let start = Time::from_seconds(9.15e8);
     let worst = |claimed: f64| -> f64 {
@@ -280,7 +301,8 @@ fn noise_is_the_same_at_year_twenty_nine() {
 fn white_noise_has_the_stated_level() {
     let spec = NoiseSpec { seed: 3, white: Some(1.0e-4), ..NoiseSpec::default() };
     let tower = cav_sim::noise::TowerNoise::compile(0, &spec, 2.0, 2.0).unwrap();
-    let values: Vec<f64> = (0..200_000u64).map(|k| tower.phase(k, Time::from_periods(k as i64, 2.0))).collect();
+    let values: Vec<f64> =
+        (0..200_000u64).map(|k| tower.phase(k, Time::from_periods(k as i64, 2.0))).collect();
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
     let sd = (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0)).sqrt();
@@ -299,13 +321,20 @@ fn white_noise_has_the_stated_level() {
 /// loses its phase (it misses 1e-6).
 #[test]
 fn drifts_and_lines_are_as_stated() {
-    let constant = NoiseSpec { drift: Some(Drift { scale: 0.25, law: TimeFunction::Constant }), ..NoiseSpec::default() };
+    let constant =
+        NoiseSpec { drift: Some(Drift { scale: 0.25, law: TimeFunction::Constant }), ..NoiseSpec::default() };
     let tower = cav_sim::noise::TowerNoise::compile(0, &constant, 2.0, 2.0).unwrap();
-    assert!((0..50u64).all(|k| tower.phase(k * 7919, Time::from_seconds(k as f64 * 1.0e6)).to_bits() == 0.25f64.to_bits()));
+    assert!(
+        (0..50u64)
+            .all(|k| tower.phase(k * 7919, Time::from_seconds(k as f64 * 1.0e6)).to_bits()
+                == 0.25f64.to_bits())
+    );
     let ramp = NoiseSpec {
         drift: Some(Drift {
             scale: 2.0e-3,
-            law: TimeFunction::Keyframes { points: vec![cav_sim::live::Keyframe([0.0, 0.0]), cav_sim::live::Keyframe([1000.0, 1.0])] },
+            law: TimeFunction::Keyframes {
+                points: vec![cav_sim::live::Keyframe([0.0, 0.0]), cav_sim::live::Keyframe([1000.0, 1.0])],
+            },
         }),
         ..NoiseSpec::default()
     };
@@ -313,7 +342,11 @@ fn drifts_and_lines_are_as_stated() {
     assert_eq!(tower.phase(0, Time::from_seconds(250.0)), 2.0e-3 * 0.25);
 
     let line = |seed: u64, tower: usize| {
-        let spec = NoiseSpec { seed, colour: vec![Psd::Line { amplitude: 1.0e-3, frequency: 2f64.powi(-20) }], ..NoiseSpec::default() };
+        let spec = NoiseSpec {
+            seed,
+            colour: vec![Psd::Line { amplitude: 1.0e-3, frequency: 2f64.powi(-20) }],
+            ..NoiseSpec::default()
+        };
         cav_sim::noise::TowerNoise::compile(tower, &spec, 2.0, 2.0).unwrap()
     };
     let a = line(4, 0);
@@ -321,7 +354,11 @@ fn drifts_and_lines_are_as_stated() {
         let (t, later) = (Time::new(0, 1234.5), Time::new(spans, 1234.5));
         assert!((a.phase(0, t) - a.phase(0, later)).abs() < 1.0e-13 * 1.0e-3, "{spans} spans");
     }
-    assert_ne!(a.phase(0, Time::ZERO), line(4, 1).phase(0, Time::ZERO), "control: another tower's line has another phase");
+    assert_ne!(
+        a.phase(0, Time::ZERO),
+        line(4, 1).phase(0, Time::ZERO),
+        "control: another tower's line has another phase"
+    );
     // Control: seconds as an f64 at year 29 are not on the grid of the exact time.
     let seconds = 872.0 * 1_048_576.0 + 1234.5 + 1.0e-3;
     let exact = a.phase(0, Time::new(872, 1234.5 + 1.0e-3));
@@ -329,9 +366,16 @@ fn drifts_and_lines_are_as_stated() {
     assert!((exact - rounded).abs() < 1.0e-3 * 1.0e-6, "from_seconds is exact here");
     let through_f64 = {
         let turns = 2f64.powi(-20) * seconds;
-        1.0e-3 * (std::f64::consts::TAU * (turns + (a.phase(0, Time::ZERO) / 1.0e-3).asin() / std::f64::consts::TAU)).sin()
+        1.0e-3
+            * (std::f64::consts::TAU
+                * (turns + (a.phase(0, Time::ZERO) / 1.0e-3).asin() / std::f64::consts::TAU))
+                .sin()
     };
-    assert!((through_f64 - exact).abs() > 1.0e-9, "control: the whole-seconds route loses the phase: {}", (through_f64 - exact).abs());
+    assert!(
+        (through_f64 - exact).abs() > 1.0e-9,
+        "control: the whole-seconds route loses the phase: {}",
+        (through_f64 - exact).abs()
+    );
 }
 
 /// Criterion, written first: a scene with no noise, or with a `NoiseSpec` that makes none, reads
@@ -359,23 +403,35 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
         let error = scene.validate().expect_err(words).to_string();
         assert!(error.contains(words), "{error:?} should say {words:?}");
     };
-    let power = |exponent: f64, f_low: Option<f64>, f_high: Option<f64>| Psd::Power { amplitude: 1.0e-4, exponent, f_low, f_high };
-    let with_colour = |colour: Vec<Psd>| move |scene: &mut SceneSpec| scene.array.noise.as_mut().unwrap().colour = colour.clone();
+    let power = |exponent: f64, f_low: Option<f64>, f_high: Option<f64>| Psd::Power {
+        amplitude: 1.0e-4,
+        exponent,
+        f_low,
+        f_high,
+    };
+    let with_colour = |colour: Vec<Psd>| {
+        move |scene: &mut SceneSpec| scene.array.noise.as_mut().unwrap().colour = colour.clone()
+    };
     refused(&|s| s.array.noise.as_mut().unwrap().white = Some(0.0), "noise.white");
     refused(&with_colour(vec![power(1.9, Some(1e-3), Some(0.1))]), "exponent");
     refused(&with_colour(vec![power(2.0, Some(1e-3), Some(0.1))]), "random walk");
     refused(&with_colour(vec![power(1.0, None, None)]), "needs f_low and f_high");
     refused(&with_colour(vec![power(1.0, Some(0.1), Some(0.01))]), "f_low");
     refused(
-        &|s| s.array.noise.as_mut().unwrap().shared = vec![
-            Shared { group: "a".into(), fraction: 0.7, seed: 1 },
-            Shared { group: "b".into(), fraction: 0.5, seed: 2 },
-        ],
+        &|s| {
+            s.array.noise.as_mut().unwrap().shared = vec![
+                Shared { group: "a".into(), fraction: 0.7, seed: 1 },
+                Shared { group: "b".into(), fraction: 0.5, seed: 2 },
+            ]
+        },
         "add to",
     );
     refused(
         &|s| {
-            s.array.towers[0].noise = Some(NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }], ..every_kind(2) });
+            s.array.towers[0].noise = Some(NoiseSpec {
+                shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
+                ..every_kind(2)
+            });
             s.array.towers[1].noise = Some(NoiseSpec {
                 colour: vec![Psd::Lorentzian { sigma: 1.0e-4, tau: 10.0 }],
                 shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
@@ -387,17 +443,32 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
     refused(
         &|s| {
             for (n, seed) in [(0, 1), (1, 2)] {
-                s.array.towers[n].noise = Some(NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed }], ..every_kind(2) });
+                s.array.towers[n].noise = Some(NoiseSpec {
+                    shared: vec![Shared { group: "g".into(), fraction: 0.5, seed }],
+                    ..every_kind(2)
+                });
             }
         },
         "share one seed",
     );
-    refused(&with_colour((0..9).map(|k| power(1.0, Some(1e-3 / f64::from(k + 1)), Some(0.2))).collect()), "OU terms");
+    refused(
+        &with_colour((0..9).map(|k| power(1.0, Some(1e-3 / f64::from(k + 1)), Some(0.2))).collect()),
+        "OU terms",
+    );
     // The mended specs are accepted.
     let mut mended = dev::void();
-    mended.array.towers[0].noise = Some(NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }], ..every_kind(2) });
-    mended.array.towers[1].noise = Some(NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }], ..every_kind(3) });
-    mended.array.noise = Some(NoiseSpec { colour: vec![power(1.0, Some(1e-3), Some(0.2)), power(1.5, Some(1e-3), Some(0.1))], ..every_kind(1) });
+    mended.array.towers[0].noise = Some(NoiseSpec {
+        shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
+        ..every_kind(2)
+    });
+    mended.array.towers[1].noise = Some(NoiseSpec {
+        shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
+        ..every_kind(3)
+    });
+    mended.array.noise = Some(NoiseSpec {
+        colour: vec![power(1.0, Some(1e-3), Some(0.2)), power(1.5, Some(1e-3), Some(0.1))],
+        ..every_kind(1)
+    });
     assert_eq!(mended.validate(), Ok(()));
     let _: TowerSpec = mended.array.towers[0].clone();
 }

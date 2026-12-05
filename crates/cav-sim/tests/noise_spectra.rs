@@ -22,20 +22,16 @@ struct Segments {
 }
 
 fn welch(x: &[f64], length: usize) -> Segments {
-    let window: Vec<f64> = (0..length)
-        .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / length as f64).cos())
-        .collect();
+    let window: Vec<f64> =
+        (0..length).map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / length as f64).cos()).collect();
     let power = window.iter().map(|w| w * w).sum();
     let hop = length / 2;
     let spectra = (0..=(x.len() - length) / hop)
         .map(|s| {
             let segment = &x[s * hop..s * hop + length];
             let mean = segment.iter().sum::<f64>() / length as f64;
-            let input: Vec<Complex> = segment
-                .iter()
-                .zip(&window)
-                .map(|(v, w)| Complex { re: (v - mean) * w, im: 0.0 })
-                .collect();
+            let input: Vec<Complex> =
+                segment.iter().zip(&window).map(|(v, w)| Complex { re: (v - mean) * w, im: 0.0 }).collect();
             fft(&input)[..=length / 2].to_vec()
         })
         .collect();
@@ -46,7 +42,8 @@ fn welch(x: &[f64], length: usize) -> Segments {
 /// each a run of at least one index, in increasing order and not overlapping.
 fn log_bins(from: usize, to: usize, count: usize) -> Vec<std::ops::Range<usize>> {
     let ratio = ((to + 1) as f64 / from as f64).powf(1.0 / count as f64);
-    let mut edges: Vec<usize> = (0..=count).map(|b| (from as f64 * ratio.powi(b as i32)).round() as usize).collect();
+    let mut edges: Vec<usize> =
+        (0..=count).map(|b| (from as f64 * ratio.powi(b as i32)).round() as usize).collect();
     edges.dedup();
     edges.windows(2).map(|w| w[0]..w[1].max(w[0] + 1)).collect()
 }
@@ -75,7 +72,8 @@ fn compare(
                 .map(|s| bin.clone().map(|j| s[j].norm_squared() * norm).sum::<f64>() / bin.len() as f64)
                 .collect();
             let mean = per_segment.iter().sum::<f64>() / count;
-            let sd = (per_segment.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (count - 1.0)).sqrt();
+            let sd =
+                (per_segment.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (count - 1.0)).sqrt();
             let f_of = |j: usize| j as f64 / (length as f64 * T);
             Cell {
                 f: f_of(bin.start + bin.len() / 2),
@@ -91,14 +89,16 @@ fn compare(
 /// A sampled OU term's one-sided PSD, rad²/Hz.
 fn ou_sampled(f: f64, tau: f64, variance: f64) -> f64 {
     let rho = (-T / tau).exp();
-    2.0 * T * variance * (1.0 - rho * rho) / (1.0 - 2.0 * rho * (std::f64::consts::TAU * f * T).cos() + rho * rho)
+    2.0 * T * variance * (1.0 - rho * rho)
+        / (1.0 - 2.0 * rho * (std::f64::consts::TAU * f * T).cos() + rho * rho)
 }
 
 /// The sampled one-sided PSD of a tower's spec: white `white²`, OU terms, and a random walk.
 fn model_of(spec: &NoiseSpec) -> impl Fn(f64) -> f64 + '_ {
     move |f| {
         let white = spec.white.map_or(0.0, |w| w * w);
-        let ou: f64 = spec.colour.iter().flat_map(Psd::ou_terms).map(|(tau, var)| ou_sampled(f, tau, var)).sum();
+        let ou: f64 =
+            spec.colour.iter().flat_map(Psd::ou_terms).map(|(tau, var)| ou_sampled(f, tau, var)).sum();
         let walk: f64 = spec
             .colour
             .iter()
@@ -131,7 +131,18 @@ fn series(spec: &NoiseSpec, tower: usize, n: usize) -> Vec<f64> {
 fn worst(cells: &[Cell]) -> (f64, String) {
     cells
         .iter()
-        .map(|c| ((c.measured - c.model) / c.error, format!("f = {:.3e} Hz: measured {:.4e}, model {:.4e}, SE {:.2}%", c.f, c.measured, c.model, 100.0 * c.error / c.model)))
+        .map(|c| {
+            (
+                (c.measured - c.model) / c.error,
+                format!(
+                    "f = {:.3e} Hz: measured {:.4e}, model {:.4e}, SE {:.2}%",
+                    c.f,
+                    c.measured,
+                    c.model,
+                    100.0 * c.error / c.model
+                ),
+            )
+        })
         .max_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
         .map(|(z, text)| (z.abs(), text))
         .unwrap()
@@ -193,7 +204,10 @@ fn white_and_line() -> f64 {
     let norm = 2.0 * T / segments.power;
     let df = 1.0 / (LENGTH as f64 * T);
     let total: f64 = (near - 4..=near + 4)
-        .map(|j| segments.spectra.iter().map(|s| s[j].norm_squared() * norm).sum::<f64>() / segments.spectra.len() as f64)
+        .map(|j| {
+            segments.spectra.iter().map(|s| s[j].norm_squared() * norm).sum::<f64>()
+                / segments.spectra.len() as f64
+        })
         .sum::<f64>()
         * df;
     let power = total - 1.0e-8 * df * 9.0;
@@ -214,10 +228,18 @@ fn one_over_f() -> f64 {
     let (cells, segments) = kind(&spec);
     let z = report("1/f", &cells);
     let steeper = NoiseSpec {
-        colour: vec![Psd::Power { amplitude: 1.0e-4 * 0.01f64.powf(-0.1), exponent: 1.2, f_low: Some(1.0e-4), f_high: Some(0.2) }],
+        colour: vec![Psd::Power {
+            amplitude: 1.0e-4 * 0.01f64.powf(-0.1),
+            exponent: 1.2,
+            f_low: Some(1.0e-4),
+            f_high: Some(0.2),
+        }],
         ..spec
     };
-    let wrong = report("1/f against exponent 1.2 (control)", &compare(&segments, LENGTH, &bins(), &model_of(&steeper)));
+    let wrong = report(
+        "1/f against exponent 1.2 (control)",
+        &compare(&segments, LENGTH, &bins(), &model_of(&steeper)),
+    );
     assert!(wrong > 3.0, "control: exponent 1.2 must be seen: {wrong}");
     z
 }
@@ -231,12 +253,16 @@ fn walk_and_lorentzian() -> f64 {
     };
     let (cells, _) = kind(&walk);
     let z_walk = report("random walk", &cells);
-    let lorentzian =
-        NoiseSpec { seed: 2026, colour: vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 20.0 }], ..NoiseSpec::default() };
+    let lorentzian = NoiseSpec {
+        seed: 2026,
+        colour: vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 20.0 }],
+        ..NoiseSpec::default()
+    };
     let (cells, segments) = kind(&lorentzian);
     let z = report("Lorentzian", &cells);
     let off = NoiseSpec { colour: vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 25.0 }], ..lorentzian };
-    let wrong = report("Lorentzian against τ 25 s (control)", &compare(&segments, LENGTH, &bins(), &model_of(&off)));
+    let wrong =
+        report("Lorentzian against τ 25 s (control)", &compare(&segments, LENGTH, &bins(), &model_of(&off)));
     assert!(wrong > 3.0, "control: τ 25 % off must be seen: {wrong}");
     z.max(z_walk)
 }
@@ -291,7 +317,11 @@ fn shared_noise_has_its_coherence() {
             let make = |seed: u64, share: bool| NoiseSpec {
                 seed,
                 colour: vec![Psd::Lorentzian { sigma: 1.0e-3, tau: 20.0 }],
-                shared: if share { vec![Shared { group: "laser".into(), fraction: rho, seed: group_seed + 1000 * r }] } else { vec![] },
+                shared: if share {
+                    vec![Shared { group: "laser".into(), fraction: rho, seed: group_seed + 1000 * r }]
+                } else {
+                    vec![]
+                },
                 ..NoiseSpec::default()
             };
             let towers: Vec<Segments> = [(0, true), (1, true), (2, false), (3, false)]
@@ -299,7 +329,13 @@ fn shared_noise_has_its_coherence() {
                 .map(|(tower, share)| welch(&series(&make(5000 * r + tower as u64, share), tower, N), LEN))
                 .collect();
             within.push(coherence(&towers[0], &towers[1], &bins));
-            outside.push(coherence(&towers[2], &towers[3], &bins).iter().zip(coherence(&towers[0], &towers[2], &bins)).map(|(a, b)| a - b).collect());
+            outside.push(
+                coherence(&towers[2], &towers[3], &bins)
+                    .iter()
+                    .zip(coherence(&towers[0], &towers[2], &bins))
+                    .map(|(a, b)| a - b)
+                    .collect(),
+            );
         }
         (within, outside)
     };
