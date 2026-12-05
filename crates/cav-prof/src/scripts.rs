@@ -138,6 +138,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     // Signal bake (deterministic everywhere)
     always_work("bake.shots", "bake", "shots"),
     always_work("bake.steps", "bake", "steps"),
+    // Instrument noise (keyed, so deterministic everywhere)
+    always_work("noise.shots", "noise", "shots"),
     // Engine commands (deterministic for any fixed script)
     always_work("engine.commands", "engine", "commands"),
     // Streaming, meshing, and GPU draw/upload (deterministic when drained, state when async)
