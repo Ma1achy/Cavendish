@@ -923,7 +923,7 @@ mod tests {
     fn the_leaf_of_a_time_is_exact() {
         let g = Geometry::ou(3.0, -9);
         for span in [0i64, 1, 872, 953_674, -3, -953_674] {
-            for offset in [0.0, 0.5, 1234.567_890_123_456_7f64.floor() + 0.125, 1_048_575.999_999_999] {
+            for offset in [0.0, 0.5, 1234.125, 1_048_575.999_999_999] {
                 let offset = (offset * 2f64.powi(30)).floor() / 2f64.powi(30);
                 let t = Time::new(span, offset);
                 let (n, s) = g.locate(t);
