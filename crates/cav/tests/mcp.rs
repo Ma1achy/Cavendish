@@ -610,3 +610,35 @@ fn gpu_mcp_figure_returns_the_png_it_wrote() {
     assert_eq!(content.len(), 1);
     client.finish();
 }
+
+/// TASK-S7-09, row U1 (MCP's face): `scene_set` of `bodies[N].contact` gives the body the console's
+/// `spawn … contact` gives (the same JSON), says it invalidates the forward stage, and refuses a
+/// restitution above 1 in words naming it. Control: `contact analytic` is another body.
+#[test]
+fn mcp_sets_contact_as_the_console_does() {
+    let (mut client, _) = Client::start();
+    client.text("scene_load", json!({ "scene": "void" }));
+    client.text("command", json!({ "line": "seek 1" }));
+    client.text("command", json!({ "line": "spawn box at 0 0 3 v 1 0 0 contact" }));
+    let with: Value = serde_json::from_str(&client.text("scene_get", json!({ "path": "bodies[0]" }))).unwrap();
+    client.text("command", json!({ "line": "undo" }));
+    client.text("command", json!({ "line": "spawn box at 0 0 3 v 1 0 0" }));
+    let said = client.text("scene_set", json!({ "path": "bodies[0].contact", "value": {} }));
+    assert_eq!(said, "set bodies[0].contact {}\ninvalidates: forward");
+    let set: Value = serde_json::from_str(&client.text("scene_get", json!({ "path": "bodies[0]" }))).unwrap();
+    assert_eq!(set, with);
+    let (is_error, content) =
+        client.call("scene_set", json!({ "path": "bodies[0].contact.restitution", "value": 1.5 }));
+    let said = content[0]["text"].as_str().unwrap_or_default().to_owned();
+    assert!(is_error && said.contains("restitution"), "{said}");
+    // Control: another collider is another body; the dynamics' tier is set by the same tool.
+    client.text("scene_set", json!({ "path": "bodies[0].contact.collider", "value": "Analytic" }));
+    let analytic: Value =
+        serde_json::from_str(&client.text("scene_get", json!({ "path": "bodies[0]" }))).unwrap();
+    assert_ne!(analytic, with);
+    let said = client.text("scene_set", json!({ "path": "dynamics", "value": { "tier": "Reference" } }));
+    assert!(said.starts_with("set dynamics"), "{said}");
+    let log = client.text("log", json!({ "last": 5 }));
+    assert!(log.contains("dynamics"), "{log}");
+    client.finish();
+}
