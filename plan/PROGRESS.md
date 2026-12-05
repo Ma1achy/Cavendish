@@ -15,6 +15,16 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## S11, TASK-S11-13 the dataset spec and its sources (5 Dec 2026) — built, not reviewed
+Report: `docs/slices/S11/TASK-S11-13-report.md`; results: `docs/slices/S11.md` §7. All criteria hold in the CPU tiers
+with controls except D7's bar.
+**Question for the owner (D7).** The brief says a stored 1 kg window times M equals the window read with mass M
+"within 2 ulp of |phase| per shot". Measured: worst 417 ulp of |phase| (11 ulp of the larger interferometer phase),
+because the gradiometer is a difference of phases about 50× larger than it. The worst absolute error is 1.03e-15 rad,
+10⁻⁵ of the read's own tolerance (1e-10 rad). May the criterion read "absolute error at most 1e-3 × the read's phase
+tolerance"? The test asserts the written bar is missed and the restated one holds; nothing else moves until you say.
+For George: none.
+
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
