@@ -242,9 +242,25 @@ impl TowerClock {
         if self.is_walk() {
             // The first checkpoint at or past the end bounds the count; the last stretch is
             // scanned, one increment a step.
+            // A `count` bounds the scan: the run is at most that many shots, so the sum is never
+            // taken past them (a ten-shot walk on a decade-long timeline costs ten additions).
+            let cap = self.most.unwrap_or(u64::MAX);
+            if cap == 0 {
+                return Ok(0);
+            }
             let mut chunk = 0usize;
             loop {
                 let first = chunk as u64 * CHECKPOINT_EVERY;
+                if first >= cap {
+                    // Past the cap: the count is at most `cap`, found from the checkpoint before.
+                    let mut k = first - CHECKPOINT_EVERY;
+                    let mut sum = self.checkpoints.lock().expect("not poisoned")[chunk - 1];
+                    while k < cap && time_of(self.start_ticks + sum) < self.duration {
+                        sum += self.increment(k);
+                        k += 1;
+                    }
+                    return Ok(k);
+                }
                 if first > MAX_WALK_SHOTS {
                     return Err(format!(
                         "a walk-jittered schedule is summed shot by shot, and this run has more than the \
@@ -262,7 +278,7 @@ impl TowerClock {
                     // at or past it, found from the checkpoint before.
                     let mut k = first - CHECKPOINT_EVERY;
                     let mut sum = self.checkpoints.lock().expect("not poisoned")[chunk - 1];
-                    while time_of(self.start_ticks + sum) < self.duration {
+                    while k < cap && time_of(self.start_ticks + sum) < self.duration {
                         sum += self.increment(k);
                         k += 1;
                     }

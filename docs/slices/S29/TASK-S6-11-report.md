@@ -52,3 +52,15 @@ Rows S1, S2, S3 of `docs/slices/S29.md`.
 `prof_tests::pr_p5_work_counters_are_thread_and_load_independent_and_match_ledger` (the profiler's counter set has `bake.shots` and
 `engine.commands` where the test's other run does not: profiler work, no counter was touched here; not investigated).
 `cav-app` was not built on Linux (winit); its timeline needs no change.
+
+## Review fixes (PR 376)
+| Finding | Done | Test and mutant |
+|---|---|---|
+| IMPORTANT 1 walk + small count on a long timeline refused or scanned whole | `TowerClock::counted` stops its walk scan at `count` | `a_walk_with_a_count_is_not_summed_past_it`; mutant: cap removed, fails (25 s scan then refusal) |
+| IMPORTANT 2 engine and plots used the array's schedule | periodogram Nyquist and `even`, spectral window default end, `cav-plot` periodogram use `schedule_of`; `prediction_key` hashes towers' schedules; `Query::Cadence` stays the array's (stated) | `a_tower_s_spectrum_and_prediction_follow_its_own_schedule` (`cav-engine`); mutants: `array.schedule` back, key without schedules: both fail |
+| MINOR 1 bundle guard untested | test added | `the_nominal_clock_is_the_array_s_not_a_tower_s`; mutant: guard deleted, fails |
+| MINOR 2 `end` doc | reworded: a place on the clock, grid jitter may pass it | doc only |
+| MINOR 3 §7 overclaim | §7 says the gpu lanes test is not written and `cav-app` unbuilt | doc |
+| MINOR 4 S1 near vacuous for clocks | clocks keyed by the schedule's JSON bits; `-0.0` start is a distinct clock giving the same bits | `a_distinct_clock_of_an_equal_schedule_gives_the_same_bits` (control: 1e-3 start moves shots). The test cannot count clocks, so it holds the equality, not the key |
+| MINOR 5 `between` bits vs `==` | key by bits; comment in `between` | — |
+| Nits | title "Shot limit"; `SHOTS_MOST` comment | — |

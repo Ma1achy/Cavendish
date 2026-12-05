@@ -42,7 +42,9 @@ pub mod limits {
     pub const WINDOW: f64 = 1.0e6;
     /// Daily windows a schedule has, `window` and `windows` together.
     pub const WINDOWS: usize = 16;
-    /// The most shots a schedule's `count` may ask for (a 1000-year run at 1 s is 3.2×10¹⁰).
+    /// The most shots a schedule's `count` may ask for (a 1000-year run at 1 s is 3.2×10¹⁰). It
+    /// bounds a number in a file; what one read holds is `read::MAX_SHOTS` (a window), and how far a
+    /// walk is summed is `timing::MAX_WALK_SHOTS`.
     pub const SHOTS_MOST: u64 = 1 << 40;
     /// The fastest launch, metres per second.
     pub const LAUNCH_VELOCITY: f64 = 1.0e4;
@@ -194,8 +196,10 @@ pub struct ScheduleSpec {
     #[serde(default, skip_serializing_if = "is_zero")]
     #[schemars(range(min = 0.0, max = 1.0e12), extend("x-unit" = "s"), title = "Start")]
     pub start: f64,
-    /// When the schedule stops: no shot is launched at or after this time. Absent (the default)
-    /// for the timeline's end. Not written when absent.
+    /// When the schedule stops: no shot whose place on the clock (the grid, or the walk's sum,
+    /// before any jitter about a grid) is at or after this time is launched, as for the timeline's
+    /// end; jitter about a grid may carry a launch a little past it. Absent (the default) for the
+    /// timeline's end. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0, "x-unit" = "s"), title = "End")]
     pub end: Option<f64>,
@@ -203,7 +207,7 @@ pub struct ScheduleSpec {
     /// leave untaken: the schedule stops after this many. Absent (the default) for as many as
     /// fit before the end; 0 is no shots. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Shots, most")]
+    #[schemars(title = "Shot limit")]
     pub count: Option<u64>,
     /// More daily windows, in the union with `window`: a shot is fired if it is launched inside
     /// any of them. At most 15 (16 with `window`). Not written when there are none.
@@ -377,7 +381,7 @@ pub struct ScheduleOverride {
     pub end: Option<Option<f64>>,
     /// The most shots this tower launches; `null` for as many as fit; absent for the array's.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(title = "Shots, most")]
+    #[schemars(title = "Shot limit")]
     pub count: Option<Option<u64>>,
 }
 
@@ -408,7 +412,8 @@ impl ScheduleOverride {
         }
     }
 
-    /// The override that turns `base` into `full`: each field that differs, and only those.
+    /// The override that turns `base` into `full`: each field that differs, and only those
+    /// (a number by its bits, so `-0.0` differs from `0.0`, as the read's clocks keep them).
     #[must_use]
     pub fn between(base: &ScheduleSpec, full: &ScheduleSpec) -> Self {
         let differs = |a: f64, b: f64| (a.to_bits() != b.to_bits()).then_some(b);

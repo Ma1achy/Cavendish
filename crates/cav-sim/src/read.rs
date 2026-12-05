@@ -411,18 +411,16 @@ fn build(
     let offsets: Vec<f64> = spec.array.towers.iter().map(|tower| tower.timing.offset).collect();
     // Towers of one cycle and one schedule launch together: one clock for each pair (the cycle by
     // its bits). A tower with a schedule of its own has a clock of its own.
-    let mut clocks: Vec<(u64, crate::ScheduleSpec, TowerClock)> = Vec::new();
+    // (The schedule is compared by its bits, as its JSON text: `-0.0` is not `0.0` to a clock.)
+    let mut clocks: Vec<(u64, String, TowerClock)> = Vec::new();
     let mut ranges = Vec::with_capacity(instruments.len());
     let mut budget = 0usize;
     for (instrument, schedule) in instruments.iter().zip(&schedules) {
         let key = instrument.cycle.to_bits();
+        let text = serde_json::to_string(schedule).unwrap_or_default();
         let at =
-            clocks.iter().position(|(cycle, own, _)| *cycle == key && own == schedule).unwrap_or_else(|| {
-                clocks.push((
-                    key,
-                    schedule.clone(),
-                    TowerClock::new(schedule, instrument.cycle, spec.duration),
-                ));
+            clocks.iter().position(|(cycle, own, _)| *cycle == key && *own == text).unwrap_or_else(|| {
+                clocks.push((key, text.clone(), TowerClock::new(schedule, instrument.cycle, spec.duration)));
                 clocks.len() - 1
             });
         // A walk is summed shot by shot: refuse a run that could pass the bound before summing.

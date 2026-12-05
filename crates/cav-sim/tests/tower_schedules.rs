@@ -354,3 +354,81 @@ fn schedules_are_files_and_refusals_in_words() {
         Some(ScheduleOverride { alternate: Some(Some(1.0)), ..Default::default() });
     assert!(bad.validate().unwrap_err().to_string().contains("array.towers[1].schedule.alternate"));
 }
+
+/// Review of PR 376, IMPORTANT 1. Criterion, written before measuring: a walk-jittered schedule with a count
+/// of 10 on a timeline of 1e10 s (more shots than a walk can be summed to) has exactly 10 shots, the same
+/// launches as the first ten of the same walk on a short timeline, and costs 10 additions, not a scan of the
+/// run (under 2 s). Control: without the count the same scene is refused in words. Mutant: `counted()` not
+/// stopping at the cap (the `min` applied afterwards only) refuses the scene with the count too.
+#[test]
+fn a_walk_with_a_count_is_not_summed_past_it() {
+    let walk = Some(JitterSpec { model: JitterModel::Walk, kind: JitterKind::Symmetric, delta: 0.1 });
+    let long = scene_with(
+        ScheduleSpec { jitter: walk, count: Some(10), seed: 4, ..ScheduleSpec::default() },
+        1.0e10,
+    );
+    assert_eq!(long.validate(), Ok(()));
+    let started = std::time::Instant::now();
+    let shots = read::shots(&long).unwrap();
+    assert!(started.elapsed().as_secs_f64() < 2.0);
+    let short = scene_with(ScheduleSpec { jitter: walk, seed: 4, ..ScheduleSpec::default() }, 100.0);
+    let reference = read::shots(&short).unwrap();
+    for tower in 0..5 {
+        assert_eq!(shots.count(tower), 10);
+        assert_eq!(shots.times(tower), &reference.times(tower)[..10], "tower {tower}");
+    }
+    // Control: no count, and the run is too long to sum.
+    let uncapped = scene_with(ScheduleSpec { jitter: walk, seed: 4, ..ScheduleSpec::default() }, 1.0e10);
+    assert!(read::shots(&uncapped).is_err(), "control: without the count the run has too many shots");
+    // A count past one checkpoint and under the run's end is exact too, and 0 is no shots.
+    let mut more = long.clone();
+    more.array.schedule.count = Some(70_000);
+    more.duration = 1.0e6;
+    assert_eq!(read::shots(&more).unwrap().count(0), 70_000);
+    more.array.schedule.count = Some(0);
+    assert_eq!(read::shots(&more).unwrap().count(0), 0);
+}
+
+/// Review of PR 376, MINOR 1. Criterion, written before measuring: a one-tower scene whose tower flies the array's
+/// cycle and 2T but has its own start and count has a bundle whose nominal `time.npy` is the array's readouts
+/// (the array's 50 shots from 1.46 s), not the tower's (20 shots from 51.46 s). Control: the bundle's own column of
+/// that tower is the tower's. Mutant: deleting `schedule_of(d) == schedule` from `bundle.rs` takes the tower's 20.
+#[test]
+fn the_nominal_clock_is_the_array_s_not_a_tower_s() {
+    let mut scene = scene_with(ScheduleSpec::default(), 100.0);
+    scene.array.towers.truncate(1);
+    scene.array.towers[0].schedule =
+        Some(ScheduleOverride { start: Some(50.0), count: Some(Some(20)), ..Default::default() });
+    let shots = read::shots(&scene).unwrap();
+    assert_eq!(shots.count(0), 20);
+    let signal = read::signal_of(&scene, &shots).unwrap();
+    let files = bundle_files(&scene, &signal, "nominal");
+    let times: Vec<f64> =
+        npy_data(&files, "time.npy").chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(times.len(), 50, "the array's own 50 shots, not the tower's 20");
+    assert_eq!(times[0], 1.46);
+    let own: Vec<f64> = npy_data(&files, "detector_time.npy")
+        .chunks(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(own.len(), 20);
+    assert_eq!(own[0], 51.46, "control: the tower's own column starts at its own start");
+}
+
+/// Review of PR 376, MINOR 4. Criterion, written before measuring: a schedule equal to the array's but not in its
+/// bits (`start: -0.0`) is a clock of its own (the read keys clocks by bits) and gives the array's shots to the
+/// bit; control: a start of 1e-3 s moves them. (The test cannot see the clock count, only that a distinct clock
+/// keeps the bits; the key by bits is `read::build`'s, noted there.)
+#[test]
+fn a_distinct_clock_of_an_equal_schedule_gives_the_same_bits() {
+    let array = rich(Some(JitterSpec { model: JitterModel::Grid, kind: JitterKind::Symmetric, delta: 0.25 }));
+    let array = ScheduleSpec { start: 0.0, ..array };
+    let base = scene_with(array, 400.0);
+    let mut negative = base.clone();
+    negative.array.towers[1].schedule = Some(ScheduleOverride { start: Some(-0.0), ..Default::default() });
+    let (a, b) = (read::shots(&base).unwrap(), read::shots(&negative).unwrap());
+    assert!((0..5).all(|tower| same_shots(&a, &b, tower)));
+    let mut moved = base.clone();
+    moved.array.towers[1].schedule = Some(ScheduleOverride { start: Some(1.0e-3), ..Default::default() });
+    assert!(!same_shots(&a, &read::shots(&moved).unwrap(), 1), "control");
+}
