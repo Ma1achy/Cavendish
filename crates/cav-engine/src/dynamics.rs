@@ -69,8 +69,8 @@ impl Dynamics {
         };
         // No profiler span or counter yet: the run computes nothing. The solver's run (S7-12) adds
         // its spans and their catalogue lines (`docs/profile/spans.md`) with the solver.
-        self.runs += 1;
         let tracks = cav_sim::dynamics::run(spec)?;
+        self.runs += 1;
         let count = |role| tracks.bodies.iter().filter(|(_, r)| *r == role).count();
         let line = format!(
             "run {}: {} dynamic, {} kinematic, {} static; {} tier, frame 2^-{} s, {} substeps; key {} · \

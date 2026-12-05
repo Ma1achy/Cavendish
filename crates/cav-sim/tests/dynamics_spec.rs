@@ -307,6 +307,7 @@ fn the_key_moves_when_the_run_could_and_not_otherwise() {
             "contact collider",
             Box::new(move |s| s.bodies[live].contact.as_mut().unwrap().collider = Collider::Analytic),
         ),
+        ("a world added", Box::new(|s| s.world = cav_sim::dev::world_box().world)),
         ("floor friction", Box::new(|s| s.floor.as_mut().unwrap().friction = Some(0.2))),
         ("floor restitution", Box::new(|s| s.floor.as_mut().unwrap().restitution = Some(0.9))),
         ("floor height", Box::new(|s| s.floor.as_mut().unwrap().height = -2.0)),

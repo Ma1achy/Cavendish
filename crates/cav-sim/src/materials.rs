@@ -9,8 +9,9 @@
 //! A material may carry a density field ([`DensityFieldSpec`], TASK-S6-07): its density then
 //! varies with position in the body's frame, and each voxel weighs its exact integral.
 //!
-//! Only the density (and its field) is read by the forward model today; the elastic properties and the
-//! friction and restitution (S7) are for rigid dynamics and the thermal ones for heat (S13). Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
+//! Only the density (and its field) is read by the forward model today; the elastic properties and
+//! the friction and restitution (S7) are for rigid dynamics and the thermal ones for heat (S13).
+//! Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
 
 use std::sync::OnceLock;
 

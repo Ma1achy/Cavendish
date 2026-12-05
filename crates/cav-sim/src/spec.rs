@@ -1011,7 +1011,8 @@ impl SceneSpec {
     /// The default scene: the five towers of the default layout in their room.
     #[must_use]
     pub fn room() -> Self {
-        Self { dynamics: None, version: SPEC_VERSION,
+        Self {
+            version: SPEC_VERSION,
             name: "room".into(),
             description: "Five towers in a room: a default layout; there is no real one: this is a prospective study. Nothing moves yet."
                 .into(),
@@ -1024,6 +1025,7 @@ impl SceneSpec {
             materials: Vec::new(),
             folders: Vec::new(),
             injections: Vec::new(),
+            dynamics: None,
         }
     }
 

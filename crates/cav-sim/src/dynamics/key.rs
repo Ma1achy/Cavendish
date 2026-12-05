@@ -102,10 +102,14 @@ pub fn key_of(scene: &SceneSpec) -> Option<DynKey> {
         // In the order of the spec: the index is part of the text, so that swapping two bodies is
         // an edit. (A body that is not among the contact bodies is there as another's frame.)
         text.push_str(&format!(" body {n} {}", json(&as_moved(body))));
-        if let Some(Ok(materials)) = body.shape.as_ref().map(|s| s.materials(&scene.materials, ""))
-            && !materials.is_empty()
-        {
-            text.push_str(&format!(" materials {}", json(&materials)));
+        // A shape whose materials do not resolve (a scene `validate` refuses) still gets a key,
+        // and one that holds the reason, so that it never reads as a scene that has no materials.
+        match body.shape.as_ref().map(|s| s.materials(&scene.materials, "")) {
+            Some(Ok(materials)) if !materials.is_empty() => {
+                text.push_str(&format!(" materials {}", json(&materials)));
+            }
+            Some(Err(why)) => text.push_str(&format!(" materials-error {why:?}")),
+            _ => {}
         }
     }
     Some(DynKey(fnv(&text)))

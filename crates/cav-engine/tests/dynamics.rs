@@ -39,7 +39,7 @@ fn last_body(engine: &Engine) -> String {
 }
 
 #[test]
-fn contact_is_edited_the_same_from_every_surface() {
+fn contact_from_every_surface() {
     const LINE: &str = "spawn box at 0 0 3 v 1 0 0 contact";
     let mut console = engine();
     let (journal, bodies) = (console.journal().len(), console.spec().bodies.len());
@@ -128,6 +128,40 @@ fn push_is_one_edit_and_gives_the_velocity_the_impulse_says() {
     let mut e = engine();
     let why = e.run_line("push ghost 1 0 0").unwrap_err();
     assert!(why.contains("no body is called `ghost`"), "{why}");
+}
+
+/// Review I2. Criterion, written before measuring: a body with `contact` and a motion that is not
+/// `Live` (a static collider, a kinematic body) is refused a `push` in words, naming its part, and
+/// the engine (digest and journal) is as it was; a `Live` body with `contact` is pushed, and a body
+/// without `contact` is made live as S6-13 does. Mutant: `push` without the role check turns the
+/// static box `Live` in one edit and the first assertion fails.
+#[test]
+fn push_is_refused_to_what_does_not_feel_it() {
+    for (part, motion) in [
+        ("static collider", r#"{"Static":{"position":[0,0,1]}}"#),
+        ("kinematic", r#"{"Pass":{"from":[0,0,1],"to":[4,0,1],"start":0.0,"speed":1.0}}"#),
+    ] {
+        let mut e = engine();
+        e.run_line("spawn box at 0 0 3 contact").unwrap();
+        let label = e.spec().bodies.last().unwrap().label.clone();
+        e.run_line(&format!("set bodies[0].motion {motion}")).unwrap();
+        let (digest, journal) = (e.digest(), e.journal().len());
+        let why = e.run_line(&format!("push \"{label}\" 0 0 5")).unwrap_err();
+        assert!(why.contains("not dynamic") && why.contains(part), "{why}");
+        assert_eq!((e.digest(), e.journal().len()), (digest, journal), "{part}: nothing changed");
+        assert!(e.spec().bodies[0].motion.as_live().is_none(), "{part}: still not live");
+    }
+    // Controls: a live body with `contact` is pushed; a body without `contact` is made live.
+    let mut e = engine();
+    e.run_line("spawn box at 0 0 3 contact").unwrap();
+    let label = e.spec().bodies.last().unwrap().label.clone();
+    e.run_line(&format!("push \"{label}\" 0 0 5")).unwrap();
+    assert!(e.spec().bodies[0].motion.as_live().is_some());
+    let mut e = engine();
+    e.run_line("spawn box at 0 0 3").unwrap();
+    let label = e.spec().bodies.last().unwrap().label.clone();
+    e.run_line(&format!("push \"{label}\" 0 0 5")).unwrap();
+    assert!(e.spec().bodies[0].motion.as_live().is_some());
 }
 
 #[test]

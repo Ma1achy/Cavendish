@@ -116,6 +116,15 @@ pub fn push(
     if !impulse.iter().all(|c| c.is_finite() && c.abs() <= 1.0e12) {
         return Err(format!("push: {impulse:?} N s must be finite, each at most 1e12"));
     }
+    // A body with `contact` that is not `Live` is kinematic or a static collider: its pose is
+    // prescribed, so it feels no push (and `impulse_in` would make it `Live`, changing its part).
+    if spec.bodies[n].contact.is_some() && spec.bodies[n].contact_role() != ContactRole::Dynamic {
+        return Err(format!(
+            "`{body}` is not dynamic (it is a {}): its pose is prescribed and it does not feel a push; \
+             give it a `Live` motion first",
+            spec.bodies[n].contact_role().name()
+        ));
+    }
     let point = spec.body_position(n, time);
     let pushed =
         crate::live::impulse_in(spec, &spec.bodies[n], time, impulse, point, crate::live::Law::default())?;
