@@ -31,7 +31,7 @@ on the road under the front axle.
 
 A measured vehicle goes in `crates/cav-sim/src/vehicle/fixtures.rs` and is **never a fit target**:
 the layout is fitted to a class mean, and the measured vehicle is compared with it afterwards
-(`the_held_out_yaris_is_within_its_tolerances`). If it misses, say why in the test, do not move a
+(`the_held_out_yaris_passes_all_but_its_centre_position`). If it misses, say why in the test, do not move a
 tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layouts`).
 
 ## What not to do
