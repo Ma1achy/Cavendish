@@ -13,10 +13,10 @@
 //!   ([`flight`]); no stepping and no error but one rounding;
 //! - any other law is classical **RK4** at the step, all the bodies a spring joins as one system
 //!   in body order ([`integrate::Group`]);
-//! - a turning body with an `inertia` or a torque is the Strang splitting of the free rigid body
-//!   with Cayley rotations, the torque as half kicks ([`integrate::Rotor`], second order; the
-//!   fourth-order Yoshida composition is TASK-S29-05); one without is a constant spin, in closed
-//!   form ([`closed_rotation`]).
+//! - a turning body with an `inertia` or a torque is the fourth-order Yoshida composition of the
+//!   Strang splitting of the free rigid body with Cayley rotations, the torque as half kicks
+//!   ([`integrate::Rotor`], TASK-S29-05); one without is a constant spin, in closed form
+//!   ([`closed_rotation`]).
 //!
 //! **How the read sees it.** A [`Track`](track) records `(x, v, a, q, ω, α)` at each step's end
 //! and the pose between steps is a quintic Hermite in time (C², so a Gauss panel needs no cut at
