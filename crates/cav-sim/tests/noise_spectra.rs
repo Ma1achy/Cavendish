@@ -116,12 +116,18 @@ fn model_of(spec: &NoiseSpec) -> impl Fn(f64) -> f64 + '_ {
 
 /// `n` shots of tower `tower` of a spec at a regular cycle, by blocks on the pool.
 fn series(spec: &NoiseSpec, tower: usize, n: usize) -> Vec<f64> {
+    series_at(spec, tower, n, 0.0)
+}
+
+/// [`series`] with every readout `offset` seconds off the grid of the cycle (a tower's timing
+/// offset): the shots fall inside the tree's leaves, where a coarse leaf shows.
+fn series_at(spec: &NoiseSpec, tower: usize, n: usize, offset: f64) -> Vec<f64> {
     let noise = TowerNoise::compile(tower, spec, T, T).unwrap();
     const BLOCK: usize = 1 << 14;
     cav_sim::pool::map(8, n.div_ceil(BLOCK), &|b| {
         let mut sweep = noise.sweep();
         (b * BLOCK..n.min((b + 1) * BLOCK))
-            .map(|k| noise.phase_with(&mut sweep, k as u64, Time::from_periods(k as i64, T)))
+            .map(|k| noise.phase_with(&mut sweep, k as u64, Time::from_periods(k as i64, T) + offset))
             .collect::<Vec<f64>>()
     })
     .concat()
@@ -179,8 +185,8 @@ fn report(name: &str, cells: &[Cell]) -> f64 {
 }
 
 /// The white level and a line on white. Returns the worst |z| of the white bins.
-fn white_and_line() -> f64 {
-    let white = NoiseSpec { seed: 2026, white: Some(1.0e-4), ..NoiseSpec::default() };
+fn white_and_line(seed: u64) -> f64 {
+    let white = NoiseSpec { seed, white: Some(1.0e-4), ..NoiseSpec::default() };
     let x = series(&white, 0, SHOTS);
     let segments = welch(&x, LENGTH);
     let cells = compare(&segments, LENGTH, &bins(), &model_of(&white));
@@ -193,7 +199,7 @@ fn white_and_line() -> f64 {
 
     // A line on white: its power within 3 % of A²/2.
     let line = NoiseSpec {
-        seed: 2026,
+        seed,
         white: Some(1.0e-4),
         colour: vec![Psd::Line { amplitude: 5.0e-4, frequency: 0.0637 }],
         ..NoiseSpec::default()
@@ -219,9 +225,9 @@ fn white_and_line() -> f64 {
 }
 
 /// A 1/f law over 1e-4…0.2 Hz, with its exponent-1.2 control.
-fn one_over_f() -> f64 {
+fn one_over_f(seed: u64) -> f64 {
     let spec = NoiseSpec {
-        seed: 2026,
+        seed,
         colour: vec![Psd::Power { amplitude: 1.0e-4, exponent: 1.0, f_low: Some(1.0e-4), f_high: Some(0.2) }],
         ..NoiseSpec::default()
     };
@@ -245,16 +251,16 @@ fn one_over_f() -> f64 {
 }
 
 /// A random walk, and a Lorentzian with its τ-25 %-off control; the worst of the two.
-fn walk_and_lorentzian() -> f64 {
+fn walk_and_lorentzian(seed: u64) -> f64 {
     let walk = NoiseSpec {
-        seed: 2026,
+        seed,
         colour: vec![Psd::Power { amplitude: 1.0e-5, exponent: 2.0, f_low: None, f_high: None }],
         ..NoiseSpec::default()
     };
     let (cells, _) = kind(&walk);
     let z_walk = report("random walk", &cells);
     let lorentzian = NoiseSpec {
-        seed: 2026,
+        seed,
         colour: vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 20.0 }],
         ..NoiseSpec::default()
     };
@@ -264,7 +270,19 @@ fn walk_and_lorentzian() -> f64 {
     let wrong =
         report("Lorentzian against τ 25 s (control)", &compare(&segments, LENGTH, &bins(), &model_of(&off)));
     assert!(wrong > 3.0, "control: τ 25 % off must be seen: {wrong}");
-    z.max(z_walk)
+    // Review finding 1 of PR 380: a short Lorentzian (τ = 20 ms, white at this cycle) read 0.7 ms off
+    // the grid of the cycle, where a leaf set by the cycle alone takes a third of its variance.
+    let short = NoiseSpec {
+        seed,
+        colour: vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 0.02 }],
+        ..NoiseSpec::default()
+    };
+    let segments = welch(&series_at(&short, 0, SHOTS, 0.7e-3), LENGTH);
+    let z_short = report(
+        "Lorentzian tau 20 ms, 0.7 ms off the grid",
+        &compare(&segments, LENGTH, &bins(), &model_of(&short)),
+    );
+    z.max(z_walk).max(z_short)
 }
 
 cav_validate::case! {
@@ -273,10 +291,12 @@ cav_validate::case! {
     subsystem: "sim",
     slice: "S11",
     reference: ClosedForm,
-    against: "the sampled closed form of each kind's term list (2T s^2 (1 - r^2)/(1 - 2 r cos 2 pi f T + r^2) per OU term, q T^2/(2 sin^2 pi f T) for a random walk, white^2 for white): 1e6 shots at a 2 s cycle, Welch (Hann, 50 % overlap, segments of 2^16), 20 log bins up to Nyquist, worst |measured - model|/SE (SE from the segments) over white, a 1/f law, a random walk and a Lorentzian, seed 2026; the white level within 1 % and a line's power within 3 % of A^2/2; the control arms (exponent 1.2, tau 25 % off, a 2 % white level, a 10 % stronger line) all fail",
+    against: "the sampled closed form of each kind's term list (2T s^2 (1 - r^2)/(1 - 2 r cos 2 pi f T + r^2) per OU term, q T^2/(2 sin^2 pi f T) for a random walk, white^2 for white): 1e6 shots at a 2 s cycle, Welch (Hann, 50 % overlap, segments of 2^16), 20 log bins up to Nyquist, worst |measured - model|/SE (SE from the segments) over white, a 1/f law, a random walk and a Lorentzian, seeds 2026 and 2027 (the second added after the first passed, to see the pass is not one seed's luck); the white level within 1 % and a line's power within 3 % of A^2/2; the control arms (exponent 1.2, tau 25 % off, a 2 % white level, a 10 % stronger line) all fail",
     unit: Count,
     tolerance: 3.0,
-    measure: cav_validate::Measured::Error(white_and_line().max(one_over_f()).max(walk_and_lorentzian())),
+    measure: cav_validate::Measured::Error(
+        [2026, 2027].into_iter().map(|seed| white_and_line(seed).max(one_over_f(seed)).max(walk_and_lorentzian(seed))).fold(0.0, f64::max)
+    ),
 }
 
 /// Coherence of two series: per log bin, `|⟨X Y*⟩| / √(⟨|X|²⟩⟨|Y|²⟩)` over the segments and the bin's indices.

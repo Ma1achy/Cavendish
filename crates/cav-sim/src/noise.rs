@@ -30,12 +30,17 @@
 //! 1. roots are independent where they should be correlated by `e^(−D₀/τ)`, `D₀ ≥ 16τ`: a
 //!    correlation error `≤ e⁻¹⁶ = 1.1×10⁻⁷`, and not a seam (a root is shared by the intervals it
 //!    bounds);
-//! 2. the leaf is linear, which biases the *sampled* spectrum near Nyquist by about `0.65·h/T`
+//! 2. the leaf is linear, which takes `≈ h/(3τ)` of a term's variance (so `h ≤ 10⁻³τ` for every
+//!    term, [`LEAF_PER_TAU`]: at most `3.3×10⁻⁴`, on or off the grid of the cycle) and biases the *sampled* spectrum near Nyquist by about `0.65·h/T`
 //!    (`h` leaf spacing, `T` the shortest cycle), so `h ≤ 10⁻³ T/0.65` rounded down to a power
 //!    of two ([`LEAF_PER_CYCLE`]): at most 0.1 %.
 //!
 //! The band of a power law is extended by `1.5/min(α, 2−α)` decades each side, at two terms per
 //! decade ([`TERMS_PER_DECADE`]); the ripple inside the band is under 0.07 dB (note §4.3).
+//!
+//! Readouts must lie within ±2⁴⁰ s (1.1×10¹² s) for a Wiener term; the scene's duration limit
+//! (`limits::DURATION`, 10¹² s) and a tower offset of at most 10⁴ s keep every readout inside, so a
+//! scene that validates cannot reach the assertion in the tree.
 //!
 //! ## Frames and units
 //! Phases in radians; `white` and `amplitude` of a power law in rad/√Hz (one-sided amplitude
@@ -74,6 +79,8 @@ pub const LEAF_PER_CYCLE: f64 = 1.0e-3 / 0.65;
 pub const WIENER_RANGE_EXPONENT: i32 = 40;
 /// A coarse root is `D₀ ∈ [16τ, 32τ)`: the correlation lost is `≤ e⁻¹⁶`.
 const ROOT_PER_TAU: f64 = 16.0;
+/// A term's leaf is at most this fraction of its `τ`: the variance a linear leaf takes is `≈ h/(3τ)`, at most `3.3×10⁻⁴`.
+pub const LEAF_PER_TAU: f64 = 1.0e-3;
 /// The deepest tree: a level number must fit the key's top byte, and shots index below 2⁵⁵.
 const MAX_LEVELS: i32 = 62;
 /// Indices of a node must be under this to be injective in the key (level < 256).
@@ -331,14 +338,22 @@ enum Kind {
 
 impl Geometry {
     /// An OU tree for correlation time `tau` seconds, its leaf at most `leaf_max` (an exponent)
-    /// and at most `tau/16`.
+    /// and at most `LEAF_PER_TAU·τ` (a power of two). The second bound is what keeps a short
+    /// term honest: a linear leaf of spacing `h` takes `≈ h/(3τ)` of the term's variance (note
+    /// §4.4; off the grid of the cycle a leaf of `τ` takes 40 %), so `h ≤ 10⁻³τ` bounds it by
+    /// `3.3×10⁻⁴` whatever the cadence.
     fn ou(tau: f64, leaf_max: i32) -> Self {
+        Self::ou_with_leaf(tau, leaf_max.min(floor_log2(LEAF_PER_TAU * tau)))
+    }
+
+    /// An OU tree with its leaf exactly `2^leaf` seconds (the reference's own settings in tests).
+    fn ou_with_leaf(tau: f64, leaf: i32) -> Self {
         let wanted = ROOT_PER_TAU * tau;
         let mut root = floor_log2(wanted);
         if pow2(root) < wanted {
             root += 1;
         }
-        let leaf = leaf_max.min(root - 4);
+        let leaf = leaf.min(root - 4);
         let levels = (root - leaf) as u32;
         let mut a = exp(-pow2(root) / tau);
         let (mut mean, mut sd) = (vec![0.0], vec![0.0]);
@@ -676,7 +691,7 @@ impl TowerNoise {
             sum += line.amplitude * sin_turns(turns(line.frequency, readout) + line.phase);
         }
         if let Some((scale, law)) = &self.drift {
-            sum += scale * law.at(readout.seconds());
+            sum += scale * law.at_time(readout);
         }
         sum
     }
@@ -846,7 +861,8 @@ mod tests {
     /// and a tree whose midpoint takes none of its parent (mean coefficient 0), have other digests.
     #[test]
     fn the_trees_are_the_references_bits() {
-        let geometry = [Geometry::ou(3.0, -8), Geometry::ou(1.0e5, 7), Geometry::wiener(-10)];
+        let geometry =
+            [Geometry::ou_with_leaf(3.0, -8), Geometry::ou_with_leaf(1.0e5, 7), Geometry::wiener(-10)];
         assert_eq!(geometry[0].levels, 14);
         assert_eq!(geometry[1].levels, 14);
         assert_eq!(geometry[2].levels, 50);
@@ -854,7 +870,8 @@ mod tests {
             sequences(&geometry),
             [0x4ada_6b4f_3317_d011, 0x25b1_591b_d09d_9955, 0xc02f_84e6_d590_985e]
         );
-        let shallow = [Geometry::ou(3.0, -7), Geometry::ou(1.0e5, 8), Geometry::wiener(-9)];
+        let shallow =
+            [Geometry::ou_with_leaf(3.0, -7), Geometry::ou_with_leaf(1.0e5, 8), Geometry::wiener(-9)];
         let mut flat = geometry.clone();
         for g in &mut flat {
             if let Kind::Ou { mean, .. } = &mut g.kind {
@@ -1010,7 +1027,7 @@ mod tests {
                 })
                 .fold(0.0, f64::max)
         };
-        for alpha in [0.5, 1.0, 1.5] {
+        for alpha in [0.2, 0.5, 1.0, 1.5, 1.8] {
             let terms = design(a * a, alpha, lo, hi);
             assert!(terms.len() <= MAX_NOISE_TERMS, "alpha {alpha}: {} terms", terms.len());
             let worst = deviation(&terms, alpha);

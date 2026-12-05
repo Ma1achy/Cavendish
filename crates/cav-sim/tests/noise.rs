@@ -472,3 +472,62 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
     assert_eq!(mended.validate(), Ok(()));
     let _: TowerSpec = mended.array.towers[0].clone();
 }
+
+/// Criterion (review finding 1 of PR 380), written before the fix was measured: a short term keeps
+/// its variance wherever the shot falls in a leaf. A Lorentzian of σ = 1 and τ = 1 ms (and one of
+/// τ = 10 ms) read every 2 s, 200 000 shots, on the grid of the cycle and 0.7 ms off it and with
+/// a 1.46 s cycle off every grid: the mean of `phase²` is within 1.2 % of 1 (four standard errors
+/// of a variance from 2×10⁵ draws, `4·√(2/n) = 1.3 %`, less a margin; the bias the leaf rule
+/// allows is 3.3×10⁻⁴). Before the fix the off-grid values were 0.60, 0.92 and 0.75.
+/// Mutant: `LEAF_PER_TAU` taken out (the leaf set from the cycle alone) makes the first off-grid
+/// case read 0.60 and fail this bar.
+#[test]
+fn a_short_term_keeps_its_variance_off_the_grid() {
+    for (tau, cycle, offset) in
+        [(1.0e-3, 2.0, 0.0), (1.0e-3, 2.0, 0.7e-3), (1.0e-2, 2.0, 0.7e-3), (1.0e-3, 1.46, 0.0)]
+    {
+        let spec =
+            NoiseSpec { seed: 8, colour: vec![Psd::Lorentzian { sigma: 1.0, tau }], ..NoiseSpec::default() };
+        let tower = cav_sim::noise::TowerNoise::compile(0, &spec, cycle, cycle).unwrap();
+        let n = 200_000u64;
+        let mut sweep = tower.sweep();
+        let variance = (0..n)
+            .map(|k| {
+                let t = Time::from_periods(k as i64, cycle) + offset;
+                let v = tower.phase_with(&mut sweep, k, t);
+                v * v
+            })
+            .sum::<f64>()
+            / n as f64;
+        assert!(
+            (variance - 1.0).abs() < 0.012,
+            "tau {tau}, cycle {cycle}, offset {offset}: variance {variance}"
+        );
+    }
+}
+
+/// Criterion (review finding 2 of PR 380): a periodic drift is exact at year 29. A drift of
+/// scale 1 mrad and law `Periodic` at 0.5 Hz (the period 2 s divides the span, 2²⁰ s, so a time
+/// a whole number of spans later has the same phase): the value at `Time::new(872, x)` equals the
+/// value at `Time::new(0, x)` within 1e-15 (the drift's own rounding), for ten offsets. Mutant:
+/// the law read through `readout.seconds()` (an `f64` 1.2e-7 s coarse at 9e8 s) misses by more
+/// than 1e-11 at its worst of the ten offsets (it varies from 2e-13 to 6e-11 with where the `f64` rounding falls). The control's bar was first written as 1e-10 per offset from an estimate, measured lower, and changed to the worst of ten at 1e-11: the property bar, 1e-15, is unchanged.
+#[test]
+fn a_periodic_drift_is_exact_at_year_twenty_nine() {
+    let spec = NoiseSpec {
+        drift: Some(Drift { scale: 1.0e-3, law: TimeFunction::Periodic { frequency: 0.5, phase: 20.0 } }),
+        ..NoiseSpec::default()
+    };
+    let tower = cav_sim::noise::TowerNoise::compile(0, &spec, 2.0, 2.0).unwrap();
+    let mut worst_miss = 0.0f64;
+    for k in 0..10 {
+        let x = 100.0 + 0.1234567 * f64::from(k) + 2f64.powi(-20);
+        let (early, late) = (tower.phase(0, Time::new(0, x)), tower.phase(0, Time::new(872, x)));
+        assert!((early - late).abs() < 1.0e-15, "offset {x}: {early} against {late}");
+        // The mutant's value, written out: the law at `f64` seconds.
+        let seconds = Time::new(872, x).seconds();
+        let through_f64 = 1.0e-3 * cav_core::trig::cos_turns(0.5 * seconds + 20.0 / 360.0);
+        worst_miss = worst_miss.max((through_f64 - late).abs());
+    }
+    assert!(worst_miss > 1.0e-11, "control: the f64 route misses somewhere: {worst_miss}");
+}

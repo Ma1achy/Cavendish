@@ -1,6 +1,6 @@
 # TASK-S11-08 — each tower its own noise
 
-Branch `task/TASK-S11-08` (also `claude/s11-08-keyed-noise-5dfv6y`). Full record: `docs/slices/S11.md` §7
+Branch `task/TASK-S11-08`. Full record: `docs/slices/S11.md` §7
 (TASK-S11-08). Recipe: `docs/extending/a-noise-kind.md`. Method: `docs/research/s11-keyed-noise.md`.
 
 ## What was built

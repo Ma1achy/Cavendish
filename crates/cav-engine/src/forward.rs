@@ -554,6 +554,7 @@ impl Forward {
         self.wanted_channels =
             sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
         self.injections.clone_from(&spec.injections);
+        // A compile error cannot reach here: `SceneSpec::validate` compiles the noise first and refuses the scene.
         // The noise is not in any source's key (`common` leaves it out), so editing it keeps every contribution.
         self.noise = match cav_sim::NoiseModel::compile(spec) {
             Ok(model) if !model.is_empty() => Some(Arc::new(model)),
