@@ -142,6 +142,7 @@ pub(crate) fn world_of(pitch: f64, pieces: Vec<PieceSpec>) -> WorldSpec {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
+        recipe: None,
     }
 }
 
@@ -1146,6 +1147,7 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
+        recipe: None,
     };
     spec.validate().unwrap();
     let world = World::new(&spec);
@@ -1573,4 +1575,475 @@ fn pr_p1_engine_sources_never_read_profiler_values() {
             "control failed to flag forbidden snippet: {bad}"
         );
     }
+}
+
+fn recipe_terrain_world_spec() -> WorldSpec {
+    use cav_core::recipe::{Expr, Layer, Recipe};
+    let core = Recipe {
+        seed: 0x0524_0007_CAFE_BEEF,
+        layers: vec![
+            Layer::Slab { material: 0, lo: [-80.0, -80.0, -8.0], hi: [80.0, 80.0, -2.0] },
+            Layer::HeightField {
+                material: 1,
+                lo: [-80.0, -80.0],
+                hi: [80.0, 80.0],
+                bottom: -2.0,
+                height: Expr::Add(
+                    Box::new(Expr::Const(1.25)),
+                    Box::new(Expr::Value { spacing_log2: 3, amplitude: 1.5, salt: 11 }),
+                ),
+            },
+        ],
+    };
+    WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("bedrock", 2700.0, "#6e6e76"),
+            MaterialSpec::plain("regolith", 1950.0, "#988466"),
+            MaterialSpec::plain("masonry", 2400.0, "#bc624c"),
+        ],
+        pieces: Vec::new(),
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: Some(super::RecipeSpec::from(&core)),
+    }
+}
+
+#[test]
+fn world_spec_wires_recipe_validation_paths_and_incremental_store() {
+    // Backward compatibility: existing scenes with `recipe: None` keep their exact S5/S25 hash.
+    let wb = crate::dev::world_box().world.unwrap();
+    assert!(wb.recipe.is_none());
+    assert_eq!(wb.hash(), 0x0609_dcfa_06c1_2c93);
+
+    // Recipe validation inside `WorldSpec::validate`: version, layer material bounds, and planet
+    // crust depth.
+    let mut spec = recipe_terrain_world_spec();
+    spec.validate().expect("valid recipe world");
+
+    let mut bad_ver = spec.clone();
+    bad_ver.recipe.as_mut().unwrap().version = 99;
+    let err = bad_ver.validate().unwrap_err().0;
+    assert!(err.contains("world.recipe.version"), "{err}");
+
+    let mut bad_mat = spec.clone();
+    if let super::recipe::LayerSpec::Slab { material, .. } = &mut bad_mat.recipe.as_mut().unwrap().layers[0] {
+        *material = 9;
+    }
+    let err = bad_mat.validate().unwrap_err().0;
+    assert!(err.contains("world.recipe.layers[0].material"), "{err}");
+
+    let mut bad_planet = spec.clone();
+    bad_planet.base = BaseSpec::Sphere {
+        radius: 50.0,
+        layers: vec![
+            super::base::LayerSpec { thickness: 10.0, density: 2800.0 },
+            super::base::LayerSpec { thickness: 40.0, density: 3400.0 },
+        ],
+    };
+    if let super::recipe::LayerSpec::Slab { lo, .. } = &mut bad_planet.recipe.as_mut().unwrap().layers[0] {
+        lo[2] = -25.0; // reaches below the 10 m top layer of the planet
+    }
+    let err = bad_planet.validate().unwrap_err().0;
+    assert!(err.starts_with("world.recipe.layers[0]:"), "{err}");
+    assert!(err.contains("top layer") || err.contains("below"), "{err}");
+
+    // `paths` reaches `world.recipe.seed` AND nested `ExprSpec` tuple elements (`Add[0]`) cleanly,
+    // refusing out-of-bounds tuple indices in `schema_at`, and moving the seed moves `WorldSpec::hash`.
+    spec.pieces.push(PieceSpec {
+        label: "building 1".into(),
+        material: 2,
+        kind: PieceKind::Box { centre: [4.0, 4.0, 3.0], size: [3.0, 3.0, 4.0] },
+    });
+    let sc = scene(spec.clone());
+    let listed = crate::paths::ls(&sc, "world.recipe").expect("ls world.recipe");
+    assert!(listed.iter().any(|e| e.path == "world.recipe.seed"), "{listed:?}");
+    let add_path = "world.recipe.layers[1].HeightField.height.Add";
+    let add_ls = crate::paths::ls(&sc, add_path).expect("ls ExprSpec::Add tuple");
+    assert_eq!(add_ls.len(), 2, "{add_ls:?}");
+    let elem0 = format!("{add_path}[0]");
+    let schema0 = crate::paths::schema_at(&elem0).expect("schema_at Add[0]");
+    assert!(schema0.is_object(), "{schema0}");
+    assert!(crate::paths::schema_at(&format!("{add_path}[2]")).is_err(), "tuple index 2 out of bounds");
+    let h0 = sc.world.as_ref().unwrap().hash();
+    let mut root = serde_json::to_value(&sc).unwrap();
+    assert_eq!(crate::paths::get(&root, &elem0).unwrap(), &serde_json::json!({ "Const": 1.25 }));
+    crate::paths::set(&mut root, &format!("{elem0}.Const"), serde_json::json!(2.0)).expect("set Add[0]");
+    assert_eq!(crate::paths::get(&root, &elem0).unwrap(), &serde_json::json!({ "Const": 2.0 }));
+    crate::paths::set(&mut root, "world.recipe.seed", serde_json::json!(42u64)).expect("set seed");
+    assert_eq!(crate::paths::get(&root, "world.recipe.seed").unwrap(), &serde_json::json!(42u64));
+    let sc_after: crate::SceneSpec = serde_json::from_value(root).unwrap();
+    let h1 = sc_after.world.as_ref().unwrap().hash();
+    assert_ne!(h0, h1, "changing recipe.seed changes WorldSpec::hash");
+
+    // Incremental `WorldStore` update on a recipe + piece world: moving `building 1` remakes only
+    // the chunks the building reaches, not all 256+ recipe terrain chunks, and matches a fresh
+    // octree bit for bit.
+    let store = super::store::WorldStore::new(64 << 20);
+    let keys_before = super::store::WorldKeys::of(&spec);
+    let world_before = World::new(&spec);
+    let (oct_before, _) = store.octree_of(&world_before, &keys_before, &|| false).unwrap().unwrap();
+    let total_chunks = oct_before.level(0).count();
+    assert!(total_chunks >= 200, "terrain spans {total_chunks} chunks");
+
+    let mut moved = spec.clone();
+    if let PieceKind::Box { centre, .. } = &mut moved.pieces[0].kind {
+        centre[0] += 2.0;
+    }
+    let keys_after = super::store::WorldKeys::of(&moved);
+    let world_after = World::new(&moved);
+    let (oct_inc, _) = store.octree_of(&world_after, &keys_after, &|| false).unwrap().unwrap();
+    let remade = store.remade().expect("incremental update used");
+    assert!(
+        remade.chunks > 0 && remade.chunks <= 16,
+        "only building chunks remade: {} of {total_chunks}",
+        remade.chunks
+    );
+    let oct_fresh = Octree::build(&world_after, &|| false).unwrap().unwrap();
+    assert_eq!(&*oct_inc, &oct_fresh);
+}
+
+#[test]
+fn a_saved_world_reloads_its_bytes() {
+    use super::saved::{DecodeControl, EncodeControl, SavedWorld};
+
+    let spec = recipe_terrain_world_spec();
+    // 1. Unedited recipe world saves as its recipe alone (`0` delta chunks; tiny fixed-size file).
+    let unedited = SavedWorld::new(spec.clone()).expect("valid SavedWorld");
+    assert_eq!(unedited.delta_chunk_count(), 0);
+    let bytes_0 = unedited.to_bytes().expect("encode unedited");
+    assert!(bytes_0.len() < 300, "unedited world file is {} B (expected < 300 B)", bytes_0.len());
+    let reloaded_0 = SavedWorld::from_bytes(&bytes_0).expect("decode unedited");
+    assert_eq!(reloaded_0.delta_chunk_count(), 0);
+    assert_eq!(reloaded_0.recipe().recipe().hash(), unedited.recipe().recipe().hash());
+    assert_eq!(reloaded_0.to_bytes().unwrap(), bytes_0);
+
+    // 2. Editing cells/chunks and reverting them back to what the recipe generates elides every
+    //    reverted chunk and produces the exact same bytes as the unedited world.
+    let mut reverted = SavedWorld::new(spec.clone()).unwrap();
+    let probe_cell = [5_i64, -7_i64, 0_i64];
+    let probe_key = ChunkKey::new(0, -1, 0);
+    let orig_cells = reverted.generated_cells(probe_key).unwrap();
+    reverted.set_cell(probe_cell, Some((8, 2))).unwrap();
+    reverted.fill_cells([40, 40, 2], [43, 43, 5], Some((8, 2))).unwrap();
+    let other_key = ChunkKey::new(2, -2, 0);
+    reverted.edit_cells(other_key, None).unwrap();
+    assert!(reverted.delta_chunk_count() >= 3);
+
+    reverted.edit_cells(probe_key, orig_cells.as_ref()).unwrap();
+    assert!(reverted.revert_chunk(ChunkKey::new(1, 1, 0)));
+    assert!(reverted.revert_chunk(other_key));
+    assert_eq!(reverted.delta_chunk_count(), 0, "all reverted chunks omitted from delta");
+    assert_eq!(reverted.to_bytes().unwrap(), bytes_0, "reverted world saves identically to unedited");
+
+    // 3. Canonicality: applying the same net edits in two different orders produces byte-for-byte
+    //    identical saved bytes.
+    let mut order_a = SavedWorld::new(spec.clone()).unwrap();
+    order_a.set_cell([2, 3, 1], Some((8, 2))).unwrap();
+    order_a.fill_cells([-20, 12, 0], [-18, 14, 2], Some((8, 2))).unwrap();
+    order_a.set_cell([70, -50, -1], None).unwrap();
+    order_a.set_cell([2, 3, 1], Some((5, 1))).unwrap(); // overwrite same cell
+    order_a.set_cell([100, 100, 12], Some((8, 2))).unwrap();
+    order_a.set_cell([100, 100, 12], None).unwrap(); // revert air cell back to air
+
+    let mut order_b = SavedWorld::new(spec.clone()).unwrap();
+    order_b.set_cell([70, -50, -1], None).unwrap();
+    order_b.fill_cells([-20, 12, 0], [-18, 14, 2], Some((8, 2))).unwrap();
+    order_b.set_cell([2, 3, 1], Some((5, 1))).unwrap();
+    assert_eq!(order_a.delta_keys(), order_b.delta_keys());
+    let bytes_a = order_a.to_bytes().unwrap();
+    let bytes_b = order_b.to_bytes().unwrap();
+    assert_eq!(bytes_a, bytes_b, "same net edits in two orders produce identical bytes");
+
+    // 4. Reload = the edited world's chunks, octree moments, and tower gravity read bit for bit
+    //    (covering both `CELL_DELTA_VERSION` sparse edits and `PACKED_VERSION` whole-chunk edits).
+    let mut edited = order_a.clone();
+    // Replace an entire chunk (`ChunkKey(0, 0, 0)`) with uniform masonry so `PACKED_VERSION` wins
+    // there while the other chunks use `CELL_DELTA_VERSION`.
+    let full_chunk_key = ChunkKey::new(0, 0, 0);
+    edited.fill_cells([0, 0, 0], [31, 31, 31], Some((8, 2))).unwrap();
+    let saved_bytes = edited.to_bytes().unwrap();
+    let reloaded = SavedWorld::from_bytes(&saved_bytes).expect("reload edited world");
+    assert_eq!(reloaded.content_hash(), edited.content_hash());
+    assert_eq!(reloaded.delta_keys(), edited.delta_keys());
+    assert!(reloaded.delta_keys().contains(&full_chunk_key));
+
+    let world_edited = edited.to_world();
+    let world_reloaded = reloaded.to_world();
+    let keys_e = octree::chunk_keys(&world_edited, &|| false).unwrap().unwrap();
+    let keys_r = octree::chunk_keys(&world_reloaded, &|| false).unwrap().unwrap();
+    assert_eq!(keys_e, keys_r);
+    assert!(keys_e.len() >= 200);
+    for &k in &keys_e {
+        let ce = world_edited.chunk(k).unwrap().map(|c| ChunkCells::of(&c));
+        let cr = world_reloaded.chunk(k).unwrap().map(|c| ChunkCells::of(&c));
+        assert_eq!(cr, ce, "chunk {k:?} reloaded bit for bit");
+    }
+
+    let oct_e = Octree::build(&world_edited, &|| false).unwrap().unwrap();
+    let oct_r = Octree::build(&world_reloaded, &|| false).unwrap().unwrap();
+    assert_eq!(oct_r, oct_e, "octree moments identical");
+    for id in 0..oct_e.len() {
+        assert_eq!(oct_r.summary(id).mass.to_bits(), oct_e.summary(id).mass.to_bits());
+    }
+
+    let mut read_scene = scene(spec.clone());
+    read_scene.world.as_mut().unwrap().read.radius = 4.0;
+    read_scene.array.towers[0].position = [6.0, 6.0, 18.0];
+    let readers = crate::read::Readers::new(&read_scene);
+    let read_e =
+        super::read_world_of(&world_edited, &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
+    let read_r =
+        super::read_world_of(&world_reloaded, &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
+    assert_eq!(
+        read_r.towers[0].audited.reading.lower.to_bits(),
+        read_e.towers[0].audited.reading.lower.to_bits()
+    );
+    assert_eq!(
+        read_r.towers[0].audited.reading.upper.to_bits(),
+        read_e.towers[0].audited.reading.upper.to_bits()
+    );
+    assert_eq!(read_r.towers[0].gradiometer.to_bits(), read_e.towers[0].gradiometer.to_bits());
+    assert_eq!(read_r.towers[0].ledger[0].to_bits(), read_e.towers[0].ledger[0].to_bits());
+
+    // 5. Delta size proportional to the edit at 0, 1, 10, and 100 edited chunks.
+    let mut sizes = [0usize; 4];
+    for (slot, count) in [0usize, 1, 10, 100].into_iter().enumerate() {
+        let mut w = SavedWorld::new(spec.clone()).unwrap();
+        for idx in 0..count {
+            let cx = (idx as i64 % 10) - 5;
+            let cy = (idx as i64 / 10) - 5;
+            let cell = [cx * 32 + 9, cy * 32 + 9, 4];
+            w.fill_cells(cell, [cell[0] + 1, cell[1] + 1, cell[2] + 1], Some((8, 2))).unwrap();
+        }
+        assert_eq!(w.delta_chunk_count(), count);
+        sizes[slot] = w.to_bytes().unwrap().len();
+    }
+    let [s0, s1, s10, s100] = sizes;
+    let d1 = s1 - s0;
+    let d10 = s10 - s0;
+    let d100 = s100 - s0;
+    println!("cav-sim K6 saved sizes (B): 0={s0}, 1={s1} (+{d1}), 10={s10} (+{d10}), 100={s100} (+{d100})");
+    assert!(s0 < s1 && s1 < s10 && s10 < s100, "{sizes:?}");
+    assert!((7 * d1..=13 * d1).contains(&d10), "d10={d10} vs 10*d1={}", 10 * d1);
+    assert!((70 * d1..=130 * d1).contains(&d100), "d100={d100} vs 100*d1={}", 100 * d1);
+
+    // 6. Failing controls (`K6`):
+    //    Control 1: saving all resident chunks instead of recipe-diffing fails the unedited 0-delta
+    //    size check and proportionality.
+    let all_chunks_bytes = unedited
+        .encode_with(&|p| p.to_vec(), EncodeControl { save_all_chunks: true, uncanonical_log: false })
+        .unwrap();
+    assert!(
+        all_chunks_bytes.len() > 20_000 && all_chunks_bytes.len() > 50 * s0,
+        "save_all_chunks control wrote {} B for an unedited world (canonical was {s0} B)",
+        all_chunks_bytes.len()
+    );
+    assert!(SavedWorld::from_bytes(&all_chunks_bytes).is_err());
+
+    //    Control 2: recording edits as an un-canonicalised append log fails order-independence and
+    //    revert-to-recipe elision.
+    let raw_ctrl = EncodeControl { save_all_chunks: false, uncanonical_log: true };
+    let raw_a = order_a.encode_with(&|p| p.to_vec(), raw_ctrl).unwrap();
+    let raw_b = order_b.encode_with(&|p| p.to_vec(), raw_ctrl).unwrap();
+    assert_ne!(raw_a, raw_b, "uncanonical_log control depends on edit arrival order");
+    let raw_reverted = reverted.encode_with(&|p| p.to_vec(), raw_ctrl).unwrap();
+    assert!(
+        raw_reverted.len() > bytes_0.len() + 100,
+        "uncanonical_log control failed to elide reverted edits ({} B vs {} B)",
+        raw_reverted.len(),
+        bytes_0.len()
+    );
+    assert!(SavedWorld::from_bytes(&raw_a).is_err());
+
+    //    Control 3: skipping delta application on load fails chunk and gravity bit-identity.
+    let skipped = SavedWorld::decode_with(
+        &saved_bytes,
+        super::saved::MAX_WORLD_FILE_BYTES,
+        &|raw| Ok(std::borrow::Cow::Borrowed(raw)),
+        DecodeControl { skip_delta: true },
+    )
+    .unwrap();
+    assert_ne!(
+        skipped.cells(full_chunk_key).unwrap(),
+        edited.cells(full_chunk_key).unwrap(),
+        "skip_delta control misses edited chunk"
+    );
+    let read_skipped =
+        super::read_world_of(&skipped.to_world(), &read_scene, &readers, &[0.0], &|| false).unwrap().unwrap();
+    assert_ne!(
+        read_skipped.towers[0].gradiometer.to_bits(),
+        read_e.towers[0].gradiometer.to_bits(),
+        "skip_delta control misses gravity change of edited chunk"
+    );
+}
+
+#[test]
+fn non_dyadic_store_keys_distinguish_recipe_presence_bit_for_bit() {
+    use cav_core::recipe::{Layer, Recipe};
+
+    // At non-dyadic `pitch = 0.1` m, `World::generated_chunk` switches explicit `pieces` between
+    // chunk-local `voxelise_chunk` (`recipe: None`) and global-index `Generator::chunk_with_pieces`
+    // (`recipe: Some`), so `WorldKeys::ground` must hash `spec.recipe.is_some()` lest `WorldStore`
+    // reuse stale chunk trees across `None <-> Some`.
+    let spec_none = WorldSpec {
+        pitch: 0.1,
+        supersample: 2,
+        origin: [0.3, -0.7, 0.1],
+        materials: vec![
+            MaterialSpec::plain("stone", 2600.0, "#777777"),
+            MaterialSpec::plain("brick", 2200.0, "#aa5544"),
+        ],
+        pieces: vec![PieceSpec {
+            label: "boundary-box".into(),
+            material: 1,
+            // Faces placed directly on 0.025 m sample coordinates (`origin + (gi + 0.5) * 0.05`) in
+            // non-zero chunks so chunk-local vs global IEEE-754 rounding differs by 1 ULP on at
+            // least one boundary sample.
+            kind: PieceKind::Box { centre: [7.525, -4.475, 2.0], size: [3.2, 3.2, 2.4] },
+        }],
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: None,
+    };
+    spec_none.validate().unwrap();
+
+    let mut spec_empty_recipe = spec_none.clone();
+    spec_empty_recipe.recipe = Some(super::RecipeSpec::from(&Recipe { seed: 1, layers: Vec::new() }));
+    spec_empty_recipe.validate().unwrap();
+
+    let mut spec_far_recipe = spec_none.clone();
+    spec_far_recipe.recipe = Some(super::RecipeSpec::from(&Recipe {
+        seed: 1,
+        layers: vec![Layer::Slab { material: 0, lo: [90.0, 90.0, 0.0], hi: [96.0, 96.0, 2.0] }],
+    }));
+    spec_far_recipe.validate().unwrap();
+
+    assert_ne!(
+        super::store::WorldKeys::of(&spec_none).octree(),
+        super::store::WorldKeys::of(&spec_empty_recipe).octree(),
+        "WorldKeys must distinguish recipe: None from recipe: Some(empty)"
+    );
+
+    let store = super::store::WorldStore::new(64 << 20);
+    for candidate in [&spec_none, &spec_empty_recipe, &spec_far_recipe, &spec_none] {
+        let keys = super::store::WorldKeys::of(candidate);
+        let world = World::new(candidate);
+        let (oct_store, _) = store.octree_of(&world, &keys, &|| false).unwrap().unwrap();
+        let oct_fresh = Octree::build(&world, &|| false).unwrap().unwrap();
+        assert_eq!(&*oct_store, &oct_fresh, "store octree must match fresh build bit for bit");
+        for id in 0..oct_fresh.len() {
+            assert_eq!(oct_store.summary(id).mass.to_bits(), oct_fresh.summary(id).mass.to_bits());
+        }
+    }
+}
+
+#[test]
+fn world_brick_and_cast_respect_air_carvings_repaints_and_max_key() {
+    use super::saved::SavedWorld;
+    use cav_core::recipe::{Layer, Recipe};
+    use cav_core::voxel::ray::ChunkLookup;
+    use cav_core::voxel::world::{MAX_KEY, sub_index};
+
+    // A single chunk `(0, 0, 0)` holding an interior recipe slab (`material = 0`, `[1, 15]³` m
+    // strictly inside `[0, 16]³` m at `pitch = 0.5` m so no neighbouring chunk's box grazes its face).
+    let recipe = Recipe {
+        seed: 7,
+        layers: vec![Layer::Slab { material: 0, lo: [1.0, 1.0, 1.0], hi: [15.0, 15.0, 15.0] }],
+    };
+    let spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("stone", 2700.0, "#707070"),
+            MaterialSpec::plain("copper", 8900.0, "#c87533"),
+        ],
+        pieces: Vec::new(),
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: Some(super::RecipeSpec::from(&recipe)),
+    };
+
+    // Unedited: chunk `(0, 0, 0)` and coarse bricks at levels `1..=6` hold matter, and `World::cast`
+    // hits the non-resident recipe slab at cell `[0, 16, 16]`.
+    let base_world = World::new(&spec);
+    assert!(base_world.chunk(ChunkKey::new(0, 0, 0)).unwrap().is_some());
+    for lvl in 1..=6 {
+        assert!(base_world.brick(lvl, ChunkKey::new(0, 0, 0)).is_some(), "unedited level {lvl}");
+    }
+    let hit0 = base_world
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(-4.0, 8.25, 8.25), Vec3::new(1.0, 0.0, 0.0), 50.0)
+        .hit
+        .expect("cast hits non-resident recipe slab");
+    assert_eq!(hit0.cell, [2, 16, 16]);
+    assert_eq!(base_world.piece_at(hit0.cell), None, "recipe layer is not an explicit piece index");
+
+    // 1. Whole-chunk air carving (`override = None`): `World::chunk`, `World::brick` (`1..=6`), and
+    //    `World::cast` all see empty air, preserved across `SavedWorld` reload!
+    let mut carved_all = SavedWorld::new(spec.clone()).unwrap();
+    carved_all.edit_cells(ChunkKey::new(0, 0, 0), None).unwrap();
+    let carved_all_reloaded = SavedWorld::from_bytes(&carved_all.to_bytes().unwrap()).unwrap();
+    for w in [carved_all.to_world(), carved_all_reloaded.to_world()] {
+        assert_eq!(w.chunk(ChunkKey::new(0, 0, 0)).unwrap(), None);
+        for lvl in 1..=6 {
+            assert_eq!(w.brick(lvl, ChunkKey::new(0, 0, 0)), None, "carved level {lvl} must be None");
+        }
+        let miss = w.cast(
+            None,
+            |_| ChunkLookup::Missing,
+            Vec3::new(-4.0, 8.25, 8.25),
+            Vec3::new(1.0, 0.0, 0.0),
+            50.0,
+        );
+        assert_eq!(miss.hit, None, "cast passes straight through chunk carved to None");
+
+        // Signed `i64` overflow regression at `±MAX_KEY` across all coarse levels `1..=30`.
+        for lvl in 1..=30 {
+            assert_eq!(w.brick(lvl, ChunkKey::new(MAX_KEY, -MAX_KEY, MAX_KEY)), None);
+            assert_eq!(w.brick(lvl, ChunkKey::new(-MAX_KEY, MAX_KEY, -MAX_KEY)), None);
+        }
+    }
+
+    // 2. Partial tunnel carving + material repaint (`0 -> 1`) + airborne override chunk `(4, 0, 0)`
+    //    preserved across reload in both `World::brick` and `World::cast`.
+    let mut tunnel_and_repaint = SavedWorld::new(spec).unwrap();
+    // Repaint the whole chunk `(0, 0, 0)` to copper (`material = 1`), then carve an `8×8×32` tunnel
+    // along `x = 0..31, y = 0..7, z = 0..7` (clearing sub-blocks `[0..2, 0, 0]` at level 1!).
+    tunnel_and_repaint.fill_cells([0, 0, 0], [31, 31, 31], Some((8, 1))).unwrap();
+    tunnel_and_repaint.fill_cells([0, 0, 0], [31, 7, 7], None).unwrap();
+    // Paint an airborne copper block in chunk `(4, 0, 0)` (`x = 128..131, y = 2..5, z = 2..5`) right
+    // behind the carved tunnel!
+    tunnel_and_repaint.fill_cells([128, 2, 2], [131, 5, 5], Some((8, 1))).unwrap();
+
+    let reloaded = SavedWorld::from_bytes(&tunnel_and_repaint.to_bytes().unwrap()).unwrap();
+    let w_edit = tunnel_and_repaint.to_world();
+    let w_load = reloaded.to_world();
+    for lvl in 1..=6 {
+        assert_eq!(w_load.brick(lvl, ChunkKey::new(0, 0, 0)), w_edit.brick(lvl, ChunkKey::new(0, 0, 0)));
+    }
+    let b1 = w_load.brick(1, ChunkKey::new(0, 0, 0)).expect("level-1 brick");
+    // At level 1 (`2` finest cells per brick cell), `y = 0..3, z = 0..3, x = 0..15` was carved to air:
+    for bx in 0..16 {
+        assert!(!b1.get([bx, 0, 0]), "tunnel cell [{bx}, 0, 0] must be cleared in level-1 brick");
+    }
+    // Occupied cells at `[0, 8, 8]` (`finest [0, 16, 16]`) were repainted to `material = 1`:
+    assert!(b1.get([0, 8, 8]));
+    assert_eq!(b1.materials[sub_index([0, 8, 8])], 1, "sub-block material updated from 0 to 1");
+
+    // Ray along the carved tunnel (`y = 2.25` m -> cell `4`, `z = 2.25` m -> cell `4`) passes right
+    // through chunk `(0, 0, 0)` and hits the airborne override block in chunk `(4, 0, 0)` at `x = 128`!
+    let through = w_load
+        .cast(None, |_| ChunkLookup::Missing, Vec3::new(-4.0, 2.25, 2.25), Vec3::new(1.0, 0.0, 0.0), 200.0)
+        .hit
+        .expect("ray passes through carved tunnel to hit airborne override chunk");
+    assert_eq!(through.cell, [128, 4, 4]);
 }
