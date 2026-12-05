@@ -11,8 +11,8 @@
 //! `plan/IDEAS.md` has moving them to `cav-core`.
 
 /// ln 2 as a high part with trailing zero bits (so `k * LN2_HI` is exact for `|k| < 2¹¹`) and a low part.
-const LN2_HI: f64 = 6.931_471_803_691_238_164_90e-1;
-const LN2_LO: f64 = 1.908_214_929_270_587_700_02e-10;
+const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 
 /// `2^k` for a whole `k` in the normal range, built from bits (exact).
 fn pow2(k: i64) -> f64 {
