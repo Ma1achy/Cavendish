@@ -153,39 +153,37 @@ fn overflow_past_2048_threads_and_65536_slots_keeps_per_thread_counters_isolated
     let live_before = live();
 
     // Spawn 2,112 real short-lived OS threads (> 2,048 shard table size) in bounded batches of 64.
-    // Every single thread — including threads >= 2,048 landing on `SHARED_SHARD` — must start at
-    // `(0, 0)` on `thread_counters()` and record its exact own `(2_048 B, 1)` delta!
+    // Every thread, including those that land on `SHARED_SHARD`, must see exactly its own
+    // `(2_048 B, 1)` delta around the measured `Vec`. Deltas, not absolutes: the runtime may
+    // allocate on a new thread (std does on Linux), and `Counting` rightly counts that.
     let mut overflow_threads_seen = 0usize;
     let mut control_raw_shard_contaminated = 0usize;
     for _batch in 0..33 {
         let handles: Vec<_> = (0..64)
             .map(|_| {
                 std::thread::spawn(|| {
-                    // Before first allocation on this thread, `thread_counters()` is `(0, 0)`.
-                    let (b0, c0) = thread_counters();
-                    assert_eq!((b0, c0), (0, 0), "fresh thread must start at (0, 0)");
-
+                    let before = thread_full_counters();
                     let v: Vec<u8> = std::hint::black_box(Vec::with_capacity(2_048));
-                    let (b1, c1) = thread_counters();
-                    let full = thread_full_counters();
-                    let (slot, raw_shard_bytes, raw_shard_count) = __raw_shard_counters_for_test();
+                    let after = thread_full_counters();
+                    let (slot, raw_shard_bytes, _) = __raw_shard_counters_for_test();
                     drop(v);
-                    let full_after_drop = thread_full_counters();
-                    (b1 - b0, c1 - c0, full, full_after_drop, slot, raw_shard_bytes, raw_shard_count)
+                    let after_drop = thread_full_counters();
+                    (before, after, after_drop, slot, raw_shard_bytes)
                 })
             })
             .collect();
         for h in handles {
-            let (db, dc, full, full_after_drop, slot, raw_b, raw_c) = h.join().expect("joined");
-            assert_eq!(db, 2_048, "per-thread alloc_bytes must be exact on slot {slot}");
-            assert_eq!(dc, 1, "per-thread alloc_count must be exact on slot {slot}");
-            assert_eq!(full.alloc_bytes, 2_048);
-            assert_eq!(full.alloc_count, 1);
-            assert_eq!(full_after_drop.free_bytes - full.free_bytes, 2_048);
-            assert_eq!(full_after_drop.free_count - full.free_count, 1);
+            let (before, after, after_drop, slot, raw_b) = h.join().expect("joined");
+            assert_eq!(after.alloc_bytes - before.alloc_bytes, 2_048, "alloc_bytes delta on slot {slot}");
+            assert_eq!(after.alloc_count - before.alloc_count, 1, "alloc_count delta on slot {slot}");
+            assert_eq!(after_drop.free_bytes - after.free_bytes, 2_048, "free_bytes delta on slot {slot}");
+            assert_eq!(after_drop.free_count - after.free_count, 1, "free_count delta on slot {slot}");
             if slot == 2047 {
                 overflow_threads_seen += 1;
-                if raw_b > 2_048 && raw_c > 1 {
+                // Control: the shared shard has accumulated far more than this thread's own
+                // 2,048 B plus whatever the runtime allocated, so reading it raw (the old
+                // behaviour) would mis-attribute other threads' bytes.
+                if raw_b >= 2 * 2_048 + after.alloc_bytes {
                     control_raw_shard_contaminated += 1;
                 }
             }
@@ -195,23 +193,23 @@ fn overflow_past_2048_threads_and_65536_slots_keeps_per_thread_counters_isolated
         overflow_threads_seen >= 60,
         "expected >= 60 threads on SHARED_SHARD (slot 2047), got {overflow_threads_seen}"
     );
-    // Failing control arm: reading `SHARDS[SHARED_SHARD]` directly (the pre-fix bug) sees
-    // accumulated historical bytes/counts from earlier overflow threads (`raw_b > 2,048`), proving
-    // `TLS_COUNTERS` is what prevented cross-thread contamination!
     assert!(
         control_raw_shard_contaminated >= 50,
         "control arm: raw SHARED_SHARD must accumulate across overflow threads, got {control_raw_shard_contaminated}"
     );
     assert_eq!(live(), live_before, "all 2,112 threads' allocations freed cleanly");
 
-    // B2(a): advance `NEXT_SLOT` past `u16::MAX` (65,536) and verify `live()`, `snapshot()`, and
-    // newly spawned threads never wrap onto `0..EXCLUSIVE_SHARDS` or zero out active shard scanning.
+    // B2(a): put `NEXT_SLOT` at an exact value just past a 16-bit wrap, so that a `u16` counter
+    // would hand the next thread a low exclusive slot (`5`), which belongs to a long-lived thread.
+    // Mutant used to check this arm: masking `NEXT_SLOT` with `& 0xFFFF` in `assign_thread_slot`,
+    // `flush_all_shards` and `snapshot` turns the slot assertion below red.
     let held_on_early_shard: Vec<u8> = std::hint::black_box(vec![0x42u8; 16_384]);
     let expected_live = live();
-    let new_next = __advance_next_slot_for_test(u64::from(u16::MAX) + 17);
-    assert!(new_next > u64::from(u16::MAX));
-    // Control: a `u16` counter wrapping modulo 65,536 would wrap `65,536 + k` back into `0..2047`.
-    assert!(((u64::from(u16::MAX) + 5) as u16) < 2047, "u16 wraparound control");
+    let current = __advance_next_slot_for_test(0);
+    let to_wrap = 65_536 - (current % 65_536);
+    let new_next = __advance_next_slot_for_test(to_wrap + 5);
+    assert_eq!(new_next % 65_536, 5, "the next thread's raw index is 5 modulo 65,536");
+    assert!(new_next >= 65_536, "counter is past the 16-bit range");
 
     let (post_wrap_slot, post_wrap_tb) = std::thread::spawn(|| {
         let b: Vec<u8> = std::hint::black_box(vec![9u8; 1_024]);
