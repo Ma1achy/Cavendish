@@ -145,7 +145,7 @@ fn gpu_town_draws_the_same_far_from_the_origin() {
     let far = picture(&gpu, &renderer, &far_spec, &view(&far_spec, shift));
     assert_eq!(differ(&near, &far, 0), 0.0, "2^24 m away: the same pixels");
 
-    // 2. 1e7 m, not dyadic: within the golden rule.
+    // 2. 1e7 m, not dyadic: within this task's rule (1 in 10⁴ over 2/255).
     let shift = [1.0e7, -7.0e6, 0.0];
     let planet_spec = near_spec.shifted(shift).unwrap();
     let planet = picture(&gpu, &renderer, &planet_spec, &view(&planet_spec, shift));

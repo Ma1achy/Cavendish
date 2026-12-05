@@ -785,10 +785,13 @@ impl Recipe {
 
     /// The recipe of one `Terrain`'s hills: the rectangle's surface `level + relief·sines`, the
     /// recipe's seed the terrain's (salt 0), so the same bits as the `Terrain` solid with a zero
-    /// `frame` (a recipe's hills count from the world's axes; a terrain with a frame is the
-    /// recipe of the same terrain moved, so shift the recipe's rectangle, not its sines).
+    /// `frame`: a recipe's hills count from the world's axes.
+    ///
+    /// # Panics
+    /// When `t.frame` is not zero: the recipe would make other hills than the solid's.
     #[must_use]
     pub fn of_terrain(t: &crate::voxel::world::Terrain, material: u8) -> Self {
+        assert!(t.frame == [0.0; 2], "of_terrain: a terrain with a frame is not a recipe's hills");
         let hills = Expr::Mul(
             Box::new(Expr::Const(t.relief)),
             Box::new(Expr::Sines { wavelength: t.wavelength, salt: 0 }),

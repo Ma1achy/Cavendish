@@ -3,8 +3,8 @@
 Branch `task/TASK-S24-03`. Record: `docs/slices/S25.md` §7.44 (criteria written before measuring, audit, measurements, decisions).
 
 ## Built
-- `cav-core`: `WorldGrid::brick_lo_from(level, key, from)`, the one place a brick corner becomes an offset (exact on a dyadic pitch); `Terrain::frame` (hills of `p − frame`; the world's origin).
-- `cav-sim`: `SceneSpec::shifted(by)`, `dev::precision_far_planet` / `FAR_PLANET` (10⁷ m), validation case `scenes.precision_far_planet`; the terrain solid made with the world's origin as its frame.
+- `cav-core`: `WorldGrid::brick_lo_from(level, key, from)`, the one place a brick corner becomes an offset (exact on a dyadic pitch; within 1 eps of exact otherwise, measured 7e-15 m at 1e7 m, against 7.5e-10 m for the old `lo − origin`; a sub-nanometre tidy-up, the draw was already an `f64` offset); `Terrain::frame` (hills of `p − frame`).
+- `cav-sim`: `WorldSpec::hills_frame` (zero by default, not written, hashed only when non-zero: older scenes, with any origin, are bit-identical), `SceneSpec::shifted(by)`, `dev::precision_far_planet` / `FAR_PLANET` (10⁷ m), validation case `scenes.precision_far_planet`; the terrain solid made with `hills_frame` as its frame.
 - `cav-render`: the four chunk/brick corner offsets and the seams' ring centres formed by `brick_lo_from` (no behaviour change near the origin). `cav-app`'s occupancy uses the same frame.
 - Docs: ARCHITECTURE row, `docs/extending/a-world-piece.md` note.
 
@@ -19,3 +19,6 @@ Branch `task/TASK-S24-03`. Record: `docs/slices/S25.md` §7.44 (criteria written
 
 ## For the coordinator (owner's PC)
 Run `cargo test -p cav-render --test gpu_far`, then `cargo xtask gpu` (golden pictures must be unchanged), `cargo xtask validate --report` (new case `scenes.precision_far_planet`), `cargo xtask quick`. No pictures needed.
+
+## Review round 1 (PR 383)
+Fixed: the audit claim (the draw never cast to `f32`: reworded, new real before/after test with an exact `i128` reference), the silent world change (`hills_frame`, default zero, test that an offset-origin terrain world keeps its chunks and hash), `shifted` tests, `of_terrain` assertion, golden-rule wording, 1e-12 rationale, `FAR_PLANET` doc, control 3a labelled. One criterion restated after measuring (the old formula's control threshold 1e-9 → 1e-10 and 10⁴× the new one's worst; the pass criterion unchanged): see §7.44. Not guarded on the CPU: a mutant in the renderer's four call sites (only `gpu_far`, which cannot see a nanometre).

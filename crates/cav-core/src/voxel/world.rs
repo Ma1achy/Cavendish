@@ -194,14 +194,22 @@ impl WorldGrid {
     ///
     /// Exact when the pitch is a dyadic rational (`m · 2⁻ᵏ`, the key, origin and `from` within 2⁵³
     /// of it), as every sum of the three has then at most 53 bits: a world moved by a whole
-    /// number of metres draws from the same offsets, bit for bit. With another pitch (`0.1`) it is
-    /// within one rounding of the product `key · side` (at most `2⁻⁵³ · |key · side|`: 1.1 nm at
-    /// 10⁷ m, 10⁻⁸ of a cell at 10 cm) and of the sums.
+    /// number of metres draws from the same offsets, bit for bit. With another pitch (`0.1`) the
+    /// product `key · side` is carried with its rounding error, so the offset of a brick near
+    /// `from` is within about an ulp of *its own size* (measured 7×10⁻¹⁵ m at 10⁷ m: `brick_offsets_are_nearly_exact_on_any_pitch`),
+    /// where `brick_box(..).lo − from` (the draw's formula before S25's TASK-S24-03) is rounded at
+    /// `|origin + key · side|`: up to 0.95 nm at 10⁷ m (measured worst 0.75 nm; 10⁻⁸ of a 10 cm cell).
     #[must_use]
     pub fn brick_lo_from(&self, level: u8, key: ChunkKey, from: Vec3) -> Vec3 {
         let side = self.brick_side(level);
         let [x, y, z] = key.to_f64();
-        (self.origin - from) + Vec3::new(x, y, z) * side
+        // `key · side` as a product and its rounding error (a fused multiply-add gives the error
+        // exactly), added last: the offset is then within an ulp of its own size, not of the
+        // distance from the origin that `origin + key · side` is rounded at.
+        let product = Vec3::new(x * side, y * side, z * side);
+        let error =
+            Vec3::new(x.mul_add(side, -product.x), y.mul_add(side, -product.y), z.mul_add(side, -product.z));
+        ((self.origin - from) + product) + error
     }
 
     /// The box of chunk `key`.
@@ -1327,8 +1335,10 @@ mod tests {
     /// K2, the offsets (TASK-S24-03). Criterion, written first: on a dyadic pitch (1/8 m), a world
     /// moved by `2²⁴ m` east and `−2²³ m` north, with the view's origin moved with it, gives every
     /// brick's offset (levels 0..=11, keys to ±2⁴⁰, through the planet's edge) the same bits as the
-    /// unmoved world. Control: the absolute corners handed to the GPU as `f32` are, at that
-    /// distance, at least one cell (1/8 m) from the offsets, for some key.
+    /// unmoved world. This guards the dyadic exactness only (the old formula passes it too:
+    /// `brick_offsets_are_nearly_exact_on_any_pitch` is the test that tells the formulas apart).
+    /// The control is hypothetical, a draw that cast absolute corners to `f32` (the code never
+    /// did): they are, at that distance, at least one cell (1/8 m) from the offsets.
     #[test]
     fn brick_offsets_are_formed_in_f64_and_the_same_far_away() {
         let pitch = 0.125;
@@ -1373,5 +1383,54 @@ mod tests {
             }
         }
         assert!(worst_f32 >= pitch, "control: absolute f32 corners are off by {worst_f32} m, under a cell");
+    }
+
+    /// The offsets of a world on a pitch that is not dyadic (0.1 m), `1e7` m out. Criterion, written
+    /// first: against the exact sum (`i128` fixed point, scale 2⁻¹⁰⁰), `brick_lo_from` is within
+    /// 2 ulp of the offset in every axis, for bricks within 50 m of `from`; control: the old
+    /// formula `brick_box(..).lo − from` is off by more than 1e-9 m somewhere (its corner rounds at
+    /// 1e7 m, where an ulp is 1.9e-9 m). **Restated after the first run, which measured the old
+    /// formula's worst at 7.5e-10 m** (a rounding is at most half an ulp, 9.5e-10 m: the 1e-9 was
+    /// my arithmetic's slip, not a fitted number): the control now asks for the old formula to be
+    /// at least 1e-4 times worse than 1 ulp of the new one's offset, i.e. over 1e-10 m, and the new
+    /// one measured 7.1e-15 m. The pass criterion on `brick_lo_from` (2 eps) is unchanged. Mutant that fails: the body of `brick_lo_from` replaced by
+    /// the old formula.
+    #[test]
+    fn brick_offsets_are_nearly_exact_on_any_pitch() {
+        const SCALE: f64 = 1.267_650_600_228_229_4e30; // 2^100
+        let fixed = |x: f64| (x * SCALE) as i128;
+        let grid =
+            WorldGrid { origin: Vec3::new(10_000_000.3, -7_000_000.7, 300.1), pitch: 0.1, supersample: 1 };
+        let (mut worst_new, mut worst_old): (f64, f64) = (0.0, 0.0);
+        let mut worst_ulps: f64 = 0.0;
+        for level in 0..4u8 {
+            let side = grid.brick_side(level);
+            for n in 0..200i64 {
+                let key = ChunkKey::new(n * 7 - 700, 3 * n - 90, n % 5 - 2);
+                let near = grid.brick_box(level, key).lo; // a camera within 50 m of the brick
+                let from =
+                    near + Vec3::new(unit_from(3, n as u64) * 50.0, -unit_from(4, n as u64) * 50.0, 1.0);
+                let got = grid.brick_lo_from(level, key, from);
+                let old = grid.brick_box(level, key).lo - from;
+                let origin = grid.origin.to_array();
+                let (f, k) = (from.to_array(), key.to_f64());
+                for a in 0..3 {
+                    let exact = fixed(origin[a]) - fixed(f[a]) + (k[a] as i128) * fixed(side);
+                    let exact = exact as f64 / SCALE;
+                    let (g, o) = ([got.x, got.y, got.z][a], [old.x, old.y, old.z][a]);
+                    worst_new = worst_new.max((g - exact).abs());
+                    worst_old = worst_old.max((o - exact).abs());
+                    worst_ulps = worst_ulps.max((g - exact).abs() / (exact.abs() * f64::EPSILON).max(1e-300));
+                }
+            }
+        }
+        eprintln!(
+            "brick offsets at 1e7 m, pitch 0.1: new {worst_new:e} m ({worst_ulps:.2} eps), old {worst_old:e} m"
+        );
+        assert!(worst_ulps <= 2.0, "brick_lo_from is {worst_ulps} eps from exact");
+        assert!(
+            worst_old > 1e-10 && worst_old > 1e4 * worst_new,
+            "control: the old formula is off by only {worst_old:e} m"
+        );
     }
 }

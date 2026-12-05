@@ -84,6 +84,14 @@ pub struct WorldSpec {
     #[serde(default)]
     #[schemars(extend("x-unit" = "m"))]
     pub origin: [f64; 3],
+    /// Where the terrain pieces' hills are counted from, `[x, y]` metres, the world's frame: a
+    /// terrain's hills are those of `(x − hills_frame.x, y − hills_frame.y)`. Zero (the default,
+    /// not written) is the hills of the world's own axes, as before S25: every older scene and
+    /// file reads and hashes as it did. [`crate::SceneSpec::shifted`] moves it with the world, so
+    /// that the same world far away has the same hills (TASK-S24-03).
+    #[serde(default, skip_serializing_if = "is_zero_frame")]
+    #[schemars(extend("x-unit" = "m"))]
+    pub hills_frame: [f64; 2],
     /// The materials, 1 to 255; a piece names one by its index.
     pub materials: Vec<MaterialSpec>,
     /// The pieces, 0 to 256, in order of precedence: where two overlap, the earlier holds the
@@ -105,6 +113,11 @@ pub struct WorldSpec {
     /// from it ([`base`]).
     #[serde(default, skip_serializing_if = "BaseSpec::is_patch")]
     pub base: BaseSpec,
+}
+
+/// Whether a hills frame is the default (so that a file that does not say it is unchanged).
+fn is_zero_frame(f: &[f64; 2]) -> bool {
+    *f == [0.0; 2]
 }
 
 const fn default_supersample() -> u8 {
@@ -373,8 +386,22 @@ impl WorldSpec {
     /// The JSON of everything that decides the world's chunks: what [`Self::hash`] hashes.
     fn chunk_text(&self) -> String {
         let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();
-        serde_json::to_string(&(self.pitch, self.supersample, self.origin, densities, &self.pieces))
-            .unwrap_or_default()
+        // A zero frame hashes as it did before `hills_frame` existed; a moved one is another world.
+        let frame = (self.hills_frame != [0.0; 2]).then_some(self.hills_frame);
+        match frame {
+            None => {
+                serde_json::to_string(&(self.pitch, self.supersample, self.origin, densities, &self.pieces))
+            }
+            Some(f) => serde_json::to_string(&(
+                self.pitch,
+                self.supersample,
+                self.origin,
+                densities,
+                &self.pieces,
+                f,
+            )),
+        }
+        .unwrap_or_default()
     }
 }
 
@@ -430,8 +457,8 @@ impl World {
                             relief: *relief,
                             wavelength: *wavelength,
                             seed: u64::from(*seed),
-                            // The hills count from the world's own origin (TASK-S24-03).
-                            frame: [spec.origin[0], spec.origin[1]],
+                            // The hills count from the spec's `hills_frame` (zero unless the scene was shifted).
+                            frame: spec.hills_frame,
                         })
                     }
                 };

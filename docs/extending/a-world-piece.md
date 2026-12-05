@@ -71,7 +71,8 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
   raster does not, and the chunk oracle fails at that cell.
 - **A position is an offset, never an absolute number** (TASK-S24-03, K2). A piece that has a
   function of position (a terrain's hills) takes it of `p − frame`, where `frame` is the world's
-  origin (`Terrain::frame`, set where the solid is made from the spec), so the same world moved
+  `hills_frame` (`Terrain::frame`; zero for every scene that does not say, so older worlds are
+  unchanged, and `SceneSpec::shifted` moves it), so the same world moved
   far from the origin (`SceneSpec::shifted`) is the same world. A piece whose solid uses `sin` of
   an absolute coordinate reads differently 10⁷ m out, and fails
   `town_is_the_same_far_from_the_origin` (`cav-sim/tests/far_town.rs`). Anything handed to the

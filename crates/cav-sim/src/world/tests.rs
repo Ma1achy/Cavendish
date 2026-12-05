@@ -142,6 +142,7 @@ pub(crate) fn world_of(pitch: f64, pieces: Vec<PieceSpec>) -> WorldSpec {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
+        hills_frame: [0.0; 2],
     }
 }
 
@@ -482,6 +483,7 @@ fn legendre(l: u32, x: f64) -> (f64, f64) {
     (p1, derivative)
 }
 
+mod frame;
 mod recipe;
 mod s4;
 
@@ -1146,6 +1148,7 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
+        hills_frame: [0.0; 2],
     };
     spec.validate().unwrap();
     let world = World::new(&spec);

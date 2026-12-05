@@ -44,6 +44,9 @@ impl SceneSpec {
             for k in 0..3 {
                 world.origin[k] += by[k];
             }
+            // The hills move with the world, so that the same world has the same hills.
+            world.hills_frame[0] += by[0];
+            world.hills_frame[1] += by[1];
             for piece in &mut world.pieces {
                 match &mut piece.kind {
                     PieceKind::Box { centre, .. } => {

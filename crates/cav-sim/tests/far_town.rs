@@ -8,10 +8,14 @@
 //! 2. Shifted by `1e7` m east and `−7e6` m north (not dyadic: positions round at `2⁻²⁹ m`): every
 //!    tower's phases (both interferometers, the gradiometer) are within `1e-12` of that tower's
 //!    largest phase of the read at the origin.
-//! 3. Controls (each must fail the property it guards): the same town on a pitch that is not
+//!    Why 1e-12 is expected, not lucky: the inputs round at 2⁻²⁹ m (1.9 nm) at 10⁷ m, but the
+//!    read forms every offset from the *rounded* positions of both ends, and the town's numbers
+//!    are integers and halves, so the shifted positions round alike and their differences are
+//!    exact; the hills take `x − frame` of the same rounded numbers.
+//! 3. Controls. 3a documents the test's own premise (it guards no code): the same town on a pitch that is not
 //!    dyadic (0.3 m, whose chunk origins `k · 9.6` round) shifted by `2²⁴` m is *not* the same bits
-//!    as at the origin (criterion 1 needs the dyadic pitch); a shift that moves the pieces and not the world's
-//!    origin (so the hills are counted from the world's axes, S5's way) changes the phases by
+//!    as at the origin (criterion 1 needs the dyadic pitch). 3b guards code: a shift that moves the pieces and not the world's
+//!    `hills_frame` (so the hills are counted from the world's axes, S5's way) changes the phases by
 //!    more than `1e-12` of the largest.
 
 use cav_sim::read::Readers;
@@ -91,9 +95,9 @@ fn town_is_the_same_far_from_the_origin() {
     let ragged_near = read(&ragged_spec);
     let ragged = read(&ragged_spec.shifted(dyadic).unwrap());
     assert_ne!(bits(&ragged), bits(&ragged_near), "control: a pitch that is not dyadic changes some bit");
-    // 3b. Control: hills counted from the world's axes (the origin left behind) are other hills.
+    // 3b. Control: hills counted from the world's axes (the `hills_frame` left behind) are other hills.
     let mut left_behind = near_spec.shifted(dyadic).unwrap();
-    left_behind.world.as_mut().unwrap().origin = near_spec.world.as_ref().unwrap().origin;
+    left_behind.world.as_mut().unwrap().hills_frame = near_spec.world.as_ref().unwrap().hills_frame;
     let wrong = read(&left_behind);
     let off = worst_relative(&near, &wrong);
     assert!(off > 1e-12, "control: hills from the world's axes differ from the origin's, by {off:e}");
