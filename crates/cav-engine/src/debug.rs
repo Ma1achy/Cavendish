@@ -468,30 +468,28 @@ pub fn cap_json(mut value: Value, limit: usize, lists: &[&str]) -> String {
     }
 }
 
-/// `text` with at most `max_lines` lines and `max_bytes` bytes. Past either, the answer ends in
-/// one line saying how much was left out and which cap did it (that line is one of the
-/// `max_lines`; after a cut at `max_bytes` it follows the cut text).
+/// `text` with at most `max_lines` lines and `max_bytes` bytes. Past the line cap, the answer
+/// ends in one line saying how many lines were left out (that line is one of the `max_lines`);
+/// then past the byte cap it is cut there and a last line says so (after the cut text).
 #[must_use]
 pub fn cap_text(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines && text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    if text.len() > max_bytes {
+    let mut out = if lines.len() > max_lines {
+        let keep = max_lines.saturating_sub(1);
+        let mut kept: Vec<String> = lines.iter().take(keep).map(|l| (*l).to_owned()).collect();
+        kept.push(format!("… truncated: {keep} of {} lines shown (cap {max_lines} lines)", lines.len()));
+        kept.join("\n")
+    } else {
+        text.to_owned()
+    };
+    if out.len() > max_bytes {
         let mut end = max_bytes;
-        while !text.is_char_boundary(end) {
+        while !out.is_char_boundary(end) {
             end -= 1;
         }
-        return format!("{}\n… truncated at {max_bytes} bytes of {}", &text[..end], text.len());
+        out = format!("{}\n… truncated at {max_bytes} bytes of {}", &out[..end], out.len());
     }
-    let keep = max_lines.saturating_sub(1);
-    let mut out: Vec<String> = lines.iter().take(keep).map(|l| (*l).to_owned()).collect();
-    out.push(format!(
-        "… truncated: {} of {} lines shown (cap {max_lines} lines)",
-        keep.min(lines.len()),
-        lines.len()
-    ));
-    out.join("\n")
+    out
 }
 
 /// The table as the text of `debug list`: three lines of ids and the three ways to use them.

@@ -277,6 +277,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cav-debug"
+version = "0.0.0"
+dependencies = [
+ "cav-engine",
+ "cav-prof",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
 name = "cav-engine"
 version = "0.0.0"
 dependencies = [
