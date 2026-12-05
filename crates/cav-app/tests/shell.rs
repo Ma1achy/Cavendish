@@ -945,6 +945,8 @@ fn every_schema_field_has_a_widget() {
     spec.bodies.extend(cav_sim::dev::pass().bodies);
     spec.room = cav_sim::SceneSpec::room().room;
     spec.floor = Some(cav_sim::FloorSpec {
+        friction: None,
+        restitution: None,
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
