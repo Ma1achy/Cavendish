@@ -106,8 +106,13 @@ pub struct TowerClock {
     jitter: Option<(JitterModel, JitterKind, f64)>,
     /// The schedule's own: planned gaps, the daily window, loss and the seed.
     schedule: ScheduleSpec,
-    /// The end of the timeline.
+    /// Where the clock stops launching shots: the schedule's `end` or the timeline's end,
+    /// whichever is sooner.
     duration: Time,
+    /// The schedule's `start`, ticks: added to every launch.
+    start_ticks: i128,
+    /// The schedule's `count`: the most shots, if it names one.
+    most: Option<u64>,
     /// The walk's running sum at shots `0, 2¹⁶, 2·2¹⁶, …`, in ticks; made as far as asked.
     checkpoints: Mutex<Vec<i128>>,
     /// The shots the run has, once counted.
@@ -125,7 +130,9 @@ impl TowerClock {
             other: schedule.alternate.map(|other| (other, ticks_of(other))),
             jitter: schedule.jitter.map(|j| (j.model, j.kind, j.delta)),
             schedule: schedule.clone(),
-            duration: Time::from_seconds(duration),
+            duration: Time::from_seconds(schedule.stop(duration)),
+            start_ticks: ticks_of(schedule.start),
+            most: schedule.count,
             checkpoints: Mutex::new(vec![0]),
             count: OnceLock::new(),
         }
@@ -191,7 +198,7 @@ impl TowerClock {
     /// Shot `k`'s place on the clock, ticks: the grid, or the walk's sum. Before the jitter that
     /// moves a shot about its place (grid jitter).
     fn place_ticks(&self, k: u64) -> i128 {
-        if self.is_walk() { self.walk_ticks(k) } else { self.grid_ticks(k) }
+        self.start_ticks + if self.is_walk() { self.walk_ticks(k) } else { self.grid_ticks(k) }
     }
 
     /// Shot `k`'s place on the clock, rounded once.
@@ -210,7 +217,7 @@ impl TowerClock {
             Some((JitterModel::Grid, kind, delta)) => {
                 let late = ticks_of(delta * self.draw(k));
                 let shift = if kind == JitterKind::Symmetric { ticks_of(delta) } else { 0 };
-                time_of(self.grid_ticks(k) + late + shift)
+                time_of(self.start_ticks + self.grid_ticks(k) + late + shift)
             }
             _ => self.place(k),
         }
@@ -228,7 +235,7 @@ impl TowerClock {
     /// # Errors
     /// When a walk-jittered run has more than [`MAX_WALK_SHOTS`] shots.
     pub fn count(&self) -> Result<u64, String> {
-        self.count.get_or_init(|| self.counted()).clone()
+        self.count.get_or_init(|| self.counted().map(|n| n.min(self.most.unwrap_or(u64::MAX)))).clone()
     }
 
     fn counted(&self) -> Result<u64, String> {
@@ -247,7 +254,7 @@ impl TowerClock {
                 }
                 self.walk_ticks(first); // makes the checkpoint
                 let sum = self.checkpoints.lock().expect("not poisoned")[chunk];
-                if time_of(sum) >= self.duration {
+                if time_of(self.start_ticks + sum) >= self.duration {
                     if chunk == 0 {
                         return Ok(0);
                     }
@@ -255,7 +262,7 @@ impl TowerClock {
                     // at or past it, found from the checkpoint before.
                     let mut k = first - CHECKPOINT_EVERY;
                     let mut sum = self.checkpoints.lock().expect("not poisoned")[chunk - 1];
-                    while time_of(sum) < self.duration {
+                    while time_of(self.start_ticks + sum) < self.duration {
                         sum += self.increment(k);
                         k += 1;
                     }
@@ -315,7 +322,7 @@ impl TowerClock {
         let mut sum = if self.is_walk() && !range.is_empty() { self.walk_ticks(range.start) } else { 0 };
         range.map(move |k| {
             if self.is_walk() {
-                let at = time_of(sum);
+                let at = time_of(self.start_ticks + sum);
                 sum += self.increment(k);
                 (k, at)
             } else {
@@ -331,11 +338,12 @@ impl TowerClock {
         let schedule = &self.schedule;
         let in_pattern = schedule.gaps.is_none_or(|gaps| (k % u64::from(gaps.period)) < u64::from(gaps.on));
         in_pattern
-            && schedule.window.is_none_or(|window| {
-                let phase = launch.rem(window.period) - window.start;
-                // The window may run past the end of the period into the next.
-                (0.0..window.length).contains(&phase) || phase + window.period < window.length
-            })
+            && (schedule.window.is_none() && schedule.windows.is_empty()
+                || schedule.all_windows().any(|window| {
+                    let phase = launch.rem(window.period) - window.start;
+                    // The window may run past the end of the period into the next.
+                    (0.0..window.length).contains(&phase) || phase + window.period < window.length
+                }))
     }
 
     /// [`Self::planned_at`] for shot `k` at its own launch.

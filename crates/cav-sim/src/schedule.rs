@@ -67,18 +67,52 @@ fn magnitude(z: Complex) -> f64 {
     z.re.hypot(z.im)
 }
 
-/// The prediction for `spec`'s schedule.
+/// The prediction for `spec`'s schedule: the array's, at the array's cycle, with every tower's
+/// shots kept. A tower with a schedule of its own has [`predict_tower`].
 ///
 /// # Errors
 /// When the scene has too many shots to make ([`crate::read::shots`]).
 pub fn predict(spec: &SceneSpec) -> Result<Prediction, String> {
-    let (schedule, cycle) = (&spec.array.schedule, spec.array.instrument.cycle);
     let shots = crate::read::shots(spec)?;
     // The designer's own count: shots at the array's own cycle (a tower of its own has its own).
     let n = crate::read::launches(spec)?.len();
-    let kept: Vec<usize> = (0..shots.towers())
-        .map(|tower| shots.taken_all(tower).iter().filter(|taken| **taken).count())
-        .collect();
+    Ok(predicted(&spec.array.schedule, spec.array.instrument.cycle, n, &shots, 0..shots.towers()))
+}
+
+/// The prediction for tower `tower`'s (from 0) own schedule at its own cycle: its mean cycle and
+/// Nyquist, its shots (`shots`) and what it keeps (`kept` has the one entry), and the lines of its
+/// own jitter, alternation, gaps and windows, named as the array's are. A tower that has no
+/// schedule of its own gets the array's lines at its cycle.
+///
+/// # Errors
+/// When the scene has too many shots to make ([`crate::read::shots`]), or no such tower.
+pub fn predict_tower(spec: &SceneSpec, tower: usize) -> Result<Prediction, String> {
+    if tower >= spec.array.towers.len() {
+        return Err(format!("there is no tower {tower}: the scene has {}", spec.array.towers.len()));
+    }
+    let shots = crate::read::shots(spec)?;
+    let (schedule, instrument) = (spec.array.schedule_of(tower), spec.array.instrument_of(tower));
+    Ok(predicted(&schedule, instrument.cycle, shots.count(tower), &shots, tower..=tower))
+}
+
+/// Every tower's prediction, in the towers' order ([`predict_tower`]).
+///
+/// # Errors
+/// As [`predict_tower`].
+pub fn predict_towers(spec: &SceneSpec) -> Result<Vec<Prediction>, String> {
+    (0..spec.array.towers.len()).map(|tower| predict_tower(spec, tower)).collect()
+}
+
+/// The closed forms for `schedule` at `cycle` over `n` shots, for the towers `towers` of `shots`.
+fn predicted(
+    schedule: &crate::ScheduleSpec,
+    cycle: f64,
+    n: usize,
+    shots: &crate::read::Shots,
+    towers: impl Iterator<Item = usize> + Clone,
+) -> Prediction {
+    let kept: Vec<usize> =
+        towers.clone().map(|tower| shots.taken_all(tower).iter().filter(|taken| **taken).count()).collect();
     let mean_cycle = schedule.mean_cycle(cycle);
     let mut lines = Vec::new();
     let mut notes = Vec::new();
@@ -143,7 +177,7 @@ pub fn predict(spec: &SceneSpec) -> Result<Prediction, String> {
             });
         }
     }
-    if let Some(window) = schedule.window {
+    for window in schedule.all_windows().copied() {
         let duty = window.length / window.period;
         for k in 1..=4 {
             let x = std::f64::consts::PI * k as f64 * duty;
@@ -173,7 +207,7 @@ pub fn predict(spec: &SceneSpec) -> Result<Prediction, String> {
         }
     }
     let features =
-        [schedule.jitter.is_some(), schedule.gaps.is_some(), schedule.window.is_some(), schedule.loss > 0.0];
+        [schedule.jitter.is_some(), schedule.gaps.is_some(), schedule.window.is_some() || !schedule.windows.is_empty(), schedule.loss > 0.0];
     if features.iter().filter(|on| **on).count() > 1 {
         notes.push(
             "several features are on: each is predicted as if alone; the realisation is the combination"
@@ -184,7 +218,7 @@ pub fn predict(spec: &SceneSpec) -> Result<Prediction, String> {
     // The worst tower's loss of sensitivity: its shots against those it kept.
     let fewest = kept.iter().copied().min().unwrap_or(0);
     let noise_factor = (fewest > 0).then(|| {
-        (0..shots.towers()).map(|d| (shots.count(d) as f64 / kept[d] as f64).sqrt()).fold(0.0f64, f64::max)
+        towers.clone().zip(&kept).map(|(d, kept)| (shots.count(d) as f64 / *kept as f64).sqrt()).fold(0.0f64, f64::max)
     });
     let none = kept.iter().filter(|kept| **kept == 0).count();
     if none > 0 {
@@ -194,16 +228,7 @@ pub fn predict(spec: &SceneSpec) -> Result<Prediction, String> {
             kept.len()
         ));
     }
-    Ok(Prediction {
-        mean_cycle,
-        nyquist: 0.5 / mean_cycle,
-        shots: n,
-        kept,
-        lines,
-        floor,
-        noise_factor,
-        notes,
-    })
+    Prediction { mean_cycle, nyquist: 0.5 / mean_cycle, shots: n, kept, lines, floor, noise_factor, notes }
 }
 
 /// The most frequencies a spectral window or an uneven periodogram is computed at.
