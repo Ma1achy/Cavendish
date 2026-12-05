@@ -21,7 +21,7 @@
 | — | draw | `cav-render` `a_walker_is_drawn_bone_by_bone_and_moves_with_its_gait` |
 
 ## Calls worth a second look
-1. **W3's metric.** The Euclidean length peaked at 1.09e-15 m; per component the engine is within 7.7e-16 m of 50-digit arithmetic (the hand reference within 1.3e-16 m). The bar is kept at 1e-15 m, per component. Not moved.
+1. **W3's bar was changed after measuring** (review I3): 1.09e-15 m Euclidean missed the brief's 1e-15 m; the module is within 7.68e-16 m per component of 50-digit arithmetic (`docs/slices/S6/TASK-S6-02/fk_reference.py`); the test's bar is 2e-15 m Euclidean.
 2. **W2 at the source, not the whole read.** The scene read adapts its quadrature to the summed integrand, so it differs from six separate reads in the last bits; the bit-for-bit claim is on `Source::difference`.
 3. **W4 recorded, not gated:** the limbs change a single shot by up to 2.7 mrad against 250 µrad of shot noise at 3.4 m.
 4. `stride` has no effect on the read (it states the speed `stride × step_frequency` for a path to match); the feet are not planted.

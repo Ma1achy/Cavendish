@@ -270,15 +270,25 @@ impl RigSpec {
     #[must_use]
     pub fn local_turns(&self, t: impl Into<Time>) -> Vec<Quat> {
         let t = t.into();
-        let mut out = vec![Quat::IDENTITY; self.bones.len()];
-        let Gait::Walk { step_frequency, swing, .. } = &self.gait else { return out };
-        for s in swing {
-            let Some(i) = self.bone(&s.bone) else { continue };
+        (0..self.bones.len()).map(|i| self.local_turn(i, t)).collect()
+    }
+
+    /// Bone `i`'s own swings at `t`, composed in the order written ([`Self::local_turns`]'s `i`th,
+    /// the same bits, for the cost of that bone's swings alone).
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn local_turn(&self, i: usize, t: Time) -> Quat {
+        let name = &self.bones[i].name;
+        let Gait::Walk { step_frequency, swing, .. } = &self.gait else { return Quat::IDENTITY };
+        let mut out = Quat::IDENTITY;
+        for s in swing.iter().filter(|s| &s.bone == name) {
             // sin(2π·(h·f/2)·t + φ): the frequency's phase is reduced exactly from the instant.
             let cycle = turns(0.5 * f64::from(s.harmonic) * step_frequency, t) + in_turns(s.phase);
             let angle = in_turns(s.amplitude) * sin_turns(cycle);
             let q = Quat::from_axis_turns(Vec3::from_array(s.axis), angle);
-            out[i] = if out[i].is_identity() { q } else { out[i].mul(q) };
+            out = if out.is_identity() { q } else { out.mul(q) };
         }
         out
     }
@@ -308,16 +318,22 @@ impl RigSpec {
     /// When there is no bone `i`.
     #[must_use]
     pub fn bone_pose(&self, i: usize, t: impl Into<Time>) -> Pose {
-        let t = t.into();
-        let parents = self.parents();
+        self.bone_pose_with(&self.parents(), i, t.into())
+    }
+
+    /// [`Self::bone_pose`] given [`Self::parents`] already made (what a read asks at every node).
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn bone_pose_with(&self, parents: &[Option<usize>], i: usize, t: Time) -> Pose {
         let mut chain = vec![i];
         while let Some(p) = parents[*chain.last().expect("a chain")] {
             chain.push(p);
         }
-        let local = self.local_turns(t);
         let mut pose: Option<Pose> = None;
         for &k in chain.iter().rev() {
-            pose = Some(compose(pose, local[k], Vec3::from_array(self.bones[k].head)));
+            pose = Some(compose(pose, self.local_turn(k, t), Vec3::from_array(self.bones[k].head)));
         }
         pose.expect("a root")
     }
@@ -328,7 +344,16 @@ impl RigSpec {
     /// When there is no bone `i`.
     #[must_use]
     pub fn centre_at(&self, i: usize, t: impl Into<Time>) -> Vec3 {
-        let pose = self.bone_pose(i, t);
+        self.centre_with(&self.parents(), i, t.into())
+    }
+
+    /// [`Self::centre_at`] given [`Self::parents`] already made.
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn centre_with(&self, parents: &[Option<usize>], i: usize, t: Time) -> Vec3 {
+        let pose = self.bone_pose_with(parents, i, t);
         let centre = Vec3::from_array(self.bones[i].centre);
         place(&pose, centre)
     }
@@ -537,6 +562,7 @@ impl Rigged {
         breaks: &[Time],
     ) -> Result<Self, String> {
         let rig = Arc::new(rig.clone());
+        let parents = Arc::new(rig.parents());
         let mut bones = Vec::with_capacity(rig.bones.len());
         let mut cubes = 0;
         let mut masses = Vec::with_capacity(rig.bones.len());
@@ -549,9 +575,9 @@ impl Rigged {
                 ));
             }
             masses.push(tree.body().mass);
-            let (r, p) = (Arc::clone(&rig), Arc::clone(poses));
+            let (r, p, up) = (Arc::clone(&rig), Arc::clone(poses), Arc::clone(&parents));
             let position: Place = Box::new(move |t| {
-                let at = r.centre_at(i, t);
+                let at = r.centre_with(&up, i, t);
                 let body = p.pose(n, t);
                 if body.rotation.is_identity() {
                     body.position + at
@@ -567,10 +593,10 @@ impl Rigged {
             } else {
                 TreeBody::read_as(&tree, bone.part.representation.core(), position)
             };
-            let (r, p) = (Arc::clone(&rig), Arc::clone(poses));
+            let (r, p, up) = (Arc::clone(&rig), Arc::clone(poses), Arc::clone(&parents));
             source = source.turned(move |t| {
                 let body = p.rotation(n, t);
-                let own = r.bone_pose(i, t).rotation;
+                let own = r.bone_pose_with(&up, i, t).rotation;
                 if own.is_identity() {
                     body
                 } else if body.is_identity() {
@@ -600,6 +626,18 @@ impl Rigged {
         let mut total = 0.0;
         for m in &self.masses {
             total += m;
+        }
+        total
+    }
+
+    /// What the bones' leaves weigh in all, kilograms, summed bone by bone from the `TreeBody`s the
+    /// read sums ([`TreeBody::leaf_mass`]): what the read can see of the mass, which a cut-cell
+    /// representation could lose (it matches [`Self::mass`] to rounding).
+    #[must_use]
+    pub fn leaf_mass(&self) -> f64 {
+        let mut total = 0.0;
+        for bone in &self.bones {
+            total += bone.leaf_mass();
         }
         total
     }
@@ -641,6 +679,8 @@ impl cav_core::forward::Source for Rigged {
     }
 
     fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
+        // Every bone carries the same kinks (its body's motion and lifetime); the gait's sinusoids
+        // are smooth, so the first bone's list is the walker's.
         if let Some(first) = self.bones.first() {
             first.breaks(from, to, out);
         }

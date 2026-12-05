@@ -875,6 +875,10 @@ pub fn contribution_in(
     contribution_with(store, threads(), spec, source, shots, cancelled)
 }
 
+/// How far a walker's gait speed may be from its pass's before the read says its feet slide, as a
+/// fraction of the larger (TASK-S6-02).
+const STRIDE_MISMATCH: f64 = 0.25;
+
 /// How many shots of one tower a thread takes at a time. A constant: the cut does not depend on
 /// how many threads there are, and nothing is summed across pieces, so neither does any value.
 const PIECE: usize = 64;
@@ -1030,6 +1034,19 @@ fn contribution_with(
                     return Some(out);
                 }
             };
+            // A walker whose stride does not match the pace it is carried at slides (TASK-S6-02):
+            // said, not refused (a figure may stride on the spot or glide on a train).
+            if let (Some(rig), crate::Motion::Pass { speed, .. }) =
+                (&spec.bodies[n].rig, &spec.bodies[n].motion)
+            {
+                let pace = rig.gait.speed();
+                if pace > 0.0 && (pace - speed).abs() > STRIDE_MISMATCH * speed.max(pace) {
+                    out.warnings.push(Warning::general(format!(
+                        "`{label}`: its gait steps at {pace:.2} m/s (stride × step frequency) but its pass \
+                         goes at {speed:.2} m/s: the feet slide"
+                    )));
+                }
+            }
             // What one shot of one tower reads, and whether the body crossed the atoms' path.
             // A live body on a stepped law carries its track's error in the ledger, read through
             // the flight as a source (`crate::live`'s point-mass bound), added to the estimate.
