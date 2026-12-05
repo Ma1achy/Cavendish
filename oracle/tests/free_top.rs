@@ -95,7 +95,12 @@ fn run(name: &str, step: f64, method: Method) -> Run {
             out.momentum = out.momentum.max((norm(rotor.pi) / l0 - 1.0).abs());
             out.energy = out.energy.max((rotor.energy() / e0 - 1.0).abs());
         }
-        assert!((rotor.tau - row[0]).abs() < 1e-12, "the rotor is at {} s, the fixture at {}", rotor.tau, row[0]);
+        assert!(
+            (rotor.tau - row[0]).abs() < 1e-12,
+            "the rotor is at {} s, the fixture at {}",
+            rotor.tau,
+            row[0]
+        );
         let exact = [[row[1], row[2], row[3]], [row[4], row[5], row[6]], [row[7], row[8], row[9]]];
         out.attitude = out.attitude.max(angle(exact, rotor.q.to_matrix()));
     }
