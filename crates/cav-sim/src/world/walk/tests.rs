@@ -46,6 +46,7 @@ pub(crate) fn terrain_world() -> WorldSpec {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
+        recipe: None,
     }
 }
 
