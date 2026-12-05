@@ -227,6 +227,12 @@ impl Dataset {
                     why: format!("{guard} s is under one window ({length} s)"),
                 });
             }
+            if matches!(self.spec.split.by, SplitBy::Block) && self.spec.split.block < length {
+                return Err(SpecError::Invalid {
+                    field: "split.block".into(),
+                    why: format!("{} s is under one window ({length} s)", self.spec.split.block),
+                });
+            }
         }
         Ok(())
     }
@@ -378,11 +384,13 @@ impl Dataset {
             )
         })?;
         spec.validate().map_err(|e| failed(Stage::Scene, "scene", "invalid_scene", None, None, e.0))?;
+        // The hash is of the scene as drawn (with its mass), so two scenes that differ only in the
+        // drawn mass hash differently; the unit-mass store then sets that one mass to 1 kg.
+        let hash = sha256_hex(spec.to_json().as_bytes());
         let mut spec = spec;
         if let Some(n) = self.unit_body {
             spec.bodies[n].mass = 1.0;
         }
-        let hash = sha256_hex(spec.to_json().as_bytes());
         Ok(Made { index: k, seed, spec, hash, draws, window_start, family })
     }
 }

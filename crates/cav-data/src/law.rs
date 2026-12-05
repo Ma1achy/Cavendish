@@ -14,11 +14,15 @@ use cav_core::cadence::unit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+use crate::portable::{exp, ln};
 use crate::spec::{MAX_CHOICES, STREAM_DATASET_VARY};
 
 /// The most draws a truncated normal makes before it is called unsatisfiable: its interval holds
 /// so little of the bell that 10⁴ keyed draws (each a Box–Muller pair) never landed in it.
 pub const MAX_REJECTIONS: u64 = 10_000;
+
+/// How many standard deviations out a truncated normal's whole interval may lie.
+pub const MAX_TAIL_SD: f64 = 8.0;
 
 /// One literal a `Fixed` or a `Choice` gives to a path.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,6 +157,13 @@ impl Law {
             Self::Normal { mean, sd, low, high } => {
                 finite(&[*mean, *sd, *low, *high])?;
                 if *sd > 0.0 && low < high {
+                    // An interval more than 8 sd out holds about 1e-15 of the bell: 10⁴ rejections
+                    // per scene would never land. Refused when the spec is checked, not per scene.
+                    if (low - mean) / sd > MAX_TAIL_SD || (mean - high) / sd > MAX_TAIL_SD {
+                        return Err(LawError::BadBounds(format!(
+                            "a normal law's interval [{low}, {high}] is more than {MAX_TAIL_SD} sd from its mean {mean}"
+                        )));
+                    }
                     Ok(())
                 } else {
                     Err(LawError::BadBounds(format!(
@@ -209,14 +220,15 @@ impl Law {
             Self::Fixed(l) => l.to_json(),
             Self::Uniform { low, high } => real((low + u(0) * (high - low)).clamp(*low, high.next_down())),
             Self::LogUniform { low, high } => {
-                let x = (low.ln() + u(0) * (high.ln() - low.ln())).exp();
+                let (a, b) = (ln(*low), ln(*high));
+                let x = exp(a + u(0) * (b - a));
                 real(x.clamp(*low, *high))
             }
             Self::Normal { mean, sd, low, high } => {
                 for attempt in 0..MAX_REJECTIONS {
                     // Box–Muller on two keyed numbers; `1 - u` keeps the logarithm finite.
                     let (a, b) = (1.0 - u(2 * attempt), u(2 * attempt + 1));
-                    let radius = (-2.0 * a.ln()).sqrt();
+                    let radius = (-2.0 * ln(a)).sqrt();
                     let (_, cos) = cav_core::trig::sin_cos_turns(b);
                     let x = mean + sd * radius * cos;
                     if (*low..=*high).contains(&x) {

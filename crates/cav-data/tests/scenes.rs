@@ -425,3 +425,22 @@ fn a_failed_scene_is_a_ledger_entry() {
         "the first failure comes before the last scene, so the count would be short"
     );
 }
+
+/// **Review finding 2.** `scene_seed` must be injective in k, so no scene repeats in a dataset (a
+/// repeated scene would be trained on and tested on without a failure anywhere). Criterion, written
+/// first: the first 10⁴ seeds are pairwise distinct, and so are the hashes of the scenes they draw.
+/// Mutant killed: `scene_seed` with `k % 997` (scene 997 becomes scene 0). The control is that very
+/// aliasing, run through the same checker, which must report duplicates.
+#[test]
+fn scene_seeds_and_scenes_are_pairwise_distinct() {
+    use std::collections::HashSet;
+    let distinct = |seeds: &[u64]| seeds.iter().collect::<HashSet<_>>().len();
+    let seeds: Vec<u64> = (0..10_000).map(|k| cav_data::scene_seed(11, k)).collect();
+    assert_eq!(distinct(&seeds), 10_000, "every scene has its own seed");
+    let d = Dataset::new(spec("pass", six_laws(), 10_000, 11)).unwrap();
+    let hashes: HashSet<String> = (0..10_000).map(|k| d.scene(k).unwrap().hash).collect();
+    assert_eq!(hashes.len(), 10_000, "every scene differs from every other");
+    // Control: the aliased seed (`k % 997`) is caught by the same count.
+    let aliased: Vec<u64> = (0..10_000).map(|k| cav_data::scene_seed(11, k % 997)).collect();
+    assert!(distinct(&aliased) < 10_000, "the checker sees an aliased seed");
+}

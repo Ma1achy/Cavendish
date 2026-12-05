@@ -492,6 +492,18 @@ impl DatasetSpec {
                 ),
             ));
         }
+        if let (SplitBy::Block, Source::Long { .. }) = (&self.split.by, &self.source)
+            && self.split.block < length
+        {
+            return Err(bad(
+                "split.block",
+                format!(
+                    "{} s is under one window ({length} s): a window could reach across a whole block \
+                     into one of the other side",
+                    self.split.block
+                ),
+            ));
+        }
         let SplitSpec { val, test, block, .. } = &self.split;
         if !(val.is_finite() && test.is_finite() && *val >= 0.0 && *test >= 0.0 && val + test < 1.0) {
             return Err(bad("split", format!("val {val} and test {test}: fractions with a sum under 1")));

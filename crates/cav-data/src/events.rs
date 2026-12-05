@@ -158,13 +158,22 @@ impl EventLog {
         !self.off.iter().any(|[a, b]| t >= *a && t < *b)
     }
 
-    /// Whether a mark labelled `label` (an instant or a pair) touches the window `[from, to]`: its
-    /// interval and the window's share a point.
+    /// Whether a mark labelled `label` (an instant or a pair) touches the window `[from, to)`,
+    /// half-open as [`Self::in_window`] is: a pair `[start, end)` shares time with it when
+    /// `start < to` and `end > from`; an instant (`start == end`) is in it when `from <= start < to`.
+    /// So a mark at exactly a boundary belongs to one window and not both neighbours, and the label
+    /// filter agrees with the rows a window holds.
     #[must_use]
     pub fn overlaps(&self, label: &str, [from, to]: [Time; 2]) -> bool {
-        self.rows
-            .iter()
-            .any(|r| r.kind == EventKind::Mark && r.label == label && r.start <= to && r.end >= from)
+        self.rows.iter().any(|r| {
+            r.kind == EventKind::Mark
+                && r.label == label
+                && if r.start == r.end {
+                    r.start >= from && r.start < to
+                } else {
+                    r.start < to && r.end > from
+                }
+        })
     }
 }
 

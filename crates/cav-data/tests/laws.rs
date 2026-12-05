@@ -139,5 +139,14 @@ fn a_bad_law_is_refused() {
     assert!(Law::Choice { values: vec![Literal::Int(1)], weights: Some(vec![0.0]) }.draw(1, 0).is_err());
     // A bell with its interval 40 σ out never lands: refused, not looped over.
     let far = Law::Normal { mean: 0.0, sd: 1.0, low: 40.0, high: 41.0 };
-    assert_eq!(far.draw(1, 0), Err(cav_data::law::LawError::Unsatisfiable));
+    assert!(
+        matches!(far.check(), Err(cav_data::law::LawError::BadBounds(_))),
+        "refused when the spec is checked"
+    );
+    assert!(far.draw(1, 0).is_err());
+    // Control: an interval 7 sd out is within the pre-check (it is drawable, slowly), so the refusal is
+    // the 8 sd bound's and not a refusal of every tail. Mutant: drop the pre-check and `far` passes it.
+    assert!(Law::Normal { mean: 0.0, sd: 1.0, low: 7.0, high: 9.0 }.check().is_ok());
+    // And below the mean too.
+    assert!(Law::Normal { mean: 0.0, sd: 1.0, low: -41.0, high: -40.0 }.check().is_err());
 }

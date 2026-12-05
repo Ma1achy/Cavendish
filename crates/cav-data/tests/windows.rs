@@ -361,7 +361,7 @@ fn d7_shots(mass_error: f64) -> Vec<(f64, f64, f64)> {
     if let Source::Scenes { vary, .. } = &mut s.source {
         vary.push(Vary {
             path: "bodies[0].mass".into(),
-            law: cav_data::law::Law::Uniform { low: 1.0, high: 200.0 },
+            law: cav_data::law::Law::LogUniform { low: 1.0e-2, high: 1.0e4 },
         });
     }
     s.store = StoreSpec::UnitMass { body: "lift".into() };
@@ -416,10 +416,8 @@ fn a_unit_mass_window_scales_within_the_reads_own_tolerance() {
     println!(
         "D7: worst {worst_of_phase:.1} ulp of |phase|; worst absolute error {worst_abs:e} rad (read tolerance 1e-10)"
     );
-    assert!(
-        worst_of_phase > 2.0,
-        "the brief's bar (2 ulp of |phase|) is missed, and the record says so: {worst_of_phase}"
-    );
+    // The brief's 2 ulp bar is missed (recorded, asked of the owner): the figure is printed above
+    // and not asserted, so a more accurate read does not turn the suite red.
     let bar = 1e-3 * cav_core::forward::PHASE_TOLERANCE;
     assert!(worst_abs <= bar, "stored × M differs from the read by {worst_abs:e} rad, more than {bar:e}");
     // Control: a mass wrong by 1e-12 of itself is above the bar, so the bar sees a wrong scaling.
@@ -639,4 +637,95 @@ fn a_recorded_run_is_windowed_in_order() {
     bad.source = Source::Runs { bundles: vec![target_dir().to_str().unwrap().to_owned()] };
     assert!(matches!(Dataset::new(bad), Err(SpecError::Run { .. })));
     let _ = Arrays::default();
+}
+
+// ============================== review findings of PR 384 ==============================
+
+/// **Finding 1.** A block shorter than the window lets a window reach across a whole block into one
+/// of the other side, which the guard (adjacent blocks only) cannot see. Criterion, written first:
+/// `Dataset::new` refuses `split.block` under the window length naming `split.block`, and accepts it
+/// at the length. Control: with the block 20 s and the window 60 s, `keeps` with a 60 s guard keeps
+/// windows of both sides whose intervals overlap in time (measured below), so the refusal guards a
+/// real leak. Mutant killed: dropping the check in `Dataset::new` (or in `check_shape`).
+#[test]
+fn a_block_shorter_than_the_window_is_refused() {
+    let scene = long_scene(1.0e6, "block-short.ron");
+    match Dataset::new(long_spec(&scene, 1.0e6, 3000, 60.0, 20.0)) {
+        Err(cav_data::SpecError::Invalid { field, .. }) => assert_eq!(field, "split.block"),
+        other => panic!("expected a refusal of the block, got {other:?}"),
+    }
+    assert!(
+        long_spec(&scene, 1.0e6, 3000, 60.0, 20.0).check_shape().is_err(),
+        "also when only the shape is checked"
+    );
+    assert!(Dataset::new(long_spec(&scene, 1.0e6, 3000, 60.0, 60.0)).is_ok());
+    // Control: what the refusal prevents, by the split alone (window 60 s, block 20 s, guard 60 s).
+    let splitter = cav_data::split::Splitter::new("d5", 0.2, 0.2);
+    let mut kept: Vec<(f64, f64, cav_data::split::Side)> = Vec::new();
+    for i in 0..3000 {
+        let start = 28.8 * i as f64;
+        let (side, keep) = cav_data::split::keeps(&splitter, 20.0, 60.0, start, start + 60.0);
+        if keep {
+            kept.push((start, start + 60.0, side));
+        }
+    }
+    let overlapping = kept
+        .iter()
+        .enumerate()
+        .flat_map(|(n, a)| kept[n + 1..].iter().map(move |b| (a, b)))
+        .filter(|(a, b)| a.2 != b.2 && a.0 < b.1 && b.0 < a.1)
+        .count();
+    assert!(overlapping > 0, "with the block under the window, kept windows of two sides overlap in time");
+}
+
+/// **Review minor 3.** The scene hash is of the drawn scene, so two scenes that differ only in the
+/// mass they drew hash differently under `UnitMass` (the cache keys on it). Mutant killed: hashing
+/// after the mass is set to 1 kg.
+#[test]
+fn the_scene_hash_sees_the_drawn_mass_under_unit_mass() {
+    let mut s = scenes_spec("pass", 6.0, 20);
+    if let Source::Scenes { vary, .. } = &mut s.source {
+        vary.push(Vary {
+            path: "bodies[0].mass".into(),
+            law: cav_data::law::Law::Uniform { low: 1.0, high: 200.0 },
+        });
+        // The seed held, so the two scenes differ in the mass alone.
+        vary.push(Vary {
+            path: "array.schedule.seed".into(),
+            law: cav_data::law::Law::Fixed(cav_data::law::Literal::Int(5)),
+        });
+    }
+    s.store = StoreSpec::UnitMass { body: "lift".into() };
+    let d = Dataset::new(s).unwrap();
+    let (a, b) = (d.scene(0).unwrap(), d.scene(1).unwrap());
+    assert_ne!(a.draws[0].1, b.draws[0].1, "two different masses were drawn");
+    assert_eq!(a.spec.to_json(), b.spec.to_json(), "the stored scenes are equal (both weigh 1 kg)");
+    assert_ne!(a.hash, b.hash);
+}
+
+/// **Review minor 2.** The label filter uses the half-open rule of `in_window`: a mark at exactly a
+/// window's edge belongs to one window, not both neighbours. Mutant killed: the closed ends
+/// (`start <= to && end >= from`).
+#[test]
+fn a_mark_on_a_boundary_belongs_to_one_window() {
+    let t = |x: f64| Time::from_seconds(x);
+    let log = EventLog::new(
+        &[],
+        &[
+            Mark { time: t(30.0), label: "tick".into() },
+            Mark { time: t(10.0), label: "span".into() },
+            Mark { time: t(30.0), label: "span/end".into() },
+        ],
+        &[],
+    );
+    let windows: Vec<[Time; 2]> = (0..5).map(|i| [t(10.0 * i as f64), t(10.0 * (i + 1) as f64)]).collect();
+    let tick: Vec<usize> = (0..5).filter(|&i| log.overlaps("tick", windows[i])).collect();
+    let span: Vec<usize> = (0..5).filter(|&i| log.overlaps("span", windows[i])).collect();
+    assert_eq!(tick, vec![3], "an instant at 30 is in [30, 40) only");
+    assert_eq!(span, vec![1, 2], "[10, 30) touches [10,20) and [20,30), not [30,40) and not [0,10)");
+    // And it agrees with the rows each window holds.
+    for (i, w) in windows.iter().enumerate() {
+        let held = log.in_window(*w).iter().any(|r| r.label == "tick");
+        assert_eq!(held, log.overlaps("tick", *w), "window {i}");
+    }
 }
