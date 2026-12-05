@@ -82,7 +82,10 @@ pub fn block_of(seconds: f64, block: f64) -> i64 {
 /// when it is within `guard` seconds of an edge of its block whose neighbouring block is on
 /// another side. A window that runs across the edge is within the guard (its distance is
 /// negative). Kept windows of different sides are therefore at least `guard` from each other's
-/// edge, so no two windows of one stretch of time are on both sides.
+/// edge, so no two windows of one stretch of time are on both sides. This needs `block` at least
+/// the window's length (`Dataset::new` refuses less: a window could then reach over a whole block).
+/// The right-hand test is redundant with the neighbour's left-hand one (the guard is symmetric), so
+/// a mutant that drops it is equivalent and no test can tell; it is kept so the rule reads whole.
 #[must_use]
 pub fn keeps(splitter: &Splitter, block: f64, guard: f64, start: f64, end: f64) -> (Side, bool) {
     let b = block_of(start, block);

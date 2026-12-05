@@ -71,3 +71,22 @@ block splits with a guard, and `leaks`) and `ledger` (failed scenes, counted by 
 - After S29-06 merges: swap the `EventLog` stand-in for `Engine::firings()` and the real `Record` in F5 and D6.
   After S11-08: apply noise at build. After S6's `room-people`: add it to D2's families.
 - Question for the owner: D7's restated bar (`plan/PROGRESS.md`, "S11-13: D7").
+
+## Review of PR 384 and what was done
+Tests in `cav-data` now: 12 unit + `laws` 3 + `portable` 2 + `scenes` 8 + `spec` 3 + `windows` 11 = 39, and `cav`'s
+`dataset_window` 2. Each mutant below was applied, the named test failed, and it was reverted.
+
+| Finding | Done | Test, and the mutant that fails it |
+|---|---|---|
+| I1 block shorter than the window leaks | `split.block` under the window length is refused in `check_shape` and `Dataset::new` | `a_block_shorter_than_the_window_is_refused`: dropping the check in `spec.rs` fails it; its control shows kept windows of both sides overlapping by the split alone |
+| I2 `scene_seed` not pinned injective | 10⁴ seeds and 10⁴ scene hashes pairwise distinct | `scene_seeds_and_scenes_are_pairwise_distinct`: `k % 997` fails it |
+| I3 platform `ln`/`exp` | `cav_data::portable::{ln, exp}` (only `+ − × ÷`), used by `LogUniform` and `Normal`; moving them to `cav-core` is a later idea | `tests/portable.rs`: within 4 ulp of the platform's over 10⁵ points, ten results pinned by bit, a result wrong by 1e-12 fails the checker. Not run on wasm or Windows here |
+| M1 D7 asserts its own miss | The miss is printed, not asserted; the restated bar is asserted over 10⁻²–10⁴ kg | `a_unit_mass_window_scales_within_the_reads_own_tolerance` (control: mass wrong by 1e-12 fails) |
+| M2 `overlaps` closed | Half-open like `in_window` | `a_mark_on_a_boundary_belongs_to_one_window`: the closed ends fail it |
+| M3 hash ignores the drawn mass | Hash of the scene as drawn, before the 1 kg store | `the_scene_hash_sees_the_drawn_mass_under_unit_mass`: hashing after the reset fails it |
+| M4 right guard (M1 mutant) | Not a bug: equivalent given a symmetric guard; said in `split.rs`. No test can tell, so none added | — |
+| M5 far normal | A truncated normal more than 8 sd from its mean is refused by `Law::check` (so at `Dataset::new`) | `a_bad_law_is_refused`: removing the pre-check fails it; an interval 7 sd out is accepted (control) |
+| Nit: counts | above | — |
+
+Draws of `LogUniform` and `Normal` changed by an ulp or so with `portable`; no tolerance, fixture or criterion moved,
+and the D8 counts (8, 8, 21; 963 built) held.
