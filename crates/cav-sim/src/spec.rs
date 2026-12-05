@@ -441,6 +441,12 @@ pub struct BodySpec {
     /// `pivot`, which moves its centre. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<crate::orientation::Orientation>,
+    /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
+    /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
+    /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
+    /// its `motion` and `orientation` carry the whole figure. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<crate::rig::RigSpec>,
     /// When it comes into being, seconds; from the start if absent.
     #[serde(default)]
     #[schemars(range(min = -1.0e12, max = 1.0e12))]
@@ -789,6 +795,7 @@ impl BodySpec {
             shape: None,
             motion,
             orientation: None,
+            rig: None,
             appears: None,
             vanishes: None,
             folder: None,
@@ -913,7 +920,7 @@ impl BodySpec {
     /// `mass` field.
     #[must_use]
     pub fn weighs_its_materials(&self) -> bool {
-        self.shape.as_ref().is_some_and(|s| s.material.is_some())
+        self.rig.is_some() || self.shape.as_ref().is_some_and(|s| s.material.is_some())
     }
 
     /// What the body weighs in `scene`, kilograms: the one rule every consumer of a body's mass
@@ -938,6 +945,10 @@ impl BodySpec {
     /// # Errors
     /// As [`Self::mass_in`].
     pub fn mass_from(&self, materials: &[crate::materials::MaterialSpec]) -> Result<f64, String> {
+        if let Some(rig) = &self.rig {
+            // A walker weighs its parts, summed in bone order: the same in every pose.
+            return rig.mass(materials);
+        }
         match &self.shape {
             // An `Exact` body of a material weighs its density times the solid's exact volume.
             Some(shape)
@@ -1196,6 +1207,14 @@ impl SceneSpec {
                 positive(&format!("{at}.mass"), body.mass, limits::MASS)?;
             }
             within(&format!("{at}.radius"), body.radius, (0.0, limits::RADIUS))?;
+            if let Some(rig) = &body.rig {
+                if body.shape.is_some() || body.radius != 0.0 {
+                    return fail(format!(
+                        "{at}.rig: a walker's bones carry its parts; leave `shape` out and the radius at 0"
+                    ));
+                }
+                rig.validate(&format!("{at}.rig"), &self.materials).map_err(SpecError)?;
+            }
             if let Some(shape) = &body.shape {
                 if body.radius != 0.0 {
                     return fail(format!(
