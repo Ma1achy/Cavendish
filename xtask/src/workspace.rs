@@ -660,7 +660,7 @@ cav-app = { path = "crates/cav-app" }
         let kw = concat!("un", "safe");
         for raw in rs_text.lines() {
             let code = raw.split("//").next().unwrap_or("");
-            for token in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            for token in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
                 if token == kw {
                     return true;
                 }
@@ -727,6 +727,8 @@ cav-app = { path = "crates/cav-app" }
             "fn f() { un",
             "safe { core::ptr::null::<u8>().read() }; }\n"
         )));
+        // A hyphenated web token (a Content-Security-Policy source) is not the keyword.
+        assert!(!contains_unsafe_keyword(concat!("let csp = \"'wasm-un", "safe-eval'\";\n")));
         assert!(!contains_unsafe_keyword("// unsafe is mentioned only in a comment\nfn safe_fn() {}\n"));
     }
 }
