@@ -38,4 +38,4 @@ question, note §8) is open; leaf rule uses the array's shortest cycle.
 - No GPU code changed. gpu tier: nothing new to run; no pictures. The S11 demo's noise panel (`noise.png`,
   `noise-psd.svg`) is a later task.
 - `cargo xtask validate --report` will pick up the new case `sim.noise_psd_is_the_model` (not run here).
-- Not run here: the wasm bit check (the page) and `cargo xtask quick` as a whole (see the PR for what ran).
+- Not run here: the wasm bit check (the page), `cargo xtask quick` whole (system libs for winit could not be installed). Run with nextest on cav-sim, cav-engine, cav-infer, cav-data, xtask: 577 of 580 pass; the 3 failures (`the_s1_scene_files_are_their_builders`, `folders_save_and_cost_nothing_unused`, `short_scenes_keep_their_bits`) fail identically on origin/main (Linux sin/cos), as do 3 cav-core tests (`the_linear_kernel_s_far_slope`, two `validation_c3b`) — the cav-core ones not re-checked on main. Floors raised: quick 1301, slow 83.
