@@ -8,9 +8,10 @@ use cav_prof::memory::{GpuMemoryKind, MemoryLedger};
 fn gpu_ui_textures_are_gpu_bytes_not_cpu_owners() {
     let ctx = egui::Context::default();
     let headless = Painter::new(ctx.clone()).expect("a GPU adapter");
-    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         ui.label("memory ledger");
     });
+    headless.take_textures(&mut output);
     headless.paint(output, [64, 64], egui::Color32::BLACK).expect("paint");
     let mut ledger = MemoryLedger::new();
     ledger.set_allocator(10_000_000, 10_000_000);
