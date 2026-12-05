@@ -622,9 +622,11 @@ fn gpu_mcp_figure_returns_the_png_it_wrote() {
 /// nothing handles (the control of `mcp_has_a_face_for_every_debug_row` plants one).
 fn mcp_face(id: &str) -> Option<(&'static str, Value)> {
     Some(match id {
-        "overlay.lod_cut" | "overlay.leaf_bounds" | "overlay.octree_depth" | "overlay.bands" | "overlay.cache" => {
-            ("debug_view", json!({ "id": id, "state": "on" }))
-        }
+        "overlay.lod_cut"
+        | "overlay.leaf_bounds"
+        | "overlay.octree_depth"
+        | "overlay.bands"
+        | "overlay.cache" => ("debug_view", json!({ "id": id, "state": "on" })),
         "counters.cache" | "counters.stream" | "counters.read" => ("profile_counters", json!({ "set": id })),
         "profile.start" => ("profile_start", json!({ "level": "counters" })),
         "profile.stop" => ("profile_stop", json!({})),
@@ -643,11 +645,15 @@ fn mcp_has_a_face_for_every_debug_row() {
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
     let rows = cav_engine::debug::rows();
-    let faceless: Vec<&str> = rows.iter().map(|r| r.id.as_str()).filter(|id| mcp_face(id).is_none()).collect();
+    let faceless: Vec<&str> =
+        rows.iter().map(|r| r.id.as_str()).filter(|id| mcp_face(id).is_none()).collect();
     assert!(faceless.is_empty(), "rows with no MCP tool: {faceless:?}");
     for row in rows {
         let (tool, arguments) = mcp_face(&row.id).unwrap();
-        let listing = tools.iter().find(|t| t["name"] == tool).unwrap_or_else(|| panic!("{}: no tool `{tool}`", row.id));
+        let listing = tools
+            .iter()
+            .find(|t| t["name"] == tool)
+            .unwrap_or_else(|| panic!("{}: no tool `{tool}`", row.id));
         // The arguments the face passes are ones the tool declares.
         for key in arguments.as_object().unwrap().keys() {
             assert!(
@@ -673,7 +679,10 @@ fn mcp_has_a_face_for_every_debug_row() {
     assert_eq!(client.text("debug_view", json!({ "id": "overlay.bands", "state": "on" })), "overlay bands");
     assert_eq!(client.text("debug_view", json!({ "id": "overlay.bands" })), "overlay.bands is on in pane 1");
     client.text("debug_view", json!({ "id": "overlay.bands", "state": "off" }));
-    assert_eq!(client.text("debug_view", json!({ "id": "overlay.bands", "pane": 1 })), "overlay.bands is off in pane 1");
+    assert_eq!(
+        client.text("debug_view", json!({ "id": "overlay.bands", "pane": 1 })),
+        "overlay.bands is off in pane 1"
+    );
     let (is_error, _) = client.call("debug_view", json!({ "id": "overlay.bands", "state": "dim" }));
     assert!(is_error);
     let (is_error, content) = client.call("debug_view", json!({ "id": "counters.read", "state": "on" }));
@@ -687,7 +696,9 @@ fn mcp_has_a_face_for_every_debug_row() {
 fn mcp_profile_session_counts_the_frames_driven() {
     let (mut client, _) = Client::start();
     // Nothing recorded yet.
-    let status: Value = serde_json::from_str(&client.text("profile_summary", json!({ "status": true, "format": "json" }))).unwrap();
+    let status: Value =
+        serde_json::from_str(&client.text("profile_summary", json!({ "status": true, "format": "json" })))
+            .unwrap();
     assert_eq!((status["recording"].as_bool(), status["kept_frames"].is_null()), (Some(false), true));
     let (is_error, content) = client.call("profile_summary", json!({}));
     assert!(is_error && content[0]["text"].as_str().unwrap().contains("no recording is kept"), "{content:?}");
@@ -699,17 +710,22 @@ fn mcp_profile_session_counts_the_frames_driven() {
     client.text("command", json!({ "line": "seek 0.5" }));
     let said = client.text("profile_stop", json!({}));
     assert!(said.contains("after 3 frame(s)"), "{said}");
-    let summary: Value = serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
+    let summary: Value =
+        serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
     assert_eq!(summary["schema"], "cav-profile/1");
     assert_eq!(summary["frames"]["n"], 3, "{summary}");
     let spans = summary["spans"].as_array().unwrap();
     assert!(spans.iter().any(|s| s["name"] == "mcp.command" && s["count"] == 3), "the three calls are spans");
-    assert!(spans.iter().all(|s| s["file"].is_string() && s["line"].as_u64().unwrap() > 0), "each span carries file and line");
+    assert!(
+        spans.iter().all(|s| s["file"].is_string() && s["line"].as_u64().unwrap() > 0),
+        "each span carries file and line"
+    );
     let text = client.text("profile_summary", json!({}));
     assert!(text.lines().count() <= 40 && text.starts_with("PROFILE ok frames=3"), "{text}");
 
     // One span's tree from the slowest frame holding it.
-    let tree: Value = serde_json::from_str(&client.text("profile_span", json!({ "name": "mcp.command" }))).unwrap();
+    let tree: Value =
+        serde_json::from_str(&client.text("profile_span", json!({ "name": "mcp.command" }))).unwrap();
     assert_eq!(tree["root"], "mcp.command");
     assert!(tree["nodes_shown"].as_u64().unwrap() >= 2, "the console's script is inside it: {tree}");
     assert!(tree["node_cap"] == 200 && tree["cut_at_node_cap"] == false);
@@ -721,7 +737,10 @@ fn mcp_profile_session_counts_the_frames_driven() {
     client.text("profile_start", json!({ "level": "counters" }));
     client.text("command", json!({ "line": "stats" }));
     client.text("profile_stop", json!({ "save": file.to_str().unwrap() }));
-    let diff: Value = serde_json::from_str(&client.text("profile_diff", json!({ "a": file.to_str().unwrap(), "b": file.to_str().unwrap() }))).unwrap();
+    let diff: Value = serde_json::from_str(
+        &client.text("profile_diff", json!({ "a": file.to_str().unwrap(), "b": file.to_str().unwrap() })),
+    )
+    .unwrap();
     assert_eq!(diff["verdict"], "work-unchanged");
     let counters: Value = serde_json::from_str(&client.text("profile_counters", json!({}))).unwrap();
     assert_eq!(counters["sets"].as_array().unwrap().len(), 3, "all three counter sets");
@@ -729,14 +748,16 @@ fn mcp_profile_session_counts_the_frames_driven() {
     // Control: stopping before driving anything gives no frames.
     client.text("profile_start", json!({}));
     client.text("profile_stop", json!({}));
-    let empty: Value = serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
+    let empty: Value =
+        serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
     assert_eq!(empty["frames"]["n"], 0);
     // A recording that is limited stops by itself.
     client.text("profile_start", json!({ "frames": 2 }));
     for _ in 0..4 {
         client.text("command", json!({ "line": "stats" }));
     }
-    let limited: Value = serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
+    let limited: Value =
+        serde_json::from_str(&client.text("profile_summary", json!({ "format": "json" }))).unwrap();
     assert_eq!(limited["frames"]["n"], 2);
     client.finish();
 }
@@ -753,10 +774,14 @@ fn mcp_profile_answers_are_capped_and_say_so() {
     assert!(client.text("profile_summary", json!({})).lines().count() <= 40);
     let tree = client.text("profile_span", json!({ "name": "mcp.command", "format": "json" }));
     assert!(tree.len() <= 32 * 1024, "{} bytes", tree.len());
-    assert!(client.text("profile_span", json!({ "name": "mcp.command", "format": "text" })).lines().count() <= 40);
+    assert!(
+        client.text("profile_span", json!({ "name": "mcp.command", "format": "text" })).lines().count() <= 40
+    );
     for set in ["counters.cache", "counters.stream", "counters.read"] {
         assert!(client.text("profile_counters", json!({ "set": set, "format": "json" })).len() <= 8 * 1024);
-        assert!(client.text("profile_counters", json!({ "set": set, "format": "text" })).lines().count() <= 10);
+        assert!(
+            client.text("profile_counters", json!({ "set": set, "format": "text" })).lines().count() <= 10
+        );
     }
     // Control: a limit of 10 bytes truncates, with the marker, never silently.
     for (tool, arguments) in [
@@ -769,7 +794,10 @@ fn mcp_profile_answers_are_capped_and_say_so() {
         assert!(answer["truncated"].is_object(), "{tool}: {answer}");
     }
     // A cap cannot be raised past the tool's own.
-    let raised: Value = serde_json::from_str(&client.text("profile_summary", json!({ "format": "json", "limit": 100000000 }))).unwrap();
+    let raised: Value = serde_json::from_str(
+        &client.text("profile_summary", json!({ "format": "json", "limit": 100000000 })),
+    )
+    .unwrap();
     assert_eq!(raised["cap_bytes"], 16 * 1024);
     let (is_error, _) = client.call("profile_summary", json!({ "format": "xml" }));
     assert!(is_error);

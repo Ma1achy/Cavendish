@@ -244,6 +244,7 @@ name = "cav-app"
 version = "0.0.0"
 dependencies = [
  "cav-core",
+ "cav-debug",
  "cav-engine",
  "cav-gpu",
  "cav-plot",

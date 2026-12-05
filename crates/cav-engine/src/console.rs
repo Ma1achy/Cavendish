@@ -8,8 +8,8 @@ use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, LIBRARY, NamedView, Projection, SceneSpec, Target};
 
-use crate::debug::{DebugRequest, Level as ProfileLevel, ProfileRequest};
 use crate::command::{ChannelName, Command, ExportKind, Query, Reply, Stage, ViewCommand};
+use crate::debug::{DebugRequest, Level as ProfileLevel, ProfileRequest};
 use crate::engine::Engine;
 use crate::log::{Level, LogFilter, Subsystem};
 use cav_sim::PaneContent;
@@ -758,9 +758,8 @@ fn output_options(words: &[&str]) -> Result<(bool, Option<usize>), String> {
                 rest = tail;
             }
             ("--limit", [bytes, after @ ..]) => {
-                limit = Some(
-                    bytes.parse::<usize>().map_err(|_| format!("`{bytes}` is not a number of bytes"))?,
-                );
+                limit =
+                    Some(bytes.parse::<usize>().map_err(|_| format!("`{bytes}` is not a number of bytes"))?);
                 rest = after;
             }
             (other, _) => return Err(format!("`{other}` is not an option here (--json, --limit <bytes>)")),
@@ -789,7 +788,8 @@ fn parse_profile(verb: &str, words: &[&str]) -> Result<ProfileRequest, String> {
                         rest = after;
                     }
                     ("seconds", [s, after @ ..]) => {
-                        let value: f64 = s.parse().map_err(|_| format!("`{s}` is not a number of seconds"))?;
+                        let value: f64 =
+                            s.parse().map_err(|_| format!("`{s}` is not a number of seconds"))?;
                         if !(value.is_finite() && value > 0.0) {
                             return Err(format!("`{s}` is not a positive number of seconds"));
                         }
@@ -846,7 +846,9 @@ fn parse_profile(verb: &str, words: &[&str]) -> Result<ProfileRequest, String> {
             }
             _ => Err("`profile diff` needs two summary files".into()),
         },
-        other => Err(format!("`{other}` is not a profile command (start, stop, status, summary, span, diff)")),
+        other => {
+            Err(format!("`{other}` is not a profile command (start, stop, status, summary, span, diff)"))
+        }
     }
 }
 
@@ -1439,9 +1441,9 @@ impl Engine {
                 let (json, limit) = output_options(options).map_err(|why| format!("`{line}`: {why}"))?;
                 Ok(Request::Debug(DebugRequest::Dump { id: (*id).to_owned(), json, limit }))
             }
-            ("profile", [verb, rest @ ..]) => parse_profile(verb, rest).map(Request::Profile).map_err(|why| {
-                format!("`{line}`: {why}; {}", usage(name))
-            }),
+            ("profile", [verb, rest @ ..]) => parse_profile(verb, rest)
+                .map(Request::Profile)
+                .map_err(|why| format!("`{line}`: {why}; {}", usage(name))),
             ("stats", []) => Ok(Request::Ask(Query::Stats)),
             ("camera", []) => Ok(Request::Ask(Query::View(pane))),
             ("camera", [x, y, z, yaw, pitch, distance]) => view(ViewCommand::Camera {

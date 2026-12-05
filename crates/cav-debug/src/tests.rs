@@ -67,12 +67,19 @@ fn a_counter_set_reads_its_own_counters_and_the_change_since() {
     let first = json(&mut engine, "debug dump counters.read --json");
     assert_eq!(first["schema"], "cav-debug/1");
     assert_eq!(first["profiler"], "counters");
-    let names: Vec<&str> = first["counters"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> =
+        first["counters"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"read.leaves_read"), "{names:?}");
     assert!(!names.contains(&"stream.made"), "the read set holds the read's counters only: {names:?}");
     cav_prof::count!(work, "read.leaves_read", 5);
     let second = json(&mut engine, "debug dump counters.read --json");
-    let leaf = second["counters"].as_array().unwrap().iter().find(|c| c["name"] == "read.leaves_read").unwrap().clone();
+    let leaf = second["counters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "read.leaves_read")
+        .unwrap()
+        .clone();
     assert_eq!((leaf["value"].as_u64(), leaf["delta"].as_u64()), (Some(12), Some(5)), "{leaf}");
     // The stream set has the other one.
     let stream = json(&mut engine, "debug dump counters.stream --json");
@@ -103,7 +110,10 @@ fn a_recording_counts_the_frames_driven_and_its_summary_is_valid() {
     assert_eq!(is_a_profile_summary(&summary), Ok(()), "{summary}");
     assert_eq!(summary["frames"]["n"], 3, "the frames driven");
     assert_eq!(summary["frames"]["driven"], 3);
-    assert!(summary["spans"].as_array().unwrap().iter().any(|s| s["name"] == "console.script"), "the console's script span is in it");
+    assert!(
+        summary["spans"].as_array().unwrap().iter().any(|s| s["name"] == "console.script"),
+        "the console's script span is in it"
+    );
     // The text form is a view of the same JSON, within its 40 lines.
     let text = engine.run_line("profile summary").unwrap();
     assert!(text.lines().count() <= 40, "{text}");
@@ -168,7 +178,9 @@ fn a_span_tree_has_its_children_self_times_and_a_stated_cap() {
     assert_eq!((nodes[1]["name"].as_str(), nodes[1]["depth"].as_u64()), (Some("demo.inner"), Some(1)));
     let children: u64 = nodes[1..].iter().map(|n| n["duration_ns"].as_u64().unwrap()).sum();
     assert_eq!(nodes[0]["self_ns"].as_u64().unwrap(), nodes[0]["duration_ns"].as_u64().unwrap() - children);
-    assert!(nodes[1]["file"].as_str().unwrap().ends_with("tests.rs") && nodes[1]["line"].as_u64().unwrap() > 0);
+    assert!(
+        nodes[1]["file"].as_str().unwrap().ends_with("tests.rs") && nodes[1]["line"].as_u64().unwrap() > 0
+    );
     let text = engine.run_line("profile span demo.outer").unwrap();
     assert!(text.starts_with("demo.outer in frame 0") && text.contains("  demo.inner"), "{text}");
     // A name the recording does not have is refused with the names of its group.
@@ -268,7 +280,11 @@ fn a_diff_is_exact_about_work_and_makes_no_claim_about_one_run_s_time() {
     std::fs::write(&c, r#"{"schema": "something-else"}"#).unwrap();
     let (a, b, c) = (a.to_str().unwrap(), b.to_str().unwrap(), c.to_str().unwrap());
     let text = crate::diff::files(a, b, false, None).unwrap();
-    assert!(text.starts_with("DIFF work-rose: 1 work counter(s) rose") && text.contains("read.leaves_read 100 -> 104"), "{text}");
+    assert!(
+        text.starts_with("DIFF work-rose: 1 work counter(s) rose")
+            && text.contains("read.leaves_read 100 -> 104"),
+        "{text}"
+    );
     assert!(crate::diff::files(a, c, false, None).unwrap_err().contains("not a cav-profile summary"));
     assert!(crate::diff::files(a, "no/such/file.json", false, None).is_err());
 }

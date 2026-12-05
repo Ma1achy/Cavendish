@@ -17,7 +17,10 @@ pub const MAX_ROWS: usize = 20;
 fn read(path: &str) -> Result<Value, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
     if meta.len() > MAX_SUMMARY_FILE_BYTES {
-        return Err(format!("{path}: {} bytes; a summary is read up to {MAX_SUMMARY_FILE_BYTES}", meta.len()));
+        return Err(format!(
+            "{path}: {} bytes; a summary is read up to {MAX_SUMMARY_FILE_BYTES}",
+            meta.len()
+        ));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: not JSON ({e})"))?;
@@ -34,7 +37,11 @@ fn read(path: &str) -> Result<Value, String> {
 pub fn files(a: &str, b: &str, json: bool, limit: Option<usize>) -> Result<String, String> {
     let result = compare(&read(a)?, &read(b)?);
     Ok(if json {
-        cap_json(result, limit.unwrap_or(MAX_SUMMARY_JSON_BYTES).min(MAX_SUMMARY_JSON_BYTES), &["work", "spans"])
+        cap_json(
+            result,
+            limit.unwrap_or(MAX_SUMMARY_JSON_BYTES).min(MAX_SUMMARY_JSON_BYTES),
+            &["work", "spans"],
+        )
     } else {
         cap_text(&text(&result), MAX_SUMMARY_LINES, 16 * 1024)
     })
@@ -65,10 +72,13 @@ pub fn compare(a: &Value, b: &Value) -> Value {
         .filter(|n| class.get(*n).copied().unwrap_or(false))
         .filter_map(|n| {
             let (x, y) = (ca.get(n).copied().unwrap_or(0.0), cb.get(n).copied().unwrap_or(0.0));
-            ((x - y).abs() > 0.0).then(|| json!({"name": n, "a": x as u64, "b": y as u64, "delta": (y - x) as i64}))
+            ((x - y).abs() > 0.0)
+                .then(|| json!({"name": n, "a": x as u64, "b": y as u64, "delta": (y - x) as i64}))
         })
         .collect();
-    work.sort_by(|p, q| q["delta"].as_f64().unwrap_or(0.0).abs().total_cmp(&p["delta"].as_f64().unwrap_or(0.0).abs()));
+    work.sort_by(|p, q| {
+        q["delta"].as_f64().unwrap_or(0.0).abs().total_cmp(&p["delta"].as_f64().unwrap_or(0.0).abs())
+    });
     let rose = work.iter().filter(|w| w["delta"].as_f64().unwrap_or(0.0) > 0.0).count();
     let fell = work.len() - rose;
     let (sa, sb) = (table(a, "spans", "self_ns"), table(b, "spans", "self_ns"));
@@ -76,10 +86,18 @@ pub fn compare(a: &Value, b: &Value) -> Value {
         .iter()
         .filter_map(|(n, x)| {
             let y = sb.get(n)?;
-            (*x > 0.0).then(|| json!({"name": n, "a_self_ns": x, "b_self_ns": y, "change_pct": 100.0 * (y - x) / x}))
+            (*x > 0.0).then(
+                || json!({"name": n, "a_self_ns": x, "b_self_ns": y, "change_pct": 100.0 * (y - x) / x}),
+            )
         })
         .collect();
-    spans.sort_by(|p, q| q["change_pct"].as_f64().unwrap_or(0.0).abs().total_cmp(&p["change_pct"].as_f64().unwrap_or(0.0).abs()));
+    spans.sort_by(|p, q| {
+        q["change_pct"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .abs()
+            .total_cmp(&p["change_pct"].as_f64().unwrap_or(0.0).abs())
+    });
     spans.truncate(MAX_ROWS);
     work.truncate(MAX_ROWS);
     let verdict = if rose > 0 {
@@ -110,10 +128,20 @@ pub fn text(result: &Value) -> String {
         result["work_changed"]["fell"]
     )];
     for w in result["work"].as_array().into_iter().flatten().take(8) {
-        lines.push(format!("  work {} {} -> {} ({:+})", w["name"].as_str().unwrap_or("?"), w["a"], w["b"], w["delta"].as_i64().unwrap_or(0)));
+        lines.push(format!(
+            "  work {} {} -> {} ({:+})",
+            w["name"].as_str().unwrap_or("?"),
+            w["a"],
+            w["b"],
+            w["delta"].as_i64().unwrap_or(0)
+        ));
     }
     for s in result["spans"].as_array().into_iter().flatten().take(8) {
-        lines.push(format!("  time {} self {:+.1}%", s["name"].as_str().unwrap_or("?"), s["change_pct"].as_f64().unwrap_or(0.0)));
+        lines.push(format!(
+            "  time {} self {:+.1}%",
+            s["name"].as_str().unwrap_or("?"),
+            s["change_pct"].as_f64().unwrap_or(0.0)
+        ));
     }
     lines.join("\n")
 }

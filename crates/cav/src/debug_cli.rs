@@ -105,7 +105,8 @@ fn prepare(session: &mut Session, scene: Option<&str>, exec: Option<&str>) -> Re
 fn profile(rest: &[String], options: &[&str]) -> Result<(), String> {
     let mut args = Args::parse_with_flags(rest, options, &["json"])?;
     let (scene, exec) = (args.option("scene"), args.option("exec"));
-    let (level, top, span, frame) = (args.option("level"), args.option("top"), args.option("span"), args.option("frame"));
+    let (level, top, span, frame) =
+        (args.option("level"), args.option("top"), args.option("span"), args.option("frame"));
     let (save, limit, json) = (args.option("save"), args.option("limit"), args.flag("json"));
     args.finish(0)?;
     let mut session = Session::new();

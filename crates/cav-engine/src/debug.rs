@@ -222,7 +222,8 @@ pub fn rows() -> &'static [Row] {
 pub fn row(id: &str) -> Result<&'static Row, String> {
     rows().iter().find(|r| r.id == id).ok_or_else(|| {
         let prefix = id.split('.').next().unwrap_or(id);
-        let near: Vec<&str> = rows().iter().map(|r| r.id.as_str()).filter(|n| n.starts_with(prefix)).collect();
+        let near: Vec<&str> =
+            rows().iter().map(|r| r.id.as_str()).filter(|n| n.starts_with(prefix)).collect();
         let list = if near.is_empty() { rows().iter().map(|r| r.id.as_str()).collect() } else { near };
         format!("`{id}` is not a debug row; try {}", list.join(", "))
     })

@@ -78,7 +78,9 @@ impl Context<'_> {
                 && edge.parent_thread == parent.thread
                 && edge.parent_start_ns == parent.start_ns
                 && let Some(child) = self.records.iter().find(|r| {
-                    r.callsite == edge.child_callsite && r.thread == edge.child_thread && r.start_ns == edge.child_start_ns
+                    r.callsite == edge.child_callsite
+                        && r.thread == edge.child_thread
+                        && r.start_ns == edge.child_start_ns
                 })
             {
                 out.push(child);
@@ -96,22 +98,34 @@ impl Context<'_> {
 /// No such span in the recording (with the nearest names), or the frame is not in the ring
 /// (with the frames it has).
 pub fn tree(snapshot: &Snapshot, name: &str, frame: Option<u64>) -> Result<Tree, String> {
-    let ids: Vec<u32> = snapshot.callsites.iter().enumerate().filter(|(_, c)| c.name == name).map(|(i, _)| i as u32).collect();
+    let ids: Vec<u32> = snapshot
+        .callsites
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == name)
+        .map(|(i, _)| i as u32)
+        .collect();
     if ids.is_empty() {
         let prefix = name.split('.').next().unwrap_or(name);
-        let mut near: Vec<&str> = snapshot.spans.iter().map(|s| s.meta.name).filter(|n| n.starts_with(prefix)).collect();
+        let mut near: Vec<&str> =
+            snapshot.spans.iter().map(|s| s.meta.name).filter(|n| n.starts_with(prefix)).collect();
         near.sort_unstable();
         near.dedup();
         near.truncate(8);
         return Err(format!(
             "`{name}` is not a span of this recording{}",
-            if near.is_empty() { " (it recorded none by that group; `profile summary` lists what it has)".to_owned() } else { format!("; try {}", near.join(", ")) }
+            if near.is_empty() {
+                " (it recorded none by that group; `profile summary` lists what it has)".to_owned()
+            } else {
+                format!("; try {}", near.join(", "))
+            }
         ));
     }
     let (records, chosen): (&[SpanRecord], Option<(u64, u64)>) = match frame {
         Some(wanted) => {
             let f = snapshot.frames.iter().find(|f| f.index == wanted).ok_or_else(|| {
-                let (first, last) = (snapshot.frames.first().map(|f| f.index), snapshot.frames.last().map(|f| f.index));
+                let (first, last) =
+                    (snapshot.frames.first().map(|f| f.index), snapshot.frames.last().map(|f| f.index));
                 format!("frame {wanted} is not in the ring (it holds {first:?} to {last:?})")
             })?;
             (&f.spans, Some((f.index, f.duration_ns)))
@@ -143,10 +157,23 @@ pub fn tree(snapshot: &Snapshot, name: &str, frame: Option<u64>) -> Result<Tree,
         .filter(|c| c.name.split('.').next() == Some(group))
         .map(|c| (c.name, c.value))
         .collect();
-    Ok(Tree { frame: chosen.map(|c| c.0), frame_ns: chosen.map(|c| c.1), nodes, total_nodes: total, counters })
+    Ok(Tree {
+        frame: chosen.map(|c| c.0),
+        frame_ns: chosen.map(|c| c.1),
+        nodes,
+        total_nodes: total,
+        counters,
+    })
 }
 
-fn walk(cx: &Context<'_>, record: &SpanRecord, origin: u64, depth: usize, out: &mut Vec<Node>, total: &mut usize) {
+fn walk(
+    cx: &Context<'_>,
+    record: &SpanRecord,
+    origin: u64,
+    depth: usize,
+    out: &mut Vec<Node>,
+    total: &mut usize,
+) {
     *total += 1;
     let children = cx.children(record);
     let same_thread: u64 = children.iter().filter(|c| c.thread == record.thread).map(|c| c.duration_ns).sum();
@@ -156,7 +183,12 @@ fn walk(cx: &Context<'_>, record: &SpanRecord, origin: u64, depth: usize, out: &
             name: cx.name(record),
             file: meta.map_or("?", |m| m.file),
             line: meta.map_or(0, |m| m.line),
-            thread: cx.snapshot.threads.get(usize::from(record.thread)).cloned().unwrap_or_else(|| format!("thread {}", record.thread)),
+            thread: cx
+                .snapshot
+                .threads
+                .get(usize::from(record.thread))
+                .cloned()
+                .unwrap_or_else(|| format!("thread {}", record.thread)),
             start_ns: record.start_ns.saturating_sub(origin),
             duration_ns: record.duration_ns,
             self_ns: record.duration_ns.saturating_sub(same_thread),
@@ -204,7 +236,10 @@ impl Tree {
         let mut lines = vec![format!(
             "{} in {}: {} of {} nodes{}",
             self.nodes.first().map_or("?", |n| n.name),
-            self.frame.map_or("the run (no frame bracketed)".to_owned(), |f| format!("frame {f} ({:.2} ms)", ms(self.frame_ns.unwrap_or(0)))),
+            self.frame.map_or("the run (no frame bracketed)".to_owned(), |f| format!(
+                "frame {f} ({:.2} ms)",
+                ms(self.frame_ns.unwrap_or(0))
+            )),
             self.nodes.len(),
             self.total_nodes,
             if self.cut() { format!(" (cut at the {MAX_SPAN_NODES}-node cap)") } else { String::new() },

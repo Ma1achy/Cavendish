@@ -33,10 +33,10 @@ pub mod summary;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use cav_engine::Engine;
 use cav_engine::debug::{
     CounterReading, CounterSet, DebugHost, GaugeReading, Level, ProfileRequest, Reading, cap_json, cap_text,
 };
-use cav_engine::Engine;
 use cav_prof::State;
 use serde_json::json;
 use web_time::Instant;
@@ -98,6 +98,14 @@ pub fn frame<R>(body: impl FnOnce() -> R) -> R {
     cav_prof::begin_frame();
     let out = body();
     cav_prof::end_frame();
+    frame_ended();
+    out
+}
+
+/// Counts a frame that has just ended (`cav_prof::end_frame`) in the recording, if one runs, and
+/// stops the recording when its `frames` or `seconds` limit is reached. A client that brackets
+/// its own frames, as the window does, calls this after each; [`frame`] does it for its own.
+pub fn frame_ended() {
     let mut rec = rec();
     if let Some(run) = rec.running.as_mut() {
         run.frames += 1;
@@ -107,7 +115,6 @@ pub fn frame<R>(body: impl FnOnce() -> R) -> R {
             stop_locked(&mut rec);
         }
     }
-    out
 }
 
 /// Whether this build records anything: false when `cav-prof` is compiled out.
@@ -188,7 +195,13 @@ impl DebugHost for Host {
             .gauges
             .iter()
             .filter(|g| starts(g.name, &set.gauges))
-            .map(|g| GaugeReading { name: g.name.to_owned(), last: g.last, p50: g.p50, p99: g.p99, max: g.max })
+            .map(|g| GaugeReading {
+                name: g.name.to_owned(),
+                last: g.last,
+                p50: g.p50,
+                p99: g.p99,
+                max: g.max,
+            })
             .collect();
         Ok(Reading { profiler: word(state).to_owned(), interval_s, counters, gauges })
     }
@@ -243,7 +256,13 @@ fn start(level: Level, frames: Option<u32>, seconds: Option<f64>) -> Result<Stri
     });
     rec.kept = None;
     rec.reads.clear();
-    rec.running = Some(Running { level, started: Instant::now(), frames: 0, frames_limit: frames, seconds_limit: seconds });
+    rec.running = Some(Running {
+        level,
+        started: Instant::now(),
+        frames: 0,
+        frames_limit: frames,
+        seconds_limit: seconds,
+    });
     Ok(format!(
         "profile: recording ({level:?}{}{}); run commands, then `profile stop` and `profile summary`",
         frames.map_or(String::new(), |n| format!(", stops after {n} frames")),
@@ -291,7 +310,11 @@ fn status(json: bool) -> String {
     } else {
         format!(
             "profiler {state}; {}; summary {}",
-            if running { format!("recording {} frame(s), {elapsed:.1} s", frames) } else { "not recording".into() },
+            if running {
+                format!("recording {} frame(s), {elapsed:.1} s", frames)
+            } else {
+                "not recording".into()
+            },
             kept.map_or("none kept".into(), |n| format!("kept ({n} frame(s))")),
         )
     }

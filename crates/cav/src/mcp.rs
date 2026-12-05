@@ -422,7 +422,9 @@ impl Cav {
     fn profile_stop(&self, Parameters(args): Parameters<ProfileStopArgs>) -> Result<String, String> {
         answered("profile_stop", || {
             cav_prof::span!(L1, "mcp.profile_stop");
-            let line = args.save.map_or_else(|| "profile stop".to_owned(), |file| format!("profile stop save {file}"));
+            let line = args
+                .save
+                .map_or_else(|| "profile stop".to_owned(), |file| format!("profile stop save {file}"));
             self.session().engine.run_line(&line)
         })
     }
@@ -436,7 +438,11 @@ impl Cav {
             cav_prof::span!(L1, "mcp.profile_summary");
             if args.status == Some(true) {
                 let json = args.format.as_deref() == Some("json");
-                return self.session().engine.run_line(if json { "profile status --json" } else { "profile status" });
+                return self.session().engine.run_line(if json {
+                    "profile status --json"
+                } else {
+                    "profile status"
+                });
             }
             let mut line = String::from("profile summary");
             if let Some(top) = args.top {

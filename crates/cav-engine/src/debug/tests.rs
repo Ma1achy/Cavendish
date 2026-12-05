@@ -25,7 +25,14 @@ fn missing_handler(engine: &Engine, row: &Row) -> Option<String> {
         }
         _ => false,
     };
-    (!right).then(|| format!("{}: `{}` parses to {parsed:?}, which is not what a {} row does", row.id, row.line, row.kind.word()))
+    (!right).then(|| {
+        format!(
+            "{}: `{}` parses to {parsed:?}, which is not what a {} row does",
+            row.id,
+            row.line,
+            row.kind.word()
+        )
+    })
 }
 
 #[test]
@@ -46,7 +53,16 @@ fn the_table_loads_with_unique_prefixed_ids() {
         assert!(!r.label.is_empty() && !r.about.is_empty(), "{} says nothing", r.id);
     }
     // The task's own list is all there.
-    for id in ["overlay.lod_cut", "overlay.leaf_bounds", "overlay.octree_depth", "overlay.bands", "overlay.cache", "counters.cache", "counters.stream", "counters.read"] {
+    for id in [
+        "overlay.lod_cut",
+        "overlay.leaf_bounds",
+        "overlay.octree_depth",
+        "overlay.bands",
+        "overlay.cache",
+        "counters.cache",
+        "counters.stream",
+        "counters.read",
+    ] {
         assert!(row(id).is_ok(), "{id}");
     }
 }
@@ -65,7 +81,8 @@ fn every_row_has_a_console_handler() {
         kind,
         line: line.into(),
     };
-    let no_such_id = planted("overlay.nothing", Kind::View(ViewField::Leaves), "debug show overlay.nothing on");
+    let no_such_id =
+        planted("overlay.nothing", Kind::View(ViewField::Leaves), "debug show overlay.nothing on");
     assert!(missing_handler(&engine, &no_such_id).unwrap().contains("not a debug row"));
     let wrong_line = planted("overlay.leaf_bounds", Kind::View(ViewField::Leaves), "debug list");
     assert!(missing_handler(&engine, &wrong_line).is_some(), "a view row whose line is not a view command");
@@ -80,7 +97,8 @@ fn every_row_has_a_console_handler() {
 #[test]
 fn a_view_switches_its_own_field_and_no_other() {
     let engine = Engine::new();
-    let busy = Overlay { leaves: true, cut: Some(3), bands: true, world: WorldOverlay::Tower, ..Overlay::default() };
+    let busy =
+        Overlay { leaves: true, cut: Some(3), bands: true, world: WorldOverlay::Tower, ..Overlay::default() };
     for r in rows() {
         let Kind::View(field) = &r.kind else { continue };
         let on = field.set(busy, true);
@@ -92,7 +110,8 @@ fn a_view_switches_its_own_field_and_no_other() {
         let from_busy = field.set(busy, false);
         assert_eq!(from_busy.cut, busy.cut, "{}", r.id);
         // And the console line is that same change.
-        let Ok(Request::Do(Command::View(ViewCommand::Overlay { overlay, .. }))) = engine.parse(&r.line) else {
+        let Ok(Request::Do(Command::View(ViewCommand::Overlay { overlay, .. }))) = engine.parse(&r.line)
+        else {
             panic!("{}", r.id)
         };
         assert!(field.is_on(&overlay), "{}: the line switches it on", r.id);
@@ -126,7 +145,8 @@ fn debug_show_changes_a_pane_and_reports_it() {
 
 #[test]
 fn a_cap_is_stated_and_never_silent() {
-    let counters: Vec<Value> = (0..400).map(|n| json!({"name": format!("read.counter_{n}"), "value": n})).collect();
+    let counters: Vec<Value> =
+        (0..400).map(|n| json!({"name": format!("read.counter_{n}"), "value": n})).collect();
     let whole = json!({"schema": SCHEMA, "counters": counters});
     // Room enough: nothing dropped, the cap stated, `truncated` null.
     let big = cap_json(whole.clone(), 1 << 20, &["counters"]);
@@ -154,7 +174,10 @@ fn text_is_capped_in_lines_and_in_bytes_with_a_marker() {
     let text: String = (0..30).map(|n| format!("line {n}\n")).collect();
     let capped = cap_text(&text, 10, 1 << 20);
     assert_eq!(capped.lines().count(), 10);
-    assert!(capped.lines().last().unwrap().starts_with("… truncated: 9 of 30 lines shown (cap 10 lines)"), "{capped}");
+    assert!(
+        capped.lines().last().unwrap().starts_with("… truncated: 9 of 30 lines shown (cap 10 lines)"),
+        "{capped}"
+    );
     assert_eq!(cap_text("a\nb", 10, 100), "a\nb", "a short text is returned as it is");
     // Control: a 10-byte cap cuts and says so.
     let cut = cap_text(&text, 100, 10);
@@ -168,14 +191,40 @@ fn many(n: u64) -> Reading {
         profiler: "spans".into(),
         interval_s: 2.0,
         counters: (0..n)
-            .map(|i| CounterReading { name: format!("stream.cache_x{i}"), class: "state".into(), value: i, delta: i / 2 })
+            .map(|i| CounterReading {
+                name: format!("stream.cache_x{i}"),
+                class: "state".into(),
+                value: i,
+                delta: i / 2,
+            })
             .chain([
-                CounterReading { name: "stream.cache_hits".into(), class: "state".into(), value: 90, delta: 40 },
-                CounterReading { name: "stream.cache_misses".into(), class: "state".into(), value: 10, delta: 0 },
-                CounterReading { name: "store.bytes_read".into(), class: "state".into(), value: 4096, delta: 1000 },
+                CounterReading {
+                    name: "stream.cache_hits".into(),
+                    class: "state".into(),
+                    value: 90,
+                    delta: 40,
+                },
+                CounterReading {
+                    name: "stream.cache_misses".into(),
+                    class: "state".into(),
+                    value: 10,
+                    delta: 0,
+                },
+                CounterReading {
+                    name: "store.bytes_read".into(),
+                    class: "state".into(),
+                    value: 4096,
+                    delta: 1000,
+                },
             ])
             .collect(),
-        gauges: vec![GaugeReading { name: "gauge.store_bytes".into(), last: 1.0, p50: 1.0, p99: 2.0, max: 3.0 }],
+        gauges: vec![GaugeReading {
+            name: "gauge.store_bytes".into(),
+            last: 1.0,
+            p50: 1.0,
+            p99: 2.0,
+            max: 3.0,
+        }],
     }
 }
 
@@ -228,13 +277,19 @@ fn profile_lines_parse_to_their_requests() {
         Ok(Request::Profile(request)) => request,
         other => panic!("{line}: {other:?}"),
     };
-    assert_eq!(p("profile start"), ProfileRequest::Start { level: Level::Spans, frames: None, seconds: None });
+    assert_eq!(
+        p("profile start"),
+        ProfileRequest::Start { level: Level::Spans, frames: None, seconds: None }
+    );
     assert_eq!(
         p("profile start detail frames 30 seconds 2.5"),
         ProfileRequest::Start { level: Level::Detail, frames: Some(30), seconds: Some(2.5) }
     );
     assert_eq!(p("profile stop save out.json"), ProfileRequest::Stop { save: Some("out.json".into()) });
-    assert_eq!(p("profile summary top 3 --json --limit 900"), ProfileRequest::Summary { json: true, top: Some(3), limit: Some(900) });
+    assert_eq!(
+        p("profile summary top 3 --json --limit 900"),
+        ProfileRequest::Summary { json: true, top: Some(3), limit: Some(900) }
+    );
     assert_eq!(
         p("profile span read.tower frame 7 --json"),
         ProfileRequest::Span { name: "read.tower".into(), frame: Some(7), json: true, limit: None }
@@ -243,7 +298,17 @@ fn profile_lines_parse_to_their_requests() {
         p("profile diff a.json b.json"),
         ProfileRequest::Diff { a: "a.json".into(), b: "b.json".into(), json: false, limit: None }
     );
-    for bad in ["profile", "profile flame", "profile start loudly", "profile start frames x", "profile start seconds -1", "profile span", "profile diff a.json", "profile stop now", "debug dump counters.read --limit x"] {
+    for bad in [
+        "profile",
+        "profile flame",
+        "profile start loudly",
+        "profile start frames x",
+        "profile start seconds -1",
+        "profile span",
+        "profile diff a.json",
+        "profile stop now",
+        "debug dump counters.read --limit x",
+    ] {
         assert!(engine.parse(bad).is_err(), "`{bad}` should not parse");
     }
 }

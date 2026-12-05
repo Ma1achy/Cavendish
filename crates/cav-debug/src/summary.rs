@@ -85,7 +85,10 @@ pub fn build(snapshot: &Snapshot, meta: &Meta) -> Value {
             let top = f
                 .spans
                 .iter()
-                .filter(|r| r.depth > 0 || snapshot.callsites.get(r.callsite as usize).is_some_and(|c| c.name != "frame"))
+                .filter(|r| {
+                    r.depth > 0
+                        || snapshot.callsites.get(r.callsite as usize).is_some_and(|c| c.name != "frame")
+                })
                 .max_by_key(|r| r.duration_ns)
                 .and_then(|r| snapshot.callsites.get(r.callsite as usize))
                 .map(|c| c.name);
@@ -174,7 +177,11 @@ pub fn text(summary: &Value, top: usize) -> String {
         f["over_budget"]["n"], f["ring"],
     ));
     let spans = summary["spans"].as_array().map_or(&[][..], Vec::as_slice);
-    lines.push(format!("top {} of {} spans by self time (name count self% total p50/p99 file:line):", top.min(spans.len()), spans.len()));
+    lines.push(format!(
+        "top {} of {} spans by self time (name count self% total p50/p99 file:line):",
+        top.min(spans.len()),
+        spans.len()
+    ));
     for s in spans.iter().take(top) {
         lines.push(format!(
             "  {} {} {:.1}% total {:.2}ms p50 {:.1}us p99 {:.1}us {}:{}",
@@ -194,7 +201,11 @@ pub fn text(summary: &Value, top: usize) -> String {
         if of_class.is_empty() {
             continue;
         }
-        lines.push(format!("{class} counters ({}{}):", of_class.len(), if class == "work" { ", exact" } else { ", timing-dependent" }));
+        lines.push(format!(
+            "{class} counters ({}{}):",
+            of_class.len(),
+            if class == "work" { ", exact" } else { ", timing-dependent" }
+        ));
         for c in of_class.iter().take(room) {
             lines.push(format!("  {} {}", c["name"].as_str().unwrap_or("?"), c["value"]));
         }
@@ -206,7 +217,13 @@ pub fn text(summary: &Value, top: usize) -> String {
     if !gauges.is_empty() {
         lines.push(format!("gauges ({}):", gauges.len()));
         for g in gauges.iter().take(5) {
-            lines.push(format!("  {} p50 {} p99 {} max {}", g["name"].as_str().unwrap_or("?"), g["p50"], g["p99"], g["max"]));
+            lines.push(format!(
+                "  {} p50 {} p99 {} max {}",
+                g["name"].as_str().unwrap_or("?"),
+                g["p50"],
+                g["p99"],
+                g["max"]
+            ));
         }
     }
     lines.join("\n")

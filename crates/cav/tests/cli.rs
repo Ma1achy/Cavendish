@@ -1093,7 +1093,8 @@ fn cli_debug_has_every_row_of_the_table() {
     let rows = cav_engine::debug::rows();
     let missing: Vec<&str> = rows.iter().map(|r| r.id.as_str()).filter(|id| !help.contains(id)).collect();
     assert!(missing.is_empty(), "ids missing from `cav debug --help`: {missing:?}");
-    let listed: serde_json::Value = serde_json::from_str(&stdout(&cav(&["debug", "list", "--json"]))).unwrap();
+    let listed: serde_json::Value =
+        serde_json::from_str(&stdout(&cav(&["debug", "list", "--json"]))).unwrap();
     assert_eq!(listed["rows"].as_array().unwrap().len(), rows.len());
     assert_eq!(listed["schema"], "cav-debug/1");
     assert!(stdout(&cav(&["help"])).contains("debug <list|dump|show|profile>"));
