@@ -46,3 +46,9 @@ Rows S1, S2, S3 of `docs/slices/S29.md`.
 ## For the owner's PC
 - No GPU here. gpu tier: `cargo xtask gpu` (nothing of the renderer changed); `gpu_lanes_draw_each_tower_s_clock` (S3, `cav-app`) is **not written** (needs an adapter for its golden image): the lanes of a scene whose towers have different cycles, counts and starts (build one like `five_towers()` in `tower_schedules.rs`) should be looked at, each bar at its own tower's launch.
 - `cargo xtask oracle`, `validate --report --against <S6's tag>` and `web` not run here. `cav-app` was not built here (see below).
+
+## Other crates (this box, CPU)
+`cav-engine` all pass; `cav-plot` lib/bounded/committed pass. `cav` and `cav-plot` fail only in gpu-tier tests (no adapter) and
+`prof_tests::pr_p5_work_counters_are_thread_and_load_independent_and_match_ledger` (the profiler's counter set has `bake.shots` and
+`engine.commands` where the test's other run does not: profiler work, no counter was touched here; not investigated).
+`cav-app` was not built on Linux (winit); its timeline needs no change.
