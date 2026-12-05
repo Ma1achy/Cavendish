@@ -148,6 +148,12 @@ pub struct ArraySpec {
     /// taken. The default is one shot every cycle, all taken.
     #[serde(default)]
     pub schedule: ScheduleSpec,
+    /// The noise of every tower that has none of its own (TASK-S11-08, [`crate::noise`]), or
+    /// none. Each tower's random numbers are keyed by its own number, so one default gives
+    /// each tower its own draw. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub noise: Option<crate::noise::NoiseSpec>,
 }
 
 /// The array's cadence: how the launch times depart from one shot every `cycle`, and which
@@ -492,6 +498,12 @@ pub struct TowerSpec {
     #[schemars(length(min = 1, max = 200))]
     #[schemars(extend("x-stage" = "nothing"))]
     pub folder: Option<String>,
+    /// This tower's own noise (TASK-S11-08, [`crate::noise`]), or the array's default when
+    /// absent. Giving it a spec with no noise in it makes this tower silent whatever the array
+    /// says. Not written when absent. Its random numbers are keyed by this tower's number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub noise: Option<crate::noise::NoiseSpec>,
 }
 
 /// A tower's own instrument, as the parts in which it differs from the array's: each field is
@@ -610,6 +622,7 @@ impl TowerSpec {
             timing: TimingSpec::default(),
             instrument: None,
             folder: None,
+            noise: None,
         }
     }
 }
@@ -976,7 +989,7 @@ impl Default for ArraySpec {
             .enumerate()
             .map(|(i, p)| TowerSpec::at(&format!("tower {}", i + 1), [p[0], p[1], 0.0]))
             .collect();
-        Self { instrument: InstrumentSpec::default(), towers, schedule: ScheduleSpec::default() }
+        Self { instrument: InstrumentSpec::default(), towers, schedule: ScheduleSpec::default(), noise: None }
     }
 }
 
@@ -1247,6 +1260,7 @@ impl SceneSpec {
             injection.validate(&format!("injections[{n}]"), self.array.towers.len()).map_err(SpecError)?;
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
+        crate::noise::check(self).map_err(SpecError)?;
         // What only the whole scene can say: frames that name bodies, that do not go in a circle,
         // and sequences and repeats that meet with the frames in place (TASK-S6-10).
         if self.bodies.iter().any(|b| !b.motion.is_plain()) {
