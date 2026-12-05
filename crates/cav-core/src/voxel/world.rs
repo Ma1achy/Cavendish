@@ -1323,4 +1323,55 @@ mod tests {
         assert!((chunk.tree.body().centre.x - m.centre.x).abs() > 0.1);
         assert_eq!(chunk.palette, [0, 1]);
     }
+
+    /// K2, the offsets (TASK-S24-03). Criterion, written first: on a dyadic pitch (1/8 m), a world
+    /// moved by `2²⁴ m` east and `−2²³ m` north, with the view's origin moved with it, gives every
+    /// brick's offset (levels 0..=11, keys to ±2⁴⁰, through the planet's edge) the same bits as the
+    /// unmoved world. Control: the absolute corners handed to the GPU as `f32` are, at that
+    /// distance, at least one cell (1/8 m) from the offsets, for some key.
+    #[test]
+    fn brick_offsets_are_formed_in_f64_and_the_same_far_away() {
+        let pitch = 0.125;
+        let near = WorldGrid { origin: Vec3::new(9.0625, -17.03125, 0.0), pitch, supersample: 1 };
+        let shift = Vec3::new(16_777_216.0, -8_388_608.0, 0.0);
+        let far = WorldGrid { origin: near.origin + shift, ..near };
+        let mut worst_f32: f64 = 0.0;
+        let keys = [
+            ChunkKey::new(0, 0, 0),
+            ChunkKey::new(1, -1, 5),
+            ChunkKey::new(-7, 300, 2),
+            ChunkKey::new(1 << 20, -(1 << 20) + 3, 11),
+            ChunkKey::new(1 << 40, -(1 << 40), (1 << 40) - 1),
+        ];
+        for level in 0..=11u8 {
+            for key in keys {
+                for from in [Vec3::new(3.5, -9.25, 1.0), Vec3::new(-100.0, 40.0, -3.0)] {
+                    let a = near.brick_lo_from(level, key, from);
+                    let b = far.brick_lo_from(level, key, from + shift);
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                        "level {level}, key {key:?}"
+                    );
+                    // Control: the corner as an absolute `f32`, then offset (what the draw did
+                    // before), at the moved world.
+                    if key.x.abs() < 1 << 20 {
+                        let lo = far.brick_box(level, key).lo;
+                        let absolute = [lo.x as f32, lo.y as f32, lo.z as f32];
+                        let from_far = from + shift;
+                        let wrong = [
+                            f64::from(absolute[0]) - from_far.x,
+                            f64::from(absolute[1]) - from_far.y,
+                            f64::from(absolute[2]) - from_far.z,
+                        ];
+                        worst_f32 = worst_f32
+                            .max((wrong[0] - b.x).abs())
+                            .max((wrong[1] - b.y).abs())
+                            .max((wrong[2] - b.z).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst_f32 >= pitch, "control: absolute f32 corners are off by {worst_f32} m, under a cell");
+    }
 }
