@@ -408,6 +408,8 @@ fn largest_scene() -> SceneSpec {
     let room = scene.room.as_mut().unwrap();
     (room.origin, room.size) = ([corner; 3], [limits::ROOM_SIZE; 3]);
     scene.floor = Some(cav_sim::FloorSpec {
+        friction: None,
+        restitution: None,
         height: corner,
         kind: cav_sim::FloorKind::HalfSpace,
         density: 2400.0,

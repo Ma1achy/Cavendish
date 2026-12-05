@@ -1754,6 +1754,8 @@ fn editing_a_live_frame_or_its_coupled_partner_recomputes_a_rider() {
     let mut mat_scene = dev::point();
     mat_scene.duration = 4.0;
     mat_scene.materials = vec![cav_sim::materials::MaterialSpec {
+        friction: None,
+        restitution: None,
         label: "carrier_alloy".into(),
         density: 1_000.0,
         colour: "#808080".into(),
