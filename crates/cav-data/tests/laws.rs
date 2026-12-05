@@ -31,7 +31,10 @@ fn ks_p(sorted: &[f64], cdf: impl Fn(f64) -> f64) -> f64 {
         })
         .fold(0.0_f64, f64::max);
     let lambda = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * d;
-    (1..100).map(|j| 2.0 * (-1.0_f64).powi(j - 1) * (-2.0 * f64::from(j * j) * lambda * lambda).exp()).sum::<f64>().clamp(0.0, 1.0)
+    (1..100)
+        .map(|j| 2.0 * (-1.0_f64).powi(j - 1) * (-2.0 * f64::from(j * j) * lambda * lambda).exp())
+        .sum::<f64>()
+        .clamp(0.0, 1.0)
 }
 
 fn sorted(mut v: Vec<f64>) -> Vec<f64> {
@@ -44,7 +47,9 @@ fn sorted(mut v: Vec<f64>) -> Vec<f64> {
 fn phi(x: f64) -> f64 {
     // Abramowitz and Stegun 26.2.17's error is 7.5e-8: far below the KS resolution at N = 1e5.
     let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
-    let poly = t * (0.319_381_530 + t * (-0.356_563_782 + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
+    let poly = t
+        * (0.319_381_530
+            + t * (-0.356_563_782 + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
     let tail = (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt() * poly;
     if x >= 0.0 { 1.0 - tail } else { tail }
 }
@@ -111,7 +116,9 @@ fn laws_draw_their_distributions() {
 #[test]
 fn the_detectors_fire_on_a_uniform_missing_its_top_bin() {
     let short: Vec<f64> = sorted(
-        (0..N).map(|k| 2.0 + 3.0 * 0.99 * cav_core::cadence::unit(cav_data::scene_seed(7, k), 0x11_0002, 3, 0)).collect(),
+        (0..N)
+            .map(|k| 2.0 + 3.0 * 0.99 * cav_core::cadence::unit(cav_data::scene_seed(7, k), 0x11_0002, 3, 0))
+            .collect(),
     );
     let p = ks_p(&short, |x| (x - 2.0) / 3.0);
     assert!(p < 1e-3, "KS must reject a uniform that stops 1 % short: p = {p}");

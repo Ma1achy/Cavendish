@@ -38,8 +38,8 @@ use cav_core::time::Time;
 use cav_data::events::{EventKind, EventLog, EventRow, Firing, Mark};
 use cav_data::fields::{self, REFERENCE, Table};
 use cav_data::spec::{
-    DatasetSpec, Extent, FieldsSpec, NoiseSpec, Reference, ShardSpec, Source, SplitBy, SplitSpec, StoreSpec, Vary,
-    WindowSpec,
+    DatasetSpec, Extent, FieldsSpec, NoiseSpec, Reference, ShardSpec, Source, SplitBy, SplitSpec, StoreSpec,
+    Vary, WindowSpec,
 };
 use cav_data::split::{Side, Splitter, leaks};
 use cav_data::window::{Arrays, Data, Request, read_signal, read_window};
@@ -116,10 +116,17 @@ fn every_column_a_window_writes_is_in_the_reference() {
             })
             .collect();
         assert_eq!(column.shape, expected, "{name}: shape {}", field.shape_text());
-        assert_eq!(column.data.len(), expected.iter().product::<usize>(), "{name}: the values fill the shape");
+        assert_eq!(
+            column.data.len(),
+            expected.iter().product::<usize>(),
+            "{name}: the values fill the shape"
+        );
     }
     for name in &written {
-        assert!(REFERENCE.iter().any(|f| f.qualified() == *name), "`{name}` is written and not in the reference");
+        assert!(
+            REFERENCE.iter().any(|f| f.qualified() == *name),
+            "`{name}` is written and not in the reference"
+        );
     }
     assert!(REFERENCE.iter().any(|f| f.table == Table::Events));
     // Control: a column planted outside the reference is refused at build, named.
@@ -146,7 +153,11 @@ fn targets_are_aligned_at_each_readout() {
         let (rows, towers) = (shots.most(), shots.towers());
         let exists: Vec<_> = made.spec.bodies.iter().map(cav_sim::BodySpec::exists).collect();
         let place = |n: usize, time: Time| -> [f64; 3] {
-            if time >= exists[n].0 && time <= exists[n].1 { poses.position(n, time).to_array() } else { [f64::NAN; 3] }
+            if time >= exists[n].0 && time <= exists[n].1 {
+                poses.position(n, time).to_array()
+            } else {
+                [f64::NAN; 3]
+            }
         };
         let mut checked = 0;
         for d in 0..towers {
@@ -155,7 +166,11 @@ fn targets_are_aligned_at_each_readout() {
                     let want = place(n, shots.readout(d, k));
                     let at = ((k * towers + d) * bodies + n) * 3;
                     for axis in 0..3 {
-                        assert_eq!(position[at + axis].to_bits(), want[axis].to_bits(), "{scene} tower {d} shot {k} body {n}");
+                        assert_eq!(
+                            position[at + axis].to_bits(),
+                            want[axis].to_bits(),
+                            "{scene} tower {d} shot {k} body {n}"
+                        );
                     }
                     checked += 1;
                 }
@@ -170,7 +185,11 @@ fn targets_are_aligned_at_each_readout() {
             for axis in 0..3 {
                 assert_eq!(at_ref[n * 3 + axis].to_bits(), p[axis].to_bits(), "{scene} @ref body {n}");
                 if p[0].is_finite() {
-                    assert_eq!(v_ref[n * 3 + axis].to_bits(), v[axis].to_bits(), "{scene} velocity@ref body {n}");
+                    assert_eq!(
+                        v_ref[n * 3 + axis].to_bits(),
+                        v[axis].to_bits(),
+                        "{scene} velocity@ref body {n}"
+                    );
                 }
             }
         }
@@ -191,11 +210,16 @@ fn targets_are_aligned_at_each_readout() {
             });
             moved += usize::from(differs);
         }
-        println!("{scene}: {checked} placements; {moved} of {offset_towers} offset towers differ at nominal times");
+        println!(
+            "{scene}: {checked} placements; {moved} of {offset_towers} offset towers differ at nominal times"
+        );
         if scene == "staggered" {
             assert_eq!(offset_towers, 4, "staggered: four towers have an offset");
         }
-        assert_eq!(moved, offset_towers, "{scene}: aligned at nominal times must differ on every offset tower");
+        assert_eq!(
+            moved, offset_towers,
+            "{scene}: aligned at nominal times must differ on every offset tower"
+        );
     }
 }
 
@@ -247,8 +271,13 @@ fn firings_and_marks_are_event_rows() {
     // Every row of the log is in exactly one of the two windows: 6 rows from 7 events minus none.
     assert_eq!(first.len() + second.len(), log.rows().len());
     // Control: an edge rule inclusive at both ends puts the impulse in both windows.
-    let both = |w: [Time; 2]| log.rows().iter().filter(|r: &&EventRow| r.start >= w[0] && r.start <= w[1]).count();
-    assert_eq!(both([t(0.0), t(10.0)]) + both([t(10.0), t(20.0)]), log.rows().len() + 1, "the control double-counts the edge");
+    let both =
+        |w: [Time; 2]| log.rows().iter().filter(|r: &&EventRow| r.start >= w[0] && r.start <= w[1]).count();
+    assert_eq!(
+        both([t(0.0), t(10.0)]) + both([t(10.0), t(20.0)]),
+        log.rows().len() + 1,
+        "the control double-counts the edge"
+    );
     assert_ne!(first.len() + second.len(), both([t(0.0), t(10.0)]) + both([t(10.0), t(20.0)]));
 }
 
@@ -263,7 +292,9 @@ fn recorded_and_marked_windows() {
     let a = read_window(&request(&scene, window, &log)).unwrap();
     let shots = Shots::window(&scene, window).unwrap();
     let (towers, rows) = (shots.towers(), shots.most());
-    let (Data::Bool(recorded), Data::Bool(mask)) = (&a.get("shots.recorded").unwrap().data, &a.get("shots.mask").unwrap().data) else {
+    let (Data::Bool(recorded), Data::Bool(mask)) =
+        (&a.get("shots.recorded").unwrap().data, &a.get("shots.mask").unwrap().data)
+    else {
         panic!()
     };
     let (mut off_cells, mut taken_off) = (0, 0);
@@ -284,7 +315,10 @@ fn recorded_and_marked_windows() {
             }
         }
     }
-    assert!(off_cells >= 5 && taken_off >= 5, "the gap holds shots ({off_cells}) that were taken ({taken_off})");
+    assert!(
+        off_cells >= 5 && taken_off >= 5,
+        "the gap holds shots ({off_cells}) that were taken ({taken_off})"
+    );
     // Control: a mask from `taken` alone keeps them.
     assert!(taken_off > 0, "a mask from `taken` alone would keep {taken_off} unrecorded shots");
     // The gap is also an event row.
@@ -292,7 +326,11 @@ fn recorded_and_marked_windows() {
     assert_eq!(kinds, &vec!["gap".to_owned()]);
 
     // The label filter over windows of 10 s tiling [0, 100): the mark runs 23 to 41.
-    let log = EventLog::new(&[], &[Mark { time: t(23.0), label: "storm".into() }, Mark { time: t(41.0), label: "storm/end".into() }], &[]);
+    let log = EventLog::new(
+        &[],
+        &[Mark { time: t(23.0), label: "storm".into() }, Mark { time: t(41.0), label: "storm/end".into() }],
+        &[],
+    );
     let windows: Vec<[Time; 2]> = (0..10).map(|i| [t(10.0 * i as f64), t(10.0 * (i + 1) as f64)]).collect();
     let touching: Vec<usize> = (0..10).filter(|&i| log.overlaps("storm", windows[i])).collect();
     let rest: Vec<usize> = (0..10).filter(|&i| !log.overlaps("storm", windows[i])).collect();
@@ -300,7 +338,8 @@ fn recorded_and_marked_windows() {
     assert_eq!(touching, vec![2, 3, 4]);
     assert_eq!(rest, vec![0, 1, 5, 6, 7, 8, 9]);
     // Control: filtering on the mark's start alone finds window 2 only and misses 3 and 4.
-    let by_start: Vec<usize> = (0..10).filter(|&i| windows[i][0] <= t(23.0) && t(23.0) < windows[i][1]).collect();
+    let by_start: Vec<usize> =
+        (0..10).filter(|&i| windows[i][0] <= t(23.0) && t(23.0) < windows[i][1]).collect();
     assert_eq!(by_start, vec![2]);
     assert_ne!(by_start, touching);
 }
@@ -320,7 +359,10 @@ fn ulps_apart(a: f64, b: f64, scale: f64) -> f64 {
 fn d7_shots(mass_error: f64) -> Vec<(f64, f64, f64)> {
     let mut s = scenes_spec("pass", 6.0, 100);
     if let Source::Scenes { vary, .. } = &mut s.source {
-        vary.push(Vary { path: "bodies[0].mass".into(), law: cav_data::law::Law::Uniform { low: 1.0, high: 200.0 } });
+        vary.push(Vary {
+            path: "bodies[0].mass".into(),
+            law: cav_data::law::Law::Uniform { low: 1.0, high: 200.0 },
+        });
     }
     s.store = StoreSpec::UnitMass { body: "lift".into() };
     let d = Dataset::new(s).unwrap();
@@ -340,7 +382,11 @@ fn d7_shots(mass_error: f64) -> Vec<(f64, f64, f64)> {
         for tower in 0..towers {
             for shot in 0..shots.count(tower) {
                 let at = shots.starts[tower] + shot;
-                out.push((phase[shot * towers + tower], signal.gradiometer[at], signal.lower[at].abs().max(signal.upper[at].abs())));
+                out.push((
+                    phase[shot * towers + tower],
+                    signal.gradiometer[at],
+                    signal.lower[at].abs().max(signal.upper[at].abs()),
+                ));
             }
         }
     }
@@ -367,8 +413,13 @@ fn a_unit_mass_window_scales_within_the_reads_own_tolerance() {
     assert!(shots.len() >= 1500, "{} shots compared", shots.len());
     let worst_of_phase = shots.iter().map(|&(a, b, _)| ulps_apart(a, b, b)).fold(0.0_f64, f64::max);
     let worst_abs = shots.iter().map(|&(a, b, _)| (a - b).abs()).fold(0.0_f64, f64::max);
-    println!("D7: worst {worst_of_phase:.1} ulp of |phase|; worst absolute error {worst_abs:e} rad (read tolerance 1e-10)");
-    assert!(worst_of_phase > 2.0, "the brief's bar (2 ulp of |phase|) is missed, and the record says so: {worst_of_phase}");
+    println!(
+        "D7: worst {worst_of_phase:.1} ulp of |phase|; worst absolute error {worst_abs:e} rad (read tolerance 1e-10)"
+    );
+    assert!(
+        worst_of_phase > 2.0,
+        "the brief's bar (2 ulp of |phase|) is missed, and the record says so: {worst_of_phase}"
+    );
     let bar = 1e-3 * cav_core::forward::PHASE_TOLERANCE;
     assert!(worst_abs <= bar, "stored × M differs from the read by {worst_abs:e} rad, more than {bar:e}");
     // Control: a mass wrong by 1e-12 of itself is above the bar, so the bar sees a wrong scaling.
@@ -425,7 +476,10 @@ fn unit_mass_is_refused_where_the_phase_is_not_linear_in_the_mass() {
     let mut s3 = scenes_spec(file.to_str().unwrap(), 2.0, 2);
     s3.store = StoreSpec::UnitMass { body: "lift".into() };
     if let Source::Scenes { vary, .. } = &mut s3.source {
-        vary.push(Vary { path: "bodies[0].shape.pitch".into(), law: cav_data::law::Law::Uniform { low: 0.01, high: 0.02 } });
+        vary.push(Vary {
+            path: "bodies[0].shape.pitch".into(),
+            law: cav_data::law::Law::Uniform { low: 0.01, high: 0.02 },
+        });
     }
     match Dataset::new(s3.clone()) {
         Err(SpecError::UnitMass { why, .. }) => assert!(why.contains("bodies[0].shape.pitch"), "{why}"),
@@ -434,7 +488,10 @@ fn unit_mass_is_refused_where_the_phase_is_not_linear_in_the_mass() {
     // Control: the same body with nothing varied but its mass is accepted.
     if let Source::Scenes { vary, .. } = &mut s3.source {
         vary.clear();
-        vary.push(Vary { path: "bodies[0].mass".into(), law: cav_data::law::Law::Uniform { low: 1.0, high: 2.0 } });
+        vary.push(Vary {
+            path: "bodies[0].mass".into(),
+            law: cav_data::law::Law::Uniform { low: 1.0, high: 2.0 },
+        });
     }
     assert!(Dataset::new(s3).is_ok());
 }
@@ -485,7 +542,10 @@ fn long_run_windows_are_the_run_and_split_by_block() {
             }
         }
         let start = w.interval[0].since(Time::ZERO);
-        assert!((0.0..=years).contains(&start) && start * 1024.0 == (start * 1024.0).floor(), "start {start} on the grid");
+        assert!(
+            (0.0..=years).contains(&start) && start * 1024.0 == (start * 1024.0).floor(),
+            "start {start} on the grid"
+        );
         late += usize::from(start > 0.9 * years);
     }
     assert!(late > 50, "windows reach the end of the run ({late} in the last tenth)");
@@ -504,7 +564,12 @@ fn long_run_windows_are_the_run_and_split_by_block() {
             if sa == sb {
                 continue;
             }
-            let (a0, a1, b0, b1) = (a.interval[0].since(Time::ZERO), a.interval[1].since(Time::ZERO), b.interval[0].since(Time::ZERO), b.interval[1].since(Time::ZERO));
+            let (a0, a1, b0, b1) = (
+                a.interval[0].since(Time::ZERO),
+                a.interval[1].since(Time::ZERO),
+                b.interval[0].since(Time::ZERO),
+                b.interval[1].since(Time::ZERO),
+            );
             let gap = (b0 - a1).max(a0 - b1);
             assert!(gap >= 300.0, "windows {} and {} are on two sides {gap} s apart", a.index, b.index);
         }
@@ -515,7 +580,9 @@ fn long_run_windows_are_the_run_and_split_by_block() {
 
     // Control: the same windows split by window index share blocks across sides.
     let by_index = Splitter::new("d5", 0.2, 0.2);
-    let pairs: Vec<(String, Side)> = (0..1000).map(|i| (format!("block {}", d.window(i).unwrap().block.unwrap()), by_index.side(&i.to_string()))).collect();
+    let pairs: Vec<(String, Side)> = (0..1000)
+        .map(|i| (format!("block {}", d.window(i).unwrap().block.unwrap()), by_index.side(&i.to_string())))
+        .collect();
     let n = leaks(pairs.iter().map(|(u, s)| (u.as_str(), *s)));
     assert!(n > 0, "splitting by window index must leak blocks across sides: {n}");
     println!("D5 control: split by window index leaks {n} blocks");
@@ -555,8 +622,13 @@ fn a_recorded_run_is_windowed_in_order() {
                     },
                     w.arrays.f64("shots.readout_time")[k * towers + tower],
                 );
-                let at = (0..shots.count(tower)).find(|&j| shots.readout(tower, j) == readout).expect("a shot of the run");
-                assert_eq!(phase[k * towers + tower].to_bits(), signal.gradiometer[shots.starts[tower] + at].to_bits());
+                let at = (0..shots.count(tower))
+                    .find(|&j| shots.readout(tower, j) == readout)
+                    .expect("a shot of the run");
+                assert_eq!(
+                    phase[k * towers + tower].to_bits(),
+                    signal.gradiometer[shots.starts[tower] + at].to_bits()
+                );
                 seen += 1;
             }
         }

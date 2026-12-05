@@ -22,7 +22,8 @@
 
 use cav_data::law::{Law, Literal};
 use cav_data::spec::{
-    DatasetSpec, Extent, FieldsSpec, NoiseSpec, Reference, ShardSpec, Source, SplitSpec, StoreSpec, Vary, WindowSpec,
+    DatasetSpec, Extent, FieldsSpec, NoiseSpec, Reference, ShardSpec, Source, SplitSpec, StoreSpec, Vary,
+    WindowSpec,
 };
 use cav_data::{Dataset, SpecError};
 use cav_sim::paths::{self, Kind};
@@ -54,7 +55,10 @@ fn six_laws() -> Vec<(&'static str, Law)> {
         ("array.instrument.kicks", Law::IntUniform { low: 500, high: 1500 }),
         (
             "array.schedule.loss",
-            Law::Choice { values: vec![Literal::Number(0.0), Literal::Number(0.1)], weights: Some(vec![0.7, 0.3]) },
+            Law::Choice {
+                values: vec![Literal::Number(0.0), Literal::Number(0.1)],
+                weights: Some(vec![0.7, 0.3]),
+            },
         ),
     ]
 }
@@ -83,7 +87,12 @@ fn scene_k_does_not_depend_on_the_count() {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     let small = &small;
-                    scope.spawn(move || (0..1000).filter(|k| k % threads == t).map(|k| (k, scene_bytes(small, k))).collect::<Vec<_>>())
+                    scope.spawn(move || {
+                        (0..1000)
+                            .filter(|k| k % threads == t)
+                            .map(|k| (k, scene_bytes(small, k)))
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .collect();
             for h in handles {
@@ -169,18 +178,29 @@ fn a_law_on_a_path_that_does_not_exist_is_refused_naming_the_nearest() {
         other => panic!("expected UnknownPath, got {other:?}"),
     }
     // Control: the right spelling is accepted.
-    assert!(Dataset::new(spec("pass", vec![("bodies[0].mass", Law::Uniform { low: 1.0, high: 2.0 })], 10, 1)).is_ok());
+    assert!(
+        Dataset::new(spec("pass", vec![("bodies[0].mass", Law::Uniform { low: 1.0, high: 2.0 })], 10, 1))
+            .is_ok()
+    );
 }
 
 #[test]
 fn a_draw_outside_the_bounds_is_a_ledger_entry() {
-    let d = Dataset::new(spec("pass", vec![("bodies[0].mass", Law::Uniform { low: 2.0e12, high: 3.0e12 })], 3, 1)).unwrap();
+    let d = Dataset::new(spec(
+        "pass",
+        vec![("bodies[0].mass", Law::Uniform { low: 2.0e12, high: 3.0e12 })],
+        3,
+        1,
+    ))
+    .unwrap();
     let e = d.scene(0).unwrap_err();
     assert_eq!((e.stage.name(), e.code, e.subject.as_str()), ("vary", "out_of_bounds", "bodies[0].mass"));
     assert!(e.value.as_deref().is_some_and(|v| v.contains('e') || v.len() > 10), "the value: {:?}", e.value);
     assert_eq!(e.bound.as_deref(), Some("at most 1000000000000 kg"));
     // A negative mass: the exclusive minimum.
-    let d = Dataset::new(spec("pass", vec![("bodies[0].mass", Law::Uniform { low: -2.0, high: -1.0 })], 3, 1)).unwrap();
+    let d =
+        Dataset::new(spec("pass", vec![("bodies[0].mass", Law::Uniform { low: -2.0, high: -1.0 })], 3, 1))
+            .unwrap();
     assert_eq!(d.scene(1).unwrap_err().bound.as_deref(), Some("above 0 kg"));
 }
 
@@ -258,28 +278,43 @@ fn vary_reaches_every_path() {
                 let v = n.as_i64().unwrap();
                 Law::IntUniform { low: v, high: v }
             }
-            serde_json::Value::Number(n) => Law::Uniform { low: n.as_f64().unwrap(), high: n.as_f64().unwrap().next_up() },
+            serde_json::Value::Number(n) => {
+                Law::Uniform { low: n.as_f64().unwrap(), high: n.as_f64().unwrap().next_up() }
+            }
             serde_json::Value::Bool(b) => Law::Fixed(Literal::Flag(*b)),
             serde_json::Value::String(s) => Law::Fixed(Literal::Text(s.clone())),
             _ => unreachable!(),
         };
         tried += 1;
-        let result = Dataset::new(spec(file.to_str().unwrap(), vec![(e.path.as_str(), law)], 1, 3)).map_err(|e| e.to_string()).and_then(|d| {
-            let made = d.scene(0).map_err(|e| e.message)?;
-            let got = paths::get(&made.spec.to_value(), &e.path).map_err(|e| e)?.clone();
-            let near = |a: &serde_json::Value, b: &serde_json::Value| match (a.as_f64(), b.as_f64()) {
-                (Some(x), Some(y)) => (x - y).abs() <= y.abs() * 1e-12 + 1e-300,
-                _ => a == b,
-            };
-            if near(&got, &accepted) { Ok(()) } else { Err(format!("the scene holds {got}, not {accepted}")) }
-        });
+        let result = Dataset::new(spec(file.to_str().unwrap(), vec![(e.path.as_str(), law)], 1, 3))
+            .map_err(|e| e.to_string())
+            .and_then(|d| {
+                let made = d.scene(0).map_err(|e| e.message)?;
+                let got = paths::get(&made.spec.to_value(), &e.path).map_err(|e| e)?.clone();
+                let near = |a: &serde_json::Value, b: &serde_json::Value| match (a.as_f64(), b.as_f64()) {
+                    (Some(x), Some(y)) => (x - y).abs() <= y.abs() * 1e-12 + 1e-300,
+                    _ => a == b,
+                };
+                if near(&got, &accepted) {
+                    Ok(())
+                } else {
+                    Err(format!("the scene holds {got}, not {accepted}"))
+                }
+            });
         if let Err(why) = result {
             failed.push(format!("{}: {why}", e.path));
         }
     }
-    assert!(failed.is_empty(), "paths that could not be varied ({} of {tried}): {:#?}", failed.len(), &failed[..failed.len().min(10)]);
+    assert!(
+        failed.is_empty(),
+        "paths that could not be varied ({} of {tried}): {:#?}",
+        failed.len(),
+        &failed[..failed.len().min(10)]
+    );
     assert!(tried > 250, "only {tried} paths were tried ({skipped} skipped): the scene is too small a test");
-    println!("vary_reaches_every_path: {tried} paths varied, {skipped} that `cav set` takes no neighbouring value for");
+    println!(
+        "vary_reaches_every_path: {tried} paths varied, {skipped} that `cav set` takes no neighbouring value for"
+    );
 }
 
 // ======================================= D8 =======================================
@@ -309,7 +344,10 @@ fn d8_laws() -> Vec<(&'static str, Law)> {
         ("bodies[0].mass", Law::Uniform { low: -0.4, high: 99.0 }),
         (
             "bodies[1].motion.Static.position[0]",
-            Law::Choice { values: vec![Literal::Number(10.0), Literal::Number(0.0)], weights: Some(vec![0.97, 0.03]) },
+            Law::Choice {
+                values: vec![Literal::Number(10.0), Literal::Number(0.0)],
+                weights: Some(vec![0.97, 0.03]),
+            },
         ),
         ("bodies[0].appears", Law::Uniform { low: 0.0, high: 2.0 }),
         ("bodies[0].vanishes", Law::Uniform { low: 0.2, high: 100.0 }),
@@ -336,7 +374,11 @@ fn a_failed_scene_is_a_ledger_entry() {
     // The scene: `pass`, and a second body at rest at (10, 0, 5); the planted law puts that one at
     // x = 0, on tower 1's axis, in the atoms' path.
     let mut at_rest = cav_sim::dev::pass();
-    at_rest.bodies.push(cav_sim::BodySpec::moving("rest", 5.0, cav_sim::Motion::Static { position: [10.0, 0.0, 5.0] }));
+    at_rest.bodies.push(cav_sim::BodySpec::moving(
+        "rest",
+        5.0,
+        cav_sim::Motion::Static { position: [10.0, 0.0, 5.0] },
+    ));
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("at-rest.ron");
     std::fs::write(&file, at_rest.to_ron()).unwrap();
     let mut s = spec(file.to_str().unwrap(), d8_laws(), 1000, root);
@@ -345,23 +387,39 @@ fn a_failed_scene_is_a_ledger_entry() {
     let built = d.build(0..1000);
     let expected: Vec<(u64, &str)> = (0..1000).filter_map(|k| planted(root, k).map(|c| (k, c))).collect();
     assert_eq!(expected.len(), 37);
-    assert_eq!(built.windows.len() + built.ledger.total() as usize, 1000, "every scene is built or in the ledger");
+    assert_eq!(
+        built.windows.len() + built.ledger.total() as usize,
+        1000,
+        "every scene is built or in the ledger"
+    );
     assert_eq!(built.ledger.total(), 37, "ledger: {:?}", built.ledger.counts);
     assert_eq!(built.windows.len(), 963);
     // Each entry is at the scene the predicate names, with a stage, a source and a code.
-    assert_eq!(built.ledger.entries.iter().map(|e| e.index).collect::<Vec<_>>(), expected.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+    assert_eq!(
+        built.ledger.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+        expected.iter().map(|(k, _)| *k).collect::<Vec<_>>()
+    );
     for (entry, (_, kind)) in built.ledger.entries.iter().zip(&expected) {
         assert!(!entry.subject.is_empty() && !entry.message.is_empty(), "{entry:?}");
         match *kind {
-            "out_of_bounds" => assert_eq!((entry.stage.name(), entry.code, entry.subject.as_str()), ("vary", "out_of_bounds", "bodies[0].mass")),
+            "out_of_bounds" => assert_eq!(
+                (entry.stage.name(), entry.code, entry.subject.as_str()),
+                ("vary", "out_of_bounds", "bodies[0].mass")
+            ),
             "invalid_scene" => assert_eq!((entry.stage.name(), entry.code), ("scene", "invalid_scene")),
             _ => assert_eq!(entry.stage.name(), "read", "a body on the atoms' path: {entry:?}"),
         }
     }
-    println!("D8 root seed {root}: out of bounds / invalid / through the arm = {kinds:?}; codes {:?}", built.ledger.counts);
+    println!(
+        "D8 root seed {root}: out of bounds / invalid / through the arm = {kinds:?}; codes {:?}",
+        built.ledger.counts
+    );
 
     // Control: a build that raises a failure as an error stops at the first and misses the count.
     let stopped = (0..1000_u64).try_fold(0_usize, |built, k| d.window(k).map(|_| built + 1)).unwrap_err();
     assert_eq!(stopped.index, expected[0].0);
-    assert!(expected[0].0 < 962, "the first failure comes before the last scene, so the count would be short");
+    assert!(
+        expected[0].0 < 962,
+        "the first failure comes before the last scene, so the count would be short"
+    );
 }
