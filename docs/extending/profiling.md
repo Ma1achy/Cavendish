@@ -23,7 +23,7 @@ cav profile schema                              # prints the JSON Schema
 
 Scripts: `flythrough` (with `--drain` the streaming is synchronous, so the work counters repeat),
 `read`, `bake`, `exec`. `--threads n` re-runs the binary with the thread count set (the workspace
-forbids `unsafe`, so the environment is the only way in). `--budget-ms` (the frame script only) and `--budget-s` (any script) turn a time into a failing exit code. `--size` is 1 to 8192 a side and `--max-frame-ms` is finite and above 0; a flight that a slow frame stops is marked `STOPPED-EARLY=n/asked` in the verdict and `frames.stopped_early` in the summary.
+forbids `unsafe`, so the environment is the only way in). `--budget-ms` (the frame script only) and `--budget-s` (any script) turn a time into a failing exit code. `--size` is 1 to 8192 a side and `--max-frame-ms` is finite and above 0; a flight that a slow frame stops is marked `STOPPED-EARLY=n/asked` in the verdict and the summary's `stopped_early` field.
 
 ## Reading the result
 
