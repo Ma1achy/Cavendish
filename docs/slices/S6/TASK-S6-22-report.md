@@ -64,6 +64,12 @@ Idea for `plan/IDEAS.md`: a front fraction model that depends on wheelbase and o
 Part library as profiles (S6-23), wheels (S6-24), kinematics (S6-25), attitude (S6-26), loading (S6-27) are their own tasks. No speed claim
 is made, so no profiler spans were added; the whole vehicle test group runs in 0.02 s (debug).
 
+## Tiers run here
+
+- `cargo test -p cav-sim --lib`: 265 passed, 2 failed, **both fail identically on origin/main** (`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`; Linux platform floats / files, pre-existing, not touched).
+- `cargo clippy --workspace --all-targets -D warnings`: clean for every crate except `cav-app` and `cav-render`, which cannot build on this box (`winit` reports the platform unsupported, with or without the system libraries); `cargo fmt` clean; `xtask recipes` test passes.
+- `cargo xtask quick`: stopped at clippy (winit, above) and pyright (4 errors in `python/tests/test_figures.py` from this box's numpy typing, a file this task does not touch). Not completed here: please run it on the PC.
+
 ## For the coordinator
 
 No GPU, no pictures and no validation case are involved: **nothing to run on the owner PC** beyond the usual `cargo xtask quick`.
