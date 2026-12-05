@@ -386,7 +386,8 @@ pub struct ScheduleOverride {
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(deserializer).map(Some)
+    // `Option<Option<T>>` read as it is written: JSON's `null` is the outer `None`, RON's `Some(None)` the inner.
+    Option::<Option<T>>::deserialize(deserializer).map(|value| Some(value.flatten()))
 }
 
 impl ScheduleOverride {
@@ -1482,9 +1483,7 @@ impl SceneSpec {
                 Some(other) if other < shot => "alternate",
                 _ => "jitter.delta",
             };
-            let at = if owner == "array.schedule" {
-                format!("{owner}.{part}")
-            } else if owner.ends_with(".schedule") {
+            let at = if owner.ends_with(".schedule") {
                 format!("{owner}.{part}")
             } else {
                 format!("{owner}.cycle: with array.schedule.{part},")
@@ -1587,11 +1586,18 @@ fn validate_schedule_fields(at: &str, schedule: &ScheduleSpec) -> Result<(), Spe
         ));
     }
     for (n, window) in windows.iter().enumerate() {
-        let name = if n == 0 && schedule.window.is_some() { format!("{at}.window") } else { format!("{at}.windows[{}]", n - usize::from(schedule.window.is_some())) };
+        let name = if n == 0 && schedule.window.is_some() {
+            format!("{at}.window")
+        } else {
+            format!("{at}.windows[{}]", n - usize::from(schedule.window.is_some()))
+        };
         positive(&format!("{name}.period"), window.period, limits::WINDOW)?;
         positive(&format!("{name}.length"), window.length, limits::WINDOW)?;
         if window.length > window.period {
-            return fail(format!("{name}.length: {} s must be at most the period, {} s", window.length, window.period));
+            return fail(format!(
+                "{name}.length: {} s must be at most the period, {} s",
+                window.length, window.period
+            ));
         }
         if !(window.start >= 0.0 && window.start < window.period) {
             return fail(format!(

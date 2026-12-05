@@ -330,7 +330,11 @@ pub fn most_launches(spec: &SceneSpec, cycle: f64) -> Result<usize, String> {
 ///
 /// # Errors
 /// When it is more than [`MAX_SHOTS`].
-pub fn most_launches_of(spec: &SceneSpec, schedule: &crate::ScheduleSpec, cycle: f64) -> Result<usize, String> {
+pub fn most_launches_of(
+    spec: &SceneSpec,
+    schedule: &crate::ScheduleSpec,
+    cycle: f64,
+) -> Result<usize, String> {
     let span = (schedule.stop(spec.duration) - schedule.start).max(0.0);
     let by_time = (span / schedule.shortest_cycle(cycle).max(f64::MIN_POSITIVE)).ceil();
     // A `count` bounds it too; written in `f64` so a count past `usize` still compares.
@@ -412,10 +416,15 @@ fn build(
     let mut budget = 0usize;
     for (instrument, schedule) in instruments.iter().zip(&schedules) {
         let key = instrument.cycle.to_bits();
-        let at = clocks.iter().position(|(cycle, own, _)| *cycle == key && own == schedule).unwrap_or_else(|| {
-            clocks.push((key, schedule.clone(), TowerClock::new(schedule, instrument.cycle, spec.duration)));
-            clocks.len() - 1
-        });
+        let at =
+            clocks.iter().position(|(cycle, own, _)| *cycle == key && own == schedule).unwrap_or_else(|| {
+                clocks.push((
+                    key,
+                    schedule.clone(),
+                    TowerClock::new(schedule, instrument.cycle, spec.duration),
+                ));
+                clocks.len() - 1
+            });
         // A walk is summed shot by shot: refuse a run that could pass the bound before summing.
         if matches!(schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
             let by_time = ((schedule.stop(spec.duration) - schedule.start).max(0.0)

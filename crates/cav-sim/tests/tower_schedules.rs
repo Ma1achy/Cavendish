@@ -19,7 +19,7 @@
 //!   `time_span` and `time_offset` of shape `(T_max, D)` with `T_max` the longest tower's count; each
 //!   tower's column holds exactly its shots (its own readouts, spans and offsets rebuilding every
 //!   `Time`), and the cells past its count hold the padding: mask false, span 0, time and offset NaN.
-//!   Control: the array's own clock has 1,500 shots, not the 7 of the tower with a count.
+//!   Control: the same scene without its schedules has 1,000 shots for tower 3, not its 7.
 
 use cav_core::time::Time;
 use cav_sim::read::{self, Shots};
@@ -238,22 +238,28 @@ fn bundles_carry_each_tower_s_own_shots() {
     let (most, towers) = (1000, 5);
     assert_eq!(shots.most(), most);
     let ints = |name: &str| -> Vec<i64> {
-        npy_data(&files, name).chunks(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()
+        npy_data(&files, &format!("{name}.npy"))
+            .chunks(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     };
     let floats = |name: &str| -> Vec<f64> {
-        npy_data(&files, name).chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+        npy_data(&files, &format!("{name}.npy"))
+            .chunks(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     };
     let (spans, offsets, seconds) = (ints("time_span"), floats("time_offset"), floats("detector_time"));
-    let mask = npy_data(&files, "mask");
+    let mask = npy_data(&files, "mask.npy");
     for vector in [spans.len(), offsets.len(), seconds.len(), mask.len()] {
         assert_eq!(vector, most * towers);
     }
     let counts = [100, 1000, 501, 7, 0];
-    for tower in 0..towers {
+    for (tower, &expected) in counts.iter().enumerate() {
         let mut held = 0;
         for k in 0..most {
             let at = k * towers + tower;
-            if k < counts[tower] {
+            if k < expected {
                 let want = shots.readout(tower, k);
                 assert_eq!(mask[at], 1, "tower {tower} shot {k} is in the mask");
                 assert_eq!(Time::new(spans[at], offsets[at]), want, "tower {tower} shot {k}");
@@ -264,14 +270,18 @@ fn bundles_carry_each_tower_s_own_shots() {
                 assert!(spans[at] == 0 && offsets[at].is_nan() && seconds[at].is_nan(), "({k}, {tower})");
             }
         }
-        assert_eq!(held, counts[tower], "tower {tower}");
+        assert_eq!(held, expected, "tower {tower}");
     }
-    // Control: with no schedules of their own the towers all have the array's 1,500, not their own.
+    // Control: with no schedules of their own tower 3 has 1,000 shots, not its 7.
     let mut plain = scene.clone();
     for tower in &mut plain.array.towers {
         tower.schedule = None;
     }
-    assert_eq!(read::shots(&plain).unwrap().count(3), 1000 + 500, "the array's clock is not tower 3's");
+    assert_eq!(
+        read::shots(&plain).unwrap().count(3),
+        1000,
+        "without its count tower 3 runs the whole 3000 s"
+    );
 }
 
 #[test]
@@ -296,7 +306,7 @@ fn a_tower_s_prediction_names_its_own_lines() {
     assert!(own.lines.iter().any(|line| line.what.contains("repeating window")));
     assert!(!array.lines.iter().any(|line| line.what.contains("planned gaps")));
     // Control: its shots are fewer than the array's, by the gaps and the window it names (a quarter off, a half off).
-    assert!(own.kept[0] < array.kept[1]);
+    assert!(own.kept[0] < all[0].kept[0], "{} against {}", own.kept[0], all[0].kept[0]);
     assert!(predict_tower(&scene, 9).is_err());
 }
 
@@ -313,7 +323,7 @@ fn schedules_are_files_and_refusals_in_words() {
     );
     scene.array.towers[0].schedule =
         Some(ScheduleOverride { jitter: Some(None), count: Some(Some(5)), ..Default::default() });
-    let text = scene.to_ron().unwrap();
+    let text = scene.to_ron();
     let back = SceneSpec::from_ron(&text).unwrap();
     assert_eq!(back, scene);
     let tower = back.array.towers[0].schedule.as_ref().unwrap();
@@ -323,7 +333,7 @@ fn schedules_are_files_and_refusals_in_words() {
     assert_eq!(back.array.schedule_of(1).jitter, scene.array.schedule.jitter);
     // Control: a scene with no override on any tower writes none (its bytes are what they were).
     let plain = scene_with(ScheduleSpec::default(), 100.0);
-    assert!(!plain.to_ron().unwrap().contains("schedule: Some"));
+    assert!(!plain.to_ron().contains("schedule: Some"));
     // Refusals, naming the tower's own path.
     let mut bad = scene.clone();
     bad.array.towers[3].schedule = Some(ScheduleOverride { loss: Some(1.5), ..Default::default() });
@@ -334,12 +344,13 @@ fn schedules_are_files_and_refusals_in_words() {
     assert!(bad.validate().unwrap_err().to_string().contains("array.towers[3].schedule.end"));
     let mut bad = scene.clone();
     bad.array.towers[3].schedule = Some(ScheduleOverride {
-        windows: Some(vec![WindowSpec { start: 0.0, length: 1.0, period: 2.0 }; 16]),
+        windows: Some(vec![WindowSpec { start: 0.0, length: 1.0, period: 2.0 }; 17]),
         ..Default::default()
     });
     assert!(bad.validate().unwrap_err().to_string().contains("windows"));
     // An alternate cycle shorter than the shot is refused for that tower, with its path.
     let mut bad = scene.clone();
-    bad.array.towers[1].schedule = Some(ScheduleOverride { alternate: Some(Some(1.0)), ..Default::default() });
+    bad.array.towers[1].schedule =
+        Some(ScheduleOverride { alternate: Some(Some(1.0)), ..Default::default() });
     assert!(bad.validate().unwrap_err().to_string().contains("array.towers[1].schedule.alternate"));
 }

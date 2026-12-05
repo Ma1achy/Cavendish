@@ -206,8 +206,12 @@ fn predicted(
             ));
         }
     }
-    let features =
-        [schedule.jitter.is_some(), schedule.gaps.is_some(), schedule.window.is_some() || !schedule.windows.is_empty(), schedule.loss > 0.0];
+    let features = [
+        schedule.jitter.is_some(),
+        schedule.gaps.is_some(),
+        schedule.window.is_some() || !schedule.windows.is_empty(),
+        schedule.loss > 0.0,
+    ];
     if features.iter().filter(|on| **on).count() > 1 {
         notes.push(
             "several features are on: each is predicted as if alone; the realisation is the combination"
@@ -218,7 +222,11 @@ fn predicted(
     // The worst tower's loss of sensitivity: its shots against those it kept.
     let fewest = kept.iter().copied().min().unwrap_or(0);
     let noise_factor = (fewest > 0).then(|| {
-        towers.clone().zip(&kept).map(|(d, kept)| (shots.count(d) as f64 / *kept as f64).sqrt()).fold(0.0f64, f64::max)
+        towers
+            .clone()
+            .zip(&kept)
+            .map(|(d, kept)| (shots.count(d) as f64 / *kept as f64).sqrt())
+            .fold(0.0f64, f64::max)
     });
     let none = kept.iter().filter(|kept| **kept == 0).count();
     if none > 0 {
