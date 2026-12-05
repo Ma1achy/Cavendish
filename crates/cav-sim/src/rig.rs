@@ -498,6 +498,8 @@ pub struct Rigged {
     bones: Vec<TreeBody<Place>>,
     /// Leaves in all bones' trees (for the read's work budget).
     cubes: usize,
+    /// Each bone's tree's mass, kilograms, made once at rest.
+    masses: Vec<f64>,
 }
 
 impl Rigged {
@@ -519,6 +521,7 @@ impl Rigged {
         let rig = Arc::new(rig.clone());
         let mut bones = Vec::with_capacity(rig.bones.len());
         let mut cubes = 0;
+        let mut masses = Vec::with_capacity(rig.bones.len());
         for (i, tree) in rig.trees(materials)?.into_iter().enumerate() {
             let bone = &rig.bones[i];
             if !tree.graded.is_empty() {
@@ -527,6 +530,7 @@ impl Rigged {
                     bone.name
                 ));
             }
+            masses.push(tree.body().mass);
             let (r, p) = (Arc::clone(&rig), Arc::clone(poses));
             let position: Place = Box::new(move |t| {
                 let at = r.centre_at(i, t);
@@ -558,13 +562,30 @@ impl Rigged {
             cubes += source.cubes();
             bones.push(source);
         }
-        Ok(Self { bones, cubes })
+        Ok(Self { bones, cubes, masses })
     }
 
     /// How many leaves the walker's trees have in all, which sets the work of a read.
     #[must_use]
     pub const fn cubes(&self) -> usize {
         self.cubes
+    }
+
+    /// What the walker weighs, kilograms: the bones' trees' masses summed in bone order. Made once,
+    /// when the trees were: no pose touches it ([`RigSpec::mass`] is the same bits).
+    #[must_use]
+    pub fn mass(&self) -> f64 {
+        let mut total = 0.0;
+        for m in &self.masses {
+            total += m;
+        }
+        total
+    }
+
+    /// Each bone's tree's mass, kilograms, in bone order.
+    #[must_use]
+    pub fn bone_masses(&self) -> &[f64] {
+        &self.masses
     }
 
     /// The number of bones.
