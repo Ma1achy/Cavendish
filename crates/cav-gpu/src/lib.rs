@@ -25,7 +25,49 @@ pub use wgpu;
 /// renderer falls back to 24-bit depth (`cav_render::renderer::depth_format`).
 #[must_use]
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8
+    let page_timing =
+        if cfg!(target_arch = "wasm32") { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+    adapter.features() & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | page_timing)
+}
+
+/// What a native device is asked for beyond [`wanted_features`], all profiling (TASK-S25-38,
+/// `docs/research/profiler.md` §3). A page cannot choose: it asks for `timestamp-query` whenever
+/// its adapter offers it ([`wanted_features`]) and has no pipeline statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuOptions {
+    /// Timestamp queries: per pass, between passes and (where the adapter has it) inside a
+    /// pass. Environment: `CAV_GPU_TIMING`.
+    pub timing: bool,
+    /// Pipeline statistics (vertex and fragment invocations of the scene pass), costlier than
+    /// timestamps and so never on by default. Environment: `CAV_GPU_STATS`.
+    pub statistics: bool,
+}
+
+impl GpuOptions {
+    /// The options the environment asks for: `CAV_GPU_TIMING` and `CAV_GPU_STATS`, each on when
+    /// set to anything.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let set = |name: &str| std::env::var_os(name).is_some();
+        Self { timing: set("CAV_GPU_TIMING") || set("CAV_GPU_STATS"), statistics: set("CAV_GPU_STATS") }
+    }
+}
+
+/// How many times a thread has waited for the GPU with a blocking poll ([`Gpu::wait_idle`]) in
+/// this process. A frame that draws must not add to it (`gpu.blocking_polls`, PR-G1); the
+/// picture-taking read-backs do, by design.
+static BLOCKING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The process's count of blocking waits for the GPU so far ([`Gpu::wait_idle`]).
+#[must_use]
+pub fn blocking_polls() -> u64 {
+    BLOCKING_POLLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one blocking wait (the native choke point calls it; nothing else should).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_blocking_poll() {
+    BLOCKING_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The instance, adapter, device and queue, kept together. Cloning is cheap: wgpu's handles are

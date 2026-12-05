@@ -40,6 +40,22 @@ pub fn loop_length(scale: f64) -> f64 {
 }
 
 /// The trace's summary: the mean, the median, the 99th percentile and the worst frame, ms.
+/// The GPU columns of a frame's row (ms: cull, ground and bodies, chunks, bricks, lines), from the
+/// timing ring's newest numbers. They are read back two to three frames after the frame they
+/// time (`cav_render::gpu_time`), so a row's GPU columns belong to an earlier frame; `NaN` where
+/// the device has no timestamp queries or the scope has no inner marks (`CAV_GPU_TIMING`).
+fn gpu_columns(renderer: &Renderer) -> [f64; 5] {
+    let Some(times) = renderer.gpu_timing() else { return [f64::NAN; 5] };
+    let at = |name: &str| times.scope_ms(name).unwrap_or(f64::NAN);
+    [
+        at("gpu.cull"),
+        at("gpu.scene.ground_bodies"),
+        at("gpu.scene.chunks"),
+        at("gpu.scene.bricks"),
+        at("gpu.scene.lines"),
+    ]
+}
+
 fn summary(times: &[f64]) -> [f64; 4] {
     let mut sorted = times.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -304,7 +320,7 @@ pub fn flythrough_with_options(
         })();
         cav_prof::end_frame();
         let (polled, encoded, ms) = frame_outcome?;
-        let g = renderer.gpu_times().unwrap_or([f64::NAN; 5]);
+        let g = gpu_columns(&renderer);
         let world = engine.frame(0)?.world.cloned().unwrap_or_default();
         let ([meshes, bricks_on_gpu, vertices], notes) = renderer.world_counts();
         let (meshed, mesh_ms) = renderer.world_meshing();
