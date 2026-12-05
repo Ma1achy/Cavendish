@@ -1292,6 +1292,25 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         }
     }
 
+    /// What the leaves weigh in all, kilograms: the cubes, then the cut cells' points, then the
+    /// solids' pieces (the graded leaves are not counted: a graded body has none of the first
+    /// three), each summed in the order the read sums them. For a uniform body this is its tree's
+    /// mass up to rounding.
+    #[must_use]
+    pub fn leaf_mass(&self) -> f64 {
+        let mut total = 0.0;
+        for &(_, mass, _) in &self.cubes {
+            total += mass;
+        }
+        for q in &self.quads {
+            total += q.mass;
+        }
+        for (_, q) in &self.solids {
+            total += q.mass;
+        }
+        total
+    }
+
     /// How many cubes and points are summed at each point asked about.
     #[must_use]
     pub fn cubes(&self) -> usize {

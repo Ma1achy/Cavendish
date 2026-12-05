@@ -654,3 +654,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+
+## From TASK-S6-02 (walkers)
+- **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
+- **Gait from a speed** (S6-20's camera body): `step_frequency` and `stride` tied to the path's speed by the human relation (step length ≈ 0.41 × height × cadence-dependent), the feet planted by TASK-S25-13's ray query; today `Gait::speed` only reports `stride × step_frequency`.
+- **The gait in the schedule's predicted window**: `RigSpec::frequency` is the walker's fastest swing, but the predicted spectral window and the periodogram's comb do not read it yet (a body's `Orientation::frequency` is not read there either).
+- **Bones that share one tree**: the two arms and the two legs of the starter are separate trees of equal bytes; a mirrored instance of one tree would halve the voxelising and the memory (the read still sums every leaf).
+- **A swing about the bone's own axis, in the bone's frame**: swing axes are in the body's frame at rest, which is simplest to write for a figure facing +x; a rotated rest pose would want axes in each bone's own frame.

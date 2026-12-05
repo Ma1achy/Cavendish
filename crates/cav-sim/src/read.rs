@@ -875,6 +875,10 @@ pub fn contribution_in(
     contribution_with(store, threads(), spec, source, shots, cancelled)
 }
 
+/// How far a walker's gait speed may be from its pass's before the read says its feet slide, as a
+/// fraction of the larger (TASK-S6-02).
+const STRIDE_MISMATCH: f64 = 0.25;
+
 /// How many shots of one tower a thread takes at a time. A constant: the cut does not depend on
 /// how many threads there are, and nothing is summed across pieces, so neither does any value.
 const PIECE: usize = 64;
@@ -1030,6 +1034,19 @@ fn contribution_with(
                     return Some(out);
                 }
             };
+            // A walker whose stride does not match the pace it is carried at slides (TASK-S6-02):
+            // said, not refused (a figure may stride on the spot or glide on a train).
+            if let (Some(rig), crate::Motion::Pass { speed, .. }) =
+                (&spec.bodies[n].rig, &spec.bodies[n].motion)
+            {
+                let pace = rig.gait.speed();
+                if pace > 0.0 && (pace - speed).abs() > STRIDE_MISMATCH * speed.max(pace) {
+                    out.warnings.push(Warning::general(format!(
+                        "`{label}`: its gait steps at {pace:.2} m/s (stride × step frequency) but its pass \
+                         goes at {speed:.2} m/s: the feet slide"
+                    )));
+                }
+            }
             // What one shot of one tower reads, and whether the body crossed the atoms' path.
             // A live body on a stepped law carries its track's error in the ledger, read through
             // the flight as a source (`crate::live`'s point-mass bound), added to the estimate.
@@ -1335,6 +1352,8 @@ enum Shaped<'a> {
     Leaves(Box<TreeBody<Place<'a>>>),
     /// The solid itself ([`crate::exact`]).
     Exact(Box<ExactBody<Place<'a>>>),
+    /// A walker: every bone's tree at the bone's pose, summed in bone order (TASK-S6-02).
+    Rigged(Box<crate::rig::Rigged>),
 }
 /// Each tower's reading of a still body, by the bits of the tower's position and its instrument's key.
 type StillReadings = Vec<(Vec<u64>, cav_core::forward::Audited)>;
@@ -1357,6 +1376,9 @@ impl VoxelBody<'_> {
                     }
                 }
                 audited
+            }
+            Shaped::Rigged(source) => {
+                reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes)
             }
             Shaped::Exact(source) => {
                 let mut audited =
@@ -1395,7 +1417,8 @@ impl VoxelBody<'_> {
 #[must_use]
 pub fn kernel_share(spec: &SceneSpec) -> u64 {
     // The world volume counts as one more voxel body (S4).
-    let voxel = spec.bodies.iter().filter(|b| b.shape.is_some()).count() + usize::from(spec.world.is_some());
+    let voxel = spec.bodies.iter().filter(|b| b.shape.is_some() || b.rig.is_some()).count()
+        + usize::from(spec.world.is_some());
     MAX_KERNEL_WORK / voxel.max(1) as u64
 }
 
@@ -1413,6 +1436,9 @@ fn voxel_body<'a>(
     poses: &crate::Poses,
 ) -> Result<Option<VoxelBody<'a>>, String> {
     let body = &spec.bodies[n];
+    if let Some(rig) = &body.rig {
+        return rigged_body(spec, n, rig, readers, poses).map(Some);
+    }
     let Some(shape) = &body.shape else { return Ok(None) };
     let (from, to) = crate::Poses::window(spec.duration);
     let breaks = poses.breaks(n, from, to);
@@ -1510,6 +1536,46 @@ fn voxel_body<'a>(
         && body.vanishes.is_none())
     .then(|| std::sync::Mutex::new(Vec::new()));
     Ok(Some(VoxelBody { source, max_nodes: share / per_node.max(1), still }))
+}
+
+/// Walker `n` of `spec`, ready to read: every bone's tree (made once, at rest) carried by the
+/// bone's pose and the body's, as one source (TASK-S6-02).
+///
+/// # Errors
+/// When a bone's tree cannot be made, or one read of it would cost more than the body's share of
+/// [`MAX_KERNEL_WORK`], in words with the numbers.
+fn rigged_body<'a>(
+    spec: &'a SceneSpec,
+    n: usize,
+    rig: &crate::RigSpec,
+    readers: &Readers,
+    poses: &crate::Poses,
+) -> Result<VoxelBody<'a>, String> {
+    let body = &spec.bodies[n];
+    let (from, to) = crate::Poses::window(spec.duration);
+    let breaks = poses.breaks(n, from, to);
+    let shared = std::sync::Arc::new(poses.clone());
+    let source = crate::rig::Rigged::new(rig, &spec.materials, &shared, n, body.exists(), &breaks)?;
+    let per_node = 4 * source.cubes() as u64;
+    let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
+    let share = kernel_share(spec);
+    if first * per_node > share {
+        return Err(format!(
+            "{} leaves in {} bones × {first} flight nodes is more than the {share} cube evaluations one read \
+             may make of this body ({MAX_KERNEL_WORK} a read, shared by the scene's voxel bodies); use a \
+             coarser pitch",
+            source.cubes(),
+            source.len()
+        ));
+    }
+    // A walker that holds still, with no turn and no motion, reads the same at every shot.
+    let still = (!rig.is_moving()
+        && matches!(body.motion, crate::Motion::Static { .. })
+        && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant)
+        && body.appears.is_none()
+        && body.vanishes.is_none())
+    .then(|| std::sync::Mutex::new(Vec::new()));
+    Ok(VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes: share / per_node.max(1), still })
 }
 
 /// The uniform density of `Exact` body `n` whose solid is `solid`: its material's (kg/m³), or its

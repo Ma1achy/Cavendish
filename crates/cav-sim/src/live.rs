@@ -501,6 +501,10 @@ impl Live {
         if !body.weighs_its_materials() {
             return self.solo(t, gravity, body.mass);
         }
+        if body.rig.is_some() {
+            // A walker weighs its parts, not its `mass` field (TASK-S6-02).
+            return self.solo(t, gravity, body.mass_from(materials).unwrap_or(body.mass));
+        }
         let Some(shape) = body.shape.as_ref() else {
             return self.solo(t, gravity, body.mass);
         };

@@ -189,7 +189,13 @@ pub fn probe(
             if r > 0.0 {
                 // A uniform sphere: a point outside itself; inside, the mass within r.
                 let inside = if r < body.radius { (r / body.radius).powi(3) } else { 1.0 };
-                g = g + d * (-G * body.mass * inside / (r * r * r));
+                // A walker weighs its parts (TASK-S6-02), and is read here as a point of that mass.
+                let mass = if body.rig.is_some() {
+                    body.mass_from(&scene.materials).unwrap_or(body.mass)
+                } else {
+                    body.mass
+                };
+                g = g + d * (-G * mass * inside / (r * r * r));
             }
             counted += 1;
             continue;
