@@ -20,6 +20,8 @@
 //! draws names. Control: a build that raises a failure as an error stops at the first one and
 //! misses the count.
 
+#![allow(clippy::result_large_err)]
+
 use cav_data::law::{Law, Literal};
 use cav_data::spec::{
     DatasetSpec, Extent, FieldsSpec, NoiseSpec, Reference, ShardSpec, Source, SplitSpec, StoreSpec, Vary,
@@ -290,7 +292,7 @@ fn vary_reaches_every_path() {
             .map_err(|e| e.to_string())
             .and_then(|d| {
                 let made = d.scene(0).map_err(|e| e.message)?;
-                let got = paths::get(&made.spec.to_value(), &e.path).map_err(|e| e)?.clone();
+                let got = paths::get(&made.spec.to_value(), &e.path)?.clone();
                 let near = |a: &serde_json::Value, b: &serde_json::Value| match (a.as_f64(), b.as_f64()) {
                     (Some(x), Some(y)) => (x - y).abs() <= y.abs() * 1e-12 + 1e-300,
                     _ => a == b,

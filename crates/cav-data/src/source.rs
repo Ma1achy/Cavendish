@@ -322,7 +322,7 @@ fn npy_i64(dir: &Path, name: &str) -> Result<Vec<i64>, String> {
     if data.len() % 8 != 0 {
         return Err(format!("{name}: the data is not whole 8-byte values"));
     }
-    Ok(data.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes"))).collect())
+    Ok(data.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect())
 }
 
 impl BundleRun {

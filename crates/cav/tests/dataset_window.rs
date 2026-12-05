@@ -61,7 +61,7 @@ fn bools(path: &Path) -> Vec<bool> {
 fn i64s(path: &Path) -> Vec<i64> {
     let bytes = std::fs::read(path).unwrap();
     let header = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    bytes[10 + header..].chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes[10 + header..].as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect()
 }
 
 fn same_f64(name: &str, ours: &[f64], theirs: &[f64], what: &str) {

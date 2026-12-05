@@ -150,7 +150,7 @@ fn targets_are_aligned_at_each_readout() {
         let poses = cav_sim::Poses::new(&made.spec);
         let bodies = made.spec.bodies.len();
         let position = w.arrays.f64("tracks.position@shot");
-        let (rows, towers) = (shots.most(), shots.towers());
+        let towers = shots.towers();
         let exists: Vec<_> = made.spec.bodies.iter().map(cav_sim::BodySpec::exists).collect();
         let place = |n: usize, time: Time| -> [f64; 3] {
             if time >= exists[n].0 && time <= exists[n].1 {

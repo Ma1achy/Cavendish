@@ -7,15 +7,18 @@
 //! ([`fields::select`]) with its typed refusals ([`fields::DatasetError`]); and the three texts
 //! generated from the reference (`docs/datasets/fields.md`, the Python stub
 //! `python/cavendish/_fields.pyi` and MCP's `fields` tool) so that none of them can drift.
-//! The dataset spec, sources, windows, splits, shards, manifests, the run cache and `verify` join
-//! it in the later tasks of slice S11 (`docs/slices/S11.md` §2).
+//! The **dataset spec** ([`spec`]), its vary laws ([`law`]), keyed scenes ([`scene`]), sources and
+//! windows ([`source`], [`window`]), the event rows ([`events`]), the split ([`split`]) and the
+//! ledger of failed scenes ([`ledger`]) are here (TASK-S11-13). Shards, manifests, the run cache and
+//! `verify` join them in the later tasks of slice S11 (`docs/slices/S11.md` §2).
 //!
 //! ## What it may depend on
 //! Of the workspace: `cav-core` and `cav-sim` (the scene and its read), and nothing else. Outside
-//! it: `serde`, `serde_json`, and later `ron` and `sha2` (the manifest's digests). It must not
+//! it: `serde`, `serde_json`, `ron` (the spec's text) and `sha2` (the split's hash, later the
+//! manifest's digests). It must not
 //! depend on the engine, the renderer, the plots or the window: a dataset is built *by* the engine
-//! (`cav_engine::dataset`), and this crate says what the build makes. Today it uses neither
-//! workspace crate; the reference is plain data.
+//! (`cav_engine::dataset`), and this crate says what the build makes. The field reference is plain
+//! data; the spec, scenes and windows use both workspace crates.
 //!
 //! ## Frames and units
 //! SI throughout; the world's frame is x east, y north, z up; phases are radians; times are
@@ -23,6 +26,9 @@
 //! reference, never implied.
 
 #![warn(missing_docs)]
+// A failed scene is a ledger `Entry` (about 130 bytes) and is the rare path: boxing it would only
+// add noise at every call and test.
+#![allow(clippy::result_large_err)]
 
 pub mod events;
 pub mod fields;
