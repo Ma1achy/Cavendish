@@ -400,7 +400,13 @@ impl SceneSpec {
                 )));
             }
             // A body that exists for no time has nothing to collide.
-            let from = body.appears.or_else(|| body.motion.as_live().map(|live| live.at.seconds()));
+            // (A live body is simulated from the instant it is thrown, which may be later than
+            // `appears`.)
+            let thrown = body.motion.as_live().map(|live| live.at.seconds());
+            let from = match (body.appears, thrown) {
+                (Some(a), Some(t)) => Some(a.max(t)),
+                (a, t) => a.or(t),
+            };
             if let (Some(from), Some(until)) = (from, body.vanishes)
                 && until <= from
             {

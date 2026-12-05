@@ -77,9 +77,21 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "spawn",
-        usage: "spawn <starter> at <x> <y> <z> [v <vx> <vy> <vz>] [spin <wx> <wy> <wz>]",
-        about: "throw a body now: a starter by name (as `add`) put at a place, metres, with a velocity, m/s, and a spin, rad/s (world axes), from the playhead on, falling under the site's gravity at the default step (an edit: one undo; `set` its `motion.Live.law` for drag, springs and forces)",
+        usage: "spawn <starter> at <x> <y> <z> [v <vx> <vy> <vz>] [spin <wx> <wy> <wz>] [contact [analytic]]",
+        about: "throw a body now: a starter by name (as `add`) put at a place, metres, with a velocity, m/s, and a spin, rad/s (world axes), from the playhead on, falling under the site's gravity at the default step (an edit: one undo; `set` its `motion.Live.law` for drag, springs and forces); with `contact` it also collides (by its voxels, or as the exact solid with `analytic`: a sphere or a cuboid)",
         example: "spawn sphere at 2 0 3 v 0 0 4",
+    },
+    CommandDoc {
+        name: "push",
+        usage: "push <body label> <jx> <jy> <jz>",
+        about: "give a body an impulse now, newton seconds in the world's axes (x east, y north, z up), through its centre: from the playhead on it moves as thrown (an edit: one undo)",
+        example: "push mass 0 0 1",
+    },
+    CommandDoc {
+        name: "dynamics",
+        usage: "dynamics tier <preview|standard|reference> | dynamics tier custom <frame_log2> <substeps>",
+        about: "how finely bodies with `contact` are stepped: a frame of 2^-8 s with 1, 4 or 16 substeps, or your own, a frame of 2^-n s with a power of two of substeps (an edit of `dynamics.tier`: one undo)",
+        example: "dynamics tier reference",
     },
     CommandDoc {
         name: "hide",
@@ -729,6 +741,17 @@ fn number(word: &str, what: &str, command: &str) -> Result<f64, String> {
 }
 
 impl Engine {
+    /// The edit that makes `tier` the scene's: `dynamics.tier`, or the whole `dynamics` group when
+    /// the scene has none yet.
+    fn set_tier(&self, tier: cav_sim::Tier) -> Request {
+        let value = serde_json::to_value(tier).expect("a tier is JSON");
+        if self.spec().dynamics.is_some() {
+            Request::Do(Command::set("dynamics.tier", value))
+        } else {
+            Request::Do(Command::set("dynamics", serde_json::json!({ "tier": value })))
+        }
+    }
+
     /// Parses one console line against the current state (the active pane, `proj toggle`).
     /// Loading reads the library or the file here, so the command carries the scene itself and a
     /// journal replays without the file.
@@ -771,7 +794,18 @@ impl Engine {
             let wrong = || format!("`{}`: {}", line.trim(), usage("spawn"));
             let Some((&starter, mut rest)) = words.split_first() else { return Err(wrong()) };
             let mut triples: [Option<[f64; 3]>; 3] = [None; 3];
+            let mut contact: Option<bool> = None;
             while let Some((&key, tail)) = rest.split_first() {
+                // `contact` takes no numbers: it alone, or with `analytic` after it.
+                if key == "contact" {
+                    if contact.is_some() {
+                        return Err(wrong());
+                    }
+                    let analytic = tail.first() == Some(&"analytic");
+                    contact = Some(analytic);
+                    rest = if analytic { &tail[1..] } else { tail };
+                    continue;
+                }
                 let slot = match key {
                     "at" => 0,
                     "v" => 1,
@@ -790,14 +824,25 @@ impl Engine {
                 rest = tail;
             }
             let [at, velocity, spin] = triples;
-            let (list, value) = cav_sim::live::spawn(
-                self.spec(),
-                starter,
-                at.unwrap_or(DEFAULT_PLACE),
-                velocity.unwrap_or([0.0; 3]),
-                spin.unwrap_or([0.0; 3]),
-                self.time(),
-            )?;
+            let (list, value) = match contact {
+                None => cav_sim::live::spawn(
+                    self.spec(),
+                    starter,
+                    at.unwrap_or(DEFAULT_PLACE),
+                    velocity.unwrap_or([0.0; 3]),
+                    spin.unwrap_or([0.0; 3]),
+                    self.time(),
+                )?,
+                Some(analytic) => cav_sim::dynamics::spawn_with_contact(
+                    self.spec(),
+                    starter,
+                    at.unwrap_or(DEFAULT_PLACE),
+                    velocity.unwrap_or([0.0; 3]),
+                    spin.unwrap_or([0.0; 3]),
+                    self.time(),
+                    analytic,
+                )?,
+            };
             return Ok(Request::Do(Command::Insert { path: list.to_owned(), index: None, value }));
         }
         // `add` too: a list, an index if there is one, and the item as it was written.
@@ -858,6 +903,36 @@ impl Engine {
             ("help", []) => Ok(Request::Help(None)),
             ("help", [topic]) => Ok(Request::Help(Some((*topic).to_owned()))),
             ("scenes", []) => Ok(Request::Scenes),
+            ("push", [body, x, y, z]) => {
+                let impulse = [
+                    number(x, "newton seconds", name)?,
+                    number(y, "newton seconds", name)?,
+                    number(z, "newton seconds", name)?,
+                ];
+                let (path, value) = cav_sim::dynamics::push(self.spec(), body, impulse, self.time())?;
+                Ok(Request::Do(Command::set(&path, value)))
+            }
+            ("dynamics", ["tier", tier @ ("preview" | "standard" | "reference")]) => {
+                let tier = match *tier {
+                    "preview" => cav_sim::Tier::Preview,
+                    "standard" => cav_sim::Tier::Standard,
+                    _ => cav_sim::Tier::Reference,
+                };
+                Ok(self.set_tier(tier))
+            }
+            ("dynamics", ["tier", "custom", frame_log2, substeps]) => {
+                let whole = |word: &str, what: &str| {
+                    word.parse::<u32>().map_err(|_| {
+                        format!("`{word}` is not a whole number ({what}); {}", usage("dynamics"))
+                    })
+                };
+                let tier = cav_sim::Tier::Custom {
+                    frame_log2: whole(frame_log2, "the frame is 2^-n seconds")?,
+                    substeps: whole(substeps, "substeps in a frame")?,
+                };
+                tier.validate("dynamics.tier").map_err(|e| e.0)?;
+                Ok(self.set_tier(tier))
+            }
             ("load", [scene]) => {
                 cav_sim::load(scene).map(|spec| Request::Do(Command::load(spec))).map_err(|e| e.0)
             }
