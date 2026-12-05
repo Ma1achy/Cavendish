@@ -252,19 +252,15 @@ impl Dataset {
                     .into(),
             ));
         }
-        let own = format!("bodies[{n}].mass");
-        let prefix = format!("bodies[{n}].");
+        // What changes what the body weighs, other than its own `mass` field: its shape (a density
+        // field or a size) and the scene's materials.
+        let weighs = format!("bodies[{n}].shape");
         if let Source::Scenes { vary, .. } = &self.spec.source {
             for row in vary {
-                let elsewhere = row.path != own
-                    && (row.path.starts_with(&prefix)
-                        && !(row.path.starts_with(&format!("{prefix}label"))
-                            || row.path.starts_with(&format!("{prefix}folder")))
-                        || row.path.starts_with("materials"));
-                if elsewhere {
+                if row.path.starts_with(&weighs) || row.path.starts_with("materials") {
                     return Err(refused(format!(
-                        "`{}` is varied as well as the mass: the mass would be varied elsewhere, and the \
-                         stored signal is only scaled by the one",
+                        "`{}` is varied as well as the mass: what the body weighs would be varied elsewhere, \
+                         and the stored signal is only scaled by the one mass",
                         row.path
                     )));
                 }

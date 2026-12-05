@@ -25,6 +25,21 @@ use crate::spec::{STREAM_DATASET_SEED, STREAM_DATASET_WINDOW, Source, SpecError,
 use crate::split::{self, Side, Splitter};
 use crate::window::{Arrays, Column, Data, Failure, Request, read_window};
 
+/// Long-run window starts lie on a grid of this many to the second (2¹⁰).
+pub const GRID_PER_SECOND: f64 = 1024.0;
+
+/// What a run over a range of windows made: the windows kept with their side, the ledger of those
+/// that failed, and how many the long run's guard dropped.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Built {
+    /// The windows kept, in window order, each with its side of the split.
+    pub windows: Vec<(WindowOut, Side)>,
+    /// The failures, counted by code.
+    pub ledger: crate::ledger::Ledger,
+    /// Windows dropped by the guard around a block edge (`SplitBy::Block` on a `Long` source).
+    pub dropped: u64,
+}
+
 /// One window made, with the facts a split and a manifest need.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowOut {
@@ -63,6 +78,24 @@ impl Dataset {
         }
     }
 
+    /// Makes windows `range` in order, one after another: a failure is a ledger entry and the run
+    /// goes on; a window the guard drops is counted. (The engine's build runs the same calls on
+    /// the pool; the bytes do not depend on which.)
+    #[must_use]
+    pub fn build(&self, range: std::ops::Range<u64>) -> Built {
+        let mut built = Built::default();
+        for i in range {
+            match self.window(i) {
+                Ok(w) => match self.side_of(&w) {
+                    Some(side) => built.windows.push((w, side)),
+                    None => built.dropped += 1,
+                },
+                Err(entry) => built.ledger.push(entry),
+            }
+        }
+        built
+    }
+
     /// The scene a `Long` source reads windows from: made once, from scene 0's seed.
     fn long_scene(&self) -> Result<&Made, Entry> {
         self.long.get_or_init(|| self.scene(0)).as_ref().map_err(Clone::clone)
@@ -97,8 +130,11 @@ impl Dataset {
             Source::Long { from, to, .. } => {
                 let made = self.long_scene()?;
                 let length = self.length_for(made);
-                let span = to.since(*from) - length;
-                let start = *from + span.max(0.0) * unit(self.spec.root_seed, STREAM_DATASET_WINDOW, 0, i);
+                // Starts lie on a grid of 2⁻¹⁰ s: exact in an `f64` at any instant of a run of
+                // decades, so a person can give the same window to `cav run --from --to`.
+                let ticks = ((to.since(*from) - length).max(0.0) * GRID_PER_SECOND).floor();
+                let pick = (ticks * unit(self.spec.root_seed, STREAM_DATASET_WINDOW, 0, i)).floor();
+                let start = *from + pick / GRID_PER_SECOND;
                 let block = split::block_of(start.since(Time::ZERO), self.spec.split.block);
                 self.read(i, made, [start, start + length], log, format!("block {block}"), Some(block))
             }
