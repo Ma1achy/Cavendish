@@ -53,7 +53,7 @@ Calls worth a second look:
 - `cargo test --manifest-path oracle/Cargo.toml --test free_top`: passes.
 - `cargo test -p cav-sim --lib live`: 12 pass. `--test live_motion`: 13 pass. `--test live_review`: 19 pass, 1
   fails (item 3 above).
-- `cargo test -p cav-sim`: see the last section.
+- `cargo test -p cav-sim --lib -- --skip slow_`: 229 pass, 2 fail (the pre-existing pair below); `--test live_motion`, `motion_trees`, `motion_geometry`, `long_runs`, `time_without_limit`: all pass. The `slow_` tests and `cargo xtask quick` were not run here (time). `cargo clippy -p cav-sim --all-targets -- -D warnings` and the oracle's clippy are clean; `scripts/style_check.py` keeps the style.
 - Pre-existing on `origin/main`, not this task's: `dev::tests::the_s1_scene_files_are_their_builders`,
   `spec::tests::folders_save_and_cost_nothing_unused`.
 
