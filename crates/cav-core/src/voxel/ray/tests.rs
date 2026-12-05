@@ -555,6 +555,7 @@ fn cast_world_respects_resident_chunks_and_falls_back_to_cover() {
         relief: 1.5,
         wavelength: 4.0,
         seed: 7,
+        frame: [0.0; 2],
     };
     let hill_pieces = [Piece { solid: &hills, material: 0 }];
     let mut found_conservative = false;

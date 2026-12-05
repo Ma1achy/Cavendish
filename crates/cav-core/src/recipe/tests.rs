@@ -431,6 +431,7 @@ fn a_terrain_is_a_recipe_layer() {
         relief: 0.25,
         wavelength: 6.0,
         seed: 1,
+        frame: [0.0; 2],
     };
     let r = Recipe::of_terrain(&t, 0);
     let g = Generator::new(&r).unwrap();

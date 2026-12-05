@@ -281,6 +281,7 @@ impl<'a> Matter<'a> {
                         relief: *relief,
                         wavelength: *wavelength,
                         seed: u64::from(*seed),
+                        frame: [o[0], o[1]],
                     };
                     Self::terrain(
                         &terrain,

@@ -320,6 +320,20 @@ pub fn precision_far_at(shift: [f64; 3]) -> SceneSpec {
     scene
 }
 
+/// How far `precision-far` grows to on the CPU: `[x, y, z]` metres, 10⁷ m east and 7×10⁶ m south,
+/// the planet's own scale (TASK-S24-03; S23 ports the GPU's read to it). Not whole numbers, and
+/// past [`crate::spec::limits::POSITION`] of S1: a scene this far out is read by
+/// [`precision_far_planet`] with no spec validation (the engine's own limit is raised with S14's
+/// frames).
+pub const FAR_PLANET: [f64; 3] = [10_000_000.3, -7_000_000.7, 300.1];
+
+/// `precision-far` at [`FAR_PLANET`]: the same scene 10⁷ m from the origin, to read against the
+/// scene at the origin.
+#[must_use]
+pub fn precision_far_planet() -> SceneSpec {
+    precision_far_at(FAR_PLANET)
+}
+
 /// `precision-far` as the library has it: 10 km out.
 #[must_use]
 pub fn precision_far() -> SceneSpec {

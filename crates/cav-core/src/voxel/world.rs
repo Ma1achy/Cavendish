@@ -186,6 +186,24 @@ impl WorldGrid {
         Aabb::new(lo, lo + Vec3::new(side, side, side))
     }
 
+    /// The corner of brick `key` of level `level` as an offset from `from` (a point of the world's
+    /// frame, metres): `(origin − from) + key · side`, formed in `f64`, which is what a GPU number
+    /// is made of (S25, TASK-S24-03: the draw's origins, the bricks', the seams' centres). Nothing
+    /// absolute reaches an `f32`: the offset is within a view of `from`, so its rounding to `f32`
+    /// is relative to the view, not to the distance from the world's origin.
+    ///
+    /// Exact when the pitch is a dyadic rational (`m · 2⁻ᵏ`, the key, origin and `from` within 2⁵³
+    /// of it), as every sum of the three has then at most 53 bits: a world moved by a whole
+    /// number of metres draws from the same offsets, bit for bit. With another pitch (`0.1`) it is
+    /// within one rounding of the product `key · side` (at most `2⁻⁵³ · |key · side|`: 1.1 nm at
+    /// 10⁷ m, 10⁻⁸ of a cell at 10 cm) and of the sums.
+    #[must_use]
+    pub fn brick_lo_from(&self, level: u8, key: ChunkKey, from: Vec3) -> Vec3 {
+        let side = self.brick_side(level);
+        let [x, y, z] = key.to_f64();
+        (self.origin - from) + Vec3::new(x, y, z) * side
+    }
+
     /// The box of chunk `key`.
     #[must_use]
     pub fn chunk_box(&self, key: ChunkKey) -> Aabb {
@@ -796,6 +814,12 @@ pub struct Terrain {
     pub wavelength: f64,
     /// The phases' seed.
     pub seed: u64,
+    /// Where the hills' phases are counted from, `[x, y]` metres, the world's frame: the hills
+    /// are those of `(x − frame.x, y − frame.y)`. A world carries it as its grid's origin, so that
+    /// the same world moved far away (its origin, its pieces and its towers together) has the same
+    /// hills: the sine's argument is formed from an offset taken in `f64` (S25, TASK-S24-03), not
+    /// from a position a million metres out. Zero reads the hills of the world's own axes.
+    pub frame: [f64; 2],
 }
 
 impl Terrain {
@@ -805,7 +829,9 @@ impl Terrain {
         if self.relief == 0.0 {
             return self.level;
         }
-        self.level + self.relief * crate::recipe::sines(x, y, self.wavelength, self.seed)
+        self.level
+            + self.relief
+                * crate::recipe::sines(x - self.frame[0], y - self.frame[1], self.wavelength, self.seed)
     }
 
     /// The most the surface can rise per metre in any direction: `√2 · relief · Σ wᵢ·2π·2ⁱ/λ`.
@@ -923,6 +949,7 @@ mod tests {
             relief: 0.6,
             wavelength: 3.0,
             seed: 7,
+            frame: [0.0; 2],
         }
     }
 
@@ -1295,5 +1322,56 @@ mod tests {
         // Control: the tree's own moments weigh both alike and put the centre elsewhere.
         assert!((chunk.tree.body().centre.x - m.centre.x).abs() > 0.1);
         assert_eq!(chunk.palette, [0, 1]);
+    }
+
+    /// K2, the offsets (TASK-S24-03). Criterion, written first: on a dyadic pitch (1/8 m), a world
+    /// moved by `2²⁴ m` east and `−2²³ m` north, with the view's origin moved with it, gives every
+    /// brick's offset (levels 0..=11, keys to ±2⁴⁰, through the planet's edge) the same bits as the
+    /// unmoved world. Control: the absolute corners handed to the GPU as `f32` are, at that
+    /// distance, at least one cell (1/8 m) from the offsets, for some key.
+    #[test]
+    fn brick_offsets_are_formed_in_f64_and_the_same_far_away() {
+        let pitch = 0.125;
+        let near = WorldGrid { origin: Vec3::new(9.0625, -17.03125, 0.0), pitch, supersample: 1 };
+        let shift = Vec3::new(16_777_216.0, -8_388_608.0, 0.0);
+        let far = WorldGrid { origin: near.origin + shift, ..near };
+        let mut worst_f32: f64 = 0.0;
+        let keys = [
+            ChunkKey::new(0, 0, 0),
+            ChunkKey::new(1, -1, 5),
+            ChunkKey::new(-7, 300, 2),
+            ChunkKey::new(1 << 20, -(1 << 20) + 3, 11),
+            ChunkKey::new(1 << 40, -(1 << 40), (1 << 40) - 1),
+        ];
+        for level in 0..=11u8 {
+            for key in keys {
+                for from in [Vec3::new(3.5, -9.25, 1.0), Vec3::new(-100.0, 40.0, -3.0)] {
+                    let a = near.brick_lo_from(level, key, from);
+                    let b = far.brick_lo_from(level, key, from + shift);
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                        "level {level}, key {key:?}"
+                    );
+                    // Control: the corner as an absolute `f32`, then offset (what the draw did
+                    // before), at the moved world.
+                    if key.x.abs() < 1 << 20 {
+                        let lo = far.brick_box(level, key).lo;
+                        let absolute = [lo.x as f32, lo.y as f32, lo.z as f32];
+                        let from_far = from + shift;
+                        let wrong = [
+                            f64::from(absolute[0]) - from_far.x,
+                            f64::from(absolute[1]) - from_far.y,
+                            f64::from(absolute[2]) - from_far.z,
+                        ];
+                        worst_f32 = worst_f32
+                            .max((wrong[0] - b.x).abs())
+                            .max((wrong[1] - b.y).abs())
+                            .max((wrong[2] - b.z).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst_f32 >= pitch, "control: absolute f32 corners are off by {worst_f32} m, under a cell");
     }
 }
