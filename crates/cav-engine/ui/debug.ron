@@ -1,0 +1,126 @@
+// The debug views and counter sets (REBUILD principle 11: the GUI, the console, the CLI and MCP
+// all read this one table). A row is one of
+//   View(field)      a pane overlay, switched by `debug show <id> on|off`;
+//   Counters(set)    a query, answered by `debug dump <id>` with the profiler's counters;
+//   Profile(verb)    a profiler command of the console (`profile …`).
+// `line` is the console line that does it (the example the tests run). A row whose kind has no
+// handler in the code does not load: `debug::tests::every_row_has_a_handler` names it.
+// Counter names are those of `docs/profile/spans.md`; a prefix ends in `.` or `_`.
+(
+    schema: "cav-debug/1",
+    rows: [
+        (
+            id: "overlay.lod_cut",
+            label: "LOD cut",
+            about: "the render and read cut's boxes, outlined in a colour for their level",
+            kind: View(WorldLevel),
+            line: "debug show overlay.lod_cut on",
+        ),
+        (
+            id: "overlay.leaf_bounds",
+            label: "leaf bounds",
+            about: "each voxel leaf's bounds, outlined in a colour for its level",
+            kind: View(Leaves),
+            line: "debug show overlay.leaf_bounds on",
+        ),
+        (
+            id: "overlay.octree_depth",
+            label: "octree depth",
+            about: "every node of a voxel body's tree, coloured by its depth",
+            kind: View(TreeDepth),
+            line: "debug show overlay.octree_depth on",
+        ),
+        (
+            id: "overlay.bands",
+            label: "bands",
+            about: "the world's clipmap in colours of its levels: the seams' fade bands and the stand-in regions",
+            kind: View(Bands),
+            line: "debug show overlay.bands on",
+        ),
+        (
+            id: "overlay.cache",
+            label: "cache (octree)",
+            about: "the kept octree's nodes outlined by level; resident, missing and queued chunks are not coloured yet (plan/IDEAS.md)",
+            kind: View(WorldOctree),
+            line: "debug show overlay.cache on",
+        ),
+        (
+            id: "counters.cache",
+            label: "cache hit rates",
+            about: "region-cache hits and misses, bytes read and written, the world store's bytes",
+            kind: Counters((
+                counters: ["stream.cache_", "store."],
+                gauges: ["gauge.store_bytes"],
+                rates: [
+                    Share("cache hit share", "stream.cache_hits", "stream.cache_misses"),
+                    PerSecond("region bytes read per s", "store.bytes_read"),
+                ],
+            )),
+            line: "debug dump counters.cache",
+        ),
+        (
+            id: "counters.stream",
+            label: "stream queue",
+            about: "chunks made, let go and queued; resident bytes and stand-ins",
+            kind: Counters((
+                counters: ["stream.made", "stream.let_go", "mesh."],
+                gauges: ["gauge.stream_queue", "gauge.stream_resident_bytes", "gauge.stream_standing"],
+                rates: [PerSecond("chunks made per s", "stream.made")],
+            )),
+            line: "debug dump counters.stream",
+        ),
+        (
+            id: "counters.read",
+            label: "read work",
+            about: "leaves, nodes, chunks opened and series terms of the reads so far",
+            kind: Counters((
+                counters: ["read.", "octree.", "world.chunks_made"],
+                gauges: [],
+                rates: [PerSecond("leaves read per s", "read.leaves_read")],
+            )),
+            line: "debug dump counters.read",
+        ),
+        (
+            id: "profile.start",
+            label: "profile start",
+            about: "reset the profiler and record: counters, spans (default) or detail; stops itself after `frames` or `seconds`",
+            kind: Profile(Start),
+            line: "profile start spans",
+        ),
+        (
+            id: "profile.stop",
+            label: "profile stop",
+            about: "stop recording and keep the recording; `save <file>` also writes its summary as JSON",
+            kind: Profile(Stop),
+            line: "profile stop",
+        ),
+        (
+            id: "profile.status",
+            label: "profile status",
+            about: "whether a recording is running, its level and frames, and whether a summary is kept",
+            kind: Profile(Status),
+            line: "profile status",
+        ),
+        (
+            id: "profile.summary",
+            label: "profile summary",
+            about: "the last recording's summary: cav-profile/1 JSON, or at most 40 lines of text",
+            kind: Profile(Summary),
+            line: "profile summary",
+        ),
+        (
+            id: "profile.span",
+            label: "profile span",
+            about: "one span's tree (children, file and line) in the slowest frame holding it; at most 200 nodes",
+            kind: Profile(Span),
+            line: "profile span frame",
+        ),
+        (
+            id: "profile.diff",
+            label: "profile diff",
+            about: "two saved summaries: the work counters compared exactly, the spans' times as single-run changes",
+            kind: Profile(Diff),
+            line: "profile diff a.json b.json",
+        ),
+    ],
+)
