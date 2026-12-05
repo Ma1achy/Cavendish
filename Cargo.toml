@@ -15,6 +15,7 @@ publish = false
 [workspace.dependencies]
 cav-core = { path = "crates/cav-core" }
 cav-data = { path = "crates/cav-data" }
+cav-debug = { path = "crates/cav-debug" }
 cav-engine = { path = "crates/cav-engine" }
 cav-gpu = { path = "crates/cav-gpu" }
 cav-infer = { path = "crates/cav-infer" }

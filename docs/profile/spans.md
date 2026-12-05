@@ -60,6 +60,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `cli.figure` | `L1` | `cli` | `—` | `cav figure` publication SVG/PDF/PNG figure export |
 | `cli.replay` | `L1` | `cli` | `—` | `cav replay` deterministic session journal replay |
 | `cli.exec` | `L1` | `cli` | `—` | `cav exec` headless console script execution |
+| `cli.debug` | `L1` | `cli` | `—` | `cav debug` verbs: the debug table, a counter set, a view, a one-shot profile |
 | `mcp.scene_schema` | `L1` | `mcp` | `—` | MCP `scene_schema` tool handler |
 | `mcp.scene_load` | `L1` | `mcp` | `—` | MCP `scene_load` tool handler |
 | `mcp.scene_set` | `L1` | `mcp` | `—` | MCP `scene_set` tool handler |
@@ -70,6 +71,13 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `mcp.log` | `L1` | `mcp` | `—` | MCP `log` tool handler |
 | `mcp.figure` | `L1` | `mcp` | `—` | MCP `figure` tool handler |
 | `mcp.render_view` | `L1` | `mcp` | `—` | MCP `render_view` tool handler |
+| `mcp.profile_start` | `L1` | `mcp` | `—` | MCP `profile_start` tool handler: start a recording |
+| `mcp.profile_stop` | `L1` | `mcp` | `—` | MCP `profile_stop` tool handler: stop and keep a recording |
+| `mcp.profile_summary` | `L1` | `mcp` | `—` | MCP `profile_summary` tool handler: the kept recording's summary |
+| `mcp.profile_span` | `L1` | `mcp` | `—` | MCP `profile_span` tool handler: one span's tree from the kept recording |
+| `mcp.profile_counters` | `L1` | `mcp` | `—` | MCP `profile_counters` tool handler: a counter set of the debug table |
+| `mcp.profile_diff` | `L1` | `mcp` | `—` | MCP `profile_diff` tool handler: two saved summaries compared |
+| `mcp.debug_view` | `L1` | `mcp` | `—` | MCP `debug_view` tool handler: list the debug table or switch a view |
 <!-- END_SPANS_TABLE -->
 
 ---
