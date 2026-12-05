@@ -504,6 +504,25 @@ fn design(amplitude_squared: f64, alpha: f64, f_low: f64, f_high: f64) -> Vec<(f
         .collect()
 }
 
+impl Psd {
+    /// The OU terms `(τ seconds, σ² rad²)` this part is, in the order the tower's noise sums them
+    /// (a power law of exponent below 2: the log-spaced design of the note; a Lorentzian: its
+    /// one term; a random walk and a line: none, they are not OU). The same list serves the
+    /// noise's covariance `Σ τσ² e^(−|Δ|/τ)` for the likelihood, so the generator and the
+    /// likelihood cannot disagree on what the noise is. Uses only portable functions, so it is
+    /// the same list on every platform.
+    #[must_use]
+    pub fn ou_terms(&self) -> Vec<(f64, f64)> {
+        match self {
+            Self::Power { amplitude, exponent, f_low: Some(lo), f_high: Some(hi) } if *exponent < 2.0 => {
+                design(amplitude * amplitude, *exponent, *lo, *hi)
+            }
+            Self::Lorentzian { sigma, tau } => vec![(*tau, sigma * sigma)],
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// The 64-bit name of a group: FNV-1a over the label's bytes (integers only, so the same everywhere).
 fn group_id(label: &str) -> u64 {
     label.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, byte| (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
