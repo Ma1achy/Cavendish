@@ -771,7 +771,11 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         if let Some((gpu_world, draw)) = world {
-            gpu_world.cull(&self.world, &mut encoder, draw, timing.compute_writes("gpu.cull"));
+            // A scope only for a pass that runs: `cull` begins none without chunks, and its
+            // timestamps would then never be written.
+            let cull_runs = gpu_world.indirect(draw).0.is_some();
+            let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
+            gpu_world.cull(&self.world, &mut encoder, draw, writes);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -39,7 +39,6 @@ pub fn loop_length(scale: f64) -> f64 {
     std::f64::consts::PI * (3.0 * (a + b) - ((3.0 * a + b) * (a + 3.0 * b)).sqrt())
 }
 
-/// The trace's summary: the mean, the median, the 99th percentile and the worst frame, ms.
 /// The GPU columns of a frame's row (ms: cull, ground and bodies, chunks, bricks, lines), from the
 /// timing ring's newest numbers. They are read back two to three frames after the frame they
 /// time (`cav_render::gpu_time`), so a row's GPU columns belong to an earlier frame; `NaN` where
@@ -56,6 +55,7 @@ fn gpu_columns(renderer: &Renderer) -> [f64; 5] {
     ]
 }
 
+/// The trace's summary: the mean, the median, the 99th percentile and the worst frame, ms.
 fn summary(times: &[f64]) -> [f64; 4] {
     let mut sorted = times.to_vec();
     sorted.sort_by(f64::total_cmp);

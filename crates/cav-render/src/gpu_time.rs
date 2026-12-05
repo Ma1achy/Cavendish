@@ -6,7 +6,7 @@
 //! made once. A frame writes into a free slot, resolves and copies at the end of its encoding, and
 //! asks for the slot to be mapped once it is submitted; the map's callback (driven by the
 //! non-blocking poll [`GpuTimer::begin_frame`] makes) says the numbers are there. They are read
-//! **two to three frames later** and the slot is free again. No `wait_indefinitely` is made, so
+//! **two to three frames later** and the slot is free again. No a blocking wait is made, so
 //! the CPU columns of a timed run are those of an untimed one (the old read-back waited for the
 //! GPU after every submit: S25 §7.1's "CPU columns include the read-back, not used").
 //!
@@ -98,17 +98,23 @@ pub struct GpuScopeTime {
 /// (`docs/research/profiler.md` §3.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Alignment {
-    /// CPU milliseconds from `queue.submit` returning to the queue's work-done callback being
-    /// seen (by a poll, so an upper bound on the true completion).
+    /// CPU milliseconds from `queue.submit` returning to the queue's work-done callback running
+    /// (it runs inside a poll, so this is the true completion plus up to one poll interval:
+    /// an upper bound on the completion).
     pub submit_to_done_ms: f64,
-    /// `submit_to_done_ms` minus the GPU's duration of the frame: the time the frame waited to
-    /// start plus the delay in seeing it finish. Never negative (clamped), and the same
-    /// quantity from every frame is estimated from below by `envelope_ms`.
+    /// `submit_to_done_ms` minus the GPU's duration of the frame: the true start offset (how
+    /// long the frame waited after the submit) **plus** the observation lag of the poll that
+    /// saw it finish, which can be up to a frame. Never negative (clamped).
     pub slack_ms: f64,
-    /// The smallest `slack_ms` seen so far: the lower-envelope estimate of how long after the
-    /// submit the GPU frame starts. The trace places the GPU track at `submit + envelope_ms`.
+    /// The smallest `slack_ms` seen so far. Because every slack includes a lag of at least
+    /// zero, this is an **upper** estimate of the smallest true start offset (it equals it
+    /// only if some frame was seen finished at once). The trace places the GPU track at
+    /// `submit + envelope_ms`, which is therefore never too early by more than the true spread
+    /// and may be too late by the smallest lag seen.
     pub envelope_ms: f64,
-    /// `slack_ms - envelope_ms`: how far this frame's placement could be out.
+    /// `slack_ms - envelope_ms`: how much later than the envelope this frame was observed or
+    /// started. **One-sided**: it bounds how far this frame sits after the envelope, and says
+    /// nothing about an error in the other direction (the envelope's own lag).
     pub uncertainty_ms: f64,
 }
 
@@ -123,8 +129,9 @@ pub struct GpuFrameTimes {
     pub frame_ms: f64,
     /// How `frame_ms` was found.
     pub frame_source: FrameSource,
-    /// The frame against the CPU clock.
-    pub alignment: Alignment,
+    /// The frame against the CPU clock; `None` when the queue's work-done callback had not run
+    /// by the time the numbers were read (no instant to align with).
+    pub alignment: Option<Alignment>,
     /// Vertex-shader invocations of the scene pass, when pipeline statistics are on.
     pub vertex_invocations: Option<u64>,
     /// Fragment-shader invocations of the scene pass (the march's cost in work, not in time),
@@ -332,13 +339,17 @@ pub fn derive(
     ticks: &[u64],
     period_ns: f64,
     frame_pair: Option<(u32, u32)>,
-    submit_to_done_ms: f64,
+    submit_to_done_ms: Option<f64>,
     envelope_ms: &mut f64,
 ) -> GpuFrameTimes {
     let ms = |begin: u32, end: u32| {
         let (b, e) = (ticks[begin as usize], ticks[end as usize]);
         e.saturating_sub(b) as f64 * period_ns * 1e-6
     };
+    // A scope whose two timestamps were never written (its pass did not run) reads 0 and 0: it
+    // is absent, not a pass of zero length at the start of the GPU's clock.
+    let written = |s: &&ScopeRecord| ticks[s.begin as usize] != 0 || ticks[s.end as usize] != 0;
+    let scopes: Vec<ScopeRecord> = scopes.iter().filter(written).copied().collect();
     let timed: Vec<GpuScopeTime> = scopes
         .iter()
         .map(|s| GpuScopeTime { name: s.name, level: s.level, ms: ms(s.begin, s.end) })
@@ -356,19 +367,22 @@ pub fn derive(
             (span, FrameSource::Passes)
         }
     };
-    let slack_ms = (submit_to_done_ms - frame_ms).max(0.0);
-    *envelope_ms = envelope_ms.min(slack_ms);
+    let alignment = submit_to_done_ms.map(|submit_to_done_ms| {
+        let slack_ms = (submit_to_done_ms - frame_ms).max(0.0);
+        *envelope_ms = envelope_ms.min(slack_ms);
+        Alignment {
+            submit_to_done_ms,
+            slack_ms,
+            envelope_ms: *envelope_ms,
+            uncertainty_ms: slack_ms - *envelope_ms,
+        }
+    });
     GpuFrameTimes {
         frame,
         scopes: timed,
         frame_ms,
         frame_source,
-        alignment: Alignment {
-            submit_to_done_ms,
-            slack_ms,
-            envelope_ms: *envelope_ms,
-            uncertainty_ms: slack_ms - *envelope_ms,
-        },
+        alignment,
         vertex_invocations: None,
         fragment_invocations: None,
     }
@@ -396,6 +410,48 @@ struct SlotResources {
     signals: Arc<SlotSignals>,
 }
 
+/// The frames' numbers that have been read back and not yet taken: the newest, and a bounded
+/// queue of all of them in frame order, so that a caller that polls less often than frames
+/// are read (or a collect that reads two at once) loses none until [`HISTORY`] are waiting.
+#[derive(Clone, Debug, Default)]
+pub struct Results {
+    latest: Option<GpuFrameTimes>,
+    queue: std::collections::VecDeque<GpuFrameTimes>,
+    lost: u64,
+}
+
+/// How many read-back frames wait to be taken before the oldest is dropped (and counted).
+pub const HISTORY: usize = 128;
+
+impl Results {
+    /// Adds a frame's numbers (in the order they are read: oldest frame first).
+    pub fn push(&mut self, times: GpuFrameTimes) {
+        if self.queue.len() >= HISTORY {
+            self.queue.pop_front();
+            self.lost += 1;
+        }
+        self.queue.push_back(times.clone());
+        self.latest = Some(times);
+    }
+
+    /// The newest frame's numbers.
+    #[must_use]
+    pub fn latest(&self) -> Option<&GpuFrameTimes> {
+        self.latest.as_ref()
+    }
+
+    /// Takes every frame's numbers waiting, oldest first.
+    pub fn drain(&mut self) -> Vec<GpuFrameTimes> {
+        self.queue.drain(..).collect()
+    }
+
+    /// Frames' numbers dropped unread because [`HISTORY`] were waiting.
+    #[must_use]
+    pub fn lost(&self) -> u64 {
+        self.lost
+    }
+}
+
 /// What a slot's frame left for the reader: the scopes it recorded and the CPU instant it was
 /// submitted at.
 struct Pending {
@@ -410,7 +466,7 @@ struct State {
     ring: Ring,
     pending: Vec<Option<Pending>>,
     next_frame: u64,
-    latest: Option<GpuFrameTimes>,
+    results_store: Results,
     envelope_ms: f64,
     scopes_dropped: u64,
     results: u64,
@@ -495,7 +551,7 @@ impl GpuTimer {
                 ring: Ring::new(SLOTS),
                 pending: (0..SLOTS).map(|_| None).collect(),
                 next_frame: 0,
-                latest: None,
+                results_store: Results::default(),
                 envelope_ms: f64::INFINITY,
                 scopes_dropped: 0,
                 results: 0,
@@ -538,7 +594,14 @@ impl GpuTimer {
     /// The newest frame's numbers that have been read back so far (two to three frames old).
     #[must_use]
     pub fn latest(&self) -> Option<GpuFrameTimes> {
-        self.lock().latest.clone()
+        self.lock().results_store.latest().cloned()
+    }
+
+    /// Takes every frame's numbers read back since the last call, oldest frame first (at most
+    /// [`HISTORY`] are kept; [`GpuTimer::overflow`]'s third number counts any lost). `latest`
+    /// keeps only the newest: use this to account for every frame.
+    pub fn drain_results(&self) -> Vec<GpuFrameTimes> {
+        self.lock().results_store.drain()
     }
 
     /// Frames' numbers read back so far.
@@ -547,17 +610,19 @@ impl GpuTimer {
         self.lock().results
     }
 
-    /// Frames that went untimed because the ring was full, and scopes or marks dropped for want
-    /// of query indices: `(frames_skipped, scopes_dropped)`.
+    /// Frames that went untimed because the ring was full, scopes or marks dropped for want of
+    /// query indices, and read-back frames dropped unread: `(frames_skipped, scopes_dropped,
+    /// results_lost)`.
     #[must_use]
-    pub fn overflow(&self) -> (u64, u64) {
+    pub fn overflow(&self) -> (u64, u64, u64) {
         let s = self.lock();
-        (s.ring.skipped(), s.scopes_dropped)
+        (s.ring.skipped(), s.scopes_dropped, s.results_store.lost())
     }
 
     /// For tests: make every timed submit wait for the GPU, as the code before `TASK-S25-38`
     /// did. It exists to be the control of `PR-G1` (a frame that blocks is counted), and
     /// nothing else may set it.
+    #[doc(hidden)]
     pub fn set_legacy_blocking(&self, on: bool) {
         self.lock().legacy_blocking = on;
     }
@@ -586,7 +651,8 @@ impl GpuTimer {
             slot,
             frame,
             allocator: Allocator::new(QUERIES),
-            frame_pair: None,
+            frame_start: None,
+            frame_stop: None,
             statistics_pending: false,
         }
     }
@@ -610,12 +676,16 @@ impl GpuTimer {
             let pending = state.pending[i].take();
             if let Some(p) = pending {
                 let done = slot.signals.done_ns.load(Ordering::Acquire);
-                let data = slot.read.slice(..).get_mapped_range().map(|d| d.to_vec());
-                if let Ok(bytes) = data {
-                    let words: &[u64] = bytemuck::cast_slice(&bytes);
+                let data = slot.read.slice(..).get_mapped_range().map(|d| {
+                    // Copied word by word: a `Vec<u8>` is not guaranteed to be 8-byte aligned.
+                    d.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect::<Vec<u64>>()
+                });
+                if let Ok(words) = data {
                     let ticks = &words[..QUERIES as usize];
                     let submitted_ns = p.submitted.saturating_duration_since(self.epoch).as_nanos() as u64;
-                    let submit_to_done_ms = done.saturating_sub(submitted_ns) as f64 * 1e-6;
+                    // The work-done callback has not run (0): no instant, so no alignment.
+                    let submit_to_done_ms =
+                        (done != 0).then(|| done.saturating_sub(submitted_ns) as f64 * 1e-6);
                     let mut times = derive(
                         p.frame,
                         &p.scopes,
@@ -630,7 +700,7 @@ impl GpuTimer {
                         times.vertex_invocations = Some(words[at]);
                         times.fragment_invocations = Some(words[at + 1]);
                     }
-                    state.latest = Some(times);
+                    state.results_store.push(times);
                     state.results += 1;
                 }
                 slot.read.unmap();
@@ -648,7 +718,8 @@ pub struct FrameTiming<'a> {
     slot: usize,
     frame: u64,
     allocator: Allocator,
-    frame_pair: Option<(u32, u32)>,
+    frame_start: Option<u32>,
+    frame_stop: Option<u32>,
     statistics_pending: bool,
 }
 
@@ -659,7 +730,8 @@ impl<'a> FrameTiming<'a> {
             slot: 0,
             frame: 0,
             allocator: Allocator::new(0),
-            frame_pair: None,
+            frame_start: None,
+            frame_stop: None,
             statistics_pending: false,
         }
     }
@@ -689,18 +761,20 @@ impl<'a> FrameTiming<'a> {
         }
         let (Some(q), Some(i)) = (self.query_set(), self.allocator.mark()) else { return };
         encoder.write_timestamp(q, i);
-        self.frame_pair = Some((i, u32::MAX));
+        self.frame_start = Some(i);
     }
 
     /// Writes the frame's last timestamp (after its last command).
     pub fn frame_end(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let Some((begin, _)) = self.frame_pair else { return };
+        if self.frame_start.is_none() {
+            return;
+        }
         let (Some(q), Some(i)) = (self.query_set(), self.allocator.mark()) else {
-            self.frame_pair = None;
+            self.frame_start = None;
             return;
         };
         encoder.write_timestamp(q, i);
-        self.frame_pair = Some((begin, i));
+        self.frame_stop = Some(i);
     }
 
     /// The `timestampWrites` of a render pass called `name`: its own start and end, a pass-level
@@ -810,7 +884,7 @@ impl<'a> FrameTiming<'a> {
         state.pending[self.slot] = Some(Pending {
             frame: self.frame,
             scopes: self.allocator.scopes().to_vec(),
-            frame_pair: self.frame_pair.filter(|&(_, end)| end != u32::MAX),
+            frame_pair: self.frame_start.zip(self.frame_stop),
             statistics: self.statistics_pending,
             submitted,
         });
@@ -964,7 +1038,7 @@ mod tests {
         // 0.85 to 1.02, and the inner scope is not added (it lies within the scene pass).
         let (scopes, ticks) = frame_ticks();
         let mut envelope = f64::INFINITY;
-        let times = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), 9.0, &mut envelope);
+        let times = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), Some(9.0), &mut envelope);
         assert_eq!(times.frame_source, FrameSource::Encoder);
         assert!((times.frame_ms - 8.05).abs() < 1e-9);
         let share = times.pass_share();
@@ -973,7 +1047,7 @@ mod tests {
         // Control: the hottest pass dropped from the code (its scope absent) falls below 0.85.
         let without: Vec<ScopeRecord> = scopes.iter().copied().filter(|s| s.name != "gpu.scene").collect();
         let mut envelope = f64::INFINITY;
-        let missing = derive(0, &without, &ticks, 1.0, Some((6, 7)), 9.0, &mut envelope);
+        let missing = derive(0, &without, &ticks, 1.0, Some((6, 7)), Some(9.0), &mut envelope);
         assert!(missing.pass_share() < 0.85, "share {}", missing.pass_share());
     }
 
@@ -981,7 +1055,7 @@ mod tests {
     fn without_encoder_timestamps_the_frame_is_the_passes_span() {
         let (scopes, ticks) = frame_ticks();
         let mut envelope = f64::INFINITY;
-        let times = derive(0, &scopes, &ticks, 1.0, None, 9.0, &mut envelope);
+        let times = derive(0, &scopes, &ticks, 1.0, None, Some(9.0), &mut envelope);
         assert_eq!(times.frame_source, FrameSource::Passes);
         // First pass start 100.05, last pass end 108.05.
         assert!((times.frame_ms - 8.0).abs() < 1e-9, "{}", times.frame_ms);
@@ -992,15 +1066,83 @@ mod tests {
         let (scopes, ticks) = frame_ticks();
         let mut envelope = f64::INFINITY;
         // Frame duration 8.05 ms. Slacks 1.95, 0.95 and 3.0 ms.
-        let a = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), 10.0, &mut envelope);
-        let b = derive(1, &scopes, &ticks, 1.0, Some((6, 7)), 9.0, &mut envelope);
-        let c = derive(2, &scopes, &ticks, 1.0, Some((6, 7)), 11.05, &mut envelope);
-        assert!((a.alignment.uncertainty_ms - 0.0).abs() < 1e-9, "the first frame sets the envelope");
-        assert!((b.alignment.envelope_ms - 0.95).abs() < 1e-9);
-        assert!((c.alignment.envelope_ms - 0.95).abs() < 1e-9, "the envelope does not rise");
-        assert!((c.alignment.uncertainty_ms - 2.05).abs() < 1e-9, "{}", c.alignment.uncertainty_ms);
+        let a = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), Some(10.0), &mut envelope);
+        let b = derive(1, &scopes, &ticks, 1.0, Some((6, 7)), Some(9.0), &mut envelope);
+        let c = derive(2, &scopes, &ticks, 1.0, Some((6, 7)), Some(11.05), &mut envelope);
+        assert!(
+            (a.alignment.unwrap().uncertainty_ms - 0.0).abs() < 1e-9,
+            "the first frame sets the envelope"
+        );
+        assert!((b.alignment.unwrap().envelope_ms - 0.95).abs() < 1e-9);
+        assert!((c.alignment.unwrap().envelope_ms - 0.95).abs() < 1e-9, "the envelope does not rise");
+        assert!(
+            (c.alignment.unwrap().uncertainty_ms - 2.05).abs() < 1e-9,
+            "{}",
+            c.alignment.unwrap().uncertainty_ms
+        );
         // A completion seen before the GPU's own duration clamps to no slack, not a negative.
-        let early = derive(3, &scopes, &ticks, 1.0, Some((6, 7)), 1.0, &mut envelope);
-        assert_eq!(early.alignment.slack_ms, 0.0);
+        let early = derive(3, &scopes, &ticks, 1.0, Some((6, 7)), Some(1.0), &mut envelope);
+        assert_eq!(early.alignment.unwrap().slack_ms, 0.0);
+    }
+
+    #[test]
+    fn a_scope_whose_pass_never_ran_is_absent_not_a_pass_at_clock_zero() {
+        // Criterion: scopes `cull` (queries 0, 1: never written, so 0 and 0) and `scene` (2, 3
+        // at 100 ms on the GPU's clock, 7 ms long), with no encoder pair (the page): the frame is
+        // 7 ms and the cull scope is not in the result. Mutant: without the filter in `derive` the
+        // frame is the whole 100 ms and the share about 0.07 (the reviewer's repro).
+        let scopes = vec![
+            ScopeRecord { name: "gpu.cull", level: ScopeLevel::Pass, begin: 0, end: 1 },
+            ScopeRecord { name: "gpu.scene", level: ScopeLevel::Pass, begin: 2, end: 3 },
+        ];
+        let mut ticks = vec![0u64; QUERIES as usize];
+        ticks[2] = 100_000_000;
+        ticks[3] = 107_000_000;
+        let mut envelope = f64::INFINITY;
+        let times = derive(0, &scopes, &ticks, 1.0, None, Some(9.0), &mut envelope);
+        assert!((times.frame_ms - 7.0).abs() < 1e-9, "frame {}", times.frame_ms);
+        assert!(times.scope_ms("gpu.cull").is_none());
+        assert!((times.pass_share() - 1.0).abs() < 1e-9);
+        // Control: a pass that did run at the start of the clock (end written) is kept.
+        ticks[1] = 1_000;
+        let kept = derive(0, &scopes, &ticks, 1.0, None, Some(9.0), &mut envelope);
+        assert!(kept.scope_ms("gpu.cull").is_some());
+    }
+
+    #[test]
+    fn no_work_done_instant_means_no_alignment_and_does_not_zero_the_envelope() {
+        // Criterion: a frame read before the queue's callback ran has `alignment: None` and
+        // leaves the envelope as it was (mutant: treating the missing instant as 0 ms gives slack
+        // 0 and pins the envelope at 0 for every later frame).
+        let (scopes, ticks) = frame_ticks();
+        let mut envelope = f64::INFINITY;
+        let first = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), Some(10.0), &mut envelope);
+        let unseen = derive(1, &scopes, &ticks, 1.0, Some((6, 7)), None, &mut envelope);
+        assert!(unseen.alignment.is_none());
+        assert!((envelope - first.alignment.unwrap().envelope_ms).abs() < 1e-12 && envelope > 1.0);
+        let later = derive(2, &scopes, &ticks, 1.0, Some((6, 7)), Some(11.0), &mut envelope);
+        assert!((later.alignment.unwrap().uncertainty_ms - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn results_read_together_are_all_kept_and_drained_oldest_first() {
+        // Criterion: two frames read in one collect are both retrievable (reviewer finding 1);
+        // `latest` alone keeps one. Mutant: `push` that only keeps the newest loses frame 3.
+        let (scopes, ticks) = frame_ticks();
+        let mut envelope = f64::INFINITY;
+        let mut results = Results::default();
+        for f in [3, 4] {
+            results.push(derive(f, &scopes, &ticks, 1.0, Some((6, 7)), None, &mut envelope));
+        }
+        assert_eq!(results.latest().unwrap().frame, 4);
+        let all = results.drain();
+        assert_eq!(all.iter().map(|t| t.frame).collect::<Vec<_>>(), vec![3, 4]);
+        assert!(results.drain().is_empty(), "taken once");
+        // The bound: more than HISTORY waiting drops the oldest and counts it.
+        for f in 0..(HISTORY as u64 + 5) {
+            results.push(derive(f, &scopes, &ticks, 1.0, Some((6, 7)), None, &mut envelope));
+        }
+        assert_eq!(results.lost(), 5);
+        assert_eq!(results.drain().first().unwrap().frame, 5);
     }
 }

@@ -8,7 +8,7 @@
 //!   any of 120 frames, and the numbers still arrive (at least half of the frames' results are
 //!   read back). Control: the old behaviour (`GpuTimer::set_legacy_blocking`, a wait for the GPU
 //!   after every submit) makes at least one blocking poll in every frame, so the same check fails
-//!   on it; and the counter, run with the profiler on, reports what the frames made.
+//!   on it; and the counter, run with the profiler on, reports exactly what the frames made (30 of 30).
 //! - **PR-G2.** Natively, the sum of the passes' GPU times over the whole-frame pair lies in
 //!   0.85 to 1.02 at the median over at least 100 frames of the town. Control: the same ratio
 //!   with the hottest pass (`gpu.scene`, the bricks' pass) left out is below 0.85.
@@ -124,10 +124,11 @@ fn gpu_timing_makes_no_blocking_poll_a_frame() {
     let (legacy, _, _) = cav_prof::with_state(cav_prof::State::Counters, || run_undrained(&gpu, true, 30));
     assert!(legacy.iter().all(|&p| p >= 1), "the control did not block: {legacy:?}");
     assert!(!no_blocking_poll_in_any_frame(&legacy), "the check passed on the blocking control");
-    // The counter reports them (each frame's count lands in the next frame's: 29 of 30 seen).
+    // The counter reports them exactly: each frame's wait is counted in its own frame, after
+    // the submit (the delta is taken at the frame's end).
     let snapshot = cav_prof::snapshot();
     let counted = snapshot.counters.iter().find(|c| c.name == "gpu.blocking_polls").map_or(0, |c| c.value);
-    assert!(counted >= 29, "the counter saw {counted} of the control's 30 blocking polls");
+    assert_eq!(counted, 30, "the counter saw {counted} of the control's 30 blocking polls");
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -148,6 +149,7 @@ fn share_without(times: &GpuFrameTimes, without: Option<&str>) -> f64 {
 
 #[test]
 fn gpu_scopes_sum_to_the_frame() {
+    let _lock = PROF.lock().unwrap_or_else(PoisonError::into_inner);
     let gpu = timed_gpu();
     let view0 = view(&cav_sim::load("town").unwrap(), 0.0);
     let town = town(std::slice::from_ref(&view0));
@@ -187,10 +189,27 @@ fn gpu_scopes_sum_to_the_frame() {
     assert!(frames.iter().any(|t| t.scope_ms("gpu.scene.bricks").is_some()));
 }
 
+/// What the ring recorded for frames `0..n` (by the timer's frame number): the pass scopes and
+/// the cull dispatches.
+fn ring_counts(seen: &std::collections::BTreeMap<u64, GpuFrameTimes>, n: u64) -> (u64, u64) {
+    let mut passes = 0;
+    let mut dispatches = 0;
+    for f in 0..n {
+        let t = seen.get(&f).unwrap_or_else(|| panic!("frame {f}'s numbers never came back"));
+        passes += t.scopes.iter().filter(|s| s.level == ScopeLevel::Pass).count() as u64;
+        dispatches += u64::from(t.scope_ms("gpu.cull").is_some());
+    }
+    (passes, dispatches)
+}
+
 /// Draws `views` (drained: every mesh made now) with the profiler counting, then a few more
 /// frames, uncounted, to read every frame's numbers back. Returns the `gpu.*` work counters of
-/// the first draws and, from the ring, the passes and dispatches each frame recorded.
-fn drained(gpu: &Gpu, offsets: &[f64]) -> (std::collections::BTreeMap<&'static str, u64>, u64, u64) {
+/// the first draws and every frame's numbers from the ring (all of them: the ring's history is
+/// drained after each draw, not just its newest result).
+fn drained(
+    gpu: &Gpu,
+    offsets: &[f64],
+) -> (std::collections::BTreeMap<&'static str, u64>, std::collections::BTreeMap<u64, GpuFrameTimes>) {
     let views: Vec<ViewSpec> = {
         let spec = cav_sim::load("town").unwrap();
         offsets.iter().map(|&s| view(&spec, s)).collect()
@@ -198,11 +217,18 @@ fn drained(gpu: &Gpu, offsets: &[f64]) -> (std::collections::BTreeMap<&'static s
     let town = town(&views);
     let renderer = Renderer::new(gpu);
     let target = PaneTarget::new(gpu, SIZE);
+    let mut seen = std::collections::BTreeMap::new();
+    let mut take = |renderer: &Renderer| {
+        for t in renderer.gpu_timer().drain_results() {
+            seen.insert(t.frame, t);
+        }
+    };
     cav_prof::reset();
     cav_prof::with_state(cav_prof::State::Counters, || {
         for v in &views {
             renderer.draw_complete(gpu, &target, frame(&town, v)).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(3));
+            take(&renderer);
         }
     });
     let counters: std::collections::BTreeMap<&'static str, u64> = cav_prof::scripts::work_counters(
@@ -213,23 +239,15 @@ fn drained(gpu: &Gpu, offsets: &[f64]) -> (std::collections::BTreeMap<&'static s
     .filter(|(name, _)| name.starts_with("gpu."))
     .collect();
     // Uncounted frames of the last view read the numbers of the counted ones back.
-    let mut seen = std::collections::BTreeMap::new();
     let last = views.last().expect("a view");
     for _ in 0..12 {
         renderer.draw_complete(gpu, &target, frame(&town, last)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        if let Some(t) = renderer.gpu_timing() {
-            seen.insert(t.frame, t);
-        }
+        take(&renderer);
     }
-    let mut passes = 0;
-    let mut dispatches = 0;
-    for f in 0..views.len() as u64 {
-        let t = seen.get(&f).unwrap_or_else(|| panic!("frame {f}'s numbers never came back"));
-        passes += t.scopes.iter().filter(|s| s.level == ScopeLevel::Pass).count() as u64;
-        dispatches += u64::from(t.scope_ms("gpu.cull").is_some());
-    }
-    (counters, passes, dispatches)
+    let (skipped, dropped, lost) = renderer.gpu_timer().overflow();
+    assert_eq!((skipped, dropped, lost), (0, 0, 0), "a frame went untimed or a scope was lost");
+    (counters, seen)
 }
 
 #[test]
@@ -237,22 +255,29 @@ fn gpu_counters_equal_across_runs_and_the_rings_own_count() {
     let _lock = PROF.lock().unwrap_or_else(PoisonError::into_inner);
     let gpu = timed_gpu();
     let offsets: Vec<f64> = (0..8).map(|i| f64::from(i) / 8.0).collect();
-    let (a, a_passes, a_dispatches) = drained(&gpu, &offsets);
-    let (b, ..) = drained(&gpu, &offsets);
+    let (a, seen) = drained(&gpu, &offsets);
+    let n = offsets.len() as u64;
+    let (a_passes, a_dispatches) = ring_counts(&seen, n);
+    let (b, _) = drained(&gpu, &offsets);
     println!("PR-G3: {a:?}; the ring counted {a_passes} passes, {a_dispatches} dispatches");
     assert_eq!(a, b, "the gpu.* work counters of two runs of the same drained views differ");
     assert!(a["gpu.draw_calls"] > 0 && a["gpu.bytes_uploaded"] > 0);
     assert_eq!(a.get("gpu.blocking_polls").copied().unwrap_or(0), 0, "a drained frame blocked");
     assert_eq!(a["gpu.passes"], a_passes, "the counter's passes are not the passes the ring timed");
     assert_eq!(a.get("gpu.dispatches").copied().unwrap_or(0), a_dispatches);
+    // Control for the ring-count half: tallying one frame fewer from the ring disagrees with
+    // the counter, so the equality above can fail.
+    let (short_passes, _) = ring_counts(&seen, n - 1);
+    assert_ne!(a["gpu.passes"], short_passes, "the ring's tally cannot tell a missing frame");
     // Control: other views count differently, so the equality can fail.
     let other: Vec<f64> = (0..8).map(|i| 0.5 + f64::from(i) / 16.0).collect();
-    let (c, ..) = drained(&gpu, &other);
+    let (c, _) = drained(&gpu, &other);
     assert_ne!(a, c, "views of other places counted the same: the counters see nothing");
 }
 
 #[test]
 fn gpu_pipeline_statistics_are_opt_in_and_count_the_scene_pass() {
+    let _lock = PROF.lock().unwrap_or_else(PoisonError::into_inner);
     // Criterion: with statistics asked for (and the adapter having them) the scene pass's
     // fragment invocations are at least the pixels it covers (the ground and the world fill the
     // 640 x 360 view), and vertex invocations are non-zero; without them the numbers are `None`

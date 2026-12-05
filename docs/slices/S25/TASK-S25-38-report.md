@@ -58,3 +58,10 @@ two medians); (b) report anything the three PR-G prints show that looks wrong (a
   routed through `Gpu::wait_idle`, so `gpu.blocking_polls` is the engine's own waits.
 - The alignment's `done` instant is when a poll saw the work finished, so `slack_ms` is an upper bound;
   the lower-envelope absorbs it, and it is stated as such in the doc comments.
+
+## Review fixes (PR 377)
+See `docs/slices/S25.md` §7.44 ("Review of 377"). Mutants used, each failing its new CPU test:
+the `derive` filter for unwritten scopes removed; a missing work-done instant read as 0 ms; `Results::push`
+keeping only the newest. GPU tests to run beyond the list above: all of `gpu_time.rs` again, in
+particular `gpu_counters_equal_across_runs_and_the_rings_own_count` (never run, was unable to pass
+before the fix) and `gpu_timing_makes_no_blocking_poll_a_frame` (now asserts exactly 30).

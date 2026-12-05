@@ -48,3 +48,10 @@ CPU no stall (`gpu.blocking_polls` counts every wait; a drawn frame makes none: 
 Natively `CAV_GPU_TIMING=1` (timestamps) and `CAV_GPU_STATS=1` (pipeline statistics of the scene
 pass, costlier, never on by default) at `Gpu::new`, or `Gpu::with_options(GpuOptions { .. })` in a
 test. The page has timing wherever the browser offers `timestamp-query`.
+
+## Notes
+- `gpu.scene.bricks` runs from the end of the chunks to the lines, so it includes the seams' band and
+  the stand-in runs, as the bench's bricks column always did.
+- Read every frame's numbers with `GpuTimer::drain_results` (the newest alone: `Renderer::gpu_timing`).
+- A scope is allocated only for a pass that will run; a scope whose timestamps were never written is
+  dropped by `derive`, so an absent pass is absent, not a zero-length one.
