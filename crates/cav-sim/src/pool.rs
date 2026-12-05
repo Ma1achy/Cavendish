@@ -207,22 +207,30 @@ pub fn run(threads: usize, blocks: usize, work: &(dyn Fn(usize) + Sync)) {
     let mut context = here;
     context.budget = Some(budget.clone());
     let prof_context = cav_prof::context();
-    let lane = || {
+    let run_lane = |is_helper: bool| {
         let _adopted = cav_prof::adopt(prof_context);
+        let mut stolen = 0u64;
         within(context.clone(), || {
             loop {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 if at >= blocks {
                     break;
                 }
+                if is_helper {
+                    stolen += 1;
+                }
                 work(at);
             }
         });
+        if stolen > 0 {
+            cav_prof::count!(state, "pool.steals", stolen);
+        }
     };
+    let lane = || run_lane(false);
     // A lane taken from the budget gives its place back as soon as it has run out of blocks.
     let helper = || {
         let _lane = Lane(&budget);
-        lane();
+        run_lane(true);
     };
     // The lanes loop over one counter: a loop that starts late finds the blocks taken and ends.
     let taken = budget.take(lanes.saturating_sub(1));

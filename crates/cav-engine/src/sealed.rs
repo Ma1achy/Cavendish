@@ -47,6 +47,7 @@ pub fn seal(packed: &[u8]) -> Vec<u8> {
     if packed.len() < 32 || packed.len() > MAX_PACKED_BYTES {
         return packed.to_vec();
     }
+    cav_prof::span!(L2, "store.compress", packed.len() as u32);
     let mut out = vec![SEALED_VERSION];
     let mut n = packed.len();
     while n >= 0x80 {

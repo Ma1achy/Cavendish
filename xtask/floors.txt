@@ -233,6 +233,14 @@
 # and sample-majority piece_at; cav-engine: select piece round-trip and validation; cav-app: distant
 # non-resident piece pick and outliner/inspector/console/replay selection); merged with main after
 # TASK-S25-52: quick 1269 + 5 = 1274.
+# TASK-S25-36 (engine instrumentation, per-script counter rules, spans.md catalogue, PR-P4..P7):
+# 7 new quick tests (cav-core: 1 in voxel::kernel::edge_tests; cav-prof: 2 in check::tests;
+# cav-app: 1 in headless::tests; cav: 3 in prof_tests); merged with main after TASK-S25-33:
+# quick 1274 + 7 = 1281.
+# fix/pages-wasm-load (resilient web loader + revision cache-busting across index.html, start.js,
+# worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
+# (start_js_falls_back_from_streaming_and_retries_transient_loads and
+# web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1281 + 2 = 1283.
 # TASK-S25-48 (unified 8-byte greedy quads across all LOD levels 0..11, exact per-cell coarse
 # Brick::cells, CCW negative-axis winding + Face::Back, watertight same-level-drawn neighbour
 # culling + L0 arrival/departure sealing + 16.8 subpixel tangential pad, split Pass-1/Pass-2
@@ -241,15 +249,20 @@
 # retired MAX_BRICK_OVERDRAW unit tests (the_far_field_work_a_frame_is_capped,
 # bricks_behind_the_camera_never_take_the_budget); merged with main after TASK-S25-33:
 # quick 1274 + 8 - 2 = 1280.
-quick 1280
+# merged with main after TASK-S25-36 and fix/pages-wasm-load: quick 1283 + 8 - 2 = 1289.
+quick 1289
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
 # in cav-render): gpu 82 + 2 = 84.
 # TASK-S25-47 (gpu_wl_r1_reversed_z_precision_and_zero_z_fighting in cav-render): gpu 84 + 1 = 85.
+# TASK-S25-36 (gpu_pr_p1_town_render_pixels_identical_across_prof_states,
+# gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ, and
+# gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule in cav): gpu 85 + 3 = 88.
 # TASK-S25-48 (gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials in cav-render, plus
 # gpu_no_lines_at_the_bricks_edges_grazing un-ignored in cav): gpu 85 + 2 = 87.
-gpu 87
+# merged with main after TASK-S25-36: gpu 88 + 2 = 90.
+gpu 90
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

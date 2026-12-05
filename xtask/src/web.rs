@@ -141,32 +141,13 @@ pub fn build(root: &Path) -> Result<(), String> {
     let mut opt = crate::gentle("wasm-opt");
     opt.args(["-O2", "-o"]).arg(&module).arg(&module).args(FEATURES);
     step("wasm-opt -O2", opt)?;
-    let page = std::fs::read_to_string(root.join("crates/cav-app/web/index.html"))
-        .map_err(|e| format!("crates/cav-app/web/index.html: {e}"))?;
-    let page = page.replace("{{revision}}", &revision(root));
-    std::fs::write(dist.join("index.html"), page).map_err(|e| format!("{DIST}/index.html: {e}"))?;
-    // The forward stage's Web Worker: the same module, started by this script.
-    // The page's script, the forward stage's Web Worker (the same module, started by it), the icons
-    // and the web manifest.
-    for file in [
-        "start.js",
-        "worker.js",
-        "favicon.svg",
-        "favicon.ico",
-        "apple-touch-icon.png",
-        "icon-192.png",
-        "icon-512.png",
-        "site.webmanifest",
-        "social-preview.jpg",
-    ] {
-        std::fs::copy(root.join("crates/cav-app/web").join(file), dist.join(file))
-            .map_err(|e| format!("crates/cav-app/web/{file}: {e}"))?;
-    }
+    let after = size(&module)?;
+    let rev = revision(root);
+    stage_web_files(root, &root.join("crates/cav-app/web"), &dist, &rev, after)?;
     eprintln!(
-        "xtask: web: {DIST}: cav-web.wasm {} bytes from cargo, {before} after wasm-bindgen, {} after wasm-opt; \
+        "xtask: web: {DIST}: cav-web.wasm {} bytes from cargo, {before} after wasm-bindgen, {after} after wasm-opt; \
          cavendish.js {} bytes",
         size(&built)?,
-        size(&module)?,
         size(&dist.join("cavendish.js"))?
     );
     Ok(())
@@ -268,6 +249,71 @@ fn check_tool(tool: &str, args: &[&str], wanted: &str, install: &str) -> Result<
 
 fn size(path: &Path) -> Result<u64, String> {
     std::fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Text files under `crates/cav-app/web` into which `{{revision}}` (and in `index.html`,
+/// `{{wasm_bytes}}`) is stamped so every asset address carries `?v=…` across CDN redeployments and
+/// the progress bar knows the uncompressed `.wasm` size even under `Content-Encoding: gzip`.
+const STAMPED_FILES: [&str; 3] = ["index.html", "start.js", "worker.js"];
+
+/// Static assets under `crates/cav-app/web` copied unchanged into `target/web/dist`.
+const STATIC_FILES: [&str; 7] = [
+    "favicon.svg",
+    "favicon.ico",
+    "apple-touch-icon.png",
+    "icon-192.png",
+    "icon-512.png",
+    "site.webmanifest",
+    "social-preview.jpg",
+];
+
+/// Dark and light animated Cavendish icons copied from `docs/readme/icon/anim-colour/` into
+/// `target/web/dist/` for the loading screen's `<picture>`.
+const LOGO_GIFS: [(&str, &str); 2] = [
+    ("docs/readme/icon/anim-colour/cavendish-icon-anim-dark-256.gif", "logo-anim-dark.gif"),
+    ("docs/readme/icon/anim-colour/cavendish-icon-anim-light-256.gif", "logo-anim-light.gif"),
+];
+
+/// Stages the page's files from `web_dir` and `root` into `dist`, stamping `{{revision}}` with
+/// `rev` and `{{wasm_bytes}}` with `wasm_bytes`, and refusing any file that lacks its placeholders
+/// or retains an unreplaced `{{`.
+fn stage_web_files(
+    root: &Path,
+    web_dir: &Path,
+    dist: &Path,
+    rev: &str,
+    wasm_bytes: u64,
+) -> Result<(), String> {
+    if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        return Err(format!("web revision `{rev}` is not a plain URL-safe token"));
+    }
+    if wasm_bytes == 0 {
+        return Err("wasm_bytes must be non-zero".into());
+    }
+    let wasm_bytes = wasm_bytes.to_string();
+    for file in STAMPED_FILES {
+        let source = std::fs::read_to_string(web_dir.join(file))
+            .map_err(|e| format!("{}/{file}: {e}", web_dir.display()))?;
+        if !source.contains("{{revision}}") {
+            return Err(format!("{file} has no `{{{{revision}}}}` placeholder to stamp"));
+        }
+        if file == "index.html" && !source.contains("{{wasm_bytes}}") {
+            return Err("index.html has no `{{wasm_bytes}}` placeholder to stamp".into());
+        }
+        let stamped = source.replace("{{revision}}", rev).replace("{{wasm_bytes}}", &wasm_bytes);
+        if stamped.contains("{{") {
+            return Err(format!("{file} still holds an unreplaced template marker after stamping"));
+        }
+        std::fs::write(dist.join(file), stamped).map_err(|e| format!("{}/{file}: {e}", dist.display()))?;
+    }
+    for file in STATIC_FILES {
+        std::fs::copy(web_dir.join(file), dist.join(file))
+            .map_err(|e| format!("{}/{file}: {e}", web_dir.display()))?;
+    }
+    for (source, dest) in LOGO_GIFS {
+        std::fs::copy(root.join(source), dist.join(dest)).map_err(|e| format!("{source}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The commit the page is built from, as git names it (`GITHUB_SHA` in the workflow is the same).
@@ -426,6 +472,7 @@ fn content_type(path: &str) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript",
         Some("wasm") => "application/wasm",
+        Some("gif") => "image/gif",
         Some("png") => "image/png",
         Some("svg") => "image/svg+xml",
         Some("ico") => "image/x-icon",
@@ -503,6 +550,7 @@ mod serving {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
         std::fs::write(dir.join("m.wasm"), [0, 97, 115, 109]).unwrap();
+        std::fs::write(dir.join("a.gif"), b"GIF89a").unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("inner.js"), "x").unwrap();
         let server = serve(&dir, 0).unwrap();
@@ -518,6 +566,7 @@ mod serving {
             page.starts_with("HTTP/1.1 200") && page.contains("text/html") && page.ends_with("<p>hi</p>")
         );
         assert!(get("/m.wasm").contains("Content-Type: application/wasm"));
+        assert!(get("/a.gif").contains("Content-Type: image/gif"));
         assert!(get("/sub/inner.js?v=1").starts_with("HTTP/1.1 200"), "a file in a folder, a query ignored");
         // Control arms: a missing file and every way out of the folder are not served. The
         // file outside is real and readable, so a 404 is the server refusing, not a miss.
@@ -686,5 +735,114 @@ mod tests {
         // The real lock has one, and the version the workflow and the tier pin.
         let real = std::fs::read_to_string(crate::root().join("Cargo.lock")).unwrap();
         assert!(lock_version(&real, "wasm-bindgen").is_some());
+    }
+
+    #[test]
+    fn start_js_falls_back_from_streaming_and_retries_transient_loads() {
+        let root = crate::root();
+        let output = crate::gentle("node")
+            .current_dir(&root)
+            .arg(root.join("scripts/web_start_test.mjs"))
+            .output()
+            .expect("node runs scripts/web_start_test.mjs");
+        assert!(
+            output.status.success(),
+            "scripts/web_start_test.mjs failed ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn web_build_stamps_the_revision_across_the_page_and_its_scripts() {
+        let root = crate::root();
+        let web_dir = root.join("crates/cav-app/web");
+        let dist = std::env::temp_dir().join(format!("cav-xtask-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dist);
+        std::fs::create_dir_all(&dist).unwrap();
+        let rev = "6f90c272deadbeef";
+        let wasm_bytes = 10_305_032u64;
+        stage_web_files(&root, &web_dir, &dist, rev, wasm_bytes).unwrap();
+
+        let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
+        let start_js = std::fs::read_to_string(dist.join("start.js")).unwrap();
+        let worker_js = std::fs::read_to_string(dist.join("worker.js")).unwrap();
+        assert!(index.contains(&format!("<meta name=\"revision\" content=\"{rev}\">")));
+        assert!(index.contains(&format!("<meta name=\"wasm-bytes\" content=\"{wasm_bytes}\">")));
+        assert!(index.contains(&format!("srcset=\"logo-anim-light.gif?v={rev}\"")));
+        assert!(index.contains(&format!("src=\"logo-anim-dark.gif?v={rev}\"")));
+        assert!(index.contains(&format!("src=\"start.js?v={rev}\"")));
+        assert!(start_js.contains(&format!("\"?v={rev}\"")));
+        assert!(worker_js.contains(&format!("\"./cavendish.js?v={rev}\"")));
+        for (name, text) in [("index.html", &index), ("start.js", &start_js), ("worker.js", &worker_js)] {
+            assert!(!text.contains("{{"), "{name} kept an unreplaced placeholder");
+        }
+        // CSP invariants: same-origin scripts + wasm compilation only, explicit worker/connect/img
+        // directives, and never `'unsafe-eval'` or inline script.
+        for wanted in [
+            "default-src 'self'",
+            "script-src 'self' 'wasm-unsafe-eval'",
+            "worker-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self' data: blob:",
+            "style-src 'self' 'unsafe-inline'",
+        ] {
+            assert!(index.contains(wanted), "index.html CSP lacks `{wanted}`");
+        }
+        assert!(!index.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(!index.contains(" 'unsafe-eval'"));
+        for file in STATIC_FILES {
+            assert!(dist.join(file).is_file(), "{file} was not staged");
+        }
+        for (_, dest) in LOGO_GIFS {
+            let bytes = std::fs::read(dist.join(dest)).expect("animated logo GIF staged");
+            assert!(bytes.starts_with(b"GIF89a"), "{dest} is not a GIF89a image");
+        }
+
+        // The stamped `dist/start.js` itself passes the full Node loader test suite too.
+        let output = crate::gentle("node")
+            .current_dir(&root)
+            .arg(root.join("scripts/web_start_test.mjs"))
+            .arg(dist.join("start.js"))
+            .output()
+            .expect("node runs scripts/web_start_test.mjs on stamped start.js");
+        assert!(
+            output.status.success(),
+            "stamped start.js failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Control arms: missing `{{revision}}`, missing `{{wasm_bytes}}`, stray `{{other}}`, zero
+        // wasm size and an unsafe revision all fail.
+        let broken = dist.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        for file in STAMPED_FILES.into_iter().chain(STATIC_FILES) {
+            std::fs::copy(web_dir.join(file), broken.join(file)).unwrap();
+        }
+        std::fs::write(broken.join("worker.js"), "import init from \"./cavendish.js\";\n").unwrap();
+        let err = stage_web_files(&root, &broken, &dist, rev, wasm_bytes).unwrap_err();
+        assert!(err.contains("worker.js") && err.contains("{{revision}}"), "{err}");
+
+        std::fs::copy(web_dir.join("worker.js"), broken.join("worker.js")).unwrap();
+        let without_size =
+            std::fs::read_to_string(web_dir.join("index.html")).unwrap().replace("{{wasm_bytes}}", "123");
+        std::fs::write(broken.join("index.html"), without_size).unwrap();
+        let err = stage_web_files(&root, &broken, &dist, rev, wasm_bytes).unwrap_err();
+        assert!(err.contains("index.html") && err.contains("{{wasm_bytes}}"), "{err}");
+
+        std::fs::copy(web_dir.join("index.html"), broken.join("index.html")).unwrap();
+        std::fs::write(
+            broken.join("worker.js"),
+            "import init from \"./cavendish.js?v={{revision}}&x={{other}}\";\n",
+        )
+        .unwrap();
+        let err = stage_web_files(&root, &broken, &dist, rev, wasm_bytes).unwrap_err();
+        assert!(err.contains("worker.js") && err.contains("unreplaced"), "{err}");
+
+        assert!(stage_web_files(&root, &web_dir, &dist, "bad rev!", wasm_bytes).is_err());
+        assert!(stage_web_files(&root, &web_dir, &dist, rev, 0).is_err());
+
+        let _ = std::fs::remove_dir_all(&dist);
     }
 }

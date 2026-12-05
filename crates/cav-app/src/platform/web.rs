@@ -511,13 +511,37 @@ fn now_ms() -> f64 {
     web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
 }
 
+/// The address of `web/worker.js`, carrying the page's stamped revision (`?v=…`) when `index.html`
+/// has one so that a redeployment within the CDN's cache window never pairs a cached worker script
+/// with a newer module.
+fn worker_url() -> String {
+    if let Some(url) = js_sys::Reflect::get(&js_sys::global(), &"cavendishWorkerUrl".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|u| !u.is_empty() && !u.contains("{{"))
+    {
+        return url;
+    }
+    let revision = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector("meta[name=\"revision\"]").ok().flatten())
+        .and_then(|m| m.get_attribute("content"));
+    match revision.as_deref().map(str::trim) {
+        Some(rev) if !rev.is_empty() && !rev.contains("{{") => {
+            let encoded: String = js_sys::encode_uri_component(rev).into();
+            format!("./worker.js?v={encoded}")
+        }
+        _ => "./worker.js".to_owned(),
+    }
+}
+
 /// The handle the workers' message handlers and the engine both hold.
 #[derive(Clone)]
 struct Remote(std::rc::Rc<RefCell<PageWorkers>>);
 
 impl Remote {
     /// Starts the workers, handing each the module the page compiled (`globalThis.cavendishWasm`,
-    /// set by `index.html`) so that it is not fetched and compiled again.
+    /// set by `start.js`) so that it is not fetched and compiled again.
     fn start() -> Result<Self, String> {
         let (lane, first) = crate::lane::Lane::new();
         let remote = Self(std::rc::Rc::new(RefCell::new(PageWorkers {
@@ -597,7 +621,7 @@ impl Remote {
         let options = web_sys::WorkerOptions::new();
         options.set_type(web_sys::WorkerType::Module);
         let worker =
-            web_sys::Worker::new_with_options("./worker.js", &options).map_err(|e| format!("{e:?}"))?;
+            web_sys::Worker::new_with_options(&worker_url(), &options).map_err(|e| format!("{e:?}"))?;
         // Two closures a worker, kept for its life: bounded, as the lane starts a slot again at
         // most `MAX_RESPAWNS` times.
         let handle = self.clone();

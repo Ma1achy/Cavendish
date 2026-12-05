@@ -2709,6 +2709,7 @@ impl WorldGpu {
         let arena = self
             .arena
             .get_or_insert_with(|| {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("world quads"),
                     size: (MAX_WORLD_QUADS * 8) as u64,
@@ -2845,6 +2846,7 @@ impl WorldGpu {
             })
         };
         let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
+            cav_prof::span!(L2, "chunk.mesh");
             let around = neighbours_of_with(occluders, key);
             if use_cell_ref {
                 let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
@@ -2989,7 +2991,7 @@ impl WorldGpu {
                 let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
                 let neighbours = neighbours_of_with(&wave_occluders, key);
                 self.sent_near.insert(key, near_flags_of(key));
-                mesher.send(key, Arc::clone(cells), neighbours, now);
+                mesher.send(key, Arc::clone(cells), neighbours, now, cav_prof::context());
             }
             skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
                 + self.staged.len()
@@ -3054,12 +3056,14 @@ impl WorldGpu {
                         part.iter().map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells)).collect()
                     } else {
                         let per = part.len().div_ceil(n_threads);
+                        let prof_ctx = cav_prof::context();
                         std::thread::scope(|scope| {
                             let handles: Vec<_> = part
                                 .chunks(per)
                                 .map(|share| {
                                     let mesh_of_with = &mesh_of_with;
                                     scope.spawn(move || {
+                                        let _adopted = cav_prof::adopt(prof_ctx);
                                         share
                                             .iter()
                                             .map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells))
@@ -3084,6 +3088,12 @@ impl WorldGpu {
             && ready.is_empty()
             && self.staged.is_empty()
             && self.mesher.as_ref().is_none_or(|m| m.in_flight.is_empty());
+        if !ready.is_empty() {
+            let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
+            cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
+            cav_prof::count!(work, "mesh.vertices", verts);
+        }
+        let mut uploaded_bytes: u64 = 0;
         self.meshed += ready.len() as u64;
         let arena_room = MAX_WORLD_QUADS as u32;
         let make_buffers = |mesh: &mut Mesh, slot: u32| {
@@ -3099,6 +3109,7 @@ impl WorldGpu {
                 }
             }
             let buffer = |label, contents: &[u8], usage| {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
                     contents,
@@ -3217,12 +3228,15 @@ impl WorldGpu {
                 None => self.free_meshes.pop().expect("a free slot, checked above"),
             };
             let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
+            if buffers.is_some() {
+                uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
+                    + mesh.indices.len() * size_of::<u32>()) as u64;
+            }
             if let Some((at, _)) = block {
-                gpu.queue.write_buffer(
-                    arena,
-                    u64::from(at) * 8,
-                    bytemuck::cast_slice(&pack_quads(&mesh, slot)),
-                );
+                let packed = pack_quads(&mesh, slot);
+                let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+                uploaded_bytes += quad_bytes.len() as u64;
+                gpu.queue.write_buffer(arena, u64::from(at) * 8, quad_bytes);
             }
             self.vertices += mesh.vertices.len();
             self.meshes.insert(
@@ -3749,12 +3763,16 @@ impl WorldGpu {
                 got
             };
             let buffers = per_chunk.then(|| make_buffers(&mut coarse_mesh_buf, slot));
+            if buffers.is_some() {
+                uploaded_bytes += (coarse_mesh_buf.vertices.len() * size_of::<ChunkVertex>()
+                    + coarse_mesh_buf.indices.len() * size_of::<u32>())
+                    as u64;
+            }
             if let Some((at, _)) = block {
-                gpu.queue.write_buffer(
-                    arena,
-                    u64::from(at) * 8,
-                    bytemuck::cast_slice(&pack_quads(&coarse_mesh_buf, slot)),
-                );
+                let packed = pack_quads(&coarse_mesh_buf, slot);
+                let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+                uploaded_bytes += quad_bytes.len() as u64;
+                gpu.queue.write_buffer(arena, u64::from(at) * 8, quad_bytes);
             }
             if let Some(gb) = self.bricks.get_mut(&key) {
                 gb.buffers = buffers;
@@ -3864,8 +3882,10 @@ impl WorldGpu {
         let queue = &gpu.queue;
         queue.write_buffer(&p.uniform, 0, bytemuck::bytes_of(&uniform));
         queue.write_buffer(&p.palette, 0, bytemuck::cast_slice(&palette));
+        uploaded_bytes += (size_of::<WorldUniform>() + size_of_val(&palette)) as u64;
         if max_mesh_slot > 0 {
             queue.write_buffer(&p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
+            uploaded_bytes += (max_mesh_slot * size_of::<GpuSlot>()) as u64;
         }
         if max_brick_slot > MAX_CHUNK_SLOTS {
             queue.write_buffer(
@@ -3873,12 +3893,15 @@ impl WorldGpu {
                 (MAX_CHUNK_SLOTS * size_of::<GpuSlot>()) as u64,
                 bytemuck::cast_slice(&slots_buf[MAX_CHUNK_SLOTS..max_brick_slot]),
             );
+            uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
         }
         if !draws.is_empty() {
             let cull = CullUniform { planes, counts: [draws.len() as u32, 0, 0, 0] };
             queue.write_buffer(&p.cull_uniform, 0, bytemuck::bytes_of(&cull));
             queue.write_buffer(&p.draws, 0, bytemuck::cast_slice(&draws));
+            uploaded_bytes += (size_of::<CullUniform>() + draws.len() * size_of::<[u32; 4]>()) as u64;
         }
+        cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
         Some(WorldDraw { chunks, draw_items, chunk_runs, brick_runs, band_runs })
     }
 
@@ -4002,12 +4025,71 @@ impl WorldGpu {
     pub fn indirect<'a>(&'a self, draw: &'a WorldDraw) -> (Option<&'a wgpu::Buffer>, &'a [ChunkKey]) {
         (self.persistent.as_ref().filter(|_| !draw.chunks.is_empty()).map(|p| &p.indirect), &draw.chunks)
     }
+
+    /// Counts `(chunks_drawn, bricks_marched)` in `draw`: level-0 chunks and coarse bricks
+    /// (`level >= 1`) in the frame's draw list. Since TASK-S25-48 coarse bricks are drawn as
+    /// greedy quads, not marched; the counter keeps its name in `docs/profile/spans.md`.
+    pub(crate) fn item_counts(draw: &WorldDraw) -> (u64, u64) {
+        let bricks = draw.draw_items.iter().filter(|(level, _)| *level > 0).count();
+        (draw.chunks.len() as u64, bricks as u64)
+    }
+
+    /// Counts `(draw_calls, indirect_draws)` issued by [`Self::draw`] for `draw`, mirroring its
+    /// passes: opaque and stand-in runs, the ready seam runs, and Pass 2's band runs.
+    pub(crate) fn draw_counts(&self, draw: &WorldDraw) -> (u64, u64) {
+        if self.persistent.is_none() {
+            return (0, 0);
+        }
+        let mut draws: u64 = 0;
+        let mut indirect: u64 = 0;
+        let mut count_run = |run: &Run| {
+            if self.per_chunk_draw {
+                for i in run.draws.clone() {
+                    let (level, key) = draw.draw_items[i];
+                    let buffers = if level == 0 {
+                        self.meshes.get(&key).and_then(|m| m.buffers.as_ref())
+                    } else {
+                        self.bricks.get(&(level, key)).and_then(|b| b.buffers.as_ref())
+                    };
+                    if buffers.is_some() {
+                        draws += 1;
+                        indirect += 1;
+                    }
+                }
+            } else if !run.quads.is_empty() {
+                draws += 1;
+            }
+        };
+        for runs in [&draw.chunk_runs, &draw.brick_runs] {
+            for run in runs.iter().filter(|r| r.band_mode == BandMode::Opaque && !r.draws.is_empty()) {
+                count_run(run);
+            }
+        }
+        for run in draw
+            .brick_runs
+            .iter()
+            .filter(|r| !r.stand_in && r.band_mode != BandMode::Opaque && !r.draws.is_empty())
+        {
+            count_run(run);
+        }
+        if !draw.band_runs.is_empty() && !self.band_pass_skipped {
+            for run in &draw.band_runs {
+                count_run(run);
+            }
+        }
+        drop(count_run);
+        if !draw.band_runs.is_empty() && !self.band_pass_skipped {
+            draws += 2;
+        }
+        (draws, indirect)
+    }
 }
 
 impl Persistent {
     /// The persistent world buffers and bind groups over `arena` (zero `store` or `around` buffers).
     fn new(device: &wgpu::Device, pipelines: &WorldPipelines, arena: &wgpu::Buffer) -> Self {
         let buffer = |label, size: usize, usage| {
+            cav_prof::count!(work, "gpu.buffers_created", 1);
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: size as u64,

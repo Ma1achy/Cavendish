@@ -43,7 +43,11 @@ impl Shared {
     /// more (the engine has gone).
     fn contribute(&self, batch: &Batch, (source, key): (SourceId, u64)) -> bool {
         let stale = || self.stale(batch);
-        match read::contribution_in(super::world_store(), &batch.spec, source, &batch.shots, &stale) {
+        let outcome = {
+            let _adopted = cav_prof::adopt(batch.prof_ctx);
+            read::contribution_in(super::world_store(), &batch.spec, source, &batch.shots, &stale)
+        };
+        match outcome {
             Some(contribution) => self.outbox.send(Done { key, contribution }).is_ok(),
             None => true,
         }
@@ -56,7 +60,11 @@ impl Shared {
         if gone() {
             return true;
         }
-        match read::reading_in(super::world_store(), &job.spec, job.time, &gone) {
+        let outcome = {
+            let _adopted = cav_prof::adopt(job.prof_ctx);
+            read::reading_in(super::world_store(), &job.spec, job.time, &gone)
+        };
+        match outcome {
             Some(reading) => self.read_outbox.send((job.epoch, reading)).is_ok(),
             None => true,
         }
@@ -74,6 +82,7 @@ impl Workers {
         std::thread::Builder::new()
             .name("cav-forward".into())
             .spawn(move || {
+                cav_prof::register_thread("cav-forward");
                 // Ends when the engine goes: the slot is closed and `take` gives nothing.
                 'batches: while let Some(batch) = series.batches.take() {
                     series.gate.pass();
@@ -92,6 +101,7 @@ impl Workers {
         std::thread::Builder::new()
             .name("cav-reading".into())
             .spawn(move || {
+                cav_prof::register_thread("cav-reading");
                 while let Some(job) = shared.read_jobs.take() {
                     shared.gate.pass();
                     if !shared.read(&job) {

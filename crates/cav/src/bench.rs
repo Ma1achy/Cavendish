@@ -145,6 +145,17 @@ pub enum ReadMode {
     Beside,
 }
 
+/// Extra options for [`flythrough_with_options`] (`docs/research/profiler.md` §5, `TASK-S25-36`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlythroughOptions {
+    /// Synchronous drain (`flythrough --drain`): drains streaming and meshing queues before each
+    /// scripted frame so `stream.*`, `mesh.*`, and `gpu.*` counters are exact (`work.*`).
+    pub drain: bool,
+    /// Resets [`cav_prof`] after the initial first-view load (`settle_world`) so profiler
+    /// snapshots cover solely the `frames` flythrough loop.
+    pub reset_prof_after_load: bool,
+}
+
 /// Flies `frames` frames (stopping at the first that takes over `max_frame_ms`) at `size` pixels and `speed` metres a second (taking a frame as a
 /// sixtieth of a second), the world cached under `cache` when given, the gravity read held off
 /// or beside it (`read`), and returns the trace as CSV with the summary in its last lines.
@@ -160,12 +171,43 @@ pub fn flythrough(
     max_frame_ms: f64,
     read: ReadMode,
 ) -> Result<String, String> {
+    flythrough_with_options(
+        scene,
+        frames,
+        size,
+        speed,
+        cache,
+        max_frame_ms,
+        read,
+        FlythroughOptions::default(),
+    )
+}
+
+/// [`flythrough`] with explicit [`FlythroughOptions`] (`--drain`, `reset_prof_after_load`).
+///
+/// # Errors
+/// As [`flythrough`].
+#[allow(clippy::too_many_arguments)]
+pub fn flythrough_with_options(
+    scene: &str,
+    frames: usize,
+    size: [u32; 2],
+    speed: f64,
+    cache: Option<std::path::PathBuf>,
+    max_frame_ms: f64,
+    read: ReadMode,
+    options: FlythroughOptions,
+) -> Result<String, String> {
     let mut engine = Engine::new();
     let has_cache = cache.is_some();
     engine.set_world_cache(cache);
+    if options.drain {
+        engine.set_background_streaming(false);
+    }
     // Held before the load schedules the read: the workers never start it. Nothing else of the
     // engine changes, so the frame's own work is the same either way.
-    engine.hold_workers(read == ReadMode::Off);
+    let effective_read = if options.drain { ReadMode::Off } else { read };
+    engine.hold_workers(effective_read == ReadMode::Off);
     let spec = cav_sim::load(scene).map_err(|e| e.0)?;
     let world = spec.world.as_ref().ok_or_else(|| format!("{scene} has no world to fly over"))?;
     let built = cav_sim::world::World::new(world);
@@ -178,7 +220,7 @@ pub fn flythrough(
     engine.apply(Command::load(spec)).map_err(|e| e.to_string())?;
     let gpu = Gpu::new()?;
     let renderer = Renderer::new(&gpu);
-    renderer.set_background_meshing(true);
+    renderer.set_background_meshing(!options.drain);
     let target = PaneTarget::new(&gpu, size);
     let wait = |gpu: &Gpu| {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).map(|_| ()).map_err(|e| e.to_string())
@@ -198,7 +240,17 @@ pub fn flythrough(
     place(&mut engine, 0.0)?;
     let started = Instant::now();
     let whole = engine.settle_world(std::time::Duration::from_secs(600));
+    if options.drain {
+        let view0 = engine.frame(0)?;
+        renderer.draw_complete(&gpu, &target, view0)?;
+        wait(&gpu)?;
+    }
     let load = started.elapsed().as_secs_f64();
+    if options.reset_prof_after_load {
+        cav_prof::reset();
+    }
+    cav_prof::tag!("scene", scene);
+    cav_prof::tag!("script", if options.drain { "flythrough --drain" } else { "flythrough" });
     let made = (engine.streaming().made, engine.streaming().cached);
     let mut out = String::from(
         "frame,ms,poll_ms,draw_ms,mesh_ms,meshed,made,chunks,bricks,pending,meshes,bricks_on_gpu,vertices,resident_mb,marched,encode_ms,gpu_cull_ms,gpu_bodies_ms,gpu_chunks_ms,gpu_bricks_ms,gpu_lines_ms,cpu_ms\n",
@@ -222,15 +274,36 @@ pub fn flythrough(
     let mut cuts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for frame in 0..frames {
         let s = frame as f64 * speed / 60.0 / loop_length(scale);
-        let began = Instant::now();
-        place(&mut engine, s)?;
-        engine.poll();
-        let polled = began.elapsed().as_secs_f64() * 1e3;
-        let view = engine.frame(0)?;
-        renderer.draw(&gpu, &target, view)?;
-        let encoded = began.elapsed().as_secs_f64() * 1e3;
-        wait(&gpu)?;
-        let ms = began.elapsed().as_secs_f64() * 1e3;
+        cav_prof::begin_frame();
+        let frame_outcome: Result<(f64, f64, f64), String> = (|| {
+            cav_prof::span!(L0, "frame", frame as u32);
+            let began = Instant::now();
+            let polled = {
+                cav_prof::span!(L1, "frame.poll");
+                place(&mut engine, s)?;
+                if options.drain {
+                    engine.settle_world(std::time::Duration::from_secs(600));
+                } else {
+                    engine.poll();
+                }
+                began.elapsed().as_secs_f64() * 1e3
+            };
+            let view = engine.frame(0)?;
+            if options.drain {
+                renderer.draw_complete(&gpu, &target, view)?;
+            } else {
+                renderer.draw(&gpu, &target, view)?;
+            }
+            let encoded = began.elapsed().as_secs_f64() * 1e3;
+            let ms = {
+                cav_prof::span!(L1, "frame.submit");
+                wait(&gpu)?;
+                began.elapsed().as_secs_f64() * 1e3
+            };
+            Ok((polled, encoded, ms))
+        })();
+        cav_prof::end_frame();
+        let (polled, encoded, ms) = frame_outcome?;
         let g = renderer.gpu_times().unwrap_or([f64::NAN; 5]);
         let world = engine.frame(0)?.world.cloned().unwrap_or_default();
         let ([meshes, bricks_on_gpu, vertices], notes) = renderer.world_counts();
@@ -304,7 +377,7 @@ pub fn flythrough(
     let _ = writeln!(
         out,
         "# the gravity read {}; columns over the trace, p50 and p99:",
-        match read {
+        match effective_read {
             ReadMode::Off => "held off (the frame alone)",
             ReadMode::Beside => "beside the frame",
         }
