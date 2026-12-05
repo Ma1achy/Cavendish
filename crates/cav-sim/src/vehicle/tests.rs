@@ -68,7 +68,7 @@ fn by_name(parts: &[Part], names: &[&str], dx: f64) -> Vec<Part> {
 /// and on half the height: the "one box" control.
 fn uniform_box(spec: &VehicleSpec) -> Vec<Part> {
     let d = car_dims(spec.class).unwrap();
-    let centre = [d.front_overhang - d.length / 2.0 - 0.0, 0.0, d.height / 2.0];
+    let centre = [d.front_overhang - d.length / 2.0, 0.0, d.height / 2.0];
     vec![Part::cuboid("box", spec.mass, centre, [d.length, d.width, d.height], Group::Sprung)]
 }
 
@@ -203,8 +203,8 @@ fn yaris_misses() -> [(&'static str, f64, f64); 6] {
 }
 
 #[test]
-fn the_held_out_yaris_is_within_its_tolerances() {
-    // The centre's position is a KNOWN MISS: the layout is fitted to the compact-class mean front
+fn the_held_out_yaris_passes_all_but_its_centre_position() {
+    // V1 IS NOT FULLY MET: the centre's position is a KNOWN MISS (an owner call, PROGRESS.md): the layout is fitted to the compact-class mean front
     // fraction (0.611), the Yaris measured 0.597, and 0.014 of a 2.54 m wheelbase is 3.6 cm against
     // a 2 cm tolerance. The miss is the target's, not the layout's (the next test pins that); the
     // tolerance is not moved. Everything else must pass.
@@ -251,6 +251,9 @@ fn the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layouts() {
 fn the_silverado_numbers_are_consistent_but_not_yet_a_layout_target() {
     let s = fixtures::SILVERADO;
     let c = SILVERADO_COLUMNS;
+    // Unverified (a search summary), so nothing may be held to it beyond its own consistency; the
+    // Yaris was read on its page.
+    assert!(!s.verified && fixtures::YARIS.verified);
     // The two columns agree to 3 % on every number (they are the truck and its model).
     for (a, b) in [c.pitch, c.yaw, c.roll, c.cg_height] {
         assert!((a / b - 1.0).abs() < 0.03, "columns {a} and {b}");
@@ -322,7 +325,7 @@ fn control_one_uniform_box_misses_the_height_and_the_roll() {
 fn refit_reproduces_the_baked_knobs() {
     for class in CARS {
         let d = car_dims(class).unwrap();
-        let (fresh, baked) = (fit_car(d), baked(class));
+        let (fresh, baked) = (fit_car(d), baked(class).expect("a car"));
         assert!(
             (fresh.sill - baked.sill).abs() < 1e-9,
             "{class:?}: sill {} against {}",
@@ -433,4 +436,72 @@ fn control_a_dropped_part_and_a_coarse_pitch_break_v2() {
     let full = voxel_body(&spec.parts, 0.05, 2);
     let miss = (inertia_of(&full)[0] / other.roll() - 1.0).abs();
     assert!(miss > 0.10, "V2 would not tell the two layouts apart: roll differs by {miss}");
+}
+
+#[test]
+fn baked_knobs_exist_for_cars_only() {
+    for class in VehicleClass::ALL {
+        assert_eq!(baked(class).is_some(), class.is_car(), "{class:?}");
+    }
+}
+
+#[test]
+fn a_corrupt_layout_is_refused_in_words() {
+    let good = || Part::cuboid("a", 10.0, [0.0; 3], [1.0, 1.0, 1.0], Group::Sprung);
+    assert!(try_mass_properties(&[good()]).is_ok());
+    let bad: [(&str, Vec<Part>); 7] = [
+        ("no parts", vec![]),
+        ("zero mass", vec![Part::cuboid("zero", 0.0, [0.0; 3], [1.0; 3], Group::Sprung)]),
+        ("negative mass", vec![good(), Part::cuboid("neg", -3.0, [1.0, 0.0, 0.0], [1.0; 3], Group::Sprung)]),
+        ("NaN mass", vec![Part::cuboid("nan", f64::NAN, [0.0; 3], [1.0; 3], Group::Sprung)]),
+        (
+            "infinite centre",
+            vec![Part::cuboid("far", 1.0, [f64::INFINITY, 0.0, 0.0], [1.0; 3], Group::Sprung)],
+        ),
+        ("zero size", vec![Part::cuboid("flat", 1.0, [0.0; 3], [1.0, 0.0, 1.0], Group::Sprung)]),
+        ("zero radius", vec![Part::wheel("w", 1.0, [0.0; 3], 0.0, 0.2)]),
+    ];
+    for (what, parts) in bad {
+        let err = try_mass_properties(&parts).expect_err(what);
+        assert!(!err.0.is_empty(), "{what}");
+    }
+    // The refusal names the part.
+    let err = try_mass_properties(&[Part::cuboid("engine", f64::NAN, [0.0; 3], [1.0; 3], Group::Sprung)])
+        .unwrap_err();
+    assert!(err.0.contains("engine"), "{err}");
+}
+
+#[test]
+#[should_panic(expected = "mass_properties")]
+fn mass_properties_of_nothing_panics_with_a_message() {
+    let _ = mass_properties(&[]);
+}
+
+/// The measured overshoot of each class's parts beyond its spec's outline, as `extent / spec - 1`
+/// (length, width, height). **These bounds were set after measuring** (the cars' by rounding the
+/// measured worst case up: length +36 %, height +24 %, to +40 % and +27 %; the others by the
+/// largest of their own, +16 % length and −33 % width, with a margin), on the reviewer's finding
+/// that the fitted shells leave the outline; they record the surrogate, they do not excuse it.
+#[test]
+fn fitted_shells_overshoot_the_outline_by_the_measured_amount() {
+    for s in classes::table() {
+        let e = s.outline_excess();
+        if s.class.is_car() {
+            assert!(e[0] <= 0.40 && e[2] <= 0.27 && e[1].abs() <= 0.03, "{}: excess {e:?}", s.name);
+            // The shell must reach the outline, not sit well inside it.
+            assert!(e[0] >= 0.0 && e[2] >= 0.0, "{}: excess {e:?}", s.name);
+        } else {
+            assert!(
+                e[0].abs() <= 0.20 && e[2].abs() <= 0.10 && e[1].abs() <= 0.40,
+                "{}: excess {e:?}",
+                s.name
+            );
+        }
+    }
+    // Control: the checker sees a part pushed 1 m past the front of the van (a 5.5 m vehicle).
+    let van = classes::spec(VehicleClass::Van);
+    let mut parts = van.parts.clone();
+    parts.push(Part::cuboid("stray", 1.0, [3.0, 0.0, 1.0], [0.2, 0.2, 0.2], Group::Sprung));
+    let broken = van.with_parts(parts);
+    assert!(broken.outline_excess()[0] > van.outline_excess()[0] + 0.15);
 }

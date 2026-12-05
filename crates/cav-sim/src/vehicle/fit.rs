@@ -16,8 +16,19 @@
 //! 10 %) is least. **So for the cars the yaw and roll regressions are fitted, not held out**; what
 //! is held out is the measured Yaris and Silverado ([`super::fixtures`]). Why a fourth knob and not
 //! a wider shell: scaling the shell's width to match the roll target needs 1.16 to 1.24 times the
-//! car's width (parts outside the outline) and raises the yaw to +7 %; carrying mass in low sills
-//! at the edge adds roll without adding the height spread, and stays inside the outline.
+//! car's width (parts outside the width) and raises the yaw to +7 %; carrying mass in low sills
+//! at the edge adds roll without adding the height spread, and keeps the width.
+//!
+//! **The shell is an inertia surrogate, not outline geometry.** `ls` (1.04 to 1.36) and `zs`
+//! (1.10 to 1.24) stretch the shell past the spec's length and height: the parts reach 4 to 36 %
+//! beyond the length and 10 to 24 % above the height ([`super::VehicleSpec::outline_excess`], held
+//! by `fitted_shells_overshoot_the_outline_by_the_measured_amount`). Measured, the Argonne layout
+//! with every part inside the outline (an experiment, not kept: shell trims inside the outline,
+//! `zs` and `ls` at most 1, the powertrain and seats lifted up to 0.3 m, a share of the bumper
+//! mass moved to the two ends) still misses the pitch regression by 2 to 14 % and the yaw by up
+//! to 20 %, because a real car carries its mass farther from the centre than this part list does.
+//! S6-23 (G1) builds the *drawn* body from profiles and will hold the outline; this table is what
+//! the checker and the far read use.
 //!
 //! [`baked`] holds the answers; the test `refit_reproduces_the_baked_knobs` runs [`fit_car`]
 //! again and holds the two together, so the constants cannot drift from the method.
@@ -48,9 +59,9 @@ pub const YAW_TOLERANCE: f64 = 0.04;
 /// V1's tolerance on the roll inertia, relative.
 pub const ROLL_TOLERANCE: f64 = 0.10;
 
-/// The fitted knobs of a car class (see the module's note); **panics** for a class that is not a car.
+/// The fitted knobs of a car class (see the module's note), `None` for a class that is not a car.
 #[must_use]
-pub fn baked(class: VehicleClass) -> Knobs {
+pub fn baked(class: VehicleClass) -> Option<Knobs> {
     // Fitted by `fit_car`; `refit_reproduces_the_baked_knobs` holds them to it.
     let (dx, zs, ls, sill) = match class {
         VehicleClass::Hatchback => (-0.166_882, 1.101_860, 1.207_416, 0.30),
@@ -58,9 +69,9 @@ pub fn baked(class: VehicleClass) -> Knobs {
         VehicleClass::Suv => (-0.453_127, 1.240_845, 1.035_719, 0.0),
         VehicleClass::ElectricHatchback => (-0.580_061, 1.126_866, 1.359_930, 0.35),
         VehicleClass::Supermini => (-0.245_155, 1.124_044, 1.280_391, 0.25),
-        _ => panic!("{class:?} is not a car: it has no fitted shell"),
+        _ => return None,
     };
-    Knobs { dx, zs, ls, sill }
+    Some(Knobs { dx, zs, ls, sill })
 }
 
 /// The three residuals of the exact fit: front fraction (absolute), centre height and pitch

@@ -16,7 +16,7 @@ on the road under the front axle.
    in the type).
 2. **A car** (published front axle split, centre height, inertias): add its `CarDims` (published
    dimensions, kerb mass, which NHTSA group's class means it is fitted to, the basis in words),
-   a line in `car_dims()`, and run `fit_car()` on it: it prints the knobs to put in `baked()`
+   a line in `car_dims()`, and call `fit_car()` on it: it returns the knobs to put in `baked()`
    in `crates/cav-sim/src/vehicle/fit.rs`. `refit_reproduces_the_baked_knobs` then holds the
    constants to the method.
    **Anything else** (no published inertia to fit): lay the parts out by hand in a `*_parts()`

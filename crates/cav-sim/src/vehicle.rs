@@ -310,12 +310,58 @@ impl MassProperties {
     }
 }
 
+/// A layout the checker refuses, in words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutError(pub String);
+
+impl std::fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+/// [`mass_properties`] that refuses a corrupt layout: no parts, a part whose mass, centre or size
+/// is not a finite number, a mass that is not positive, or a size that is not positive.
+///
+/// # Errors
+/// A [`LayoutError`] naming the part and the number.
+pub fn try_mass_properties(parts: &[Part]) -> Result<MassProperties, LayoutError> {
+    if parts.is_empty() {
+        return Err(LayoutError("a vehicle with no parts has no mass properties".to_string()));
+    }
+    for p in parts {
+        let (lo, hi) = p.bounds();
+        let finite = (0..3).all(|a| lo[a].is_finite() && hi[a].is_finite());
+        if !(p.mass.is_finite() && p.mass > 0.0) {
+            return Err(LayoutError(format!(
+                "part `{}`: mass {} kg must be a positive number",
+                p.name, p.mass
+            )));
+        }
+        if !finite || (0..3).any(|a| hi[a] <= lo[a]) {
+            return Err(LayoutError(format!(
+                "part `{}`: its centre and size must be finite and its size positive",
+                p.name
+            )));
+        }
+    }
+    Ok(mass_properties(parts))
+}
+
 /// The exact mass, centre and inertia of `parts`: each part's own tensor
 /// ([`Part::own_inertia`]) moved to the common centre by the parallel-axis rule. No sampling:
-/// it is the oracle the voxelised body is held to.
+/// it is the oracle the voxelised body is held to. **Panics** on a layout [`try_mass_properties`]
+/// would refuse (no parts, a mass of zero, a number that is not finite): the table's own layouts
+/// are checked by a test, and a scene's go through the refusing form.
 #[must_use]
 pub fn mass_properties(parts: &[Part]) -> MassProperties {
     let mass: f64 = parts.iter().map(|p| p.mass).sum();
+    assert!(
+        mass.is_finite() && mass > 0.0,
+        "mass_properties: the parts' mass is {mass} kg (use try_mass_properties to refuse a corrupt layout)"
+    );
     let mut centre = [0.0; 3];
     for p in parts {
         let c = p.centre();
@@ -348,6 +394,28 @@ impl VehicleSpec {
     #[must_use]
     pub fn properties(&self) -> MassProperties {
         mass_properties(&self.parts)
+    }
+
+    /// How far the parts' bounding box reaches beyond (positive) or falls short of the spec's
+    /// overall `[length, width, height]`, as a fraction of each: `extent / spec - 1`. Heights
+    /// are from the road. **The cars' fitted shells overshoot** (see [`fit`]): this is how much.
+    #[must_use]
+    pub fn outline_excess(&self) -> [f64; 3] {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &self.parts {
+            let (l, h) = p.bounds();
+            for a in 0..3 {
+                lo[a] = lo[a].min(l[a]);
+                hi[a] = hi[a].max(h[a]);
+            }
+        }
+        let z_lo = 0.0_f64.min(lo[2]);
+        [
+            (hi[0] - lo[0]) / self.length - 1.0,
+            (hi[1] - lo[1]) / self.width - 1.0,
+            (hi[2] - z_lo) / self.height - 1.0,
+        ]
     }
 
     /// The same spec with `parts` in place of its own (for the tests' broken layouts).

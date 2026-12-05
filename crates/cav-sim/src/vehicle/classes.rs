@@ -343,7 +343,7 @@ pub fn car_parts(d: &CarDims, k: &Knobs) -> Vec<Part> {
 
 /// A fitted car's spec.
 fn car_spec(class: VehicleClass, d: &CarDims) -> VehicleSpec {
-    let knobs = fit::baked(class);
+    let knobs = fit::baked(class).expect("a car class has fitted knobs");
     VehicleSpec {
         class,
         name: d.name,
@@ -596,16 +596,16 @@ pub fn spec(class: VehicleClass) -> VehicleSpec {
             class,
             "motorbike (Yamaha MT-07 with 75 kg rider)",
             257.96,
-            [1.395, 0.0, 2.08, 0.75, 1.15],
-            "Yamaha EU 2025 factsheet (read): wet 183 kg, wheelbase 1.395 m; length, width and height from memory (assumed)",
+            [1.395, 0.0, 2.08, 0.75, 1.65],
+            "Yamaha EU 2025 factsheet (read): wet 183 kg, wheelbase 1.395 m; length, width and height (with the rider) from memory (assumed)",
             motorbike_parts(),
         ),
         VehicleClass::Bicycle => hand_spec(
             class,
             "bicycle (benchmark layout with 72 kg rider)",
             90.0,
-            [1.02, 0.0, 1.75, 0.60, 1.60],
-            "Meijaard et al. 2007 Table 1 (read): wheelbase 1.02 m; length, width and height assumed",
+            [1.02, 0.0, 1.75, 0.60, 1.75],
+            "Meijaard et al. 2007 Table 1 (read): wheelbase 1.02 m; length, width and height (with the rider) assumed",
             bicycle_parts(),
         ),
     }

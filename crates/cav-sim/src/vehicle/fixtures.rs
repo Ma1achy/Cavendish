@@ -23,6 +23,9 @@ pub struct Measured {
     pub yaw: f64,
     /// Roll inertia `Ixx`, kg m².
     pub roll: f64,
+    /// Whether the numbers were read on the primary page. `false`: a search summary only, and
+    /// nothing may be held to them beyond their own consistency.
+    pub verified: bool,
     /// Where the numbers come from and how far they were checked.
     pub source: &'static str,
 }
@@ -38,6 +41,7 @@ pub const YARIS: Measured = Measured {
     pitch: 1498.0,
     yaw: 1647.0,
     roll: 388.0,
+    verified: true,
     source: "NCAC / GMU CCSA 2010-toyota-yaris-detailed-validation-v2.pdf (read by the research agent, note §2.1)",
 };
 
@@ -57,6 +61,7 @@ pub const SILVERADO: Measured = Measured {
     pitch: 0.5 * (6155.0 + 6059.0),
     yaw: 0.5 * (6453.0 + 6537.0),
     roll: 0.5 * (1051.0 + 1049.0),
+    verified: false,
     source: "NCAC / GMU CCSA 2007-chevy-silverado-detailed-validation-v3.pdf (search summary only, secondary): columns 6155 / 6059, 6453 / 6537, 1051 / 1049 kg m², CG height 710.1 / 730.3 mm, order unverified",
 };
 
