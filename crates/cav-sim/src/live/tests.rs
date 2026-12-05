@@ -69,6 +69,8 @@ fn the_rotor_holds_angular_momentum_and_energy() {
 
 #[test]
 fn the_rotor_is_fourth_order() {
+    // (No separate control arm: a second-order step gives ×4, outside 12 to 20, and
+    // `a_time_varying_torque_keeps_the_fourth_order` and the oracle carry the Strang control.)
     // Criterion (before measuring): the attitude error against the same method at 2⁻⁹ falls
     // ×16 ± 25 % (12 to 20) per halving from 2⁻³ to 2⁻⁶, above the rounding floor.
     let attitude_after = |step: f64| {
@@ -132,6 +134,72 @@ fn a_time_varying_torque_keeps_the_fourth_order() {
     }
     for ratio in ratios(false, 1.0 / 4096.0) {
         assert!((3.0..=5.0).contains(&ratio), "the control's ratio is ×{ratio}");
+    }
+}
+
+#[test]
+fn a_kinked_torque_is_never_worse_than_second_order() {
+    // Review of PR 375, finding 2. Criterion (before measuring): the torque is the keyframes
+    // (0, 0), (0.3, 1), (2, −1), a kink at 0.3 s that no step of 2⁻³ … 2⁻⁶ lands on; the track
+    // steps to the kink. The attitude error at 2 s against the same track at 2⁻¹¹ falls ×3 to ×5.5
+    // per halving (second order: the composition's stages would reach across the kink, and
+    // measured ×2.3 to ×7.4 there), and the ledger's rotation line bounds it at every step size.
+    // Control (the mutant that fails it): `smooth` always true, the composition through the kink:
+    // the first ratio is ×2.62 and the test fails.
+    let kinked = |step: f64| Live {
+        step,
+        ..top(
+            [1.0, 2.0, 3.0],
+            [0.1, 3.0, 0.1],
+            vec![Force {
+                vector: [0.3, 0.2, 0.4],
+                law: TimeFunction::Keyframes {
+                    points: vec![Keyframe([0.0, 0.0]), Keyframe([0.3, 1.0]), Keyframe([2.0, -1.0])],
+                },
+            }],
+        )
+    };
+    let t = Time::from_seconds(2.0);
+    let reference = Tracks::solo(&kinked(1.0 / 2048.0), 9.81, 1.0).unwrap().sample(0, t).unwrap().rotation;
+    let mut errors = Vec::new();
+    for e in 3..=6 {
+        let tracks = Tracks::solo(&kinked(1.0 / f64::from(1u32 << e)), 9.81, 1.0).unwrap();
+        let d = reference.mul(tracks.sample(0, t).unwrap().rotation.conjugate());
+        let error = 2.0 * (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        let line = tracks.error_parts(0, t).unwrap().rotation;
+        assert!(error <= line, "the ledger's line {line:e} is under the error {error:e} at 2^-{e}");
+        errors.push(error);
+    }
+    for pair in errors.windows(2) {
+        let ratio = pair[0] / pair[1];
+        assert!((3.0..=5.5).contains(&ratio), "a halving cut the kinked error ×{ratio} ({errors:?})");
+    }
+}
+
+#[test]
+fn a_constant_world_torque_changes_the_world_momentum_by_exactly_torque_times_time() {
+    // Review of PR 375, minor 2: an independent reference for the torque's frame. Criterion
+    // (before measuring): R π(t) = R π(0) + T t, to 1e-12 relative, on an asymmetric top with a
+    // torque that is not on an axis and a body that has turned. Control: the kick in the wrong
+    // frame (a mutant: `rotate` for `rotate_inverse`) misses it by more than 1e-3.
+    let torque = [0.3, -0.2, 0.5];
+    let live = Live {
+        state: LiveState { orientation: [0.9, 0.2, -0.3, 0.1], ..spin_state([0.1, 3.0, 0.1]) },
+        ..top([1.0, 2.0, 3.0], [0.1, 3.0, 0.1], vec![Force { vector: torque, law: TimeFunction::Constant }])
+    };
+    let mut rotor = integrate::Rotor::new(&live);
+    let world = |r: &integrate::Rotor| r.q.rotate(Vec3::from_array(r.pi)).to_array();
+    let l0 = world(&rotor);
+    let steps = 1024;
+    for _ in 0..steps {
+        rotor.step(live.step);
+    }
+    let t = f64::from(steps) * live.step;
+    let l = world(&rotor);
+    let scale = (l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]).sqrt();
+    for d in 0..3 {
+        let miss = (l[d] - (l0[d] + torque[d] * t)).abs() / scale;
+        assert!(miss <= 1e-12, "axis {d}: the world momentum is off by {miss:e}");
     }
 }
 

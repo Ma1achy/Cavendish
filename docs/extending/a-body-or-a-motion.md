@@ -175,7 +175,7 @@ thrown at an instant and moved by a law. **Example to read:** `live::Law` and th
 - **A torque or a rotation law** goes through `integrate::Rotor`, the fourth-order Yoshida
   composition of the Strang–Cayley step: a torque is a half kick at a stage time, evaluated at that
   stage's own time and attitude (a kick at the wrong time makes the whole step second order, which
-  `a_time_varying_torque_keeps_the_fourth_order` catches). Hold a change to it against
+  `a_time_varying_torque_keeps_the_fourth_order` catches). **A keyframed torque is the exception**: the composition evaluates the torque before the step and after it, across the kinks the track steps to, so `Rotor` advances it by the plain Strang step, second order (`a_kinked_torque_is_never_worse_than_second_order`). Hold a change to it against
   `oracle/tests/free_top.rs` (van Zon and Schofield's exact top, `cargo xtask oracle`); the plain
   Strang step (`step_second_order`) is its control. Fixtures are made by
   `scripts/free_top_fixture.py`, never regenerated to pass.

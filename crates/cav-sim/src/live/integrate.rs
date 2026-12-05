@@ -295,6 +295,11 @@ pub struct Rotor {
     pub pi: V3,
     inertia: V3,
     torques: Vec<Force>,
+    /// Whether every torque is smooth over the whole step and its neighbours (a constant or a
+    /// periodic law). The composition evaluates the torque before the step's start and after its
+    /// end, so a keyframed torque, whose kinks the track steps to, is advanced by the plain
+    /// Strang step instead (second order, every kick inside its step).
+    smooth: bool,
     /// Seconds since the spawn.
     pub tau: f64,
 }
@@ -310,7 +315,8 @@ impl Rotor {
         let q = live.state.quat();
         let w = q.rotate_inverse(Vec3::from_array(live.state.spin)).to_array();
         let pi = [inertia[0] * w[0], inertia[1] * w[1], inertia[2] * w[2]];
-        Self { q, pi, inertia, torques: live.law.torques.clone(), tau: 0.0 }
+        let smooth = live.law.torques.iter().all(|t| !matches!(t.law, super::TimeFunction::Keyframes { .. }));
+        Self { q, pi, inertia, torques: live.law.torques.clone(), smooth, tau: 0.0 }
     }
 
     /// The angular velocity in the world's frame, rad/s.
@@ -359,7 +365,8 @@ impl Rotor {
         self.pi[b] = c * pb - s * pa;
     }
 
-    /// One step of `h` seconds: a half kick, the free rotation, a half kick.
+    /// One step of `h` seconds: the Yoshida composition (the Strang step for a keyframed
+    /// torque), see [`advance`](Self::advance).
     pub fn step(&mut self, h: f64) {
         self.advance(h, self.tau + h);
     }
@@ -384,10 +391,16 @@ impl Rotor {
     }
 
     /// One step of the plain second-order Strang splitting, `kick(h/2) free(h) kick(h/2)`: the
-    /// piece the composition is made of, kept public as the **control** of the free-top oracle
-    /// (`oracle/tests/free_top.rs`), which must fail where [`step`](Self::step) holds.
+    /// piece the composition is made of, public as the **control** of the free-top oracle
+    /// (`oracle/tests/free_top.rs`), which must fail where [`step`](Self::step) holds, and the
+    /// step a keyframed torque is advanced by.
+    #[doc(hidden)]
     pub fn step_second_order(&mut self, h: f64) {
         let next = self.tau + h;
+        self.strang(h, next);
+    }
+
+    fn strang(&mut self, h: f64, next: f64) {
         self.kick(0.5 * h, self.tau);
         self.free(h);
         self.q = self.q.normalised();
@@ -401,6 +414,10 @@ impl Rotor {
     /// attitude, so they are one kick of the mean of the two half steps, evaluated once; `w₀` is
     /// negative, so the middle of the step runs the free rotation backwards.
     fn advance(&mut self, h: f64, next_tau: f64) {
+        if !self.smooth {
+            self.strang(h, next_tau);
+            return;
+        }
         let t0 = self.tau;
         let t1 = t0 + W1 * h;
         let t2 = t1 + W0 * h;

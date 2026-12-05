@@ -604,9 +604,10 @@ fn torqued_slender_and_tiny_inertia_rotors_are_refused_with_controls() {
     let mut fine = scene_of(vec![(1.0, torqued_spin_up(1.0 / 128.0))]);
     fine.duration = 10.0;
     assert!(fine.validate().is_ok());
-    // Control: unvalidated at h = 0.25, spin reaches 20 rad/s (5 rad/step) by 10 s and true_angle
-    // exceeds parts.rotation by > 2x.
-    let coarse_t = Tracks::solo(&torqued_spin_up(0.25), 9.81, 1.0).unwrap();
+    // Control: unvalidated at h = 0.125 (the fourth-order rotor of TASK-S29-05 stays inside its
+    // ledger at 0.25, 1.36x, so the unresolved case was made a step finer: 20 rad/s is 2.5 rad a
+    // step by 10 s) and true_angle exceeds parts.rotation by > 1.5x. The 1.5 is the original's.
+    let coarse_t = Tracks::solo(&torqued_spin_up(0.125), 9.81, 1.0).unwrap();
     let ref_t = Tracks::solo(&torqued_spin_up(1.0 / 4096.0), 9.81, 1.0).unwrap();
     let mut worst_torqued: f64 = 0.0;
     for j in 1..=2500 {
@@ -637,14 +638,23 @@ fn torqued_slender_and_tiny_inertia_rotors_are_refused_with_controls() {
     assert!(slender(0.25).validate("m").unwrap_err().contains("state.spin"));
     assert!(refusal(&scene_of(vec![(1.0, slender(0.25))])).contains("state.spin"));
     assert!(scene_of(vec![(1.0, slender(1.0 / 512.0))]).validate().is_ok());
-    // Control: unvalidated at h = 0.25, |L0|/I_min * h ~ 50 and true_angle exceeds parts.rotation.
+    // Control: unvalidated at h = 0.25, |L0|/I_min * h ~ 50. With the second-order rotor the true
+    // angle exceeded parts.rotation by > 2x; with TASK-S29-05's fourth-order rotor the ledger is no
+    // longer exceeded at any step (worst 0.63x over 20 s at 0.25), so the claim is now the one the
+    // refusal exists for: the unresolved step is wrong by radians (1.6 rad at 17 s, line 3.4 rad).
     let coarse_s = Tracks::solo(&slender(0.25), 9.81, 1.0).unwrap();
     let ref_s = Tracks::solo(&slender(1.0 / 4096.0), 9.81, 1.0).unwrap();
     let t17 = Time::from_seconds(17.0);
     let angle_s =
         angle_between(coarse_s.sample(0, t17).unwrap().rotation, ref_s.sample(0, t17).unwrap().rotation);
     let line_s = coarse_s.error_parts(0, t17).unwrap().rotation;
-    assert!(angle_s / line_s > 2.0, "control: slender free top is {:.2}x over line", angle_s / line_s);
+    assert!(angle_s > 0.1, "control: the unresolved slender top is {angle_s:e} rad off at 17 s");
+    // Contrast: the step the validation accepts is within 0.1 rad, so the 0.1 separates the two.
+    let ok_s = Tracks::solo(&slender(1.0 / 512.0), 9.81, 1.0).unwrap();
+    let angle_ok =
+        angle_between(ok_s.sample(0, t17).unwrap().rotation, ref_s.sample(0, t17).unwrap().rotation);
+    assert!(angle_ok < 0.1, "the resolved step is {angle_ok:e} rad off");
+    assert!(angle_s <= line_s, "the ledger still bounds it: {angle_s:e} against {line_s:e}");
 
     // (c) Tiny principal moments of inertia: refused in Live::validate; control: Rotor turns NaN.
     let tiny_torqued = Live {

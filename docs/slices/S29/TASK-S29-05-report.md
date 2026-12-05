@@ -38,7 +38,7 @@ Calls worth a second look:
 2. **`the_rotor_holds_angular_momentum_and_energy` was changed:** its 10⁵ steps became 2·10⁴ (|L| 1e-13), and its
    energy bound 1e-6 became 1e-9. The composition makes 15 rotations a step against 5; the drift per rotation
    is the same (3.7e-13 at 10⁵ steps was measured).
-3. **An existing test now fails and I did not touch it:**
+3. **(Superseded by the review below.) An existing test failed and I did not touch it:**
    `live_review::torqued_slender_and_tiny_inertia_rotors_are_refused_with_controls` (line 622) asserts the
    unvalidated step 0.25 exceeds its rotation ledger by more than 1.5× (the failure message says "> 1.0");
    with the fourth-order rotor it is 1.36×. The ledger is still optimistic there (> 1), so the refusal is still
@@ -61,3 +61,14 @@ Calls worth a second look:
 
 No GPU test or picture is touched. Run `cargo xtask oracle` (the new case is `oracle.asymmetric_free_top`) and
 `cargo xtask validate --report` for the report; this branch did not run them.
+
+## After the review of PR 375 (NEEDS FIXES)
+
+| Finding | What was done |
+|---|---|
+| 1 (important): `live_review` red | Torqued spin-up control kept at 1.5×, its case made 0.125 s a step (it was 1.36× at 0.25). The slender free top's "> 2× over the line" is not demonstrable any more (worst 0.63× at any step), so its criterion was **changed** to: unresolved step > 0.1 rad off (1.6 rad), resolved step < 0.1 (contrast), ledger still bounds it. Said plainly in S29 §7.2. All 20 pass. |
+| 2 (important): stages straddle knots | A keyframed torque is advanced by the plain Strang step (second order, every kick inside its step); constant and periodic keep the composition. Test `a_kinked_torque_is_never_worse_than_second_order` (ratios ×3 to ×5.5, and the ledger bounds the error); mutant `smooth = true` fails it at ×2.62. A forced-composition control through my own knot emulation did not bite (ratios 3.1, 4.8, 3.8), so the mutant is the control. |
+| minor: order check understated | Section 7.2 corrected (one halving checked at δ = 1e-6). |
+| minor: torqued case without reference | `a_constant_world_torque_changes_the_world_momentum_by_exactly_torque_times_time`; mutant `rotate` for `rotate_inverse`: 0.16 off. |
+| minor: lost control line | Comment in `the_rotor_is_fourth_order` says where the control lives. |
+| nits | `step` doc fixed; `step_second_order` `#[doc(hidden)]`; `oracle/Cargo.lock` intended (the oracle depends on `cav-sim`); the long lines named are in lines I did not write too and were left. |
