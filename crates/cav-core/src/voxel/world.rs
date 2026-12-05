@@ -203,12 +203,15 @@ impl WorldGrid {
     pub fn brick_lo_from(&self, level: u8, key: ChunkKey, from: Vec3) -> Vec3 {
         let side = self.brick_side(level);
         let [x, y, z] = key.to_f64();
-        // `key · side` as a product and its rounding error (a fused multiply-add gives the error
-        // exactly), added last: the offset is then within an ulp of its own size, not of the
+        // `key · side` as a product and its rounding error (Dekker's two-product: no fused
+        // multiply-add, which generators may not call and which differs by target), added last: the offset is then within an ulp of its own size, not of the
         // distance from the origin that `origin + key · side` is rounded at.
-        let product = Vec3::new(x * side, y * side, z * side);
-        let error =
-            Vec3::new(x.mul_add(side, -product.x), y.mul_add(side, -product.y), z.mul_add(side, -product.z));
+        let ((px, ex), (py, ey), (pz, ez)) = (
+            crate::trig::two_product(x, side),
+            crate::trig::two_product(y, side),
+            crate::trig::two_product(z, side),
+        );
+        let (product, error) = (Vec3::new(px, py, pz), Vec3::new(ex, ey, ez));
         ((self.origin - from) + product) + error
     }
 

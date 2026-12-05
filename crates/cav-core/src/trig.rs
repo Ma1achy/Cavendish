@@ -191,7 +191,7 @@ fn split(a: f64) -> (f64, f64) {
 
 /// `a × b` as `p + e` exactly, `p` the rounded product (Dekker), with no `mul_add`: exact while
 /// the partial products neither overflow nor fall below 2⁻⁹⁶⁹.
-fn two_product(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_product(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     let (a_hi, a_lo) = split(a);
     let (b_hi, b_lo) = split(b);
