@@ -20,6 +20,7 @@
 
 pub mod camera;
 pub mod colour;
+pub mod gpu_time;
 pub mod path;
 pub mod renderer;
 pub mod scene;

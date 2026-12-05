@@ -105,6 +105,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `gpu.buffers_created` | `gpu` | `buffers` | `state` | `state` | `work` | `state` | `work` | `wgpu::Buffer` allocations across persistent and growable renderer stores |
 | `gpu.chunks_drawn` | `gpu` | `chunks` | `state` | `state` | `work` | `state` | `work` | Near-field chunk slots submitted to the world draw list |
 | `gpu.bricks_marched` | `gpu` | `bricks` | `state` | `state` | `work` | `state` | `work` | Far-field ray-marched brick instances submitted to the world draw list |
+| `gpu.blocking_polls` | `gpu` | `polls` | `work` | `work` | `work` | `work` | `work` | Blocking waits for the GPU (`Gpu::wait_idle`) made since the previous drawn frame; a drawn frame makes none (PR-G1) |
+| `gpu.scopes_dropped` | `gpu` | `scopes` | `work` | `work` | `work` | `work` | `work` | GPU timing scopes or marks that did not fit a frame's 64 queries (counted, never silently lost; only recorded when non-zero) |
 | `pool.steals` | `pool` | `steals` | `state` | `state` | `state` | `state` | `state` | Work blocks pulled by helper worker lanes in `cav_sim::pool` |
 | `stream.cache_hits` | `stream` | `chunks` | `state` | `state` | `state` | `state` | `state` | Streamed chunks decoded from the `.cavr` region cache |
 | `stream.cache_misses` | `stream` | `chunks` | `state` | `state` | `state` | `state` | `state` | Streamed chunks voxelised on a `.cavr` region cache miss |
