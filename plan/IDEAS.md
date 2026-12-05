@@ -654,3 +654,19 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+
+## From TASK-S25-41 (debug views and counters on every interface)
+
+- **`overlay.cache` coloured by residency.** The row shows the kept octree's nodes by level
+  (`WorldOverlay::Octree`). Resident, missing and queued chunks coloured differently needs the
+  streaming's resident set handed to the overlay's boxes (`cav-sim::world::lod_view` has no
+  residency; `cav-engine::world::Streaming` does).
+- **A light counters read in `cav-prof`.** `debug dump` and `profile_counters` call
+  `cav_prof::snapshot()`, which also clones the span records and the frame ring; a
+  `counters_snapshot()` that returns only counters and gauges would make a query between frames
+  cost next to nothing.
+- **Menu entries for the views.** The debug views are actions in `actions.ron` with the panel of
+  TASK-S25-42 (a View > Debug submenu, each a `debug show <id> on|off` line).
+- **A `gpu_stats` argument on `profile_start`** with TASK-S25-38's pipeline statistics.
+- **`profile_diff` through `cav profile compare`'s rule** once TASK-S25-40 lands: today a diff is
+  one run each, exact for work counters and with no interval for times.
