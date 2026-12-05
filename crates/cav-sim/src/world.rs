@@ -35,25 +35,33 @@
 
 use cav_core::time::Time;
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::Vec3;
 use cav_core::forward::{Audited, PHASE_TOLERANCE, Reader, Source};
+use cav_core::recipe::{Generator, Layer as CoreLayer};
 use cav_core::voxel::kernel::MAX_KERNEL_WORK;
 use cav_core::voxel::shape::Cuboid;
 #[cfg(doc)]
 use cav_core::voxel::summary::Summary;
 use cav_core::voxel::world::{
-    Brick, Chunk, ChunkKey, MAX_MATERIALS, Piece, Solid, Terrain, WorldGrid, brick_of_pieces, voxelise_chunk,
+    BRICK_SIDE, Brick, Chunk, ChunkCells, ChunkKey, MAX_KEY, MAX_MATERIALS, Piece, Solid, Terrain, WorldGrid,
+    brick_of_pieces, sub_index, voxelise_chunk,
 };
-use cav_core::voxel::{Aabb, MAX_SUPERSAMPLE};
+use cav_core::voxel::{Aabb, Cover, MAX_SUPERSAMPLE, morton};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::{SpecError, limits};
 pub use base::{BaseSpec, LayerSpec};
 use octree::Octree;
+pub use recipe::RecipeSpec;
+pub use saved::{
+    DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, MAX_WORLD_FILE_BYTES, MAX_WORLD_SPEC_BYTES, SavedWorld,
+    WORLD_FILE_MAGIC, WORLD_FILE_VERSION,
+};
 
 /// The most pieces a world may have.
 pub const MAX_PIECES: usize = 256;
@@ -105,6 +113,11 @@ pub struct WorldSpec {
     /// from it ([`base`]).
     #[serde(default, skip_serializing_if = "BaseSpec::is_patch")]
     pub base: BaseSpec,
+    /// A generated world as data: a seed and layers ([`recipe`]), made into chunks on global
+    /// integer cell coordinates ([`Generator`]), after `pieces` in precedence. `None` (the
+    /// default, not written to a file) for a world of `pieces` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<RecipeSpec>,
 }
 
 const fn default_supersample() -> u8 {
@@ -342,14 +355,23 @@ impl WorldSpec {
         crate::spec::within("world.read.radius", self.read.radius, (0.0, MAX_READ_RADIUS))?;
         crate::spec::within("world.read.tolerance", self.read.tolerance, (0.0, 1.0))?;
         crate::spec::within("world.lod.error_px", self.lod.error_px, (0.5, 64.0))?;
+        if let Some(recipe) = &self.recipe {
+            recipe.validate_in_world(self.materials.len())?;
+        }
         if !self.base.is_patch() {
             let world = World::new(self);
-            let boxes: Vec<(String, Aabb)> = self
+            let mut boxes: Vec<(String, Aabb)> = self
                 .pieces
                 .iter()
                 .zip(&world.solids)
-                .map(|(p, (s, _))| (p.label.clone(), s.bounds()))
+                .enumerate()
+                .map(|(n, (p, (s, _)))| (format!("world.pieces[{n}] (`{}`)", p.label), s.bounds()))
                 .collect();
+            if let Some(generator) = &world.generator {
+                for (n, solid) in generator.solids().iter().enumerate() {
+                    boxes.push((format!("world.recipe.layers[{n}]"), solid.bounds()));
+                }
+            }
             self.base.validate(&boxes)?;
         }
         Ok(())
@@ -373,8 +395,20 @@ impl WorldSpec {
     /// The JSON of everything that decides the world's chunks: what [`Self::hash`] hashes.
     fn chunk_text(&self) -> String {
         let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();
-        serde_json::to_string(&(self.pitch, self.supersample, self.origin, densities, &self.pieces))
+        if let Some(recipe) = &self.recipe {
+            serde_json::to_string(&(
+                self.pitch,
+                self.supersample,
+                self.origin,
+                densities,
+                &self.pieces,
+                recipe.recipe().to_bytes(),
+            ))
             .unwrap_or_default()
+        } else {
+            serde_json::to_string(&(self.pitch, self.supersample, self.origin, densities, &self.pieces))
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -389,7 +423,8 @@ pub fn parse_colour(text: &str) -> Option<[u8; 3]> {
     Some([at(0)?, at(2)?, at(4)?])
 }
 
-/// A world made ready to voxelise: its solids, densities and grid.
+/// A world made ready to voxelise: its solids, optional recipe generator, sparse chunk overrides,
+/// densities and grid.
 pub struct World {
     /// The world's grid.
     pub grid: WorldGrid,
@@ -400,6 +435,9 @@ pub struct World {
     /// The base under the pieces, `None` for a patch ([`base`]).
     pub base: Option<base::Base>,
     solids: Vec<(Box<dyn Solid>, u8)>,
+    generator: Option<Generator>,
+    /// Sparse chunk overrides applied on top of generated chunks (from [`SavedWorld`], `K6`).
+    overrides: Arc<BTreeMap<ChunkKey, Option<ChunkCells>>>,
     /// Every chunk [`Self::read_leaves`] has made, in the order made, when counting
     /// ([`Self::counting`]); `None` otherwise.
     made: Option<Mutex<Vec<ChunkKey>>>,
@@ -436,15 +474,38 @@ impl World {
                 (solid, p.material.min(MAX_MATERIALS - 1) as u8)
             })
             .collect();
+        let generator = spec.recipe.as_ref().and_then(|r| r.generator().ok());
         Self {
             grid: spec.grid(),
             densities: spec.materials.iter().map(|m| m.density).collect(),
             colours: spec.materials.iter().map(|m| parse_colour(&m.colour).unwrap_or([128; 3])).collect(),
             base: base::Base::of(&spec.base),
             solids,
+            generator,
+            overrides: Arc::new(BTreeMap::new()),
             made: None,
             reaches_counted: None,
         }
+    }
+
+    /// Attaches sparse chunk overrides (`Some(cells)` for a modified chunk, `None` for a chunk
+    /// cleared to air) applied on top of this world's recipe and pieces (`K6`).
+    #[must_use]
+    pub fn with_overrides(mut self, overrides: BTreeMap<ChunkKey, Option<ChunkCells>>) -> Self {
+        self.overrides = Arc::new(overrides);
+        self
+    }
+
+    /// Sparse chunk overrides attached to this world (empty for an unedited world).
+    #[must_use]
+    pub fn overrides(&self) -> &BTreeMap<ChunkKey, Option<ChunkCells>> {
+        &self.overrides
+    }
+
+    /// The recipe generator when the world has a recipe.
+    #[must_use]
+    pub const fn generator(&self) -> Option<&Generator> {
+        self.generator.as_ref()
     }
 
     /// The same world, counting every chunk [`Self::read_leaves`] makes ([`Self::made`]) and every
@@ -497,18 +558,42 @@ impl World {
         if let Some(made) = &self.made {
             made.lock().unwrap_or_else(PoisonError::into_inner).push(key);
         }
-        let Some(chunk) = self.chunk(key)? else { return Ok(None) };
+        let chunk_opt = self.chunk(key)?;
         let Some(base) = &self.base else {
+            let Some(chunk) = chunk_opt else { return Ok(None) };
             let cubes = chunk.cubes(&self.grid, &self.densities);
             let leaves = chunk.tree.leaves.iter().map(|l| (l.key, l.level)).collect();
             return Ok(Some(ReadLeaves { key, leaves, cubes }));
         };
-        let overlap = base::Overlap {
-            pieces: self.solids.iter().map(|(s, _)| s.as_ref()).collect(),
-            base: base.solid(),
-        };
+        if self.overrides.contains_key(&key) {
+            let Some(chunk) = chunk_opt else { return Ok(None) };
+            // Intersect the overridden chunk's occupied cells with `base.solid()` on the chunk's grid.
+            let base_only = [Piece { solid: &base.solid(), material: 0 }];
+            let base_chunk = if self.generator.is_some() {
+                Generator::voxelise_pieces(&base_only, &self.grid, key).map_err(|e| e.0)?
+            } else {
+                voxelise_chunk(&base_only, &self.grid, key).map_err(|e| e.0)?
+            };
+            let under = intersect_chunk_with_base(&self.grid, &chunk, base_chunk.as_ref())?;
+            let merged = base::merge(&self.grid, &chunk, under.as_ref(), &self.densities, base.density());
+            if merged.is_empty() {
+                return Ok(None);
+            }
+            let (leaves, cubes) = merged.into_iter().map(|(k, level, cube)| ((k, level), cube)).unzip();
+            return Ok(Some(ReadLeaves { key, leaves, cubes }));
+        }
+        let Some(chunk) = chunk_opt else { return Ok(None) };
+        let mut all_solids: Vec<&dyn Solid> = self.solids.iter().map(|(s, _)| s.as_ref()).collect();
+        if let Some(generator) = &self.generator {
+            all_solids.extend(generator.solids().iter().map(|s| s as &dyn Solid));
+        }
+        let overlap = base::Overlap { pieces: all_solids, base: base.solid() };
         let piece = [Piece { solid: &overlap, material: 0 }];
-        let under = voxelise_chunk(&piece, &self.grid, key).map_err(|e| e.0)?;
+        let under = if self.generator.is_some() {
+            Generator::voxelise_pieces(&piece, &self.grid, key).map_err(|e| e.0)?
+        } else {
+            voxelise_chunk(&piece, &self.grid, key).map_err(|e| e.0)?
+        };
         let merged = base::merge(&self.grid, &chunk, under.as_ref(), &self.densities, base.density());
         if merged.is_empty() {
             return Ok(None);
@@ -517,13 +602,23 @@ impl World {
         Ok(Some(ReadLeaves { key, leaves, cubes }))
     }
 
-    /// The pieces, in order, for the voxeliser.
+    /// The explicit `WorldSpec::pieces`, in order, for the voxeliser.
     #[must_use]
     pub fn pieces(&self) -> Vec<Piece<'_>> {
         self.solids
             .iter()
             .map(|(solid, material)| Piece { solid: solid.as_ref(), material: *material })
             .collect()
+    }
+
+    /// All pieces in precedence order: explicit `pieces` first, then any `recipe` layers.
+    #[must_use]
+    pub fn all_pieces(&self) -> Vec<Piece<'_>> {
+        let mut out = self.pieces();
+        if let Some(generator) = &self.generator {
+            out.extend(generator.pieces());
+        }
+        out
     }
 
     /// The piece a finest cell's matter is taken from (TASK-S25-13, TASK-S25-33: what a pick on
@@ -568,22 +663,50 @@ impl World {
     }
 
     /// Casts `origin + t·direction`, `0 ≤ t ≤ max_t`, through the world (TASK-S25-33): resident
-    /// chunks reported by `chunk_lookup` take exact precedence, while [`ChunkLookup::Missing`]
-    /// chunks fall back to the pieces' conservative `cover` on the grid's sample boxes.
+    /// chunks reported by `chunk_lookup` (and any sparse overrides held on `self`) take exact
+    /// precedence, while [`cav_core::voxel::ray::ChunkLookup::Missing`] chunks fall back to the
+    /// pieces' and recipe layers' conservative `cover` on the grid's sample boxes.
     #[must_use]
     pub fn cast<'a>(
-        &self,
+        &'a self,
         extra_bounds: Option<(ChunkKey, ChunkKey)>,
-        chunk_lookup: impl FnMut(ChunkKey) -> cav_core::voxel::ray::ChunkLookup<'a>,
+        mut chunk_lookup: impl FnMut(ChunkKey) -> cav_core::voxel::ray::ChunkLookup<'a>,
         origin: Vec3,
         direction: Vec3,
         max_t: f64,
     ) -> cav_core::voxel::ray::Cast {
+        use cav_core::voxel::ray::ChunkLookup;
+        let all = self.all_pieces();
+        let override_bounds = self.overrides.iter().filter_map(|(&k, v)| v.as_ref().map(|_| k)).fold(
+            None,
+            |acc: Option<(ChunkKey, ChunkKey)>, k| match acc {
+                None => Some((k, k)),
+                Some((lo, hi)) => Some((
+                    ChunkKey::new(lo.x.min(k.x), lo.y.min(k.y), lo.z.min(k.z)),
+                    ChunkKey::new(hi.x.max(k.x), hi.y.max(k.y), hi.z.max(k.z)),
+                )),
+            },
+        );
+        let merged_bounds = match (extra_bounds, override_bounds) {
+            (Some((alo, ahi)), Some((blo, bhi))) => Some((
+                ChunkKey::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)),
+                ChunkKey::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z)),
+            )),
+            (a, b) => a.or(b),
+        };
+        let has_overrides = !self.overrides.is_empty();
         cav_core::voxel::ray::cast_world(
             &self.grid,
-            &self.pieces(),
-            extra_bounds,
-            chunk_lookup,
+            &all,
+            merged_bounds,
+            |key| match chunk_lookup(key) {
+                ChunkLookup::Missing if has_overrides => match self.overrides.get(&key) {
+                    Some(Some(cells)) => ChunkLookup::Occupied(cells),
+                    Some(None) => ChunkLookup::Empty,
+                    None => ChunkLookup::Missing,
+                },
+                other => other,
+            },
             origin,
             direction,
             max_t,
@@ -596,55 +719,440 @@ impl World {
         &self.grid
     }
 
-    /// Chunk `key`, made from the pieces: `None` when it holds nothing.
+    /// Chunk `key` generated purely from the world's `pieces` and `recipe`, ignoring any sparse
+    /// overrides: `None` when it holds nothing.
     ///
     /// # Errors
-    /// When voxelising it passes its caps ([`cav_core::voxel::world::MAX_CHUNK_WORK`]).
-    pub fn chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
-        voxelise_chunk(&self.pieces(), &self.grid, key).map_err(|e| e.0)
+    /// When voxelising or generating passes its caps ([`cav_core::voxel::world::MAX_CHUNK_WORK`]).
+    pub fn generated_chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
+        if let Some(generator) = &self.generator {
+            generator.chunk_with_pieces(&self.pieces(), &self.grid, key).map_err(|e| e.0)
+        } else {
+            voxelise_chunk(&self.pieces(), &self.grid, key).map_err(|e| e.0)
+        }
     }
 
-    /// Brick `key` of level `level` (1 and up) of the far field, straight from the pieces.
+    /// Chunk `key`, taking any sparse override first and otherwise generating from the world's
+    /// `pieces` and `recipe`: `None` when it holds nothing.
+    ///
+    /// # Errors
+    /// When voxelising or rebuilding it passes its caps.
+    pub fn chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
+        if let Some(entry) = self.overrides.get(&key) {
+            return match entry {
+                Some(cells) => cells.to_chunk(&self.grid).map(Some).map_err(|e| e.0),
+                None => Ok(None),
+            };
+        }
+        self.generated_chunk(key)
+    }
+
+    /// Brick `key` of level `level` (1 and up) of the far field, from the pieces, recipe layers,
+    /// and any sparse chunk overrides.
     #[must_use]
     pub fn brick(&self, level: u8, key: ChunkKey) -> Option<Brick> {
-        brick_of_pieces(&self.pieces(), &self.grid, level, key)
+        if level == 0 {
+            return self.chunk(key).ok().flatten().map(|c| Brick::of_chunk(&c));
+        }
+        if level > 31 {
+            return None;
+        }
+        let all_pieces = self.all_pieces();
+        if self.overrides.is_empty() {
+            return brick_of_pieces(&all_pieces, &self.grid, level, key);
+        }
+        brick_with_overrides(&all_pieces, &self.grid, &self.overrides, level, key)
     }
 
-    /// Whether any piece may have matter in `boxed`: some piece's `cover` of it is not `Outside`
-    /// (conservative: `true` may be wrong, `false` never is). What streaming asks before it queues
-    /// a chunk or a brick, so that the air above the ground is never made.
+    /// Whether any piece, recipe layer, or non-empty override chunk may have matter in `boxed`:
+    /// conservative (`true` may be wrong, `false` never is). What streaming and octree chunk
+    /// discovery ask before queuing a chunk or brick, so empty air is never made.
     #[must_use]
     pub fn reaches(&self, boxed: &Aabb) -> bool {
         if let Some(count) = &self.reaches_counted {
             count.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        self.solids
+        if self
+            .solids
             .iter()
             .any(|(s, _)| s.bounds().overlaps(boxed) && s.cover(boxed) != cav_core::voxel::Cover::Outside)
+        {
+            return true;
+        }
+        if let Some(generator) = &self.generator
+            && generator
+                .solids()
+                .iter()
+                .any(|s| s.bounds().overlaps(boxed) && s.cover(boxed) != cav_core::voxel::Cover::Outside)
+        {
+            return true;
+        }
+        if !self.overrides.is_empty() {
+            let (lo, hi) = self.grid.bricks_of(0, boxed);
+            for (&key, entry) in self.overrides.range(ChunkKey::new(lo.x, i64::MIN, i64::MIN)..) {
+                if key.x > hi.x {
+                    break;
+                }
+                if entry.is_some()
+                    && key.y >= lo.y
+                    && key.y <= hi.y
+                    && key.z >= lo.z
+                    && key.z <= hi.z
+                    && self.grid.chunk_box(key).overlaps(boxed)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// The box holding every piece, or `None` for a world with none.
+    /// The box holding every piece, recipe layer, and non-empty override chunk, or `None` for a
+    /// world with none.
     #[must_use]
     pub fn extent(&self) -> Option<Aabb> {
-        self.solids.iter().map(|(s, _)| s.bounds()).reduce(|a, b| a.union(&b))
+        let piece_boxes = self.solids.iter().map(|(s, _)| s.bounds());
+        let recipe_boxes = self.generator.iter().flat_map(|g| g.solids().iter().map(Solid::bounds));
+        let override_boxes =
+            self.overrides.iter().filter_map(|(&k, entry)| entry.as_ref().map(|_| self.grid.chunk_box(k)));
+        piece_boxes.chain(recipe_boxes).chain(override_boxes).reduce(|a, b| a.union(&b))
     }
 
-    /// About how many finest cells the world's matter fills: each piece's volume over `pitch³`,
-    /// overlaps counted twice (a terrain's volume taken at its mean surface). For saying how big a
-    /// world is, never for a mass.
+    /// About how many finest cells the world's matter fills: each piece's and recipe layer's
+    /// volume over `pitch³`, overlaps counted twice (a height field's volume taken at the middle
+    /// of its expression range). For saying how big a world is, never for a mass.
     #[must_use]
     pub fn cells(&self, spec: &WorldSpec) -> f64 {
-        let volume: f64 = spec
+        let piece_vol: f64 = spec
             .pieces
             .iter()
             .map(|p| match &p.kind {
                 PieceKind::Box { size, .. } => size[0] * size[1] * size[2],
                 PieceKind::Terrain { lo, hi, bottom, level, .. } => {
-                    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (level - bottom)
+                    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (level - bottom).max(0.0)
                 }
             })
             .sum();
-        volume / spec.pitch.powi(3)
+        let recipe_vol: f64 = spec
+            .recipe
+            .as_ref()
+            .map(|r| {
+                r.recipe()
+                    .layers
+                    .iter()
+                    .map(|l| match l {
+                        CoreLayer::Slab { lo, hi, .. } => {
+                            (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (hi[2] - lo[2]).max(0.0)
+                        }
+                        CoreLayer::HeightField { lo, hi, bottom, height, .. } => {
+                            let (r_lo, r_hi) = height.range();
+                            let mean_h = 0.5 * (r_lo + r_hi);
+                            (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (mean_h - bottom).max(0.0)
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        (piece_vol + recipe_vol) / spec.pitch.powi(3)
+    }
+}
+
+fn intersect_chunk_with_base(
+    grid: &WorldGrid,
+    chunk: &Chunk,
+    base_chunk: Option<&Chunk>,
+) -> Result<Option<Chunk>, String> {
+    let Some(base_chunk) = base_chunk else { return Ok(None) };
+    let (c_counts, _) =
+        cav_core::voxel::delta::expand_morton(chunk.key, grid.supersample, Some(&ChunkCells::of(chunk)))
+            .map_err(|e| e.0)?;
+    let (b_counts, _) = cav_core::voxel::delta::expand_morton(
+        base_chunk.key,
+        grid.supersample,
+        Some(&ChunkCells::of(base_chunk)),
+    )
+    .map_err(|e| e.0)?;
+    let mut inter_counts = Box::new([0u8; cav_core::voxel::world::CHUNK_CELLS]);
+    let inter_mats = Box::new([0u8; cav_core::voxel::world::CHUNK_CELLS]);
+    for m in 0..cav_core::voxel::world::CHUNK_CELLS {
+        if c_counts[m] > 0 && b_counts[m] > 0 {
+            inter_counts[m] = c_counts[m].min(b_counts[m]);
+        }
+    }
+    let Some(cells) =
+        cav_core::voxel::delta::canonical_cells(chunk.key, grid.supersample, &inter_counts, &inter_mats)
+            .map_err(|e| e.0)?
+    else {
+        return Ok(None);
+    };
+    cells.to_chunk(grid).map(Some).map_err(|e| e.0)
+}
+
+fn brick_with_overrides(
+    pieces: &[Piece<'_>],
+    grid: &WorldGrid,
+    overrides: &BTreeMap<ChunkKey, Option<ChunkCells>>,
+    level: u8,
+    brick_key: ChunkKey,
+) -> Option<Brick> {
+    let scale = 1i128 << level;
+    let lo = [brick_key.x, brick_key.y, brick_key.z].map(|c| i128::from(c) * scale);
+    let hi = lo.map(|v| v + scale - 1);
+    let min_k = i128::from(-MAX_KEY);
+    let max_k = i128::from(MAX_KEY);
+    if (0..3).any(|a| hi[a] < min_k || lo[a] > max_k) {
+        return brick_of_pieces(pieces, grid, level, brick_key);
+    }
+    let q_lo = lo.map(|v| v.max(min_k) as i64);
+    let q_hi = hi.map(|v| v.min(max_k) as i64);
+    let mut overlapping: Vec<(ChunkKey, Option<&ChunkCells>)> = Vec::new();
+    for (&ck, entry) in overrides.range(ChunkKey::new(q_lo[0], i64::MIN, i64::MIN)..) {
+        if ck.x > q_hi[0] {
+            break;
+        }
+        if ck.y >= q_lo[1] && ck.y <= q_hi[1] && ck.z >= q_lo[2] && ck.z <= q_hi[2] {
+            overlapping.push((ck, entry.as_ref()));
+        }
+    }
+    if overlapping.is_empty() {
+        return brick_of_pieces(pieces, grid, level, brick_key);
+    }
+
+    let boxed = grid.brick_box(level, brick_key);
+    let near: Vec<Piece<'_>> = pieces.iter().copied().filter(|p| p.solid.bounds().overlaps(&boxed)).collect();
+    let cell = boxed.size().x / f64::from(BRICK_SIDE);
+    let chunk_side = grid.chunk_side();
+    let mut brick = Brick::empty(level, brick_key);
+    let mut tally = vec![[0u32; MAX_MATERIALS + 1]; 64];
+    let ctx = BrickOverrideCtx {
+        near: &near,
+        overlapping: &overlapping,
+        brick_key,
+        level,
+        lo_m: boxed.lo,
+        cell_m: cell,
+        chunk_side,
+    };
+    fill_brick_with_overrides(&ctx, [0; 3], BRICK_SIDE, &mut brick, &mut tally);
+    if brick.mask == 0 {
+        return None;
+    }
+    for (s, counts) in tally.iter().enumerate() {
+        if brick.mask >> s & 1 == 1 {
+            let best = (0..counts.len()).fold(0, |b, m| if counts[m] > counts[b] { m } else { b });
+            brick.materials[s] = best as u8;
+        }
+    }
+    Some(brick)
+}
+
+struct BrickOverrideCtx<'a, 'p> {
+    near: &'a [Piece<'p>],
+    overlapping: &'a [(ChunkKey, Option<&'a ChunkCells>)],
+    brick_key: ChunkKey,
+    level: u8,
+    lo_m: Vec3,
+    cell_m: f64,
+    chunk_side: f64,
+}
+
+fn overrides_in_range<'a>(
+    overlapping: &'a [(ChunkKey, Option<&'a ChunkCells>)],
+    c_lo: [i128; 3],
+    c_hi: [i128; 3],
+) -> bool {
+    let min_k = i128::from(-MAX_KEY);
+    let max_k = i128::from(MAX_KEY);
+    if (0..3).any(|a| c_hi[a] < min_k || c_lo[a] > max_k) {
+        return false;
+    }
+    let x_lo = c_lo[0].max(min_k) as i64;
+    let x_hi = c_hi[0].min(max_k) as i64;
+    let y_lo = c_lo[1].max(min_k) as i64;
+    let y_hi = c_hi[1].min(max_k) as i64;
+    let z_lo = c_lo[2].max(min_k) as i64;
+    let z_hi = c_hi[2].min(max_k) as i64;
+    let start = overlapping.partition_point(|(k, _)| k.x < x_lo);
+    for &(ck, _) in &overlapping[start..] {
+        if ck.x > x_hi {
+            break;
+        }
+        if ck.y >= y_lo && ck.y <= y_hi && ck.z >= z_lo && ck.z <= z_hi {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_override<'a>(
+    overlapping: &'a [(ChunkKey, Option<&'a ChunkCells>)],
+    ck: ChunkKey,
+) -> Option<Option<&'a ChunkCells>> {
+    overlapping.binary_search_by_key(&ck, |(k, _)| *k).ok().map(|i| overlapping[i].1)
+}
+
+fn fill_brick_with_overrides(
+    ctx: &BrickOverrideCtx<'_, '_>,
+    corner: [u32; 3],
+    side: u32,
+    brick: &mut Brick,
+    tally: &mut [[u32; MAX_MATERIALS + 1]],
+) {
+    let shift = u32::from(ctx.level);
+    let f_lo = [0, 1, 2]
+        .map(|a| (i128::from(ctx.brick_key.to_array()[a]) << (shift + 5)) + (i128::from(corner[a]) << shift));
+    let f_hi = f_lo.map(|v| v + (i128::from(side) << shift) - 1);
+    let c_lo = f_lo.map(|v| v >> 5);
+    let c_hi = f_hi.map(|v| v >> 5);
+
+    if !overrides_in_range(ctx.overlapping, c_lo, c_hi) {
+        fill_pieces_block(ctx.near, ctx.lo_m, ctx.cell_m, corner, side, brick, tally);
+        return;
+    }
+
+    if side > 1 {
+        let half = side / 2;
+        for octant in 0..8u32 {
+            let child = [0, 1, 2].map(|a| corner[a] + if octant >> a & 1 == 1 { half } else { 0 });
+            fill_brick_with_overrides(ctx, child, half, brick, tally);
+        }
+        return;
+    }
+
+    // `side == 1`: a single brick cell `corner` touched by at least one override.
+    if ctx.level <= 5 {
+        let ck = ChunkKey::new(c_lo[0] as i64, c_lo[1] as i64, c_lo[2] as i64);
+        let Some(Some(cells)) = find_override(ctx.overlapping, ck) else {
+            return;
+        };
+        let l_lo = f_lo.map(|v| (v & 31) as u32);
+        let l_span = 1u32 << shift;
+        let l_hi = l_lo.map(|v| v + l_span);
+        let mut cell_counts = [0u32; MAX_MATERIALS + 1];
+        let mut any = false;
+        for leaf in &cells.leaves {
+            let [lx, ly, lz] = morton::decode(leaf.key);
+            let s = 1u32 << leaf.level;
+            let ox = (lx + s).min(l_hi[0]).saturating_sub(lx.max(l_lo[0]));
+            let oy = (ly + s).min(l_hi[1]).saturating_sub(ly.max(l_lo[1]));
+            let oz = (lz + s).min(l_hi[2]).saturating_sub(lz.max(l_lo[2]));
+            let vol = ox * oy * oz;
+            if vol > 0 {
+                any = true;
+                let mat = cells.palette[usize::from(leaf.material)];
+                cell_counts[usize::from(mat)] += vol;
+            }
+        }
+        if any {
+            let best =
+                (0..cell_counts.len()).fold(0, |b, m| if cell_counts[m] > cell_counts[b] { m } else { b });
+            brick.set(corner);
+            tally[sub_index(corner)][best] += 1;
+        }
+    } else {
+        let cell_lo = ctx.lo_m
+            + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * ctx.cell_m;
+        if let Some(mat) =
+            coarse_cell_material(ctx.near, ctx.chunk_side, cell_lo, ctx.overlapping, c_lo, ctx.level - 5)
+        {
+            brick.set(corner);
+            tally[sub_index(corner)][usize::from(mat)] += 1;
+        }
+    }
+}
+
+fn coarse_cell_material(
+    near: &[Piece<'_>],
+    chunk_side: f64,
+    cell_lo: Vec3,
+    overlapping: &[(ChunkKey, Option<&ChunkCells>)],
+    c_lo: [i128; 3],
+    span_shift: u8,
+) -> Option<u8> {
+    let span = 1i128 << span_shift;
+    let c_hi = c_lo.map(|v| v + span - 1);
+    if !overrides_in_range(overlapping, c_lo, c_hi) {
+        let side_m = chunk_side * (span as f64);
+        let block = Aabb::new(cell_lo, cell_lo + Vec3::new(side_m, side_m, side_m));
+        return near.iter().find(|p| p.solid.cover(&block) != Cover::Outside).map(|p| p.material);
+    }
+    if span_shift == 0 {
+        let ck = ChunkKey::new(c_lo[0] as i64, c_lo[1] as i64, c_lo[2] as i64);
+        let cells = find_override(overlapping, ck).flatten()?;
+        if cells.leaves.is_empty() {
+            return None;
+        }
+        let mut counts = [0u32; MAX_MATERIALS + 1];
+        for leaf in &cells.leaves {
+            let vol = (1u32 << leaf.level).pow(3);
+            let mat = cells.palette[usize::from(leaf.material)];
+            counts[usize::from(mat)] += vol;
+        }
+        let best = (0..counts.len()).fold(0, |b, m| if counts[m] > counts[b] { m } else { b });
+        return Some(best as u8);
+    }
+    let half_shift = span_shift - 1;
+    let half_span = 1i128 << half_shift;
+    let half_m = chunk_side * (half_span as f64);
+    let mut counts = [0u32; MAX_MATERIALS + 1];
+    let mut any = false;
+    for octant in 0..8u32 {
+        let sub_c_lo = [0, 1, 2].map(|a| c_lo[a] + if octant >> a & 1 == 1 { half_span } else { 0 });
+        let sub_m_lo = Vec3::from_array(
+            [0, 1, 2].map(|a| cell_lo.to_array()[a] + if octant >> a & 1 == 1 { half_m } else { 0.0 }),
+        );
+        if let Some(m) = coarse_cell_material(near, chunk_side, sub_m_lo, overlapping, sub_c_lo, half_shift) {
+            any = true;
+            counts[usize::from(m)] += 1;
+        }
+    }
+    any.then(|| (0..counts.len()).fold(0, |b, m| if counts[m] > counts[b] { m } else { b }) as u8)
+}
+
+fn fill_pieces_block(
+    pieces: &[Piece<'_>],
+    lo: Vec3,
+    cell: f64,
+    corner: [u32; 3],
+    side: u32,
+    brick: &mut Brick,
+    tally: &mut [[u32; MAX_MATERIALS + 1]],
+) {
+    let at = lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * cell;
+    let s = f64::from(side) * cell;
+    let block = Aabb::new(at, at + Vec3::new(s, s, s));
+    let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
+    let mut whole = None;
+    for piece in pieces {
+        match piece.solid.cover(&block) {
+            Cover::Outside => {}
+            Cover::Inside if active.is_empty() => {
+                whole = Some(piece.material);
+                break;
+            }
+            _ => active.push(*piece),
+        }
+    }
+    let material = match (whole, active.first()) {
+        (Some(m), _) => m,
+        (None, Some(first)) if side == 1 => first.material,
+        (None, Some(_)) => {
+            let half = side / 2;
+            for octant in 0..8u32 {
+                let c = [0, 1, 2].map(|a| corner[a] + if octant >> a & 1 == 1 { half } else { 0 });
+                fill_pieces_block(&active, lo, cell, c, half, brick, tally);
+            }
+            return;
+        }
+        (None, None) => return,
+    };
+    for z in corner[2]..corner[2] + side {
+        for y in corner[1]..corner[1] + side {
+            for x in corner[0]..corner[0] + side {
+                brick.set([x, y, z]);
+                tally[sub_index([x, y, z])][usize::from(material)] += 1;
+            }
+        }
     }
 }
 
@@ -1523,6 +2031,122 @@ pub fn patch_tower(
     Ok(read)
 }
 
+/// Reads an explicit [`World`] (such as one reloaded from a [`SavedWorld`] carrying sparse edit
+/// overrides) at every tower of `spec`, using the same octree, walk and budgeted read arithmetic as
+/// [`read_world`]. `Ok(None)` when cancelled.
+///
+/// # Errors
+/// As [`read_world`].
+pub fn read_world_of(
+    world: &World,
+    spec: &crate::SceneSpec,
+    readers: &crate::read::Readers,
+    readouts: &[f64],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WorldRead>, String> {
+    let Some(world_spec) = &spec.world else { return Ok(Some(WorldRead::default())) };
+    let Some((octree, mut trees)) = build_octree_with_trees(world, cancelled)? else { return Ok(None) };
+    let share = work_share(spec);
+    let mut cuts = Vec::with_capacity(spec.array.towers.len());
+    let mut aims = Vec::with_capacity(spec.array.towers.len());
+    for (at, &readout) in readouts.iter().enumerate().take(spec.array.towers.len()) {
+        if cancelled() {
+            return Ok(None);
+        }
+        let reader = readers.of(at);
+        let aim = aim_of(spec, world_spec, reader, at, readout, share);
+        let cut = match world_spec.read.walk {
+            WalkKind::Ledger => walk::walk_into_any(&octree, &aim, world, &mut trees, cancelled)?,
+            WalkKind::Rings => {
+                let tolerance = world_spec.read.tolerance;
+                let radii = rings::row(tolerance).ok_or_else(|| {
+                    format!(
+                        "world.read.walk Rings has radii for 1e-2, 1e-4 and 1e-6 rad only, not for {tolerance:.0e} \
+                         (docs/slices/S5.md §7.11); use Ledger or a larger world.read.tolerance"
+                    )
+                })?;
+                rings::rings_into(&octree, &aim, world, &mut trees, radii, cancelled)?
+            }
+        };
+        let Some(cut) = cut else { return Ok(None) };
+        cuts.push(Mutex::new(Some(cut)));
+        aims.push(aim);
+    }
+    let read_one = |at: usize| -> Result<Option<TowerRead>, String> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let aim = &aims[at];
+        let cut = cuts[at].lock().unwrap_or_else(PoisonError::into_inner).take().expect("one cut per tower");
+        let mut read = read_tower(
+            &octree,
+            &trees,
+            readers.of(at),
+            aim,
+            readouts[at],
+            world_spec.read.tolerance,
+            cut,
+            share,
+        )?;
+        if let Some(base) = &world.base {
+            let source = base.source();
+            let own = readers.of(at).read_to(aim.base, &source, readouts[at], PHASE_TOLERANCE);
+            let differenced =
+                readers.of(at).read_to(aim.base, &base::Differenced(&source), readouts[at], PHASE_TOLERANCE);
+            read.audited = add(read.departures, own);
+            read.audited.estimate = match (read.audited.estimate, differenced.estimate) {
+                (Some(a), Some(b)) => Some(a.max(read.departures.estimate.unwrap_or(0.0) + b)),
+                (a, b) => a.or(b),
+            };
+            read.audited.settled &= differenced.settled;
+            read.audited.nodes += differenced.nodes;
+            read.gradiometer =
+                (read.departures.reading.lower - read.departures.reading.upper) + differenced.reading.lower;
+            read.base = Some(own);
+            read.base_gradiometer = Some(differenced);
+        }
+        Ok(Some(read))
+    };
+    let reads = crate::pool::map(crate::read::threads(), aims.len(), &read_one);
+    let mut out = Vec::with_capacity(reads.len());
+    for read in reads {
+        let Some(read) = read? else { return Ok(None) };
+        out.push(read);
+    }
+    let view = lod_view::ReadView {
+        grid: Some(*octree.grid()),
+        nodes: (0..octree.levels()).flat_map(|l| octree.level(l)).map(|id| octree.node(id).key).collect(),
+        towers: out.iter().map(|t| lod_view::TowerCut::of(&t.cut)).collect(),
+    };
+    Ok(Some(WorldRead { towers: out, view, made: world.made() }))
+}
+
+#[allow(clippy::type_complexity)]
+fn build_octree_with_trees(
+    world: &World,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<(Octree, Vec<Arc<inner::ChunkTree>>)>, String> {
+    let grid = world.grid;
+    let made: Mutex<Vec<Arc<inner::ChunkTree>>> = Mutex::new(Vec::new());
+    let summary_of = |chunk: ChunkKey| -> Result<(cav_core::voxel::summary::Summary, u64), String> {
+        let centre = grid.chunk_box(chunk).centre();
+        let Some(read) = world.read_leaves(chunk)? else {
+            return Ok((cav_core::voxel::summary::Summary::of_cubes(centre, std::iter::empty()), 0));
+        };
+        let tree = Arc::new(inner::ChunkTree::of_leaves(&grid, read, inner::Tightness::default()));
+        let summary = cav_core::voxel::summary::Summary::of_cubes(centre, tree.cubes.iter().copied());
+        let leaves = tree.cubes.len() as u64;
+        made.lock().unwrap_or_else(PoisonError::into_inner).push(tree);
+        Ok((summary, leaves))
+    };
+    let Some(octree) = Octree::build_with(crate::read::threads(), world, cancelled, &summary_of)? else {
+        return Ok(None);
+    };
+    let mut trees = made.into_inner().unwrap_or_else(PoisonError::into_inner);
+    trees.sort_unstable_by_key(|t| t.key);
+    Ok(Some((octree, trees)))
+}
+
 /// The whole world read at every tower of `spec`, through a store of its own that is dropped with
 /// the call ([`read_world_in`]): each chunk voxelised once, nothing kept.
 ///
@@ -1777,6 +2401,7 @@ pub mod lod_view;
 pub mod octree;
 pub mod recipe;
 pub mod rings;
+pub mod saved;
 pub mod store;
 pub mod walk;
 

@@ -149,6 +149,18 @@ pub fn load_world_save(folder: &Path, _grid: &WorldGrid, _cap: usize) -> Result<
     ))
 }
 
+/// Refused in a browser page, which cannot write files by path (`encode_saved_world` works in
+/// memory on both targets).
+pub(super) fn write_world_file(path: &Path, _bytes: &[u8]) -> Result<(), String> {
+    Err(format!("{}: writing a saved world file by path is not supported in a browser page", path.display()))
+}
+
+/// Refused in a browser page, which cannot read files by path (`decode_saved_world` works in
+/// memory on both targets).
+pub(super) fn read_world_file(path: &Path, _max_bytes: usize) -> Result<Vec<u8>, String> {
+    Err(format!("{}: reading a saved world file by path is not supported in a browser page", path.display()))
+}
+
 /// No streaming region cache in a browser page.
 pub struct Cache;
 

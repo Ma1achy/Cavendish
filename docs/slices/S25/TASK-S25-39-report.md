@@ -1,6 +1,6 @@
 # TASK-S25-39 report: memory profiling (`cav-prof-alloc`, `MemoryLedger`, GPU ledger and the 8-cycle leak detector)
 
-Branch `task/TASK-S25-39`. Notes: `docs/slices/S25.md` §7.44 (design: `docs/research/profiler.md`
+Branch `task/TASK-S25-39`. Notes: `docs/slices/S25.md` §7.45 (design: `docs/research/profiler.md`
 §§3.3, 4.1–4.3, 6, 11 `PR-M1` to `PR-M4`). Row `20p`.
 
 ## What was built
