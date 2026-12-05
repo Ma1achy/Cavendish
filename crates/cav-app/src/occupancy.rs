@@ -178,11 +178,22 @@ impl<'a> Matter<'a> {
                 })
             })
             .collect();
-        let underside = spec.world.as_ref().into_iter().flat_map(|w| &w.pieces).map(|p| match &p.kind {
-            PieceKind::Box { centre, size } => centre[2] - 0.5 * size[2],
-            PieceKind::Terrain { bottom, .. } => *bottom,
-        });
-        let net = underside.fold(ground, f64::min);
+        let piece_underside =
+            spec.world.as_ref().into_iter().flat_map(|w| &w.pieces).map(|p| match &p.kind {
+                PieceKind::Box { centre, size } => centre[2] - 0.5 * size[2],
+                PieceKind::Terrain { bottom, .. } => *bottom,
+            });
+        let recipe_underside = spec
+            .world
+            .as_ref()
+            .and_then(|w| w.recipe.as_ref())
+            .into_iter()
+            .flat_map(|r| r.recipe().layers)
+            .map(|l| match l {
+                cav_core::recipe::Layer::Slab { lo, .. } => lo[2],
+                cav_core::recipe::Layer::HeightField { bottom, .. } => bottom,
+            });
+        let net = piece_underside.chain(recipe_underside).fold(ground, f64::min);
         let room = spec.room.as_ref().is_some_and(|room| {
             let hi = [0, 1, 2].map(|a| room.origin[a] + room.size[a]);
             let eps = crate::walk::EPS;
@@ -224,7 +235,9 @@ impl<'a> Matter<'a> {
         region: &Aabb,
         mut solids_out: Option<&mut Vec<Solid>>,
     ) -> Option<ray::Occupancy> {
-        if world.pieces.is_empty() || !(0..3).all(|a| region.min[a] <= region.max[a]) {
+        if (world.pieces.is_empty() && world.recipe.as_ref().is_none_or(|r| r.layers.is_empty()))
+            || !(0..3).all(|a| region.min[a] <= region.max[a])
+        {
             return None;
         }
         let (pitch, k, o) = (world.pitch, f64::from(world.supersample.max(1)), world.origin);
@@ -233,44 +246,50 @@ impl<'a> Matter<'a> {
             std::array::from_fn(|a| clamp_cell(((region.min[a] - o[a]) / pitch).floor() - 1.0));
         let to: [i64; 3] =
             std::array::from_fn(|a| clamp_cell(((region.max[a] - o[a]) / pitch).floor() + 2.0));
-        if solids_out.is_some()
-            && cell_count(from, to).saturating_mul(world.pieces.len() as u64) <= MAX_COVER_CELLS
-        {
+        let item_count = world.pieces.len() + world.recipe.as_ref().map_or(0, |r| r.layers.len());
+        if solids_out.is_some() && cell_count(from, to).saturating_mul(item_count as u64) <= MAX_COVER_CELLS {
             // Every piece in this region is guaranteed to fit inside `MAX_COVER_CELLS`: none goes
             // to `solids`.
             return None;
         }
         let mut used = 0u64;
         let mut cells = Cells { bricks: HashMap::new() };
+        let add_box = |lo_m: [f64; 3],
+                       hi_m: [f64; 3],
+                       used: &mut u64,
+                       cells: &mut Cells,
+                       solids_out: &mut Option<&mut Vec<Solid>>| {
+            let side = |a: usize| cell_span(lo_m[a], hi_m[a], o[a], pitch, k);
+            if let (Some(x), Some(y), Some(z)) = (side(0), side(1), side(2)) {
+                let spans = [x, y, z];
+                let lo = [0, 1, 2].map(|a| spans[a].0.max(from[a]));
+                let hi = [0, 1, 2].map(|a| spans[a].1.min(to[a]));
+                let count = cell_count(lo, hi);
+                if count == 0 {
+                    return;
+                }
+                if used.saturating_add(count) <= MAX_COVER_CELLS {
+                    *used += count;
+                    if solids_out.is_none() {
+                        cells.fill(lo, hi);
+                    }
+                } else if let Some(out) = solids_out.as_deref_mut() {
+                    out.push(Solid {
+                        bounds: Aabb {
+                            min: [0, 1, 2].map(|a| o[a] + spans[a].0 as f64 * pitch),
+                            max: [0, 1, 2].map(|a| o[a] + spans[a].1 as f64 * pitch),
+                        },
+                        voxel: pitch,
+                    });
+                }
+            }
+        };
         for piece in &world.pieces {
             match &piece.kind {
                 PieceKind::Box { centre, size } => {
-                    let side = |a: usize| {
-                        cell_span(centre[a] - 0.5 * size[a], centre[a] + 0.5 * size[a], o[a], pitch, k)
-                    };
-                    if let (Some(x), Some(y), Some(z)) = (side(0), side(1), side(2)) {
-                        let spans = [x, y, z];
-                        let lo = [0, 1, 2].map(|a| spans[a].0.max(from[a]));
-                        let hi = [0, 1, 2].map(|a| spans[a].1.min(to[a]));
-                        let count = cell_count(lo, hi);
-                        if count == 0 {
-                            continue;
-                        }
-                        if used.saturating_add(count) <= MAX_COVER_CELLS {
-                            used += count;
-                            if solids_out.is_none() {
-                                cells.fill(lo, hi);
-                            }
-                        } else if let Some(out) = solids_out.as_deref_mut() {
-                            out.push(Solid {
-                                bounds: Aabb {
-                                    min: [0, 1, 2].map(|a| o[a] + spans[a].0 as f64 * pitch),
-                                    max: [0, 1, 2].map(|a| o[a] + spans[a].1 as f64 * pitch),
-                                },
-                                voxel: pitch,
-                            });
-                        }
-                    }
+                    let lo_m = [0, 1, 2].map(|a| centre[a] - 0.5 * size[a]);
+                    let hi_m = [0, 1, 2].map(|a| centre[a] + 0.5 * size[a]);
+                    add_box(lo_m, hi_m, &mut used, &mut cells, &mut solids_out);
                 }
                 PieceKind::Terrain { lo, hi, bottom, level, relief, wavelength, seed } => {
                     let terrain = Terrain {
@@ -282,8 +301,9 @@ impl<'a> Matter<'a> {
                         wavelength: *wavelength,
                         seed: u64::from(*seed),
                     };
-                    Self::terrain(
-                        &terrain,
+                    Self::height_field(
+                        (*lo, *hi, *bottom, *level + relief.abs()),
+                        &|x, y| terrain.height(x, y),
                         region,
                         (from, to),
                         (o, pitch, k),
@@ -294,15 +314,40 @@ impl<'a> Matter<'a> {
                 }
             }
         }
+        if let Some(recipe_spec) = &world.recipe {
+            let recipe = recipe_spec.recipe();
+            for layer in &recipe.layers {
+                match layer {
+                    cav_core::recipe::Layer::Slab { lo, hi, .. } => {
+                        add_box(*lo, *hi, &mut used, &mut cells, &mut solids_out);
+                    }
+                    cav_core::recipe::Layer::HeightField { lo, hi, bottom, height, .. } => {
+                        let (_, r_hi) = height.range();
+                        Self::height_field(
+                            (*lo, *hi, *bottom, r_hi),
+                            &|x, y| height.eval(x, y, recipe.seed),
+                            region,
+                            (from, to),
+                            (o, pitch, k),
+                            &mut used,
+                            &mut cells,
+                            solids_out.as_deref_mut(),
+                        );
+                    }
+                }
+            }
+        }
         (!cells.bricks.is_empty()).then(|| ray::Occupancy::new(world.grid(), cells.bricks.into_values()))
     }
 
-    /// The terrain's columns under `region`: one a cell (or a square of cells, where the region
+    /// A height field's columns under `region`: one a cell (or a square of cells, where the region
     /// holds more than [`MAX_COLUMNS`] of them), from the floor to the surface, within `span`
     /// (cell indices, exclusive at the top). Filled as cells when within [`MAX_COVER_CELLS`], or
     /// pushed as [`Solid`] columns on the finest lattice when past it.
-    fn terrain(
-        terrain: &Terrain,
+    #[allow(clippy::too_many_arguments)]
+    fn height_field(
+        (field_lo, field_hi, bottom, top_bound): ([f64; 2], [f64; 2], f64, f64),
+        height_at: &dyn Fn(f64, f64) -> f64,
         region: &Aabb,
         (from, to): ([i64; 3], [i64; 3]),
         (o, pitch, k): ([f64; 3], f64, f64),
@@ -310,22 +355,20 @@ impl<'a> Matter<'a> {
         cells: &mut Cells,
         solids_out: Option<&mut Vec<Solid>>,
     ) {
-        if region.min[2] > terrain.level + terrain.relief.abs() + pitch
-            || region.max[2] < terrain.bottom - pitch
-        {
+        if region.min[2] > top_bound + pitch || region.max[2] < bottom - pitch {
             return;
         }
         let cell = |a: usize, x: f64| ((x - o[a]) / pitch).floor();
-        // The cells of the region that have a sample within the terrain's rectangle.
+        // The cells of the region that have a sample within the height field's rectangle.
         let range = |a: usize| {
-            let (first, last) = cells_within(terrain.lo[a], terrain.hi[a], o[a], pitch, k)?;
+            let (first, last) = cells_within(field_lo[a], field_hi[a], o[a], pitch, k)?;
             let from = cell(a, region.min[a]).max(cell(a, first + 0.5 * pitch)).max(-MAX_CELL);
             let to = cell(a, region.max[a]).min(cell(a, last - 0.5 * pitch)).min(MAX_CELL - 1.0);
             (to >= from).then_some((from, to))
         };
         let (Some((i0, i1)), Some((j0, j1))) = (range(0), range(1)) else { return };
         // The lowest cell with a sample at or above the bottom.
-        let floor_cell = clamp_cell(((terrain.bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil());
+        let floor_cell = clamp_cell(((bottom - o[2]) / pitch - 1.0 + 0.5 / k).ceil());
         let stride = (((i1 - i0 + 1.0) * (j1 - j0 + 1.0)) / MAX_COLUMNS).sqrt().ceil().max(1.0);
         let (x_cap, y_cap) = (clamp_cell(i1 + 1.0), clamp_cell(j1 + 1.0));
         struct ColumnSpan {
@@ -342,7 +385,7 @@ impl<'a> Matter<'a> {
             while j <= j1 {
                 let (x, y) = (o[0] + i * pitch, o[1] + j * pitch);
                 let across = stride * pitch;
-                let surface = terrain.height(x + 0.5 * across, y + 0.5 * across);
+                let surface = height_at(x + 0.5 * across, y + 0.5 * across);
                 // The last cell whose lowest sample is under the surface.
                 let top = clamp_cell(((surface - o[2]) / pitch - 0.5 / k).floor() + 1.0);
                 if top > floor_cell {
@@ -806,5 +849,59 @@ mod tests {
         let mut far_boxes = Vec::new();
         matter.solids(&far, &mut far_boxes);
         assert!(matter.voxels(&far).is_none());
+    }
+
+    #[test]
+    fn recipe_world_underside_lowers_walk_net_below_zero() {
+        use crate::walk::{Env, Walker, Wish};
+        use cav_core::recipe::{Expr, Layer, Recipe};
+        use cav_sim::world::{
+            BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec,
+        };
+
+        // A recipe valley whose floor sits at `z = -4.0` m with underside `bottom = -8.0` m, and no
+        // explicit `pieces`, `floor`, or `room`: `Matter::new` must lower `self.net` to `-8.0` m so
+        // the walker can descend below `z = 0.0` m onto the `-4.0` m valley floor!
+        let mut scene = cav_sim::load("world-box").unwrap();
+        scene.room = None;
+        scene.floor = None;
+        let recipe = Recipe {
+            seed: 99,
+            layers: vec![Layer::HeightField {
+                material: 0,
+                lo: [-16.0, -16.0],
+                hi: [16.0, 16.0],
+                bottom: -8.0,
+                height: Expr::Const(-4.0),
+            }],
+        };
+        scene.world = Some(WorldSpec {
+            pitch: 0.5,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![MaterialSpec::plain("stone", 2600.0, "#808080")],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: BaseSpec::Patch,
+            recipe: Some(RecipeSpec::from(&recipe)),
+        });
+        let mut engine = Engine::new();
+        engine.apply(cav_engine::Command::load(scene)).unwrap();
+
+        let s = crate::camera::Settings::from_data().walk;
+        let env = Env { gravity: 9.81, easing: 0.08 };
+        let mut w = Walker { feet: [0.0, 0.0, 1.0], flying: false, ..Walker::default() };
+        let matter = Matter::new(&engine, 0.0, &w.bounds(&s));
+        assert_eq!(matter.net(), -8.0, "recipe underside lowers safety net from 0.0 to -8.0 m");
+
+        for _ in 0..180 {
+            w.step(1.0 / 60.0, &Wish::default(), &matter, &s, env);
+        }
+        assert!(
+            w.on_ground && (w.feet[2] - -4.0).abs() < 1e-6,
+            "walker descended below z = 0 onto the z = -4.0 m recipe valley floor: {w:?}"
+        );
     }
 }

@@ -3,7 +3,7 @@
 ## Summary
 
 Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md` §2.1–2.4, §6;
-`docs/slices/S25.md` §7.35, §7.44):
+`docs/slices/S25.md` §7.35, §7.45):
 
 1. **Exact octree-merged per-cell coarse `Brick::cells` (`crates/cav-core/src/voxel/{world.rs,ray.rs}`,
    `crates/cav-engine/src/world.rs`; `WL-M3`):**
