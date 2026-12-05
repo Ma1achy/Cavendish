@@ -311,12 +311,12 @@ impl DynamicsSpec {
     /// The first number out of range, or a tier that is not exact, in words.
     pub fn validate(&self, at: &str) -> Result<(), SpecError> {
         self.tier.validate(&format!("{at}.tier"))?;
-        if let Some(g) = self.gravity {
-            if !g.iter().all(|c| c.is_finite() && c.abs() <= GRAVITY_MAX) {
-                return Err(SpecError(format!(
-                    "{at}.gravity: {g:?} must be finite, each at most {GRAVITY_MAX} m/s²"
-                )));
-            }
+        if let Some(g) = self.gravity
+            && !g.iter().all(|c| c.is_finite() && c.abs() <= GRAVITY_MAX)
+        {
+            return Err(SpecError(format!(
+                "{at}.gravity: {g:?} must be finite, each at most {GRAVITY_MAX} m/s²"
+            )));
         }
         if let Some(sleep) = &self.sleep {
             sleep.validate(&format!("{at}.sleep"))?;

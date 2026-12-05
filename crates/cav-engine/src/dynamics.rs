@@ -67,8 +67,8 @@ impl Dynamics {
             self.tracks = None;
             return Some("no body has `contact`: nothing to simulate".into());
         };
-        cav_prof::span!(L1, "dynamics.stage");
-        cav_prof::count!(work, "dynamics.runs", 1);
+        // No profiler span or counter yet: the run computes nothing. The solver's run (S7-12) adds
+        // its spans and their catalogue lines (`docs/profile/spans.md`) with the solver.
         self.runs += 1;
         let tracks = cav_sim::dynamics::run(spec)?;
         let count = |role| tracks.bodies.iter().filter(|(_, r)| *r == role).count();

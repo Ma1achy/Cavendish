@@ -85,7 +85,7 @@ pub const COMMANDS: &[CommandDoc] = &[
         name: "push",
         usage: "push <body label> <jx> <jy> <jz>",
         about: "give a body an impulse now, newton seconds in the world's axes (x east, y north, z up), through its centre: from the playhead on it moves as thrown (an edit: one undo)",
-        example: "push mass 0 0 1",
+        example: "push sphere 0 0 1",
     },
     CommandDoc {
         name: "dynamics",

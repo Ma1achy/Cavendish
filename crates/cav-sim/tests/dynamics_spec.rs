@@ -63,6 +63,9 @@ fn dropping() -> SceneSpec {
     spec
 }
 
+/// An edit made to a valid scene.
+type Edit = Box<dyn Fn(&mut SceneSpec)>;
+
 fn refused(spec: &SceneSpec) -> String {
     spec.validate().expect_err("the scene should be refused").0
 }
@@ -93,7 +96,6 @@ fn what_is_wrong_is_refused_in_words() {
     let base = dropping();
     let live_index = base.bodies.len() - 1;
     // (what is done to the valid scene, the words the refusal must hold)
-    type Edit = Box<dyn Fn(&mut SceneSpec)>;
     let cases: Vec<(&str, Edit, &str)> = vec![
         (
             "analytic on a cylinder",
@@ -287,7 +289,7 @@ fn the_key_moves_when_the_run_could_and_not_otherwise() {
     base.validate().unwrap();
     let key = key_of(&base).unwrap();
     let live = 0;
-    let moves: Vec<(&str, Box<dyn Fn(&mut SceneSpec)>)> = vec![
+    let moves: Vec<(&str, Edit)> = vec![
         ("mass", Box::new(move |s| s.bodies[live].mass += 1.0)),
         (
             "motion",
@@ -354,7 +356,7 @@ fn the_key_moves_when_the_run_could_and_not_otherwise() {
         edit(&mut spec);
         assert_ne!(key_of(&spec), Some(key), "`{what}` must move the key");
     }
-    let still: Vec<(&str, Box<dyn Fn(&mut SceneSpec)>)> = vec![
+    let still: Vec<(&str, Edit)> = vec![
         ("a body's label", Box::new(move |s| s.bodies[live].label = "renamed".into())),
         ("the scene's name", Box::new(|s| s.name = "another".into())),
         ("the scene's duration", Box::new(|s| s.duration += 5.0)),

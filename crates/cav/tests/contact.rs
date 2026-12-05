@@ -41,7 +41,15 @@ fn contact_from_the_command_line_is_the_consoles() {
         let out = cav(args);
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    run(&["spawn", "void", "box at 0 0 3 v 1 0 0 contact", "--time", "1", "--out", spawned.to_str().unwrap()]);
+    run(&[
+        "spawn",
+        "void",
+        "box at 0 0 3 v 1 0 0 contact",
+        "--time",
+        "1",
+        "--out",
+        spawned.to_str().unwrap(),
+    ]);
     assert_eq!(body_of(&spawned), expected);
 
     // The same body thrown without `contact`, then given it by `cav set`.

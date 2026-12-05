@@ -620,7 +620,8 @@ fn mcp_sets_contact_as_the_console_does() {
     client.text("scene_load", json!({ "scene": "void" }));
     client.text("command", json!({ "line": "seek 1" }));
     client.text("command", json!({ "line": "spawn box at 0 0 3 v 1 0 0 contact" }));
-    let with: Value = serde_json::from_str(&client.text("scene_get", json!({ "path": "bodies[0]" }))).unwrap();
+    let with: Value =
+        serde_json::from_str(&client.text("scene_get", json!({ "path": "bodies[0]" }))).unwrap();
     client.text("command", json!({ "line": "undo" }));
     client.text("command", json!({ "line": "spawn box at 0 0 3 v 1 0 0" }));
     let said = client.text("scene_set", json!({ "path": "bodies[0].contact", "value": {} }));

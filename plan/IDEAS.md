@@ -654,3 +654,11 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+
+## From TASK-S7-09 (the spec and the surfaces)
+- **Friction and restitution for the library's materials**: `scenes/materials.ron` names none, so every library material rubs as μ = 0.5, e = 0. Handbook numbers for steel, aluminium, wood, rubber, concrete and the rest (each with its `source`, as the density has) would make a stack of two materials behave like the real pair; the pair rule `√(μ_a μ_b)` is a model, and a table of measured pairs (steel on steel, wood on wood) would sit beside it.
+- **A world material's friction in the world editor**: the world volume's cells carry their materials' numbers already, but the world's material list has no panel (it is `set world.materials[i].friction`).
+- **`push` as a rule at the playhead**: when the rules of S6-14 and S29-06 land (`At` with an `Impulse` action), `dynamics::push` should write one rule, not the body. It would then show on the lane, be edited in place, and a seek back would not re-throw.
+- **A Dynamics card that says what a tier costs**: the tier's frame, `h` and the ledger line of its read against the reference tier, beside the choice, once the solver and its ledger line exist.
+- **The dynamics key by swept bounds**: the key holds the whole world spec until the broad phase can say which world matter a contact body's swept bounds touch (S7-02); a pile on the far side of a town need not re-run when a building is moved.
+- **A collider drawn in the inspector**: the Contact card says the part (dynamic, kinematic, static collider); a thumbnail of the collision surface against the mass surface (they are within half a cell, S7 §2) would show what `Voxel` against `Analytic` means.

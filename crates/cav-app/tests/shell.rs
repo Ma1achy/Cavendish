@@ -999,7 +999,11 @@ fn every_schema_field_has_a_widget() {
         "materials[0].friction",
         "materials[0].restitution",
     ] {
-        assert!(leaves.iter().any(|e| e.path == path), "{path} is not among the {} fields walked", leaves.len());
+        assert!(
+            leaves.iter().any(|e| e.path == path),
+            "{path} is not among the {} fields walked",
+            leaves.len()
+        );
     }
     // Control: without the trees there are far fewer, and none under a combinator.
     assert!(!leaves.is_empty() && leaves.iter().any(|e| e.path.contains(".Sequence[1].motion.Pass.")));
