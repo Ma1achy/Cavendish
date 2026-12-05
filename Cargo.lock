@@ -224,6 +224,7 @@ dependencies = [
  "base64",
  "cav-core",
  "cav-data",
+ "cav-debug",
  "cav-engine",
  "cav-gpu",
  "cav-infer",

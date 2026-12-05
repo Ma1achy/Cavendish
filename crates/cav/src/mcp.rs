@@ -129,6 +129,78 @@ pub struct FigureArgs {
     pub section: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileStartArgs {
+    /// What to record: `counters` (counters and gauges only), `spans` (the default: also the spans of each subsystem) or `detail` (also the fine per-chunk and per-block spans).
+    pub level: Option<String>,
+    /// Stop by itself after this many frames. A frame here is one `command` call made while recording.
+    pub frames: Option<u32>,
+    /// Stop by itself after this many seconds of wall time.
+    pub seconds: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileStopArgs {
+    /// A file to write the summary to, as `cav-profile/1` JSON.
+    pub save: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileSummaryArgs {
+    /// `text` (the default: at most 40 lines) or `json` (`cav-profile/1`, at most 16 KiB; the cap is stated in it).
+    pub format: Option<String>,
+    /// For text: how many spans to list by self time (default 8).
+    pub top: Option<usize>,
+    /// For json: a byte cap below the 16 KiB one.
+    pub limit: Option<usize>,
+    /// True: say instead whether a recording runs, its level and frames, and whether a summary is kept (`format` picks the form).
+    pub status: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileSpanArgs {
+    /// The span's name, as `docs/profile/spans.md` lists it, for example `read.tower`.
+    pub name: String,
+    /// A frame of the recording's ring (default: the slowest frame the span ran in).
+    pub frame: Option<u64>,
+    /// `json` (the default) or `text`. At most 200 nodes; the answer says when it cut there.
+    pub format: Option<String>,
+    /// For json: a byte cap below the 32 KiB one.
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileCountersArgs {
+    /// A counter set: `counters.cache`, `counters.stream` or `counters.read` (`debug_view` with no id lists the table). Omit it for all of them.
+    pub set: Option<String>,
+    /// `json` (the default, `cav-debug/1`) or `text` (at most 10 lines a set).
+    pub format: Option<String>,
+    /// For json: a byte cap a set, below the 8 KiB one.
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProfileDiffArgs {
+    /// A summary file saved by `profile_stop` with `save` (or `cav profile run`).
+    pub a: String,
+    /// The summary to compare it with.
+    pub b: String,
+    /// `json` (the default) or `text`.
+    pub format: Option<String>,
+    /// For json: a byte cap below the 16 KiB one.
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DebugViewArgs {
+    /// A view of the table (`overlay.lod_cut`, `overlay.leaf_bounds`, `overlay.octree_depth`, `overlay.bands`, `overlay.cache`). Omit it to list the whole table (views, counter sets and profile commands).
+    pub id: Option<String>,
+    /// `on` or `off` to switch the view in the pane; omit it to ask whether it is on.
+    pub state: Option<String>,
+    /// Which pane, from 1 (default: the active pane).
+    pub pane: Option<usize>,
+}
+
 impl Cav {
     fn new() -> Self {
         Self { session: Arc::new(Mutex::new(Session::new())) }
@@ -156,6 +228,25 @@ fn answered<T>(tool: &str, body: impl FnOnce() -> Result<T, String>) -> Result<T
             Err(format!("{tool} failed inside the engine: {why}"))
         }
     }
+}
+
+/// The words a `format` and a `limit` argument add to a console line: `--json` (for `json`, and
+/// by default where `json_default`), `--limit <bytes>`.
+fn output_words(format: Option<&str>, json_default: bool, limit: Option<usize>) -> Result<String, String> {
+    let json = match format {
+        None => json_default,
+        Some("json") => true,
+        Some("text") => false,
+        Some(other) => return Err(format!("`{other}` is not a format; use text or json")),
+    };
+    let mut words = String::new();
+    if json {
+        words.push_str(" --json");
+        if let Some(limit) = limit {
+            words.push_str(&format!(" --limit {limit}"));
+        }
+    }
+    Ok(words)
 }
 
 #[tool_router]
@@ -240,8 +331,14 @@ impl Cav {
     #[tool(name = "command")]
     fn command(&self, Parameters(args): Parameters<CommandArgs>) -> Result<String, String> {
         answered("command", || {
-            cav_prof::span!(L1, "mcp.command");
-            self.session().engine.run_script(&args.line).map(|answers| answers.join("\n"))
+            // While a profile records, the call is one frame of it (`profile_start`), and its own
+            // span is inside that frame.
+            let mut session = self.session();
+            cav_debug::frame(|| {
+                cav_prof::span!(L1, "mcp.command");
+                session.engine.run_script(&args.line)
+            })
+            .map(|answers| answers.join("\n"))
         })
     }
 
@@ -298,6 +395,143 @@ impl Cav {
         answered("render_view", || {
             cav_prof::span!(L1, "mcp.render_view");
             self.render(&args)
+        })
+    }
+
+    /// Start recording a profile: reset the profiler and record counters, spans or detail. Drive
+    /// the engine with `command` (each call is one frame), then `profile_stop` and
+    /// `profile_summary`. A recording stops by itself after `frames` or `seconds` when given.
+    #[tool(name = "profile_start")]
+    fn profile_start(&self, Parameters(args): Parameters<ProfileStartArgs>) -> Result<String, String> {
+        answered("profile_start", || {
+            cav_prof::span!(L1, "mcp.profile_start");
+            let mut line = format!("profile start {}", args.level.as_deref().unwrap_or("spans"));
+            if let Some(frames) = args.frames {
+                line.push_str(&format!(" frames {frames}"));
+            }
+            if let Some(seconds) = args.seconds {
+                line.push_str(&format!(" seconds {seconds}"));
+            }
+            self.session().engine.run_line(&line)
+        })
+    }
+
+    /// Stop the recording and keep it; optionally write its summary (`cav-profile/1` JSON) to a
+    /// file. Says how many frames, spans and counters it holds.
+    #[tool(name = "profile_stop")]
+    fn profile_stop(&self, Parameters(args): Parameters<ProfileStopArgs>) -> Result<String, String> {
+        answered("profile_stop", || {
+            cav_prof::span!(L1, "mcp.profile_stop");
+            let line = args.save.map_or_else(|| "profile stop".to_owned(), |file| format!("profile stop save {file}"));
+            self.session().engine.run_line(&line)
+        })
+    }
+
+    /// The last recording's summary: the verdict, the frame times, the top spans by self time with
+    /// file and line, the work counters (exact) and the gauges. Text of at most 40 lines, or
+    /// `cav-profile/1` JSON of at most 16 KiB that says what it dropped.
+    #[tool(name = "profile_summary")]
+    fn profile_summary(&self, Parameters(args): Parameters<ProfileSummaryArgs>) -> Result<String, String> {
+        answered("profile_summary", || {
+            cav_prof::span!(L1, "mcp.profile_summary");
+            if args.status == Some(true) {
+                let json = args.format.as_deref() == Some("json");
+                return self.session().engine.run_line(if json { "profile status --json" } else { "profile status" });
+            }
+            let mut line = String::from("profile summary");
+            if let Some(top) = args.top {
+                line.push_str(&format!(" top {top}"));
+            }
+            line.push_str(&output_words(args.format.as_deref(), false, args.limit)?);
+            self.session().engine.run_line(&line)
+        })
+    }
+
+    /// One span's tree in the slowest frame it ran in (or the frame asked for): its children, self
+    /// and total times, threads, source files and lines, and the counters of its group. At most
+    /// 200 nodes; the answer says when it stopped there.
+    #[tool(name = "profile_span")]
+    fn profile_span(&self, Parameters(args): Parameters<ProfileSpanArgs>) -> Result<String, String> {
+        answered("profile_span", || {
+            cav_prof::span!(L1, "mcp.profile_span");
+            let mut line = format!("profile span {}", args.name);
+            if let Some(frame) = args.frame {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            line.push_str(&output_words(args.format.as_deref(), true, args.limit)?);
+            self.session().engine.run_line(&line)
+        })
+    }
+
+    /// The counters now: a counter set of the debug table (cache hit rates, the stream queue, the
+    /// read's work), or all of them, as `cav-debug/1` JSON or at most 10 lines each. Counters
+    /// are `work` (exact, the same at any thread count) or `state` (depends on timing); they are
+    /// recorded while a profile runs (`profile_start`, any level).
+    #[tool(name = "profile_counters")]
+    fn profile_counters(&self, Parameters(args): Parameters<ProfileCountersArgs>) -> Result<String, String> {
+        answered("profile_counters", || {
+            cav_prof::span!(L1, "mcp.profile_counters");
+            let json = args.format.as_deref().is_none_or(|f| f == "json");
+            let sets: Vec<String> = match &args.set {
+                Some(set) => vec![set.clone()],
+                None => cav_engine::debug::rows()
+                    .iter()
+                    .filter(|r| matches!(r.kind, cav_engine::debug::Kind::Counters(_)))
+                    .map(|r| r.id.clone())
+                    .collect(),
+            };
+            let mut session = self.session();
+            let mut answers = Vec::new();
+            for set in &sets {
+                let mut line = format!("debug dump {set}");
+                line.push_str(&output_words(args.format.as_deref(), true, args.limit)?);
+                answers.push(session.engine.run_line(&line)?);
+            }
+            Ok(match (answers.len(), json) {
+                (1, _) => answers.remove(0),
+                (_, true) => format!(
+                    "{{\"schema\":\"cav-debug/1\",\"what\":\"counters\",\"sets\":[{}]}}",
+                    answers.join(",")
+                ),
+                (_, false) => answers.join("\n"),
+            })
+        })
+    }
+
+    /// Compare two saved summaries: the work counters exactly (a rise is a rise), and each span's
+    /// self time as a single-run change with no interval, so no time is called significant here.
+    #[tool(name = "profile_diff")]
+    fn profile_diff(&self, Parameters(args): Parameters<ProfileDiffArgs>) -> Result<String, String> {
+        answered("profile_diff", || {
+            cav_prof::span!(L1, "mcp.profile_diff");
+            let mut line = format!("profile diff {} {}", args.a, args.b);
+            line.push_str(&output_words(args.format.as_deref(), true, args.limit)?);
+            self.session().engine.run_line(&line)
+        })
+    }
+
+    /// The debug views: with no id, list the table (views, counter sets, profile commands); with an
+    /// id, say whether that view is on in a pane, or with `state` switch it on or off (the
+    /// pane's overlay, the same edit the console's `debug show` makes; `render_view` then draws it).
+    #[tool(name = "debug_view")]
+    fn debug_view(&self, Parameters(args): Parameters<DebugViewArgs>) -> Result<String, String> {
+        answered("debug_view", || {
+            cav_prof::span!(L1, "mcp.debug_view");
+            let mut session = self.session();
+            let Some(id) = args.id else {
+                return session.engine.run_line("debug list --json");
+            };
+            let pane = match args.pane {
+                None => String::new(),
+                Some(0) => return Err("panes are counted from 1".into()),
+                Some(n) => format!(" @{n}"),
+            };
+            let state = match args.state.as_deref() {
+                None => String::new(),
+                Some(word @ ("on" | "off")) => format!(" {word}"),
+                Some(other) => return Err(format!("`{other}` is not a state; use on or off")),
+            };
+            session.engine.run_line(&format!("debug show {id}{state}{pane}"))
         })
     }
 }
@@ -497,7 +731,7 @@ mod tests {
     fn every_tool_runs_where_a_panic_is_an_answer() {
         let source = include_str!("mcp.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(production.matches("#[tool(name = \"").count(), 10, "the scan sees the ten tools");
+        assert_eq!(production.matches("#[tool(name = \"").count(), 17, "the scan sees the seventeen tools");
         assert_eq!(unguarded(production), Vec::<String>::new());
         // Control: a tool whose body calls the engine bare is found.
         let bare = "    #[tool(name = \"log\")]\n    fn log(&self) -> Result<String, String> {\n        \

@@ -1084,3 +1084,53 @@ fn cli_bench_crb_prints_table_and_shares() {
     }
     assert!(!never.exists());
 }
+
+#[test]
+fn cli_debug_has_every_row_of_the_table() {
+    // PR-I1 for the command line: every row's id is in `cav debug --help`, the table lists them
+    // all as JSON, and the console line of each view and counter set runs under `cav exec`.
+    let help = stdout(&cav(&["debug", "--help"]));
+    let rows = cav_engine::debug::rows();
+    let missing: Vec<&str> = rows.iter().map(|r| r.id.as_str()).filter(|id| !help.contains(id)).collect();
+    assert!(missing.is_empty(), "ids missing from `cav debug --help`: {missing:?}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&cav(&["debug", "list", "--json"]))).unwrap();
+    assert_eq!(listed["rows"].as_array().unwrap().len(), rows.len());
+    assert_eq!(listed["schema"], "cav-debug/1");
+    assert!(stdout(&cav(&["help"])).contains("debug <list|dump|show|profile>"));
+    for row in rows.iter().filter(|r| !matches!(r.kind, cav_engine::debug::Kind::Profile(_))) {
+        let out = cav(&["exec", &row.line]);
+        assert!(out.status.success(), "`{}` failed: {}", row.line, stderr(&out));
+    }
+    // Control: an id that is not in the table is refused, with the nearest ids.
+    let out = cav(&["exec", "debug show overlay.leaf_boundz on"]);
+    assert!(!out.status.success() && stderr(&out).contains("overlay.leaf_bounds"), "{}", stderr(&out));
+    let out = cav(&["debug", "dump", "counters.nothing"]);
+    assert!(!out.status.success() && stderr(&out).contains("counters.read"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_debug_dumps_counters_and_profiles_in_one_shot() {
+    // A counter set after a scripted run: the engine's own commands are counted.
+    let out = cav(&["debug", "dump", "counters.read", "--scene", "world-box", "--exec", "stats", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let dump: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!((dump["schema"].as_str(), dump["id"].as_str()), (Some("cav-debug/1"), Some("counters.read")));
+    assert_eq!(dump["profiler"], "counters");
+    assert!(dump["cap_bytes"].as_u64().unwrap() <= 8 * 1024);
+    let text = stdout(&cav(&["debug", "dump", "counters.stream", "--scene", "world-box"]));
+    assert!(text.lines().count() <= 10 && text.starts_with("cav-debug/1 counters.stream"), "{text}");
+
+    // The one-shot profile: a summary of the commands run as one frame.
+    let out = cav(&["debug", "profile", "--scene", "void", "--exec", "stats; get duration", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(summary["schema"], "cav-profile/1");
+    assert_eq!(summary["frames"]["n"], 3, "the load and each command are frames: {summary}");
+    let text = stdout(&cav(&["debug", "profile", "--scene", "void", "--exec", "stats"]));
+    assert!(text.starts_with("PROFILE ok frames=2") && text.lines().count() <= 40, "{text}");
+    let tree = stdout(&cav(&["debug", "profile", "--scene", "void", "--span", "engine.apply"]));
+    assert!(tree.starts_with("engine.apply in frame 0"), "{tree}");
+    // Control: a command that fails is reported, and the profile still stops.
+    let out = cav(&["debug", "profile", "--exec", "select tower 9"]);
+    assert!(!out.status.success() && stderr(&out).contains("there is no tower 9"), "{}", stderr(&out));
+}
