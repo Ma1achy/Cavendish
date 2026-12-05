@@ -27,7 +27,14 @@ fn shape(kind: ShapeKind, pitch: f64) -> ShapeSpec {
     }
 }
 
-fn bone(name: &str, parent: Option<&str>, head: [f64; 3], centre: [f64; 3], part: ShapeSpec, mass: f64) -> BoneSpec {
+fn bone(
+    name: &str,
+    parent: Option<&str>,
+    head: [f64; 3],
+    centre: [f64; 3],
+    part: ShapeSpec,
+    mass: f64,
+) -> BoneSpec {
     BoneSpec { name: name.into(), parent: parent.map(str::to_owned), head, centre, part, mass }
 }
 
@@ -76,6 +83,9 @@ fn scene_with(duration: f64, bodies: Vec<BodySpec>) -> SceneSpec {
     scene
 }
 
+/// One separate rigid part.
+type Part = TreeBody<Box<dyn Fn(Time) -> Vec3 + Sync>>;
+
 fn bits3(v: Vec3) -> [u64; 3] {
     v.to_array().map(f64::to_bits)
 }
@@ -117,8 +127,11 @@ fn forward_kinematics_by_hand() {
     rig.validate("rig", &[]).unwrap();
     let Gait::Walk { step_frequency, .. } = rig.gait else { unreachable!() };
     let heads = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.0, 1.8]];
-    let swings: [([f64; 3], f64, f64, f64); 3] =
-        [([0.0, 1.0, 0.0], 30.0, 0.0, 1.0), ([1.0, 0.0, 0.0], 50.0, 40.0, 2.0), ([0.0, 0.0, 1.0], 70.0, -20.0, 1.0)];
+    let swings: [([f64; 3], f64, f64, f64); 3] = [
+        ([0.0, 1.0, 0.0], 30.0, 0.0, 1.0),
+        ([1.0, 0.0, 0.0], 50.0, 40.0, 2.0),
+        ([0.0, 0.0, 1.0], 70.0, -20.0, 1.0),
+    ];
     // The reference reduces each swing's cycle exactly before it takes a sine (the frequencies and
     // times are dyadic, so `f·t` is exact), as a hand calculation of a long walk must.
     let angle = |k: usize, time: f64| {
@@ -144,7 +157,8 @@ fn forward_kinematics_by_hand() {
                 // against 50-digit arithmetic at the two worst points, this module's components are
                 // within 7.7e-16 m and the hand calculation's within 1.3e-16 m, so the bar is the
                 // component's, as a quaternion composition of three turns at |x| ≈ 2 m can meet.)
-                let e = (got - Vec3::from_array(by_hand)).to_array().iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+                let e =
+                    (got - Vec3::from_array(by_hand)).to_array().iter().fold(0.0_f64, |m, c| m.max(c.abs()));
                 worst = worst.max(e);
                 // The wrong way round: the root's swing first.
                 let mut wrong = x;
@@ -189,7 +203,9 @@ fn rest_is_exactly_the_identity() {
     }
     rig.gait = Gait::Walk { step_frequency, stride, swing };
     let moved = (0..1000)
-        .filter(|&k| rig.transforms(t(0.013 * f64::from(k) + 0.1)).iter().all(|p: &Pose| !p.rotation.is_identity()))
+        .filter(|&k| {
+            rig.transforms(t(0.013 * f64::from(k) + 0.1)).iter().all(|p: &Pose| !p.rotation.is_identity())
+        })
         .count();
     assert!(moved >= 990, "control: the walk at 1° is at rest at {} of 1000 times", 1000 - moved);
 }
@@ -252,7 +268,11 @@ fn a_walker_weighs_its_parts_in_every_pose() {
         let (s, c) = angle.to_radians().sin_cos();
         let vertices = (0..8)
             .map(|k| {
-                let p = [if k & 1 == 0 { -0.1 } else { 0.1 }, if k & 2 == 0 { -0.1 } else { 0.1 }, if k & 4 == 0 { -0.45 } else { 0.45 }];
+                let p = [
+                    if k & 1 == 0 { -0.1 } else { 0.1 },
+                    if k & 2 == 0 { -0.1 } else { 0.1 },
+                    if k & 4 == 0 { -0.45 } else { 0.45 },
+                ];
                 cav_sim::shape::Vertex([c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]])
             })
             .collect();
@@ -295,7 +315,7 @@ fn a_walker_at_rest_is_its_parts() {
         let poses = Arc::new(scene.poses());
         let walker = Rigged::new(&rig, &scene.materials, &poses, 0, (Time::MIN, Time::MAX), &[]).unwrap();
         let trees = rig.trees(&scene.materials).unwrap();
-        let build = |shift: Option<usize>| -> Vec<TreeBody<Box<dyn Fn(Time) -> Vec3 + Sync>>> {
+        let build = |shift: Option<usize>| -> Vec<Part> {
             trees
                 .iter()
                 .enumerate()
@@ -307,7 +327,11 @@ fn a_walker_at_rest_is_its_parts() {
                     let p = Arc::clone(&poses);
                     let place: Box<dyn Fn(Time) -> Vec3 + Sync> = Box::new(move |time| {
                         let pose = p.pose(0, time);
-                        if pose.rotation.is_identity() { pose.position + centre } else { pose.position + pose.rotation.rotate(centre) }
+                        if pose.rotation.is_identity() {
+                            pose.position + centre
+                        } else {
+                            pose.position + pose.rotation.rotate(centre)
+                        }
                     });
                     let mut part = TreeBody::new(tree, place);
                     if turned.is_some() {
@@ -320,7 +344,7 @@ fn a_walker_at_rest_is_its_parts() {
         };
         let parts = build(None);
         let moved = build(Some(5));
-        let sum = |bodies: &[TreeBody<Box<dyn Fn(Time) -> Vec3 + Sync>>], tower: Vec3, rise: [f64; 2], time: Time| {
+        let sum = |bodies: &[Part], tower: Vec3, rise: [f64; 2], time: Time| {
             let mut total = [0.0; 2];
             for part in bodies {
                 let d = part.difference(tower, [0.0, 1.0], rise[0], rise[1], time);
@@ -344,7 +368,10 @@ fn a_walker_at_rest_is_its_parts() {
             }
         }
         assert_eq!(equal, 60, "turned: {turned:?}");
-        assert!(control_differs >= 55, "control: a part moved by a millimetre differs at {control_differs} of 60");
+        assert!(
+            control_differs >= 55,
+            "control: a part moved by a millimetre differs at {control_differs} of 60"
+        );
     }
 }
 
@@ -419,9 +446,11 @@ fn the_walker_is_a_body_like_any_other() {
     let body = starter();
     let json = serde_json::to_string(&body).unwrap();
     assert_eq!(serde_json::from_str::<BodySpec>(&json).unwrap(), body);
-    assert!(!serde_json::to_string(&BodySpec::moving("p", 1.0, Motion::Static { position: [0.0; 3] }))
-        .unwrap()
-        .contains("rig"));
+    assert!(
+        !serde_json::to_string(&BodySpec::moving("p", 1.0, Motion::Static { position: [0.0; 3] }))
+            .unwrap()
+            .contains("rig")
+    );
     let bits = |scene: &SceneSpec| {
         let s = read::signal(scene).unwrap();
         s.gradiometer.iter().map(|v| v.to_bits()).collect::<Vec<_>>()

@@ -1400,7 +1400,8 @@ impl VoxelBody<'_> {
 #[must_use]
 pub fn kernel_share(spec: &SceneSpec) -> u64 {
     // The world volume counts as one more voxel body (S4).
-    let voxel = spec.bodies.iter().filter(|b| b.shape.is_some() || b.rig.is_some()).count() + usize::from(spec.world.is_some());
+    let voxel = spec.bodies.iter().filter(|b| b.shape.is_some() || b.rig.is_some()).count()
+        + usize::from(spec.world.is_some());
     MAX_KERNEL_WORK / voxel.max(1) as u64
 }
 

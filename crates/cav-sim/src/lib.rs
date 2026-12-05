@@ -74,8 +74,8 @@ pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use orientation::Orientation;
 pub use pose::Poses;
-pub use rig::{BoneSpec, Gait, RigSpec, Rigged, Skin, Swing};
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
+pub use rig::{BoneSpec, Gait, RigSpec, Rigged, Skin, Swing};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,

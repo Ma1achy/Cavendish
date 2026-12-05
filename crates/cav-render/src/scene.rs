@@ -1339,8 +1339,13 @@ pub fn drawables_hiding(
             for (i, bone) in rig.bones.iter().enumerate() {
                 let bone_pose = rig.bone_pose(i, time);
                 let local = rig.centre_at(i, time);
-                let centre = if pose.rotation.is_identity() { at + local } else { at + pose.rotation.rotate(local) };
-                let (lo, hi) = bone.part.kind.bounds().map_or((Vec3::new(-0.05, -0.05, -0.05), Vec3::new(0.05, 0.05, 0.05)), |a| (a.lo, a.hi));
+                let centre =
+                    if pose.rotation.is_identity() { at + local } else { at + pose.rotation.rotate(local) };
+                let (lo, hi) = bone
+                    .part
+                    .kind
+                    .bounds()
+                    .map_or((Vec3::new(-0.05, -0.05, -0.05), Vec3::new(0.05, 0.05, 0.05)), |a| (a.lo, a.hi));
                 b.turn = Some((centre, pose.rotation.mul(bone_pose.rotation)));
                 if filled && present {
                     b.cuboid(centre + lo, centre + hi, colour);
@@ -2446,7 +2451,10 @@ mod tests {
         assert_eq!(a.len(), 6 * 12 * 3, "six boxes of twelve triangles, three vertices each");
         assert!(a != b, "a walking figure draws the same at two times");
         scene.bodies[0].rig.as_mut().unwrap().gait = cav_sim::Gait::Still;
-        assert!(body_triangles(&scene, 0.0) == body_triangles(&scene, 0.3), "control: a figure at rest moves");
+        assert!(
+            body_triangles(&scene, 0.0) == body_triangles(&scene, 0.3),
+            "control: a figure at rest moves"
+        );
     }
 
     #[test]

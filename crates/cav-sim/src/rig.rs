@@ -385,10 +385,15 @@ impl RigSpec {
             }
             match (&bone.parent, i) {
                 (Some(p), 0) => {
-                    return Err(format!("{here}.parent: `{p}`; the first bone is the root and has no parent"));
+                    return Err(format!(
+                        "{here}.parent: `{p}`; the first bone is the root and has no parent"
+                    ));
                 }
                 (None, k) if k > 0 => {
-                    return Err(format!("{here}.parent: bone `{}` needs a parent (only the first bone is the root)", bone.name));
+                    return Err(format!(
+                        "{here}.parent: bone `{}` needs a parent (only the first bone is the root)",
+                        bone.name
+                    ));
                 }
                 (Some(p), _) => {
                     if !self.bones[..i].iter().any(|b| &b.name == p) {
@@ -402,7 +407,8 @@ impl RigSpec {
             }
             vec3(&format!("bones[{i}].head"), bone.head)?;
             vec3(&format!("bones[{i}].centre"), bone.centre)?;
-            if !(bone.mass.is_finite() && bone.mass > 0.0 && bone.mass <= 1.0e12) && bone.part.material.is_none()
+            if !(bone.mass.is_finite() && bone.mass > 0.0 && bone.mass <= 1.0e12)
+                && bone.part.material.is_none()
             {
                 return Err(format!("{here}.mass: {} kg must be above 0 and at most 1e12", bone.mass));
             }
@@ -422,7 +428,10 @@ impl RigSpec {
                 ));
             }
             Gait::Walk { step_frequency, stride, swing } => {
-                if !(step_frequency.is_finite() && *step_frequency > 0.0 && *step_frequency <= MAX_STEP_FREQUENCY) {
+                if !(step_frequency.is_finite()
+                    && *step_frequency > 0.0
+                    && *step_frequency <= MAX_STEP_FREQUENCY)
+                {
                     return Err(format!(
                         "{at}.gait.Walk.step_frequency: {step_frequency} Hz must be above 0 and at most {MAX_STEP_FREQUENCY}"
                     ));
@@ -431,7 +440,10 @@ impl RigSpec {
                     return Err(format!("{at}.gait.Walk.stride: {stride} m must be above 0 and at most 5"));
                 }
                 if swing.len() > MAX_SWINGS {
-                    return Err(format!("{at}.gait.Walk.swing: {} swings is more than {MAX_SWINGS}", swing.len()));
+                    return Err(format!(
+                        "{at}.gait.Walk.swing: {} swings is more than {MAX_SWINGS}",
+                        swing.len()
+                    ));
                 }
                 for (k, s) in swing.iter().enumerate() {
                     let here = format!("{at}.gait.Walk.swing[{k}]");
@@ -442,7 +454,10 @@ impl RigSpec {
                     if !(s.axis.iter().all(|c| c.is_finite())
                         && (length - 1.0).abs() <= crate::orientation::AXIS_LENGTH_TOLERANCE)
                     {
-                        return Err(format!("{here}.axis: {:?} must be a unit vector; its length is {length}", s.axis));
+                        return Err(format!(
+                            "{here}.axis: {:?} must be a unit vector; its length is {length}",
+                            s.axis
+                        ));
                     }
                     if !(s.amplitude.is_finite() && (0.0..=180.0).contains(&s.amplitude)) {
                         return Err(format!("{here}.amplitude: {}° must be from 0 to 180", s.amplitude));
@@ -451,7 +466,10 @@ impl RigSpec {
                         return Err(format!("{here}.phase: {}° must be finite and within ±360000", s.phase));
                     }
                     if !(1..=MAX_HARMONIC).contains(&s.harmonic) {
-                        return Err(format!("{here}.harmonic: {} must be from 1 to {MAX_HARMONIC}", s.harmonic));
+                        return Err(format!(
+                            "{here}.harmonic: {} must be from 1 to {MAX_HARMONIC}",
+                            s.harmonic
+                        ));
                     }
                 }
             }
@@ -535,7 +553,11 @@ impl Rigged {
             let position: Place = Box::new(move |t| {
                 let at = r.centre_at(i, t);
                 let body = p.pose(n, t);
-                if body.rotation.is_identity() { body.position + at } else { body.position + body.rotation.rotate(at) }
+                if body.rotation.is_identity() {
+                    body.position + at
+                } else {
+                    body.position + body.rotation.rotate(at)
+                }
             });
             let mut source = if bone.part.representation == Representation::Pieces {
                 let solid = bone.part.kind.solid().map_err(|e| format!("bone `{}`: {e}", bone.name))?;
