@@ -2432,7 +2432,10 @@ mod tests {
     #[test]
     fn a_walker_is_drawn_bone_by_bone_and_moves_with_its_gait() {
         let mut scene = dev::void();
-        scene.bodies = vec![cav_sim::starters::find("walker").unwrap().body.clone().unwrap()];
+        let mut walker = cav_sim::starters::find("walker").unwrap().body.clone().unwrap();
+        // Standing in one place, so that only the gait moves the boxes.
+        walker.motion = cav_sim::Motion::Static { position: [0.0, 0.0, 1.0] };
+        scene.bodies = vec![walker];
         let body_triangles = |scene: &SceneSpec, t: f64| {
             let d = drawables_with(scene, DrawStyle::Shaded, None, Vec3::ZERO, t, None);
             let at = d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
