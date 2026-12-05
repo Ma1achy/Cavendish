@@ -654,3 +654,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+- **A counting wrapper over `wgpu::Queue` and `Device`** (TASK-S25-38): PR-G3 checks `gpu.passes` and `gpu.dispatches` against the timing ring's own scopes, but `gpu.draw_calls` and `gpu.bytes_uploaded` are counted at the call sites and checked only equal across runs; a thin wrapper type in `cav-gpu` that every `write_buffer`, `create_buffer` and pass goes through would count them independently.
+- **GPU gauges for the panel** (TASK-S25-38): `Renderer::gpu_timing()` holds per-scope milliseconds; publishing them as `gauge!`s needs names known at compile time, or a gauge-by-handle in `cav-prof`.
+

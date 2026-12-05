@@ -250,3 +250,37 @@ fn gpu_counters_equal_across_runs_and_the_rings_own_count() {
     let (c, ..) = drained(&gpu, &other);
     assert_ne!(a, c, "views of other places counted the same: the counters see nothing");
 }
+
+#[test]
+fn gpu_pipeline_statistics_are_opt_in_and_count_the_scene_pass() {
+    // Criterion: with statistics asked for (and the adapter having them) the scene pass's
+    // fragment invocations are at least the pixels it covers (the ground and the world fill the
+    // 640 x 360 view), and vertex invocations are non-zero; without them the numbers are `None`
+    // (control: the default device never pays for them).
+    let view0 = view(&cav_sim::load("town").unwrap(), 0.0);
+    let town = town(std::slice::from_ref(&view0));
+    let read = |options: GpuOptions| {
+        let gpu = Gpu::with_options(options).expect("a GPU");
+        let renderer = Renderer::new(&gpu);
+        let target = PaneTarget::new(&gpu, SIZE);
+        let mut last = None;
+        for _ in 0..12 {
+            renderer.draw(&gpu, &target, frame(&town, &view0)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            last = renderer.gpu_timing().or(last);
+        }
+        (renderer.gpu_timer().has_statistics(), last)
+    };
+    let (has, with) = read(GpuOptions { timing: true, statistics: true });
+    let (control_has, without) = read(GpuOptions { timing: true, statistics: false });
+    assert!(!control_has && without.expect("timed").fragment_invocations.is_none());
+    if has {
+        let t = with.expect("numbers came back");
+        let fragments = t.fragment_invocations.expect("statistics were asked for");
+        println!("pipeline statistics: {fragments} fragment, {:?} vertex invocations", t.vertex_invocations);
+        assert!(fragments >= u64::from(SIZE[0] * SIZE[1]) / 2, "{fragments} fragments for the pane");
+        assert!(t.vertex_invocations.is_some_and(|v| v > 0));
+    } else {
+        println!("this adapter has no PIPELINE_STATISTICS_QUERY: the statistics path is not exercised");
+    }
+}
