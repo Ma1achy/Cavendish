@@ -85,6 +85,9 @@ impl Collector {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        // Recording stops *before* the last drain, so no span can close between the two and be
+        // lost without being counted.
+        cav_prof::set_state(cav_prof::State::Off);
         pull();
         let snap = cav_prof::snapshot();
         let s = std::mem::take(&mut *store());

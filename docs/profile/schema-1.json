@@ -355,8 +355,18 @@
           "$ref": "#/$defs/OverBudget"
         },
         "bound": {
-          "description": "`CPU`, `GPU` or `unknown`: `GPU` when the `frame.submit` span (the wait for the device)\nis at least half the frame's time, `CPU` when it is less, `unknown` when it never ran.",
-          "type": "string"
+          "description": "`GPU` when the `frame.submit` span (the wait for the device) is at least half the frame's\ntime, `CPU` when it is less, `unknown` when it never ran.",
+          "$ref": "#/$defs/Bound"
+        },
+        "asked": {
+          "description": "Frames the script was asked to fly (`--frames`); `0` for a script that draws none.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stopped_early": {
+          "description": "Whether the flight stopped before `asked` because a frame took longer than\n`--max-frame-ms` (so `n < asked`): the numbers are of a shortened flight.",
+          "type": "boolean"
         },
         "read_share": {
           "description": "The share (0 to 1) of all instrumented self time spent in `read.*` spans.",
@@ -376,6 +386,8 @@
         "max_ms",
         "over_budget",
         "bound",
+        "asked",
+        "stopped_early",
         "read_share"
       ]
     },
@@ -459,6 +471,26 @@
         "frame",
         "ms",
         "top_span"
+      ]
+    },
+    "Bound": {
+      "description": "What a frame script waited on.",
+      "oneOf": [
+        {
+          "description": "The `frame.submit` span is at least half the frame.",
+          "type": "string",
+          "const": "GPU"
+        },
+        {
+          "description": "The `frame.submit` span is under half the frame.",
+          "type": "string",
+          "const": "CPU"
+        },
+        {
+          "description": "No `frame.submit` span ran.",
+          "type": "string",
+          "const": "unknown"
+        }
       ]
     },
     "SpanEntry": {

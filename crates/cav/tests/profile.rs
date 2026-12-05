@@ -152,6 +152,63 @@ fn exit_1_a_mistake_is_an_error_with_the_reason_and_no_verdict() {
     assert!(stderr(&later).contains("TASK-S25-40"));
 }
 
+/// **A hostile size is refused before anything runs (review of PR 381).** Criterion: `--size
+/// 100000x100000` and `--max-frame-ms nan` exit 1 naming the option, with no output directory
+/// written. Control: `--size 640x360` is accepted by the parser (the run then stops at the missing
+/// scene, which is a different message).
+#[test]
+fn a_hostile_size_or_frame_limit_is_refused_at_the_binary() {
+    let dir = scratch("hostile");
+    let out = dir.join("never");
+    let out = out.to_str().unwrap();
+    for (flag, value) in
+        [("--size", "100000x100000"), ("--size", "0x0"), ("--max-frame-ms", "nan"), ("--max-frame-ms", "-5")]
+    {
+        let o = cav(&["profile", "run", "world-box", "--script", "flythrough", flag, value, "--out", out]);
+        assert_eq!(o.status.code(), Some(1), "{flag} {value}");
+        assert!(stderr(&o).contains(flag), "{flag} {value}: {}", stderr(&o));
+    }
+    assert!(!std::path::Path::new(out).exists(), "nothing was run, so nothing was written");
+    let ok = cav(&["profile", "run", "no-such-scene", "--script", "read", "--size", "640x360", "--out", out]);
+    assert_eq!(ok.status.code(), Some(1));
+    assert!(!stderr(&ok).contains("--size"), "{}", stderr(&ok));
+}
+
+/// **A script that fails keeps its trace (review of PR 381).** Criterion: a read of a scene that
+/// does not exist exits 1, writes no `summary.json`, and leaves `trace.partial.json` (valid JSON
+/// with a `traceEvents` array), named in the error. Control: the run that succeeds writes
+/// `trace.json` and `summary.json` and no partial file.
+#[test]
+fn a_failed_script_leaves_a_partial_trace_and_no_summary() {
+    let dir = scratch("partial");
+    let out = dir.to_str().unwrap();
+    let bad = cav(&["profile", "run", "no-such-scene", "--script", "read", "--tower", "1", "--out", out]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!dir.join("summary.json").exists());
+    assert!(stderr(&bad).contains("trace.partial.json"), "{}", stderr(&bad));
+    let text = std::fs::read_to_string(dir.join("trace.partial.json")).expect("the partial trace is kept");
+    let trace: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(trace["traceEvents"].is_array());
+
+    let good_dir = scratch("partial-control");
+    let good = cav(&[
+        "profile",
+        "run",
+        "world-box",
+        "--script",
+        "read",
+        "--tower",
+        "1",
+        "--tolerance",
+        "1e-2",
+        "--out",
+        good_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(good.status.code(), Some(0), "{}", stderr(&good));
+    assert!(good_dir.join("summary.json").exists() && good_dir.join("trace.json").exists());
+    assert!(!good_dir.join("trace.partial.json").exists());
+}
+
 /// The schema printed by the binary is the committed file, and a summary from a different schema
 /// version is refused by `show`. Control: the committed file is not empty.
 #[test]

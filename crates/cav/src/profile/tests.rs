@@ -161,6 +161,7 @@ fn settings() -> Settings {
         threads_used: 8,
         budget_ms: 1000.0 / 60.0,
         budget_enforced: false,
+        frames_asked: 0,
     }
 }
 
@@ -542,7 +543,7 @@ fn p11_a_frame_loop_nests_and_a_shifted_span_does_not() {
 /// are those numbers.
 #[test]
 fn p11_the_caps_are_honoured_and_what_is_dropped_is_counted() {
-    assert_eq!(DEFAULT_LIMITS, TraceLimits { max_bytes: 100 * 1024 * 1024, max_events: 1_000_000 });
+    assert_eq!(DEFAULT_LIMITS, TraceLimits { max_bytes: 100_000_000, max_events: 1_000_000 });
     let cap = capture(&flat(40, 600, 9));
     let all = cap.records.len() as u64;
     let (_, whole) = parse_trace(&cap, DEFAULT_LIMITS);
@@ -567,7 +568,46 @@ fn p11_the_caps_are_honoured_and_what_is_dropped_is_counted() {
 
     let (_, by_events) = parse_trace(&cap, TraceLimits { max_bytes: u64::MAX, max_events: 300 });
     assert_eq!(by_events.events, 300);
-    assert_eq!(by_events.dropped, all + 2 - 300);
+    assert_eq!(by_events.dropped, whole.events - 300);
+}
+
+/// The cap bounds every event, not only the spans: a capture with 50,000 gauge samples and 5,000
+/// adoption links stays inside 30,000 bytes and the left-out events are counted. Control: with the
+/// default limits the same capture writes all of them (so the small file is the cap's doing).
+/// Mutant used: exempting gauges, flows and metadata from the cap (the original `spans` flag)
+/// makes the byte bound fail at about 3 MB.
+#[test]
+fn p11_the_cap_bounds_gauges_flows_and_metadata_too() {
+    let mut cap = capture(&flat(4, 20, 3));
+    cap.gauges.push(cav_prof::GaugeSnapshot {
+        name: "gauge.planted",
+        count: 50_000,
+        last: 1.0,
+        min: 0.0,
+        p50: 1.0,
+        p99: 1.0,
+        max: 1.0,
+        series: vec![1.5; 50_000],
+    });
+    cap.cross_thread = (0..5_000)
+        .map(|i| cav_prof::CrossThreadEdge {
+            flow_id: i,
+            parent_callsite: 1,
+            parent_thread: 0,
+            parent_start_ns: 2_000_000 + i,
+            child_callsite: 2,
+            child_thread: 0,
+            child_start_ns: 2_000_100 + i,
+            duration_ns: 50,
+        })
+        .collect();
+    let (_, whole) = parse_trace(&cap, DEFAULT_LIMITS);
+    assert_eq!(whole.dropped, 0);
+    assert!(whole.bytes > 3_000_000, "{}", whole.bytes);
+    let (trace, small) = parse_trace(&cap, TraceLimits { max_bytes: 30_000, max_events: 1_000_000 });
+    assert!(small.bytes <= 30_000, "{}", small.bytes);
+    assert_eq!(small.dropped + small.events, whole.events);
+    assert_eq!(trace["otherData"]["trace.dropped"].as_u64(), Some(small.dropped));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -585,6 +625,7 @@ fn info(script: ScriptMode) -> RunInfo {
         threads_used: 8,
         budget_ms: None,
         budget_s: None,
+        frames_asked: 0,
         build: Build {
             git: "abc1234".into(),
             dirty: Some(false),
@@ -941,6 +982,169 @@ fn exit_code_2_for_a_wall_budget_on_a_script_with_no_frames() {
     );
 }
 
+/// **Hostile arguments are refused (review of PR 381, IMPORTANT 1).** Criterion: `--size` outside
+/// 1 to 8192 a side (`0x0`, `100000x100000`, a bare number), `--max-frame-ms` that is `nan`, `inf`,
+/// `0` or negative, and `--budget-ms` on a script that draws no frames are errors that name the
+/// option; nothing is run. Control: the same line with ordinary values parses, so the refusals are
+/// the checks' doing. Mutants used: `--size` parsed as bare `u32`s (as it was) lets
+/// `100000x100000` through; the `--max-frame-ms` test weakened to `!(max_frame_ms < 0.0)` lets
+/// `nan` and `0` through. Each turns this test red.
+#[test]
+fn run_refuses_hostile_sizes_frame_limits_and_budgets() {
+    let line = |extra: &[&str]| -> Result<(), String> {
+        let mut v: Vec<String> = ["town", "--script", "flythrough"].iter().map(ToString::to_string).collect();
+        v.extend(extra.iter().map(ToString::to_string));
+        super::run::parse(&v).map(|_| ())
+    };
+    line(&["--size", "640x360", "--max-frame-ms", "100"]).expect("ordinary values parse");
+    line(&["--size", "8192x8192"]).expect("the largest size parses");
+    for bad in ["0x0", "100000x100000", "8193x10", "640", "-5x5", "640x"] {
+        let why = line(&["--size", bad]).expect_err(bad);
+        assert!(why.contains("--size"), "`{bad}`: {why}");
+    }
+    for bad in ["nan", "inf", "0", "-5"] {
+        let why = line(&["--max-frame-ms", bad]).expect_err(bad);
+        assert!(why.contains("--max-frame-ms"), "`{bad}`: {why}");
+    }
+    let read: Vec<String> =
+        ["town", "--script", "read", "--budget-ms", "5"].iter().map(ToString::to_string).collect();
+    assert!(super::run::parse(&read).unwrap_err().contains("--budget-ms"));
+    let read_s: Vec<String> =
+        ["town", "--script", "read", "--budget-s", "5"].iter().map(ToString::to_string).collect();
+    assert!(super::run::parse(&read_s).is_ok(), "a wall budget suits every script");
+}
+
+/// **A shortened flight says so (review of PR 381, MINOR).** Criterion: a flight that drew 200 of
+/// the 600 frames asked has `frames.stopped_early`, `asked` 600 and `STOPPED-EARLY=200/600` in the
+/// verdict line; a flight that drew all it was asked has none of them. Mutant used: computing
+/// `stopped_early` as `false` fails the first arm.
+#[test]
+fn a_flight_that_stopped_early_is_flagged_in_the_summary_and_the_verdict() {
+    let cap = capture(&flat(40, 200, 1));
+    let short = build_summary(&cap, &RunInfo { frames_asked: 600, ..info(ScriptMode::FlythroughDrain) });
+    assert_eq!((short.frames.n, short.frames.asked, short.frames.stopped_early), (200, 600, true));
+    assert!(short.verdict.text.contains(" STOPPED-EARLY=200/600"), "{}", short.verdict.text);
+    let whole = build_summary(&cap, &RunInfo { frames_asked: 200, ..info(ScriptMode::FlythroughDrain) });
+    assert!(!whole.frames.stopped_early && !whole.verdict.text.contains("STOPPED"), "{}", whole.verdict.text);
+}
+
+/// **A budget is enforced where it was asked for (review of PR 381, MINOR).** Criterion: a
+/// `--budget-s` shorter than the wall gives exit 2 for a script that drew frames; a flythrough that
+/// drew none of the frames it was asked for under an enforced `--budget-ms` gives exit 2; the
+/// same with no budget asked, or a frameless script, gives 0. Mutant used: the old `verdict_of`
+/// (`budget_s` read only when `frames.n == 0`) fails the first arm.
+#[test]
+fn a_wall_budget_applies_with_frames_and_no_frames_under_a_frame_budget_is_over() {
+    let mut s = frames_with(0, false);
+    s.run.wall_s = 12.5;
+    assert_eq!(verdict_of(&s, Some(5.0)).exit, 2);
+    assert_eq!(verdict_of(&s, Some(20.0)).exit, 0, "control: a wall budget not exceeded");
+    let mut none = frames_with(0, true);
+    none.frames.n = 0;
+    none.frames.asked = 600;
+    none.frames.stopped_early = true;
+    assert_eq!(verdict_of(&none, None).exit, 2, "an enforced frame budget with no frame drawn");
+    none.frames.budget_enforced = false;
+    assert_eq!(verdict_of(&none, None).exit, 0, "control: no frame budget asked");
+}
+
+/// **The text says what the JSON says, field by field (review of PR 381, MINOR).** The loose check
+/// above lets a small integer be explained by any number of the JSON; this one rebuilds the frames,
+/// over-budget, run and trace lines from the *JSON values alone* and finds each whole line in the
+/// text. Control: a JSON with one such number changed (frame count, over-budget count, wall time,
+/// trace bytes) no longer reproduces its line, though the loose check might still pass it.
+#[test]
+fn p9_the_key_lines_of_the_text_are_the_json_s_numbers_in_their_places() {
+    let s = sample();
+    let t = text::render(&s);
+    let j = serde_json::to_value(&s).unwrap();
+    let lines_of = |j: &serde_json::Value| -> Vec<String> {
+        let f = &j["frames"];
+        let g = |v: &serde_json::Value| v.as_f64().unwrap();
+        vec![
+            format!(
+                "frames: {} mean {:.2} ms, p50 {:.2}, p90 {:.2}, p99 {:.2}, max {:.2} ms; bound {}; read share {:.0} %",
+                f["n"],
+                g(&f["mean_ms"]),
+                g(&f["p50_ms"]),
+                g(&f["p90_ms"]),
+                g(&f["p99_ms"]),
+                g(&f["max_ms"]),
+                f["bound"].as_str().unwrap(),
+                100.0 * g(&f["read_share"])
+            ),
+            format!("{} frames, {:.1} %;", f["over_budget"]["n"], 100.0 * g(&f["over_budget"]["fraction"])),
+            format!("wall {:.2} s;", g(&j["run"]["wall_s"])),
+            format!(
+                "{} events, {} bytes, {} dropped",
+                j["trace"]["events"], j["trace"]["bytes"], j["trace"]["dropped"]
+            ),
+        ]
+    };
+    for line in lines_of(&j) {
+        assert!(t.contains(&line), "`{line}` is not in the text:\n{t}");
+    }
+    for (path, value) in [
+        (("frames", "n"), serde_json::json!(601)),
+        (("run", "wall_s"), serde_json::json!(12.6)),
+        (("trace", "bytes"), serde_json::json!(123)),
+    ] {
+        let mut other = j.clone();
+        other[path.0][path.1] = value;
+        assert!(
+            lines_of(&other).iter().any(|line| !t.contains(line)),
+            "changing {}.{} must break a line",
+            path.0,
+            path.1
+        );
+    }
+    let mut other = j.clone();
+    other["frames"]["over_budget"]["n"] = serde_json::json!(999);
+    assert!(lines_of(&other).iter().any(|line| !t.contains(line)));
+}
+
+/// **The recipe's commands are real (review of PR 381, IMPORTANT 2).** Criterion: every
+/// `cav profile run ...` line of `docs/extending/profiling.md`'s example block is accepted by the
+/// binary's own argument parser, and every `cav profile show ...` line names a `summary.json` and
+/// only options `show` has. Control: the two forms the recipe once had (`--file` for the exec
+/// script, a directory to `show`) are refused by the same checks. Mutant used: putting
+/// `--file session.cav` back into the recipe turns this red.
+#[test]
+fn the_profiling_recipe_s_example_commands_parse() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/extending/profiling.md"),
+    )
+    .unwrap();
+    let words = |line: &str| -> Vec<String> {
+        line.split('#').next().unwrap().split_whitespace().skip(3).map(ToString::to_string).collect()
+    };
+    let check = |line: &str| -> Result<(), String> {
+        let w = words(line);
+        if line.starts_with("cav profile run") {
+            super::run::parse(&w).map(|_| ())
+        } else {
+            let known = ["--span", "--top", "--json"];
+            let file = w.first().ok_or("show names no file")?;
+            if !file.ends_with("summary.json") {
+                return Err(format!("`{file}` is not a summary.json"));
+            }
+            w.iter()
+                .filter(|x| x.starts_with("--"))
+                .try_for_each(|x| known.contains(&x.as_str()).then_some(()).ok_or(format!("show has no {x}")))
+        }
+    };
+    let block: Vec<&str> = doc
+        .lines()
+        .filter(|l| l.starts_with("cav profile run") || l.starts_with("cav profile show"))
+        .collect();
+    assert!(block.len() >= 5, "the recipe has its examples: {block:?}");
+    for line in &block {
+        check(line).unwrap_or_else(|e| panic!("`{line}`: {e}"));
+    }
+    assert!(check("cav profile run world-box --script exec --file session.cav").is_err());
+    assert!(check("cav profile show target/profile/town").is_err());
+}
+
 /// **Counter classes follow the script.** Criterion: the draw counters are `work` in the drained
 /// flythrough and `state` in the asynchronous one; the read's counters are `work` in both. Control:
 /// the two scripts differ on the draw counter, which is what the classification is for.
@@ -1213,16 +1417,45 @@ fn p8_the_read_s_union_of_towers_is_the_benches_read_seconds_and_its_work_is_the
 /// union of their intervals by at least 1.5 times when the pool has two threads or more (the sum
 /// is the work, the union the wall: comparing the sum to the read's seconds is off by about the
 /// thread count); the worker threads' towers hang under `read.world` by the adoption links; the
-/// real trace nests (PR-P11). Control: with one thread asked the two are the same quantity.
+/// real trace nests (PR-P11); and the whole read's `read.world` wall is within 2 % of the seconds
+/// `cav bench read` prints (review of PR 381: the union of the *towers* is part of that read, not
+/// all of it). Control: with one thread asked the two are the same quantity; `read.world` 5 %
+/// longer disagrees with the bench's seconds. Mutant used: comparing the towers' union (0.45 s)
+/// with the bench's 2.7 s fails the 2 % check.
 #[test]
 fn p8_summing_the_towers_is_off_by_the_thread_count_and_the_real_trace_nests() {
     let _lock = crate::prof_tests::PROF_SUITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut printed = String::new();
     let cap = recorded(|| {
         let asked = crate::bench::ReadBench { scene: "town", twice: false, edit: None };
-        crate::bench::read(&asked).unwrap();
+        printed = crate::bench::read(&asked).unwrap();
     });
     let a = analyse(&cap, &settings());
     let tower = a.spans.iter().find(|s| s.name == "read.tower").unwrap();
+    let fresh: f64 = printed
+        .lines()
+        .find_map(|l| l.strip_prefix("fresh")?.split_whitespace().next()?.parse().ok())
+        .unwrap();
+    // `cav bench read`'s seconds are the whole read (octree, setup, towers, patches), which is the
+    // `read.world` span; the towers' union is only the part of it that is the towers (0.45 s of
+    // 2.7 s measured here), so it is `read.world` that the bench's seconds are held to.
+    let world = a.spans.iter().find(|s| s.name == "read.world").unwrap();
+    let world_wall = world.wall_ns as f64 * 1e-9;
+    eprintln!(
+        "p8 all towers: read.world {world_wall:.4} s, bench fresh {fresh:.4} s ({:+.2} %); towers' union {:.4} s",
+        100.0 * (world_wall / fresh - 1.0),
+        tower.wall_ns as f64 * 1e-9
+    );
+    assert!(within(world_wall, fresh, 0.02), "read.world {world_wall} s against the bench's {fresh} s");
+    assert!(tower.wall_ns < world.wall_ns, "the towers are part of the read, not all of it");
+    let world_id = cap.callsites.iter().position(|c| c.name == "read.world").unwrap() as u32;
+    let mut inflated = cap.clone();
+    for r in inflated.records.iter_mut().filter(|r| r.callsite == world_id) {
+        r.duration_ns += r.duration_ns / 20;
+    }
+    let b = analyse(&inflated, &settings());
+    let longer = b.spans.iter().find(|s| s.name == "read.world").unwrap().wall_ns as f64 * 1e-9;
+    assert!(!within(longer, fresh, 0.02), "the control: read.world 5 % longer disagrees: {longer}");
     assert_eq!(tower.count, 5);
     let threads = cav_sim::read::threads();
     let ratio = tower.work_ns as f64 / tower.wall_ns as f64;

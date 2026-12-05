@@ -115,8 +115,10 @@ pub fn cpu_name() -> String {
 }
 
 /// CPU seconds this process has used so far (user plus system, all threads), where the operating
-/// system says so without `unsafe` (Linux; `None` elsewhere). Its resolution is the kernel's tick, 10 ms. `/proc` counts in `USER_HZ`, which is
-/// 100 on every mainstream Linux.
+/// system says so without `unsafe` (Linux; `None` elsewhere).
+///
+/// Its resolution is the kernel's tick, 10 ms: `/proc` counts in `USER_HZ`, which is 100 on every
+/// mainstream Linux.
 #[must_use]
 pub fn process_cpu_seconds() -> Option<f64> {
     #[cfg(target_os = "linux")]

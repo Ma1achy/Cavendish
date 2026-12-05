@@ -42,6 +42,8 @@ pub struct RunInfo {
     pub budget_ms: Option<f64>,
     /// `--budget-s`, the wall budget of the frameless scripts, enforced when given.
     pub budget_s: Option<f64>,
+    /// Frames asked of a frame script (`--frames`); `0` for one that draws none.
+    pub frames_asked: u64,
     /// The binary.
     pub build: Build,
     /// The processor's name.
@@ -64,6 +66,7 @@ pub fn build_summary(cap: &Capture, info: &RunInfo) -> Summary {
         threads_used: info.threads_used,
         budget_ms: info.budget_ms.unwrap_or(DEFAULT_BUDGET_MS),
         budget_enforced: info.budget_ms.is_some(),
+        frames_asked: info.frames_asked,
     };
     let a = analyse(cap, &settings);
     let mut params = info.params.clone();
@@ -103,19 +106,24 @@ pub fn build_summary(cap: &Capture, info: &RunInfo) -> Summary {
 }
 
 /// The verdict of a finished summary.
+///
+/// A budget is enforced where it was asked for, whichever script ran: `--budget-ms` against the
+/// frames (more than 1 % over, or none drawn at all by a flythrough), `--budget-s` against the
+/// wall time of any script. A flight that stopped early says so in the line.
 #[must_use]
 pub fn verdict_of(s: &Summary, budget_s: Option<f64>) -> Verdict {
     let f = &s.frames;
-    let exceeded = if f.n > 0 {
-        f.budget_enforced && f.over_budget.fraction > BUDGET_OVERRUN_FRACTION
-    } else {
-        budget_s.is_some_and(|b| s.run.wall_s > b)
-    };
+    let frames_over = f.budget_enforced
+        && if f.n > 0 { f.over_budget.fraction > BUDGET_OVERRUN_FRACTION } else { f.asked > 0 };
+    let wall_over = budget_s.is_some_and(|b| s.run.wall_s > b);
+    let exceeded = frames_over || wall_over;
     let (word, exit) = if exceeded { ("over-budget", 2) } else { ("ok", 0) };
     let top = s.spans.first().map_or_else(String::new, |t| format!(" top={}:{:.0}%self", t.name, t.self_pct));
+    let stopped = if f.stopped_early { format!(" STOPPED-EARLY={}/{}", f.n, f.asked) } else { String::new() };
+    let wall_budget = budget_s.map_or_else(String::new, |b| format!(" budget={b}s(enforced)"));
     let body = if f.n > 0 {
         format!(
-            "frames={} p50={:.2}ms p99={:.1}ms budget={:.1}ms({}) over={}({:.1}%) bound={}{top}",
+            "frames={} p50={:.2}ms p99={:.1}ms budget={:.1}ms({}) over={}({:.1}%) bound={}{wall_budget}{stopped}{top}",
             f.n,
             f.p50_ms,
             f.p99_ms,
@@ -123,11 +131,10 @@ pub fn verdict_of(s: &Summary, budget_s: Option<f64>) -> Verdict {
             if f.budget_enforced { "enforced" } else { "info" },
             f.over_budget.n,
             100.0 * f.over_budget.fraction,
-            f.bound
+            f.bound.as_str()
         )
     } else {
-        let budget = budget_s.map_or_else(String::new, |b| format!(" budget={b}s(enforced)"));
-        format!("wall={:.2}s{budget}{top}", s.run.wall_s)
+        format!("wall={:.2}s{wall_budget}{stopped}{top}", s.run.wall_s)
     };
     Verdict {
         text: format!("PROFILE {word} scene={} script={} {body} rc={exit}", s.run.scene, s.run.script),

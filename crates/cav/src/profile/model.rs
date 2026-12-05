@@ -155,11 +155,42 @@ pub struct Frames {
     pub max_ms: f64,
     /// Frames over the budget.
     pub over_budget: OverBudget,
-    /// `CPU`, `GPU` or `unknown`: `GPU` when the `frame.submit` span (the wait for the device)
-    /// is at least half the frame's time, `CPU` when it is less, `unknown` when it never ran.
-    pub bound: String,
+    /// `GPU` when the `frame.submit` span (the wait for the device) is at least half the frame's
+    /// time, `CPU` when it is less, `unknown` when it never ran.
+    pub bound: Bound,
+    /// Frames the script was asked to fly (`--frames`); `0` for a script that draws none.
+    pub asked: u64,
+    /// Whether the flight stopped before `asked` because a frame took longer than
+    /// `--max-frame-ms` (so `n < asked`): the numbers are of a shortened flight.
+    pub stopped_early: bool,
     /// The share (0 to 1) of all instrumented self time spent in `read.*` spans.
     pub read_share: f64,
+}
+
+/// What a frame script waited on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum Bound {
+    /// The `frame.submit` span is at least half the frame.
+    #[serde(rename = "GPU")]
+    Gpu,
+    /// The `frame.submit` span is under half the frame.
+    #[serde(rename = "CPU")]
+    Cpu,
+    /// No `frame.submit` span ran.
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl Bound {
+    /// The word written in the text and the verdict.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// A frame-time histogram: bin `i` counts the frames with `edges_ms[i] <= ms < edges_ms[i+1]`;

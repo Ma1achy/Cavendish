@@ -3,10 +3,11 @@
 //! `s`/`f` flow events for the work a thread hands to another, `C` counter events for gauges, `M`
 //! metadata for thread names.
 //!
-//! The file stops at **100 MB or 1,000,000 events**, whichever comes first (a cap in bytes, since
-//! an event with its arguments is about 200 bytes of JSON); what is left out is counted
-//! (`trace.dropped`) and the file is still valid JSON. The metadata, flows and gauges are written
-//! before the spans, so the cap only ever drops the *latest* spans.
+//! The file stops at **100 MB (100,000,000 bytes) or 1,000,000 events**, whichever comes first (a
+//! cap in bytes, since an event with its arguments is about 200 bytes of JSON); what is left out is
+//! counted (`trace.dropped`) and the file is still valid JSON. The cap bounds every event, the
+//! metadata, flows and gauges as much as the spans; they are written before the spans, so the cap
+//! drops the *latest* spans first.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -16,14 +17,15 @@ use super::analysis::Capture;
 /// The limits on a trace file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraceLimits {
-    /// Bytes at which the file stops taking span events.
+    /// Bytes at which the file stops taking events.
     pub max_bytes: u64,
-    /// Events at which the file stops taking span events.
+    /// Events at which the file stops taking events.
     pub max_events: u64,
 }
 
-/// 100 MB and 1,000,000 events.
-pub const DEFAULT_LIMITS: TraceLimits = TraceLimits { max_bytes: 100 * 1024 * 1024, max_events: 1_000_000 };
+/// 100 MB (decimal, 100,000,000 bytes: a mebibyte count would let the file pass 104 MB) and
+/// 1,000,000 events.
+pub const DEFAULT_LIMITS: TraceLimits = TraceLimits { max_bytes: 100_000_000, max_events: 1_000_000 };
 
 /// Bytes kept back for the closing brackets and `otherData`.
 const TAIL_RESERVE: u64 = 512;
@@ -35,7 +37,7 @@ pub struct TraceStats {
     pub events: u64,
     /// Bytes written.
     pub bytes: u64,
-    /// Span events left out by the limits.
+    /// Events (spans, flows, gauge samples) left out by the limits.
     pub dropped: u64,
 }
 
@@ -70,10 +72,12 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
     let mut events = 0u64;
     let mut first = true;
     w.put("{\"traceEvents\":[\n")?;
-    let mut emit = |w: &mut Counting<W>, line: String, spans: bool| -> io::Result<bool> {
+    let mut dropped = 0u64;
+    let mut emit = |w: &mut Counting<W>, line: String, dropped: &mut u64| -> io::Result<()> {
         let len = line.len() as u64 + 2;
-        if spans && (events >= limits.max_events || w.bytes + len + TAIL_RESERVE > limits.max_bytes) {
-            return Ok(false);
+        if events >= limits.max_events || w.bytes + len + TAIL_RESERVE > limits.max_bytes {
+            *dropped += 1;
+            return Ok(());
         }
         if !first {
             w.put(",\n")?;
@@ -81,12 +85,12 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
         first = false;
         w.put(&line)?;
         events += 1;
-        Ok(true)
+        Ok(())
     };
     emit(
         &mut w,
         "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"cav\"}}".into(),
-        false,
+        &mut dropped,
     )?;
     for (id, name) in cap.threads.iter().enumerate() {
         emit(
@@ -95,7 +99,7 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
                 "{{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":{id},\"args\":{{\"name\":{}}}}}",
                 quoted(name)
             ),
-            false,
+            &mut dropped,
         )?;
     }
     for e in &cap.cross_thread {
@@ -107,7 +111,7 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
                 e.parent_thread,
                 micros(e.parent_start_ns)
             ),
-            false,
+            &mut dropped,
         )?;
         emit(
             &mut w,
@@ -117,7 +121,7 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
                 e.child_thread,
                 micros(e.child_start_ns)
             ),
-            false,
+            &mut dropped,
         )?;
     }
     // Gauges: one sample a frame when the counts match, else spread over the run.
@@ -158,18 +162,17 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
                     micros(ts),
                     serde_json::Number::from_f64(*v).map_or_else(|| "0".to_owned(), |n| n.to_string())
                 ),
-                false,
+                &mut dropped,
             )?;
         }
     }
-    let mut dropped = 0u64;
-    let mut full = false;
     for &i in &order {
-        let r = &cap.records[i];
-        if full {
+        // Once anything was left out, everything after it is too: the file keeps a prefix.
+        if dropped > 0 {
             dropped += 1;
             continue;
         }
+        let r = &cap.records[i];
         let meta = cap.callsites.get(r.callsite as usize);
         let line = format!(
             "{{\"ph\":\"X\",\"name\":{},\"cat\":\"{}\",\"pid\":1,\"tid\":{},\"ts\":{},\"dur\":{},\"args\":{{\"file\":{},\"line\":{},\"a0\":{},\"a1\":{}}}}}",
@@ -187,10 +190,7 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
             r.args[0],
             r.args[1],
         );
-        if !emit(&mut w, line, true)? {
-            full = true;
-            dropped += 1;
-        }
+        emit(&mut w, line, &mut dropped)?;
     }
     let mut other = BTreeMap::new();
     other.insert("trace.dropped", dropped);

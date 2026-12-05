@@ -17,8 +17,8 @@ use cav_prof::{
 };
 
 use super::model::{
-    CounterEntry, Frames, GaugeEntry, Hist, Hitch, Hotspot, OverBudget, PathEntry, SlowEntry, SlowFrames,
-    SpanEntry, WorstFrame,
+    Bound, CounterEntry, Frames, GaugeEntry, Hist, Hitch, Hotspot, OverBudget, PathEntry, SlowEntry,
+    SlowFrames, SpanEntry, WorstFrame,
 };
 
 /// Everything a run captured, ready to analyse.
@@ -55,6 +55,8 @@ pub struct Settings {
     pub budget_ms: f64,
     /// Whether the budget is enforced.
     pub budget_enforced: bool,
+    /// Frames the script was asked to fly (`0` for a script that draws none).
+    pub frames_asked: u64,
 }
 
 /// The numbers of a summary that come from the capture.
@@ -461,10 +463,10 @@ fn frames_of(cap: &Capture, set: &Settings, fd: &FrameData, spans: &[SpanEntry])
     let frame_total: u64 = fd.dur_ns.iter().sum();
     let submit = spans.iter().find(|s| s.name == "frame.submit").map(|s| s.self_ns);
     let bound = match submit {
-        None => "unknown",
-        Some(_) if frame_total == 0 => "unknown",
-        Some(t) if t as f64 >= 0.5 * frame_total as f64 => "GPU",
-        Some(_) => "CPU",
+        None => Bound::Unknown,
+        Some(_) if frame_total == 0 => Bound::Unknown,
+        Some(t) if t as f64 >= 0.5 * frame_total as f64 => Bound::Gpu,
+        Some(_) => Bound::Cpu,
     };
     let all_self: u64 = spans.iter().map(|s| s.self_ns).sum();
     let read_self: u64 = spans.iter().filter(|s| s.name.starts_with("read.")).map(|s| s.self_ns).sum();
@@ -483,7 +485,9 @@ fn frames_of(cap: &Capture, set: &Settings, fd: &FrameData, spans: &[SpanEntry])
             fraction: if n == 0 { 0.0 } else { over.len() as f64 / n as f64 },
             worst,
         },
-        bound: bound.to_owned(),
+        bound,
+        asked: set.frames_asked,
+        stopped_early: set.frames_asked > n as u64,
         read_share: if all_self == 0 { 0.0 } else { read_self as f64 / all_self as f64 },
     }
 }

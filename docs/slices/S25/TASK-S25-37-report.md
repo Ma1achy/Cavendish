@@ -11,9 +11,9 @@ with a significance-ruled slow-frame differential, a host load sampler with a ca
 
 | Criterion | Result |
 |---|---|
-| PR-P8: frame span mean vs the bench's frame clock, within 1 % | +0.005 % (CPU test with an independent clock; the GPU test is for the coordinator) |
-| PR-P8: union of the read towers' wall vs `cav bench` read, within 2 % | -0.00 % |
-| PR-P8: summed tower work vs process CPU on one thread, within 5 % (or 20 ms) | +0.47 % to +0.81 % |
+| PR-P8: frame span mean vs the bench's frame clock, within 1 % | +0.005 % in a synthetic spun-span loop against an independent clock (the real bench comparison is the GPU test, for the coordinator) |
+| PR-P8: union of the read towers' wall vs `cav bench tower` read, within 2 % | -0.00 %; whole read (`read.world`) vs `cav bench read`: -0.02 % |
+| PR-P8: summed tower work vs process CPU on one thread, within 5 % (or 20 ms: looser below a 0.4 s read) | +0.47 % to +0.81 % |
 | PR-P9: summary validates against the schema; text at most 40 lines; every number in the text is in the JSON | pass, with controls (altered value, planted number) |
 | PR-P10: each hot-spot rule fires on its planted case and not on its control | pass |
 | PR-P11: per-thread nesting valid; cap keeps earliest spans, counts `trace.dropped` | pass, with control |
@@ -22,6 +22,12 @@ with a significance-ruled slow-frame differential, a host load sampler with a ca
 CPU tiers: `cargo nextest run -p cav -p cav-prof` (without `gpu_`/`slow_`) 87 passed;
 `cargo test -p cav --test profile` 4 passed; `cargo clippy -p cav -p cav-prof --all-targets -- -D warnings` clean;
 `cargo test -p xtask recipes` passes; `scripts/style_check.py` clean.
+
+## Review of PR 381
+
+Every finding was fixed with a test whose control fails on the stated mutant; the full list, and
+the two statements about the 20 ms escape and the `read.world` comparison, are in
+`docs/slices/S25.md` §7.44. The PR comment lists each finding and what was done.
 
 ## Calls worth a second look
 

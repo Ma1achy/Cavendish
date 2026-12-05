@@ -69,7 +69,7 @@ pub fn render(s: &Summary) -> String {
             f.p90_ms,
             f.p99_ms,
             f.max_ms,
-            f.bound,
+            f.bound.as_str(),
             100.0 * f.read_share
         ));
         let worst: Vec<String> = f

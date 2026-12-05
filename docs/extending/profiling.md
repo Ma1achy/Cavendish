@@ -15,20 +15,20 @@ flythrough, `frames.csv`. The last line printed is a one-line verdict. It needs 
 cav profile run town --script flythrough --drain --frames 600 --out target/profile/town
 cav profile run town --script read --tower 3 --tolerance 1e-6
 cav profile run world-box --script bake
-cav profile run world-box --script exec --file session.cav
-cav profile show target/profile/town            # the text again, or `show <dir> <span>`
+cav profile run world-box --script exec:session.cav
+cav profile show target/profile/town/summary.json              # the text again
+cav profile show target/profile/town/summary.json --span read.tower   # one span in full
 cav profile schema                              # prints the JSON Schema
 ```
 
 Scripts: `flythrough` (with `--drain` the streaming is synchronous, so the work counters repeat),
 `read`, `bake`, `exec`. `--threads n` re-runs the binary with the thread count set (the workspace
-forbids `unsafe`, so the environment is the only way in). `--budget-ms` (frames) and `--budget-s`
-(frameless scripts) turn a time into a failing exit code.
+forbids `unsafe`, so the environment is the only way in). `--budget-ms` (the frame script only) and `--budget-s` (any script) turn a time into a failing exit code. `--size` is 1 to 8192 a side and `--max-frame-ms` is finite and above 0; a flight that a slow frame stops is marked `STOPPED-EARLY=n/asked` in the verdict and `frames.stopped_early` in the summary.
 
 ## Reading the result
 
 1. **Exit code.** `0` means it ran, never "fast enough". `2` means an enforced budget was
-   exceeded (for frames: more than 1 % of frames over). `1` is an error and writes no summary.
+   exceeded (for frames: more than 1 % of frames over). `1` is an error and writes no summary (a failed script leaves what it recorded in `trace.partial.json`).
 2. **The verdict line.** `PROFILE ok|over-budget scene=… script=… frames=…/wall=… top=name:N%self rc=N`.
 3. **Work against state counters.** `work.*` counters repeat run to run on a drained script; a
    `state` counter (a steal, an asynchronous draw) does not. `COUNTER_RULES` in

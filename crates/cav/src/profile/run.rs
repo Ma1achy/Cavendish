@@ -148,13 +148,9 @@ pub fn parse(rest: &[String]) -> Result<(RunArgs, Option<usize>), String> {
     }
     let size = match args.option("size") {
         None => [1280, 720],
-        Some(s) => {
-            let (w, h) = s.split_once('x').ok_or_else(|| format!("--size {s}: write it as 1280x720"))?;
-            [
-                w.parse().map_err(|_| format!("--size {s}: write it as 1280x720"))?,
-                h.parse().map_err(|_| format!("--size {s}: write it as 1280x720"))?,
-            ]
-        }
+        // The bench's own parser: each side 1 to 8192, so a hostile size cannot ask the owner's
+        // graphics card for a target of 100000 x 100000 pixels.
+        Some(s) => crate::parse_size(&s).map_err(|e| format!("--size: {e}"))?,
     };
     let speed = number::<f64>(&mut args, "speed", "metres a second")?.unwrap_or(15.0);
     if !(speed > 0.0 && speed <= 1000.0) {
@@ -178,6 +174,14 @@ pub fn parse(rest: &[String]) -> Result<(RunArgs, Option<usize>), String> {
         return Err("--budget-ms and --budget-s: more than 0".into());
     }
     let max_frame_ms = number::<f64>(&mut args, "max-frame-ms", "milliseconds")?.unwrap_or(250.0);
+    // NaN would make `ms > max_frame_ms` never true and turn off the guard that stops a frame
+    // from holding the owner's desktop.
+    if !(max_frame_ms.is_finite() && max_frame_ms > 0.0) {
+        return Err(format!("--max-frame-ms {max_frame_ms}: milliseconds, finite and more than 0"));
+    }
+    if budget_ms.is_some() && !matches!(script, Script::Flythrough { .. }) {
+        return Err("--budget-ms is a frame budget: it needs --script flythrough (use --budget-s)".into());
+    }
     let threads = number::<usize>(&mut args, "threads", "from 1 to 64")?;
     if threads.is_some_and(|t| !(1..=64).contains(&t)) {
         return Err("--threads: from 1 to 64".into());
@@ -344,7 +348,22 @@ pub fn run(a: &RunArgs) -> Result<Summary, String> {
     let capture = collector.finish();
     cav_prof::set_state(State::Off);
     let load = sampler.finish();
-    let played = played?;
+    let played = match played {
+        Ok(played) => played,
+        Err(why) => {
+            // A script that fails writes no summary (exit 1), but what it recorded before failing
+            // is kept: the trace is the clue to where it went wrong.
+            let partial = a.out.join("trace.partial.json");
+            let kept = std::fs::File::create(&partial)
+                .and_then(|f| write_trace(std::io::BufWriter::new(f), &capture, a.limits))
+                .is_ok();
+            return Err(if kept {
+                format!("{why} (what was recorded is in {})", partial.display())
+            } else {
+                why
+            });
+        }
+    };
     print!("{}", played.printed);
 
     let trace_path = a.out.join("trace.json");
@@ -383,6 +402,7 @@ pub fn run(a: &RunArgs) -> Result<Summary, String> {
         threads_used: cav_sim::read::threads() as u32,
         budget_ms: a.budget_ms,
         budget_s: a.budget_s,
+        frames_asked: if matches!(a.script, Script::Flythrough { .. }) { a.frames as u64 } else { 0 },
         build: build_info(),
         cpu: cpu_name(),
         cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
