@@ -531,6 +531,20 @@
           ],
           "format": "double"
         },
+        "tree_work_ns": {
+          "description": "Self time of every instance of this span and of everything below it, on any thread\n(nested on the same thread or adopted by a worker), nanoseconds: the work the span set going.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "busy_threads": {
+          "description": "`tree_work_ns / wall_ns`: how many threads were busy on average while the span was open.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "p50_ns": {
           "description": "Median duration, nanoseconds (histogram bucket, within 1 %).",
           "type": "integer",
@@ -588,6 +602,7 @@
         "self_ns",
         "work_ns",
         "wall_ns",
+        "tree_work_ns",
         "p50_ns",
         "p90_ns",
         "p99_ns",

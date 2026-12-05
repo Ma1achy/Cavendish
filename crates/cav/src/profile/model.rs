@@ -222,6 +222,11 @@ pub struct SpanEntry {
     pub wall_ns: u64,
     /// `work_ns / wall_ns`: how many threads were inside the span on average while it was open.
     pub parallelism: Option<f64>,
+    /// Self time of every instance of this span and of everything below it, on any thread
+    /// (nested on the same thread or adopted by a worker), nanoseconds: the work the span set going.
+    pub tree_work_ns: u64,
+    /// `tree_work_ns / wall_ns`: how many threads were busy on average while the span was open.
+    pub busy_threads: Option<f64>,
     /// Median duration, nanoseconds (histogram bucket, within 1 %).
     pub p50_ns: u64,
     /// 90th percentile, nanoseconds.

@@ -84,7 +84,7 @@ pub fn write_trace<W: Write>(out: W, cap: &Capture, limits: TraceLimits) -> io::
         Ok(true)
     };
     emit(
-        &mut *(&mut w),
+        &mut w,
         "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"cav\"}}".into(),
         false,
     )?;
@@ -248,13 +248,11 @@ pub fn check_trace(trace: &serde_json::Value) -> Result<(), Vec<String>> {
             while stack.last().is_some_and(|top| top.1 <= s) {
                 stack.pop();
             }
-            if let Some(top) = stack.last() {
-                if e > top.1 {
-                    bad.push(format!(
-                        "thread {tid}: `{name}` [{s}, {e}] ns overlaps `{}` [{}, {}] ns without nesting",
-                        top.2, top.0, top.1
-                    ));
-                }
+            if let Some(top) = stack.last().filter(|top| e > top.1) {
+                bad.push(format!(
+                    "thread {tid}: `{name}` [{s}, {e}] ns overlaps `{}` [{}, {}] ns without nesting",
+                    top.2, top.0, top.1
+                ));
             }
             stack.push((s, e, name));
         }

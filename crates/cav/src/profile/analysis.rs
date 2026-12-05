@@ -131,6 +131,8 @@ struct Node {
     start: u64,
     end: u64,
     self_ns: u64,
+    /// Self time of this node and everything below it, on any thread (nested or adopted).
+    tree_ns: u64,
     path: u32,
 }
 
@@ -188,6 +190,7 @@ fn structure(cap: &Capture) -> (Vec<Node>, Vec<(u32, u32)>) {
             start: r.start_ns,
             end,
             self_ns: r.duration_ns,
+            tree_ns: 0,
             path: u32::MAX,
         });
         parent.push(up);
@@ -204,10 +207,9 @@ fn structure(cap: &Capture) -> (Vec<Node>, Vec<(u32, u32)>) {
     }
     if !wanted.is_empty() {
         for (at, n) in nodes.iter().enumerate() {
-            if let Some(slot) = wanted.get_mut(&(n.thread, n.start, n.callsite)) {
-                if *slot == usize::MAX {
-                    *slot = at;
-                }
+            if let Some(slot) = wanted.get_mut(&(n.thread, n.start, n.callsite)).filter(|s| **s == usize::MAX)
+            {
+                *slot = at;
             }
         }
     }
@@ -216,6 +218,26 @@ fn structure(cap: &Capture) -> (Vec<Node>, Vec<(u32, u32)>) {
         let up = wanted.get(&(e.parent_thread, e.parent_start_ns, e.parent_callsite)).copied();
         if let Some(up) = up.filter(|u| *u != usize::MAX) {
             adopted.insert((e.child_thread, e.child_start_ns), up);
+        }
+    }
+    // Work below each node: later starts first, so a child is added before its parent is used.
+    let up_of = |at: usize, nodes: &[Node]| {
+        if parent[at] == usize::MAX {
+            adopted.get(&(nodes[at].thread, nodes[at].start)).copied().unwrap_or(usize::MAX)
+        } else {
+            parent[at]
+        }
+    };
+    for n in &mut nodes {
+        n.tree_ns = n.self_ns;
+    }
+    let mut by_start: Vec<usize> = (0..nodes.len()).collect();
+    by_start.sort_by_key(|&i| std::cmp::Reverse((nodes[i].start, i)));
+    for &i in &by_start {
+        let up = up_of(i, &nodes);
+        if up != usize::MAX && up != i {
+            let t = nodes[i].tree_ns;
+            nodes[up].tree_ns += t;
         }
     }
     let mut interned: HashMap<(u32, u32), u32> = HashMap::new();
@@ -301,7 +323,9 @@ fn union_len(sorted: &[(u64, u64)]) -> u64 {
 fn span_entries(cap: &Capture, nodes: &[Node], paths: &[(u32, u32)]) -> Vec<SpanEntry> {
     let mut intervals: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
     let mut by_path: HashMap<(u32, u32), (u64, u64)> = HashMap::new();
+    let mut tree: HashMap<u32, u64> = HashMap::new();
     for n in nodes {
+        *tree.entry(n.callsite).or_default() += n.tree_ns;
         intervals.entry(n.callsite).or_default().push((n.start, n.end));
         let slot = by_path.entry((n.callsite, n.path)).or_default();
         slot.0 += n.self_ns;
@@ -321,6 +345,7 @@ fn span_entries(cap: &Capture, nodes: &[Node], paths: &[(u32, u32)]) -> Vec<Span
             iv.sort_unstable();
             let work: u64 = iv.iter().map(|(a, b)| b - a).sum();
             let wall = union_len(&iv);
+            let tree_work = tree.get(&s.id).copied().unwrap_or(0);
             let mut list = path_lists.remove(&s.id).unwrap_or_default();
             list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let mut counters_per_call = BTreeMap::new();
@@ -344,6 +369,8 @@ fn span_entries(cap: &Capture, nodes: &[Node], paths: &[(u32, u32)]) -> Vec<Span
                 work_ns: work,
                 wall_ns: wall,
                 parallelism: (wall > 0).then(|| work as f64 / wall as f64),
+                tree_work_ns: tree_work,
+                busy_threads: (wall > 0).then(|| tree_work as f64 / wall as f64),
                 p50_ns: s.p50_ns,
                 p90_ns: s.p90_ns,
                 p99_ns: s.p99_ns,
@@ -502,6 +529,9 @@ fn slow_frames_of(cap: &Capture, fd: &FrameData) -> SlowFrames {
         entries: Vec::new(),
         isolated_hitches: Vec::new(),
     };
+    if n == 0 {
+        return empty("no frames (this script draws none)".to_owned());
+    }
     if n < MIN_FRAMES {
         return empty(format!("too few frames ({n})"));
     }
@@ -643,7 +673,7 @@ fn hotspots_of(cap: &Capture, set: &Settings, spans: &[SpanEntry], slow: &SlowFr
         if stats.adopted_work_ns == 0 || s.total_ns == 0 || run_wall == 0 {
             continue;
         }
-        let busy = stats.adopted_work_ns as f64 / s.total_ns as f64;
+        let Some(busy) = s.busy_threads else { continue };
         let wall_share = s.wall_ns as f64 / run_wall as f64;
         if wall_share >= SERIAL_MIN_WALL_SHARE && busy < SERIAL_SHARE * f64::from(set.threads_used) {
             out.push(make(

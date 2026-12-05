@@ -501,8 +501,13 @@ fn edit_of(spec: &cav_sim::SceneSpec, label: &str) -> Result<cav_engine::Command
 /// When the scene does not load, has no world, has no tower `tower` (from 1), or the read is
 /// refused.
 pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String> {
-    let t = tower_read(scene, tower, tolerance)?;
-    Ok(format!(
+    Ok(tower_text(scene, tower, tolerance, &tower_read(scene, tower, tolerance)?))
+}
+
+/// The lines [`tower`] prints for a measured [`TowerRead`].
+#[must_use]
+pub fn tower_text(scene: &str, tower: usize, tolerance: f64, t: &TowerRead) -> String {
+    format!(
         "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
          octree {:.3} s; walk and chunks made {:.3} s (the walk alone {:.3} s); read {:.3} s; {} chunks opened; \
          {} leaves read; walk settled {}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
@@ -518,7 +523,19 @@ pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String
         t.nodes,
         t.ledger,
         t.estimate,
-    ))
+    )
+}
+
+/// CPU seconds this process has used, where the operating system tells (Linux), else `None`.
+#[cfg(feature = "prof")]
+fn process_cpu_seconds() -> Option<f64> {
+    crate::profile::load::process_cpu_seconds()
+}
+
+/// Without the profiler's module there is no reader of the CPU time.
+#[cfg(not(feature = "prof"))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
 }
 
 /// What [`tower_read`] measured.
@@ -546,6 +563,9 @@ pub struct TowerRead {
     pub ledger: f64,
     /// The audited estimate, radians.
     pub estimate: f64,
+    /// CPU seconds the whole process used during the read (user plus system, every thread), where
+    /// the operating system says so (Linux): the work, as against `read_s`, the wall.
+    pub read_cpu_s: Option<f64>,
 }
 
 /// [`tower`]'s measurement as numbers: see there.
@@ -588,21 +608,24 @@ pub fn tower_read(scene: &str, tower: usize, tolerance: f64) -> Result<TowerRead
     let again = walk::walk_with(&octree, &aim, &trees);
     let walk_alone = started.elapsed().as_secs_f64();
     debug_assert_eq!(again.leaves, cut.leaves);
+    let cpu_before = process_cpu_seconds();
     let started = Instant::now();
     let read = world::read_tower(&octree, &trees, reader, &aim, 0.0, tolerance, cut, share)?;
     let reading = started.elapsed().as_secs_f64();
+    let read_cpu_s = cpu_before.zip(process_cpu_seconds()).map(|(a, b)| b - a);
     Ok(TowerRead {
         octree_s: built,
         walk_s: walked,
         walk_alone_s: walk_alone,
         read_s: reading,
         opened,
-        leaves: leaves as u64,
+        leaves,
         walk_settled: cut_settled,
         read_settled: read.audited.settled,
         nodes: read.audited.nodes as u64,
         ledger: read.ledger[0] + read.ledger[1],
         estimate: read.audited.estimate.unwrap_or(0.0),
+        read_cpu_s,
     })
 }
 

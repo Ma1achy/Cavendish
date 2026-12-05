@@ -197,10 +197,9 @@ fn p10_a_a_planted_thirty_percent_span_ranks_first_and_a_flat_workload_has_none(
 /// `many-calls`; the same share in fewer calls is rule `self`. Control: the second arm.
 #[test]
 fn p10_b_many_calls_is_told_apart_from_a_heavy_span() {
-    let mut cap = capture(&flat(39, 600, 3));
     let mut plan = flat(39, 600, 3);
     plan.spans.push(("read.leaf_block".into(), 1_700_000));
-    cap = capture(&plan);
+    let mut cap = capture(&plan);
     let few = analyse(&cap, &settings());
     assert_eq!(few.hotspots[0].rule, "self");
     // The same span, now taking the same time in 12,000 calls.
@@ -212,23 +211,78 @@ fn p10_b_many_calls_is_told_apart_from_a_heavy_span() {
     assert!(many.hotspots[0].why.contains("reduce the count or the grain"));
 }
 
-/// **PR-P10 (c).** Criterion: a parallel step (a span whose adopted children ran on other
-/// threads) holding at least 5 % of the run's wall while its workers kept fewer than half the 8
-/// threads busy is reported as `serial`. Control: the same step with workers busy on 6 threads is
-/// not.
+/// Adds, for every `read.world` span of `cap`, `k` worker spans `read.tower` of `each` nanoseconds
+/// on threads `1..=k`, adopted from it (the profiler's flow links), and gives the parent the
+/// adopted work the registry would have counted.
+fn with_workers(mut cap: Capture, k: u16, each: u64) -> Capture {
+    let tower = cap.callsites.len() as u32;
+    cap.callsites.push(CallsiteMeta {
+        name: "read.tower",
+        module: "planted",
+        file: "crates/planted/src/lib.rs",
+        line: 99,
+        level: Level::L1,
+    });
+    let world = cap.callsites.iter().position(|c| c.name == "read.world").unwrap() as u32;
+    let parents: Vec<SpanRecord> = cap.records.iter().filter(|r| r.callsite == world).copied().collect();
+    for (n, p) in parents.iter().enumerate() {
+        for w in 1..=k {
+            cap.records.push(SpanRecord {
+                callsite: tower,
+                thread: w,
+                depth: 0,
+                start_ns: p.start_ns + 1_000,
+                duration_ns: each,
+                args: [0, 0],
+            });
+            cap.cross_thread.push(cav_prof::CrossThreadEdge {
+                flow_id: (n * 64 + usize::from(w)) as u64,
+                parent_callsite: world,
+                parent_thread: 0,
+                parent_start_ns: p.start_ns,
+                child_callsite: tower,
+                child_thread: w,
+                child_start_ns: p.start_ns + 1_000,
+                duration_ns: each,
+            });
+        }
+    }
+    let count = parents.len() as u64;
+    cap.spans.push(SpanStats {
+        id: tower,
+        meta: cap.callsites[tower as usize],
+        count: count * u64::from(k),
+        total_ns: count * u64::from(k) * each,
+        self_ns: count * u64::from(k) * each,
+        adopted_work_ns: 0,
+        min_ns: each,
+        p50_ns: each,
+        p90_ns: each,
+        p99_ns: each,
+        max_ns: each,
+    });
+    cap.spans[world as usize].adopted_work_ns = count * u64::from(k) * each;
+    cap.threads = (0..=k).map(|i| format!("t{i}")).collect();
+    cap
+}
+
+/// **PR-P10 (c).** Criterion: a parallel step (`read.world`, 800 µs a frame, handing a 700 µs tower
+/// to each of its workers) holding at least 5 % of the run's wall, whose subtree kept fewer than
+/// half of the 8 threads asked busy, is reported as `serial`: with one worker the step kept 1.9
+/// threads busy, with six, 6.25. Control: with six workers it is not reported.
 #[test]
 fn p10_c_a_serial_section_is_found_and_a_parallel_one_is_not() {
     let mut plan = flat(30, 600, 5);
     plan.spans.push(("read.world".into(), 800_000));
-    let mut cap = capture(&plan);
-    let id = cap.callsites.iter().position(|c| c.name == "read.world").unwrap();
-    let total = cap.spans[id].total_ns;
-    cap.spans[id].adopted_work_ns = total; // workers busy 1.0 threads on average
-    let serial = analyse(&cap, &settings());
+    let base = capture(&plan);
+    let serial = analyse(&with_workers(base.clone(), 1, 700_000), &settings());
     assert!(names_of(&serial, "serial").contains(&"read.world".to_owned()), "{:?}", serial.hotspots);
-    cap.spans[id].adopted_work_ns = 6 * total; // busy on 6 threads
-    let parallel = analyse(&cap, &settings());
+    let world = serial.spans.iter().find(|s| s.name == "read.world").unwrap();
+    assert!((world.busy_threads.unwrap() - 1.875).abs() < 0.1, "{:?}", world.busy_threads);
+    let parallel = analyse(&with_workers(base, 6, 700_000), &settings());
     assert!(names_of(&parallel, "serial").is_empty(), "{:?}", parallel.hotspots);
+    let world = parallel.spans.iter().find(|s| s.name == "read.world").unwrap();
+    assert!(world.busy_threads.unwrap() > 6.0, "{:?}", world.busy_threads);
 }
 
 /// **PR-P10 (d), recurring stall.** Criterion: one span stalling 6 ms in 25 of 600 frames is the
@@ -621,15 +675,13 @@ fn validate(
             return Err(format!("{at}: expected {names:?}, found {v}"));
         }
     }
-    if let (Some(min), Some(x)) = (schema.get("minimum").and_then(Value::as_f64), v.as_f64()) {
-        if x < min {
-            return Err(format!("{at}: {x} is below {min}"));
-        }
+    if let Some((min, x)) =
+        schema.get("minimum").and_then(Value::as_f64).zip(v.as_f64()).filter(|(m, x)| x < m)
+    {
+        return Err(format!("{at}: {x} is below {min}"));
     }
-    if let Some(e) = schema.get("enum").and_then(Value::as_array) {
-        if !e.contains(v) {
-            return Err(format!("{at}: {v} is not one of {e:?}"));
-        }
+    if let Some(e) = schema.get("enum").and_then(Value::as_array).filter(|e| !e.contains(v)) {
+        return Err(format!("{at}: {v} is not one of {e:?}"));
     }
     if let Some(obj) = v.as_object() {
         for r in
@@ -672,7 +724,10 @@ fn committed_schema() -> String {
 /// `schema` has the version in it. Control: another type's schema is not it.
 #[test]
 fn p9_the_generated_schema_is_the_committed_one() {
-    assert_eq!(schema_text(), committed_schema(), "regenerate with `cav profile schema` only on purpose");
+    assert!(
+        schema_text() == committed_schema(),
+        "the Summary type and docs/profile/schema-1.json differ: regenerate with `cav profile schema` only on purpose"
+    );
     assert_eq!(SCHEMA, "cav-profile/1");
     let other = serde_json::to_string_pretty(&schemars::schema_for!(super::model::Frames)).unwrap() + "\n";
     assert_ne!(other, committed_schema());
@@ -953,4 +1008,188 @@ fn the_wgpu_version_is_what_the_workspace_pins() {
             .unwrap();
     assert!(manifest.contains(&format!("wgpu = {{ version = \"={}\"", super::run::WGPU_VERSION)));
     assert!(!manifest.contains("wgpu = { version = \"=29.0.0\""));
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR-P8: the trace's totals agree with what the benches measure, on the right quantity
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `a` is within `tolerance` (a fraction) of `b`.
+fn within(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance * b.abs()
+}
+
+/// Runs `body` with the profiler recording spans and returns what it captured.
+fn recorded(body: impl FnOnce()) -> Capture {
+    cav_prof::reset();
+    cav_prof::set_state(cav_prof::State::Spans);
+    let collector = super::collect::Collector::start();
+    body();
+    let cap = collector.finish();
+    cav_prof::set_state(cav_prof::State::Off);
+    cap
+}
+
+/// Busy-waits `ns` nanoseconds (a stand-in for work that the clock can time).
+fn spin(ns: u64) {
+    let started = std::time::Instant::now();
+    while (started.elapsed().as_nanos() as u64) < ns {
+        std::hint::spin_loop();
+    }
+}
+
+/// **PR-P8 (frames, 1 %).** Criterion: in a loop of 120 frames of real spans (a 1.5 ms and a 0.7 ms
+/// span inside a `frame` span, timed inside the frame by the same clock as the bench's `ms`), the
+/// mean of the `frame` span's wall in the summary is within 1 % of the mean of the independently
+/// timed values (the bench CSV's `ms` column's counterpart). Control: the same summary with the
+/// frame spans lengthened by 5 % fails the 1 % check.
+#[test]
+fn p8_the_frame_span_s_mean_is_the_benches_ms_mean_within_one_percent() {
+    let _lock = crate::prof_tests::PROF_SUITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut timed = Vec::new();
+    let cap = recorded(|| {
+        for f in 0..120u32 {
+            cav_prof::begin_frame();
+            {
+                cav_prof::span!(L0, "frame", f);
+                let began = std::time::Instant::now();
+                {
+                    cav_prof::span!(L1, "frame.poll");
+                    spin(1_500_000);
+                }
+                {
+                    cav_prof::span!(L1, "frame.submit");
+                    spin(700_000);
+                }
+                timed.push(began.elapsed().as_secs_f64() * 1e3);
+            }
+            cav_prof::end_frame();
+        }
+    });
+    let mean_timed = timed.iter().sum::<f64>() / timed.len() as f64;
+    let a = analyse(&cap, &settings());
+    assert_eq!(a.frames.n, 120);
+    assert!(
+        within(a.frames.mean_ms, mean_timed, 0.01),
+        "span {} ms against timed {mean_timed} ms",
+        a.frames.mean_ms
+    );
+    eprintln!(
+        "p8 frame: span mean {:.4} ms, timed {mean_timed:.4} ms ({:+.3} %)",
+        a.frames.mean_ms,
+        100.0 * (a.frames.mean_ms / mean_timed - 1.0)
+    );
+    eprintln!(
+        "p8 frame: span mean {:.4} ms, timed {mean_timed:.4} ms ({:+.3} %)",
+        a.frames.mean_ms,
+        100.0 * (a.frames.mean_ms / mean_timed - 1.0)
+    );
+    assert!(mean_timed > 2.1 && mean_timed < 3.5, "{mean_timed}");
+
+    // Control: the frame spans 5 % longer.
+    let id = cap.callsites.iter().position(|c| c.name == "frame").unwrap() as u32;
+    let mut inflated = cap.clone();
+    for r in inflated.records.iter_mut().filter(|r| r.callsite == id) {
+        r.duration_ns += r.duration_ns / 20;
+    }
+    let b = analyse(&inflated, &settings());
+    assert!(!within(b.frames.mean_ms, mean_timed, 0.01), "{}", b.frames.mean_ms);
+    assert!(within(b.frames.mean_ms, mean_timed * 1.05, 0.01));
+}
+
+/// **PR-P8 (the read's wall, 2 %, and its work, 5 %).** Criterion, on `cav bench tower town`'s
+/// tower 1 at 1e-3 rad:
+/// (1) the union of the `read.tower` intervals is within 2 % of the bench's read seconds (the
+///     `read` of its line), on the read's own threads and on one;
+/// (2) the *work* below `read.tower` (its self time and that of everything nested or adopted
+///     below it) is within 5 % of the process's CPU time during the read, or within two kernel
+///     ticks (20 ms) of it, **on one thread** (where every step runs on the caller and nothing
+///     else is running), where the platform tells the CPU time (Linux);
+/// (3) on several threads the work is *at most* the CPU time (the pool's scheduling uses CPU that
+///     no span covers, so equality is not asked there: measured and recorded in the slice notes).
+/// Control: the same capture with the `read.tower` span 5 % longer fails (1).
+#[test]
+fn p8_the_read_s_union_of_towers_is_the_benches_read_seconds_and_its_work_is_the_cpu() {
+    let _lock = crate::prof_tests::PROF_SUITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let measure = |threads: Option<usize>| {
+        let mut read = None;
+        let cap = recorded(|| {
+            let run = || crate::bench::tower_read("town", 1, 1e-3).unwrap();
+            read = Some(threads.map_or_else(run, |t| cav_sim::pool::on_threads(t, run)));
+        });
+        (read.unwrap(), cap)
+    };
+    let (own_read, own_cap) = measure(None);
+    let (read, cap) = measure(Some(1));
+    for (read, cap) in [(&own_read, &own_cap), (&read, &cap)] {
+        let a = analyse(cap, &settings());
+        let tower = a.spans.iter().find(|s| s.name == "read.tower").unwrap();
+        let wall = tower.wall_ns as f64 * 1e-9;
+        assert!(
+            within(wall, read.read_s, 0.02),
+            "union of read.tower {wall} s against the bench's {} s",
+            read.read_s
+        );
+        eprintln!(
+            "p8 read: union {wall:.4} s, bench {:.4} s ({:+.2} %)",
+            read.read_s,
+            100.0 * (wall / read.read_s - 1.0)
+        );
+    }
+    let a = analyse(&cap, &settings());
+    let tower = a.spans.iter().find(|s| s.name == "read.tower").unwrap();
+    if let (Some(cpu), Some(many)) = (read.read_cpu_s, own_read.read_cpu_s) {
+        let work = tower.tree_work_ns as f64 * 1e-9;
+        assert!(
+            within(work, cpu, 0.05) || (work - cpu).abs() <= 0.02,
+            "work below read.tower {work} s against the process's CPU {cpu} s on one thread"
+        );
+        eprintln!("p8 work, one thread: {work:.4} s, CPU {cpu:.4} s ({:+.2} %)", 100.0 * (work / cpu - 1.0));
+        let own = analyse(&own_cap, &settings());
+        let own_work = own.spans.iter().find(|s| s.name == "read.tower").unwrap().tree_work_ns as f64 * 1e-9;
+        assert!(own_work <= many + 0.02, "attributed work {own_work} s exceeds the CPU {many} s");
+        eprintln!("p8 work, {} threads: {own_work:.4} s, CPU {many:.4} s", cav_sim::read::threads());
+    } else {
+        eprintln!("p8: no CPU time on this platform; the work check is not made");
+    }
+
+    let id = cap.callsites.iter().position(|c| c.name == "read.tower").unwrap() as u32;
+    let mut inflated = cap.clone();
+    for r in inflated.records.iter_mut().filter(|r| r.callsite == id) {
+        r.duration_ns += r.duration_ns / 20;
+    }
+    let b = analyse(&inflated, &settings());
+    let wall = b.spans.iter().find(|s| s.name == "read.tower").unwrap().wall_ns as f64 * 1e-9;
+    assert!(!within(wall, read.read_s, 0.02), "{wall}");
+}
+
+/// **PR-P8 (the quantity matters), PR-P11 on a real run.** Criterion: in the whole read of `town`
+/// (five towers beside each other on the read's pool) Σ the `read.tower` durations exceeds the
+/// union of their intervals by at least 1.5 times when the pool has two threads or more (the sum
+/// is the work, the union the wall: comparing the sum to the read's seconds is off by about the
+/// thread count); the worker threads' towers hang under `read.world` by the adoption links; the
+/// real trace nests (PR-P11). Control: with one thread asked the two are the same quantity.
+#[test]
+fn p8_summing_the_towers_is_off_by_the_thread_count_and_the_real_trace_nests() {
+    let _lock = crate::prof_tests::PROF_SUITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cap = recorded(|| {
+        let asked = crate::bench::ReadBench { scene: "town", twice: false, edit: None };
+        crate::bench::read(&asked).unwrap();
+    });
+    let a = analyse(&cap, &settings());
+    let tower = a.spans.iter().find(|s| s.name == "read.tower").unwrap();
+    assert_eq!(tower.count, 5);
+    let threads = cav_sim::read::threads();
+    let ratio = tower.work_ns as f64 / tower.wall_ns as f64;
+    if threads >= 2 {
+        assert!(ratio >= 1.5, "sum {} over union {} = {ratio}", tower.work_ns, tower.wall_ns);
+        assert!(cap.records.iter().map(|r| r.thread).collect::<std::collections::BTreeSet<_>>().len() >= 2);
+        assert!(!cap.cross_thread.is_empty(), "the pool's steps are linked to the span that handed them out");
+    } else {
+        assert!(within(ratio, 1.0, 0.01), "{ratio}");
+    }
+    assert!(tower.paths.iter().all(|p| p.path.contains("read.world > read.tower")), "{:?}", tower.paths);
+    let (trace, stats) = parse_trace(&cap, DEFAULT_LIMITS);
+    check_trace(&trace).expect("a real run's trace nests");
+    assert_eq!(stats.dropped, 0);
 }

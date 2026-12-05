@@ -50,10 +50,9 @@ pub fn main(rest: &[String]) -> Result<i32, String> {
     match sub.as_str() {
         "run" => {
             let (asked, threads) = run::parse(rest)?;
-            if let Some(count) = threads {
-                if std::env::var("CAV_THREADS").ok().as_deref() != Some(&count.to_string()) {
-                    return rerun_on(rest, count);
-                }
+            if let Some(count) = threads.filter(|c| std::env::var("CAV_THREADS").ok() != Some(c.to_string()))
+            {
+                return rerun_on(rest, count);
             }
             let summary = run::run(&asked)?;
             let text = text::render(&summary);

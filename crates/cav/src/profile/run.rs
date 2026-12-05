@@ -277,7 +277,11 @@ fn play(a: &RunArgs) -> Result<Played, String> {
             if a.tower.is_some() || a.tolerance.is_some() {
                 let (tower, tolerance) = (a.tower.unwrap_or(1), a.tolerance.unwrap_or(1e-2));
                 cav_prof::tag!("script", "read");
-                played.printed = bench::tower(&a.scene, tower, tolerance)?;
+                let read = bench::tower_read(&a.scene, tower, tolerance)?;
+                played.printed = bench::tower_text(&a.scene, tower, tolerance, &read);
+                if let Some(cpu) = read.read_cpu_s {
+                    played.params.insert("read_cpu_s".into(), format!("{cpu:.3}"));
+                }
             } else {
                 played.printed =
                     bench::read(&bench::ReadBench { scene: &a.scene, twice: false, edit: None })?;

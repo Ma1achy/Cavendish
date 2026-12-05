@@ -104,21 +104,19 @@ fn typeperf_share() -> Option<f64> {
 /// The processor's name as the operating system gives it, or `unknown`.
 #[must_use]
 pub fn cpu_name() -> String {
-    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
-        if let Some(line) = text.lines().find(|l| l.starts_with("model name")) {
-            if let Some((_, name)) = line.split_once(':') {
-                return name.trim().to_owned();
-            }
-        }
+    let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
+        let line = text.lines().find(|l| l.starts_with("model name"))?;
+        line.split_once(':').map(|(_, name)| name.trim().to_owned())
+    });
+    if let Some(name) = name {
+        return name;
     }
     std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown".to_owned())
 }
 
 /// CPU seconds this process has used so far (user plus system, all threads), where the operating
-/// system says so without `unsafe` (Linux; `None` elsewhere). Used by the tests that check the trace
-/// against the process's own CPU time. `/proc` counts in `USER_HZ`, which is
+/// system says so without `unsafe` (Linux; `None` elsewhere). Its resolution is the kernel's tick, 10 ms. `/proc` counts in `USER_HZ`, which is
 /// 100 on every mainstream Linux.
-#[cfg(test)]
 #[must_use]
 pub fn process_cpu_seconds() -> Option<f64> {
     #[cfg(target_os = "linux")]
@@ -224,13 +222,11 @@ fn sample_loop(stop: &AtomicBool, basis: &str) -> (f64, f64, f64, u32) {
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         let now = read_ticks();
-        if let (Some(a), Some(b)) = (last, now) {
-            if let Some((other, total)) = other_share(a, b) {
-                sum += other;
-                weight += total;
-                max = max.max(other / total);
-                n += 1;
-            }
+        if let Some((other, total)) = last.zip(now).and_then(|(a, b)| other_share(a, b)) {
+            sum += other;
+            weight += total;
+            max = max.max(other / total);
+            n += 1;
         }
         last = now;
     }

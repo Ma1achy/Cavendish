@@ -95,7 +95,7 @@ pub fn render(s: &Summary) -> String {
     let mut by_count: Vec<&SpanEntry> = s.spans.iter().collect();
     by_count.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     l.push("top spans by count:".to_owned());
-    l.extend(by_count.into_iter().take(5).map(|x| span_line(x)));
+    l.extend(by_count.into_iter().take(5).map(span_line));
     if s.hotspots.is_empty() {
         l.push(
             "hot spots: none (no span holds 3 % of self time, no serial section, no recurring slow frame)"
