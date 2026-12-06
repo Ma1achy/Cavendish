@@ -35,3 +35,6 @@
   cell 0.8 m: road width x1.11, road edge height x2.60, 0.3 m wall thickness x3.7, 10x9x5 m box volume x1.36
   cell 1.6 m: road width x1.23, road edge height x4.20, 0.3 m wall thickness x6.3, 10x9x5 m box volume x1.80
   cell 3.2 m: road width x1.46, road edge height x7.40, 0.3 m wall thickness x11.7, 10x9x5 m box volume x2.93
+== F  iso-0.5 surface of box-filtered occupancy fractions (surface nets on f), horizontal plane
+  worst height error 0.0858 cell at fraction 0.707; mean |e| 0.0569 cell (criterion <= 0.25)
+  the 'any cover' rule: error uniform in [0, 1) cell (mean 0.5); majority: uniform in [-0.5, 0.5]

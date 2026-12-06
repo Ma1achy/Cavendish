@@ -162,5 +162,16 @@ def part_e():
               % (s, road_w, slab, wall, bld))
 
 
+def part_f():
+    print("== F  iso-0.5 surface of box-filtered occupancy fractions (surface nets on f), horizontal plane")
+    a = np.linspace(0, 1, 100001)[1:-1]
+    # column of full cells below, one cell with fraction a, empty above; true height j + a (j = 0, cell = 1)
+    z = np.where(a < 0.5, -0.5 + 0.5 / (1 - a), 0.5 + 1 - 0.5 / a)   # crossing of f = 0.5 between cell centres
+    e = z - a
+    print("  worst height error %.4f cell at fraction %.3f; mean |e| %.4f cell (criterion <= 0.25)"
+          % (np.abs(e).max(), a[np.abs(e).argmax()], np.abs(e).mean()))
+    print("  the 'any cover' rule: error uniform in [0, 1) cell (mean 0.5); majority: uniform in [-0.5, 0.5]")
+
+
 if __name__ == "__main__":
-    part_a(); part_b(); part_c(); part_d(); part_e()
+    part_a(); part_b(); part_c(); part_d(); part_e(); part_f()

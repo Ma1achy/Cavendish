@@ -15,6 +15,14 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -61, not reviewed
+
+`docs/research/lod-transitions.md` (+ `lod-transitions/lod_audit.py`, CPU): the owner's six complaints traced to file:line. Two roots: coarse cells are occupied by *any cover* (surface up to a cell
+too high, staircase, +36 % building volume at 0.8 m) and levels are Chebyshev cubes with a 1.6-brick random dither (1.75× nearer along axes; coarse cells 9 px at the seam); plus a handover that lets areas
+change level whenever the streaming finishes. Recommended: occupancy fraction + normal + quadric per coarse cell, smooth surface meshes, a Euclidean error cut with ratchet and hysteresis, CDLOD-style geomorph, a one-way partition handover.
+`-49` and `-50` replaced, `-48` changes geometry source, new `-55`–`-61`. **For the coordinator:** the GPU captures of the note's §8 (what the level-3 slabs and the far-edge seams are) settle two guesses; the
+numbers are not tuned (τ, hysteresis, ring size are starting values for `-55`).
+
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
