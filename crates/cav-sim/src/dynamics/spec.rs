@@ -73,7 +73,7 @@ impl ContactRole {
 ///
 /// With a `Live` motion the body is **dynamic**, with `Static` a **static collider**, with any
 /// other motion **kinematic** ([`ContactRole`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContactSpec {
     /// How it collides: by its voxels (the default) or as an exact sphere or cuboid.
@@ -91,6 +91,114 @@ pub struct ContactSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
     pub restitution: Option<f64>,
+}
+
+/// The most distinct `contact` values one process keeps ([`ContactRef`]): a scene names a handful.
+const MAX_DISTINCT_CONTACTS: usize = 65_536;
+
+/// A body's `contact`, held as a four-byte handle to the (few) distinct values a process has met.
+///
+/// Why not the value inline or boxed: a scene is copied whole into the undo history, a thousand
+/// bodies at a time, so every byte of [`BodySpec`] counts there (`cav-memtest`'s
+/// `slow_the_undo_history_is_bounded_by_bytes` holds the total; an inline `Option<ContactSpec>`
+/// put it 490 kB over, an `Option<Box<_>>` still 77 kB over). `Option<ContactRef>` is four bytes and
+/// sits in the padding the struct already has, so a body that has no `contact` costs nothing more
+/// than before S7. A handle is small, `Copy`, and compares and serialises as the [`ContactSpec`] it
+/// stands for; the file and the schema see the value, never the handle. The table is process-wide
+/// and append-only (values are interned, so equal values share a handle), capped at
+/// [`MAX_DISTINCT_CONTACTS`] values, past which a new value is refused in words.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactRef(std::num::NonZeroU32);
+
+/// The distinct values, in the order met, and the handle of each by its text.
+type ContactTable = (Vec<ContactSpec>, std::collections::HashMap<String, u32>);
+
+fn contact_table() -> &'static std::sync::Mutex<ContactTable> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<ContactTable>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+impl ContactRef {
+    /// A handle for `spec` (the same one for equal values).
+    ///
+    /// # Errors
+    /// More than [`MAX_DISTINCT_CONTACTS`] distinct values, in words.
+    pub fn new(spec: ContactSpec) -> Result<Self, String> {
+        let mut table = contact_table().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `Debug` prints a float with the digits that read back as it, so distinct values differ.
+        let text = format!("{spec:?}");
+        if let Some(&n) = table.1.get(&text) {
+            return Ok(Self(std::num::NonZeroU32::new(n).expect("handles start at 1")));
+        }
+        if table.0.len() >= MAX_DISTINCT_CONTACTS {
+            return Err(format!("contact: more than {MAX_DISTINCT_CONTACTS} distinct values in one session"));
+        }
+        table.0.push(spec);
+        let n = u32::try_from(table.0.len()).expect("capped far below u32");
+        table.1.insert(text, n);
+        Ok(Self(std::num::NonZeroU32::new(n).expect("one or more")))
+    }
+
+    /// Changes the value this handle stands for (to the handle of the changed value).
+    ///
+    /// # Panics
+    /// Past [`MAX_DISTINCT_CONTACTS`] distinct values.
+    pub fn edit(&mut self, change: impl FnOnce(&mut ContactSpec)) {
+        let mut spec = self.get();
+        change(&mut spec);
+        *self = spec.into();
+    }
+
+    /// The value this handle stands for.
+    #[must_use]
+    pub fn get(self) -> ContactSpec {
+        let table = contact_table().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.0[self.0.get() as usize - 1]
+    }
+}
+
+impl From<ContactSpec> for ContactRef {
+    /// # Panics
+    /// Past [`MAX_DISTINCT_CONTACTS`] distinct values; use [`ContactRef::new`] to be told in words.
+    fn from(spec: ContactSpec) -> Self {
+        Self::new(spec).unwrap_or_else(|why| panic!("{why}"))
+    }
+}
+
+impl PartialEq for ContactRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 || self.get() == other.get()
+    }
+}
+
+impl Serialize for ContactRef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContactRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(ContactSpec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for ContactRef {
+    fn inline_schema() -> bool {
+        ContactSpec::inline_schema()
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        ContactSpec::schema_name()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        ContactSpec::schema_id()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ContactSpec::json_schema(generator)
+    }
 }
 
 fn is_voxel(collider: &Collider) -> bool {
@@ -390,7 +498,7 @@ impl SceneSpec {
         for (n, role) in contact {
             let body = &self.bodies[n];
             let at = format!("bodies[{n}]");
-            let Some(spec) = &body.contact else { continue };
+            let Some(spec) = body.contact.map(ContactRef::get) else { continue };
             spec.validate(&format!("{at}.contact"))?;
             if spec.collider == Collider::Analytic && !body.is_analytic_solid() {
                 return Err(SpecError(format!(

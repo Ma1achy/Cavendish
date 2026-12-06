@@ -964,11 +964,14 @@ fn every_schema_field_has_a_widget() {
     }
     // S7 (TASK-S7-09): `contact`, the dynamics group, a material's and the floor's friction and
     // restitution, each given a value so that the walk meets the field and not its absence.
-    spec.bodies[0].contact = Some(cav_sim::ContactSpec {
-        collider: cav_sim::Collider::Voxel,
-        friction: Some(0.4),
-        restitution: Some(0.2),
-    });
+    spec.bodies[0].contact = Some(
+        cav_sim::ContactSpec {
+            collider: cav_sim::Collider::Voxel,
+            friction: Some(0.4),
+            restitution: Some(0.2),
+        }
+        .into(),
+    );
     spec.dynamics = Some(cav_sim::DynamicsSpec {
         tier: cav_sim::Tier::Custom { frame_log2: 8, substeps: 4 },
         gravity: Some([0.0, 0.0, -9.8]),

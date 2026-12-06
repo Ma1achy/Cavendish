@@ -102,19 +102,24 @@ fn what_is_wrong_is_refused_in_words() {
             Box::new(move |s| {
                 let (_, v) = cav_sim::starters::make(s, "cylinder", [0.0; 3]).unwrap();
                 let mut body: BodySpec = serde_json::from_value(v).unwrap();
-                body.contact = Some(ContactSpec { collider: Collider::Analytic, ..ContactSpec::default() });
+                body.contact =
+                    Some(ContactSpec { collider: Collider::Analytic, ..ContactSpec::default() }.into());
                 s.bodies.push(body);
             }),
             "`Analytic` is for a sphere or a cuboid",
         ),
         (
             "restitution above 1",
-            Box::new(move |s| s.bodies[live_index].contact.as_mut().unwrap().restitution = Some(1.5)),
+            Box::new(move |s| {
+                s.bodies[live_index].contact.as_mut().unwrap().edit(|c| c.restitution = Some(1.5))
+            }),
             "contact.restitution",
         ),
         (
             "friction above 5",
-            Box::new(move |s| s.bodies[live_index].contact.as_mut().unwrap().friction = Some(5.5)),
+            Box::new(move |s| {
+                s.bodies[live_index].contact.as_mut().unwrap().edit(|c| c.friction = Some(5.5))
+            }),
             "contact.friction",
         ),
         (
@@ -217,8 +222,9 @@ fn what_is_wrong_is_refused_in_words() {
     // the edges of every range, and a `Custom` tier of powers of two.
     assert!(base.validate().is_ok());
     let mut edge = base;
-    edge.bodies[live_index].contact =
-        Some(ContactSpec { collider: Collider::Analytic, friction: Some(5.0), restitution: Some(1.0) });
+    edge.bodies[live_index].contact = Some(
+        ContactSpec { collider: Collider::Analytic, friction: Some(5.0), restitution: Some(1.0) }.into(),
+    );
     edge.dynamics = Some(DynamicsSpec {
         tier: Tier::Custom { frame_log2: 12, substeps: MAX_SUBSTEPS },
         exact_ratio: Some(1.0),
@@ -301,11 +307,13 @@ fn the_key_moves_when_the_run_could_and_not_otherwise() {
         ),
         (
             "contact friction",
-            Box::new(move |s| s.bodies[live].contact.as_mut().unwrap().friction = Some(0.9)),
+            Box::new(move |s| s.bodies[live].contact.as_mut().unwrap().edit(|c| c.friction = Some(0.9))),
         ),
         (
             "contact collider",
-            Box::new(move |s| s.bodies[live].contact.as_mut().unwrap().collider = Collider::Analytic),
+            Box::new(move |s| {
+                s.bodies[live].contact.as_mut().unwrap().edit(|c| c.collider = Collider::Analytic)
+            }),
         ),
         ("a world added", Box::new(|s| s.world = cav_sim::dev::world_box().world)),
         ("floor friction", Box::new(|s| s.floor.as_mut().unwrap().friction = Some(0.2))),
@@ -433,4 +441,33 @@ fn a_body_says_what_part_it_plays() {
     assert!(solid("analytic-sphere").is_analytic_solid() && solid("box").is_analytic_solid());
     assert!(solid("sphere").is_analytic_solid());
     assert!(!solid("cylinder").is_analytic_solid() && !solid("point-mass").is_analytic_solid());
+}
+
+/// Windows verification of PR 385: a body's `contact` must cost a body that has none nothing the
+/// undo history can see (it holds a scene whole, a thousand bodies at a time).
+/// Criterion, written before measuring: `Option<ContactRef>` is four bytes (it sits in the
+/// padding `BodySpec` already had: `slow_the_undo_history_is_bounded_by_bytes` in `cav-memtest` is
+/// the whole-scene guard, 490 kB over with the value inline and 77 kB over boxed); equal values
+/// share one handle; a handle compares, serialises and reads back as its value; a value changed
+/// through `edit` is another handle and leaves the first alone. Control arms: the value inline is
+/// 32 bytes or more, boxed 8, and two different values are different handles. Mutant: `contact`
+/// as `Option<ContactSpec>` fails the size assertion (and the memtest).
+#[test]
+fn a_body_without_contact_costs_nothing_per_body() {
+    use cav_sim::ContactRef;
+    assert_eq!(std::mem::size_of::<Option<ContactRef>>(), 4);
+    assert!(std::mem::size_of::<Option<ContactSpec>>() >= 32, "the inline value, the control");
+    assert_eq!(std::mem::size_of::<Option<Box<ContactSpec>>>(), 8, "the boxed value, the control");
+    let spec = ContactSpec { collider: Collider::Analytic, friction: Some(0.25), restitution: None };
+    let (a, b) = (ContactRef::new(spec).unwrap(), ContactRef::new(spec).unwrap());
+    assert_eq!(a, b);
+    assert_eq!(a.get(), spec);
+    let json = serde_json::to_string(&a).unwrap();
+    assert_eq!(json, serde_json::to_string(&spec).unwrap(), "written as the value");
+    assert_eq!(serde_json::from_str::<ContactRef>(&json).unwrap(), a);
+    assert!(serde_json::from_str::<ContactRef>(r#"{"friction":1,"stiction":2}"#).is_err(), "unknown field");
+    let mut c = a;
+    c.edit(|v| v.friction = Some(0.75));
+    assert_ne!(c, a, "control: another value is another handle");
+    assert_eq!((a.get().friction, c.get().friction), (Some(0.25), Some(0.75)));
 }

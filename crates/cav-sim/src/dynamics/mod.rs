@@ -24,9 +24,9 @@ pub mod spec;
 
 pub use key::{DynKey, key_of};
 pub use spec::{
-    Collider, ContactRole, ContactSpec, DEFAULT_EXACT_RATIO, DEFAULT_FRICTION, DEFAULT_RESTITUTION,
-    DynamicsSpec, MAX_CONTACT_BODIES, MAX_FRICTION, MAX_SUBSTEPS, SleepSpec, Tier, pair_friction,
-    pair_restitution,
+    Collider, ContactRef, ContactRole, ContactSpec, DEFAULT_EXACT_RATIO, DEFAULT_FRICTION,
+    DEFAULT_RESTITUTION, DynamicsSpec, MAX_CONTACT_BODIES, MAX_FRICTION, MAX_SUBSTEPS, SleepSpec, Tier,
+    pair_friction, pair_restitution,
 };
 
 use crate::spec::SceneSpec;

@@ -47,7 +47,11 @@ fn contact_from_every_surface() {
     assert_eq!((console.journal().len(), console.spec().bodies.len()), (journal + 1, bodies + 1));
     let expected = last_body(&console);
     let body = console.spec().bodies.last().unwrap();
-    assert_eq!(body.contact, Some(cav_sim::ContactSpec::default()), "voxel collider, materials' friction");
+    assert_eq!(
+        body.contact,
+        Some(cav_sim::ContactSpec::default().into()),
+        "voxel collider, materials' friction"
+    );
     assert!(body.motion.as_live().is_some(), "thrown, so dynamic");
     console.run_line("undo").unwrap();
     assert_eq!(console.spec().bodies.len(), bodies, "one undo takes it out");
@@ -89,7 +93,7 @@ fn contact_from_every_surface() {
     other.run_line("spawn box at 0 0 3 v 1 0 0 contact analytic").unwrap();
     assert_ne!(last_body(&other), expected);
     assert_eq!(
-        other.spec().bodies.last().unwrap().contact.as_ref().unwrap().collider,
+        other.spec().bodies.last().unwrap().contact.unwrap().get().collider,
         cav_sim::Collider::Analytic
     );
 }
@@ -106,7 +110,7 @@ fn push_is_one_edit_and_gives_the_velocity_the_impulse_says() {
         assert_eq!(e.journal().len(), journal + 1, "one entry in the journal");
         let live = e.spec().bodies.last().unwrap().motion.as_live().expect("live");
         assert_eq!(live.at, Time::from_seconds(1.0), "from the playhead");
-        let kept = e.spec().bodies.last().unwrap().contact.clone();
+        let kept = e.spec().bodies.last().unwrap().contact;
         assert!(kept.is_some(), "the push keeps `contact`");
         let v = live.state.velocity;
         e.run_line("undo").unwrap();

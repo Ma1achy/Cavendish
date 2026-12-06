@@ -642,7 +642,7 @@ pub struct BodySpec {
     /// `Static` a **static collider**. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
-    pub contact: Option<crate::dynamics::ContactSpec>,
+    pub contact: Option<crate::dynamics::ContactRef>,
 }
 
 /// One tower's placement.
