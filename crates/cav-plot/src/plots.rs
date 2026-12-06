@@ -1817,7 +1817,13 @@ fn periodogram(
     let own = spec.array.towers.get(tower.wrapping_sub(1)).and_then(|t| t.instrument.as_ref());
     let cycle = own.map_or(base.cycle, |own| own.applied_to(base).cycle);
     // Half the mean shot rate: the schedule's, which for the plain schedule is the cycle's.
-    let nyquist = 0.5 / spec.array.schedule.mean_cycle(cycle);
+    // (the tower's own schedule, if it has one)
+    let schedule = if tower >= 1 && tower <= spec.array.towers.len() {
+        spec.array.schedule_of(tower - 1)
+    } else {
+        spec.array.schedule.clone()
+    };
+    let nyquist = 0.5 / schedule.mean_cycle(cycle);
     let reply = engine.query(&query);
     let combs = match &reply {
         Ok(Reply::Periodogram(spectrum)) => spectrum.combs.len().min(style.combs.len()),

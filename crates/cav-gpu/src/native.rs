@@ -48,7 +48,12 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("the adapter `{}` refused a device: {e}", adapter.get_info().name))?;
-        Ok(Self { instance, adapter, device, queue })
+        Ok(Self { instance, adapter, device, queue, ledger: crate::memory::GpuLedger::new() })
+    }
+
+    pub(crate) fn poll_cleanup(&self) {
+        self.queue.submit([]);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     /// Waits for every submitted command to finish: the one place a blocking poll is made, so
@@ -99,12 +104,15 @@ impl Gpu {
         let (width, height) = (texture.width(), texture.height());
         let row_bytes = width * 4;
         let padded = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("read-back"),
-            size: u64::from(padded) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let buffer = self.tracked_buffer(
+            cav_prof::memory::GpuMemoryKind::Readback,
+            &wgpu::BufferDescriptor {
+                label: Some("read-back"),
+                size: u64::from(padded) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            },
+        );
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
@@ -145,12 +153,15 @@ impl Gpu {
     /// # Errors
     /// When the device is lost or the copy cannot be mapped.
     pub fn read_buffer(&self, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
-        let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("read-back"),
-            size: buffer.size(),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let copy = self.tracked_buffer(
+            cav_prof::memory::GpuMemoryKind::Readback,
+            &wgpu::BufferDescriptor {
+                label: Some("read-back"),
+                size: buffer.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            },
+        );
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_buffer_to_buffer(buffer, 0, &copy, 0, buffer.size());
         self.queue.submit([encoder.finish()]);

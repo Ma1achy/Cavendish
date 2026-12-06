@@ -10,12 +10,14 @@
 //! crate uses the one pinned version.
 //!
 //! ## What it may depend on
-//! Of the workspace, `cav-core` only (today it needs none of it).
+//! Of the workspace, `cav-core` and `cav-prof` (`cav-prof` for `GpuMemoryKind` and
+//! `MemoryLedger`; `cav-validate` and `cav-memtest` in its tests).
 //! It must not hold anything that knows what is being drawn or computed for a scene: no scene
 //! spec, no renderer, no engine, no windows.
 
 #![warn(missing_docs)]
 
+pub mod memory;
 pub use wgpu;
 
 /// The optional features a device is made with wherever its adapter has them, natively and in a
@@ -75,6 +77,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     /// The device's queue: what commands and buffer writes are submitted to.
     pub queue: wgpu::Queue,
+    /// Shared per-kind GPU memory ledger (`docs/research/profiler.md` §3.3).
+    ledger: std::sync::Arc<memory::GpuLedger>,
 }
 
 /// What `cav doctor` prints about one adapter.
@@ -123,13 +127,13 @@ impl Gpu {
     /// its own, and has one already). The four handles must belong together: the adapter the
     /// device was made on, from that instance, with the device's own queue.
     #[must_use]
-    pub const fn from_parts(
+    pub fn from_parts(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
-        Self { instance, adapter, device, queue }
+        Self { instance, adapter, device, queue, ledger: memory::GpuLedger::new() }
     }
 
     /// The adapter the device was created on.

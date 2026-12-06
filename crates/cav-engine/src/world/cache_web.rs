@@ -113,6 +113,16 @@ impl RegionSaver {
         0
     }
 
+    /// Reports zero resident bytes and the configured queue cap into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        let cap = if self.options.queue_cap_bytes == 0 {
+            MAX_SAVE_QUEUE_BYTES
+        } else {
+            self.options.queue_cap_bytes.min(MAX_SAVE_QUEUE_BYTES)
+        };
+        ledger.record("region_cache", 0, Some(cap as u64));
+    }
+
     /// Zero writes in a page.
     #[must_use]
     pub fn report(&self) -> SaveReport {
@@ -137,6 +147,18 @@ pub fn load_world_save(folder: &Path, _grid: &WorldGrid, _cap: usize) -> Result<
         "{}: reading saved region files by path is not supported in a browser page",
         folder.display()
     ))
+}
+
+/// Refused in a browser page, which cannot write files by path (`encode_saved_world` works in
+/// memory on both targets).
+pub(super) fn write_world_file(path: &Path, _bytes: &[u8]) -> Result<(), String> {
+    Err(format!("{}: writing a saved world file by path is not supported in a browser page", path.display()))
+}
+
+/// Refused in a browser page, which cannot read files by path (`decode_saved_world` works in
+/// memory on both targets).
+pub(super) fn read_world_file(path: &Path, _max_bytes: usize) -> Result<Vec<u8>, String> {
+    Err(format!("{}: reading a saved world file by path is not supported in a browser page", path.display()))
 }
 
 /// No streaming region cache in a browser page.
@@ -182,5 +204,16 @@ impl Cache {
     /// Nothing to say.
     pub fn note(&mut self) -> Option<String> {
         None
+    }
+
+    /// Zero resident bytes in a browser page.
+    #[must_use]
+    pub const fn resident_bytes(&self) -> usize {
+        0
+    }
+
+    /// Reports zero resident bytes into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("region_cache", 0, Some(MAX_SAVE_QUEUE_BYTES as u64));
     }
 }

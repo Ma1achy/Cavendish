@@ -1,7 +1,7 @@
 # TASK-S25-38 report: GPU time without a stall
 
 Branch `task/TASK-S25-38`. Cloud builder, no GPU: **built, linted and CPU-tested; the GPU tier has
-not been run.** Record: `docs/slices/S25.md` §7.44. Design: `docs/research/profiler.md` §3, §11.
+not been run.** Record: `docs/slices/S25.md` §7.46. Design: `docs/research/profiler.md` §3, §11.
 
 ## What changed
 - `cav-render/src/gpu_time.rs` (new): the ring (`SLOTS` = 3 frames of query set, resolve buffer,
@@ -53,14 +53,14 @@ two medians); (b) report anything the three PR-G prints show that looks wrong (a
 ## Known gaps and choices worth a second look
 - Trace GPU lanes and the `bound:` summary line are left to TASK-S25-37 (the data is
   `Renderer::gpu_timing()`); the page's pass scopes are untested (no browser here).
-- PR-G3's independent count covers passes and dispatches only (see §7.44 and `plan/IDEAS.md`).
+- PR-G3's independent count covers passes and dispatches only (see §7.46 and `plan/IDEAS.md`).
 - The bench's own once-a-frame `device.poll(wait)` is the harness measuring wall time, deliberately not
   routed through `Gpu::wait_idle`, so `gpu.blocking_polls` is the engine's own waits.
 - The alignment's `done` instant is when a poll saw the work finished, so `slack_ms` is an upper bound;
   the lower-envelope absorbs it, and it is stated as such in the doc comments.
 
 ## Review fixes (PR 377)
-See `docs/slices/S25.md` §7.44 ("Review of 377"). Mutants used, each failing its new CPU test:
+See `docs/slices/S25.md` §7.46 ("Review of 377"). Mutants used, each failing its new CPU test:
 the `derive` filter for unwritten scopes removed; a missing work-done instant read as 0 ms; `Results::push`
 keeping only the newest. GPU tests to run beyond the list above: all of `gpu_time.rs` again, in
 particular `gpu_counters_equal_across_runs_and_the_rings_own_count` (never run, was unable to pass

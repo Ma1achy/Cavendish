@@ -102,8 +102,8 @@ impl BaseSpec {
         *self == Self::Patch
     }
 
-    /// Checks its numbers, and that no piece (by its box, `pieces`, labelled) reaches below a
-    /// planet's top layer.
+    /// Checks its numbers, and that no piece or recipe layer (by its `(site, box)` entry in
+    /// `pieces`) reaches below a planet's top layer.
     ///
     /// # Errors
     /// The first number out of its range, or the first piece that reaches too deep, in words.
@@ -137,7 +137,7 @@ impl BaseSpec {
                 }
                 let inner = radius - layers[0].thickness;
                 let centre = Vec3::new(0.0, 0.0, -radius);
-                for (n, (label, boxed)) in pieces.iter().enumerate() {
+                for (site, boxed) in pieces {
                     // The nearest point of the piece's box to the centre.
                     let near = Vec3::new(
                         centre.x.clamp(boxed.lo.x, boxed.hi.x),
@@ -147,7 +147,7 @@ impl BaseSpec {
                     let from = (near - centre).length();
                     if from < inner {
                         return Err(SpecError(format!(
-                            "world.pieces[{n}] (`{label}`): its box comes within {from:.3} m of the planet's centre, \
+                            "{site}: its box comes within {from:.3} m of the planet's centre, \
                              below its top layer ({inner:.3} m to {radius} m from the centre); a piece is a departure \
                              from the top layer and may not reach below it"
                         )));

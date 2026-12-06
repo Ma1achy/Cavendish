@@ -256,6 +256,8 @@ pub fn write_with(
         let i = spec.array.instrument_of(d);
         i.cycle.to_bits() == spec.array.instrument.cycle.to_bits()
             && i.half_sequence.to_bits() == spec.array.instrument.half_sequence.to_bits()
+            // ... and the array's own schedule: a tower's own start, count or jitter is its clock, not the array's.
+            && spec.array.schedule_of(d) == spec.array.schedule
     });
     let time: std::borrow::Cow<'_, [Time]> = match own {
         Some(d) => std::borrow::Cow::Borrowed(signal.times(d)),

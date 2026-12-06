@@ -6,7 +6,7 @@
 //! made once. A frame writes into a free slot, resolves and copies at the end of its encoding, and
 //! asks for the slot to be mapped once it is submitted; the map's callback (driven by the
 //! non-blocking poll [`GpuTimer::begin_frame`] makes) says the numbers are there. They are read
-//! **two to three frames later** and the slot is free again. No a blocking wait is made, so
+//! **two to three frames later** and the slot is free again. No blocking wait is made, so
 //! the CPU columns of a timed run are those of an untimed one (the old read-back waited for the
 //! GPU after every submit: S25 §7.1's "CPU columns include the read-back, not used").
 //!
@@ -405,8 +405,8 @@ struct SlotSignals {
 struct SlotResources {
     timestamps: wgpu::QuerySet,
     statistics: Option<wgpu::QuerySet>,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
+    resolve: crate::tracked::TrackedBuffer,
+    read: crate::tracked::TrackedBuffer,
     signals: Arc<SlotSignals>,
 }
 
@@ -522,18 +522,20 @@ impl GpuTimer {
                             count: 1,
                         })
                     }),
-                    resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("gpu timing resolve"),
-                        size: SLOT_BYTES,
-                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    }),
-                    read: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("gpu timing read"),
-                        size: SLOT_BYTES,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
+                    resolve: crate::tracked::buffer(
+                        gpu,
+                        crate::tracked::GpuMemoryKind::Readback,
+                        "gpu timing resolve",
+                        SLOT_BYTES,
+                        wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                    read: crate::tracked::buffer(
+                        gpu,
+                        crate::tracked::GpuMemoryKind::Readback,
+                        "gpu timing read",
+                        SLOT_BYTES,
+                        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    ),
                     signals: Arc::new(SlotSignals::default()),
                 })
                 .collect()
