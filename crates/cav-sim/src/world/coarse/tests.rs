@@ -12,11 +12,11 @@ use cav_core::voxel::coarse::CoarseCache;
 use cav_core::voxel::world::ChunkKey;
 
 use super::{CoarseMode, World};
+use crate::MaterialSpec;
+use crate::world::WorldSpec;
 use crate::world::octree::Octree;
 use crate::world::tests::world_of;
 use crate::world::{PieceKind, PieceSpec};
-use crate::MaterialSpec;
-use crate::world::WorldSpec;
 
 fn spec() -> WorldSpec {
     let mut spec = world_of(
@@ -76,7 +76,12 @@ fn check_every_node(world: &World) -> (usize, f64) {
                 .unwrap_or_else(|| panic!("no brick for node {:?}", node.key));
             assert!(brick.exact, "level {level} {:?} is estimated", node.key);
             let err = rel(brick.total_mass(), truth);
-            assert!(err <= 1e-12, "level {level} {:?}: brick {} against Summary {truth} ({err})", node.key, brick.total_mass());
+            assert!(
+                err <= 1e-12,
+                "level {level} {:?}: brick {} against Summary {truth} ({err})",
+                node.key,
+                brick.total_mass()
+            );
             checked += 1;
             let any = world.clone_mode(CoarseMode::AnyCover).brick(level as u8, node.key.key);
             if let Some(any) = any {
@@ -87,7 +92,8 @@ fn check_every_node(world: &World) -> (usize, f64) {
                     for y in 0..32u32 {
                         for x in 0..32u32 {
                             if any.get([x, y, z]) {
-                                let m = usize::from(any.materials[cav_core::voxel::world::sub_index([x, y, z])]);
+                                let m =
+                                    usize::from(any.materials[cav_core::voxel::world::sub_index([x, y, z])]);
                                 implied += world.densities[m] * cell * cell * cell;
                             }
                         }
@@ -131,10 +137,12 @@ fn the_mass_still_agrees_after_an_edit() {
 #[test]
 fn the_switch_does_not_change_what_the_read_sees() {
     let spec = spec();
-    let fraction = World::new(&spec);
-    let cover = World::new(&spec).with_coarse_mode(CoarseMode::AnyCover);
-    assert_eq!(fraction.coarse_mode(), CoarseMode::Fraction);
-    for key in [ChunkKey::new(0, 0, 0), ChunkKey::new(1, 1, 0), ChunkKey::new(2, 2, 0), ChunkKey::new(3, 3, 0)] {
+    let fraction = World::new(&spec).with_coarse_mode(CoarseMode::Fraction);
+    let cover = World::new(&spec);
+    assert_eq!(cover.coarse_mode(), CoarseMode::AnyCover, "the default draw is unchanged");
+    for key in
+        [ChunkKey::new(0, 0, 0), ChunkKey::new(1, 1, 0), ChunkKey::new(2, 2, 0), ChunkKey::new(3, 3, 0)]
+    {
         let a = fraction.read_leaves(key).unwrap();
         let b = cover.read_leaves(key).unwrap();
         assert_eq!(a, b, "the read of chunk {key:?}");
@@ -160,4 +168,31 @@ fn a_far_brick_is_estimated_when_the_exact_build_would_cost_too_much() {
     let brick = world.coarse_brick(6, ChunkKey::new(0, 0, 0), &mut cache).unwrap().expect("a brick");
     assert!(!brick.exact);
     assert!(brick.total_mass() > 0.0);
+}
+
+/// The cost of the exact pyramid against the any-cover brick on the same matter, recorded (debug
+/// build, one thread, a cold cache for each level): printed, not bounded, because a time is only
+/// a claim when the profiler's paired runs make it (`cav profile compare`, the owner's PC).
+#[test]
+fn the_cost_of_each_level_is_recorded() {
+    let spec = spec();
+    let world = World::new(&spec);
+    for level in 1..=4u8 {
+        let key = ChunkKey::new(0, 0, 0);
+        let t = std::time::Instant::now();
+        let mut cache = CoarseCache::new();
+        let brick = world.coarse_brick(level, key, &mut cache).unwrap().expect("brick");
+        let coarse = t.elapsed();
+        let t = std::time::Instant::now();
+        let any = world.clone_mode(CoarseMode::AnyCover).brick(level, key);
+        let cover = t.elapsed();
+        println!(
+            "level {level}: coarse {:.1} ms (exact {}, {} chunks cached), any-cover {:.1} ms ({} cells)",
+            coarse.as_secs_f64() * 1e3,
+            brick.exact,
+            cache.len(),
+            cover.as_secs_f64() * 1e3,
+            any.map_or(0, |b| b.count()),
+        );
+    }
 }

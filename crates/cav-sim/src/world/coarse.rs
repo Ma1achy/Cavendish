@@ -1,9 +1,9 @@
 //! The world's far field as coarse matter (S25, `TASK-S25-56`; `docs/research/lod-transitions.md`).
 //!
-//! [`CoarseMode::Fraction`] makes a far brick from the finest chunks' occupancy fractions, so a
+//! [`World::coarse_brick`] makes a far brick from the finest chunks' occupancy fractions, so a
 //! coarse cell holds the mean of its children and its mass is the mass the gravity read uses for
 //! the same octree node ([`cav_core::voxel::coarse`]); [`CoarseMode::AnyCover`] is the old rule
-//! (a cell is occupied when any piece reaches it), kept as the control arm and for comparison.
+//! (a cell is occupied when any piece reaches it) is [`CoarseMode::AnyCover`], still what the march is given by default, and the control arm; [`CoarseMode::Fraction`] gives the march the cells at fraction ≥ 0.5.
 //! One cut description: the read's `Octree` node `(level, key)` and the brick `(level, key)` are
 //! the same cube of matter, and `Σ mass` of the brick equals the node's `Summary.mass` to
 //! rounding for every exact brick.
@@ -27,15 +27,22 @@ use super::World;
 /// chunks; empty and wholly-inside blocks are skipped without making one).
 pub const COARSE_CHUNK_BUDGET: u64 = 320;
 
-/// How the far field's bricks are made.
+/// How the far field's bricks are drawn ([`World::brick`]).
+///
+/// The coarse matter itself ([`World::coarse_brick`]) is always made; this chooses what the
+/// existing march is given. The default stays the old rule until the selection cut keeps thin
+/// matter fine by its error `E` (`TASK-S25-58`): drawn at fraction ≥ 0.5 alone, a 14 m slab under a
+/// 32 m cell (fraction 0.08) vanishes from the far field, which `world_brick_and_cast_respect…`
+/// and the engine's streaming rely on not happening today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CoarseMode {
-    /// The mean of the children: a cell is drawn where at least half is matter (`TASK-S25-56`).
-    #[default]
-    Fraction,
     /// A cell is occupied when any piece reaches it (the old rule; swells every surface by up to a
-    /// cell; kept as the control arm).
+    /// cell; the control arm of `LT-3` and `LT-5`).
+    #[default]
     AnyCover,
+    /// A cell is drawn where at least half of it is matter: the first picture of the coarse
+    /// matter (`TASK-S25-56`), a surface within a quarter of a cell and the volume of a box kept.
+    Fraction,
 }
 
 /// A [`World`] as a [`CoarseSource`].
