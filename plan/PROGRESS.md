@@ -21,7 +21,7 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 too high, staircase, +36 % building volume at 0.8 m) and levels are Chebyshev cubes with a 1.6-brick random dither (1.75× nearer along axes; coarse cells 9 px at the seam); plus a handover that lets areas
 change level whenever the streaming finishes. Recommended: occupancy fraction + normal + quadric per coarse cell, smooth surface meshes, a Euclidean error cut with ratchet and hysteresis, CDLOD-style geomorph, a one-way partition handover.
 `-49` and `-50` replaced, `-48` changes geometry source, new `-55`–`-61`. **For the coordinator:** the GPU captures of the note's §8 (what the level-3 slabs and the far-edge seams are) settle two guesses; the
-numbers are not tuned (τ, hysteresis, ring size are starting values for `-55`).
+numbers are not tuned (hysteresis and ring size are starting values for `-55`). **Added 6 Dec** (owner's firm requirements): selection by a one-pixel angular-size error `ε = κ·E·s/d ≤ 1 px` with `E` measured at build from the 3D symmetric difference to the full-resolution matter, and full 3D structure (bridge, tree, arch, overhang, thin parts); note §10–11, `thin3d_audit.py`, `TASK-S25-62` scenes, `LT-10`–`LT-13`. Open for the owner: `τ_app` (colour/shade detail) at 1 px puts level 0 out to ~240 m (cost in §10.4); 2 px halves it.
 
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 

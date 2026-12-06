@@ -38,3 +38,17 @@
 == F  iso-0.5 surface of box-filtered occupancy fractions (surface nets on f), horizontal plane
   worst height error 0.0858 cell at fraction 0.707; mean |e| 0.0569 cell (criterion <= 0.25)
   the 'any cover' rule: error uniform in [0, 1) cell (mean 0.5); majority: uniform in [-0.5, 0.5]
+== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px by construction; the distance band's
+     error at its own switch is what we measure (bound: <= 1 px; the owner's target). f = 1713 px, off-axis factor 1.41 (16:9 corner)
+  any-cover (today), max error 1.04 cell     L1: switch at 504 m (band 36 m, error there 13.8 px) | L2: switch at 1007 m (band 73 m, error there 13.8 px) | L3: switch at 2014 m (band 146 m, error there 13.8 px) | L4: switch at 4029 m (band 292 m, error there 13.8 px)
+  iso-0.5 plane, 0.086 cell                  L1: switch at 42 m (band 36 m, error there 1.1 px) | L2: switch at 83 m (band 73 m, error there 1.1 px) | L3: switch at 167 m (band 146 m, error there 1.1 px) | L4: switch at 333 m (band 292 m, error there 1.1 px)
+  curved/slanted bound, 0.25 cell            L1: switch at 121 m (band 36 m, error there 3.3 px) | L2: switch at 242 m (band 73 m, error there 3.3 px) | L3: switch at 484 m (band 146 m, error there 3.3 px) | L4: switch at 968 m (band 292 m, error there 3.3 px)
+  appearance: L0 cubes have shading detail at the voxel scale (0.1 m): E_app = 0.1 m -> L0->L1 at 242 m for 1 px, 121 m for 2 px
+  a 0.3 m wall that the coarse level drops: E = 0.3 m -> kept fine to 726 m
+== H  what the one-pixel rule costs: surface bricks (32x32 cells a brick, ground only) per level inside a world radius R
+  town 0.1 m, R 141 m            tau 1 px:   1462 bricks  1.50 M vertices (L0 720, L1 540, L2 202) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            tau 2 px:    501 bricks  0.51 M vertices (L0 180, L1 135, L2 135, L3 51) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            tau 4 px:    160 bricks  0.16 M vertices (L0 45, L1 34, L2 34, L3 34, L4 13) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   tau 1 px:   3288 bricks  3.37 M vertices (L0 720, L1 540, L2 540, L3 540, L4 540, L5 408) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   tau 2 px:    957 bricks  0.98 M vertices (L0 180, L1 135, L2 135, L3 135, L4 135, L5 135, L6 102) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   tau 4 px:    275 bricks  0.28 M vertices (L0 45, L1 34, L2 34, L3 34, L4 34, L5 34, L6 34, L7 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]

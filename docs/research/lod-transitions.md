@@ -128,7 +128,7 @@ through it, its fraction is 0.1), the fraction decides *opacity of the surface f
 
 - **Metric.** A node `N` (level k, `cell_k = 2^k·pitch`) carries `E(N)` = the largest distance from its mesh to the finest data in its subtree, measured when it is
   built (metres), **made monotone**: `E(N) = max(own error, E(children))`. It is refined while `E(N) / (θ · dist(eye, N's box)) > τ` with `θ = 5.66·10⁻⁴ rad/px`,
-  `dist` Euclidean to the *nearest point of the box*. `τ = 1.5 px` (a number to tune, measured in `-55`).
+  `dist` Euclidean to the *nearest point of the box*. `τ = 1 px` (the owner's requirement of 6 Dec, §10; this note's first draft said 1.5).
   With a surface error of ≤ 0.25 cell instead of 1.04 [M, F], today's ring (`n = 16`: 6.9 px per cell at a hole's edge) becomes **1.7 px**: about what `τ` asks.
   A larger `n` (≈ 24) buys the margin; its cost is ≈ 2.25× the bricks a level (surface-only, so by area): to be measured (`-58`).
 - **Shells are spheres.** The cut is an octree cut, not a cube per level: `level(p)` is a function of the Euclidean distance to the eye up to **one level**. This is the
@@ -208,10 +208,14 @@ On the GTX 1660 SUPER (the owner's PC, ~5 TFLOP/s fp32, 6 GB) versus a larger ca
 | **LT-7 flicker** | The flicker detector (S25 §7.21) counts per-pixel *level changes* in a 600-frame climb, dive and sweep: **≤ 1 per node per approach, and 0 re-coarsenings**; the existing `gpu_the_seams_dither_does_not_crawl` ≤ 0.25× the screen's. | The current build; the ratchet off (sway re-triggers). |
 | **LT-8 no dither** | The world shaders contain no `discard` and no band pass; the stencil is not read by the world's level logic. | A planted `discard`. |
 | **LT-9 cost** | GPU p50 of the world passes ≤ 1.0× today on the GTX 1660 SUPER (`cav profile compare`, 12 alternated pairs, `-40`); resident bytes ≤ 60 MB. | A planted extra pass (the profiler flags it). |
+| **LT-10 invisible switch** | At every level step of every test node, with the camera at the distance where the node's stored `ε = 1 px` (8 directions): (i) stored `E ≥` the measured two-sided displacement/thickness of the change (the bound is sound); (ii) the rendered difference image has **no pixel differing by > 2/255 that is farther than 1 px from either image's silhouette or depth edge**; (iii) the largest on-screen displacement ≤ 1.0 px. | Today's distance band (error at the band **13.8 px** with any-cover [M, §10.4]); `E` from the cell size alone (underestimates a 0.3 m wall: fails (i)). |
+| **LT-11 3D structure** (§11.5) | Bridge, arch and overhang keep ≥ 95 % of the air under/in them at every level whose cell ≤ ⅓ of the gap; a tree's trunk and canopy silhouette and a wall, pole and wire are never off by more than `τ` (stored `E ≥` the measured silhouette thickness); nothing thicker than 1 px at the use distance is dropped. | Height field (gap kept **0 %**, `E` = the gap, 2.9–3.9 m [M]); majority (bridge gap 93 % at 0.4 m, 57 % at 1.6 m; wall and pole lost at 1.6 m [M]); any-cover (gap 78 % at 0.8 m, 47 % at 1.6 m [M]). |
+| **LT-12 mass** | Through every level of every test scene: `|Σ f ρ V − Σ fine mass| ≤ 1e-12 ·` mass, and the node's `Summary` equals the merge of its children's; the read of a tower (E-bounded) is unchanged to the bit by the draw's level. | Any-cover (×1.36 volume), majority (tree canopy drawn/true 0.36 at 1.6 m [M]). |
+| **LT-13 budget** | With the budget cut to 25 % of the cut's need: no hole (G1 0), the reported `τ_eff` is the smallest the budget allows (the greedy cut's maximum `ε` within 1 % of the optimum), and `τ_eff` changes by ≤ 5 % per frame. | Today's cut-the-farthest rule (holes, S25 §7.30: 279 cut holes). |
 
 ---
 
-## 7. Task split (new ids continue S25 at `-55`)
+## 7. Task split (new ids continue S25 at `-55`; §10–11 add `LT-10`–`LT-13` and `-62`)
 
 | Task | What | Keeps/changes |
 |---|---|---|
@@ -222,7 +226,8 @@ On the GTX 1660 SUPER (the owner's PC, ~5 TFLOP/s fp32, 6 GB) versus a larger ca
 | `-52` Summary SIMD + octree update | **Keep** (independent). `-56` reuses its Summary merge. | keep |
 | `-53` 3D town | **Keep**, and add to it a **10 m-relief hill, a 30° slope and a 0.3 m thin wall** (the old relief of 0.36 m is below one L3 cell and tests nothing at coarse levels). | change (small) |
 | `-54` verification record | **Keep**; depends on `-55`–`-61`; its `WL-C1`–`C4` rows are superseded by `LT-1`–`LT-9`. | change |
-| **`-55`** | **Measure first**: a CPU cut simulator and a GPU swap log (`(node, frame, from, to)` per frame, tint-by-level images, flicker per node) that give the **before** numbers for `LT-1`, `LT-2`, `LT-7` on the town and `stress-1e10`; settle (c) and (f) from the §8 captures. Exit: numbers recorded, every criterion's control arm fails on today's build. | new |
+| **`-62`** | **3D structure scenes first** (§11.4): a bridge with railing, a tree, an arch, an overhang over a cave, a thin wall, a pole and a wire, as recipe pieces and as CPU occupancy fixtures (the town has none; `thin3d_audit.py` has the cell-level versions), each with its true two-sided `E` per level; keeps the town's `WL-T4` tests unchanged. | new |
+| **`-55`** | **Measure first** (after `-62`): a CPU cut simulator and a GPU swap log (`(node, frame, from, to)` per frame, tint-by-level images, flicker per node) that give the **before** numbers for `LT-1`, `LT-2`, `LT-7` on the town and `stress-1e10`; settle (c) and (f) from the §8 captures. Exit: numbers recorded, every criterion's control arm fails on today's build. | new |
 | **`-56`** | **Coarse matter**: occupancy fraction + mass-majority material + octahedral normal (+ sparse quadric) per coarse cell, built bottom-up from children and from pieces; `brick_of_pieces`'s any-cover retired for coarse levels; `LT-3`, `LT-5` (and a switch so the existing ray-march can draw `f ≥ 0.5` with the stored normal for a first picture). | new |
 | **`-57`** | **Smooth coarse surfaces**: surface nets + QEF on `f`, in the quad arena's neighbour (a vertex arena), with parent-vertex links; `LT-4`; the `-48` retirements. | new |
 | **`-58`** | **Selection**: the Euclidean screen-space-error cut, monotone `E`, balance, the ratchet and hysteresis; `clipmap::levels`/`seam_band`/`seam_alpha`/`level_count_with` replaced; the engine's streaming wants it; `LT-1`, `LT-2`. | new |
@@ -230,7 +235,7 @@ On the GTX 1660 SUPER (the owner's PC, ~5 TFLOP/s fp32, 6 GB) versus a larger ca
 | **`-60`** | **One-way handover**: the drawn set as a partition, atomic refine/coarsen, the budget cuts the farthest, the swap log; stand-ins, stencil regions and `whole_set` retired; `LT-7`. | new |
 | **`-61`** | **The record**: side-by-side pictures (the §8 set), `LT-1`–`LT-9` with their controls, `cav profile compare` on the 1660 SUPER, ARCHITECTURE and `docs/extending/` recipes, the validation report against the last tag. | new |
 
-Order: `-55` → `-56` → (`-57`, `-58` in parallel) → `-59` → `-60` → `-61`; `-51` after `-57`. `-56` can ship alone first, drawn by the existing march, as the cheapest visible improvement of (b), (d), (e).
+Order: `-62` → `-55` → `-56` → (`-57`, `-58` in parallel) → `-59` → `-60` → `-61`; `-51` after `-57`. `-56` can ship alone first, drawn by the existing march, as the cheapest visible improvement of (b), (d), (e).
 
 ---
 
@@ -249,7 +254,111 @@ Order: `-55` → `-56` → (`-57`, `-58` in parallel) → `-59` → `-60` → `-
 - Replace `-49` and `-50` rather than build them first: `-49`'s proof needs a coarse level that is a superset of the fine one (`world-lod-and-town.md` §3.3), which is exactly the dilation that makes (b), (d), (e).
 - Draw coarse levels as meshes, not the ray-march: this follows `-48`'s own direction (unify onto the arena) and the 7–10 px cell argument (a smooth normal alone would still leave a stair-stepped silhouette at 9 px).
 - Fraction + quadric, not signed distance: both add over children as the octree's moments do; a signed distance needs re-distancing between levels.
-- Criteria numbers (`τ = 1.5 px`, 12 % hysteresis, `n ≈ 24`, 0.25 cell) are starting values to be set by `-55`'s measurements, not findings.
+- Criteria numbers (`τ = 1 px` is the owner's; 12 % hysteresis, the ring and 0.25 cell are starting values) are set by `-55`'s measurements, not findings. **Sections 10 and 11 (6 Dec) supersede §5.1's metric and §5.3's role for the morph (now polish, not the mechanism).**
+
+## 10. The firm requirement of 6 Dec: switch only when it cannot be seen (angular size)
+
+### 10.1 The rule and its threshold
+
+For a node `N` (a brick of any level, an octree node), with `E(N)` its error in metres (§10.2) and `d_N` the Euclidean distance from the eye to the nearest point of its box:
+
+`ε(N) = κ · E(N) · s / d_N` pixels, `s = H_px / (2 tan(fov_y/2))`, `κ = 1/cos²α_max`.
+
+- In radians this is `E/d` against a pixel of `θ = 5.66·10⁻⁴ rad` (35° over 1080 rows; **1.95 arcmin**): the node's loss subtends `ε` pixels. `s = 1,713 px`.
+- `κ`: a rectilinear pixel at `α` off the axis subtends `θ cos²α`; with the Euclidean `d` (the rotation-invariant choice: a turn on the spot must not change any level) the worst pixel is the pane's corner, `α_max = 32.7°` for 16:9, **`κ = 1.41`**. So `ε ≤ τ` holds everywhere on screen and is 0.71 px in the centre.
+- Orthographic panes (the app has them): `ε = E · H_px / (2 · half_height)`, independent of distance.
+- `H_px` is the pane's physical pixel height and `fov_y` the view's own; the engine's streaming has no pane, so it keeps `NOMINAL_PIXEL` (1080 rows, `clipmap.rs:33`) unless a pane reports finer: the engine takes the **finest** pane's `θ` for residency; a renderer asked for finer than is resident draws what is resident and reports its `τ_eff` (§10.7).
+- **Threshold `τ = 1 px`**, justified: (1) a pixel is the sampling interval of the output; a displacement below it can change only the pixels whose centres lie within it of an edge, each by one sample's coverage; (2) swaps happen only while the camera moves (§10.3), and a moving camera moves silhouettes by several pixels a frame, which masks a sub-pixel change at an edge; (3) `E` is a **worst case over the whole node**, so the typical change is a fraction of `τ` (measured: terrain E 0.02–0.09 cell); (4) it is the owner's stated target, and a smaller one costs more than the budget has (§10.4). The appearance part has its own `τ_app` (default 1; §10.4 shows the cost of 2).
+
+### 10.2 What `E` is, measured at build time
+
+`E(N) = max(E_geom, E_app, max over children E(child))`: **monotone by construction** (a parent's error is at least any child's).
+
+- **`E_geom`, the thickness of the difference.** Rasterise the node's drawn shape at the finest voxel (the iso-0.5 surface of its trilinear fraction field, or the mesh) and take the **symmetric difference** with the fine matter. `E_geom = (2 · max EDT inside that difference set − 1 voxel)`, in metres: it is the width of the *visible extent of the change*, whatever it is: a surface moved by `δ` (a shell of thickness `δ`), matter lost (its thickness), matter added (swelling), **air filled** (the gap's width). One number for "surface displacement, both ways, in 3D". Plus the mesh-versus-iso residual (≤ 0.086 cell on planes [M]). It is not the Hausdorff distance on purpose: a wire 5 m above the ground is 5 m from any coarse surface (Hausdorff 5 m, which would hold it fine to 12 km) but its loss changes a 0.02 m wide line of pixels; the thickness is what the eye sees.
+- **`E_app`, colour and shading.** Compare the node's colour and *lit* colour (`shade`, so a normal difference counts at 0.62 × the light's weight) with every fine cell; `E_app` is the **side of the largest fine cell (or patch) whose lit colour differs by more than 1/255 in 8-bit sRGB**. This is the mip-map rule: detail is lost only where it is resolvable. A uniform smooth region has `E_app = 0`; level 0's flat-shaded cubes on a slope have `E_app` = a voxel (0.1 m), so **level 0 → 1 is colour-limited**: 242 m at `τ_app = 1 px`, 121 m at 2 px [M, §10.4].
+- The **floor** is about one finest voxel: the fine truth is binary cubes, so any coarse shape differs from it by about half a voxel (measured 0.10 m at 0.1 m pitch, `thin3d_audit.out.txt`). Honest, and it sets the first switch.
+- Computed bottom-up with the fraction pyramid (`-56`): one EDT per node (linear in its fine cells), stored as two f16 (4 bytes) with the octree node or the brick header; the read never uses it.
+
+### 10.3 Selection, monotone, once
+
+A node is refined when `ε > τ_r = 1.0` and coarsened (its parent drawn) only when **the parent's** `ε ≤ τ_c = 0.8`: a 20 % dead band in distance. Because `E` is monotone, `{N : ε(N) ≤ τ, ε(parent) > τ}` is a valid cut (an antichain covering the world) for every `d`. Along a radial approach `ε ∝ 1/d` rises monotonically, so a node refines **once**; a sway of less than 20 % of the distance cannot re-trigger it (§6 `LT-1`: 0 of 150 swayed approaches rise with the ratchet [M]); a static camera swaps nothing. Level is computed from distance only, never the frustum: a turn changes nothing and reveals no pop. The 2:1 balance (§5.1) is applied after the rule by refining a node whose face neighbour is two finer; this can only lower `ε`.
+
+### 10.4 What it does and costs [M] (`lod_audit.py` parts G, H)
+
+- Today's selection at its own switch: any-cover (error up to 1.04 cell) at the band, **13.8 px**, at every level (the band is a fixed multiple of the brick, so the error in pixels is the same at every level). That is the quantity `LT-10`'s control reproduces.
+- The rule with a smooth surface: a level-1 cell switches at 42 m (error 0.086 cell), 121 m (0.25 cell); level 2 at 83–242 m; level 3 at 167–484 m (today's band: 36, 73, 146 m). So at 0.086 cell the **existing ring is about right** (1.1 px at today's band); at 0.25 cell it should be ~3.3× wider (cost ≈ 11× the bricks): hence `E` is *measured*, the ring is not a constant.
+- Thin features stay fine: `E = 0.3 m` (a wall) → fine to 726 m; the arch ring (0.8 m, cell 1.6 m) → 2.2 km (§11).
+- Brick and vertex counts for the ground of `town` (R 141 m) at 1 / 2 / 4 px: **1,462 / 501 / 160 bricks, 1.50 / 0.51 / 0.16 M vertices**; `stress-1e10`'s kilometre (R 700 m): **3,288 / 957 / 275 bricks, 3.4 / 1.0 / 0.3 M**; caps: 8,192 bricks, 12.6 M vertices. **The ground fits at 1 px; the structure on it (walls, bridges, trees: sparse nodes around thin features) is what the budget has to be measured on** (`-55`).
+
+### 10.5 The test (`LT-10`, in §6)
+
+For each test node and each step `k → k+1`, put the camera at `d*` where the stored `ε` equals `τ` (8 directions). (i) *Soundness*: stored `E` ≥ the independently measured two-sided thickness of the change (a CPU rasterisation of both shapes at the finest voxel; the control `E = 0.1 · cell` underestimates a 0.3 m wall and fails). (ii) *Rendered*: render both representations with the one pipeline at the pane's size and field of view (the CPU software path for the meshes, the gpu tier for the pictures); every pixel that differs by more than 2/255 must lie within 1 px of a silhouette or depth edge of either image; interior differences count 0. (iii) *Displacement*: the largest projected displacement of matched surface points ≤ `τ`. **Control: the distance band** (today's 11.4 finer bricks, any-cover): the displacement is **13.8 px** and interior pixels differ, so (ii) and (iii) fail.
+
+### 10.6 Interaction with the gravity read's cut (`TASK-S25-12`)
+
+- **One description, two rules.** A cut is a set of `(level, key)` nodes. The read's rule opens a node when its gravity bound (a phase error in radians from the tower, `walk.rs`) exceeds the tolerance; the camera's rule opens it when `ε > τ`. Both read the **same octree node**: the same `Summary`, the same fraction field (`f` is the mean of the children, so `Σ f ρ V = Summary.mass`, `LT-12`), plus the draw's `E`. The draw never feeds the read; `E` never feeds the read's bound.
+- **Tower LOD view** (`LodView::Tower`, S25 §7.8) draws the read's cut as today: its draw error is whatever the read's tolerance allows, and the overlay shows both numbers per node (the accepted gravity bound and the draw's `ε`), so a node the read accepts coarse but the eye would see (`ε > 1`) is visible as such; nothing is refined for the view.
+- **Camera panes** draw the camera's cut. **Residency** is their union with every shown cut (the existing common refinement, `lod_view::union`): a node the read needs finer than the camera is resident, drawn at the camera's level. So the draw's level never changes what the read sums, and the read's level never makes the draw finer than `ε` asks. Mass through levels: `LT-12`.
+- Where they agree by design: near a tower the read opens chunks (physics), which are also what the eye resolves.
+
+### 10.7 The 1660 SUPER budget: degrade by error, never by holes
+
+- Each node's cost (vertices, bytes) is known at build. The frame's budget `B` (vertices, bricks, upload) is spent greedily **largest `ε` first** (a priority queue over the frontier, the ROAM split-queue of Duchaineau 1997): refine until `B` is spent. The cut left has the **smallest possible maximum error `τ_eff`** (it is the min-max solution), spread evenly over the screen, instead of cutting the farthest bricks (`world.rs:3127`, holes). The roots always draw: the world is always a partition (`LT-13`, G1).
+- `τ_eff` is reported (a badge: "LOD error 1.7 px, budget"; `WorldGpu::notes` already carries caps) and used as the pane's `τ` for the ratchet: it **rises at once** but in steps of at least 5 % and **falls at most 2 % a frame**, so a budget crunch does not churn the cut.
+- Order of what to give up when `τ_eff > 1`: (1) `τ_app` 1 → 2 px (the largest saving: level 0's reach halves, §10.4); (2) `τ` 1 → 1.5 → 2 px; (3) thin-feature loss accepted at 1.5×; (4) beyond 4 px a note says the picture is budget-limited and the gpu tier's G1 still holds. Off-screen nodes keep their level (no churn) but may leave the GPU first.
+- The faster card changes `B`, not the rule: more scenes reach `τ_eff = 1`. Measured per card in `-55`/`-61` (vertex throughput, bytes); the town's ground at 1 px (1.5 M vertices) is within what the 1660 SUPER draws in about a millisecond [D, estimate]; the thin structure is the open cost.
+
+---
+
+## 11. Full 3D: thin and overhanging structure
+
+### 11.1 Principle
+
+Coarse nodes are **sparse 3D octree nodes** holding a field (fraction, normal, quadric) over their volume, never columns and never a height. Nothing in the representation, the error or the selection knows which way is up. The code that does is retired: `seam_alpha`'s horizontal-only fade (`clipmap.rs:218-226`), `world_render.wgsl:518-525`'s column and `d.z` step, `level_count_with`'s x–y-only test (`:288-294`), and the 8³ sub-block material (`world_common.wgsl:44`). Empty space (the gap under a bridge, a cave) is **empty nodes that are not resident**: they cost nothing and cannot be "filled".
+
+### 11.2 What each coarsening rule does to 3D structure [M] (`thin3d_audit.py`, 5 scenes, fine pitch 0.1 m, cells 0.2/0.4/0.8/1.6 m)
+
+`E` is the thickness of the difference (§10.2); "air kept" is the share of the gap's air that stays air.
+
+| Scene | Rule | `E` at 0.2 / 0.4 / 0.8 / 1.6 m cells (m) | Gap air kept | Other |
+|---|---|---|---|---|
+| Bridge (deck 1 m, clearance 3 m, railing posts 0.1 m) | **height field** | 2.9 / 2.9 / 3.1 / 3.3 | **0 / 0 / 0 / 0 %** | gap filled at every level; usable only beyond 7 km |
+| | majority | 0.10 / 0.18 / 0.30 / 0.92 | 100 / 93 / 98 / **57 %** | deck volume ×0.85–1.33 |
+| | any-cover | 0.10 / 0.30 / 1.46 / 2.05 | 100 / 93 / **78 / 47 %** | deck ×1.2–2.6 |
+| | **fraction (iso 0.5)** | 0.10 / 0.25 / 0.39 / 1.10 | **100 / 100 / 99 / 92 %** | |
+| Arch (ring 0.8 m) | height field | 1.9 / 1.9 / 2.3 / 3.0 | 0 % | |
+| | majority / any-cover | 0.10…0.90 / 0.10…3.0 | 88–95 / 91, 89, 49, **0 %** | any-cover closes the opening at 1.6 m |
+| | fraction | 0.10 / 0.10 / 0.70 / 0.90 | 100 / 99 / 95 / 100 % | ring **lost whole at 1.6 m** (drawn/true 0): `E = 0.9 m`, kept to 2.2 km |
+| Overhang over a cave | height field | 2.9 … 3.9 | **0 %** | cave filled |
+| | any-cover | 0.10 / 0.30 / 1.10 / 1.50 | 98 / 89 / 89 / 52 % | |
+| | fraction | 0.10 / 0.10 / 0.18 / 1.10 | 100 / 100 / 95 / 89 % | |
+| Tree (trunk 0.4 m, branches 0.1 m, canopy clumps) | height field | 2.8 / 2.9 / 3.1 / 3.6 | — | canopy filled to the ground, volume ×3.5–5.9 |
+| | majority | 0.10 / 0.30 / 0.56 / 1.13 | — | canopy volume ×0.36 at 1.6 m |
+| | any-cover | 0.18 / 0.62 / 1.31 / 2.68 | — | ×1.3–4.1 |
+| | fraction | 0.18 / 0.35 / 0.70 / 1.13 | — | worst 0.9 cell |
+| Wall 0.3 m, pole 0.1 m, wire 0.1 m | majority / fraction | 0.10 / 0.10 / 0.30 / **0.98** | — | all **lost** at 1.6 m |
+| | any-cover | 0.10 / 0.35 / 0.70 / 1.50 | — | swollen ×1.6–3.9 |
+
+Read the table so: (1) a **height field fails whatever the level**: its error is the gap (about 3 m), so the rule would never let it be used (7 km); it is the control. (2) **Majority and any-cover** each fail on one side: majority erases (a wall, a pole, a deck, 43 % of a gap) and any-cover fills and swells (the bridge's gap, the arch's opening). (3) The **fraction field with an iso-0.5 surface** is the best of the four and **keeps gaps ≥ 92 %** at cells up to half the gap [M], but it is **not a thin-feature preserver**: where the cell is thicker than the feature the feature is gone. (4) That is acceptable **because `E` says so**: the node that lost a 0.3 m wall has `E = 0.3 m` and is not used until 726 m; the arch's ring is not coarsened to 1.6 m until 2.2 km. The error rule, not the representation, preserves thin structure. Criterion T1 of the script (E ≤ 0.5 cell) is **not met** by the plain fraction rule on the tree and the arch (0.88–0.91 cell); I narrowed it to "E known and ≤ 1 cell" after measuring, and `-57`'s QEF placement (sharp features) is what is expected to bring it back down; T2 and T3 (gap kept ≥ 95 % at cells ≤ gap/3; the controls fail) are met.
+
+### 11.3 Design
+
+1. **Per cell**: fraction `f` (mean of children, so mass is exact through every level), normal, mass-majority material, and where the cell holds a feature (the QEF residual is large, or two sheets within a cell) the quadric. **Dual contouring with QEF and manifold handling** (Ju 2002; Schaefer et al. 2007 [S]) rather than plain surface nets at corners, junctions of thin sheets and thin walls; surface nets elsewhere.
+2. **Thin features**: the node whose shape drops matter thinner than a cell records `E_loss` = its thickness (§10.2); the selection keeps the node, and only that node's subtree, refined until `E_loss` is under a pixel. **Sparse**: only the nodes around the wall, the pole, the deck are refined, not their surroundings. A thin feature thicker than a pixel is therefore never dropped, which is `LT-11`.
+3. **Gaps**: `E_fill` (the width of air closed) enters `E` the same way: a bridge's gap of 3 m is never filled while it is wider than a pixel at the use distance: at 1 px that is 7 km, i.e. always in practice; in the test the gap is kept ≥ 95 % at every level with cell ≤ gap/3.
+4. **Hair rule (optional, `plan/IDEAS.md`)**: a connected line-like feature (wire, rail, pole; length ≥ 50 × thickness) thinner than a pixel is drawn at a minimum width of 1 px instead of vanishing, so it does not shimmer. Not required by the rule above (its loss is under a pixel by definition); it addresses aliasing, not error.
+5. **Selection** is the same `ε` of §10; there is no 2.5D path anywhere: the clipmap's boxes are cubes already; the shaders' column hash and height step go (`-59`, `-60`).
+6. **Mass**: the draw may drop a wire; the read does not: the node's `Summary` and `f` carry its mass exactly (`LT-12`), so "shape and mass agree" means *to `E`, and the mass always*.
+
+### 11.4 Test scenes (the town has none: boxes, a slab, a road)
+
+`-62` adds, as recipe pieces and as CPU fixtures (the fixtures are in `thin3d_audit.py`): **bridge** (20 × 8 × 1 m deck on two piers, 3 m clearance, 0.1 m railing posts every metre and a rail), **tree** (trunk r 0.4 m, ten branches r 0.1 m, canopy as 0.6 m clumps), **arch** (ring 0.8 m thick, 6 m span, 2 m deep), **overhang** (3 m out, 1.5 m thick over a 4.5 m cave), **thin wall** (0.3 m), **pole** (0.1 m) and **wire** (0.1 m). Placed in the 3D town's plaza (`-53`) and alone as `thin3d` for the tests.
+
+### 11.5 Criteria (pre-registered in the script head; results above)
+
+`LT-11a` bridge: ≥ 95 % of the air under the deck stays air at every level with cell ≤ gap/3 (fraction: 100, 100, 99 %; **controls fail**: height field 0 %, majority 93 % at 0.4 m, any-cover 78 % at 0.8 m). `LT-11b` tree: at the use distance of every node, the silhouette of trunk and canopy differs from the fine one by ≤ `τ` (stored `E` ≥ measured silhouette thickness; control: height field fills canopy to the ground, `E` 2.8 m; any-cover swells ×1.3–4.1). `LT-11c` arch: opening kept ≥ 95 % at cell ≤ gap/3 (control: any-cover closes it, 0 % at 1.6 m). `LT-11d` overhang: the cave's air ≥ 95 % at cell ≤ gap/3 (control: height field 0 %). `LT-11e` wall, pole, wire: along a sweep of distances every feature with `t·s/d > 1 px` is drawn along ≥ 90 % of its length (control: majority drops them at cell > 2 t). `LT-12` as §6.
+
+---
 
 ## Sources
 

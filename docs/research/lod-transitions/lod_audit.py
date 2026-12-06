@@ -173,5 +173,54 @@ def part_f():
     print("  the 'any cover' rule: error uniform in [0, 1) cell (mean 0.5); majority: uniform in [-0.5, 0.5]")
 
 
+F_PX = 540 / np.tan(np.radians(17.5))       # focal length in pixels at 1080 rows, 35 deg
+FACTOR = 1.0 / np.cos(np.arctan(np.hypot(np.tan(np.radians(17.5)) * 16 / 9, np.tan(np.radians(17.5))))) ** 2
+
+
+def part_g():
+    print("== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px by construction; the distance band's")
+    print("     error at its own switch is what we measure (bound: <= 1 px; the owner's target). f = %.0f px, off-axis factor %.2f (16:9 corner)" % (F_PX, FACTOR))
+    for e, name in ((1.04, "any-cover (today), max error 1.04 cell"), (0.086, "iso-0.5 plane, 0.086 cell"), (0.25, "curved/slanted bound, 0.25 cell")):
+        row = []
+        for k in range(1, 5):
+            c = PITCH * 2 ** k
+            E = e * c
+            d_switch = E * F_PX * FACTOR / 1.0
+            band_d = D0 * 32 * PITCH * 2 ** (k - 1)           # where today's band starts for level k (finer brick side * 11.4)
+            row.append("L%d: switch at %.0f m (band %.0f m, error there %.1f px)" % (k, d_switch, band_d, E * F_PX * FACTOR / band_d))
+        print("  %-42s %s" % (name, " | ".join(row)))
+    print("  appearance: L0 cubes have shading detail at the voxel scale (0.1 m): E_app = 0.1 m -> L0->L1 at %.0f m for 1 px, %.0f m for 2 px"
+          % (0.1 * F_PX * FACTOR, 0.05 * F_PX * FACTOR))
+    print("  a 0.3 m wall that the coarse level drops: E = 0.3 m -> kept fine to %.0f m" % (0.3 * F_PX * FACTOR))
+
+
+def part_h():
+    print("== H  what the one-pixel rule costs: surface bricks (32x32 cells a brick, ground only) per level inside a world radius R")
+    caps = "caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)"
+    for name, pitch, R in (("town 0.1 m, R 141 m", 0.1, 141.0), ("stress 1 km, 0.05 m, R 700 m", 0.05, 700.0)):
+        for tau in (1.0, 2.0, 4.0):
+            E_prev, r_prev, tot_b, tot_v, out = 0.0, 0.0, 0, 0, []
+            for k in range(0, 12):
+                c = pitch * 2 ** k
+                E = max(0.1 * c, 0.1 * pitch if k == 1 else 0.0, E_prev)      # monotone; L1 carries the L0 cubes' appearance
+                r_out = min(R, E * F_PX * FACTOR / tau) if k > 0 else 0.0
+                r_next = R
+                # level k is drawn from r_in = switch distance of level k to r_out = switch distance of level k+1
+                c1 = pitch * 2 ** (k + 1)
+                E1 = max(0.1 * c1, 0.1 * pitch if k + 1 == 1 else 0.0, E)
+                r_hi = min(R, E1 * F_PX * FACTOR / tau)
+                r_lo = min(R, r_out)
+                area = np.pi * max(r_hi ** 2 - r_lo ** 2, 0.0)
+                bricks = int(np.ceil(area / (32 * c) ** 2))
+                tot_b += bricks
+                tot_v += bricks * 32 * 32
+                if bricks:
+                    out.append("L%d %d" % (k, bricks))
+                E_prev = E
+                if r_hi >= R:
+                    break
+            print("  %-30s tau %.0f px: %6d bricks %5.2f M vertices (%s) [%s]" % (name, tau, tot_b, tot_v / 1e6, ", ".join(out), caps))
+
+
 if __name__ == "__main__":
-    part_a(); part_b(); part_c(); part_d(); part_e(); part_f()
+    part_a(); part_b(); part_c(); part_d(); part_e(); part_f(); part_g(); part_h()
