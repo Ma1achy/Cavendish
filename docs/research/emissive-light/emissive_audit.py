@@ -1,4 +1,4 @@
-"""CPU audit for docs/research/emissive-light.md. numpy only; about 20 s; deterministic (seeded).
+"""CPU audit for docs/research/emissive-light.md. numpy only; about 90 s; deterministic (seeded).
 
 Criteria, written BEFORE running (the note quotes the numbers):
  A  Closed form. A cube emitter of side a (radiance L, W/(sr m^2), Lambertian faces) lights a point on a floor.
@@ -11,8 +11,7 @@ Criteria, written BEFORE running (the note quotes the numbers):
     octahedron (L1 metric): report the ratio of its reach along an axis to along a body diagonal (truth: 1.0
     for a sphere; an octahedron gives sqrt(3) = 1.73), and the RMS log error against 1/r^2 for the best
     per-cell falloff. Light through a 1-cell hole and round a corner is reported as present or absent.
- C  Linear addition. Radiance from two emitters is the sum of each alone to float rounding (relative 1e-12 in
-    float64). The control arm: a max()-combining flood fill (Minecraft's rule) fails by the stated amount.
+ C  Control arm only: how wrong max()-combining (Minecraft's rule) is for two coloured emitters.
  D  Emitter summary (the 'emitter tree'). 4096 random emitters in a unit cube are summarised in an octree whose
     node holds power P = sum of member powers and the power-weighted centroid. Evaluating a node as a point
     source of P at the centroid, criterion: relative irradiance error at distance d from the node's centre
@@ -116,6 +115,8 @@ def flood(shape, src, level0=15, drop=1, combine="max"):
 def audit_B():
     n = 41; c = (20, 20, 20)
     lv = flood((n, n, n), c, level0=20, drop=1)
+    lv15 = flood((n, n, n), c, level0=15, drop=1)
+    reach15 = max(i for i in range(n - 20) if lv15[20 + i, 20, 20] > 0)
     # reach of level >= 1 along an axis and along a body diagonal (in cells, Euclidean)
     ax_reach = max(i for i in range(n - 20) if lv[20 + i, 20, 20] > 0)
     idx = np.argwhere(lv > 0)
@@ -142,6 +143,7 @@ def audit_B():
     through_hole = lv2[26, 20, 20] > 0
     # behind the wall but off the hole's line (a shadow region in truth): point (26, 26, 20)
     behind_shadow = lv2[26, 26, 20] > 0
+    print(f"   (level 15, Minecraft's own: axis reach {reach15} cells; the octahedron reach on a body diagonal is {reach15/3*np.sqrt(3):.2f} cells, ratio sqrt(3) = 1.73 in the continuum)")
     return ax_reach, diag, ratio_axis_diag, rms_log, through_hole, behind_shadow, lv2[26, 26, 20], lv2[26, 20, 20]
 
 def flood2(shape, src, solid, level0=20):
@@ -160,18 +162,14 @@ def flood2(shape, src, solid, level0=20):
     return lv
 
 def audit_C():
-    # linear: two point emitters, 1/r^2, receiver grid
+    """C  Control arm only (review of 6 Dec 2026): the script cannot test that the engine adds colours linearly, because any
+    sum it wrote would be the same expression on both sides. What it can show is how wrong the Minecraft rule is."""
     pts = rng.uniform(-5, 5, (200, 3)); P1, P2 = np.array([0, 0, 3.0]), np.array([4.0, 1, 3.0])
-    def E(P, pw, pts): return pw[:, None] / np.sum((pts - P) ** 2, axis=1)
     c1 = np.array([1.0, 0.2, 0.05]); c2 = np.array([0.1, 0.3, 1.0])  # linear RGB
-    e1 = E(P1, np.array([1.0]), pts)[0]; e2 = E(P2, np.array([1.0]), pts)[0]
-    both = (c1[None, :] / np.sum((pts - P1) ** 2, 1)[:, None] + c2[None, :] / np.sum((pts - P2) ** 2, 1)[:, None])
-    sep = (c1[None, :] / np.sum((pts - P1) ** 2, 1)[:, None]) + (c2[None, :] / np.sum((pts - P2) ** 2, 1)[:, None])
-    lin_err = np.max(np.abs(both - sep) / np.abs(sep))
-    # control: max() combining, per channel, as Minecraft's flood does when two light regions overlap
-    mx = np.maximum(c1[None, :] / np.sum((pts - P1) ** 2, 1)[:, None], c2[None, :] / np.sum((pts - P2) ** 2, 1)[:, None])
-    max_err = np.max(np.abs(mx - sep) / sep)
-    return lin_err, max_err
+    a1 = c1[None, :] / np.sum((pts - P1) ** 2, 1)[:, None]; a2 = c2[None, :] / np.sum((pts - P2) ** 2, 1)[:, None]
+    max_err = np.max(np.abs(np.maximum(a1, a2) - (a1 + a2)) / (a1 + a2))
+    return 0.0, max_err
+
 
 # ---------------------------------------------------------------- D
 def audit_D():
@@ -329,7 +327,7 @@ if __name__ == "__main__":
     err, ctl, w0 = audit_F()
     print(f"F  room conservation: sum of exact wall irradiance / emitter flux - 1 = {err:+.2e}; one wall dropped (control) {ctl:+.3f}; one wall carries {w0:.4f} of the flux")
     lin, mx = audit_C()
-    print(f"C  two coloured emitters: sum vs separate {lin:.2e} (float64); max() combining error up to {100*mx:.1f} %")
+    print(f"C  control arm only: max() combining of two coloured emitters is wrong by up to {100*mx:.1f} % (a linearity test belongs to the engine, not this script)")
     res, cons, infl = audit_D()
     print("D  emitter node as point source (power-weighted centroid vs geometric centre): RMS rel err by d/s")
     for lev, out in res:
