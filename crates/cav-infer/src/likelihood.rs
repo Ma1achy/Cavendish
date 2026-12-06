@@ -80,6 +80,8 @@ pub struct Model {
     /// The phase of the scene's own known matter and tones (`None` when the scene is empty).
     background: Option<Vec<f64>>,
     f32_phases: bool,
+    /// Reads of the body at the Gauss rule's first level alone ([`Model::with_fixed_rule`]).
+    fixed_rule: bool,
 }
 
 /// The Fisher matrix of one parameter point and what the SVD of its Jacobian says.
@@ -141,7 +143,28 @@ impl Model {
         } else {
             None
         };
-        Ok(Self { spec, stage, shots, family, t_ref, counts, background, f32_phases: false })
+        Ok(Self {
+            spec,
+            stage,
+            shots,
+            family,
+            t_ref,
+            counts,
+            background,
+            f32_phases: false,
+            fixed_rule: false,
+        })
+    }
+
+    /// The same model reading the body at the first level of the engine's Gauss rule only, without
+    /// the audit's halvings: about a third of the nodes, so about three times faster. The reads
+    /// differ from the audited ones by the rule's own error (bounded in `docs/slices/S11.md` §7,
+    /// "Fix: `infer.baseline_attains_crb` under the watchdog"); data made and fitted by the same
+    /// model share it. The scene's own background stays audited.
+    #[must_use]
+    pub fn with_fixed_rule(mut self) -> Self {
+        self.fixed_rule = true;
+        self
     }
 
     /// The same model with every phase rounded to `f32` before anything is done with it. For the
@@ -303,7 +326,11 @@ impl Model {
     fn read_on(&self, base_scene: &SceneSpec, theta: &[f64], mass: f64) -> Result<Vec<f64>, InferError> {
         let mut spec = base_scene.clone();
         spec.bodies.push(self.body(theta, mass)?);
-        taken_phases(&spec, &self.shots, self.f32_phases)
+        if self.fixed_rule {
+            cav_sim::read::with_fixed_rule(|| taken_phases(&spec, &self.shots, self.f32_phases))
+        } else {
+            taken_phases(&spec, &self.shots, self.f32_phases)
+        }
     }
 
     /// The phases of a body of 1 kg on the track `theta[1..]` (`theta[0]` is ignored): `u(θ′)`,
@@ -329,6 +356,20 @@ impl Model {
             None => u.into_iter().map(|x| x * theta[0]).collect(),
         };
         if self.f32_phases { Ok(out.into_iter().map(|v| f64::from(v as f32)).collect()) } else { Ok(out) }
+    }
+
+    /// [`Self::phase`] and the unit-mass phases `u(θ′)` it was made from (one read).
+    ///
+    /// # Errors
+    /// As [`Self::phase`].
+    pub fn phase_and_unit(&self, theta: &[f64]) -> Result<(Vec<f64>, Vec<f64>), InferError> {
+        let u = self.unit_phase(theta)?;
+        let out: Vec<f64> = match &self.background {
+            Some(bg) => u.iter().zip(bg).map(|(x, b)| b + x * theta[0]).collect(),
+            None => u.iter().map(|x| x * theta[0]).collect(),
+        };
+        let out = if self.f32_phases { out.into_iter().map(|v| f64::from(v as f32)).collect() } else { out };
+        Ok((out, u))
     }
 
     /// The phases from the engine's read of [`Self::scene`] with a body of mass `theta[0]` itself
@@ -371,6 +412,40 @@ impl Model {
             down[j] -= steps[j];
             let (a, b) = (self.unit_phase(&up)?, self.unit_phase(&down)?);
             columns.push(a.iter().zip(&b).map(|(a, b)| theta[0] * (a - b) / (2.0 * steps[j])).collect());
+        }
+        Ok(Matrix::from_columns(&columns))
+    }
+
+    /// [`Self::jacobian`] with forward differences, given the unit-mass phases `unit` at `theta`
+    /// (what [`Self::phase_and_unit`] returned): `P − 1` reads in place of `2(P − 1) + 1`. The
+    /// mass column is the same exact `u(θ′)`; the others are `M (u(θ + h eⱼ) − u(θ)) / h`, whose
+    /// error is `O(h)` against the central difference's `O(h²)`.
+    ///
+    /// # Errors
+    /// As [`Self::jacobian`], and when `unit` is not the model's length.
+    pub fn jacobian_forward(&self, theta: &[f64], steps: &[f64], unit: &[f64]) -> Result<Matrix, InferError> {
+        let p = theta.len();
+        if p > MAX_PARAMETERS {
+            return Err(InferError::TooMany { what: "parameters", got: p, max: MAX_PARAMETERS });
+        }
+        if steps.len() != p || unit.len() != self.len() {
+            return Err(InferError::Mismatch(format!(
+                "{} steps for {p} parameters and {} unit phases for {} data",
+                steps.len(),
+                unit.len(),
+                self.len()
+            )));
+        }
+        let mut columns = Vec::with_capacity(p);
+        columns.push(unit.to_vec());
+        for j in 1..p {
+            if !steps[j].is_finite() || steps[j] <= 0.0 {
+                return Err(InferError::BadParameters(format!("the step of parameter {j} is not positive")));
+            }
+            let mut up = theta.to_vec();
+            up[j] += steps[j];
+            let a = self.unit_phase(&up)?;
+            columns.push(a.iter().zip(unit).map(|(a, u)| theta[0] * (a - u) / steps[j]).collect());
         }
         Ok(Matrix::from_columns(&columns))
     }
