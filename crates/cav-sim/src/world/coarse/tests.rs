@@ -1,0 +1,163 @@
+//! `TASK-S25-56` in the world: the coarse bricks agree with the octree's `Summary` (`LT-5`,
+//! `LT-12`: the one cut description), survive an edit, and the switch changes nothing the read
+//! sees.
+//!
+//! **Pass criteria, written before measuring.** For every node of levels 1 to 3 of the octree of a
+//! two-material world (terrain, a house and a shed on it): `|Σ brick mass − node.summary.mass|
+//! ≤ 1e-12 · mass` and the brick is exact; the same after a chunk is cleared by an edit. Control:
+//! the any-cover brick's `cells × ρ × cell³` is off by more than 10 % at some node. The read
+//! (`read_leaves`) is bit-identical in either mode.
+
+use cav_core::voxel::coarse::CoarseCache;
+use cav_core::voxel::world::ChunkKey;
+
+use super::{CoarseMode, World};
+use crate::world::octree::Octree;
+use crate::world::tests::world_of;
+use crate::world::{PieceKind, PieceSpec};
+use crate::MaterialSpec;
+use crate::world::WorldSpec;
+
+fn spec() -> WorldSpec {
+    let mut spec = world_of(
+        0.2,
+        vec![
+            PieceSpec {
+                label: "house".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] },
+            },
+            PieceSpec {
+                label: "shed".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [9.0, 8.2, 0.8], size: [2.9, 3.5, 1.6] },
+            },
+            PieceSpec {
+                label: "ground".into(),
+                material: 0,
+                kind: PieceKind::Terrain {
+                    lo: [-10.0, -10.0],
+                    hi: [30.0, 30.0],
+                    bottom: -2.0,
+                    level: 0.5,
+                    relief: 0.4,
+                    wavelength: 9.0,
+                    seed: 5,
+                },
+            },
+        ],
+    );
+    spec.materials = vec![
+        MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+        MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+        MaterialSpec::plain("timber", 800.0, "#964b32"),
+    ];
+    spec
+}
+
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs().max(1e-300)
+}
+
+/// Checks every level 1 to 3 node of `world`'s octree; returns how many were checked and the
+/// worst any-cover mass error.
+fn check_every_node(world: &World) -> (usize, f64) {
+    let tree = Octree::build(world, &|| false).unwrap().expect("matter");
+    let mut cache = CoarseCache::new();
+    let mut checked = 0;
+    let mut control = 0.0f64;
+    for level in 1..=3usize {
+        for id in tree.level(level) {
+            let node = tree.node(id);
+            let truth = tree.summary(id).mass;
+            let brick = world
+                .coarse_brick(level as u8, node.key.key, &mut cache)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no brick for node {:?}", node.key));
+            assert!(brick.exact, "level {level} {:?} is estimated", node.key);
+            let err = rel(brick.total_mass(), truth);
+            assert!(err <= 1e-12, "level {level} {:?}: brick {} against Summary {truth} ({err})", node.key, brick.total_mass());
+            checked += 1;
+            let any = world.clone_mode(CoarseMode::AnyCover).brick(level as u8, node.key.key);
+            if let Some(any) = any {
+                let cell = world.grid.pitch * f64::from(1u32 << level);
+                // The mass an any-cover brick implies: each occupied cell as full of its material.
+                let mut implied = 0.0;
+                for z in 0..32u32 {
+                    for y in 0..32u32 {
+                        for x in 0..32u32 {
+                            if any.get([x, y, z]) {
+                                let m = usize::from(any.materials[cav_core::voxel::world::sub_index([x, y, z])]);
+                                implied += world.densities[m] * cell * cell * cell;
+                            }
+                        }
+                    }
+                }
+                control = control.max(rel(implied, truth));
+            }
+        }
+    }
+    (checked, control)
+}
+
+#[test]
+fn a_coarse_brick_has_the_octree_nodes_mass() {
+    let world = World::new(&spec());
+    let (checked, control) = check_every_node(&world);
+    println!("{checked} nodes checked; any-cover's worst implied mass error {control:.3}");
+    assert!(checked >= 6, "only {checked} nodes");
+    assert!(control > 0.10, "control: any-cover's mass error {control} should break 10 %");
+}
+
+#[test]
+fn the_mass_still_agrees_after_an_edit() {
+    let spec = spec();
+    let mut overrides = std::collections::BTreeMap::new();
+    // Clear the chunk under the house's corner and the one beside it to air.
+    for key in [ChunkKey::new(1, 1, 0), ChunkKey::new(1, 0, 0)] {
+        overrides.insert(key, None);
+    }
+    let world = World::new(&spec).with_overrides(overrides);
+    let (checked, _) = check_every_node(&world);
+    assert!(checked >= 6);
+    // Control: the edit really changed the world (the unedited mass differs).
+    let plain = World::new(&spec);
+    let a = Octree::build(&world, &|| false).unwrap().unwrap();
+    let b = Octree::build(&plain, &|| false).unwrap().unwrap();
+    let top = |t: &Octree| t.roots().map(|id| t.summary(id).mass).sum::<f64>();
+    assert!(rel(top(&a), top(&b)) > 1e-4, "the edit changed nothing");
+}
+
+#[test]
+fn the_switch_does_not_change_what_the_read_sees() {
+    let spec = spec();
+    let fraction = World::new(&spec);
+    let cover = World::new(&spec).with_coarse_mode(CoarseMode::AnyCover);
+    assert_eq!(fraction.coarse_mode(), CoarseMode::Fraction);
+    for key in [ChunkKey::new(0, 0, 0), ChunkKey::new(1, 1, 0), ChunkKey::new(2, 2, 0), ChunkKey::new(3, 3, 0)] {
+        let a = fraction.read_leaves(key).unwrap();
+        let b = cover.read_leaves(key).unwrap();
+        assert_eq!(a, b, "the read of chunk {key:?}");
+    }
+    // The pictures differ (it is a switch), and the half-fraction draws fewer cells.
+    let key = ChunkKey::new(0, 0, 0);
+    let f = fraction.brick(2, key).expect("a fraction brick");
+    let c = cover.brick(2, key).expect("an any-cover brick");
+    assert!(f.count() < c.count(), "fraction {} against any-cover {}", f.count(), c.count());
+}
+
+#[test]
+fn a_far_brick_is_estimated_when_the_exact_build_would_cost_too_much() {
+    let mut spec = spec();
+    // Terrain 400 m across: over 3,000 surface chunks under one level-6 brick.
+    if let PieceKind::Terrain { lo, hi, .. } = &mut spec.pieces[2].kind {
+        *lo = [-200.0; 2];
+        *hi = [200.0; 2];
+    }
+    let world = World::new(&spec);
+    let mut cache = CoarseCache::new();
+    // A level-6 brick over the whole world would make more than the budget's chunks.
+    let brick = world.coarse_brick(6, ChunkKey::new(0, 0, 0), &mut cache).unwrap().expect("a brick");
+    assert!(!brick.exact);
+    assert!(brick.total_mass() > 0.0);
+}
