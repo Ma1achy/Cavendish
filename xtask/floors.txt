@@ -264,7 +264,10 @@
 # merged with main after TASK-S24-07: quick 1294 + 8 - 2 = 1300.
 # merged with main after TASK-S29-05: quick 1297 + 8 - 2 = 1303.
 # merged with main after TASK-S6-22 (main's quick 1325): quick 1325 + 8 - 2 = 1331.
-quick 1331
+# TASK-S25-48 PR 370 verifier fixes (open-sky fill dropped for a finer-reference hole count; the smear
+# wall; the shared corner-bit helper and the pad literal): 3 new quick tests (cav-render: the shader's
+# pad is the constant, the hole counter against the old fill, the smear wall's scene); quick 1331 + 3 = 1334.
+quick 1334
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

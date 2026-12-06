@@ -5954,8 +5954,10 @@ mod tests {
     /// The literal `pad_quad_tangent` multiplies the cell size by in `source` (the WGSL text).
     fn wgsl_tangent_pad(source: &str) -> f32 {
         let body = &source[source.find("fn pad_quad_tangent").expect("pad_quad_tangent is in the shader")..];
-        let line = body.lines().find(|l| l.trim_start().starts_with("let pad =")).expect("a `let pad =` line");
-        let literal = line.split('=').nth(1).and_then(|r| r.split('*').next()).expect("`pad = <literal> * ...`");
+        let line =
+            body.lines().find(|l| l.trim_start().starts_with("let pad =")).expect("a `let pad =` line");
+        let literal =
+            line.split('=').nth(1).and_then(|r| r.split('*').next()).expect("`pad = <literal> * ...`");
         literal.trim().parse().expect("the pad is a float literal")
     }
 

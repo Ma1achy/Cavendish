@@ -48,7 +48,7 @@ Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md
      when full (`M1`), reused `WorldGpu::slots_buf` across frames (`M2`), sealed rate-capped and
      off-frame L0 neighbour arrival/departure (`promotable_staged_keys` + synchronous
      `is_unsealed_l0`), added a lockstep `8e-3 * cell` in-plane tangential T-junction micro-skirt in
-     `vs_quad` and `vs_chunk`, flood-filled `y == 0` sky in `gpu_wl_m2_wl_m3`, and selected `top`
+     `vs_quad` and `vs_chunk`, and selected `top`
      after excluding `sky` on clean ground in `gpu_no_lines_at_the_bricks_edges_grazing`.
    - Retired `fs_brick`, `fs_brick_band`, `@builtin(frag_depth)` (`100 %` hardware Early-Z on
      `fs_chunk`), `MAX_BRICK_OVERDRAW`, `MAX_BURIED_STEPS`, and the `34.14 MB` `store` + `0.13 MB`
@@ -81,3 +81,25 @@ Built `TASK-S25-48` (`WL-M2` and `WL-M3` of `docs/research/world-lod-and-town.md
   - `cargo nextest run -p cav --test gpu_flicker`
   - `cargo nextest run -p cav --test gpu_streaming`
   - `cargo nextest run -p cav --test gpu_holes`
+
+## PR #370 verifier fixes (seam-hole count, control C)
+
+`gpu_wl_m2_wl_m3` failed on the build PC at `22bf4bbb`: control B leaked 0 holes (the open-sky fill hid
+them) and control C smeared 0 %. Fixed in the test and its scene, not the renderer (details and the CPU
+measurement of why control C was vacuous: `docs/slices/S25.md` §7.45, "verifier fixes").
+
+- Holes: `depth_holes` against the same area drawn wholly at L0; no flood fill, no enclosure test.
+  Control B and a missing skirt are caught; the counter's own control is
+  `wl_m2_the_hole_counter_sees_what_an_open_sky_fill_hid`.
+- Control C: a stripe wall (`smear_wall_spec`) whose every sub-block mixes two materials; checked on the
+  CPU by `wl_m3_the_smear_wall_shows_a_smear_and_the_exact_bricks_do_not`.
+- Skirt guards: `set_corner_bits` shared by `make_buffers` and the test; `TANGENT_PAD` checked against
+  the WGSL literal.
+
+### GPU tests the owner's PC must run for this fix
+- `cargo nextest run -p cav-render --test gpu_world --run-ignored all gpu_wl_m2_wl_m3` (the one that
+  failed; expect watertight arms 0, control B > 0, control C: >= 12 stripe edges exact, <= 2 smeared,
+  >= 30 % differing).
+- Then the whole `cargo nextest run -p cav-render --test gpu_world` and `cargo xtask gpu`.
+- If the watertight arms now show holes, that is a real hole the old counter hid: report the count and the
+  view; do not widen the 1 % threshold.
