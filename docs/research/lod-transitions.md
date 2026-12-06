@@ -34,14 +34,14 @@ needs one GPU capture to settle (§8): I cannot see the screenshot.
 3. **Recommendation.** (i) Store at every coarse cell an **occupancy fraction** (mass-conserving by construction), a mass-majority material and a
    unit normal, built bottom-up exactly as the octree's `Summary` is. (ii) Draw coarse levels as **smooth surface meshes** (surface nets on the
    fraction field, QEF-placed where the fine data has sharp features) from the same arena as the chunk quads. (iii) Select by **Euclidean screen-space
-   error** (spherical shells, 2:1 balanced octree cut, **ratchet with hysteresis**: a node refines once and does not coarsen while the camera comes
-   closer). (iv) Make the transition a **geomorph** (CDLOD): each fine vertex moves to its parent cell's vertex as a function of its own position's distance,
+   error** `ε = κ·E·s/d ≤ τ = 1 px` (owner's rule, §10), `E` measured at build from the 3D symmetric difference to the full-resolution matter (§10.2, §11); spherical shells, 2:1 balanced octree cut, **ratchet with hysteresis**: a node refines once and does not coarsen while the camera comes
+   closer. (iv) Optionally polish the transition with a **geomorph** (CDLOD; §10 makes the swap invisible by the selection alone, so this is polish): each fine vertex moves to its parent cell's vertex as a function of its own position's distance,
    so the swap of level happens when both are the same surface and **nothing is dithered, no band pass, no stencil, no `discard`**. (v) Keep the
    drawn set a **partition** that only refines atomically (a parent is replaced when all eight children are ready), which retires the stand-in machinery.
 4. **Of the open tasks** (`-49`–`-54`): `-49` (3D Euclid + two-pass stencil dither) **fixes none of (a)–(f)** and its proof assumes the dilation that causes
    (b), (d), (e): **replace**. `-48` (cubic greedy quads): keep its arena, culling, winding, `frag_depth` and budget parts, **change the geometry source** (smooth
    meshes, not cubes). `-50` (sealed sub-block stand-ins): **replace** by the one-way handover. `-51`, `-52`, `-53`: keep. `-54`: keep, depends on the new tasks.
-   Seven new tasks `-55`–`-61` (§7).
+   Eight new tasks `-55`–`-62` (§7; `-62` is the 3D test scenes, first).
 
 ---
 
@@ -245,7 +245,8 @@ Order: `-62` → `-55` → `-56` → (`-57`, `-58` in parallel) → `-59` → `-
 2. **(f)** Read `WorldGpu::notes` for "far field cut" (`world.rs:3127`); one capture of the far edge tinted by level at 4× zoom, and one with `MAX_BRICK_OVERDRAW` raised to 48 (a local edit, not committed) to see if the seam moves.
 3. **(a), (b)** Two pictures of the same view, tinted and not, from eye height 2 m, 20 m, 100 m above the town at the level-0/1 band: confirm the band's row heights (12 / 116 / 578 rows predicted [M]) and that the dark lines lie where the surface crosses a multiple of the cell (draw `overlay level` + a 0.2 m contour).
 4. **Measurements:** `gpu_the_seams_dither_does_not_crawl`, `gpu_ring_seams_are_hidden`, G1 and the E7 bricks' p50 on `main` for the **before** column of `-55` and `-61`; the number of columns that change level at one frame of a steady slide (S25 §7.21 reports 2,379 as the most).
-5. **Pitch check:** the screenshot's tint, `error_px`, window height; the table in §3 uses 35° over 1080 rows and `n = 16`.
+5. **(6 Dec, §10–11)** On the 1660 SUPER: vertex and byte counts of the thin-structure scenes (`-62`) at τ = 1 px and 2 px; the measured `E` against the rendered pixel difference across a forced swap (the `LT-10` check, with the distance-band control); the bridge gap, tree silhouette and overhang pictures at every level, tinted.
+6. **Pitch check:** the screenshot's tint, `error_px`, window height; the table in §3 uses 35° over 1080 rows and `n = 16`.
 
 ---
 
