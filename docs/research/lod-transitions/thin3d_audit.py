@@ -162,6 +162,41 @@ def recall(f, c, box_):
     return (c & m).sum() / max(m.sum(), 1)
 
 
+FEATURE_T = {"deck": 1.0, "ring": 0.8, "slab": 1.5, "wire": 0.1}
+
+
+def feature_region(shape, box_, s):
+    """Mask of the feature's own neighbourhood: its box grown by one coarse cell, ground slab excluded (z above 0.5 m)."""
+    m = np.zeros(shape, bool)
+    if box_ is None:                                   # the arch ring: everything above the ground slab
+        m[:, :, 6:] = True
+        return m
+    g = s
+    sl = tuple(slice(max(round(a / P) - g, 0), round(b / P) + g) for a, b in box_)
+    m[sl] = True
+    m[:, :, :6] = False
+    return m
+
+
+def run_t4b():
+    print("== T4b present-or-held, the feature's OWN error (review of PR 386, M-new3): E_feature is the thickness of the XOR inside the")
+    print("   feature's neighbourhood only (its box grown by one cell, the 0.5 m ground slab excluded), fraction rule. PASS when recall >= 0.5")
+    print("   or E_feature >= 0.8 x the feature's thickness (the node is then held fine); FAIL otherwise.")
+    for name, scene in (("bridge", scene_bridge), ("arch", scene_arch), ("overhang", scene_overhang), ("thin wall+pole+wire", scene_thin)):
+        g, info = scene()
+        fname, fbox = feature_boxes()[name]
+        t = FEATURE_T[fname]
+        row = []
+        for s in (2, 4, 8, 16):
+            f, c = coarsen(g, s, "fraction")
+            r = recall(f, c, fbox)
+            region = feature_region(f.shape, fbox, s)
+            Ef = thickness((f ^ c) & region)
+            ok = "recall" if r >= 0.5 else ("HELD by E" if Ef >= 0.8 * t else "FAIL")
+            row.append("cell %.1f m: recall %.2f, E_feature %.2f m (0.8 t = %.2f) -> %s" % (s * P, r, Ef, 0.8 * t, ok))
+        print("  %-20s %-5s t %.1f m | %s" % (name, fname, t, " | ".join(row)))
+
+
 def run_t4_t5_t6():
     rules = ("heightfield", "majority", "anycover", "fraction")
     print("== T4 feature present (recall of the feature's fine matter in the drawn shape), T5 swap difference, T6 mass")
@@ -220,3 +255,4 @@ def run_t4_t5_t6():
 if __name__ == "__main__":
     run()
     run_t4_t5_t6()
+    run_t4b()

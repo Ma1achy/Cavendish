@@ -76,3 +76,10 @@
   tree                 T6 stored mass / true mass, fraction  cells 0.2/0.4/0.8/1.6 m: 1.0000, 1.0000, 1.0000, 1.0000
   tree                 T6 stored mass / true mass, majority  cells 0.2/0.4/0.8/1.6 m: 1.1022, 0.9176, 1.1779, 0.3638
   tree                 T6 stored mass / true mass, anycover  cells 0.2/0.4/0.8/1.6 m: 1.2572, 1.7948, 2.3922, 4.1114
+== T4b present-or-held, the feature's OWN error (review of PR 386, M-new3): E_feature is the thickness of the XOR inside the
+   feature's neighbourhood only (its box grown by one cell, the 0.5 m ground slab excluded), fraction rule. PASS when recall >= 0.5
+   or E_feature >= 0.8 x the feature's thickness (the node is then held fine); FAIL otherwise.
+  bridge               deck  t 1.0 m | cell 0.2 m: recall 1.00, E_feature 0.10 m (0.8 t = 0.80) -> recall | cell 0.4 m: recall 0.98, E_feature 0.10 m (0.8 t = 0.80) -> recall | cell 0.8 m: recall 0.85, E_feature 0.35 m (0.8 t = 0.80) -> recall | cell 1.6 m: recall 0.04, E_feature 1.10 m (0.8 t = 0.80) -> HELD by E
+  arch                 ring  t 0.8 m | cell 0.2 m: recall 0.98, E_feature 0.10 m (0.8 t = 0.64) -> recall | cell 0.4 m: recall 0.94, E_feature 0.10 m (0.8 t = 0.64) -> recall | cell 0.8 m: recall 0.53, E_feature 0.70 m (0.8 t = 0.64) -> recall | cell 1.6 m: recall 0.00, E_feature 0.75 m (0.8 t = 0.64) -> HELD by E
+  overhang             slab  t 1.5 m | cell 0.2 m: recall 1.00, E_feature 0.10 m (0.8 t = 1.20) -> recall | cell 0.4 m: recall 0.97, E_feature 0.10 m (0.8 t = 1.20) -> recall | cell 0.8 m: recall 0.95, E_feature 0.18 m (0.8 t = 1.20) -> recall | cell 1.6 m: recall 0.73, E_feature 0.70 m (0.8 t = 1.20) -> recall
+  thin wall+pole+wire  wire  t 0.1 m | cell 0.2 m: recall 0.00, E_feature 0.10 m (0.8 t = 0.08) -> HELD by E | cell 0.4 m: recall 0.00, E_feature 0.10 m (0.8 t = 0.08) -> HELD by E | cell 0.8 m: recall 0.00, E_feature 0.10 m (0.8 t = 0.08) -> HELD by E | cell 1.6 m: recall 0.00, E_feature 0.10 m (0.8 t = 0.08) -> HELD by E
