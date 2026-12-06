@@ -288,14 +288,28 @@ fn the_journal_is_bounded_and_says_when_it_is_no_longer_whole() {
 #[test]
 fn slow_a_long_message_does_not_grow_the_log() {
     let mut engine = Engine::new();
+    // `Engine::new` has started the forward workers on the first scene, and they allocate and
+    // free for a while (measured: up to ~0.4 MB after a sample taken straight away). Let them
+    // finish, then hold them, so that `live()` below moves only with the log.
+    assert!(engine.settle(LONG), "the first signal and reading arrived");
+    engine.hold_workers(true);
     let long = "a line of an answer\n".repeat(2_500_000);
     assert_eq!(long.len(), 50_000_000);
+    let bound = 40 * (cav_engine::log::MAX_MESSAGE_BYTES + 256);
     let before = live();
     for _ in 0..40 {
         engine.note(Level::Info, cav_engine::Subsystem::App, long.as_str());
     }
-    let grew = live() - before;
-    assert!(grew <= 40 * (cav_engine::log::MAX_MESSAGE_BYTES + 256), "forty long messages hold {grew} bytes");
+    let grew = live().saturating_sub(before);
+    assert!(grew <= bound, "forty long messages hold {grew} bytes");
+    // Control: the same measurement sees a log that keeps what it is given. Forty messages held
+    // whole (1 MiB each here, so the bound is passed four times over) are far above the bound;
+    // were the cap lost, the assertion above would fail the same way.
+    let before = live();
+    let uncapped: Vec<String> = (0..40).map(|_| "a line of an answer\n".repeat(52_429)).collect();
+    let kept = live() - before;
+    assert!(kept > bound, "forty uncapped messages hold {kept} bytes, the bound is {bound}");
+    drop(uncapped);
     let last = engine.log().iter().next_back().unwrap().message.clone();
     assert!(last.ends_with("of 50000000 bytes kept"), "{}", &last[last.len() - 80..]);
     assert!(last.starts_with("a line of an answer\n"));
