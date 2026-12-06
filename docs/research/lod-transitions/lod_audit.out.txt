@@ -19,10 +19,20 @@
   level >= 2 begins (level-0 bricks, Euclid):  axis x 28..32  diag xy 40..46  diag xyz 48..56
   level >= 3 begins (level-0 bricks, Euclid):  axis x 56..64  diag xy 80..90  diag xyz 98..108
   seam band (Chebyshev, finer bricks): starts 11.4; Euclid on axis 11.4, on a diagonal 19.7
-== C  re-coarsening while approaching a point (target: 0 rises); the camera also wobbles +-1.5 bricks
-  snapped boxes             79 of 150 points rise again (53 %)
-  raw distance rule         45 of 150 points rise again (30 %)
-  ratcheted distance rule    0 of 150 points rise again (0 %)
+== C  re-coarsening on an approach to a point. Criteria first (review of PR 386, finding I2):
+     C1 the distance rule WITH hysteresis (refine when d < D_k, coarsen when d >= D_k / 0.8, i.e. 25 % more distance) never
+        coarsens on an approach whose backward excursion (d against its running minimum) stays under 25 %;
+     C2 the raw distance rule (no hysteresis) does coarsen on the same approaches (control: it must fail C1);
+     C3 the strict ratchet cannot coarsen on a retreat either, so it is the limit, not the design.
+  sway 0.00 of d: snapped boxes (today) 0/150, raw distance 0/150, hysteresis 0.8 0/150, strict ratchet 0/150 points coarsen again; excursion < 25 %: hysteresis clean on 150 of 150, raw distance clean on 150, today's boxes clean on 150
+  sway 0.05 of d: snapped boxes (today) 22/150, raw distance 0/150, hysteresis 0.8 0/150, strict ratchet 0/150 points coarsen again; excursion < 25 %: hysteresis clean on 150 of 150, raw distance clean on 150, today's boxes clean on 128
+  sway 0.15 of d: snapped boxes (today) 146/150, raw distance 0/150, hysteresis 0.8 0/150, strict ratchet 0/150 points coarsen again; excursion < 25 %: hysteresis clean on 70 of 70, raw distance clean on 70, today's boxes clean on 3
+  sway 0.30 of d: snapped boxes (today) 150/150, raw distance 17/150, hysteresis 0.8 7/150, strict ratchet 0/150 points coarsen again; excursion < 25 %: hysteresis clean on 17 of 17, raw distance clean on 17, today's boxes clean on 0
+== C2  hover: the camera sways +-10 % of d across each switch distance for 400 steps (excursion 20 % < 25 %); level changes counted
+  switch D_1 = 11.4 bricks: raw distance rule  39 level changes, hysteresis 0.8 0 (criterion: 0 for hysteresis, > 0 for the control)
+  switch D_2 = 22.8 bricks: raw distance rule  39 level changes, hysteresis 0.8 0 (criterion: 0 for hysteresis, > 0 for the control)
+  switch D_3 = 45.6 bricks: raw distance rule  39 level changes, hysteresis 0.8 0 (criterion: 0 for hysteresis, > 0 for the control)
+  switch D_4 = 91.2 bricks: raw distance rule  39 level changes, hysteresis 0.8 0 (criterion: 0 for hysteresis, > 0 for the control)
 == D  coarse ground height error, town relief 0.25 m / 60 m, rule by rule (metres, and in cells)
   true surface spans -0.50..-0.14 m; steepest slope 0.043
   L0 cell 0.1 m: conservative mean +0.052 max 0.104 m (1.04 cell) risers/100m 10.3 | majority mean -0.000 max 0.052 m (0.52 cell) risers/100m 10.0 | fraction mean +0.000 max 0.002 m (0.02 cell) risers/100m none (a continuous height)
@@ -38,7 +48,7 @@
 == F  iso-0.5 surface of box-filtered occupancy fractions (surface nets on f), horizontal plane
   worst height error 0.0858 cell at fraction 0.707; mean |e| 0.0569 cell (criterion <= 0.25)
   the 'any cover' rule: error uniform in [0, 1) cell (mean 0.5); majority: uniform in [-0.5, 0.5]
-== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px by construction; the distance band's
+== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px holds when d is chosen from E, E including the swap error (note section 10.2); the distance band's
      error at its own switch is what we measure (bound: <= 1 px; the owner's target). f = 1713 px, off-axis factor 1.41 (16:9 corner)
   any-cover (today), max error 1.04 cell     L1: switch at 504 m (band 36 m, error there 13.8 px) | L2: switch at 1007 m (band 73 m, error there 13.8 px) | L3: switch at 2014 m (band 146 m, error there 13.8 px) | L4: switch at 4029 m (band 292 m, error there 13.8 px)
   iso-0.5 plane, 0.086 cell                  L1: switch at 42 m (band 36 m, error there 1.1 px) | L2: switch at 83 m (band 73 m, error there 1.1 px) | L3: switch at 167 m (band 146 m, error there 1.1 px) | L4: switch at 333 m (band 292 m, error there 1.1 px)
@@ -46,9 +56,24 @@
   appearance: L0 cubes have shading detail at the voxel scale (0.1 m): E_app = 0.1 m -> L0->L1 at 242 m for 1 px, 121 m for 2 px
   a 0.3 m wall that the coarse level drops: E = 0.3 m -> kept fine to 726 m
 == H  what the one-pixel rule costs: surface bricks (32x32 cells a brick, ground only) per level inside a world radius R
-  town 0.1 m, R 141 m            tau 1 px:   1462 bricks  1.50 M vertices (L0 720, L1 540, L2 202) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
-  town 0.1 m, R 141 m            tau 2 px:    501 bricks  0.51 M vertices (L0 180, L1 135, L2 135, L3 51) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
-  town 0.1 m, R 141 m            tau 4 px:    160 bricks  0.16 M vertices (L0 45, L1 34, L2 34, L3 34, L4 13) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
-  stress 1 km, 0.05 m, R 700 m   tau 1 px:   3288 bricks  3.37 M vertices (L0 720, L1 540, L2 540, L3 540, L4 540, L5 408) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
-  stress 1 km, 0.05 m, R 700 m   tau 2 px:    957 bricks  0.98 M vertices (L0 180, L1 135, L2 135, L3 135, L4 135, L5 135, L6 102) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
-  stress 1 km, 0.05 m, R 700 m   tau 4 px:    275 bricks  0.28 M vertices (L0 45, L1 34, L2 34, L3 34, L4 34, L5 34, L6 34, L7 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+     E_app is the appearance error of the first coarse level: a_app voxels. a_app = 1 is tau_app = 1 px (note section 10.2: one voxel,
+     level 0 kept to 242 m); a_app = 0.5 is tau_app = 2 px; a_app = 0.1 is the FIRST DRAFT of this table (a mistake found in the review of PR 386:
+     it priced the appearance at a tenth of a voxel, which the note did not recommend) and is kept as an arm only so the correction is visible.
+  town 0.1 m, R 141 m            a_app 1.0 tau 1 px:   6100 bricks  6.25 M vertices (L0 6100) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 1.0 tau 2 px:   4522 bricks  4.63 M vertices (L0 4496, L3 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 1.0 tau 4 px:   1165 bricks  1.19 M vertices (L0 1124, L3 28, L4 13) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.5 tau 1 px:   4597 bricks  4.71 M vertices (L0 4496, L2 101) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.5 tau 2 px:   1285 bricks  1.32 M vertices (L0 1124, L2 110, L3 51) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.5 tau 4 px:    356 bricks  0.36 M vertices (L0 281, L2 28, L3 34, L4 13) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.1 tau 1 px:   1462 bricks  1.50 M vertices (L0 720, L1 540, L2 202) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.1 tau 2 px:    501 bricks  0.51 M vertices (L0 180, L1 135, L2 135, L3 51) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  town 0.1 m, R 141 m            a_app 0.1 tau 4 px:    160 bricks  0.16 M vertices (L0 45, L1 34, L2 34, L3 34, L4 13) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 1.0 tau 1 px:  19370 bricks 19.83 M vertices (L0 17983, L3 439, L4 540, L5 408) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 1.0 tau 2 px:   4978 bricks  5.10 M vertices (L0 4496, L3 110, L4 135, L5 135, L6 102) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 1.0 tau 4 px:   1280 bricks  1.31 M vertices (L0 1124, L3 28, L4 34, L5 34, L6 34, L7 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.5 tau 1 px:   6423 bricks  6.58 M vertices (L0 4496, L2 439, L3 540, L4 540, L5 408) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.5 tau 2 px:   1741 bricks  1.78 M vertices (L0 1124, L2 110, L3 135, L4 135, L5 135, L6 102) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.5 tau 4 px:    471 bricks  0.48 M vertices (L0 281, L2 28, L3 34, L4 34, L5 34, L6 34, L7 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.1 tau 1 px:   3288 bricks  3.37 M vertices (L0 720, L1 540, L2 540, L3 540, L4 540, L5 408) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.1 tau 2 px:    957 bricks  0.98 M vertices (L0 180, L1 135, L2 135, L3 135, L4 135, L5 135, L6 102) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]
+  stress 1 km, 0.05 m, R 700 m   a_app 0.1 tau 4 px:    275 bricks  0.28 M vertices (L0 45, L1 34, L2 34, L3 34, L4 34, L5 34, L6 34, L7 26) [caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)]

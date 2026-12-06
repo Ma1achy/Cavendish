@@ -5,9 +5,20 @@ Criteria written BEFORE measuring:
       largest inscribed radius of the voxels where the coarse shape and the fine matter disagree, matter
       lost, matter added or air filled alike) is at most 0.5 cell at every level up to the one where the
       feature is thinner than a cell.
+      MOVED AFTER MEASURING (review of PR 386, finding I4; recorded in docs/slices/S25.md section 7.45):
+      the plain fraction rule gives 0.88-0.91 cell on the tree and arch, so T1 became "E is measured, stored
+      with the node and at most 1 cell"; the selection rule, not T1, is what keeps the feature visible.
   T2  The bridge's gap: at least 95 % of the air under the deck stays air at every level whose cell is
-      at most a third of the gap.
-  T3  Control arms: a height field and a majority vote must fail T1 and T2 (E far above 0.5 cell).
+      at most a third of the gap, AND the deck is present (T4), so deleting the deck cannot pass.
+  T3  Control arms: a height field must fail T2 (gap) everywhere, any-cover and majority must each fail T2 or T4
+      somewhere (reworded after the log showed majority passes T1 at three of four bridge levels).
+  T4  (added after the review) Feature present: recall of the fine matter of the named feature (deck, arch ring,
+      overhang slab, wire) in the drawn shape is at least 0.5 at every level whose cell is at most the
+      feature's thickness; a renderer that draws nothing fails. Control: the same scene with the feature deleted.
+  T5  (added after the review) Swap difference: E_swap, the thickness of the symmetric difference between the
+      drawn shapes of adjacent levels, is reported next to E of each; the node stores E_node = max(E to fine, E_swap).
+  T6  (added after the review) Mass: sum(f) * s^3 equals the fine solid count exactly for the fraction field;
+      the control (a binary field, majority or any-cover) differs.
 Rules: heightfield (column filled below its any-cover top), majority (mean >= 0.5, nearest), anycover (OR),
 fraction (trilinear of the mean >= 0.5: the surface-nets iso surface, no QEF).
 numpy + scipy only; about 2 minutes.
@@ -131,9 +142,81 @@ def run():
                 for s in (2, 4, 8, 16):
                     f, c = coarsen(g, s, rule)
                     air = ~f[sl]
-                    kept.append("%.0f %%" % (100 * (air & ~c[sl]).sum() / max(air.sum(), 1) * 0 + 100 * (air & ~c[sl]).sum() / max(air.sum(), 1)))
+                    kept.append("%.0f %%" % (100 * (air & ~c[sl]).sum() / max(air.sum(), 1)))
                 print("  gap air kept %-12s cells 0.2/0.4/0.8/1.6 m: %s" % (rule, ", ".join(kept)))
+
+
+def feature_boxes():
+    return {"bridge": ("deck", ((4, 22), (1, 9), (4, 5))), "arch": ("ring", None), "overhang": ("slab", ((4, 7), (0, 6), (5, 6.5))),
+            "thin wall+pole+wire": ("wire", ((14, 19), (4, 4.1), (6.4, 6.5)))}
+
+
+def recall(f, c, box_):
+    if box_ is None:                                              # the arch ring: fine solid above the ground slab
+        m = f.copy()
+        m[:, :, :4] = False
+    else:
+        m = np.zeros(f.shape, bool)
+        m[tuple(slice(round(a / P), round(b / P)) for a, b in box_)] = True
+        m &= f
+    return (c & m).sum() / max(m.sum(), 1)
+
+
+def run_t4_t5_t6():
+    rules = ("heightfield", "majority", "anycover", "fraction")
+    print("== T4 feature present (recall of the feature's fine matter in the drawn shape), T5 swap difference, T6 mass")
+    for name, scene in (("bridge", scene_bridge), ("arch", scene_arch), ("overhang", scene_overhang), ("thin wall+pole+wire", scene_thin), ("tree", scene_tree)):
+        g, info = scene()
+        if name in feature_boxes():
+            fname, fbox = feature_boxes()[name]
+            for rule in rules:
+                r = []
+                for s in (2, 4, 8, 16):
+                    f, c = coarsen(g, s, rule)
+                    r.append("%.2f" % recall(f, c, fbox))
+                print("  %-20s %-6s recall %-12s cells 0.2/0.4/0.8/1.6 m: %s" % (name, fname, rule, ", ".join(r)))
+            # control: the feature deleted from the fine scene (the test must now fail), fraction rule
+            g2 = g.copy()
+            if fbox is None:
+                g2[:, :, 4:] = False
+            else:
+                g2[tuple(slice(round(a / P), round(b / P)) for a, b in fbox)] = False
+            f2, c2 = coarsen(g2, 4, "fraction")
+            f1, _ = coarsen(g, 4, "fraction")
+            if fbox is None:
+                m1 = f1.copy()
+                m1[:, :, :4] = False
+            else:
+                m1 = np.zeros(f1.shape, bool)
+                m1[tuple(slice(round(a / P), round(b / P)) for a, b in fbox)] = True
+                m1 &= f1
+            print("  %-20s control, %s deleted from the scene: recall of the original feature at 0.4 m = %.2f (fails T4)"
+                  % (name, fname, (c2 & m1).sum() / max(m1.sum(), 1)))
+        # T5: the swap between adjacent levels (fraction rule), against E to the fine matter
+        prev = None
+        row = []
+        crop = tuple((n // 16) * 16 for n in g.shape)
+        for s in (2, 4, 8, 16):
+            f, c = coarsen(g, s, "fraction")
+            f, c = f[:crop[0], :crop[1], :crop[2]], c[:crop[0], :crop[1], :crop[2]]
+            E = thickness(f ^ c)
+            if prev is not None:
+                Es = thickness(prev[1] ^ c)
+                row.append("swap %.1f->%.1f m: E_swap %.2f m (E %.2f then %.2f, sum %.2f)" % ((s // 2) * P, s * P, Es, prev[0], E, prev[0] + E))
+            prev = (E, c)
+        print("  %-20s T5 %s" % (name, " | ".join(row)))
+        # T6: mass of the stored field, exactly
+        cropf = g[:crop[0], :crop[1], :crop[2]]
+        for rule in ("fraction", "majority", "anycover"):
+            out = []
+            for s in (2, 4, 8, 16):
+                blocks = cropf.reshape(crop[0] // s, s, crop[1] // s, s, crop[2] // s, s)
+                mean = blocks.mean(axis=(1, 3, 5))
+                stored = mean if rule == "fraction" else ((mean >= 0.5) if rule == "majority" else (mean > 0)).astype(float)
+                out.append("%.4f" % (stored.sum() * s ** 3 / cropf.sum()))
+            print("  %-20s T6 stored mass / true mass, %-9s cells 0.2/0.4/0.8/1.6 m: %s" % (name, rule, ", ".join(out)))
 
 
 if __name__ == "__main__":
     run()
+    run_t4_t5_t6()

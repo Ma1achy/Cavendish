@@ -86,29 +86,69 @@ def part_b():
 
 
 def part_c():
-    print("== C  re-coarsening while approaching a point (target: 0 rises); the camera also wobbles +-1.5 bricks")
-    rises = {"snapped boxes": 0, "raw distance rule": 0, "ratcheted distance rule": 0}
-    pts = 0
-    for _ in range(150):
-        d = rng.normal(size=3)
-        d /= np.linalg.norm(d)
-        p = rng.uniform(0, 64, 3)
-        phase = rng.uniform(0, 6.28, 3)
-        seq = {k: [] for k in rises}
-        best = None
-        for s in np.arange(900.0, 1.0, -0.37):
-            cam = p - d * s + 1.5 * np.sin(0.9 * s + phase)    # a straight approach with a sway
-            dist = np.linalg.norm(p - cam)
-            want = max(0, int(np.floor(np.log2(max(dist, 1e-9) / 11.4))) + 1) if dist > 11.4 else 0
-            best = want if best is None else min(best, want)
-            seq["snapped boxes"].append(box_level(p, cam))
-            seq["raw distance rule"].append(want)
-            seq["ratcheted distance rule"].append(best)
-        pts += 1
-        for k, v in seq.items():
-            rises[k] += any(b > a for a, b in zip(v, v[1:]))
-    for k, v in rises.items():
-        print("  %-24s %3d of %d points rise again (%.0f %%)" % (k, v, pts, 100 * v / pts))
+    print("== C  re-coarsening on an approach to a point. Criteria first (review of PR 386, finding I2):")
+    print("     C1 the distance rule WITH hysteresis (refine when d < D_k, coarsen when d >= D_k / 0.8, i.e. 25 % more distance) never")
+    print("        coarsens on an approach whose backward excursion (d against its running minimum) stays under 25 %;")
+    print("     C2 the raw distance rule (no hysteresis) does coarsen on the same approaches (control: it must fail C1);")
+    print("     C3 the strict ratchet cannot coarsen on a retreat either, so it is the limit, not the design.")
+    D = [11.4 * 2 ** k for k in range(4)]                  # D_k: the distance at which level k+1 begins (bricks)
+    for sway in (0.0, 0.05, 0.15, 0.3):
+        rises = {"snapped boxes (today)": 0, "raw distance": 0, "hysteresis 0.8": 0, "strict ratchet": 0}
+        clean = clean_raw = clean_box = n_small = pts = 0
+        for _ in range(150):
+            d = rng.normal(size=3)
+            d /= np.linalg.norm(d)
+            p = rng.uniform(0, 64, 3)
+            phase = rng.uniform(0, 6.28, 3)
+            lv, best = 0, None
+            seq = {k: [] for k in rises}
+            ds = []
+            for s_ in np.arange(900.0, 1.0, -0.37):
+                cam = p - d * s_ + sway * s_ * np.sin(0.05 * s_ + phase)       # sway proportional to the remaining distance, slow
+                dist = float(np.linalg.norm(p - cam))
+                ds.append(dist)
+                want = sum(dist >= x for x in D)
+                while lv < len(D) and dist >= D[lv] / 0.8:
+                    lv += 1                                                    # coarsen only past the margin
+                while lv > 0 and dist < D[lv - 1]:
+                    lv -= 1                                                    # refine as soon as the error exceeds tau
+                best = want if best is None else min(best, want)
+                seq["snapped boxes (today)"].append(box_level(p, cam))
+                seq["raw distance"].append(want)
+                seq["hysteresis 0.8"].append(lv)
+                seq["strict ratchet"].append(best)
+            ds = np.array(ds)
+            exc = float((ds / np.minimum.accumulate(ds)).max() - 1)
+            pts += 1
+            again = {k: any(b > a for a, b in zip(v, v[1:])) for k, v in seq.items()}
+            for k in rises:
+                rises[k] += again[k]
+            if exc < 0.25:
+                n_small += 1
+                clean_box += not again["snapped boxes (today)"]
+                clean += not again["hysteresis 0.8"]
+                clean_raw += not again["raw distance"]
+        print("  sway %.2f of d: " % sway + ", ".join("%s %d/%d" % (k, v, pts) for k, v in rises.items())
+              + " points coarsen again; excursion < 25 %%: hysteresis clean on %d of %d, raw distance clean on %d, today's boxes clean on %d" % (clean, n_small, clean_raw, clean_box))
+
+
+def part_c2():
+    print("== C2  hover: the camera sways +-10 % of d across each switch distance for 400 steps (excursion 20 % < 25 %); level changes counted")
+    D = [11.4 * 2 ** k for k in range(4)]
+    for k, Dk in enumerate(D):
+        raw = hyst = 0
+        lv, prev_raw, prev_h = k, k, k
+        for t in range(400):
+            dist = Dk * (1 + 0.1 * np.sin(0.3 * t))
+            want = sum(dist >= x for x in D)
+            while lv < len(D) and dist >= D[lv] / 0.8:
+                lv += 1
+            while lv > 0 and dist < D[lv - 1]:
+                lv -= 1
+            raw += want != prev_raw
+            hyst += lv != prev_h
+            prev_raw, prev_h = want, lv
+        print("  switch D_%d = %.1f bricks: raw distance rule %3d level changes, hysteresis 0.8 %d (criterion: 0 for hysteresis, > 0 for the control)" % (k + 1, Dk, raw, hyst))
 
 
 def sines(x, y, lam, seed=3):
@@ -178,7 +218,7 @@ FACTOR = 1.0 / np.cos(np.arctan(np.hypot(np.tan(np.radians(17.5)) * 16 / 9, np.t
 
 
 def part_g():
-    print("== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px by construction; the distance band's")
+    print("== G  the one-pixel rule (criteria first): the switch error E f / d <= 1 px holds when d is chosen from E, E including the swap error (note section 10.2); the distance band's")
     print("     error at its own switch is what we measure (bound: <= 1 px; the owner's target). f = %.0f px, off-axis factor %.2f (16:9 corner)" % (F_PX, FACTOR))
     for e, name in ((1.04, "any-cover (today), max error 1.04 cell"), (0.086, "iso-0.5 plane, 0.086 cell"), (0.25, "curved/slanted bound, 0.25 cell")):
         row = []
@@ -196,31 +236,32 @@ def part_g():
 
 def part_h():
     print("== H  what the one-pixel rule costs: surface bricks (32x32 cells a brick, ground only) per level inside a world radius R")
+    print("     E_app is the appearance error of the first coarse level: a_app voxels. a_app = 1 is tau_app = 1 px (note section 10.2: one voxel,")
+    print("     level 0 kept to 242 m); a_app = 0.5 is tau_app = 2 px; a_app = 0.1 is the FIRST DRAFT of this table (a mistake found in the review of PR 386:")
+    print("     it priced the appearance at a tenth of a voxel, which the note did not recommend) and is kept as an arm only so the correction is visible.")
     caps = "caps: 8,192 bricks, 12.6 M vertices (cav-render world.rs)"
     for name, pitch, R in (("town 0.1 m, R 141 m", 0.1, 141.0), ("stress 1 km, 0.05 m, R 700 m", 0.05, 700.0)):
-        for tau in (1.0, 2.0, 4.0):
-            E_prev, r_prev, tot_b, tot_v, out = 0.0, 0.0, 0, 0, []
-            for k in range(0, 12):
-                c = pitch * 2 ** k
-                E = max(0.1 * c, 0.1 * pitch if k == 1 else 0.0, E_prev)      # monotone; L1 carries the L0 cubes' appearance
-                r_out = min(R, E * F_PX * FACTOR / tau) if k > 0 else 0.0
-                r_next = R
-                # level k is drawn from r_in = switch distance of level k to r_out = switch distance of level k+1
-                c1 = pitch * 2 ** (k + 1)
-                E1 = max(0.1 * c1, 0.1 * pitch if k + 1 == 1 else 0.0, E)
-                r_hi = min(R, E1 * F_PX * FACTOR / tau)
-                r_lo = min(R, r_out)
-                area = np.pi * max(r_hi ** 2 - r_lo ** 2, 0.0)
-                bricks = int(np.ceil(area / (32 * c) ** 2))
-                tot_b += bricks
-                tot_v += bricks * 32 * 32
-                if bricks:
-                    out.append("L%d %d" % (k, bricks))
-                E_prev = E
-                if r_hi >= R:
-                    break
-            print("  %-30s tau %.0f px: %6d bricks %5.2f M vertices (%s) [%s]" % (name, tau, tot_b, tot_v / 1e6, ", ".join(out), caps))
+        for a_app in (1.0, 0.5, 0.1):
+            for tau in (1.0, 2.0, 4.0):
+                E_prev, tot_b, tot_v, out = 0.0, 0, 0, []
+                for k in range(0, 12):
+                    c = pitch * 2 ** k
+                    E = max(0.1 * c, a_app * pitch if k == 1 else 0.0, E_prev)        # monotone; L1 carries the L0 cubes' appearance
+                    r_out = min(R, E * F_PX * FACTOR / tau) if k > 0 else 0.0
+                    c1 = pitch * 2 ** (k + 1)
+                    E1 = max(0.1 * c1, a_app * pitch if k + 1 == 1 else 0.0, E)
+                    r_hi = min(R, E1 * F_PX * FACTOR / tau)
+                    area = np.pi * max(r_hi ** 2 - min(R, r_out) ** 2, 0.0)
+                    bricks = int(np.ceil(area / (32 * c) ** 2))
+                    tot_b += bricks
+                    tot_v += bricks * 32 * 32
+                    if bricks:
+                        out.append("L%d %d" % (k, bricks))
+                    E_prev = E
+                    if r_hi >= R:
+                        break
+                print("  %-30s a_app %.1f tau %.0f px: %6d bricks %5.2f M vertices (%s) [%s]" % (name, a_app, tau, tot_b, tot_v / 1e6, ", ".join(out), caps))
 
 
 if __name__ == "__main__":
-    part_a(); part_b(); part_c(); part_d(); part_e(); part_f(); part_g(); part_h()
+    part_a(); part_b(); part_c(); part_c2(); part_d(); part_e(); part_f(); part_g(); part_h()
