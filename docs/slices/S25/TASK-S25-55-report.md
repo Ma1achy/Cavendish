@@ -68,4 +68,9 @@ Diagnoses of **(c)** (stand-ins vs cube shells vs whole-drawn ancestors) and **(
 
 ## Checks
 
-`cargo test -p cav-sim --test lod_transitions_before` (6 quick tests, about 5 s, plus the slow cost test, 40 s), `cargo clippy -p cav-sim -p cav-render -p cav --all-targets -- -D warnings`, `cargo fmt`; `cargo xtask quick` and the slow memtest `slow_the_undo_history_is_bounded_by_bytes` (no scene field was added) — see the PR.
+- `cargo test -p cav-sim --test lod_transitions_before`: 6 quick tests (about 5 s) pass; the slow cost test (40 s) passes.
+- `cargo clippy --workspace --exclude cav-app --all-targets -- -D warnings` clean; `cargo fmt` clean. `cav-app` does not compile on this Linux box (`winit` has no x11/wayland feature here), so it was not checked; it is untouched.
+- `cargo nextest run --workspace --exclude cav-app -E 'not test(gpu_) and not test(slow_)'`: 1,140 pass, 7 fail. One was mine (the recipes test wanted an "Example to read" line in the new recipe) and is fixed. **Six fail identically on a clean `origin/main` (pre-existing, platform sin/cos or fixtures): `cav-core` `the_linear_kernel_s_far_slope`, `validation_c3b_s_far_cells_are_within_their_terms`, `validation_c3b_s_ledger_is_not_vacuous`; `cav-sim` `the_s1_scene_files_are_their_builders`, `folders_save_and_cost_nothing_unused`, `short_scenes_keep_their_bits`.** None was changed.
+- `cargo xtask quick` stops at pyright (4 errors in `python/tests/test_figures.py`, a file this task does not touch, numpy stub version of this box) and at `cav-app`'s winit; the Rust tests were run directly as above.
+- The slow memtest `slow_the_undo_history_is_bounded_by_bytes` passes (no scene field was added; `WorldGpu::swap_log` is the renderer's, not the spec's).
+- GPU, demo and validate tiers not run (no GPU).

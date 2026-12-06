@@ -1,9 +1,12 @@
 # A measure of the level of detail
 
+**Example to read:** `the_hover_criterion_lt1b_passes_the_dead_band_and_fails_the_raw_rule_and_the_boxes`
+in `crates/cav-sim/tests/lod_transitions_before.rs`.
+
 Use this to add a criterion about how the world's levels change (once on approach, in order,
 invisible at the switch, no chatter), and to check it against today's build and against the
-rule that is meant to pass it. The example is `crates/cav-sim/tests/lod_transitions_before.rs`;
-the instruments are `cav_sim::world::lod_audit` and `cav_sim::world::swap_log`.
+rule that is meant to pass it. The instruments are `cav_sim::world::lod_audit` and
+`cav_sim::world::swap_log`.
 
 1. **Write the bound first**, in the head of the test, in numbers and units (frames, bricks of
    level 0, metres, pixels of a 1080-row pane). Do not measure before it is written.
