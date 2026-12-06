@@ -181,9 +181,9 @@ impl LayerSpec {
     #[must_use]
     pub const fn material(&self) -> u8 {
         match self {
-            Self::Slab { material, .. } | Self::HeightField { material, .. } | Self::Structure { material, .. } => {
-                *material
-            }
+            Self::Slab { material, .. }
+            | Self::HeightField { material, .. }
+            | Self::Structure { material, .. } => *material,
         }
     }
 }

@@ -1010,7 +1010,13 @@ mod tests {
         // is committed.
         let write = std::env::var_os("CAV_WRITE_SCENES").is_some();
         let rewrite = std::env::var_os("CAV_REWRITE_SCENES").is_some();
-        for build in S1_SCENES.into_iter().chain(S2_SCENES).chain(S3_SCENES).chain(S4_SCENES).chain(S25_SCENES).chain(S5_SCENES)
+        for build in S1_SCENES
+            .into_iter()
+            .chain(S2_SCENES)
+            .chain(S3_SCENES)
+            .chain(S4_SCENES)
+            .chain(S25_SCENES)
+            .chain(S5_SCENES)
         {
             let scene = build();
             assert_eq!(scene.validate(), Ok(()), "{}", scene.name);

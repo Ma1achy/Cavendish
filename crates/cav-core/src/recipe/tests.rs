@@ -708,7 +708,8 @@ fn lattice(kind: Structure, seed: u64, step: f64) -> (usize, usize) {
             for k in 0..n(size[2]) {
                 let (x, y, z) = (i as f64 * step - 1.0, j as f64 * step - 1.0, k as f64 * step - 1.0);
                 if kind.contains(x, y, z, seed) {
-                    let within = x >= 0.0 && x <= size[0] && y >= 0.0 && y <= size[1] && z >= 0.0 && z <= size[2];
+                    let within =
+                        x >= 0.0 && x <= size[0] && y >= 0.0 && y <= size[1] && z >= 0.0 && z <= size[2];
                     if within {
                         inside += 1;
                     } else {
@@ -778,7 +779,12 @@ fn a_trees_canopy_is_keyed_by_the_seed() {
         for i in 0..100 {
             for j in 0..100 {
                 for k in 0..60 {
-                    bits.push(Structure::Tree.contains(1.0 + i as f64 * 0.08, 1.0 + j as f64 * 0.08, 7.0 + k as f64 * 0.08, seed));
+                    bits.push(Structure::Tree.contains(
+                        1.0 + i as f64 * 0.08,
+                        1.0 + j as f64 * 0.08,
+                        7.0 + k as f64 * 0.08,
+                        seed,
+                    ));
                 }
             }
         }
@@ -846,10 +852,17 @@ fn structure_chunks_equal_the_raster_oracle() {
                     Some(chunk) => {
                         chunks += 1;
                         let (c, m) = chunk.expand();
-                        assert_eq!((c.as_slice(), m.as_slice()), (counts.as_slice(), materials.as_slice()), "{key:?}");
+                        assert_eq!(
+                            (c.as_slice(), m.as_slice()),
+                            (counts.as_slice(), materials.as_slice()),
+                            "{key:?}"
+                        );
                         matter += c.iter().filter(|n| **n > 0).count();
                     }
-                    None => assert!(counts.iter().all(|n| *n == 0), "{key:?}: the oracle has matter the chunk lacks"),
+                    None => assert!(
+                        counts.iter().all(|n| *n == 0),
+                        "{key:?}: the oracle has matter the chunk lacks"
+                    ),
                 }
             }
         }
@@ -869,4 +882,52 @@ fn structure_chunks_equal_the_raster_oracle() {
         }
     }
     assert!(bare_matter < matter, "{bare_matter} against {matter}");
+}
+
+/// Criterion: the collision boxes of a structure hold all of its matter (no matter point outside
+/// every box), keep the air that matters (the bridge's gap, the arch's opening, the cave: no box
+/// reaches the lattice points there), and for the box-shaped structures are exactly the matter.
+/// Control: the boxes of another structure do not hold the matter.
+#[test]
+fn a_structures_collision_boxes_hold_it_and_keep_its_gap() {
+    use Structure::*;
+    let in_boxes = |k: Structure, x: f64, y: f64, z: f64| {
+        k.boxes()
+            .iter()
+            .any(|(lo, hi)| x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2])
+    };
+    for kind in ALL_STRUCTURES {
+        let size = kind.size();
+        let step = 0.05;
+        let (mut matter, mut missed, mut extra) = (0usize, 0usize, 0usize);
+        for i in 0..=((size[0] / step) as usize) {
+            for j in 0..=((size[1] / step) as usize) {
+                for k in 0..=((size[2] / step) as usize) {
+                    let (x, y, z) =
+                        (i as f64 * step + 0.0123, j as f64 * step + 0.0123, k as f64 * step + 0.0123);
+                    let m = kind.contains(x, y, z, 1);
+                    let b = in_boxes(kind, x, y, z);
+                    matter += usize::from(m);
+                    missed += usize::from(m && !b);
+                    extra += usize::from(b && !m);
+                }
+            }
+        }
+        assert!(matter > 0);
+        assert_eq!(missed, 0, "{}: {missed} matter points outside the boxes", kind.name());
+        if !matches!(kind, Tree | Arch) {
+            assert_eq!(extra, 0, "{}: boxes hold {extra} points of air", kind.name());
+        }
+    }
+    // The gaps stay open.
+    assert!(!in_boxes(Bridge, 10.0, 4.0, 1.5) && !in_boxes(Overhang, 5.5, 3.0, 2.0));
+    assert!(
+        !in_boxes(Arch, 3.8, 1.0, 1.0) && !in_boxes(Arch, 2.5, 1.0, 1.5) && in_boxes(Arch, 3.8, 1.0, 3.5)
+    );
+    assert!(
+        in_boxes(Tree, 5.0, 5.0, 3.0) && !in_boxes(Tree, 1.0, 1.0, 3.0),
+        "the trunk is solid and the ground beside it is clear"
+    );
+    // Control: the pole's box does not hold the bridge's deck.
+    assert!(!Pole.boxes().iter().any(|(lo, hi)| lo[0] <= 10.0 && 10.0 <= hi[0]));
 }

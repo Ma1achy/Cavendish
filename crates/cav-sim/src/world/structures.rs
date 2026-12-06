@@ -74,7 +74,11 @@ pub fn plaza_layers(material: u8, origin: [f64; 3]) -> Vec<LayerSpec> {
                 layers.push(LayerSpec::Structure { material, kind: kind.into(), at });
             }
             _ => {
-                layers.push(LayerSpec::Structure { material, kind: kind.into(), at: [x, origin[1], origin[2]] });
+                layers.push(LayerSpec::Structure {
+                    material,
+                    kind: kind.into(),
+                    at: [x, origin[1], origin[2]],
+                });
                 // The wire shares the pole's place; the others are a gap apart.
                 if kind != Structure::Pole {
                     x += kind.size()[0] + ROW_GAP;
@@ -419,7 +423,11 @@ pub fn recipe_for(kind: Structure, lift: usize) -> (Recipe, [f64; 3], [f64; 3]) 
     let at = place(kind, lift);
     let size = kind.size();
     let extent = [at[0] + size[0] + MARGIN, at[1] + size[1] + MARGIN, at[2] + size[2] + 0.5];
-    let ground = Layer::Slab { material: 0, lo: [0.0, 0.0, 0.0], hi: [extent[0], extent[1], GROUND + lift as f64 * PITCH] };
+    let ground = Layer::Slab {
+        material: 0,
+        lo: [0.0, 0.0, 0.0],
+        hi: [extent[0], extent[1], GROUND + lift as f64 * PITCH],
+    };
     let piece = Layer::Structure { material: 0, kind, at };
     (Recipe { seed: 1, layers: vec![piece, ground] }, at, extent)
 }
@@ -460,7 +468,8 @@ impl Fixture {
             for ky in 0..n[1].div_ceil(side) {
                 for kx in 0..n[0].div_ceil(side) {
                     let key = ChunkKey { x: kx as i64, y: ky as i64, z: kz as i64 };
-                    let Some(chunk) = generator.chunk(&grid_spec, key).expect("a chunk of the fixture") else {
+                    let Some(chunk) = generator.chunk(&grid_spec, key).expect("a chunk of the fixture")
+                    else {
                         continue;
                     };
                     let (counts, _) = chunk.expand();
@@ -469,7 +478,11 @@ impl Fixture {
                             for lx in 0..side {
                                 let c = [kx * side + lx, ky * side + ly, kz * side + lz];
                                 // Half the 2 × 2 × 2 samples, or more: a cell is matter.
-                                if c[0] < n[0] && c[1] < n[1] && c[2] < n[2] && counts[lx + side * (ly + side * lz)] >= 4 {
+                                if c[0] < n[0]
+                                    && c[1] < n[1]
+                                    && c[2] < n[2]
+                                    && counts[lx + side * (ly + side * lz)] >= 4
+                                {
                                     grid.set(c, true);
                                 }
                             }
@@ -501,9 +514,15 @@ impl Fixture {
                 Feature { name: "slab", thickness: 1.5, region: region([4.0, 0.0, 4.5], [7.0, 6.0, 6.0]) },
                 Some(Gap { region: region([4.0, 0.0, 0.0], [7.0, 6.0, 4.5]), extent: 4.5 }),
             ),
-            Structure::Wall => (Feature { name: "wall", thickness: 0.3, region: region([0.0; 3], size) }, None),
-            Structure::Pole => (Feature { name: "pole", thickness: 0.1, region: region([0.0; 3], size) }, None),
-            Structure::Wire => (Feature { name: "wire", thickness: 0.1, region: region([0.0; 3], size) }, None),
+            Structure::Wall => {
+                (Feature { name: "wall", thickness: 0.3, region: region([0.0; 3], size) }, None)
+            }
+            Structure::Pole => {
+                (Feature { name: "pole", thickness: 0.1, region: region([0.0; 3], size) }, None)
+            }
+            Structure::Wire => {
+                (Feature { name: "wire", thickness: 0.1, region: region([0.0; 3], size) }, None)
+            }
         };
         // The feature's cells: structure matter in the box, the ground excluded (the arch's box
         // starts at the ground's top, the others' at or above it).

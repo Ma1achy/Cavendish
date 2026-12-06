@@ -66,6 +66,40 @@ The same steps, plus its `Solid` arms in `LayerSolid` (`bounds`, `contains`, a c
 `cover`) and a case in `Recipe::validate`. A layer's `bounds` must hold every cell it fills (the
 voxeliser skips pieces whose bounds do not reach the chunk).
 
+## A new structure (`Structure`), and the structure fixtures
+
+A **structure** is a fixed full-3D shape that no height field can hold (a bridge over its gap, an
+arch, an overhang over a cave, a tree, a wall, a pole, a wire): `Layer::Structure { material,
+kind, at }`, `at` the south-west-bottom corner of its box, the shape in its own frame
+(`crates/cav-core/src/recipe/structures.rs`). It exists so that the level-of-detail work has
+scenes whose gaps and thin parts are the thing to keep (`docs/research/lod-transitions.md` §11;
+`LT-11`). To add one:
+
+1. A variant of `Structure` with its `size`, `name` and `tag`/`from_tag` (the next tag byte: the tags
+   are in the recipe's canonical bytes, so never reuse one), its arm in `contains` (the same
+   rules as above: comparisons, `+ − × ÷ √`, `floor` and integer hashes; the source check scans the
+   file) and its `boxes` (the collision boxes the walk camera's occupancy uses:
+   `crates/cav-app/src/occupancy.rs`; they must hold all the matter and keep the gaps open).
+2. The same variant in `StructureSpec` (`crates/cav-sim/src/world/recipe.rs`) and its two
+   conversions; add it to `ALL_STRUCTURES` and to `plaza_layers` if it belongs in the row of the
+   `thin3d` scene (`dev::thin3d`, then `CAV_WRITE_SCENES=1` and read the diff of
+   `scenes/dev/thin3d.ron`).
+3. A fixture in `Fixture::build` (`crates/cav-sim/src/world/structures.rs`): the feature that must
+   stay present (its box and its thickness) and the gap that must stay open, if it has one; a row in
+   `FRACTION` of `crates/cav-sim/src/world/structures/tests.rs` (the measured numbers of the
+   fraction field per level, which a change of rule has to move knowingly) and its digest in
+   `slow_the_fixtures_are_their_analytic_matter`.
+4. `RECIPE_VERSION` does not change (a variant is only added); an existing structure's shape
+   changing does change its chunks: bump it, and say so in the slice notes.
+
+The fixtures measure `LT-11` on the CPU: `Fixture::level(rule, s)` draws the fixture at cells of
+`s` finest cells by a [`Rule`] (height field, majority, any-cover, the fraction field) and reports the
+two-sided `E` (whole, and the feature's own with the ground excluded), the share of the gap's air
+kept, the feature's recall and the volume ratio; `Fixture::lt11(level, stored_e)` is the verdict
+(gap kept at least 95 % **and** recall at least 0.5 or the node's stored `E` at least 0.8 of the
+feature's thickness). A new coarse rule is held to it by passing its own drawn grid to
+`Fixture::e`, `air_kept` and `recall`.
+
 ## What a change to a chunk costs
 
 A change that makes any chunk come out differently bumps `RECIPE_VERSION` (recipes) and

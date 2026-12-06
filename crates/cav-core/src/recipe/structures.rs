@@ -150,11 +150,59 @@ impl Structure {
             }
             Self::Overhang => {
                 within(y, 0.0, 6.0)
-                    && ((within(x, 0.0, 4.0) && within(z, 0.0, 9.0)) || (within(x, 4.0, 7.0) && within(z, 4.5, 6.0)))
+                    && ((within(x, 0.0, 4.0) && within(z, 0.0, 9.0))
+                        || (within(x, 4.0, 7.0) && within(z, 4.5, 6.0)))
             }
             Self::Wall => within(x, 0.0, 10.0) && within(y, 0.0, 0.3) && within(z, 0.0, 3.0),
             Self::Pole => within(x, 0.0, 0.1) && within(y, 0.0, 0.1) && within(z, 0.0, 6.0),
             Self::Wire => within(x, 0.0, 5.0) && within(y, 0.0, 0.1) && within(z, 0.0, 0.1),
+        }
+    }
+
+    /// Boxes that together hold the structure, `(lo, hi)` in its own frame, metres: for collision
+    /// (the walk camera's occupancy), not for the matter. They are exact for the parts that are
+    /// boxes (the bridge's deck, piers, posts and rail, the overhang, the wall, the pole, the
+    /// wire); the arch's ring is a staircase of 0.2 m columns that holds it (a little thicker, the
+    /// opening kept); the tree is its trunk's box, its branches' and canopy's boxes as one: the
+    /// clearance under the crown is kept.
+    #[must_use]
+    pub fn boxes(self) -> Vec<([f64; 3], [f64; 3])> {
+        match self {
+            Self::Bridge => {
+                let mut out = vec![
+                    ([0.0, 0.0, 3.0], [20.0, 8.0, 4.0]),
+                    ([0.0, 0.0, 0.0], [1.0, 8.0, 3.0]),
+                    ([19.0, 0.0, 0.0], [20.0, 8.0, 3.0]),
+                    ([0.0, 0.0, 4.9], [20.0, 0.1, 5.0]),
+                    ([0.0, 7.9, 4.9], [20.0, 8.0, 5.0]),
+                ];
+                for k in 0..20 {
+                    let x = f64::from(k);
+                    out.push(([x, 0.0, 4.0], [x + 0.1, 0.1, 5.0]));
+                    out.push(([x, 7.9, 4.0], [x + 0.1, 8.0, 5.0]));
+                }
+                out
+            }
+            Self::Tree => vec![
+                ([4.6, 4.6, 0.0], [5.4, 5.4, 7.0]),
+                ([1.5, 1.5, 6.0], [8.5, 8.5, 12.4]), // branches and canopy
+            ],
+            Self::Arch => (0..38)
+                .map(|c| {
+                    let (x0, x1) = (f64::from(c) * 0.2, f64::from(c) * 0.2 + 0.2);
+                    // The distances from the axis (x = 3.8) of the column's nearest and farthest edges.
+                    let (d0, d1) = (x0 - 3.8, x1 - 3.8);
+                    let near = if d0 <= 0.0 && d1 >= 0.0 { 0.0 } else { d0.abs().min(d1.abs()) };
+                    let far = d0.abs().max(d1.abs());
+                    let hi = (14.44 - near * near).max(0.0).sqrt().min(3.8);
+                    let lo = if far < 3.0 { (9.0 - far * far).sqrt() } else { 0.0 };
+                    ([x0, 0.0, lo], [x1, 2.0, hi])
+                })
+                .collect(),
+            Self::Overhang => vec![([0.0, 0.0, 0.0], [4.0, 6.0, 9.0]), ([4.0, 0.0, 4.5], [7.0, 6.0, 6.0])],
+            Self::Wall => vec![([0.0, 0.0, 0.0], [10.0, 0.3, 3.0])],
+            Self::Pole => vec![([0.0, 0.0, 0.0], [0.1, 0.1, 6.0])],
+            Self::Wire => vec![([0.0, 0.0, 0.0], [5.0, 0.1, 0.1])],
         }
     }
 
@@ -179,7 +227,7 @@ impl Structure {
 
     fn tree(x: f64, y: f64, z: f64, seed: u64) -> bool {
         let (dx, dy) = (x - 5.0, y - 5.0);
-        if z >= 0.0 && z <= 7.0 && dx * dx + dy * dy <= 0.16 {
+        if within(z, 0.0, 7.0) && dx * dx + dy * dy <= 0.16 {
             return true; // the trunk
         }
         // Branches: capsules of 0.1 m radius from (5, 5, 6) to 3 m out and 1.8 m up.

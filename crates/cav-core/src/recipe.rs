@@ -882,7 +882,8 @@ impl Recipe {
                     2 => {
                         let material = cur.byte()?;
                         let tag = cur.byte()?;
-                        let kind = Structure::from_tag(tag).ok_or_else(|| format!("structure tag {tag} is not 0 to 6"))?;
+                        let kind = Structure::from_tag(tag)
+                            .ok_or_else(|| format!("structure tag {tag} is not 0 to 6"))?;
                         let at = [cur.f64()?, cur.f64()?, cur.f64()?];
                         layers.push(Layer::Structure { material, kind, at });
                     }
@@ -981,10 +982,7 @@ impl<'a> RecipeCursor<'a> {
 /// The bounding box of structure `kind` placed at `at`, metres.
 fn structure_box(kind: Structure, at: [f64; 3]) -> Aabb {
     let size = kind.size();
-    Aabb::new(
-        Vec3::from_array(at),
-        Vec3::new(at[0] + size[0], at[1] + size[1], at[2] + size[2]),
-    )
+    Aabb::new(Vec3::from_array(at), Vec3::new(at[0] + size[0], at[1] + size[1], at[2] + size[2]))
 }
 
 /// One layer made into a [`Solid`], with the recipe's seed.
