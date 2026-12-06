@@ -590,9 +590,11 @@ pub struct BodySpec {
     /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
     /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
     /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
-    /// its `motion` and `orientation` carry the whole figure. Not written when absent.
+    /// its `motion` and `orientation` carry the whole figure. Not written when absent. Boxed, so
+    /// that a body with no rig costs one pointer and not a skeleton (a scene of a thousand bodies
+    /// is held whole, twice, in every undo step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rig: Option<crate::rig::RigSpec>,
+    pub rig: Option<Box<crate::rig::RigSpec>>,
     /// When it comes into being, seconds; from the start if absent.
     #[serde(default)]
     #[schemars(range(min = -1.0e12, max = 1.0e12))]

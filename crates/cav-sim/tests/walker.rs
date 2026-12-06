@@ -48,7 +48,7 @@ fn starter() -> BodySpec {
 }
 
 fn rig_of(body: &BodySpec) -> RigSpec {
-    body.rig.clone().unwrap()
+    *body.rig.clone().unwrap()
 }
 
 /// A three-bone chain with awkward axes: for the kinematics against a hand composition.

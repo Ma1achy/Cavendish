@@ -6,6 +6,8 @@ Prints, for the test's chain (three bones, step_frequency 1.5) at times k/64 + 1
 CAV_FK_DUMP=1). With no input it prints the exact images only. A record, left as written.
 """
 
+from __future__ import annotations
+
 import sys
 from mpmath import mp, mpf, sin, cos, pi, matrix
 

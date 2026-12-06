@@ -256,8 +256,8 @@ starter in `scenes/starters.ron`.
 
 What it does not do yet, said so that nobody looks for it: the feet are not planted (the speed is the
 path's; `Gait::speed` is `stride · step_frequency` for a path to match), a clip of an imported rig
-(`Gait::Clip`) is refused in words until TASK-S6-17, and a cage that blends between bones
-(`Skin::Cage`) is TASK-S6-08's.
+(`Gait::Clip`) is refused in words until TASK-S6-17, and a skinned cage that blends between bones
+is TASK-S6-08's.
 
 ## A new field of a body
 

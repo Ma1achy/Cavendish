@@ -614,6 +614,31 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
         });
     }
 
+    // Rig: a walker's skeleton (TASK-S6-02), every field under `rig` (each bone's name, parent,
+    // joint, part and mass, the gait and the skin) as rows, each bone under a header of its own.
+    if let Some(rig) = &body.rig {
+        let rig_path = format!("{at}.rig");
+        let menu = |shell: &mut Shell, ui: &mut egui::Ui| part_menu(shell, ui, &rig_path);
+        let title = format!("Rig · {} bones", rig.bones.len());
+        card(shell, ui, "inspector", "inspector/rig", &title, "body", true, Some(&menu), |shell, ui| {
+            let whole = under(&entries, &rig_path);
+            for (i, bone) in rig.bones.iter().enumerate() {
+                let bone_path = format!("{rig_path}.bones[{i}]");
+                ui.label(
+                    RichText::new(format!("Bone {} · {}", i + 1, bone.name))
+                        .size(theme::BODY_PT)
+                        .color(theme::STRONG),
+                );
+                let fields = under(&entries, &bone_path);
+                crate::editors::draw_rows(shell, ui, "inspector/rig", &bone_path, &fields);
+            }
+            // What is under the rig but not under a bone: its gait and its skin.
+            let rest: Vec<Entry> =
+                whole.into_iter().filter(|e| !e.path.starts_with(&format!("{rig_path}.bones"))).collect();
+            crate::editors::draw_rows(shell, ui, "inspector/rig", &rig_path, &rest);
+        });
+    }
+
     // Motion: its kind, then its numbers (its anchor is the Transform's).
     let motion_path = format!("{at}.motion");
     let motion: Vec<Entry> = under(&entries, &motion_path)
