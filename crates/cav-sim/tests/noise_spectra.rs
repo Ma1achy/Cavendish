@@ -386,3 +386,91 @@ fn shared_noise_has_its_coherence() {
         assert!(((mean - 0.3) / se).abs() > 5.0, "control: no group is not ρ = 0.3 in bin {b}");
     }
 }
+
+/// Every cell's signed z of every kind for one seed: `(kind, z per bin)`. The same specs as the
+/// case; no assertions.
+fn all_z(seed: u64) -> Vec<(&'static str, Vec<f64>)> {
+    let z_of = |cells: &[Cell]| cells.iter().map(|c| (c.measured - c.model) / c.error).collect::<Vec<f64>>();
+    let spec =
+        |colour: Vec<Psd>, white: Option<f64>| NoiseSpec { seed, white, colour, ..NoiseSpec::default() };
+    let kinds: [(&'static str, NoiseSpec, f64); 5] = [
+        ("white", spec(vec![], Some(1.0e-4)), 0.0),
+        (
+            "1/f",
+            spec(
+                vec![Psd::Power { amplitude: 1.0e-4, exponent: 1.0, f_low: Some(1.0e-4), f_high: Some(0.2) }],
+                None,
+            ),
+            0.0,
+        ),
+        (
+            "walk",
+            spec(vec![Psd::Power { amplitude: 1.0e-5, exponent: 2.0, f_low: None, f_high: None }], None),
+            0.0,
+        ),
+        ("lorentzian", spec(vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 20.0 }], None), 0.0),
+        ("short", spec(vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 0.02 }], None), 0.7e-3),
+    ];
+    kinds
+        .into_iter()
+        .map(|(name, spec, offset)| {
+            let segments = welch(&series_at(&spec, 0, SHOTS, offset), LENGTH);
+            (name, z_of(&compare(&segments, LENGTH, &bins(), &model_of(&spec))))
+        })
+        .collect()
+}
+
+/// Scratch measurement for the follow-up on the case's margin: the z of every cell over `SEEDS`
+/// seeds (default 40), printed as tables; no assertion. `SEEDS=100 cargo nextest run ... --no-capture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn slow_psd_z_distribution() {
+    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    let runs: Vec<Vec<(&'static str, Vec<f64>)>> = (0..seeds).map(|s| all_z(10_000 + s)).collect();
+    let mut all = Vec::new();
+    for (k, name) in runs[0].iter().map(|(n, _)| *n).enumerate() {
+        let bins = runs[0][k].1.len();
+        let z: Vec<f64> = runs.iter().flat_map(|r| r[k].1.clone()).collect();
+        let mean = z.iter().sum::<f64>() / z.len() as f64;
+        let var = z.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (z.len() - 1) as f64;
+        let over = z.iter().filter(|v| v.abs() > 3.0).count();
+        println!(
+            "{name}: n {} mean {mean:+.3} sd {:.3} |z|>3 {over} ({:.2}%)",
+            z.len(),
+            var.sqrt(),
+            100.0 * over as f64 / z.len() as f64
+        );
+        let per_bin: Vec<String> = (0..bins)
+            .map(|b| {
+                let col: Vec<f64> = runs.iter().map(|r| r[k].1[b]).collect();
+                let m = col.iter().sum::<f64>() / col.len() as f64;
+                let v = col.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (col.len() - 1) as f64;
+                format!("{m:+.2}/{:.2}", v.sqrt())
+            })
+            .collect();
+        println!("  per bin mean/sd: {}", per_bin.join(" "));
+        all.extend(z);
+    }
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
+    let sd = (all.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (all.len() - 1) as f64).sqrt();
+    let over = all.iter().filter(|v| v.abs() > 3.0).count();
+    println!(
+        "all: n {} mean {mean:+.3} sd {sd:.3} |z|>3 {over} ({:.3}%)",
+        all.len(),
+        100.0 * over as f64 / all.len() as f64
+    );
+    // The case's statistic per seed pair: the max |z| over both seeds' cells.
+    let stat: Vec<f64> = runs
+        .iter()
+        .map(|r| r.iter().flat_map(|(_, z)| z.iter()).fold(0.0f64, |a, v| a.max(v.abs())))
+        .collect();
+    let mut sorted = stat.clone();
+    sorted.sort_by(f64::total_cmp);
+    println!(
+        "max |z| over one seed's 100 cells: min {:.2} median {:.2} max {:.2}; share over 3.0: {:.0}%",
+        sorted[0],
+        sorted[sorted.len() / 2],
+        sorted[sorted.len() - 1],
+        100.0 * stat.iter().filter(|v| **v > 3.0).count() as f64 / stat.len() as f64
+    );
+}
