@@ -335,13 +335,28 @@ pub fn launches(spec: &SceneSpec) -> Result<Vec<Time>, String> {
 /// # Errors
 /// When it is more than [`MAX_SHOTS`].
 pub fn most_launches(spec: &SceneSpec, cycle: f64) -> Result<usize, String> {
-    let schedule = &spec.array.schedule;
-    let most = (spec.duration / schedule.shortest_cycle(cycle).max(f64::MIN_POSITIVE)).ceil();
+    most_launches_of(spec, &spec.array.schedule, cycle)
+}
+
+/// [`most_launches`] for a tower with its own `schedule` (its start, end and count too): the
+/// shots between its start and its stop at the shortest cycle it allows, and no more than its
+/// `count`.
+///
+/// # Errors
+/// When it is more than [`MAX_SHOTS`].
+pub fn most_launches_of(
+    spec: &SceneSpec,
+    schedule: &crate::ScheduleSpec,
+    cycle: f64,
+) -> Result<usize, String> {
+    let span = (schedule.stop(spec.duration) - schedule.start).max(0.0);
+    let by_time = (span / schedule.shortest_cycle(cycle).max(f64::MIN_POSITIVE)).ceil();
+    // A `count` bounds it too; written in `f64` so a count past `usize` still compares.
+    let most = schedule.count.map_or(by_time, |count| by_time.min(count as f64));
     if !(most.is_finite() && most <= MAX_SHOTS as f64) {
         return Err(format!(
-            "the timeline holds {most} shots ({} s at one every {} s); a signal is computed for at most \
+            "the timeline holds {most} shots ({span} s at one every {} s); a signal is computed for at most \
              {MAX_SHOTS}; read a window of it (`Shots::window`, `cav run --from --to`)",
-            spec.duration,
             schedule.shortest_cycle(cycle)
         ));
     }
@@ -380,10 +395,11 @@ pub fn shots(spec: &SceneSpec) -> Result<Shots, String> {
 
 fn shots_checked(spec: &SceneSpec, check: impl FnOnce(usize) -> Result<(), String>) -> Result<Shots, String> {
     let instruments = spec.array.instruments();
+    let schedules = spec.array.schedules();
     // Each tower's most, and their sum, before anything is made.
     let mut most = Vec::with_capacity(instruments.len());
-    for instrument in &instruments {
-        most.push(most_launches(spec, instrument.cycle)?);
+    for (instrument, schedule) in instruments.iter().zip(&schedules) {
+        most.push(most_launches_of(spec, schedule, instrument.cycle)?);
     }
     let budget = most.iter().try_fold(0usize, |sum, n| sum.checked_add(*n)).unwrap_or(usize::MAX);
     if budget > MAX_SIGNAL_VALUES {
@@ -405,34 +421,40 @@ fn build(
 ) -> Result<Shots, String> {
     use crate::timing::TowerClock;
     let instruments = spec.array.instruments();
+    let schedules = spec.array.schedules();
     let offsets: Vec<f64> = spec.array.towers.iter().map(|tower| tower.timing.offset).collect();
-    // Towers of one cycle launch together: one clock a cycle, by its bits.
-    let mut clocks: Vec<(u64, TowerClock)> = Vec::new();
+    // Towers of one cycle and one schedule launch together: one clock for each pair (the cycle by
+    // its bits). A tower with a schedule of its own has a clock of its own.
+    // (The schedule is compared by its bits, as its JSON text: `-0.0` is not `0.0` to a clock.)
+    let mut clocks: Vec<(u64, String, TowerClock)> = Vec::new();
     let mut ranges = Vec::with_capacity(instruments.len());
     let mut budget = 0usize;
-    for instrument in &instruments {
+    for (instrument, schedule) in instruments.iter().zip(&schedules) {
         let key = instrument.cycle.to_bits();
-        let at = clocks.iter().position(|(cycle, _)| *cycle == key).unwrap_or_else(|| {
-            clocks.push((key, TowerClock::new(&spec.array.schedule, instrument.cycle, spec.duration)));
-            clocks.len() - 1
-        });
+        let text = serde_json::to_string(schedule).unwrap_or_default();
+        let at =
+            clocks.iter().position(|(cycle, own, _)| *cycle == key && *own == text).unwrap_or_else(|| {
+                clocks.push((key, text.clone(), TowerClock::new(schedule, instrument.cycle, spec.duration)));
+                clocks.len() - 1
+            });
         // A walk is summed shot by shot: refuse a run that could pass the bound before summing.
-        if matches!(spec.array.schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
-            let most = (spec.duration
-                / spec.array.schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE))
+        if matches!(schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
+            let by_time = ((schedule.stop(spec.duration) - schedule.start).max(0.0)
+                / schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE))
             .ceil();
+            let most = schedule.count.map_or(by_time, |count| by_time.min(count as f64));
             if !(most.is_finite() && most <= crate::timing::MAX_WALK_SHOTS as f64) {
                 return Err(format!(
                     "a walk-jittered schedule is summed shot by shot, and a timeline of {} s at one shot every {} s \
                      may hold {most} shots, more than the {} that can be reached; shorten the timeline or use jitter \
                      about a grid",
                     spec.duration,
-                    spec.array.schedule.shortest_cycle(instrument.cycle),
+                    schedule.shortest_cycle(instrument.cycle),
                     crate::timing::MAX_WALK_SHOTS
                 ));
             }
         }
-        let range = clocks[at].1.range(from, to)?;
+        let range = clocks[at].2.range(from, to)?;
         let n = range.end - range.start;
         if n > MAX_SHOTS as u64 {
             return Err(format!(
@@ -458,7 +480,7 @@ fn build(
     let mut warnings = Vec::new();
     for (tower, instrument) in instruments.iter().enumerate() {
         let (at, range) = &ranges[tower];
-        let tower_clock = &clocks[*at].1;
+        let tower_clock = &clocks[*at].2;
         let flight = 2.0 * instrument.half_sequence;
         for (k, launch) in tower_clock.launches(range.clone()) {
             valid.push(tower_clock.taken_at(tower, k, launch));
