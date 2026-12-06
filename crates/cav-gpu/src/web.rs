@@ -14,6 +14,10 @@ impl Gpu {
         Err("in the browser the device is the page's own, handed over with `Gpu::from_parts`; none is made here".into())
     }
 
+    pub(crate) fn poll_cleanup(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     /// Runs `work`. A page cannot wait for an error scope, so a validation error raised while it
     /// ran is not turned into an `Err` here: the browser reports it in its console (wgpu installs
     /// no handler of its own on the web, and nor does eframe), and the page goes on.

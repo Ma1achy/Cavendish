@@ -2193,6 +2193,23 @@ impl Engine {
     pub const fn forward_bytes(&self) -> usize {
         self.forward.kept_bytes()
     }
+
+    /// Reports all CPU subsystems owned by this engine (and the process's [`crate::forward::world_store`]
+    /// if initialised) into `ledger` (`docs/research/profiler.md` §4.1).
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.world.memory(ledger);
+        self.forward.memory(ledger);
+        if let Some((_, cmp_fwd)) = &self.compare {
+            cmp_fwd.memory(ledger);
+        }
+        if let Some(ws) = crate::forward::world_store_if_init() {
+            ws.memory(ledger);
+        }
+        self.voxels.memory(ledger);
+        self.history.memory(ledger);
+        let journal_resident = self.journal.capacity() * size_of::<Command>() + self.journal_bytes;
+        ledger.record("journal", journal_resident as u64, Some(self.journal_budget as u64));
+    }
 }
 
 /// A pane's home view: the first pane is the isometric perspective; the next three are the plan,

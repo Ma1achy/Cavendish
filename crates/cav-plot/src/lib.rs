@@ -23,9 +23,9 @@
 //! ```
 //!
 //! ## What it may depend on
-//! `cav-core`, `cav-sim`, `cav-engine`, `cav-gpu`, `cav-render`; `egui` and `egui-wgpu` (never
-//! `eframe` or `winit`: nothing here opens a window); `serde_json`; `skrifa`, which egui already
-//! compiles, for glyph outlines. The PDF writer is in-house.
+//! `cav-core`, `cav-prof`, `cav-sim`, `cav-engine`, `cav-gpu`, `cav-render`; `egui` and `egui-wgpu`
+//! (never `eframe` or `winit`: nothing here opens a window); `serde_json`; `skrifa`, which egui
+//! already compiles, for glyph outlines. The PDF writer is in-house.
 //!
 //! ## Units
 //! A drawing is in points (1/72 inch), y down. A figure's size is stated in millimetres, a

@@ -114,6 +114,31 @@ impl WorldSave {
         self.bytes
     }
 
+    /// Configured byte ceiling on packed chunk records (`PR-M4` single source of truth).
+    #[must_use]
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Resident heap bytes owned by this `WorldSave`: `BTreeMap` node spine, per-region 512-slot
+    /// `Box<[Option<Arc<[u8]>>; SLOTS]>` tables (`8 KiB` per region), and `Arc<[u8]>` headers +
+    /// payload bytes for every stored chunk.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::btreemap_heap_bytes;
+        let region_tables = self.regions.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let chunk_arcs: usize = self.regions.values().map(|r| r.present * 16 + r.bytes).sum();
+        btreemap_heap_bytes::<ChunkKey, RegionData>(self.regions.len())
+            + btreemap_heap_bytes::<ChunkKey, ()>(self.vacated_dirty.len())
+            + region_tables
+            + chunk_arcs
+    }
+
+    /// Reports resident heap bytes and `self.cap` into `ledger` under `"world_save"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("world_save", self.resident_bytes() as u64, Some(self.cap as u64));
+    }
+
     /// How many 8³-chunk regions hold at least one recorded chunk.
     #[must_use]
     pub fn region_count(&self) -> usize {
