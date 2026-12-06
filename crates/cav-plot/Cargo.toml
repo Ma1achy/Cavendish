@@ -14,6 +14,7 @@ prof = ["cav-sim/prof", "cav-engine/prof", "cav-render/prof"]
 cav-core.workspace = true
 cav-engine = { workspace = true, default-features = false }
 cav-gpu.workspace = true
+cav-prof = { workspace = true, default-features = false }
 cav-render = { workspace = true, default-features = false }
 cav-sim = { workspace = true, default-features = false }
 egui.workspace = true

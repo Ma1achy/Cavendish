@@ -5,7 +5,7 @@ Criteria written BEFORE measuring:
       largest inscribed radius of the voxels where the coarse shape and the fine matter disagree, matter
       lost, matter added or air filled alike) is at most 0.5 cell at every level up to the one where the
       feature is thinner than a cell.
-      MOVED AFTER MEASURING (review of PR 386, finding I4; recorded in docs/slices/S25.md section 7.45):
+      MOVED AFTER MEASURING (review of PR 386, finding I4; recorded in docs/slices/S25.md section 7.46):
       the plain fraction rule gives 0.88-0.91 cell on the tree and arch, so T1 became "E is measured, stored
       with the node and at most 1 cell"; the selection rule, not T1, is what keeps the feature visible.
   T2  The bridge's gap: at least 95 % of the air under the deck stays air at every level whose cell is
