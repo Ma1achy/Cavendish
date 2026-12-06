@@ -81,7 +81,7 @@ fn gpu_world_culling_matches_the_cpu() {
         let draw =
             world.prepare(&gpu, pipelines, &frame, &v, &camera, [1600, 1000], true).expect("a frame to draw");
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        world.cull(pipelines, &mut encoder, &draw);
+        world.cull(pipelines, &mut encoder, &draw, None);
         gpu.queue.submit([encoder.finish()]);
         let (indirect, chunks) = world.indirect(&draw);
         let bytes = gpu.read_buffer(indirect.expect("draws")).unwrap();

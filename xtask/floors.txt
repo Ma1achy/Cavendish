@@ -247,6 +247,7 @@
 # worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
 # (start_js_falls_back_from_streaming_and_retries_transient_loads and
 # web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1281 + 2 = 1283.
+# TASK-S11-08 (per-tower noise): 18 new quick tests (cav-core portable 4; cav-sim noise 5, tests/noise 6, noise_spectra N4 1; cav-engine 1; cav-infer 1).
 # Merged: 1295 + 2 (web loader tests from main) = 1297.
 # TASK-S24-07 (saved worlds as recipe + canonical sparse edit delta, and RecipeSpec in WorldSpec;
 # K6, X6): 11 new quick tests (cav-core: recipe_bytes_round_trip_and_refuse_corrupt_headers,
@@ -260,8 +261,10 @@
 # recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
 # paper_draws_recipe_and_overridden_world_outlines): quick 1283 + 11 = 1294.
 # TASK-S29-05 (main): quick 1294 + 3 = 1297; TASK-S6-11 (main): quick 1325; merged with TASK-S25-39: quick 1325 + 14 = 1339.
-# fix/crb-case-runtime: 1 new quick test (the_fixed_rule_bound_can_fail): quick 1339 + 1 = 1340.
-quick 1340
+# TASK-S25-38 (blocking_poll_choke_point in cav-gpu), measured on the build PC after the merge with
+# TASK-S11-08: quick 1360 + 1 = 1361.
+# fix/crb-case-runtime: 1 new quick test (the_fixed_rule_bound_can_fail): quick 1361 + 1 = 1362.
+quick 1362
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -273,7 +276,8 @@ quick 1340
 # TASK-S25-39 (gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer and
 # gpu_pr_m2a_eight_cycle_render_holds_gpu_ledger_exact in cav-render): gpu 88 + 2 = 90.
 # PR #373 re-review M1: gpu_ui_textures_are_gpu_bytes_not_cpu_owners in cav-plot: gpu 90 + 1 = 91.
-gpu 91
+# TASK-S25-38, measured on the build PC (verifier A) with main at a62819fc: gpu 106.
+gpu 106
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
@@ -286,8 +290,9 @@ gpu 91
 # B6 whitening algebra), slow 77 + 3 = 80.
 # TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
 # slow 80 + 1 = 81.
-# fix/crb-case-runtime: B4 split into four cases (+3 slow), one new quick test (the fixed-rule bound's control).
-slow 84
+# TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
+# fix/crb-case-runtime: B4 split into four cases (+3 slow): slow 83 + 3 = 86.
+slow 86
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read

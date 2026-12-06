@@ -345,52 +345,56 @@ fn the_fixed_rule_bound_can_fail() {
     assert!(near > FIXED_RULE_BOUND, "control: {near:e}");
 }
 
-/// B4 split into its four scenes, each a case of its own (500 draws each, as before: 2,000 in all,
-/// every requirement and tolerance as before), so that each stays well under the 300 s watchdog.
-macro_rules! baseline_case {
-    ($test:ident, $name:literal, $preset:expr, $y0:expr, $against:literal) => {
-        cav_validate::case! {
-            test: $test,
-            name: $name,
-            subsystem: "infer",
-            slice: "S11",
-            reference: ClosedForm,
-            against: $against,
-            unit: Relative,
-            tolerance: 0.25,
-            measure: cav_validate::Measured::Error(baseline_attains_crb_excursion($preset, $y0)),
-        }
-    };
+// B4 split into its four scenes, each a case of its own (500 draws each, as before: 2,000 in all,
+// every requirement and tolerance as before), so that each stays well under the 300 s watchdog.
+// Each is declared in full, not by a macro: the validation scan reads declarations from source.
+cav_validate::case! {
+    test: validation_slow_the_baseline_attains_the_crb_aion10_8,
+    name: "infer.baseline_attains_crb.aion10_y8",
+    subsystem: "infer",
+    slice: "S11",
+    reference: ClosedForm,
+    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion(Preset::Aion10, 8.0)),
 }
 
-baseline_case!(
-    validation_slow_the_baseline_attains_the_crb_aion10_8,
-    "infer.baseline_attains_crb.aion10_y8",
-    Preset::Aion10,
-    8.0,
-    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
-);
-baseline_case!(
-    validation_slow_the_baseline_attains_the_crb_aion10_15,
-    "infer.baseline_attains_crb.aion10_y15",
-    Preset::Aion10,
-    15.0,
-    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
-);
-baseline_case!(
-    validation_slow_the_baseline_attains_the_crb_aice_8,
-    "infer.baseline_attains_crb.aice_y8",
-    Preset::Aice,
-    8.0,
-    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
-);
-baseline_case!(
-    validation_slow_the_baseline_attains_the_crb_aice_15,
-    "infer.baseline_attains_crb.aice_y15",
-    Preset::Aice,
-    15.0,
-    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
-);
+cav_validate::case! {
+    test: validation_slow_the_baseline_attains_the_crb_aion10_15,
+    name: "infer.baseline_attains_crb.aion10_y15",
+    subsystem: "infer",
+    slice: "S11",
+    reference: ClosedForm,
+    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion(Preset::Aion10, 15.0)),
+}
+
+cav_validate::case! {
+    test: validation_slow_the_baseline_attains_the_crb_aice_8,
+    name: "infer.baseline_attains_crb.aice_y8",
+    subsystem: "infer",
+    slice: "S11",
+    reference: ClosedForm,
+    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion(Preset::Aice, 8.0)),
+}
+
+cav_validate::case! {
+    test: validation_slow_the_baseline_attains_the_crb_aice_15,
+    name: "infer.baseline_attains_crb.aice_y15",
+    subsystem: "infer",
+    slice: "S11",
+    reference: ClosedForm,
+    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion(Preset::Aice, 15.0)),
+}
 
 /// B6's algebra: the bound with correlated noise, and a baseline that whitens by the same Σ.
 ///
