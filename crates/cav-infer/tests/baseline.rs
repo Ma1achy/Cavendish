@@ -263,64 +263,134 @@ fn slow_the_bank_finds_the_global_optimum() {
     );
 }
 
-/// Runs B4's four gated walker studies (AION-10 and AICE at y₀ = 8 and 15 m, 500 draws each),
+/// The largest difference, radians, between the engine's audited read and the first level of its
+/// Gauss rule (what the fast study reads) over every datum of the truth's window.
+fn fixed_rule_error(preset: Preset, y0: f64) -> f64 {
+    let mut s = Study::walker(preset, y0);
+    let truth = s.truth();
+    s.fast = false;
+    let audited = s.model().unwrap().phase(&truth).unwrap();
+    s.fast = true;
+    let fixed = s.model().unwrap().phase(&truth).unwrap();
+    audited.iter().zip(&fixed).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+}
+
+/// The largest read error B4 allows its fast rule, radians: `10⁻⁴` of one shot's noise (`σ ≈ 7e-5`
+/// rad for `AION-10`), so that data and model share a rule whose difference from the audited read
+/// is invisible to the estimator.
+const FIXED_RULE_BOUND: f64 = 1e-8;
+
+/// B4's walker study (500 draws at `10⁻⁴ rad/√Hz`, `y₀` metres from the centre tower, on `preset`):
 /// asserts every requirement and the σ/2 control, and returns the worst multiplicative excursion
 /// `max(r, 1/r) − 1` of `r = RMSE/√[F⁻¹]ᵢᵢ` (which is ≤ 0.25 iff `r ∈ [0.8, 1.25]`).
-fn baseline_attains_crb_excursion() -> f64 {
+///
+/// Reads use the engine's Gauss rule at its first level and the fit uses forward-difference
+/// Jacobians ([`Study::fast`]); the rule's difference from the audited read at the truth is
+/// asserted below [`FIXED_RULE_BOUND`] first.
+fn baseline_attains_crb_excursion(preset: Preset, y0: f64) -> f64 {
     let threads = cav_sim::read::threads();
+    let tag = format!("{} y0 = {y0}", preset.name());
+    let rule = fixed_rule_error(preset, y0);
+    assert!(
+        rule <= FIXED_RULE_BOUND,
+        "{tag}: the first-level read differs from the audited one by {rule:e} rad"
+    );
     let mut worst = 0.0_f64;
-    for preset in [Preset::Aion10, Preset::Aice] {
-        for y0 in [8.0, 15.0] {
-            let mut s = Study::walker(preset, y0);
-            s.threads = threads;
-            let row = s.run().unwrap();
-            let tag = format!("{} y0 = {y0}", preset.name());
-            assert!(gated(&row), "{tag}: |log r| = {} is above the gate", row.log_r);
-            assert_eq!(row.draws, 500);
-            let ratio = row.ratio();
-            let bias = row.bias_ratio();
-            eprintln!(
-                "{tag}: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias/CRB {bias:.3?} coverage {:.3}",
-                row.snr, row.log_r, row.coverage
-            );
-            for (i, (name, _)) in row.parameters.iter().enumerate() {
-                let r = ratio[i];
-                assert!((0.8..=1.25).contains(&r), "{tag}: RMSE/CRB of {name} is {r}");
-                assert!(bias[i] <= 0.1, "{tag}: |bias|/CRB of {name} is {}", bias[i]);
-                worst = worst.max(r.max(1.0 / r) - 1.0);
-            }
-            assert!((0.63..=0.73).contains(&row.coverage), "{tag}: coverage {}", row.coverage);
-            assert_eq!(row.converged, 500, "{tag}: not every fit converged");
-            assert_eq!(row.on_the_box, 0, "{tag}: a fit ended on the prior box");
-            // Control: the wrong Fisher matrix (σ/2) puts every parameter outside [0.8, 1.25].
-            for (i, &r) in row.ratio_half_sigma().iter().enumerate() {
-                assert!(
-                    !(0.8..=1.25).contains(&r),
-                    "{tag}: the σ/2 control passed for {} ({r})",
-                    row.parameters[i].0
-                );
-                assert!(
-                    r.max(1.0 / r) - 1.0 > 0.25,
-                    "{tag}: control excursion <= 0.25 for {}",
-                    row.parameters[i].0
-                );
-            }
-        }
+    let mut s = Study::walker(preset, y0);
+    s.threads = threads;
+    s.fast = true;
+    let row = s.run().unwrap();
+    assert!(gated(&row), "{tag}: |log r| = {} is above the gate", row.log_r);
+    assert_eq!(row.draws, 500);
+    let ratio = row.ratio();
+    let bias = row.bias_ratio();
+    eprintln!(
+        "{tag}: SNR {:.0} |log r| {:.2e} ratio {ratio:.3?} bias/CRB {bias:.3?} coverage {:.3} \
+         rule error {rule:.1e} rad, reads/draw {:.1}",
+        row.snr, row.log_r, row.coverage, row.reads_per_draw
+    );
+    for (i, (name, _)) in row.parameters.iter().enumerate() {
+        let r = ratio[i];
+        assert!((0.8..=1.25).contains(&r), "{tag}: RMSE/CRB of {name} is {r}");
+        assert!(bias[i] <= 0.1, "{tag}: |bias|/CRB of {name} is {}", bias[i]);
+        worst = worst.max(r.max(1.0 / r) - 1.0);
+    }
+    assert!((0.63..=0.73).contains(&row.coverage), "{tag}: coverage {}", row.coverage);
+    assert_eq!(row.converged, 500, "{tag}: not every fit converged");
+    assert_eq!(row.on_the_box, 0, "{tag}: a fit ended on the prior box");
+    // Control: the wrong Fisher matrix (σ/2) puts every parameter outside [0.8, 1.25].
+    for (i, &r) in row.ratio_half_sigma().iter().enumerate() {
+        assert!(
+            !(0.8..=1.25).contains(&r),
+            "{tag}: the σ/2 control passed for {} ({r})",
+            row.parameters[i].0
+        );
+        assert!(r.max(1.0 / r) - 1.0 > 0.25, "{tag}: control excursion <= 0.25 for {}", row.parameters[i].0);
     }
     worst
 }
 
-cav_validate::case! {
-    test: validation_slow_the_baseline_attains_the_crb,
-    name: "infer.baseline_attains_crb",
-    subsystem: "infer",
-    slice: "S11",
-    reference: ClosedForm,
-    against: "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, y0 = 8 and 15 m on AION-10 and AICE (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) across all 20 parameter-scene pairs (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band)",
-    unit: Relative,
-    tolerance: 0.25,
-    measure: cav_validate::Measured::Error(baseline_attains_crb_excursion()),
+/// The fast rule's bound has teeth: a window whose body passes closer to the array (`y₀ = 6` m on
+/// `AICE`) reads 4e-8 rad away from the audited read, above [`FIXED_RULE_BOUND`], while B4's own
+/// four scenes are all below it (by orders of magnitude).
+#[test]
+fn the_fixed_rule_bound_can_fail() {
+    for (preset, y0) in
+        [(Preset::Aion10, 8.0), (Preset::Aion10, 15.0), (Preset::Aice, 8.0), (Preset::Aice, 15.0)]
+    {
+        let e = fixed_rule_error(preset, y0);
+        assert!(e <= FIXED_RULE_BOUND, "{} y0 = {y0}: {e:e}", preset.name());
+    }
+    let near = fixed_rule_error(Preset::Aice, 6.0);
+    assert!(near > FIXED_RULE_BOUND, "control: {near:e}");
 }
+
+/// B4 split into its four scenes, each a case of its own (500 draws each, as before: 2,000 in all,
+/// every requirement and tolerance as before), so that each stays well under the 300 s watchdog.
+macro_rules! baseline_case {
+    ($test:ident, $name:literal, $preset:expr, $y0:expr, $against:literal) => {
+        cav_validate::case! {
+            test: $test,
+            name: $name,
+            subsystem: "infer",
+            slice: "S11",
+            reference: ClosedForm,
+            against: $against,
+            unit: Relative,
+            tolerance: 0.25,
+            measure: cav_validate::Measured::Error(baseline_attains_crb_excursion($preset, $y0)),
+        }
+    };
+}
+
+baseline_case!(
+    validation_slow_the_baseline_attains_the_crb_aion10_8,
+    "infer.baseline_attains_crb.aion10_y8",
+    Preset::Aion10,
+    8.0,
+    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
+);
+baseline_case!(
+    validation_slow_the_baseline_attains_the_crb_aion10_15,
+    "infer.baseline_attains_crb.aion10_y15",
+    Preset::Aion10,
+    15.0,
+    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
+);
+baseline_case!(
+    validation_slow_the_baseline_attains_the_crb_aice_8,
+    "infer.baseline_attains_crb.aice_y8",
+    Preset::Aice,
+    8.0,
+    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 8 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
+);
+baseline_case!(
+    validation_slow_the_baseline_attains_the_crb_aice_15,
+    "infer.baseline_attains_crb.aice_y15",
+    Preset::Aice,
+    15.0,
+    "Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 15 m (|log r| <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; |bias| <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth)"
+);
 
 /// B6's algebra: the bound with correlated noise, and a baseline that whitens by the same Σ.
 ///

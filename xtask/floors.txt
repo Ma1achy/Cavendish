@@ -260,7 +260,8 @@
 # recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
 # paper_draws_recipe_and_overridden_world_outlines): quick 1283 + 11 = 1294.
 # TASK-S29-05 (main): quick 1294 + 3 = 1297; TASK-S6-11 (main): quick 1325; merged with TASK-S25-39: quick 1325 + 14 = 1339.
-quick 1339
+# fix/crb-case-runtime: 1 new quick test (the_fixed_rule_bound_can_fail): quick 1339 + 1 = 1340.
+quick 1340
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -285,7 +286,8 @@ gpu 91
 # B6 whitening algebra), slow 77 + 3 = 80.
 # TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
 # slow 80 + 1 = 81.
-slow 81
+# fix/crb-case-runtime: B4 split into four cases (+3 slow), one new quick test (the fixed-rule bound's control).
+slow 84
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
