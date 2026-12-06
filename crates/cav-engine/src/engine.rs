@@ -1064,8 +1064,9 @@ impl Engine {
             self.spec.array.instrument,
             self.spec.array.schedule,
             self.spec.array.towers.len(),
-            // Towers of their own instruments have their own counts of shots.
+            // Towers of their own instruments or schedules have their own counts of shots.
             self.spec.array.towers.iter().map(|tower| &tower.instrument).collect::<Vec<_>>(),
+            self.spec.array.towers.iter().map(|tower| &tower.schedule).collect::<Vec<_>>(),
         ])
         .to_string()
     }
@@ -1546,7 +1547,8 @@ impl Engine {
                     }
                     _ => self.spec.array.instrument_of(tower - 1),
                 };
-                let schedule = &self.spec.array.schedule;
+                // The tower's own schedule (`array.towers[n].schedule` over the array's).
+                let schedule = self.spec.array.schedule_of(tower - 1);
                 let nyquist = 0.5 / schedule.mean_cycle(instrument.cycle);
                 // The shots the tower took, at its own times.
                 let (times, values): (Vec<f64>, Vec<f64>) = signal
@@ -1649,7 +1651,7 @@ impl Engine {
                 // The mean cycle is the schedule's own arithmetic at the tower's own cycle: no
                 // prediction is made for it.
                 let cycle = self.spec.array.instrument_of(tower - 1).cycle;
-                let mean_cycle = self.spec.array.schedule.mean_cycle(cycle);
+                let mean_cycle = self.spec.array.schedule_of(tower - 1).mean_cycle(cycle);
                 let to = to.unwrap_or(2.5 / mean_cycle);
                 // A pane asks for the same window every frame: the last answer is kept, under
                 // everything it was made from (one answer, about 20 kB).

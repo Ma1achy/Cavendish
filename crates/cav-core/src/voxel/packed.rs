@@ -62,6 +62,10 @@ pub const PACKED_VERSION: u8 = 1;
 /// The version byte of a record deflated by `cav-engine::sealed`, which is not read here.
 pub const SEALED_VERSION: u8 = 2;
 
+/// The version byte of a per-cell sparse delta record ([`super::delta`]), applied against the
+/// chunk generated from a world's recipe.
+pub const CELL_DELTA_VERSION: u8 = 3;
+
 /// The longest packed record that is read at all, bytes: the key, the counts and the palette,
 /// and five columns at their longest. A column is never longer than its bit-packed form, at most
 /// a mode byte and `⌈15 n / 8⌉` bytes (the gaps, 15 bits a value), which the writer's choice of the
@@ -186,15 +190,15 @@ struct Columns {
     partial: Vec<u32>,
 }
 
-const fn zigzag(v: i64) -> u64 {
+pub(super) const fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-const fn unzigzag(v: u64) -> i64 {
+pub(super) const fn unzigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(super) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v & 0x7F) as u8 | 0x80);
         v >>= 7;
@@ -207,7 +211,7 @@ const fn varint_len(v: u32) -> usize {
 }
 
 /// Writes `values` (each at most `max`) in the shortest of the three modes.
-fn put_column(out: &mut Vec<u8>, values: &[u32], max: u32) {
+pub(super) fn put_column(out: &mut Vec<u8>, values: &[u32], max: u32) {
     let Some(&first) = values.first() else { return };
     let bits = width(max);
     let constant = values.iter().all(|&v| v == first);
@@ -280,12 +284,12 @@ pub fn decode_cells(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Opti
 }
 
 /// Bytes read from the front.
-struct Cursor<'a> {
-    bytes: &'a [u8],
+pub(super) struct Cursor<'a> {
+    pub(super) bytes: &'a [u8],
 }
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if n > self.bytes.len() {
             return Err("the record is cut short".into());
         }
@@ -294,13 +298,13 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
-    fn byte(&mut self) -> Result<u8, String> {
+    pub(super) fn byte(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
 
     /// A varint of at most `max_bytes` bytes (the shortest form is not required, a longer one
     /// than that is refused, as is one that overflows 64 bits).
-    fn varint(&mut self, max_bytes: usize) -> Result<u64, String> {
+    pub(super) fn varint(&mut self, max_bytes: usize) -> Result<u64, String> {
         let mut value = 0u64;
         for n in 0..max_bytes {
             let b = self.byte()?;
@@ -316,12 +320,12 @@ impl<'a> Cursor<'a> {
         Err("a number is longer than its type".into())
     }
 
-    fn varint32(&mut self) -> Result<u32, String> {
+    pub(super) fn varint32(&mut self) -> Result<u32, String> {
         let v = self.varint(5)?;
         u32::try_from(v).map_err(|_| "a number passes 32 bits".to_string())
     }
 
-    fn column(&mut self, n: usize, max: u32, name: &str) -> Result<Vec<u32>, String> {
+    pub(super) fn column(&mut self, n: usize, max: u32, name: &str) -> Result<Vec<u32>, String> {
         let why = |s: &str| format!("the {name} column: {s}");
         if n == 0 {
             return Ok(Vec::new());
@@ -407,6 +411,12 @@ fn parse(bytes: &[u8], supersample: u8, key: ChunkKey) -> Result<Option<Parsed>,
         let version = cur.byte()?;
         if version == SEALED_VERSION {
             return Err("a sealed (deflated) record: unseal it first (cav-engine's sealed::unseal)".into());
+        }
+        if version == CELL_DELTA_VERSION {
+            return Err(
+                "a per-cell delta record: apply it against the generated chunk (voxel::delta::decode_cell_delta)"
+                    .into(),
+            );
         }
         if version != PACKED_VERSION {
             return Err(format!("packed version {version} is not this build's {PACKED_VERSION}"));
@@ -788,8 +798,10 @@ mod tests {
         refuse(&good, &grid, ChunkKey::new(key.x + 1, key.y, key.z), "the record is of chunk");
         refuse(&good, &WorldGrid { supersample: 2, ..grid }, *key, "sampled");
         let mut v = good.clone();
-        v[0] = 3;
+        v[0] = 4;
         refuse(&v, &grid, *key, "packed version");
+        v[0] = CELL_DELTA_VERSION;
+        refuse(&v, &grid, *key, "per-cell delta");
         v[0] = SEALED_VERSION;
         refuse(&v, &grid, *key, "unseal it first");
         // Every prefix is a cut-short record; one more byte is a record with bytes left over.

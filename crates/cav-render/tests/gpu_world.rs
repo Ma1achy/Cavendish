@@ -287,6 +287,7 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
+        recipe: None,
     };
     let world = World::new(&spec);
     let grid = world.grid;
@@ -684,6 +685,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             read: Default::default(),
             lod: cav_sim::world::LodSpec { error_px: 32.0 },
             base: Default::default(),
+            recipe: None,
         };
         World::new(&spec)
     };
@@ -776,6 +778,7 @@ fn seam_world() -> (World, u64) {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
+        recipe: None,
     };
     (World::new(&spec), spec.hash())
 }
@@ -993,6 +996,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
+        recipe: None,
     };
     let world = World::new(&spec);
     let mut wframe = WorldFrame {
