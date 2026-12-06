@@ -6,8 +6,8 @@ Branch `task/TASK-S11-08`. Full record: `docs/slices/S11.md` §7
 ## What was built
 - `cav_core::portable`: portable `ln`, `exp`, AS241 normal quantile, `gaussian(word)` (integers and
   `+ − × ÷ √` only). Streams `STREAM_NOISE_WHITE/TREE/SHARED/LINE` in `cadence`.
-- `cav_sim::noise`: `NoiseSpec { seed, white, colour: [Psd], shared: [Shared], drift }` (on `TowerSpec::noise`
-  and the array default `ArraySpec::noise`), `Psd::{Power, Lorentzian, Line}`, `NoiseModel`, `TowerNoise`
+- `cav_sim::noise`: `NoiseSpec { seed, white, colour: [Psd], shared: [Shared], drift }` (`ArraySpec::tower_noise`, a
+  sparse map from tower number, and the array default `ArraySpec::noise`), `Psd::{Power, Lorentzian, Line}`, `NoiseModel`, `TowerNoise`
   (`phase`, `phase_with` + `Sweep`): a pure function of `(seed, stream, tower, shot)` and the readout `Time`;
   coloured noise by the note's keyed bridge tree per OU term (a power law is a log-spaced sum, α = 2 a Wiener term),
   shared noise the same tree keyed by the group, a line with a keyed phase through `time::turns`, a drift a `TimeFunction`.

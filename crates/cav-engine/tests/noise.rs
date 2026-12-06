@@ -61,7 +61,7 @@ fn the_engine_puts_noise_on_the_signal_and_recomputes_no_body() {
     assert_eq!(engine.contributions_computed(), computed);
     assert_ne!(bits(&louder.part(Part::Noise)), bits(&first.part(Part::Noise)));
 
-    engine.apply(Command::set("array.towers[1].noise", json!({"seed": 9, "white": 1.0e-4}))).unwrap();
+    engine.apply(Command::set("array.tower_noise", json!({"1": {"seed": 9, "white": 1.0e-4}}))).unwrap();
     let own = agrees_with_a_cold_read(&mut engine, "one tower's own noise");
     assert_eq!(engine.contributions_computed(), computed);
     for tower in [0, 2, 3, 4] {
@@ -80,7 +80,7 @@ fn the_engine_puts_noise_on_the_signal_and_recomputes_no_body() {
     );
 
     engine.apply(Command::set("array.noise", serde_json::Value::Null)).unwrap();
-    engine.apply(Command::set("array.towers[1].noise", serde_json::Value::Null)).unwrap();
+    engine.apply(Command::set("array.tower_noise", json!({}))).unwrap();
     let back = agrees_with_a_cold_read(&mut engine, "noise removed");
     assert_eq!(bits(&back.gradiometer), bits(&plain.gradiometer));
     assert_eq!(engine.contributions_computed(), computed);

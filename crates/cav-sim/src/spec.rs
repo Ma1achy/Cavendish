@@ -8,6 +8,8 @@
 
 use cav_core::defaults;
 use schemars::JsonSchema;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::motion::Motion;
@@ -160,6 +162,16 @@ pub struct ArraySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub noise: Option<crate::noise::NoiseSpec>,
+    /// The towers that have noise of their own: tower number (0 is the first tower) to its
+    /// [`crate::noise::NoiseSpec`], in place of `noise` for that tower. A spec with no noise in it
+    /// makes that tower silent whatever `noise` says. Held here, beside the towers, and not on
+    /// each tower, so that a scene that sets none costs nothing per tower (the undo history holds
+    /// whole scenes, a thousand towers each). A number must name a tower. The numbers follow
+    /// positions: reordering towers moves their noise to other towers, as it moves their random
+    /// numbers. Not written when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub tower_noise: BTreeMap<usize, crate::noise::NoiseSpec>,
 }
 
 /// The array's cadence: how the launch times depart from one shot every `cycle`, and which
@@ -651,12 +663,6 @@ pub struct TowerSpec {
     #[schemars(length(min = 1, max = 200))]
     #[schemars(extend("x-stage" = "nothing"))]
     pub folder: Option<String>,
-    /// This tower's own noise (TASK-S11-08, [`crate::noise`]), or the array's default when
-    /// absent. Giving it a spec with no noise in it makes this tower silent whatever the array
-    /// says. Not written when absent. Its random numbers are keyed by this tower's number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-stage" = "forward"))]
-    pub noise: Option<crate::noise::NoiseSpec>,
 }
 
 /// A tower's own instrument, as the parts in which it differs from the array's: each field is
@@ -776,7 +782,6 @@ impl TowerSpec {
             instrument: None,
             schedule: None,
             folder: None,
-            noise: None,
         }
     }
 }
@@ -1161,7 +1166,13 @@ impl Default for ArraySpec {
             .enumerate()
             .map(|(i, p)| TowerSpec::at(&format!("tower {}", i + 1), [p[0], p[1], 0.0]))
             .collect();
-        Self { instrument: InstrumentSpec::default(), towers, schedule: ScheduleSpec::default(), noise: None }
+        Self {
+            instrument: InstrumentSpec::default(),
+            towers,
+            schedule: ScheduleSpec::default(),
+            noise: None,
+            tower_noise: BTreeMap::new(),
+        }
     }
 }
 

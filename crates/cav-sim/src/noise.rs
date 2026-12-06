@@ -711,19 +711,29 @@ impl NoiseModel {
     /// A bad spec, members of one group that disagree on their `colour` or `seed`, or too many groups.
     pub fn compile(spec: &SceneSpec) -> Result<Self, String> {
         let array = &spec.array;
+        if let Some(n) = array.tower_noise.keys().find(|&&n| n >= array.towers.len()) {
+            return Err(format!(
+                "array.tower_noise.{n}: there is no tower {n} (the array has {})",
+                array.towers.len()
+            ));
+        }
         let mut groups: BTreeMap<&str, (&[Psd], u64, usize)> = BTreeMap::new();
         let mut towers = Vec::with_capacity(array.towers.len());
-        for (n, tower) in array.towers.iter().enumerate() {
-            let Some(noise) = tower
-                .noise
-                .as_ref()
-                .or(array.noise.as_ref())
-                .filter(|noise| !noise.is_silent() || !noise.shared.is_empty())
-            else {
+        for n in 0..array.towers.len() {
+            let (noise, at) = match array.tower_noise.get(&n) {
+                Some(own) => (own, format!("array.tower_noise.{n}")),
+                None => match array.noise.as_ref() {
+                    Some(default) => (default, "array.noise".to_owned()),
+                    None => {
+                        towers.push(None);
+                        continue;
+                    }
+                },
+            };
+            if noise.is_silent() && noise.shared.is_empty() {
                 towers.push(None);
                 continue;
-            };
-            let at = format!("array.towers[{n}].noise");
+            }
             noise.validate(&at)?;
             for share in &noise.shared {
                 match groups.get(share.group.as_str()) {
@@ -795,7 +805,7 @@ impl NoiseModel {
 /// a scene stripped so; the noise is the data's and the covariance's, never the model's.
 pub fn strip(spec: &mut SceneSpec) {
     spec.array.noise = None;
-    spec.array.towers.iter_mut().for_each(|tower| tower.noise = None);
+    spec.array.tower_noise.clear();
 }
 
 /// Checks that the scene's noise compiles: what [`SceneSpec::validate`] calls.

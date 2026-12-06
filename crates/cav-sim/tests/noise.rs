@@ -156,7 +156,7 @@ fn noise_is_keyed_by_shot() {
         let mut edited = scene.clone();
         let mut own = every_kind(7);
         edit(&mut own);
-        edited.array.towers[2].noise = Some(own);
+        edited.array.tower_noise.insert(2, own);
         let signal = read::signal_of(&edited, &whole_shots).unwrap();
         for tower in 0..5 {
             let same = bits(&signal.part(Part::Noise)[signal.starts[tower]..signal.starts[tower + 1]])
@@ -165,7 +165,7 @@ fn noise_is_keyed_by_shot() {
         }
     }
     let mut silent = scene.clone();
-    silent.array.towers[3].noise = Some(NoiseSpec::default());
+    silent.array.tower_noise.insert(3, NoiseSpec::default());
     let signal = read::signal_of(&silent, &whole_shots).unwrap();
     assert!(signal.part(Part::Noise)[signal.starts[3]..signal.starts[4]].iter().all(|v| *v == 0.0));
     assert_eq!(tower_noise(&signal, 0, 0, total), tower_noise(&whole, 0, 0, total));
@@ -204,7 +204,7 @@ fn two_runs_with_one_seed_are_identical() {
     assert!(a.part(Part::Noise).iter().any(|v| *v != 0.0));
 
     let mut one = scene.clone();
-    one.array.towers[1].noise = Some(every_kind(12));
+    one.array.tower_noise.insert(1, every_kind(12));
     let c = read::signal(&one).unwrap();
     for tower in 0..5 {
         let n = a.count(tower);
@@ -391,7 +391,7 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
     assert!(!plain_json.contains("noise"), "no noise, no text");
     let mut silent = plain.clone();
     silent.array.noise = Some(NoiseSpec::default());
-    silent.array.towers[0].noise = Some(NoiseSpec { seed: 5, ..NoiseSpec::default() });
+    silent.array.tower_noise.insert(0, NoiseSpec { seed: 5, ..NoiseSpec::default() });
     let (a, b) = (read::signal(&plain).unwrap(), read::signal(&silent).unwrap());
     assert_eq!(bits(&a.gradiometer), bits(&b.gradiometer));
     assert!(b.part(Part::Noise).iter().all(|v| *v == 0.0));
@@ -428,25 +428,34 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
     );
     refused(
         &|s| {
-            s.array.towers[0].noise = Some(NoiseSpec {
-                shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
-                ..every_kind(2)
-            });
-            s.array.towers[1].noise = Some(NoiseSpec {
-                colour: vec![Psd::Lorentzian { sigma: 1.0e-4, tau: 10.0 }],
-                shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
-                ..every_kind(3)
-            });
+            s.array.tower_noise.insert(
+                0,
+                NoiseSpec {
+                    shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
+                    ..every_kind(2)
+                },
+            );
+            s.array.tower_noise.insert(
+                1,
+                NoiseSpec {
+                    colour: vec![Psd::Lorentzian { sigma: 1.0e-4, tau: 10.0 }],
+                    shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
+                    ..every_kind(3)
+                },
+            );
         },
         "members must list the same terms",
     );
     refused(
         &|s| {
             for (n, seed) in [(0, 1), (1, 2)] {
-                s.array.towers[n].noise = Some(NoiseSpec {
-                    shared: vec![Shared { group: "g".into(), fraction: 0.5, seed }],
-                    ..every_kind(2)
-                });
+                s.array.tower_noise.insert(
+                    n,
+                    NoiseSpec {
+                        shared: vec![Shared { group: "g".into(), fraction: 0.5, seed }],
+                        ..every_kind(2)
+                    },
+                );
             }
         },
         "share one seed",
@@ -457,14 +466,14 @@ fn a_noise_spec_is_checked_and_a_scene_without_noise_is_unchanged() {
     );
     // The mended specs are accepted.
     let mut mended = dev::void();
-    mended.array.towers[0].noise = Some(NoiseSpec {
-        shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
-        ..every_kind(2)
-    });
-    mended.array.towers[1].noise = Some(NoiseSpec {
-        shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }],
-        ..every_kind(3)
-    });
+    mended.array.tower_noise.insert(
+        0,
+        NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }], ..every_kind(2) },
+    );
+    mended.array.tower_noise.insert(
+        1,
+        NoiseSpec { shared: vec![Shared { group: "g".into(), fraction: 0.5, seed: 1 }], ..every_kind(3) },
+    );
     mended.array.noise = Some(NoiseSpec {
         colour: vec![power(1.0, Some(1e-3), Some(0.2)), power(1.5, Some(1e-3), Some(0.1))],
         ..every_kind(1)
@@ -530,4 +539,31 @@ fn a_periodic_drift_is_exact_at_year_twenty_nine() {
         worst_miss = worst_miss.max((through_f64 - late).abs());
     }
     assert!(worst_miss > 1.0e-11, "control: the f64 route misses somewhere: {worst_miss}");
+}
+
+/// Criterion, written before measuring: a scene that sets no per-tower noise costs nothing per
+/// tower (the undo history holds whole scenes, a thousand towers each, and the memory test
+/// `slow_the_undo_history_is_bounded_by_bytes` has about 30 bytes a tower to spare): a tower is
+/// no larger than it was before the noise work (`TOWER_BYTES`, measured on `origin/main`), and
+/// noise set on some towers is held beside them and checked against the tower count. Control
+/// (mutant): an `Option<NoiseSpec>` field on `TowerSpec` is hundreds of bytes and fails the size.
+#[test]
+fn a_scene_without_tower_noise_costs_nothing_per_tower() {
+    const TOWER_BYTES: usize = 392;
+    let size = std::mem::size_of::<cav_sim::TowerSpec>();
+    eprintln!("TowerSpec is {size} bytes; NoiseSpec is {}", std::mem::size_of::<NoiseSpec>());
+    assert!(size <= TOWER_BYTES, "a tower is {size} bytes");
+
+    let mut scene = dev::void();
+    let json = serde_json::to_value(&scene.array).unwrap();
+    assert!(json.get("tower_noise").is_none(), "an empty map is not written");
+    scene.array.tower_noise.insert(1, NoiseSpec { seed: 3, white: Some(1.0e-4), ..NoiseSpec::default() });
+    assert_eq!(scene.validate(), Ok(()));
+    let back: cav_sim::SceneSpec = serde_json::from_value(serde_json::to_value(&scene).unwrap()).unwrap();
+    assert_eq!(back.array.tower_noise, scene.array.tower_noise);
+    // A number that names no tower is refused, naming it.
+    let n = scene.array.towers.len();
+    scene.array.tower_noise.insert(n, NoiseSpec::default());
+    let why = scene.validate().unwrap_err().to_string();
+    assert!(why.contains(&format!("array.tower_noise.{n}")) && why.contains("no tower"), "{why}");
 }
