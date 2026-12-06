@@ -1900,6 +1900,27 @@ pub const fn band_colour(level: u8) -> [f32; 3] {
     BANDS[(level % 8) as usize]
 }
 
+/// Half-width of the in-plane micro-skirt, in cells (`8e-3`): `pad_quad_tangent` in
+/// `world_render.wgsl` moves each quad corner this far outwards along the quad's own plane, so
+/// the `16.8` fixed-point snapping of a T-junction cannot open a crack. A test reads the WGSL
+/// literal and checks it equals this constant, so the two cannot drift apart.
+pub const TANGENT_PAD: f32 = 8.0e-3;
+
+/// Writes `vertex.attributes[2]` of the four corners of one quad of a [`greedy_mesh`] mesh: bit 0
+/// is set where the corner lies at the larger `u` of the quad, bit 1 where it lies at the larger
+/// `v` (`u`, `v` the two axes after the face's own, in cyclic order). `vs_chunk` reads it to push
+/// each corner out by [`TANGENT_PAD`]; `vs_quad` derives the same bits from the packed quad. The
+/// per-chunk path (`make_buffers`) and the tests both call this one function.
+pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
+    let face = quad[0].attributes[0];
+    let axis = usize::from(face / 2);
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
+    for vertex in quad {
+        vertex.attributes[2] = u8::from(vertex.cell[u] > u0) | (u8::from(vertex.cell[v] > v0) << 1);
+    }
+}
+
 /// The unified world render module's WGSL source (`world_render.wgsl`: `0` `frag_depth`, `0`
 /// ray-marched brick shaders).
 #[must_use]
@@ -3098,14 +3119,9 @@ impl WorldGpu {
         let arena_room = MAX_WORLD_QUADS as u32;
         let make_buffers = |mesh: &mut Mesh, slot: u32| {
             for quad in mesh.vertices.as_chunks_mut::<4>().0 {
-                let face = quad[0].attributes[0];
-                let axis = usize::from(face / 2);
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
+                set_corner_bits(quad);
                 for vertex in quad {
                     vertex.cell[3] = slot as u16;
-                    vertex.attributes[2] =
-                        u8::from(vertex.cell[u] > u0) | (u8::from(vertex.cell[v] > v0) << 1);
                 }
             }
             let buffer = |label, contents: &[u8], usage| {
@@ -5935,6 +5951,26 @@ mod tests {
         );
     }
 
+    /// The literal `pad_quad_tangent` multiplies the cell size by in `source` (the WGSL text).
+    fn wgsl_tangent_pad(source: &str) -> f32 {
+        let body = &source[source.find("fn pad_quad_tangent").expect("pad_quad_tangent is in the shader")..];
+        let line = body.lines().find(|l| l.trim_start().starts_with("let pad =")).expect("a `let pad =` line");
+        let literal = line.split('=').nth(1).and_then(|r| r.split('*').next()).expect("`pad = <literal> * ...`");
+        literal.trim().parse().expect("the pad is a float literal")
+    }
+
+    #[test]
+    fn wl_m2_the_shader_s_tangent_pad_is_the_constant_the_tests_use() {
+        // The Rust twin in the T-junction test runs on `TANGENT_PAD`; the shader's own literal must
+        // be that number, or the twin proves nothing about the GPU. Control: a shader whose pad is
+        // `0` (the planted fault the GPU test catches by holes) reads as a different number.
+        let source = render_source();
+        assert_eq!(wgsl_tangent_pad(&source).to_bits(), TANGENT_PAD.to_bits());
+        let planted = source.replace("let pad = 8.0e-3 * slot.lo_cell.w;", "let pad = 0.0 * slot.lo_cell.w;");
+        assert_ne!(planted, source, "the planted fault must change the shader text");
+        assert_ne!(wgsl_tangent_pad(&planted).to_bits(), TANGENT_PAD.to_bits());
+    }
+
     #[test]
     fn wl_m2_tangential_pad_seals_16_8_subpixel_t_junctions_across_lod_step() {
         // GPU verification fix `(c)`:
@@ -5963,13 +5999,9 @@ mod tests {
             GpuSlot { lo_cell: [-1.6, -1.6, 0.0, 0.05], hi_pad: [0.0, 0.0, 1.6, 0.0], info: [0, 1, 1, 0] };
         let mut chunk_verts = single_mesh.vertices.clone();
         for quad in chunk_verts.as_chunks_mut::<4>().0 {
-            let face = quad[0].attributes[0];
-            let axis = usize::from(face / 2);
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
-            for vx in quad {
-                vx.attributes[2] = u8::from(vx.cell[u] > u0) | (u8::from(vx.cell[v] > v0) << 1);
-            }
+            // The production function, not a copy: breaking it breaks this test (`make_buffers`
+            // calls the same one).
+            set_corner_bits(quad);
         }
         let packed = pack_quads(&single_mesh, 0);
         let pad_pos = |cell: [u32; 3], axis: usize, c_uv: [u32; 2], pad_scale: f32| -> [f32; 3] {
@@ -5989,6 +6021,7 @@ mod tests {
         };
         let corners_6 = [[0u32, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]];
         let idx_map = [0usize, 1, 2, 0, 2, 3];
+        let mut zeroed_bits_differ = 0usize;
         for (qi, &[w0, _]) in packed.iter().enumerate() {
             let plane = w0 & 63;
             let a = (w0 >> 6) & 31;
@@ -6005,7 +6038,7 @@ mod tests {
                 q_cell[axis] = plane;
                 q_cell[(axis + 1) % 3] = a + c[0] * width;
                 q_cell[(axis + 2) % 3] = b + c[1] * height;
-                let from_quad = pad_pos(q_cell, axis, c, 8.0e-3);
+                let from_quad = pad_pos(q_cell, axis, c, TANGENT_PAD);
 
                 let cv = chunk_verts[qi * 4 + idx_map[k]];
                 let c_chunk = [u32::from(cv.attributes[2] & 1), u32::from((cv.attributes[2] >> 1) & 1)];
@@ -6013,15 +6046,25 @@ mod tests {
                     [u32::from(cv.cell[0]), u32::from(cv.cell[1]), u32::from(cv.cell[2])],
                     axis,
                     c_chunk,
-                    8.0e-3,
+                    TANGENT_PAD,
                 );
                 assert_eq!(
                     from_quad.map(f32::to_bits),
                     from_chunk.map(f32::to_bits),
                     "face {face} corner {k}: vs_quad != vs_chunk"
                 );
+                // Control: corner bits all zero (a broken `set_corner_bits`) would put this corner
+                // somewhere else, so the equality above can fail.
+                let zeroed = pad_pos(
+                    [u32::from(cv.cell[0]), u32::from(cv.cell[1]), u32::from(cv.cell[2])],
+                    axis,
+                    [0, 0],
+                    TANGENT_PAD,
+                );
+                zeroed_bits_differ += usize::from(zeroed.map(f32::to_bits) != from_quad.map(f32::to_bits));
             }
         }
+        assert!(zeroed_bits_differ > 0, "the corner bits must matter: zeroing them moved no corner");
 
         // Check 2 & Control: `16.8` fixed-point T-junction rasteriser across `L1` (`x in [-3.2, 0]`,
         // `0.10 m` cell, single quad `y in [0.0, 1.6]`) meeting 32 split `L0` `0.05 m` quads on
@@ -6131,7 +6174,7 @@ mod tests {
             leaked
         };
 
-        let padded_leaks = count_16_8_seam_cracks(8.0e-3);
+        let padded_leaks = count_16_8_seam_cracks(TANGENT_PAD);
         let unpadded_leaks = count_16_8_seam_cracks(0.0);
         eprintln!(
             "WL-M2 16.8 subpixel T-junction probes: padded (8e-3*cell) leaks={padded_leaks}, unpadded control leaks={unpadded_leaks}"
