@@ -70,15 +70,17 @@ struct Globals {
 pub struct PaneTarget {
     size: [u32; 2],
     samples: u32,
-    colour: wgpu::Texture,
+    colour: crate::tracked::TrackedTexture,
     colour_view: wgpu::TextureView,
     encoded_view: wgpu::TextureView,
     /// The multisampled colour, resolved into `colour`; `None` at one sample a pixel, drawn
     /// straight into `colour`.
     multisampled: Option<wgpu::TextureView>,
+    _multisampled_tex: Option<crate::tracked::TrackedTexture>,
     depth: wgpu::TextureView,
     depth_only_view: wgpu::TextureView,
-    resolved_depth: wgpu::Texture,
+    _depth_tex: crate::tracked::TrackedTexture,
+    resolved_depth: crate::tracked::TrackedTexture,
     resolved_depth_view: wgpu::TextureView,
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
 }
@@ -98,16 +100,20 @@ impl PaneTarget {
     pub fn with_samples(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = |label, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats,
-            })
+            crate::tracked::texture(
+                gpu,
+                crate::tracked::GpuMemoryKind::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats,
+                },
+            )
         };
         use wgpu::TextureUsages as U;
         let colour = texture(
@@ -135,17 +141,19 @@ impl PaneTarget {
             U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
             &[],
         );
+        let msaa_tex = (samples > 1)
+            .then(|| texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[]));
+        let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&view));
         Self {
             size,
             samples,
             colour_view: colour.create_view(&view),
             encoded_view: colour.create_view(&encoded),
-            multisampled: (samples > 1).then(|| {
-                texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[])
-                    .create_view(&view)
-            }),
+            multisampled,
+            _multisampled_tex: msaa_tex,
             depth: depth_tex.create_view(&view),
             depth_only_view: depth_tex.create_view(&depth_only),
+            _depth_tex: depth_tex,
             resolved_depth_view: resolved_depth.create_view(&view),
             resolved_depth,
             depth_resolve_bind_group: std::sync::Mutex::new(None),
@@ -176,7 +184,7 @@ impl PaneTarget {
     /// The finished picture's texture, for reading back.
     #[must_use]
     pub const fn texture(&self) -> &wgpu::Texture {
-        &self.colour
+        self.colour.raw()
     }
 
     /// Depth-only view of the pane's attachment (`samples` samples/pixel), used by the
@@ -190,7 +198,7 @@ impl PaneTarget {
     /// of the last drawn frame (`0.0` at infinity / sky, `1.0` at `near`, larger = closer).
     #[must_use]
     pub const fn resolved_depth(&self) -> &wgpu::Texture {
-        &self.resolved_depth
+        self.resolved_depth.raw()
     }
 
     /// View of [`Self::resolved_depth`].
@@ -239,7 +247,7 @@ fn grow_capacity(needed: u64, current: u64, max_buffer_size: u64) -> Option<u64>
 
 #[derive(Debug)]
 struct GrowBuffer {
-    buffer: Option<wgpu::Buffer>,
+    buffer: Option<crate::tracked::TrackedBuffer>,
     capacity: u64,
     allocs: u64,
 }
@@ -251,8 +259,7 @@ impl GrowBuffer {
 
     fn upload(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &Gpu,
         label: &str,
         contents: &[u8],
         usage: wgpu::BufferUsages,
@@ -261,20 +268,21 @@ impl GrowBuffer {
         if needed == 0 {
             return None;
         }
-        if let Some(new_cap) = grow_capacity(needed, self.capacity, device.limits().max_buffer_size) {
+        if let Some(new_cap) = grow_capacity(needed, self.capacity, gpu.device.limits().max_buffer_size) {
             cav_prof::count!(work, "gpu.buffers_created", 1);
-            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: new_cap,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.buffer = Some(crate::tracked::buffer(
+                gpu,
+                crate::tracked::GpuMemoryKind::Other,
+                label,
+                new_cap,
+                usage | wgpu::BufferUsages::COPY_DST,
+            ));
             self.capacity = new_cap;
             self.allocs += 1;
         }
         let buf = self.buffer.as_ref().expect("allocated above");
-        queue.write_buffer(buf, 0, contents);
-        Some((buf, needed))
+        crate::tracked::write_buffer(gpu, buf, 0, contents);
+        Some((buf.raw(), needed))
     }
 }
 
@@ -282,7 +290,7 @@ impl GrowBuffer {
 /// per-frame `create_buffer_init` and `create_bind_group` allocations.
 #[derive(Debug)]
 struct SceneBuffers {
-    globals: wgpu::Buffer,
+    globals: crate::tracked::TrackedBuffer,
     bind_group: wgpu::BindGroup,
     triangles: GrowBuffer,
     lines: GrowBuffer,
@@ -290,15 +298,16 @@ struct SceneBuffers {
 }
 
 impl SceneBuffers {
-    fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
+    fn new(gpu: &Gpu, globals_layout: &wgpu::BindGroupLayout) -> Self {
         cav_prof::count!(work, "gpu.buffers_created", 1);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let globals = crate::tracked::buffer(
+            gpu,
+            crate::tracked::GpuMemoryKind::Globals,
+            "globals",
+            size_of::<Globals>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
@@ -507,7 +516,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(device, &globals_layout));
+        let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(gpu, &globals_layout));
         Self {
             mesh: pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false),
             mesh_xray: pipeline("mesh, x-ray", "vs_mesh", "fs_mesh", Some(&mesh_buffer), true),
@@ -695,6 +704,19 @@ impl Renderer {
         (&self.world, &self.world_gpu)
     }
 
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) into `ledger`.
+    pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        crate::scene::body_mesh_cache_memory(ledger);
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
+    }
+
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) and `gpu`'s per-kind
+    /// GPU resource ledger into `ledger`.
+    pub fn memory(&self, gpu: &Gpu, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.cpu_mesh_memory(ledger);
+        gpu.memory(ledger);
+    }
+
     fn draw_things(
         &self,
         gpu: &Gpu,
@@ -726,17 +748,15 @@ impl Renderer {
             background: [r, g, b, 1.0],
         };
         let device = &gpu.device;
-        let queue = &gpu.queue;
         // Held through `queue.submit` so staged `write_buffer` uploads and command submission stay
         // paired in queue order even if multiple panes or threads share one `Renderer`.
         let mut scene_buffers = self.scene_buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sb = &mut *scene_buffers;
-        queue.write_buffer(&sb.globals, 0, bytemuck::bytes_of(&globals));
+        crate::tracked::write_buffer(gpu, &sb.globals, 0, bytemuck::bytes_of(&globals));
         sb.writes += 1;
         let triangle_bytes = if !things.triangles.is_empty() {
             let out = sb.triangles.upload(
-                device,
-                queue,
+                gpu,
                 "triangles",
                 bytemuck::cast_slice(&things.triangles),
                 wgpu::BufferUsages::VERTEX,
@@ -748,8 +768,7 @@ impl Renderer {
         };
         let line_bytes = if !things.lines.is_empty() {
             let out = sb.lines.upload(
-                device,
-                queue,
+                gpu,
                 "lines",
                 bytemuck::cast_slice(&things.lines),
                 wgpu::BufferUsages::VERTEX,
@@ -885,18 +904,20 @@ impl Renderer {
             resolve_pass.draw(0..3, 0..1);
         }
         let readback = queries.as_ref().map(|q| {
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timing resolve"),
-                size: 48,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timing read"),
-                size: 48,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let resolve = crate::tracked::buffer(
+                gpu,
+                crate::tracked::GpuMemoryKind::Readback,
+                "timing resolve",
+                48,
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let read = crate::tracked::buffer(
+                gpu,
+                crate::tracked::GpuMemoryKind::Readback,
+                "timing read",
+                48,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            );
             encoder.resolve_query_set(q, 0..6, &resolve, 0);
             encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, 48);
             read

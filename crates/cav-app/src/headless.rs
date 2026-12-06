@@ -73,6 +73,20 @@ impl Headless {
         self.panes.draws
     }
 
+    /// Shared [`cav_gpu::Gpu`] device of this headless session.
+    #[must_use]
+    pub const fn gpu(&self) -> &cav_gpu::Gpu {
+        &self.painter.gpu
+    }
+
+    /// Populates `ledger` with CPU subsystem reports (`engine`, mesh caches, `"ui.textures"`) and
+    /// GPU resource categories (`WorldBricks`, `ChunkMeshes`, `Targets`, `Ui`, …).
+    pub fn memory(&self, engine: &cav_engine::Engine, ledger: &mut cav_prof::memory::MemoryLedger) {
+        engine.memory(ledger);
+        self.panes.cpu_mesh_memory(ledger);
+        self.painter.memory(ledger);
+    }
+
     /// Runs `frames` frames of input (each a list of events) and returns the last one as RGBA8
     /// pixels, `size[0] × size[1] × 4` bytes, rows top to bottom.
     ///

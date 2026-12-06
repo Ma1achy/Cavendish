@@ -147,7 +147,8 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 /// workspace crate has a row, so that a new crate is added here on purpose.
 pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-core", &[]),
-    ("cav-prof", &[]),
+    ("cav-prof-alloc", &[]),
+    ("cav-prof", &["cav-prof-alloc"]),
     ("cav-sim", &["cav-core", "cav-prof"]),
     ("cav-data", &["cav-core", "cav-sim"]),
     ("cav-gpu", &["cav-core", "cav-prof"]),
@@ -155,12 +156,25 @@ pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-engine", &["cav-core", "cav-prof", "cav-sim"]),
     ("cav-render", &["cav-core", "cav-prof", "cav-sim", "cav-gpu"]),
     ("cav-plot", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-gpu", "cav-render"]),
-    ("cav-app", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-gpu", "cav-render", "cav-plot"]),
+    (
+        "cav-app",
+        &[
+            "cav-core",
+            "cav-prof",
+            "cav-prof-alloc",
+            "cav-sim",
+            "cav-engine",
+            "cav-gpu",
+            "cav-render",
+            "cav-plot",
+        ],
+    ),
     (
         "cav",
         &[
             "cav-core",
             "cav-prof",
+            "cav-prof-alloc",
             "cav-sim",
             "cav-data",
             "cav-infer",
@@ -171,7 +185,7 @@ pub const PLAN: &[(&str, &[&str])] = &[
         ],
     ),
     ("cav-validate", &[]),
-    ("cav-memtest", &[]),
+    ("cav-memtest", &["cav-prof-alloc"]),
     ("xtask", &[]),
 ];
 
@@ -180,7 +194,8 @@ pub const DEV_ANYWHERE: &[&str] = &["cav-validate", "cav-memtest"];
 
 /// What else a crate's tests may depend on, beyond [`DEV_ANYWHERE`] and what the crate itself
 /// may depend on: `cav-memtest`'s own tests measure the memory of reads and of engine commands.
-pub const DEV_ALSO: &[(&str, &[&str])] = &[("cav-memtest", &["cav-core", "cav-sim", "cav-engine"])];
+pub const DEV_ALSO: &[(&str, &[&str])] =
+    &[("cav-memtest", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-render"])];
 
 /// Where the workspace is allowed to differ from [`PLAN`] for the time being.
 #[derive(Clone, Copy, Debug)]
@@ -248,12 +263,13 @@ pub fn dependency_faults(manifests: &[Manifest], allowances: &Allowances) -> Vec
 /// What a crate must never link, directly or through anything it depends on: the command line,
 /// the MCP server and the plots run with no window (REBUILD §3.1; S1's review, finding 8).
 pub const MUST_NOT_LINK: &[(&str, &[&str])] = &[
-    ("cav", &["winit", "eframe", "cav-app"]),
+    ("cav", &["winit", "eframe", "cav-app", "cav-prof-alloc"]),
+    ("cav-app", &["cav-prof-alloc"]),
     ("cav-plot", &["winit", "eframe", "cav-app"]),
     ("cav-engine", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-sim", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-core", &["serde", "egui", "wgpu"]),
-    ("cav-prof", &["cav-core", "serde", "egui", "wgpu", "winit", "eframe"]),
+    ("cav-prof", &["cav-core", "cav-prof-alloc", "serde", "egui", "wgpu", "winit", "eframe"]),
 ];
 
 /// The workspace's members as cargo reads their manifests (`cargo metadata --format-version 1`).
@@ -457,6 +473,24 @@ cav-app = { path = "crates/cav-app" }
         // Control: the application does link the window, by the same reading, so it can be seen.
         let app = links("cav-app");
         assert!(app.iter().any(|l| l == "winit") && app.iter().any(|l| l == "eframe"), "the control arm");
+        // Control: `cav-prof-alloc` IS linked when `--features prof-alloc` is explicitly enabled.
+        let cav_alloc = linked(&cargo(&[
+            "tree",
+            "-p",
+            "cav",
+            "--features",
+            "prof-alloc",
+            "-e",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--locked",
+            "--offline",
+        ]));
+        assert!(
+            cav_alloc.iter().any(|l| l == "cav-prof-alloc"),
+            "control arm: cav --features prof-alloc must link cav-prof-alloc"
+        );
         // Control: a made-up tree in which the window is two steps down; a name is the first
         // word of a line, whatever follows it.
         let made_up = "cav v0.0.0 (C:\\somewhere)\nmiddle v1.2.3\nwinit v0.30.0 (*)\n\nmiddle v1.2.3 (*)\n";
@@ -562,9 +596,16 @@ cav-app = { path = "crates/cav-app" }
         let libraries: Vec<(&str, &str)> = libraries.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
         // Not vacuous: the library crates were found, and the ones this rule already holds are
         // among them.
-        for held in
-            ["cav-core", "cav-prof", "cav-sim", "cav-gpu", "cav-render", "cav-validate", "cav-memtest"]
-        {
+        for held in [
+            "cav-core",
+            "cav-prof",
+            "cav-prof-alloc",
+            "cav-sim",
+            "cav-gpu",
+            "cav-render",
+            "cav-validate",
+            "cav-memtest",
+        ] {
             assert!(libraries.iter().any(|(name, _)| *name == held), "{held}'s lib.rs was not found");
             assert!(!NOT_YET_DOCUMENTED.contains(&held), "{held} is documented and stays so");
         }
@@ -591,5 +632,103 @@ cav-app = { path = "crates/cav-app" }
         }
         assert!(warns_of_missing_docs("#![deny(missing_docs)]\n"), "stronger than a warning is fine");
         assert!(warns_of_missing_docs("    #![warn(missing_docs)]\r\n"), "indentation and CRLF are fine");
+    }
+
+    fn inherits_workspace_lints(manifest_text: &str) -> bool {
+        let mut in_lints = false;
+        for raw in manifest_text.lines() {
+            let line = uncommented(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(h) = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                in_lints = h.trim() == "lints";
+                continue;
+            }
+            if in_lints
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "workspace"
+                && v.trim() == "true"
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn contains_unsafe_keyword(rs_text: &str) -> bool {
+        let kw = concat!("un", "safe");
+        for raw in rs_text.lines() {
+            let code = raw.split("//").next().unwrap_or("");
+            for token in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+                if token == kw {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn only_cav_prof_alloc_permits_unsafe_code() {
+        let root_toml = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+        assert!(
+            root_toml.lines().any(|l| uncommented(l).trim() == r#"unsafe_code = "forbid""#),
+            "workspace lints must forbid unsafe_code"
+        );
+
+        let mut exempted = Vec::new();
+        let mut unsafe_files = Vec::new();
+        let mut scanned_files = 0usize;
+
+        for dir in member_directories(&root()).unwrap() {
+            let toml_text = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+            let name = parse_manifest(&toml_text).unwrap().name;
+            if !inherits_workspace_lints(&toml_text) {
+                exempted.push(name.clone());
+            }
+            let mut stack = vec![dir.join("src")];
+            while let Some(cur) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        scanned_files += 1;
+                        let src = std::fs::read_to_string(&path).unwrap();
+                        if contains_unsafe_keyword(&src) {
+                            unsafe_files.push((name.clone(), path));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(scanned_files > 50, "expected workspace src files, found {scanned_files}");
+        assert_eq!(
+            exempted,
+            ["cav-prof-alloc"],
+            "only cav-prof-alloc may omit `[lints] workspace = true` (`unsafe_code = \"forbid\"`)"
+        );
+        assert_eq!(
+            unsafe_files.len(),
+            1,
+            "keyword may appear only in cav-prof-alloc/src/lib.rs, found: {unsafe_files:?}"
+        );
+        assert_eq!(unsafe_files[0].0, "cav-prof-alloc");
+        assert!(unsafe_files[0].1.ends_with("lib.rs"));
+
+        // Control arms: missing `[lints] workspace = true` and keyword outside comments are flagged.
+        assert!(inherits_workspace_lints("[package]\nname = \"x\"\n[lints]\nworkspace = true\n"));
+        assert!(!inherits_workspace_lints("[package]\nname = \"x\"\n[lints.clippy]\nall = \"warn\"\n"));
+        assert!(contains_unsafe_keyword(concat!("pub un", "safe fn bad() {}\n")));
+        assert!(contains_unsafe_keyword(concat!(
+            "fn f() { un",
+            "safe { core::ptr::null::<u8>().read() }; }\n"
+        )));
+        // A hyphenated web token (a Content-Security-Policy source) is not the keyword.
+        assert!(!contains_unsafe_keyword(concat!("let csp = \"'wasm-un", "safe-eval'\";\n")));
+        assert!(!contains_unsafe_keyword("// unsafe is mentioned only in a comment\nfn safe_fn() {}\n"));
     }
 }

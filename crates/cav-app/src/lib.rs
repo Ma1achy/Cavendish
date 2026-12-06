@@ -19,10 +19,11 @@
 //! z up).
 //!
 //! ## What it may depend on
-//! Every other library crate of the workspace (`cav-core`, `cav-sim`, `cav-engine`, `cav-gpu`,
-//! `cav-render`, `cav-plot`), and nothing may depend on it: the command line and the MCP server do
-//! not link the window. It must hold no scene state of its own: whatever a panel does is a
-//! [`cav_engine::Command`], and whatever it shows is a reply.
+//! Every other library crate of the workspace (`cav-core`, `cav-prof`, optional `cav-prof-alloc`
+//! behind `prof-alloc`, `cav-sim`, `cav-engine`, `cav-gpu`, `cav-render`, `cav-plot`), and nothing
+//! may depend on it: the command line and the MCP server do not link the window. It must hold no
+//! scene state of its own: whatever a panel does is a [`cav_engine::Command`], and whatever it
+//! shows is a reply.
 
 #![warn(missing_docs)]
 
