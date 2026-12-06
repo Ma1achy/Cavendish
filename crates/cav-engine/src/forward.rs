@@ -92,8 +92,20 @@ pub mod wire;
 /// [`wire::serve`]) read the world through. Made empty at its first use; held to
 /// [`cav_sim::world::store::MAX_WORLD_STORE_BYTES`].
 pub fn world_store() -> &'static cav_sim::world::store::WorldStore {
+    world_store_cell()
+        .get_or_init(|| cav_sim::world::store::WorldStore::new(cav_sim::world::store::MAX_WORLD_STORE_BYTES))
+}
+
+/// Returns the process's [`cav_sim::world::store::WorldStore`] if it has already been initialised,
+/// without allocating it lazily when no world scene has been read.
+#[must_use]
+pub fn world_store_if_init() -> Option<&'static cav_sim::world::store::WorldStore> {
+    world_store_cell().get()
+}
+
+fn world_store_cell() -> &'static std::sync::OnceLock<cav_sim::world::store::WorldStore> {
     static STORE: std::sync::OnceLock<cav_sim::world::store::WorldStore> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| cav_sim::world::store::WorldStore::new(cav_sim::world::store::MAX_WORLD_STORE_BYTES))
+    &STORE
 }
 
 // The platform seam: where the two workers run. See the module's notes.
@@ -796,6 +808,38 @@ impl Forward {
     #[must_use]
     pub fn shots(&self) -> &Shots {
         &self.shots
+    }
+
+    /// Resident heap bytes held across kept contributions, the assembled signal, the shot schedule,
+    /// and the latest playhead reading.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::hashmap_heap_bytes;
+        use std::mem::size_of as mem_size_of;
+        let kept_heap = hashmap_heap_bytes::<u64, Kept>(self.kept.capacity())
+            + self
+                .kept
+                .values()
+                .map(|k| 16 + mem_size_of::<Contribution>() + k.contribution.resident_bytes())
+                .sum::<usize>();
+        let sig_heap = self.signal.as_ref().map_or(0, |s| 16 + mem_size_of::<Signal>() + s.resident_bytes());
+        let shots_heap = 16 + mem_size_of::<Shots>() + self.shots.resident_bytes();
+        let read_heap = self.reading.as_ref().map_or(0, |r| {
+            16 + mem_size_of::<ReadingAt>() + r.towers.capacity() * mem_size_of::<cav_sim::read::Phases>()
+        });
+        kept_heap
+            + sig_heap
+            + shots_heap
+            + read_heap
+            + self.wanted.capacity() * mem_size_of::<u64>()
+            + self.wanted_channels.capacity() * mem_size_of::<cav_sim::SourceChannel>()
+            + self.injections.capacity() * mem_size_of::<cav_sim::Injection>()
+            + self.why.as_ref().map_or(0, String::capacity)
+    }
+
+    /// Reports resident forward-stage bytes and [`FORWARD_STORE_BYTES`] into `ledger` under `"forward"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("forward", self.resident_bytes() as u64, Some(FORWARD_STORE_BYTES as u64));
     }
 }
 

@@ -525,6 +525,19 @@ impl World {
         self.made.as_ref().map_or_else(Vec::new, |m| m.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
+    /// Resident heap bytes owned by this compiled `World` (`densities`, `colours`, and boxed solids).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let made_bytes = self.made.as_ref().map_or(0, |m| {
+            m.lock().unwrap_or_else(PoisonError::into_inner).capacity() * size_of::<ChunkKey>()
+        });
+        self.densities.capacity() * size_of::<f64>()
+            + self.colours.capacity() * size_of::<[u8; 3]>()
+            + self.solids.capacity() * size_of::<(Box<dyn Solid>, u8)>()
+            + self.solids.len() * 64
+            + made_bytes
+    }
+
     /// How many brick boxes [`Self::reaches`] has tested since [`Self::counting`]; 0 when not
     /// counting.
     #[must_use]
