@@ -28,6 +28,19 @@ pub const STREAM_JITTER: u64 = 1;
 /// The stream of [`keyed`] numbers that decides which shots are lost.
 pub const STREAM_LOSS: u64 = 2;
 
+/// The stream of [`keyed`] numbers that is a tower's white noise, one for each shot (TASK-S11-08).
+pub const STREAM_NOISE_WHITE: u64 = 16;
+
+/// The stream of a coloured noise term's tree of [`keyed`] numbers: the term number goes in the
+/// stream's bits from 8 up, `STREAM_NOISE_TREE + (term << 8)` (TASK-S11-08).
+pub const STREAM_NOISE_TREE: u64 = 17;
+
+/// The stream of a group's shared noise term, as [`STREAM_NOISE_TREE`] (TASK-S11-08).
+pub const STREAM_NOISE_SHARED: u64 = 18;
+
+/// The stream of a spectral line's keyed phase, `STREAM_NOISE_LINE + (term << 8)` (TASK-S11-08).
+pub const STREAM_NOISE_LINE: u64 = 19;
+
 /// SplitMix64's increment: 2⁶⁴ over the golden ratio.
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 

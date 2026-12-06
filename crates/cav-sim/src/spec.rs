@@ -8,6 +8,8 @@
 
 use cav_core::defaults;
 use schemars::JsonSchema;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::motion::Motion;
@@ -154,6 +156,22 @@ pub struct ArraySpec {
     /// taken. The default is one shot every cycle, all taken.
     #[serde(default)]
     pub schedule: ScheduleSpec,
+    /// The noise of every tower that has none of its own (TASK-S11-08, [`crate::noise`]), or
+    /// none. Each tower's random numbers are keyed by its own number, so one default gives
+    /// each tower its own draw. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub noise: Option<crate::noise::NoiseSpec>,
+    /// The towers that have noise of their own: tower number (0 is the first tower) to its
+    /// [`crate::noise::NoiseSpec`], in place of `noise` for that tower. A spec with no noise in it
+    /// makes that tower silent whatever `noise` says. Held here, beside the towers, and not on
+    /// each tower, so that a scene that sets none costs nothing per tower (the undo history holds
+    /// whole scenes, a thousand towers each). A number must name a tower. The numbers follow
+    /// positions: reordering towers moves their noise to other towers, as it moves their random
+    /// numbers. Not written when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub tower_noise: BTreeMap<usize, crate::noise::NoiseSpec>,
 }
 
 /// The array's cadence: how the launch times depart from one shot every `cycle`, and which
@@ -1148,7 +1166,13 @@ impl Default for ArraySpec {
             .enumerate()
             .map(|(i, p)| TowerSpec::at(&format!("tower {}", i + 1), [p[0], p[1], 0.0]))
             .collect();
-        Self { instrument: InstrumentSpec::default(), towers, schedule: ScheduleSpec::default() }
+        Self {
+            instrument: InstrumentSpec::default(),
+            towers,
+            schedule: ScheduleSpec::default(),
+            noise: None,
+            tower_noise: BTreeMap::new(),
+        }
     }
 }
 
@@ -1419,6 +1443,7 @@ impl SceneSpec {
             injection.validate(&format!("injections[{n}]"), self.array.towers.len()).map_err(SpecError)?;
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
+        crate::noise::check(self).map_err(SpecError)?;
         // What only the whole scene can say: frames that name bodies, that do not go in a circle,
         // and sequences and repeats that meet with the frames in place (TASK-S6-10).
         if self.bodies.iter().any(|b| !b.motion.is_plain()) {
