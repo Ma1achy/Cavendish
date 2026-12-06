@@ -918,6 +918,33 @@
 - id: TASK-S21-06
   milestone: S21
   title: "Looks as data: a beauty look and a data look (identity on colour maps), switchable, with a badge when lighting shifts colours"
+- id: TASK-S21-07
+  milestone: S21
+  title: "Glow as material data: an optional `glow` on a material (linear-RGB radiance relative to the look's reference white, chromaticity from an sRGB colour, a mode of surface or volume) in `MaterialSpec`, the schema and the library; a per-cell glow scale byte in the near mesh's spare vertex byte and in a body's sidecar (greedy merge only on equal scale); the palette uploaded with it; the data look leaves every pixel as it was (`docs/research/emissive-light.md` section 2)"
+- id: TASK-S21-08
+  milestone: S21
+  title: "Emitter summaries: a sidecar on the world octree holding, per node, the flux in six face directions (linear RGB), the flux-weighted centroid, the second absolute moment and the reach, built bottom-up so merged equals unmerged bit for bit; edits update the path to the root; a coarse draw cell's glow is the area-weighted mean radiance of its surface so flux is conserved through every level (control: the any-cover rule, which inflates it)"
+- id: TASK-S21-09
+  milestone: S21
+  title: "Emitter light on the CPU, the reference: irradiance on the six axis faces at a point from the emitter tree by a cut with a stated relative error bound (the rigorous 3 A2/(d-e)^4 and the measured 0.1 (s/d)^2), shadowed by the shared voxel ray query; a cube emitter against the closed-form Nusselt sum, a closed room's wall irradiance summing to the emitter's flux, colours adding linearly, an occluder's shadow"
+- id: TASK-S21-10
+  milestone: S21
+  title: "Light volume on the GPU: a camera-centred, world-snapped clipmap of ambient-cube irradiance (six rgba16float faces, 64^3 per level, three levels) filled by a compute pass from the emitter tree and the coarse occupancy volume, sampled by the near meshes and the far march with a normal offset and a dilated solid fill; scrolling moves whole cells so a cell's value is bit-identical before and after the camera moves; no flicker; web limits respected (storage buffers per stage, no read-write storage texture)"
+- id: TASK-S21-11
+  milestone: S21
+  title: "Emitter shadows and leaks: the light volume's rays through the coarse occupancy with a per-frame cap and a badge when reached; a one-cell wall does not pass light (leak test, with the control of the unshadowed volume), a lit room's shadow of a pillar at the expected place, penumbra from the emitter's size"
+- id: TASK-S21-12
+  milestone: S21
+  title: "Emitter level of detail: the cut chosen by the error bound with hysteresis (a node splits once and does not merge while the camera comes closer), coarse nodes resident for far and unloaded chunks so far emitters light the scene, the change when a node splits at most the bound; light conserved through the levels; no pop across a chunk's arrival (docs/research/lod-transitions.md, the owner's rulings on one invisible change)"
+- id: TASK-S21-13
+  milestone: S21
+  title: "Incremental relight: an edit that adds, removes or recolours an emitter, or places or removes an occluder, dirties only the volume bricks within the affected emitters' cut-off radius; the result equals a fresh rebuild bit for bit (control: the dirty step skipped leaves a stale shadow); a short fade hides the intended change; streaming a chunk in changes the volume only within its bound"
+- id: TASK-S21-14
+  milestone: S21
+  title: "The quality ladder and the cheap tier: off, glow only, a CPU flood-fill RGB volume (incremental two-queue add and remove, for the web and phones), the full light volume, per-pixel shadowed top-K emitters with temporal accumulation; each a LookSpec field, each within a per-frame cap on this card and the web; the flood fill's error against the reference recorded (octahedral reach, leaks), not hidden"
+- id: TASK-S21-15
+  milestone: S21
+  title: "Emitters in the voxel GI: emission returned when a GI ray hits an emissive cell, with the direct emitter light excluded from that first hit so nothing is counted twice; a closed room's total absorbed power equals the emitter's flux through the bounce, within the bound; golden images with the emitter layers on and off"
 - id: TASK-S19-14
   milestone: S22
   title: "Phones and tablets in the web build (owner, 25 Nov 2026): touch (tap, one-finger orbit, two-finger pan and pinch, long-press menu, finger-sized handles), drawers and a bottom tool bar on narrow screens, 44 pt targets, nothing hover-only, Safari's WebGPU and memory; screenshots at 390x844, 1024x1366, 1366x1024 (moved to S20 by the S19 brief: S19 is full) (moved to S22 by the S20 brief: the workspace came first)"

@@ -20,6 +20,7 @@ Criteria, written BEFORE running (the note quotes the numbers):
     centroid removes the dipole, so the error falls as (s/d)^2; a node placed at its geometric centre falls
     as (s/d) (control arm). Also: total power conserved to float rounding through every level; the control
     arm 'any-cover' dilation (a coarse cell emits if any child does, at the child's full power) inflates it.
+ F  Room conservation (see audit_F).
  E  Stochastic many-light sampling. 1000 emitters of lognormal power; one receiver. Criterion: RMS relative
     error of the one-sample-per-pixel estimator as a function of N samples for (i) uniform choice, (ii) choice
     by power only, (iii) a descent of the emitter octree choosing each child by P / max(d^2, side^2) at its centroid
@@ -62,7 +63,7 @@ def cube_irradiance_exact(p, n, centre, a, L):
             e1 = np.zeros(3); e2 = np.zeros(3)
             e1[others[0]] = a; e2[others[1]] = a
             corner = corner - e1 / 2 - e2 / 2
-            E += max(rect_form_factor(p, n, corner, e1, e2), 0.0) * np.pi * L
+            E += abs(rect_form_factor(p, n, corner, e1, e2)) * np.pi * L  # abs: the sum's sign is the rectangle's winding; the face is wholly above the receiver's plane
     return E
 
 def audit_A():
@@ -296,6 +297,27 @@ def audit_D_bound():
         rows.append((dos, worst / (P / d ** 2), 3 * A2 / (d - e) ** 4 / (P / d ** 2)))
     return rows
 
+def audit_F(side=8.0, a=0.5, L=1.0, g=24):
+    """F  Room conservation. A cube emitter (side a, radiance L) at the centre of a closed cubic room (side `side`),
+    all walls black. Every watt reaches a wall, so the sum of exact irradiance over the six walls equals the emitter's
+    flux, 6 a^2 pi L, whatever the shape. Criterion (written before running): midpoint quadrature on g x g cells per wall
+    within 0.5 % of the flux; the control arm, a quadrature that drops one wall, must miss by about 1/6 (16 %)."""
+    c = np.full(3, side / 2); h = side / 2
+    cells = (np.arange(g) + 0.5) / g * side
+    tot = 0.0; walls = []
+    for ax in range(3):
+        for sg in (0, 1):
+            n = np.zeros(3); n[ax] = 1.0 if sg == 0 else -1.0       # inward normal
+            o = [i for i in range(3) if i != ax]
+            w = 0.0
+            for u in cells:
+                for v in cells:
+                    p = np.zeros(3); p[ax] = 0.0 if sg == 0 else side; p[o[0]] = u; p[o[1]] = v
+                    w += cube_irradiance_exact(p, n, c, a, L) * (side / g) ** 2
+            walls.append(w); tot += w
+    flux = 6 * a * a * np.pi * L
+    return tot / flux - 1, (tot - walls[0]) / flux - 1, walls[0] / flux
+
 if __name__ == "__main__":
     print("A  closed form: cube emitter side 1, receiver at 45 deg, exact (Nusselt) vs point stand-in")
     for r, ex, ep, err, errf in audit_A():
@@ -304,6 +326,8 @@ if __name__ == "__main__":
     print(f"B  flood fill (level 20, -1 per step): axis reach {ax}, diagonal reach {dg:.2f}, axis/diag {ratio:.3f} (sphere 1.000, octahedron {np.sqrt(3):.3f} on diag.)")
     print(f"   RMS log error vs 1/r^2 (best scale, r in 1..12): {rms:.3f}  (e-fold {np.exp(rms):.2f}x)")
     print(f"   through 1-cell hole: lit={hole} (level {vh}); behind wall off the hole's line (true shadow for a straight ray): lit={shadow} (level {vs})")
+    err, ctl, w0 = audit_F()
+    print(f"F  room conservation: sum of exact wall irradiance / emitter flux - 1 = {err:+.2e}; one wall dropped (control) {ctl:+.3f}; one wall carries {w0:.4f} of the flux")
     lin, mx = audit_C()
     print(f"C  two coloured emitters: sum vs separate {lin:.2e} (float64); max() combining error up to {100*mx:.1f} %")
     res, cons, infl = audit_D()

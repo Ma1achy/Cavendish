@@ -655,3 +655,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
 - **A fourth-order rotation ledger** (from TASK-S29-05): `error_parts`' rotation line is step doubling's difference × 2, the second-order margin; with the Yoshida rotor the difference × 16/15 (plus the interpolation gap) would do and the line would be tighter, so the ledger's `live` part shrinks. Needs L3 re-run with the rotation arms, and the unresolved-step control in `live_review.rs` re-read.
+
+- Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.

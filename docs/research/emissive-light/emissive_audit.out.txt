@@ -9,6 +9,7 @@ A  closed form: cube emitter side 1, receiver at 45 deg, exact (Nusselt) vs poin
 B  flood fill (level 20, -1 per step): axis reach 19, diagonal reach 10.39, axis/diag 1.828 (sphere 1.000, octahedron 1.732 on diag.)
    RMS log error vs 1/r^2 (best scale, r in 1..12): 0.369  (e-fold 1.45x)
    through 1-cell hole: lit=True (level 14); behind wall off the hole's line (true shadow for a straight ray): lit=True (level 8)
+F  room conservation: sum of exact wall irradiance / emitter flux - 1 = +5.84e-04; one wall dropped (control) -0.166; one wall carries 0.1668 of the flux
 C  two coloured emitters: sum vs separate 0.00e+00 (float64); max() combining error up to 49.8 %
 D  emitter node as point source (power-weighted centroid vs geometric centre): RMS rel err by d/s
    level 1 (node side 0.500, 532 emitters):
