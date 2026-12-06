@@ -495,6 +495,18 @@ impl RegionSaver {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).bytes
     }
 
+    /// Reports queued background snapshot bytes and queue cap into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        use cav_prof::memory::btreemap_heap_bytes;
+        let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending_tables = q.pending.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let total = btreemap_heap_bytes::<ChunkKey, u64>(q.saved_hashes.len())
+            + btreemap_heap_bytes::<ChunkKey, u64>(q.in_flight_hashes.len())
+            + pending_tables
+            + q.bytes;
+        ledger.record("region_cache", total as u64, Some(self.shared.options.cap() as u64));
+    }
+
     /// Cumulative [`SaveReport`] recorded so far, without waiting.
     #[must_use]
     pub fn report(&self) -> SaveReport {
@@ -903,6 +915,36 @@ impl Cache {
     #[must_use]
     pub fn report(&self) -> SaveReport {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report
+    }
+
+    /// Resident heap bytes held across cached region slot tables, chunk records, and write-behind queue.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::{btreemap_heap_bytes, hashmap_heap_bytes, hashset_heap_bytes};
+        let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let region_tables = self.regions.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let region_payloads: usize = self
+            .regions
+            .values()
+            .map(|r| r.slots.iter().filter(|s| s.is_some()).count() * 16 + r.bytes)
+            .sum();
+        let queue_bytes = btreemap_heap_bytes::<(u64, ChunkKey), PendingCacheRegion>(q.pending.len())
+            + q.pending.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>()
+            + q.bytes
+            + hashset_heap_bytes::<(u64, ChunkKey)>(q.in_flight.capacity())
+            + hashmap_heap_bytes::<(u64, ChunkKey), u64>(q.on_disk.capacity());
+        hashmap_heap_bytes::<(u64, ChunkKey), CachedRegion>(self.regions.capacity())
+            + hashset_heap_bytes::<(u64, ChunkKey)>(self.passed_over.capacity())
+            + hashset_heap_bytes::<(u64, ChunkKey)>(self.skipped_regions.capacity())
+            + hashset_heap_bytes::<u64>(self.swept_worlds.capacity())
+            + region_tables
+            + region_payloads
+            + queue_bytes
+    }
+
+    /// Reports resident region-cache bytes and write-behind queue cap into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("region_cache", self.resident_bytes() as u64, Some(MAX_SAVE_QUEUE_BYTES as u64));
     }
 
     /// Waits for all queued background region writes to land on disk and returns the cumulative

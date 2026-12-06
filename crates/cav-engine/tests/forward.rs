@@ -1791,3 +1791,37 @@ fn editing_a_live_frame_or_its_coupled_partner_recomputes_a_rider() {
     assert_eq!(bits(&settled_mat.gradiometer), bits(&cold_mat.gradiometer));
     assert_ne!(bits(&settled_mat.gradiometer), bits(&before_mat.gradiometer));
 }
+
+/// TASK-S6-11 (review): a tower's periodogram, spectral window and the kept prediction are made from the
+/// tower's own schedule, not the array's. Criterion, written before measuring: on a plain array of cycle 2 s,
+/// tower 2 with `alternate` 3 s (mean cycle 2.5 s) has Nyquist 0.2 Hz and a default window to 1 Hz, tower 1 keeps
+/// 0.25 Hz; editing only a tower's schedule changes the kept cadence answer (a `count` of 10 gives it 10 shots).
+/// Control: tower 1, which has no schedule of its own, is unmoved; and before the edit tower 2's Nyquist is 0.25.
+/// Mutants: `schedule_of(tower - 1)` back to `array.schedule` (Nyquist 0.25) fails the first check; the tower
+/// schedules left out of `prediction_key` fails the last.
+#[test]
+fn a_tower_s_spectrum_and_prediction_follow_its_own_schedule() {
+    let mut scene = dev::comb();
+    scene.duration = 300.0;
+    let mut engine = loaded(scene);
+    engine.set_patience(LONG);
+    let nyquist = |engine: &mut Engine, tower: usize| {
+        let asked = Query::Periodogram { tower, channel: ChannelName::Gradiometer, compared: false };
+        let Reply::Periodogram(reply) = engine.ask(&asked).unwrap() else { panic!("a periodogram") };
+        reply.nyquist
+    };
+    assert_eq!(nyquist(&mut engine, 2), 0.25, "control: before the edit it is the array's");
+    let Reply::Cadence(before) = engine.query(&Query::Cadence).unwrap() else { panic!("a prediction") };
+    engine.run_line(r#"set array.towers[1].schedule {"alternate":3.0}"#).unwrap();
+    assert!((nyquist(&mut engine, 2) - 0.2).abs() < 1e-12, "tower 2 alternates 2 s and 3 s");
+    assert_eq!(nyquist(&mut engine, 1), 0.25, "tower 1 has no schedule of its own");
+    let Ok(Reply::Window(window)) = engine.query(&Query::Window { tower: 2, to: None }) else {
+        panic!("a window")
+    };
+    assert!((window.frequencies.last().unwrap() - 1.0).abs() < 1e-12, "2.5 times its own rate of 0.4 Hz");
+    let Reply::Cadence(_) = engine.query(&Query::Cadence).unwrap() else { panic!("a prediction") };
+    engine.run_line(r#"set array.towers[1].schedule {"count":10}"#).unwrap();
+    let Reply::Cadence(after) = engine.query(&Query::Cadence).unwrap() else { panic!("a prediction") };
+    assert_ne!(before.kept, after.kept, "a tower's count is in the kept answer");
+    assert_eq!(after.kept[1], 10);
+}

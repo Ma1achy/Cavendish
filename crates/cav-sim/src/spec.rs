@@ -8,6 +8,8 @@
 
 use cav_core::defaults;
 use schemars::JsonSchema;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::motion::Motion;
@@ -40,6 +42,12 @@ pub mod limits {
     pub const RUN_ON: f64 = 1.0e6;
     /// The longest period or length of a repeating window of a schedule, seconds.
     pub const WINDOW: f64 = 1.0e6;
+    /// Daily windows a schedule has, `window` and `windows` together.
+    pub const WINDOWS: usize = 16;
+    /// The most shots a schedule's `count` may ask for (a 1000-year run at 1 s is 3.2×10¹⁰). It
+    /// bounds a number in a file; what one read holds is `read::MAX_SHOTS` (a window), and how far a
+    /// walk is summed is `timing::MAX_WALK_SHOTS`.
+    pub const SHOTS_MOST: u64 = 1 << 40;
     /// The fastest launch, metres per second.
     pub const LAUNCH_VELOCITY: f64 = 1.0e4;
     /// The densest floor, kilograms per cubic metre.
@@ -155,6 +163,22 @@ pub struct ArraySpec {
     /// taken. The default is one shot every cycle, all taken.
     #[serde(default)]
     pub schedule: ScheduleSpec,
+    /// The noise of every tower that has none of its own (TASK-S11-08, [`crate::noise`]), or
+    /// none. Each tower's random numbers are keyed by its own number, so one default gives
+    /// each tower its own draw. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub noise: Option<crate::noise::NoiseSpec>,
+    /// The towers that have noise of their own: tower number (0 is the first tower) to its
+    /// [`crate::noise::NoiseSpec`], in place of `noise` for that tower. A spec with no noise in it
+    /// makes that tower silent whatever `noise` says. Held here, beside the towers, and not on
+    /// each tower, so that a scene that sets none costs nothing per tower (the undo history holds
+    /// whole scenes, a thousand towers each). A number must name a tower. The numbers follow
+    /// positions: reordering towers moves their noise to other towers, as it moves their random
+    /// numbers. Not written when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub tower_noise: BTreeMap<usize, crate::noise::NoiseSpec>,
 }
 
 /// The array's cadence: how the launch times depart from one shot every `cycle`, and which
@@ -192,6 +216,34 @@ pub struct ScheduleSpec {
     #[serde(default)]
     #[schemars(range(max = 9_007_199_254_740_992u64), title = "Random seed")]
     pub seed: u64,
+    /// When the first shot is launched, seconds on the timeline: every launch is this much later
+    /// than the cycle, jitter and the rest say. From 0 (the default). Not written when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(range(min = 0.0, max = 1.0e12), extend("x-unit" = "s"), title = "Start")]
+    pub start: f64,
+    /// When the schedule stops: no shot whose place on the clock (the grid, or the walk's sum,
+    /// before any jitter about a grid) is at or after this time is launched, as for the timeline's
+    /// end; jitter about a grid may carry a launch a little past it. Absent (the default) for the
+    /// timeline's end. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0, "x-unit" = "s"), title = "End")]
+    pub end: Option<f64>,
+    /// The most shots launched in all, counting those the planned gaps, the window and the loss
+    /// leave untaken: the schedule stops after this many. Absent (the default) for as many as
+    /// fit before the end; 0 is no shots. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Shot limit")]
+    pub count: Option<u64>,
+    /// More daily windows, in the union with `window`: a shot is fired if it is launched inside
+    /// any of them. At most 15 (16 with `window`). Not written when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 15), title = "More windows")]
+    pub windows: Vec<WindowSpec>,
+}
+
+/// Whether `x` is zero: the default of a field that is not written then.
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Random variation of the shots' timing.
@@ -264,6 +316,18 @@ impl ScheduleSpec {
         *self == Self::default() || (*self == Self { seed: self.seed, ..Self::default() })
     }
 
+    /// Every daily window of the schedule: `window` and then `windows`.
+    pub fn all_windows(&self) -> impl Iterator<Item = &WindowSpec> {
+        self.window.iter().chain(&self.windows)
+    }
+
+    /// The time the schedule stops launching shots, seconds, on a timeline of `duration`
+    /// seconds: `end`, or the timeline's end if that is sooner or absent.
+    #[must_use]
+    pub fn stop(&self, duration: f64) -> f64 {
+        self.end.map_or(duration, |end| end.min(duration))
+    }
+
     /// The shortest time from one launch to the next, seconds, for an instrument with this
     /// `cycle`: what must be at least a shot.
     #[must_use]
@@ -289,6 +353,106 @@ impl ScheduleSpec {
                 base + 0.5 * delta
             }
             _ => base,
+        }
+    }
+}
+
+/// A tower's own schedule, as the parts in which it differs from the array's
+/// ([`ScheduleSpec`]): every field is the array's when absent, as [`InstrumentOverride`]'s are.
+/// (A tower's cycle is its instrument's, `instrument.cycle`.) A part the array has but this tower
+/// does not is set to `null` (`jitter`, `alternate`, `gaps`, `window`, `end`, `count`) or to an
+/// empty list (`windows`); setting the whole override to null gives the array's back.
+///
+/// The ranges and the rules between fields are those of [`ScheduleSpec`], held on the tower's
+/// resolved schedule ([`ArraySpec::schedule_of`]). Jitter is keyed by `(seed, shot)` without the
+/// tower, so towers with one seed jitter together; a tower with a seed of its own jitters on its
+/// own. Loss is keyed by the tower as well.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleOverride {
+    /// This tower's jitter; `null` for none; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<Option<JitterSpec>>,
+    /// This tower's second cycle time, seconds; `null` for none; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 1.0e4), extend("exclusiveMinimum" = 0.0, "x-unit" = "s"))]
+    pub alternate: Option<Option<f64>>,
+    /// This tower's planned gaps; `null` for none; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<Option<GapSpec>>,
+    /// This tower's daily window; `null` for none; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub window: Option<Option<WindowSpec>>,
+    /// This tower's more daily windows (the list replaces the array's, `[]` for none); absent for
+    /// the array's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 15), title = "More windows")]
+    pub windows: Option<Vec<WindowSpec>>,
+    /// The fraction of this tower's shots lost; absent for the array's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 0.99), extend("x-unit" = "1"), title = "Shots lost, fraction")]
+    pub loss: Option<f64>,
+    /// The seed of this tower's random numbers; absent for the array's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_992u64), title = "Random seed")]
+    pub seed: Option<u64>,
+    /// When this tower's first shot is launched, seconds; absent for the array's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0e12), extend("x-unit" = "s"), title = "Start")]
+    pub start: Option<f64>,
+    /// When this tower stops, seconds; `null` for the timeline's end; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0, "x-unit" = "s"), title = "End")]
+    pub end: Option<Option<f64>>,
+    /// The most shots this tower launches; `null` for as many as fit; absent for the array's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Shot limit")]
+    pub count: Option<Option<u64>>,
+}
+
+/// A field that may be absent (the array's), `null` (none) or a value: `Some(None)` when it is
+/// there and null.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    // `Option<Option<T>>` read as it is written: JSON's `null` is the outer `None`, RON's `Some(None)` the inner.
+    Option::<Option<T>>::deserialize(deserializer).map(|value| Some(value.flatten()))
+}
+
+impl ScheduleOverride {
+    /// `base` with this override's fields in place of its own.
+    #[must_use]
+    pub fn applied_to(&self, base: &ScheduleSpec) -> ScheduleSpec {
+        ScheduleSpec {
+            jitter: self.jitter.unwrap_or(base.jitter),
+            alternate: self.alternate.unwrap_or(base.alternate),
+            gaps: self.gaps.unwrap_or(base.gaps),
+            window: self.window.unwrap_or(base.window),
+            windows: self.windows.clone().unwrap_or_else(|| base.windows.clone()),
+            loss: self.loss.unwrap_or(base.loss),
+            seed: self.seed.unwrap_or(base.seed),
+            start: self.start.unwrap_or(base.start),
+            end: self.end.unwrap_or(base.end),
+            count: self.count.unwrap_or(base.count),
+        }
+    }
+
+    /// The override that turns `base` into `full`: each field that differs, and only those
+    /// (a number by its bits, so `-0.0` differs from `0.0`, as the read's clocks keep them).
+    #[must_use]
+    pub fn between(base: &ScheduleSpec, full: &ScheduleSpec) -> Self {
+        let differs = |a: f64, b: f64| (a.to_bits() != b.to_bits()).then_some(b);
+        Self {
+            jitter: (base.jitter != full.jitter).then_some(full.jitter),
+            alternate: (base.alternate != full.alternate).then_some(full.alternate),
+            gaps: (base.gaps != full.gaps).then_some(full.gaps),
+            window: (base.window != full.window).then_some(full.window),
+            windows: (base.windows != full.windows).then(|| full.windows.clone()),
+            loss: differs(base.loss, full.loss),
+            seed: (base.seed != full.seed).then_some(full.seed),
+            start: differs(base.start, full.start),
+            end: (base.end != full.end).then_some(full.end),
+            count: (base.count != full.count).then_some(full.count),
         }
     }
 }
@@ -500,6 +664,13 @@ pub struct TowerSpec {
     #[serde(default)]
     #[schemars(extend("x-stage" = "forward"))]
     pub instrument: Option<InstrumentOverride>,
+    /// What of the array's schedule this tower has differently (its own cycle is `instrument.cycle`),
+    /// or none (the default): a field left out is the array's. `set
+    /// array.towers[n].schedule {count: 100}` gives one tower a hundred shots; setting the whole
+    /// override to null takes it away. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub schedule: Option<ScheduleOverride>,
     /// The label of the folder of the scene tree it is in (one of the Array's folders,
     /// `folders`); absent (the default) for none. For people only: the read ignores it. Not
     /// written when absent.
@@ -624,6 +795,7 @@ impl TowerSpec {
             position,
             timing: TimingSpec::default(),
             instrument: None,
+            schedule: None,
             folder: None,
         }
     }
@@ -640,6 +812,24 @@ impl ArraySpec {
             Some(own) => own.applied_to(&self.instrument),
             None => self.instrument.clone(),
         }
+    }
+
+    /// Tower `tower`'s schedule (from 0): the array's, with the tower's override in place.
+    ///
+    /// # Panics
+    /// When there is no such tower.
+    #[must_use]
+    pub fn schedule_of(&self, tower: usize) -> ScheduleSpec {
+        match &self.towers[tower].schedule {
+            Some(own) => own.applied_to(&self.schedule),
+            None => self.schedule.clone(),
+        }
+    }
+
+    /// Every tower's schedule, in the towers' order.
+    #[must_use]
+    pub fn schedules(&self) -> Vec<ScheduleSpec> {
+        (0..self.towers.len()).map(|tower| self.schedule_of(tower)).collect()
     }
 
     /// Every tower's instrument, in the towers' order.
@@ -1003,7 +1193,13 @@ impl Default for ArraySpec {
             .enumerate()
             .map(|(i, p)| TowerSpec::at(&format!("tower {}", i + 1), [p[0], p[1], 0.0]))
             .collect();
-        Self { instrument: InstrumentSpec::default(), towers, schedule: ScheduleSpec::default() }
+        Self {
+            instrument: InstrumentSpec::default(),
+            towers,
+            schedule: ScheduleSpec::default(),
+            noise: None,
+            tower_noise: BTreeMap::new(),
+        }
     }
 }
 
@@ -1142,7 +1338,7 @@ impl SceneSpec {
                 let at = format!("array.towers[{n}].instrument");
                 let own = self.array.instrument_of(n);
                 validate_instrument(&at, &own)?;
-                self.validate_schedule_for(&at, &own)?;
+                self.validate_schedule_for(&at, &self.array.schedule_of(n), &own)?;
             }
         }
         if let Some(room) = &self.room {
@@ -1276,6 +1472,7 @@ impl SceneSpec {
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
         self.validate_dynamics()?;
+        crate::noise::check(self).map_err(SpecError)?;
         // What only the whole scene can say: frames that name bodies, that do not go in a circle,
         // and sequences and repeats that meet with the frames in place (TASK-S6-10).
         if self.bodies.iter().any(|b| !b.motion.is_plain()) {
@@ -1303,57 +1500,37 @@ impl SceneSpec {
         crate::Poses::of(self, n).position(n, time).to_array()
     }
 
-    /// The schedule's own checks: every number in its range, and no shot begun before the one
-    /// before it has been read out.
+    /// The schedule's own checks: the array's, and then each tower's resolved one (a tower that
+    /// overrides any part of it) under its own path.
     fn validate_schedule(&self) -> Result<(), SpecError> {
-        let fail = |why: String| Err(SpecError(why));
-        let schedule = &self.array.schedule;
-        let at = "array.schedule";
-        if let Some(other) = schedule.alternate {
-            positive(&format!("{at}.alternate"), other, limits::CYCLE)?;
-        }
-        if let Some(jitter) = schedule.jitter {
-            within(&format!("{at}.jitter.delta"), jitter.delta, (0.0, limits::CYCLE))?;
-        }
-        self.validate_schedule_for(at, &self.array.instrument)?;
-        if let Some(gaps) = schedule.gaps
-            && !(gaps.on >= 1 && gaps.on <= gaps.period && gaps.period <= 1_000_000)
-        {
-            return fail(format!(
-                "{at}.gaps: {} shots on of every {} is not a pattern: from 1 to the period, and the period at most \
-                 1000000",
-                gaps.on, gaps.period
-            ));
-        }
-        if let Some(window) = schedule.window {
-            positive(&format!("{at}.window.period"), window.period, limits::WINDOW)?;
-            positive(&format!("{at}.window.length"), window.length, limits::WINDOW)?;
-            if window.length > window.period {
-                return fail(format!(
-                    "{at}.window.length: {} s must be at most the period, {} s",
-                    window.length, window.period
-                ));
+        validate_schedule_fields("array.schedule", &self.array.schedule)?;
+        self.validate_schedule_for("array.schedule", &self.array.schedule, &self.array.instrument)?;
+        for (n, tower) in self.array.towers.iter().enumerate() {
+            let at = format!("array.towers[{n}].schedule");
+            if tower.schedule.is_some() {
+                let own = self.array.schedule_of(n);
+                validate_schedule_fields(&at, &own)?;
             }
-            if !(window.start >= 0.0 && window.start < window.period) {
-                return fail(format!(
-                    "{at}.window.start: {} s must be at least 0 and less than the period, {} s",
-                    window.start, window.period
-                ));
+            // Whether the array's schedule or the tower's own, it must fly the tower's instrument
+            // (an instrument override is checked against the array's schedule in `validate`).
+            if tower.schedule.is_some() {
+                self.validate_schedule_for(&at, &self.array.schedule_of(n), &self.array.instrument_of(n))?;
             }
-        }
-        within(&format!("{at}.loss"), schedule.loss, (0.0, 0.99))?;
-        if schedule.seed > (1 << 53) {
-            return fail(format!("{at}.seed: {} is more than 2^53 = 9007199254740992", schedule.seed));
         }
         Ok(())
     }
 
-    /// That the array's schedule can fly an instrument `i`: no shot begun before the one before it
-    /// has been read out. `owner` is where the instrument is (`array.schedule` for the array's, a
-    /// tower's `instrument` for its own): a tower's refusal names the tower.
-    fn validate_schedule_for(&self, owner: &str, i: &InstrumentSpec) -> Result<(), SpecError> {
+    /// That `schedule` can fly an instrument `i`: no shot begun before the one before it
+    /// has been read out. `owner` is where the schedule or instrument is (`array.schedule` for
+    /// the array's, a tower's `instrument` or `schedule` for its own): a tower's refusal names
+    /// the tower.
+    fn validate_schedule_for(
+        &self,
+        owner: &str,
+        schedule: &ScheduleSpec,
+        i: &InstrumentSpec,
+    ) -> Result<(), SpecError> {
         let fail = |why: String| Err(SpecError(why));
-        let schedule = &self.array.schedule;
         let shortest = schedule.shortest_cycle(i.cycle);
         if shortest < 2.0 * i.half_sequence {
             // The field at fault: the alternate cycle if it is already shorter than a shot with
@@ -1365,7 +1542,7 @@ impl SceneSpec {
                 Some(other) if other < shot => "alternate",
                 _ => "jitter.delta",
             };
-            let at = if owner == "array.schedule" {
+            let at = if owner.ends_with(".schedule") {
                 format!("{owner}.{part}")
             } else {
                 format!("{owner}.cycle: with array.schedule.{part},")
@@ -1437,6 +1614,74 @@ impl SceneSpec {
         }
         out
     }
+}
+
+/// The checks of a schedule's own fields (`schedule` is the array's, or a tower's resolved one;
+/// `at` is the path refusals name): every number in its range, the pattern, the windows (at most
+/// 16 with `window`), and `start` before `end`.
+fn validate_schedule_fields(at: &str, schedule: &ScheduleSpec) -> Result<(), SpecError> {
+    let fail = |why: String| Err(SpecError(why));
+    if let Some(other) = schedule.alternate {
+        positive(&format!("{at}.alternate"), other, limits::CYCLE)?;
+    }
+    if let Some(jitter) = schedule.jitter {
+        within(&format!("{at}.jitter.delta"), jitter.delta, (0.0, limits::CYCLE))?;
+    }
+    if let Some(gaps) = schedule.gaps
+        && !(gaps.on >= 1 && gaps.on <= gaps.period && gaps.period <= 1_000_000)
+    {
+        return fail(format!(
+            "{at}.gaps: {} shots on of every {} is not a pattern: from 1 to the period, and the period at most \
+             1000000",
+            gaps.on, gaps.period
+        ));
+    }
+    let windows: Vec<&WindowSpec> = schedule.all_windows().collect();
+    if windows.len() > limits::WINDOWS {
+        return fail(format!(
+            "{at}.windows: {} windows (with `window`) is more than {}",
+            windows.len(),
+            limits::WINDOWS
+        ));
+    }
+    for (n, window) in windows.iter().enumerate() {
+        let name = if n == 0 && schedule.window.is_some() {
+            format!("{at}.window")
+        } else {
+            format!("{at}.windows[{}]", n - usize::from(schedule.window.is_some()))
+        };
+        positive(&format!("{name}.period"), window.period, limits::WINDOW)?;
+        positive(&format!("{name}.length"), window.length, limits::WINDOW)?;
+        if window.length > window.period {
+            return fail(format!(
+                "{name}.length: {} s must be at most the period, {} s",
+                window.length, window.period
+            ));
+        }
+        if !(window.start >= 0.0 && window.start < window.period) {
+            return fail(format!(
+                "{name}.start: {} s must be at least 0 and less than the period, {} s",
+                window.start, window.period
+            ));
+        }
+    }
+    within(&format!("{at}.loss"), schedule.loss, (0.0, 0.99))?;
+    if schedule.seed > (1 << 53) {
+        return fail(format!("{at}.seed: {} is more than 2^53 = 9007199254740992", schedule.seed));
+    }
+    within(&format!("{at}.start"), schedule.start, (0.0, limits::DURATION))?;
+    if let Some(end) = schedule.end {
+        positive(&format!("{at}.end"), end, limits::DURATION)?;
+        if end <= schedule.start {
+            return fail(format!("{at}.end: {end} s is not later than `start`, {} s", schedule.start));
+        }
+    }
+    if let Some(count) = schedule.count
+        && count > limits::SHOTS_MOST
+    {
+        return fail(format!("{at}.count: {count} shots is more than {}", limits::SHOTS_MOST));
+    }
+    Ok(())
 }
 
 /// The checks every instrument passes, the array's and each tower's resolved one; `at` is the
@@ -2171,6 +2416,7 @@ mod tests {
             window: Some(WindowSpec { start: 0.0, length: 100.0, period: 200.0 }),
             loss: 0.01,
             seed: 7,
+            ..ScheduleSpec::default()
         };
         for (n, kind) in Motion::KINDS.iter().enumerate() {
             let mut motion = Motion::starter(kind, [3.0, 0.0, 1.0]).unwrap();

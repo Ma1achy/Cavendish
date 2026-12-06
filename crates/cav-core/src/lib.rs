@@ -48,6 +48,7 @@ pub mod forward;
 pub mod maths;
 pub mod npy;
 pub mod polyhedral;
+pub mod portable;
 pub mod rayleigh;
 pub mod recipe;
 pub mod spectrum;

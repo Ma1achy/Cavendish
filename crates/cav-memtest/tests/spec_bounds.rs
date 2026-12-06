@@ -199,10 +199,12 @@ fn slow_the_undo_history_is_bounded_by_bytes() {
     let (history, _, _) = engine.held();
     let Ok(cav_engine::Reply::Stats(stats)) = engine.query(&Query::Stats) else { panic!("stats") };
     eprintln!(
-        "{loads} loads of {each} bytes: history {} KiB, {} steps kept; live +{} MiB, peak +{} MiB",
+        "{loads} loads of {each} bytes: history {} KiB, {} steps kept; live +{} MiB ({} bytes of {} allowed), peak +{} MiB",
         history >> 10,
         stats.undo,
         (live() - before) / MIB,
+        live() - before,
+        2 * (BUDGET + engine.held().1) + 8 * MIB,
         peak / MIB
     );
     assert!(history <= BUDGET, "{history} bytes of history");

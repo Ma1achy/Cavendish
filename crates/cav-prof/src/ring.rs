@@ -1,7 +1,7 @@
 //! Bounded circular buffer of recent frames and their 32-byte [`SpanRecord`]s
 //! (`docs/research/profiler.md` §§2.3, 7.1).
 
-use crate::SpanRecord;
+use crate::{SpanAlloc, SpanRecord};
 
 /// Number of recent frames retained in the live ring (`docs/research/profiler.md` §7.1: `N = 512`).
 pub const FRAME_RING_CAP: usize = 512;
@@ -23,6 +23,9 @@ pub struct FrameRecord {
     pub duration_ns: u64,
     /// Span records drained during this frame (at most [`MAX_FRAME_SPANS`]).
     pub spans: Vec<SpanRecord>,
+    /// Per-span allocation deltas aligned 1:1 with `spans` when allocator tracking is active
+    /// (empty when allocator tracking is inactive).
+    pub span_allocs: Vec<SpanAlloc>,
     /// Number of span records dropped from this frame's trace list past [`MAX_FRAME_SPANS`].
     pub dropped_spans: u64,
 }
@@ -61,6 +64,7 @@ impl FrameRing {
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
             slot.spans.clear();
+            slot.span_allocs.clear();
             slot.dropped_spans = 0;
             slot.duration_ns = 0;
             slot.start_ns = 0;
@@ -70,6 +74,7 @@ impl FrameRing {
         self.len = 0;
         self.next_index = 0;
         self.active.spans.clear();
+        self.active.span_allocs.clear();
         self.active.dropped_spans = 0;
         self.active.start_ns = 0;
         self.active.duration_ns = 0;
@@ -82,6 +87,7 @@ impl FrameRing {
         self.active.start_ns = now_ns;
         self.active.duration_ns = 0;
         self.active.spans.clear();
+        self.active.span_allocs.clear();
         self.active.dropped_spans = 0;
         self.frame_open = true;
     }
@@ -89,13 +95,30 @@ impl FrameRing {
     /// Appends drained `records` into the active frame slot up to [`MAX_FRAME_SPANS`], counting
     /// any excess in `dropped_spans`.
     pub fn push_records(&mut self, records: &[SpanRecord]) {
+        self.push_records_with_allocs(records, &[]);
+    }
+
+    /// Appends drained `records` and optional parallel `allocs` into the active frame slot up to
+    /// [`MAX_FRAME_SPANS`], counting any excess in `dropped_spans`.
+    pub fn push_records_with_allocs(&mut self, records: &[SpanRecord], allocs: &[SpanAlloc]) {
         if records.is_empty() {
             return;
         }
         let room = MAX_FRAME_SPANS.saturating_sub(self.active.spans.len());
         let take = room.min(records.len());
         if take > 0 {
+            let prev_len = self.active.spans.len();
             self.active.spans.extend_from_slice(&records[..take]);
+            if !allocs.is_empty() || !self.active.span_allocs.is_empty() {
+                if self.active.span_allocs.len() < prev_len {
+                    self.active.span_allocs.resize(prev_len, SpanAlloc::default());
+                }
+                let take_allocs = take.min(allocs.len());
+                self.active.span_allocs.extend_from_slice(&allocs[..take_allocs]);
+                if take_allocs < take {
+                    self.active.span_allocs.resize(prev_len + take, SpanAlloc::default());
+                }
+            }
         }
         if records.len() > take {
             self.active.dropped_spans += (records.len() - take) as u64;
@@ -127,6 +150,7 @@ impl FrameRing {
         // reusing its capacity on subsequent frames.
         std::mem::swap(&mut self.slots[write_at], &mut self.active);
         self.active.spans.clear();
+        self.active.span_allocs.clear();
         self.active.dropped_spans = 0;
         self.active.start_ns = now_ns;
         self.active.duration_ns = 0;
@@ -157,6 +181,23 @@ impl FrameRing {
     pub fn frames(&self) -> Vec<FrameRecord> {
         let cap = self.slots.len();
         (0..self.len).map(|i| self.slots[(self.head + i) % cap].clone()).collect()
+    }
+
+    /// Heap bytes owned by this ring's frame slots and active frame buffer.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let slot_vecs: usize = self
+            .slots
+            .iter()
+            .map(|s| {
+                s.spans.capacity() * size_of::<SpanRecord>()
+                    + s.span_allocs.capacity() * size_of::<SpanAlloc>()
+            })
+            .sum();
+        self.slots.capacity() * size_of::<FrameRecord>()
+            + slot_vecs
+            + self.active.spans.capacity() * size_of::<SpanRecord>()
+            + self.active.span_allocs.capacity() * size_of::<SpanAlloc>()
     }
 }
 

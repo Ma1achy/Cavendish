@@ -328,6 +328,20 @@ impl History {
     pub const fn dropped(&self) -> u64 {
         self.dropped
     }
+
+    /// Resident heap bytes held by the undo/redo deques and their recorded steps.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.undo.capacity() * size_of::<Step>()
+            + self.redo.capacity() * size_of::<Step>()
+            + self.bytes
+            + self.parked.as_ref().map_or(0, Step::weight)
+    }
+
+    /// Reports undo/redo resident bytes and `self.budget` (`PR-M4`) into `ledger` under `"history"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("history", self.resident_bytes() as u64, Some(self.budget as u64));
+    }
 }
 
 /// How many bytes a command is counted as in the journal: the bytes it takes in a journal file
