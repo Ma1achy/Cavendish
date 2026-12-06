@@ -15,6 +15,10 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Emissive voxels and coloured light: research and tasks (6 Dec 2026) — `research/emissive-light`
+
+The owner asked whether voxels can emit light. `docs/research/emissive-light.md` is the note (CPU audit in `docs/research/emissive-light/`): a `glow` field on materials (relative linear radiance, hue and brightness separate; the data look never reads it), an emitter summary on the world octree that adds like the mass moments (six face fluxes, flux-weighted centroid, rigorous bound; error 0.1 (s/d)^2 measured), a deterministic world-snapped light volume of ambient cubes filled from a tree cut with shadow rays (no noise, no flicker), flood fill kept only as the cheap web rung, GI later takes emission. TASK-S21-07 to 15 added to `plan/tasks.yaml` (07 to 09 are CPU-only with closed-form oracles). Nothing measured on a GPU; the note lists what to measure first. Calls for the owner's second look are in its section 10; none blocks S21-07.
+
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
