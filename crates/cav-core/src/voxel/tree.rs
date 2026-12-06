@@ -913,6 +913,21 @@ impl VoxTree {
             + self.cuts.len() * size_of::<super::cut::CutCell>()
             + self.graded.len() * size_of::<Moments>()
     }
+
+    /// Resident heap bytes allocated by this tree's vectors (by `.capacity()`, for `PR-M2b`
+    /// memory-ledger accounting without altering [`Self::bytes`] budget arithmetic).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.leaves.capacity() * size_of::<Leaf>()
+            + self.nodes.capacity() * size_of::<Node>()
+            + self.moments.capacity() * size_of::<Moments>()
+            + self.children.capacity() * size_of::<u32>()
+            + self.units.capacity() * size_of::<f64>()
+            + self.mixed.capacity() * size_of::<MixedCell>()
+            + self.cuts.capacity() * size_of::<super::cut::CutCell>()
+            + self.graded.capacity() * size_of::<Moments>()
+            + self.graded_residual.capacity() * size_of::<f64>()
+    }
 }
 
 /// One entry of a cut ([`VoxTree::cut`]).

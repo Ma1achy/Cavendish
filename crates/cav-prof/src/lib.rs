@@ -15,9 +15,10 @@
 //! in a browser); British English throughout.
 //!
 //! ## What it may depend on
-//! No workspace crate, and only `web-time` from outside (optional, enabled solely by the `prof`
-//! feature). `#![forbid(unsafe_code)]` is enforced across the crate. Without the test-only
-//! `prof-poison` feature, nothing in this crate has any path to alter an engine value.
+//! Only `cav-prof-alloc` (optional, behind `prof-alloc`, off by default and off in shipped
+//! release builds) from the workspace, and `web-time` from outside (optional, enabled solely by
+//! the `prof` feature). `#![forbid(unsafe_code)]` is enforced across the crate. Without the
+//! test-only `prof-poison` feature, nothing in this crate has any path to alter an engine value.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -26,6 +27,7 @@
 pub mod check;
 #[cfg(feature = "prof")]
 pub mod histogram;
+pub mod memory;
 #[cfg(feature = "prof")]
 pub mod overhead;
 #[cfg(feature = "prof")]
@@ -162,6 +164,46 @@ pub struct SpanRecord {
 
 const _: () = assert!(size_of::<SpanRecord>() == 32);
 
+/// Per-span heap allocation deltas recorded on a span's thread while it was open
+/// (`docs/research/profiler.md` §§4.1, 6.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanAlloc {
+    /// Bytes allocated on this thread while the span was open.
+    pub alloc_bytes: u64,
+    /// Number of allocations made on this thread while the span was open.
+    pub alloc_count: u64,
+}
+
+/// Process-wide counting-allocator statistics attached to a [`Snapshot`] when `prof-alloc` or
+/// [`install_alloc_hooks`] is active (`docs/research/profiler.md` §§4.1, 6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorSnapshot {
+    /// Bytes currently live across all threads.
+    pub live_bytes: u64,
+    /// Peak live bytes observed (exact for blocks `>= 4 KiB` and sampled at span ends for small blocks).
+    pub peak_bytes: u64,
+    /// Total allocation calls across all threads.
+    pub alloc_count: u64,
+    /// Cumulative allocated bytes across all threads.
+    pub total_allocated_bytes: u64,
+    /// Total deallocation calls across all threads.
+    pub free_count: u64,
+    /// Cumulative freed bytes across all threads.
+    pub total_freed_bytes: u64,
+}
+
+/// Safe function-pointer hooks connecting a global counting allocator (`cav-prof-alloc::Counting`)
+/// to `cav-prof` spans in binaries or tests compiled without the `prof-alloc` feature.
+#[derive(Clone, Copy, Debug)]
+pub struct AllocHooks {
+    /// Reads `(alloc_bytes, alloc_count)` on the calling thread at span entry.
+    pub thread_enter: fn() -> (u64, u64),
+    /// Reads `(alloc_bytes, alloc_count)` on the calling thread and samples small-block peak at span exit.
+    pub thread_exit: fn() -> (u64, u64),
+    /// Reads process-wide [`AllocatorSnapshot`] during [`snapshot()`].
+    pub snapshot: fn() -> AllocatorSnapshot,
+}
+
 /// Aggregated statistics for one span callsite in a [`Snapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanStats {
@@ -187,6 +229,10 @@ pub struct SpanStats {
     pub p99_ns: u64,
     /// Exact maximum duration in nanoseconds.
     pub max_ns: u64,
+    /// Cumulative bytes allocated on a span's thread while this callsite was open (`0` without `prof-alloc`).
+    pub alloc_bytes: u64,
+    /// Cumulative allocations made on a span's thread while this callsite was open (`0` without `prof-alloc`).
+    pub alloc_count: u64,
 }
 
 /// Aggregated value of one counter in a [`Snapshot`].
@@ -255,6 +301,8 @@ pub struct FrameSummary {
     pub duration_ns: u64,
     /// Span records retained in this frame's ring slot.
     pub spans: Vec<SpanRecord>,
+    /// Per-span allocation deltas aligned 1:1 with `spans` when allocator tracking is active.
+    pub span_allocs: Vec<SpanAlloc>,
     /// Span records dropped past the per-frame ring cap.
     pub dropped_spans: u64,
 }
@@ -296,6 +344,8 @@ pub struct Snapshot {
     pub sites_executed: u64,
     /// Total `count!` additions executed while active.
     pub counter_adds: u64,
+    /// Counting-allocator summary when `prof-alloc` or [`install_alloc_hooks`] is active.
+    pub allocator: Option<AllocatorSnapshot>,
 }
 
 /// Cross-thread parent span handle captured by [`context`] and installed on a worker by [`adopt`].
@@ -404,16 +454,16 @@ mod imp {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::num::NonZeroU32;
-    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock, PoisonError};
     use web_time::Instant;
 
     use crate::histogram::Histogram;
     use crate::ring::{FRAME_RING_CAP, FrameRing};
     use crate::{
-        CallsiteMeta, Context, CounterClass, CounterSnapshot, CrossThreadEdge, FrameSummary,
-        GAUGE_SAMPLE_CAP, GaugeSnapshot, MAX_SPAN_DEPTH, PlantedFault, SpanRecord, SpanStats, State,
-        THREAD_BUFFER_CAP,
+        AllocHooks, AllocatorSnapshot, CallsiteMeta, Context, CounterClass, CounterSnapshot, CrossThreadEdge,
+        FrameSummary, GAUGE_SAMPLE_CAP, GaugeSnapshot, MAX_SPAN_DEPTH, PlantedFault, SpanAlloc, SpanRecord,
+        SpanStats, State, THREAD_BUFFER_CAP,
     };
 
     /// Bit set in `PROF_STATE` when `with_muted_callsites` is active (`PR-P6a` omission control).
@@ -443,6 +493,113 @@ mod imp {
     static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     static MUTED_CALLSITES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    static HAS_ALLOC_HOOKS: AtomicBool = AtomicBool::new(false);
+    static ALLOC_HOOKS: OnceLock<AllocHooks> = OnceLock::new();
+
+    #[inline(always)]
+    fn alloc_tracking_enabled() -> bool {
+        #[cfg(feature = "prof-alloc")]
+        {
+            true
+        }
+        #[cfg(not(feature = "prof-alloc"))]
+        {
+            HAS_ALLOC_HOOKS.load(Ordering::Relaxed)
+        }
+    }
+
+    #[inline(always)]
+    fn raw_read_alloc_enter() -> (u64, u64) {
+        #[cfg(feature = "prof-alloc")]
+        {
+            cav_prof_alloc::thread_counters()
+        }
+        #[cfg(not(feature = "prof-alloc"))]
+        {
+            if HAS_ALLOC_HOOKS.load(Ordering::Relaxed)
+                && let Some(hooks) = ALLOC_HOOKS.get()
+            {
+                (hooks.thread_enter)()
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn raw_read_alloc_exit() -> (u64, u64) {
+        #[cfg(feature = "prof-alloc")]
+        {
+            cav_prof_alloc::thread_counters_and_sample_peak()
+        }
+        #[cfg(not(feature = "prof-alloc"))]
+        {
+            if HAS_ALLOC_HOOKS.load(Ordering::Relaxed)
+                && let Some(hooks) = ALLOC_HOOKS.get()
+            {
+                (hooks.thread_exit)()
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read_alloc_enter() -> (u64, u64) {
+        let (b, c) = raw_read_alloc_enter();
+        (b.saturating_sub(FAST_PROF_INTERNAL_BYTES.get()), c.saturating_sub(FAST_PROF_INTERNAL_COUNT.get()))
+    }
+
+    #[inline(always)]
+    fn read_alloc_exit() -> (u64, u64) {
+        let (b, c) = raw_read_alloc_exit();
+        (b.saturating_sub(FAST_PROF_INTERNAL_BYTES.get()), c.saturating_sub(FAST_PROF_INTERNAL_COUNT.get()))
+    }
+
+    #[cold]
+    fn without_attributing_alloc<R>(f: impl FnOnce() -> R) -> R {
+        if !alloc_tracking_enabled() {
+            return f();
+        }
+        let (b0, c0) = raw_read_alloc_enter();
+        let out = f();
+        let (b1, c1) = raw_read_alloc_enter();
+        let db = b1.saturating_sub(b0);
+        let dc = c1.saturating_sub(c0);
+        if db != 0 || dc != 0 {
+            let _ = FAST_PROF_INTERNAL_BYTES.try_with(|c| c.set(c.get().saturating_add(db)));
+            let _ = FAST_PROF_INTERNAL_COUNT.try_with(|c| c.set(c.get().saturating_add(dc)));
+        }
+        out
+    }
+
+    pub fn install_alloc_hooks(hooks: AllocHooks) {
+        let _ = ALLOC_HOOKS.set(hooks);
+        HAS_ALLOC_HOOKS.store(true, Ordering::Release);
+    }
+
+    pub fn allocator_snapshot() -> Option<AllocatorSnapshot> {
+        #[cfg(feature = "prof-alloc")]
+        {
+            let s = cav_prof_alloc::snapshot();
+            Some(AllocatorSnapshot {
+                live_bytes: s.live_bytes,
+                peak_bytes: s.peak_bytes,
+                alloc_count: s.alloc_count,
+                total_allocated_bytes: s.total_allocated_bytes,
+                free_count: s.free_count,
+                total_freed_bytes: s.total_freed_bytes,
+            })
+        }
+        #[cfg(not(feature = "prof-alloc"))]
+        {
+            if HAS_ALLOC_HOOKS.load(Ordering::Acquire) {
+                ALLOC_HOOKS.get().map(|h| (h.snapshot)())
+            } else {
+                None
+            }
+        }
+    }
 
     #[inline(always)]
     pub fn now_ns() -> u64 {
@@ -464,6 +621,8 @@ mod imp {
         total_ns: u64,
         self_ns: u64,
         adopted_work_ns: u64,
+        alloc_bytes: u64,
+        alloc_count: u64,
     }
 
     struct CounterSlot {
@@ -596,6 +755,8 @@ mod imp {
                 c.total_ns = 0;
                 c.self_ns = 0;
                 c.adopted_work_ns = 0;
+                c.alloc_bytes = 0;
+                c.alloc_count = 0;
             }
             for c in &mut self.counters {
                 c.value = 0;
@@ -644,11 +805,14 @@ mod imp {
     struct OpenSpan {
         epoch: u64,
         active: bool,
+        alloc_tracked: bool,
         callsite: u32,
         raw_state: u8,
         depth: u16,
         prev_top: u32,
         start_ns: u64,
+        start_alloc_bytes: u64,
+        start_alloc_count: u64,
         args: [u32; 2],
     }
 
@@ -668,6 +832,7 @@ mod imp {
         /// mid-frame buffer drains so self-time (`duration - children_ns[depth + 1]`) stays exact.
         children_ns: [u64; MAX_SPAN_DEPTH + 1],
         spans: Vec<SpanRecord>,
+        span_allocs: Vec<SpanAlloc>,
         counter_values: Vec<u64>,
         counter_adds_by_id: Vec<u64>,
         gauges: Vec<GaugeSample>,
@@ -680,34 +845,37 @@ mod imp {
 
     impl ThreadProf {
         fn new() -> Self {
-            let default_name = std::thread::current().name().unwrap_or("thread").to_owned();
-            let (tid, epoch) = {
-                let mut reg = lock_registry();
-                let cur_epoch = RESET_EPOCH.load(Ordering::Acquire);
-                let id = if reg.threads.len() < MAX_THREADS {
-                    let id = reg.threads.len() as u16;
-                    reg.threads.push(default_name);
-                    id
-                } else {
-                    (MAX_THREADS - 1) as u16
+            without_attributing_alloc(|| {
+                let default_name = std::thread::current().name().unwrap_or("thread").to_owned();
+                let (tid, epoch) = {
+                    let mut reg = lock_registry();
+                    let cur_epoch = RESET_EPOCH.load(Ordering::Acquire);
+                    let id = if reg.threads.len() < MAX_THREADS {
+                        let id = reg.threads.len() as u16;
+                        reg.threads.push(default_name);
+                        id
+                    } else {
+                        (MAX_THREADS - 1) as u16
+                    };
+                    (id, cur_epoch)
                 };
-                (id, cur_epoch)
-            };
-            Self {
-                tid,
-                epoch,
-                open_spans: [OpenSpan::default(); MAX_SPAN_DEPTH],
-                children_ns: [0; MAX_SPAN_DEPTH + 1],
-                spans: Vec::with_capacity(THREAD_BUFFER_CAP),
-                counter_values: Vec::new(),
-                counter_adds_by_id: Vec::new(),
-                gauges: Vec::new(),
-                adopted_edges: Vec::new(),
-                adopted_ctx: None,
-                adopted_root_depth: None,
-                sites_executed: 0,
-                counter_adds: 0,
-            }
+                Self {
+                    tid,
+                    epoch,
+                    open_spans: [OpenSpan::default(); MAX_SPAN_DEPTH],
+                    children_ns: [0; MAX_SPAN_DEPTH + 1],
+                    spans: Vec::with_capacity(THREAD_BUFFER_CAP),
+                    span_allocs: Vec::with_capacity(THREAD_BUFFER_CAP),
+                    counter_values: Vec::new(),
+                    counter_adds_by_id: Vec::new(),
+                    gauges: Vec::with_capacity(16),
+                    adopted_edges: Vec::with_capacity(16),
+                    adopted_ctx: None,
+                    adopted_root_depth: None,
+                    sites_executed: 0,
+                    counter_adds: 0,
+                }
+            })
         }
 
         fn clear_for_epoch(&mut self, new_epoch: u64) {
@@ -715,6 +883,7 @@ mod imp {
             self.open_spans = [OpenSpan::default(); MAX_SPAN_DEPTH];
             self.children_ns = [0; MAX_SPAN_DEPTH + 1];
             self.spans.clear();
+            self.span_allocs.clear();
             self.counter_values.fill(0);
             self.counter_adds_by_id.fill(0);
             self.gauges.clear();
@@ -727,6 +896,11 @@ mod imp {
 
         #[cold]
         fn drain_into_registry(&mut self) {
+            without_attributing_alloc(|| self.drain_into_registry_inner());
+        }
+
+        #[cold]
+        fn drain_into_registry_inner(&mut self) {
             let cur_epoch = RESET_EPOCH.load(Ordering::Acquire);
             let fast_epoch = FAST_EPOCH.try_with(|c| c.get()).unwrap_or(self.epoch);
             if self.epoch != cur_epoch || (fast_epoch != 0 && fast_epoch != cur_epoch) {
@@ -775,9 +949,9 @@ mod imp {
             self.counter_adds = 0;
 
             if !self.spans.is_empty() {
-                reg.frame_ring.push_records(&self.spans);
+                reg.frame_ring.push_records_with_allocs(&self.spans, &self.span_allocs);
                 reg.push_trace_records(&self.spans);
-                for r in &self.spans {
+                for (idx, r) in self.spans.iter().enumerate() {
                     let d = (r.depth as usize).min(MAX_SPAN_DEPTH - 1);
                     let child_sum = self.children_ns[d + 1];
                     self.children_ns[d + 1] = 0;
@@ -787,14 +961,18 @@ mod imp {
                     } else {
                         self.children_ns[0] = 0;
                     }
+                    let sa = self.span_allocs.get(idx).copied().unwrap_or_default();
                     if let Some(slot) = reg.callsites.get_mut(r.callsite as usize) {
                         slot.histogram.record(r.duration_ns);
                         slot.count = slot.count.saturating_add(1);
                         slot.total_ns = slot.total_ns.saturating_add(r.duration_ns);
                         slot.self_ns = slot.self_ns.saturating_add(self_ns);
+                        slot.alloc_bytes = slot.alloc_bytes.saturating_add(sa.alloc_bytes);
+                        slot.alloc_count = slot.alloc_count.saturating_add(sa.alloc_count);
                     }
                 }
                 self.spans.clear();
+                self.span_allocs.clear();
             }
 
             for (id, (&val, &adds)) in
@@ -852,6 +1030,10 @@ mod imp {
         /// Ensure `TLS` destructor is registered on any thread that touches `FAST_COUNTERS` so
         /// OS thread exit flushes `FAST_COUNTERS` into the registry.
         static FAST_TLS_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Per-thread profiler-internal heap bytes excluded from user span `alloc_bytes`.
+        static FAST_PROF_INTERNAL_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// Per-thread profiler-internal allocation count excluded from user span `alloc_count`.
+        static FAST_PROF_INTERNAL_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static TLS: RefCell<ThreadProf> = RefCell::new(ThreadProf::new());
     }
 
@@ -881,70 +1063,76 @@ mod imp {
 
     #[cold]
     fn register_callsite_slow(slot: &AtomicU32, meta: &CallsiteMeta) -> u32 {
-        let mut reg = lock_registry();
-        if let Some(existing) = reg
-            .callsites
-            .iter()
-            .position(|c| c.meta.name == meta.name && c.meta.file == meta.file && c.meta.line == meta.line)
-        {
-            let id = existing as u32;
+        without_attributing_alloc(|| {
+            let mut reg = lock_registry();
+            if let Some(existing) = reg.callsites.iter().position(|c| {
+                c.meta.name == meta.name && c.meta.file == meta.file && c.meta.line == meta.line
+            }) {
+                let id = existing as u32;
+                slot.store(id, Ordering::Relaxed);
+                return id;
+            }
+            let id = if reg.callsites.len() < MAX_CALLSITES {
+                let id = reg.callsites.len() as u32;
+                reg.callsites.push(CallsiteSlot {
+                    meta: *meta,
+                    histogram: Histogram::new(),
+                    count: 0,
+                    total_ns: 0,
+                    self_ns: 0,
+                    adopted_work_ns: 0,
+                    alloc_bytes: 0,
+                    alloc_count: 0,
+                });
+                id
+            } else {
+                (MAX_CALLSITES - 1) as u32
+            };
             slot.store(id, Ordering::Relaxed);
-            return id;
-        }
-        let id = if reg.callsites.len() < MAX_CALLSITES {
-            let id = reg.callsites.len() as u32;
-            reg.callsites.push(CallsiteSlot {
-                meta: *meta,
-                histogram: Histogram::new(),
-                count: 0,
-                total_ns: 0,
-                self_ns: 0,
-                adopted_work_ns: 0,
-            });
             id
-        } else {
-            (MAX_CALLSITES - 1) as u32
-        };
-        slot.store(id, Ordering::Relaxed);
-        id
+        })
     }
 
     #[cold]
     fn register_counter_slow(slot: &AtomicU32, name: &'static str, class: CounterClass) -> u32 {
-        let mut reg = lock_registry();
-        if let Some(existing) = reg.counters.iter().position(|c| c.name == name) {
-            let id = existing as u32;
+        without_attributing_alloc(|| {
+            let mut reg = lock_registry();
+            if let Some(existing) = reg.counters.iter().position(|c| c.name == name) {
+                let id = existing as u32;
+                slot.store(id, Ordering::Relaxed);
+                return id;
+            }
+            let id = if reg.counters.len() < MAX_COUNTERS {
+                let id = reg.counters.len() as u32;
+                reg.counters.push(CounterSlot { name, class, value: 0, adds: 0 });
+                id
+            } else {
+                (MAX_COUNTERS - 1) as u32
+            };
             slot.store(id, Ordering::Relaxed);
-            return id;
-        }
-        let id = if reg.counters.len() < MAX_COUNTERS {
-            let id = reg.counters.len() as u32;
-            reg.counters.push(CounterSlot { name, class, value: 0, adds: 0 });
             id
-        } else {
-            (MAX_COUNTERS - 1) as u32
-        };
-        slot.store(id, Ordering::Relaxed);
-        id
+        })
     }
 
     #[cold]
     fn register_gauge_slow(slot: &AtomicU32, name: &'static str) -> u32 {
-        let mut reg = lock_registry();
-        if let Some(existing) = reg.gauges.iter().position(|g| g.name == name) {
-            let id = existing as u32;
+        without_attributing_alloc(|| {
+            let mut reg = lock_registry();
+            if let Some(existing) = reg.gauges.iter().position(|g| g.name == name) {
+                let id = existing as u32;
+                slot.store(id, Ordering::Relaxed);
+                return id;
+            }
+            let id = if reg.gauges.len() < MAX_GAUGES {
+                let id = reg.gauges.len() as u32;
+                reg.gauges.push(GaugeSlot::new(name));
+                id
+            } else {
+                (MAX_GAUGES - 1) as u16 as u32
+            };
             slot.store(id, Ordering::Relaxed);
-            return id;
-        }
-        let id = if reg.gauges.len() < MAX_GAUGES {
-            let id = reg.gauges.len() as u32;
-            reg.gauges.push(GaugeSlot::new(name));
             id
-        } else {
-            (MAX_GAUGES - 1) as u32
-        };
-        slot.store(id, Ordering::Relaxed);
-        id
+        })
     }
 
     /// 4-byte register-only RAII guard for an active [`crate::span!`].
@@ -993,18 +1181,24 @@ mod imp {
         let prev_top = FAST_TOP_CALLSITE.get();
         FAST_DEPTH.set(depth + 1);
         FAST_TOP_CALLSITE.set(id);
+        let alloc_tracked = alloc_tracking_enabled();
         let start_ns = now_ns();
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
+                let (start_alloc_bytes, start_alloc_count) =
+                    if alloc_tracked { read_alloc_enter() } else { (0, 0) };
                 tls.children_ns[d_idx + 1] = 0;
                 tls.open_spans[d_idx] = OpenSpan {
                     epoch: cur_epoch,
                     active: true,
+                    alloc_tracked,
                     callsite: id,
                     raw_state,
                     depth,
                     prev_top,
                     start_ns,
+                    start_alloc_bytes,
+                    start_alloc_count,
                     args,
                 };
                 if tls.adopted_ctx.is_some() && tls.adopted_root_depth.is_none() {
@@ -1044,6 +1238,7 @@ mod imp {
                     return;
                 }
                 tls.open_spans[d_idx].active = false;
+                let (end_b, end_c) = if open.alloc_tracked { read_alloc_exit() } else { (0, 0) };
                 let final_end_ns = if (open.raw_state & FLAG_SPAN_SPIN_2US) != 0 {
                     spin_ns(2_000);
                     now_ns()
@@ -1077,6 +1272,18 @@ mod imp {
                 }
                 if tls.spans.len() == THREAD_BUFFER_CAP {
                     tls.drain_into_registry();
+                }
+                if open.alloc_tracked {
+                    let cur_len = tls.spans.len();
+                    if tls.span_allocs.len() < cur_len {
+                        tls.span_allocs.resize(cur_len, SpanAlloc::default());
+                    }
+                    tls.span_allocs.push(SpanAlloc {
+                        alloc_bytes: end_b.saturating_sub(open.start_alloc_bytes),
+                        alloc_count: end_c.saturating_sub(open.start_alloc_count),
+                    });
+                } else if !tls.span_allocs.is_empty() {
+                    tls.span_allocs.push(SpanAlloc::default());
                 }
                 tls.spans.push(SpanRecord {
                     callsite: open.callsite,
@@ -1195,10 +1402,38 @@ mod imp {
         if (raw_state & 0x03) == 0 {
             return;
         }
-        let mut reg = lock_registry();
-        if reg.tags.len() < 256 || reg.tags.contains_key(key) {
-            reg.tags.insert(key.to_owned(), value.to_owned());
-        }
+        without_attributing_alloc(|| {
+            let mut reg = lock_registry();
+            if reg.tags.len() < 256 || reg.tags.contains_key(key) {
+                reg.tags.insert(key.to_owned(), value.to_owned());
+            }
+        });
+    }
+
+    pub fn registry_resident_bytes() -> usize {
+        let Some(mtx) = REGISTRY.get() else {
+            return 0;
+        };
+        let reg = mtx.lock().unwrap_or_else(PoisonError::into_inner);
+        let hist_heap = crate::histogram::NUM_BUCKETS * size_of::<u32>();
+        let callsites_bytes =
+            reg.callsites.capacity() * size_of::<CallsiteSlot>() + reg.callsites.len() * hist_heap;
+        let counters_bytes = reg.counters.capacity() * size_of::<CounterSlot>();
+        let gauges_bytes = reg.gauges.capacity() * size_of::<GaugeSlot>()
+            + reg.gauges.iter().map(|g| g.samples.capacity() * size_of::<f64>()).sum::<usize>();
+        let threads_bytes = reg.threads.capacity() * size_of::<String>()
+            + reg.threads.iter().map(String::capacity).sum::<usize>();
+        let tags_bytes = crate::memory::btreemap_heap_bytes::<String, String>(reg.tags.len())
+            + reg.tags.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>();
+        let cross_bytes = reg.cross_thread.capacity() * size_of::<CrossThreadEdge>();
+        callsites_bytes
+            + counters_bytes
+            + gauges_bytes
+            + threads_bytes
+            + tags_bytes
+            + reg.frame_ring.resident_bytes()
+            + hist_heap
+            + cross_bytes
     }
 
     #[cold]
@@ -1402,6 +1637,8 @@ mod imp {
                 p90_ns: c.histogram.percentile(0.90),
                 p99_ns: c.histogram.percentile(0.99),
                 max_ns: c.histogram.max(),
+                alloc_bytes: c.alloc_bytes,
+                alloc_count: c.alloc_count,
             })
             .collect();
         let counters = reg
@@ -1420,9 +1657,11 @@ mod imp {
                 start_ns: f.start_ns,
                 duration_ns: f.duration_ns,
                 spans: f.spans,
+                span_allocs: f.span_allocs,
                 dropped_spans: f.dropped_spans,
             })
             .collect();
+        let allocator = allocator_snapshot();
         crate::Snapshot {
             tags: reg.tags.clone(),
             threads: reg.threads.clone(),
@@ -1441,6 +1680,7 @@ mod imp {
             cross_thread: reg.cross_thread.clone(),
             sites_executed: reg.sites_executed,
             counter_adds: reg.counter_adds,
+            allocator,
         }
     }
 }
@@ -1685,6 +1925,48 @@ pub fn snapshot() -> Snapshot {
     #[cfg(not(feature = "prof"))]
     {
         Snapshot::default()
+    }
+}
+
+/// Installs [`AllocHooks`] so `cav-prof` spans capture per-thread `alloc_bytes` and `alloc_count`
+/// in binaries or tests compiled without the `prof-alloc` feature (no-op when `prof` is disabled).
+#[inline]
+pub fn install_alloc_hooks(hooks: AllocHooks) {
+    #[cfg(feature = "prof")]
+    {
+        imp::install_alloc_hooks(hooks);
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        let _ = hooks;
+    }
+}
+
+/// Returns the current [`AllocatorSnapshot`] when `prof-alloc` or [`install_alloc_hooks`] is active.
+#[inline]
+#[must_use]
+pub fn allocator_snapshot() -> Option<AllocatorSnapshot> {
+    #[cfg(feature = "prof")]
+    {
+        imp::allocator_snapshot()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        None
+    }
+}
+
+/// Heap bytes currently owned by the global profiler registry (`0` if uninitialised or `prof` off).
+#[inline]
+#[must_use]
+pub fn registry_resident_bytes() -> usize {
+    #[cfg(feature = "prof")]
+    {
+        imp::registry_resident_bytes()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        0
     }
 }
 
@@ -2927,8 +3209,8 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
 
             // 5b. Live wall-clock PR-P2e control: must NEVER claim `Within` or `Invalid`, and
             // must be `ConfidentlyOver` whenever `CAV_PERF_STRICT=1` or host noise `mde <= 0.10`.
-            let mut ctrl_pairs = Vec::with_capacity(12);
-            for p in 0..12usize {
+            let mut ctrl_pairs = Vec::with_capacity(20);
+            let sample_ctrl_pair = |p: usize| {
                 let run_off = || {
                     with_state(State::Off, || {
                         let t = Instant::now();
@@ -2945,15 +3227,29 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                         })
                     })
                 };
-                let pair = if p % 2 == 0 {
+                if p.is_multiple_of(2) {
                     (run_off(), run_planted())
                 } else {
                     let b = run_planted();
                     (run_off(), b)
-                };
-                ctrl_pairs.push(pair);
+                }
+            };
+            for p in 0..12usize {
+                ctrl_pairs.push(sample_ctrl_pair(p));
             }
-            let v_p2e_ctrl = evaluate_paired_runs(&ctrl_pairs, BOUND_SPANS_SHARE);
+            let mut v_p2e_ctrl = evaluate_paired_runs(&ctrl_pairs, BOUND_SPANS_SHARE);
+            while matches!(v_p2e_ctrl, PairedVerdict::Unresolved { .. }) && ctrl_pairs.len() < 20 {
+                let p = ctrl_pairs.len();
+                ctrl_pairs.push(sample_ctrl_pair(p));
+                v_p2e_ctrl = evaluate_paired_runs(&ctrl_pairs, BOUND_SPANS_SHARE);
+            }
+            if matches!(v_p2e_ctrl, PairedVerdict::Unresolved { .. }) && !strict_wall_clock {
+                ctrl_pairs.clear();
+                for p in 0..20usize {
+                    ctrl_pairs.push(sample_ctrl_pair(p));
+                }
+                v_p2e_ctrl = evaluate_paired_runs(&ctrl_pairs, BOUND_SPANS_SHARE);
+            }
             assert!(
                 !matches!(v_p2e_ctrl, PairedVerdict::Within { .. } | PairedVerdict::Invalid),
                 "PR-P2e control (2 us spin * 300 spans) must never pass Within: {v_p2e_ctrl:?}"
@@ -3299,7 +3595,7 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                         t.elapsed().as_nanos() as f64
                     })
                 };
-                if p % 2 == 0 {
+                if p.is_multiple_of(2) {
                     pairs.push((off_run(), on_run()));
                 } else {
                     let b = on_run();

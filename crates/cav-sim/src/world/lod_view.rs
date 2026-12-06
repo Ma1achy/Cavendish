@@ -184,6 +184,22 @@ impl ReadView {
                 })
                 .sum::<usize>()
     }
+
+    /// Resident heap bytes allocated inside this `ReadView` (using `.capacity()`).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<NodeKey>()
+            + self.towers.capacity() * size_of::<TowerCut>()
+            + self
+                .towers
+                .iter()
+                .map(|t| {
+                    t.accepted.capacity() * size_of::<(NodeKey, f64)>()
+                        + t.inner.capacity() * size_of::<(InnerKey, f64)>()
+                        + t.opened.capacity() * size_of::<ChunkKey>()
+                })
+                .sum::<usize>()
+    }
 }
 
 /// An entry of a LOD view at the chunk's level or above: a node of the octree (level 0 for a chunk,

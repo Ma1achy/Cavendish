@@ -1,0 +1,25 @@
+// Subsystem memory budget table (`docs/research/profiler.md` §4.1, `PR-M4`).
+//
+// Where a subsystem already owns a `Caps` or byte-budget field (`Streaming`, `WorldStore`,
+// `WorldSave`, `RegionSaver`, `Forward`, `Voxels`, `History`), `cap: Owner` instructs
+// `BudgetTable` to read the cap straight from the owner's `MemoryLedger` entry — one source of
+// truth, zero duplicated constants. Only subsystems without an in-struct `Caps` (`ui.textures`,
+// `gpu.total`) specify `Fixed(...)` bytes here.
+(
+    entries: [
+        (name: "octree", cap: Owner, warn_fraction: 0.85),
+        (name: "world_store", cap: Owner, warn_fraction: 0.85),
+        (name: "streaming", cap: Owner, warn_fraction: 0.85),
+        (name: "mesh_cache.body", cap: Owner, warn_fraction: 0.85),
+        (name: "mesh_cache.world", cap: Owner, warn_fraction: 0.85),
+        (name: "forward", cap: Owner, warn_fraction: 0.85),
+        (name: "region_cache", cap: Owner, warn_fraction: 0.85),
+        (name: "world_save", cap: Owner, warn_fraction: 0.85),
+        (name: "voxels.trees", cap: Owner, warn_fraction: 0.85),
+        (name: "voxels.occupancy", cap: Owner, warn_fraction: 0.85),
+        (name: "history", cap: Owner, warn_fraction: 0.85),
+        (name: "journal", cap: Owner, warn_fraction: 0.85),
+        (name: "ui.textures", cap: Fixed(67108864), warn_fraction: 0.85),
+        (name: "gpu.total", cap: Fixed(2147483648), warn_fraction: 0.85),
+    ],
+)

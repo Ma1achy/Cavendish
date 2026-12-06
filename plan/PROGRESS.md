@@ -42,6 +42,7 @@ real mass properties per class, a part-sum layout, credit-only geometry (no mesh
 quasi-static estimate was wrong in the near field and is withdrawn. Eight tasks (`TASK-S6-22` to `TASK-S6-29`) with controls and measured margins. Open for the owner or coordinator: S6 L2's "car 1.5 t at 20 m =
 44 mrad" looks quasi-static (the engine reads ~10 mrad for 1,240 kg there); V1's roll tolerance (10 %) and the Yaris CG (2 cm) fail on
 the laid-out cars today (a fourth shell-width knob is the builder's); the artic layout is not Directive-legal (§4.1). For George: none.
+**TASK-S6-22 (cloud, PR #378):** `cav_sim::vehicle` with the 11-class table; V1 is **not fully met**: the held-out Yaris's centre position misses 2 cm by 3.7 cm (the class mean's miss, pinned in a test). **Owner call:** accept a tolerance from the compact class's own scatter (4.3 cm), or have a builder fit the front fraction from geometry (`plan/IDEAS.md`). The cars' yaw and roll are fitted, the shells overshoot the outline by 4 to 36 % in length (an inertia surrogate; S6-23 holds the outline), and the Silverado fixture is a search summary (`verified: false`): someone with the NCAC PDFs should read the vehicle column, centre x, wheelbase and outline.
 
 ## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
 
