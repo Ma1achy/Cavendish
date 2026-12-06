@@ -11,6 +11,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a plot a pane can show, and export as a figure | [a-plot.md](a-plot.md) | the flight diagram (`PaneContent::Flight`) |
 | a view type a viewport can show, a control of a viewport's header, or a layout of the figure (a mosaic) | [a-view-or-a-layout.md](a-view-or-a-layout.md) | the Analysis layout in `crates/cav-app/ui/layouts.ron`; `Mosaic` in `crates/cav-sim/src/mosaic.rs` |
 | a column of a dataset, with its role (what a model may be shown) | [a-dataset-field.md](a-dataset-field.md) | `shots.phase` in `REFERENCE`, `crates/cav-data/src/fields.rs` |
+| a kind of noise on a tower (white, coloured from a PSD, shared, a line, a drift), keyed by shot | [a-noise-kind.md](a-noise-kind.md) | `Psd::Lorentzian` in `crates/cav-sim/src/noise.rs` |
 | a parameter family of the likelihood, or a non-learned baseline and its CRB row | [a-baseline.md](a-baseline.md) | `fit()` in `crates/cav-infer/src/baseline.rs` and `Study` in `crates/cav-infer/src/report.rs` |
 | a command, with its console, CLI and MCP faces | [a-command.md](a-command.md) | `Command::Compare` and the console's `compare` |
 | a dev scene | [a-dev-scene.md](a-dev-scene.md) | `staggered` in `crates/cav-sim/src/dev.rs` |
