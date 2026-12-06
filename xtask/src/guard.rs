@@ -25,7 +25,7 @@ use std::time::Duration;
 /// The memory one nextest slot (one test thread) is planned to hold, bytes. A test that is lighter
 /// than this takes one slot; a heavier one takes `ceil(peak / SLOT_BYTES)` through
 /// `threads-required`. Set from the per-test peaks measured in `docs/slices/S25.md` §7: the median
-/// test peaks under 0.2 GB, the 95th percentile under 0.5 GB.
+/// test peaks at 18 MB, the heaviest at 1.8 GB (which then take several slots).
 pub const SLOT_BYTES: u64 = 512 * MIB;
 /// The memory one cargo job (rustc, or the linker) is planned to hold, bytes. See §7 of S25.
 pub const JOB_BYTES: u64 = 2048 * MIB;
@@ -263,6 +263,18 @@ pub fn needs_lock(args: &[&str]) -> bool {
     !matches!(args, [] | ["help" | "--help" | "-h" | "hooks" | "strays", ..] | ["web", "serve", ..])
 }
 
+/// The margin on a test's measured peak, for the owner's 12 cores (a test that spreads over
+/// `cav_sim::pool` keeps a scratch per thread and was measured on four) and for the allocator.
+#[cfg(test)]
+pub const MARGIN: f64 = 1.5;
+
+/// The slots a test of measured peak `peak` bytes takes in `.config/nextest.toml`
+/// (`threads-required`): `ceil(MARGIN x peak / SLOT_BYTES)`, at least one.
+#[cfg(test)]
+pub fn slots_required(peak: u64) -> usize {
+    ((peak as f64 * MARGIN / SLOT_BYTES as f64).ceil() as usize).max(1)
+}
+
 /// The name of the variable a tier sets in what it starts, so that an `xtask` run inside it (a
 /// test that calls one) does not wait for the lock its own parent holds.
 pub const LOCKED_ENV: &str = "CAV_XTASK_LOCKED";
@@ -430,5 +442,108 @@ mod tests {
         }
         // Control: `web build` and the `web` tier compile, so they wait their turn.
         assert!(needs_lock(&["web"]) && needs_lock(&["web", "build"]));
+    }
+
+    /// The `[[profile.default.overrides]]` of the memory section of the nextest configuration, as
+    /// `(the names its filter picks, its threads-required)`.
+    fn memory_overrides(config: &str) -> Vec<(Vec<String>, usize)> {
+        let section = config.split("# ---- Memory").nth(1).expect("the memory section");
+        let mut found = Vec::new();
+        let mut filter = String::new();
+        for line in section.lines() {
+            if let Some(f) = line.strip_prefix("filter = '") {
+                filter = f.trim_end_matches('\'').to_owned();
+            } else if let Some(n) = line.strip_prefix("threads-required = ") {
+                let names = filter
+                    .split(" | ")
+                    .filter_map(|t| t.strip_prefix("test(")?.strip_suffix(')'))
+                    .filter(|n| !n.starts_with('/'))
+                    .map(str::to_owned)
+                    .collect();
+                found.push((names, n.trim().parse().expect("a count")));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_test_takes_the_slots_its_measured_peak_and_the_margin_call_for() {
+        let mb = |m: u64| m * MIB;
+        assert_eq!(slots_required(mb(18)), 1, "the median test: one slot");
+        assert_eq!(slots_required(mb(340)), 1);
+        assert_eq!(slots_required(mb(343)), 2);
+        assert_eq!(slots_required(mb(1647)), 5);
+        assert_eq!(slots_required(mb(1787)), 6);
+        assert_eq!(slots_required(0), 1);
+        // Control: the margin matters. Without it 1,787 MB would be 4 slots, and 1.5 x 4 x 512 MB
+        // would be short of the memory the test measured on four cores, scaled to twelve.
+        assert!(slots_required(mb(1787)) as u64 * SLOT_BYTES >= mb(1787) * 3 / 2);
+    }
+
+    #[test]
+    fn the_nextest_config_gives_each_measured_heavy_test_its_slots() {
+        // The peaks measured for docs/slices/S25.md section 7, MB (debug build, 4 cores): the tests
+        // of the quick, slow and validate tiers over 340 MB. The configuration must hold each at
+        // the slots the rule gives it; a test left out of it freezes the next PC.
+        let measured: [(&str, u64); 16] = [
+            ("slow_the_rings_miss_their_tolerance_at_half_the_radii", 1787),
+            ("slow_the_read_is_the_same_on_any_thread_count_on_town", 1675),
+            ("the_cells_a_box_overlaps_are_brute_force", 1647),
+            ("slow_the_world_store_is_bounded", 1638),
+            ("slow_scenes_with_a_world_keep_their_bits_and_sum_their_channels", 1588),
+            ("validation_slow_the_walk_is_within_its_ledger", 1250),
+            ("validation_slow_the_walk_s_ledger_is_within_its_tolerance", 1249),
+            ("validation_slow_the_walk_s_ledger_is_not_vacuous", 1236),
+            ("slow_held_out_w3", 1231),
+            ("validation_slow_the_rings_reproduce_their_tolerance", 1092),
+            ("slow_turning_nothing_changes_nothing_in_a_world", 1084),
+            ("slow_the_forward_store_stays_within_its_budget", 926),
+            ("slow_the_octree_after_an_edit_is_a_fresh_build_on_town", 908),
+            ("wl_o4_scoped_update_bounds_reaches_and_matches_fresh_build", 843),
+            ("slow_the_whole_town_is_read", 814),
+            ("slow_a_figure_is_bounded_in_series_and_its_data_is_streamed", 488),
+        ];
+        let config = include_str!("../../.config/nextest.toml");
+        let overrides = memory_overrides(config);
+        let slots_of = |name: &str| {
+            overrides.iter().find(|(names, _)| names.iter().any(|n| n == name)).map(|(_, slots)| *slots)
+        };
+        for (name, peak) in measured {
+            assert_eq!(slots_of(name), Some(slots_required(peak * MIB)), "{name} at {peak} MB");
+        }
+        // Control: a name that is not in the configuration is found by no override.
+        assert_eq!(slots_of("a_test_that_nobody_measured"), None);
+        // No test asks for more than the budget holds: a count above it would never start.
+        for (names, slots) in &overrides {
+            assert!(*slots as u64 * SLOT_BYTES <= DEFAULT_BUDGET_BYTES / 2, "{names:?} takes {slots}");
+            assert!(*slots >= 2, "{names:?}: one slot is what a test has without a line");
+        }
+    }
+
+    #[test]
+    fn every_test_the_memory_section_names_exists() {
+        // A renamed test would leave its line matching nothing and the test unguarded. Each name
+        // must be in the sources (a test may be made by a macro, so not necessarily after `fn`).
+        fn functions(dir: &Path, into: &mut String) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    functions(&path, into);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    into.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut all = String::new();
+        functions(&root.join("crates"), &mut all);
+        let config = include_str!("../../.config/nextest.toml");
+        let named: Vec<String> = memory_overrides(config).into_iter().flat_map(|(names, _)| names).collect();
+        assert!(named.len() >= 20, "the section names its tests: {}", named.len());
+        for name in &named {
+            assert!(all.contains(name.as_str()), "{name}");
+        }
+        // Control: the check can fail.
+        assert!(!all.contains("slow_a_test_that_was_renamed_away"));
     }
 }
