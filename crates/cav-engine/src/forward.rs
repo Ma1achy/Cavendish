@@ -231,6 +231,8 @@ pub struct Forward {
     wanted_channels: Vec<cav_sim::SourceChannel>,
     /// The scene's injections, put on the signal after its sources (TASK-S11-11).
     injections: Vec<cav_sim::Injection>,
+    /// The scene's noise, compiled with the sources (TASK-S11-08); put on the signal after the injections.
+    noise: Option<Arc<cav_sim::NoiseModel>>,
     shots: Arc<Shots>,
     /// The window of a long run the signal is of (`[from, to)`, launch times), or `None` for the
     /// whole run. A reading setting, not part of the scene: it is in every contribution's key.
@@ -287,8 +289,14 @@ fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     let json = |value: &dyn erased::Json| value.text();
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
-    if spec.array.towers.iter().any(|t| t.folder.is_some()) {
+    // Nor is a tower's noise, which is put on the assembled signal and changes no source's read.
+    if spec.array.towers.iter().any(|t| t.folder.is_some())
+        || spec.array.noise.is_some()
+        || !spec.array.tower_noise.is_empty()
+    {
         let mut array = spec.array.clone();
+        array.noise = None;
+        array.tower_noise.clear();
         array.towers.iter_mut().for_each(|t| t.folder = None);
         return hash(&format!("{} {} {} {window:?}", json(&array), spec.duration, read::MAX_SHOTS));
     }
@@ -467,6 +475,7 @@ impl Forward {
             wanted: Vec::new(),
             wanted_channels: Vec::new(),
             injections: Vec::new(),
+            noise: None,
             shots: Arc::new(Shots::default()),
             window: None,
             signal: None,
@@ -560,6 +569,12 @@ impl Forward {
         self.wanted_channels =
             sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
         self.injections.clone_from(&spec.injections);
+        // A compile error cannot reach here: `SceneSpec::validate` compiles the noise first and refuses the scene.
+        // The noise is not in any source's key (`common` leaves it out), so editing it keeps every contribution.
+        self.noise = match cav_sim::NoiseModel::compile(spec) {
+            Ok(model) if !model.is_empty() => Some(Arc::new(model)),
+            _ => None,
+        };
         (self.shots, self.why) = (readouts, None);
         let work: Vec<(SourceId, u64)> = sources
             .iter()
@@ -618,6 +633,10 @@ impl Forward {
             signal.add_in(&self.kept[key].contribution, *channel);
         }
         signal.inject_all(&self.injections);
+        match &self.noise {
+            Some(model) => signal.put_noise(model),
+            None => signal.put_noise(&cav_sim::NoiseModel::default()),
+        }
         cav_prof::count!(work, "bake.shots", self.shots.total() as u64);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
