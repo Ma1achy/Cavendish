@@ -3412,15 +3412,19 @@ impl WorldGpu {
 
     /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
     /// indirect draw: index count, and one instance or none).
-    pub fn cull(&self, pipelines: &WorldPipelines, encoder: &mut wgpu::CommandEncoder, draw: &WorldDraw) {
+    pub fn cull(
+        &self,
+        pipelines: &WorldPipelines,
+        encoder: &mut wgpu::CommandEncoder,
+        draw: &WorldDraw,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let Some(p) = &self.persistent else { return };
         if draw.chunks.is_empty() {
             return;
         }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("world cull"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world cull"), timestamp_writes });
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
         pass.dispatch_workgroups((draw.chunks.len() as u32).div_ceil(64), 1, 1);
@@ -3454,14 +3458,18 @@ impl WorldGpu {
     /// `gpu_no_stand_in_over_what_is_ready`, its controls [`WorldGpu::stand_ins_over_the_ready`]
     /// and [`WorldGpu::one_stencil_value`]). The pass's depth attachment must have a stencil
     /// cleared to 0 ([`crate::renderer::depth_format`]).
+    ///
+    /// Returns the query index of the mark written between the chunks and the bricks (`None`
+    /// where `timing` is inert or the adapter cannot write inside a pass), for the caller to
+    /// close the inner scopes with ([`crate::gpu_time::FrameTiming::between`]).
     pub fn draw<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
         pass: &mut wgpu::RenderPass<'a>,
         draw: &'a WorldDraw,
-        timing: Option<&wgpu::QuerySet>,
-    ) {
-        let Some(p) = &self.persistent else { return };
+        timing: &mut crate::gpu_time::FrameTiming<'_>,
+    ) -> Option<u32> {
+        let Some(p) = &self.persistent else { return None };
         pass.set_bind_group(0, &p.bind_group, &[]);
         let over = self.stand_ins_over_the_ready;
         // One pipeline (and the bricks' vertex buffer) a kind; a run sets only its stencil value
@@ -3515,9 +3523,7 @@ impl WorldGpu {
         };
         chunk_runs(pass, false);
         // (The chunks' time ends here: the stand-in chunks, few, are timed with the bricks.)
-        if let Some(q) = timing {
-            pass.write_timestamp(q, 3);
-        }
+        let chunks_end = timing.mark(pass);
         brick_runs(pass, false);
         // The seams' band: its dithered samples, only where something ready drew (TASK-S25-27).
         // Where nothing drew (the stencil 0) the depth is made the nearest for the band's pass and
@@ -3542,6 +3548,7 @@ impl WorldGpu {
         }
         chunk_runs(pass, true);
         brick_runs(pass, true);
+        chunks_end
     }
 
     /// For tests: the cull pass's output (its indirect draws, 20 bytes a chunk) and the chunks
