@@ -1,0 +1,46 @@
+A  closed form: cube emitter side 1, receiver at 45 deg, exact (Nusselt) vs point stand-in
+   r/a =   1.5  exact 0.496756  one point 0.444444 (err 10.531 %)  faces as points (err 11.672 %)
+   r/a =   2.0  exact 0.278089  one point 0.250000 (err 10.101 %)  faces as points (err  4.812 %)
+   r/a =   3.0  exact 0.121035  one point 0.111111 (err  8.199 %)  faces as points (err  1.345 %)
+   r/a =   4.0  exact 0.067021  one point 0.062500 (err  6.746 %)  faces as points (err  0.544 %)
+   r/a =   6.0  exact 0.029217  one point 0.027778 (err  4.926 %)  faces as points (err  0.154 %)
+   r/a =   8.0  exact 0.016253  one point 0.015625 (err  3.865 %)  faces as points (err  0.063 %)
+   r/a =  12.0  exact 0.007137  one point 0.006944 (err  2.695 %)  faces as points (err  0.018 %)
+B  flood fill (level 20, -1 per step): axis reach 19, diagonal reach 10.39, axis/diag 1.828 (sphere 1.000, octahedron 1.732 on diag.)
+   RMS log error vs 1/r^2 (best scale, r in 1..12): 0.369  (e-fold 1.45x)
+   through 1-cell hole: lit=True (level 14); behind wall off the hole's line (true shadow for a straight ray): lit=True (level 8)
+C  two coloured emitters: sum vs separate 0.00e+00 (float64); max() combining error up to 49.8 %
+D  emitter node as point source (power-weighted centroid vs geometric centre): RMS rel err by d/s
+   level 1 (node side 0.500, 532 emitters):
+      d/s  1.0  weighted   10.153 %   geometric   10.521 %
+      d/s  1.5  weighted    4.121 %   geometric    4.463 %
+      d/s  2.0  weighted    2.271 %   geometric    2.816 %
+      d/s  3.0  weighted    0.991 %   geometric    1.473 %
+      d/s  4.0  weighted    0.553 %   geometric    0.940 %
+      d/s  8.0  weighted    0.138 %   geometric    0.422 %
+   level 2 (node side 0.250, 80 emitters):
+      d/s  1.0  weighted   10.305 %   geometric   15.120 %
+      d/s  1.5  weighted    4.032 %   geometric    9.031 %
+      d/s  2.0  weighted    2.346 %   geometric    6.455 %
+      d/s  3.0  weighted    0.987 %   geometric    4.172 %
+      d/s  4.0  weighted    0.539 %   geometric    3.214 %
+      d/s  8.0  weighted    0.134 %   geometric    1.620 %
+   level 3 (node side 0.125, 17 emitters):
+      d/s  1.0  weighted    9.691 %   geometric   14.767 %
+      d/s  1.5  weighted    4.021 %   geometric    8.861 %
+      d/s  2.0  weighted    2.247 %   geometric    7.131 %
+      d/s  3.0  weighted    0.957 %   geometric    4.364 %
+      d/s  4.0  weighted    0.540 %   geometric    3.316 %
+      d/s  8.0  weighted    0.129 %   geometric    1.651 %
+   power conserved up levels 1-4 (rel err): ['1.4e-16', '0.0e+00', '1.4e-16', '1.4e-16']
+   any-cover dilation, coarse power / true power, levels 1-4: ['1.41', '1.66', '1.50', '0.81']
+   rigorous bound 3 A2/(d-e)^4 against the worst observed, relative to P/d^2 (node of side 0.25):
+      d/s 2: observed worst   4.33 %  bound 173.06 %  (holds: True)
+      d/s 3: observed worst   1.81 %  bound  32.04 %  (holds: True)
+      d/s 4: observed worst   1.00 %  bound  12.38 %  (holds: True)
+      d/s 8: observed worst   0.24 %  bound   1.87 %  (holds: True)
+E  RMS relative error of the N-sample estimator (mean over 40 receivers), 1000 emitters, lognormal power
+   N              1         4        16        64       256
+   uniform    292.9%    187.5%    100.6%     47.5%     24.5%
+   power      153.4%    104.3%     55.8%     27.2%     13.9%
+   tree        77.6%     40.9%     20.0%     10.1%      5.1%
