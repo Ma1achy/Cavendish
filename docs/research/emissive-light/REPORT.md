@@ -16,4 +16,4 @@ bit-identical with glow materials present), T6 (no flicker, 60 frames at rest an
 and one picture each of the rungs 1 to 3 in a lamp-lit room.
 
 **For the owner (not blocking):** the name `glow`; relative units; epsilon 1 %; rung 3 as default; a coloured sun in the same slice or not.
-`cargo xtask quick` was run at the end (see the PR).
+`cargo xtask quick` could not pass in this box, for reasons outside this change: clippy fails compiling `winit` (the system libraries could not be installed: apt exit 100), and pyright reports 4 errors in the existing `python/tests/test_figures.py` (numpy stubs). This PR changes no Rust or Python in the repository.
