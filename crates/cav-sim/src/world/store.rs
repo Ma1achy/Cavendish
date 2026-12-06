@@ -51,7 +51,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use cav_core::voxel::Aabb;
 use cav_core::voxel::summary::Summary;
-use cav_core::voxel::world::{ChunkKey, WorldGrid};
+use cav_core::voxel::world::{ChunkKey, Solid, WorldGrid};
 
 use super::inner::{ChunkTree, Tightness};
 use super::octree::{Octree, Remade};
@@ -118,7 +118,7 @@ pub struct WorldKeys {
 }
 
 /// The version of what the keys hash: a change of what a key covers is a new number.
-const KEYS_VERSION: u64 = 1;
+const KEYS_VERSION: u64 = 2;
 
 impl WorldKeys {
     /// The keys of `spec` (which [`WorldSpec::validate`] has passed).
@@ -131,9 +131,10 @@ impl WorldKeys {
         }
         ground.float(spec.pitch).word(u64::from(spec.supersample));
         ground.bytes(serde_json::to_string(&spec.base).unwrap_or_default().as_bytes());
+        ground.word(u64::from(spec.recipe.is_some()));
         let ground = ground.0;
         let world = World::new(spec);
-        let pieces: Vec<(Aabb, u64)> = spec
+        let mut pieces: Vec<(Aabb, u64)> = spec
             .pieces
             .iter()
             .zip(&world.solids)
@@ -145,6 +146,23 @@ impl WorldKeys {
                 (solid.bounds(), hash.0)
             })
             .collect();
+        if let (Some(recipe_spec), Some(generator)) = (&spec.recipe, &world.generator) {
+            let core_recipe = recipe_spec.recipe();
+            for ((idx, layer), solid) in core_recipe.layers.iter().enumerate().zip(generator.solids()) {
+                let mat = usize::from(solid.material());
+                let density = spec.materials.get(mat).map_or(0.0, |m| m.density);
+                let one_layer =
+                    cav_core::recipe::Recipe { seed: core_recipe.seed, layers: vec![layer.clone()] };
+                let mut hash = Fnv::new();
+                hash.bytes(b"recipe-layer")
+                    .word(u64::from(recipe_spec.version))
+                    .word(idx as u64)
+                    .word(mat as u64)
+                    .float(density)
+                    .bytes(&one_layer.to_bytes());
+                pieces.push((solid.bounds(), hash.0));
+            }
+        }
         let mut octree = Fnv::new();
         octree.word(ground).word(pieces.len() as u64);
         for (_, hash) in &pieces {

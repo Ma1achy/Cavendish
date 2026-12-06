@@ -37,6 +37,7 @@ fn world(base: BaseSpec, pitch: f64, k: u8, pieces: Vec<PieceSpec>) -> WorldSpec
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base,
+        recipe: None,
     }
 }
 
