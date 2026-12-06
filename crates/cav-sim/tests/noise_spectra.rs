@@ -386,3 +386,73 @@ fn shared_noise_has_its_coherence() {
         assert!(((mean - 0.3) / se).abs() > 5.0, "control: no group is not ρ = 0.3 in bin {b}");
     }
 }
+
+/// Every cell's signed z of every kind for one seed, against the model scaled by `scale`:
+/// `(kind, z per bin)`. The same specs as the case.
+fn all_z(seed: u64, scale: f64) -> Vec<(&'static str, Vec<f64>)> {
+    let z_of =
+        |cells: &[Cell]| cells.iter().map(|c| (c.measured - scale * c.model) / c.error).collect::<Vec<f64>>();
+    let spec =
+        |colour: Vec<Psd>, white: Option<f64>| NoiseSpec { seed, white, colour, ..NoiseSpec::default() };
+    let kinds: [(&'static str, NoiseSpec, f64); 5] = [
+        ("white", spec(vec![], Some(1.0e-4)), 0.0),
+        (
+            "1/f",
+            spec(
+                vec![Psd::Power { amplitude: 1.0e-4, exponent: 1.0, f_low: Some(1.0e-4), f_high: Some(0.2) }],
+                None,
+            ),
+            0.0,
+        ),
+        (
+            "walk",
+            spec(vec![Psd::Power { amplitude: 1.0e-5, exponent: 2.0, f_low: None, f_high: None }], None),
+            0.0,
+        ),
+        ("lorentzian", spec(vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 20.0 }], None), 0.0),
+        ("short", spec(vec![Psd::Lorentzian { sigma: 2.0e-4, tau: 0.02 }], None), 0.7e-3),
+    ];
+    kinds
+        .into_iter()
+        .map(|(name, spec, offset)| {
+            let segments = welch(&series_at(&spec, 0, SHOTS, offset), LENGTH);
+            (name, z_of(&compare(&segments, LENGTH, &bins(), &model_of(&spec))))
+        })
+        .collect()
+}
+
+/// Mean, standard deviation and the share beyond 3 of a set of z.
+fn moments(z: &[f64]) -> (f64, f64, f64) {
+    let mean = z.iter().sum::<f64>() / z.len() as f64;
+    let sd = (z.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (z.len() - 1) as f64).sqrt();
+    (mean, sd, z.iter().filter(|v| v.abs() > 3.0).count() as f64 / z.len() as f64)
+}
+
+/// The follow-up on the case's margin (its worst |z| was 2.99 against 3.0). Criteria, written
+/// before the 40-seed measurement that is in `docs/slices/S11.md` §7: if the model is right, the
+/// z of a cell is standard normal up to the noise in its standard error (30 segments: Student's
+/// t with about 29 degrees of freedom, standard deviation 1.04, 0.55 % beyond 3), so over 12
+/// seeds the 1 200 fresh cells (seeds 10 000…) have |mean| < 0.1 (a 3 % level error moves it by
+/// 0.17), a standard deviation within 0.9…1.25 and at most 1.5 % beyond 3. Control: the same
+/// cells (4 seeds) against a model 3 % too strong have a mean beyond −0.1.
+#[test]
+fn slow_the_psd_z_is_unbiased_over_seeds() {
+    let runs: Vec<_> = (0..12).map(|s| all_z(10_000 + s, 1.0)).collect();
+    let z: Vec<f64> = runs.iter().flat_map(|r| r.iter().flat_map(|(_, z)| z.clone())).collect();
+    for (k, (name, _)) in runs[0].iter().enumerate() {
+        let kind: Vec<f64> = runs.iter().flat_map(|r| r[k].1.clone()).collect();
+        let (m, sd, over) = moments(&kind);
+        println!("{name}: mean {m:+.3}, sd {sd:.3}, beyond 3: {:.2} %", 100.0 * over);
+    }
+    let (mean, sd, over) = moments(&z);
+    println!("all {} cells: mean {mean:+.3}, sd {sd:.3}, beyond 3: {:.2} %", z.len(), 100.0 * over);
+    assert!(mean.abs() < 0.1, "bias: mean z {mean}");
+    assert!((0.9..1.25).contains(&sd), "sd of z {sd}");
+    assert!(over <= 0.015, "{} % beyond 3", 100.0 * over);
+
+    let strong: Vec<f64> =
+        (0..4).flat_map(|s| all_z(10_000 + s, 1.03).into_iter().flat_map(|(_, z)| z)).collect();
+    let (control, _, _) = moments(&strong);
+    println!("control, a model 3 % too strong: mean z {control:+.3}");
+    assert!(control < -0.1, "control: a 3 % level error must be seen: {control}");
+}
