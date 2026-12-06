@@ -61,6 +61,7 @@ pub mod spec;
 pub mod starters;
 pub mod time_serde;
 pub mod timing;
+pub mod vehicle;
 pub mod view;
 pub mod voxel_view;
 pub mod world;
