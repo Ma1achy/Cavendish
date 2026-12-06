@@ -17,7 +17,7 @@
 //!   lower index); the few cells that hold several materials keep their tally ([`CoarseBrick::tally`]);
 //! - **normal**: the outward unit normal as two bytes (octahedral), from the gradient of `f` over
 //!   the cell's 3×3×3 neighbourhood inside the brick;
-//! - **quadric**: for a cell with a normal and a partial fraction, the sum of the planes of the
+//! - **quadric**: for a cell with matter and a normal (a surface cell), the sum of the planes of the
 //!   finest surface cells under it (Garland–Heckbert), sparse; its minimum is where a vertex
 //!   goes (`TASK-S25-57`), its residual says whether the cell holds one surface or a feature;
 //! - **error** `E`, metres: how far a viewer could tell the cell from the matter it stands for
@@ -110,7 +110,7 @@ pub struct CoarseBrick {
     /// Cells that hold several materials: `(world material, mass kg, volume fraction)` of each,
     /// in ascending material order. A cell not listed holds one material, [`Self::material`].
     pub tally: BTreeMap<u32, Vec<(u8, f64, f32)>>,
-    /// The plane sums of the surface cells (`0 < f < 1` with a normal), in the brick's own cell
+    /// The plane sums of the surface cells (matter with a normal), in the brick's own cell
     /// units (cell `[0, 0, 0]` spans `0..1` along each axis), by cell index.
     pub quadric: BTreeMap<u32, Quadric>,
     /// What the brick's drawn shape may be wrong by.
@@ -317,6 +317,7 @@ impl CoarseBrick {
     /// Fills `normal` from the gradient of `fraction` over each cell's 3×3×3 neighbourhood
     /// (Sobel weights 1-2-1; indices clamped at the brick's faces): the outward normal is the
     /// negative gradient, as matter has the higher fraction.
+    #[allow(clippy::needless_range_loop)]
     pub(super) fn compute_normals(&mut self) {
         let at = |x: isize, y: isize, z: isize| -> f64 {
             let c = |v: isize| v.clamp(0, SIDE as isize - 1) as usize;
@@ -375,19 +376,26 @@ impl CoarseBrick {
         }
     }
 
-    /// The plane the cell's fraction and normal describe, in the brick's cell units: through the
-    /// point `s` cells from the cell's centre along the normal, `s = (0.5 − f) / A` with `A` the
-    /// cube's central cross-section for that normal (exact for an axis-aligned normal, about 3 %
-    /// off for the diagonal; the quadric is for placing a vertex, `TASK-S25-57`, which checks it).
+    /// The plane the cell's fraction and normal describe, in the brick's cell units. A partial cell
+    /// (`0 < f < 1`): through the point `s = (0.5 − f) / A` cells from its centre along the normal,
+    /// `A` the cube's central cross-section for that normal (exact for an axis-aligned normal,
+    /// about 3 % off for the diagonal; the quadric places a vertex, `TASK-S25-57` checks it). A
+    /// full cell with a normal (it has air beside it): through the face it shows, `s = ½ max|nᵢ|`.
+    /// An empty cell has none.
     fn plane_of(&self, i: usize) -> Option<Quadric> {
         let f = f64::from(self.fraction[i]);
-        if f <= 0.0 || f >= 1.0 {
+        if f <= 0.0 {
             return None;
         }
         let n = decode_normal(self.normal[i])?;
-        let a = 1.0 / n.iter().map(|v| v.abs()).fold(0.0, f64::max).max(0.577_350_269);
-        let area = 1.0 + 0.299_038 * (a - 1.0) / (1.732_050_8 - 1.0);
-        let s = (0.5 - f) / area.max(1.0);
+        let big = n.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let s = if f >= 1.0 {
+            0.5 * big
+        } else {
+            let a = 1.0 / big.max(0.577_350_269);
+            let area = 1.0 + 0.299_038 * (a - 1.0) / (1.732_050_8 - 1.0);
+            (0.5 - f) / area.max(1.0)
+        };
         let [x, y, z] = cell_of(i);
         let c = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
         let p = [c[0] + n[0] * s, c[1] + n[1] * s, c[2] + n[2] * s];
@@ -425,20 +433,24 @@ impl CoarseBrick {
         let mut diff = vec![false; side * side * side];
         for (octant, child) in children.iter().enumerate() {
             let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
-            let threshold = if child.is_some_and(|c| c.level == 0) { f32::MIN_POSITIVE } else { DRAW_FRACTION };
+            let threshold =
+                if child.is_some_and(|c| c.level == 0) { f32::MIN_POSITIVE } else { DRAW_FRACTION };
             for z in 0..SIDE {
                 for y in 0..SIDE {
                     for x in 0..SIDE {
                         let fine = child.is_some_and(|c| c.fraction[index([x, y, z])] >= threshold);
-                        let [px, py, pz] = [(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2];
+                        let [px, py, pz] =
+                            [(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2];
                         let drawn = self.fraction[index([px, py, pz])] >= DRAW_FRACTION;
-                        diff[(o[0] * SIDE + x) + side * ((o[1] * SIDE + y) + side * (o[2] * SIDE + z))] = fine != drawn;
+                        diff[(o[0] * SIDE + x) + side * ((o[1] * SIDE + y) + side * (o[2] * SIDE + z))] =
+                            fine != drawn;
                     }
                 }
             }
         }
         let own = thickness_voxels(&diff, [side; 3]) * child_cell;
-        let geometry = (own + f64::from(children.iter().flatten().map(|c| c.error.geometry).fold(0.0, f32::max))) as f32;
+        let geometry =
+            (own + f64::from(children.iter().flatten().map(|c| c.error.geometry).fold(0.0, f32::max))) as f32;
         // Appearance: a child cell whose lit colour is not its parent cell's to within 1/255.
         let mut appearance = 0.0f64;
         for (octant, child) in children.iter().enumerate() {
@@ -452,7 +464,8 @@ impl CoarseBrick {
                         if self.fraction[p] <= 0.0 || child.fraction[ci] <= 0.0 {
                             continue;
                         }
-                        let (Some(pn), Some(cn)) = (decode_normal(self.normal[p]), decode_normal(child.normal[ci]))
+                        let (Some(pn), Some(cn)) =
+                            (decode_normal(self.normal[p]), decode_normal(child.normal[ci]))
                         else {
                             continue;
                         };
@@ -508,7 +521,8 @@ impl CoarseBrick {
             if self.fraction[i] >= DRAW_FRACTION {
                 let [x, y, z] = cell_of(i).map(|v| v as u32);
                 brick.set([x, y, z]);
-                *tally[sub_index([x, y, z])].entry(self.material[i]).or_insert(0.0) += self.mass[i].abs() + 1e-300;
+                *tally[sub_index([x, y, z])].entry(self.material[i]).or_insert(0.0) +=
+                    self.mass[i].abs() + 1e-300;
             }
         }
         if brick.mask == 0 {
@@ -588,6 +602,7 @@ impl Quadric {
         Self::of_vector(v, 1.0)
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn of_vector(v: [f64; 4], w: f64) -> Self {
         let mut out = [0.0f32; 10];
         let mut k = 0;
@@ -600,6 +615,7 @@ impl Quadric {
         Self(out)
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn matrix(&self) -> [[f64; 4]; 4] {
         let mut m = [[0.0; 4]; 4];
         let mut k = 0;
@@ -613,6 +629,7 @@ impl Quadric {
         m
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn of_matrix(m: &[[f64; 4]; 4]) -> Self {
         let mut out = [0.0f32; 10];
         let mut k = 0;
@@ -688,7 +705,8 @@ impl Quadric {
 }
 
 fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     if det.abs() < 1e-18 {
         return None;
@@ -699,7 +717,8 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
         for r in 0..3 {
             t[r][c] = b[r];
         }
-        let d = t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0])
+        let d = t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1])
+            - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0])
             + t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0]);
         *o = d / det;
     }
@@ -752,12 +771,14 @@ pub fn thickness_voxels(set: &[bool], dims: [usize; 3]) -> f64 {
         }
     }
     let m = d.iter().zip(set).filter(|(_, b)| **b).map(|(v, _)| *v).fold(0.0, f64::max);
-    let reach = m.min(big).sqrt();
     if m >= big {
         // No non-member anywhere: the set fills the grid; its thickness is the grid's.
         return nx.min(ny).min(nz) as f64;
     }
-    2.0 * reach - 1.0
+    // A ball centred on a voxel: twice its distance to the nearest non-member's centre, less the
+    // voxel. Exact for an odd thickness; an even one is under-reported by one voxel (its ball is
+    // centred between two voxels), which callers allow for.
+    2.0 * m.sqrt() - 1.0
 }
 
 /// One line of the squared distance transform of `f` (lower envelope of parabolas).

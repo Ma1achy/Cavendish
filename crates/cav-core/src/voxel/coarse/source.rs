@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use super::{CELLS, CoarseBrick, CoarseError, cell_of};
 use crate::Vec3;
-use crate::voxel::shape::Cover;
 use crate::voxel::Aabb;
+use crate::voxel::shape::Cover;
 use crate::voxel::world::{ChunkKey, Piece, WorldGrid, voxelise_chunk};
 
 /// What a block of the world is, found without making its chunks.
@@ -103,7 +103,11 @@ fn build_uncached(
     }
     let mut children: Vec<Option<Arc<CoarseBrick>>> = Vec::with_capacity(8);
     for octant in 0..8i64 {
-        let ck = ChunkKey::new(2 * key.x + (octant & 1), 2 * key.y + (octant >> 1 & 1), 2 * key.z + (octant >> 2 & 1));
+        let ck = ChunkKey::new(
+            2 * key.x + (octant & 1),
+            2 * key.y + (octant >> 1 & 1),
+            2 * key.z + (octant >> 2 & 1),
+        );
         children.push(build(source, level - 1, ck, cache, budget)?);
     }
     let refs: [Option<&CoarseBrick>; 8] = std::array::from_fn(|o| children[o].as_deref());
