@@ -796,6 +796,49 @@ pub fn town() -> SceneSpec {
     scene
 }
 
+/// `thin3d`: the seven thin and overhanging structures of `docs/research/lod-transitions.md` §11.4
+/// (a bridge, a tree, an arch, an overhang over a cave, a wall, a pole and a wire) in a row on a
+/// slab of ground, at 10 cm, as recipe pieces (`TASK-S25-62`). The scene the level-of-detail
+/// tests and pictures use to see whether a coarse level keeps the gap and the feature.
+#[must_use]
+pub fn thin3d() -> SceneSpec {
+    use crate::world::recipe::{LayerSpec, RecipeSpec};
+    let origin = [8.0, 4.0, 0.0];
+    let mut layers = crate::world::structures::plaza_layers(0, origin);
+    let length = crate::world::structures::row_length();
+    layers.push(LayerSpec::Slab {
+        material: 0,
+        lo: [origin[0] - 4.0, origin[1] - 4.0, -2.0],
+        hi: [origin[0] + length + 4.0, origin[1] + 14.0, 0.0],
+    });
+    SceneSpec {
+        name: "thin3d".into(),
+        description: "A bridge (20 x 8 x 1 m deck, 3 m clearance, railing), a tree, an arch, an overhang over a cave, \
+                      a 0.3 m wall, a 0.1 m pole and a 0.1 m wire in a row on a slab of ground at 10 cm: the 3D structure \
+                      the coarse levels of the world must keep (gaps open, thin parts present)."
+            .into(),
+        room: None,
+        floor: None,
+        duration: 10.0,
+        world: Some(crate::world::WorldSpec {
+            pitch: 0.1,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![material("concrete", 2400.0, "#b2b0a8")],
+            pieces: Vec::new(),
+            stream: crate::world::StreamSpec::default(),
+            read: crate::world::WorldReadSpec::default(),
+            lod: crate::world::LodSpec::default(),
+            base: crate::world::BaseSpec::Patch,
+            recipe: Some(RecipeSpec { version: cav_core::recipe::RECIPE_VERSION, seed: 1, layers }),
+        }),
+        ..SceneSpec::room()
+    }
+}
+
+/// The scenes S25 added to the library.
+pub const S25_SCENES: [fn() -> SceneSpec; 1] = [thin3d];
+
 /// The scenes S4 added, in the order the library lists them.
 pub const S4_SCENES: [fn() -> SceneSpec; 3] = [world_box, stress_1e10, town];
 
@@ -967,7 +1010,7 @@ mod tests {
         // is committed.
         let write = std::env::var_os("CAV_WRITE_SCENES").is_some();
         let rewrite = std::env::var_os("CAV_REWRITE_SCENES").is_some();
-        for build in S1_SCENES.into_iter().chain(S2_SCENES).chain(S3_SCENES).chain(S4_SCENES).chain(S5_SCENES)
+        for build in S1_SCENES.into_iter().chain(S2_SCENES).chain(S3_SCENES).chain(S4_SCENES).chain(S25_SCENES).chain(S5_SCENES)
         {
             let scene = build();
             assert_eq!(scene.validate(), Ok(()), "{}", scene.name);

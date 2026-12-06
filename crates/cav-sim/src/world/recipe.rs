@@ -11,7 +11,7 @@
 //!
 //! Frames and units: the world's frame, metres.
 
-use cav_core::recipe::{Expr, Generator, Layer, Recipe};
+use cav_core::recipe::{Expr, Generator, Layer, Recipe, Structure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,64 @@ pub enum LayerSpec {
         /// The surface's height, metres, up.
         height: ExprSpec,
     },
+    /// A thin or overhanging structure: a bridge, a tree, an arch, an overhang, a wall, a pole or
+    /// a wire (`TASK-S25-62`), with its south-west-bottom corner at `at`.
+    Structure {
+        /// The world material, 0 to 254.
+        material: u8,
+        /// Which structure.
+        kind: StructureSpec,
+        /// The corner of its bounding box, `[x, y, z]` metres.
+        #[schemars(extend("x-unit" = "m"))]
+        at: [f64; 3],
+    },
+}
+
+/// The kinds of structure as data; see [`Structure`] for each shape and its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum StructureSpec {
+    /// A 20 × 8 × 1 m deck on two piers, 3 m clearance, a railing.
+    Bridge,
+    /// A trunk, ten branches and a canopy of clumps.
+    Tree,
+    /// A half ring 0.8 m thick over a 6 m span, 2 m deep.
+    Arch,
+    /// A cliff and a slab 3 m out over a 4.5 m cave.
+    Overhang,
+    /// A wall 10 m × 0.3 m × 3 m.
+    Wall,
+    /// A pole 0.1 m square, 6 m tall.
+    Pole,
+    /// A wire 5 m × 0.1 m × 0.1 m.
+    Wire,
+}
+
+impl From<StructureSpec> for Structure {
+    fn from(spec: StructureSpec) -> Self {
+        match spec {
+            StructureSpec::Bridge => Self::Bridge,
+            StructureSpec::Tree => Self::Tree,
+            StructureSpec::Arch => Self::Arch,
+            StructureSpec::Overhang => Self::Overhang,
+            StructureSpec::Wall => Self::Wall,
+            StructureSpec::Pole => Self::Pole,
+            StructureSpec::Wire => Self::Wire,
+        }
+    }
+}
+
+impl From<Structure> for StructureSpec {
+    fn from(kind: Structure) -> Self {
+        match kind {
+            Structure::Bridge => Self::Bridge,
+            Structure::Tree => Self::Tree,
+            Structure::Arch => Self::Arch,
+            Structure::Overhang => Self::Overhang,
+            Structure::Wall => Self::Wall,
+            Structure::Pole => Self::Pole,
+            Structure::Wire => Self::Wire,
+        }
+    }
 }
 
 /// A world's recipe as a file: a seed and layers, 0 to 64.
@@ -123,7 +181,9 @@ impl LayerSpec {
     #[must_use]
     pub const fn material(&self) -> u8 {
         match self {
-            Self::Slab { material, .. } | Self::HeightField { material, .. } => *material,
+            Self::Slab { material, .. } | Self::HeightField { material, .. } | Self::Structure { material, .. } => {
+                *material
+            }
         }
     }
 }
@@ -132,6 +192,9 @@ impl From<&LayerSpec> for Layer {
     fn from(spec: &LayerSpec) -> Self {
         match spec {
             LayerSpec::Slab { material, lo, hi } => Self::Slab { material: *material, lo: *lo, hi: *hi },
+            LayerSpec::Structure { material, kind, at } => {
+                Self::Structure { material: *material, kind: (*kind).into(), at: *at }
+            }
             LayerSpec::HeightField { material, lo, hi, bottom, height } => Self::HeightField {
                 material: *material,
                 lo: *lo,
@@ -165,6 +228,9 @@ impl From<&Layer> for LayerSpec {
     fn from(layer: &Layer) -> Self {
         match layer {
             Layer::Slab { material, lo, hi } => Self::Slab { material: *material, lo: *lo, hi: *hi },
+            Layer::Structure { material, kind, at } => {
+                Self::Structure { material: *material, kind: (*kind).into(), at: *at }
+            }
             Layer::HeightField { material, lo, hi, bottom, height } => Self::HeightField {
                 material: *material,
                 lo: *lo,
