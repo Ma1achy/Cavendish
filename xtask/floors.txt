@@ -261,7 +261,7 @@
 # recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
 # paper_draws_recipe_and_overridden_world_outlines): quick 1283 + 11 = 1294.
 # TASK-S29-05 (main): quick 1294 + 3 = 1297; TASK-S6-11 (main): quick 1325; merged with TASK-S25-39: quick 1325 + 14 = 1339.
-quick 1346
+quick 1360
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
