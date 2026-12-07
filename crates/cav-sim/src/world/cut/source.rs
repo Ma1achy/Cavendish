@@ -1,0 +1,98 @@
+//! A [`World`] as a [`CutSource`]: `E` and the cost of each node from its coarse brick
+//! (`TASK-S25-56`'s [`cav_core::voxel::coarse::CoarseBrick`]).
+//!
+//! A node `(level, key)` is empty when no piece, layer or edit reaches its box, or when its brick
+//! holds nothing. Otherwise `E` is the brick's [`cav_core::voxel::coarse::CoarseError::total`]
+//! (metres: `max(E_geom, E_swap, E_app, children)`, monotone up the tree), converted by
+//! [`to_error_units`] (rounded up); level-0 nodes are the finest matter and have `E = 0`. The cost
+//! is the number of surface cells of the brick (its quadrics: one vertex each for a surface mesh,
+//! at least 1). A brick that cannot be made (a chunk over its caps) counts as drawn with `E = 0`
+//! and cost 1: the cut does not hide it, and the world's own error reports the cause elsewhere.
+//!
+//! Answers are remembered, so asking twice costs nothing; the coarse cache is the one
+//! [`World::coarse_brick`] fills. Not `Sync` (interior mutability): one cut at a time.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use cav_core::voxel::coarse::CoarseCache;
+use cav_core::voxel::world::ChunkKey;
+
+use super::{CutSource, NodeInfo, to_error_units};
+use crate::world::World;
+use crate::world::clipmap::MAX_LEVELS;
+
+/// The most roots a [`WorldCut`] starts from.
+const MOST_ROOTS: usize = 8;
+
+/// A world's bricks for the cut.
+pub struct WorldCut<'a> {
+    world: &'a World,
+    top: u8,
+    roots: Vec<ChunkKey>,
+    cache: RefCell<CoarseCache>,
+    memo: RefCell<BTreeMap<(u8, ChunkKey), NodeInfo>>,
+}
+
+impl<'a> WorldCut<'a> {
+    /// The cut source of `world`, or `None` when the world holds nothing. The top level is the
+    /// lowest at which the world's extent is at most [`MOST_ROOTS`] bricks.
+    #[must_use]
+    pub fn new(world: &'a World) -> Option<Self> {
+        let extent = world.extent()?;
+        for top in 0..MAX_LEVELS {
+            let (lo, hi) = world.grid.bricks_of(top, &extent);
+            let count = (hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1);
+            if count as usize <= MOST_ROOTS || top == MAX_LEVELS - 1 {
+                let mut roots = Vec::new();
+                for x in lo.x..=hi.x {
+                    for y in lo.y..=hi.y {
+                        for z in lo.z..=hi.z {
+                            roots.push(ChunkKey::new(x, y, z));
+                        }
+                    }
+                }
+                return Some(Self {
+                    world,
+                    top,
+                    roots,
+                    cache: RefCell::new(CoarseCache::new()),
+                    memo: RefCell::default(),
+                });
+            }
+        }
+        None
+    }
+}
+
+impl CutSource for WorldCut<'_> {
+    fn top_level(&self) -> u8 {
+        self.top
+    }
+
+    fn roots(&self) -> Vec<ChunkKey> {
+        self.roots.clone()
+    }
+
+    fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+        if let Some(info) = self.memo.borrow().get(&(level, key)) {
+            return *info;
+        }
+        let empty = NodeInfo { empty: true, error: 0, cost: 0 };
+        let info = if !self.world.reaches_brick(level, key) {
+            empty
+        } else {
+            match self.world.coarse_brick(level, key, &mut self.cache.borrow_mut()) {
+                Ok(None) => empty,
+                Ok(Some(brick)) => NodeInfo {
+                    empty: false,
+                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                    cost: (brick.quadric.len() as u64).max(1),
+                },
+                Err(_) => NodeInfo { empty: false, error: 0, cost: 1 },
+            }
+        };
+        self.memo.borrow_mut().insert((level, key), info);
+        info
+    }
+}

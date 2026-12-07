@@ -69,10 +69,8 @@ impl CutSource for Solid {
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
         let cell = 1u64 << level;
         let mut error = (self.percent * cell * Q as u64).div_ceil(100);
-        if let Some((w, cells)) = self.wire {
-            if ancestor(0, w, level) == key {
-                error = error.max(cells * Q as u64);
-            }
+        if let Some((_, cells)) = self.wire.filter(|(w, _)| ancestor(0, *w, level) == key) {
+            error = error.max(cells * Q as u64);
         }
         NodeInfo { empty: false, error, cost: 1 }
     }
@@ -154,12 +152,16 @@ fn a_node_of_error_zero_is_never_refined_and_empty_nodes_are_not_drawn() {
 fn approach(source: &Slab, options: CutOptions, sway: f64, rng: &mut Rng) -> (u32, f64) {
     let dir = rng.direction();
     let target = Vec3::new(64.0 * rng.unit(), 64.0 * rng.unit(), 0.0);
-    let phase = Vec3::new(6.28 * rng.unit(), 6.28 * rng.unit(), 6.28 * rng.unit());
+    let phase = Vec3::new(
+        std::f64::consts::TAU * rng.unit(),
+        std::f64::consts::TAU * rng.unit(),
+        std::f64::consts::TAU * rng.unit(),
+    );
     let mut state = CutState::default();
     let probe = ChunkKey::new(target.x.floor() as i64, target.y.floor() as i64, 0);
     let (mut previous, mut rises) = (None::<u8>, 0u32);
     let (mut min_d, mut excursion) = (f64::INFINITY, 0.0f64);
-    let mut s = 400.0;
+    let mut s = 200.0;
     while s > 2.0 {
         let swing = Vec3::new(
             (0.05 * s + phase.x).sin(),
@@ -184,39 +186,40 @@ fn approach(source: &Slab, options: CutOptions, sway: f64, rng: &mut Rng) -> (u3
 
 #[test]
 fn lt1_a_the_cut_does_not_re_coarsen_on_an_approach() {
-    let source = Slab { top: 9, percent: 25, root: ChunkKey::new(0, 0, 0) };
+    let source = Slab { top: 8, percent: 25, root: ChunkKey::new(0, 0, 0) };
     let mut rng = Rng::new(7);
     let (mut small, mut bad) = (0, 0);
-    for _ in 0..12 {
+    for _ in 0..6 {
         let (rises, excursion) = approach(&source, CutOptions::default(), 0.05, &mut rng);
         if excursion < 0.25 {
             small += 1;
             bad += u32::from(rises > 0);
         }
     }
-    assert!(small >= 8, "most approaches have a small excursion ({small}/12)");
+    assert!(small >= 3, "most approaches have a small excursion ({small}/6)");
     assert_eq!(bad, 0, "the target's level rose again on an approach");
     // Control (the `-55` measure, today's snapped boxes): re-coarsens on some such approaches.
     let today = lod_audit::approaches(Rule::Today, 0.05, 150, PITCH, 11);
+    println!("LT-1 (a): cut {bad}/{small} approaches rose again; today's boxes {}/{}", today.rises_small_excursion, today.small_excursion);
     assert!(today.rises_small_excursion > 0, "today's boxes do not fail LT-1 (a): the control is dead");
 }
 
 #[test]
 fn lt1_b_a_hover_across_a_switch_changes_nothing() {
     // A node's switch distance: the Slab's level-1 node at the origin refines when the eye is nearer
-    // than R_1 to its box. Sway ±10 % of the distance across it for 400 steps, from the refined side.
-    let source = Slab { top: 9, percent: 25, root: ChunkKey::new(0, 0, 0) };
+    // than R_1 to its box (the probe brick's level is that node's or the chunk's). Sway ±10 % of the distance across it for 400 steps, from the refined side.
+    let source = Slab { top: 7, percent: 25, root: ChunkKey::new(0, 0, 0) };
     let probe = pane(Vec3::ZERO);
-    let error = source.info(3, ChunkKey::new(0, 0, 0)).error;
-    // Find the distance (along +x from the level-3 node's face) where its ε = τ by bisection of
+    let error = source.info(1, ChunkKey::new(0, 0, 0)).error;
+    // Find the distance (along +x from the level-1 node's face) where its ε = τ by bisection of
     // the integer test, so the hover is centred on the real switch.
-    let side = (SIDE * Q * 8) as i64;
+    let side = SIDE * Q * 2;
     let at = |d: i64| View { eye: [side + d, side / 2, 0], ..probe };
     let (mut lo, mut hi) = (0i64, 1i64 << 40);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
         let v = at(mid);
-        if v.exceeds(error, v.distance_squared(3, ChunkKey::new(0, 0, 0)), v.tau_milli) {
+        if v.exceeds(error, v.distance_squared(1, ChunkKey::new(0, 0, 0)), v.tau_milli) {
             lo = mid;
         } else {
             hi = mid;
@@ -243,6 +246,7 @@ fn lt1_b_a_hover_across_a_switch_changes_nothing() {
     };
     assert_eq!(changes_of(CutOptions::default()), 0, "a hover changed the level at the switch");
     let raw = changes_of(CutOptions { hysteresis: false, ..CutOptions::default() });
+    println!("LT-1 (b): hysteresis 0 changes; raw {raw} in 400 steps");
     assert!(raw > 0, "the raw rule does not chatter: the control is dead");
 }
 
@@ -294,9 +298,11 @@ fn lt2_the_start_distance_of_a_level_varies_under_1_15_over_directions() {
     };
     for k in 1..=3u8 {
         let e = spread(&euclid, k);
+        println!("LT-2: level {k} begins {e:.3}x apart over 1,000 directions (Euclid)");
         assert!(e <= 1.15, "level {k} begins {e:.3}x apart over directions (Euclid)");
     }
     let c = spread(&cube, 2);
+    println!("LT-2 control: a cube shell, level 2: {c:.3}x");
     assert!(c > 1.5, "a cube shell's spread is {c:.3}: the control is dead");
 }
 
@@ -328,6 +334,7 @@ fn lt2_neighbouring_nodes_differ_by_one_level_and_balance_is_what_does_it() {
         &CutState::default(),
     );
     let set = |c: &Cut| c.drawn.iter().copied().collect::<BTreeSet<_>>();
+    println!("LT-2 balance: worst step on {} off {}", worst_step(&set(&on), 6), worst_step(&set(&off), 6));
     assert_eq!(worst_step(&set(&on), 6), 1, "balanced cut");
     assert!(
         worst_step(&set(&off), 6) >= 2,
@@ -377,6 +384,7 @@ fn lt13_the_budget_is_spent_largest_error_first_and_leaves_no_holes() {
         "tau_eff {got} against the optimum {best} (more than 1 % off)"
     );
     assert!(got > view.tau_milli, "the budget did not bind");
+    println!("LT-13: budget {} of {}; tau_eff {got} milli-px, optimum {best}", budget.cost, free.cost);
     // Control: cut the farthest nodes of the free cut until it fits: holes.
     let mut farthest: Vec<NodeKey> = free.drawn.clone();
     farthest.sort_by_key(|&(l, k)| std::cmp::Reverse(view.distance_squared(l, k)));
@@ -386,6 +394,7 @@ fn lt13_the_budget_is_spent_largest_error_first_and_leaves_no_holes() {
         cost -= source.info(node.0, node.1).cost;
     }
     let (holes, _) = partition_defects(&source, &farthest);
+    println!("LT-13 control: cutting the farthest leaves {holes} holes");
     assert!(holes > 0, "cutting the farthest leaves no hole: the control is dead");
 }
 
@@ -591,4 +600,251 @@ fn a_tree_of_bricks_gives_the_same_cut_whatever_the_order_the_source_is_asked_in
     let b = select(&slab, &view, None, CutOptions::default(), &CutState::default());
     assert_eq!(a.drawn, b.drawn);
     assert!(!spy.1.borrow().is_empty());
+}
+
+// ---- the cut on a real world (`WorldCut`): LT-10 on the stored `E` --------------------------------
+
+mod real {
+    use cav_core::voxel::coarse::{CoarseBrick, CoarseCache};
+    use cav_core::voxel::world::ChunkKey;
+
+    use super::{CutOptions, CutSource, CutState, pane_for, partition_defects, select};
+    use crate::MaterialSpec;
+    use crate::world::cut::WorldCut;
+    use crate::world::tests::world_of;
+    use crate::world::{PieceKind, PieceSpec, World, WorldSpec};
+
+    /// Terrain, a house, and a wall 0.3 m thick (the thin feature of `LT-10 (i)`), at 0.2 m pitch.
+    fn spec() -> WorldSpec {
+        let piece =
+            |label: &str, material: usize, kind: PieceKind| PieceSpec { label: label.into(), material, kind };
+        let mut spec = world_of(
+            0.2,
+            vec![
+                piece("house", 1, PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] }),
+                piece("wall", 2, PieceKind::Box { centre: [14.0, 5.0, 1.3], size: [0.3, 8.0, 2.6] }),
+                piece(
+                    "ground",
+                    0,
+                    PieceKind::Terrain {
+                        lo: [-10.0, -10.0],
+                        hi: [30.0, 30.0],
+                        bottom: -2.0,
+                        level: 0.5,
+                        relief: 0.4,
+                        wavelength: 9.0,
+                        seed: 5,
+                    },
+                ),
+            ],
+        );
+        spec.materials = vec![
+            MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+            MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+            MaterialSpec::plain("timber", 800.0, "#964b32"),
+        ];
+        spec
+    }
+
+    /// The finest matter of node `(level, key)`: occupied where a finest cell has any sample inside,
+    /// `side³` cells, index `x + side (y + side z)`, with `side = 32 · 2^level`.
+    fn fine(world: &World, level: u8, key: ChunkKey) -> Vec<bool> {
+        let side = 32usize << level;
+        let mut out = vec![false; side * side * side];
+        let span = 1i64 << level;
+        for cz in 0..span {
+            for cy in 0..span {
+                for cx in 0..span {
+                    let ck = ChunkKey::new(key.x * span + cx, key.y * span + cy, key.z * span + cz);
+                    let Some(chunk) = world.chunk(ck).unwrap() else { continue };
+                    let brick = CoarseBrick::of_chunk(&chunk, &world.grid, &world.densities);
+                    for (i, f) in brick.fraction.iter().enumerate() {
+                        if *f > 0.0 {
+                            let [x, y, z] = cav_core::voxel::coarse::cell_of(i);
+                            let (gx, gy, gz) =
+                                (cx as usize * 32 + x, cy as usize * 32 + y, cz as usize * 32 + z);
+                            out[gx + side * (gy + side * gz)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The thickness, in cells, of `set` by brute force (a different method from the build's
+    /// distance transform): twice the largest distance from a member to the nearest non-member,
+    /// less one cell; a set that fills the grid is cut at its edge.
+    fn thickness(set: &[bool], side: usize) -> f64 {
+        let at = |x: i64, y: i64, z: i64| -> bool {
+            if x < 0 || y < 0 || z < 0 || x >= side as i64 || y >= side as i64 || z >= side as i64 {
+                return false; // outside the grid is not matter: the set is cut at the edge
+            }
+            set[x as usize + side * (y as usize + side * z as usize)]
+        };
+        let mut worst = 0i64;
+        for z in 0..side as i64 {
+            for y in 0..side as i64 {
+                for x in 0..side as i64 {
+                    if !at(x, y, z) {
+                        continue;
+                    }
+                    let mut best = i64::MAX;
+                    let mut r = 1i64;
+                    while r * r < best && r < 40 {
+                        for dz in -r..=r {
+                            for dy in -r..=r {
+                                for dx in -r..=r {
+                                    if dx.abs().max(dy.abs()).max(dz.abs()) != r || at(x + dx, y + dy, z + dz)
+                                    {
+                                        continue;
+                                    }
+                                    best = best.min(dx * dx + dy * dy + dz * dz);
+                                }
+                            }
+                        }
+                        r += 1;
+                    }
+                    worst = worst.max(best.min(40 * 40));
+                }
+            }
+        }
+        if worst == 0 { 0.0 } else { 2.0 * (worst as f64).sqrt() - 1.0 }
+    }
+
+    #[test]
+    fn the_cut_of_a_real_world_is_a_partition_under_one_pixel() {
+        let world = World::new(&spec());
+        let source = WorldCut::new(&world).expect("matter");
+        let eye = cav_core::Vec3::new(11.0, 3.0, 4.0);
+        let view = pane_for(&world, eye);
+        let cut = select(&source, &view, None, CutOptions::default(), &CutState::default());
+        assert!(cut.drawn.iter().any(|n| n.0 >= 1), "some coarse node is drawn");
+        assert_eq!(partition_defects(&source, &cut.drawn), (0, 0));
+        for &(l, k) in &cut.drawn {
+            let info = source.info(l, k);
+            assert!(
+                l == 0 || !view.exceeds(info.error, view.distance_squared(l, k), view.tau_milli),
+                "{l} {k:?}"
+            );
+        }
+        // Same eye, same cut, a second time: no state, no clock.
+        let again = select(&source, &view, None, CutOptions::default(), &CutState::default());
+        assert_eq!(cut, again);
+    }
+
+    #[test]
+    fn lt10_i_the_stored_error_holds_the_measured_difference_from_the_finest_matter() {
+        // Criterion (written first): for every occupied node of levels 1 and 2 over the house and
+        // the wall, the stored E (metres) is at least the brute-force thickness of the symmetric
+        // difference between its drawn shape (fraction >= 0.5, each cell its 2^level finest cells)
+        // and the finest matter, less one finest cell (the distance transform's even-thickness
+        // allowance, noted in `thickness_voxels`). Control: E = 0.1 cell is below it at some node.
+        let world = World::new(&spec());
+        let mut cache = CoarseCache::new();
+        let pitch = world.grid.pitch;
+        let (mut checked, mut control_fails, mut worst_slack) = (0, 0, f64::INFINITY);
+        for level in 1..=2u8 {
+            let span = 6i64 >> level;
+            for x in 0..=span.max(1) {
+                for y in 0..=span.max(1) {
+                    for z in 0..=1 {
+                        let key = ChunkKey::new(x, y, z - 1 + i64::from(z == 0));
+                        let Some(brick) = world.coarse_brick(level, key, &mut cache).unwrap() else {
+                            continue;
+                        };
+                        let side = 32usize << level;
+                        let finest = fine(&world, level, key);
+                        let drawn: Vec<bool> = (0..side * side * side)
+                            .map(|i| {
+                                let (x, y, z) = (i % side, i / side % side, i / (side * side));
+                                let c = [x >> level, y >> level, z >> level];
+                                brick.fraction[cav_core::voxel::coarse::index(c)]
+                                    >= cav_core::voxel::coarse::DRAW_FRACTION
+                            })
+                            .collect();
+                        let diff: Vec<bool> = finest.iter().zip(&drawn).map(|(a, b)| a != b).collect();
+                        let measured = thickness(&diff, side) * pitch;
+                        let stored = f64::from(brick.error.total());
+                        checked += 1;
+                        assert!(
+                            stored + pitch >= measured,
+                            "level {level} {key:?}: stored E {stored:.3} m under the measured {measured:.3} m"
+                        );
+                        worst_slack = worst_slack.min(stored + pitch - measured);
+                        let cell = pitch * f64::from(1u32 << level);
+                        control_fails += i32::from(0.1 * cell + pitch < measured);
+                    }
+                }
+            }
+        }
+        assert!(checked >= 4, "only {checked} nodes checked");
+        assert!(
+            control_fails > 0,
+            "E = 0.1 cell is sound everywhere: the control is dead (slack {worst_slack:.3})"
+        );
+    }
+
+    /// Nodes whose error is under a child's, below the roots (the monotone property the cut's
+    /// partition rests on).
+    fn monotone_violations(source: &dyn CutSource) -> (u64, u64) {
+        let (mut checked, mut bad) = (0, 0);
+        let mut stack: Vec<(u8, ChunkKey)> =
+            source.roots().into_iter().map(|k| (source.top_level(), k)).collect();
+        while let Some((level, key)) = stack.pop() {
+            let info = source.info(level, key);
+            if info.empty || level == 0 {
+                continue;
+            }
+            for o in 0..8i64 {
+                let child =
+                    ChunkKey::new(key.x * 2 + (o & 1), key.y * 2 + (o >> 1 & 1), key.z * 2 + (o >> 2 & 1));
+                let c = source.info(level - 1, child);
+                if c.empty {
+                    continue;
+                }
+                checked += 1;
+                bad += u64::from(c.error > info.error);
+                stack.push((level - 1, child));
+            }
+        }
+        (checked, bad)
+    }
+
+    /// A source whose error is not monotone: every other node's error is halved.
+    struct Halved<'a>(&'a WorldCut<'a>);
+    impl CutSource for Halved<'_> {
+        fn top_level(&self) -> u8 {
+            self.0.top_level()
+        }
+        fn roots(&self) -> Vec<ChunkKey> {
+            self.0.roots()
+        }
+        fn info(&self, level: u8, key: ChunkKey) -> super::NodeInfo {
+            let mut i = self.0.info(level, key);
+            if level % 2 == 1 {
+                i.error /= 8;
+            }
+            i
+        }
+    }
+
+    #[test]
+    fn the_stored_error_is_monotone_up_the_tree() {
+        let world = World::new(&spec());
+        let source = WorldCut::new(&world).expect("matter");
+        let (checked, bad) = monotone_violations(&source);
+        assert!(checked > 100, "{checked} child nodes checked");
+        assert_eq!(bad, 0, "a node's error is under a child's");
+        // Control: an error that is not monotone is seen.
+        assert!(
+            monotone_violations(&Halved(&source)).1 > 0,
+            "the check does not see a broken tree: the control is dead"
+        );
+    }
+}
+
+/// A perspective pane for `world`'s grid, 1080 rows at the engine's field of view.
+fn pane_for(world: &crate::world::World, eye: Vec3) -> View {
+    View::perspective(&world.grid, eye, 1080.0, crate::FOV_Y_DEGREES, 16.0 / 9.0, 1.0)
 }

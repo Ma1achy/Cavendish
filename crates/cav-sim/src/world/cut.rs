@@ -608,5 +608,8 @@ pub fn partition_defects(source: &dyn CutSource, drawn: &[NodeKey]) -> (u64, u64
     (holes, overlaps)
 }
 
+mod source;
+pub use source::WorldCut;
+
 #[cfg(test)]
 mod tests;
