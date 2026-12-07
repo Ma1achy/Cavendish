@@ -1760,12 +1760,26 @@ pub fn help() -> String {
 /// of all of them would be a hundred megabytes in the log and over the wire.
 pub const MAX_LINES: usize = 10_000;
 
+/// The schema printed a line to a field but indented one space a level, not two: the same JSON,
+/// about a sixth smaller. The schema is a few hundred kilobytes and every answer is a log entry,
+/// so what a scene can say must not crowd out the log's other entries (`log 5` lists five of
+/// them within [`MAX_ANSWER_BYTES`]: the shell's test `an_answer_is_one_log_entry_and_log_is_not_echoed`).
+fn thin_indent(value: &serde_json::Value) -> String {
+    use serde::Serialize;
+    let mut out = Vec::new();
+    let format = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, format);
+    value.serialize(&mut serializer).expect("a schema is JSON");
+    String::from_utf8(out).expect("JSON is UTF-8")
+}
+
 /// A reply as the console prints it.
 #[must_use]
 pub fn render(reply: &Reply) -> String {
     let json = |value: &dyn erased::Json| value.pretty();
     match reply {
-        Reply::Spec(value) | Reply::Schema(value) => json(value),
+        Reply::Spec(value) => json(value),
+        Reply::Schema(value) => thin_indent(value),
         Reply::Entries(entries) => {
             entries.iter().map(cav_sim::paths::Entry::line).collect::<Vec<_>>().join("\n")
         }
