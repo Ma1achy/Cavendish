@@ -1043,6 +1043,7 @@ impl Solid for LayerSolid {
                         top: self.range.1 + 2.0 * self.rounding,
                         slope: self.slope,
                         amplitude,
+                        frame: [0.0; 2],
                     },
                     |x, y| height.eval(x, y, self.seed),
                 )

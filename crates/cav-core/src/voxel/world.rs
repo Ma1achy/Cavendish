@@ -949,6 +949,7 @@ impl Solid for Terrain {
                 top: self.level + self.relief.abs(),
                 slope: self.slope(),
                 amplitude: self.relief.abs(),
+                frame: self.frame,
             },
             |x, y| self.height(x, y),
         )
@@ -973,6 +974,11 @@ pub struct HeightField {
     pub slope: f64,
     /// A scale of the surface's variation, metres.
     pub amplitude: f64,
+    /// Where the surface's function counts its positions from, `[x, y]` metres ([`Terrain::frame`];
+    /// zero for a function of the world's axes). The rounding slack is scaled by the size of the
+    /// *offsets* from it, not of the positions from the world's origin, so that the same world
+    /// moved far away has the same cover (S25, TASK-S24-03).
+    pub frame: [f64; 2],
 }
 
 /// What a height field says about the box `b`: [`Cover::Outside`] above its surface's highest
@@ -982,9 +988,13 @@ pub struct HeightField {
 /// and the recipe's height-field layers so both say the same.
 pub fn height_field_cover(b: &Aabb, f: &HeightField, height_at: impl Fn(f64, f64) -> f64) -> Cover {
     let whole = Aabb::new(Vec3::new(f.lo[0], f.lo[1], f.bottom), Vec3::new(f.hi[0], f.hi[1], f.top));
-    let scale = whole.lo.length().max(whole.hi.length()).max(b.lo.length()).max(b.hi.length());
+    // Every position as an offset from the frame (exact for neighbouring dyadic numbers), so that
+    // the verdict is the same far from the origin as at it.
+    let from = |v: Vec3| Vec3::new(v.x - f.frame[0], v.y - f.frame[1], v.z);
+    let (whole, b_lo, b_hi) = (Aabb::new(from(whole.lo), from(whole.hi)), from(b.lo), from(b.hi));
+    let scale = whole.lo.length().max(whole.hi.length()).max(b_lo.length()).max(b_hi.length());
     let slack = 1e-12 * scale;
-    if !b.grown(slack).overlaps(&whole) {
+    if !Aabb::new(b_lo, b_hi).grown(slack).overlaps(&whole) {
         return Cover::Outside;
     }
     let (cx, cy) = (0.5 * (b.lo.x + b.hi.x), 0.5 * (b.lo.y + b.hi.y));
@@ -998,11 +1008,11 @@ pub fn height_field_cover(b: &Aabb, f: &HeightField, height_at: impl Fn(f64, f64
     if b.lo.z > h + spread {
         return Cover::Outside;
     }
-    let within = b.lo.x > f.lo[0] + slack
-        && b.hi.x < f.hi[0] - slack
-        && b.lo.y > f.lo[1] + slack
-        && b.hi.y < f.hi[1] - slack
-        && b.lo.z > f.bottom + slack;
+    let within = b_lo.x > whole.lo.x + slack
+        && b_hi.x < whole.hi.x - slack
+        && b_lo.y > whole.lo.y + slack
+        && b_hi.y < whole.hi.y - slack
+        && b_lo.z > f.bottom + slack;
     if within && b.hi.z < h - spread { Cover::Inside } else { Cover::Mixed }
 }
 

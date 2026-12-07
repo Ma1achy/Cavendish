@@ -301,6 +301,7 @@ fn generated_chunks_equal_the_raster_oracle() {
                     top: 2.0,
                     slope: 0.0,
                     amplitude: 0.0,
+                    frame: [0.0; 2],
                 },
                 |x, y| 2.0 * sines(x, y, 1.5, 9),
             )
