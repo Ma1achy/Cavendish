@@ -33,6 +33,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `chunk.mesh` | `L2` | `mesh` | `—` | Greedy meshing of one `32³` world chunk (`ChunkCells`) |
 | `octree.build` | `L1` | `octree` | `—` | Whole-world chunk search, parallel summaries, and octree assembly |
 | `octree.update` | `L1` | `octree` | `—` | Incremental post-edit octree re-summarisation and ancestor update |
+| `emitters.build` | `L1` | `emitters` | `—` | Emitter tree (S21 light sidecar of the octree): chunk summaries on the pool, then levels summed upward |
+| `emitters.update` | `L1` | `emitters` | `—` | Emitter tree after an edit: changed chunks and their six neighbours re-summarised, ancestors summed again |
 | `read.world` | `L1` | `read` | `[towers]` | Whole-world forward read across all towers via `WorldStore` |
 | `read.walk` | `L1` | `read` | `—` | Priority-queue Sum-MAC or rings octree cut walk for one tower |
 | `read.chunk_open` | `L1` | `read` | `[chunks]` | Parallel voxelisation and inner `ChunkTree` build for opened chunks |
@@ -61,6 +63,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `cli.figure` | `L1` | `cli` | `—` | `cav figure` publication SVG/PDF/PNG figure export |
 | `cli.replay` | `L1` | `cli` | `—` | `cav replay` deterministic session journal replay |
 | `cli.exec` | `L1` | `cli` | `—` | `cav exec` headless console script execution |
+| `cli.debug` | `L1` | `cli` | `—` | `cav debug` verbs: the debug table, a counter set, a view, a one-shot profile |
 | `mcp.scene_schema` | `L1` | `mcp` | `—` | MCP `scene_schema` tool handler |
 | `mcp.scene_load` | `L1` | `mcp` | `—` | MCP `scene_load` tool handler |
 | `mcp.scene_set` | `L1` | `mcp` | `—` | MCP `scene_set` tool handler |
@@ -71,6 +74,13 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `mcp.log` | `L1` | `mcp` | `—` | MCP `log` tool handler |
 | `mcp.figure` | `L1` | `mcp` | `—` | MCP `figure` tool handler |
 | `mcp.render_view` | `L1` | `mcp` | `—` | MCP `render_view` tool handler |
+| `mcp.profile_start` | `L1` | `mcp` | `—` | MCP `profile_start` tool handler: start a recording |
+| `mcp.profile_stop` | `L1` | `mcp` | `—` | MCP `profile_stop` tool handler: stop and keep a recording |
+| `mcp.profile_summary` | `L1` | `mcp` | `—` | MCP `profile_summary` tool handler: the kept recording's summary |
+| `mcp.profile_span` | `L1` | `mcp` | `—` | MCP `profile_span` tool handler: one span's tree from the kept recording |
+| `mcp.profile_counters` | `L1` | `mcp` | `—` | MCP `profile_counters` tool handler: a counter set of the debug table |
+| `mcp.profile_diff` | `L1` | `mcp` | `—` | MCP `profile_diff` tool handler: two saved summaries compared |
+| `mcp.debug_view` | `L1` | `mcp` | `—` | MCP `debug_view` tool handler: list the debug table or switch a view |
 <!-- END_SPANS_TABLE -->
 
 ---
@@ -92,6 +102,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `read.series_terms` | `kernel` | `terms` | `work` | `work` | `work` | `work` | `work` | Monopole plus Legendre `q(l, n)` terms evaluated across series calls |
 | `octree.nodes_built` | `octree` | `nodes` | `work` | `work` | `work` | `work` | `work` | Octree nodes assembled during `Octree::build` or `Octree::update_with` |
 | `world.chunks_made` | `world` | `chunks` | `work` | `work` | `work` | `work` | `work` | World chunks voxelised for the forward read (`World::read_leaves`) |
+| `emitters.chunks_made` | `emitters` | `chunks` | `work` | `work` | `work` | `work` | `work` | Chunks whose emitter summary was made from the field (`EmitterTree::build` or `update`) |
+| `emitters.ancestors_summed` | `emitters` | `nodes` | `work` | `work` | `work` | `work` | `work` | Emitter-tree nodes above the chunks summed again after an edit (`EmitterTree::update`) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
 | `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |

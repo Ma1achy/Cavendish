@@ -294,6 +294,8 @@ mod tests {
         awkward.bodies[0].mass = 1.0 / 3.0;
         awkward.array.towers[2].position = [std::f64::consts::PI, -0.0, 5e-324];
         awkward.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: -1e-17,
             kind: FloorKind::Slab { thickness: 0.7 },
             density: 2.4e3,

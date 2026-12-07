@@ -6,8 +6,21 @@
 A material is a `MaterialSpec` (`crates/cav-sim/src/materials.rs`): a label, a density in kg/m³,
 a colour `#rrggbb`, and where it has them its Young's modulus (Pa), Poisson's ratio, thermal
 conductivity (W/(m K)), specific heat (J/(kg K)) and linear expansion (1/K), with where the numbers
-come from. Only the density is read by the forward model today; the others wait for rigid dynamics
-(S7) and heat (S13). The world volume (S4) uses the same kind of material, by index.
+come from. Only the density is read by the forward model today; the elastic numbers wait for
+more of rigid dynamics (S7) and the thermal ones for heat (S13). The world volume (S4) uses the same
+kind of material, by index.
+
+**Friction and restitution (S7).** A material may say how its surface rubs and bounces: `friction`
+(dimensionless, 0 to 5) and `restitution` (0 dead to 1 elastic). A contact takes them from **the leaf's
+material at the contact**, so a body of two materials rubs differently on each face, and a world
+volume's cells carry their materials' numbers. A pair's friction is `√(μ_a μ_b)` and its restitution
+the larger of the two (`dynamics::pair_friction`, `pair_restitution`); a surface that names none has
+μ = 0.5 and e = 0. A body's `contact.friction` / `contact.restitution` and the floor's own
+(`floor.friction`, `floor.restitution`) replace the material's for that body or the floor. Both are
+written only when set, so the library and every older scene keep their bytes; `scenes/materials.ron`
+names none yet (a number there wants a source, as every entry's does), so a library material rubs as
+the default until it is given one. They are in the dynamics stage's key for the materials a contact
+body is made of, and nowhere else.
 
 ## A material for every scene: the library
 
@@ -59,3 +72,27 @@ colour material
   the same bits back.
 - The validation case above: a body of two materials reads as the sum of its parts.
 - `colour_by_material_uses_each_material_s_colour` (`cav-sim`, voxel view).
+
+## A material that glows (the emitter tree, TASK-S21-08)
+
+A material's `glow` (TASK-S21-07; `docs/research/emissive-light.md` §2) reaches the world's light
+through the emitter tree, the octree's sidecar of integer fluxes. Nothing in the tree reads a spec:
+it reads an `EmitterField`, and `WorldEmitters` is the field of a world's chunks.
+
+1. Turn the material's glow into an `Emission` with `Emission::from_linear_rgb` (linear RGB, hue and
+   brightness already multiplied; it refuses NaN, a negative, or more than 1.5·10⁵ with
+   `EmitterError::BadRadiance`), one entry a world material index, `None` for a material that does not
+   glow.
+2. Give `WorldEmitters::new` the world and that list; `EmitterTree::for_octree` makes the tree over the
+   octree's chunks, `EmitterTree::update` follows an edit (pass every changed cell: its six neighbours
+   are dirtied for you, because covering a lamp's face changes the face's summary, not the lamp's).
+3. A per-cell glow scale (S21-07's byte) is applied before step 1, to the cell's `face_flux`, in an
+   `EmittingCell` of your own `EmitterField`.
+
+**Holds it:** `every_node_is_the_sum_of_the_faces_in_its_box`,
+`the_tree_is_the_same_bytes_in_any_order_and_on_any_thread_count`,
+`flux_is_conserved_through_every_level`, `the_tree_after_100_edits_is_a_fresh_build`,
+`covering_a_lamp_across_a_chunk_border_needs_the_neighbours` and
+`a_total_beyond_its_range_is_refused_and_a_wrapping_sum_is_not` (`cav-sim`, `world/emitters`);
+`the_sum_is_the_same_bytes_in_any_order` and `a_total_beyond_its_range_is_refused_with_its_name`
+(`cav-core`, `voxel/emitter`).

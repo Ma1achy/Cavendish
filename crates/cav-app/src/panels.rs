@@ -1020,6 +1020,26 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
                     }
                 },
             );
+            // How bodies with `contact` are simulated (S7): the tier, the gravity of the
+            // dynamics, when islands sleep, when an island is solved exactly. Folded while the
+            // scene names none: the defaults are in force and nothing runs without `contact`.
+            let named = shell.engine.spec().dynamics.is_some();
+            let menu = |shell: &mut Shell, ui: &mut egui::Ui| {
+                crate::inspector::part_menu(shell, ui, "dynamics");
+            };
+            crate::inspector::card(
+                shell,
+                ui,
+                "inspector",
+                "inspector/dynamics",
+                if named { "Dynamics" } else { "Dynamics · defaults" },
+                if named { "scene, dynamics" } else { "scene" },
+                named,
+                Some(&menu),
+                |shell, ui| {
+                    crate::editors::show(shell, ui, "inspector/dynamics", "dynamics");
+                },
+            );
         }
         Some(Target::World) => {
             let rows = spec.world.as_ref().map(|world| {

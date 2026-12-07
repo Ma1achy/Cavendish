@@ -58,6 +58,8 @@ impl Wizard {
             1 => {
                 spec.room = None;
                 spec.floor = Some(cav_sim::FloorSpec {
+                    friction: None,
+                    restitution: None,
                     height: 0.0,
                     kind: cav_sim::FloorKind::HalfSpace,
                     density: 2400.0,
