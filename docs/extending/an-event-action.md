@@ -1,6 +1,6 @@
 # Adding an event: a condition or an action
 
-Read `Action::Material` in `crates/cav-sim/src/events/resolve.rs` (`State::apply`) beside this, and
+**Example to read:** `Action::Material` in `crates/cav-sim/src/events/resolve.rs` (`State::apply`) beside this, and
 `docs/slices/S29.md` §2 "Events".
 
 An event is data (`RuleSpec`, `crates/cav-sim/src/events.rs`). The resolver turns a scene with rules

@@ -268,7 +268,8 @@
 # TASK-S11-08: quick 1360 + 1 = 1361.
 # Test tiers memory-safe (xtask guard): 11 new quick tests (xtask: guard::tests), quick 1361 -> 1372.
 # fix/crb-case-runtime: 1 new quick test (the_fixed_rule_bound_can_fail): main's 1401 + 1 = 1402.
-quick 1505
+# TASK-S6-14 (events): 15 new quick tests (cav-sim: tests/events.rs 14; cav-engine: tests/events.rs 1), main's 1505 + 15 = 1520.
+quick 1520
 # TASK-S7-09 (contact, dynamics, the stage): 16 new quick tests on main's 1429: quick 1445.
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
