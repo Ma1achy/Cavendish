@@ -2132,5 +2132,5 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 ## The log memtest's flake (PR 390, TASK-S4-14b)
 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
-bound on the log's own bytes (`docs/slices/S25.md` §7.47). New: a 1 MiB slack on the process-wide `live()`
+bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
