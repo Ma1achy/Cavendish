@@ -8,10 +8,15 @@
 //! the hash of everything that can change what the dynamics make, and nothing else, so an edit
 //! that cannot move a body does not run them again. The **limits** every one of those is held to.
 //!
-//! No solver is here yet: TASK-S7-01 (the soft step on analytic colliders) and the tasks after it
-//! add `body`, `analytic`, `broad`, `mid`, `world_contact`, `solver`, `island` and `sleep` beside
-//! these files. [`run`] is the stage's one entry point; until a solver exists it says so in its
-//! report and makes no tracks, so a body with `contact` reads as it did without.
+//! The **soft step on the analytic colliders** (TASK-S7-01): [`body`] (a [`RigidBody`]: a sphere,
+//! a cuboid or a plane, its [`State`] of flight or contact), [`analytic`] (the contact manifold of
+//! each pair of shapes), [`solver`] (the rows and the sweeps: friction cone, soft normal, restitution)
+//! and [`world`] (the [`World`] that steps a frame: flight in closed form, the time of impact, an
+//! impact pass at it, the soft substeps for what stays in contact, exact rest by the stop cuts).
+//! The voxel colliders, islands, sleep and the exact-solve fallback are later S7 tasks and join
+//! beside these files. [`run`] is the stage's one entry point; until the stage feeds the [`World`]
+//! from a scene it says so in its report and makes no tracks, so a body with `contact` reads as it
+//! did without.
 //!
 //! ## What it may depend on
 //! `cav-core` only, through [`crate`]'s own types. Nothing here touches the GPU, a thread or a

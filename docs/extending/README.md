@@ -6,6 +6,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 
 | To add | Recipe | Read this example |
 |---|---|---|
+| the rigid solver: an analytic shape, a row of the soft step, a rule of contact | [a-contact-body.md](a-contact-body.md) | `World::step_frame` and `soft_substep` in `crates/cav-sim/src/dynamics/world.rs` |
 | a kind of motion (with how its path is drawn), or a field of a body | [a-body-or-a-motion.md](a-body-or-a-motion.md) | `Motion::Linear` in `crates/cav-sim/src/motion.rs` |
 | something with mass that is not a point or a sphere | [a-source.md](a-source.md) | `Slab` in `crates/cav-core/src/forward.rs` and `SourceId::Floor` in `crates/cav-sim/src/read.rs` |
 | a plot a pane can show, and export as a figure | [a-plot.md](a-plot.md) | the flight diagram (`PaneContent::Flight`) |
