@@ -1,0 +1,20 @@
+[package]
+name = "cav-debug"
+description = "Cavendish: the host that lets the console, the CLI and MCP read the profiler (counter sets, summaries, span trees)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["prof"]
+prof = ["cav-prof/prof"]
+
+[dependencies]
+cav-engine = { workspace = true, default-features = false }
+cav-prof = { workspace = true, default-features = false }
+serde_json.workspace = true
+web-time.workspace = true
+
+[lints]
+workspace = true
