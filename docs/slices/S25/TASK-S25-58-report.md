@@ -1,6 +1,6 @@
 # TASK-S25-58: the level selection rule
 
-Branch `task/TASK-S25-58`. Notes: `docs/slices/S25.md` §7.50. Design: `docs/research/lod-transitions.md` §5.1, §10.
+Branch `task/TASK-S25-58`. Notes: `docs/slices/S25.md` §7.52. Design: `docs/research/lod-transitions.md` §5.1, §10.
 Built on `-55` (swap log, CPU simulator) and `-56` (coarse matter), whose branches are merged in (PRs 392, 393).
 
 ## What was built

@@ -252,6 +252,8 @@ pub struct Engine {
     generation: u64,
     /// The forward stage: its worker, what it has kept, the last whole signal.
     forward: Forward,
+    /// The dynamics stage: what the rigid dynamics of bodies with `contact` made, under its key.
+    dynamics: crate::dynamics::Dynamics,
     /// The instrument the scene is also read on, and that reading's own forward stage.
     compare: Option<(Box<cav_sim::InstrumentSpec>, Forward)>,
     /// How long a text client waits for the signal before it asks for one (`run_line`).
@@ -341,6 +343,7 @@ impl Engine {
             log_mark: 0,
             generation: 0,
             forward,
+            dynamics: crate::dynamics::Dynamics::new(),
             compare: None,
             patience: TYPED_LINE_PATIENCE,
             voxels: crate::voxels::Voxels::default(),
@@ -661,6 +664,12 @@ impl Engine {
         // What the panes draw of voxel bodies follows the scene, the playhead and the views. What
         // it could not draw is said once, for the scene that has it (a refusal of a tree).
         let voxel_notes = self.voxels.refresh(&self.spec, self.time, &self.views[..self.panes]);
+        // The dynamics are up to date with the scene, by their key: an edit that cannot move a
+        // body with `contact` leaves them be. Their line goes before the command's own, which
+        // stays the newest entry (a client finds what a command did by it).
+        if let Some(line) = self.dynamics.refresh(&self.spec) {
+            self.log.push(Level::Info, Subsystem::Dynamics, line);
+        }
         self.refresh_lods();
         // Whatever changed the scene or moved the playhead changes what the towers read under it.
         if !matches!(command, Command::Select(_) | Command::View(_)) {
@@ -1307,6 +1316,13 @@ impl Engine {
     #[must_use]
     pub const fn loads(&self) -> u64 {
         self.loads
+    }
+
+    /// The dynamics stage: how many times it has run, its key and what the last run made
+    /// ([`crate::dynamics::Dynamics`]). It has run nothing while no body has `contact`.
+    #[must_use]
+    pub const fn dynamics(&self) -> &crate::dynamics::Dynamics {
+        &self.dynamics
     }
 
     /// After undo or redo the cameras stay where they are; the playhead and the selection are kept

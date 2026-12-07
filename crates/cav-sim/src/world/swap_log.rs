@@ -8,7 +8,17 @@
 //! did) and its own level (`to`). A swap with `to < from` is a refinement, with `to > from` a
 //! **coarsening**. The log has no renderer in it: the CPU cut simulator
 //! ([`crate::world::lod_audit`]) and the renderer's `WorldGpu::swap_log` feed it the same way, so
-//! the numbers of the two are comparable.
+//! the numbers of the two are comparable **when both are given the same kind of list**: the renderer's
+//! lists hold bricks with matter only, so the CPU simulator is given a [`crate::world::lod_audit::Matter`]
+//! (the first measurement listed air bricks too, and overstated `LT-7`; see `docs/slices/S25.md` §7.50).
+//!
+//! `from` is `None` not only where nothing was drawn before but also where an item **enters** the
+//! picture (the frustum's edge, a streamed-in brick): such a swap is a first appearance, not a
+//! change of level, and is never a coarsening. A node listed twice in one frame counts once.
+//!
+//! Memory: the log keeps one counter per node and per place ever drawn, so it grows with the
+//! world's distinct nodes (bounded by the cut's reach, a few tens of thousands in the audits), and
+//! at most [`MAX_SWAPS`] swaps; it is a measuring instrument, off in the application.
 //!
 //! Frames and units: frames are the caller's; keys are in the world's chunk lattice (chunks of
 //! level 0 are the lattice's unit, so the place of an item is its box's minimum corner in chunks,
@@ -91,10 +101,11 @@ impl SwapLog {
     pub fn observe(&mut self, drawn: &[(u8, ChunkKey)]) {
         let first = self.frame == 0;
         let current: HashSet<(u8, ChunkKey)> = drawn.iter().copied().collect();
+        let mut counted: HashSet<(u8, ChunkKey)> = HashSet::new();
         if !first {
             // In the order the caller gave, so that a log is a function of its input.
             for &node in drawn {
-                if self.previous.contains(&node) {
+                if self.previous.contains(&node) || !counted.insert(node) {
                     continue;
                 }
                 let place = place_of(node);
@@ -206,6 +217,17 @@ mod tests {
         }
         assert_eq!(steady.tally(), SwapTally::default());
         assert!(steady.swaps().is_empty());
+    }
+
+    /// A node listed twice in one frame is one swap.
+    #[test]
+    fn a_node_listed_twice_in_a_frame_counts_once() {
+        let mut log = SwapLog::new();
+        log.observe(&[(0, k(0, 0, 0))]);
+        log.observe(&[(0, k(0, 0, 0)), (0, k(1, 0, 0)), (0, k(1, 0, 0))]);
+        assert_eq!(log.tally().swaps, 1);
+        // Control: counted twice it would be 2.
+        assert_eq!(log.swaps().len(), 1);
     }
 
     /// An item over a place nothing drew has no `from`.

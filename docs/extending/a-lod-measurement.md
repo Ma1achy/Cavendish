@@ -15,7 +15,7 @@ rule that is meant to pass it. The instruments are `cav_sim::world::lod_audit` a
    without a dead band) or a [`ReferenceCut`] (a cut of the octree by distance). A new candidate
    rule goes in beside them, in `lod_audit.rs`; it is not built into the renderer until its slice.
 3. **Write the measure** as a function of a rule that returns a count (`approaches`, `hover`,
-   `start_distances`, `fly`, `band_error_px`, `CostModel::count`). Randomness is `Rng`
+   `start_distances`, `fly_cut`, `band_error_px`, `CostModel::count`). Randomness is `Rng`
    (SplitMix64: a function of the seed on every platform); frames are 600 for a flight.
 4. **Write the test with its control arm**: the rule that must meet the bound is asserted to
    meet it, and the rule that must fail it (today's build, or the raw rule) is asserted to fail

@@ -1,6 +1,6 @@
 # TASK-S25-56: coarse matter that agrees with the mass
 
-Design: `docs/research/lod-transitions.md` §5.2, §10.2, §11.3. Notes and numbers: `docs/slices/S25.md` §7.48.
+Design: `docs/research/lod-transitions.md` §5.2, §10.2, §11.3. Notes and numbers: `docs/slices/S25.md` §7.51.
 
 ## What was built
 
@@ -10,7 +10,7 @@ Design: `docs/research/lod-transitions.md` §5.2, §10.2, §11.3. Notes and numb
   an exact 3D thickness measure (`thickness_voxels`).
 - `cav-sim/src/world/coarse.rs`: `World::coarse_brick` (recipe layers, edits and a base included; a base's mass through `read_leaves`' cubes) and the switch `CoarseMode`
   (`AnyCover`, the default, or `Fraction`) behind `World::brick`.
-- Docs: `docs/ARCHITECTURE.md` (a row), `docs/extending/a-world-piece.md` (the far field step and the tests), `plan/IDEAS.md`, `docs/slices/S25.md` §7.48.
+- Docs: `docs/ARCHITECTURE.md` (a row), `docs/extending/a-world-piece.md` (the far field step and the tests), `plan/IDEAS.md`, `docs/slices/S25.md` §7.51.
 
 ## Criteria (written before measuring, at the head of the two test files) and results
 

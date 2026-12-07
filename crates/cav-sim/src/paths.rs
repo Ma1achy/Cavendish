@@ -1135,6 +1135,8 @@ mod tests {
         }
         spec.room = SceneSpec::room().room;
         spec.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: -1.0,
             kind: FloorKind::Slab { thickness: 0.5 },
             density: 2400.0,
