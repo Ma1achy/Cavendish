@@ -19,15 +19,21 @@
 //! that they are the same bits in the page (`docs/slices/S7.md` §2, D3); nothing in this module
 //! uses `mul_add` or a platform `sin`, `cos`, `exp`, `ln` or `atan2`.
 
+pub mod analytic;
+pub mod body;
 pub mod key;
+pub mod solver;
 pub mod spec;
+pub mod world;
 
+pub use body::{Kind, RigidBody, Shape, State};
 pub use key::{DynKey, key_of};
 pub use spec::{
     Collider, ContactRef, ContactRole, ContactSpec, DEFAULT_EXACT_RATIO, DEFAULT_FRICTION,
     DEFAULT_RESTITUTION, DynamicsSpec, MAX_CONTACT_BODIES, MAX_FRICTION, MAX_SUBSTEPS, SleepSpec, Tier,
     pair_friction, pair_restitution,
 };
+pub use world::{Impact, Params, World};
 
 use crate::spec::SceneSpec;
 
