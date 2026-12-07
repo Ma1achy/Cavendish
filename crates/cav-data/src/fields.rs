@@ -348,9 +348,13 @@ pub const REFERENCE: &[Field] = &[
     f(Table::Events, "kind", Text, &[Events], "text", Target,
       "What happened: `spawn`, `remove`, `motion`, `impulse`, `mark` or `gap` (S29's firings, marks and Record gaps)."),
     f(Table::Events, "start", F64, &[Events], "s", Target,
-      "When it began, seconds from the start of the window's span, on the same clock as `readout_time`."),
+      "When it began, seconds within the span named by `start_span`: the same clock as `readout_time`. An event belongs to the one window whose interval holds its start."),
+    f(Table::Events, "start_span", I64, &[Events], "1", Target,
+      "Which span of the exact clock `start` lies in: the event began at `start_span` x SPAN + `start` seconds."),
     f(Table::Events, "end", F64, &[Events], "s", Target,
-      "When it ended, seconds on the same clock; equal to `start` for an instant."),
+      "When it ended, seconds within the span named by `end_span`; equal to `start` for an instant."),
+    f(Table::Events, "end_span", I64, &[Events], "1", Target,
+      "Which span of the exact clock `end` lies in."),
     f(Table::Events, "source", I64, &[Events], "1", Target,
       "The index of the source the event is about, or -1 for none."),
     f(Table::Events, "label", Text, &[Events], "text", Target,
@@ -365,7 +369,9 @@ pub const REFERENCE: &[Field] = &[
     f(Table::Meta, "noise_seed", U64, &[], "1", Internal,
       "The seed noise is keyed by."),
     f(Table::Meta, "window_start", F64, &[], "s", Internal,
-      "Where the window begins, seconds on the same clock as `readout_time`."),
+      "Where the window begins, seconds within the span named by `window_span`: the same clock as `readout_time`."),
+    f(Table::Meta, "window_span", I64, &[], "1", Internal,
+      "Which span of the exact clock `window_start` lies in."),
     f(Table::Meta, "snr", F64, &[], "1", Internal,
       "The window's signal-to-noise ratio under its noise model, where asked for."),
     f(Table::Meta, "fisher", F64, &[Params, Params], "1/(theta_i theta_j)", Internal,
@@ -510,7 +516,7 @@ impl std::error::Error for DatasetError {}
 
 /// Edit distance between two names: insertions, deletions, substitutions and the swap of two
 /// neighbouring characters each cost 1 (optimal string alignment), so `pahse` is one from `phase`.
-fn distance(a: &str, b: &str) -> usize {
+pub(crate) fn distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     // Three rows are all the recurrence looks back at: memory is O(length), not O(length²).
@@ -1283,7 +1289,9 @@ mod tests {
             ("sources.template", I),
             ("events.kind", T),
             ("events.start", T),
+            ("events.start_span", T),
             ("events.end", T),
+            ("events.end_span", T),
             ("events.source", T),
             ("events.label", T),
             ("meta.scene_hash", I),
@@ -1291,6 +1299,7 @@ mod tests {
             ("meta.scene_seed", I),
             ("meta.noise_seed", I),
             ("meta.window_start", I),
+            ("meta.window_span", I),
             ("meta.snr", I),
             ("meta.fisher", I),
             ("meta.log_r", I),

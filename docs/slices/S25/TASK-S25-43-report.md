@@ -1,6 +1,6 @@
 # TASK-S25-43: the `perf` tier (`cargo xtask perf`)
 
-Design: `docs/research/profiler.md` §9. Notes: `docs/slices/S25.md` §7.49. Recipe: `docs/extending/a-perf-case.md`.
+Design: `docs/research/profiler.md` §9. Notes: `docs/slices/S25.md` §7.50. Recipe: `docs/extending/a-perf-case.md`.
 
 ## What it does
 - Cases: `flythrough-drain` (needs an adapter), `tower-1e-2`, `bake-world-box`, `leak-cycle` (the `PR-M2a` test).
