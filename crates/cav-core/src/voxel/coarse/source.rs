@@ -126,8 +126,9 @@ pub struct PieceSource<'a> {
     pub colours: &'a [[u8; 3]],
 }
 
-/// Sample points along each side of a cell in [`PieceSource::sample`]: a plane's fraction is then
-/// right to `1 / (2 · 8)` of a cell.
+/// Sample points along each side of a cell in [`sample_pieces`]: the midpoints of an axis-aligned
+/// plane's layers are then right to `1 / (2 · 8)` of a cell in height (an oblique plane's
+/// fraction has no bound proved here; the sampled mass was within 2 % of the exact on a hill).
 pub const SAMPLES: usize = 8;
 
 impl CoarseSource for PieceSource<'_> {
@@ -174,7 +175,9 @@ pub fn probe_pieces(pieces: &[Piece<'_>], boxed: &Aabb) -> Probe {
 
 /// A brick estimated from the pieces alone: each cell is wholly in, wholly out, or its fraction is
 /// found from [`SAMPLES`]³ midpoint tests. Mass is `f · volume · density` of the first piece
-/// holding the cell's centre-most sample. Its `error.geometry` is one cell (the estimate's claim).
+/// holding the most of its samples. **It sees only the pieces:** not edits (a caller patches them
+/// in with [`CoarseBrick::apply_fine_delta`]) and not a base. Its `error.geometry` and
+/// `appearance` are one cell: a claim, neither measured nor bounded.
 #[must_use]
 pub fn sample_pieces(
     pieces: &[Piece<'_>],

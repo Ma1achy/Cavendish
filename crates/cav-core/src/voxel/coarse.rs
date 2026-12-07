@@ -392,6 +392,10 @@ impl CoarseBrick {
         let s = if f >= 1.0 {
             0.5 * big
         } else {
+            // `big` is the largest component of the unit normal, from 1 (axis-aligned) down to
+            // 1/√3 = 0.577 (the cube's diagonal), so `a = 1/big` runs from 1 to √3. The cube's
+            // central cross-section is 1 for a face and 3√3/4 = 1.299 (a hexagon) for the
+            // diagonal; `area` interpolates linearly in `a` between the two (0.299 = 1.299 − 1).
             let a = 1.0 / big.max(0.577_350_269);
             let area = 1.0 + 0.299_038 * (a - 1.0) / (1.732_050_8 - 1.0);
             (0.5 - f) / area.max(1.0)
@@ -479,6 +483,45 @@ impl CoarseBrick {
             }
         }
         CoarseError { geometry, appearance: appearance as f32, children: children_error }
+    }
+
+    /// Moves this brick by what an edit did to the finest cells under it: for every finest cell
+    /// of chunk brick `new` (the edited chunk, `None` for air) and `old` (what it was, `None` for
+    /// air) that sits in this brick, the cell holding it gains `Δfraction / 8^level` and `Δmass`.
+    /// For a sampled brick that cannot see the edit (`TASK-S25-56` review): the fractions are
+    /// clamped to 0..1 and the normals and quadrics are made again.
+    pub fn apply_fine_delta(
+        &mut self,
+        chunk: ChunkKey,
+        new: Option<&CoarseBrick>,
+        old: Option<&CoarseBrick>,
+    ) {
+        let side = (SIDE as i128) << self.level;
+        let origin = [self.key.x, self.key.y, self.key.z].map(|k| i128::from(k) * side);
+        let corner = [chunk.x, chunk.y, chunk.z].map(|k| i128::from(k) * SIDE as i128);
+        let share = 0.125f64.powi(i32::from(self.level));
+        let mut touched = false;
+        for i in 0..CELLS {
+            let (f_new, m_new) = new.map_or((0.0, 0.0), |b| (f64::from(b.fraction[i]), b.mass[i]));
+            let (f_old, m_old) = old.map_or((0.0, 0.0), |b| (f64::from(b.fraction[i]), b.mass[i]));
+            if f_new == f_old && m_new == m_old {
+                continue;
+            }
+            let [x, y, z] = cell_of(i);
+            let rel = [0, 1, 2].map(|a| corner[a] + [x, y, z][a] as i128 - origin[a]);
+            if rel.iter().any(|&r| r < 0 || r >= side) {
+                continue;
+            }
+            let cell = index(rel.map(|r| (r >> self.level) as usize));
+            self.fraction[cell] =
+                (f64::from(self.fraction[cell]) + (f_new - f_old) * share).clamp(0.0, 1.0) as f32;
+            self.mass[cell] += m_new - m_old;
+            touched = true;
+        }
+        if touched {
+            self.compute_normals();
+            self.own_quadrics();
+        }
     }
 
     /// Total mass, kg: what the node's `Summary.mass` is, for an exact brick.

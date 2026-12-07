@@ -1,16 +1,19 @@
 //! The world's far field as coarse matter (S25, `TASK-S25-56`; `docs/research/lod-transitions.md`).
 //!
-//! [`World::coarse_brick`] makes a far brick from the finest chunks' occupancy fractions, so a
+//! `World::coarse_brick` makes a far brick from the finest chunks' occupancy fractions, so a
 //! coarse cell holds the mean of its children and its mass is the mass the gravity read uses for
-//! the same octree node ([`cav_core::voxel::coarse`]); [`CoarseMode::AnyCover`] is the old rule
-//! (a cell is occupied when any piece reaches it) is [`CoarseMode::AnyCover`], still what the march is given by default, and the control arm; [`CoarseMode::Fraction`] gives the march the cells at fraction ≥ 0.5.
+//! the same octree node ([`cav_core::voxel::coarse`]). The old rule, a cell occupied when any
+//! piece reaches it, is [`CoarseMode::AnyCover`]: still what the march is given by default, and
+//! the control arm; [`CoarseMode::Fraction`] gives the march the cells at fraction ≥ 0.5.
 //! One cut description: the read's `Octree` node `(level, key)` and the brick `(level, key)` are
 //! the same cube of matter, and `Σ mass` of the brick equals the node's `Summary.mass` to
 //! rounding for every exact brick.
 //!
 //! Where the exact build would make more than [`COARSE_CHUNK_BUDGET`] chunks the brick is
 //! estimated by sampling the pieces ([`cav_core::voxel::coarse::sample_pieces`]) and marked
-//! `exact: false`; the draw is the same, the mass is not tied to the octree.
+//! `exact: false`; the draw is the same, the mass is not tied to the octree. A sampled brick sees
+//! the pieces and the edits (patched in chunk by chunk), **not a base** (a known limit, as the old
+//! any-cover brick had it too).
 
 use std::sync::Arc;
 
@@ -76,8 +79,10 @@ impl CoarseSource for CoarseWorld<'_> {
         if !self.world.reaches(&boxed) {
             return Probe::Empty;
         }
-        // Edits and a base change what a block holds; only the pieces alone are shortcut.
-        if !self.world.overrides().is_empty() || self.world.base.is_some() {
+        // A base changes what any block holds. An edit changes only the blocks that hold an edited
+        // chunk: elsewhere the pieces alone say (so a far block keeps its shortcut and spends no
+        // chunk of the budget).
+        if self.world.base.is_some() || self.overlaps_override(level, key) {
             return Probe::Mixed;
         }
         probe_pieces(&self.world.all_pieces(), &boxed)
@@ -101,7 +106,50 @@ impl CoarseSource for CoarseWorld<'_> {
     }
 
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
-        sample_pieces(&self.world.all_pieces(), &self.world.grid, &self.world.densities, level, key)
+        let world = self.world;
+        let sampled = sample_pieces(&world.all_pieces(), &world.grid, &world.densities, level, key);
+        let edits = self.override_chunks(level, key);
+        if edits.is_empty() {
+            return sampled;
+        }
+        // The sample sees the pieces alone: put each edited chunk's change in (what it holds now
+        // against what its recipe generates), so a carving shows in a far brick as in a near one.
+        // A chunk that cannot be made counts as air.
+        let mut brick = sampled.unwrap_or_else(|| {
+            let mut b = CoarseBrick::empty(level, key);
+            b.exact = false;
+            b
+        });
+        for chunk_key in edits {
+            let to_brick = |c: Option<cav_core::voxel::world::Chunk>| {
+                c.map(|c| CoarseBrick::of_chunk(&c, &world.grid, &world.densities))
+            };
+            let new = to_brick(world.chunk(chunk_key).ok().flatten());
+            let old = to_brick(world.generated_chunk(chunk_key).ok().flatten());
+            brick.apply_fine_delta(chunk_key, new.as_ref(), old.as_ref());
+        }
+        (brick.mass.iter().any(|&m| m != 0.0) || brick.fraction.iter().any(|&f| f > 0.0)).then_some(brick)
+    }
+}
+
+impl CoarseWorld<'_> {
+    /// The keys of the edited chunks that lie inside brick `key` of `level`.
+    fn override_chunks(&self, level: u8, key: ChunkKey) -> Vec<ChunkKey> {
+        let overrides = self.world.overrides();
+        if overrides.is_empty() {
+            return Vec::new();
+        }
+        let n = 1i128 << level;
+        let lo = [key.x, key.y, key.z].map(|k| i128::from(k) * n);
+        overrides
+            .keys()
+            .copied()
+            .filter(|c| [c.x, c.y, c.z].iter().zip(lo).all(|(&v, l)| (l..l + n).contains(&i128::from(v))))
+            .collect()
+    }
+
+    fn overlaps_override(&self, level: u8, key: ChunkKey) -> bool {
+        !self.override_chunks(level, key).is_empty()
     }
 }
 

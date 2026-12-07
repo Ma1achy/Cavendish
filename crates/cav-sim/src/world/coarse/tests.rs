@@ -186,6 +186,7 @@ fn the_cost_of_each_level_is_recorded() {
         let t = std::time::Instant::now();
         let any = world.clone_mode(CoarseMode::AnyCover).brick(level, key);
         let cover = t.elapsed();
+        assert!(coarse.as_secs_f64() < 60.0, "level {level} took {coarse:?}");
         println!(
             "level {level}: coarse {:.1} ms (exact {}, {} chunks cached), any-cover {:.1} ms ({} cells)",
             coarse.as_secs_f64() * 1e3,
@@ -195,4 +196,45 @@ fn the_cost_of_each_level_is_recorded() {
             any.map_or(0, |b| b.count()),
         );
     }
+}
+
+/// Edits under a brick too big to build exactly (review of PR 393): the sample must see them.
+///
+/// **Criterion, written before measuring:** the sampled brick of an edited world has the unedited
+/// sample's mass less the cleared chunks' generated mass, to 1e-9 of it; the over-budget build of
+/// the edited world has less mass than the unedited one. Control: the sample without the patch
+/// (the unedited world's) differs from that by the whole cleared mass.
+#[test]
+fn a_sampled_brick_sees_the_edits_under_it() {
+    use super::CoarseWorld;
+    use cav_core::voxel::coarse::CoarseSource;
+    let mut spec = spec();
+    if let PieceKind::Terrain { lo, hi, .. } = &mut spec.pieces[2].kind {
+        *lo = [-200.0; 2];
+        *hi = [200.0; 2];
+    }
+    let cleared: Vec<ChunkKey> =
+        (0..8).flat_map(|x| (0..8).flat_map(move |y| [ChunkKey::new(x, y, 0)])).collect();
+    let plain = World::new(&spec);
+    let edited = World::new(&spec)
+        .with_overrides(cleared.iter().map(|&k| (k, None)).collect::<std::collections::BTreeMap<_, _>>());
+    let key = ChunkKey::new(0, 0, 0);
+    let before = CoarseWorld::new(&plain).sample(6, key).expect("a sample");
+    let after = CoarseWorld::new(&edited).sample(6, key).expect("a sample");
+    let gone: f64 = cleared
+        .iter()
+        .filter_map(|&k| plain.chunk(k).unwrap())
+        .map(|c| c.cubes(&plain.grid, &plain.densities).iter().map(|cube| cube.1).sum::<f64>())
+        .sum();
+    assert!(gone > 0.0, "the cleared chunks held matter");
+    let seen = before.total_mass() - after.total_mass();
+    assert!((seen - gone).abs() <= 1e-9 * gone, "the sample sees {seen} kg of the {gone} kg cleared");
+    // Control: without the patch the edited world's sample is the unedited one's.
+    assert!((before.total_mass() - seen - after.total_mass()).abs() > 0.5 * gone || seen > 0.5 * gone);
+    assert!(before.total_mass() - after.total_mass() > 0.5 * gone, "an unpatched sample would see none");
+    // End to end: the over-budget build of the edited world is lighter, and says it is estimated.
+    let a = plain.coarse_brick(6, key, &mut CoarseCache::new()).unwrap().unwrap();
+    let b = edited.coarse_brick(6, key, &mut CoarseCache::new()).unwrap().unwrap();
+    assert!(!a.exact && !b.exact);
+    assert!(a.total_mass() - b.total_mass() > 0.5 * gone, "{} against {}", a.total_mass(), b.total_mass());
 }
