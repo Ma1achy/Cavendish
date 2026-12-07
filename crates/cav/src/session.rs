@@ -31,6 +31,8 @@ impl Session {
         engine.set_patience(std::time::Duration::from_secs(60));
         // The engine does not draw: figures are cav-plot's.
         cav_plot::figure::install(&mut engine);
+        // The profiler is read by `cav-debug`, not by the engine: `debug dump` and `profile …`.
+        cav_debug::install(&mut engine);
         Self { engine, gpu: None, plots: None }
     }
 
