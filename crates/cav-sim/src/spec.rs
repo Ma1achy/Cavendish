@@ -139,6 +139,14 @@ pub struct SceneSpec {
     #[schemars(length(max = 64))]
     #[schemars(extend("x-stage" = "forward"))]
     pub injections: Vec<crate::channels::Injection>,
+    /// Rules, *when condition, do actions* (TASK-S6-14, [`crate::events`]): a body spawned or
+    /// removed, a motion switched, an impulse, a material changed, at the instant a time, a region
+    /// crossing or a meeting says. The read, the renderer and the bundle see the scene
+    /// [`SceneSpec::resolved`] from them. At most 1,024. Not written when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 1024))]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub events: Vec<crate::events::RuleSpec>,
 }
 
 /// The array of gradiometer towers.
@@ -1194,6 +1202,7 @@ impl SceneSpec {
             materials: Vec::new(),
             folders: Vec::new(),
             injections: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -1444,6 +1453,9 @@ impl SceneSpec {
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
         crate::noise::check(self).map_err(SpecError)?;
+        // Rules last: they are checked against the bodies and towers above, and resolved, so that
+        // an edit whose rule cannot be applied is refused where it is made, in words.
+        crate::events::validate(self)?;
         // What only the whole scene can say: frames that name bodies, that do not go in a circle,
         // and sequences and repeats that meet with the frames in place (TASK-S6-10).
         if self.bodies.iter().any(|b| !b.motion.is_plain()) {
@@ -1451,6 +1463,19 @@ impl SceneSpec {
             poses.check(self.duration).map_err(SpecError)?;
         }
         crate::folders::validate(self)
+    }
+
+    /// The scene with its rules written out ([`crate::events::resolve`]): this scene itself, with
+    /// nothing copied, when it has no rules. What the read, the renderer and the bundle look at.
+    ///
+    /// # Errors
+    /// What [`crate::events::resolve`] says.
+    pub fn resolved(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
+        if self.events.is_empty() {
+            Ok(std::borrow::Cow::Borrowed(self))
+        } else {
+            crate::events::resolve(self).map(|r| std::borrow::Cow::Owned(r.scene))
+        }
     }
 
     /// The poses of the scene's bodies, compiled once ([`crate::Poses`]): ask this for every body

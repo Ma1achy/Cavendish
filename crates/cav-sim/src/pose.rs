@@ -688,6 +688,25 @@ impl Poses {
         self.period(n).map(|period| (1.0 / period).min(f64::MAX))
     }
 
+    /// A bound on body `n`'s speed over `[from, to]`, metres per second, in the world's frame:
+    /// what [`crate::events`]'s scan steps by. A live body's is [`crate::live::Tracks::speed_bound`]
+    /// (exact for a flight, a guard for a stepped law); a body of a tree is
+    /// [`crate::Motion::speed_bound`]. `None` where there is none: a body in another body's frame
+    /// (`In`), `Step` keys, and a pendulum swung to its pivot's height.
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn speed_bound(&self, n: usize, from: impl Into<Time>, to: impl Into<Time>) -> Option<f64> {
+        if let Some(bound) = self.live.as_ref().and_then(|t| t.speed_bound(n, from.into(), to.into())) {
+            return Some(bound);
+        }
+        if !self.uses[n].is_empty() {
+            return None;
+        }
+        self.nodes[n].speed_bound(self.gravity)
+    }
+
     /// The quickest oscillation in body `n`'s position, hertz (see [`crate::Motion::fastest`]).
     ///
     /// # Panics

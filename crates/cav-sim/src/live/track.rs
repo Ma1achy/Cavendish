@@ -817,6 +817,33 @@ impl Tracks {
         self.entry(n).is_some_and(|e| e.translation.is_some() || e.rotation.is_some())
     }
 
+    /// A bound on live body `n`'s speed over `[from, to]`, metres per second; `None` for a body
+    /// that is not live. A flight is exact: `|v₀| + g (to − at)`. A stepped body's is **a guard,
+    /// not a proof**: `1.5 ×` the largest `|v| + h |a|` at the nodes the window touches (a node's
+    /// speed, and what its acceleration adds in a step), since the quintic between nodes is not
+    /// bounded by its ends alone. [`crate::events`]'s scan steps by it; the crossing it finds is
+    /// then bisected exactly, and a test (E2) holds a live ball's crossing to its analytic time.
+    #[must_use]
+    pub fn speed_bound(&self, n: usize, from: Time, to: Time) -> Option<f64> {
+        let entry = self.entry(n)?;
+        let live = &entry.live;
+        let norm = |v: V3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if entry.translation.is_none() {
+            let span = to.since(live.at).max(0.0);
+            return Some(norm(live.state.velocity) + entry.gravity * span);
+        }
+        let h = live.step;
+        let first = (from.since(live.at) / h).floor().max(0.0) as usize;
+        let last = ((to.since(live.at) / h).ceil().max(0.0) as usize + 1).min(MAX_TRACK_STEPS);
+        let mut most = norm(live.state.velocity);
+        for k in first.min(last)..=last {
+            if let Some((_, v, a)) = self.node(n, k) {
+                most = most.max(norm(v) + h * norm(a));
+            }
+        }
+        Some(1.5 * most)
+    }
+
     /// The body's mass-independent bounding radius as the tracks hold it, metres.
     #[must_use]
     pub fn reach(&self, n: usize) -> f64 {

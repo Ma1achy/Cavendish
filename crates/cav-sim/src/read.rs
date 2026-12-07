@@ -2056,6 +2056,8 @@ pub fn signal(spec: &SceneSpec) -> Result<Signal, String> {
 /// # Errors
 /// When the towers' shots together are more than [`MAX_SIGNAL_VALUES`].
 pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
+    let resolved = spec.resolved()?;
+    let spec = &*resolved;
     fits(1, shots.total())?;
     cav_prof::span!(L1, "bake.signal", shots.total() as u32);
     cav_prof::count!(work, "bake.shots", shots.total() as u64);
@@ -2168,6 +2170,8 @@ pub fn reading_in(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<ReadingAt> {
     let time = time.into();
+    let resolved = spec.resolved().ok()?;
+    let spec = &*resolved;
     let shot = Shots::together(spec, vec![time]);
     let mut total = Signal::silent(&shot);
     for source in sources(spec) {

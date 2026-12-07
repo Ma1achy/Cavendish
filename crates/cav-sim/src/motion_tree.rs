@@ -45,6 +45,35 @@ pub const MAX_BREAKS: usize = 100_000;
 /// How far apart two pieces of a sequence may be at their joint, metres.
 pub const JOINT_TOLERANCE: f64 = 1.0e-9;
 
+thread_local! {
+    /// Extra metres a sequence's joint may be a jump of, on this thread: set only while the
+    /// scene a rule's events make is checked ([`JointSlack`]).
+    static JOINT_SLACK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// While alive, the joints of sequences on this thread may be `slack` metres further apart than
+/// [`JOINT_TOLERANCE`]. An event switches a body's motion at the instant its condition is found,
+/// within 2⁻³⁰ s of the crossing; two motions that meet at the crossing are `(v₁ + v₂) · 2⁻³⁰` m
+/// apart there, which no author can avoid (TASK-S6-14).
+pub(crate) struct JointSlack(f64);
+
+impl JointSlack {
+    /// Allows `slack` metres until the guard is dropped.
+    pub(crate) fn allow(slack: f64) -> Self {
+        Self(JOINT_SLACK.replace(slack))
+    }
+}
+
+impl Drop for JointSlack {
+    fn drop(&mut self) {
+        JOINT_SLACK.set(self.0);
+    }
+}
+
+fn joint_tolerance() -> f64 {
+    JOINT_TOLERANCE + JOINT_SLACK.get()
+}
+
 /// Raw kink buffer cap before sorting and 1-ns deduplication; at least a third of a repeat's
 /// entries (seam plus both copy endpoints at worst) are distinct past 1 ns, so deduplicating and
 /// truncating to [`BREAKS_DEDUP_CAP`] never brings an over-limit body back within [`MAX_BREAKS`].
@@ -1309,6 +1338,49 @@ impl Node {
         raw.min(f64::MAX)
     }
 
+    /// A bound on the speed over all time, metres per second ([`Motion::speed_bound`]): `None`
+    /// where there is none (`Step` keys, a body in another body's frame, a live body).
+    #[must_use]
+    pub fn speed_bound(&self, gravity: f64) -> Option<f64> {
+        let norm = |v: V| dot(v, v).sqrt();
+        match self {
+            Self::Plain(motion) => motion.plain_speed_bound(gravity),
+            Self::Walk { timing, .. } => Some(timing.top_speed()),
+            Self::Keys { keys, between, tangents } => match between {
+                Between::Step => None,
+                Between::Linear => Some(
+                    keys.windows(2)
+                        .map(|w| norm(sub(w[1].at, w[0].at)) / (w[1].t - w[0].t))
+                        .fold(0.0, f64::max),
+                ),
+                // The velocity of a cubic Hermite piece is a quadratic Bézier with control points
+                // `m0`, `3Δ/h − m0 − m1`, `m1`: it stays in their convex hull.
+                Between::Cubic => {
+                    let mut most = 0.0_f64;
+                    for (i, w) in keys.windows(2).enumerate() {
+                        let h = w[1].t - w[0].t;
+                        let (m0, m1) = (tangents[i], tangents[i + 1]);
+                        let middle = sub(sub(scaled(sub(w[1].at, w[0].at), 3.0 / h), m0), m1);
+                        most = most.max(norm(m0)).max(norm(m1)).max(norm(middle));
+                    }
+                    Some(most)
+                }
+            },
+            Self::Sum(nodes) => nodes.iter().map(|n| n.speed_bound(gravity)).sum::<Option<f64>>(),
+            Self::Sequence { nodes, .. } => nodes
+                .iter()
+                .map(|n| n.speed_bound(gravity))
+                .try_fold(0.0_f64, |most, s| s.map(|s| most.max(s))),
+            Self::Repeat { node, .. } | Self::Reverse { node, .. } | Self::Mirror { node, .. } => {
+                node.speed_bound(gravity)
+            }
+            Self::Warp { map, node } => node.speed_bound(gravity).map(|s| s * map.steepest()),
+            Self::Scale { factor, node, .. } => node.speed_bound(gravity).map(|s| s * factor.abs()),
+            Self::In { .. } => None,
+        }
+        .filter(|s| s.is_finite())
+    }
+
     /// Checks that the pieces of every sequence meet, and every repeat closes, to
     /// [`JOINT_TOLERANCE`] in world metres (accounting for any enclosing [`Self::Scale`]), at the
     /// times they are given: the first place two pieces differ is named in words, with the gap.
@@ -1343,7 +1415,7 @@ impl Node {
                         nodes[k + 1].eval(t, gravity, frames).position.to_array(),
                     );
                     let gap = scale * distance(a, b);
-                    if gap > JOINT_TOLERANCE {
+                    if gap > joint_tolerance() {
                         return Err(format!(
                             "{at}.Sequence[{k}]: the joint at t = {t} s is a jump of {gap:.6e} m: piece {k} ends at \
                              {a:?} and piece {} starts at {b:?}; the pieces must meet to within {JOINT_TOLERANCE:e} m",

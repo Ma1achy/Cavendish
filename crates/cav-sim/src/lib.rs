@@ -36,6 +36,7 @@ pub mod bundle;
 pub mod channels;
 mod curve;
 pub mod dev;
+pub mod events;
 pub mod exact;
 pub mod folders;
 pub mod import;
