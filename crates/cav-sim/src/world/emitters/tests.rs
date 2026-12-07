@@ -138,9 +138,12 @@ fn build(field: &TestField, threads: usize) -> EmitterTree {
     EmitterTree::build(field, &all_chunks(), TOP, threads).unwrap()
 }
 
+/// A face as the brute force lists it: its lobe, absolute half-voxel position, flux per colour and cell.
+type BruteFace = (Lobe, [i64; 3], [u64; 3], [i64; 3]);
+
 /// Every emitting face of the field by a brute-force enumeration that shares no code with the
 /// tree's: `(lobe, absolute half-voxel position, flux per colour, the emitting cell)`.
-fn brute_faces(field: &TestField) -> Vec<(Lobe, [i64; 3], [u64; 3], [i64; 3])> {
+fn brute_faces(field: &TestField) -> Vec<BruteFace> {
     let mut out = Vec::new();
     for (&cell, e) in &field.emit {
         if e.is_dark() {
@@ -289,6 +292,7 @@ fn a_coarse_nodes_drawn_face_has_its_childrens_power_and_any_cover_does_not() {
             }
         }
     }
+    eprintln!("measured: {parents} (node, lobe) pairs; any-cover worst power inflation {worst_inflation:.2}");
     assert!(parents > 50);
     assert!(worst_inflation > 1.4, "any-cover should inflate a mixed node's power, worst {worst_inflation}");
     // A node with no light draws none.
@@ -395,6 +399,10 @@ fn the_tree_after_100_edits_is_a_fresh_build() {
         own_wrong += usize::from(own_only != fresh);
         skip_wrong += usize::from(skipped != fresh);
     }
+    eprintln!(
+        "measured: own-chunk-only control stale in {own_wrong} of 100 steps, never-updated control in {skip_wrong}, chunks remade {}",
+        remade.chunks
+    );
     assert!(own_wrong > 0, "an update that skips the six neighbours must go stale");
     assert!(skip_wrong >= 50, "a tree never updated must differ from a fresh build, {skip_wrong}");
     // Only the changed chunks (at most seven a cell) were summarised again, not the world.

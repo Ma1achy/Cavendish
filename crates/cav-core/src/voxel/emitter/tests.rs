@@ -104,16 +104,14 @@ fn exact(faces: &[(Lobe, [i64; 3], [u64; 3])]) -> Vec<u64> {
     // Fold left in the order given.
     let s = sum_faces(faces);
     let mut bits = Vec::new();
-    for l in 0..LOBES {
-        for c in 0..3 {
-            bits.push(s.flux[l][c] as u64);
-            bits.push((s.flux[l][c] >> 64) as u64);
-        }
+    for flux in s.flux.iter().flatten() {
+        bits.push(*flux as u64);
+        bits.push((*flux >> 64) as u64);
     }
     for c in 0..3 {
-        for a in 0..3 {
-            bits.push(s.first[c][a] as u64);
-            bits.push((s.first[c][a] >> 64) as u64);
+        for first in s.first[c] {
+            bits.push(first as u64);
+            bits.push((first >> 64) as u64);
         }
         bits.extend([s.second[c].lo as u64, (s.second[c].lo >> 64) as u64, s.second[c].hi as u64]);
     }
@@ -353,6 +351,7 @@ fn the_spread_is_right_for_a_compact_node_far_from_its_corner() {
     // Control: the textbook S2 - |M1|^2 / Φ in f64 cancels away the answer at this distance.
     let m1 = [s.first[0][0] as f64, s.first[0][1] as f64, s.first[0][2] as f64];
     let textbook = s.second[0].to_f64() - (m1[0] * m1[0] + m1[1] * m1[1] + m1[2] * m1[2]) / phi;
+    eprintln!("measured: spread {got} against {want}; the textbook form gives {textbook}");
     assert!((textbook - want).abs() > 0.1 * want, "the textbook form should be wrong here, got {textbook}");
 }
 
