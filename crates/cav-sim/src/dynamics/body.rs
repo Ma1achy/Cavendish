@@ -207,6 +207,18 @@ impl RigidBody {
         self
     }
 
+    /// Whether the body is dynamic and in flight (closed form).
+    #[must_use]
+    pub fn is_flight(&self) -> bool {
+        self.kind == Kind::Dynamic && matches!(self.state, State::Flight(_))
+    }
+
+    /// Whether the body is dynamic and in contact (stepped).
+    #[must_use]
+    pub fn is_contact(&self) -> bool {
+        self.kind == Kind::Dynamic && matches!(self.state, State::Contact)
+    }
+
     /// `1/m`, zero for a static body.
     #[must_use]
     pub fn inv_mass(&self) -> f64 {
@@ -284,6 +296,20 @@ impl RigidBody {
             let (q, w) = rotor_advance(self.q, self.w, self.inertia, dt, max_step);
             self.q = q;
             self.w = w;
+        }
+    }
+
+    /// Turns the body for `dt` seconds at the **mean spin** `w_mean` of the substep when it is
+    /// isotropic (the closed form), so that a spin changing steadily (a rolling ball's friction)
+    /// gives the right angle to second order; an anisotropic body is turned by the splitting from
+    /// its present spin, as [`turn`](Self::turn).
+    pub fn turn_at(&mut self, w_mean: Vec3, dt: f64, max_step: f64) {
+        if self.kind == Kind::Dynamic && self.is_isotropic() {
+            if dt > 0.0 && (w_mean.x != 0.0 || w_mean.y != 0.0 || w_mean.z != 0.0) {
+                self.q = turned_by(self.q, w_mean, dt);
+            }
+        } else {
+            self.turn(dt, max_step);
         }
     }
 

@@ -47,6 +47,8 @@ const TOUCH: f64 = 1.0e-9;
 const TOI_TOLERANCE: f64 = 1.0e-13;
 /// The most conservative-advancement steps a pair takes before the search calls it a hit.
 const TOI_ITERATIONS: usize = 400;
+/// A relax stops when no impulse changed by more than this fraction of the largest.
+const RELAX_CONVERGED: f64 = 1.0e-10;
 /// The most impact cuts in one frame; past it the frame is stepped through (and counted).
 const MAX_CUTS_PER_FRAME: usize = 512;
 /// The most sweeps of an impact pass.
@@ -82,6 +84,11 @@ pub struct Params {
     pub toi: bool,
     /// The relax sweep after the positions move (on); off, the control.
     pub relax: bool,
+    /// The most relax sweeps a substep runs: they stop earlier when no impulse changes by more
+    /// than a part in 10¹⁰ of the largest (a settled contact stops after a few). One sweep leaves
+    /// a box at 99 % of its friction angle creeping at 1 mm in 3 s; sixteen hold it to 1e-19
+    /// m s⁻¹.
+    pub relax_sweeps: u32,
     /// What the bias is (soft by default; Baumgarte is Q1's control).
     pub bias: PositionBias,
 }
@@ -102,6 +109,7 @@ impl Params {
             push_out: 3.0,
             toi: true,
             relax: true,
+            relax_sweeps: 32,
             bias: PositionBias::Soft,
         }
     }
@@ -164,6 +172,8 @@ pub struct Stats {
     pub cuts: u64,
     /// Soft substeps run.
     pub substeps: u64,
+    /// Relax sweeps run.
+    pub relax_sweeps: u64,
     /// Frames in which the cut limit was reached.
     pub cut_limits: u64,
 }
@@ -239,6 +249,18 @@ impl World {
         self.stats
     }
 
+    /// Changes gravity (m s⁻², world frame) from now on: the dynamics' test device (a tilted
+    /// gravity gives an incline without tilting the floor). Flight segments restart from the
+    /// present state, so nothing jumps.
+    pub fn set_gravity(&mut self, gravity: Vec3) {
+        self.params.gravity = gravity;
+        for i in 0..self.bodies.len() {
+            if self.bodies[i].is_flight() {
+                self.release(i);
+            }
+        }
+    }
+
     /// The impacts resolved so far, in time order.
     #[must_use]
     pub fn impacts(&self) -> &[Impact] {
@@ -272,7 +294,7 @@ impl World {
         let mut cuts = 0;
         while self.t < end {
             let remaining = end - self.t;
-            let any_contact = self.bodies.iter().any(|b| matches!(b.state, State::Contact));
+            let any_contact = self.bodies.iter().any(RigidBody::is_contact);
             let mut dt = if any_contact { remaining.min(h) } else { remaining };
             let mut cut = false;
             if self.params.toi {
@@ -356,11 +378,11 @@ impl World {
     fn first_impact(&self, dt: f64) -> Option<f64> {
         let mut best: Option<f64> = None;
         for i in 0..self.bodies.len() {
-            if !matches!(self.bodies[i].state, State::Flight(_)) {
+            if !self.bodies[i].is_flight() {
                 continue;
             }
             for j in 0..self.bodies.len() {
-                if j == i || (j < i && matches!(self.bodies[j].state, State::Flight(_))) {
+                if j == i || (j < i && self.bodies[j].is_flight()) {
                     continue;
                 }
                 let limit = best.map_or(dt, |b: f64| b.min(dt));
@@ -378,7 +400,7 @@ impl World {
         let b = &self.bodies[i];
         let mut c = b.clone();
         match b.state {
-            State::Flight(seg) => {
+            State::Flight(seg) if b.kind == Kind::Dynamic => {
                 let (x, v) = closed_flight(seg.x0, seg.v0, self.params.gravity, self.t + tau - seg.t0);
                 c.x = x;
                 c.v = v;
@@ -386,17 +408,14 @@ impl World {
                 c.q = q;
                 c.w = w;
             }
-            State::Contact => {
-                if b.kind == Kind::Dynamic {
-                    c.x = b.x + b.v * tau;
-                }
-            }
+            State::Contact if b.kind == Kind::Dynamic => c.x = b.x + b.v * tau,
+            _ => {}
         }
         c
     }
 
     fn acceleration(&self, i: usize) -> Vec3 {
-        if matches!(self.bodies[i].state, State::Flight(_)) { self.params.gravity } else { Vec3::ZERO }
+        if self.bodies[i].is_flight() { self.params.gravity } else { Vec3::ZERO }
     }
 
     /// Conservative advancement of flight body `i` against `j` over `[0, dt]`.
@@ -469,6 +488,11 @@ impl World {
                 pair.friction,
                 pair.restitution,
             );
+            let gravity = |i: usize| {
+                if self.bodies[i].kind == Kind::Dynamic { self.params.gravity } else { Vec3::ZERO }
+            };
+            let mut sliding = Vec::new();
+            let mut total = 0.0;
             for mut row in rows {
                 let Some(c) = self.cache.get(&(row.a as u32, row.b as u32, row.id)) else { continue };
                 let limit = row.friction * c.n;
@@ -477,27 +501,42 @@ impl World {
                     continue;
                 }
                 prepare(&mut row, &self.bodies, &iinv);
-                let dv = relative_velocity(&row, &self.bodies);
-                let vt = dv - row.normal * dv.dot(row.normal);
-                let speed = vt.length();
+                total += limit;
+                sliding.push((row, limit));
+            }
+            let Some((first, first_limit)) = sliding.first() else { continue };
+            let (mut speed, mut dir, mut net);
+            let along_of = |d: Vec3| (gravity(first.b) - gravity(first.a)).dot(d);
+            if sliding.len() == 1 {
+                let dv = relative_velocity(first, &self.bodies);
+                let vt = dv - first.normal * dv.dot(first.normal);
+                speed = vt.length();
                 if speed <= 1.0e-9 {
                     continue;
                 }
-                let dir = vt * (1.0 / speed);
-                let (c1, c2) = (dir.dot(row.t1), dir.dot(row.t2));
-                let kt = row.t_k[0][0] * c1 * c1 + 2.0 * row.t_k[0][1] * c1 * c2 + row.t_k[1][1] * c2 * c2;
-                let gravity = |i: usize| {
-                    if self.bodies[i].kind == Kind::Dynamic { self.params.gravity } else { Vec3::ZERO }
-                };
-                let along = (gravity(row.b) - gravity(row.a)).dot(dir);
-                let net = limit * kt - along;
-                if net <= 0.0 {
+                dir = vt * (1.0 / speed);
+                let (c1, c2) = (dir.dot(first.t1), dir.dot(first.t2));
+                let kt =
+                    first.t_k[0][0] * c1 * c1 + 2.0 * first.t_k[0][1] * c1 * c2 + first.t_k[1][1] * c2 * c2;
+                net = first_limit * kt - along_of(dir);
+            } else {
+                // Several points: the body slides as a whole, its centre slowed by their sum.
+                let (ba, bb) = (&self.bodies[pair.a], &self.bodies[pair.b]);
+                let dv = bb.v - ba.v;
+                let vt = dv - pair.manifold.normal * dv.dot(pair.manifold.normal);
+                speed = vt.length();
+                if speed <= 1.0e-9 {
                     continue;
                 }
-                let tau = speed / net;
-                if tau < dt && best.is_none_or(|(b, _, _)| tau < b) {
-                    best = Some((tau, row.a, row.b));
-                }
+                dir = vt * (1.0 / speed);
+                net = total * (ba.inv_mass() + bb.inv_mass()) - along_of(dir);
+            }
+            if net <= 0.0 {
+                continue;
+            }
+            let tau = speed / net;
+            if tau < dt && best.is_none_or(|(b, _, _)| tau < b) {
+                best = Some((tau, pair.a, pair.b));
             }
         }
         best
@@ -511,13 +550,13 @@ impl World {
         if dt <= 0.0 {
             return;
         }
-        if self.bodies.iter().any(|b| matches!(b.state, State::Contact)) {
+        if self.bodies.iter().any(RigidBody::is_contact) {
             self.soft_substep(dt);
         }
         let g = self.params.gravity;
         let h = self.params.substep();
         for b in &mut self.bodies {
-            if let State::Flight(seg) = b.state {
+            if let (State::Flight(seg), Kind::Dynamic) = (b.state, b.kind) {
                 let (x, v) = closed_flight(seg.x0, seg.v0, g, t_new - seg.t0);
                 b.x = x;
                 b.v = v;
@@ -724,6 +763,8 @@ impl World {
                 pair.restitution,
             ));
         }
+        // The velocities the substep starts with, for the positions' mean velocity.
+        let start: Vec<(Vec3, Vec3)> = self.bodies.iter().map(|b| (b.v, b.w)).collect();
         // Gravity.
         for b in &mut self.bodies {
             if b.kind == Kind::Dynamic && is_contact(&b.state) {
@@ -752,10 +793,13 @@ impl World {
             solve_normal(row, &mut self.bodies, &iinv, &sweep, true);
         }
         // The positions.
-        for b in &mut self.bodies {
+        // Positions move at the mean of the substep's first and solved velocity: a constant
+        // deceleration (a slide under friction) then moves the body its exact distance, where the
+        // solved velocity alone is short by `½ a h` of speed (B5's semi-implicit miss).
+        for (b, (v0, w0)) in self.bodies.iter_mut().zip(&start) {
             if b.kind == Kind::Dynamic && is_contact(&b.state) {
-                b.x = b.x + b.v * dt;
-                b.turn(dt, h);
+                b.x = b.x + (*v0 + b.v) * (0.5 * dt);
+                b.turn_at((*w0 + b.w) * 0.5, dt, h);
             }
         }
         iinv = self.inverse_inertias();
@@ -764,9 +808,19 @@ impl World {
         }
         // Relax, then restitution.
         if p.relax && p.bias == PositionBias::Soft {
-            for row in &mut rows {
-                solve_friction(row, &mut self.bodies, &iinv);
-                solve_normal(row, &mut self.bodies, &iinv, &sweep, false);
+            for _ in 0..p.relax_sweeps {
+                let mut worst = 0.0_f64;
+                let mut biggest = 0.0_f64;
+                for row in &mut rows {
+                    let before = row.n_imp;
+                    worst = worst.max(solve_friction(row, &mut self.bodies, &iinv));
+                    worst = worst.max(solve_normal(row, &mut self.bodies, &iinv, &sweep, false));
+                    biggest = biggest.max(before).max(row.n_imp);
+                }
+                self.stats.relax_sweeps += 1;
+                if worst <= RELAX_CONVERGED * biggest {
+                    break;
+                }
             }
         }
         for row in &mut rows {

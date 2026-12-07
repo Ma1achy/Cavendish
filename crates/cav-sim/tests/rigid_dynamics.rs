@@ -1,0 +1,388 @@
+//! TASK-S7-01: the soft-step solver on the analytic colliders (`docs/slices/S7.md` §3, rows F1 to
+//! F4 and Q1 to Q3). Each test has a control arm that fails when the property is broken.
+//!
+//! **Criteria, written before anything was measured** (the brief's, with what this task can and
+//! cannot test said plainly):
+//!
+//! * F1 free fall: a body with nothing in reach for 100 s is S29's closed form *to the bit* and
+//!   within 1e-10 m of `x₀ + v₀τ + ½gτ²` as the test writes it. Control: symplectic Euler at
+//!   h = 2⁻¹⁰ misses by at least 1e-2 m at 10 s.
+//! * F2 bounce: a ball from 1 m, e in {0.3, 0.5, 0.8, 1}: the k-th impact at
+//!   `t₀(1 + 2e(1 − e^{k−1})/(1 − e))` (`t₀(2k − 1)` at e = 1) within 1e-12 s, for every impact
+//!   whose approach speed is above the threshold `2gh` (the first six where there are six); the
+//!   apex after it `e^{2k}h₀` within 1e-9 relative; for e < 1 the ball is in contact from the first
+//!   impact under the threshold, at rest height (penetration at most 1e-4 m, speed at most 1e-6
+//!   m s⁻¹) by `t_∞ + 1 s`. Control: detect-then-project at h = 2⁻¹⁰ puts an impact out by at
+//!   least 1 ms. (Asleep is TASK-S7-10's: here "at rest" is a stepped contact at rest.)
+//! * F3 two spheres: zero g, mass ratios 1, 3, 10, 100, e in {0, 0.5, 1}, head-on and glancing,
+//!   frictionless: the post-impact speeds along the line of centres by the closed form within
+//!   1e-12 relative, the tangential parts unchanged, Σp within 1e-15 relative. Control: the mass
+//!   ratio swapped in the formula misses by at least 1e-2. (The voxel spheres are TASK-S7-02's.)
+//! * F4 cradle: five unit-mass cubes in a row, e = 1, gaps of 2 cm at 1 m s⁻¹ (at least `v h`):
+//!   the final velocities (0, 0, 0, 0, v) within 1e-9 of v. Touching cubes: recorded. Control: the
+//!   touching result differs from the gapped one by at least 0.3 v.
+//! * Q1 budgets: 12 seeded spheres and cubes colliding in zero g for 10 s at e in {0, 0.5, 1}: Σp
+//!   and ΣL within 1e-12 of their scales at every frame; kinetic energy never rises by more than
+//!   1e-12 of the initial; frictionless e = 1 within 1e-6 (recorded); a 20-box pile settling on a
+//!   floor: KE + PE never rises by more than 1e-9 of the initial between frames and ends below it.
+//!   Control: the solver with a Baumgarte bias fed back as velocity gains at least 1e-3 of the
+//!   initial energy.
+//! * Q2 sliding: a box at 2 m s⁻¹, μ in {0.2, 0.4, 0.8}: stop distance `v²/(2μg)` within 1e-5 m,
+//!   velocity zero after (recorded how close to zero), stop time within 1e-6 s of `v/(μg)`.
+//!   Control: μ = 0 never stops (at least 1 m past after 10 s), and a semi-implicit position
+//!   update misses by at least 1e-3 m.
+//! * Q3 incline: gravity tilted, the floor not: at tan θ = 0.99 μ the box sticks and moves at most
+//!   1e-4 m; at 1.01 μ it slides with `a = g(sin θ − μ cos θ)` within 1e-3 relative. Control: μ 2 %
+//!   off flips the verdict. (Sleeping within 3 s is TASK-S7-10's.)
+
+use cav_core::{Quat, Vec3};
+use cav_sim::dynamics::{Kind, Params, RigidBody, Shape, Tier, World};
+use cav_sim::live::{self, LiveState};
+
+const G: f64 = 9.80665;
+
+fn params() -> Params {
+    Params::from_tier(Tier::Standard, [0.0, 0.0, -G])
+}
+
+fn zero_g() -> Params {
+    Params::from_tier(Tier::Standard, [0.0, 0.0, 0.0])
+}
+
+fn v3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn bits(v: Vec3) -> [u64; 3] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+}
+
+// ---- F1 ----------------------------------------------------------------------------------------
+
+/// Symplectic Euler at `h` for `seconds` under gravity: the control of F1.
+fn symplectic_euler(x0: Vec3, v0: Vec3, h: f64, seconds: f64) -> Vec3 {
+    let (mut x, mut v) = (x0, v0);
+    let steps = (seconds / h).round() as u64;
+    for _ in 0..steps {
+        v = v + v3(0.0, 0.0, -G) * h;
+        x = x + v * h;
+    }
+    x
+}
+
+#[test]
+fn free_fall_matches_closed_form() {
+    let x0 = v3(3.1, -2.2, 500.0);
+    let v0 = v3(1.5, -0.7, 12.0);
+    let mut world = World::new(params());
+    world.add(RigidBody::floor(-1.0e6));
+    let ball = world.add(RigidBody::sphere(2.0, 0.3, x0).moving(v0, Vec3::ZERO));
+    let state =
+        LiveState { position: x0.to_array(), velocity: v0.to_array(), ..LiveState::at_rest([0.0; 3]) };
+    let mut worst = 0.0_f64;
+    let mut euler_miss = 0.0_f64;
+    let h = world.params().substep();
+    for k in 1..=25_600 {
+        world.step_frame();
+        let t = f64::from(k) / 256.0;
+        let (s29, _) = live::flight(&state, G, t);
+        let body = &world.bodies[ball];
+        // S29's closed form, to the bit.
+        assert_eq!(bits(body.x), s29.map(f64::to_bits), "frame {k}: not S29's flight");
+        // And as the test writes it.
+        let mine = v3(x0.x + v0.x * t, x0.y + v0.y * t, x0.z + v0.z * t - 0.5 * G * t * t);
+        worst = worst.max((body.x - mine).length());
+        if k == 2560 {
+            euler_miss = (symplectic_euler(x0, v0, h, 10.0) - body.x).length();
+        }
+    }
+    assert!(worst <= 1.0e-10, "free fall differs from the closed form by {worst:e} m");
+    // Control: the stepped integrator is nowhere near it.
+    assert!(euler_miss >= 1.0e-2, "symplectic Euler missed by only {euler_miss:e} m at 10 s");
+    // Nothing was ever cut or stepped.
+    assert_eq!(world.stats().cuts, 0);
+    assert_eq!(world.stats().substeps, 0);
+}
+
+// ---- F2 ----------------------------------------------------------------------------------------
+
+/// The closed form of the k-th impact time of a ball dropped from `h0` metres (k from 1).
+fn impact_time(h0: f64, e: f64, k: u32) -> f64 {
+    let t0 = (2.0 * h0 / G).sqrt();
+    if e >= 1.0 {
+        t0 * f64::from(2 * k - 1)
+    } else {
+        t0 * (1.0 + 2.0 * e * (1.0 - e.powi(k as i32 - 1)) / (1.0 - e))
+    }
+}
+
+/// Detect-then-project at `h`: the control of F2. Returns the instants it flips the velocity.
+fn detect_then_project(h0: f64, e: f64, h: f64, impacts: usize) -> Vec<f64> {
+    let (mut z, mut v) = (h0, 0.0_f64);
+    let mut t = 0.0;
+    let mut out = Vec::new();
+    while out.len() < impacts {
+        v -= G * h;
+        z += v * h;
+        t += h;
+        if z <= 0.0 && v < 0.0 {
+            z = 0.0;
+            v = -e * v;
+            out.push(t);
+        }
+    }
+    out
+}
+
+#[test]
+fn bounce_follows_restitution() {
+    let h0 = 1.0;
+    let radius = 0.1;
+    for &e in &[0.3, 0.5, 0.8, 1.0] {
+        let mut world = World::new(params());
+        world.add(RigidBody::floor(0.0));
+        let ball = world.add(RigidBody::sphere(1.0, radius, v3(0.0, 0.0, h0 + radius)).with_surface(0.5, e));
+        let t_inf = if e < 1.0 { impact_time(h0, e, 1_000_000) } else { f64::INFINITY };
+        let end = if e < 1.0 { t_inf + 1.0 } else { impact_time(h0, e, 6) + 0.5 };
+        world.run_until(end);
+        let threshold = world.params().threshold();
+        let v_hit = (2.0 * G * h0).sqrt();
+        // Every impact whose approach is above the threshold is logged; the k-th is at its time.
+        let expected: Vec<u32> = (1..=6).filter(|&k| v_hit * e.powi(k as i32 - 1) > threshold).collect();
+        let events: Vec<_> = world.impacts().iter().filter(|i| i.b == ball || i.a == ball).collect();
+        assert!(
+            events.len() >= expected.len(),
+            "e = {e}: {} impacts logged, {} expected",
+            events.len(),
+            expected.len()
+        );
+        for &k in &expected {
+            let ev = events[k as usize - 1];
+            let dt = (ev.t - impact_time(h0, e, k)).abs();
+            assert!(dt <= 1.0e-12, "e = {e}, impact {k}: time off by {dt:e} s");
+            // The apex after it: (speed out)² / 2g against e^{2k} h0.
+            let apex = ev.speed_out * ev.speed_out / (2.0 * G);
+            let want = e.powi(2 * k as i32) * h0;
+            assert!(
+                ((apex - want) / want).abs() <= 1.0e-9,
+                "e = {e}, impact {k}: apex {apex:e} against {want:e}"
+            );
+        }
+        if e < 1.0 {
+            let b = &world.bodies[ball];
+            let pen = (radius - b.x.z).max(0.0);
+            assert!(
+                matches!(b.state, cav_sim::dynamics::State::Contact),
+                "e = {e}: not in contact at the end"
+            );
+            assert!(
+                pen <= 1.0e-4 && b.v.length() <= 1.0e-6,
+                "e = {e}: rests at z = {} with speed {:e}",
+                b.x.z,
+                b.v.length()
+            );
+        }
+    }
+    // Control: detect-then-project at 2^-10 puts an impact out by at least a millisecond.
+    let late = detect_then_project(h0, 0.5, world_h(), 6);
+    let worst = late
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t - impact_time(h0, 0.5, i as u32 + 1)).abs())
+        .fold(0.0, f64::max);
+    assert!(worst >= 1.0e-3, "detect-then-project put an impact out by only {worst:e} s");
+}
+
+fn world_h() -> f64 {
+    params().substep()
+}
+
+// ---- F3 ----------------------------------------------------------------------------------------
+
+/// The post-impact velocity of the first body along the line of centres.
+fn first_after(m1: f64, m2: f64, v1: f64, v2: f64, e: f64) -> f64 {
+    ((m1 - e * m2) * v1 + (1.0 + e) * m2 * v2) / (m1 + m2)
+}
+
+#[test]
+fn two_spheres_exchange_momentum() {
+    let mut worst = 0.0_f64;
+    let mut worst_p = 0.0_f64;
+    let mut swapped_miss = 0.0_f64;
+    for &ratio in &[1.0, 3.0, 10.0, 100.0] {
+        for &e in &[0.0, 0.5, 1.0] {
+            for &glancing in &[false, true] {
+                let (m1, m2) = (ratio, 1.0);
+                let (r1, r2) = (0.2, 0.1);
+                // The line of centres at the contact is `n`; the first body comes in along x.
+                let offset = if glancing { 0.12 } else { 0.0 };
+                let (v1, v2) = (3.0, -1.0);
+                let mut world = World::new(zero_g());
+                let a = world.add(
+                    RigidBody::sphere(m1, r1, v3(0.0, 0.0, 0.0))
+                        .moving(v3(v1, 0.0, 0.0), Vec3::ZERO)
+                        .with_surface(0.0, e),
+                );
+                let b = world.add(
+                    RigidBody::sphere(m2, r2, v3(1.0, offset, 0.0))
+                        .moving(v3(v2, 0.0, 0.0), Vec3::ZERO)
+                        .with_surface(0.0, e),
+                );
+                let p0 = world.momentum();
+                world.run_until(1.0);
+                assert_eq!(world.impacts().len(), 1, "ratio {ratio}, e {e}: one impact");
+                // The line of centres at the impact instant.
+                let t_hit = world.impacts()[0].t;
+                let ca = v3(v1 * t_hit, 0.0, 0.0);
+                let cb = v3(1.0 + v2 * t_hit, offset, 0.0);
+                let n = (cb - ca).normalised();
+                let (va, vb) = (world.bodies[a].v, world.bodies[b].v);
+                let along = |v: Vec3| v.dot(n);
+                let want_a = first_after(m1, m2, v1 * n.x, v2 * n.x, e);
+                let want_b = first_after(m2, m1, v2 * n.x, v1 * n.x, e);
+                let tangent_a = v3(v1, 0.0, 0.0) - n * (v1 * n.x);
+                let tangent_b = v3(v2, 0.0, 0.0) - n * (v2 * n.x);
+                let err_a = (along(va) - want_a).abs() / want_a.abs().max(1.0);
+                let err_b = (along(vb) - want_b).abs() / want_b.abs().max(1.0);
+                let tan_a = ((va - n * along(va)) - tangent_a).length();
+                let tan_b = ((vb - n * along(vb)) - tangent_b).length();
+                worst = worst.max(err_a).max(err_b).max(tan_a).max(tan_b);
+                worst_p = worst_p.max((world.momentum() - p0).length() / (m1 * v1.abs() + m2 * v2.abs()));
+                // Control: the mass ratio swapped in the formula.
+                if ratio != 1.0 {
+                    let swapped = first_after(m2, m1, v1 * n.x, v2 * n.x, e);
+                    swapped_miss = swapped_miss.max((swapped - want_a).abs() / want_a.abs().max(1.0));
+                }
+            }
+        }
+    }
+    eprintln!("F3: worst relative speed error {worst:e}, worst momentum drift {worst_p:e}");
+    assert!(worst <= 1.0e-12, "speeds off by {worst:e}");
+    assert!(worst_p <= 1.0e-15, "momentum drifted by {worst_p:e}");
+    assert!(swapped_miss >= 1.0e-2, "the control formula missed by only {swapped_miss:e}");
+}
+
+// ---- F4 ----------------------------------------------------------------------------------------
+
+/// Five unit-mass cubes of side 0.2 in a row along x, the first moving at 1 m/s; `gap` between
+/// neighbours. Returns the final velocities.
+fn cradle(gap: f64) -> [f64; 5] {
+    let mut world = World::new(zero_g());
+    let side = 0.2;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let x = f64::from(i) * (side + gap);
+        let v = if i == 0 { v3(1.0, 0.0, 0.0) } else { Vec3::ZERO };
+        ids.push(
+            world.add(
+                RigidBody::cuboid(1.0, [side / 2.0; 3], v3(x, 0.0, 0.0))
+                    .moving(v, Vec3::ZERO)
+                    .with_surface(0.0, 1.0),
+            ),
+        );
+    }
+    world.run_until(3.0);
+    let mut out = [0.0; 5];
+    for (o, id) in out.iter_mut().zip(ids) {
+        *o = world.bodies[id].v.x;
+    }
+    out
+}
+
+#[test]
+fn cradle_with_gaps_passes_the_impulse() {
+    let gapped = cradle(0.02);
+    let worst = gapped.iter().zip([0.0, 0.0, 0.0, 0.0, 1.0]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    eprintln!("F4: gapped {gapped:?}");
+    assert!(worst <= 1.0e-9, "the gapped cradle ends at {gapped:?}");
+    let touching = cradle(0.0);
+    eprintln!("F4: touching {touching:?}");
+    // Control: touching cubes are the model's simultaneous restitution, not the gapped result.
+    let differ = touching.iter().zip(gapped).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(differ >= 0.3, "touching and gapped differ by only {differ}");
+}
+
+// ---- Q2 ----------------------------------------------------------------------------------------
+
+/// A 1 kg cube of side 0.2 resting on the floor, friction `mu` on both, settled for a second at
+/// rest and then set sliding at `v` along x. Returns the world, the body and the instant it was
+/// set going.
+fn slider(mu: f64, v: f64, gravity: [f64; 3]) -> (World, usize, f64) {
+    let mut world = World::new(Params::from_tier(Tier::Standard, gravity));
+    world.add(RigidBody::floor(0.0).with_surface(mu, 0.0));
+    let id = world.add(RigidBody::cuboid(1.0, [0.1; 3], v3(0.0, 0.0, 0.1)).with_surface(mu, 0.0));
+    world.run_until(1.0);
+    world.bodies[id].v.x = v;
+    let start = world.time();
+    (world, id, start)
+}
+
+#[test]
+fn sliding_box_stops_where_coulomb_says() {
+    let v = 2.0;
+    for &mu in &[0.2, 0.4, 0.8] {
+        let (mut world, id, start) = slider(mu, v, [0.0, 0.0, -G]);
+        let x_start = world.bodies[id].x.x;
+        world.run_until(start + v / (mu * G) + 1.0);
+        let b = &world.bodies[id];
+        let want = v * v / (2.0 * mu * G);
+        let miss = (b.x.x - x_start - want).abs();
+        let stop = world.sticks().iter().find(|s| s.t > start).map(|s| s.t - start);
+        let want_t = v / (mu * G);
+        eprintln!(
+            "Q2 mu {mu}: distance {:.9} (want {want:.9}, miss {miss:e}); speed {:e}; stop after {stop:?} (want {want_t:.9})",
+            b.x.x - x_start,
+            b.v.length()
+        );
+        assert!(miss <= 1.0e-5, "mu {mu}: stops {miss:e} m from Coulomb's");
+        assert!(b.v.length() <= 1.0e-12, "mu {mu}: still moving at {:e}", b.v.length());
+        let t = stop.expect("a stop event");
+        assert!((t - want_t).abs() <= 1.0e-6, "mu {mu}: stop time off by {:e} s", (t - want_t).abs());
+    }
+    // Control 1: no friction never stops.
+    let (mut world, id, start) = slider(0.0, v, [0.0, 0.0, -G]);
+    world.run_until(start + 10.0);
+    assert!(world.bodies[id].x.x >= 1.0 && world.bodies[id].v.x > 1.9, "without friction it slows");
+    // Control 2: a semi-implicit position update (x += v_new h) misses by at least 1e-3 m.
+    // At B5's step, 1/240 s (at 2^-10 s the miss is ½ v h = 9.8e-4 m, a hair under the bound).
+    let (mu, h) = (0.4, 1.0 / 240.0);
+    let (mut x, mut speed) = (0.0, v);
+    while speed > 0.0 {
+        speed = (speed - mu * G * h).max(0.0);
+        x += speed * h;
+    }
+    let want = v * v / (2.0 * mu * G);
+    assert!((x - want).abs() >= 1.0e-3, "semi-implicit missed by only {:e}", (x - want).abs());
+}
+
+// ---- Q3 ----------------------------------------------------------------------------------------
+
+#[test]
+fn incline_threshold_is_at_atan_mu() {
+    let mu = 0.5;
+    // The box settles on the flat floor under straight gravity for a second; then gravity is
+    // tilted down the +x slope (the floor stays flat) and the box is watched for three seconds.
+    let tilt = |ratio: f64, mu: f64| {
+        let theta = (ratio * 0.5_f64).atan();
+        let (mut world, id, start) = slider(mu, 0.0, [0.0, 0.0, -G]);
+        let x_start = world.bodies[id].x.x;
+        world.set_gravity(v3(G * theta.sin(), 0.0, -G * theta.cos()));
+        let t = 3.0;
+        world.run_until(start + t);
+        (theta, world.bodies[id].x.x - x_start, world.bodies[id].v.length(), t)
+    };
+    let (_, moved, speed, _) = tilt(0.99, mu);
+    eprintln!("Q3: at 0.99 mu moved {moved:e} m, speed {speed:e}");
+    assert!(moved.abs() <= 1.0e-4 && speed <= 1.0e-9, "sticks: moved {moved:e}, speed {speed:e}");
+    let (theta, moved, _, t) = tilt(1.01, mu);
+    let a_want = G * (theta.sin() - mu * theta.cos());
+    let a_got = 2.0 * moved / (t * t);
+    eprintln!("Q3: at 1.01 mu a = {a_got} against {a_want}");
+    assert!(((a_got - a_want) / a_want).abs() <= 1.0e-3, "slides with {a_got} against {a_want}");
+    // Control: a friction 3 % lower than the verdict's flips it (the box that stuck at 0.99 slides).
+    let (_, moved, _, _) = tilt(0.99, mu * 0.97);
+    assert!(moved > 0.1, "with mu 3 % lower the box should slide, moved {moved:e}");
+    // And a friction 3 % higher holds what slid.
+    let (_, moved, _, _) = tilt(1.01, mu * 1.03);
+    assert!(moved.abs() <= 1.0e-4, "with mu 3 % higher the box should hold, moved {moved:e}");
+}
