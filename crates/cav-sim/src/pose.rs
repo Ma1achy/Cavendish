@@ -707,6 +707,24 @@ impl Poses {
         self.nodes[n].speed_bound(self.gravity)
     }
 
+    /// [`Self::speed_bound`] from `from`, valid up to an instant `until ≤ limit`: `(bound, until)`.
+    /// A body that waits to start, or has stopped, is bounded by zero for as long (a live body's
+    /// is valid for 16 s of its track at most).
+    ///
+    /// # Panics
+    /// When there is no body `n`.
+    #[must_use]
+    pub fn speed_until(&self, n: usize, from: Time, limit: Time) -> Option<(f64, Time)> {
+        if self.live.as_ref().is_some_and(|t| t.is_live(n)) {
+            let until = if from + 16.0 < limit { from + 16.0 } else { limit };
+            return self.speed_bound(n, from, until).map(|s| (s, until));
+        }
+        if !self.uses[n].is_empty() {
+            return None;
+        }
+        self.nodes[n].speed_until(self.gravity, from, limit)
+    }
+
     /// The quickest oscillation in body `n`'s position, hertz (see [`crate::Motion::fastest`]).
     ///
     /// # Panics

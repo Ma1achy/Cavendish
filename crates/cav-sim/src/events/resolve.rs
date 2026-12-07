@@ -21,9 +21,6 @@ use crate::motion_tree::Piece;
 use crate::spec::{BodySpec, SceneSpec, limits};
 use crate::{Motion, Poses};
 
-/// How far a stepped live body's speed bound is trusted ahead, seconds: the scan asks again after.
-const LIVE_CHUNK: f64 = 16.0;
-
 /// One firing: a rule's actions applied at an instant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Firing {
@@ -642,28 +639,19 @@ impl View<'_> {
             .map_or(0.0, |segs| segs.iter().map(|&n| crate::starters::reach(&self.scene.bodies[n])).fold(0.0, f64::max))
     }
 
-    /// A speed bound for the body from `t`: the most over its segments there, valid to an
-    /// instant at most `limit` (a stepped live body's, a few seconds on).
+    /// A speed bound for the body from `t`, valid to an instant at most `limit`: its segment's
+    /// there (a stepped live body's, a few seconds on; a pass's before it starts, zero).
     fn bound(&self, label: &str, t: Time, limit: Time) -> Result<Bound, String> {
-        let mut until = limit;
-        let mut speed = 0.0_f64;
-        for &n in self.segments.get(label).map_or(&[][..], Vec::as_slice) {
-            let (start, end) = self.scene.bodies[n].exists();
-            if end <= t || start >= limit {
-                continue;
-            }
-            if self.scene.bodies[n].motion.as_live().is_some() {
-                until = earlier(until, t + LIVE_CHUNK);
-            }
-            let Some(s) = self.poses.speed_bound(n, t, until) else {
-                return Err(format!(
-                    "`{label}` ({}) has no bound on its speed, so a rule cannot watch it: a `Step` between \
-                     keys jumps, and a body in another body's frame (`In`) is not bounded yet",
-                    self.scene.bodies[n].motion.kind()
-                ));
-            };
-            speed = speed.max(s);
-        }
+        let Some(n) = self.segment_at(label, t) else { return Ok(Bound { speed: 0.0, until: limit }) };
+        let end = self.scene.bodies[n].exists().1;
+        let limit = earlier(limit, end);
+        let Some((speed, until)) = self.poses.speed_until(n, t, limit) else {
+            return Err(format!(
+                "`{label}` ({}) has no bound on its speed, so a rule cannot watch it: a `Step` between \
+                 keys jumps, and a body in another body's frame (`In`) is not bounded yet",
+                self.scene.bodies[n].motion.kind()
+            ));
+        };
         Ok(Bound { speed, until })
     }
 }

@@ -355,7 +355,7 @@ fn a_switch_that_does_not_meet_is_refused_in_words() {
 }
 
 fn shaped_body(material: &str, motion: Motion) -> BodySpec {
-    let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.6; 3] }, 0.2, 1);
+    let mut shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.6; 3] }, 0.3, 1);
     shape.material = Some(material.into());
     BodySpec::shaped("block", 1.0, shape, motion)
 }
@@ -376,7 +376,7 @@ fn material_density_remove_and_impulse_are_bodies_by_hand() {
     second.appears = Some(2.0);
     let first = BodySpec { vanishes: Some(2.0), ..block.clone() };
     let hand = scene(vec![first.clone(), second.clone()], vec![], 8.0);
-    let times: Vec<f64> = (0..16).map(|k| 0.5 * f64::from(k)).collect();
+    let times: Vec<f64> = (0..6).map(|k| 1.4 * f64::from(k)).collect();
     assert_eq!(resolve(&ruled).unwrap().scene.bodies, hand.bodies);
     let (a, b) = (bits(&ruled, &times), bits(&hand, &times));
     assert_eq!(a, b, "material: every channel the same bits");

@@ -9,10 +9,22 @@
 //! under 2⁻³⁰ s (0.93 ns) can be missed, and nothing else can. When `h` has changed sign the
 //! bracket is bisected to [`TOLERANCE`], and the **right end**, the first instant found on the
 //! condition's side, is the answer. It uses + − × ÷ only, so it is the same bits everywhere.
+//!
+//! **Grazing.** A body that slides along a surface, or hovers within a nanometre of it, would take
+//! a floor-sized step for ever (a 2 s slide is 2·10⁹ steps). After [`BACK_OFF`] floor-sized steps
+//! in a row the floor doubles, to at most [`FLOOR_MAX`] (2⁻¹² s), and it resets at the next step
+//! that is longer than the floor. So an excursion is seen if it lasts 2⁻³⁰ s, or 2⁻¹² s (0.24 ms)
+//! when the body has been hugging the surface within `v · 2⁻³⁰` metres for a while: such a body
+//! is grazing, not crossing.
 
 use cav_core::time::Time;
 
 use super::TOLERANCE;
+
+/// How many floor-sized steps in a row before the floor doubles.
+pub const BACK_OFF: u32 = 64;
+/// The most the floor of a step grows to while a body grazes, seconds (2⁻¹²).
+pub const FLOOR_MAX: f64 = 1.0 / 4096.0;
 
 /// A bound on a path's speed, valid up to an instant.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,10 +75,20 @@ pub fn first_crossing(
             value = state(t, work).1;
             continue;
         }
+        let (mut floor, mut run) = (TOLERANCE, 0u32);
         while t < until {
             // The distance to the boundary on this side of it, and the time that takes at most.
-            let distance = value.abs();
-            let step = (distance / speed).max(TOLERANCE);
+            let raw = value.abs() / speed;
+            let step = if raw > floor {
+                (floor, run) = (TOLERANCE, 0);
+                raw
+            } else {
+                run += 1;
+                if run >= BACK_OFF {
+                    (floor, run) = ((floor * 2.0).min(FLOOR_MAX), 0);
+                }
+                floor
+            };
             let next = if until.since(t) <= step { until } else { t + step };
             let (now, v) = state(next, work);
             if now == want {

@@ -1381,6 +1381,52 @@ impl Node {
         .filter(|s| s.is_finite())
     }
 
+    /// [`Self::speed_bound`] from `from`, valid up to an instant `until ≤ limit` ([`Motion::speed_until`]).
+    #[must_use]
+    pub fn speed_until(&self, gravity: f64, from: Time, limit: Time) -> Option<(f64, Time)> {
+        let sooner = |a: Time, b: Time| if b < a { b } else { a };
+        match self {
+            Self::Plain(motion) => motion.plain_speed_until(gravity, from, limit),
+            Self::Walk { start, .. } => {
+                let begin = Time::from_seconds(*start);
+                if from < begin {
+                    Some((0.0, sooner(limit, begin)))
+                } else {
+                    self.speed_bound(gravity).map(|s| (s, limit))
+                }
+            }
+            Self::Keys { keys, between, .. } if *between != Between::Step => {
+                let (first, last) = (Time::from_seconds(keys[0].t), Time::from_seconds(keys[keys.len() - 1].t));
+                if from < first {
+                    Some((0.0, sooner(limit, first)))
+                } else if from >= last {
+                    Some((0.0, limit))
+                } else {
+                    self.speed_bound(gravity).map(|s| (s, sooner(limit, last)))
+                }
+            }
+            Self::Sum(nodes) => {
+                let (mut speed, mut until) = (0.0, limit);
+                for node in nodes {
+                    let (s, u) = node.speed_until(gravity, from, limit)?;
+                    speed += s;
+                    until = sooner(until, u);
+                }
+                Some((speed, until))
+            }
+            Self::Sequence { ends, nodes } => {
+                let k = ends.partition_point(|&end| Time::from_seconds(end) <= from);
+                if k >= nodes.len() {
+                    return Some((0.0, limit));
+                }
+                let end = Time::from_seconds(ends[k]);
+                let (s, u) = nodes[k].speed_until(gravity, from, sooner(limit, end))?;
+                Some((s, sooner(u, end)))
+            }
+            _ => self.speed_bound(gravity).map(|s| (s, limit)),
+        }
+    }
+
     /// Checks that the pieces of every sequence meet, and every repeat closes, to
     /// [`JOINT_TOLERANCE`] in world metres (accounting for any enclosing [`Self::Scale`]), at the
     /// times they are given: the first place two pieces differ is named in words, with the gap.

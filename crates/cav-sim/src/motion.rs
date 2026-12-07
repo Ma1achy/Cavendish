@@ -990,6 +990,34 @@ impl Motion {
         self.plain_speed_bound(gravity)
     }
 
+    /// [`Self::speed_bound`] from `from`, valid up to an instant `until ≤ limit`: `(bound, until)`.
+    /// A pass is at rest before it starts and after it stops, so a scan of a body that waits for
+    /// its pass (or has finished it) jumps over the wait instead of creeping through it at the
+    /// pass's speed; a sequence's pieces, a sum's parts and keys' stretches likewise. `None` as
+    /// [`Self::speed_bound`].
+    #[must_use]
+    pub fn speed_until(&self, gravity: f64, from: Time, limit: Time) -> Option<(f64, Time)> {
+        if !self.is_plain() {
+            return self.compiled().and_then(|node| node.speed_until(gravity, from, limit));
+        }
+        self.plain_speed_until(gravity, from, limit)
+    }
+
+    pub(crate) fn plain_speed_until(&self, gravity: f64, from: Time, limit: Time) -> Option<(f64, Time)> {
+        if let Self::Pass { from: a, to: b, start, speed } = *self {
+            let begin = Time::from_seconds(start);
+            let stop = begin + distance(a, b) / speed;
+            return Some(if from < begin {
+                (0.0, if begin < limit { begin } else { limit })
+            } else if from < stop {
+                (speed, if stop < limit { stop } else { limit })
+            } else {
+                (0.0, limit)
+            });
+        }
+        self.plain_speed_bound(gravity).map(|s| (s, limit))
+    }
+
     pub(crate) fn plain_speed_bound(&self, gravity: f64) -> Option<f64> {
         let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         match *self {
