@@ -283,6 +283,11 @@ pub struct Cube {
     /// Its own colour, sRGB, when the field names one (a material's, [`LeafField::Material`]);
     /// otherwise none, and the field's map colours it by its value.
     pub colour: Option<[u8; 3]>,
+    /// Its glow scale, 0 to 255 for 0 to 1 of its material's radiance (TASK-S21-07): 0 for matter
+    /// that does not shine; for matter that does, the body's sidecar's scale for its cell
+    /// ([`cav_core::voxel::glow::GlowSidecar`]; the full 255 where it has none). The beauty look
+    /// reads it; the data look never does.
+    pub glow: u8,
 }
 
 /// One box of an overlay: an axis-aligned box in the world's frame and the level it is of.
@@ -518,6 +523,9 @@ pub struct Extras {
     /// The pieces of the cut cells of the tree drawn, in the order of its `cuts` (so by key), for
     /// [`BodyDraw::Pieces`].
     pub pieces: Option<Arc<Vec<PieceSurface>>>,
+    /// The cells' glow scales where some differ from the full (TASK-S21-07); `None` for a body
+    /// that has none, which costs nothing.
+    pub glow: Option<Arc<cav_core::voxel::glow::GlowSidecar>>,
 }
 
 /// A body's cut cells drawn as their pieces: which of its pieces, each with its value of the
@@ -828,6 +836,13 @@ pub fn voxel_frame_drawn(
                 frame.materials.push(entry.clone());
             }
         }
+        // Which of the body's materials shine, by a leaf's material (empty: none does).
+        let emits: Vec<bool> = scene.bodies[n]
+            .shape
+            .as_ref()
+            .and_then(|s| s.materials(&scene.materials, "").ok())
+            .map_or_else(Vec::new, |m| m.iter().map(|m| m.glow.is_some()).collect());
+        let sidecar = extras.get(n).and_then(|e| e.glow.as_ref());
         let mut cubes = Vec::new();
         let mut cells = Vec::new();
         let label = &scene.bodies[n].label;
@@ -925,7 +940,14 @@ pub fn voxel_frame_drawn(
                 Some(Some(cell)) if cell != whole => {
                     cells.push(Cell { lo: cell.0, hi: cell.1, value, level: lvl, colour });
                 }
-                _ => cubes.push(Cube { centre, side, value, key, level: lvl, colour }),
+                _ => {
+                    let glow = if emits.get(usize::from(material)).copied().unwrap_or(false) {
+                        sidecar.map_or(cav_core::voxel::glow::FULL, |g| g.scale(key, lvl))
+                    } else {
+                        0
+                    };
+                    cubes.push(Cube { centre, side, value, key, level: lvl, colour, glow });
+                }
             }
         }
         if overlay.centroids && level == 0 {

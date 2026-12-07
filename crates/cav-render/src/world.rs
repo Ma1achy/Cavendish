@@ -254,6 +254,18 @@ impl Default for GpuCaps {
     }
 }
 
+/// The colour palette as the GPU's buffer holds it: 256 rows of linear RGB and 1, by world material,
+/// black past `colours`. The data look's whole colour input; it is a function of `colours` alone,
+/// so a world's glow cannot reach it (TASK-S21-07).
+#[must_use]
+pub fn colour_palette(colours: &[[u8; 3]]) -> [[f32; 4]; 256] {
+    let mut palette = [[0f32; 4]; 256];
+    for (i, c) in colours.iter().enumerate().take(256) {
+        palette[i] = [linear(c[0]), linear(c[1]), linear(c[2]), 1.0];
+    }
+    palette
+}
+
 /// The glow palette as the GPU's buffer holds it: 256 rows of `[r, g, b, kind]` (linear RGB
 /// radiance relative to the look's reference white; `kind` 0 none, 1 surface, 2 volume), a row
 /// of zeros for every material past `glow` (TASK-S21-07). A pure function of `glow`, so a test
@@ -3451,10 +3463,7 @@ impl WorldGpu {
             ],
             tests: [self.band_skip as u32, 0, 0, 0],
         };
-        let mut palette = [[0f32; 4]; 256];
-        for (i, c) in frame.colours.iter().enumerate().take(256) {
-            palette[i] = [linear(c[0]), linear(c[1]), linear(c[2]), 1.0];
-        }
+        let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
         // and no bind group is made a frame.
         let p = self.persistent.as_ref().expect("made above");
@@ -3896,6 +3905,45 @@ mod tests {
                 })
             })
         })
+    }
+
+    #[test]
+    fn glow_never_reaches_the_data_look_s_inputs() {
+        // TASK-S21-07's CPU half of "the data look renders the same bytes with glow materials
+        // present as without". Criteria (written first): (1) the colour palette uploaded for a
+        // frame is the same bytes whether the world's materials glow or not; (2) the world's
+        // shader source never names the glow buffer (it is bound to no shader: the data look
+        // cannot read it) ; (3) the glow palette is its own buffer, zero past the materials and
+        // all zero for a world with none. Controls: the glow palette of the glowing world is not
+        // zero (so (1) is not vacuous), and a source that did name `glow` would fail (2).
+        use cav_sim::world::{BaseSpec, LodSpec, StreamSpec, WorldReadSpec, WorldSpec};
+        let mut spec = WorldSpec {
+            pitch: 0.25,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![cav_sim::MaterialSpec::plain("stone", 2600.0, "#7c7c7c")],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: BaseSpec::Patch,
+            recipe: None,
+        };
+        let plain = cav_sim::world::World::new(&spec);
+        spec.materials[0].glow = Some(cav_sim::GlowSpec {
+            colour: "#ff6a20".into(),
+            radiance: 40.0,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let lit = cav_sim::world::World::new(&spec);
+        assert_eq!(colour_palette(&plain.colours), colour_palette(&lit.colours));
+        let shader = include_str!("world_render.wgsl");
+        assert!(!shader.to_lowercase().contains("glow"));
+        assert!("a glow palette".contains("glow"), "control: the check sees the word");
+        assert_eq!(glow_palette(&plain.glow), [[0f32; 4]; 256]);
+        let rows = glow_palette(&lit.glow);
+        assert!(rows[0][..3].iter().any(|v| *v > 1.0) && rows[0][3] == 1.0);
+        assert!(rows[1..].iter().all(|r| *r == [0.0; 4]));
     }
 
     #[test]

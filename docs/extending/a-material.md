@@ -25,6 +25,28 @@ add a material or change a library one for itself:
 materials: [(label: "lead", density: 11000.0, colour: "#5b6572")],
 ```
 
+## A material that shines: `glow` (TASK-S21-07)
+
+A material may carry `glow: Some((colour: "#ff6a20", radiance: 40.0, mode: Surface))`
+(`GlowSpec`). `colour` is a hue (sRGB `#rrggbb`, not black; only its chromaticity is used) and
+`radiance` the light leaving a face along its normal, **linear and relative to the look's reference
+white** (1 is a perfect white diffuse surface in full sun), above 0 and at most 1e4: hue and
+brightness are two numbers, so brightening never shifts the hue (`GlowSpec::linear_rgb` is
+`radiance ×` the hue scaled to a luminance of 1). `mode` is `Surface` (exposed faces emit) or
+`Volume` (each cell emits in all directions). A NaN, a non-positive or huge radiance or a black
+hue is refused by `MaterialSpec::validate` with the path (`materials[2].glow.radiance`).
+`lava` in the library is an example.
+
+Where it goes: `world.glow` / `WorldFrame.glow` (`materials::glow_palette`: `[r, g, b, kind]` a
+material, **empty when nothing glows**), uploaded by `cav-render` to a buffer of its own beside
+the colour palette and bound to no shader yet; the saved-world file keeps it (material mask bit 6,
+so a world with none has the bytes it always had). Per cell, a **scale byte** (0 to 255 for 0 to 1
+of the material's radiance): in the near mesh's third vertex byte (`greedy_mesh_scaled_into`;
+quads merge only on equal material and scale; word 1 of a packed quad, bits 24 to 31) and in a
+body's sparse `GlowSidecar` (`Extras::glow`, `Cube::glow`). The **data look never reads any of
+it**: its draw cannot see the buffer, and a field's colour map reaches the screen unchanged.
+Nothing is lit by it yet; the light is S21-08 onwards (`docs/research/emissive-light.md`).
+
 ## A body of a material, and of several
 
 A voxel body's `shape.material` names one; the body then weighs its density times its volume as

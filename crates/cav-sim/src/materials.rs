@@ -516,4 +516,84 @@ mod tests {
         let soft = MaterialSpec { poisson: Some(0.7), ..own[0].clone() };
         assert!(soft.validate("m").unwrap_err().0.starts_with("m.poisson"));
     }
+
+    /// A material `lamp` with the given glow.
+    fn lamp(radiance: f64, colour: &str) -> MaterialSpec {
+        MaterialSpec {
+            glow: Some(GlowSpec { colour: colour.into(), radiance, mode: GlowMode::Surface }),
+            ..MaterialSpec::plain("lamp", 100.0, "#cccccc")
+        }
+    }
+
+    #[test]
+    fn a_glow_out_of_range_is_refused_by_name() {
+        // TASK-S21-07. Criteria (written first): radiance NaN, infinite, 0, negative, 1e30 and
+        // 1e4 + 1 are each refused with an error naming `materials[0].glow.radiance`; a black
+        // hue and a text that is not `#rrggbb` are refused naming `.colour`; 1e-6, 1 and exactly
+        // 1e4 are accepted. Control (the property "the check is what refuses"): the same bad
+        // values *parse* from RON, so only validate stands between them and the renderer.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0, 1.0e30, 1.0e4 + 1.0] {
+            let why = lamp(bad, "#ffb060").validate("materials[0]").unwrap_err().0;
+            assert!(why.starts_with("materials[0].glow.radiance"), "{bad}: {why}");
+        }
+        for (hue, word) in [("#000000", "black"), ("ffb060", "colour"), ("#ffb06", "colour"), ("#gggggg", "colour")] {
+            let why = lamp(5.0, hue).validate("materials[0]").unwrap_err().0;
+            assert!(why.starts_with("materials[0].glow.colour") && why.contains(word), "{hue}: {why}");
+        }
+        for good in [1.0e-6, 1.0, 1.0e4] {
+            assert_eq!(lamp(good, "#ffb060").validate("m"), Ok(()), "{good}");
+        }
+        // The control: a build without the check would accept every one of these, because the
+        // data reads (the RON carries them through).
+        for text in ["1e30", "-3.0", "0.0"] {
+            let src = format!(
+                "(label: \"x\", density: 1.0, colour: \"#808080\", glow: Some((colour: \"#ffb060\", radiance: {text})))"
+            );
+            let read: MaterialSpec = ron::from_str(&src).expect("the data reads; only validate refuses");
+            assert!(read.validate("m").is_err(), "{text}");
+        }
+        assert_eq!(validate(&[lamp(f64::NAN, "#ffb060")]).unwrap_err().0.split(':').next(), Some("materials[0].glow.radiance"));
+    }
+
+    #[test]
+    fn hue_and_brightness_are_separate() {
+        // Criteria: the linear RGB is radiance × a hue of luminance 1, so doubling the radiance
+        // doubles every channel and changes no ratio; two hues of one radiance have equal
+        // luminance (0.2126 R + 0.7152 G + 0.0722 B = radiance); white at 40 is 40 each way.
+        // Control: the sRGB bytes of the two hues are not equal-luminance, so a glow that used the
+        // colour as it stands would differ (checked).
+        let luminance = |c: [f32; 3]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+        let a = lamp(10.0, "#ffb060").glow.unwrap().linear_rgb();
+        let b = lamp(20.0, "#ffb060").glow.unwrap().linear_rgb();
+        for k in 0..3 {
+            assert!((f64::from(b[k]) - 2.0 * f64::from(a[k])).abs() <= 1e-4 * f64::from(b[k]));
+        }
+        let c = lamp(10.0, "#3060ff").glow.unwrap().linear_rgb();
+        assert!((luminance(a) - 10.0).abs() < 1e-4 && (luminance(c) - 10.0).abs() < 1e-4);
+        let w = lamp(40.0, "#ffffff").glow.unwrap().linear_rgb();
+        assert!(w.iter().all(|v| (v - 40.0).abs() < 1e-3), "{w:?}");
+        let raw = |hex: &str| {
+            let [r, g, b] = crate::world::parse_colour(hex).unwrap().map(srgb_to_linear);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        assert!((raw("#ffb060") - raw("#3060ff")).abs() > 0.1, "control: the raw hues differ in brightness");
+    }
+
+    #[test]
+    fn the_glow_palette_is_empty_without_glow_and_leaves_the_colours_alone() {
+        // A scene with no glowing material carries no glow palette (nothing to upload); with one
+        // it has a row a material, 0 kind for the others, and the colours are the same bytes
+        // either way. Control: a surface and a volume material have different kinds.
+        let plain = vec![MaterialSpec::plain("a", 1.0, "#808080"), MaterialSpec::plain("b", 1.0, "#404040")];
+        assert!(glow_palette(&plain).is_empty());
+        let mut lit = plain.clone();
+        lit[1].glow = Some(GlowSpec { colour: "#ffffff".into(), radiance: 3.0, mode: GlowMode::Volume });
+        let rows = glow_palette(&lit);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], [0.0; 4]);
+        assert_eq!(rows[1][3], 2.0);
+        lit[1].glow.as_mut().unwrap().mode = GlowMode::Surface;
+        assert_eq!(glow_palette(&lit)[1][3], 1.0);
+        assert_eq!(plain.iter().map(MaterialSpec::rgb).collect::<Vec<_>>(), lit.iter().map(MaterialSpec::rgb).collect::<Vec<_>>());
+    }
 }
