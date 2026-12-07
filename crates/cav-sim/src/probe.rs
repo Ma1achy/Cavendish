@@ -477,6 +477,8 @@ mod tests {
         assert_ne!(probe(&empty, &[], 0.0, point).g, with.g, "the control: the ball is counted");
         // A slab floor, 0.5 m thick, under the point.
         scene.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: 0.0,
             kind: FloorKind::Slab { thickness: 0.5 },
             density: 2400.0,
@@ -487,8 +489,14 @@ mod tests {
         assert!((floored.floor.unwrap()[2] - slab).abs() < 1e-15, "{:?}", floored.floor);
         assert!((floored.g[2] - with.g[2] - slab).abs() < 1e-15);
         assert_eq!(floored.counted(), "the bodies and the floor");
-        scene.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
+        scene.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
+            height: 0.0,
+            kind: FloorKind::HalfSpace,
+            density: 2400.0,
+            gradient: None,
+        });
         let half = probe(&scene, &trees, 0.0, point);
         assert!(half.floor.is_none() && half.not_counted.iter().any(|w| w.starts_with("the floor")));
         assert!(half.words(&scene).contains("not counted: the floor"));
