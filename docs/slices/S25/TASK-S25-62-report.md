@@ -1,6 +1,6 @@
 # TASK-S25-62 report: 3D structure test scenes first (`LT-11`)
 
-Branch `task/TASK-S25-62`. Full notes: `docs/slices/S25.md` §7.49. Design: `docs/research/lod-transitions.md` §11 (the owner's requirement of 6 Dec 2026: bridges, trees,
+Branch `task/TASK-S25-62`. Full notes: `docs/slices/S25.md` §7.51. Design: `docs/research/lod-transitions.md` §11 (the owner's requirement of 6 Dec 2026: bridges, trees,
 arches and overhangs keep their shape at every level). No GPU was available; nothing was drawn.
 
 ## What is in it
@@ -13,7 +13,7 @@ arches and overhangs keep their shape at every level). No GPU was available; not
 - **CPU fixtures and measures** (`cav-sim/src/world/structures.rs`): each structure voxelised by the world's generator at 0.1 m on a 1 m ground; the four rules (height field, majority, any-cover, fraction + iso 0.5);
   exact Euclidean thickness; the true two-sided `E` per level (whole scene, and the feature's own with the ground excluded); air kept; recall; `Fixture::lt11`.
 - **Walk camera**: collision boxes per structure (`Structure::boxes`) in `cav-app/src/occupancy.rs`, gaps open; a walker lands on the bridge's deck and stands under it.
-- Docs: `docs/ARCHITECTURE.md`, `docs/extending/a-world-recipe.md` (a new structure, and the fixtures), `docs/slices/S25.md` §7.49.
+- Docs: `docs/ARCHITECTURE.md`, `docs/extending/a-world-recipe.md` (a new structure, and the fixtures), `docs/slices/S25.md` §7.51.
 
 ## Criteria (written before measuring) and results
 `LT-11`: at every level whose cell is at most a third of the gap, ≥ 95 % of the gap's air stays air **and** (recall ≥ 0.5 **or** the node's own `E` ≥ 0.8 × the feature's thickness); a scene without a gap has the
