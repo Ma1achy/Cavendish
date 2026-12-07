@@ -668,3 +668,43 @@ fn of_terrain_refuses_a_frame() {
     };
     let _ = Recipe::of_terrain(&t, 0);
 }
+
+/// Criterion, written first: [`Recipe::from_bytes`] round-trips [`Recipe::to_bytes`] bit for bit
+/// across [`reference_recipe`], and refuses wrong versions, oversized layer counts, deep or wide
+/// expression trees, truncated prefixes and trailing bytes before reserving unbounded memory.
+#[test]
+fn recipe_bytes_round_trip_and_refuse_corrupt_headers() {
+    let ref_recipe = reference_recipe();
+    let bytes = ref_recipe.to_bytes();
+    let decoded = Recipe::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, ref_recipe);
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert_eq!(decoded.hash(), ref_recipe.hash());
+
+    // Wrong version:
+    let mut bad_ver = bytes.clone();
+    bad_ver[0..4].copy_from_slice(&(RECIPE_VERSION + 1).to_le_bytes());
+    assert!(Recipe::from_bytes(&bad_ver).unwrap_err().0.contains("version"));
+
+    // Oversized layer count (`u32::MAX` and `MAX_RECIPE_LAYERS + 1`):
+    for bad_count in [MAX_RECIPE_LAYERS as u32 + 1, u32::MAX] {
+        let mut bad = bytes.clone();
+        bad[12..16].copy_from_slice(&bad_count.to_le_bytes());
+        assert!(Recipe::from_bytes(&bad).is_err(), "count {bad_count}");
+    }
+
+    // Valid count (64) on a truncated body is refused before reserving 64 layers:
+    let mut lying_short = Vec::new();
+    lying_short.extend(RECIPE_VERSION.to_le_bytes());
+    lying_short.extend(7u64.to_le_bytes());
+    lying_short.extend((MAX_RECIPE_LAYERS as u32).to_le_bytes());
+    assert!(Recipe::from_bytes(&lying_short).unwrap_err().0.contains("cut short"));
+
+    // Every truncated prefix and a trailing byte are refused:
+    for cut in 0..bytes.len() {
+        assert!(Recipe::from_bytes(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+    let mut extra = bytes;
+    extra.push(0);
+    assert!(Recipe::from_bytes(&extra).unwrap_err().0.contains("trailing"));
+}

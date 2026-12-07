@@ -11,8 +11,8 @@
 //! draws them and encodes PNGs.
 //!
 //! ## What it may depend on
-//! Of the workspace, `cav-core`, `cav-sim` and `cav-gpu` (`cav-validate` and `cav-memtest` in its
-//! tests).
+//! Of the workspace, `cav-core`, `cav-prof`, `cav-sim` and `cav-gpu` (`cav-validate` and
+//! `cav-memtest` in its tests).
 //! It must not depend on the engine, and must not hold anything that knows about windows, egui
 //! or plots: the app and `cav-plot` sit above it.
 
@@ -20,9 +20,11 @@
 
 pub mod camera;
 pub mod colour;
+pub mod gpu_time;
 pub mod path;
 pub mod renderer;
 pub mod scene;
+pub mod tracked;
 pub mod world;
 
 pub use camera::{Camera, PaneRect, pane_rects};

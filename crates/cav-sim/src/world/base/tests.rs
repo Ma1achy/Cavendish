@@ -38,6 +38,7 @@ fn world(base: BaseSpec, pitch: f64, k: u8, pieces: Vec<PieceSpec>) -> WorldSpec
         lod: LodSpec::default(),
         base,
         hills_frame: [0.0; 2],
+        recipe: None,
     }
 }
 

@@ -81,7 +81,7 @@ fn gpu_world_culling_matches_the_cpu() {
         let draw =
             world.prepare(&gpu, pipelines, &frame, &v, &camera, [1600, 1000], true).expect("a frame to draw");
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        world.cull(pipelines, &mut encoder, &draw);
+        world.cull(pipelines, &mut encoder, &draw, None);
         gpu.queue.submit([encoder.finish()]);
         let (indirect, chunks) = world.indirect(&draw);
         let bytes = gpu.read_buffer(indirect.expect("draws")).unwrap();
@@ -288,6 +288,7 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         hills_frame: [0.0; 2],
+        recipe: None,
     };
     let world = World::new(&spec);
     let grid = world.grid;
@@ -686,6 +687,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             lod: cav_sim::world::LodSpec { error_px: 32.0 },
             base: Default::default(),
             hills_frame: [0.0; 2],
+            recipe: None,
         };
         World::new(&spec)
     };
@@ -779,6 +781,7 @@ fn seam_world() -> (World, u64) {
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
         hills_frame: [0.0; 2],
+        recipe: None,
     };
     (World::new(&spec), spec.hash())
 }
@@ -997,6 +1000,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         hills_frame: [0.0; 2],
+        recipe: None,
     };
     let world = World::new(&spec);
     let mut wframe = WorldFrame {

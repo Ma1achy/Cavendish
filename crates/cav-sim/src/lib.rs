@@ -46,6 +46,7 @@ pub mod materials;
 pub mod mosaic;
 pub mod motion;
 pub mod motion_tree;
+pub mod noise;
 pub mod orientation;
 pub mod paths;
 pub mod pool;
@@ -61,6 +62,7 @@ pub mod spec;
 pub mod starters;
 pub mod time_serde;
 pub mod timing;
+pub mod vehicle;
 pub mod view;
 pub mod voxel_view;
 pub mod world;
@@ -72,14 +74,15 @@ pub use live::Live;
 pub use materials::MaterialSpec;
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
+pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,
-    JitterModel, JitterSpec, RoomSpec, SPEC_VERSION, SceneSpec, ScheduleSpec, SignSpec, SpecError, Target,
-    TimingSpec, TowerSpec, WindowSpec,
+    JitterModel, JitterSpec, RoomSpec, SPEC_VERSION, SceneSpec, ScheduleOverride, ScheduleSpec, SignSpec,
+    SpecError, Target, TimingSpec, TowerSpec, WindowSpec,
 };
 pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,

@@ -281,7 +281,8 @@ fn cells_of(
     band: f64,
 ) -> Cells {
     let grid = &world.grid;
-    let pieces = world.pieces();
+    let pieces = world.all_pieces();
+    let has_overrides = !world.overrides().is_empty();
     let side = i64::from(BRICK_SIDE);
     let cell = grid.brick_side(level) / f64::from(BRICK_SIDE);
     let origin = grid.origin.to_array();
@@ -297,6 +298,25 @@ fn cells_of(
     let face = |axis: usize, i: i64| origin[axis] + i as f64 * cell;
     let touched = |near: &[cav_core::voxel::world::Piece<'_>], x: f64, y: f64, z: i64| {
         let segment = Aabb::new(Vec3::new(x, y, face(2, z)), Vec3::new(x, y, face(2, z + 1)));
+        if has_overrides {
+            if level <= 5 {
+                let mid = Vec3::new(x, y, middle(2, z));
+                let ck = grid.bricks_of(0, &Aabb::new(mid, mid)).0;
+                if let Some(entry) = world.overrides().get(&ck) {
+                    return entry.is_some();
+                }
+            } else {
+                let (olo, ohi) = grid.bricks_of(0, &segment);
+                for (&ck, entry) in world.overrides().range(ChunkKey::new(olo.x, i64::MIN, i64::MIN)..) {
+                    if ck.x > ohi.x {
+                        break;
+                    }
+                    if entry.is_some() && ck.y >= olo.y && ck.y <= ohi.y && ck.z >= olo.z && ck.z <= ohi.z {
+                        return true;
+                    }
+                }
+            }
+        }
         near.iter().any(|p| p.solid.cover(&segment) != Cover::Outside)
     };
     for brick in found {
@@ -1181,5 +1201,66 @@ mod tests {
         // Control: an empty grid has no outline and no hatching.
         let empty = Cells { first: [0, 0], n: [5, 4], class: vec![None; 20] };
         assert!(outlines(&empty).iter().all(Vec::is_empty) && hatching(&empty, 0.5).is_empty());
+    }
+
+    #[test]
+    fn paper_draws_recipe_and_overridden_world_outlines() {
+        use cav_core::recipe::{Expr, Layer, Recipe};
+        use cav_sim::world::{
+            BaseSpec, LodSpec, MaterialSpec, RecipeSpec, SavedWorld, StreamSpec, WorldReadSpec, WorldSpec,
+        };
+
+        let mut scene = cav_sim::dev::world_box();
+        let recipe = Recipe {
+            seed: 5,
+            layers: vec![Layer::HeightField {
+                material: 0,
+                lo: [-12.0, -12.0],
+                hi: [12.0, 12.0],
+                bottom: -2.0,
+                height: Expr::Const(2.0),
+            }],
+        };
+        let spec = WorldSpec {
+            pitch: 0.5,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![MaterialSpec::plain("stone", 2600.0, "#7c7c7c")],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: BaseSpec::Patch,
+            recipe: Some(RecipeSpec::from(&recipe)),
+            hills_frame: [0.0; 2],
+        };
+        struct FixedMeasure;
+        impl Measure for FixedMeasure {
+            fn size(&self, text: &str, _: Face, size: f32) -> [f32; 2] {
+                [text.len() as f32 * 0.55 * size, 1.2 * size]
+            }
+        }
+
+        scene.world = Some(spec.clone());
+        let style = Style::screen();
+        let rev = Revision { version: "0.1.0".into(), revision: "deadbeef".into(), dirty: None };
+
+        for view in [PaperView::Plan, PaperView::SectionY(0.0)] {
+            let (_, drawn) = drawing(&scene, 0.0, view, &style, [600.0, 420.0], true, &rev, &FixedMeasure);
+            assert!(
+                !drawn.outline_items.is_empty(),
+                "recipe-only world must draw outlines in {view:?}: {drawn:?}"
+            );
+        }
+
+        // Also check `cells_of` directly on an overridden world with an airborne voxel block where no
+        // recipe layer reaches.
+        let mut saved = SavedWorld::new(spec).unwrap();
+        saved.fill_cells([64, 0, 4], [67, 3, 7], Some((8, 0))).unwrap();
+        let world = saved.to_world();
+        let ck = ChunkKey::new(2, 0, 0);
+        let brick = Brick::of_chunk(&world.chunk(ck).unwrap().unwrap());
+        let cells = cells_of(PaperView::Plan, &world, 0, ck, ck, &[brick], 1.0);
+        assert!(cells.class.iter().any(Option::is_some), "airborne override chunk drawn in Plan");
     }
 }

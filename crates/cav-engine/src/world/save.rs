@@ -18,6 +18,7 @@ use cav_core::voxel::packed;
 use cav_core::voxel::region::{SLOTS, checked_chunk_of_slot, chunk_of_slot, region_hash, region_of};
 use cav_core::voxel::world::{Chunk, ChunkCells, ChunkKey, MAX_KEY, WorldGrid};
 use cav_sim::world::octree::chunk_keys;
+use cav_sim::world::saved::{DecodeControl, EncodeControl, MAX_WORLD_FILE_BYTES, SavedWorld};
 use cav_sim::world::store::WorldKeys;
 use cav_sim::world::{World, WorldSpec};
 
@@ -111,6 +112,31 @@ impl WorldSave {
     #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Configured byte ceiling on packed chunk records (`PR-M4` single source of truth).
+    #[must_use]
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Resident heap bytes owned by this `WorldSave`: `BTreeMap` node spine, per-region 512-slot
+    /// `Box<[Option<Arc<[u8]>>; SLOTS]>` tables (`8 KiB` per region), and `Arc<[u8]>` headers +
+    /// payload bytes for every stored chunk.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::btreemap_heap_bytes;
+        let region_tables = self.regions.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let chunk_arcs: usize = self.regions.values().map(|r| r.present * 16 + r.bytes).sum();
+        btreemap_heap_bytes::<ChunkKey, RegionData>(self.regions.len())
+            + btreemap_heap_bytes::<ChunkKey, ()>(self.vacated_dirty.len())
+            + region_tables
+            + chunk_arcs
+    }
+
+    /// Reports resident heap bytes and `self.cap` into `ledger` under `"world_save"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("world_save", self.resident_bytes() as u64, Some(self.cap as u64));
     }
 
     /// How many 8³-chunk regions hold at least one recorded chunk.
@@ -345,4 +371,97 @@ impl WorldSave {
         self.bytes = next_bytes;
         Ok(true)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saved worlds as recipe + canonical sparse edit delta (`TASK-S24-07`, `K6`, `X6`)
+
+/// Encodes `saved` as canonical `"CAVW"` bytes (`TASK-S24-07`, `K6`): stores the recipe, seed and
+/// grid once, plus **only** the chunks that differ from what the recipe generates — automatically
+/// selecting per-cell sparse deltas ([`cav_core::voxel::packed::CELL_DELTA_VERSION`]) when smaller,
+/// or column-packed / deflate-sealed ([`crate::sealed::seal`]) chunks when shorter.
+///
+/// Works identically in memory natively and in `wasm32`.
+///
+/// # Errors
+/// When encoding any chunk fails or the encoded file exceeds [`MAX_WORLD_FILE_BYTES`].
+pub fn encode_saved_world(saved: &SavedWorld) -> Result<Vec<u8>, String> {
+    encode_saved_world_with_control(saved, EncodeControl::default())
+}
+
+/// [`encode_saved_world`] with an explicit test [`EncodeControl`] (used only by `K6`'s deterministic
+/// failing-control tests; production callers always use [`encode_saved_world`]).
+///
+/// # Errors
+/// As [`encode_saved_world`].
+pub fn encode_saved_world_with_control(
+    saved: &SavedWorld,
+    control: EncodeControl,
+) -> Result<Vec<u8>, String> {
+    saved.encode_with(&crate::sealed::seal, control)
+}
+
+/// Decodes a `"CAVW"` saved world written by [`encode_saved_world`] or [`SavedWorld::to_bytes`],
+/// checking every header field, count and byte bound **before** reserving memory (`X6`), inflating
+/// any [`crate::sealed`] chunk records, regenerating base chunks on demand for per-cell deltas, and
+/// verifying `recipe_hash` and `content_hash`.
+///
+/// Works identically in memory natively and in `wasm32`.
+///
+/// # Errors
+/// When the bytes are damaged, of another version, non-canonical, or pass any cap.
+pub fn decode_saved_world(bytes: &[u8]) -> Result<SavedWorld, String> {
+    decode_saved_world_with_cap(bytes, MAX_WORLD_FILE_BYTES)
+}
+
+/// [`decode_saved_world`] held to at most `cap` bytes of decoded delta records (clamped to
+/// [`MAX_WORLD_FILE_BYTES`]), refusing before `cap` is exceeded without silent truncation.
+///
+/// # Errors
+/// As [`decode_saved_world`], or when decoded delta memory exceeds `cap`.
+pub fn decode_saved_world_with_cap(bytes: &[u8], cap: usize) -> Result<SavedWorld, String> {
+    decode_saved_world_with_control(bytes, cap, DecodeControl::default())
+}
+
+/// [`decode_saved_world_with_cap`] with an explicit test [`DecodeControl`] (used only by `K6`'s
+/// `skip_delta` failing-control test; production callers always use [`decode_saved_world`]).
+///
+/// # Errors
+/// As [`decode_saved_world_with_cap`].
+pub fn decode_saved_world_with_control(
+    bytes: &[u8],
+    cap: usize,
+    control: DecodeControl,
+) -> Result<SavedWorld, String> {
+    SavedWorld::decode_with(bytes, cap, &crate::sealed::unseal, control)
+}
+
+/// Encodes `saved` via [`encode_saved_world`] and writes it atomically to `path` (`.partial` +
+/// `sync_all` + `rename` natively; refused in a browser page). Returns the exact file size in bytes.
+///
+/// # Errors
+/// When encoding fails, `path` cannot be written, or called in a browser page.
+pub fn save_world_file(path: &std::path::Path, saved: &SavedWorld) -> Result<usize, String> {
+    let bytes = encode_saved_world(saved)?;
+    super::cache::write_world_file(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Reads `path` (checking file length `<= MAX_WORLD_FILE_BYTES` before reading) and decodes its
+/// `"CAVW"` [`SavedWorld`] via [`decode_saved_world`].
+///
+/// # Errors
+/// When `path` cannot be read (including in a browser page), exceeds [`MAX_WORLD_FILE_BYTES`], or
+/// fails [`decode_saved_world`].
+pub fn load_world_file(path: &std::path::Path) -> Result<SavedWorld, String> {
+    load_world_file_with_cap(path, MAX_WORLD_FILE_BYTES)
+}
+
+/// [`load_world_file`] held to at most `cap` bytes of decoded delta records.
+///
+/// # Errors
+/// As [`load_world_file`], or when decoded delta memory exceeds `cap`.
+pub fn load_world_file_with_cap(path: &std::path::Path, cap: usize) -> Result<SavedWorld, String> {
+    let bytes = super::cache::read_world_file(path, MAX_WORLD_FILE_BYTES)?;
+    decode_saved_world_with_cap(&bytes, cap)
 }

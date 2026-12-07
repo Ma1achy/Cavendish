@@ -662,6 +662,7 @@ pub fn world_box() -> SceneSpec {
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
+            recipe: None,
         }),
         ..SceneSpec::room()
     }
@@ -747,6 +748,7 @@ pub fn stress_1e10() -> SceneSpec {
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
+            recipe: None,
         }),
         ..SceneSpec::room()
     }
@@ -859,6 +861,7 @@ pub fn plane() -> SceneSpec {
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Plane { surface: 0.0, density: 2000.0, thickness: 8.0 },
             hills_frame: [0.0; 2],
+            recipe: None,
         }),
         ..SceneSpec::room()
     }
@@ -905,6 +908,7 @@ pub fn planet() -> SceneSpec {
                 layers: vec![layer(4.0e3, 2700.0), layer(1.0e4, 4500.0), layer(6.0e3, 9000.0)],
             },
             hills_frame: [0.0; 2],
+            recipe: None,
         }),
         ..SceneSpec::room()
     }

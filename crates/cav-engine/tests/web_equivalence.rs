@@ -178,6 +178,7 @@ fn numbers() -> Vec<(String, Vec<f64>)> {
     }
     out.extend(trig());
     out.extend(recipe());
+    out.extend(saved_world());
     out
 }
 
@@ -254,6 +255,66 @@ fn recipe() -> Vec<(String, Vec<f64>)> {
         out.push((format!("recipe/{name}.chunks.held"), vec![held]));
     }
     out
+}
+
+/// Saved worlds as recipe + sparse edit delta (`cav_engine::world`, row K6 of `docs/slices/S25.md`):
+/// canonical `"CAVW"` byte digest, content hash, and reloaded chunk digest on both targets.
+fn saved_world() -> Vec<(String, Vec<f64>)> {
+    use cav_core::recipe::{Expr, Layer, Recipe};
+    use cav_core::voxel::world::ChunkKey;
+    use cav_engine::world::{SavedWorld, decode_saved_world, encode_saved_world};
+    use cav_sim::world::{BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec};
+
+    let halves = |digest: u64| vec![(digest >> 32) as f64, (digest & 0xffff_ffff) as f64];
+    let core = Recipe {
+        seed: 0x0524_0007,
+        layers: vec![Layer::HeightField {
+            material: 0,
+            lo: [-32.0, -32.0],
+            hi: [32.0, 32.0],
+            bottom: -4.0,
+            height: Expr::Add(
+                Box::new(Expr::Const(1.0)),
+                Box::new(Expr::Value { spacing_log2: 2, amplitude: 1.25, salt: 7 }),
+            ),
+        }],
+    };
+    let spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0, 0.0, 0.0],
+        materials: vec![
+            MaterialSpec::plain("rock", 2650.0, "#8c8c91"),
+            MaterialSpec::plain("brick", 2200.0, "#b45a4b"),
+        ],
+        pieces: Vec::new(),
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::Patch,
+        recipe: Some(RecipeSpec::from(&core)),
+        hills_frame: [0.0; 2],
+    };
+    let mut saved = SavedWorld::new(spec).expect("valid saved world");
+    saved.fill_cells([2, 2, 0], [5, 5, 3], Some((8, 1))).expect("edit cells");
+    saved.set_cell([-10, 8, -1], None).expect("carve cell");
+    let bytes = encode_saved_world(&saved).expect("encode saved world");
+    let reloaded = decode_saved_world(&bytes).expect("decode saved world");
+    assert_eq!(reloaded.content_hash(), saved.content_hash());
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &bytes {
+        digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let world = reloaded.to_world();
+    let sample_chunk = world.chunk(ChunkKey::new(0, 0, 0)).expect("chunk").expect("matter");
+    vec![
+        ("saved_world/bytes.digest".to_owned(), halves(digest)),
+        ("saved_world/content.hash".to_owned(), halves(reloaded.content_hash())),
+        (
+            "saved_world/chunk_0_0_0.leaves".to_owned(),
+            vec![bytes.len() as f64, sample_chunk.tree.leaves.len() as f64],
+        ),
+    ]
 }
 
 /// The numbers as text: one line `label index bits` a number, bits in hexadecimal.

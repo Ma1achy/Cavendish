@@ -1,6 +1,6 @@
 # TASK-S24-03 report: `f64` positions with local frames
 
-Branch `task/TASK-S24-03`. Record: `docs/slices/S25.md` §7.44 (criteria written before measuring, audit, measurements, decisions).
+Branch `task/TASK-S24-03`. Record: `docs/slices/S25.md` §7.50 (criteria written before measuring, audit, measurements, decisions).
 
 ## Built
 - `cav-core`: `WorldGrid::brick_lo_from(level, key, from)`, the one place a brick corner becomes an offset (exact on a dyadic pitch; within 1 eps of exact otherwise, measured 7e-15 m at 1e7 m, against 7.5e-10 m for the old `lo − origin`; a sub-nanometre tidy-up, the draw was already an `f64` offset); `Terrain::frame` (hills of `p − frame`).
@@ -21,4 +21,4 @@ Branch `task/TASK-S24-03`. Record: `docs/slices/S25.md` §7.44 (criteria written
 Run `cargo test -p cav-render --test gpu_far`, then `cargo xtask gpu` (golden pictures must be unchanged), `cargo xtask validate --report` (new case `scenes.precision_far_planet`), `cargo xtask quick`. No pictures needed.
 
 ## Review round 1 (PR 383)
-Fixed: the audit claim (the draw never cast to `f32`: reworded, new real before/after test with an exact `i128` reference), the silent world change (`hills_frame`, default zero, test that an offset-origin terrain world keeps its chunks and hash), `shifted` tests, `of_terrain` assertion, golden-rule wording, 1e-12 rationale, `FAR_PLANET` doc, control 3a labelled. One criterion restated after measuring (the old formula's control threshold 1e-9 → 1e-10 and 10⁴× the new one's worst; the pass criterion unchanged): see §7.44. Not guarded on the CPU: a mutant in the renderer's four call sites (only `gpu_far`, which cannot see a nanometre).
+Fixed: the audit claim (the draw never cast to `f32`: reworded, new real before/after test with an exact `i128` reference), the silent world change (`hills_frame`, default zero, test that an offset-origin terrain world keeps its chunks and hash), `shifted` tests, `of_terrain` assertion, golden-rule wording, 1e-12 rationale, `FAR_PLANET` doc, control 3a labelled. One criterion restated after measuring (the old formula's control threshold 1e-9 → 1e-10 and 10⁴× the new one's worst; the pass criterion unchanged): see §7.50. Not guarded on the CPU: a mutant in the renderer's four call sites (only `gpu_far`, which cannot see a nanometre).

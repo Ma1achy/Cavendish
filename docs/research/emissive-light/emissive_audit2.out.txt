@@ -1,0 +1,26 @@
+A2 direction sweep (cube of side 1 wholly above the receiver plane; 300 random directions per r/a)
+   worst error, as a fraction of the exact value  |  as a fraction of the normal-incidence irradiance at that distance
+   r/a   3:  1 pt/face   6.21 % |   6.87 %    2x2/face   1.44 % |   1.60 %    3x3/face   0.63 % |   0.70 %
+   r/a   4:  1 pt/face   3.89 % |   3.28 %    2x2/face   0.93 % |   0.79 %    3x3/face   0.41 % |   0.35 %
+   r/a   6:  1 pt/face   1.82 % |   1.26 %    2x2/face   0.44 % |   0.31 %    3x3/face   0.20 % |   0.14 %
+   r/a   8:  1 pt/face   1.01 % |   0.64 %    2x2/face   0.25 % |   0.16 %    3x3/face   0.11 % |   0.07 %
+   r/a  12:  1 pt/face   0.41 % |   0.26 %    2x2/face   0.10 % |   0.06 %    3x3/face   0.05 % |   0.03 %
+   r/a  16:  1 pt/face   0.22 % |   0.14 %    2x2/face   0.06 % |   0.04 %    3x3/face   0.02 % |   0.02 %
+G  cut size, 300 lamps in a 400 x 400 x 10 m town, 200 receivers (a leaf is always exact)
+   rule gate eps  5.0 %: mean  124.4 nodes, max 162
+   rule gate eps  1.0 %: mean  195.5 nodes, max 225
+   rule fit  eps  5.0 %: mean   38.8 nodes, max 59
+   rule fit  eps  1.0 %: mean  105.9 nodes, max 145
+   two equal emitters at opposite corners, d/s = 3: worst error  22.42 %  =  20.2 x the fit 0.1 (s/d)^2
+   two equal emitters at opposite corners, d/s = 4: worst error  13.13 %  =  21.0 x the fit 0.1 (s/d)^2
+   two equal emitters at opposite corners, d/s = 8: worst error   3.46 %  =  22.1 x the fit 0.1 (s/d)^2
+H  one dithered shadow ray per (cell, node): RMS error of V in the penumbra, 16 emitters, occluder edge at the bar's middle
+   K = 1: raw cell  40.0 % of the node's contribution, after a 2-cell average  27.6 %
+   K = 2: raw cell  27.5 % of the node's contribution, after a 2-cell average  19.4 %
+   K = 4: raw cell  19.1 % of the node's contribution, after a 2-cell average  13.6 %
+   K = 8: raw cell  11.6 % of the node's contribution, after a 2-cell average   8.4 %
+H2 repairs (penumbra cells only): RMS error of the visible fraction, mean rays per cell
+   stratified K=2  error  20.8 %   rays   2.0
+   stratified K=4  error  10.8 %   rays   4.0
+   stratified K=8  error   5.9 %   rays   8.0
+   adaptive K=4    error   2.6 %   rays  15.5

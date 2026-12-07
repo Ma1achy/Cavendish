@@ -139,9 +139,20 @@ This PC is the owner's, and one agent's leftover process once ran for six hours.
 
 - Builds and tests run below normal priority with two cores to spare: every process `cargo xtask`
   starts is made below normal (`gentle` in `xtask/src/main.rs`; what it starts inherits it), and
-  cargo and nextest get at most the logical cores less two jobs (`CAV_JOBS` overrides). Running
+  cargo and nextest get at most the logical cores less two jobs (`CAV_JOBS` overrides), fewer when
+  the memory budget holds fewer (below). Running
   cargo yourself from PowerShell, start it the same way:
   `$p = Start-Process cargo -ArgumentList 'build' -NoNewWindow -PassThru; $p.PriorityClass = 'BelowNormal'; $p.WaitForExit()`.
+
+- Memory (the build PC froze on 6 December 2026, running two tiers at once). `cargo xtask` takes a
+  lock in the temporary directory, so a second tier on the same PC waits for the first and says so.
+  It reads the free physical memory when it starts and gives cargo and nextest only as many jobs as
+  a 12 GB budget holds (`CAV_MEM_GB` changes the budget; it never exceeds what is free less 3 GB),
+  and prints what it chose. A test that is heavy says so in `.config/nextest.toml` with
+  `threads-required`, so that the tests running at once stay within the budget: when you add one that
+  peaks over 340 MB, measure it and add a line (the rule is stated there and in
+  `docs/slices/S25.md` section 7, "Memory-safe tiers"). Do not run cargo test or nextest yourself
+  beside a tier.
 
 - The GPU is the owner's desktop's too: a submission of more than about 50 ms stops Windows'
   compositor. The renderer bounds the far field's work a frame (`MAX_BRICK_OVERDRAW`); pictures

@@ -110,6 +110,7 @@ fn four_region_spec() -> WorldSpec {
         lod: Default::default(),
         base: Default::default(),
         hills_frame: [0.0; 2],
+        recipe: None,
     }
 }
 
@@ -723,6 +724,7 @@ fn vacated_chunks_sparse_far_pieces_and_engine_drop_flush() {
         lod: Default::default(),
         base: Default::default(),
         hills_frame: [0.0; 2],
+        recipe: None,
     };
     let far_before = WorldKeys::of(&far_spec);
     let mut far_save = WorldSave::from_world(&World::new(&far_spec)).unwrap();

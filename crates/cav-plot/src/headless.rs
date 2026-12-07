@@ -73,6 +73,9 @@ pub struct Painter {
     pub egui: Arc<RwLock<egui_wgpu::Renderer>>,
     /// The time of the last frame, seconds; it advances by [`FRAME_DT`] a frame.
     pub clock: f64,
+    /// Tracked GPU ledger guards for `egui`-managed font and user textures (`GpuMemoryKind::Ui`).
+    ui_textures:
+        std::sync::Mutex<std::collections::HashMap<egui::TextureId, cav_gpu::memory::GpuAllocationGuard>>,
 }
 
 impl Painter {
@@ -84,7 +87,13 @@ impl Painter {
         let gpu = Gpu::new()?;
         let options = egui_wgpu::RendererOptions { msaa_samples: 1, ..Default::default() };
         let egui = Arc::new(RwLock::new(egui_wgpu::Renderer::new(&gpu.device, UI_FORMAT, options)));
-        Ok(Self { gpu, ctx, egui, clock: 0.0 })
+        Ok(Self {
+            gpu,
+            ctx,
+            egui,
+            clock: 0.0,
+            ui_textures: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
     /// Hands a frame's font and image changes to the renderer. Every frame's must reach it, not
@@ -92,15 +101,33 @@ impl Painter {
     pub fn take_textures(&self, frame: &mut egui::FullOutput) {
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let mut egui = self.egui.write();
+        let mut tracked = self.ui_textures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (id, deltas) in &frame.textures_delta.set {
             for delta in deltas {
+                let upload_bytes = (delta.image.width() * delta.image.height() * 4) as u64;
+                self.gpu.ledger().record_upload(upload_bytes);
+                if delta.is_whole() {
+                    tracked.insert(
+                        *id,
+                        self.gpu.ledger().track_raw(cav_prof::memory::GpuMemoryKind::Ui, upload_bytes),
+                    );
+                }
                 egui.update_texture(device, queue, *id, delta);
             }
         }
         for id in &frame.textures_delta.free {
+            tracked.remove(id);
             egui.free_texture(id);
         }
+        drop(tracked);
         frame.textures_delta.clear();
+    }
+
+    /// Copies `self.gpu`'s GPU resource ledger (including `egui` `GpuMemoryKind::Ui` textures,
+    /// evaluated against `"ui.textures"` in `BudgetTable::check` without entering CPU
+    /// `owners_total_bytes`) into `ledger`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.gpu.memory(ledger);
     }
 
     /// Paints a frame's shapes over `clear` into a texture of `size` pixels and reads it back as
@@ -118,16 +145,19 @@ impl Painter {
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let screen =
             egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: output.pixels_per_point };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ui"),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: UI_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = self.gpu.tracked_texture(
+            cav_prof::memory::GpuMemoryKind::Ui,
+            &wgpu::TextureDescriptor {
+                label: Some("ui"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: UI_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui") });

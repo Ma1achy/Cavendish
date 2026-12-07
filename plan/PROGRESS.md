@@ -15,6 +15,28 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
+
+`docs/research/lod-transitions.md` (+ `lod-transitions/lod_audit.py`, CPU): the owner's six complaints (a)–(f) traced to file:line. Two roots: coarse cells are occupied by *any cover* (surface up to a cell
+too high, staircase, +36 % building volume at 0.8 m) and levels are Chebyshev cubes with a 1.6-brick random dither (1.75× nearer along axes; coarse cells 9 px at the seam); plus a handover that lets areas
+change level whenever the streaming finishes. Recommended: occupancy fraction + normal + quadric per coarse cell, smooth surface meshes, a Euclidean error cut with ratchet and hysteresis, CDLOD-style geomorph, a one-way partition handover.
+`-49` and `-50` replaced, `-48` changes geometry source, new `-55`–`-62`. **For the coordinator:** the GPU captures of the note's §8 (what the level-3 slabs and the far-edge seams are) settle two guesses; the
+numbers are not tuned (hysteresis and ring size are starting values for `-55`). **Added 6 Dec** (owner's firm requirements): selection by a one-pixel angular-size error `ε = κ·E·s/d ≤ 1 px` with `E` measured at build from the 3D symmetric difference to the full-resolution matter, and full 3D structure (bridge, tree, arch, overhang, thin parts); note §10–11, `thin3d_audit.py`, `TASK-S25-62` scenes, `LT-10`–`LT-13`. Open for the owner: `τ_app` (colour/shade detail) at 1 px puts level 0 out to ~240 m, which costs 6.25 M vertices on the town's ground and 19.8 M on `stress-1e10` (cap 12.6 M; corrected after review, §10.4); at 2 px 4.7 M and 6.6 M. The design keeps `τ = 1 px` for geometry and gives `τ_app` up first under budget (reported by a badge); say if appearance must hold 1 px regardless. `-49`/`-50` stay open on the grid until `-58`–`-60` merge, then are set `done` naming the replacement.
+
+## Emissive voxels and coloured light: research and tasks (6 Dec 2026) — `research/emissive-light`
+
+The owner asked whether voxels can emit light. `docs/research/emissive-light.md` is the note (CPU audit in `docs/research/emissive-light/`): a `glow` field on materials (relative linear radiance, hue and brightness separate; the data look never reads it), an emitter summary on the world octree that adds like the mass moments (integer fluxes and moments, flux-weighted centroid; a rigorous gate, with 0.1 (s/d)^2 only the typical error, about 21 times lower than the worst case), a deterministic world-snapped light volume of ambient cubes filled from a rigorous-gate tree cut with adaptive shadow rays (no temporal flicker; penumbra speckle bounded), flood fill kept only as the cheap web rung, GI later takes emission. TASK-S21-07 to 16 added to `plan/tasks.yaml` (07 to 09 are CPU-only with closed-form oracles; 15 is the voxel GI the plan named but never tasked, 16 puts emission in it). Reviewed 6 Dec: leaf evaluator, cut rule, penumbra rays, ratchet and test controls corrected (PR comment). Nothing measured on a GPU; the note lists what to measure first. Calls for the owner's second look are in its section 10; none blocks S21-07.
+
+## S11, TASK-S11-13 the dataset spec and its sources (5 Dec 2026) — built, not reviewed
+Report: `docs/slices/S11/TASK-S11-13-report.md`; results: `docs/slices/S11.md` §7. All criteria hold in the CPU tiers
+with controls except D7's bar.
+**Question for the owner (D7).** The brief says a stored 1 kg window times M equals the window read with mass M
+"within 2 ulp of |phase| per shot". Measured: worst 417 ulp of |phase| (11 ulp of the larger interferometer phase),
+because the gradiometer is a difference of phases about 50× larger than it. The worst absolute error is 1.03e-15 rad,
+10⁻⁵ of the read's own tolerance (1e-10 rad). May the criterion read "absolute error at most 1e-3 × the read's phase
+tolerance"? The test asserts the written bar is missed and the restated one holds; nothing else moves until you say.
+For George: none.
+
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
@@ -38,6 +60,7 @@ real mass properties per class, a part-sum layout, credit-only geometry (no mesh
 quasi-static estimate was wrong in the near field and is withdrawn. Eight tasks (`TASK-S6-22` to `TASK-S6-29`) with controls and measured margins. Open for the owner or coordinator: S6 L2's "car 1.5 t at 20 m =
 44 mrad" looks quasi-static (the engine reads ~10 mrad for 1,240 kg there); V1's roll tolerance (10 %) and the Yaris CG (2 cm) fail on
 the laid-out cars today (a fourth shell-width knob is the builder's); the artic layout is not Directive-legal (§4.1). For George: none.
+**TASK-S6-22 (cloud, PR #378):** `cav_sim::vehicle` with the 11-class table; V1 is **not fully met**: the held-out Yaris's centre position misses 2 cm by 3.7 cm (the class mean's miss, pinned in a test). **Owner call:** accept a tolerance from the compact class's own scatter (4.3 cm), or have a builder fit the front fraction from geometry (`plan/IDEAS.md`). The cars' yaw and roll are fitted, the shells overshoot the outline by 4 to 36 % in length (an inertia surrogate; S6-23 holds the outline), and the Silverado fixture is a search summary (`verified: false`): someone with the NCAC PDFs should read the vehicle column, centre x, wheelbase and outline.
 
 ## S29 strand B, TASK-S5-07 the analytic bodies (2 Dec 2026) — built on `task/TASK-S5-07`, not reviewed
 
@@ -1572,6 +1595,7 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **The case `sim.noise_psd_is_the_model`'s bound (TASK-S11-18, PR 389, 6 Dec 2026; `docs/slices/S11.md` §7).** The case reports the worst |z| over about 200 cells (two seeds, 100 cells each) against 3.0. The measurement over 40 seeds (4 000 cells; the model has no bias, the tails are Student's t with about 29 degrees of freedom) puts that statistic's null median at 3.00 and 50 % of seeds above 3.0: the case passes only because seeds 2026 and 2027 happen to (2.99), and a change to the noise streams or a platform's libm moves it past 3.0 about three times in four with no fault present. I did not move the bound (the rule), and the case is unchanged. Choose: (a) keep 3.0 and read a red case after a stream change as "re-check against `slow_the_psd_z_is_unbiased_over_seeds` first"; (b) a family-wise bound for 200 cells, about 4.3 (the control arms read 69 to 809, so they still fail); or (c) have the case report the bias statistic of that test (its controls: a 3 % level, a 30 % standard error). Recommended: (b), recorded with its derivation. Until answered the case stays as it is.
 - **Carlton & McCabe's closed form and Fig. 3: restated C1–C3 pass criteria (S12, TASK-S12-07 / PR #349, 2 Dec 2026; `docs/slices/S12.md` §3 rows C1–C3 and §7).** Three criteria written in S12's brief missed when measured because Eq. 13 treats the atoms as sitting at the launch height rather than along their flight (`h_atoms = 4.669 m` derived from `Instrument::arms()`, no fit) and because O2's hand-estimated car and rodent bands used far-field / off-patch estimates. The literal rows are kept as `#[ignore]`d failing tests, and the active checks in PR #349 are marked *pending the owner's acceptance*:
   (1) **C1**: Eq. 13 as written within 1e-3 at D = 1,000 m (measured 3.8e-4; at 400 m it is 2.44e-3, falling as D⁻²), the engine's sign change at 9.59 m for h = 12 m tending to √2 h at large h (not 17.0 m), plus `oracle.carlton_eq13_atoms_height` within 3e-4 at 400 m (measured 1.0e-4; built from the engine's arms, so not an independent oracle).
   (2) **C2**: far slopes in [−3.1, −2.9] as written; slopes at 40, 60, 80 m held within 0.05 of Eq. 13 with `h − 4.669 m` (measured 0.027; literal Eq. 13 misses by 0.52, 0.22, 0.12).
@@ -2119,3 +2143,9 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
   slice is tagged only when no important finding remains.
 - **Cloud sessions** are started by the loop in a minimised console window (`claude --cloud` needs a
   console); their work comes back as a pushed branch. The first one: `research/s3-sparse-voxel-structures`.
+
+## The log memtest's flake (PR 390, TASK-S4-14b)
+
+`slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
+bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
+check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.

@@ -44,6 +44,7 @@ fn terrain_world() -> WorldSpec {
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
         hills_frame: [0.0; 2],
+        recipe: None,
     }
 }
 

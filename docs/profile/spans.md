@@ -45,6 +45,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `read.leaf_block` | `L2` | `read` | `[cubes]` | Leaf-block evaluation (`256..=4,096` cubes) of series and exact kernel calls |
 | `chunk.voxelise` | `L2` | `world` | `—` | Voxelising and summarising a batch of up to 16 `32³` world chunks for the forward read |
 | `bake.signal` | `L1` | `bake` | `[shots]` | Synchronous multi-source forward signal assembly (`signal_of`) |
+| `noise.put` | `L1` | `noise` | `—` | Keyed instrument noise added to every tower's shots (`Signal::put_noise`) |
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
 | `stream.make` | `L2` | `stream` | `[level]` | Voxelising one streamed chunk (`level = 0`) or coarse brick (`level >= 1`) |
 | `lod.cut` | `L2` | `lod` | `[pane]` | Rebuilding a pane's LOD cut draw list and world overlay boxes |
@@ -93,6 +94,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `world.chunks_made` | `world` | `chunks` | `work` | `work` | `work` | `work` | `work` | World chunks voxelised for the forward read (`World::read_leaves`) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
+| `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |
 | `engine.commands` | `engine` | `commands` | `work` | `work` | `work` | `work` | `work` | Commands offered to `Engine::apply` |
 | `stream.made` | `stream` | `chunks` | `state` | `state` | `work` | `state` | `work` | Chunks and bricks freshly voxelised by `Streaming` |
 | `mesh.chunks_meshed` | `mesh` | `chunks` | `state` | `state` | `work` | `state` | `work` | Near-field chunk meshes produced and taken in by `WorldGpu` |
@@ -105,6 +107,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `gpu.buffers_created` | `gpu` | `buffers` | `state` | `state` | `work` | `state` | `work` | `wgpu::Buffer` allocations across persistent and growable renderer stores |
 | `gpu.chunks_drawn` | `gpu` | `chunks` | `state` | `state` | `work` | `state` | `work` | Near-field chunk slots submitted to the world draw list |
 | `gpu.bricks_marched` | `gpu` | `bricks` | `state` | `state` | `work` | `state` | `work` | Far-field ray-marched brick instances submitted to the world draw list |
+| `gpu.blocking_polls` | `gpu` | `polls` | `work` | `work` | `work` | `work` | `work` | Blocking waits for the GPU (`Gpu::wait_idle`) made since the previous drawn frame; a drawn frame makes none (PR-G1) |
+| `gpu.scopes_dropped` | `gpu` | `scopes` | `work` | `work` | `work` | `work` | `work` | GPU timing scopes or marks that did not fit a frame's 64 queries (counted, never silently lost; only recorded when non-zero) |
 | `pool.steals` | `pool` | `steals` | `state` | `state` | `state` | `state` | `state` | Work blocks pulled by helper worker lanes in `cav_sim::pool` |
 | `stream.cache_hits` | `stream` | `chunks` | `state` | `state` | `state` | `state` | `state` | Streamed chunks decoded from the `.cavr` region cache |
 | `stream.cache_misses` | `stream` | `chunks` | `state` | `state` | `state` | `state` | `state` | Streamed chunks voxelised on a `.cavr` region cache miss |
