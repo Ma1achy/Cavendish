@@ -28,7 +28,7 @@ and one additive accessor set in `curve.rs` (`Route::turning`, `Route::is_exact_
 | K1 `a_lateral_never_exceeds_its_limit` | 100 random polyline lanes (a class each in turn), `|v²κ| ≤ limit + 1e-9` at 3,000 times + kinks; the cap binds (within 1 % of the limit on ≥ 90 lanes) | holds on all 100; binds on 100 of 100 |
 | K1 control | no cornering cap breaks the limit on ≥ 95 lanes | 100 of 100 |
 | K1 cubic lanes | 30 random Catmull–Rom lanes at 4,000 times: within the limit; the control exceeds it on ≥ 25 | holds; control as required |
-| Sampled curvature of a cubic | dense max over each piece ≤ the sampled bound (66 samples × 1.01) | dense / bound = 0.9907 (the largest sample is 0.06 % *below* the true maximum, so the margin earns its place); the 3-sample control: 3.6× |
+| Curvature bound of a cubic (after review) | certified by branch and bound: dense max of 4,000 samples a piece ≤ bound and ≥ 0.99 of it on 40 splines; ≤ bound on 200 hard splines (turns to 140°) and on the reviewer's near-cusp lane | dense / bound in [0.9980, 0.9993]; the near-cusp lane's bound is ≥ its 100,000-sample maximum, plan refused for steering; controls: 3-sample 3.6×, 64-sample 0.0002× of the truth on the zig |
 | K1b profile | `ds/dt = v` and `dv/dt = a` to 1e-6 by finite differences; `a` within accel and braking; jerk 0 or ±j; ends at the lane's end at rest to 1e-9 | pass on 20 lanes of 4 classes; control: no jerk limit gives a step in acceleration |
 | K2 `a_braking_stop_is_v2_over_2b` | stopping distance `v²/2b` (no jerk limit), `v²/2b + v b/2j` (jerk-limited), 1e-9 relative; emergency stop likewise | 116.66666666666663 against 116.66666666666667 (jerk-limited, 20 m/s, b = 3, j = 0.6); controls: a 10 % wrong b, and the no-jerk formula for a jerk-limited stop (+75 %), both far outside |
 | K3 `heading_follows_the_tangent_plus_beta` | centre-of-mass velocity direction = heading + β within 1e-7 rad (4-point difference); yaw rate = `v tan δ / L` within 1e-6 | 15,278 samples over 40 lanes (polyline and spline, 4 classes): direction 1.1e-10, rate 6.6e-8; control without β: 0.27 rad; a 10 % wrong wheelbase breaks the rate by > 1e-3 |
@@ -48,7 +48,7 @@ and one additive accessor set in `curve.rs` (`Route::turning`, `Route::is_exact_
 - **The profile is not a `Motion` node.** `Motion::Path` keeps its trapezoid `ramp`; `Drive::state` is what a population (TASK-S6-01) or the vehicle rig (S6-24) calls, and `Drive::kinks` gives the times the read's quadrature must cut at. Wiring a profile into the `Motion` enum would
   change the spec schema (and the undo snapshots) for no scene that uses it yet.
 - **Junction stops are a list**, not events, since TASK-S29-06 does not exist; the list is what an event will write.
-- **Cubic lanes**: the cap's curvature is the largest of 66 samples × 1.01. The test above measures it (0.9907 of the margin-included bound across 40 lanes), but it is a sampled bound, not a proof; a cusp-free cubic is smooth enough.
+- **Cubic lanes**: the cap's curvature is a certified upper bound (see above); a lane with a true cusp is refused at construction.
 - Lateral limits for heavy classes (bus 0.981, lorries 1.0 m/s²) and every comfortable-braking number are assumed.
 
 ## Speed and memory
@@ -62,3 +62,7 @@ No speed claim is made, so no profiler spans were added. Planning a lane of 7 po
 ## For the coordinator
 
 No GPU, pictures or validation case are involved: **nothing to run on the owner PC** beyond the usual `cargo xtask quick`.
+
+## After the review (PR 400)
+
+IMPORTANT 1 (cubic curvature not an upper bound) fixed by the certified bound; IMPORTANT 2 (start speed silently replaced) fixed, with the end speed; MINOR: "same bits everywhere" softened to one platform, `CURVATURE_SAMPLES` removed (nothing left to guard; the bound is tested against dense maxima), `Drive::plan_articulated` added; NITS: Van arm merged, `CORNER` documented as a chord. Tests: `the_curvature_bound_of_a_cubic_is_certified_and_tight`, `a_lane_with_a_near_cusp_has_its_true_curvature_and_is_not_driven`, `the_curvature_bound_holds_on_hard_splines_too`, `a_start_speed_the_lane_cannot_brake_from_is_refused_not_replaced`, `a_drive_with_a_trailer_is_refused_on_a_lane_it_cannot_follow`; each fails when its fix is reverted (checked by mutation). The zig lane's bound is loose near the cusp (it stays at its depth limit): tightness is claimed for smooth lanes only.

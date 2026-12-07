@@ -279,31 +279,85 @@ fn a_cubic_lane_keeps_its_lateral_limit_too() {
     assert!(over >= 25, "the control exceeds the limit on only {over} of 30 splines");
 }
 
+/// The dense maximum of `|κ|` over a piece, from `n` samples in its interior.
+fn dense_curvature(lane: &Lane, lo: f64, hi: f64, n: u32) -> f64 {
+    (0..n)
+        .map(|i| norm(lane.route.turning(lo + (hi - lo) * (f64::from(i) + 0.5) / f64::from(n))))
+        .fold(0.0, f64::max)
+}
+
 #[test]
-fn the_sampled_curvature_bounds_a_cubics_curvature() {
-    // The dense maximum over each piece, against the sampled bound the planner uses.
+fn the_curvature_bound_of_a_cubic_is_certified_and_tight() {
+    // Criteria (written before measuring): on 40 random splines the bound is never below the dense
+    // maximum of 4,000 samples a piece (ratio dense / bound ≤ 1) and within 1 % of it (the
+    // tolerance is 1e-3 above the largest curvature found, so ≥ 0.99 shows it is not slack). Control: a
+    // 3-sample curvature (the kind of estimate the first version made) is below the dense maximum by
+    // more than 1 %, so the test tells a bound from a sample.
     let mut rng = Rng(5);
-    let (mut worst_ratio, mut coarse_ratio) = (0.0_f64, 0.0_f64);
+    let (mut lowest, mut highest, mut coarse_ratio) = (f64::INFINITY, 0.0_f64, 0.0_f64);
     for _ in 0..40 {
         let lane = spline_lane(&mut rng);
-        let bounds = lane.boundaries();
-        for w in bounds.windows(2) {
-            let dense = (0..2000)
-                .map(|i| norm(lane.route.turning(w[0] + (w[1] - w[0]) * (f64::from(i) + 0.5) / 2000.0)))
-                .fold(0.0, f64::max);
+        for w in lane.boundaries().windows(2) {
+            let dense = dense_curvature(&lane, w[0], w[1], 4000);
             let bound = lane.curvature_max(w[0], w[1]);
-            worst_ratio = worst_ratio.max(dense / bound);
-            // A control sampling 3 points only.
-            let coarse = (0..3)
-                .map(|i| norm(lane.route.turning(w[0] + (w[1] - w[0]) * (f64::from(i) + 0.5) / 3.0)))
-                .fold(0.0, f64::max);
+            lowest = lowest.min(dense / bound);
+            highest = highest.max(dense / bound);
+            let coarse = dense_curvature(&lane, w[0], w[1], 3);
             coarse_ratio = coarse_ratio.max(dense / coarse);
         }
     }
-    eprintln!("curvature: dense/bound {worst_ratio}, 3-sample control {coarse_ratio}");
-    // Criterion: the bound holds (ratio ≤ 1), and the 3-sample control does not hold within the 1 % margin.
-    assert!(worst_ratio <= 1.0, "dense / bound = {worst_ratio}");
-    assert!(coarse_ratio > CUBIC_CURVATURE_MARGIN, "the control is not tight: {coarse_ratio}");
+    eprintln!("curvature bound: dense/bound in [{lowest}, {highest}], 3-sample control {coarse_ratio}");
+    assert!(highest <= 1.0, "a dense sample is above the bound: {highest}");
+    assert!(lowest >= 0.99, "the bound is slack: {lowest}");
+    assert!(coarse_ratio > 1.01, "the control is not tight: {coarse_ratio}");
+}
+
+/// A Catmull–Rom lane with a near-cusp: the path doubles back on itself in 12 m.
+fn zig_points() -> [V; 5] {
+    [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [24.0, 12.0, 0.0], [20.0, 1.0, 0.0], [0.0, 6.0, 0.0]]
+}
+
+#[test]
+fn a_lane_with_a_near_cusp_has_its_true_curvature_and_is_not_driven() {
+    // The reviewer's lane: its true minimum radius is 0.018 m, and a 64-sample estimate said 2.56 m.
+    // Criteria: the bound covers a 100,000-sample maximum a piece (ratio ≤ 1); the car's
+    // plan is refused for its steering; the sampled control (64 samples) is more than 10× under the truth.
+    let lane =
+        Lane::from_points(&zig_points(), CurveKind::CatmullRom, 0.0).expect("a finite, if sharp, curve");
+    let (mut dense, mut coarse) = (0.0_f64, 0.0_f64);
+    for w in lane.boundaries().windows(2) {
+        dense = dense.max(dense_curvature(&lane, w[0], w[1], 100_000));
+        coarse = coarse.max(dense_curvature(&lane, w[0], w[1], 64));
+    }
+    let bound = 1.0 / lane.min_radius();
+    eprintln!("zig: bound {bound}, dense {dense}, 64-sample {coarse}, min radius {} m", lane.min_radius());
+    // Tightness is claimed for smooth lanes only: near a cusp the bound may stay loose at its depth limit.
+    assert!(dense <= bound, "bound {bound} against dense {dense}");
+    assert!(coarse < 0.1 * dense, "the 64-sample control sees {} of the truth", coarse / dense);
+    assert!(lane.min_radius() < 0.1);
+    let e = Drive::plan(&lane, &Chassis::of_class(VehicleClass::Hatchback), &Request::cruising(10.0))
+        .unwrap_err();
+    assert!(e.0.contains("steering"), "{e}");
+    // A true cusp (the speed vanishes) is refused when the lane is built.
+    let cusp = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    assert!(Lane::from_points(&cusp, CurveKind::Bezier, 0.0).is_err_and(|e| e.0.contains("cusp")));
+}
+
+#[test]
+fn the_curvature_bound_holds_on_hard_splines_too() {
+    // 200 splines with turns up to 140° (the reviewer's failure was a sharp one): the bound still
+    // covers the dense maximum.
+    let mut rng = Rng(77);
+    let mut worst = 0.0_f64;
+    for _ in 0..200 {
+        let points = walk(&mut rng, 6, (6.0, 30.0), 140.0_f64.to_radians());
+        let Ok(lane) = Lane::from_points(&points, CurveKind::CatmullRom, 0.0) else { continue };
+        for w in lane.boundaries().windows(2) {
+            worst = worst.max(dense_curvature(&lane, w[0], w[1], 5000) / lane.curvature_max(w[0], w[1]));
+        }
+    }
+    assert!(worst <= 1.0, "dense / bound = {worst}");
+    assert!(worst > 0.5, "no spline was hard enough to test ({worst})");
 }
 
 #[test]
@@ -464,6 +518,45 @@ fn a_stop_at_a_junction_is_exact_and_lasts_its_dwell() {
     let e = Drive::plan(&lane, &c, &Request { stops: vec![(500.0, 1.0)], ..Request::cruising(15.0) })
         .unwrap_err();
     assert!(e.0.contains("500"), "{e}");
+}
+
+#[test]
+fn a_start_speed_the_lane_cannot_brake_from_is_refused_not_replaced() {
+    // Hatchback (brake 3 m/s², jerk 0.6): the stop needs v²/6 + 2.5 v metres, which is 60 m at 12.90 m/s.
+    // Criterion: 12.8 m/s plans and starts at 12.8; 13.0 is refused in words. Control: the first
+    // version returned Ok with `state(0).speed` 12.93 for a request of 30.
+    let lane = Lane::from_points(&[[0.0; 3], [60.0, 0.0, 0.0]], CurveKind::Polyline, 0.0).unwrap();
+    let c = Chassis::of_class(VehicleClass::Hatchback);
+    let ask = |v: f64| Drive::plan(&lane, &c, &Request { start_speed: v, ..Request::cruising(30.0) });
+    assert!(stopping_distance(12.8, 3.0, 0.6) < 60.0 && stopping_distance(13.0, 3.0, 0.6) > 60.0);
+    for v in [13.0, 30.0] {
+        let e = ask(v).unwrap_err();
+        assert!(e.0.contains("start speed") && e.0.contains("cannot be braked"), "{e}");
+    }
+    // Whatever it plans, it starts at the speed asked (the property the refusal protects).
+    for v in [0.0, 2.0, 7.5, 12.8] {
+        assert!((ask(v).unwrap().state(1e-12).speed - v).abs() < 1e-6, "{v}");
+    }
+    // The end speed the lane cannot reach: 10 m from rest cannot give 20 m/s.
+    let short = Lane::from_points(&[[0.0; 3], [10.0, 0.0, 0.0]], CurveKind::Polyline, 0.0).unwrap();
+    let e = Drive::plan(&short, &c, &Request { end_speed: 20.0, ..Request::cruising(30.0) }).unwrap_err();
+    assert!(e.0.contains("end speed") && e.0.contains("cannot be reached"), "{e}");
+    assert!(Drive::plan(&short, &c, &Request { end_speed: 3.0, ..Request::cruising(30.0) }).is_ok());
+}
+
+#[test]
+fn a_drive_with_a_trailer_is_refused_on_a_lane_it_cannot_follow() {
+    // plan alone does not know the trailer; plan_articulated does. A 9 m arc takes the tractor's
+    // steering (23°) but not the 10.81 m axle's jackknife.
+    let points = [[0.0, 0.0, 0.0], [80.0, 0.0, 0.0], [80.0, 80.0, 0.0]];
+    let tight = Lane::from_points(&points, CurveKind::Polyline, 9.0).unwrap();
+    let wide = Lane::from_points(&points, CurveKind::Polyline, 14.0).unwrap();
+    let c = Chassis::of_class(VehicleClass::ArticulatedLorry);
+    let art = Articulation::lorry(10.81);
+    assert!(Drive::plan(&tight, &c, &Request::cruising(6.0)).is_ok(), "the control: plain plan accepts");
+    let e = Drive::plan_articulated(&tight, &c, &art, &Request::cruising(6.0)).unwrap_err();
+    assert!(e.0.contains("jackknife"), "{e}");
+    assert!(Drive::plan_articulated(&wide, &c, &art, &Request::cruising(6.0)).is_ok());
 }
 
 #[test]
@@ -743,7 +836,7 @@ fn the_trailer_axles_are_the_layouts() {
 }
 
 #[test]
-fn the_same_request_gives_the_same_bits() {
+fn the_same_request_gives_the_same_bits_here() {
     let mut rng = Rng(21);
     let lane = polyline_lane(&mut rng);
     let a = drive(&lane, VehicleClass::Van, 20.0);

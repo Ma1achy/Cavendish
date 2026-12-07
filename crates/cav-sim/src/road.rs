@@ -44,7 +44,10 @@
 //! ## What it may depend on
 //! The crate's own [`crate::vehicle`] (for a class's wheelbase and centre of mass) and the
 //! private path geometry [`crate::curve`]. No files, no clock, no threads: every function is pure,
-//! and the same lane and request give the same bits on any machine.
+//! and the same lane and request give the same bits on one platform and any thread count. **Not yet
+//! across platforms**: the heading, the steering and the centre use the platform's `atan2`, `atan`,
+//! `sin` and `cos` (the lane's own arcs use `cav_core::trig`); when a drive joins the read they move to
+//! the portable routines.
 //!
 //! ## What is not here yet
 //! Junction stops are a list of distances and dwells in the [`Request`]; when TASK-S29-06's
@@ -123,8 +126,8 @@ impl Limits {
             | VehicleClass::Saloon
             | VehicleClass::Suv
             | VehicleClass::ElectricHatchback
-            | VehicleClass::Supermini => (33.3, 2.6, 3.0, 6.5, 2.0, 35.0 * deg),
-            VehicleClass::Van => (33.3, 2.6, 3.0, 6.5, 2.0, 35.0 * deg),
+            | VehicleClass::Supermini
+            | VehicleClass::Van => (33.3, 2.6, 3.0, 6.5, 2.0, 35.0 * deg),
             VehicleClass::Bus => (25.0, 1.2, 1.5, 5.0, 0.981, 39.0 * deg),
             VehicleClass::RigidLorry => (25.0, 1.3, 2.5, 5.0, 1.0, 39.0 * deg),
             VehicleClass::ArticulatedLorry => (25.0, 1.0, 2.5, 5.0, 1.0, 39.0 * deg),
@@ -244,15 +247,18 @@ fn norm(a: V) -> f64 {
 #[derive(Clone, Debug)]
 pub struct Lane {
     route: Route,
+    /// The distances of the route's piece boundaries, metres, ends included.
+    edges: Vec<f64>,
+    /// An upper bound on `|κ|` over each piece, 1/m: exact for a line and an arc, **certified**
+    /// for a cubic (branch and bound, within [`CURVATURE_TOLERANCE`] of the largest found).
+    bound: Vec<f64>,
 }
 
-/// How far into a zone the curvature is sampled, and how many samples (plus the two ends).
-const CURVATURE_SAMPLES: usize = 64;
-/// The factor on the sampled curvature of a cubic piece: the largest curvature between samples
-/// can exceed the largest sample (`the_sampled_curvature_bounds_a_cubics_curvature` measures by
-/// how much).
-const CUBIC_CURVATURE_MARGIN: f64 = 1.01;
-/// A turn of the tangent across a joint, radians, above which the lane has a corner.
+/// The relative slack of a cubic piece's curvature bound: the bound is at most this much above
+/// the largest curvature it found.
+const CURVATURE_TOLERANCE: f64 = 1.0e-3;
+/// A turn of the tangent across a joint above which the lane has a corner: the length of the
+/// difference of the two unit tangents (a chord, equal to the angle in radians to 1e-12).
 const CORNER: f64 = 1.0e-6;
 
 impl Lane {
@@ -270,7 +276,22 @@ impl Lane {
         };
         let radii = vec![corners; points.len()];
         let route = Route::new(points, through, &radii).map_err(RoadError)?;
-        let lane = Self { route };
+        let mut edges = vec![0.0];
+        edges.extend(route.joints());
+        edges.push(route.length());
+        let bound: Vec<f64> = edges
+            .windows(2)
+            .map(|w| route.curvature_bound(0.5 * (w[0] + w[1]), CURVATURE_TOLERANCE))
+            .collect();
+        if let Some(k) = bound.iter().position(|b| !b.is_finite()) {
+            return err(format!(
+                "the lane's curvature cannot be bounded between {:.2} m and {:.2} m: the curve has a cusp or a loop \
+                 too tight to drive; move its points apart",
+                edges[k],
+                edges[k + 1]
+            ));
+        }
+        let lane = Self { route, edges, bound };
         for &joint in &lane.route.joints() {
             let (before, after) = (lane.route.tangent(joint - 1.0e-9), lane.route.tangent(joint));
             let turn = norm(sub(after, before));
@@ -332,30 +353,21 @@ impl Lane {
 
     /// The distances of the lane's piece boundaries, metres, ends included.
     fn boundaries(&self) -> Vec<f64> {
-        let mut out = vec![0.0];
-        out.extend(self.route.joints());
-        out.push(self.length());
-        out
+        self.edges.clone()
     }
 
-    /// The largest `|κ|` over `[lo, hi]`, 1/m: exact for a line or an arc, the largest of 66
-    /// samples times [`CUBIC_CURVATURE_MARGIN`] for a cubic piece.
+    /// An upper bound on `|κ|` over `[lo, hi]`, 1/m: that of the piece holding the middle (so a
+    /// stop inside a cubic piece does not change it).
     fn curvature_max(&self, lo: f64, hi: f64) -> f64 {
-        let width = hi - lo;
-        let mut worst = 0.0_f64;
-        let at = |u: f64| self.route.turning(lo + width * u);
-        worst = worst.max(norm(at(1.0e-9))).max(norm(at(1.0 - 1.0e-9)));
-        for i in 0..CURVATURE_SAMPLES {
-            worst = worst.max(norm(at((i as f64 + 0.5) / CURVATURE_SAMPLES as f64)));
-        }
-        if self.route.is_exact_curve(lo + 0.5 * width) { worst } else { worst * CUBIC_CURVATURE_MARGIN }
+        let mid = 0.5 * (lo + hi);
+        let k = self.edges.partition_point(|&e| e <= mid).saturating_sub(1).min(self.bound.len() - 1);
+        self.bound[k]
     }
 
     /// The smallest radius of curvature of the lane, metres (`f64::INFINITY` for a straight lane).
     #[must_use]
     pub fn min_radius(&self) -> f64 {
-        let b = self.boundaries();
-        let worst = b.windows(2).map(|w| self.curvature_max(w[0], w[1])).fold(0.0, f64::max);
+        let worst = self.bound.iter().copied().fold(0.0, f64::max);
         if worst > 0.0 { 1.0 / worst } else { f64::INFINITY }
     }
 }
@@ -617,6 +629,23 @@ impl Drive {
             let reach = largest(to, cap, |y| span(y, to, lim) <= len);
             x[k] = x[k].min(reach);
         }
+        // The passes may have lowered the ends below what was asked: refuse, never quietly replace.
+        if x[0] < request.start_speed - 1.0e-9 {
+            return err(format!(
+                "start speed {} m/s cannot be braked to the next stop or bend within the lane: at most {:.3} m/s can (stopping distance {:.2} m, lane {:.2} m)",
+                request.start_speed,
+                x[0],
+                stopping_distance(request.start_speed, lim.brake, lim.jerk),
+                length
+            ));
+        }
+        if x[n - 1] < request.end_speed - 1.0e-9 {
+            return err(format!(
+                "end speed {} m/s cannot be reached within the lane: at most {:.3} m/s can",
+                request.end_speed,
+                x[n - 1]
+            ));
+        }
         // The pieces.
         let mut b = Builder { segs: Vec::new(), t: 0.0, s: 0.0, v: x[0] };
         for k in 0..n - 1 {
@@ -644,6 +673,21 @@ impl Drive {
             start: request.start,
             start_speed: request.start_speed,
         })
+    }
+
+    /// [`Drive::plan`] for a tractor with a trailer: refuses a lane the trailer cannot follow
+    /// ([`Articulation::check_lane`]) as well. Plain `plan` does not know of the trailer.
+    ///
+    /// # Errors
+    /// The trailer's refusal, or `plan`'s.
+    pub fn plan_articulated(
+        lane: &Lane,
+        chassis: &Chassis,
+        trailer: &Articulation,
+        request: &Request,
+    ) -> Result<Self, RoadError> {
+        trailer.check_lane(lane)?;
+        Self::plan(lane, chassis, request)
     }
 
     /// The lane driven.
