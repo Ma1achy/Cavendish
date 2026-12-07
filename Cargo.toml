@@ -56,6 +56,12 @@ serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"]
 # `Instant` that works in a browser too (std's panics on wasm32-unknown-unknown); on native it is
 # std's own, re-exported. Already in the lock through egui.
 web-time = "=1.1.0"
+# The optional live back-end of the profiler (TASK-S25-44, `cav-prof`'s feature `tracy`; free and
+# open source, needs a C++ compiler). `ondemand`: nothing is recorded or queued until a viewer
+# connects, so a span with no viewer is a branch; `only-localhost`: the viewer's port is not opened
+# to the network. Nothing else (no sampling, no context-switch tracing: those need administrator
+# rights on Windows). Never a default of any crate: `cav-prof/tests/graph.rs` checks the graph.
+tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 tokio = { version = "1.54", default-features = false, features = ["rt", "macros", "io-std"] }
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl", "counters"] }
 
