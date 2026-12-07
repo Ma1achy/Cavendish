@@ -1320,7 +1320,7 @@
   title: "The perf tier (cargo xtask perf): a stored baseline per case, history.jsonl and a trend plot; work counters (drained scripts) and leaks fail on any machine, times are recorded and warned on the build PC and fail only on the machine marked as the performance machine (controls: a planted counter change fails both, a planted slowdown fails only when strict, a hand-edited baseline fails)"
 - id: TASK-S25-44
   milestone: S25
-  title: "Optional live back-ends: a tracy feature (spans to zones, counters to plots, GPU scopes to GPU zones, allocations to memory) and a superluminal feature (markers), cav profile run --tracy, nothing in the engine naming a vendor; absent from the crate graph when off (control: the feature on shows it), a span at most 150 ns with no viewer"
+  title: "Optional live back-end (free tools only): a tracy feature (spans to zones, counters to plots, GPU scopes to GPU zones, allocations to memory), cav profile run --tracy, nothing in the engine naming a vendor; absent from the crate graph when off (control: the feature on shows it), a span at most 150 ns with no viewer"
 - id: TASK-S25-45
   milestone: S25
   title: "The profiler's record: the measurements on the build PC (span cost, overhead bounds, the machine's noise floor), ARCHITECTURE, the recipes in docs/extending/profiling.md, the validation report regenerated against the previous tag, PROGRESS"
