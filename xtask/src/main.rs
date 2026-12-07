@@ -9,14 +9,15 @@
 //! cargo xtask demo <slice>       the slice's demo, headless, with screenshots
 //! cargo xtask validate [--report] every validation case, tabulated; missing cases fail
 //! cargo xtask web [build|serve]  the browser build in target/web/dist; with no word, its tier
+//! cargo xtask perf [--update] [--case <id>] [--cpu] [--plot]  the regression tier: counters and leaks fail, times are recorded
 //! cargo xtask profile -- <program> [args]  sample a program's stacks: folded stacks and shares
 //! cargo xtask hooks              install the pre-push hook that runs `quick`
 //! cargo xtask strays [--stop]     leftover processes on this PC: list, or stop those an agent's xtask started
 //! ```
 
 mod demo;
-#[cfg(test)]
 mod json;
+mod perf;
 mod profile;
 mod python;
 #[cfg(test)]
@@ -81,6 +82,17 @@ cargo xtask <tier>
                      http://127.0.0.1:8000/ until stopped; `serve --exit-after <seconds>` stops by
                      itself (scripts always give one: on Windows, stopping cargo can leave
                      xtask.exe serving).
+  perf [--update] [--case <id>] [--cpu] [--plot] [--plant counter|time]
+                     the profiler's regression tier (not part of quick): runs the cases (the drained
+                     flythrough, the tower read, a bake, the leak cycle) with `cav profile run` and holds
+                     them to docs/perf/baseline.json. Work counters and leaks FAIL on any machine. Times
+                     are recorded in docs/perf/history.jsonl and drawn in docs/perf/trend.svg, WARNED
+                     when over the baseline's budget, and FAIL only on the machine marked as the
+                     performance machine (CAV_PERF_STRICT=1, or perf-machine.ron: (host: \"<name>\")).
+                     --update writes the baseline from this run (say in the change why); --case runs one
+                     case; --cpu leaves out the cases that need a graphics adapter; --plot redraws the
+                     trend from the history; --plant shows the tier going red (one more of the biggest
+                     counter, or every time +50 %) and writes nothing.
   profile [--out <file.folded>] [--interval <ms>] [--top <n>] -- <program> [args]
                      runs the program under the sampling profiler (tools/sampler, Windows, no
                      administrator rights; built into target/sampler) at below normal priority:
@@ -135,6 +147,7 @@ fn main() -> ExitCode {
         ["web", "serve", "--exit-after", seconds] => {
             web::exit_after(seconds).and_then(|time| web::serve_forever(&root, Some(time)))
         }
+        ["perf", rest @ ..] => perf::run(&root, rest),
         ["profile", rest @ ..] => profile::run(&root, rest),
         ["hooks"] => hooks(&root),
         ["strays", rest @ ..] => strays::run(&root, rest),
