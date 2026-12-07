@@ -49,8 +49,7 @@ query and 34 to the G1 flight split) are in `plan/tasks.yaml` and `docs/slices/S
 review of PR #354 (the statistics and several exits were wrong in the first draft; `stats_sim.py` checks the
 rest). Not run here: the gpu tier and the demos (nothing built). Calls worth a second look: `prof`
 compiled into native builds by default (flips to opt-in if PR-P2a fails); our own facade rather than
-`tracing`; 12 pairs (24 runs) for a verdict that means something; whether to own Superluminal (paid)
-and run Tracy.
+`tracing`; 12 pairs (24 runs) for a verdict that means something; whether to run Tracy (free).
 
 ## Research: vehicles done properly (2 Dec 2026) — TASK-S6-21, `docs/research/vehicles.md`, PR #352, reviewed twice, merged
 
@@ -2144,7 +2143,7 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 - **Cloud sessions** are started by the loop in a minimised console window (`claude --cloud` needs a
   console); their work comes back as a pushed branch. The first one: `research/s3-sparse-voxel-structures`.
 
-## The log memtest's flake (PR 390, TASK-S4-14b)
+## The log memtest's flake (PR 390, TASK-S4-28)
 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`

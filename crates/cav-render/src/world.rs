@@ -2163,6 +2163,13 @@ pub struct WorldGpu {
     /// The last prepared frame's stand-in regions ([`stand_in_groups`]): how many, and how many
     /// share the last stencil value.
     pub regions: (usize, usize),
+    /// The swap log (`TASK-S25-55`): when set (`Some`), each prepared frame's drawn items
+    /// ([`WorldGpu::drawn`], stand-ins included) are given to it, so that it holds which node
+    /// changed level, in which frame, from what to what. Off (`None`) in the application; a
+    /// test or a capture sets it to a new [`cav_sim::world::swap_log::SwapLog`] before the first
+    /// frame. Frames are counted by the log, one a prepare: a test that prepares a frame twice
+    /// counts it twice.
+    pub swap_log: Option<Box<cav_sim::world::swap_log::SwapLog>>,
     /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -3224,6 +3231,9 @@ impl WorldGpu {
             if i < ready_bricks { (regions.of_ready(*key), false) } else { (region_of_standing[key], true) }
         };
         self.drawn.extend(order.iter().map(|(key, _)| *key));
+        if let Some(log) = &mut self.swap_log {
+            log.observe(&self.drawn);
+        }
 
         // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
         // something of this camera's not yet ready (its finer partner in the band is missing).
