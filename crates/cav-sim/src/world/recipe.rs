@@ -22,7 +22,7 @@ use crate::spec::SpecError;
 #[serde(deny_unknown_fields)]
 pub enum ExprSpec {
     /// A constant, metres (or a dimensionless factor), within ±1e8.
-    Const(f64),
+    Const(#[schemars(extend("x-unit" = "m"))] f64),
     /// Value noise on a lattice of spacing `2^spacing_log2` metres, in `[−amplitude, amplitude]`.
     Value {
         /// Base-2 logarithm of the lattice spacing, metres, −16 to 40.
@@ -118,6 +118,16 @@ impl From<&ExprSpec> for Expr {
     }
 }
 
+impl LayerSpec {
+    /// The world material index this layer names.
+    #[must_use]
+    pub const fn material(&self) -> u8 {
+        match self {
+            Self::Slab { material, .. } | Self::HeightField { material, .. } => *material,
+        }
+    }
+}
+
 impl From<&LayerSpec> for Layer {
     fn from(spec: &LayerSpec) -> Self {
         match spec {
@@ -129,6 +139,49 @@ impl From<&LayerSpec> for Layer {
                 bottom: *bottom,
                 height: height.into(),
             },
+        }
+    }
+}
+
+impl From<&Expr> for ExprSpec {
+    fn from(expr: &Expr) -> Self {
+        let b = |e: &Expr| Box::new(Self::from(e));
+        match expr {
+            Expr::Const(v) => Self::Const(*v),
+            Expr::Value { spacing_log2, amplitude, salt } => {
+                Self::Value { spacing_log2: *spacing_log2, amplitude: *amplitude, salt: *salt }
+            }
+            Expr::Sines { wavelength, salt } => Self::Sines { wavelength: *wavelength, salt: *salt },
+            Expr::Add(x, y) => Self::Add(b(x), b(y)),
+            Expr::Mul(x, y) => Self::Mul(b(x), b(y)),
+            Expr::Min(x, y) => Self::Min(b(x), b(y)),
+            Expr::Max(x, y) => Self::Max(b(x), b(y)),
+            Expr::Abs(x) => Self::Abs(b(x)),
+        }
+    }
+}
+
+impl From<&Layer> for LayerSpec {
+    fn from(layer: &Layer) -> Self {
+        match layer {
+            Layer::Slab { material, lo, hi } => Self::Slab { material: *material, lo: *lo, hi: *hi },
+            Layer::HeightField { material, lo, hi, bottom, height } => Self::HeightField {
+                material: *material,
+                lo: *lo,
+                hi: *hi,
+                bottom: *bottom,
+                height: height.into(),
+            },
+        }
+    }
+}
+
+impl From<&Recipe> for RecipeSpec {
+    fn from(recipe: &Recipe) -> Self {
+        Self {
+            version: cav_core::recipe::RECIPE_VERSION,
+            seed: recipe.seed,
+            layers: recipe.layers.iter().map(LayerSpec::from).collect(),
         }
     }
 }
@@ -167,6 +220,25 @@ impl RecipeSpec {
             )));
         }
         self.recipe().validate().map_err(|e| SpecError(e.0))
+    }
+
+    /// Validates this recipe inside a [`super::WorldSpec`] that defines `materials` world
+    /// materials, prefixing paths with `world.` and checking every layer's material index against
+    /// `0 .. materials`.
+    ///
+    /// # Errors
+    /// When [`Self::validate`] fails or any layer names a material at or above `materials`.
+    pub fn validate_in_world(&self, materials: usize) -> Result<(), SpecError> {
+        self.validate().map_err(|e| SpecError(format!("world.{}", e.0)))?;
+        for (n, layer) in self.layers.iter().enumerate() {
+            let m = usize::from(layer.material());
+            if m >= materials {
+                return Err(SpecError(format!(
+                    "world.recipe.layers[{n}].material: {m} is not one of the world's {materials} materials"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// A generator for the recipe, once it is valid.
