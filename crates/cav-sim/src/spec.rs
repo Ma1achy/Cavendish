@@ -1787,7 +1787,10 @@ mod tests {
     /// Library scenes added after the hash's anchor commit (the one before folders): they had no
     /// bytes then to be held to, so the hash leaves them out. Each must still write no folder
     /// (the loop over the whole library in `folders_save_and_cost_nothing_unused`).
-    const ADDED_SINCE_THE_ANCHOR: [&str; 4] = ["exact-solids", "cut-cells", "plane", "planet"];
+    /// `thin3d` (TASK-S25-62) is one: a new scene has no pre-folders bytes, so a value for it cannot
+    /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
+    /// "writes no folder" by the loop, rather than given a value taken from the code under test.
+    const ADDED_SINCE_THE_ANCHOR: [&str; 5] = ["exact-solids", "cut-cells", "plane", "planet", "thin3d"];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
     /// [`ADDED_SINCE_THE_ANCHOR`].
