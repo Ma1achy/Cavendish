@@ -2395,6 +2395,7 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 
 pub mod base;
 pub mod clipmap;
+pub mod emitters;
 pub mod inner;
 pub mod local;
 pub mod lod_audit;
