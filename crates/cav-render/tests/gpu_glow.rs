@@ -14,9 +14,7 @@ use cav_gpu::Gpu;
 use cav_render::{Frame, Renderer};
 use cav_sim::world::clipmap::{WorldFrame, level_count, levels, lod_centre, ring};
 use cav_sim::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
-use cav_sim::{
-    DrawStyle, GlowMode, GlowSpec, NamedView, PaneContent, Projection, SceneSpec, ViewSpec,
-};
+use cav_sim::{DrawStyle, GlowMode, GlowSpec, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
 fn spec(glow: bool, colour: &str) -> WorldSpec {
     let mut grass = MaterialSpec::plain("grass", 1800.0, colour);

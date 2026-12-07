@@ -128,7 +128,7 @@ impl GlowSpec {
         }
         match crate::world::parse_colour(&self.colour) {
             None => Err(SpecError(format!("{at}.colour: `{}` is not a colour `#rrggbb`", self.colour))),
-            Some(rgb) if rgb == [0, 0, 0] => {
+            Some([0, 0, 0]) => {
                 Err(SpecError(format!("{at}.colour: `{}` is black, which has no hue to scale", self.colour)))
             }
             Some(_) => Ok(()),
@@ -536,7 +536,9 @@ mod tests {
             let why = lamp(bad, "#ffb060").validate("materials[0]").unwrap_err().0;
             assert!(why.starts_with("materials[0].glow.radiance"), "{bad}: {why}");
         }
-        for (hue, word) in [("#000000", "black"), ("ffb060", "colour"), ("#ffb06", "colour"), ("#gggggg", "colour")] {
+        for (hue, word) in
+            [("#000000", "black"), ("ffb060", "colour"), ("#ffb06", "colour"), ("#gggggg", "colour")]
+        {
             let why = lamp(5.0, hue).validate("materials[0]").unwrap_err().0;
             assert!(why.starts_with("materials[0].glow.colour") && why.contains(word), "{hue}: {why}");
         }
@@ -552,7 +554,10 @@ mod tests {
             let read: MaterialSpec = ron::from_str(&src).expect("the data reads; only validate refuses");
             assert!(read.validate("m").is_err(), "{text}");
         }
-        assert_eq!(validate(&[lamp(f64::NAN, "#ffb060")]).unwrap_err().0.split(':').next(), Some("materials[0].glow.radiance"));
+        assert_eq!(
+            validate(&[lamp(f64::NAN, "#ffb060")]).unwrap_err().0.split(':').next(),
+            Some("materials[0].glow.radiance")
+        );
     }
 
     #[test]
@@ -562,7 +567,8 @@ mod tests {
         // luminance (0.2126 R + 0.7152 G + 0.0722 B = radiance); white at 40 is 40 each way.
         // Control: the sRGB bytes of the two hues are not equal-luminance, so a glow that used the
         // colour as it stands would differ (checked).
-        let luminance = |c: [f32; 3]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+        let luminance =
+            |c: [f32; 3]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
         let a = lamp(10.0, "#ffb060").glow.unwrap().linear_rgb();
         let b = lamp(20.0, "#ffb060").glow.unwrap().linear_rgb();
         for k in 0..3 {
@@ -594,6 +600,9 @@ mod tests {
         assert_eq!(rows[1][3], 2.0);
         lit[1].glow.as_mut().unwrap().mode = GlowMode::Surface;
         assert_eq!(glow_palette(&lit)[1][3], 1.0);
-        assert_eq!(plain.iter().map(MaterialSpec::rgb).collect::<Vec<_>>(), lit.iter().map(MaterialSpec::rgb).collect::<Vec<_>>());
+        assert_eq!(
+            plain.iter().map(MaterialSpec::rgb).collect::<Vec<_>>(),
+            lit.iter().map(MaterialSpec::rgb).collect::<Vec<_>>()
+        );
     }
 }

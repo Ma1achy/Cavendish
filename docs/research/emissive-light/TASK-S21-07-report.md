@@ -50,3 +50,11 @@ Memory: `GlowSpec` is on `MaterialSpec`, which a scene holds a handful of (at mo
 
 - The WGSL does not read glow (S21-06's beauty look and S21-10's volume do).
 - `cav-app` could not be compiled on this box (the winit crate rejects the platform here); it uses `MaterialSpec` only through its spec list and `plain`, and I changed no file in it.
+
+## Tiers run on the cloud box
+
+- `cargo fmt`, `cargo clippy -p cav-core -p cav-sim -p cav-engine -p cav-render --all-targets -- -D warnings`: clean. `scripts/style_check.py`: clean.
+- `cargo test`: `cav-render --lib` (61 pass), `cav-sim --test glow --test body_draw`, `cav-engine --test glow_frame --test world_saving`, `cav-core --lib glow`: pass. `cav-sim --lib`: 284 pass, 2 fail (`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`); **both fail identically on `origin/main`** (checked in a clean worktree), the platform's `sin`/`cos`, pre-existing and not touched.
+- `slow_the_undo_history_is_bounded_by_bytes` (`cav-memtest --test spec_bounds`, release): pass.
+- `cargo xtask quick` and `cav-app` were not run: `winit` does not build on this box. The workspace-wide check fails only there.
+- `origin/main` merged at the end (already up to date at the last merge).

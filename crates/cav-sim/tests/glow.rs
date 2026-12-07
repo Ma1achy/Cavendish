@@ -8,7 +8,9 @@ use cav_core::voxel::VoxTree;
 use cav_core::voxel::glow::{FULL, GlowSidecar};
 use cav_sim::body_draw::BodyDraw;
 use cav_sim::voxel_view::{Colouring, Extras, LeafField, Look, Overlay, voxel_frame_drawn};
-use cav_sim::world::{BaseSpec, LodSpec, RecipeSpec, SavedWorld, StreamSpec, World, WorldReadSpec, WorldSpec};
+use cav_sim::world::{
+    BaseSpec, LodSpec, RecipeSpec, SavedWorld, StreamSpec, World, WorldReadSpec, WorldSpec,
+};
 use cav_sim::{GlowMode, GlowSpec, MaterialSpec, SceneSpec, dev};
 
 fn glowing(radiance: f64) -> MaterialSpec {
@@ -108,7 +110,8 @@ fn a_saved_world_keeps_its_glow_and_a_world_without_keeps_its_bytes() {
     // spec); a file whose glow mode byte is unknown is refused. Control: the glowing world's bytes
     // differ from the plain one's.
     let mut spec = one_material_world();
-    spec.materials[0].glow = Some(GlowSpec { colour: "#ff6a20".into(), radiance: 40.0, mode: GlowMode::Volume });
+    spec.materials[0].glow =
+        Some(GlowSpec { colour: "#ff6a20".into(), radiance: 40.0, mode: GlowMode::Volume });
     let with = SavedWorld::new(spec.clone()).unwrap().to_bytes().unwrap();
     let back = SavedWorld::from_bytes(&with).unwrap();
     assert_eq!(back.spec().materials[0].glow, spec.materials[0].glow);
@@ -132,7 +135,8 @@ fn the_world_s_frame_holds_glow_beside_the_colours() {
     let mut spec = one_material_world();
     let plain = World::new(&spec);
     assert!(plain.glow.is_empty());
-    spec.materials[0].glow = Some(GlowSpec { colour: "#ff6a20".into(), radiance: 40.0, mode: GlowMode::Surface });
+    spec.materials[0].glow =
+        Some(GlowSpec { colour: "#ff6a20".into(), radiance: 40.0, mode: GlowMode::Surface });
     let lit = World::new(&spec);
     assert_eq!(plain.colours, lit.colours);
     assert_eq!(lit.glow.len(), 1);
