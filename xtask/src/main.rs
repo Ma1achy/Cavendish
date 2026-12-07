@@ -15,6 +15,7 @@
 //! ```
 
 mod demo;
+mod guard;
 #[cfg(test)]
 mod json;
 mod profile;
@@ -108,6 +109,21 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let root = root();
     let started = Instant::now();
+    // One tier at a time on this machine, and the jobs fitted to its memory (`guard`).
+    let _lock = if guard::needs_lock(&args) && std::env::var_os(guard::LOCKED_ENV).is_none() {
+        match guard::acquire(&guard::lock_path(), &args.join(" "), |line| eprintln!("xtask: {line}")) {
+            Ok(lock) => Some(lock),
+            Err(why) => {
+                eprintln!("xtask: FAILED: {why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    if guard::needs_lock(&args) {
+        eprintln!("xtask: {}", guard::plan().note);
+    }
     // This run's record, so that `strays --stop` knows what it started (removed at the end).
     // Only an agent's run is recorded (Claude Code sets CLAUDECODE): the owner's never are.
     let _record = strays::Record::start(&root, &args, std::env::var_os("CLAUDECODE").is_some());
@@ -167,28 +183,19 @@ fn root() -> PathBuf {
 /// `cargo` with the given arguments, run in the workspace root.
 fn cargo(root: &Path, args: &[&str]) -> Command {
     let mut command = crate::gentle(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    // At most the cores less two, so the owner's desktop keeps two (CONTRIBUTING.md, "Processes").
-    let jobs = jobs(
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
-        std::env::var("CAV_JOBS").ok().as_deref(),
-    );
+    // At most the cores less two, and fewer when the memory budget holds fewer (`guard`): the
+    // build PC froze when two tiers ran 10 test threads each (6 December 2026).
+    let plan = guard::plan();
     if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        command.env("CARGO_BUILD_JOBS", plan.jobs.to_string());
     }
     if std::env::var_os("NEXTEST_TEST_THREADS").is_none() {
-        command.env("NEXTEST_TEST_THREADS", jobs.to_string());
+        command.env("NEXTEST_TEST_THREADS", plan.threads.to_string());
     }
+    // What this starts is under the lock `main` took: an xtask run inside it must not wait for it.
+    command.env(guard::LOCKED_ENV, "1");
     command.current_dir(root).args(args);
     command
-}
-
-/// How many jobs cargo and nextest may run at once: `CAV_JOBS` when it is a number from 1 up,
-/// else the machine's `cores` less two, at least one.
-fn jobs(cores: usize, asked: Option<&str>) -> usize {
-    asked
-        .and_then(|a| a.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(cores.saturating_sub(2).max(1))
 }
 
 /// A command for `program` that runs below normal priority on Windows, so that the owner's
@@ -297,12 +304,8 @@ mod tests {
     #[test]
     fn what_xtask_starts_runs_below_normal_with_jobs_to_spare() {
         // The job cap: cores less two, at least one, and CAV_JOBS when it is a count.
-        assert_eq!(super::jobs(12, None), 10);
-        assert_eq!(super::jobs(2, None), 1);
-        assert_eq!(super::jobs(1, None), 1);
-        assert_eq!(super::jobs(12, Some("3")), 3);
-        assert_eq!(super::jobs(12, Some("0")), 10, "zero is not a count of jobs");
-        assert_eq!(super::jobs(12, Some("many")), 10);
+        assert_eq!(super::guard::jobs(12, None), 10);
+        assert_eq!(super::guard::jobs(12, Some("3")), 3);
         let cargo = super::cargo(std::path::Path::new("."), &["--version"]);
         let set: Vec<_> =
             cargo.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))).collect();

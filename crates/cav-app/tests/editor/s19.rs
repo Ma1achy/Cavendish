@@ -503,8 +503,8 @@ fn a_body_s_cards_come_in_the_design_s_order_each_with_a_menu() {
     rig.shell.run("select body 1").unwrap();
     rig.frames(vec![vec![], vec![], vec![]]);
     let cards = order(&rig);
-    let expected =
-        ["transform", "shape", "material", "motion", "lifetime", "info"].map(|c| format!("inspector/{c}"));
+    let expected = ["transform", "shape", "material", "motion", "lifetime", "contact", "info"]
+        .map(|c| format!("inspector/{c}"));
     assert_eq!(cards, expected);
     for card in &expected {
         assert!(rig.shell.layout().button(&format!("menu {card}")).is_some(), "{card} has a ⋮");

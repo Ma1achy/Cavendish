@@ -6,8 +6,21 @@
 A material is a `MaterialSpec` (`crates/cav-sim/src/materials.rs`): a label, a density in kg/m³,
 a colour `#rrggbb`, and where it has them its Young's modulus (Pa), Poisson's ratio, thermal
 conductivity (W/(m K)), specific heat (J/(kg K)) and linear expansion (1/K), with where the numbers
-come from. Only the density is read by the forward model today; the others wait for rigid dynamics
-(S7) and heat (S13). The world volume (S4) uses the same kind of material, by index.
+come from. Only the density is read by the forward model today; the elastic numbers wait for
+more of rigid dynamics (S7) and the thermal ones for heat (S13). The world volume (S4) uses the same
+kind of material, by index.
+
+**Friction and restitution (S7).** A material may say how its surface rubs and bounces: `friction`
+(dimensionless, 0 to 5) and `restitution` (0 dead to 1 elastic). A contact takes them from **the leaf's
+material at the contact**, so a body of two materials rubs differently on each face, and a world
+volume's cells carry their materials' numbers. A pair's friction is `√(μ_a μ_b)` and its restitution
+the larger of the two (`dynamics::pair_friction`, `pair_restitution`); a surface that names none has
+μ = 0.5 and e = 0. A body's `contact.friction` / `contact.restitution` and the floor's own
+(`floor.friction`, `floor.restitution`) replace the material's for that body or the floor. Both are
+written only when set, so the library and every older scene keep their bytes; `scenes/materials.ron`
+names none yet (a number there wants a source, as every entry's does), so a library material rubs as
+the default until it is given one. They are in the dynamics stage's key for the materials a contact
+body is made of, and nowhere else.
 
 ## A material for every scene: the library
 

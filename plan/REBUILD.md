@@ -66,8 +66,9 @@ and it is a tool a person or an agent can explore interactively, at scales up to
 | `cav-sim` | bodies (rigid, skinned, displaced), paths and populations, rigid dynamics and voxel contact, fluids (uniform then adaptive), the scene spec and its library, bundles and datasets | `cav-core` |
 | `cav-gpu` | wgpu device, buffers, the WGSL kernels (tree walk, response dot product, fluid, voxeliser), parity harness | `cav-core` |
 | `cav-engine` | the engine: owns a scene, runs stages, caches by spec hash, exposes the command/query API, the event log | `cav-sim`, `cav-gpu` |
+| `cav-debug` | the host that lets the console, the CLI, MCP and the window read the profiler (counter sets, summaries, span trees; S25, TASK-S25-41): the engine may not read a profiler value, so this crate does | `cav-engine`, `cav-prof` |
 | `cav-render` | the big-scene renderer (§5) | `cav-core`, `cav-gpu` |
-| `cav-app` | the egui application | `cav-engine`, `cav-render` |
+| `cav-app` | the egui application | `cav-engine`, `cav-render`, `cav-debug` |
 | `cav` (bin) | CLI, headless runs, the MCP server | `cav-engine`, `cav-render` (offscreen) |
 | `cav-py` | Python bindings (later slice) | `cav-engine` |
 | `oracle` | test-only: v1's `gravity` + `instrument` at tag `v1-final` (`56df4ab`) as a git dev-dependency, plus George's anchors as fixtures | `cav-core` (dev) |

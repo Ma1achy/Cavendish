@@ -97,3 +97,53 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 7 }
+
+# ---- Memory (the build PC froze on 6 December 2026: 24 GB, two tiers at once) -----------------------
+#
+# THE RULE. A tier's test threads are slots of 512 MB each (`xtask/src/guard.rs`, SLOT_BYTES), and
+# `cargo xtask` gives the tier as many slots as its memory budget holds: 12 GB by default
+# (CAV_MEM_GB changes it), less what the machine has free, so at most the cores less two. A test that
+# is heavier than a slot says how many it takes with `threads-required`: nextest then starts it only
+# when that many slots are free and counts them as taken. So the tests running at once never add up
+# to more than slots x 512 MB, and with the margin below to more than the budget. A test is given
+#
+#     threads-required = ceil(1.5 x its measured peak / 512 MB)
+#
+# the peak being the largest resident set of its process, measured in a debug build on a 4-core box
+# (docs/slices/S25.md section 7, "Memory-safe tiers"); the 1.5 is the margin for the owner's 12 cores
+# (the tests that spread over `cav_sim::pool` keep a scratch per thread) and for the allocator.
+# Bands, by the measured peak P: P up to 340 MB none (one slot); to 680 MB 2; to 1,020 MB 3; to
+# 1,360 MB 4; to 1,700 MB 5; to 2,050 MB 6. A test that is measured above 2 GB goes in the
+# `whole-machine` group as well (one at a time) and its band is written the same way. A test
+# that is added and peaks above 340 MB needs a line here: `cargo xtask quick` tells you nothing about
+# it, the next frozen PC does.
+#
+# The tests that open a GPU device (`gpu_`) could not be measured where this was written (no
+# adapter); each is taken as 2 slots (a device and its swap chain of buffers are several hundred MB on
+# Windows) and the flights that read the town back as 6, until `scripts/test_peak_memory.ps1` has
+# been run on the owner's PC and these are set from what it prints.
+
+# Band 6 (peak over 1,700 MB): the rings' half-radii control.
+[[profile.default.overrides]]
+filter = 'test(slow_the_rings_miss_their_tolerance_at_half_the_radii) | test(gpu_no_holes_while_flying) | test(gpu_no_holes_flying_fast) | test(gpu_no_stand_in_over_what_is_ready) | test(gpu_a_stand_in_in_front_of_the_ready_is_drawn_control) | test(gpu_stand_in_regions_from_the_boxes_control) | test(gpu_stand_in_regions_at_speed) | test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/)'
+threads-required = 6
+# Band 5 (1,360 to 1,700 MB): the town read on any thread count, the world store's bound, a world's
+# scenes, and the quick tier's brute-force box overlap.
+[[profile.default.overrides]]
+filter = 'test(slow_the_read_is_the_same_on_any_thread_count_on_town) | test(slow_the_world_store_is_bounded) | test(slow_scenes_with_a_world_keep_their_bits_and_sum_their_channels) | test(the_cells_a_box_overlaps_are_brute_force)'
+threads-required = 5
+# Band 4 (1,020 to 1,360 MB): the walk's W2 and W3, the rings' R1, a turned world; and the
+# `--no-default-features` build, whose compile this measurement could not finish (it fails here on
+# the platform: taken as a band above the 929 MB it had reached).
+[[profile.default.overrides]]
+filter = 'test(validation_slow_the_walk_is_within_its_ledger) | test(validation_slow_the_walk_s_ledger_is_within_its_tolerance) | test(validation_slow_the_walk_s_ledger_is_not_vacuous) | test(slow_held_out_w3) | test(validation_slow_the_rings_reproduce_their_tolerance) | test(slow_turning_nothing_changes_nothing_in_a_world) | test(slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound)'
+threads-required = 4
+# Band 3 (680 to 1,020 MB): the forward store, the town's octree after an edit, a patched read, a
+# chunk voxelised once, the whole town read, and the octree's scoped update.
+[[profile.default.overrides]]
+filter = 'test(slow_the_forward_store_stays_within_its_budget) | test(slow_the_octree_after_an_edit_is_a_fresh_build_on_town) | test(slow_a_patched_read_is_a_fresh_read_within_their_ledgers_on_town_and_world_box) | test(slow_each_chunk_is_voxelised_once_a_read_of_town) | test(slow_the_whole_town_is_read) | test(wl_o4_scoped_update_bounds_reaches_and_matches_fresh_build)'
+threads-required = 3
+# Band 2 (340 to 680 MB): a figure bounded in series and streamed; and every other GPU test.
+[[profile.default.overrides]]
+filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(gpu_)'
+threads-required = 2

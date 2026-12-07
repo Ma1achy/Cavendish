@@ -27,6 +27,16 @@ numbers are not tuned (hysteresis and ring size are starting values for `-55`). 
 
 The owner asked whether voxels can emit light. `docs/research/emissive-light.md` is the note (CPU audit in `docs/research/emissive-light/`): a `glow` field on materials (relative linear radiance, hue and brightness separate; the data look never reads it), an emitter summary on the world octree that adds like the mass moments (integer fluxes and moments, flux-weighted centroid; a rigorous gate, with 0.1 (s/d)^2 only the typical error, about 21 times lower than the worst case), a deterministic world-snapped light volume of ambient cubes filled from a rigorous-gate tree cut with adaptive shadow rays (no temporal flicker; penumbra speckle bounded), flood fill kept only as the cheap web rung, GI later takes emission. TASK-S21-07 to 16 added to `plan/tasks.yaml` (07 to 09 are CPU-only with closed-form oracles; 15 is the voxel GI the plan named but never tasked, 16 puts emission in it). Reviewed 6 Dec: leaf evaluator, cut rule, penumbra rays, ratchet and test controls corrected (PR comment). Nothing measured on a GPU; the note lists what to measure first. Calls for the owner's second look are in its section 10; none blocks S21-07.
 
+## S11, TASK-S11-13 the dataset spec and its sources (5 Dec 2026) — built, not reviewed
+Report: `docs/slices/S11/TASK-S11-13-report.md`; results: `docs/slices/S11.md` §7. All criteria hold in the CPU tiers
+with controls except D7's bar.
+**Question for the owner (D7).** The brief says a stored 1 kg window times M equals the window read with mass M
+"within 2 ulp of |phase| per shot". Measured: worst 417 ulp of |phase| (11 ulp of the larger interferometer phase),
+because the gradiometer is a difference of phases about 50× larger than it. The worst absolute error is 1.03e-15 rad,
+10⁻⁵ of the read's own tolerance (1e-10 rad). May the criterion read "absolute error at most 1e-3 × the read's phase
+tolerance"? The test asserts the written bar is missed and the restated one holds; nothing else moves until you say.
+For George: none.
+
 ## The profiler: research and tasks (2 Dec 2026) — `research/profiler`, PR #354, reviewed twice, merged
 
 The owner ruled that Cavendish gets a full, professional profiler and debug tooling, for people in the
@@ -1585,6 +1595,7 @@ mutation). Left, all minor:
   `surface()` in two test files; a mesh file is resolved against the working directory.
 
 ## Questions for the owner
+- **The case `sim.noise_psd_is_the_model`'s bound (TASK-S11-18, PR 389, 6 Dec 2026; `docs/slices/S11.md` §7).** The case reports the worst |z| over about 200 cells (two seeds, 100 cells each) against 3.0. The measurement over 40 seeds (4 000 cells; the model has no bias, the tails are Student's t with about 29 degrees of freedom) puts that statistic's null median at 3.00 and 50 % of seeds above 3.0: the case passes only because seeds 2026 and 2027 happen to (2.99), and a change to the noise streams or a platform's libm moves it past 3.0 about three times in four with no fault present. I did not move the bound (the rule), and the case is unchanged. Choose: (a) keep 3.0 and read a red case after a stream change as "re-check against `slow_the_psd_z_is_unbiased_over_seeds` first"; (b) a family-wise bound for 200 cells, about 4.3 (the control arms read 69 to 809, so they still fail); or (c) have the case report the bias statistic of that test (its controls: a 3 % level, a 30 % standard error). Recommended: (b), recorded with its derivation. Until answered the case stays as it is.
 - **Carlton & McCabe's closed form and Fig. 3: restated C1–C3 pass criteria (S12, TASK-S12-07 / PR #349, 2 Dec 2026; `docs/slices/S12.md` §3 rows C1–C3 and §7).** Three criteria written in S12's brief missed when measured because Eq. 13 treats the atoms as sitting at the launch height rather than along their flight (`h_atoms = 4.669 m` derived from `Instrument::arms()`, no fit) and because O2's hand-estimated car and rodent bands used far-field / off-patch estimates. The literal rows are kept as `#[ignore]`d failing tests, and the active checks in PR #349 are marked *pending the owner's acceptance*:
   (1) **C1**: Eq. 13 as written within 1e-3 at D = 1,000 m (measured 3.8e-4; at 400 m it is 2.44e-3, falling as D⁻²), the engine's sign change at 9.59 m for h = 12 m tending to √2 h at large h (not 17.0 m), plus `oracle.carlton_eq13_atoms_height` within 3e-4 at 400 m (measured 1.0e-4; built from the engine's arms, so not an independent oracle).
   (2) **C2**: far slopes in [−3.1, −2.9] as written; slopes at 40, 60, 80 m held within 0.05 of Eq. 13 with `h − 4.669 m` (measured 0.027; literal Eq. 13 misses by 0.52, 0.22, 0.12).
