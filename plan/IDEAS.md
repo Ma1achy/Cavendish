@@ -654,6 +654,22 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
+
+## From TASK-S25-41 (debug views and counters on every interface)
+
+- **`overlay.cache` coloured by residency.** The row shows the kept octree's nodes by level
+  (`WorldOverlay::Octree`). Resident, missing and queued chunks coloured differently needs the
+  streaming's resident set handed to the overlay's boxes (`cav-sim::world::lod_view` has no
+  residency; `cav-engine::world::Streaming` does).
+- **A light counters read in `cav-prof`.** `debug dump` and `profile_counters` call
+  `cav_prof::snapshot()`, which also clones the span records and the frame ring; a
+  `counters_snapshot()` that returns only counters and gauges would make a query between frames
+  cost next to nothing.
+- **Menu entries for the views.** The debug views are actions in `actions.ron` with the panel of
+  TASK-S25-42 (a View > Debug submenu, each a `debug show <id> on|off` line).
+- **A `gpu_stats` argument on `profile_start`** with TASK-S25-38's pipeline statistics.
+- **`profile_diff` through `cav profile compare`'s rule** once TASK-S25-40 lands: today a diff is
+  one run each, exact for work counters and with no interval for times.
 - **A counting wrapper over `wgpu::Queue` and `Device`** (TASK-S25-38): PR-G3 checks `gpu.passes` and `gpu.dispatches` against the timing ring's own scopes, but `gpu.draw_calls` and `gpu.bytes_uploaded` are counted at the call sites and checked only equal across runs; a thin wrapper type in `cav-gpu` that every `write_buffer`, `create_buffer` and pass goes through would count them independently.
 - **GPU gauges for the panel** (TASK-S25-38): `Renderer::gpu_timing()` holds per-scope milliseconds; publishing them as `gauge!`s needs names known at compile time, or a gauge-by-handle in `cav-prof`.
 - **Merge the noise terms faster than the cycle into one white term** (TASK-S11-08, note §4.3, §9.3): terms with τ ≤ T/8 are only an aliasing floor; merging them into one white term of the same sampled variance (error ≤ 7×10⁻⁴) removes about a sixth of a 1/f law's 6.6 µs a shot. Not done: it changes the keyed layout of a spec's terms; measure first.

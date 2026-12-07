@@ -240,6 +240,8 @@ pub struct Engine {
     exports: Exports,
     /// What draws figures: the client's.
     drawer: Drawer,
+    /// What reads the profiler for `debug` and `profile` lines (`crate::debug`).
+    pub(crate) debug_host: crate::debug::Slot,
     /// The last spectral window answered, with what it was made from.
     window: std::sync::Mutex<Option<(String, WindowReply)>>,
     /// The last cadence prediction answered, with what it was made from.
@@ -332,6 +334,7 @@ impl Engine {
             run: None,
             exports: Exports::AsNamed,
             drawer: Drawer::default(),
+            debug_host: crate::debug::Slot::default(),
             window: std::sync::Mutex::new(None),
             prediction: std::sync::Mutex::new(None),
             log,
@@ -732,6 +735,7 @@ impl Engine {
         // exports go and how long it waits.
         std::mem::swap(&mut fresh.log, &mut self.log);
         fresh.drawer = std::mem::take(&mut self.drawer);
+        fresh.debug_host = std::mem::take(&mut self.debug_host);
         fresh.exports = self.exports.clone();
         fresh.landed = std::mem::take(&mut self.landed);
         fresh.patience = self.patience;

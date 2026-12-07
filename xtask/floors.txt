@@ -263,7 +263,9 @@
 # TASK-S29-05 (main): quick 1294 + 3 = 1297; TASK-S6-11 (main): quick 1325; merged with TASK-S25-39: quick 1325 + 14 = 1339.
 # TASK-S25-38 (blocking_poll_choke_point in cav-gpu), measured on the build PC after the merge with
 # TASK-S11-08: quick 1360 + 1 = 1361.
-quick 1361
+# Test tiers memory-safe (xtask guard): 11 new quick tests (xtask: guard::tests), quick 1361 -> 1372.
+# fix/crb-case-runtime: 1 new quick test (the_fixed_rule_bound_can_fail): main's 1401 + 1 = 1402.
+quick 1429
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -290,7 +292,9 @@ gpu 106
 # TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
 # slow 80 + 1 = 81.
 # TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
-slow 83
+# TASK-S11-18 (fix/noise-psd-margin): 1 new slow test (cav-sim: slow_the_psd_z_is_unbiased_over_seeds).
+# fix/crb-case-runtime: B4 split into four cases (+3 slow): main's 84 + 3 = 87.
+slow 87
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
