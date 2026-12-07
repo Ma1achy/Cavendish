@@ -59,7 +59,15 @@ mod save;
 pub use cache::{
     Cache, MAX_SAVE_QUEUE_BYTES, RegionSaver, SaveReport, SaverOptions, WriteGate, load_world_save,
 };
-pub use save::{MAX_WORLD_SAVE_BYTES, WorldSave};
+pub use cav_sim::world::saved::{
+    DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, MAX_WORLD_FILE_BYTES, SavedWorld, WORLD_FILE_MAGIC,
+    WORLD_FILE_VERSION,
+};
+pub use save::{
+    MAX_WORLD_SAVE_BYTES, WorldSave, decode_saved_world, decode_saved_world_with_cap,
+    decode_saved_world_with_control, encode_saved_world, encode_saved_world_with_control, load_world_file,
+    load_world_file_with_cap, save_world_file,
+};
 
 /// The most chunks and bricks resident together.
 pub const MAX_RESIDENT: usize = 24_576;
@@ -269,6 +277,34 @@ impl Streaming {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `known_empty`,
+    /// `queue`, `standing`, `keep`, `notes`, `asked`).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::hashset_heap_bytes;
+        let world_bytes =
+            self.world.as_ref().map_or(0, |(_, w)| 16 + size_of::<World>() + w.resident_bytes());
+        let notes_bytes = self.notes.capacity() * size_of::<String>()
+            + self.notes.iter().map(String::capacity).sum::<usize>();
+        world_bytes
+            + self.frame.resident_bytes()
+            + hashset_heap_bytes::<Want>(self.known_empty.capacity())
+            + self.queue.capacity() * size_of::<Want>()
+            + hashset_heap_bytes::<Want>(self.standing.capacity())
+            + hashset_heap_bytes::<Want>(self.keep.capacity())
+            + notes_bytes
+            + self.asked.capacity() * size_of::<u64>()
+    }
+
+    /// Reports resident streaming bytes against `self.caps.bytes` (`PR-M4` single source of truth)
+    /// into `ledger` under `"streaming"`, plus `"region_cache"` if a folder cache is attached.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("streaming", self.resident_bytes() as u64, Some(self.caps.bytes as u64));
+        if let Some(Ok(cache)) = self.cache.as_ref().map(|c| c.lock()) {
+            cache.memory(ledger);
+        }
     }
 
     /// Works out what `spec`'s panes (`views`, those whose `contents` are the scene) and towers

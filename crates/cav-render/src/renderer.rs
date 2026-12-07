@@ -70,15 +70,17 @@ struct Globals {
 pub struct PaneTarget {
     size: [u32; 2],
     samples: u32,
-    colour: wgpu::Texture,
+    colour: crate::tracked::TrackedTexture,
     colour_view: wgpu::TextureView,
     encoded_view: wgpu::TextureView,
     /// The multisampled colour, resolved into `colour`; `None` at one sample a pixel, drawn
     /// straight into `colour`.
     multisampled: Option<wgpu::TextureView>,
+    _multisampled_tex: Option<crate::tracked::TrackedTexture>,
     depth: wgpu::TextureView,
     depth_only_view: wgpu::TextureView,
-    resolved_depth: wgpu::Texture,
+    _depth_tex: crate::tracked::TrackedTexture,
+    resolved_depth: crate::tracked::TrackedTexture,
     resolved_depth_view: wgpu::TextureView,
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
 }
@@ -98,16 +100,20 @@ impl PaneTarget {
     pub fn with_samples(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = |label, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats,
-            })
+            crate::tracked::texture(
+                gpu,
+                crate::tracked::GpuMemoryKind::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats,
+                },
+            )
         };
         use wgpu::TextureUsages as U;
         let colour = texture(
@@ -135,17 +141,19 @@ impl PaneTarget {
             U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
             &[],
         );
+        let msaa_tex = (samples > 1)
+            .then(|| texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[]));
+        let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&view));
         Self {
             size,
             samples,
             colour_view: colour.create_view(&view),
             encoded_view: colour.create_view(&encoded),
-            multisampled: (samples > 1).then(|| {
-                texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[])
-                    .create_view(&view)
-            }),
+            multisampled,
+            _multisampled_tex: msaa_tex,
             depth: depth_tex.create_view(&view),
             depth_only_view: depth_tex.create_view(&depth_only),
+            _depth_tex: depth_tex,
             resolved_depth_view: resolved_depth.create_view(&view),
             resolved_depth,
             depth_resolve_bind_group: std::sync::Mutex::new(None),
@@ -176,7 +184,7 @@ impl PaneTarget {
     /// The finished picture's texture, for reading back.
     #[must_use]
     pub const fn texture(&self) -> &wgpu::Texture {
-        &self.colour
+        self.colour.raw()
     }
 
     /// Depth-only view of the pane's attachment (`samples` samples/pixel), used by the
@@ -190,7 +198,7 @@ impl PaneTarget {
     /// of the last drawn frame (`0.0` at infinity / sky, `1.0` at `near`, larger = closer).
     #[must_use]
     pub const fn resolved_depth(&self) -> &wgpu::Texture {
-        &self.resolved_depth
+        self.resolved_depth.raw()
     }
 
     /// View of [`Self::resolved_depth`].
@@ -239,7 +247,7 @@ fn grow_capacity(needed: u64, current: u64, max_buffer_size: u64) -> Option<u64>
 
 #[derive(Debug)]
 struct GrowBuffer {
-    buffer: Option<wgpu::Buffer>,
+    buffer: Option<crate::tracked::TrackedBuffer>,
     capacity: u64,
     allocs: u64,
 }
@@ -251,8 +259,7 @@ impl GrowBuffer {
 
     fn upload(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &Gpu,
         label: &str,
         contents: &[u8],
         usage: wgpu::BufferUsages,
@@ -261,20 +268,21 @@ impl GrowBuffer {
         if needed == 0 {
             return None;
         }
-        if let Some(new_cap) = grow_capacity(needed, self.capacity, device.limits().max_buffer_size) {
+        if let Some(new_cap) = grow_capacity(needed, self.capacity, gpu.device.limits().max_buffer_size) {
             cav_prof::count!(work, "gpu.buffers_created", 1);
-            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: new_cap,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.buffer = Some(crate::tracked::buffer(
+                gpu,
+                crate::tracked::GpuMemoryKind::Other,
+                label,
+                new_cap,
+                usage | wgpu::BufferUsages::COPY_DST,
+            ));
             self.capacity = new_cap;
             self.allocs += 1;
         }
         let buf = self.buffer.as_ref().expect("allocated above");
-        queue.write_buffer(buf, 0, contents);
-        Some((buf, needed))
+        crate::tracked::write_buffer(gpu, buf, 0, contents);
+        Some((buf.raw(), needed))
     }
 }
 
@@ -282,7 +290,7 @@ impl GrowBuffer {
 /// per-frame `create_buffer_init` and `create_bind_group` allocations.
 #[derive(Debug)]
 struct SceneBuffers {
-    globals: wgpu::Buffer,
+    globals: crate::tracked::TrackedBuffer,
     bind_group: wgpu::BindGroup,
     triangles: GrowBuffer,
     lines: GrowBuffer,
@@ -290,15 +298,16 @@ struct SceneBuffers {
 }
 
 impl SceneBuffers {
-    fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
+    fn new(gpu: &Gpu, globals_layout: &wgpu::BindGroupLayout) -> Self {
         cav_prof::count!(work, "gpu.buffers_created", 1);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let globals = crate::tracked::buffer(
+            gpu,
+            crate::tracked::GpuMemoryKind::Globals,
+            "globals",
+            size_of::<Globals>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
@@ -335,9 +344,12 @@ pub struct Renderer {
     scene_buffers: std::sync::Mutex<SceneBuffers>,
     /// The world's GPU copies (chunk meshes, the brick store), kept between frames.
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
-    /// Profiling only: the last frame's GPU times, ms (cull, ground and bodies, chunks, bricks,
-    /// lines), when the device has timestamp queries (`CAV_GPU_TIMING`).
-    gpu_times: std::sync::Mutex<Option<[f64; 5]>>,
+    /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
+    /// queries (native: `CAV_GPU_TIMING`; the page: when the browser offers `timestamp-query`).
+    timer: crate::gpu_time::GpuTimer,
+    /// [`cav_gpu::blocking_polls`] when the last frame ended, so the next frame's counter is the
+    /// blocking waits made since.
+    polls_seen: std::sync::atomic::AtomicU64,
     /// For tests: the background drawn in this colour instead of the style's
     /// ([`Self::set_background_colour`]).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
@@ -507,7 +519,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(device, &globals_layout));
+        let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(gpu, &globals_layout));
         Self {
             mesh: pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false),
             mesh_xray: pipeline("mesh, x-ray", "vs_mesh", "fs_mesh", Some(&mesh_buffer), true),
@@ -520,7 +532,8 @@ impl Renderer {
             world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
-            gpu_times: std::sync::Mutex::new(None),
+            timer: crate::gpu_time::GpuTimer::new(gpu),
+            polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
             background_colour: std::sync::Mutex::new(None),
             samples,
         }
@@ -695,6 +708,19 @@ impl Renderer {
         (&self.world, &self.world_gpu)
     }
 
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) into `ledger`.
+    pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        crate::scene::body_mesh_cache_memory(ledger);
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
+    }
+
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) and `gpu`'s per-kind
+    /// GPU resource ledger into `ledger`.
+    pub fn memory(&self, gpu: &Gpu, ledger: &mut cav_prof::memory::MemoryLedger) {
+        self.cpu_mesh_memory(ledger);
+        gpu.memory(ledger);
+    }
+
     fn draw_things(
         &self,
         gpu: &Gpu,
@@ -726,17 +752,15 @@ impl Renderer {
             background: [r, g, b, 1.0],
         };
         let device = &gpu.device;
-        let queue = &gpu.queue;
         // Held through `queue.submit` so staged `write_buffer` uploads and command submission stay
         // paired in queue order even if multiple panes or threads share one `Renderer`.
         let mut scene_buffers = self.scene_buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sb = &mut *scene_buffers;
-        queue.write_buffer(&sb.globals, 0, bytemuck::bytes_of(&globals));
+        crate::tracked::write_buffer(gpu, &sb.globals, 0, bytemuck::bytes_of(&globals));
         sb.writes += 1;
         let triangle_bytes = if !things.triangles.is_empty() {
             let out = sb.triangles.upload(
-                device,
-                queue,
+                gpu,
                 "triangles",
                 bytemuck::cast_slice(&things.triangles),
                 wgpu::BufferUsages::VERTEX,
@@ -748,8 +772,7 @@ impl Renderer {
         };
         let line_bytes = if !things.lines.is_empty() {
             let out = sb.lines.upload(
-                device,
-                queue,
+                gpu,
                 "lines",
                 bytemuck::cast_slice(&things.lines),
                 wgpu::BufferUsages::VERTEX,
@@ -762,25 +785,21 @@ impl Renderer {
 
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pane") });
-        let queries = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES).then(|| {
-            device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("timing"),
-                ty: wgpu::QueryType::Timestamp,
-                count: 6,
-            })
-        });
-        if let Some(q) = &queries {
-            encoder.write_timestamp(q, 0);
-        }
+        // The timing ring's slot for this frame (inert without timestamp queries). Reads what
+        // the GPU has finished, never waits for it.
+        let mut timing = self.timer.begin_frame(gpu);
+        timing.frame_begin(&mut encoder);
         if let Some((gpu_world, draw)) = world {
-            gpu_world.cull(&self.world, &mut encoder, draw);
-        }
-        if let Some(q) = &queries {
-            encoder.write_timestamp(q, 1);
+            // A scope only for a pass that runs: `cull` begins none without chunks, and its
+            // timestamps would then never be written.
+            let cull_runs = gpu_world.indirect(draw).0.is_some();
+            let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
+            gpu_world.cull(&self.world, &mut encoder, draw, writes);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
+                timestamp_writes: timing.render_writes("gpu.scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target.multisampled.as_ref().unwrap_or(&target.colour_view),
                     depth_slice: None,
@@ -814,6 +833,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &sb.bind_group, &[]);
             pass.set_stencil_reference(crate::world::READY_STENCIL);
+            timing.statistics_begin(&mut pass);
             if ground.is_some() {
                 pass.set_pipeline(&self.ground);
                 pass.draw(0..6, 0..1);
@@ -825,16 +845,16 @@ impl Renderer {
                 pass.set_vertex_buffer(0, triangles.slice(..bytes));
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
-            if let Some(q) = &queries {
-                pass.write_timestamp(q, 2);
-            }
+            // Inner marks (native only; absent on the page, where the pass scope stands): the
+            // ground and bodies end here, the chunks end inside the world's draw, the bricks
+            // at the world's end and the lines at the pass's.
+            let chunks_start = timing.mark(&mut pass);
+            let mut chunks_end = None;
             if let Some((gpu_world, draw)) = world {
-                gpu_world.draw(&self.world, &mut pass, draw, queries.as_ref());
+                chunks_end = gpu_world.draw(&self.world, &mut pass, draw, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
-            if let Some(q) = &queries {
-                pass.write_timestamp(q, 4);
-            }
+            let lines_start = timing.mark(&mut pass);
             if let Some(bytes) = line_bytes
                 && let Some(lines) = &sb.lines.buffer
             {
@@ -842,9 +862,12 @@ impl Renderer {
                 pass.set_vertex_buffer(0, lines.slice(..bytes));
                 pass.draw(0..6, 0..things.lines.len() as u32);
             }
-            if let Some(q) = &queries {
-                pass.write_timestamp(q, 5);
-            }
+            timing.statistics_end(&mut pass);
+            let edges = timing.pass_edges("gpu.scene");
+            timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
+            timing.between("gpu.scene.chunks", chunks_start, chunks_end);
+            timing.between("gpu.scene.bricks", chunks_end, lines_start);
+            timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
         }
         {
             let layout_id = std::ptr::from_ref(&self.depth_resolve_layout).addr();
@@ -868,6 +891,7 @@ impl Renderer {
             };
             let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth resolve"),
+                timestamp_writes: timing.render_writes("gpu.depth_resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.resolved_depth_view,
                     depth_slice: None,
@@ -884,25 +908,17 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
-        let readback = queries.as_ref().map(|q| {
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timing resolve"),
-                size: 48,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timing read"),
-                size: 48,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            encoder.resolve_query_set(q, 0..6, &resolve, 0);
-            encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, 48);
-            read
-        });
+        timing.frame_end(&mut encoder);
+        timing.resolve(&mut encoder);
         gpu.queue.submit([encoder.finish()]);
+        // Asks for the slot's numbers and returns: they are read two or three frames on.
+        timing.submitted(gpu);
         drop(scene_buffers);
+        // Blocking waits made since the last frame (the picture-taking read-backs make them; a
+        // drawn frame must not: PR-G1).
+        let polls = cav_gpu::blocking_polls();
+        let before = self.polls_seen.swap(polls, std::sync::atomic::Ordering::Relaxed);
+        cav_prof::count!(work, "gpu.blocking_polls", polls.saturating_sub(before));
 
         // Record deterministic GPU command, upload, and world-item counters for this pane draw.
         let scene_bytes =
@@ -928,29 +944,22 @@ impl Renderer {
             cav_prof::count!(work, "gpu.chunks_drawn", chunks_drawn);
             cav_prof::count!(work, "gpu.bricks_marched", bricks_marched);
         }
-
-        if let Some(read) = readback {
-            let slice = read.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            if let Ok(data) = slice.get_mapped_range() {
-                let t: &[u64] = bytemuck::cast_slice(&data);
-                let period = f64::from(gpu.queue.get_timestamp_period()) * 1e-6;
-                let d = |a: usize, b: usize| t[b].saturating_sub(t[a]) as f64 * period;
-                // Index 3 is written between the chunks and the bricks by the world's draw.
-                let chunks = if world.is_some() { d(2, 3) } else { 0.0 };
-                let bricks = if world.is_some() { d(3, 4) } else { 0.0 };
-                *self.gpu_times.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some([d(0, 1), d(1, 2), chunks, bricks, d(4, 5)]);
-            }
-        }
     }
 
-    /// Profiling only: the last frame's GPU times, ms: the cull pass, the ground and bodies, the
-    /// chunks, the bricks and the lines. `None` without timestamp queries (`CAV_GPU_TIMING`).
+    /// The GPU's own time for the newest frame whose numbers have come back (two to three frames
+    /// old): per-pass and inner scopes, the whole frame, the CPU alignment with its uncertainty
+    /// and, with `CAV_GPU_STATS`, the scene pass's shader invocations. `None` until the first
+    /// frame's numbers arrive, and always without timestamp queries (`CAV_GPU_TIMING` natively).
+    /// Reading it never waits for the GPU.
     #[must_use]
-    pub fn gpu_times(&self) -> Option<[f64; 5]> {
-        *self.gpu_times.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub fn gpu_timing(&self) -> Option<crate::gpu_time::GpuFrameTimes> {
+        self.timer.latest()
+    }
+
+    /// The timing ring itself: whether the device can time, frames' numbers read, overflow.
+    #[must_use]
+    pub fn gpu_timer(&self) -> &crate::gpu_time::GpuTimer {
+        &self.timer
     }
 
     /// Draws `frame` at `size` pixels (`[width, height]`) and reads the picture back:

@@ -495,6 +495,18 @@ impl RegionSaver {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).bytes
     }
 
+    /// Reports queued background snapshot bytes and queue cap into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        use cav_prof::memory::btreemap_heap_bytes;
+        let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending_tables = q.pending.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let total = btreemap_heap_bytes::<ChunkKey, u64>(q.saved_hashes.len())
+            + btreemap_heap_bytes::<ChunkKey, u64>(q.in_flight_hashes.len())
+            + pending_tables
+            + q.bytes;
+        ledger.record("region_cache", total as u64, Some(self.shared.options.cap() as u64));
+    }
+
     /// Cumulative [`SaveReport`] recorded so far, without waiting.
     #[must_use]
     pub fn report(&self) -> SaveReport {
@@ -767,6 +779,22 @@ pub fn load_world_save(folder: &Path, grid: &WorldGrid, cap: usize) -> Result<Wo
     Ok(WorldSave::from_loaded_regions(*grid, cap, regions, total_bytes))
 }
 
+/// Atomically writes an encoded `"CAVW"` saved world file to `path` via `.partial` + `sync_all` +
+/// `rename` (`TASK-S24-07`, `K6`).
+pub(super) fn write_world_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write(path, bytes, None).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads an encoded `"CAVW"` saved world file from `path`, checking `metadata().len() <= max_bytes`
+/// **before** allocating or reading (`TASK-S24-07`, `X6`).
+pub(super) fn read_world_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("{}: {} bytes exceeds the {max_bytes} byte cap", path.display(), meta.len()));
+    }
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Streaming's region-file cache (`Cache`), compressed and written behind the frame
 
@@ -887,6 +915,36 @@ impl Cache {
     #[must_use]
     pub fn report(&self) -> SaveReport {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).report
+    }
+
+    /// Resident heap bytes held across cached region slot tables, chunk records, and write-behind queue.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::{btreemap_heap_bytes, hashmap_heap_bytes, hashset_heap_bytes};
+        let q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let region_tables = self.regions.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>();
+        let region_payloads: usize = self
+            .regions
+            .values()
+            .map(|r| r.slots.iter().filter(|s| s.is_some()).count() * 16 + r.bytes)
+            .sum();
+        let queue_bytes = btreemap_heap_bytes::<(u64, ChunkKey), PendingCacheRegion>(q.pending.len())
+            + q.pending.len() * size_of::<[Option<Arc<[u8]>>; SLOTS]>()
+            + q.bytes
+            + hashset_heap_bytes::<(u64, ChunkKey)>(q.in_flight.capacity())
+            + hashmap_heap_bytes::<(u64, ChunkKey), u64>(q.on_disk.capacity());
+        hashmap_heap_bytes::<(u64, ChunkKey), CachedRegion>(self.regions.capacity())
+            + hashset_heap_bytes::<(u64, ChunkKey)>(self.passed_over.capacity())
+            + hashset_heap_bytes::<(u64, ChunkKey)>(self.skipped_regions.capacity())
+            + hashset_heap_bytes::<u64>(self.swept_worlds.capacity())
+            + region_tables
+            + region_payloads
+            + queue_bytes
+    }
+
+    /// Reports resident region-cache bytes and write-behind queue cap into `ledger` under `"region_cache"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("region_cache", self.resident_bytes() as u64, Some(MAX_SAVE_QUEUE_BYTES as u64));
     }
 
     /// Waits for all queued background region writes to land on disk and returns the cumulative

@@ -21,6 +21,7 @@ cav-infer = { path = "crates/cav-infer" }
 cav-memtest = { path = "crates/cav-memtest" }
 cav-plot = { path = "crates/cav-plot" }
 cav-prof = { path = "crates/cav-prof" }
+cav-prof-alloc = { path = "crates/cav-prof-alloc" }
 cav-render = { path = "crates/cav-render" }
 cav-sim = { path = "crates/cav-sim" }
 cav-validate = { path = "crates/cav-validate" }
@@ -57,7 +58,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"]
 # std's own, re-exported. Already in the lock through egui.
 web-time = "=1.1.0"
 tokio = { version = "1.54", default-features = false, features = ["rt", "macros", "io-std"] }
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl", "counters"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -109,6 +110,8 @@ opt-level = 1
 opt-level = 3 # the hot numerical crate is optimised even in dev (REBUILD §8)
 [profile.dev.package.cav-prof]
 opt-level = 3 # the profiler's hot-path buffers, drains and microbenchmarks run at release speed in dev
+[profile.dev.package.cav-prof-alloc]
+opt-level = 3 # the counting allocator's sharded hot path runs at release speed in dev/tests
 
 [profile.debugging]
 inherits = "dev"
