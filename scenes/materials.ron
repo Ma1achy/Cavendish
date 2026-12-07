@@ -49,4 +49,11 @@
      conductivity: Some(2.2), heat_capacity: Some(2050.0), expansion: Some(51.0e-6), source: Some("CRC; near 0 °C")),
     (label: "dry soil", density: 1600.0, colour: "#5e4a32", young: None, poisson: None,
      conductivity: Some(0.3), heat_capacity: Some(800.0), expansion: None, source: Some("Typ.; dry sandy soil, a range in nature")),
+    // The one that shines: `glow` is the light it emits (docs/research/emissive-light.md §2.1): a hue (sRGB;
+    // only its chromaticity is used) and a radiance along a face's normal, linear, relative to the look's
+    // reference white (1 = a white diffuse surface in full sun). Read by the beauty look only. A starting
+    // value to tune by eye: lava 20 to 60.
+    (label: "lava", density: 2700.0, colour: "#e8461c", conductivity: Some(1.5), heat_capacity: Some(1200.0),
+     source: Some("Typ.; basalt melt near 1200 °C; the glow is a look value to tune by eye"),
+     glow: Some((colour: "#ff6a20", radiance: 40.0, mode: Surface))),
 ]

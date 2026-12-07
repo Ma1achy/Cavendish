@@ -32,6 +32,10 @@
 //! - [`surface`]: a 64-bit surface tile key (face, level, i, j) beside the chunk key, the map from a
 //!   tile to the chunks under it and back, and neighbours across a cube's face edges; the plane is
 //!   its one-face case (S25).
+//! - [`coarse`]: coarse bricks as occupancy fractions with mass, material, normal and error, built
+//!   bottom-up so their mass is the octree's (S25, TASK-S25-56).
+//! - [`emitter`]: a node's emitting faces as integer fluxes and moments, the light twin of
+//!   [`summary`] (S21, TASK-S21-08).
 //! - [`summary`]: a node of the world's octree: raw moments about its own centre, the absolute
 //!   moments that bound what the octupole leaves out, and its reach (S5).
 //!
@@ -39,8 +43,11 @@
 //! body is unrotated; masses are kilograms. Every count that comes from a spec or a file has a
 //! cap here, checked before anything is reserved.
 
+pub mod coarse;
 pub mod cut;
 pub mod delta;
+pub mod emitter;
+pub mod glow;
 pub mod graded;
 pub mod kernel;
 pub mod lattice;

@@ -10,6 +10,7 @@ publish.workspace = true
 default = ["prof"]
 prof = ["cav-prof/prof", "cav-debug/prof", "cav-sim/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
 prof-alloc = ["prof", "dep:cav-prof-alloc", "cav-prof/prof-alloc"]
+tracy = ["prof", "cav-prof/tracy"]
 
 [dependencies]
 cav-core.workspace = true
