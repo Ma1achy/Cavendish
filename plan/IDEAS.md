@@ -655,6 +655,21 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
 
+## From TASK-S25-41 (debug views and counters on every interface)
+
+- **`overlay.cache` coloured by residency.** The row shows the kept octree's nodes by level
+  (`WorldOverlay::Octree`). Resident, missing and queued chunks coloured differently needs the
+  streaming's resident set handed to the overlay's boxes (`cav-sim::world::lod_view` has no
+  residency; `cav-engine::world::Streaming` does).
+- **A light counters read in `cav-prof`.** `debug dump` and `profile_counters` call
+  `cav_prof::snapshot()`, which also clones the span records and the frame ring; a
+  `counters_snapshot()` that returns only counters and gauges would make a query between frames
+  cost next to nothing.
+- **Menu entries for the views.** The debug views are actions in `actions.ron` with the panel of
+  TASK-S25-42 (a View > Debug submenu, each a `debug show <id> on|off` line).
+- **A `gpu_stats` argument on `profile_start`** with TASK-S25-38's pipeline statistics.
+- **`profile_diff` through `cav profile compare`'s rule** once TASK-S25-40 lands: today a diff is
+  one run each, exact for work counters and with no interval for times.
 ## From TASK-S7-09 (the spec and the surfaces)
 - **Friction and restitution for the library's materials**: `scenes/materials.ron` names none, so every library material rubs as μ = 0.5, e = 0. Handbook numbers for steel, aluminium, wood, rubber, concrete and the rest (each with its `source`, as the density has) would make a stack of two materials behave like the real pair; the pair rule `√(μ_a μ_b)` is a model, and a table of measured pairs (steel on steel, wood on wood) would sit beside it.
 - **A world material's friction in the world editor**: the world volume's cells carry their materials' numbers already, but the world's material list has no panel (it is `set world.materials[i].friction`).

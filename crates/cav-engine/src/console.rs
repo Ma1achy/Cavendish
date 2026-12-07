@@ -9,6 +9,7 @@ use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, LIBRARY, NamedView, Projection, SceneSpec, Target};
 
 use crate::command::{ChannelName, Command, ExportKind, Query, Reply, Stage, ViewCommand};
+use crate::debug::{DebugRequest, Level as ProfileLevel, ProfileRequest};
 use crate::engine::Engine;
 use crate::log::{Level, LogFilter, Subsystem};
 use cav_sim::PaneContent;
@@ -28,6 +29,12 @@ pub enum Request {
     Restart,
     /// What the Probe tool reads at a point, metres, the world's frame ([`Engine::probe`]).
     Probe([f64; 3]),
+    /// A debug view or counter set (`debug …`, [`crate::debug`]); a view switched on or off is a
+    /// [`Request::Do`] of a view command, so what is left here only reads.
+    Debug(crate::debug::DebugRequest),
+    /// A profiler command (`profile …`): it changes the profiler, never the scene, and is not
+    /// journalled.
+    Profile(crate::debug::ProfileRequest),
 }
 
 /// One console command, for `help`, completion and the menus.
@@ -360,6 +367,18 @@ pub const COMMANDS: &[CommandDoc] = &[
         about: "the JSON Schema of the scene spec, or of the field at a path",
         example: "schema bodies",
     },
+    CommandDoc {
+        name: "debug",
+        usage: "debug list [--json] | debug show <id> [on|off] [@N] | debug dump <counters-id> [--json] [--limit <bytes>]",
+        about: "the debug views and counter sets (ui/debug.ron): list them, switch a pane's overlay on or off or ask whether it is on, or read a counter set now (cav-debug/1 JSON, or at most 10 lines)",
+        example: "debug list",
+    },
+    CommandDoc {
+        name: "profile",
+        usage: "profile start [counters|spans|detail] [frames <n>] [seconds <s>] | stop [save <file>] | status | summary [top <n>] | span <name> [frame <n>] | diff <a.json> <b.json>   (each but start and stop takes --json and --limit <bytes>)",
+        about: "the profiler: record, stop, and read the last recording's summary (cav-profile/1), one span's tree, or two saved summaries compared; a client that has no profiler says so",
+        example: "profile status",
+    },
     CommandDoc { name: "stats", usage: "stats", about: "the engine's state at a glance", example: "stats" },
     CommandDoc {
         name: "camera",
@@ -580,6 +599,22 @@ fn quoted(path: &str) -> String {
     if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path.to_owned() }
 }
 
+/// One caller-supplied word (a path, a span name) made safe to put in a console line: always in
+/// double quotes, so a space, `--limit` or `;` in it stays inside the one word.
+///
+/// # Errors
+/// A word with a double quote, a control character, or a trailing backslash (which would escape
+/// the closing quote): none can be written as one word, so it is refused rather than spliced.
+pub fn word(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("an empty name or path".into());
+    }
+    if text.contains('"') || text.chars().any(char::is_control) || text.ends_with('\\') {
+        return Err(format!("`{text}` has a quote, a control character or a trailing backslash"));
+    }
+    Ok(format!("\"{text}\""))
+}
+
 /// Splits a console line into words. Double quotes keep what is between them together, so a path
 /// with a space is one word: `load "C:/my scenes/pass.ron"`.
 ///
@@ -738,6 +773,111 @@ fn import_options(words: &[&str]) -> Result<cav_sim::import::Options, String> {
 
 fn number(word: &str, what: &str, command: &str) -> Result<f64, String> {
     word.parse::<f64>().map_err(|_| format!("`{word}` is not a number ({what}); {}", usage(command)))
+}
+
+/// `--json` and `--limit <bytes>` after a `debug dump` or a `profile` verb, in any order.
+fn output_options(words: &[&str]) -> Result<(bool, Option<usize>), String> {
+    let (mut json, mut limit) = (false, None);
+    let mut rest = words;
+    while let Some((&word, tail)) = rest.split_first() {
+        match (word, tail) {
+            ("--json", _) => {
+                json = true;
+                rest = tail;
+            }
+            ("--limit", [bytes, after @ ..]) => {
+                limit =
+                    Some(bytes.parse::<usize>().map_err(|_| format!("`{bytes}` is not a number of bytes"))?);
+                rest = after;
+            }
+            (other, _) => return Err(format!("`{other}` is not an option here (--json, --limit <bytes>)")),
+        }
+    }
+    Ok((json, limit))
+}
+
+/// The words after `profile`.
+fn parse_profile(verb: &str, words: &[&str]) -> Result<ProfileRequest, String> {
+    let count = |word: &str, what: &str| -> Result<u64, String> {
+        word.parse::<u64>().map_err(|_| format!("`{word}` is not a whole number ({what})"))
+    };
+    match verb {
+        "start" => {
+            let (mut level, mut frames, mut seconds) = (ProfileLevel::Spans, None, None);
+            let mut rest = words;
+            while let Some((&word, tail)) = rest.split_first() {
+                match (word, tail) {
+                    (w, _) if ProfileLevel::parse(w).is_some() => {
+                        level = ProfileLevel::parse(w).unwrap_or(level);
+                        rest = tail;
+                    }
+                    ("frames", [n, after @ ..]) => {
+                        frames = Some(u32::try_from(count(n, "frames")?).map_err(|_| "too many frames")?);
+                        rest = after;
+                    }
+                    ("seconds", [s, after @ ..]) => {
+                        let value: f64 =
+                            s.parse().map_err(|_| format!("`{s}` is not a number of seconds"))?;
+                        if !(value.is_finite() && value > 0.0) {
+                            return Err(format!("`{s}` is not a positive number of seconds"));
+                        }
+                        seconds = Some(value);
+                        rest = after;
+                    }
+                    (other, _) => return Err(format!("`{other}` does not belong after `profile start`")),
+                }
+            }
+            Ok(ProfileRequest::Start { level, frames, seconds })
+        }
+        "stop" => match words {
+            [] => Ok(ProfileRequest::Stop { save: None }),
+            ["save", file] => Ok(ProfileRequest::Stop { save: Some((*file).to_owned()) }),
+            _ => Err("`profile stop` takes `save <file>` or nothing".into()),
+        },
+        "status" => output_options(words).map(|(json, _)| ProfileRequest::Status { json }),
+        "summary" => {
+            let (mut top, mut rest_words) = (None, Vec::new());
+            let mut rest = words;
+            while let Some((&word, tail)) = rest.split_first() {
+                if let ("top", [n, after @ ..]) = (word, tail) {
+                    top = Some(usize::try_from(count(n, "spans")?).map_err(|_| "too many spans")?);
+                    rest = after;
+                } else {
+                    rest_words.push(word);
+                    rest = tail;
+                }
+            }
+            let (json, limit) = output_options(&rest_words)?;
+            Ok(ProfileRequest::Summary { json, top, limit })
+        }
+        "span" => {
+            let Some((&name, mut rest)) = words.split_first() else {
+                return Err("`profile span` needs a span's name (`docs/profile/spans.md`)".into());
+            };
+            let (mut frame, mut rest_words) = (None, Vec::new());
+            while let Some((&word, tail)) = rest.split_first() {
+                if let ("frame", [n, after @ ..]) = (word, tail) {
+                    frame = Some(count(n, "a frame of the ring")?);
+                    rest = after;
+                } else {
+                    rest_words.push(word);
+                    rest = tail;
+                }
+            }
+            let (json, limit) = output_options(&rest_words)?;
+            Ok(ProfileRequest::Span { name: name.to_owned(), frame, json, limit })
+        }
+        "diff" => match words {
+            [a, b, options @ ..] => {
+                let (json, limit) = output_options(options)?;
+                Ok(ProfileRequest::Diff { a: (*a).to_owned(), b: (*b).to_owned(), json, limit })
+            }
+            _ => Err("`profile diff` needs two summary files".into()),
+        },
+        other => {
+            Err(format!("`{other}` is not a profile command (start, stop, status, summary, span, diff)"))
+        }
+    }
 }
 
 impl Engine {
@@ -1370,6 +1510,32 @@ impl Engine {
             ("schema", [path]) => Ok(Request::Ask(Query::Schema(Some((*path).to_owned())))),
             ("ls", []) => Ok(Request::Ask(Query::Ls(None))),
             ("ls", [path]) => Ok(Request::Ask(Query::Ls(Some((*path).to_owned())))),
+            ("debug", ["list"]) => Ok(Request::Debug(DebugRequest::List { json: false })),
+            ("debug", ["list", "--json"]) => Ok(Request::Debug(DebugRequest::List { json: true })),
+            ("debug", ["show", id]) => {
+                crate::debug::row(id)?;
+                Ok(Request::Debug(DebugRequest::Show { id: (*id).to_owned(), pane }))
+            }
+            ("debug", ["show", id, state @ ("on" | "off")]) => {
+                let row = crate::debug::row(id)?;
+                let crate::debug::Kind::View(field) = &row.kind else {
+                    return Err(format!("`{id}` is a {}, not a view; {}", row.kind.word(), row.line));
+                };
+                crate::debug::check_pane(pane)?;
+                let overlay = field.set(self.view(pane).overlay, *state == "on");
+                view(ViewCommand::Overlay { pane, overlay })
+            }
+            ("debug", ["dump", id, options @ ..]) => {
+                let row = crate::debug::row(id)?;
+                if !matches!(row.kind, crate::debug::Kind::Counters(_)) {
+                    return Err(format!("`{id}` is a {}, not a counter set; {}", row.kind.word(), row.line));
+                }
+                let (json, limit) = output_options(options).map_err(|why| format!("`{line}`: {why}"))?;
+                Ok(Request::Debug(DebugRequest::Dump { id: (*id).to_owned(), json, limit }))
+            }
+            ("profile", [verb, rest @ ..]) => parse_profile(verb, rest)
+                .map(Request::Profile)
+                .map_err(|why| format!("`{line}`: {why}; {}", usage(name))),
             ("stats", []) => Ok(Request::Ask(Query::Stats)),
             ("camera", []) => Ok(Request::Ask(Query::View(pane))),
             ("camera", [x, y, z, yaw, pitch, distance]) => view(ViewCommand::Camera {
@@ -1444,6 +1610,12 @@ impl Engine {
                 .inspect_err(|why| self.note(Level::Error, Subsystem::Engine, why.clone())),
             Request::Help(None) => Ok(help()),
             Request::Probe(point) => Ok(self.probe(point).words(self.spec())),
+            Request::Debug(request) => self.run_debug(&request).inspect_err(|why| {
+                self.note(Level::Error, Subsystem::Engine, why.clone());
+            }),
+            Request::Profile(request) => self.run_profile(&request).inspect_err(|why| {
+                self.note(Level::Error, Subsystem::Engine, why.clone());
+            }),
 
             Request::Help(Some(topic)) => COMMANDS
                 .iter()
@@ -2313,6 +2485,20 @@ mod tests {
         // The journal is JSON that replays to the same state.
         let journal: Vec<Command> = serde_json::from_str(&engine.run_line("journal").unwrap()).unwrap();
         assert_eq!(Engine::replay(&journal).unwrap().digest(), engine.digest());
+    }
+
+    #[test]
+    fn a_caller_supplied_word_stays_one_word() {
+        // Mutant: `word` returning its text unquoted lets the space and the `--limit` through.
+        for text in ["C:/my dir/a b.json", "x --limit 5", "a;b"] {
+            let line = format!("profile span {}", word(text).unwrap());
+            assert_eq!(words(&line).unwrap(), ["profile", "span", text], "{line}");
+        }
+        // Control: spliced bare, the same text is several words.
+        assert_eq!(words("profile span x --limit 5").unwrap().len(), 5);
+        for bad in ["", "a\"b", "a\nb", "dir\\"] {
+            assert!(word(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
