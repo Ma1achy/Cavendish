@@ -55,6 +55,8 @@ impl Drop for TempDir {
 
 fn mat(label: &str, density: f64, colour: &str) -> MaterialSpec {
     MaterialSpec {
+        friction: None,
+        restitution: None,
         label: label.into(),
         density,
         colour: colour.into(),

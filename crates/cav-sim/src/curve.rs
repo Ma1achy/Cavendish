@@ -113,6 +113,85 @@ impl Cubic {
         norm(self.derivative(u))
     }
 
+    /// `B''(u)`, metres per unit of the parameter squared.
+    fn second_derivative(&self, u: f64) -> V {
+        let [b0, b1, b2, b3] = self.b;
+        let (e0, e1) = (add(sub(b2, mul(b1, 2.0)), b0), add(sub(b3, mul(b2, 2.0)), b1));
+        mul(add(mul(e0, 1.0 - u), mul(e1, u)), 6.0)
+    }
+
+    /// An upper bound on the curvature `|B' x B''| / |B'|^3` over the whole piece, per metre,
+    /// within a relative `tolerance` of the largest value found (`f64::INFINITY` when the speed
+    /// cannot be bounded away from zero: a cusp, or too many cells needed).
+    ///
+    /// Branch and bound on the parameter. On a cell of half-width `h` about `u_m`, with
+    /// `M2 = max |B''|` (at the ends, as `B''` is linear), the speed is at least `|B'(u_m)| - M2 h`
+    /// and at most `|B'(u_m)| + M2 h`, and `|B' x B''|` changes by at most `h * speed_max * |B'''|`
+    /// (since `d(B' x B'')/du = B' x B'''` and `B'''` is constant). So the cell's curvature is at most
+    /// `(|B' x B''|(u_m) + h * speed_max * |B'''|) / speed_min^3`. A cell whose bound is within
+    /// `tolerance` of the best curvature actually seen is kept as it is; the others are halved.
+    fn curvature_bound(&self, tolerance: f64) -> f64 {
+        const MAX_CELLS: usize = 200_000;
+        const MAX_DEPTH: u32 = 48;
+        let [b0, b1, b2, b3] = self.b;
+        let (e0, e1) = (add(sub(b2, mul(b1, 2.0)), b0), add(sub(b3, mul(b2, 2.0)), b1));
+        let third = norm(mul(sub(e1, e0), 6.0));
+        let cross_norm = |d1: V, d2: V| {
+            norm([
+                d1[1] * d2[2] - d1[2] * d2[1],
+                d1[2] * d2[0] - d1[0] * d2[2],
+                d1[0] * d2[1] - d1[1] * d2[0],
+            ])
+        };
+        let kappa = |u: f64| {
+            let d1 = self.derivative(u);
+            cross_norm(d1, self.second_derivative(u)) / norm(d1).powi(3)
+        };
+        let mut best = kappa(0.0).max(kappa(1.0));
+        let (mut stack, mut cells, mut bound) = (vec![(0.0_f64, 1.0_f64, 0_u32)], 0, 0.0_f64);
+        while let Some((lo, hi, depth)) = stack.pop() {
+            cells += 1;
+            let (um, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+            let (d1, d2) = (self.derivative(um), self.second_derivative(um));
+            let m2 = norm(self.second_derivative(lo)).max(norm(self.second_derivative(hi)));
+            let speed = norm(d1);
+            let (speed_min, speed_max) = (speed - m2 * h, speed + m2 * h);
+            let cross = cross_norm(d1, d2);
+            if speed > 0.0 {
+                best = best.max(cross / (speed * speed * speed));
+            }
+            let upper = if speed_min > 0.0 {
+                (cross + h * speed_max * third) / speed_min.powi(3)
+            } else {
+                f64::INFINITY
+            };
+            if upper <= best * (1.0 + tolerance) || (depth >= MAX_DEPTH && upper.is_finite()) {
+                bound = bound.max(upper);
+            } else if depth >= MAX_DEPTH || cells >= MAX_CELLS {
+                return f64::INFINITY;
+            } else {
+                stack.push((lo, um, depth + 1));
+                stack.push((um, hi, depth + 1));
+            }
+        }
+        bound
+    }
+
+    /// `dT/ds` at distance `distance` along the piece: the curvature vector, per metre.
+    fn turning(&self, distance: f64) -> V {
+        let u = if distance <= 0.0 {
+            0.0
+        } else if distance >= self.length() {
+            1.0
+        } else {
+            self.u_at(distance)
+        };
+        let (d1, d2) = (self.derivative(u), self.second_derivative(u));
+        let speed2 = dot(d1, d1);
+        // dT/ds = (B'' − (B''·T) T) / |B'|², T = B' / |B'|.
+        sub(mul(d2, 1.0 / speed2), mul(d1, dot(d2, d1) / (speed2 * speed2)))
+    }
+
     fn point(&self, u: f64) -> V {
         let w = 1.0 - u;
         let [b0, b1, b2, b3] = self.b;
@@ -259,6 +338,20 @@ impl Piece {
                 add(mul(*radial, -sin / radius), mul(*tangent, cos))
             }
             Self::Cubic(c) => c.tangent(distance),
+        }
+    }
+
+    /// `dT/ds`, the rate at which the unit tangent turns, per metre: zero on a line, `−(p − c)/r²`
+    /// on an arc, the curvature vector of a cubic.
+    fn turning(&self, distance: f64) -> V {
+        match self {
+            Self::Line { .. } => [0.0; 3],
+            Self::Arc { radial, tangent, radius, .. } => {
+                let (sin, cos) = cav_core::trig::sin_cos_turns(distance / radius / std::f64::consts::TAU);
+                let from_centre = add(mul(*radial, cos), mul(*tangent, radius * sin));
+                mul(from_centre, -1.0 / (radius * radius))
+            }
+            Self::Cubic(c) => c.turning(distance),
         }
     }
 }
@@ -476,6 +569,28 @@ impl Route {
         }
         let k = self.starts.partition_point(|&s| s <= distance).saturating_sub(1).min(self.pieces.len() - 1);
         self.pieces[k].at(distance - self.starts[k])
+    }
+
+    /// How fast the unit tangent turns, `dT/ds`, at `distance` metres along the route, per metre
+    /// (right-hand at a joint). Its length is the curvature; the road kinematics
+    /// (`crate::road`) sign it by the side it turns to.
+    pub(crate) fn turning(&self, distance: f64) -> V {
+        let s = distance.clamp(0.0, self.length());
+        let k = self.starts.partition_point(|&start| start <= s).saturating_sub(1).min(self.pieces.len() - 1);
+        self.pieces[k].turning(s - self.starts[k])
+    }
+
+    /// An upper bound on the largest curvature of the piece at `distance`, per metre, within a
+    /// relative `tolerance`: exact for a line (0) and an arc (`1/r`), certified by branch and
+    /// bound for a cubic (`f64::INFINITY` if it cannot be: a cusp).
+    pub(crate) fn curvature_bound(&self, distance: f64, tolerance: f64) -> f64 {
+        let s = distance.clamp(0.0, self.length());
+        let k = self.starts.partition_point(|&start| start <= s).saturating_sub(1).min(self.pieces.len() - 1);
+        match &self.pieces[k] {
+            Piece::Line { .. } => 0.0,
+            Piece::Arc { radius, .. } => 1.0 / radius,
+            Piece::Cubic(c) => c.curvature_bound(tolerance),
+        }
     }
 
     /// The unit tangent at `distance` metres along the route (right-hand at a sharp corner).

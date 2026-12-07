@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**178 of 178 cases pass; worst margin: sim.noise_psd_is_the_model at 100% of its tolerance.**
+**181 of 181 cases pass; worst margin: sim.noise_psd_is_the_model at 100% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -75,7 +75,10 @@ is shown as **missing**, never left out.
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
 |---|---|---|---|---|---|---|---|
-| `infer.baseline_attains_crb` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, y0 = 8 and 15 m on AION-10 and AICE (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) across all 20 parameter-scene pairs (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band) | 0.1049 | 0.25 | relative | 42% |  | pass |
+| `infer.baseline_attains_crb.aice_y8` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 8 m (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth) | 0.1049 | 0.25 | relative | 42% |  | pass |
+| `infer.baseline_attains_crb.aion10_y15` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 15 m (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth) | 0.0692 | 0.25 | relative | 28% |  | pass |
+| `infer.baseline_attains_crb.aice_y15` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AICE at y0 = 15 m (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth) | 0.0343 | 0.25 | relative | 14% |  | pass |
+| `infer.baseline_attains_crb.aion10_y8` (S11) | closed form: Kay 1993 Theorem 7.3 (asymptotic covariance F^-1 of the MLE): 75 kg walker at 1 m/s, AION-10 at y0 = 8 m (/log r/ <= 0.1 checked first), 500 keyed noise draws at 1e-4 rad/sqrt(Hz), truth-independent bank + damped Gauss-Newton: max(r, 1/r) - 1 for r = RMSE/sqrt([F^-1]_ii) over the 5 parameters (<= 0.25 iff r in [0.8, 1.25]; /bias/ <= 0.1 CRB, 68% chi^2_5 ellipsoid coverage in [0.63, 0.73], sigma/2 control outside the band; reads at the Gauss rule's first level, within 1e-8 rad of the audited read at the truth) | 0.0301 | 0.25 | relative | 12% |  | pass |
 
 ## live
 

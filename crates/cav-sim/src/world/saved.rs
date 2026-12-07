@@ -972,6 +972,10 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             source,
             field: None,
             glow,
+            // The saved format (TASK-S24-07) has no slot for friction or restitution (S7): a saved
+            // world's materials read back with the defaults. `plan/IDEAS.md` has the format change.
+            friction: None,
+            restitution: None,
         });
     }
     Ok(out)

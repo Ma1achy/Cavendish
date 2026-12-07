@@ -9,8 +9,9 @@
 //! A material may carry a density field ([`DensityFieldSpec`], TASK-S6-07): its density then
 //! varies with position in the body's frame, and each voxel weighs its exact integral.
 //!
-//! Only the density (and its field) is read by the forward model today; the elastic properties are for rigid
-//! dynamics (S7) and the thermal ones for heat (S13). Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
+//! Only the density (and its field) is read by the forward model today; the elastic properties and
+//! the friction and restitution (S7) are for rigid dynamics and the thermal ones for heat (S13).
+//! Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
 
 use std::sync::OnceLock;
 
@@ -68,6 +69,18 @@ pub struct MaterialSpec {
     /// (not read yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<DensityFieldSpec>,
+    /// Friction of its surface against another's, dimensionless, 0 to 5 (S7): a pair's friction
+    /// is `√(μ_a μ_b)` of the two leaves' materials at the contact. Absent for
+    /// [`crate::dynamics::DEFAULT_FRICTION`] (0.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 5.0), extend("x-unit" = "1"))]
+    pub friction: Option<f64>,
+    /// How much of its approach speed it gives back, dimensionless, 0 (dead) to 1 (elastic) (S7):
+    /// a pair's restitution is the larger of the two. Absent for
+    /// [`crate::dynamics::DEFAULT_RESTITUTION`] (0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub restitution: Option<f64>,
     /// Light the material emits (TASK-S21-07): absent for matter that does not shine. Only the
     /// beauty look reads it; the data look never does (`docs/research/emissive-light.md` §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +323,8 @@ impl MaterialSpec {
     #[must_use]
     pub fn plain(label: &str, density: f64, colour: &str) -> Self {
         Self {
+            friction: None,
+            restitution: None,
             label: label.into(),
             density,
             colour: colour.into(),
@@ -355,6 +370,7 @@ impl MaterialSpec {
         if let Some(source) = &self.source {
             crate::spec::short(&format!("{at}.source"), source, limits::LABEL)?;
         }
+        crate::dynamics::spec::validate_surface(at, self.friction, self.restitution)?;
         if let Some(field) = &self.field {
             field.core().validate(&format!("{at}.field")).map_err(|e| SpecError(e.0))?;
         }
