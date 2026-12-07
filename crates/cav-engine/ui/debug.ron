@@ -5,7 +5,9 @@
 //   Profile(verb)    a profiler command of the console (`profile …`).
 // `line` is the console line that does it (the example the tests run). A row whose kind has no
 // handler in the code does not load: `debug::tests::every_row_has_a_handler` names it.
-// Counter names are those of `docs/profile/spans.md`; a prefix ends in `.` or `_`.
+// Counter names are those of `docs/profile/spans.md`; a prefix ends in `.` or `_`. The rates, which
+// name single counters, are in `debug_rates.ron`, compiled only with `prof`: a build without the
+// profiler holds no counter name (`PR-P3`).
 (
     schema: "cav-debug/1",
     rows: [
@@ -51,10 +53,6 @@
             kind: Counters((
                 counters: ["stream.cache_", "store."],
                 gauges: ["gauge.store_bytes"],
-                rates: [
-                    Share("cache hit share", "stream.cache_hits", "stream.cache_misses"),
-                    PerSecond("region bytes read per s", "store.bytes_read"),
-                ],
             )),
             line: "debug dump counters.cache",
         ),
@@ -65,7 +63,6 @@
             kind: Counters((
                 counters: ["stream.made", "stream.let_go", "mesh."],
                 gauges: ["gauge.stream_queue", "gauge.stream_resident_bytes", "gauge.stream_standing"],
-                rates: [PerSecond("chunks made per s", "stream.made")],
             )),
             line: "debug dump counters.stream",
         ),
@@ -76,7 +73,6 @@
             kind: Counters((
                 counters: ["read.", "octree.", "world.chunks_made"],
                 gauges: [],
-                rates: [PerSecond("leaves read per s", "read.leaves_read")],
             )),
             line: "debug dump counters.read",
         ),

@@ -1,0 +1,8 @@
+// The rates of the counter sets in `debug.ron`, by row id: the quantities worked out from single
+// counters. Compiled in only with the `prof` feature (`PR-P3`: no counter name in a build without
+// the profiler); without it every set has no rates. Names are those of `docs/profile/spans.md`.
+[
+    ("counters.cache", [Share("cache hit share", "stream.cache_hits", "stream.cache_misses"), PerSecond("region bytes read per s", "store.bytes_read")]),
+    ("counters.stream", [PerSecond("chunks made per s", "stream.made")]),
+    ("counters.read", [PerSecond("leaves read per s", "read.leaves_read")]),
+]

@@ -31,6 +31,11 @@ use crate::engine::Engine;
 /// The table's compiled-in text (the page has no files to read).
 pub const TABLE_RON: &str = include_str!("../ui/debug.ron");
 
+/// The counter sets' rates by row id (`ui/debug_rates.ron`): single counters' names, so they are
+/// compiled in only with `prof` and a build without the profiler holds none (`PR-P3`).
+#[cfg(feature = "prof")]
+pub const RATES_RON: &str = include_str!("../ui/debug_rates.ron");
+
 /// The schema every JSON answer of this module names, and the table declares.
 pub const SCHEMA: &str = "cav-debug/1";
 
@@ -119,7 +124,9 @@ pub struct CounterSet {
     pub counters: Vec<String>,
     /// Gauges whose name starts with any of these.
     pub gauges: Vec<String>,
-    /// Quantities worked out from them.
+    /// Quantities worked out from them. Filled from `ui/debug_rates.ron`, which is compiled in only
+    /// with the `prof` feature, so this is empty in a build without the profiler.
+    #[serde(default)]
     pub rates: Vec<Rate>,
 }
 
@@ -211,7 +218,22 @@ pub fn rows() -> &'static [Row] {
     ROWS.get_or_init(|| {
         let table: Table = ron::from_str(TABLE_RON).unwrap_or_else(|why| panic!("ui/debug.ron: {why}"));
         assert_eq!(table.schema, SCHEMA, "ui/debug.ron declares another schema");
-        table.rows
+        #[cfg(not(feature = "prof"))]
+        let rows = table.rows;
+        #[cfg(feature = "prof")]
+        let rows = {
+            let mut rows = table.rows;
+            let rates: Vec<(String, Vec<Rate>)> =
+                ron::from_str(RATES_RON).unwrap_or_else(|why| panic!("ui/debug_rates.ron: {why}"));
+            for (id, list) in rates {
+                let Some(Row { kind: Kind::Counters(set), .. }) = rows.iter_mut().find(|r| r.id == id) else {
+                    panic!("ui/debug_rates.ron names `{id}`, which is no counter set of ui/debug.ron");
+                };
+                set.rates = list;
+            }
+            rows
+        };
+        rows
     })
 }
 

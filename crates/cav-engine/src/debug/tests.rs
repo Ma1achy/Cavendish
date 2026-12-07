@@ -235,8 +235,13 @@ fn a_counter_set_answers_in_ten_lines_and_in_capped_json() {
     let text = dump(r, set, &many(50), false, MAX_JSON_BYTES);
     assert!(text.lines().count() <= MAX_TEXT_LINES, "{text}");
     assert!(text.lines().next().unwrap().starts_with("cav-debug/1 counters.cache profiler=spans"), "{text}");
-    assert!(text.contains("cache hit share: 0.9000 share"), "a hit share of 90 / 100: {text}");
-    assert!(text.contains("region bytes read per s: 500.0000 per second"), "1000 bytes over 2 s: {text}");
+    if cfg!(feature = "prof") {
+        assert!(text.contains("cache hit share: 0.9000 share"), "a hit share of 90 / 100: {text}");
+        assert!(text.contains("region bytes read per s: 500.0000 per second"), "1000 bytes over 2 s: {text}");
+    } else {
+        // Without the profiler the table holds no counter name, so the set has no rates (`PR-P3`).
+        assert!(set.rates.is_empty(), "{:?}", set.rates);
+    }
     assert!(text.contains("… truncated"), "fifty counters do not fit ten lines: {text}");
     // The gauges are what a set is for: the line cap cuts counters, not them. (Mutant: the gauge
     // loop after the counter loop drops this line.)
@@ -254,7 +259,8 @@ fn a_counter_set_answers_in_ten_lines_and_in_capped_json() {
     // Control: with a share of nothing the rate is n/a, not 0 or NaN.
     let empty = Reading { profiler: "off".into(), ..Reading::default() };
     let text = dump(r, set, &empty, false, MAX_JSON_BYTES);
-    assert!(text.contains("cache hit share: n/a") && text.contains("the profiler is off"), "{text}");
+    assert!(text.contains("the profiler is off"), "{text}");
+    assert_eq!(text.contains("cache hit share: n/a"), cfg!(feature = "prof"), "{text}");
 }
 
 #[test]
