@@ -5,7 +5,7 @@ under the `cav-prof` facade and writes a Perfetto trace (capped at 100 MiB), `su
 (`cav-profile/1`, with `docs/profile/schema-1.json`), a 40-line `summary.txt`, a hot-spot report
 with a significance-ruled slow-frame differential, a host load sampler with a canary, exit codes
 (0 ran, 1 error, 2 enforced budget exceeded) and a one-line verdict. Recipe:
-`docs/extending/profiling.md`. Entry: `docs/slices/S25.md` §7.44.
+`docs/extending/profiling.md`. Entry: `docs/slices/S25.md` §7.51.
 
 ## Pass criteria and results (written before measuring)
 
@@ -27,11 +27,11 @@ CPU tiers: `cargo nextest run -p cav -p cav-prof` (without `gpu_`/`slow_`) 87 pa
 
 Every finding was fixed with a test whose control fails on the stated mutant; the full list, and
 the two statements about the 20 ms escape and the `read.world` comparison, are in
-`docs/slices/S25.md` §7.44. The PR comment lists each finding and what was done.
+`docs/slices/S25.md` §7.51. The PR comment lists each finding and what was done.
 
 ## Calls worth a second look
 
-See §7.44: rayon CPU outside spans (so the 5 % CPU check is one-thread), retry under starvation,
+See §7.51: rayon CPU outside spans (so the 5 % CPU check is one-thread), retry under starvation,
 the `busy_threads` serial rule, the `bound` heuristic, the 1 % enforced-budget rule, the untested
 Windows `typeperf` sampler, and the 10 ms CPU tick.
 

@@ -945,6 +945,8 @@ fn every_schema_field_has_a_widget() {
     spec.bodies.extend(cav_sim::dev::pass().bodies);
     spec.room = cav_sim::SceneSpec::room().room;
     spec.floor = Some(cav_sim::FloorSpec {
+        friction: None,
+        restitution: None,
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
@@ -960,9 +962,52 @@ fn every_schema_field_has_a_widget() {
         }
         spec.bodies.push(cav_sim::BodySpec::moving(&format!("tree {}", kind.to_lowercase()), 1.0, motion));
     }
+    // S7 (TASK-S7-09): `contact`, the dynamics group, a material's and the floor's friction and
+    // restitution, each given a value so that the walk meets the field and not its absence.
+    spec.bodies[0].contact = Some(
+        cav_sim::ContactSpec {
+            collider: cav_sim::Collider::Voxel,
+            friction: Some(0.4),
+            restitution: Some(0.2),
+        }
+        .into(),
+    );
+    spec.dynamics = Some(cav_sim::DynamicsSpec {
+        tier: cav_sim::Tier::Custom { frame_log2: 8, substeps: 4 },
+        gravity: Some([0.0, 0.0, -9.8]),
+        sleep: Some(cav_sim::SleepSpec::default()),
+        exact_ratio: Some(50.0),
+    });
+    let floor = spec.floor.as_mut().unwrap();
+    (floor.friction, floor.restitution) = (Some(0.6), Some(0.1));
+    let mut slick = cav_sim::materials::library()[0].clone();
+    slick.label = "slick".into();
+    (slick.friction, slick.restitution) = (Some(0.05), Some(0.9));
+    spec.materials.push(slick);
     assert_eq!(spec.validate(), Ok(()));
     let leaves = paths::leaves(&spec, "", 10_000).unwrap();
     assert!(leaves.len() > 150, "{} fields", leaves.len());
+    // Every new field is among the leaves walked (so the loop below holds a widget for each).
+    for path in [
+        "bodies[0].contact.friction",
+        "bodies[0].contact.restitution",
+        "dynamics.tier",
+        "dynamics.gravity",
+        "dynamics.sleep.speed",
+        "dynamics.sleep.spin",
+        "dynamics.sleep.time",
+        "dynamics.exact_ratio",
+        "floor.friction",
+        "floor.restitution",
+        "materials[0].friction",
+        "materials[0].restitution",
+    ] {
+        assert!(
+            leaves.iter().any(|e| e.path == path),
+            "{path} is not among the {} fields walked",
+            leaves.len()
+        );
+    }
     // Control: without the trees there are far fewer, and none under a combinator.
     assert!(!leaves.is_empty() && leaves.iter().any(|e| e.path.contains(".Sequence[1].motion.Pass.")));
     let mut seen = std::collections::BTreeSet::new();
@@ -1005,10 +1050,18 @@ fn every_schema_field_has_a_widget() {
     // settings are the scene's, not each body's). Nothing the schema has is left out of the panel.
     let mut rig = Rig::new([1440, 900]);
     rig.shell.run("load oscillator-zoo").unwrap();
+    // S7: the first body collides and the scene names its dynamics and its floor's surface.
+    rig.shell.run(r#"set bodies[0].contact {"friction": 0.4, "restitution": 0.2}"#).unwrap();
+    rig.shell
+        .run(r#"set dynamics {"tier": {"Custom": {"frame_log2": 8, "substeps": 4}}, "gravity": [0, 0, -9.8], "sleep": {}, "exact_ratio": 50}"#)
+        .unwrap();
+    rig.shell.run("set floor {\"height\": -1, \"kind\": \"HalfSpace\", \"density\": 2400, \"friction\": 0.6, \"restitution\": 0.1}").unwrap();
     let spec = rig.shell.engine.spec().clone();
-    for (selection, prefixes) in
-        [("select body 1", &["bodies[0]"][..]), ("select none", &["array.instrument", "array.schedule"][..])]
-    {
+    for (selection, prefixes) in [
+        ("select body 1", &["bodies[0]"][..]),
+        ("select none", &["array.instrument", "array.schedule", "dynamics"][..]),
+        ("select floor", &["floor"][..]),
+    ] {
         rig.shell.run(selection).unwrap();
         rig.frames(vec![vec![], vec![]]);
         // Nothing selected, the instrument and cadence are folded (S18's review, U1): opened by
