@@ -62,6 +62,7 @@ use super::{
     LodSpec, MAX_PIECES, MIN_PITCH, MaterialSpec, PieceKind, PieceSpec, StreamSpec, WalkKind, World,
     WorldReadSpec, WorldSpec,
 };
+use crate::materials::{GlowMode, GlowSpec};
 use crate::spec::limits;
 
 /// Magic bytes of a saved recipe+delta world file.
@@ -905,13 +906,23 @@ fn encode_materials(materials: &[MaterialSpec]) -> Vec<u8> {
             | (u8::from(m.conductivity.is_some()) << 2)
             | (u8::from(m.heat_capacity.is_some()) << 3)
             | (u8::from(m.expansion.is_some()) << 4)
-            | (u8::from(m.source.is_some()) << 5);
+            | (u8::from(m.source.is_some()) << 5)
+            | (u8::from(m.glow.is_some()) << 6);
         out.push(mask);
         for opt in [m.young, m.poisson, m.conductivity, m.heat_capacity, m.expansion].into_iter().flatten() {
             out.extend(opt.to_bits().to_le_bytes());
         }
         if let Some(src) = &m.source {
             put_string(&mut out, src);
+        }
+        // TASK-S21-07: the glow, after the source (mask bit 6): hue text, radiance, mode.
+        if let Some(g) = &m.glow {
+            put_string(&mut out, &g.colour);
+            out.extend(g.radiance.to_bits().to_le_bytes());
+            out.push(match g.mode {
+                GlowMode::Surface => 0,
+                GlowMode::Volume => 1,
+            });
         }
     }
     out
@@ -928,7 +939,7 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
         let density = cur.f64()?;
         let colour = cur.string(16)?;
         let mask = cur.byte()?;
-        if mask & !0x3F != 0 {
+        if mask & !0x7F != 0 {
             return Err("material property mask has unknown bits".into());
         }
         let young = cur.opt_f64(mask, 0)?;
@@ -937,6 +948,18 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
         let heat_capacity = cur.opt_f64(mask, 3)?;
         let expansion = cur.opt_f64(mask, 4)?;
         let source = if mask & (1 << 5) != 0 { Some(cur.string(MAX_STRING_BYTES)?) } else { None };
+        let glow = if mask & (1 << 6) != 0 {
+            let colour = cur.string(16)?;
+            let radiance = cur.f64()?;
+            let mode = match cur.byte()? {
+                0 => GlowMode::Surface,
+                1 => GlowMode::Volume,
+                _ => return Err("material glow mode is unknown".into()),
+            };
+            Some(GlowSpec { colour, radiance, mode })
+        } else {
+            None
+        };
         out.push(MaterialSpec {
             label,
             density,
@@ -948,6 +971,7 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             expansion,
             source,
             field: None,
+            glow,
             // The saved format (TASK-S24-07) has no slot for friction or restitution (S7): a saved
             // world's materials read back with the defaults. `plan/IDEAS.md` has the format change.
             friction: None,

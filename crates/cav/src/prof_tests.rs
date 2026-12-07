@@ -18,7 +18,7 @@ use cav_prof::{
 
 use crate::bench::{self, FlythroughOptions, ReadMode};
 
-static PROF_SUITE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static PROF_SUITE_LOCK: Mutex<()> = Mutex::new(());
 
 struct SpinnerGuard {
     stop: Arc<AtomicBool>,
@@ -512,7 +512,7 @@ fn pr_p4_catalogue_matches_every_workspace_span_counter_and_gauge() {
     let sites = scan_workspace_sites(workspace_root).expect("scan workspace callsites");
     let cat = parse_catalogue_markdown(&spans_md).expect("parse docs/profile/spans.md");
     assert!(sites.spans.len() >= 45, "scanned spans: {}", sites.spans.len());
-    assert_eq!(sites.counters.len(), 33, "scanned counters: {:?}", sites.counters);
+    assert_eq!(sites.counters.len(), 35, "scanned counters: {:?}", sites.counters);
     assert_eq!(sites.gauges.len(), 5, "scanned gauges: {:?}", sites.gauges);
 
     if let Err(errs) = verify_catalogue_bidirectional(&sites, &cat, COUNTER_RULES) {
@@ -977,7 +977,7 @@ fn gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ() {
                         None,
                         2_000.0,
                         ReadMode::Off,
-                        FlythroughOptions { drain: true, reset_prof_after_load: true },
+                        FlythroughOptions { drain: true, reset_prof_after_load: true, on_loaded: None },
                     )
                     .expect("drained town flythrough");
                 };
@@ -1012,7 +1012,7 @@ fn gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ() {
                         None,
                         2_000.0,
                         ReadMode::Off,
-                        FlythroughOptions { drain: false, reset_prof_after_load: true },
+                        FlythroughOptions { drain: false, reset_prof_after_load: true, on_loaded: None },
                     )
                     .expect("async town flythrough");
                 };
@@ -1057,7 +1057,7 @@ fn gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule() {
             None,
             1_000.0,
             ReadMode::Off,
-            FlythroughOptions { drain: false, reset_prof_after_load: true },
+            FlythroughOptions { drain: false, reset_prof_after_load: true, on_loaded: None },
         )
         .expect("town flythrough");
     });
@@ -1100,7 +1100,7 @@ fn gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule() {
                 None,
                 1_000.0,
                 ReadMode::Off,
-                FlythroughOptions { drain: false, reset_prof_after_load: true },
+                FlythroughOptions { drain: false, reset_prof_after_load: true, on_loaded: None },
             )
             .expect("muted town flythrough");
         });
@@ -1125,7 +1125,7 @@ fn gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule() {
             None,
             1_000.0,
             ReadMode::Off,
-            FlythroughOptions { drain: false, reset_prof_after_load: true },
+            FlythroughOptions { drain: false, reset_prof_after_load: true, on_loaded: None },
         )
         .expect("detail town flythrough");
     });
