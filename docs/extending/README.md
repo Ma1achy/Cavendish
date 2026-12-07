@@ -15,6 +15,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a kind of noise on a tower (white, coloured from a PSD, shared, a line, a drift), keyed by shot | [a-noise-kind.md](a-noise-kind.md) | `Psd::Lorentzian` in `crates/cav-sim/src/noise.rs` |
 | a parameter family of the likelihood, or a non-learned baseline and its CRB row | [a-baseline.md](a-baseline.md) | `fit()` in `crates/cav-infer/src/baseline.rs` and `Study` in `crates/cav-infer/src/report.rs` |
 | a command, with its console, CLI and MCP faces | [a-command.md](a-command.md) | `Command::Compare` and the console's `compare` |
+| a debug view (a pane overlay) or a counter set, with its console, CLI and MCP faces | [a-debug-view.md](a-debug-view.md) | the row `overlay.bands` of `crates/cav-engine/ui/debug.ron` |
 | a dev scene | [a-dev-scene.md](a-dev-scene.md) | `staggered` in `crates/cav-sim/src/dev.rs` |
 | a validation case | [a-validation-case.md](a-validation-case.md) | `timing.offset_shifts_one_tower` in `crates/cav-sim/src/read.rs` |
 | a shape a body can be made of | [a-shape.md](a-shape.md) | `Ellipsoid` in `crates/cav-core/src/voxel/shape.rs` |

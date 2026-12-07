@@ -252,6 +252,23 @@ impl RigidBody {
         m
     }
 
+    /// An upper bound on the spin speed `|ω|` at any later instant of a torque-free turn, rad/s.
+    /// A body whose principal moments differ does not keep `|ω|` (the intermediate-axis flip takes
+    /// it from `|L|/I_mid` towards `|L|/I_min`), but it keeps `|L|`, and `|ω| ≤ |L|/I_min` always.
+    /// An isotropic body keeps `|ω|` itself.
+    #[must_use]
+    pub fn spin_bound(&self) -> f64 {
+        if self.kind == Kind::Static {
+            return 0.0;
+        }
+        if self.is_isotropic() {
+            return self.w.length();
+        }
+        let wb = self.q.rotate_inverse(self.w);
+        let l = Vec3::new(self.inertia[0] * wb.x, self.inertia[1] * wb.y, self.inertia[2] * wb.z).length();
+        l / self.inertia[0].min(self.inertia[1]).min(self.inertia[2])
+    }
+
     /// Linear momentum `m v`, kg m s⁻¹.
     #[must_use]
     pub fn momentum(&self) -> Vec3 {

@@ -9,13 +9,18 @@
 //! body with anything is found by conservative advancement on the closed form (the separation
 //! bound by the relative speed), and the chunk is cut there. At the cut the bodies are exactly
 //! where the closed form says; an **impact pass** then solves the velocity-level problem of the
-//! touching pairs at that instant (Newton's law with restitution `e` from the pre-impact approach
-//! speed above the threshold `2|g|h`, Coulomb friction clamped by `μ λₙ`), and every body it
+//! touching pairs at that instant (Coulomb friction clamped by `μ λₙ`, the approach driven to zero,
+//! then Poisson's restitution: `e` times the compression impulse again along the normal, for the
+//! rows that approached faster than the threshold `2|g|h`), and every body it
 //! touched either leaves in a new flight segment or goes into **contact**.
 //!
 //! A body in contact is stepped in substeps by the soft step ([`solver`](super::solver)): gravity, warm start,
 //! one soft Gauss–Seidel sweep, positions (rotation by S29's closed form or its Yoshida–Cayley
-//! splitting), a relax sweep with no bias, restitution at velocity level above the threshold. A
+//! splitting), relax sweeps with no bias until the impulses stop changing (at most 32), then
+//! restitution at velocity level above the threshold: **Newton's** (the normal speed lifted to
+//! `−e vₙ`), unlike the impact pass's Poisson, because a contact already at rest has no
+//! compression impulse to scale, and it is only for a contact body meeting a fixed one or another
+//! contact body inside a substep. A
 //! contact body whose contacts are all gone, or all separating faster than the threshold, returns
 //! to flight with its present state. Contacts are regenerated each substep (the colliders are
 //! closed forms) and impulses are warm started by feature id, kept per second so a short substep
@@ -276,9 +281,24 @@ impl World {
     /// Adds a body (in flight, from its present state, at the clock's instant) and returns its id.
     ///
     /// # Panics
-    /// Past [`MAX_BODIES`].
+    /// Past [`MAX_BODIES`]; or for a dynamic body whose mass or principal moments are not finite
+    /// and positive, or whose position or velocity is not finite (a scene's spec refuses these in
+    /// words before a world is built: this is for the callers that build one directly).
     pub fn add(&mut self, mut body: RigidBody) -> usize {
         assert!(self.bodies.len() < MAX_BODIES, "a world holds at most {MAX_BODIES} bodies");
+        if body.kind == Kind::Dynamic {
+            let positive = |x: f64| x.is_finite() && x > 0.0;
+            assert!(
+                positive(body.mass) && body.inertia.iter().all(|&i| positive(i)),
+                "a dynamic body needs a finite, positive mass and principal moments"
+            );
+            assert!(
+                [body.x, body.v, body.w]
+                    .iter()
+                    .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()),
+                "a dynamic body needs a finite position and velocity"
+            );
+        }
         if body.kind == Kind::Dynamic {
             body.state = State::Flight(Segment { t0: self.t, x0: body.x, v0: body.v });
         }
@@ -432,7 +452,7 @@ impl World {
         let rel_acc = (self.acceleration(j) - self.acceleration(i)).length();
         let rel_speed = (b.v - a.v).length() + rel_acc * dt;
         let spin = |x: &RigidBody| {
-            if matches!(x.shape, Shape::Cuboid { .. }) { x.w.length() * x.shape.bound() } else { 0.0 }
+            if matches!(x.shape, Shape::Cuboid { .. }) { x.spin_bound() * x.shape.bound() } else { 0.0 }
         };
         let bound = rel_speed + spin(a) + spin(b);
         // A quick reject: the bodies' bounding spheres cannot meet in the window.

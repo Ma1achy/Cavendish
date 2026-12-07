@@ -40,7 +40,7 @@ pub struct Row {
     pub rb: Vec3,
     /// The separation now, metres; negative overlapping.
     pub sep: f64,
-    /// Inverse effective mass along the normal, inverted: kg.
+    /// Effective mass along the normal (the inverse of the inverse effective mass), kg.
     pub n_mass: f64,
     /// The 2×2 inverse of the tangential inverse effective mass, kg.
     pub t_mass: [[f64; 2]; 2],
@@ -250,7 +250,10 @@ fn project_to_cone(k: [[f64; 2]; 2], trial: [f64; 2], limit: f64) -> [f64; 2] {
     let norm = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt();
     let trial_len = norm(trial);
     let k_max = k[0][0].max(k[1][1]) + k[0][1].abs();
-    let (mut lo, mut hi) = (0.0_f64, k_max * trial_len / limit.max(f64::MIN_POSITIVE));
+    if limit <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let (mut lo, mut hi) = (0.0_f64, k_max * trial_len / limit);
     for _ in 0..64 {
         let mid = 0.5 * (lo + hi);
         if norm(at(mid)) > limit {
