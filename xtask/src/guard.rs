@@ -170,6 +170,7 @@ pub fn available_memory() -> Option<u64> {
 
 /// `MemAvailable` from the text of `/proc/meminfo`, bytes; `None` when the line is missing or not
 /// a number of kibibytes.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_meminfo(text: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let mut words = line.split_whitespace().skip(1);
