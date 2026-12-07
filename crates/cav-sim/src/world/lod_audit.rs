@@ -127,8 +127,12 @@ impl PointState {
 pub enum Rule {
     /// Today's clipmap: the level of the box that draws the point ([`level_today`]).
     Today,
-    /// A [`PointRule`].
+    /// A [`PointRule`]: a function of the distance alone (the idealised rule; it cannot show a
+    /// spread over directions, which is why it is no evidence for `LT-2`).
     Point(PointRule),
+    /// The level of the node of [`ReferenceCut`] (raw, no dead band) that holds the point: the
+    /// Euclidean rule applied to real octree node boxes, as a drawn cut would.
+    Cut,
 }
 
 /// The level that draws `p` under `levels` (the clipmap levels around a camera), or `count` if
@@ -165,6 +169,8 @@ pub struct ApproachResult {
 /// `LT-1 (a)`: `count` straight approaches to a random point from 900 bricks to 1, the camera
 /// swaying across the line with an amplitude `sway` of the remaining distance (slow: a period of
 /// `2π / 0.05` bricks), on a grid of pitch `pitch`; how many make the point's level rise again.
+/// Distances inside are in **bricks of level 0** (`pitch · 32` metres each); the camera's world
+/// position is that times the brick side.
 #[must_use]
 pub fn approaches(rule: Rule, sway: f64, count: u32, pitch: f64, seed: u64) -> ApproachResult {
     let grid = WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch, supersample: 1 };
@@ -179,6 +185,7 @@ pub fn approaches(rule: Rule, sway: f64, count: u32, pitch: f64, seed: u64) -> A
         let mut state = match rule {
             Rule::Point(r) => Some(PointState::new(r)),
             Rule::Today => None,
+            Rule::Cut => unreachable!("Rule::Cut is for start_distances only"),
         };
         let (mut previous, mut rose) = (None::<u8>, false);
         let (mut min_dist, mut excursion) = (f64::INFINITY, 0.0f64);
@@ -214,7 +221,8 @@ pub fn approaches(rule: Rule, sway: f64, count: u32, pitch: f64, seed: u64) -> A
 /// `LT-1 (b)`: the camera sways `±10 %` of the distance across the distance at which level `k`
 /// begins for 400 steps; how many times the point's level changes. For [`Rule::Today`] the
 /// distance is where the box of level `k` begins along the +x axis from a camera at a random
-/// place (the switch is not a function of distance alone there).
+/// place (the switch is not a function of distance alone there). Distances are in bricks of level
+/// 0, as in [`approaches`].
 #[must_use]
 pub fn hover(rule: Rule, k: u8, pitch: f64, seed: u64) -> u32 {
     let grid = WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch, supersample: 1 };
@@ -224,6 +232,7 @@ pub fn hover(rule: Rule, k: u8, pitch: f64, seed: u64) -> u32 {
     let at = |distance: f64| p - Vec3::new(distance, 0.0, 0.0);
     let switch = match rule {
         Rule::Point(_) => switch_bricks(k),
+        Rule::Cut => unreachable!("Rule::Cut is for start_distances only"),
         Rule::Today => {
             // Where the box of level k begins along the axis, found by bisection.
             let begins =
@@ -239,6 +248,7 @@ pub fn hover(rule: Rule, k: u8, pitch: f64, seed: u64) -> u32 {
     let mut state = match rule {
         Rule::Point(r) => Some(PointState::new(r)),
         Rule::Today => None,
+        Rule::Cut => unreachable!("Rule::Cut is for start_distances only"),
     };
     // The camera has first come within the hover's reach: the point is where an approach left it.
     let near = |bricks: f64, state: &mut Option<PointState>| match state {
@@ -288,6 +298,8 @@ impl StartSpread {
 pub fn start_distances(rule: Rule, directions: u32, cameras: u32, pitch: f64, seed: u64) -> Vec<StartSpread> {
     let grid = WorldGrid { origin: Vec3::new(0.0, 0.0, 0.0), pitch, supersample: 1 };
     let side = grid.chunk_side();
+    let reference =
+        ReferenceCut::new(grid, Aabb::new(Vec3::new(-1e9, -1e9, -1e9), Vec3::new(1e9, 1e9, 1e9)), None);
     let mut rng = Rng::new(seed);
     let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
     let dirs: Vec<Vec3> = (0..directions)
@@ -308,6 +320,7 @@ pub fn start_distances(rule: Rule, directions: u32, cameras: u32, pitch: f64, se
                     let level_at = |t: f64| match rule {
                         Rule::Today => level_today(&grid, &lv, (camera + *d * t) * side),
                         Rule::Point(_) => PointState::new(PointRule::Raw).step(t),
+                        Rule::Cut => reference.level_at(camera * side, (camera + *d * t) * side),
                     };
                     // The first step of 1 brick that is at least k, then bisected.
                     let mut t = 1.0;
@@ -335,16 +348,58 @@ pub fn start_distances(rule: Rule, directions: u32, cameras: u32, pitch: f64, se
 
 /// The items today's clipmap draws of the world inside `extent` around `centre` (metres), `n`
 /// bricks a ring, as the renderer asks for them (before any streaming): every brick of every level
-/// that level draws.
+/// that level draws. With `matter`, only the bricks that hold matter (the renderer draws no other;
+/// the `Some` lists are what its swap log would see); with `None`, every brick of the extent, air
+/// included (the lists of the first measurement, kept as the control of the filter).
 #[must_use]
-pub fn drawn_today(grid: &WorldGrid, extent: &Aabb, centre: Vec3, n: i64) -> Vec<(u8, ChunkKey)> {
+pub fn drawn_today(
+    grid: &WorldGrid,
+    extent: &Aabb,
+    centre: Vec3,
+    n: i64,
+    mut matter: Option<&mut Matter<'_>>,
+) -> Vec<(u8, ChunkKey)> {
     let count = clipmap::level_count(grid, extent, centre, n);
     let mut out = Vec::new();
     for lv in levels(grid, centre, n, count) {
         let range = grid.bricks_of(lv.level, extent);
-        out.extend(lv.keys(range).map(|key| (lv.level, key)));
+        out.extend(
+            lv.keys(range)
+                .map(|key| (lv.level, key))
+                .filter(|&node| matter.as_deref_mut().is_none_or(|m| m.has(node))),
+        );
     }
     out
+}
+
+/// Which bricks of a real world hold matter, by the engine's own voxeliser ([`brick_of_pieces`]):
+/// the renderer uploads and draws only those, so a drawn list that is to count what the renderer
+/// draws (and what its swap log sees) has to leave the others out. Cached per node, shared by every
+/// flight that is given the same `Matter`.
+pub struct Matter<'a> {
+    pieces: Vec<Piece<'a>>,
+    grid: WorldGrid,
+    cache: std::collections::HashMap<(u8, ChunkKey), bool>,
+}
+
+impl<'a> Matter<'a> {
+    /// The matter of `pieces` on `grid`.
+    #[must_use]
+    pub fn new(pieces: Vec<Piece<'a>>, grid: WorldGrid) -> Self {
+        Self { pieces, grid, cache: std::collections::HashMap::new() }
+    }
+
+    /// Whether the brick `node` holds any matter (any-cover, as today's coarse levels do).
+    pub fn has(&mut self, node: (u8, ChunkKey)) -> bool {
+        if let Some(&hit) = self.cache.get(&node) {
+            return hit;
+        }
+        let boxed = self.grid.brick_box(node.0, node.1);
+        let got = self.pieces.iter().any(|p| p.solid.bounds().overlaps(&boxed))
+            && brick_of_pieces(&self.pieces, &self.grid, node.0, node.1).is_some();
+        self.cache.insert(node, got);
+        got
+    }
 }
 
 /// The nearest distance from `p` to `b`, metres.
@@ -374,15 +429,22 @@ impl ReferenceCut {
         Self { grid, extent, margin, split: HashSet::new() }
     }
 
-    /// The items drawn with the camera at `camera`, metres.
-    pub fn cut(&mut self, camera: Vec3) -> Vec<(u8, ChunkKey)> {
+    /// The items drawn with the camera at `camera`, metres; with `matter`, only bricks that hold
+    /// matter (a brick without any has nothing below it either).
+    pub fn cut(&mut self, camera: Vec3, mut matter: Option<&mut Matter<'_>>) -> Vec<(u8, ChunkKey)> {
         let (lo, hi) = self.grid.bricks_of(TOP, &self.extent);
         let mut out = Vec::new();
         let mut split = HashSet::new();
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
-                    self.select((TOP, ChunkKey::new(x, y, z)), camera, &mut out, &mut split);
+                    self.select(
+                        (TOP, ChunkKey::new(x, y, z)),
+                        camera,
+                        matter.as_deref_mut(),
+                        &mut out,
+                        &mut split,
+                    );
                 }
             }
         }
@@ -390,16 +452,49 @@ impl ReferenceCut {
         out
     }
 
+    /// The level of the node of the raw cut that holds the point `p` (metres), for a camera at
+    /// `camera`: the first level down from the top whose box is far enough.
+    #[must_use]
+    pub fn level_at(&self, camera: Vec3, p: Vec3) -> u8 {
+        let side = self.grid.brick_side(TOP);
+        let key = |v: f64, o: f64| ((v - o) / side).floor() as i64;
+        let mut node = (
+            TOP,
+            ChunkKey::new(
+                key(p.x, self.grid.origin.x),
+                key(p.y, self.grid.origin.y),
+                key(p.z, self.grid.origin.z),
+            ),
+        );
+        loop {
+            let (level, k) = node;
+            let need = if level == 0 { 0.0 } else { switch_bricks(level) * self.grid.chunk_side() };
+            if level == 0 || distance_to(&self.grid.brick_box(level, k), camera) >= need {
+                return level;
+            }
+            let child = |v: f64, o: f64| ((v - o) / self.grid.brick_side(level - 1)).floor() as i64;
+            node = (
+                level - 1,
+                ChunkKey::new(
+                    child(p.x, self.grid.origin.x),
+                    child(p.y, self.grid.origin.y),
+                    child(p.z, self.grid.origin.z),
+                ),
+            );
+        }
+    }
+
     fn select(
         &self,
         node: (u8, ChunkKey),
         camera: Vec3,
+        mut matter: Option<&mut Matter<'_>>,
         out: &mut Vec<(u8, ChunkKey)>,
         split: &mut HashSet<(u8, ChunkKey)>,
     ) {
         let (level, key) = node;
         let boxed = self.grid.brick_box(level, key);
-        if !boxed.overlaps(&self.extent) {
+        if !boxed.overlaps(&self.extent) || matter.as_deref_mut().is_some_and(|m| !m.has(node)) {
             return;
         }
         let side = self.grid.chunk_side();
@@ -416,7 +511,7 @@ impl ReferenceCut {
         for i in 0..8i64 {
             let child =
                 ChunkKey::new(2 * key.x + (i & 1), 2 * key.y + ((i >> 1) & 1), 2 * key.z + ((i >> 2) & 1));
-            self.select((level - 1, child), camera, out, split);
+            self.select((level - 1, child), camera, matter.as_deref_mut(), out, split);
         }
     }
 }
@@ -463,19 +558,22 @@ pub struct FlightReport {
     /// nodes it swaps (a refinement's parent, a coarsening's node), so a refinement and its undoing
     /// name the same box.
     pub chatter: u64,
-    /// The most items one frame drew.
+    /// The most items one frame drew (of the bricks the flight was given: those with matter if it
+    /// had a [`Matter`], else every brick of the extent).
     pub most_items: usize,
 }
 
 /// Flies `flight` and counts what changes, under today's clipmap (`rule` `None`) or a reference
-/// cut with `margin` (`Some(None)` raw, `Some(Some(m))` with a dead band).
+/// cut with `margin` (`Some(None)` raw, `Some(Some(m))` with a dead band). With `matter` the
+/// drawn lists hold only bricks with matter, as the renderer's do.
 #[must_use]
-pub fn fly(
+pub fn fly_cut(
     flight: Flight,
     grid: &WorldGrid,
     extent: &Aabb,
     wobble: f64,
     rule: Option<Option<f64>>,
+    mut matter: Option<&mut Matter<'_>>,
 ) -> FlightReport {
     let mut log = SwapLog::new();
     let mut cameras = Vec::with_capacity(600);
@@ -485,8 +583,8 @@ pub fn fly(
         let camera = flight.at(frame, extent, wobble);
         cameras.push(camera);
         let drawn = match &mut reference {
-            Some(cut) => cut.cut(camera),
-            None => drawn_today(grid, extent, camera, MAX_RING),
+            Some(cut) => cut.cut(camera, matter.as_deref_mut()),
+            None => drawn_today(grid, extent, camera, MAX_RING, matter.as_deref_mut()),
         };
         most_items = most_items.max(drawn.len());
         log.observe(&drawn);
@@ -856,6 +954,62 @@ pub fn structure_cost(
         bricks += ((f.area / (32.0 * cell).powi(2)).ceil() as u64).max(1);
     }
     (bricks, vertices)
+}
+
+/// The surface cells of one brick counted two ways: `counted` as the cost model does (a neighbour
+/// over a brick face is taken as matter), and `exact`, which looks at the neighbouring bricks'
+/// cells over the side and top faces (the underside stays excluded). `exact − counted` is the
+/// model's undercount where a surface crosses a brick boundary.
+#[must_use]
+pub fn surface_cells_exact(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: ChunkKey) -> (u32, u32) {
+    let Some(brick) = brick_of_pieces(pieces, grid, level, key) else { return (0, 0) };
+    let counted = surface_cells(&brick);
+    let side = |dx: i64, dy: i64, dz: i64| {
+        brick_of_pieces(pieces, grid, level, ChunkKey::new(key.x + dx, key.y + dy, key.z + dz))
+    };
+    let mut extra = 0;
+    let faces: [((i64, i64, i64), usize, u32); 5] =
+        [((1, 0, 0), 0, 31), ((-1, 0, 0), 0, 0), ((0, 1, 0), 1, 31), ((0, -1, 0), 1, 0), ((0, 0, 1), 2, 31)];
+    for ((dx, dy, dz), axis, at) in faces {
+        let other = side(dx, dy, dz);
+        for u in 0..32u32 {
+            for v in 0..32u32 {
+                let mut c = [u, v, 0];
+                let (a, b) = match axis {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                c[axis] = at;
+                c[a] = u;
+                c[b] = v;
+                if !brick.get(c) {
+                    continue;
+                }
+                // Already counted if it has an empty neighbour inside the brick.
+                let inside = (0..3).any(|ax| {
+                    let mut d = c;
+                    d[ax] += 1;
+                    d[ax] < 32 && !brick.get(d)
+                }) || [0usize, 1].iter().any(|&ax| {
+                    c[ax] > 0 && {
+                        let mut d = c;
+                        d[ax] -= 1;
+                        !brick.get(d)
+                    }
+                });
+                if inside {
+                    continue;
+                }
+                let mut d = c;
+                d[axis] = 31 - at;
+                if other.as_ref().is_none_or(|o| !o.get(d)) {
+                    extra += 1;
+                }
+            }
+        }
+    }
+    (counted, counted + extra)
 }
 
 #[cfg(test)]

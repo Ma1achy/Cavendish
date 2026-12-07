@@ -8,7 +8,7 @@ No engine behaviour changed: new code is the measuring instruments, one opt-in f
 | Piece | Where | Purpose |
 |---|---|---|
 | `SwapLog` | `crates/cav-sim/src/world/swap_log.rs` | For each node that appears in a frame: `(node, frame, from, to)`; tallies (swaps, coarsenings, re-entries, most swaps a place). |
-| CPU cut simulator | `crates/cav-sim/src/world/lod_audit.rs` | Today's `clipmap::levels` (real code), the raw distance rule and a 25 % dead-band rule as references; `approaches`, `hover`, `start_distances`, `fly` (climb, dive, sweep), `any_cover_error` (the real voxeliser on `Terrain`), `band_error_px`, `CostModel` (bricks and vertices of a cut by `(tau, tau_app)` on a real world's pieces). |
+| CPU cut simulator | `crates/cav-sim/src/world/lod_audit.rs` | Today's `clipmap::levels` (real code), the raw distance rule and a 25 % dead-band rule as references; `approaches`, `hover`, `start_distances`, `fly_cut` (climb, dive, sweep; with `Matter`), `any_cover_error` (the real voxeliser on `Terrain`), `band_error_px`, `CostModel` (bricks and vertices of a cut by `(tau, tau_app)` on a real world's pieces). |
 | Renderer hook | `WorldGpu::swap_log` (`crates/cav-render/src/world.rs`) | `Option<Box<SwapLog>>`, `None` in the application; given each prepared frame's drawn items. Costs nothing unless set; it is not part of the scene spec. |
 | CPU criteria and controls | `crates/cav-sim/tests/lod_transitions_before.rs` | Bounds written first; each with the rule that passes and the control that fails. |
 | GPU measurements | `crates/cav/tests/gpu_lod_swaps.rs` | Swap logs of three flights at the page rate and with the streaming finished, nearest level-3 item and whether it stands in, far-field-cut frames, tinted pictures. **Built and clippy-clean, not run (no GPU).** |
@@ -20,10 +20,10 @@ Every bound was written in the head of the test before measuring. Controls fail 
 
 | Criterion | Bound | Today's build | Raw distance | Dead band 25 % |
 |---|---|---|---|---|
-| `LT-1 (a)` approaches re-coarsening with excursion < 25 %, sway 5 % / 15 % | 0 | **32/150**, **84/87** | 0, 0 | 0, 0 |
+| `LT-1 (a)` approaches re-coarsening with excursion < 25 %, sway 5 % / 15 % (today 150 a row, others 1,000) | 0 | **32/150**, **84/87** | 0, **10/550** | 0, 0 |
 | `LT-1 (b)` level changes in a ±10 % hover, 400 steps, levels 1, 2, 3 | 0 | **39, 39, 39** | **39, 39, 39** | 0, 0, 0 |
-| `LT-2` where level k begins, worst of 12 cameras over 1,000 directions | ≤ 1.15× | **2.07, 2.05, 2.03×** | 1.00× (Euclid) | 1.00× |
-| `LT-7` chatter, climb / dive / sweep, 600 frames, ±4 m wobble | 0 | **848 / 880 / 2,186** | **270 / 276 / 1,605** | **0 / 0 / 0** |
+| `LT-2` where level k begins, worst of 12 cameras over 1,000 directions | ≤ 1.15× | **2.07, 2.05, 2.03×** | idealised rule 1.00× (vacuous) | **real node cut 1.27, 1.28, 1.28× (does not meet 1.15; geometric bound 1.30)** |
+| `LT-7` chatter, climb / dive / sweep, 600 frames, ±4 m wobble, bricks with matter (re-measured after review; first run counted air) | 0 | **70 / 70 / 42** | **17 / 13 / 81** | **0 / 0 / 0** (by definition for a 25 % band; the controls are what can fail) |
 | `LT-10` error at today's switch (any-cover, real voxeliser), level 1 / 2 / 3 | ≤ 1 px | town relief **14.1 / 14.1 / 8.3 px** (mean +0.55 / +0.66 / +0.37 cell, max 1.06 / 1.06 / 0.63), 10 m hill **45 px** (max 3.43 cells) | | |
 
 The note's 13.8 px is confirmed as the arithmetic for 1.04 cells (13.3 to 14.3 px at every level, tested); the real voxeliser gives 1.06 cells on the town.
@@ -50,9 +50,13 @@ Confirmed: at `tau_app` 1 px `stress-1e10` is over both caps (the note: 19.8 M v
 
 From `thin3d_audit.py`, re-run here with a bit-identical log. Bridge gap kept at cells 0.2 / 0.4 / 0.8 / 1.6 m: 100 / 93 / 78 / 47 % (the criterion, ≥ 95 % at every cell ≤ gap/3, fails at 0.4 and 0.8 m); arch opening 91 / 89 / 49 / 0 %; stored mass over true mass on the bridge 1.00 / 1.25 / 1.72 / 2.60, on the arch up to 4.93 (`LT-12` wants 1.0000). The Rust fixtures wait for `-62` (not merged).
 
+## Review of PR 392: what changed
+
+See `docs/slices/S25.md` §7.49 (final paragraph) for each finding. Net: `LT-7` re-measured without air bricks (numbers above replace the first ones); `LT-2` shows the real cut misses 1.15 (bound not moved, owner's call); `LT-1 (a)` raw now a control at 1,000 approaches; `COST-3` asserts the finding; surface-cell undercount measured (0 % level 0, 15.7 % level 1); `SwapLog` documented and de-duplicated; `fly` renamed `fly_cut`; stress-1e10 gpu flights added. Not measured: `LT-11`/`LT-12` Rust fixtures (wait for `-62`), `LT-13`'s 1660 budget.
+
 ## Not done here, for the owner's PC (no GPU in the cloud box)
 
-1. `cargo test -p cav --test gpu_lod_swaps -- --nocapture` (three tests; under a few minutes): the swap-log instrument's own control (a still camera records 0 swaps, a sweep records some); the flights' logs in `target/lod-swaps/*.txt`; the nearest level-3 item's distance and whether it is a stand-in (diagnosis of **(c)**), the frames in which the far field was cut (**(f)**).
+1. `cargo test -p cav --test gpu_lod_swaps -- --nocapture` (five tests; under a few minutes; includes the `stress-1e10` flights): the swap-log instrument's own control (a still camera records 0 swaps, a sweep records some); the flights' logs in `target/lod-swaps/*.txt`; the nearest level-3 item's distance and whether it is a stand-in (diagnosis of **(c)**), the frames in which the far field was cut (**(f)**).
 2. `CAV_LOD_OUT=<folder> cargo test -p cav --test gpu_lod_swaps gpu_the_town_tinted -- --nocapture`: the town tinted and untinted at eye heights 2, 20, 100 m, with and without stand-ins.
 3. Note §8 items 2 (a local edit of `MAX_BRICK_OVERDRAW` to 48: not a test), 4 (`gpu_the_seams_dither_does_not_crawl`, `gpu_ring_seams_are_hidden`, G1, E7's p50 on `main`) and 5 (vertex/byte counts on the GTX 1660 SUPER; `LT-10`'s rendered comparison).
 4. No speed claim is made here; no `cav profile` run was needed.

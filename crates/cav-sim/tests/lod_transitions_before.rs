@@ -11,17 +11,19 @@
 //!
 //! Criteria, written first:
 //!
-//! * `LT-1 (a)`: on 1,000 approaches with a slow sway of 5 % of the distance, and a backward
+//! * `LT-1 (a)`: on 1,000 approaches (150 for today's boxes) with a slow sway of 5 % of the distance, and a backward
 //!   excursion under 25 %, no point's level rises again (0 of them). Passes: the dead band.
-//!   Control: today's snapped boxes (more than 0).
+//!   Controls: today's snapped boxes and the raw rule (more than 0 each).
 //! * `LT-1 (b)`: in a hover of ±10 % of the distance across the switch, for 400 steps, 0 level
 //!   changes, once the camera has come within the hover's reach, at each of levels 1 to 3. Passes: the dead band. Controls: the raw rule and today's
 //!   boxes (more than 0 each).
 //! * `LT-2`: the distance at which a level begins varies at most 1.15× across 1,000 directions.
-//!   Passes: the Euclidean rule. Control: today's boxes (more than 1.15× at some level).
+//!   Control: today's boxes (more than 1.15× at some level). The real reference cut misses it
+//!   (1.27×; its geometry bounds it by 1.30×): measured and reported, the bound not moved.
 //! * `LT-7` (the part a CPU run can show: what the *cut* changes, without any streaming): in
 //!   a 600-frame climb, dive and sweep with a ±4 m wobble, no region is refined and made coarse
-//!   again (or the reverse) with the camera's distance to it changed by less than 25 %
+//!   again (or the reverse) with the camera's distance to it changed by less than 25 %, over the
+//!   bricks with matter (the first run listed air bricks too and was re-measured)
 //!   (`FlightReport::chatter`, 0). Passes: the dead band. Control: the raw rule and today's boxes
 //!   (more than 0 in some flight). A node that is refined on the way in and made coarse on the
 //!   way out is not chatter: it is the one swap each way the rule allows.
@@ -33,8 +35,8 @@ use cav_core::Vec3;
 use cav_core::voxel::Aabb;
 use cav_core::voxel::world::{Terrain, WorldGrid};
 use cav_sim::world::lod_audit::{
-    Flight, PointRule, Rule, any_cover_error, approaches, band_error_px, corner_factor, fly, hover,
-    pixels_per_radian, start_distances,
+    Flight, Matter, PointRule, Rule, any_cover_error, approaches, band_error_px, corner_factor, fly_cut,
+    hover, pixels_per_radian, start_distances,
 };
 
 const PITCH: f64 = 0.1;
@@ -57,12 +59,17 @@ fn the_pixel_arithmetic_is_the_notes() {
     assert!((corner_factor() - 1.41).abs() < 0.01, "{}", corner_factor());
 }
 
+/// `LT-1 (a)`. The first measurement (150 approaches a row) could not separate the dead band from
+/// the raw rule: both had 0. At 1,000 approaches, at a sway of 15 %, the raw rule re-coarsens on a
+/// few approaches whose backward excursion is under 25 % (10 of 550), so it is a control too; the
+/// dead band has none at any sway. Today's boxes (150 approaches, as before: each costs a clipmap
+/// per step) fail at 5 % and above.
 #[test]
-fn the_approach_criterion_lt1a_passes_the_dead_band_and_fails_todays_boxes() {
+fn the_approach_criterion_lt1a_passes_the_dead_band_and_fails_the_raw_rule_and_todays_boxes() {
     for sway in [0.0, 0.05, 0.15] {
         let today = approaches(Rule::Today, sway, 150, PITCH, 11);
-        let raw = approaches(Rule::Point(PointRule::Raw), sway, 150, PITCH, 11);
-        let dead = approaches(Rule::Point(DEAD_BAND), sway, 150, PITCH, 11);
+        let raw = approaches(Rule::Point(PointRule::Raw), sway, 1000, PITCH, 11);
+        let dead = approaches(Rule::Point(DEAD_BAND), sway, 1000, PITCH, 11);
         println!("LT-1a sway {sway}: today {today:?}\n   raw {raw:?}\n   dead band {dead:?}");
         assert_eq!(
             dead.rises_small_excursion, 0,
@@ -72,6 +79,12 @@ fn the_approach_criterion_lt1a_passes_the_dead_band_and_fails_todays_boxes() {
             assert!(
                 today.rises_small_excursion > 0,
                 "the control (today's boxes) meets LT-1 (a) at sway {sway}"
+            );
+        }
+        if sway >= 0.15 {
+            assert!(
+                raw.rises_small_excursion > 0,
+                "the control (raw distance) meets LT-1 (a) at sway {sway}"
             );
         }
     }
@@ -90,49 +103,108 @@ fn the_hover_criterion_lt1b_passes_the_dead_band_and_fails_the_raw_rule_and_the_
     }
 }
 
+/// `LT-2` as worded (at most 1.15x, on the point's distance). Three arms: today's boxes (the
+/// control, over 2x); the idealised distance rule, a function of the distance alone, which is 1.00
+/// by construction and so **no evidence** (kept to show the metric); and the **real** reference
+/// cut, whose node boxes are what a drawn cut is made of. Measured: the real cut halves today's
+/// spread but does **not** meet 1.15, and cannot with cube nodes: a point in a node of level `k`
+/// is up to the node's diagonal beyond the box distance that decides the level, and that is
+/// `sqrt(3) * 2^k / (d0 * 2^(k-1))` = 0.30 of the switch at every level, so the spread is bounded by 1.30 and, as measured, sits near 1.27 (not
+/// near 1.15) on the point metric. The criterion is not moved here (see §7.49 and the report: the
+/// owner's call is whether `LT-2` is stated on the node box's distance, where the cut is 1.00, or
+/// the cut is dithered over a node's width); what is asserted is the geometric bound and the gain.
 #[test]
-fn the_order_criterion_lt2_passes_the_euclidean_rule_and_fails_the_boxes() {
+fn the_order_criterion_lt2_todays_boxes_fail_it_and_the_real_cut_is_bounded_by_its_geometry() {
     let today = start_distances(Rule::Today, 1000, 12, PITCH, 5);
-    let euclid = start_distances(Rule::Point(PointRule::Raw), 1000, 12, PITCH, 5);
-    for s in &today {
-        println!(
-            "LT-2 today level {}: starts {:.1}..{:.1} bricks, ratio {:.2}",
-            s.level,
-            s.nearest,
-            s.farthest,
-            s.ratio()
-        );
+    let ideal = start_distances(Rule::Point(PointRule::Raw), 1000, 12, PITCH, 5);
+    let cut = start_distances(Rule::Cut, 1000, 12, PITCH, 5);
+    for (name, rows) in [("today", &today), ("idealised distance rule", &ideal), ("real reference cut", &cut)]
+    {
+        for s in rows {
+            println!(
+                "LT-2 {name} level {}: starts {:.1}..{:.1} bricks, ratio {:.2}",
+                s.level,
+                s.nearest,
+                s.farthest,
+                s.ratio()
+            );
+        }
     }
-    for s in &euclid {
-        println!(
-            "LT-2 euclid level {}: starts {:.1}..{:.1} bricks, ratio {:.2}",
-            s.level,
-            s.nearest,
-            s.farthest,
-            s.ratio()
-        );
-        assert!(s.ratio() <= 1.15, "the Euclidean rule varies {:.2}x at level {}", s.ratio(), s.level);
-    }
+    // The control of the criterion: today's boxes miss 1.15 by far.
     assert!(today.iter().any(|s| s.ratio() > 1.15), "the control (today's boxes) meets LT-2");
+    // The idealised rule is 1.00; that it passes says nothing about a cut.
+    assert!(ideal.iter().all(|s| s.ratio() <= 1.0 + 1e-9));
+    // The real cut: bounded by its geometry (sqrt(3) * 2 / d0 = 0.304, a little slack for the
+    // bisection), and far better than today's.
+    let geometric = 1.0 + 3f64.sqrt() * 2.0 / 11.4 + 0.01;
+    for (c, t) in cut.iter().zip(&today) {
+        assert!(
+            c.ratio() <= geometric,
+            "level {}: the real cut spreads {:.2}x, over its geometry",
+            c.level,
+            c.ratio()
+        );
+        assert!(
+            c.ratio() < 0.75 * t.ratio(),
+            "level {}: the real cut is not better than today's boxes",
+            c.level
+        );
+    }
+}
+
+/// The town's matter, for the flights: the real pieces of the `town` scene, on its own grid.
+fn town_world() -> World {
+    World::new(dev::town().world.as_ref().expect("a world"))
 }
 
 #[test]
 fn the_change_criterion_lt7_passes_the_dead_band_and_fails_the_raw_rule_and_the_boxes() {
-    let grid = grid();
+    let world = town_world();
+    let grid = world.grid;
     let extent = extent();
+    let mut matter = Matter::new(world.all_pieces(), grid);
     let mut today_fails = false;
     let mut raw_fails = false;
     for flight in Flight::ALL {
-        let today = fly(flight, &grid, &extent, 4.0, None);
-        let raw = fly(flight, &grid, &extent, 4.0, Some(None));
-        let dead = fly(flight, &grid, &extent, 4.0, Some(Some(0.8)));
-        println!("LT-7 {flight:?}: today {today:?}\n   raw {raw:?}\n   dead band {dead:?}");
+        let today = fly_cut(flight, &grid, &extent, 4.0, None, Some(&mut matter));
+        let raw = fly_cut(flight, &grid, &extent, 4.0, Some(None), Some(&mut matter));
+        let dead = fly_cut(flight, &grid, &extent, 4.0, Some(Some(0.8)), Some(&mut matter));
+        println!(
+            "LT-7 {flight:?} (bricks with matter): today {today:?}\n   raw {raw:?}\n   dead band {dead:?}"
+        );
         assert_eq!(dead.chatter, 0, "the dead band chatters in {flight:?}");
         today_fails |= today.chatter > 0;
         raw_fails |= raw.chatter > 0;
     }
     assert!(today_fails, "the control (today's boxes) meets LT-7 in every flight");
     assert!(raw_fails, "the control (the raw rule) meets LT-7 in every flight");
+}
+
+/// The first measurement listed every brick of the extent, air included; the renderer draws only
+/// bricks with matter. The control of that filter: the unfiltered list is far longer than the
+/// filtered one (so the unfiltered chatter counted air), and the filtered list is the one the
+/// criterion is measured on.
+#[test]
+fn the_drawn_lists_hold_only_bricks_with_matter_and_the_unfiltered_control_is_far_longer() {
+    let world = town_world();
+    let grid = world.grid;
+    let extent = extent();
+    let mut matter = Matter::new(world.all_pieces(), grid);
+    for flight in Flight::ALL {
+        let with = fly_cut(flight, &grid, &extent, 4.0, None, Some(&mut matter));
+        let all = fly_cut(flight, &grid, &extent, 4.0, None, None);
+        println!(
+            "{flight:?}: most items per frame, all bricks {} / with matter {}",
+            all.most_items, with.most_items
+        );
+        assert!(with.most_items > 0, "{flight:?}: nothing drawn");
+        assert!(
+            with.most_items * 2 < all.most_items,
+            "{flight:?}: the matter filter removes too little ({} of {})",
+            with.most_items,
+            all.most_items
+        );
+    }
 }
 
 #[test]
@@ -178,8 +250,9 @@ fn the_switch_error_lt10_is_far_over_a_pixel_at_todays_band() {
 // * `COST-2` (the note's claim, to be confirmed or refuted): at `tau` 1, `tau_app` 1 `stress-1e10`
 //   needs more than the caps; at `tau` 2, `tau_app` 2 it fits both caps. Control of the claim: the
 //   same count at `tau` 4, `tau_app` 4 must be far below it (the counts are not constant).
-// * `COST-3`: what the town needs in bytes against the 60 MB of `LT-9`: reported, and the criterion
-//   is that some `(tau, tau_app)` meets it (else `LT-9` cannot be met on the town at any setting).
+// * `COST-3`: what the town needs in bytes against the 60 MB of `LT-9`. First written as "some
+//   `(tau, tau_app)` meets it", which 4/4 meets trivially; after review: the town is over 60 MB at
+//   1/1 and 1/2 and under it at 2/2 (the measured finding, so that a change in the model moves it).
 
 use cav_core::voxel::world::Piece;
 use cav_sim::dev;
@@ -253,5 +326,53 @@ fn slow_the_cost_counts_per_tau_and_tau_app_on_the_town_and_stress_1e10() {
         at(&stress, 4.0, 4.0).vertices() * 4 < at(&stress, 1.0, 1.0).vertices(),
         "COST-2 control: counts are constant"
     );
-    assert!(town.iter().any(|(_, c)| c.bytes() <= BUDGET_BYTES), "COST-3: no setting of the town fits 60 MB");
+    // COST-3 (re-stated after review: "some pair fits" was near-vacuous at 4/4). The finding is
+    // where the line falls: the town does not fit 60 MB at the default 1 px / 1 px, nor at 1 px
+    // with tau_app 2 px, and does at 2 px / 2 px. The control: the comparison is made on bytes
+    // that change (131 MB against 41 MB), so a model that returned one constant would fail it.
+    let bytes = |t: f64, a: f64| at(&town, t, a).bytes();
+    assert!(bytes(1.0, 1.0) > BUDGET_BYTES, "COST-3: the town fits 60 MB at 1 px, 1 px");
+    assert!(bytes(1.0, 2.0) > BUDGET_BYTES, "COST-3: the town fits 60 MB at 1 px, 2 px");
+    assert!(bytes(2.0, 2.0) <= BUDGET_BYTES, "COST-3: the town does not fit 60 MB at 2 px, 2 px");
+    assert!(
+        bytes(1.0, 1.0) > 2 * bytes(2.0, 2.0),
+        "COST-3 control: the bytes do not change with the settings"
+    );
+}
+
+/// MINOR 7 (review): the cost model counts a face cell as a surface cell only if its empty
+/// neighbour is inside the brick. Looked at exactly over the town's bricks around the camera
+/// (levels 0 and 1), the undercount is `exact / counted - 1`. Measured: 0 % at level 0, 15.7 % at level 1
+/// (a flat slab cut by a brick face); bounded here at 20 %, which leaves the finding stand (the town at
+/// 2 px / 2 px is 41 MB, 49 MB with 20 % more; the 60 MB line is not crossed). The control is the
+/// level-1 gain: the exact count is not simply equal.
+#[test]
+fn the_surface_cell_count_undercounts_brick_faces_by_a_bounded_amount() {
+    use cav_core::voxel::world::ChunkKey;
+    use cav_sim::world::lod_audit::surface_cells_exact;
+    let world = town_world();
+    let pieces = world.all_pieces();
+    for level in [0u8, 1] {
+        let (mut counted, mut exact) = (0u64, 0u64);
+        for z in -2..=1 {
+            for y in -6..=5 {
+                for x in -6..=5 {
+                    let (c, e) = surface_cells_exact(&pieces, &world.grid, level, ChunkKey::new(x, y, z));
+                    counted += u64::from(c);
+                    exact += u64::from(e);
+                }
+            }
+        }
+        let extra = exact as f64 / counted as f64 - 1.0;
+        println!(
+            "level {level}: counted {counted}, exact {exact}: the model undercounts by {:.2} %",
+            100.0 * extra
+        );
+        assert!(counted > 0);
+        assert!(exact >= counted);
+        if level == 1 {
+            assert!(exact > counted, "control: the faces add nothing at level 1");
+        }
+        assert!(extra < 0.20, "level {level}: the undercount is {:.2} %", 100.0 * extra);
+    }
 }

@@ -224,24 +224,36 @@ fn gpu_swap_log_counts_what_moves_and_nothing_else() {
     assert_eq!(moving.log.frames(), 600);
 }
 
-fn flights(how: Streamed) {
-    let spec = cav_sim::load("town").expect("a dev scene");
+fn flights(scene: &str, how: Streamed) {
+    let spec = cav_sim::load(scene).expect("a dev scene");
     let gpu = Gpu::new().expect("a GPU");
     for flight in Flight::ALL {
         let report = fly(&gpu, &spec, flight, 4.0, how, true);
-        record(&format!("town-{flight:?}-{how:?}").to_lowercase(), &report);
+        record(&format!("{scene}-{flight:?}-{how:?}").to_lowercase(), &report);
         assert_eq!(report.log.frames(), 600);
     }
 }
 
 #[test]
 fn gpu_swap_log_town_flights_at_the_page_rate() {
-    flights(Streamed::AtPageRate);
+    flights("town", Streamed::AtPageRate);
 }
 
 #[test]
 fn gpu_swap_log_town_flights_with_the_streaming_finished() {
-    flights(Streamed::Finished);
+    flights("town", Streamed::Finished);
+}
+
+/// The same flights over `stress-1e10` (review: the town alone is not the far field the cut
+/// matters for); the flights' path is the town's extent, which the kilometre scene contains.
+#[test]
+fn gpu_swap_log_stress_flights_at_the_page_rate() {
+    flights("stress-1e10", Streamed::AtPageRate);
+}
+
+#[test]
+fn gpu_swap_log_stress_flights_with_the_streaming_finished() {
+    flights("stress-1e10", Streamed::Finished);
 }
 
 /// The pictures of §8 item 3 and, with the stand-ins hidden, of item 1: written when `CAV_LOD_OUT`
