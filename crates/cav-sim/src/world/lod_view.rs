@@ -93,10 +93,19 @@ pub enum WorldOverlay {
     /// The view's entries outlined by their share of their tower's ledger (an opened chunk, read
     /// leaf by leaf, has none).
     Ledger,
+    /// The octree's leaves, the chunks (level 0), outlined: what `overlay.leaf_bounds` draws of a
+    /// world. Never set by a command of its own: the engine derives it from `leaves` for a pane
+    /// whose scene has a world and whose world overlay is [`Self::None`].
+    Leaves,
+    /// The octree's nodes outlined and coloured by their depth below the root (0 at the root):
+    /// what `overlay.octree_depth` draws of a world. Derived from `tree` as [`Self::Leaves`] is
+    /// from `leaves`.
+    Depth,
 }
 
 impl WorldOverlay {
-    /// Every one, in the order menus list them.
+    /// Every one a command sets, in the order menus list them (not [`Self::Leaves`] and
+    /// [`Self::Depth`], which the engine derives from the voxel overlays).
     pub const ALL: [Self; 5] = [Self::None, Self::Octree, Self::Level, Self::Tower, Self::Ledger];
 
     /// The word commands use.
@@ -108,6 +117,8 @@ impl WorldOverlay {
             Self::Level => "level",
             Self::Tower => "tower",
             Self::Ledger => "ledger",
+            Self::Leaves => "leaves",
+            Self::Depth => "depth",
         }
     }
 
@@ -424,7 +435,7 @@ pub fn lod_frame(view: &LodView, overlay: WorldOverlay, read: Option<&ReadView>)
         frame.list = Some(drawn);
     }
     let Some(grid) = grid else {
-        if matches!(overlay, WorldOverlay::Octree | WorldOverlay::Tower | WorldOverlay::Ledger) {
+        if !matches!(overlay, WorldOverlay::None | WorldOverlay::Level) {
             frame.notes.push(format!("the {} overlay comes with the world's read", overlay.name()));
         }
         return frame;
@@ -453,6 +464,25 @@ pub fn lod_frame(view: &LodView, overlay: WorldOverlay, read: Option<&ReadView>)
     let boxes: Vec<LodBox> = match overlay {
         WorldOverlay::None => Vec::new(),
         WorldOverlay::Octree => octree_boxes(read, &mut frame.notes),
+        // The chunks alone: the octree's leaves, one level.
+        WorldOverlay::Leaves => {
+            let leaves = read
+                .nodes
+                .iter()
+                .filter(|n| n.level == 0)
+                .map(|n| LodBox { boxed: grid.brick_box(0, n.key), level: 0, tower: None, share: 0.0 })
+                .collect();
+            cap_levels(leaves, &mut frame.notes)
+        }
+        // Every node, its level counted down from the root so that the root is 0.
+        WorldOverlay::Depth => {
+            let mut boxes = octree_boxes(read, &mut frame.notes);
+            let root = boxes.iter().map(|b| b.level).max().unwrap_or(0);
+            for b in &mut boxes {
+                b.level = root - b.level;
+            }
+            boxes
+        }
         // The world is tinted by level where it is drawn; what lies below the chunk (merged into
         // its chunk's mesh) is outlined.
         WorldOverlay::Level => cap_levels(block_boxes(), &mut frame.notes),
