@@ -135,6 +135,10 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("read.series_terms", "kernel", "terms"),
     always_work("octree.nodes_built", "octree", "nodes"),
     always_work("world.chunks_made", "world", "chunks"),
+    // Emitter tree (S21, TASK-S21-08): a function of the world's emitters and the edit alone (integer
+    // sums, no timing, no streaming), so deterministic everywhere; no profiled script builds one yet.
+    always_work("emitters.chunks_made", "emitters", "chunks"),
+    always_work("emitters.ancestors_summed", "emitters", "nodes"),
     // Signal bake (deterministic everywhere)
     always_work("bake.shots", "bake", "shots"),
     always_work("bake.steps", "bake", "steps"),
