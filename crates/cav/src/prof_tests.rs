@@ -512,7 +512,7 @@ fn pr_p4_catalogue_matches_every_workspace_span_counter_and_gauge() {
     let sites = scan_workspace_sites(workspace_root).expect("scan workspace callsites");
     let cat = parse_catalogue_markdown(&spans_md).expect("parse docs/profile/spans.md");
     assert!(sites.spans.len() >= 45, "scanned spans: {}", sites.spans.len());
-    assert_eq!(sites.counters.len(), 33, "scanned counters: {:?}", sites.counters);
+    assert_eq!(sites.counters.len(), 35, "scanned counters: {:?}", sites.counters);
     assert_eq!(sites.gauges.len(), 5, "scanned gauges: {:?}", sites.gauges);
 
     if let Err(errs) = verify_catalogue_bidirectional(&sites, &cat, COUNTER_RULES) {
