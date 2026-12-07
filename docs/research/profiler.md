@@ -28,8 +28,8 @@
    and a half to twenty times ours, and its model (events with formatted fields, a subscriber that sees each one) is
    not the one an agent needs (aggregates, counters, a schema). **Not** `puffin` as the instrument (122 ns,
    frame-oriented, `puffin_egui` pins an `egui` version while this workspace pins `=0.37.0`), though its
-   scope macro is the shape we copy. **Tracy** (72 ns, live, the best viewer there is) and **Superluminal**
-   (Windows, sampling plus markers) are optional back-ends of the same macros, for a person on the dev PC;
+   scope macro is the shape we copy. **Tracy** (72 ns, live, the best viewer there is) is an optional back-end of the same macros, for a
+   person on the dev PC; **no paid profiler is used** (the owner's ruling of 7 Dec 2026, §12);
    Optick is rejected (Windows only, last released 2020). The facade means no engine code names a vendor.
 2. **Counts beside times, as a first-class kind.** Deterministic work counters (leaves read, nodes visited,
    series terms, kernel calls, bytes uploaded, draw calls, cache hits and misses, …) are exact and
@@ -183,8 +183,7 @@ every span of the run without being repeated in each.
 | `tracing` + `tracing-subscriber` | 155 ns (empty registry); 0.8 ns with no subscriber | none | no; events, not aggregates | Rejected as the instrument. Its ecosystem (`tracing-tracy`, `tracing-chrome`) is its strength, and we reach Tracy another way |
 | `tracing` + `tracing-chrome` | **1,100 to 1,340 ns** | Perfetto | trace only | Rejected: 18 to 22× ours; a writer thread and per-event allocation. Fine for a rare trace, not for a frame with 300 spans |
 | `puffin` (+ `puffin_egui`, `puffin_http`) | 122 ns on; 0.9 ns off (`puffin` 0.20) | its egui viewer, `puffin_viewer` | its own format | Rejected as the instrument: frame-based, no counters, a pinned `egui`. Worth copying: the macro shape, the global on/off |
-| `tracy-client` (`tracing-tracy` is the adapter) | 72 ns, no viewer connected (X); about 15 ns a zone claimed by Tracy's own docs [S, secondhand] | **Tracy** (the best live viewer: zones, memory, plots, GPU zones, lock contention) | its capture format, not ours | **Optional back-end**, a feature `tracy` for the dev PC (needs a C++ compiler at build; the server runs on the owner's machine) |
-| Superluminal (`superluminal-perf`) | not measured; markers only, a no-op off Windows [S] | Superluminal (paid, Windows, sampling plus markers) | no | **Optional markers** under a feature `superluminal`, three lines of code in the facade; the owner's choice whether to own the tool |
+| `tracy-client` (`tracing-tracy` is the adapter) | 72 ns, no viewer connected (X); about 15 ns a zone claimed by Tracy's own docs [S, secondhand] | **Tracy** (the best live viewer: zones, memory, plots, GPU zones, lock contention) | its capture format, not ours | **Optional back-end**, a feature `tracy` for the dev PC (needs a C++ compiler at build; the viewer runs on the owner's machine) |
 | Optick (`optick`) | not measured | Optick | no | Rejected: Windows only in practice; last release 2020 [S] |
 | `cargo flamegraph` / the sampler | sampling, no per-call cost | folded stacks | text | Stays (`xtask profile`); finds the hot function without instrumenting |
 | `wgpu-profiler` | GPU only | Chrome JSON, Tracy | trace | **Read, not adopted**: the ring-of-queries design in §3 is its design; we need the same on our own types and with the page's constraints; adopting it adds a crate whose version follows `wgpu`'s major (this repo pins `=30.0.2`) |
@@ -237,7 +236,7 @@ that PC, and §6.4's own minimum detectable effect with 12 pairs at σ = 3 % is 
 - The VM numbers are not carried to the PC; they set the order. If the PC's `Instant` pair costs more than
   100 ns, PR-P2c is re-stated with the PC's number written first, in the slice's notes, and the 1 % is kept.
 - **Tracy compiled in** (TASK-S25-44, PR-T2): a span with no viewer ≤ 150 ns on the PC and PR-P2c's
-  arithmetic ≤ 2 %.
+  arithmetic ≤ 2 %. Built and measured in `docs/slices/S25.md` §7 (TASK-S25-44).
 
 ### 2.6 Determinism with profiling on
 
@@ -659,7 +658,7 @@ with its `args` (file, line, arguments, `alloc_bytes`) is about **200 bytes** of
 line; 107 without `args`), so 100 MB is about 500,000 events with args, and Perfetto's web UI is
 comfortable at that size and not much beyond it (the first draft's "4 million events, ~100 MB" was off by
 seven times). A 600-frame flythrough at L1 is about 200,000 events, 36 MB.
-The **live Tracy** connection (`--features tracy`, `cav profile run --tracy`, or the panel's toggle) maps
+The **live Tracy** connection (`--features tracy`, `cav profile run --tracy`, `CAV_TRACY=1`, or the panel's toggle) maps
 spans to zones, counters to plots, GPU scopes to GPU zones (calibrated by the same estimate as §3.4), and
 allocations to Tracy's memory view; it is an extra for the person on the dev PC, never needed by the agent.
 
@@ -825,7 +824,7 @@ carry the prefix `PR-` (profiler requirement), so `PR-P1` cannot be mistaken for
 | **TASK-S25-41** | **Debug views and counters on every interface, and the MCP tools.** `ui/debug.ron`; `debug` and `profile` console lines; CLI `cav profile …` wired; MCP `profile_start/stop/summary/span/counters/diff`, `debug_view`; `cav-debug/1` JSON and the ≤ 10-line text for each; the page's profile (spans off, counters on). | **PR-I1** every row of the table is a console line, a CLI argument and an MCP tool or argument (control: a row with no handler fails). **PR-I2** an MCP session: `profile_start`, a scripted `command` sequence, `profile_stop`, `profile_summary` returns a valid `cav-profile/1` whose frame count equals the frames driven (control: stopping before driving gives 0 frames). **PR-I3** size caps: every response ≤ its stated limit on `town` (control: a limit set to 10 bytes truncates with the stated marker, never silently). **PR-I4** the tool-count scan updated, its bare-tool control kept. |
 | **TASK-S25-42** | **The profiler panel.** Frame budget bar, CPU/GPU timeline for the last N frames, frame strip, read share, preview/refine and bake/stream fronts, memory by subsystem, counters table, controls, as layout data; the headless screenshot of the panel from a fixture; a pass of dense, label-only styling per the owner. | **PR-U1** from a fixture ring, the 22 ms frame's bar is red and a 9 ms frame's is not (control: budget 30 ms makes both not red). **PR-U2** the strings of the panel are labels, numbers and units only (scan; control: a sentence added fails). **PR-U3** the panel costs ≤ 0.3 ms of the frame with the ring full (S20's `--measure` pattern; control: a deliberately slow draw fails). **PR-U4** screenshots: panel on `town` flythrough (GPU, the PC), on the fixture (CPU), light and dark. Listed for the coordinator. |
 | **TASK-S25-43** | **The `perf` tier.** `cargo xtask perf`, `docs/perf/baseline.json`, `history.jsonl`, the plot, the strict-machine switch; `work.*` counters (drained scripts) and leaks fail anywhere, times only on the marked machine. | **PR-R1** a no-change run passes in both modes; a planted counter change fails in both; a planted +50 % time is *warned* on the build PC and *fails* under `CAV_PERF_STRICT=1` (control: the strict flag unset must not fail). **PR-R2** a hand-edited baseline counter fails. **PR-R3** the history line is valid JSON with the host and git hash (schema). **PR-R4** the tier is outside `quick`; `quick`'s floor unchanged except for the new unit tests. |
-| **TASK-S25-44** | **Optional back-ends: live Tracy and Superluminal markers.** Feature `tracy` (spans → zones, counters → plots, GPU scopes → GPU zones, allocations → memory) and `superluminal` (markers); `cav profile run --tracy`; the panel's toggle; nothing in the engine names a vendor. | **PR-T1** with the features off the crate graph has neither `tracy-client` nor `superluminal-perf` (a `cargo tree` check; control: the feature on shows it). **PR-T2** with `tracy` on and no viewer, a span costs **≤ 150 ns** on the PC and PR-P2c's arithmetic gives **≤ 2 %** of the flythrough's p50 (written now; control: the 2 µs spin fails it). **PR-T3** the owner connects Tracy on the dev PC (a manual line in the report; no CI). |
+| **TASK-S25-44** | **Optional back-end: live Tracy** (free; no paid tool, §12.8). Feature `tracy` (spans → zones, counters → plots, GPU scopes → GPU zones, allocations → memory); `cav profile run --tracy`; the panel's toggle; nothing in the engine names a vendor. | **PR-T1** with the feature off the crate graph has no `tracy-client` (a `cargo tree` check; control: the feature on shows it). **PR-T2** with `tracy` on and no viewer, a span costs **≤ 150 ns** on the PC and PR-P2c's arithmetic gives **≤ 2 %** of the flythrough's p50 (written now; control: the 2 µs spin fails it). **PR-T3** the owner connects Tracy on the dev PC (a manual line in the report; no CI). |
 | **TASK-S25-45** | **The profiler's record.** The measurements on the PC (the §2.5 table redone, the overhead bounds, the host noise floor from `calibrate`), `docs/ARCHITECTURE.md` (the profiler's place: crate, allowed dependencies, the switches), `docs/extending/profiling.md` and the recipe for adding a span, a counter, a gauge, a panel row and a debug view, the validation report regenerated against the previous tag, PROGRESS. | **PR-V1** the report regenerated, no case dropped, no tolerance moved. **PR-V2** the recipe followed by a fresh agent (a reviewer run) profiles and compares a planted change in the stated commands and gets the right verdict. |
 
 Order and dependencies: 35 → 36 → 37 (the first usable tool) → 38, 39 (independent) → 40 → 41 → 42 → 43 →
@@ -853,8 +852,9 @@ fixtures before); 43 needs 40. Nothing here waits on the open S25 speed tasks or
    On a quieter machine `calibrate` shows a smaller σ and the pair count can fall.
 7. **Which scripts.** `flythrough`, `read` and `bake` exist as benches (`bake` = `cav run`'s signal). A
    scripted *edit* (S25-04's) and a *seek* script are easy follow-ups; listed in `plan/IDEAS.md` by the tasks.
-8. **For the owner.** Superluminal (paid) and Tracy (free, needs a C++ compiler): whether to own either. The
-   plan works without both.
+8. **Paid profilers are ruled out (the owner, 7 Dec 2026).** Only free tools are used: our own `cav-prof` and
+   the optional Tracy back-end (free and open source, needs a C++ compiler; whether to run it is the owner's
+   choice). No paid tool is built for, listed as an idea, or asked about. The plan works without Tracy.
 9. **No physics questions for George.**
 
 ---
@@ -872,7 +872,7 @@ fixtures before); 43 needs 40. Nothing here waits on the open S25 speed tasks or
 | S | Perfetto: opening Chrome JSON traces; no overlapping `B`/`E`/`X`; flow events; legacy status: <https://perfetto.dev/docs/getting-started/other-formats> |
 | S | `puffin` 0.20 (scopes 50–200 ns, `set_scopes_on`, `puffin_egui`, `puffin_http`), the version measured: <https://docs.rs/crate/puffin/0.20.0/source/README.md> |
 | S | `tracy-client` and Tracy's zone cost (secondhand): <https://docs.rs/crate/tracy-client/0.18.4>, <https://redirect.github.com/nagisa/rust_tracy_client> |
-| S | `superluminal-perf` (Embark): <https://github.com/EmbarkStudios/superluminal-perf-rs>; `optick`: <https://docs.rs/crate/optick/latest> |
+| S | `optick`: <https://docs.rs/crate/optick/latest> |
 | M | Paired *t*-test and its interval on log ratios, Benjamini–Hochberg (1995, JRSS B 57), Wilcoxon signed-rank: standard statistics, to cite properly when TASK-S25-40's slice notes are written; their behaviour here is `stats_sim.py`'s, not a citation |
 | M | Windows `QueryPerformanceCounter` cost, `GetSystemTimes`, `GetProcessTimes`; Vulkan `VK_EXT_calibrated_timestamps`, DX12 `GetClockCalibration`; browsers' `performance.now()` coarsening |
 | R | `docs/slices/S25.md` §7.1 (the baseline, the load, the flythrough columns), `plan/REBUILD.md` §5 and §2, `crates/cav-render/src/renderer.rs`, `crates/cav-gpu/src/native.rs`, `crates/cav/src/bench.rs`, `crates/cav/src/mcp.rs`, `crates/cav-sim/src/pool*`, `crates/cav-memtest` |
