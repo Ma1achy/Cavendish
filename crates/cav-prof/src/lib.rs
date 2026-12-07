@@ -3445,6 +3445,11 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                 &b"read.leaf_block"[..],
                 &b"read.leaves_read"[..],
                 &b"read.kernel_calls"[..],
+                // Names that were once left behind as data (the MCP schema example, the debug table).
+                &b"read.setup"[..],
+                &b"stream.made"[..],
+                &b"gauge.store_bytes"[..],
+                &b"world.chunks_made"[..],
             ] {
                 let label = std::str::from_utf8(site).unwrap();
                 assert!(
