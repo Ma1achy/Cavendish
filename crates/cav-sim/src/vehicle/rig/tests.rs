@@ -72,7 +72,14 @@ struct Worst {
 /// Measures every wheel of `rig` over `n` times of the drive. `rate_scale` multiplies the rig's spin
 /// rate (the control's ×1.1); `centreline` ignores each wheel's lateral offset in its spin
 /// (the control that forgets the arc length differs by wheel); `no_steer` zeroes the steer.
-fn measure(rig: &Rig, lane: &Alignment, n: usize, rate_scale: f64, centreline: bool, no_steer: bool) -> Worst {
+fn measure(
+    rig: &Rig,
+    lane: &Alignment,
+    n: usize,
+    rate_scale: f64,
+    centreline: bool,
+    no_steer: bool,
+) -> Worst {
     let t_end = (lane.length() - 3.0) / 12.5;
     let mut worst = Worst { speed: 0.0, contact: 0.0, spin: 0.0 };
     for k in 0..n {
@@ -143,11 +150,24 @@ fn wheels_roll_without_slip() {
 
         // Controls (a few hundred times is plenty for a 10 % effect).
         let fast = measure(&rig, &lane, 300, 1.1, false, false);
-        assert!(fast.speed > 0.05 && fast.contact > 0.05, "×1.1 must break W1: {:e} {:e}", fast.speed, fast.contact);
+        assert!(
+            fast.speed > 0.05 && fast.contact > 0.05,
+            "×1.1 must break W1: {:e} {:e}",
+            fast.speed,
+            fast.contact
+        );
         let flat = measure(&rig, &lane, 300, 1.0, true, false);
-        assert!(flat.speed > 1e-3, "the centre line's arc length for every wheel must break W1: {:e}", flat.speed);
+        assert!(
+            flat.speed > 1e-3,
+            "the centre line's arc length for every wheel must break W1: {:e}",
+            flat.speed
+        );
         let straight = measure(&rig, &lane, 300, 1.0, false, true);
-        assert!(straight.contact > 1e-3, "no steer must leave a sideways contact velocity: {:e}", straight.contact);
+        assert!(
+            straight.contact > 1e-3,
+            "no steer must leave a sideways contact velocity: {:e}",
+            straight.contact
+        );
     }
 }
 
@@ -175,7 +195,10 @@ fn twin_tyres_share_a_hub_and_scrub_by_the_stated_amount() {
             assert!((st.slip_per_speed - want).abs() <= 1e-15, "{} vs {want}", st.slip_per_speed);
             assert!(want.abs() > 1e-3 * 0.1, "the scrub is a real number (here {want:e} of the speed)");
         }
-        assert!((pair[0].1.slip_per_speed + pair[1].1.slip_per_speed).abs() <= 1e-15, "the pair scrubs in opposite senses");
+        assert!(
+            (pair[0].1.slip_per_speed + pair[1].1.slip_per_speed).abs() <= 1e-15,
+            "the pair scrubs in opposite senses"
+        );
     }
     // Control: free-running twins (each at its own offset) would differ.
     let own = |w: &Wheel| (lane.length().min(s) - w.y * lane.turned(s)) / w.radius;
@@ -276,18 +299,32 @@ fn every_class_has_a_rig_with_wheels_on_the_road() {
     for spec in classes::table() {
         let rig = Rig::from_spec(&spec).unwrap();
         let steered = rig.wheels.iter().filter(|w| w.steered).count();
-        let want_steered = if matches!(spec.class, VehicleClass::Motorbike | VehicleClass::Bicycle) { 1 } else { 2 };
+        let want_steered =
+            if matches!(spec.class, VehicleClass::Motorbike | VehicleClass::Bicycle) { 1 } else { 2 };
         assert_eq!(steered, want_steered, "{:?}", spec.class);
         for w in &rig.wheels {
-            assert!((w.z - w.radius).abs() <= 1e-12, "{:?} {}: z {} radius {}", spec.class, w.name, w.z, w.radius);
+            assert!(
+                (w.z - w.radius).abs() <= 1e-12,
+                "{:?} {}: z {} radius {}",
+                spec.class,
+                w.name,
+                w.z,
+                w.radius
+            );
             assert!(!w.name.starts_with("trailer"), "{:?}: trailer wheels are not the tractor's", spec.class);
         }
         let tractor_wheels = spec.parts.iter().filter(|p| matches!(p.shape, PartShape::Wheel { .. })).count();
         let trailer = spec.parts.iter().filter(|p| p.name.starts_with("trailer wheel")).count();
-        assert_eq!(rig.wheels.len(), tractor_wheels - if spec.class == VehicleClass::ArticulatedLorry { trailer } else { 0 });
+        assert_eq!(
+            rig.wheels.len(),
+            tractor_wheels - if spec.class == VehicleClass::ArticulatedLorry { trailer } else { 0 }
+        );
     }
     let artic = classes::spec(VehicleClass::ArticulatedLorry);
-    assert!(artic.parts.iter().any(|p| p.name.starts_with("trailer wheel")), "the control: the artic does have trailer wheels");
+    assert!(
+        artic.parts.iter().any(|p| p.name.starts_with("trailer wheel")),
+        "the control: the artic does have trailer wheels"
+    );
 }
 
 /// The rig is continuous across every joint of the lane (a corner between an arc and a straight
