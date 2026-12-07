@@ -43,8 +43,8 @@
 
 pub mod cut;
 pub mod delta;
-pub mod glow;
 pub mod emitter;
+pub mod glow;
 pub mod graded;
 pub mod kernel;
 pub mod lattice;
