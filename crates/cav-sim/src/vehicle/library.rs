@@ -21,8 +21,9 @@
 //! and puts each inside the outline: a part that sticks out is **shifted** in, one larger than the
 //! outline is **trimmed**, and the part reaching furthest on each side is **stretched** to touch
 //! the outline when it falls short (by at most [`MAX_STRETCH`] of the dimension). Wheels are never
-//! moved: they sit where the spec says, tangent to the road. Every such change is written down in
-//! [`VehicleModel::adjustments`]. The mass is therefore the spec's, to the bit; the centre and the
+//! moved (except the articulated lorry's trailer's, which go with the trailer, [`TRAILER_SHIFT`]):
+//! they sit where the spec says, tangent to the road. Every such change is written down in
+//! [`VehicleModel::adjustments`]. The mass is therefore the spec's (to 1e-15 relative: the two-wheelers' handlebar is taken off a part's mass and added back, which rounds); the centre and the
 //! inertia are the library's own ([`VehicleModel::moments`]) and are compared with the spec's in
 //! the tests, not assumed equal.
 //!
@@ -44,6 +45,12 @@ use crate::shape::{Axis, ShapeKind, ShapeSpec};
 /// The most a part is stretched to reach the outline, as a fraction of that dimension. A larger
 /// gap means the layout and the outline disagree, and the model is refused in words instead.
 pub const MAX_STRETCH: f64 = 0.12;
+
+/// How far the articulated lorry's trailer (its parts, wheels and payload) is moved forward from
+/// the S6-22 spec's layout, metres, so that the whole is the Directive's 16.5 m long and the trailer's
+/// rear is 12 m behind the kingpin. G1 does not catch its absence (the outline's trim would hide it),
+/// so `the_trailer_is_moved_to_the_directives_length_not_trimmed_to_it` does.
+pub const TRAILER_SHIFT: f64 = 2.5;
 
 /// The fraction of a wheel's radius at which the tyre's inner wall meets the rim.
 const TYRE_WALL: f64 = 0.68;
@@ -255,7 +262,11 @@ pub struct LibraryPart {
     pub shape: usize,
     /// The centre of its bounding box, metres, vehicle frame.
     pub at: [f64; 3],
-    /// Its mass, kilograms: the spec's part's, to the bit.
+    /// The size the solid was drawn to have, metres (x, y, z): worked out from the numbers that
+    /// made it (a cylinder is smaller than the box it is inscribed in), so a test that reads the
+    /// solid's own bounds against it is evidence the profile is right.
+    pub size: [f64; 3],
+    /// Its mass, kilograms: the spec's part's (to 1e-15 relative).
     pub mass: f64,
     /// Sprung or not.
     pub group: Group,
@@ -331,7 +342,7 @@ fn side_shape(points_zx: &[[f64; 2]], curved: bool, size: [f64; 3]) -> ShapeKind
 /// nose, bonnet rising to the scuttle, a level belt line, a tail, a flat floor), scaled so its
 /// bounding box is exactly `size` (a Catmull–Rom curve overshoots its points; the curve is
 /// affine-invariant, so rescaling the points rescales the curve).
-fn lower_body_shape(size: [f64; 3]) -> ShapeKind {
+fn lower_body_shape(size: [f64; 3]) -> Result<ShapeKind, String> {
     // (u along the length from the tail, v up), both 0 to 1.
     let uv = [
         [0.00, 0.30],
@@ -349,12 +360,12 @@ fn lower_body_shape(size: [f64; 3]) -> ShapeKind {
     let raw: Vec<[f64; 2]> = uv.iter().map(|p| [(p[1] - 0.5) * size[2], (p[0] - 0.5) * size[0]]).collect();
     let probe = side_shape(&raw, true, size);
     let ShapeKind::Extrude { profile, .. } = &probe else { unreachable!("side_shape extrudes") };
-    let (lo, hi) = profile.build("lower body").expect("the lower-body curve is simple").bounds();
+    let (lo, hi) = profile.build("lower body")?.bounds();
     let scale = [size[2] / (hi[0] - lo[0]), size[0] / (hi[1] - lo[1])];
     let mid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
     let fitted: Vec<[f64; 2]> =
         raw.iter().map(|p| [(p[0] - mid[0]) * scale[0], (p[1] - mid[1]) * scale[1]]).collect();
-    side_shape(&fitted, true, size)
+    Ok(side_shape(&fitted, true, size))
 }
 
 /// A car's greenhouse (cabin and glass) seen from the side: a trapezoid with a raked windscreen
@@ -364,29 +375,36 @@ fn greenhouse_shape(size: [f64; 3]) -> ShapeKind {
     side_shape(&[[-z, -x], [-z, x], [z, 0.25 * size[0]], [z, -0.40 * size[0]]], false, size)
 }
 
-/// Which solid a part is, from its name and size (the names are those of [`classes`]).
-fn shape_for(name: &str, size: [f64; 3], car: bool) -> ShapeKind {
+/// Which solid a part is, from its name and the box it is given (the names are those of
+/// [`classes`]), and the **size of that solid** (a cylinder is inscribed in its box, so its size
+/// is smaller than the box on one transverse axis).
+fn shape_for(name: &str, size: [f64; 3], car: bool) -> Result<(ShapeKind, [f64; 3]), String> {
     let has = |s: &str| name.contains(s);
     let round = 0.25 * size[0].min(size[1]);
+    let about_y = |size: [f64; 3]| {
+        let r = 0.5 * size[0].min(size[2]);
+        (cylinder_shape(Axis::Y, r, size[1]), [2.0 * r, size[1], 2.0 * r])
+    };
     if car && has("floor and lower body") {
-        return lower_body_shape(size);
+        return Ok((lower_body_shape(size)?, size));
     }
     if car && (has("roof and pillars") || name == "glass") {
-        return greenhouse_shape(size);
+        return Ok((greenhouse_shape(size), size));
     }
-    if name == "handlebar" {
-        return cylinder_shape(Axis::Y, 0.5 * size[0].min(size[2]), size[1]);
+    if name == "handlebar" || (has("axle") && size[0] <= size[1]) || (has("suspension") && car) {
+        return Ok(about_y(size));
     }
     if (has("driveshaft") || has("exhaust")) && size[0] > size[1] {
-        return cylinder_shape(Axis::X, 0.5 * size[1].min(size[2]), size[0]);
+        let r = 0.5 * size[1].min(size[2]);
+        return Ok((cylinder_shape(Axis::X, r, size[0]), [size[0], 2.0 * r, 2.0 * r]));
     }
-    if has("axle") && size[0] <= size[1] {
-        return cylinder_shape(Axis::Y, 0.5 * size[0].min(size[2]), size[1]);
-    }
-    if has("suspension") && car {
-        return cylinder_shape(Axis::Y, 0.5 * size[0].min(size[2]), size[1]);
-    }
-    block_shape(size, round)
+    Ok((block_shape(size, round), size))
+}
+
+/// [`shape_for`] for the tests (a renamed part is a block).
+#[cfg(test)]
+pub(crate) fn shape_of_name_for_test(name: &str, size: [f64; 3], car: bool) -> ShapeKind {
+    shape_for(name, size, car).expect("a block").0
 }
 
 /// Moves `[lo, hi]` into `[olo, ohi]`: shifted when it fits, trimmed to it when it is longer.
@@ -420,6 +438,12 @@ fn is_wheel(p: &Part) -> bool {
 /// the Directive's length, the two-wheelers' handlebars made a part of their own.
 #[must_use]
 pub fn layout_parts(spec: &VehicleSpec) -> Vec<Part> {
+    layout_parts_shifted(spec, TRAILER_SHIFT)
+}
+
+/// [`layout_parts`] with the trailer moved `trailer_shift` metres (the tests' control).
+#[must_use]
+pub fn layout_parts_shifted(spec: &VehicleSpec, trailer_shift: f64) -> Vec<Part> {
     let mut parts = spec.parts.clone();
     match spec.class {
         VehicleClass::ArticulatedLorry => {
@@ -427,7 +451,7 @@ pub fn layout_parts(spec: &VehicleSpec) -> Vec<Part> {
             // starts 1.6 m ahead of it, as a 13.6 m semi-trailer does, so kingpin to rear is 12 m.
             for p in &mut parts {
                 if p.name.starts_with("trailer") || p.name == "payload" {
-                    *p = p.moved([2.5, 0.0, 0.0]);
+                    *p = p.moved([trailer_shift, 0.0, 0.0]);
                 }
             }
         }
@@ -468,9 +492,37 @@ pub fn try_model(class: VehicleClass) -> Result<VehicleModel, LayoutError> {
 /// # Errors
 /// As [`try_model`].
 pub fn draw(spec: &VehicleSpec) -> Result<VehicleModel, LayoutError> {
+    draw_with(spec, TRAILER_SHIFT)
+}
+
+/// [`draw`] with the trailer moved `trailer_shift` metres (the tests' control).
+///
+/// # Errors
+/// As [`draw`].
+pub fn draw_with(spec: &VehicleSpec, trailer_shift: f64) -> Result<VehicleModel, LayoutError> {
     let class = spec.class;
+    super::try_mass_properties(&spec.parts)?;
+    for (name, v) in [
+        ("length", spec.length),
+        ("width", spec.width),
+        ("height", spec.height),
+        ("wheelbase", spec.wheelbase),
+    ] {
+        if !(v.is_finite() && v > 0.0) {
+            return Err(LayoutError(format!("the spec's {name} is {v} m: it must be a positive number")));
+        }
+    }
+    if !(spec.track.is_finite() && spec.track >= 0.0) {
+        return Err(LayoutError(format!(
+            "the spec's track is {} m: it must be a number, 0 or more",
+            spec.track
+        )));
+    }
+    if spec.parts.iter().all(is_wheel) {
+        return Err(LayoutError("a vehicle of wheels alone has no body to draw".to_string()));
+    }
     let outline = Outline::of(spec);
-    let layout = layout_parts(spec);
+    let layout = layout_parts_shifted(spec, trailer_shift);
     let mut adjustments = Vec::new();
     let mut boxes: Vec<Bounds> = Vec::new();
     for p in &layout {
@@ -512,7 +564,9 @@ pub fn draw(spec: &VehicleSpec) -> Result<VehicleModel, LayoutError> {
             let pick = (0..layout.len())
                 .filter(|&i| !is_wheel(&layout[i]))
                 .max_by(|&i, &j| beyond(reach(&boxes[i])).total_cmp(&beyond(reach(&boxes[j]))))
-                .expect("a vehicle has parts that are not wheels");
+                .ok_or_else(|| {
+                    LayoutError("a vehicle with nothing but wheels has no body to draw".to_string())
+                })?;
             let gap = beyond(target) - beyond(reach(&boxes[pick]));
             let span = outline.hi[a] - outline.lo[a];
             if gap > MAX_STRETCH * span {
@@ -542,9 +596,12 @@ pub fn draw(spec: &VehicleSpec) -> Result<VehicleModel, LayoutError> {
     for (p, (lo, hi)) in layout.iter().zip(&boxes) {
         let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let at = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
-        let kind = match p.shape {
-            PartShape::Wheel { radius, width, .. } => wheel_shape(radius, width),
-            PartShape::Cuboid { .. } => shape_for(&p.name, size, class.is_car()),
+        let (kind, solid_size) = match p.shape {
+            PartShape::Wheel { radius, width, .. } => {
+                (wheel_shape(radius, width), [2.0 * radius, width, 2.0 * radius])
+            }
+            PartShape::Cuboid { .. } => shape_for(&p.name, size, class.is_car())
+                .map_err(|e| LayoutError(format!("part `{}`: {e}", p.name)))?,
         };
         let shape = shapes.iter().position(|s| *s == kind).unwrap_or_else(|| {
             shapes.push(kind);
@@ -554,6 +611,7 @@ pub fn draw(spec: &VehicleSpec) -> Result<VehicleModel, LayoutError> {
             name: p.name.clone(),
             shape,
             at,
+            size: solid_size,
             mass: p.mass,
             group: p.group,
             wheel: is_wheel(p),
@@ -645,7 +703,8 @@ impl VehicleModel {
         Ok(spec)
     }
 
-    /// The model's root moments from one voxel tree per part at `pitch` metres, in the vehicle
+    /// The model's root moments (**not** wasm-bit-identical: the wheels and shafts are `Revolve`
+    /// solids, whose voxelising uses the platform's sin and cos) from one voxel tree per part at `pitch` metres, in the vehicle
     /// frame: each solid voxelised about its own origin and moved to its place, then combined.
     ///
     /// # Errors

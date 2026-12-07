@@ -48,7 +48,11 @@ tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layo
 - Adding a class: its `front_overhang()` (where the outline's front is), a `credits()` entry for every
   published dimension (`read`, `secondary` or `assumed`: say which), and a line in G1's loops by being
   in `VehicleClass::ALL`. The model is refused in words if a wheel is not tangent to the road, or no part
-  comes within `MAX_STRETCH` of an outline side.
+  comes within `MAX_STRETCH` of an outline side. `draw` also refuses a corrupt spec (NaN, no parts, wheels alone) in words and
+  never panics (`a_corrupt_spec_is_refused_in_words_and_never_panics`).
+- Wheels are never moved, except that the articulated lorry's trailer wheels go with the trailer
+  (`TRAILER_SHIFT`). A part's solid is chosen by its **name** (`shape_for`): `the_names_pick_the_intended_profiles`
+  fails if a rename turns a profile into a block.
 - Do not move a part in `layout_parts` to improve the inertia: the library's job is the outline; the
   checker's layout (`classes`) carries the published inertia.
 

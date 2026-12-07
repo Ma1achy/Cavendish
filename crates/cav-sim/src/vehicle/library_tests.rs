@@ -28,8 +28,25 @@ const DIMENSION_TOLERANCE: f64 = 0.01;
 const TANGENT_TOLERANCE: f64 = 0.005;
 /// How far a drawn inertia may be from the spec layout's: 0.25 was the criterion written first
 /// and the battery-electric hatchback's pitch missed it by 0.2 points (see the module notes); this
-/// is the measured worst (0.30 after the table below) rounded up, set **after** measuring.
+/// is the measured worst for a car (25.2 %) rounded up, set **after** measuring. The classes that are
+/// not cars measured within 4.5 % and are held to [`OTHER_INERTIA_TOLERANCE`], also set after
+/// measuring (at about 1.3 times the worst).
 const INERTIA_TOLERANCE: f64 = 0.30;
+/// The cars' drawn inertia against the spec layout's as **measured** (roll, pitch, yaw; fractions),
+/// pinned because a 30 % bound alone would let a car's pitch drift five points unseen. The check is
+/// the measured value to within [`PIN_TOLERANCE`], which is set after measuring and is a regression
+/// guard on the drawing, not a claim that the cars match the published inertia (they do not).
+const CAR_PINS: [(VehicleClass, [f64; 3]); 5] = [
+    (VehicleClass::Hatchback, [-0.071, -0.204, -0.174]),
+    (VehicleClass::Saloon, [-0.062, -0.159, -0.135]),
+    (VehicleClass::Suv, [-0.166, -0.161, -0.111]),
+    (VehicleClass::ElectricHatchback, [-0.087, -0.252, -0.218]),
+    (VehicleClass::Supermini, [-0.087, -0.234, -0.200]),
+];
+/// How far a car's drawn inertia may be from its pin: two points, about six times the voxel noise.
+const PIN_TOLERANCE: f64 = 0.02;
+/// The inertia bound of a class that is not a car (see [`INERTIA_TOLERANCE`]).
+const OTHER_INERTIA_TOLERANCE: f64 = 0.06;
 /// How far a solid may reach beyond the outline box, metres.
 const INSIDE_TOLERANCE: f64 = 1e-9;
 
@@ -123,7 +140,11 @@ fn control_a_wrong_spec_a_stray_part_and_a_wheel_off_by_five_percent_break_g1() 
     // of the table, three times the 5 mm tolerance.
     for class in VehicleClass::ALL {
         let mut big = model(class);
-        let wheel = big.parts.iter().position(|p| p.wheel).expect("a wheel");
+        // The smallest wheel of the class: the 5 % error is smallest there.
+        let wheel = (0..big.parts.len())
+            .filter(|&i| big.parts[i].wheel)
+            .min_by(|&i, &j| big.parts[i].size[2].total_cmp(&big.parts[j].size[2]))
+            .expect("a wheel");
         let PartShape::Wheel { radius, width, .. } =
             big.spec.parts.iter().find(|p| p.name == big.parts[wheel].name).unwrap().shape
         else {
@@ -157,17 +178,17 @@ fn a_layout_that_cannot_reach_the_outline_is_refused_in_words() {
 }
 
 #[test]
-fn the_library_keeps_every_mass_to_the_bit() {
+fn the_library_keeps_every_mass_to_rounding() {
     for m in library::all() {
         let spec = classes::spec(m.class);
         let miss = (m.mass() / spec.mass - 1.0).abs();
-        assert!(miss <= 1e-12, "{:?}: mass off by {miss}", m.class);
+        assert!(miss <= 1e-14, "{:?}: mass off by {miss}", m.class);
         // One part per spec part, and the two-wheelers' handlebar besides.
         let extra = usize::from(matches!(m.class, VehicleClass::Motorbike | VehicleClass::Bicycle));
         assert_eq!(m.parts.len(), spec.parts.len() + extra, "{:?}", m.class);
         // Control: the lightest part dropped breaks it.
         let lightest = m.parts.iter().map(|p| p.mass).fold(f64::INFINITY, f64::min);
-        assert!(lightest / spec.mass > 1e-12, "{:?}: the control part is too light to see", m.class);
+        assert!(lightest / spec.mass > 1e-14, "{:?}: the control part is too light to see", m.class);
     }
 }
 
@@ -259,8 +280,20 @@ fn the_drawn_layout_stays_near_the_specs() {
         assert!(mass_miss <= 1e-12, "{:?}: mass {mass_miss}", m.class);
         assert!(dx <= 0.05, "{:?}: centre x moved {dx} of the wheelbase", m.class);
         assert!(dz <= 0.10, "{:?}: centre height moved {dz} m", m.class);
+        let bound = if m.class.is_car() { INERTIA_TOLERANCE } else { OTHER_INERTIA_TOLERANCE };
         for (a, d) in miss.iter().enumerate() {
-            assert!(d.abs() <= INERTIA_TOLERANCE, "{:?}: inertia {a} is {d} from the spec's", m.class);
+            assert!(d.abs() <= bound, "{:?}: inertia {a} is {d} from the spec's", m.class);
+        }
+        if let Some((_, pin)) = CAR_PINS.iter().find(|(c, _)| *c == m.class) {
+            for a in 0..3 {
+                assert!(
+                    (miss[a] - pin[a]).abs() <= PIN_TOLERANCE,
+                    "{:?}: inertia {a} {} against its pin {}",
+                    m.class,
+                    miss[a],
+                    pin[a]
+                );
+            }
         }
     }
 }
@@ -282,4 +315,229 @@ fn control_a_part_drawn_in_the_wrong_place_moves_the_layout_check() {
         engine_kg / m.mass()
     );
     assert!(shift > 0.05, "{shift}");
+}
+
+// ---- review of PR 395 -------------------------------------------------------------------
+
+/// Criterion (written before running): `draw` refuses every corrupt spec below with a `LayoutError`
+/// and never panics and never returns a model; the untouched spec is drawn. A NaN anywhere would
+/// otherwise pass every comparison of the outline and tangency checks (a NaN compares false).
+#[test]
+fn a_corrupt_spec_is_refused_in_words_and_never_panics() {
+    let van = classes::spec(VehicleClass::Van);
+    let car = classes::spec(VehicleClass::Hatchback);
+    let nan = f64::NAN;
+    let mut cases: Vec<(&str, VehicleSpec)> = vec![
+        ("no parts", van.with_parts(Vec::new())),
+        (
+            "wheels alone",
+            van.with_parts(
+                van.parts.iter().filter(|p| matches!(p.shape, PartShape::Wheel { .. })).cloned().collect(),
+            ),
+        ),
+        ("NaN length", VehicleSpec { length: nan, ..van.clone() }),
+        ("infinite height", VehicleSpec { height: f64::INFINITY, ..van.clone() }),
+        ("zero width", VehicleSpec { width: 0.0, ..van.clone() }),
+        ("negative height", VehicleSpec { height: -1.0, ..van.clone() }),
+        ("NaN wheelbase", VehicleSpec { wheelbase: nan, ..van.clone() }),
+        ("NaN track", VehicleSpec { track: nan, ..van.clone() }),
+    ];
+    // A part with a NaN centre, a NaN wheel height, and a zero-size lower body.
+    let mut p = van.parts.clone();
+    p[0] = Part::cuboid("cab", p[0].mass, [nan, 0.0, 1.0], [1.0, 1.0, 1.0], Group::Sprung);
+    cases.push(("NaN part centre", van.with_parts(p)));
+    let mut p = van.parts.clone();
+    for part in &mut p {
+        if let PartShape::Wheel { centre, .. } = &mut part.shape {
+            centre[2] = nan;
+        }
+    }
+    cases.push(("NaN wheel height", van.with_parts(p)));
+    let mut p = car.parts.clone();
+    for part in &mut p {
+        if part.name == "floor and lower body" {
+            *part = Part::cuboid(&part.name, part.mass, part.centre(), [0.0, 1.0, 0.5], Group::Sprung);
+        }
+    }
+    cases.push(("zero-size lower body", car.with_parts(p)));
+    let mut p = van.parts.clone();
+    p[0] = Part::cuboid("cab", 0.0, [0.1, 0.0, 1.2], [2.0, 1.95, 1.7], Group::Sprung);
+    cases.push(("zero mass", van.with_parts(p)));
+    for (what, spec) in cases {
+        let outcome = std::panic::catch_unwind(|| draw(&spec));
+        match outcome {
+            Ok(Err(e)) => assert!(!e.0.is_empty(), "{what}: empty refusal"),
+            Ok(Ok(_)) => panic!("{what}: drawn as if it were fine"),
+            Err(_) => panic!("{what}: panicked instead of refusing in words"),
+        }
+    }
+    // Control: the untouched specs are drawn, so the refusals are about the corruption.
+    assert!(draw(&van).is_ok() && draw(&car).is_ok());
+}
+
+/// Criterion (before running): with the trailer moved by [`library::TRAILER_SHIFT`], no trailer or
+/// payload part is shifted or trimmed along x to fit the outline (a shift down, along z, is the
+/// curtainsider's roof meeting the 4 m height and is allowed), and the trailer's rear is 12 m (±5 cm)
+/// behind the kingpin (the fifth wheel, 0.3 m ahead of the drive axle). Control: with no move the
+/// outline absorbs it part by part (shifts along x are listed in `adjustments`), so G1 alone would
+/// pass either way.
+#[test]
+fn the_trailer_is_moved_to_the_directives_length_not_trimmed_to_it() {
+    let spec = classes::spec(VehicleClass::ArticulatedLorry);
+    let kingpin = -spec.wheelbase + 0.3;
+    let absorbed = |m: &library::VehicleModel| {
+        m.adjustments
+            .iter()
+            .filter(|a| {
+                (a.starts_with("trailer") || a.starts_with("payload"))
+                    && (a.contains("shifted") || a.contains("trimmed"))
+                    && a.ends_with("along x")
+            })
+            .count()
+    };
+    let rear = |m: &library::VehicleModel| {
+        m.parts
+            .iter()
+            .filter(|p| p.name.starts_with("trailer") || p.name == "payload")
+            .map(|p| m.part_bounds(p).unwrap().0[0])
+            .fold(f64::INFINITY, f64::min)
+    };
+    let moved = draw(&spec).unwrap();
+    assert_eq!(absorbed(&moved), 0, "{:?}", moved.adjustments);
+    assert!((kingpin - rear(&moved) - 12.0).abs() <= 0.05, "kingpin to rear {} m", kingpin - rear(&moved));
+    let unmoved = library::draw_with(&spec, 0.0).unwrap();
+    assert!(absorbed(&unmoved) > 0, "the control must make the outline absorb the trailer");
+}
+
+/// Criterion (before running): G1's length, width and height are exact by construction (the
+/// furthest part is stretched onto the outline), so the evidence that the *profiles* are right is
+/// this: each part's solid, read from its own bounds, has the size it was drawn to have to 1e-9 m on
+/// every axis (an orientation or scale error in a profile, such as the side outline's `(z, x)`
+/// order, breaks it). Control: a part given another part's shape misses by far more.
+#[test]
+fn every_profile_fills_the_box_it_was_drawn_for() {
+    for m in library::all() {
+        for p in &m.parts {
+            let (lo, hi) = m.part_bounds(p).unwrap();
+            for a in 0..3 {
+                let extent = hi[a] - lo[a];
+                assert!(
+                    (extent - p.size[a]).abs() <= 1e-9,
+                    "{:?} `{}` axis {a}: solid {extent} m, box {} m",
+                    m.class,
+                    p.name,
+                    p.size[a]
+                );
+                assert!(
+                    (0.5 * (lo[a] + hi[a]) - p.at[a]).abs() <= 1e-9,
+                    "{:?} `{}` axis {a}: centre",
+                    m.class,
+                    p.name
+                );
+            }
+        }
+    }
+    let mut m = model(VehicleClass::Hatchback);
+    let door = m.parts.iter().position(|p| p.name == "doors left").unwrap();
+    let floor = m.parts.iter().find(|p| p.name == "floor and lower body").unwrap().shape;
+    m.parts[door].shape = floor;
+    let (lo, hi) = m.part_bounds(&m.parts[door]).unwrap();
+    let miss = (0..3).map(|a| ((hi[a] - lo[a]) - m.parts[door].size[a]).abs()).fold(0.0, f64::max);
+    assert!(miss > 1.0, "the control's miss is only {miss} m");
+}
+
+/// Criterion (before running): the shapes the names pick are the intended kinds (a rename that
+/// silently turns a part into a block is the failure): in every car the lower body is a Catmull–Rom
+/// extrusion, the roof and the glass polygon extrusions, the driveshafts and the exhaust cylinders
+/// turned about x, the suspensions cylinders turned about y; the two-wheelers' handlebar a
+/// cylinder turned about y. Control: a part with another name is a block (an extrusion of a
+/// rounded rectangle), so the guard is not satisfied by default.
+#[test]
+fn the_names_pick_the_intended_profiles() {
+    use crate::profile::OutlineSpec;
+    use crate::shape::Axis;
+    let kind_of = |m: &library::VehicleModel, name: &str| {
+        m.shapes[m.parts.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no part `{name}`")).shape]
+            .clone()
+    };
+    for class in [
+        VehicleClass::Hatchback,
+        VehicleClass::Saloon,
+        VehicleClass::Suv,
+        VehicleClass::ElectricHatchback,
+        VehicleClass::Supermini,
+    ] {
+        let m = model(class);
+        let ShapeKind::Extrude { profile, axis, .. } = kind_of(&m, "floor and lower body") else {
+            panic!("{class:?}: lower body")
+        };
+        assert!(matches!(profile.outline, OutlineSpec::CatmullRom { .. }) && axis == Axis::Y, "{class:?}");
+        for name in ["roof and pillars", "glass"] {
+            let ShapeKind::Extrude { profile, axis, .. } = kind_of(&m, name) else {
+                panic!("{class:?}: {name}")
+            };
+            assert!(
+                matches!(profile.outline, OutlineSpec::Polygon { .. }) && axis == Axis::Y,
+                "{class:?}: {name}"
+            );
+        }
+        for name in ["driveshafts"] {
+            assert!(
+                matches!(kind_of(&m, name), ShapeKind::Revolve { axis: Axis::X, .. }),
+                "{class:?}: {name}"
+            );
+        }
+        for name in ["front suspension, brakes, steering", "rear suspension, brakes"] {
+            assert!(
+                matches!(kind_of(&m, name), ShapeKind::Revolve { axis: Axis::Y, .. }),
+                "{class:?}: {name}"
+            );
+        }
+    }
+    for class in [VehicleClass::Motorbike, VehicleClass::Bicycle] {
+        assert!(
+            matches!(kind_of(&model(class), "handlebar"), ShapeKind::Revolve { axis: Axis::Y, .. }),
+            "{class:?}"
+        );
+    }
+    // Control: a renamed lower body is a block.
+    let ShapeKind::Extrude { profile, .. } =
+        library::shape_of_name_for_test("body shell, renamed", [4.0, 1.8, 0.8], true)
+    else {
+        panic!("a block is an extrusion");
+    };
+    assert!(matches!(profile.outline, OutlineSpec::RoundedRect { .. }));
+}
+
+/// Criterion (before running): the layout check can fail on inertia. Moving the class's heaviest
+/// part along x to half a wheelbase (a car) or a whole wheelbase (the others) ahead of the centre of
+/// mass puts the
+/// inertia outside the check: a car's more than [`PIN_TOLERANCE`] from its pin, another class's
+/// more than [`OTHER_INERTIA_TOLERANCE`] from the spec's. (Control for
+/// `the_drawn_layout_stays_near_the_specs`; a car's 30 % bound alone would not see a 12 % drift.)
+#[test]
+fn control_a_heavy_part_moved_breaks_the_inertia_check() {
+    for m in library::all() {
+        let exact = mass_properties(&library::layout_parts(&classes::spec(m.class)));
+        let mut moved = m.clone();
+        let heavy = (0..moved.parts.len())
+            .max_by(|&i, &j| moved.parts[i].mass.total_cmp(&moved.parts[j].mass))
+            .unwrap();
+        let pin = CAR_PINS.iter().find(|(c, _)| *c == m.class).map(|(_, p)| *p);
+        let cg = exact.centre[0];
+        moved.parts[heavy].at[0] = cg + m.spec.wheelbase * if pin.is_some() { 0.5 } else { 1.0 };
+        let pitch = if m.spec.length > 8.0 { 0.10 } else { 0.05 };
+        let s = moved.moments(pitch, 2).unwrap().second;
+        let got = [s[1] + s[2], s[0] + s[2], s[0] + s[1]];
+        let want = [exact.roll(), exact.pitch(), exact.yaw()];
+        let worst =
+            (0..3).map(|a| ((got[a] / want[a] - 1.0) - pin.map_or(0.0, |p| p[a])).abs()).fold(0.0, f64::max);
+        let bound = if pin.is_some() { PIN_TOLERANCE } else { OTHER_INERTIA_TOLERANCE };
+        assert!(
+            worst > bound,
+            "{:?}: moving `{}` changes the inertia by only {worst} (bound {bound})",
+            m.class,
+            moved.parts[heavy].name
+        );
+    }
 }
