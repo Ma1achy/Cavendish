@@ -666,3 +666,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Hair rule for sub-pixel line features** (from `docs/research/lod-transitions.md` §11.3): a wire, rail or pole thinner than a pixel is drawn at a minimum width of 1 px so it does not shimmer or vanish; connected line-like components flagged at build.
 
 - Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.
+- **An incremental front-wheel arc** (TASK-S6-24): `Rig::at` integrates a steered wheel's arc from the lane's start on every call (cost proportional to `s`, 8-point rules on 2 m stretches); a live vehicle wants the integral carried forward (add the new stretch each step) and kept in the vehicle's state.
+- **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
+- **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
+

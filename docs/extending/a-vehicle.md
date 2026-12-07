@@ -39,5 +39,23 @@ tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layo
 - Do not add a part whose mass is not in the sum: the mass is the spec's by construction.
 - Do not fit the held-out vehicle, and do not re-fit a class to make V1 pass: the targets are the
   published or regressed numbers of `crates/cav-sim/src/vehicle/nhtsa.rs`.
-- The motion, wheels, attitude and loading of a vehicle are later tasks (TASK-S6-24 to -27); a
-  class here is the *mass layout* only.
+- The motion, attitude and loading of a vehicle are later tasks (TASK-S6-25 to -27); a class here
+  is the *mass layout* and its wheels.
+
+## The wheels and steering rig (TASK-S6-24)
+
+`Rig::from_spec` in `crates/cav-sim/src/vehicle/rig.rs` takes every wheel part of a spec (front-axle wheels
+are steered; a pair of tyres on one side of an axle share a hub; a semi-trailer's wheels, named `trailer …`,
+are left to the trailer's own rig) and, given a lane as an `Alignment` (straights, arcs, clothoids) and the
+arc length the rear axle has run, `Rig::at` returns each wheel's centre, steer and spin. A new class gets a rig
+by having wheel parts at the right places; nothing else to add. Three rules to keep:
+
+- **Spin is for the picture only.** `WheelState::pose_for_draw` has the steer and the spin; `WheelState::pose_for_read`
+  has the steer alone, and the read must be given that one: a spun voxel wheel's lattice turns with it and reads
+  1e-7 rad away at 10 cm cells (3 m), an exact cylinder 1e-16 rad away (`tests/wheels.rs`).
+- A wheel's spin is its own arc length over `r_eff` (the spec's wheel radius), closed form for a fixed wheel
+  (`s − y ψ`), a Gauss–Legendre integral for a front wheel; never integrate a rate step by step.
+- A lane too tight for the wheels (`κ y ≥ 1`) is refused in words, not clamped.
+
+Tests to extend: `wheels_roll_without_slip` and `ackermann_holds` in `crates/cav-sim/src/vehicle/rig/tests.rs` (add the class to
+their lists), and `spin_does_not_change_the_read` in `crates/cav-sim/tests/wheels.rs`.
