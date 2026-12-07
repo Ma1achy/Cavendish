@@ -1,5 +1,5 @@
 //! `TASK-S25-55` (the LOD transitions measured first, `docs/research/lod-transitions.md` §6, §8;
-//! `docs/slices/S25.md` §7.48): the GPU side of the **before** numbers. **Built and checked on a
+//! `docs/slices/S25.md` §7.49): the GPU side of the **before** numbers. **Built and checked on a
 //! machine with no GPU; first run on the owner's PC** (the report lists what to run).
 //!
 //! What it measures, on the real renderer and the real streaming:

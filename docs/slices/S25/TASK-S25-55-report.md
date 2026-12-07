@@ -1,6 +1,6 @@
 # TASK-S25-55: LOD transitions measured first
 
-Branch `task/TASK-S25-55`. Notes: `docs/slices/S25.md` §7.48. Design: `docs/research/lod-transitions.md`.
+Branch `task/TASK-S25-55`. Notes: `docs/slices/S25.md` §7.49. Design: `docs/research/lod-transitions.md`.
 No engine behaviour changed: new code is the measuring instruments, one opt-in field on `WorldGpu` and tests.
 
 ## What was built
@@ -61,7 +61,7 @@ Diagnoses of **(c)** (stand-ins vs cube shells vs whole-drawn ancestors) and **(
 
 ## Calls worth a second look
 
-- `LT-1 (b)` and `LT-7` as the CPU measures them differ from the note's wording (§7.48 lists them: hover counted after arrival; chatter, not "no node comes back").
+- `LT-1 (b)` and `LT-7` as the CPU measures them differ from the note's wording (§7.49 lists them: hover counted after arrival; chatter, not "no node comes back").
 - `LT-2` takes the worst camera (2.07×), not a typical one (the note's 1.75×).
 - Cost vertices count surface cells seen from above of any-cover matter (today's), not a fraction field's surface-net vertices; it is an estimate of the latter to about a layer.
 - The 60 MB `LT-9` ceiling against the cost table (above).

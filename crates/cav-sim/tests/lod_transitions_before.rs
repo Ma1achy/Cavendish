@@ -7,7 +7,7 @@
 //! has a **control arm**: a rule that must fail it, and does on today's build. A test fails if the
 //! reference rule misses its bound or if the control meets it (the criterion would then guard
 //! nothing). Numbers are printed (`cargo test -p cav-sim --test lod_transitions_before --
-//! --nocapture`) and recorded in `docs/slices/S25.md` §7.48.
+//! --nocapture`) and recorded in `docs/slices/S25.md` §7.49.
 //!
 //! Criteria, written first:
 //!
