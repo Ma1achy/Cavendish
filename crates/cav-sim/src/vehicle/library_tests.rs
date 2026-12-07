@@ -481,7 +481,7 @@ fn the_names_pick_the_intended_profiles() {
                 "{class:?}: {name}"
             );
         }
-        for name in ["driveshafts"] {
+        for name in ["driveshafts", "exhaust"].into_iter().filter(|n| m.parts.iter().any(|p| p.name == *n)) {
             assert!(
                 matches!(kind_of(&m, name), ShapeKind::Revolve { axis: Axis::X, .. }),
                 "{class:?}: {name}"
