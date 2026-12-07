@@ -621,7 +621,11 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
         let menu = |shell: &mut Shell, ui: &mut egui::Ui| part_menu(shell, ui, &rig_path);
         let title = format!("Rig · {} bones", rig.bones.len());
         card(shell, ui, "inspector", "inspector/rig", &title, "body", true, Some(&menu), |shell, ui| {
-            let whole = under(&entries, &rig_path);
+            // The rig's own walk, so that the body's cap on fields never cuts a long skeleton short
+            // for the card (nor the rest of the body, listed first, short for the other cards).
+            let rig_entries =
+                cav_sim::paths::leaves(&spec, &rig_path, crate::editors::MAX_FIELDS).unwrap_or_default();
+            let whole = rig_entries.clone();
             for (i, bone) in rig.bones.iter().enumerate() {
                 let bone_path = format!("{rig_path}.bones[{i}]");
                 ui.label(
@@ -629,7 +633,7 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
                         .size(theme::BODY_PT)
                         .color(theme::STRONG),
                 );
-                let fields = under(&entries, &bone_path);
+                let fields = under(&rig_entries, &bone_path);
                 crate::editors::draw_rows(shell, ui, "inspector/rig", &bone_path, &fields);
             }
             // What is under the rig but not under a bone: its gait and its skin.

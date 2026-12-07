@@ -605,14 +605,6 @@ pub struct BodySpec {
     /// `pivot`, which moves its centre. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<crate::orientation::Orientation>,
-    /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
-    /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
-    /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
-    /// its `motion` and `orientation` carry the whole figure. Not written when absent. Boxed, so
-    /// that a body with no rig costs one pointer and not a skeleton (a scene of a thousand bodies
-    /// is held whole, twice, in every undo step).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rig: Option<Box<crate::rig::RigSpec>>,
     /// When it comes into being, seconds; from the start if absent.
     #[serde(default)]
     #[schemars(range(min = -1.0e12, max = 1.0e12))]
@@ -636,6 +628,16 @@ pub struct BodySpec {
     #[serde(default, skip_serializing_if = "crate::channels::Channel::is_default")]
     #[schemars(extend("x-stage" = "forward"))]
     pub channel: crate::channels::Channel,
+    /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
+    /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
+    /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
+    /// its `motion` and `orientation` carry the whole figure. Not written when absent. Boxed, so
+    /// that a body with no rig costs one pointer and not a skeleton (a scene of a thousand bodies
+    /// is held whole, twice, in every undo step). Last in the struct on purpose: the editor lists a
+    /// body's fields in this order up to a cap, and a walker's many bones must not push
+    /// `appears`, `folder` or `channel` past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<Box<crate::rig::RigSpec>>,
 }
 
 /// One tower's placement.
