@@ -2,6 +2,7 @@
 
 mod args;
 mod bench;
+mod debug_cli;
 mod doctor;
 mod mcp;
 #[cfg(all(test, feature = "prof"))]
@@ -91,6 +92,7 @@ cav <command>
                                  exported is written inside --out (a relative path with its folders, any
                                  other under its file name), or not at all; an export waits for its signal,
                                  an hour unless --patience says otherwise; nothing else is waited for
+  debug <list|dump|show|profile> the debug views and counter sets, and a one-shot profile (`cav debug --help`)
   mcp                            serve the engine to an agent: an MCP server on stdin and stdout
   licences                       the licences of what is built into the binaries (the two fonts)
   fonts --out <dir>              write the two faces built into the binaries and their licence, for
@@ -175,7 +177,8 @@ fn run(raw: &[String]) -> Result<(), String> {
             let mut failure = None;
             // The engine's own splitting: quotes keep a `;` together, a `#` line is a comment.
             for line in cav_engine::console::statements(&script) {
-                match session.engine.run_line(line) {
+                // While `profile start` has a recording going, each line is a frame of it.
+                match cav_debug::frame(|| session.engine.run_line(line)) {
                     Ok(answer) => println!("{answer}"),
                     Err(why) => {
                         failure = Some(format!("`{line}`: {why}"));
@@ -192,6 +195,10 @@ fn run(raw: &[String]) -> Result<(), String> {
         "bench" => {
             cav_prof::span!(L1, "cli.bench");
             bench(rest)
+        }
+        "debug" => {
+            cav_prof::span!(L1, "cli.debug");
+            debug_cli::run(rest)
         }
         "mcp" => {
             Args::parse(rest, &[])?.finish(0)?;

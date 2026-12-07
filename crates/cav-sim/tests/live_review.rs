@@ -1024,6 +1024,8 @@ fn material_weighed_live_bodies_use_their_material_mass_everywhere() {
     // on a stepped law is refused in validate_scene and never produces NaN in Poses or BodySpec::pose.
     let mut zero_scene = SceneSpec::room();
     zero_scene.materials.push(cav_sim::materials::MaterialSpec {
+        friction: None,
+        restitution: None,
         label: "weightless".into(),
         density: 0.0,
         colour: "#888888".into(),

@@ -14,6 +14,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a kind of noise on a tower (white, coloured from a PSD, shared, a line, a drift), keyed by shot | [a-noise-kind.md](a-noise-kind.md) | `Psd::Lorentzian` in `crates/cav-sim/src/noise.rs` |
 | a parameter family of the likelihood, or a non-learned baseline and its CRB row | [a-baseline.md](a-baseline.md) | `fit()` in `crates/cav-infer/src/baseline.rs` and `Study` in `crates/cav-infer/src/report.rs` |
 | a command, with its console, CLI and MCP faces | [a-command.md](a-command.md) | `Command::Compare` and the console's `compare` |
+| a debug view (a pane overlay) or a counter set, with its console, CLI and MCP faces | [a-debug-view.md](a-debug-view.md) | the row `overlay.bands` of `crates/cav-engine/ui/debug.ron` |
 | a dev scene | [a-dev-scene.md](a-dev-scene.md) | `staggered` in `crates/cav-sim/src/dev.rs` |
 | a validation case | [a-validation-case.md](a-validation-case.md) | `timing.offset_shifts_one_tower` in `crates/cav-sim/src/read.rs` |
 | a shape a body can be made of | [a-shape.md](a-shape.md) | `Ellipsoid` in `crates/cav-core/src/voxel/shape.rs` |
@@ -24,10 +25,12 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
 | a density function on a material, or a new kind of one | [a-density-function.md](a-density-function.md) | `crates/cav-core/src/density/tests.rs` |
 | a timed pass of the frame, or a part of one, on the GPU (a scope, a mark, a counter) | [a-gpu-scope.md](a-gpu-scope.md) | the scene pass in `Renderer::draw_things`, `crates/cav-render/src/gpu_time.rs` |
+| a case of the perf tier (a script held to a stored baseline: counters and leaks fail, times are recorded) | [a-perf-case.md](a-perf-case.md) | `CASES` in `xtask/src/perf.rs` |
 | something the profiler streams live to a viewer (Tracy): a new kind of event, or running a viewer | [a-live-viewer.md](a-live-viewer.md) | `crates/cav-prof/src/live.rs` |
 | anything a browser page cannot do (threads, files, waiting on the GPU) | [the-web-build.md](the-web-build.md) | `crates/cav-engine/src/forward/inline.rs` |
 | something the first-person camera collides with (a new kind of matter) | [something-the-camera-collides-with.md](something-the-camera-collides-with.md) | `Matter::sphere` in `crates/cav-app/src/occupancy.rs` |
 | to the window: an action (menu item, key, palette entry), a button of the transport, a tool (its flyout, its options row), a layout, a panel or window, a starter | [a-tool-or-panel.md](a-tool-or-panel.md) | `proj-toggle` in `crates/cav-app/ui/actions.ron`; the Place tool |
+| a measure of the level of detail (a rule, a flight, a criterion with its control arm, the swap log) | [a-lod-measurement.md](a-lod-measurement.md) | `lod_transitions_before.rs` in `crates/cav-sim/tests` |
 
 Whatever you add: every public item documented with its unit and frame; a test with a control
 arm; and if its size can be set by a scene, a view or a command, a bound and a row in the table

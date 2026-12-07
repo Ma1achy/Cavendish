@@ -188,6 +188,42 @@ thrown at an instant and moved by a law. **Example to read:** `live::Law` and th
   it, so that `spawn_from_every_surface` (`crates/cav/tests/spawn.rs`) keeps holding. An impulse on
   a body that is not live is `live::impulse`.
 
+## A body that collides: `contact`
+
+A body collides only if it has `contact` (`BodySpec.contact`, `crates/cav-sim/src/dynamics/spec.rs`,
+S7); without it, it passes through everything, as every body did before. **Example to read:**
+`crates/cav-sim/tests/dynamics_spec.rs`, and `spawn … contact` in `console.rs`.
+
+- **What the part is** comes from the motion, not the field: a `Live` body is *dynamic* (pushed by
+  what it touches), any other motion *kinematic* (infinite mass, its pose and
+  `Motion::velocity` prescribed: a platform, a car), `Static` a *static collider*
+  (`BodySpec::contact_role`). So a pre-baked body becomes a collider by gaining `contact`, and a
+  thrown one a dynamic body by being given it (`spawn box at 0 0 3 contact`, or
+  `set bodies[N].contact {}`).
+- **`collider`**: `Voxel` (the default) collides by its voxels, any shape; `Analytic` by the exact
+  solid, for a sphere (a `radius`, or a `Sphere` shape) or a cuboid of one part only, and it is
+  refused in words for anything else (`BodySpec::is_analytic_solid`). A new analytic solid
+  (a cylinder, say) goes in `is_analytic_solid`, in the solver's analytic colliders and in
+  `what_is_wrong_is_refused_in_words`.
+- **`friction` and `restitution`** on the body override every face's material's; left out they are the
+  materials' (see [a material](a-material.md)).
+- **A new field of `contact` or `dynamics`** is written with `serde(default, skip_serializing_if = …)`
+  so that no existing scene changes its bytes (`old_files_keep_their_bytes_and_run_nothing`), carries
+  its `x-unit` and range, is checked in `ContactSpec::validate` / `DynamicsSpec::validate` with a
+  message naming its path, and goes in **the stage's key** (`dynamics/key.rs`) if it can change what
+  the dynamics make: `the_key_moves_when_the_run_could_and_not_otherwise` lists each way. It needs an
+  editor: the inspector's Contact card draws `bodies[N].contact` and the scene's Dynamics card
+  `dynamics`, from the schema, so a field of either appears by itself; `every_schema_field_has_a_widget`
+  (`cav-app`) walks it.
+- **A rule that needs the scene** (a body that weighs nothing cannot be pushed; a body must exist for
+  some time) is in `SceneSpec::validate_dynamics`, not in the field's own check.
+- **Throwing one with contact:** `dynamics::spawn_with_contact` is `live::spawn` with the field set:
+  the one spec every surface sends. `push` (`dynamics::push`) is `live::impulse_in` as a single
+  `Set` of the body, one undo.
+- **Nothing runs unless asked:** the engine's dynamics stage has a key and runs only when it
+  changes; a scene with no `contact` never runs it (`Engine::dynamics().runs()` stays 0:
+  `nothing_runs_unless_asked_and_the_key_decides_when_it_runs_again`).
+
 ## A new kind of orientation
 
 A body's orientation (`BodySpec.orientation`, `crates/cav-sim/src/orientation.rs`) is a closed form
