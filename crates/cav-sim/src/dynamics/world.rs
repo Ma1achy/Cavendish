@@ -292,6 +292,9 @@ impl World {
         let end = (self.frame + 1) as f64 * frame;
         let h = self.params.substep();
         let mut cuts = 0;
+        // Pairs already cut at their stop this frame: a pile's contacts stick and slip again at
+        // once, and cutting at each would never end; the rest of the frame takes the substeps.
+        let mut stopped: Vec<(usize, usize)> = Vec::new();
         while self.t < end {
             let remaining = end - self.t;
             let any_contact = self.bodies.iter().any(RigidBody::is_contact);
@@ -310,14 +313,15 @@ impl World {
                 }
             }
             let mut stop = None;
-            if any_contact && cuts < MAX_CUTS_PER_FRAME {
-                if let Some((tau, a, b)) = self.first_stop(dt) {
-                    if tau < dt {
-                        dt = tau;
-                        cut = false;
-                        stop = Some((a, b));
-                    }
-                }
+            let stopping = if any_contact && cuts < MAX_CUTS_PER_FRAME {
+                self.first_stop(dt, &stopped).filter(|&(tau, ..)| tau < dt)
+            } else {
+                None
+            };
+            if let Some((tau, a, b)) = stopping {
+                dt = tau;
+                cut = false;
+                stop = Some((a, b));
             }
             let t_new = if dt >= remaining { end } else { self.t + dt };
             self.advance(dt, t_new);
@@ -325,6 +329,7 @@ impl World {
             if let Some((a, b)) = stop {
                 cuts += 1;
                 self.sticks.push(Stick { t: self.t, a, b });
+                stopped.push((a, b));
             }
             if cut {
                 cuts += 1;
@@ -465,7 +470,7 @@ impl World {
     /// limit last substep) comes to rest, with its bodies: the substep is cut there so the stop is
     /// at its instant and not the step's end. The prediction takes the friction at its limit and
     /// the bodies' gravity as constant over the rest of the substep.
-    fn first_stop(&self, dt: f64) -> Option<(f64, usize, usize)> {
+    fn first_stop(&self, dt: f64, done: &[(usize, usize)]) -> Option<(f64, usize, usize)> {
         let margin = self.params.margin;
         let is_contact = |s: &State| matches!(s, State::Contact);
         let pairs = self.pairs(
@@ -476,7 +481,7 @@ impl World {
         let moved = |i: usize| self.bodies[i].kind == Kind::Static || is_contact(&self.bodies[i].state);
         let mut best: Option<(f64, usize, usize)> = None;
         for pair in &pairs {
-            if !(moved(pair.a) && moved(pair.b)) {
+            if !(moved(pair.a) && moved(pair.b)) || done.contains(&(pair.a, pair.b)) {
                 continue;
             }
             let rows = make_rows(
@@ -505,7 +510,7 @@ impl World {
                 sliding.push((row, limit));
             }
             let Some((first, first_limit)) = sliding.first() else { continue };
-            let (mut speed, mut dir, mut net);
+            let (speed, dir, net);
             let along_of = |d: Vec3| (gravity(first.b) - gravity(first.a)).dot(d);
             if sliding.len() == 1 {
                 let dv = relative_velocity(first, &self.bodies);
@@ -662,22 +667,23 @@ impl World {
         if rows.is_empty() {
             return;
         }
-        let mut target = Vec::with_capacity(rows.len());
+        let mut bounce = Vec::with_capacity(rows.len());
         let mut speed_in = vec![0.0_f64; pairs.len()];
         for (row, &pi) in rows.iter_mut().zip(&owner) {
             prepare(row, &self.bodies, &iinv);
             row.vn_pre = relative_velocity(row, &self.bodies).dot(row.normal);
-            let bounce = row.vn_pre < -threshold && row.restitution > 0.0;
-            target.push(if bounce { -row.restitution * row.vn_pre } else { 0.0 });
+            bounce.push(row.vn_pre < -threshold && row.restitution > 0.0);
             speed_in[pi] = speed_in[pi].max(-row.vn_pre);
         }
+        // Compression: every touching row driven to no approach, friction by Coulomb, swept
+        // until the impulses stop changing.
         let mut biggest = 0.0_f64;
         for _ in 0..IMPACT_SWEEPS {
             let mut worst = 0.0_f64;
-            for (row, &goal) in rows.iter_mut().zip(&target) {
+            for row in &mut rows {
                 worst = worst.max(solve_friction(row, &mut self.bodies, &iinv));
                 let vn = relative_velocity(row, &self.bodies).dot(row.normal);
-                let new = (row.n_imp - row.n_mass * (vn - goal)).max(0.0);
+                let new = (row.n_imp - row.n_mass * vn).max(0.0);
                 let change = new - row.n_imp;
                 row.n_imp = new;
                 apply(row, &mut self.bodies, &iinv, row.normal * change);
@@ -686,6 +692,16 @@ impl World {
             }
             if worst <= IMPACT_CONVERGED * biggest {
                 break;
+            }
+        }
+        // Restitution, Poisson's: `e` times the normal impulse of the compression, again along
+        // the normal alone. (Newton's law, a target speed `−e vₙ` at the point, gained 1 % of the
+        // kinetic energy at e = 1 with friction and spin: it does not know what friction did.)
+        for (row, &bounces) in rows.iter_mut().zip(&bounce) {
+            if bounces {
+                let extra = row.restitution * row.n_imp;
+                row.n_imp += extra;
+                apply(row, &mut self.bodies, &iinv, row.normal * extra);
             }
         }
         // Log the impacts that were approaches above the threshold.
@@ -738,7 +754,7 @@ impl World {
         // Who is still held; the rest go back to flight.
         let near = {
             let bodies = &self.bodies;
-            self.pairs(&speculative, |a, b| is_contact(&bodies[a].state) || is_contact(&bodies[b].state))
+            self.pairs(speculative, |a, b| is_contact(&bodies[a].state) || is_contact(&bodies[b].state))
         };
         let held = self.engaged(&near);
         for i in 0..self.bodies.len() {
@@ -796,10 +812,27 @@ impl World {
         // Positions move at the mean of the substep's first and solved velocity: a constant
         // deceleration (a slide under friction) then moves the body its exact distance, where the
         // solved velocity alone is short by `½ a h` of speed (B5's semi-implicit miss).
-        for (b, (v0, w0)) in self.bodies.iter_mut().zip(&start) {
+        // Only a body that touches something fixed takes it: between two moving bodies the
+        // semi-implicit update (`x += v dt`) is the one that keeps the sum of angular momentum
+        // exact (`v × v = 0`), and the mean would leave `½ h (v_b − v_a) × P` of it per contact.
+        let mut grounded = vec![false; self.bodies.len()];
+        for row in &rows {
+            if self.bodies[row.a].kind == Kind::Static {
+                grounded[row.b] = true;
+            }
+            if self.bodies[row.b].kind == Kind::Static {
+                grounded[row.a] = true;
+            }
+        }
+        for ((b, (v0, w0)), grounded) in self.bodies.iter_mut().zip(&start).zip(&grounded) {
             if b.kind == Kind::Dynamic && is_contact(&b.state) {
-                b.x = b.x + (*v0 + b.v) * (0.5 * dt);
-                b.turn_at((*w0 + b.w) * 0.5, dt, h);
+                if *grounded {
+                    b.x = b.x + (*v0 + b.v) * (0.5 * dt);
+                    b.turn_at((*w0 + b.w) * 0.5, dt, h);
+                } else {
+                    b.x = b.x + b.v * dt;
+                    b.turn(dt, h);
+                }
             }
         }
         iinv = self.inverse_inertias();
@@ -826,7 +859,13 @@ impl World {
         for row in &mut rows {
             solve_restitution(row, &mut self.bodies, &iinv, threshold);
         }
-        // Remember the impulses per second.
+        // Remember the impulses per second, from a substep long enough to say: the push-out and the
+        // softness make an impulse that does not scale with the time (a cut of 1e-8 s that pushed
+        // a body out at 3 m/s would be 3e8 per second, and the next whole substep would apply it).
+        // After a short one the older rates stand.
+        if dt < 0.5 * h {
+            return;
+        }
         self.cache.clear();
         for row in &rows {
             self.cache.insert(

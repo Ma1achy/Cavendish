@@ -153,8 +153,11 @@ pub fn make_rows(
                 t2,
                 la: ba.q.rotate_inverse(p.pa - ba.x),
                 lb: bb.q.rotate_inverse(p.pb - bb.x),
-                ra: p.pa - ba.x,
-                rb: p.pb - bb.x,
+                // Both arms reach the one point, the midpoint of the surface points, so an impulse
+                // `P` and `−P` there cancel in angular momentum about any origin (a separation is
+                // not a lever).
+                ra: (p.pa + p.pb) * 0.5 - ba.x,
+                rb: (p.pa + p.pb) * 0.5 - bb.x,
                 sep: p.sep,
                 n_mass: 0.0,
                 t_mass: [[0.0; 2]; 2],
@@ -198,10 +201,11 @@ pub fn prepare(row: &mut Row, bodies: &[RigidBody], iinv: &[[[f64; 3]; 3]]) {
 /// Moves a row's surface points with the bodies: its arms and its separation, normal frozen.
 pub fn refresh(row: &mut Row, bodies: &[RigidBody]) {
     let (ba, bb) = (&bodies[row.a], &bodies[row.b]);
-    row.ra = ba.q.rotate(row.la);
-    row.rb = bb.q.rotate(row.lb);
-    let pa = ba.x + row.ra;
-    let pb = bb.x + row.rb;
+    let pa = ba.x + ba.q.rotate(row.la);
+    let pb = bb.x + bb.q.rotate(row.lb);
+    let mid = (pa + pb) * 0.5;
+    row.ra = mid - ba.x;
+    row.rb = mid - bb.x;
     row.sep = row.normal.dot(pb - pa);
 }
 
