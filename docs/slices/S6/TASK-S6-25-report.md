@@ -53,11 +53,11 @@ and one additive accessor set in `curve.rs` (`Route::turning`, `Route::is_exact_
 
 ## Speed and memory
 
-No speed claim is made, so no profiler spans were added. Planning a lane of 7 points costs microseconds (the 20 road tests together run in 0.2 s in debug). **Memory:** nothing is added to the scene spec, so the undo history is untouched (`slow_the_undo_history_is_bounded_by_bytes` run below).
+No speed claim is made, so no profiler spans were added. Planning a lane of 7 points costs microseconds (the 20 road tests together run in 0.2 s in debug). **Memory:** nothing is added to the scene spec, so the undo history is untouched (`slow_the_undo_history_is_bounded_by_bytes` run in release: passes).
 
 ## Tiers run here
 
-See the PR body; `cargo xtask quick` could not complete on this box for the reasons given there.
+`cargo test -p cav-sim --lib`: 301 passed, 2 failed, both pre-existing on main (`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`; Linux). `cargo clippy -p cav-sim --all-targets -D warnings` and `cargo fmt` clean. Not run here: `cargo xtask quick` in full (apt installs were denied, so winit's system libraries are missing and cav-app/cav-render cannot build), `gpu`, `oracle`, `validate`.
 
 ## For the coordinator
 
