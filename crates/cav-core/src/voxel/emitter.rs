@@ -441,9 +441,9 @@ impl EmitterSummary {
             let mut cross = U256::ZERO;
             for a in 0..3 {
                 let m = self.first[c][a];
-                let shift = i128::try_from(phi)
-                    .ok()
-                    .and_then(|p| p.checked_mul(i128::from(t[a])))
+                let shift = phi
+                    .checked_mul(u128::from(t[a].unsigned_abs()))
+                    .and_then(|p| i128::try_from(p).ok())
                     .ok_or(EmitterError::FirstMomentOverflow)?;
                 out.first[c][a] = m.checked_add(shift).ok_or(EmitterError::FirstMomentOverflow)?;
                 // 2 t_a M1_a: both factors are nonnegative, so the product is unsigned.
