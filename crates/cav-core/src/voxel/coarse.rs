@@ -79,8 +79,9 @@ pub struct CoarseError {
     /// `E_swap` (`TASK-S25-58`, note §10.2): the thickness of the symmetric difference between
     /// this brick's drawn shape and its children's alone (not chained to theirs): what a viewer
     /// sees change at the moment the selection replaces the brick by its children. It is the
-    /// "own" part of [`Self::geometry`] and is at least the swap's thickness by construction of
-    /// the same measure. Metres.
+    /// "own" part of [`Self::geometry`] (`geometry = swap + the largest child geometry`), so it
+    /// never exceeds it and **no decision reads it**: [`CoarseError::total`] is unchanged by it.
+    /// It is stored so the swap alone can be tested (`LT-10 (i)`) and reported. Metres.
     pub swap: f32,
     /// The side of the largest finer cell whose lit colour differs from its parent cell's by more
     /// than 1/255 (the mip-map rule: detail is lost only where it is resolvable). Metres.

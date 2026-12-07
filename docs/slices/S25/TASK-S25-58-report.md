@@ -23,7 +23,7 @@ Decisions are integer (`u128`, `BTreeSet`): no `sin`, `ln`, `atan2`, no float, n
 
 | Criterion | Bound | The cut | Control (fails) |
 |---|---|---|---|
-| `LT-1 (a)` approaches with excursion < 25 %, target's level rises again | 0 | **0 / 6** | today's snapped boxes **32 / 150** (the `-55` measure) |
+| `LT-1 (a)` approaches with excursion < 25 %, target's level rises again (sway 5 %, 20 % wobble along the line; `slow_`) | 0 | **0 / 5** | the raw rule on the same paths **3 / 5**; today's boxes **32 / 150** (`-55`) |
 | `LT-1 (b)` ±10 % hover, 400 steps, level changes | 0 | **0** | raw rule **30** |
 | `LT-2` where level k begins, spread over 1,000 directions (`E` ∝ cell) | ≤ 1.15× | **1.07, 1.07, 1.08×** (levels 1–3) | a cube shell **1.69×** |
 | `LT-2` neighbours differ by one level (a thin feature holds its nodes fine) | 1 | **1** | balance off **2** |
@@ -65,3 +65,7 @@ cut (with `-59`, `-60`): `gpu_the_seams_dither_does_not_crawl`, `gpu_ring_seams_
 - `cargo clippy --workspace --exclude cav-app --all-targets -- -D warnings` and `cargo fmt` clean (`cav-app` does not build on this box: no x11/wayland for winit).
 - The slow memtest `slow_the_undo_history_is_bounded_by_bytes` passes (release): no scene field was added.
 - `cargo xtask quick` not run in full (pyright and `cav-app` stop it on this box, as in `-55`'s report). GPU, demo and validate tiers not run (no GPU).
+
+## Review of PR 402 (7 Dec)
+
+IMPORTANT 1 (LT-1 (a) could not fail): the test now runs the raw rule on the same paths (3 of 5 re-coarsen, the cut 0 of 5), with a 20 % wobble along the line so that backward excursions under 25 % occur; setting `COARSEN_NUM` to 5 now fails it. MINOR: pane pinned (`the_pane_is_pinned_to_the_notes_numbers`; κ forced to 1000 fails it); `to_error_units` rounding up pinned (floor fails it); `E_swap` tested against a brute-force measure and `swap <= geometry`, and its doc says no decision reads it; failures counted and not memoised; `tan` documented; slack stated in 7.50; the invariant called a regression guard; 39 against 30 explained; the thread arm's comment says it checks purity; `TASK-S25-63` added for the unbuilt renderer and streaming part, `-58` stays open.

@@ -6,8 +6,9 @@
 //! (metres: `max(E_geom, E_swap, E_app, children)`, monotone up the tree), converted by
 //! [`to_error_units`] (rounded up); level-0 nodes are the finest matter and have `E = 0`. The cost
 //! is the number of surface cells of the brick (its quadrics: one vertex each for a surface mesh,
-//! at least 1). A brick that cannot be made (a chunk over its caps) counts as drawn with `E = 0`
-//! and cost 1: the cut does not hide it, and the world's own error reports the cause elsewhere.
+//! at least 1). A brick that cannot be made (a chunk over its caps) is drawn with `E = 0` and cost
+//! 1 (the cut does not hide it), **counted** in [`CutSource::failures`] (so [`super::Cut::failed`]
+//! reports it) and **not remembered**: the next ask tries again, so a transient failure heals.
 //!
 //! Answers are remembered, so asking twice costs nothing; the coarse cache is the one
 //! [`World::coarse_brick`] fills. Not `Sync` (interior mutability): one cut at a time.
@@ -32,6 +33,7 @@ pub struct WorldCut<'a> {
     roots: Vec<ChunkKey>,
     cache: RefCell<CoarseCache>,
     memo: RefCell<BTreeMap<(u8, ChunkKey), NodeInfo>>,
+    failed: std::cell::Cell<u64>,
 }
 
 impl<'a> WorldCut<'a> {
@@ -58,6 +60,7 @@ impl<'a> WorldCut<'a> {
                     roots,
                     cache: RefCell::new(CoarseCache::new()),
                     memo: RefCell::default(),
+                    failed: std::cell::Cell::new(0),
                 });
             }
         }
@@ -89,10 +92,17 @@ impl CutSource for WorldCut<'_> {
                     error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
                     cost: (brick.quadric.len() as u64).max(1),
                 },
-                Err(_) => NodeInfo { empty: false, error: 0, cost: 1 },
+                Err(_) => {
+                    self.failed.set(self.failed.get() + 1);
+                    return NodeInfo { empty: false, error: 0, cost: 1 };
+                }
             }
         };
         self.memo.borrow_mut().insert((level, key), info);
         info
+    }
+
+    fn failures(&self) -> u64 {
+        self.failed.get()
     }
 }

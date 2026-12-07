@@ -149,7 +149,7 @@ fn a_node_of_error_zero_is_never_refined_and_empty_nodes_are_not_drawn() {
 
 /// An approach to the point `target` (bricks of level 0) from 400 bricks to 2, swaying across the
 /// line by `sway` of the remaining distance, as `lod_audit::approaches` does.
-fn approach(source: &Slab, options: CutOptions, sway: f64, rng: &mut Rng) -> (u32, f64) {
+fn approach(source: &Slab, options: CutOptions, sway: f64, along: f64, rng: &mut Rng) -> (u32, f64) {
     let dir = rng.direction();
     let target = Vec3::new(64.0 * rng.unit(), 64.0 * rng.unit(), 0.0);
     let phase = Vec3::new(
@@ -168,7 +168,7 @@ fn approach(source: &Slab, options: CutOptions, sway: f64, rng: &mut Rng) -> (u3
             (0.05 * s + phase.y).sin(),
             (0.05 * s + phase.z).sin().abs(),
         ) * (sway * s);
-        let eye = target - dir * s + swing;
+        let eye = target - dir * (s * (1.0 + along * (0.1 * s + phase.x).sin())) + swing;
         let d = (target - eye).length();
         min_d = min_d.min(d);
         excursion = excursion.max(d / min_d - 1.0);
@@ -184,26 +184,43 @@ fn approach(source: &Slab, options: CutOptions, sway: f64, rng: &mut Rng) -> (u3
     (rises, excursion)
 }
 
-#[test]
-fn lt1_a_the_cut_does_not_re_coarsen_on_an_approach() {
+/// `(approaches with an excursion under 25 %, of those how many rose again)` over `count`
+/// approaches from `seed` at `sway`, for `options`: the same camera paths for every option.
+fn approach_counts(options: CutOptions, sway: f64, along: f64, count: u32, seed: u64) -> (u32, u32) {
     let source = Slab { top: 8, percent: 25, root: ChunkKey::new(0, 0, 0) };
-    let mut rng = Rng::new(7);
+    let mut rng = Rng::new(seed);
     let (mut small, mut bad) = (0, 0);
-    for _ in 0..6 {
-        let (rises, excursion) = approach(&source, CutOptions::default(), 0.05, &mut rng);
+    for _ in 0..count {
+        let (rises, excursion) = approach(&source, options, sway, along, &mut rng);
         if excursion < 0.25 {
             small += 1;
             bad += u32::from(rises > 0);
         }
     }
-    assert!(small >= 3, "most approaches have a small excursion ({small}/6)");
-    assert_eq!(bad, 0, "the target's level rose again on an approach");
-    // Control (the `-55` measure, today's snapped boxes): re-coarsens on some such approaches.
-    let today = lod_audit::approaches(Rule::Today, 0.05, 150, PITCH, 11);
+    (small, bad)
+}
+
+#[test]
+fn slow_lt1_a_the_cut_does_not_re_coarsen_on_an_approach() {
+    // Written first: on approaches whose backward excursion stays under 25 %, the target's level
+    // never rises again. The approaches and sway are chosen so that the control arm of this very
+    // test, the raw rule (`hysteresis: false`) on the same camera paths, does re-coarsen. A sideways
+    // sway alone never moves the camera back (the `-55` harness: raw 0 under 25 % excursion), so
+    // the paths also wobble along the line by 20 % of the distance (period 63 bricks): backward
+    // excursions of 10 to 60 %, of which the ones under 25 % (the dead band's range) are counted;
+    // the raw rule follows them and the dead band must not. (The first version of this test, 6 sideways-only
+    // approaches, could not tell the dead band from none; the review of PR 402 caught it.)
+    let (small, bad) = approach_counts(CutOptions::default(), 0.05, 0.2, 16, 7);
+    let (raw_small, raw_bad) =
+        approach_counts(CutOptions { hysteresis: false, ..CutOptions::default() }, 0.05, 0.2, 16, 7);
     println!(
-        "LT-1 (a): cut {bad}/{small} approaches rose again; today's boxes {}/{}",
-        today.rises_small_excursion, today.small_excursion
+        "LT-1 (a), sway 5 %, radial wobble 20 %: cut {bad}/{small} rose again; raw rule {raw_bad}/{raw_small} (same paths)"
     );
+    assert!(small >= 3, "too few approaches have a small excursion ({small}/16)");
+    assert_eq!(bad, 0, "the target's level rose again on an approach");
+    assert!(raw_bad >= 1, "the raw rule never re-coarsens on these paths: the control is dead");
+    // The old build, on the `-55` harness, for the record of what the criterion replaces.
+    let today = lod_audit::approaches(Rule::Today, 0.05, 150, PITCH, 11);
     assert!(today.rises_small_excursion > 0, "today's boxes do not fail LT-1 (a): the control is dead");
 }
 
@@ -501,7 +518,8 @@ fn the_swap_log_of_a_flight_is_the_golden_one_on_every_platform_and_thread() {
     let log = golden_run();
     assert_eq!(log.to_text(), golden, "the cut's swap log changed (never regenerate to pass)");
     assert!(log.tally().swaps > 100, "the golden flight swaps something");
-    // The same flight from several threads gives the same log.
+    // The cut reads only its arguments (no clock, no shared state), so other threads must give the
+    // same log: this arm checks that nothing global crept in; it cannot show more than purity.
     let texts: Vec<String> = (0..4)
         .map(|_| std::thread::spawn(|| golden_run().to_text()))
         .collect::<Vec<_>>()
@@ -788,6 +806,73 @@ mod real {
         );
     }
 
+    #[test]
+    fn lt10_i_the_stored_swap_holds_the_measured_swap_between_a_node_and_its_children() {
+        // Written first: for every occupied node of levels 1 and 2, `error.swap` (metres) is at
+        // least the brute-force thickness of the symmetric difference between the node's drawn
+        // shape and its eight children's drawn shapes (fraction >= 0.5; a chunk's cell is drawn
+        // where any sample is inside), measured at the children's resolution, less one child
+        // cell (the distance transform's even-thickness allowance). `swap <= geometry` always.
+        // Control: `E_swap = 0.1 cell` is below the measure at some node.
+        let world = World::new(&spec());
+        let mut cache = CoarseCache::new();
+        let (mut checked, mut control_fails, mut positive) = (0, 0, 0);
+        for level in 1..=2u8 {
+            let span = 6i64 >> level;
+            for x in 0..=span.max(1) {
+                for y in 0..=span.max(1) {
+                    for z in [-1i64, 0] {
+                        let key = ChunkKey::new(x, y, z);
+                        let Some(brick) = world.coarse_brick(level, key, &mut cache).unwrap() else {
+                            continue;
+                        };
+                        let child_cell = world.grid.pitch * f64::from(1u32 << (level - 1));
+                        let mut diff = vec![false; 64 * 64 * 64];
+                        for o in 0..8usize {
+                            let ck = ChunkKey::new(
+                                key.x * 2 + (o & 1) as i64,
+                                key.y * 2 + (o >> 1 & 1) as i64,
+                                key.z * 2 + (o >> 2 & 1) as i64,
+                            );
+                            let child = world.coarse_brick(level - 1, ck, &mut cache).unwrap();
+                            let threshold = if level == 1 {
+                                f32::MIN_POSITIVE
+                            } else {
+                                cav_core::voxel::coarse::DRAW_FRACTION
+                            };
+                            for i in 0..32 * 32 * 32 {
+                                let [cx, cy, cz] = cav_core::voxel::coarse::cell_of(i);
+                                let fine = child.as_ref().is_some_and(|c| c.fraction[i] >= threshold);
+                                let g = [(o & 1) * 32 + cx, (o >> 1 & 1) * 32 + cy, (o >> 2 & 1) * 32 + cz];
+                                let drawn = brick.fraction
+                                    [cav_core::voxel::coarse::index([g[0] / 2, g[1] / 2, g[2] / 2])]
+                                    >= cav_core::voxel::coarse::DRAW_FRACTION;
+                                diff[g[0] + 64 * (g[1] + 64 * g[2])] = fine != drawn;
+                            }
+                        }
+                        let measured = thickness(&diff, 64) * child_cell;
+                        let swap = f64::from(brick.error.swap);
+                        checked += 1;
+                        positive += i32::from(swap > 0.0);
+                        assert!(
+                            swap + child_cell >= measured,
+                            "level {level} {key:?}: swap {swap:.3} under {measured:.3}"
+                        );
+                        assert!(
+                            brick.error.swap <= brick.error.geometry,
+                            "swap exceeds the chained geometry"
+                        );
+                        assert!(brick.error.total() >= brick.error.swap);
+                        let cell = world.grid.pitch * f64::from(1u32 << level);
+                        control_fails += i32::from(0.1 * cell < measured);
+                    }
+                }
+            }
+        }
+        assert!(checked >= 4 && positive >= 1, "checked {checked}, positive {positive}");
+        assert!(control_fails > 0, "E_swap = 0.1 cell is sound everywhere: the control is dead");
+    }
+
     /// Nodes whose error is under a child's, below the roots (the monotone property the cut's
     /// partition rests on).
     fn monotone_violations(source: &dyn CutSource) -> (u64, u64) {
@@ -850,4 +935,86 @@ mod real {
 /// A perspective pane for `world`'s grid, 1080 rows at the engine's field of view.
 fn pane_for(world: &crate::world::World, eye: Vec3) -> View {
     View::perspective(&world.grid, eye, 1080.0, crate::FOV_Y_DEGREES, 16.0 / 9.0, 1.0)
+}
+
+#[test]
+fn the_pane_is_pinned_to_the_notes_numbers() {
+    // §10.1: 1080 rows at the engine's field of view: s = 1,713 px (focal_16 = 16 s), and the 16:9
+    // corner factor κ = 1 + tan²(fov/2)(1 + 16/9²), rounded up to a thousandth. Written first from
+    // the formulas; the literal pane of the golden test is the same pane to a sixteenth of a pixel.
+    let v = pane(Vec3::ZERO);
+    let Projection::Perspective { focal_16, kappa_milli } = v.projection else { panic!("not perspective") };
+    let t = (crate::FOV_Y_DEGREES.to_radians() * 0.5).tan();
+    assert_eq!(focal_16, (1080.0 / (2.0 * t) * 16.0).round() as u64);
+    assert!((focal_16 as f64 / 16.0 - 1713.0).abs() < 1.0, "s = {}", focal_16 as f64 / 16.0);
+    let kappa = 1.0 + t * t * (1.0 + (16.0f64 / 9.0).powi(2));
+    assert_eq!(kappa_milli, (kappa * 1000.0).ceil() as u64);
+    assert!((1410..=1416).contains(&kappa_milli), "kappa {kappa_milli}");
+    let Projection::Perspective { focal_16: lf, .. } = literal_pane([0; 3]).projection else { panic!() };
+    assert!(focal_16.abs_diff(lf) <= 16, "the literal pane's s is not the engine's");
+    assert_eq!(v.tau_milli, 1000);
+    // Control: a κ of 1 (the centre pixel) refines less: a node at ε = 1.2 px (corner) is not
+    // refined by it, which is the corner the pane must hold at 1 px.
+    let centre = View { projection: Projection::Perspective { focal_16, kappa_milli: 1000 }, ..v };
+    let e = 100_000;
+    let d2 = (kappa_milli as u128 * e as u128 * focal_16 as u128 / (16 * 1000)).pow(2); // ε = 1 px at κ
+    assert!(
+        v.exceeds(e, d2 - d2 / 100, 1000),
+        "the pane with the corner factor refines a node just inside 1 px"
+    );
+    assert!(
+        !centre.exceeds(e, d2 - d2 / 100, 1000),
+        "the control (κ = 1) does not: it is the arm that fails"
+    );
+}
+
+#[test]
+fn error_is_rounded_up_so_a_doubtful_node_is_refined() {
+    let g = grid();
+    // 0.3 m at 0.1 m pitch is 3 cells = 768 units exactly; a hair more must be 769, not 768.
+    assert_eq!(to_error_units(&g, 0.3), 768);
+    assert_eq!(to_error_units(&g, 0.3 + 1e-9), 769);
+    assert_eq!(to_error_units(&g, 0.0), 0);
+    assert_eq!(to_error_units(&g, -1.0), 0);
+    // Rounded up never under-states: the units are at least the metres.
+    for m in [0.0013, 0.0999, 0.1, 0.12345, 7.77] {
+        assert!(to_error_units(&g, m) as f64 / Q as f64 * g.pitch >= m, "{m}");
+    }
+    // The decision uses it: an E of 1.2 units under a boundary rounds to 2 and refines where 1 does not.
+    let v = pane(Vec3::ZERO);
+    let d2 = (u128::from(1410u64) * 27_408 / 16_000).pow(2); // ε = 1 px at E = 1 unit
+    assert!(v.exceeds(2, d2, 1000) && !v.exceeds(0, d2, 1000));
+}
+
+/// A source that reports failures, to see that the cut passes them on.
+struct Failing(Slab, u64);
+impl CutSource for Failing {
+    fn top_level(&self) -> u8 {
+        self.0.top_level()
+    }
+    fn roots(&self) -> Vec<ChunkKey> {
+        self.0.roots()
+    }
+    fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+        self.0.info(level, key)
+    }
+    fn failures(&self) -> u64 {
+        self.1
+    }
+}
+
+#[test]
+fn a_node_that_could_not_be_made_is_reported_by_the_cut() {
+    let slab = Slab { top: 5, percent: 25, root: ChunkKey::new(0, 0, 0) };
+    let view = pane(bricks(3.0, 3.0, 0.5));
+    let ok = select(
+        &Failing(Slab { top: 5, percent: 25, root: ChunkKey::new(0, 0, 0) }, 0),
+        &view,
+        None,
+        CutOptions::default(),
+        &CutState::default(),
+    );
+    let bad = select(&Failing(slab, 3), &view, None, CutOptions::default(), &CutState::default());
+    assert_eq!((ok.failed, bad.failed), (0, 3));
+    assert_eq!(ok.drawn, bad.drawn, "a failure does not change what the rule draws");
 }

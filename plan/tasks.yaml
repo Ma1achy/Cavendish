@@ -1378,6 +1378,9 @@
 - id: TASK-S25-62
   milestone: S25
   title: "3D structure test scenes first (docs/research/lod-transitions.md section 11, the owner's requirement of 6 Dec 2026): a bridge (20 x 8 x 1 m deck, 3 m clearance, piers, 0.1 m railing posts and rail), a tree (trunk, branches, canopy clumps), an arch, an overhang over a cave, a thin wall, a pole and a wire, as recipe pieces placed in the 3D town's plaza and alone as thin3d, with CPU occupancy fixtures and each scene's true two-sided E (and the feature's own E, ground excluded) per level; the four existing building 3 tests unchanged; LT-11 passes only if, at every level whose cell <= gap/3, the gap is kept (>= 95 % air) AND the feature is present (recall >= 0.5) or its node's own E >= 0.8 x its thickness; controls: the same scene with the feature deleted passes the gap test and fails the present check (recall 0.00 measured), a height field fails the gap test (0 %), a node that drops the feature with E = 0.1 x cell fails the E check"
+- id: TASK-S25-63
+  milestone: S25
+  title: "The cut drawn (the rest of TASK-S25-58, split out at its review): the renderer and the engine's streaming wants take their bricks from cav_sim::world::cut (select, WorldCut) in place of clipmap levels/seam_band/seam_alpha/level_count_with and stand_ins, 3D so -49's z-bounds are met; LT-1, LT-2, LT-13 hold for what the app draws (gpu_the_seams_dither_does_not_crawl, gpu_ring_seams_are_hidden, G1 gpu_no_holes_while_flying_*, gpu_lod_swaps on the town and stress-1e10); the band pass and stand-ins themselves retire in -59 and -60 (controls: the current clipmap build)"
 - id: TASK-S5-28
   milestone: S5
   title: "P8 restated as the rounding law (the owner's ruling of 28 Nov 2026): Faceted's error within c eps (R/s)^2 of 40 digits to 100 sizes, c fixed on an independent body set first (docs/slices/S5.md 7.19)"

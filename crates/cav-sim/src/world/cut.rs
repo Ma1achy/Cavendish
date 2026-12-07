@@ -94,6 +94,12 @@ pub trait CutSource {
     fn roots(&self) -> Vec<ChunkKey>;
     /// The node `(level, key)`.
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo;
+    /// How many nodes could not be made (a chunk over its caps, say) and were drawn as exact
+    /// stand-ins with `E = 0` so far. 0 for a source that cannot fail. [`Cut::failed`] reports it,
+    /// so a corrupt or over-cap node is never a silent mask.
+    fn failures(&self) -> u64 {
+        0
+    }
 }
 
 /// How the pane turns a length at a distance into pixels.
@@ -130,6 +136,12 @@ impl View {
     /// A perspective pane `rows` pixels tall with vertical field of view `fov_y_degrees` and
     /// width/height `aspect`, the eye at `eye` (metres, the world's frame), threshold `tau_px`.
     /// `s = rows / (2 tan(fov/2))` and `κ = 1 + tan²(fov/2)(1 + aspect²)` (the corner).
+    ///
+    /// `tan` is the platform's libm: `s` is rounded to a sixteenth of a pixel and `κ` up to a
+    /// thousandth, so two libms differ only where the exact value sits on such a boundary (a 90°
+    /// field of view at aspect 1 has `κ = 3` exactly, which `ceil` can send to 3.001 on one
+    /// libm). A pane that must agree bit for bit across platforms builds its [`View`] from the
+    /// literal integers, as the golden swap log does.
     #[must_use]
     pub fn perspective(
         grid: &WorldGrid,
@@ -218,7 +230,8 @@ impl View {
         }
     }
 
-    /// `ε` in thousandths of a pixel, rounded down (for reports; no decision reads it).
+    /// `ε` in thousandths of a pixel, rounded down (for reports; no decision reads it, so a
+    /// reported `tau_eff` can sit under the true largest `ε` by less than 1 milli-px).
     #[must_use]
     pub fn epsilon_milli(&self, error: u64, d2: u128) -> u64 {
         match self.projection {
@@ -305,6 +318,8 @@ pub struct Cut {
     pub cost: u64,
     /// Whether the budget, not `τ`, set the cut.
     pub limited: bool,
+    /// The source's [`CutSource::failures`] after this cut: nodes it could not make.
+    pub failed: u64,
 }
 
 impl Cut {
@@ -423,6 +438,8 @@ struct Waiting {
 impl Waiting {
     /// `error / sqrt(d2)` compared exactly: `error_a² d2_b` against `error_b² d2_a`.
     fn key(&self, other: &Self) -> Ordering {
+        // `d2.max(1)`: a node holding the eye (d = 0) ranks as if 1/256 cell away, not infinitely
+        // near; it is mis-ordered against others only inside that distance.
         let a = u128::from(self.error).pow(2) * other.d2.max(1);
         let b = u128::from(other.error).pow(2) * self.d2.max(1);
         a.cmp(&b)
@@ -577,7 +594,13 @@ pub fn select(
             drawn = best;
         }
     }
-    Cut { drawn: drawn.into_iter().collect(), tau_eff_milli: tau_eff, cost, limited }
+    Cut {
+        drawn: drawn.into_iter().collect(),
+        tau_eff_milli: tau_eff,
+        cost,
+        limited,
+        failed: source.failures(),
+    }
 }
 
 /// How many cells of the occupied tree below the roots are not covered by `drawn` (holes), and how
