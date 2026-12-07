@@ -444,6 +444,8 @@ pub struct World {
     /// How many brick boxes [`Self::reaches`] has tested when counting ([`Self::counting`]);
     /// `None` otherwise.
     reaches_counted: Option<AtomicUsize>,
+    /// How far bricks are made ([`coarse::CoarseMode`]).
+    coarse: coarse::CoarseMode,
 }
 
 impl World {
@@ -485,6 +487,7 @@ impl World {
             overrides: Arc::new(BTreeMap::new()),
             made: None,
             reaches_counted: None,
+            coarse: coarse::CoarseMode::default(),
         }
     }
 
@@ -748,7 +751,9 @@ impl World {
     }
 
     /// Brick `key` of level `level` (1 and up) of the far field, from the pieces, recipe layers,
-    /// and any sparse chunk overrides.
+    /// and any sparse chunk overrides: by default the half-fraction cells of the coarse matter
+    /// ([`coarse::CoarseMode::Fraction`], `TASK-S25-56`), or the old any-cover rule when the world
+    /// is set to [`coarse::CoarseMode::AnyCover`].
     #[must_use]
     pub fn brick(&self, level: u8, key: ChunkKey) -> Option<Brick> {
         if level == 0 {
@@ -756,6 +761,13 @@ impl World {
         }
         if level > 31 {
             return None;
+        }
+        if self.coarse == coarse::CoarseMode::Fraction {
+            return self
+                .coarse_brick(level, key, &mut cav_core::voxel::coarse::CoarseCache::new())
+                .ok()
+                .flatten()
+                .and_then(|c| c.to_brick());
         }
         let all_pieces = self.all_pieces();
         if self.overrides.is_empty() {
@@ -2395,6 +2407,7 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 
 pub mod base;
 pub mod clipmap;
+pub mod coarse;
 pub mod inner;
 pub mod local;
 pub mod lod_audit;
