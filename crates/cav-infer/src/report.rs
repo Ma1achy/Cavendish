@@ -108,6 +108,11 @@ pub struct Study {
     /// The noise's covariance when it is not white at `sigma` (B6's coloured and shared noise):
     /// one entry per datum of the model. The draws are `Σ^½·z` and the baseline whitens by it.
     pub noise: Option<Sigma>,
+    /// Whether to read every template, datum and Jacobian at the first level of the engine's
+    /// Gauss rule ([`Model::with_fixed_rule`]) and to fit with forward-difference Jacobians
+    /// ([`Options::forward_jacobian`]): about 6× faster. Off for the CRB table; on for the
+    /// validation case B4, which checks the rule's error at its truth first.
+    pub fast: bool,
 }
 
 impl Study {
@@ -130,6 +135,7 @@ impl Study {
             compare_truth_start: false,
             bank: None,
             noise: None,
+            fast: false,
         }
     }
 
@@ -197,7 +203,9 @@ impl Study {
     /// When the scene cannot be read.
     pub fn model(&self) -> Result<Model, InferError> {
         let scene = walker_scene(self.preset, Towers::Five, self.duration);
-        Model::new(&scene, Family::StraightTrack { z: Height::Fixed(self.height) }, 0.5 * self.duration)
+        let model =
+            Model::new(&scene, Family::StraightTrack { z: Height::Fixed(self.height) }, 0.5 * self.duration)?;
+        Ok(if self.fast { model.with_fixed_rule() } else { model })
     }
 }
 
@@ -309,7 +317,7 @@ impl Study {
         let whitened = WhitenedBank::new(&bank, &sigma)?;
         let t_bank = clock.elapsed().as_secs_f64();
         let prior = self.prior();
-        let options = Options::default();
+        let options = Options { forward_jacobian: self.fast, ..Options::default() };
         let quantile = chi2_quantile(ONE_SIGMA, truth.len());
         let draws: Vec<usize> = (0..self.draws).collect();
         let clock = Instant::now();

@@ -15,6 +15,7 @@ cav-core.workspace = true
 cav-prof = { workspace = true, default-features = false }
 cav-sim = { workspace = true, default-features = false }
 miniz_oxide.workspace = true
+ron.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

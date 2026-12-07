@@ -307,11 +307,17 @@ pub struct Options {
     pub tolerance: f64,
     /// The starting damping λ (of the unit-norm-column normal equations).
     pub damping: f64,
+    /// Whether the Jacobian's position and velocity columns are forward differences
+    /// ([`Model::jacobian_forward`]: `P − 1` reads per iteration, the read at the iterate being
+    /// already in hand) in place of central ones (`2(P − 1)`). The difference's `O(h)` error, about
+    /// `10⁻⁵` of a column at the model's steps, bends the path of the iteration and moves its
+    /// fixed point (`Jᵀr = 0`) by that fraction of the residual: far below the estimator's noise.
+    pub forward_jacobian: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { max_iterations: 100, tolerance: 1e-8, damping: 1e-3 }
+        Self { max_iterations: 100, tolerance: 1e-8, damping: 1e-3, forward_jacobian: false }
     }
 }
 
@@ -383,22 +389,27 @@ pub fn refine(
     }
     let steps = model.default_steps();
     let d_w = sigma.whiten(d);
-    let residual = |theta: &[f64]| -> Result<(Vec<f64>, f64), InferError> {
-        let phi = model.phase(theta)?;
+    let residual = |theta: &[f64]| -> Result<(Vec<f64>, f64, Vec<f64>), InferError> {
+        let (phi, unit) = model.phase_and_unit(theta)?;
         let r: Vec<f64> = d_w.iter().zip(sigma.whiten(&phi)).map(|(a, b)| a - b).collect();
         let chi2 = r.iter().map(|x| x * x).sum();
-        Ok((r, chi2))
+        Ok((r, chi2, unit))
     };
     let mut theta = prior.clamp(start);
-    let (mut r, mut chi2) = residual(&theta)?;
+    let (mut r, mut chi2, mut unit) = residual(&theta)?;
     let mut reads = 1;
     let mut lambda = options.damping;
     let mut converged = false;
     let mut iterations = 0;
     'outer: while iterations < options.max_iterations {
         iterations += 1;
-        let j = sigma.whiten_matrix(&model.jacobian(&theta, &steps)?);
-        reads += 2 * (p - 1) + 1;
+        let j = if options.forward_jacobian {
+            reads += p - 1;
+            sigma.whiten_matrix(&model.jacobian_forward(&theta, &steps, &unit)?)
+        } else {
+            reads += 2 * (p - 1) + 1;
+            sigma.whiten_matrix(&model.jacobian(&theta, &steps)?)
+        };
         let norms: Vec<f64> =
             (0..p).map(|c| j.column(c).iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300)).collect();
         let gram = j.gram();
@@ -425,7 +436,7 @@ pub fn refine(
             let delta_n = solve_upper_t(&l, &z);
             let delta: Vec<f64> = delta_n.iter().zip(&norms).map(|(d, n)| d / n).collect();
             let trial = prior.clamp(&theta.iter().zip(&delta).map(|(t, d)| t + d).collect::<Vec<_>>());
-            let (r_new, chi2_new) = residual(&trial)?;
+            let (r_new, chi2_new, unit_new) = residual(&trial)?;
             reads += 1;
             if chi2_new < chi2 || (chi2_new == chi2 && delta.iter().all(|x| *x == 0.0)) {
                 // The step actually taken (after clamping), in the Fisher norm.
@@ -442,6 +453,7 @@ pub fn refine(
                 theta = trial;
                 r = r_new;
                 chi2 = chi2_new;
+                unit = unit_new;
                 let accepted_lambda = lambda;
                 lambda = (lambda / 5.0).max(1e-12);
                 // Only stop when the step was not artificially shrunk by heavy trust-region
