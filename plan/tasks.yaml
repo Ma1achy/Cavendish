@@ -493,6 +493,9 @@
 - id: TASK-S11-17
   milestone: S11
   title: "S11's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (a dataset field, a baseline, a source's channel), PROGRESS"
+- id: TASK-S11-18
+  milestone: S11
+  title: "The noise PSD case's margin (fix/noise-psd-margin, PR 389): sim.noise_psd_is_the_model read 2.99 of 3.0; the z of 4000 cells over 40 seeds shows no bias, and the case's statistic (the worst of 200 cells) has a null median of 3.0; a multi-seed bias check with controls added, the case's bound left for the owner (plan/PROGRESS.md, Questions for the owner)"
 - id: TASK-S12-01
   milestone: S12
   title: "Beecroft stairwell scene and populations (docs/slices/S12.md 2.1-2.2): cav_sim::site::SITE, every number tagged paper, report or default and every default asked of George; the five populations (stairs, lift, foyer, cars, rodents) on S6's population machinery with the 24-hour rate tables, per-segment route speeds where S6 lacks them, SiteOptions (counterweight), the scenes beecroft-stairwell and beecroft-array, the floor slabs as static mass"
