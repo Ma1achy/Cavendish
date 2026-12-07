@@ -539,6 +539,8 @@ fn the_world_is_a_source_like_any_other() {
     let mut spec = scene(world_of(0.5, vec![boxed([4.0, 4.0, 0.0], [6.0, 6.0, 2.0])]));
     spec.bodies.push(BodySpec::point("mass", 50.0, [-3.0, 2.0, 1.0]));
     spec.floor = Some(crate::FloorSpec {
+        friction: None,
+        restitution: None,
         height: -1.0,
         kind: crate::FloorKind::Slab { thickness: 0.5 },
         density: 2400.0,
