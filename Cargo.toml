@@ -49,6 +49,7 @@ ron = "=0.12.3"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 # The version egui already compiles (epaint 0.37): glyph outlines for figures, no second copy.
+sha2 = "0.11"
 skrifa = { version = "=0.44.0", default-features = false, features = ["std"] }
 # preserve_order: a value's keys stay in the order its struct declares them, which is the order
 # `ls`, the editors and the schema show fields in. float_roundtrip: every f64 survives JSON exactly.
