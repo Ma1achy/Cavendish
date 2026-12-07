@@ -4,7 +4,7 @@
 //!
 //! **How a frame goes.** The clock is a frame of 2⁻ᶠ s cut into substeps of `h` (powers of two, so
 //! `t = n·h` is exact). A body in **flight** is never stepped: its centre is
-//! `x₀ + v₀τ + ½gτ²`, evaluated at the instant asked ([`body::closed_flight`]), the same bits as
+//! `x₀ + v₀τ + ½gτ²`, evaluated at the instant asked ([`closed_flight`](super::body)), the same bits as
 //! S29's live body. Before each chunk of the frame the earliest **time of impact** of any flight
 //! body with anything is found by conservative advancement on the closed form (the separation
 //! bound by the relative speed), and the chunk is cut there. At the cut the bodies are exactly
@@ -13,7 +13,7 @@
 //! speed above the threshold `2|g|h`, Coulomb friction clamped by `μ λₙ`), and every body it
 //! touched either leaves in a new flight segment or goes into **contact**.
 //!
-//! A body in contact is stepped in substeps by the soft step ([`solver`]): gravity, warm start,
+//! A body in contact is stepped in substeps by the soft step ([`solver`](super::solver)): gravity, warm start,
 //! one soft Gauss–Seidel sweep, positions (rotation by S29's closed form or its Yoshida–Cayley
 //! splitting), a relax sweep with no bias, restitution at velocity level above the threshold. A
 //! contact body whose contacts are all gone, or all separating faster than the threshold, returns
