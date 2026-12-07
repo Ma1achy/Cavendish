@@ -2472,6 +2472,47 @@ impl WorldGpu {
         self.prepare_list(gpu, pipelines, frame, view, camera, pixels, complete, None)
     }
 
+    /// Starts over for a new world (its identity `world`): everything made from the old one is
+    /// dropped; the stores, the caps and every test knob and instrument (the swap log) are kept.
+    /// A field left out of this list is reset to its default, which for a knob set before the
+    /// first frame means the knob never took effect (`TASK-S25-55`'s `swap_log` was lost this way).
+    fn reset_for_world(&mut self, world: u64) {
+        *self = Self {
+            world,
+            store: self.store.take(),
+            arena: self.arena.take(),
+            persistent: self.persistent.take(),
+            per_chunk_draw: self.per_chunk_draw,
+            cell_mesher_reference: self.cell_mesher_reference,
+            caps: self.caps,
+            without_stand_ins: self.without_stand_ins,
+            without_resident_stand_ins: self.without_resident_stand_ins,
+            stand_ins_dithered: self.stand_ins_dithered,
+            meshes_a_frame: self.meshes_a_frame,
+            background: self.background,
+            accept_stale_meshes: self.accept_stale_meshes,
+            draw_offsets_off_by_one: self.draw_offsets_off_by_one,
+            dither_in_the_screen: self.dither_in_the_screen,
+            band_dithered_without_finer: self.band_dithered_without_finer,
+            band_in_one_pass: self.band_in_one_pass,
+            band_pass_skipped: self.band_pass_skipped,
+            band_skip: self.band_skip,
+            buried_faces_drawn: self.buried_faces_drawn,
+            stand_ins_hidden: self.stand_ins_hidden,
+            stand_ins_over_the_ready: self.stand_ins_over_the_ready,
+            one_stencil_value: self.one_stencil_value,
+            tint_by_region: self.tint_by_region,
+            tint_by_item: self.tint_by_item,
+            far_left_out_of_regions: self.far_left_out_of_regions,
+            retired_held: self.retired_held,
+            // The instrument rides over a world change (the first frame of a run is one: the
+            // renderer's starts with no world); dropped here it is `None` when the test reads it.
+            swap_log: self.swap_log.take(),
+            seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
+            ..Self::default()
+        };
+    }
+
     #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
     /// [`Self::prepare`] drawing `list` (a LOD view's draw list, `(level, key)`: a chunk's mesh at
     /// level 0, a brick above; `cav_sim::world::lod_view`) in place of the camera's clipmap when
@@ -2491,37 +2532,7 @@ impl WorldGpu {
         let grid = frame.grid?;
         self.notes.clear();
         if self.world != frame.world {
-            *self = Self {
-                world: frame.world,
-                store: self.store.take(),
-                arena: self.arena.take(),
-                persistent: self.persistent.take(),
-                per_chunk_draw: self.per_chunk_draw,
-                cell_mesher_reference: self.cell_mesher_reference,
-                caps: self.caps,
-                without_stand_ins: self.without_stand_ins,
-                without_resident_stand_ins: self.without_resident_stand_ins,
-                stand_ins_dithered: self.stand_ins_dithered,
-                meshes_a_frame: self.meshes_a_frame,
-                background: self.background,
-                accept_stale_meshes: self.accept_stale_meshes,
-                draw_offsets_off_by_one: self.draw_offsets_off_by_one,
-                dither_in_the_screen: self.dither_in_the_screen,
-                band_dithered_without_finer: self.band_dithered_without_finer,
-                band_in_one_pass: self.band_in_one_pass,
-                band_pass_skipped: self.band_pass_skipped,
-                band_skip: self.band_skip,
-                buried_faces_drawn: self.buried_faces_drawn,
-                stand_ins_hidden: self.stand_ins_hidden,
-                stand_ins_over_the_ready: self.stand_ins_over_the_ready,
-                one_stencil_value: self.one_stencil_value,
-                tint_by_region: self.tint_by_region,
-                tint_by_item: self.tint_by_item,
-                far_left_out_of_regions: self.far_left_out_of_regions,
-                retired_held: self.retired_held,
-                seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
-                ..Self::default()
-            };
+            self.reset_for_world(frame.world);
         }
         if self.free_meshes.is_empty() && self.meshes.is_empty() {
             self.free_meshes = (0..self.caps.meshes as u32).rev().collect();
@@ -3671,6 +3682,23 @@ impl Persistent {
 
 #[cfg(test)]
 mod tests {
+    /// `TASK-S25-55` fix: a world change keeps the swap log (and its frames), as it keeps the other
+    /// knobs. Before, `gpu_lod_swaps` read `None` at the end of its first flight. Control: the log
+    /// is lost if the line that carries it is removed (checked by hand, then restored).
+    #[test]
+    fn a_world_change_keeps_the_swap_log() {
+        use cav_sim::world::swap_log::SwapLog;
+        let mut gpu = super::WorldGpu::default();
+        let mut log = SwapLog::new();
+        log.observe(&[(0, cav_core::voxel::world::ChunkKey::new(0, 0, 0))]);
+        gpu.swap_log = Some(Box::new(log));
+        gpu.meshes_a_frame = Some(7);
+        gpu.reset_for_world(42);
+        assert_eq!(gpu.meshes_a_frame, Some(7), "a knob was lost");
+        let kept = gpu.swap_log.as_ref().expect("the swap log was dropped by a world change");
+        assert_eq!(kept.frames(), 1, "the log was replaced, not kept");
+    }
+
     use super::*;
 
     #[test]
