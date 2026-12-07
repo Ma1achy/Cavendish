@@ -68,7 +68,7 @@ pub const fn cell_of(i: usize) -> [usize; 3] {
 
 /// How far the drawn coarse matter may differ from what it stands for, metres (`§10.2`).
 ///
-/// `E = max(geometry, appearance, children)`, monotone: a parent's error is at least any child's.
+/// `E = max(geometry, swap, appearance, children)`, monotone: a parent's error is at least any child's.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CoarseError {
     /// The thickness of the symmetric difference between the brick's drawn shape (`f ≥ 0.5`) and
@@ -76,6 +76,12 @@ pub struct CoarseError {
     /// plus the largest geometric error of the children: a sound chain, exact where the children
     /// are the finest matter (level 1). Metres.
     pub geometry: f32,
+    /// `E_swap` (`TASK-S25-58`, note §10.2): the thickness of the symmetric difference between
+    /// this brick's drawn shape and its children's alone (not chained to theirs): what a viewer
+    /// sees change at the moment the selection replaces the brick by its children. It is the
+    /// "own" part of [`Self::geometry`] and is at least the swap's thickness by construction of
+    /// the same measure. Metres.
+    pub swap: f32,
     /// The side of the largest finer cell whose lit colour differs from its parent cell's by more
     /// than 1/255 (the mip-map rule: detail is lost only where it is resolvable). Metres.
     pub appearance: f32,
@@ -84,10 +90,10 @@ pub struct CoarseError {
 }
 
 impl CoarseError {
-    /// `E`, metres.
+    /// `E`, metres: `max(E_geom, E_swap, E_app, children)`.
     #[must_use]
     pub fn total(&self) -> f32 {
-        self.geometry.max(self.appearance).max(self.children)
+        self.geometry.max(self.swap).max(self.appearance).max(self.children)
     }
 }
 
@@ -478,7 +484,7 @@ impl CoarseBrick {
                 }
             }
         }
-        CoarseError { geometry, appearance: appearance as f32, children: children_error }
+        CoarseError { geometry, swap: own as f32, appearance: appearance as f32, children: children_error }
     }
 
     /// Total mass, kg: what the node's `Summary.mass` is, for an exact brick.

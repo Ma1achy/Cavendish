@@ -232,6 +232,7 @@ pub fn sample_pieces(
     }
     brick.compute_normals();
     brick.own_quadrics();
-    brick.error = CoarseError { geometry: cell as f32, appearance: cell as f32, children: 0.0 };
+    brick.error =
+        CoarseError { geometry: cell as f32, swap: cell as f32, appearance: cell as f32, children: 0.0 };
     Some(brick)
 }
