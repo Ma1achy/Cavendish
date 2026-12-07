@@ -10,7 +10,7 @@
 //! ([`crate::world::lod_audit`]) and the renderer's `WorldGpu::swap_log` feed it the same way, so
 //! the numbers of the two are comparable **when both are given the same kind of list**: the renderer's
 //! lists hold bricks with matter only, so the CPU simulator is given a [`crate::world::lod_audit::Matter`]
-//! (the first measurement listed air bricks too, and overstated `LT-7`; see `docs/slices/S25.md` §7.49).
+//! (the first measurement listed air bricks too, and overstated `LT-7`; see `docs/slices/S25.md` §7.50).
 //!
 //! `from` is `None` not only where nothing was drawn before but also where an item **enters** the
 //! picture (the frustum's edge, a streamed-in brick): such a swap is a first appearance, not a

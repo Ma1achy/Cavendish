@@ -1,6 +1,6 @@
 # TASK-S25-55: LOD transitions measured first
 
-Branch `task/TASK-S25-55`. Notes: `docs/slices/S25.md` §7.49. Design: `docs/research/lod-transitions.md`.
+Branch `task/TASK-S25-55`. Notes: `docs/slices/S25.md` §7.50. Design: `docs/research/lod-transitions.md`.
 No engine behaviour changed: new code is the measuring instruments, one opt-in field on `WorldGpu` and tests.
 
 ## What was built
@@ -52,7 +52,7 @@ From `thin3d_audit.py`, re-run here with a bit-identical log. Bridge gap kept at
 
 ## Review of PR 392: what changed
 
-See `docs/slices/S25.md` §7.49 (final paragraph) for each finding. Net: `LT-7` re-measured without air bricks (numbers above replace the first ones); `LT-2` shows the real cut misses 1.15 (bound not moved, owner's call); `LT-1 (a)` raw now a control at 1,000 approaches; `COST-3` asserts the finding; surface-cell undercount measured (0 % level 0, 15.7 % level 1); `SwapLog` documented and de-duplicated; `fly` renamed `fly_cut`; stress-1e10 gpu flights added. Not measured: `LT-11`/`LT-12` Rust fixtures (wait for `-62`), `LT-13`'s 1660 budget.
+See `docs/slices/S25.md` §7.50 (final paragraph) for each finding. Net: `LT-7` re-measured without air bricks (numbers above replace the first ones); `LT-2` shows the real cut misses 1.15 (bound not moved, owner's call); `LT-1 (a)` raw now a control at 1,000 approaches; `COST-3` asserts the finding; surface-cell undercount measured (0 % level 0, 15.7 % level 1); `SwapLog` documented and de-duplicated; `fly` renamed `fly_cut`; stress-1e10 gpu flights added. Not measured: `LT-11`/`LT-12` Rust fixtures (wait for `-62`), `LT-13`'s 1660 budget.
 
 ## Not done here, for the owner's PC (no GPU in the cloud box)
 
@@ -65,7 +65,7 @@ Diagnoses of **(c)** (stand-ins vs cube shells vs whole-drawn ancestors) and **(
 
 ## Calls worth a second look
 
-- `LT-1 (b)` and `LT-7` as the CPU measures them differ from the note's wording (§7.49 lists them: hover counted after arrival; chatter, not "no node comes back").
+- `LT-1 (b)` and `LT-7` as the CPU measures them differ from the note's wording (§7.50 lists them: hover counted after arrival; chatter, not "no node comes back").
 - `LT-2` takes the worst camera (2.07×), not a typical one (the note's 1.75×).
 - Cost vertices count surface cells seen from above of any-cover matter (today's), not a fraction field's surface-net vertices; it is an estimate of the latter to about a layer.
 - The 60 MB `LT-9` ceiling against the cost table (above).

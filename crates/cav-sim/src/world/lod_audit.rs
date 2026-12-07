@@ -1,6 +1,6 @@
 //! The CPU cut simulator and the measures of the LOD transitions' **before** state
 //! (`TASK-S25-55`, `docs/research/lod-transitions.md` §6, §10; results in `docs/slices/S25.md`
-//! §7.49 and `docs/slices/S25/TASK-S25-55-report.md`).
+//! §7.50 and `docs/slices/S25/TASK-S25-55-report.md`).
 //!
 //! What it is for: the criteria `LT-1` (once on approach and hover), `LT-2` (order of the levels),
 //! `LT-7` (changes per node), `LT-10` (error at the switch) and the cost counts of §10.4 are

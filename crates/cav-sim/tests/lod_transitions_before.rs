@@ -7,7 +7,7 @@
 //! has a **control arm**: a rule that must fail it, and does on today's build. A test fails if the
 //! reference rule misses its bound or if the control meets it (the criterion would then guard
 //! nothing). Numbers are printed (`cargo test -p cav-sim --test lod_transitions_before --
-//! --nocapture`) and recorded in `docs/slices/S25.md` §7.49.
+//! --nocapture`) and recorded in `docs/slices/S25.md` §7.50.
 //!
 //! Criteria, written first:
 //!
@@ -110,7 +110,7 @@ fn the_hover_criterion_lt1b_passes_the_dead_band_and_fails_the_raw_rule_and_the_
 /// spread but does **not** meet 1.15, and cannot with cube nodes: a point in a node of level `k`
 /// is up to the node's diagonal beyond the box distance that decides the level, and that is
 /// `sqrt(3) * 2^k / (d0 * 2^(k-1))` = 0.30 of the switch at every level, so the spread is bounded by 1.30 and, as measured, sits near 1.27 (not
-/// near 1.15) on the point metric. The criterion is not moved here (see §7.49 and the report: the
+/// near 1.15) on the point metric. The criterion is not moved here (see §7.50 and the report: the
 /// owner's call is whether `LT-2` is stated on the node box's distance, where the cut is 1.00, or
 /// the cut is dithered over a node's width); what is asserted is the geometric bound and the gain.
 #[test]
