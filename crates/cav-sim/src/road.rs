@@ -294,7 +294,10 @@ impl Lane {
                 let points: Vec<V> = points.iter().map(|p| p.0).collect();
                 Self::from_points(&points, *curve, *corners)
             }
-            _ => err("a lane is a `Path` motion (a polyline, a Catmull–Rom curve or Bézier pieces)".to_string()),
+            _ => {
+                err("a lane is a `Path` motion (a polyline, a Catmull–Rom curve or Bézier pieces)"
+                    .to_string())
+            }
         }
     }
 
@@ -573,7 +576,11 @@ impl Drive {
                     lim.steer.to_degrees()
                 ));
             }
-            caps.push(if kappa > 0.0 { request.cruise.min((lim.lateral / kappa).sqrt()) } else { request.cruise });
+            caps.push(if kappa > 0.0 {
+                request.cruise.min((lim.lateral / kappa).sqrt())
+            } else {
+                request.cruise
+            });
         }
         let n = bounds.len();
         // Speed at each bound.
@@ -630,7 +637,13 @@ impl Drive {
         if let Some(dwell) = bounds[n - 1].1 {
             b.push(dwell, 0.0, 0.0);
         }
-        Ok(Self { lane: lane.clone(), chassis: *chassis, segs: b.segs, start: request.start, start_speed: request.start_speed })
+        Ok(Self {
+            lane: lane.clone(),
+            chassis: *chassis,
+            segs: b.segs,
+            start: request.start,
+            start_speed: request.start_speed,
+        })
     }
 
     /// The lane driven.
@@ -772,7 +785,7 @@ impl Articulation {
     /// A radius that is not positive, or below [`Articulation::min_radius`], in words with the
     /// radius that would do.
     pub fn steady(&self, radius: f64) -> Result<Steady, RoadError> {
-        if !(radius > 0.0) {
+        if radius.is_nan() || radius <= 0.0 {
             return err(format!("a turn of radius {radius} m is not a radius"));
         }
         let (l1, a, l2) = (self.tractor_wheelbase, self.fifth_wheel, self.trailer_length);
