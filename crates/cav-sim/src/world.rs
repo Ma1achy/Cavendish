@@ -2395,14 +2395,17 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 
 pub mod base;
 pub mod clipmap;
+pub mod emitters;
 pub mod inner;
 pub mod local;
+pub mod lod_audit;
 pub mod lod_view;
 pub mod octree;
 pub mod recipe;
 pub mod rings;
 pub mod saved;
 pub mod store;
+pub mod swap_log;
 pub mod walk;
 
 #[cfg(test)]
