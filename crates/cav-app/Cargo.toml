@@ -8,11 +8,13 @@ publish.workspace = true
 
 [features]
 default = ["prof"]
-prof = ["cav-prof/prof", "cav-sim/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
+prof = ["cav-prof/prof", "cav-debug/prof", "cav-sim/prof", "cav-engine/prof", "cav-render/prof", "cav-plot/prof"]
 prof-alloc = ["prof", "dep:cav-prof-alloc", "cav-prof/prof-alloc"]
+tracy = ["prof", "cav-prof/tracy"]
 
 [dependencies]
 cav-core.workspace = true
+cav-debug = { workspace = true, default-features = false }
 cav-engine = { workspace = true, default-features = false }
 cav-gpu.workspace = true
 cav-plot = { workspace = true, default-features = false }

@@ -281,6 +281,8 @@ fn row_of_towers(towers: usize) -> cav_sim::SceneSpec {
     scene.array.towers =
         (0..towers).map(|n| cav_sim::TowerSpec::at(&format!("t{}", n + 1), [n as f64, 0.0, 0.0])).collect();
     scene.floor = Some(cav_sim::FloorSpec {
+        friction: None,
+        restitution: None,
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 1.0 },
         density: 2400.0,

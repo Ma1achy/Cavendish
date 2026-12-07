@@ -32,6 +32,8 @@
 //! - [`surface`]: a 64-bit surface tile key (face, level, i, j) beside the chunk key, the map from a
 //!   tile to the chunks under it and back, and neighbours across a cube's face edges; the plane is
 //!   its one-face case (S25).
+//! - [`emitter`]: a node's emitting faces as integer fluxes and moments, the light twin of
+//!   [`summary`] (S21, TASK-S21-08).
 //! - [`summary`]: a node of the world's octree: raw moments about its own centre, the absolute
 //!   moments that bound what the octupole leaves out, and its reach (S5).
 //!
@@ -41,6 +43,7 @@
 
 pub mod cut;
 pub mod delta;
+pub mod emitter;
 pub mod graded;
 pub mod kernel;
 pub mod lattice;

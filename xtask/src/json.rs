@@ -1,7 +1,7 @@
 //! A small JSON reader, for what cargo says about the workspace (`cargo metadata`). xtask has no
 //! dependencies, and must not gain one to read a file format this plain.
 //!
-//! Tests only. Numbers are kept as `f64`; `\u` escapes of the basic plane are read, surrogate
+//! Numbers are kept as `f64`; `\u` escapes of the basic plane are read, surrogate
 //! pairs become the replacement character (cargo's metadata has neither).
 
 /// A JSON value.
@@ -32,6 +32,31 @@ impl Json {
         match self {
             Json::List(items) => items,
             _ => &[],
+        }
+    }
+
+    /// The members of a table, in the order written; none for anything else.
+    pub fn members(&self) -> &[(String, Json)] {
+        match self {
+            Json::Table(members) => members,
+            _ => &[],
+        }
+    }
+
+    /// The value of a number.
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The value of a boolean (read by the tests of the perf tier's history).
+    #[cfg(test)]
+    pub fn boolean(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
         }
     }
 

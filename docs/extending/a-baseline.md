@@ -49,8 +49,8 @@ difference).
    (`docs/research/gradar-inference.md` §3.1, §8):
    - gate strict CRB attainment on `gated()` (`|log r| ≤ 0.1`), checking `RMSE / √[F⁻¹]ᵢᵢ` (never
      `1/√Fᵢᵢ`), `|bias| / √[F⁻¹]ᵢᵢ` and coverage of the `ONE_SIGMA` `χ²_p` Fisher ellipsoid, with
-     a `σ/2` wrong-Fisher control (`infer.baseline_attains_crb`,
-     `validation_slow_the_baseline_attains_the_crb`, `slow_the_bound_with_correlated_noise`);
+     a `σ/2` wrong-Fisher control (`infer.baseline_attains_crb.*`, one case a scene so each stays under the validation watchdog:
+     `validation_slow_the_baseline_attains_the_crb_*`, `slow_the_bound_with_correlated_noise`);
    - verify global-optimum recovery against fits started at the truth, with a coarser-spacing
      control that misses (`slow_the_bank_finds_the_global_optimum`);
    - for a weak or regularised baseline (grid inversion, rolling-σ masking, notch and excision),

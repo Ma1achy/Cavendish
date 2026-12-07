@@ -2363,6 +2363,13 @@ pub struct WorldGpu {
     pub retired_held: bool,
     /// The last prepared frame's stand-in regions: `(regions, shared)`.
     pub regions: (usize, usize),
+    /// The swap log (`TASK-S25-55`): when set (`Some`), each prepared frame's drawn items
+    /// ([`WorldGpu::drawn`], stand-ins included) are given to it, so that it holds which node
+    /// changed level, in which frame, from what to what. Off (`None`) in the application; a
+    /// test or a capture sets it to a new [`cav_sim::world::swap_log::SwapLog`] before the first
+    /// frame. Frames are counted by the log, one a prepare: a test that prepares a frame twice
+    /// counts it twice.
+    pub swap_log: Option<Box<cav_sim::world::swap_log::SwapLog>>,
     /// Whether level-0 chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
@@ -3650,6 +3657,9 @@ impl WorldGpu {
             order.extend(standing_order);
         }
         self.drawn.extend(order.iter().copied());
+        if let Some(log) = &mut self.swap_log {
+            log.observe(&self.drawn);
+        }
 
         // Same-level-drawn neighbour culling for coarse bricks (`WL-M2`):
         // A boundary face of `P` may ONLY be culled against a neighbour `Q` at the exact same LOD
