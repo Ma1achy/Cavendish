@@ -53,6 +53,9 @@ pub enum Subsystem {
     /// The events stage (TASK-S6-14): rules fired as the scene is resolved. Derived news, not
     /// commands: replay writes them again.
     Events,
+    /// The rigid dynamics of bodies with `contact` (S7): when the stage runs, what it was given,
+    /// and, once there is a solver, which path solved each island and what slept.
+    Dynamics,
 }
 
 impl Subsystem {
@@ -68,6 +71,7 @@ impl Subsystem {
             Self::Mcp => "mcp",
             Self::Forward => "forward",
             Self::Events => "events",
+            Self::Dynamics => "dynamics",
         }
     }
 }

@@ -154,6 +154,8 @@ pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-gpu", &["cav-core", "cav-prof"]),
     ("cav-infer", &["cav-core", "cav-prof", "cav-sim", "cav-data"]),
     ("cav-engine", &["cav-core", "cav-prof", "cav-sim"]),
+    // The host that lets the console, the CLI and MCP read the profiler: the engine may not (a source scan).
+    ("cav-debug", &["cav-prof", "cav-engine"]),
     ("cav-render", &["cav-core", "cav-prof", "cav-sim", "cav-gpu"]),
     ("cav-plot", &["cav-core", "cav-prof", "cav-sim", "cav-engine", "cav-gpu", "cav-render"]),
     (
@@ -164,6 +166,7 @@ pub const PLAN: &[(&str, &[&str])] = &[
             "cav-prof-alloc",
             "cav-sim",
             "cav-engine",
+            "cav-debug",
             "cav-gpu",
             "cav-render",
             "cav-plot",
@@ -179,6 +182,7 @@ pub const PLAN: &[(&str, &[&str])] = &[
             "cav-data",
             "cav-infer",
             "cav-engine",
+            "cav-debug",
             "cav-gpu",
             "cav-render",
             "cav-plot",

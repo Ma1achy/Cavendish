@@ -2144,7 +2144,7 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 - **Cloud sessions** are started by the loop in a minimised console window (`claude --cloud` needs a
   console); their work comes back as a pushed branch. The first one: `research/s3-sparse-voxel-structures`.
 
-## The log memtest's flake (PR 390, TASK-S4-14b)
+## The log memtest's flake (PR 390, TASK-S4-28)
 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`

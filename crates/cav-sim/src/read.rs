@@ -938,6 +938,29 @@ pub fn contribution_in(
     contribution_with(store, threads(), spec, source, shots, cancelled)
 }
 
+thread_local! {
+    /// Whether this thread's reads of a body that is not made of voxels use the Gauss rule's first
+    /// level alone (see [`with_fixed_rule`]).
+    static FIXED_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's reads of point and sphere bodies made at the first level of the
+/// Gauss rule only, without the audit's halvings (about a third of the nodes for a smooth
+/// source). The values are the rule's own; the audit's estimate is not made and the reads are not
+/// checked, so use it only where the rule's error is known to be far below what matters (the
+/// likelihood toolkit bounds it in `docs/slices/S11.md` §7). It applies to reads started on this
+/// thread and is restored when `f` returns, even by a panic.
+pub fn with_fixed_rule<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXED_RULE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FIXED_RULE.with(|c| c.replace(true)));
+    f()
+}
+
 /// How many shots of one tower a thread takes at a time. A constant: the cut does not depend on
 /// how many threads there are, and nothing is summed across pieces, so neither does any value.
 const PIECE: usize = 64;
@@ -1010,6 +1033,7 @@ fn contribution_with(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Contribution> {
     let readers = Readers::new(spec);
+    let fixed_rule = FIXED_RULE.with(std::cell::Cell::get);
     let towers = &spec.array.towers;
     assert_eq!(shots.towers(), towers.len(), "shots of another array");
     let count = shots.total();
@@ -1107,7 +1131,19 @@ fn contribution_with(
                         None => {
                             // The body is watched as it is read: the crossing check costs no node of its own.
                             let watched = Watched::new(&body);
-                            let audited = reader.read_to(tower, &watched, readout, PHASE_TOLERANCE);
+                            let audited = if fixed_rule {
+                                // The first level of the Gauss rule alone: no audit, no estimate.
+                                let reading = reader.read(tower, &watched, readout);
+                                cav_core::forward::Audited {
+                                    reading,
+                                    estimate: None,
+                                    halvings: 0,
+                                    settled: true,
+                                    nodes: 0,
+                                }
+                            } else {
+                                reader.read_to(tower, &watched, readout, PHASE_TOLERANCE)
+                            };
                             (audited, watched.crossed())
                         }
                     };
@@ -2306,7 +2342,7 @@ mod tests {
             };
             // The half-space of the dev scene, and a slab under towers standing at different heights.
             let mut slab = dev::infinite_floor();
-            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
+            slab.floor = Some(FloorSpec { friction: None, restitution: None, height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
             for (n, tower) in slab.array.towers.iter_mut().enumerate() {
                 tower.position[2] = 0.37 * n as f64;
             }

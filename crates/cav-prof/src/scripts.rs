@@ -135,6 +135,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("read.series_terms", "kernel", "terms"),
     always_work("octree.nodes_built", "octree", "nodes"),
     always_work("world.chunks_made", "world", "chunks"),
+    // Events resolver (deterministic everywhere)
+    always_work("events.evaluations", "events", "evaluations"),
     // Signal bake (deterministic everywhere)
     always_work("bake.shots", "bake", "shots"),
     always_work("bake.steps", "bake", "steps"),

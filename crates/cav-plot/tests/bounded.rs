@@ -35,6 +35,8 @@ fn slab_scene(towers: usize, shots: usize) -> cav_sim::SceneSpec {
     scene.array.instrument.cycle = 0.5;
     scene.duration = 0.5 * shots as f64;
     scene.floor = Some(cav_sim::FloorSpec {
+        friction: None,
+        restitution: None,
         height: -1.0,
         kind: cav_sim::FloorKind::Slab { thickness: 1.0 },
         density: 2400.0,
