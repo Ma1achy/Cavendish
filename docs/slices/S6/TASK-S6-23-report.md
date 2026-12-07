@@ -68,7 +68,11 @@ re-fitted inside the outline (an idea for `plan/IDEAS.md`, done there). The six 
 ## Tiers run here
 
 - `cargo test -p cav-sim --lib vehicle`: the new tests pass; `cargo clippy -p cav-sim --all-targets -D warnings` and `cargo fmt` clean.
-- The slow memtest `slow_the_undo_history_is_bounded_by_bytes` and the rest of `cav-sim`: see the section 7 entry of `docs/slices/S6.md`.
+- `cargo test -p cav-sim --lib`: 290 passed, 2 failed, **both the same two that fail on origin/main** (`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`; Linux platform floats / files, pre-existing, not touched).
+- The slow memtest `slow_the_undo_history_is_bounded_by_bytes` (release, `--include-ignored`): **passes** (nothing was added to the scene spec).
+- `cargo test -p xtask recipes` (the recipe names things that exist): passes. `origin/main` merged: already up to date.
+- `cargo xtask quick` not run in full here (it needs `cav-app`, which does not build on this box: winit); fmt and clippy on `cav-sim` are clean.
+- No speed claim, so no profiler spans; the library tests take 0.4 s (debug).
 
 ## For the coordinator
 
