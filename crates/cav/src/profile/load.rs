@@ -30,7 +30,9 @@ struct Ticks {
 }
 
 /// Parses `/proc/stat`'s first line (`cpu  user nice system idle iowait irq softirq steal …`):
-/// `(total, busy)` in ticks.
+/// `(total, busy)` in ticks. Compiled on Linux, where it is used, and in tests, where it is
+/// checked on every platform.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_proc_stat(text: &str) -> Option<(f64, f64)> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
@@ -44,7 +46,9 @@ pub fn parse_proc_stat(text: &str) -> Option<(f64, f64)> {
 }
 
 /// Parses `/proc/<pid>/stat`: the process's user plus system ticks (fields 14 and 15; the name in
-/// parentheses may hold spaces, so fields are counted from the last `)`).
+/// parentheses may hold spaces, so fields are counted from the last `)`). Compiled like
+/// [`parse_proc_stat`].
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_proc_self_stat(text: &str) -> Option<f64> {
     let rest = &text[text.rfind(')')? + 1..];
@@ -150,6 +154,18 @@ pub fn canary_ms() -> f64 {
     best
 }
 
+/// Where the load comes from: the per-process ticks where the platform gives them
+/// (`other-processes`), else `typeperf` on Windows (`system-total`), else nothing (`unavailable`).
+fn choose_basis(have_ticks: bool, windows: bool) -> &'static str {
+    if have_ticks {
+        "other-processes"
+    } else if windows {
+        "system-total"
+    } else {
+        "unavailable"
+    }
+}
+
 /// A running sampler: started before the script, finished after it.
 pub struct LoadSampler {
     stop: Arc<AtomicBool>,
@@ -164,14 +180,15 @@ impl LoadSampler {
     /// second (a second under `typeperf`) in a thread until [`LoadSampler::finish`].
     #[must_use]
     pub fn start() -> Self {
-        let (basis, before) = if let Some(a) = read_ticks() {
-            std::thread::sleep(Duration::from_millis(300));
-            let b = read_ticks();
-            ("other-processes", b.and_then(|b| other_share(a, b)).map(|(o, t)| o / t))
-        } else if cfg!(windows) {
-            ("system-total", typeperf_share())
-        } else {
-            ("unavailable", None)
+        let first = read_ticks();
+        let basis = choose_basis(first.is_some(), cfg!(windows));
+        let before = match (basis, first) {
+            ("other-processes", Some(a)) => {
+                std::thread::sleep(Duration::from_millis(300));
+                read_ticks().and_then(|b| other_share(a, b)).map(|(o, t)| o / t)
+            }
+            ("system-total", _) => typeperf_share(),
+            _ => None,
         };
         let canary_before = canary_ms();
         let stop = Arc::new(AtomicBool::new(false));
@@ -203,22 +220,34 @@ impl LoadSampler {
     }
 }
 
+/// The `system-total` loop: one reading (a busy share, 0 to 1) at a time from `read` until `stop`,
+/// waiting `pause` after a reading that failed. `(Σ shares, count, largest, count)`; the Windows
+/// path, taking its reader as an argument so that it is tested on every platform.
+fn sample_totals(
+    stop: &AtomicBool,
+    mut read: impl FnMut() -> Option<f64>,
+    pause: Duration,
+) -> (f64, f64, f64, u32) {
+    let (mut sum, mut weight, mut max, mut n) = (0.0, 0.0, 0.0f64, 0u32);
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(share) = read() {
+            sum += share;
+            weight += 1.0;
+            max = max.max(share);
+            n += 1;
+        } else {
+            std::thread::sleep(pause);
+        }
+    }
+    (sum, weight, max, n)
+}
+
 /// Samples until `stop`: `(Σ other-busy ticks, Σ ticks, largest share, samples)`; under
 /// `typeperf` each sample has weight 1.
 fn sample_loop(stop: &AtomicBool, basis: &str) -> (f64, f64, f64, u32) {
     let (mut sum, mut weight, mut max, mut n) = (0.0, 0.0, 0.0f64, 0u32);
     if basis == "system-total" {
-        while !stop.load(Ordering::Relaxed) {
-            if let Some(share) = typeperf_share() {
-                sum += share;
-                weight += 1.0;
-                max = max.max(share);
-                n += 1;
-            } else {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-        return (sum, weight, max, n);
+        return sample_totals(stop, typeperf_share, Duration::from_secs(1));
     }
     let mut last = read_ticks();
     while !stop.load(Ordering::Relaxed) {
@@ -233,4 +262,16 @@ fn sample_loop(stop: &AtomicBool, basis: &str) -> (f64, f64, f64, u32) {
         last = now;
     }
     (sum, weight, max, n)
+}
+
+/// [`choose_basis`] for the tests.
+#[cfg(test)]
+pub fn choose_basis_for_test(have_ticks: bool, windows: bool) -> &'static str {
+    choose_basis(have_ticks, windows)
+}
+
+/// [`sample_totals`] with no pause, for the tests.
+#[cfg(test)]
+pub fn sample_totals_for_test(stop: &AtomicBool, read: impl FnMut() -> Option<f64>) -> (f64, f64, f64, u32) {
+    sample_totals(stop, read, Duration::ZERO)
 }

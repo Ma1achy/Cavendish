@@ -134,6 +134,8 @@ fn capture(plan: &Plan) -> Capture {
                 total_ns: v.iter().sum(),
                 self_ns: selfs[i],
                 adopted_work_ns: 0,
+                alloc_bytes: 0,
+                alloc_count: 0,
                 min_ns: v[0],
                 p50_ns: pick(0.5),
                 p90_ns: pick(0.9),
@@ -256,6 +258,8 @@ fn with_workers(mut cap: Capture, k: u16, each: u64) -> Capture {
         total_ns: count * u64::from(k) * each,
         self_ns: count * u64::from(k) * each,
         adopted_work_ns: 0,
+        alloc_bytes: 0,
+        alloc_count: 0,
         min_ns: each,
         p50_ns: each,
         p90_ns: each,
@@ -418,6 +422,8 @@ fn nested_capture() -> Capture {
             total_ns: total,
             self_ns: selfn,
             adopted_work_ns: adopted,
+            alloc_bytes: 0,
+            alloc_count: 0,
             min_ns: 1,
             p50_ns: 1,
             p90_ns: 1,
@@ -1201,6 +1207,54 @@ fn the_load_readers_parse_their_formats() {
     assert!(parse_typeperf("The command completed.").is_none());
     let canary = super::load::canary_ms();
     assert!(canary > 0.0 && canary < 2_000.0, "{canary}");
+}
+
+/// **The load sampler's Windows path is exercised on every platform, and for real on Windows.**
+/// Criterion: the basis is `other-processes` where ticks are read, `system-total` on Windows
+/// without them, `unavailable` otherwise; the `system-total` loop sums the readings it gets
+/// (0.2 and 0.4 give sum 0.6, two samples, largest 0.4), skips a failed reading without counting
+/// it, and stops when told. Control: a reader that always fails gives no samples. On Windows the
+/// sampler itself reports `system-total`, a `before` between 0 and 1, samples after two seconds of
+/// running and a positive canary. Mutant used: swapping the first two `choose_basis` arms fails
+/// the first assertion; counting a failed reading as a sample fails the loop's.
+#[test]
+fn the_windows_load_path_is_the_total_loop_and_is_chosen_without_ticks() {
+    use super::load::{LoadSampler, sample_totals_for_test};
+    assert_eq!(super::load::choose_basis_for_test(true, true), "other-processes");
+    assert_eq!(super::load::choose_basis_for_test(true, false), "other-processes");
+    assert_eq!(super::load::choose_basis_for_test(false, true), "system-total");
+    assert_eq!(super::load::choose_basis_for_test(false, false), "unavailable");
+
+    let mut readings = vec![Some(0.2), None, Some(0.4)].into_iter();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let got = sample_totals_for_test(&stop, || match readings.next() {
+        Some(r) => r,
+        None => {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    });
+    assert_eq!(got.3, 2, "two readings counted, the failed one not");
+    assert!((got.0 - 0.6).abs() < 1e-12 && (got.2 - 0.4).abs() < 1e-12 && got.1 == 2.0, "{got:?}");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut calls = 0;
+    let none = sample_totals_for_test(&stop, || {
+        calls += 1;
+        if calls > 3 {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    });
+    assert_eq!(none.3, 0, "control: a reader that always fails gives no samples");
+
+    if cfg!(windows) {
+        let sampler = LoadSampler::start();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let load = sampler.finish();
+        assert_eq!(load.basis, "system-total");
+        assert!(load.before.is_some_and(|b| (0.0..=1.0).contains(&b)), "{load:?}");
+        assert!(load.samples >= 1 && load.canary_ms > 0.0, "{load:?}");
+    }
 }
 
 /// The wgpu version recorded in a summary is the workspace pin. Control: another version is not
