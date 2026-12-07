@@ -857,7 +857,8 @@ impl Recipe {
             if count > MAX_RECIPE_LAYERS {
                 return Err(format!("{count} layers; at most {MAX_RECIPE_LAYERS}"));
             }
-            // Every layer is at least tag + material + kind + 3 floats = 27 bytes: check before reserving.
+            // The smallest layer is a structure: tag + material + kind + 3 floats = 27 bytes (a slab is 50,
+            // a height field more): a bound that is safe for all, checked before reserving.
             if count.saturating_mul(27) > cur.bytes.len() {
                 return Err("the recipe bytes are cut short".into());
             }

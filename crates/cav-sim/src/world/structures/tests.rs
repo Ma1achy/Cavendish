@@ -497,29 +497,46 @@ fn slow_the_tree_keeps_its_silhouette() {
     }
 }
 
-/// The alignment of a scene against the cells' faces matters: the same bridge raised by 0 to 7
-/// finest cells (the 0.8 m cell's period) and the same for the overhang. Recorded, not a pass
-/// criterion: the research's 95 % holds at lift 0 and the fraction field's worst case is the
-/// measured 93 % on the bridge at 0.8 m (lifts 3 and 11 of a 16-cell sweep in the first run), which is
-/// what `TASK-S25-57`'s QEF placement has to improve. The test pins the minimum so that a better
-/// rule has to move it knowingly; control: lift 0 itself is at least 0.95.
+/// The alignment of a scene against the cells' faces matters. Every structure is raised by 0 to 15
+/// finest cells in z (the 1.6 m cell's period; x and y are not swept) and `LT-11` is asked of the
+/// fraction field at every level it applies at (a scene with a gap: the levels up to a third of
+/// the gap; one without: all). Recorded, not a pass criterion, and the criterion is untouched:
+/// at lift 0, the audit's alignment, nothing fails; at the others the failing set is exactly
+/// the bridge at 0.8 m (air kept 93.1 % at lifts 3 and 11) and the tree's trunk at 0.8 m (recall
+/// 0.485 to 0.494, just under 0.5, with own `E` 0.18 m against the 0.64 m that would hold it, at
+/// lifts 5, 6, 7, 13, 14, 15). `TASK-S25-57` has to empty this set, or the criterion has to say
+/// "at the audit's alignment": the owner's call. The set is pinned so that a better rule moves it
+/// knowingly. (The overhang's slab at 1.6 m, past a third of its gap, also misses recall 0.5 at
+/// lifts 4, 5, 14 and 15; `LT-11` does not apply there and it is not counted.)
+/// Control: the sweep sees failures (the set above is not empty), and the deleted wire fails the
+/// present check inside it.
 #[test]
-fn slow_the_worst_alignment_is_recorded() {
-    let mut worst = (1.0f64, 0usize);
-    for lift in 0..8 {
-        let f = Fixture::build_lifted(Structure::Bridge, lift);
-        let l = f.level(Rule::Fraction, 8);
-        let air = l.air_kept.unwrap();
-        if air < worst.0 {
-            worst = (air, lift);
-        }
-        if lift == 0 {
-            assert!(air >= GAP_KEPT, "lift 0 is the research's alignment: {air}");
+fn slow_the_alignment_sweep_is_recorded_for_every_structure() {
+    let mut failing = Vec::new();
+    for kind in ALL_STRUCTURES {
+        for lift in 0..16 {
+            let f = Fixture::build_lifted(kind, lift);
+            for s in FACTORS {
+                let l = f.level(Rule::Fraction, s);
+                if (l.applies || f.gap.is_none()) && !f.lt11(&l, l.own_e).pass() {
+                    failing.push((kind.name(), lift, s));
+                }
+            }
+            if lift == 3 && kind == Structure::Pole {
+                // The control, on one lift: the deleted wire fails the present check at 0.2 m.
+                let gone = f.without_feature();
+                let l = gone.level(Rule::Fraction, 2);
+                assert!(!gone.lt11(&l, l.own_e).feature_kept);
+            }
         }
     }
-    assert_eq!(worst.1, 3, "the worst lift of 0..8 on the bridge at 0.8 m");
-    assert!((worst.0 - 0.93).abs() < 0.01, "worst air kept {:.3}", worst.0);
-    assert!(worst.0 < GAP_KEPT, "the finding is that the 95 % is not met at every alignment");
+    let expected: Vec<(&str, usize, usize)> = [3, 11]
+        .iter()
+        .map(|l| ("bridge", *l, 8))
+        .chain([5, 6, 7, 13, 14, 15].iter().map(|l| ("tree", *l, 8)))
+        .collect();
+    assert_eq!(failing, expected, "the (structure, lift, cell) triples that fail LT-11");
+    assert!(failing.iter().all(|(_, lift, _)| *lift != 0), "lift 0 is the audit's alignment and passes");
 }
 
 // ---------------------------------------------------------------------------------------------

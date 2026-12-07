@@ -97,7 +97,14 @@ The fixtures measure `LT-11` on the CPU: `Fixture::level(rule, s)` draws the fix
 two-sided `E` (whole, and the feature's own with the ground excluded), the share of the gap's air
 kept, the feature's recall and the volume ratio; `Fixture::lt11(level, stored_e)` is the verdict
 (gap kept at least 95 % **and** recall at least 0.5 or the node's stored `E` at least 0.8 of the
-feature's thickness). A new coarse rule is held to it by passing its own drawn grid to
+feature's thickness). **Read a green row with care.** For the pole, the wire and the wall the shape does not survive
+the coarse levels (recall 0.00 to 0.10), and a node that drops one measures its own `E` about equal to
+its thickness, which is at least 0.8 t by construction: those rows test that `E` is measured
+honestly, not that the shape is kept, and the real test of them arrives with the stored `E`
+field (`TASK-S25-58`). A green row is also only at the audit's alignment: the sweep over lifts
+(`slow_the_alignment_sweep_is_recorded_for_every_structure`) pins what fails at the others.
+`Structure::boxes` is a collision bound (the tree's crown is one box), not the shape.
+A new coarse rule is held to it by passing its own drawn grid to
 `Fixture::e`, `air_kept` and `recall`.
 
 ## What a change to a chunk costs
