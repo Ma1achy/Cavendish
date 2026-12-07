@@ -11,9 +11,15 @@ mod session;
 
 use std::process::ExitCode;
 
+// The counting allocator (`prof-alloc`), the viewer's memory view (`tracy`), both, or neither.
 #[cfg(feature = "prof-alloc")]
 #[global_allocator]
-static ALLOCATOR: cav_prof_alloc::Counting = cav_prof_alloc::Counting;
+static ALLOCATOR: cav_prof::live::Allocator<cav_prof_alloc::Counting> =
+    cav_prof::live::allocator(cav_prof_alloc::Counting);
+#[cfg(all(feature = "tracy", not(feature = "prof-alloc")))]
+#[global_allocator]
+static ALLOCATOR: cav_prof::live::Allocator<std::alloc::System> =
+    cav_prof::live::allocator(std::alloc::System);
 
 use args::Args;
 use session::Session;
@@ -97,6 +103,7 @@ cav <command>
 ";
 
 fn main() -> ExitCode {
+    cav_prof::live::init_from_env();
     cav_prof::register_thread("main");
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match run(&raw) {
