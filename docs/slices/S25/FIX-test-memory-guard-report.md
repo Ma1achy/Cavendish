@@ -1,6 +1,6 @@
 # Fix: test tiers memory-safe — report
 
-Branch `fix/test-memory-guard`. Full account: `docs/slices/S25.md` §7.47.
+Branch `fix/test-memory-guard`. Full account: `docs/slices/S25.md` §7.49.
 
 **Done**
 - Measured the peak resident set of each test (quick 1,195, slow 75, oracle crate 77, validate 119 as

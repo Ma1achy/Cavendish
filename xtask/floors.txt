@@ -291,7 +291,8 @@ gpu 106
 # TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
 # slow 80 + 1 = 81.
 # TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
-slow 83
+# TASK-S11-18 (fix/noise-psd-margin): 1 new slow test (cav-sim: slow_the_psd_z_is_unbiased_over_seeds).
+slow 84
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
