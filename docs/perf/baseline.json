@@ -1,0 +1,31 @@
+{
+  "schema": "cav-perf/1",
+  "git": "6fc8c778",
+  "host": "vm",
+  "cases": {
+    "bake-world-box": {
+      "command": ["profile", "run", "world-box", "--script", "bake"],
+      "work": {"bake.shots": 55, "bake.steps": 1, "engine.commands": 2, "octree.nodes_built": 4, "read.chunks_opened": 20, "read.kernel_calls": 1704960, "read.kernel_prism": 0, "read.kernel_series": 1704960, "read.kernel_split": 0, "read.leaves_read": 2960, "read.nodes_visited": 20, "read.series_terms": 11326464, "world.chunks_made": 4},
+      "times": {"wall_s": 0.044507596},
+      "tolerance": {},
+      "time_budget": 0.25,
+      "digest": "d12f31a07b0739d4"
+    },
+    "leak-cycle": {
+      "command": ["test", "pr_m2a_eight_cycle_leak_detector_clean_planted_and_sub_threshold_controls"],
+      "work": {},
+      "times": {"wall_s": 177.782280817},
+      "tolerance": {},
+      "time_budget": 0.25,
+      "digest": "7a63ef8440944fe6"
+    },
+    "tower-1e-2": {
+      "command": ["profile", "run", "town", "--script", "read", "--tower", "1", "--tolerance", "1e-2"],
+      "work": {"octree.nodes_built": 7064, "read.chunks_opened": 241, "read.kernel_calls": 1299456, "read.kernel_prism": 0, "read.kernel_series": 1299456, "read.kernel_split": 0, "read.leaves_read": 2200, "read.nodes_visited": 4761, "read.series_terms": 7141248, "world.chunks_made": 5695},
+      "times": {"wall_s": 1.631963254},
+      "tolerance": {},
+      "time_budget": 0.25,
+      "digest": "c0edff1137c2ca19"
+    }
+  }
+}

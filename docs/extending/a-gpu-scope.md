@@ -31,6 +31,13 @@ CPU no stall (`gpu.blocking_polls` counts every wait; a drawn frame makes none: 
 3. A frame has `QUERIES` (64) indices: a scope costs two, a mark one. More are counted
    (`gpu.scopes_dropped`) and never silently lost.
 
+## In the live viewer
+
+A scope that is read back is also sent, with no code of its own, to the live viewer's GPU timeline
+when the stream is on (`send_to_live_view` in `gpu_time.rs`; `docs/extending/a-live-viewer.md`).
+Each `GpuScopeTime` carries its `start_ms` from the frame's start for that, so a scope's start is
+derived from its own first timestamp (`derive`) and a new scope needs nothing more.
+
 ## Tests that hold it
 
 - The ring's bookkeeping, the index allocator and the conversion to milliseconds are CPU tests in
