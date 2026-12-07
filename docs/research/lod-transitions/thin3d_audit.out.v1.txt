@@ -1,0 +1,37 @@
+== bridge (260 x 100 x 90 cells, 468760 solid)
+  heightfield  cell 0.2 m: E 2.90 m (14.50 cell, usable beyond 7003 m, drawn/true 1.94) | cell 0.4 m: E 2.90 m (7.25 cell, usable beyond 7003 m, drawn/true 2.16) | cell 0.8 m: E 3.10 m (3.88 cell, usable beyond 7486 m, drawn/true 2.53) | cell 1.6 m: E 3.30 m (2.06 cell, usable beyond 7969 m, drawn/true 3.14)
+  majority     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.18 m (0.46 cell, usable beyond 442 m, drawn/true 1.20) | cell 0.8 m: E 0.30 m (0.38 cell, usable beyond 724 m, drawn/true 0.85) | cell 1.6 m: E 0.92 m (0.57 cell, usable beyond 2221 m, drawn/true 1.33)
+  anycover     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.30 m (0.75 cell, usable beyond 724 m, drawn/true 1.24) | cell 0.8 m: E 1.46 m (1.83 cell, usable beyond 3531 m, drawn/true 1.72) | cell 1.6 m: E 2.05 m (1.28 cell, usable beyond 4960 m, drawn/true 2.60)
+  fraction     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.25 m (0.62 cell, usable beyond 595 m, drawn/true 0.99) | cell 0.8 m: E 0.39 m (0.49 cell, usable beyond 942 m, drawn/true 0.90) | cell 1.6 m: E 1.10 m (0.69 cell, usable beyond 2656 m, drawn/true 0.71)
+  gap air kept heightfield  cells 0.2/0.4/0.8/1.6 m: 0 %, 0 %, 0 %, 0 %
+  gap air kept majority     cells 0.2/0.4/0.8/1.6 m: 100 %, 93 %, 98 %, 57 %
+  gap air kept anycover     cells 0.2/0.4/0.8/1.6 m: 100 %, 93 %, 78 %, 47 %
+  gap air kept fraction     cells 0.2/0.4/0.8/1.6 m: 100 %, 100 %, 99 %, 92 %
+== tree (100 x 100 x 130 cells, 116497 solid)
+  heightfield  cell 0.2 m: E 2.76 m (13.82 cell, usable beyond 6674 m, drawn/true 3.46) | cell 0.4 m: E 2.90 m (7.25 cell, usable beyond 7003 m, drawn/true 3.85) | cell 0.8 m: E 3.11 m (3.88 cell, usable beyond 7501 m, drawn/true 4.58) | cell 1.6 m: E 3.58 m (2.24 cell, usable beyond 8638 m, drawn/true 5.89)
+  majority     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.11) | cell 0.4 m: E 0.30 m (0.75 cell, usable beyond 724 m, drawn/true 0.91) | cell 0.8 m: E 0.56 m (0.70 cell, usable beyond 1360 m, drawn/true 1.18) | cell 1.6 m: E 1.13 m (0.71 cell, usable beyond 2736 m, drawn/true 0.36)
+  anycover     cell 0.2 m: E 0.18 m (0.91 cell, usable beyond 442 m, drawn/true 1.26) | cell 0.4 m: E 0.62 m (1.55 cell, usable beyond 1500 m, drawn/true 1.79) | cell 0.8 m: E 1.31 m (1.64 cell, usable beyond 3174 m, drawn/true 2.39) | cell 1.6 m: E 2.68 m (1.67 cell, usable beyond 6468 m, drawn/true 4.11)
+  fraction     cell 0.2 m: E 0.18 m (0.91 cell, usable beyond 442 m, drawn/true 0.98) | cell 0.4 m: E 0.35 m (0.87 cell, usable beyond 838 m, drawn/true 0.96) | cell 0.8 m: E 0.70 m (0.88 cell, usable beyond 1690 m, drawn/true 0.92) | cell 1.6 m: E 1.13 m (0.71 cell, usable beyond 2736 m, drawn/true 0.17)
+== arch (120 x 60 x 60 cells, 36200 solid)
+  heightfield  cell 0.2 m: E 1.90 m (9.50 cell, usable beyond 4588 m, drawn/true 1.75) | cell 0.4 m: E 1.90 m (4.75 cell, usable beyond 4588 m, drawn/true 1.82) | cell 0.8 m: E 2.30 m (2.88 cell, usable beyond 5554 m, drawn/true 2.87) | cell 1.6 m: E 3.01 m (1.88 cell, usable beyond 7272 m, drawn/true 4.93)
+  majority     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.21) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 1.20) | cell 0.8 m: E 0.50 m (0.62 cell, usable beyond 1207 m, drawn/true 0.44) | cell 1.6 m: E 0.90 m (0.56 cell, usable beyond 2173 m, drawn/true 0.13)
+  anycover     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.26) | cell 0.4 m: E 0.30 m (0.75 cell, usable beyond 724 m, drawn/true 1.38) | cell 0.8 m: E 0.70 m (0.88 cell, usable beyond 1690 m, drawn/true 2.52) | cell 1.6 m: E 3.01 m (1.88 cell, usable beyond 7272 m, drawn/true 4.93)
+  fraction     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.8 m: E 0.70 m (0.88 cell, usable beyond 1690 m, drawn/true 0.33) | cell 1.6 m: E 0.90 m (0.56 cell, usable beyond 2173 m, drawn/true 0.00)
+  gap air kept heightfield  cells 0.2/0.4/0.8/1.6 m: 0 %, 0 %, 0 %, 0 %
+  gap air kept majority     cells 0.2/0.4/0.8/1.6 m: 91 %, 92 %, 88 %, 95 %
+  gap air kept anycover     cells 0.2/0.4/0.8/1.6 m: 91 %, 89 %, 49 %, 0 %
+  gap air kept fraction     cells 0.2/0.4/0.8/1.6 m: 100 %, 99 %, 95 %, 100 %
+== overhang (140 x 60 x 100 cells, 273000 solid)
+  heightfield  cell 0.2 m: E 2.90 m (14.50 cell, usable beyond 7003 m, drawn/true 1.32) | cell 0.4 m: E 3.10 m (7.75 cell, usable beyond 7486 m, drawn/true 1.41) | cell 0.8 m: E 3.10 m (3.88 cell, usable beyond 7486 m, drawn/true 1.47) | cell 1.6 m: E 3.90 m (2.44 cell, usable beyond 9418 m, drawn/true 1.77)
+  majority     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.03) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 1.01) | cell 0.8 m: E 0.30 m (0.38 cell, usable beyond 724 m, drawn/true 1.06) | cell 1.6 m: E 1.10 m (0.69 cell, usable beyond 2656 m, drawn/true 1.03)
+  anycover     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.03) | cell 0.4 m: E 0.30 m (0.75 cell, usable beyond 724 m, drawn/true 1.13) | cell 0.8 m: E 1.10 m (1.38 cell, usable beyond 2656 m, drawn/true 1.19) | cell 1.6 m: E 1.50 m (0.94 cell, usable beyond 3622 m, drawn/true 1.54)
+  fraction     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.8 m: E 0.18 m (0.23 cell, usable beyond 442 m, drawn/true 1.02) | cell 1.6 m: E 1.10 m (0.69 cell, usable beyond 2656 m, drawn/true 0.95)
+  gap air kept heightfield  cells 0.2/0.4/0.8/1.6 m: 0 %, 0 %, 0 %, 0 %
+  gap air kept majority     cells 0.2/0.4/0.8/1.6 m: 98 %, 96 %, 89 %, 71 %
+  gap air kept anycover     cells 0.2/0.4/0.8/1.6 m: 98 %, 89 %, 89 %, 52 %
+  gap air kept fraction     cells 0.2/0.4/0.8/1.6 m: 100 %, 100 %, 95 %, 89 %
+== thin wall+pole+wire (200 x 80 x 80 cells, 89109 solid)
+  heightfield  cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.28) | cell 0.4 m: E 0.35 m (0.87 cell, usable beyond 838 m, drawn/true 1.70) | cell 0.8 m: E 0.70 m (0.88 cell, usable beyond 1690 m, drawn/true 2.06) | cell 1.6 m: E 1.61 m (1.01 cell, usable beyond 3885 m, drawn/true 4.29)
+  majority     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.21) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 0.86) | cell 0.8 m: E 0.30 m (0.38 cell, usable beyond 724 m, drawn/true 1.44) | cell 1.6 m: E 0.98 m (0.61 cell, usable beyond 2359 m, drawn/true 0.00)
+  anycover     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.22) | cell 0.4 m: E 0.35 m (0.87 cell, usable beyond 838 m, drawn/true 1.58) | cell 0.8 m: E 0.70 m (0.88 cell, usable beyond 1690 m, drawn/true 1.82) | cell 1.6 m: E 1.50 m (0.94 cell, usable beyond 3622 m, drawn/true 3.86)
+  fraction     cell 0.2 m: E 0.10 m (0.50 cell, usable beyond 241 m, drawn/true 1.00) | cell 0.4 m: E 0.10 m (0.25 cell, usable beyond 241 m, drawn/true 0.97) | cell 0.8 m: E 0.30 m (0.38 cell, usable beyond 724 m, drawn/true 1.10) | cell 1.6 m: E 0.98 m (0.61 cell, usable beyond 2359 m, drawn/true 0.00)
