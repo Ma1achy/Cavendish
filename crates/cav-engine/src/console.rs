@@ -28,6 +28,8 @@ pub enum Request {
     Restart,
     /// What the Probe tool reads at a point, metres, the world's frame ([`Engine::probe`]).
     Probe([f64; 3]),
+    /// The rules of the scene and when each fired ([`Engine::firings`]).
+    Events,
 }
 
 /// One console command, for `help`, completion and the menus.
@@ -80,6 +82,12 @@ pub const COMMANDS: &[CommandDoc] = &[
         usage: "spawn <starter> at <x> <y> <z> [v <vx> <vy> <vz>] [spin <wx> <wy> <wz>]",
         about: "throw a body now: a starter by name (as `add`) put at a place, metres, with a velocity, m/s, and a spin, rad/s (world axes), from the playhead on, falling under the site's gravity at the default step (an edit: one undo; `set` its `motion.Live.law` for drag, springs and forces)",
         example: "spawn sphere at 2 0 3 v 0 0 4",
+    },
+    CommandDoc {
+        name: "events",
+        usage: "events",
+        about: "the scene's rules (`events` in the scene: when condition, do actions) and when each fired: the instant its actions applied and the crossing its condition was found at, within a nanosecond (a question: changes nothing; edit a rule with `set events[0].when …`, one undo)",
+        example: "events",
     },
     CommandDoc {
         name: "hide",
@@ -872,6 +880,7 @@ impl Engine {
                 Ok(Request::Do(Command::Insert { path: "bodies".into(), index: None, value }))
             }
             ("remove", [path]) => Ok(Request::Do(Command::Remove { path: (*path).to_owned() })),
+            ("events", []) => Ok(Request::Events),
             ("probe", [x, y, z]) => Ok(Request::Probe([
                 number(x, "metres", name)?,
                 number(y, "metres", name)?,
@@ -1369,6 +1378,7 @@ impl Engine {
                 .inspect_err(|why| self.note(Level::Error, Subsystem::Engine, why.clone())),
             Request::Help(None) => Ok(help()),
             Request::Probe(point) => Ok(self.probe(point).words(self.spec())),
+            Request::Events => Ok(self.events_words()),
 
             Request::Help(Some(topic)) => COMMANDS
                 .iter()

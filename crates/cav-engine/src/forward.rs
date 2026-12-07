@@ -527,6 +527,20 @@ impl Forward {
     /// The scene has changed (or `fresh` asks for everything again): works out which
     /// contributions are already here and asks the worker for the rest. Returns at once.
     pub fn schedule(&mut self, spec: &SceneSpec, fresh: bool) {
+        // A scene with rules is read as the scene they make (`SceneSpec::resolved`); the engine
+        // hands this the one it has already resolved, which is borrowed here as it is.
+        let resolved = match spec.resolved() {
+            Ok(resolved) => resolved,
+            Err(why) => {
+                self.take_done();
+                (self.signal, self.state, self.why) = (None, SignalState::None, Some(why));
+                self.wanted.clear();
+                self.shots = Arc::new(Shots::default());
+                self.trim();
+                return;
+            }
+        };
+        let spec = &*resolved;
         // Whatever the worker has finished is taken now, so that results cannot pile up behind a
         // caller that edits and never asks; whatever it is doing for an earlier scene is no
         // longer wanted.

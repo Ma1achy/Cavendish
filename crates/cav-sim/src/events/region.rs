@@ -35,6 +35,7 @@ pub enum Region {
         #[schemars(extend("x-unit" = "m"))]
         point: [f64; 3],
         /// The plane's normal (any length but 0), pointing out of the region.
+        #[schemars(extend("x-unit" = "1"))]
         normal: [f64; 3],
     },
     /// A finite cylinder.
@@ -43,6 +44,7 @@ pub enum Region {
         #[schemars(extend("x-unit" = "m"))]
         centre: [f64; 3],
         /// The axis's direction (any length but 0).
+        #[schemars(extend("x-unit" = "1"))]
         axis: [f64; 3],
         /// Metres, above 0.
         #[schemars(range(max = 1.0e6), extend("exclusiveMinimum" = 0.0))]

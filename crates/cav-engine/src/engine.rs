@@ -265,6 +265,20 @@ pub struct Engine {
     dropped: Vec<(String, Vec<u8>)>,
     /// How many scenes have been loaded ([`Self::loads`]).
     loads: u64,
+    /// The scene with its rules written out, and what fired: `None` for a scene with no rules,
+    /// which costs nothing (a box, so that the spec's history holds no copy of it).
+    rules: Option<Box<Rules>>,
+}
+
+/// A scene with rules, resolved (TASK-S6-14): what the read, the drawing and the bundle see.
+#[derive(Debug)]
+struct Rules {
+    /// The scene the rules make.
+    scene: SceneSpec,
+    /// What fired, in order.
+    firings: Vec<cav_sim::events::Firing>,
+    /// Why the rules cannot be resolved, if they cannot; `scene` is then the scene without them.
+    error: Option<String>,
 }
 
 /// The most bytes of dropped files the engine keeps at once: older ones are let go first.
@@ -350,6 +364,7 @@ impl Engine {
             },
             dropped: Vec::new(),
             loads: 0,
+            rules: None,
         }
     }
 
@@ -661,7 +676,7 @@ impl Engine {
         self.refresh_lods();
         // Whatever changed the scene or moved the playhead changes what the towers read under it.
         if !matches!(command, Command::Select(_) | Command::View(_)) {
-            self.forward.request_reading(&self.spec, self.time);
+            self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
         }
         if overwrites && self.log.total() == self.log_mark {
             self.log.amend_last(message);
@@ -1257,13 +1272,111 @@ impl Engine {
     /// The scene has changed (or `fresh` asks for everything again): the forward stage, and the
     /// comparison's if there is one, work out what they need.
     fn schedule(&mut self, fresh: bool) {
-        self.forward.schedule(&self.spec, fresh);
+        self.refresh_rules();
+        let scene = self.rules.as_ref().map_or(&self.spec, |r| &r.scene);
+        self.forward.schedule(scene, fresh);
         if let Some((instrument, _)) = &self.compare {
             let spec = self.compared_spec(instrument);
             if let Some((_, compared)) = &mut self.compare {
                 compared.schedule(&spec, fresh);
             }
         }
+    }
+
+    /// Resolves the scene's rules ([`cav_sim::events::resolve`]) and says in the log what fired,
+    /// when that has changed. A scene with none keeps nothing. Firings are derived, never
+    /// commands: a replay, an undo and a redo reach the same firings by reaching the same scene.
+    fn refresh_rules(&mut self) {
+        if self.spec.events.is_empty() {
+            self.rules = None;
+            return;
+        }
+        let before = self.rules.as_ref().map(|r| (r.firings.clone(), r.error.clone()));
+        let rules = match cav_sim::events::resolve(&self.spec) {
+            Ok(resolved) => Rules { scene: resolved.scene, firings: resolved.firings, error: None },
+            Err(why) => {
+                let mut scene = self.spec.clone();
+                scene.events.clear();
+                Rules { scene, firings: Vec::new(), error: Some(why) }
+            }
+        };
+        if before.as_ref() != Some(&(rules.firings.clone(), rules.error.clone())) {
+            match &rules.error {
+                Some(why) => self.log.push(Level::Error, Subsystem::Events, why.clone()),
+                None => {
+                    const LOGGED: usize = 20;
+                    for f in rules.firings.iter().take(LOGGED) {
+                        self.log.push(
+                            Level::Info,
+                            Subsystem::Events,
+                            format!(
+                                "rule `{}` fired{} at t = {} s (its condition met at {} s)",
+                                f.label,
+                                if f.n > 1 { format!(" ({} times)", f.n) } else { String::new() },
+                                f.instant,
+                                f.crossing
+                            ),
+                        );
+                    }
+                    if rules.firings.len() > LOGGED {
+                        self.log.push(
+                            Level::Info,
+                            Subsystem::Events,
+                            format!("… and {} more firings (`events` lists them)", rules.firings.len() - LOGGED),
+                        );
+                    }
+                }
+            }
+        }
+        self.rules = Some(Box::new(rules));
+    }
+
+    /// What fired, in order, as the scene's rules resolve ([`cav_sim::events::resolve`]): empty
+    /// for a scene with none. Each firing's instant is when its actions applied, its crossing
+    /// when its condition was met.
+    #[must_use]
+    pub fn firings(&self) -> &[cav_sim::events::Firing] {
+        self.rules.as_ref().map_or(&[], |r| &r.firings)
+    }
+
+    /// The words of the `events` command: each rule, and when each firing was.
+    #[must_use]
+    pub fn events_words(&self) -> String {
+        let rules = &self.spec.events;
+        if rules.is_empty() {
+            return "the scene has no rules (add one with `add events {…}`: when condition, do actions)".into();
+        }
+        let mut lines = vec![format!("{} rule(s):", rules.len())];
+        for (n, rule) in rules.iter().enumerate() {
+            let fired: Vec<&cav_sim::events::Firing> = self.firings().iter().filter(|f| f.rule == n).collect();
+            let when = match fired.as_slice() {
+                [] => "never fired".to_owned(),
+                [one] => format!("fired at t = {} s", one.instant),
+                [first, .., last] => {
+                    format!("fired {} times, from t = {} s to {} s", fired.len(), first.instant, last.instant)
+                }
+            };
+            lines.push(format!("  {}. `{}`: {} action(s), {when}", n + 1, rule.label, rule.then.len()));
+        }
+        if let Some(why) = self.rules_error() {
+            lines.push(format!("the rules cannot be applied: {why}"));
+        }
+        lines.join("\n")
+    }
+
+    /// Why the scene's rules cannot be resolved (words naming the rule and the instant), if they
+    /// cannot. The scene is then read and drawn without them.
+    #[must_use]
+    pub fn rules_error(&self) -> Option<&str> {
+        self.rules.as_ref().and_then(|r| r.error.as_deref())
+    }
+
+    /// The scene as it is read and drawn: [`Self::spec`] with its rules written out
+    /// ([`cav_sim::events::resolve`]): the same scene when it has none. Bodies the rules make
+    /// come after the scene's own, so every body's index keeps its meaning.
+    #[must_use]
+    pub fn read_scene(&self) -> &SceneSpec {
+        self.rules.as_ref().map_or(&self.spec, |r| &r.scene)
     }
 
     /// The instrument the scene is also being read on, if one is.
@@ -1864,7 +1977,7 @@ impl Engine {
     /// playhead. The answer arrives by [`Self::poll`] or [`Self::settle`]; the next command that
     /// moves the playhead or edits the scene asks for the playhead's again.
     pub fn ask_reading(&mut self, time: impl Into<Time>) {
-        self.forward.request_reading(&self.spec, time.into());
+        self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), time.into());
     }
 
     /// How long `run_line` waits for the numbers a line asks for ([`TYPED_LINE_PATIENCE`] unless
@@ -2111,7 +2224,7 @@ impl Engine {
             .get(pane)
             .ok_or_else(|| format!("there is no pane {}; panes are 1 to {MAX_PANES}", pane + 1))?;
         Ok(SceneView {
-            scene: &self.spec,
+            scene: self.rules.as_ref().map_or(&self.spec, |r| &r.scene),
             view,
             highlight: self.selection,
             time: self.time,
