@@ -692,3 +692,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Hair rule for sub-pixel line features** (from `docs/research/lod-transitions.md` §11.3): a wire, rail or pole thinner than a pixel is drawn at a minimum width of 1 px so it does not shimmer or vanish; connected line-like components flagged at build.
 
 - Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.
+
+- Build the room, bodies, paths and overlays in the view's local frame as the towers now are (TASK-S24-03): their `absolute + offset` sums round at 1.9 nm at 2^24 m and can move a vertex one `f32` ulp; the town has none, so `gpu_far` does not see them. A CPU test like `the_towers_are_the_same_bits_far_from_the_origin` per part.

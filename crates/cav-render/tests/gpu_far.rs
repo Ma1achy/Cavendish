@@ -131,6 +131,34 @@ fn differ(a: &[u8], b: &[u8], tolerance: u8) -> f64 {
     count as f64 / n as f64
 }
 
+/// Fails with the differing pixels listed and a mask picture (`far-<label>-mask.ppm`, differing
+/// pixels red over the near picture, in `CARGO_TARGET_TMPDIR`) when `a` and `b` differ by more
+/// than `tolerance` anywhere beyond `allowed` (a fraction of the pixels).
+fn same(label: &str, a: &[u8], b: &[u8], tolerance: u8, allowed: f64) {
+    let n = a.len() / 4;
+    let wrong: Vec<usize> =
+        (0..n).filter(|i| (0..3).any(|c| a[4 * i + c].abs_diff(b[4 * i + c]) > tolerance)).collect();
+    if wrong.len() as f64 / n as f64 <= allowed {
+        return;
+    }
+    let mut ppm = format!("P6\n{} {}\n255\n", SIZE[0], SIZE[1]).into_bytes();
+    for i in 0..n {
+        let hit = wrong.binary_search(&i).is_ok();
+        ppm.extend(if hit { [255, 0, 0] } else { [a[4 * i] / 2, a[4 * i + 1] / 2, a[4 * i + 2] / 2] });
+    }
+    let path = format!("{}/far-{label}-mask.ppm", env!("CARGO_TARGET_TMPDIR"));
+    let _ = std::fs::write(&path, ppm);
+    let listed: Vec<String> = wrong
+        .iter()
+        .take(40)
+        .map(|i| {
+            let (x, y) = (i % SIZE[0] as usize, i / SIZE[0] as usize);
+            format!("({x},{y}) near {:?} far {:?}", &a[4 * i..4 * i + 3], &b[4 * i..4 * i + 3])
+        })
+        .collect();
+    panic!("{label}: {} of {n} pixels differ (mask: {path}): {listed:?}", wrong.len());
+}
+
 #[test]
 fn gpu_town_draws_the_same_far_from_the_origin() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
@@ -143,14 +171,13 @@ fn gpu_town_draws_the_same_far_from_the_origin() {
     let shift = [16_777_216.0, -8_388_608.0, 0.0];
     let far_spec = near_spec.shifted(shift).unwrap();
     let far = picture(&gpu, &renderer, &far_spec, &view(&far_spec, shift));
-    assert_eq!(differ(&near, &far, 0), 0.0, "2^24 m away: the same pixels");
+    same("2^24", &near, &far, 0, 0.0);
 
     // 2. 1e7 m, not dyadic: within this task's rule (1 in 10⁴ over 2/255).
     let shift = [1.0e7, -7.0e6, 0.0];
     let planet_spec = near_spec.shifted(shift).unwrap();
     let planet = picture(&gpu, &renderer, &planet_spec, &view(&planet_spec, shift));
-    let off = differ(&near, &planet, 2);
-    assert!(off <= 1e-4, "1e7 m away: {off} of the pixels differ by more than 2/255");
+    same("1e7", &near, &planet, 2, 1e-4);
 
     // 3. Control: the camera left at the origin does not see the moved world.
     let lost = picture(&gpu, &renderer, &far_spec, &view(&far_spec, [0.0; 3]));

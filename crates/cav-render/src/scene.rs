@@ -1165,7 +1165,13 @@ pub fn drawables_hiding(
     for (n, tower) in scene.array.towers.iter().enumerate() {
         // Each tower at its own height, with its own interferometers' launch points.
         let instrument = &scene.array.instrument_of(n);
-        let base = Vec3::from_array(tower.position);
+        // Built in the view's local frame (TASK-S24-03): the tower's base is taken from the origin
+        // in `f64` first and every tick, cylinder side and ring point added to that small offset,
+        // so that nothing is rounded at the distance from the world's origin (at 2²⁴ m an `f64`
+        // sum rounds at 3.7 nm, enough to move one vertex in a hundred by an `f32` ulp: four
+        // pixels of the picture). The builder's origin is zero until the tower is done.
+        let world_origin = std::mem::replace(&mut b.origin, Vec3::ZERO);
+        let base = Vec3::from_array(tower.position) - world_origin;
         let top = base + Vec3::Z * instrument.tower_height;
         let selected = highlight == Some(Target::Tower(n + 1));
         let colour = linear(palette.towers[n % palette.towers.len()], 1.0);
@@ -1201,6 +1207,7 @@ pub fn drawables_hiding(
                 b.line(at(k), at(k + 1), 2.0, ring);
             }
         }
+        b.origin = world_origin;
         b.end_part(Part::Tower(n));
     }
 
@@ -2159,6 +2166,59 @@ mod tests {
             }
         }
         worst
+    }
+
+    /// K2 (TASK-S24-03), the review of the GPU tier's failure (`gpu_town_draws_the_same_far_from_
+    /// the_origin`: 4 pixels of 129,600 differed at 2²⁴ m). Criterion, written first: the town's
+    /// scene (five towers, the selected one's ring, every tick, cylinder and cloud) built at
+    /// the origin and moved by 2²⁴ m east and 2²³ m south (dyadic), each relative to its own target,
+    /// has every vertex of every line and triangle the same `f32` bits; and moved by 1e7 m not
+    /// dyadic, within 1e-6 m (one `f32` ulp of a few metres). Control (the mutant): the towers' loop
+    /// building in absolute coordinates again (each point formed absolute in `f64`, then offset)
+    /// differs in 564 vertex numbers at 2²⁴ m, measured before the fix.
+    #[test]
+    fn the_towers_are_the_same_bits_far_from_the_origin() {
+        let near = cav_sim::dev::town();
+        let by = [16_777_216.0, -8_388_608.0, 0.0];
+        let far = near.shifted(by).unwrap();
+        let target = Vec3::new(0.0, 0.0, 2.0);
+        let shift = Vec3::from_array(by);
+        let bits = |d: &Drawables| -> Vec<u32> {
+            let mut out = Vec::new();
+            for l in &d.lines {
+                out.extend(l.a.iter().chain(&l.b).map(|v| v.to_bits()));
+            }
+            for t in &d.triangles {
+                out.extend(t.position.iter().map(|v| v.to_bits()));
+            }
+            out
+        };
+        for highlight in [None, Some(Target::Tower(2))] {
+            let a = drawables(&near, DrawStyle::Shaded, highlight, target);
+            let b = drawables(&far, DrawStyle::Shaded, highlight, target + shift);
+            assert!(!a.lines.is_empty() && !a.triangles.is_empty());
+            assert_eq!(bits(&a).len(), bits(&b).len());
+            let different = bits(&a).iter().zip(bits(&b)).filter(|(x, y)| **x != *y).count();
+            assert_eq!(different, 0, "2^24 m away: {different} vertex numbers differ ({highlight:?})");
+        }
+        // 1e7 m, not dyadic: within an ulp.
+        let planet_shift = [10_000_000.3, -7_000_000.7, 0.0];
+        let planet = near.shifted(planet_shift).unwrap();
+        let a = drawables(&near, DrawStyle::Shaded, Some(Target::Tower(2)), target);
+        let b = drawables(
+            &planet,
+            DrawStyle::Shaded,
+            Some(Target::Tower(2)),
+            target + Vec3::from_array(planet_shift),
+        );
+        let worst = a
+            .lines
+            .iter()
+            .zip(&b.lines)
+            .flat_map(|(p, q)| p.a.iter().zip(&q.a).chain(p.b.iter().zip(&q.b)))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst <= 1e-6, "1e7 m away: worst line vertex difference {worst:e} m");
     }
 
     cav_validate::case! {
