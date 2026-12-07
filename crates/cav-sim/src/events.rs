@@ -88,7 +88,11 @@ impl Repeat {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Condition {
     /// At an instant of the scene's clock, seconds (not before 0).
-    At(#[serde(with = "crate::time_serde")] #[schemars(with = "crate::time_serde::TimeRepr")] Time),
+    At(
+        #[serde(with = "crate::time_serde")]
+        #[schemars(with = "crate::time_serde::TimeRepr")]
+        Time,
+    ),
     /// At the launch of shot `k` (from 0, of the tower's whole run) of the tower with this label,
     /// including the tower's own offset: the shot flies in the scene the rule makes.
     Shot {
@@ -266,7 +270,8 @@ pub fn validate(spec: &SceneSpec) -> Result<(), SpecError> {
             }
         }
     }
-    let towers: std::collections::HashSet<&str> = spec.array.towers.iter().map(|t| t.label.as_str()).collect();
+    let towers: std::collections::HashSet<&str> =
+        spec.array.towers.iter().map(|t| t.label.as_str()).collect();
     for (n, rule) in rules.iter().enumerate() {
         let at = format!("events[{n}]");
         if rule.label.trim().is_empty() {
@@ -283,7 +288,10 @@ pub fn validate(spec: &SceneSpec) -> Result<(), SpecError> {
             return fail(format!("{at}.repeat.Times: {k} must be from 1 to {MAX_FIRINGS}"));
         }
         if rule.then.is_empty() || rule.then.len() > MAX_ACTIONS {
-            return fail(format!("{at}.then: {} actions; a rule has from 1 to {MAX_ACTIONS}", rule.then.len()));
+            return fail(format!(
+                "{at}.then: {} actions; a rule has from 1 to {MAX_ACTIONS}",
+                rule.then.len()
+            ));
         }
         let body = |what: &str, label: &str| -> Result<(), SpecError> {
             if known.contains(label) {

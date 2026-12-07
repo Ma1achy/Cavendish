@@ -112,11 +112,10 @@ impl Region {
             Self::Box { centre, half } => {
                 let d = sub(p, centre);
                 let q = [d[0].abs() - half[0], d[1].abs() - half[1], d[2].abs() - half[2]];
-                let outside = dot([q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)], [
-                    q[0].max(0.0),
-                    q[1].max(0.0),
-                    q[2].max(0.0),
-                ])
+                let outside = dot(
+                    [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)],
+                    [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)],
+                )
                 .sqrt();
                 outside + q[0].max(q[1]).max(q[2]).min(0.0)
             }

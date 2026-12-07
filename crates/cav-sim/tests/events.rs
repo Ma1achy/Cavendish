@@ -81,7 +81,10 @@ fn bits(scene: &SceneSpec, times: &[f64]) -> Vec<u64> {
 fn regions_have_an_exact_signed_distance() {
     let b = Region::Box { centre: [1.0, 2.0, 3.0], half: [1.0, 2.0, 3.0] };
     // Inside, on a face, at an edge and a corner away.
-    assert!((b.signed_distance([1.0, 2.0, 3.0]) + 1.0).abs() < 1e-15, "the centre is 1 m from the nearest face");
+    assert!(
+        (b.signed_distance([1.0, 2.0, 3.0]) + 1.0).abs() < 1e-15,
+        "the centre is 1 m from the nearest face"
+    );
     assert_eq!(b.signed_distance([2.0, 2.0, 3.0]), 0.0);
     let corner = b.signed_distance([5.0, 8.0, 12.0]);
     let exact = (3.0_f64.powi(2) + 4.0_f64.powi(2) + 6.0_f64.powi(2)).sqrt();
@@ -124,13 +127,15 @@ fn a_timed_spawn_is_a_body_placed_by_hand() {
         let ball = BodySpec::moving("ball", 20.0, pass([6.0, 0.0, 0.0], [-6.0, 0.0, 6.0], at, 1.5));
         let ruled = scene(
             vec![],
-            vec![rule("drop", Condition::At(Time::from_seconds(at)), vec![Action::Spawn(Box::new(ball.clone()))])],
+            vec![rule(
+                "drop",
+                Condition::At(Time::from_seconds(at)),
+                vec![Action::Spawn(Box::new(ball.clone()))],
+            )],
             at + 30.0,
         );
-        let hand =
-            scene(vec![BodySpec { appears: Some(at), ..ball.clone() }], vec![], at + 30.0);
-        let late =
-            scene(vec![BodySpec { appears: Some(at + 1.0), ..ball.clone() }], vec![], at + 30.0);
+        let hand = scene(vec![BodySpec { appears: Some(at), ..ball.clone() }], vec![], at + 30.0);
+        let late = scene(vec![BodySpec { appears: Some(at + 1.0), ..ball.clone() }], vec![], at + 30.0);
         let times: Vec<f64> = (0..12).map(|k| at - 3.0 + 2.5 * f64::from(k)).collect();
         let resolved = resolve(&ruled).expect("resolves");
         assert_eq!(resolved.scene.bodies.len(), 1);
@@ -184,8 +189,7 @@ fn validation_a_region_trigger_fires_at_the_crossing() {
     let theta = 2.0 * (1.0_f64 / 6.0).asin();
     let omega = std::f64::consts::TAU * 0.125;
     let region = Region::Sphere { centre: [3.0, 0.0, 0.0], radius: 1.0 };
-    for base_scene in [0.0] {
-        let _ = base_scene;
+    {
         let body = BodySpec::moving("c", 2.0, circle.clone());
         let out = fired(
             vec![body.clone()],
@@ -207,10 +211,8 @@ fn validation_a_region_trigger_fires_at_the_crossing() {
     );
     within_tolerance(&f[0], std::f64::consts::FRAC_PI_2 / (g / 2.0).sqrt());
     // A live ball thrown up into a box: z = 10 t − g t²/2 reaches the box's floor at z = 5.
-    let thrown = Live::thrown(
-        Time::ZERO,
-        LiveState { velocity: [0.0, 0.0, 10.0], ..LiveState::at_rest([0.0; 3]) },
-    );
+    let thrown =
+        Live::thrown(Time::ZERO, LiveState { velocity: [0.0, 0.0, 10.0], ..LiveState::at_rest([0.0; 3]) });
     let f = fired(
         vec![BodySpec::moving("ball", 1.0, Motion::Live(thrown))],
         enters("ball", Region::Box { centre: [0.0, 0.0, 6.0], half: [1.0; 3] }),
@@ -245,9 +247,13 @@ fn a_10_microsecond_excursion_is_found_and_a_touch_is_not() {
     // A touch: along a face at y = 1, the signed distance is 0, never below it.
     let grazing = BodySpec::moving("g", 1.0, pass([-5.0, 1.0, 0.0], [5.0, 1.0, 0.0], 0.0, 1.0));
     let region = Region::Box { centre: [0.0; 3], half: [1.0; 3] };
-    assert!(fired(vec![grazing.clone()], enters("g", region.clone()), 12.0).is_empty(), "a touch does not fire");
+    assert!(
+        fired(vec![grazing.clone()], enters("g", region.clone()), 12.0).is_empty(),
+        "a touch does not fire"
+    );
     // Control: 1e-6 m inside it does.
-    let inside = BodySpec::moving("g", 1.0, pass([-5.0, 1.0 - 1.0e-6, 0.0], [5.0, 1.0 - 1.0e-6, 0.0], 0.0, 1.0));
+    let inside =
+        BodySpec::moving("g", 1.0, pass([-5.0, 1.0 - 1.0e-6, 0.0], [5.0, 1.0 - 1.0e-6, 0.0], 0.0, 1.0));
     assert_eq!(fired(vec![inside], enters("g", region), 12.0).len(), 1);
 }
 
@@ -264,8 +270,7 @@ fn whole_means_the_bounding_sphere() {
         12.0,
     );
     within_tolerance(&centre[0], 4.0);
-    let whole =
-        fired(vec![ball], Condition::Enters { body: "b".into(), region, whole: true }, 12.0);
+    let whole = fired(vec![ball], Condition::Enters { body: "b".into(), region, whole: true }, 12.0);
     within_tolerance(&whole[0], 4.5);
 }
 
@@ -295,14 +300,19 @@ fn thrown_from(at: Time) -> Motion {
 fn an_event_switched_motion_is_its_sequence() {
     let body = BodySpec::moving("p", 30.0, pass([-5.0, 0.0, 1.0], [5.0, 0.0, 1.0], 0.0, 1.0));
     let rules = vec![
-        rule("swing", enters("p", box_at(0.0, 1.0)), vec![Action::Motion {
-            body: "p".into(),
-            motion: Box::new(circle_from(4.0)),
-        }]),
-        rule("throw", Condition::At(Time::from_seconds(10.0)), vec![Action::Motion {
-            body: "p".into(),
-            motion: Box::new(thrown_from(Time::from_seconds(10.0))),
-        }]),
+        rule(
+            "swing",
+            enters("p", box_at(0.0, 1.0)),
+            vec![Action::Motion { body: "p".into(), motion: Box::new(circle_from(4.0)) }],
+        ),
+        rule(
+            "throw",
+            Condition::At(Time::from_seconds(10.0)),
+            vec![Action::Motion {
+                body: "p".into(),
+                motion: Box::new(thrown_from(Time::from_seconds(10.0))),
+            }],
+        ),
     ];
     let ruled = scene(vec![body.clone()], rules, 14.0);
     let resolved = resolve(&ruled).expect("resolves");
@@ -344,10 +354,11 @@ fn a_switch_that_does_not_meet_is_refused_in_words() {
     let far = Motion::Static { position: [0.0, 5.0, 5.0] };
     let ruled = scene(
         vec![body],
-        vec![rule("jump", enters("p", box_at(0.0, 1.0)), vec![Action::Motion {
-            body: "p".into(),
-            motion: Box::new(far),
-        }])],
+        vec![rule(
+            "jump",
+            enters("p", box_at(0.0, 1.0)),
+            vec![Action::Motion { body: "p".into(), motion: Box::new(far) }],
+        )],
         14.0,
     );
     let why = resolve(&ruled).unwrap_err();
@@ -368,7 +379,11 @@ fn material_density_remove_and_impulse_are_bodies_by_hand() {
     // Material.
     let ruled = scene(
         vec![block.clone()],
-        vec![rule("rust", Condition::At(at), vec![Action::Material { body: "block".into(), material: "lead".into() }])],
+        vec![rule(
+            "rust",
+            Condition::At(at),
+            vec![Action::Material { body: "block".into(), material: "lead".into() }],
+        )],
         8.0,
     );
     let mut second = shaped_body("lead", motion.clone());
@@ -388,10 +403,11 @@ fn material_density_remove_and_impulse_are_bodies_by_hand() {
     };
     let ruled = scene(
         vec![block.clone()],
-        vec![rule("graded", Condition::At(at), vec![Action::Density {
-            body: "block".into(),
-            field: Some(field.clone()),
-        }])],
+        vec![rule(
+            "graded",
+            Condition::At(at),
+            vec![Action::Density { body: "block".into(), field: Some(field.clone()) }],
+        )],
         8.0,
     );
     let resolved = resolve(&ruled).unwrap();
@@ -411,17 +427,23 @@ fn material_density_remove_and_impulse_are_bodies_by_hand() {
     // Impulse: the body is live from the instant, as live::impulse_in makes it.
     let ruled = scene(
         vec![block.clone()],
-        vec![rule("kick", Condition::At(at), vec![Action::Impulse {
-            body: "block".into(),
-            impulse: [0.0, 0.0, 3.0],
-            at: None,
-            law: None,
-        }])],
+        vec![rule(
+            "kick",
+            Condition::At(at),
+            vec![Action::Impulse { body: "block".into(), impulse: [0.0, 0.0, 3.0], at: None, law: None }],
+        )],
         8.0,
     );
     let plain = scene(vec![block.clone()], vec![], 8.0);
-    let struck = cav_sim::live::impulse_in(&plain, &plain.bodies[0], at, [0.0, 0.0, 3.0], plain.body_position(0, at), Law::default())
-        .unwrap();
+    let struck = cav_sim::live::impulse_in(
+        &plain,
+        &plain.bodies[0],
+        at,
+        [0.0, 0.0, 3.0],
+        plain.body_position(0, at),
+        Law::default(),
+    )
+    .unwrap();
     let resolved = resolve(&ruled).unwrap();
     assert_eq!(resolved.scene.bodies.len(), 2);
     assert_eq!(resolved.scene.bodies[0].vanishes, Some(2.0));
@@ -480,7 +502,12 @@ fn every_and_times_count_the_crossings() {
     let every = make(Repeat::Every);
     // In at 0.872 s and every 2 s after: twenty by 40 s, and the 21st at 40.87 s, inside the
     // last shot's flight (the resolver reads to the timeline's end and 2T beyond it).
-    assert_eq!(every.firings.len(), 21, "{:?}", every.firings.iter().map(|f| f.instant.seconds()).collect::<Vec<_>>());
+    assert_eq!(
+        every.firings.len(),
+        21,
+        "{:?}",
+        every.firings.iter().map(|f| f.instant.seconds()).collect::<Vec<_>>()
+    );
     assert_eq!(every.scene.bodies.len(), 22, "a spawn that fires again makes `m#2`, `m#3`, …");
     assert_eq!(every.scene.bodies[2].label, "m#2");
     let three = make(Repeat::Times(3));
@@ -496,7 +523,11 @@ fn a_rule_is_refused_in_words() {
     assert!(why.contains("events[0]") && why.contains("`nobody` is not a body"), "{why}");
     let mut late = BodySpec::point("m", 1.0, [0.0; 3]);
     late.appears = Some(3.0);
-    let why = try_rules(vec![rule("x", Condition::At(Time::from_seconds(1.0)), vec![Action::Spawn(Box::new(late))])]);
+    let why = try_rules(vec![rule(
+        "x",
+        Condition::At(Time::from_seconds(1.0)),
+        vec![Action::Spawn(Box::new(late))],
+    )]);
     assert!(why.contains("appears at the instant"), "{why}");
     let mut r = rule("x", Condition::At(Time::from_seconds(1.0)), vec![marker("m")]);
     r.repeat = Repeat::Every;
@@ -551,8 +582,9 @@ fn a_body_with_no_speed_bound_is_refused_in_words() {
         between: cav_sim::Between::Step,
     };
     let body = BodySpec::moving("k", 1.0, keys);
-    let why = resolve(&scene(vec![body], vec![rule("r", enters("k", box_at(0.0, 1.0)), vec![marker("m")])], 8.0))
-        .unwrap_err();
+    let why =
+        resolve(&scene(vec![body], vec![rule("r", enters("k", box_at(0.0, 1.0)), vec![marker("m")])], 8.0))
+            .unwrap_err();
     assert!(why.contains("`k`") && why.contains("no bound on its speed"), "{why}");
 }
 
@@ -565,9 +597,21 @@ fn speed_bounds_are_never_below_the_speed() {
     let motions = vec![
         pass([0.0; 3], [3.0, 4.0, 0.0], 1.0, 2.5),
         Motion::Linear { centre: [0.0; 3], amplitude: [1.0, 2.0, 0.0], frequency: 0.7, phase: 30.0 },
-        Motion::Circular { centre: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.3, 2.0, 0.5], frequency: 0.3, phase: 0.0 },
+        Motion::Circular {
+            centre: [0.0; 3],
+            u: [1.0, 0.0, 0.0],
+            v: [0.3, 2.0, 0.5],
+            frequency: 0.3,
+            phase: 0.0,
+        },
         Motion::Pendulum { pivot: [0.0; 3], length: 3.0, major: 0.8, minor: 0.5, azimuth: 20.0 },
-        Motion::Sphere { centre: [0.0; 3], radius: 2.0, tilt: 40.0, tilt_frequency: 0.4, spin_frequency: 0.9 },
+        Motion::Sphere {
+            centre: [0.0; 3],
+            radius: 2.0,
+            tilt: 40.0,
+            tilt_frequency: 0.4,
+            spin_frequency: 0.9,
+        },
         Motion::Modes {
             centre: [0.0; 3],
             amplitude: [0.0, 0.0, 1.0],

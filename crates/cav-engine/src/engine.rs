@@ -1322,7 +1322,10 @@ impl Engine {
                         self.log.push(
                             Level::Info,
                             Subsystem::Events,
-                            format!("… and {} more firings (`events` lists them)", rules.firings.len() - LOGGED),
+                            format!(
+                                "… and {} more firings (`events` lists them)",
+                                rules.firings.len() - LOGGED
+                            ),
                         );
                     }
                 }
@@ -1344,11 +1347,13 @@ impl Engine {
     pub fn events_words(&self) -> String {
         let rules = &self.spec.events;
         if rules.is_empty() {
-            return "the scene has no rules (add one with `add events {…}`: when condition, do actions)".into();
+            return "the scene has no rules (add one with `add events {…}`: when condition, do actions)"
+                .into();
         }
         let mut lines = vec![format!("{} rule(s):", rules.len())];
         for (n, rule) in rules.iter().enumerate() {
-            let fired: Vec<&cav_sim::events::Firing> = self.firings().iter().filter(|f| f.rule == n).collect();
+            let fired: Vec<&cav_sim::events::Firing> =
+                self.firings().iter().filter(|f| f.rule == n).collect();
             let when = match fired.as_slice() {
                 [] => "never fired".to_owned(),
                 [one] => format!("fired at t = {} s", one.instant),

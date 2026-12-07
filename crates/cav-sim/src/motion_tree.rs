@@ -1396,7 +1396,8 @@ impl Node {
                 }
             }
             Self::Keys { keys, between, .. } if *between != Between::Step => {
-                let (first, last) = (Time::from_seconds(keys[0].t), Time::from_seconds(keys[keys.len() - 1].t));
+                let (first, last) =
+                    (Time::from_seconds(keys[0].t), Time::from_seconds(keys[keys.len() - 1].t));
                 if from < first {
                     Some((0.0, sooner(limit, first)))
                 } else if from >= last {

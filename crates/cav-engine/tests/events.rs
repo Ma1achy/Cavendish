@@ -61,7 +61,12 @@ fn a_chain_of_events_replays() {
     assert_eq!(instants(&again), first);
     assert_eq!(again.read_scene(), e.read_scene());
     // One edit of a rule is one undo, and redo comes back to the same firings.
-    e.apply(Command::Set { path: "events[0].when.Enters.region.Box.centre".into(), value: serde_json::json!([-5.0, 0.0, 1.0]), continues: false }).unwrap();
+    e.apply(Command::Set {
+        path: "events[0].when.Enters.region.Box.centre".into(),
+        value: serde_json::json!([-5.0, 0.0, 1.0]),
+        continues: false,
+    })
+    .unwrap();
     let moved = instants(&e);
     assert_ne!(moved, first, "control: moving the region moves the firings");
     e.apply(Command::Undo).unwrap();

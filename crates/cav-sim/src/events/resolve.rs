@@ -13,9 +13,7 @@ use std::collections::{HashMap, HashSet};
 use cav_core::time::Time;
 
 use super::scan::{Bound, Work, first_crossing};
-use super::{
-    Action, Condition, FOREVER, MAX_CASCADE, MAX_FIRINGS, RuleSpec, validate as validate_rules,
-};
+use super::{Action, Condition, FOREVER, MAX_CASCADE, MAX_FIRINGS, RuleSpec, validate as validate_rules};
 use crate::live::Live;
 use crate::motion_tree::Piece;
 use crate::spec::{BodySpec, SceneSpec, limits};
@@ -241,11 +239,8 @@ impl<'a> State<'a> {
         // Scan again the rules the edits can have moved, from this instant: the ones whose
         // condition was already met stay as they are.
         let poses = self.poses()?;
-        let coupled = self
-            .scene
-            .bodies
-            .iter()
-            .any(|b| b.motion.as_live().is_some_and(|l| !l.law.springs.is_empty()));
+        let coupled =
+            self.scene.bodies.iter().any(|b| b.motion.as_live().is_some_and(|l| !l.law.springs.is_empty()));
         for j in 0..self.rules.len() {
             if !self.geometric(j) {
                 continue;
@@ -419,10 +414,7 @@ impl<'a> State<'a> {
 
     fn fresh_label(&self, base: &str) -> String {
         let base: String = base.chars().take(limits::LABEL - 12).collect();
-        (2u32..)
-            .map(|n| format!("{base}#{n}"))
-            .find(|l| !self.labels.contains(l))
-            .expect("a free label")
+        (2u32..).map(|n| format!("{base}#{n}")).find(|l| !self.labels.contains(l)).expect("a free label")
     }
 
     /// Splits the body's segment at `at`: the old one stops there and `make` gives the one that
@@ -551,7 +543,8 @@ impl<'a> State<'a> {
             }
             Action::Density { body, field } => {
                 let n = self.current(body, at)?;
-                let Some(current) = self.scene.bodies[n].shape.as_ref().and_then(|s| s.material.clone()) else {
+                let Some(current) = self.scene.bodies[n].shape.as_ref().and_then(|s| s.material.clone())
+                else {
                     return Err(format!(
                         "`{body}` has no material, so no density field to change; give it a material first"
                     ));
@@ -624,7 +617,11 @@ impl View<'_> {
     /// The segment there at `t`: the last one that has begun.
     fn segment_at(&self, label: &str, t: Time) -> Option<usize> {
         let segs = self.segments.get(label)?;
-        segs.iter().rev().copied().find(|&n| self.scene.bodies[n].exists().0 <= t).or_else(|| segs.first().copied())
+        segs.iter()
+            .rev()
+            .copied()
+            .find(|&n| self.scene.bodies[n].exists().0 <= t)
+            .or_else(|| segs.first().copied())
     }
 
     fn position(&self, label: &str, t: Time) -> Option<[f64; 3]> {
@@ -634,9 +631,9 @@ impl View<'_> {
 
     /// The radius of a sphere about the body's centre that holds all of it, metres.
     fn reach(&self, label: &str) -> f64 {
-        self.segments
-            .get(label)
-            .map_or(0.0, |segs| segs.iter().map(|&n| crate::starters::reach(&self.scene.bodies[n])).fold(0.0, f64::max))
+        self.segments.get(label).map_or(0.0, |segs| {
+            segs.iter().map(|&n| crate::starters::reach(&self.scene.bodies[n])).fold(0.0, f64::max)
+        })
     }
 
     /// A speed bound for the body from `t`, valid to an instant at most `limit`: its segment's
