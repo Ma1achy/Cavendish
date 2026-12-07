@@ -24,6 +24,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
 | a density function on a material, or a new kind of one | [a-density-function.md](a-density-function.md) | `crates/cav-core/src/density/tests.rs` |
 | a timed pass of the frame, or a part of one, on the GPU (a scope, a mark, a counter) | [a-gpu-scope.md](a-gpu-scope.md) | the scene pass in `Renderer::draw_things`, `crates/cav-render/src/gpu_time.rs` |
+| a case of the perf tier (a script held to a stored baseline: counters and leaks fail, times are recorded) | [a-perf-case.md](a-perf-case.md) | `CASES` in `xtask/src/perf.rs` |
 | anything a browser page cannot do (threads, files, waiting on the GPU) | [the-web-build.md](the-web-build.md) | `crates/cav-engine/src/forward/inline.rs` |
 | something the first-person camera collides with (a new kind of matter) | [something-the-camera-collides-with.md](something-the-camera-collides-with.md) | `Matter::sphere` in `crates/cav-app/src/occupancy.rs` |
 | to the window: an action (menu item, key, palette entry), a button of the transport, a tool (its flyout, its options row), a layout, a panel or window, a starter | [a-tool-or-panel.md](a-tool-or-panel.md) | `proj-toggle` in `crates/cav-app/ui/actions.ron`; the Place tool |
