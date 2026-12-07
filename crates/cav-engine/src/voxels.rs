@@ -206,7 +206,7 @@ impl Voxels {
                 _ => None,
             };
             self.clipped.push(clipped);
-            self.extras.push(Extras { surface, pieces });
+            self.extras.push(Extras { surface, pieces, glow: None });
         }
         // The cache's budget: the oldest trees go first, never one in use now (a body's, or one
         // clipped for a draw mode). The bodies' own are within the budget by construction; a
