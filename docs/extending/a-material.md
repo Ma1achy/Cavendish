@@ -38,6 +38,28 @@ add a material or change a library one for itself:
 materials: [(label: "lead", density: 11000.0, colour: "#5b6572")],
 ```
 
+## A material that shines: `glow` (TASK-S21-07)
+
+A material may carry `glow: Some((colour: "#ff6a20", radiance: 40.0, mode: Surface))`
+(`GlowSpec`). `colour` is a hue (sRGB `#rrggbb`, not black; only its chromaticity is used) and
+`radiance` the light leaving a face along its normal, **linear and relative to the look's reference
+white** (1 is a perfect white diffuse surface in full sun), above 0 and at most 1e4: hue and
+brightness are two numbers, so brightening never shifts the hue (`GlowSpec::linear_rgb` is
+`radiance ×` the hue scaled to a luminance of 1). `mode` is `Surface` (exposed faces emit) or
+`Volume` (each cell emits in all directions). A NaN, a non-positive or huge radiance or a black
+hue is refused by `MaterialSpec::validate` with the path (`materials[2].glow.radiance`).
+`lava` in the library is an example.
+
+Where it goes: `world.glow` / `WorldFrame.glow` (`materials::glow_palette`: `[r, g, b, kind]` a
+material, **empty when nothing glows**), uploaded by `cav-render` to a buffer of its own beside
+the colour palette and bound to no shader yet; the saved-world file keeps it (material mask bit 6,
+so a world with none has the bytes it always had). Per cell, a **scale byte** (0 to 255 for 0 to 1
+of the material's radiance): in the near mesh's third vertex byte (`greedy_mesh_scaled_into`;
+quads merge only on equal material and scale; word 1 of a packed quad, bits 24 to 31) and in a
+body's sparse `GlowSidecar` (`Extras::glow`, `Cube::glow`). The **data look never reads any of
+it**: its draw cannot see the buffer, and a field's colour map reaches the screen unchanged.
+Nothing is lit by it yet; the light is S21-08 onwards (`docs/research/emissive-light.md`).
+
 ## A body of a material, and of several
 
 A voxel body's `shape.material` names one; the body then weighs its density times its volume as
@@ -72,3 +94,27 @@ colour material
   the same bits back.
 - The validation case above: a body of two materials reads as the sum of its parts.
 - `colour_by_material_uses_each_material_s_colour` (`cav-sim`, voxel view).
+
+## A material that glows (the emitter tree, TASK-S21-08)
+
+A material's `glow` (TASK-S21-07; `docs/research/emissive-light.md` §2) reaches the world's light
+through the emitter tree, the octree's sidecar of integer fluxes. Nothing in the tree reads a spec:
+it reads an `EmitterField`, and `WorldEmitters` is the field of a world's chunks.
+
+1. Turn the material's glow into an `Emission` with `Emission::from_linear_rgb` (linear RGB, hue and
+   brightness already multiplied; it refuses NaN, a negative, or more than 1.5·10⁵ with
+   `EmitterError::BadRadiance`), one entry a world material index, `None` for a material that does not
+   glow.
+2. Give `WorldEmitters::new` the world and that list; `EmitterTree::for_octree` makes the tree over the
+   octree's chunks, `EmitterTree::update` follows an edit (pass every changed cell: its six neighbours
+   are dirtied for you, because covering a lamp's face changes the face's summary, not the lamp's).
+3. A per-cell glow scale (S21-07's byte) is applied before step 1, to the cell's `face_flux`, in an
+   `EmittingCell` of your own `EmitterField`.
+
+**Holds it:** `every_node_is_the_sum_of_the_faces_in_its_box`,
+`the_tree_is_the_same_bytes_in_any_order_and_on_any_thread_count`,
+`flux_is_conserved_through_every_level`, `the_tree_after_100_edits_is_a_fresh_build`,
+`covering_a_lamp_across_a_chunk_border_needs_the_neighbours` and
+`a_total_beyond_its_range_is_refused_and_a_wrapping_sum_is_not` (`cav-sim`, `world/emitters`);
+`the_sum_is_the_same_bytes_in_any_order` and `a_total_beyond_its_range_is_refused_with_its_name`
+(`cav-core`, `voxel/emitter`).

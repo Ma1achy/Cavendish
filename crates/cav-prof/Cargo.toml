@@ -11,10 +11,14 @@ default = ["prof"]
 prof = ["dep:web-time"]
 prof-alloc = ["prof", "dep:cav-prof-alloc"]
 prof-poison = []
+# The optional live back-end (`src/live.rs`): spans to zones, counters and gauges to plots, GPU scopes
+# to GPU zones, allocations to memory. Off by default; absent from the crate graph when off.
+tracy = ["prof", "dep:tracy-client"]
 
 [dependencies]
 cav-prof-alloc = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
+tracy-client = { workspace = true, optional = true }
 
 [dev-dependencies]
 cav-memtest.workspace = true

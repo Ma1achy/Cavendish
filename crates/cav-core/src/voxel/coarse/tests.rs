@@ -1,18 +1,21 @@
 //! Tests of the coarse matter (`TASK-S25-56`): `LT-3` (height error), `LT-5` and `LT-12` (mass),
 //! the stored normals, the quadrics and `E`. Every property has a control arm that must fail.
 //!
-//! **Pass criteria, written before measuring** (from `docs/research/lod-transitions.md` §6):
+//! **Pass criteria, written before measuring** (from `docs/research/lod-transitions.md` §6), except
+//! where a line says it was **restated after measuring** (review of PR 393):
 //!
 //! - **LT-5 mass**: for every brick of levels 1 to 3 of a two-material scene, `|Σ m − Summary.mass|
 //!   ≤ 1e-12 · mass`, `Summary` made by `Summary::of_cubes` from the chunks' own cubes (the
 //!   arithmetic the octree and the read use). Control: any-cover's `cells × ρ × cell³` is off by
 //!   more than 10 % at some level.
-//! - **LT-5 volume**: a 10 × 9 × 5 m box drawn (`f ≥ 0.5`) has at most 1.05× its volume at levels 1
-//!   to 3. *Read over sixteen placements of the box against the cells* (a binary draw's volume is
-//!   the placement's luck, up to half a cell a face): the mean must be at most 1.05; the worst
-//!   placement is reported, not bounded (measured 1.06 to 1.16, so the cell draw alone does not
-//!   meet 1.05 everywhere; the iso-surface mesh of `TASK-S25-57` is to). Control: any-cover's mean
-//!   at 0.8 m has at least 1.2×.
+//! - **LT-5 volume** (**restated after measuring**). The task row says a 10 × 9 × 5 m box is drawn
+//!   at most 1.05× its volume. Measured over sixteen placements of the box against the cells, the
+//!   cell draw (`f ≥ 0.5`) has mean 1.008 to 1.015 but a worst placement of 1.055, 1.056 and 1.162
+//!   at levels 1, 2, 3: a binary draw is out by up to half a cell a face. So the 1.05 for *every*
+//!   placement is **not met by the cell draw and moves to `TASK-S25-57`'s surface mesh** (noted on
+//!   the task rows). What is asserted here: the mean ≤ 1.05 (the original number, on average) and
+//!   a true per-placement bound, `Π (1 + cell / side)` over the three sides. Control: any-cover's
+//!   mean at 0.8 m is at least 1.2×.
 //! - **LT-3 height**: iso-0.5 height of an interior column against the true surface at the
 //!   column's centre: max ≤ 0.25 cell and mean |bias| ≤ 0.05 cell, levels 1 to 4, on a 0.36 m
 //!   relief ("town"), a 10 m hill and the box's top. Control: any-cover's top face has mean bias
@@ -29,7 +32,16 @@
 //!   thickness. Control: `E = 0.1 cell` fails the wall check.
 //! - **Quadrics**: a flat cell's residual is below [`FEATURE_RESIDUAL`]; a cell holding two
 //!   parallel sheets a cell apart (a thin wall) is above it. Control: the flat cell's value is
-//!   not above it.
+//!   not above it. Added for the review: the minimiser of a quadric moved up two levels from the
+//!   `+z` octant sits on the surface within 0.15 cell (a flipped offset puts it 16 cells away),
+//!   and a full cell's plane is on the face it shows.
+//! - **Mass-majority material** (added for the review): a cell holding 75 % by volume of a
+//!   light material and 25 % of a dense one takes the dense one (it holds more mass). Control: the
+//!   volume-majority is the other.
+//! - **`E.appearance`** (added for the review): at an interface of two colours it is the child
+//!   cell's side; over one material it is 0. Control: one never equals the other.
+//! - **An edit under a sampled brick** (`cav-sim`'s tests): the sampled brick's mass changes by
+//!   the edited chunks' mass.
 
 use std::sync::Arc;
 
@@ -259,6 +271,9 @@ fn a_box_is_drawn_at_its_volume_and_any_cover_swells_it() {
             level + 1
         );
         assert!(mean <= 1.05, "level {}: mean drawn volume {mean}", level + 1);
+        let cell = g.pitch * f64::from(2u32 << level);
+        let bound = (1.0 + cell / 10.0) * (1.0 + cell / 9.0) * (1.0 + cell / 5.0);
+        assert!(max <= bound, "level {}: worst placement {max} against the bound {bound}", level + 1);
         assert!(
             cmean >= 1.05 * mean,
             "control: any-cover mean {cmean} should swell past the fraction rule's {mean}"
@@ -554,8 +569,6 @@ fn stored_normals_follow_the_hill() {
 fn quadrics_tell_one_surface_from_a_thin_wall() {
     let g = grid(0.1, 2);
     let floor = cuboid([0.0, 0.0, 0.0], [6.4, 6.4, 1.03]);
-    let wall = cuboid([0.0, 0.0, 0.0], [6.4, 6.4, 1.03]);
-    let _ = wall;
     // One slab: its top cells are single planes.
     let pieces = [Piece { solid: &floor, material: 0 }];
     let src = source(&pieces, g);
@@ -627,4 +640,96 @@ fn a_budget_that_runs_out_falls_back_to_sampling_and_says_so() {
     let err = rel(sampled.total_mass(), exact.total_mass());
     println!("sampled against exact mass at level 3: {err:.4}");
     assert!(err < 0.02, "sampled mass off by {err}");
+}
+
+/// A brick of level `level` of two slabs side by side, `x < 3.3` of material `left` and the rest of
+/// `right`, both topped at 1.03, with `densities` and the shared colours.
+fn two_slabs(left: u8, right: u8, level: u8, densities: &[f64]) -> Arc<CoarseBrick> {
+    let g = grid(0.1, 2);
+    let a = cuboid([0.0, 0.0, 0.0], [3.3, 6.4, 1.03]);
+    let b = cuboid([3.3, 0.0, 0.0], [6.4, 6.4, 1.03]);
+    let pieces = [Piece { solid: &a, material: left }, Piece { solid: &b, material: right }];
+    let src = PieceSource { pieces: &pieces, grid: g, densities, colours: &COLOURS };
+    make(&src, level, ChunkKey::new(0, 0, 0), &mut CoarseCache::new()).unwrap()
+}
+
+#[test]
+fn the_material_is_the_one_holding_the_mass_not_the_volume() {
+    // Level 2 (0.4 m cells): the cell [3.2, 3.6) holds 0.1 m of material 0 and 0.3 m of material
+    // 1 along x... so make the *left* the heavy one: left (0.1 m of it in the cell) density 4000,
+    // right (0.3 m) density 800. Volume says material 1 (75 %), mass says material 0 (500 against
+    // 600 → right is heavier; so flip: left 4000 × 0.1 = 400, right 800 × 0.3 = 240).
+    let heavy_left = [4000.0, 800.0];
+    let b = two_slabs(0, 1, 2, &heavy_left);
+    let cell = index([8, 4, 2]); // x 3.2..3.6, top surface at z 1.03 is in cell z = 2 (0.8..1.2)
+    assert!(b.tally.contains_key(&(cell as u32)), "the interface cell holds two materials");
+    let parts = &b.tally[&(cell as u32)];
+    let (m0, m1) = (parts.iter().find(|p| p.0 == 0).unwrap(), parts.iter().find(|p| p.0 == 1).unwrap());
+    assert!(m1.2 > m0.2, "material 1 holds more volume ({} against {})", m1.2, m0.2);
+    assert!(m0.1 > m1.1, "material 0 holds more mass ({} against {})", m0.1, m1.1);
+    assert_eq!(b.material[cell], 0, "the cell takes the heavier material, not the larger");
+    // Control: the other way round (the light one on the left) takes material 1, so the result
+    // follows the mass and is not a constant.
+    let b = two_slabs(0, 1, 2, &[800.0, 4000.0]);
+    assert_eq!(b.material[cell], 1);
+}
+
+#[test]
+fn appearance_is_the_child_cell_at_a_colour_interface_and_zero_over_one_material() {
+    let g = grid(0.1, 2);
+    // Two materials with different colours meet at x = 3.3, mid-cell at level 1.
+    let two = two_slabs(0, 1, 1, &DENSITIES);
+    assert!((f64::from(two.error.appearance) - g.pitch).abs() < 1e-6, "appearance {}", two.error.appearance);
+    // One material: every child agrees with its parent.
+    let one = two_slabs(0, 0, 1, &DENSITIES);
+    assert_eq!(one.error.appearance, 0.0);
+    // Control: the two differ, so the test can tell an interface from a plain surface.
+    assert!(two.error.appearance > one.error.appearance);
+}
+
+#[test]
+fn a_quadric_moved_up_two_levels_still_sits_on_the_surface() {
+    let g = grid(0.1, 2);
+    // A slab topped at 8.03 m: its surface at level 2 (0.4 m cells) is in the brick's +z octant
+    // (z ≥ 6.4 m), which `to_parent` moves with a 16-cell offset; at level 3 (0.8 m cells) too.
+    let slab = cuboid([0.0, 0.0, 0.0], [30.0, 30.0, 8.03]);
+    let pieces = [Piece { solid: &slab, material: 0 }];
+    let src = source(&pieces, g);
+    let mut cache = CoarseCache::new();
+    for level in [2u8, 3] {
+        let cell = g.pitch * f64::from(1u32 << level);
+        let brick = make(&src, level, ChunkKey::new(0, 0, 0), &mut cache).unwrap();
+        let (mut checked, mut worst) = (0, 0.0f64);
+        for (&i, q) in &brick.quadric {
+            let [x, y, z] = cell_of(i as usize);
+            if !(3..SIDE - 3).contains(&x) || !(3..SIDE - 3).contains(&y) {
+                continue;
+            }
+            let (at, _) = q.residual([x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+            worst = worst.max((at[2] * cell - 8.03).abs() / cell);
+            checked += 1;
+        }
+        println!("level {level}: {checked} top cells, worst minimiser height error {worst:.3} cell");
+        assert!(checked > 20);
+        assert!(worst <= 0.15, "level {level}: the minimiser is {worst} cells off the surface");
+    }
+}
+
+#[test]
+fn a_full_cells_plane_is_the_face_it_shows() {
+    let g = grid(0.1, 2);
+    // Top at 1.0 exactly on a cell boundary: the top cells are full with air above.
+    let slab = cuboid([0.0, 0.0, 0.0], [6.4, 6.4, 1.0]);
+    let pieces = [Piece { solid: &slab, material: 0 }];
+    let src = source(&pieces, g);
+    let b = make(&src, 0, ChunkKey::new(0, 0, 0), &mut CoarseCache::new()).or_else(|| {
+        let mut budget = u64::MAX;
+        build(&src, 0, ChunkKey::new(0, 0, 0), &mut CoarseCache::new(), &mut budget).unwrap()
+    });
+    let b = b.unwrap();
+    let i = index([10, 10, 9]);
+    assert_eq!(b.fraction[i], 1.0);
+    let q = b.quadric.get(&(i as u32)).expect("a full cell with air above has a plane");
+    let (at, _) = q.residual([10.5, 10.5, 9.5]);
+    assert!((at[2] - 10.0).abs() < 0.05, "the plane is at {} cells, the face is at 10", at[2]);
 }
