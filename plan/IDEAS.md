@@ -1,5 +1,26 @@
 # Ideas backlog
 
+- **`overlay.cache` coloured by residency.** The row shows the kept octree's nodes by level
+  (`WorldOverlay::Octree`). Resident, missing and queued chunks coloured differently needs the
+  streaming's resident set handed to the overlay's boxes (`cav-sim::world::lod_view` has no
+  residency; `cav-engine::world::Streaming` does).
+- **A light counters read in `cav-prof`.** `debug dump` and `profile_counters` call
+  `cav_prof::snapshot()`, which also clones the span records and the frame ring; a
+  `counters_snapshot()` that returns only counters and gauges would make a query between frames
+  cost next to nothing.
+- **Menu entries for the views.** The debug views are actions in `actions.ron` with the panel of
+  TASK-S25-42 (a View > Debug submenu, each a `debug show <id> on|off` line).
+- **A `gpu_stats` argument on `profile_start`** with TASK-S25-38's pipeline statistics.
+- **`profile_diff` through `cav profile compare`'s rule** once TASK-S25-40 lands: today a diff is
+  one run each, exact for work counters and with no interval for times.
+## From TASK-S7-09 (the spec and the surfaces)
+- **Friction and restitution for the library's materials**: `scenes/materials.ron` names none, so every library material rubs as μ = 0.5, e = 0. Handbook numbers for steel, aluminium, wood, rubber, concrete and the rest (each with its `source`, as the density has) would make a stack of two materials behave like the real pair; the pair rule `√(μ_a μ_b)` is a model, and a table of measured pairs (steel on steel, wood on wood) would sit beside it.
+- **A world material's friction in the world editor**: the world volume's cells carry their materials' numbers already, but the world's material list has no panel (it is `set world.materials[i].friction`).
+- **`push` as a rule at the playhead**: when the rules of S6-14 and S29-06 land (`At` with an `Impulse` action), `dynamics::push` should write one rule, not the body. It would then show on the lane, be edited in place, and a seek back would not re-throw.
+- **A Dynamics card that says what a tier costs**: the tier's frame, `h` and the ledger line of its read against the reference tier, beside the choice, once the solver and its ledger line exist.
+- **The dynamics key by swept bounds**: the key holds the whole world spec until the broad phase can say which world matter a contact body's swept bounds touch (S7-02); a pile on the far side of a town need not re-run when a building is moved.
+- **A collider drawn in the inspector**: the Contact card says the part (dynamic, kinematic, static collider); a thumbnail of the collision surface against the mass surface (they are within half a cell, S7 §2) would show what `Voxel` against `Analytic` means.
+## From TASK-S25-41 (debug views and counters on every interface)
 Improvements found while building that were not done in their slice. One line each: the idea, why it
 would help, the slice it belongs to. The builder adds; the owner prunes.
 
@@ -654,29 +675,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Scene-level poses for drawing**: `BodySpec::pose` of a stepped live body integrates it alone (kept by a per-thread memo); the renderer, the camera and the inspector would hold the engine's `Poses` (one `Tracks` per scene edit), so a spring between two live bodies draws as it reads.
 - **The spin of a live body read back from its track** (`Sample.spin`): an impulse on a live body that turns under an inertia is refused for want of it.
 - **The panel's throw gesture** (drag from the ground to set `velocity`, a ghost parabola while dragging): `Shell::throw_at` is the call; the gesture needs the window.
-
-## From TASK-S25-41 (debug views and counters on every interface)
-
-- **`overlay.cache` coloured by residency.** The row shows the kept octree's nodes by level
-  (`WorldOverlay::Octree`). Resident, missing and queued chunks coloured differently needs the
-  streaming's resident set handed to the overlay's boxes (`cav-sim::world::lod_view` has no
-  residency; `cav-engine::world::Streaming` does).
-- **A light counters read in `cav-prof`.** `debug dump` and `profile_counters` call
-  `cav_prof::snapshot()`, which also clones the span records and the frame ring; a
-  `counters_snapshot()` that returns only counters and gauges would make a query between frames
-  cost next to nothing.
-- **Menu entries for the views.** The debug views are actions in `actions.ron` with the panel of
-  TASK-S25-42 (a View > Debug submenu, each a `debug show <id> on|off` line).
-- **A `gpu_stats` argument on `profile_start`** with TASK-S25-38's pipeline statistics.
-- **`profile_diff` through `cav profile compare`'s rule** once TASK-S25-40 lands: today a diff is
-  one run each, exact for work counters and with no interval for times.
-## From TASK-S7-09 (the spec and the surfaces)
-- **Friction and restitution for the library's materials**: `scenes/materials.ron` names none, so every library material rubs as μ = 0.5, e = 0. Handbook numbers for steel, aluminium, wood, rubber, concrete and the rest (each with its `source`, as the density has) would make a stack of two materials behave like the real pair; the pair rule `√(μ_a μ_b)` is a model, and a table of measured pairs (steel on steel, wood on wood) would sit beside it.
-- **A world material's friction in the world editor**: the world volume's cells carry their materials' numbers already, but the world's material list has no panel (it is `set world.materials[i].friction`).
-- **`push` as a rule at the playhead**: when the rules of S6-14 and S29-06 land (`At` with an `Impulse` action), `dynamics::push` should write one rule, not the body. It would then show on the lane, be edited in place, and a seek back would not re-throw.
-- **A Dynamics card that says what a tier costs**: the tier's frame, `h` and the ledger line of its read against the reference tier, beside the choice, once the solver and its ledger line exist.
-- **The dynamics key by swept bounds**: the key holds the whole world spec until the broad phase can say which world matter a contact body's swept bounds touch (S7-02); a pile on the far side of a town need not re-run when a building is moved.
-- **A collider drawn in the inspector**: the Contact card says the part (dynamic, kinematic, static collider); a thumbnail of the collision surface against the mass surface (they are within half a cell, S7 §2) would show what `Voxel` against `Analytic` means.
 - **A counting wrapper over `wgpu::Queue` and `Device`** (TASK-S25-38): PR-G3 checks `gpu.passes` and `gpu.dispatches` against the timing ring's own scopes, but `gpu.draw_calls` and `gpu.bytes_uploaded` are counted at the call sites and checked only equal across runs; a thin wrapper type in `cav-gpu` that every `write_buffer`, `create_buffer` and pass goes through would count them independently.
 - **GPU gauges for the panel** (TASK-S25-38): `Renderer::gpu_timing()` holds per-scope milliseconds; publishing them as `gauge!`s needs names known at compile time, or a gauge-by-handle in `cav-prof`.
 - **Merge the noise terms faster than the cycle into one white term** (TASK-S11-08, note §4.3, §9.3): terms with τ ≤ T/8 are only an aliasing floor; merging them into one white term of the same sampled variance (error ≤ 7×10⁻⁴) removes about a sixth of a 1/f law's 6.6 µs a shot. Not done: it changes the keyed layout of a spec's terms; measure first.
@@ -694,3 +692,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.
 - **Re-fit a car's library layout inside the outline** (TASK-S6-23): the drawn cars' pitch and yaw inertia are 16 to 25 % under the published regression because the S6-22 fitted shells overshoot the outline. Solve the knobs again with every part held inside the box (shell trims, `zs` and `ls` at most 1, mass moved to the ends, a roof rail and sills carried at the edges) and see how close the regression can get; or add mass-carrying parts the real car has (bumper beams, crash boxes, spare wheel). Until then the far read of a car (TASK-S6-29) uses the checker's layout.
 - **Mudguards and the published two-wheeler lengths** (TASK-S6-23): the motorbike (2.085 m published, 2.005 m here) and bicycle lengths are the wheelbase plus the two radii; a front mudguard and tail part would carry the real overhang.
+- **An incremental front-wheel arc** (TASK-S6-24): `Rig::at` integrates a steered wheel's arc from the lane's start on every call (cost proportional to `s`, 8-point rules on 2 m stretches); a live vehicle wants the integral carried forward (add the new stretch each step) and kept in the vehicle's state.
+- **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
+- **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
+

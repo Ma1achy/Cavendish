@@ -11,7 +11,7 @@
 //! exact: each part's own tensor plus the parallel-axis rule, no sampling), the layouts of the 11
 //! classes ([`classes`]) with the fit that places the cars' shells ([`fit`]), the NHTSA rows the
 //! targets come from ([`nhtsa`]) and the measured vehicles held out of every fit ([`fixtures`]).
-//! The wheels' motion, the part library as profiles and the kinematics are TASK-S6-23 onwards;
+//! The wheels' spin and steer are [`rig`] (TASK-S6-24); the part library as profiles and the kinematics are TASK-S6-23 and 25 onwards;
 //! the voxel body of a part is [`Part::voxel_shape`], which the tests read back.
 //!
 //! ## Frame and units
@@ -30,6 +30,7 @@ pub mod fit;
 pub mod fixtures;
 pub mod library;
 pub mod nhtsa;
+pub mod rig;
 
 #[cfg(test)]
 mod library_tests;
