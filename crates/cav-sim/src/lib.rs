@@ -70,7 +70,7 @@ pub use channels::{Channel as SourceChannel, Injection, Towers};
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;
-pub use materials::MaterialSpec;
+pub use materials::{GlowMode, GlowSpec, MaterialSpec};
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use noise::{NoiseModel, NoiseSpec};

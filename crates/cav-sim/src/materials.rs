@@ -68,6 +68,87 @@ pub struct MaterialSpec {
     /// (not read yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<DensityFieldSpec>,
+    /// Light the material emits (TASK-S21-07): absent for matter that does not shine. Only the
+    /// beauty look reads it; the data look never does (`docs/research/emissive-light.md` §2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<GlowSpec>,
+}
+
+/// Light a material emits: a hue and a brightness, kept apart, so an author brightens without
+/// shifting colour (`docs/research/emissive-light.md` §2.1).
+///
+/// The linear-RGB radiance leaving a face along its normal is `radiance × hue`, where `hue` is
+/// `colour` in linear light scaled to a luminance of 1 ([`GlowSpec::linear_rgb`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GlowSpec {
+    /// The hue, sRGB `#rrggbb`; only its chromaticity is used (its brightness is `radiance`).
+    /// Must not be black.
+    pub colour: String,
+    /// Radiance along a face's normal, linear, relative to the look's reference white (1 is a
+    /// perfect white diffuse surface lit by the sun at normal incidence): above 0, at most 1e4.
+    #[schemars(extend("x-unit" = "1"))]
+    pub radiance: f64,
+    /// Whether opaque matter shines from its exposed faces, or each cell in all directions.
+    #[serde(default)]
+    pub mode: GlowMode,
+}
+
+/// How a glowing material emits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum GlowMode {
+    /// Opaque matter: its exposed faces emit (a lamp, a screen, lava).
+    #[default]
+    Surface,
+    /// A flame or plasma: each cell emits in all directions.
+    Volume,
+}
+
+/// The most a glow's `radiance` may be (relative to the reference white).
+pub const MAX_GLOW_RADIANCE: f64 = 1.0e4;
+
+/// sRGB byte to linear light.
+fn srgb_to_linear(v: u8) -> f64 {
+    let v = f64::from(v) / 255.0;
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+impl GlowSpec {
+    /// Checks the radiance and the hue, under `at` (`materials[2].glow`).
+    ///
+    /// # Errors
+    /// A radiance that is not finite, not above 0 or above [`MAX_GLOW_RADIANCE`]; a colour that is
+    /// not `#rrggbb` or is black (no hue to scale).
+    pub fn validate(&self, at: &str) -> Result<(), SpecError> {
+        let r = self.radiance;
+        if !(r.is_finite() && r > 0.0 && r <= MAX_GLOW_RADIANCE) {
+            return Err(SpecError(format!(
+                "{at}.radiance: {r} must be finite, above 0 and at most {MAX_GLOW_RADIANCE:e}"
+            )));
+        }
+        match crate::world::parse_colour(&self.colour) {
+            None => Err(SpecError(format!("{at}.colour: `{}` is not a colour `#rrggbb`", self.colour))),
+            Some(rgb) if rgb == [0, 0, 0] => {
+                Err(SpecError(format!("{at}.colour: `{}` is black, which has no hue to scale", self.colour)))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// The radiance along a face's normal as linear RGB, relative to the reference white:
+    /// `radiance × hue`, the hue having a luminance (Rec. 709) of 1. Zero where the spec is not
+    /// valid (validation refuses those first).
+    #[must_use]
+    pub fn linear_rgb(&self) -> [f32; 3] {
+        let Some(rgb) = crate::world::parse_colour(&self.colour) else { return [0.0; 3] };
+        let lin = rgb.map(srgb_to_linear);
+        let luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        if !(luminance > 0.0 && self.radiance.is_finite()) {
+            return [0.0; 3];
+        }
+        let k = self.radiance / luminance;
+        lin.map(|c| (c * k) as f32)
+    }
 }
 
 /// A density field as a scene writes it ([`cav_core::density::DensityField`], which says how each
@@ -239,6 +320,7 @@ impl MaterialSpec {
             expansion: None,
             source: None,
             field: None,
+            glow: None,
         }
     }
 
@@ -276,6 +358,9 @@ impl MaterialSpec {
         if let Some(field) = &self.field {
             field.core().validate(&format!("{at}.field")).map_err(|e| SpecError(e.0))?;
         }
+        if let Some(glow) = &self.glow {
+            glow.validate(&format!("{at}.glow"))?;
+        }
         Ok(())
     }
 
@@ -284,6 +369,29 @@ impl MaterialSpec {
     pub fn rgb(&self) -> [u8; 3] {
         crate::world::parse_colour(&self.colour).unwrap_or([128; 3])
     }
+}
+
+/// The glow palette of a list of materials (by index): for each, `[r, g, b, kind]`, the linear RGB
+/// radiance along a face's normal ([`GlowSpec::linear_rgb`]) and `kind` 0 for matter that does
+/// not shine, 1 for [`GlowMode::Surface`], 2 for [`GlowMode::Volume`].
+///
+/// **Empty when no material glows**, so a scene that does not use glow carries and uploads
+/// nothing; the colour palette is separate and never reads this (the data look's identity).
+#[must_use]
+pub fn glow_palette(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
+    if materials.iter().all(|m| m.glow.is_none()) {
+        return Vec::new();
+    }
+    materials
+        .iter()
+        .map(|m| match &m.glow {
+            None => [0.0; 4],
+            Some(g) => {
+                let [r, gr, b] = g.linear_rgb();
+                [r, gr, b, if g.mode == GlowMode::Surface { 1.0 } else { 2.0 }]
+            }
+        })
+        .collect()
 }
 
 /// The library, in the file's order.
