@@ -13,10 +13,10 @@
 //!   ([`flight`]); no stepping and no error but one rounding;
 //! - any other law is classical **RK4** at the step, all the bodies a spring joins as one system
 //!   in body order ([`integrate::Group`]);
-//! - a turning body with an `inertia` or a torque is the Strang splitting of the free rigid body
-//!   with Cayley rotations, the torque as half kicks ([`integrate::Rotor`], second order; the
-//!   fourth-order Yoshida composition is TASK-S29-05); one without is a constant spin, in closed
-//!   form ([`closed_rotation`]).
+//! - a turning body with an `inertia` or a torque is the fourth-order Yoshida composition of the
+//!   Strang splitting of the free rigid body with Cayley rotations, the torque as half kicks
+//!   ([`integrate::Rotor`], TASK-S29-05); one without is a constant spin, in closed form
+//!   ([`closed_rotation`]).
 //!
 //! **How the read sees it.** A [`Track`](track) records `(x, v, a, q, ω, α)` at each step's end
 //! and the pose between steps is a quintic Hermite in time (C², so a Gauss panel needs no cut at
@@ -144,7 +144,20 @@ impl TimeFunction {
         }
     }
 
-    fn validate(&self, at: &str) -> Result<(), String> {
+    /// [`Self::at`] for an instant on the scene's clock, `τ` taken as the time itself: a periodic
+    /// law's phase is reduced exactly by [`cav_core::time::turns`], so it keeps every digit at
+    /// year 29, where `f64` seconds are 1.2e-7 s apart.
+    #[must_use]
+    pub fn at_time(&self, t: Time) -> f64 {
+        match self {
+            Self::Periodic { frequency, phase } => {
+                cav_core::trig::cos_turns(turns(*frequency, t) + phase / 360.0)
+            }
+            _ => self.at(t.seconds()),
+        }
+    }
+
+    pub(crate) fn validate(&self, at: &str) -> Result<(), String> {
         match self {
             Self::Constant => Ok(()),
             Self::Keyframes { points } => {

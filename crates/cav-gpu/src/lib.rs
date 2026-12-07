@@ -10,12 +10,14 @@
 //! crate uses the one pinned version.
 //!
 //! ## What it may depend on
-//! Of the workspace, `cav-core` only (today it needs none of it).
+//! Of the workspace, `cav-core` and `cav-prof` (`cav-prof` for `GpuMemoryKind` and
+//! `MemoryLedger`; `cav-validate` and `cav-memtest` in its tests).
 //! It must not hold anything that knows what is being drawn or computed for a scene: no scene
 //! spec, no renderer, no engine, no windows.
 
 #![warn(missing_docs)]
 
+pub mod memory;
 pub use wgpu;
 
 /// The optional features a device is made with wherever its adapter has them, natively and in a
@@ -26,6 +28,40 @@ pub use wgpu;
 #[must_use]
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8
+}
+
+/// What a native device is asked for beyond [`wanted_features`], all profiling (TASK-S25-38,
+/// `docs/research/profiler.md` §3). A page cannot choose: it asks for `timestamp-query` whenever
+/// its adapter offers it (`cav-app`'s web platform) and has no pipeline statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuOptions {
+    /// Timestamp queries: per pass, between passes and (where the adapter has it) inside a
+    /// pass. Environment: `CAV_GPU_TIMING`.
+    pub timing: bool,
+    /// Pipeline statistics (vertex and fragment invocations of the scene pass), costlier than
+    /// timestamps and so never on by default. Environment: `CAV_GPU_STATS`.
+    pub statistics: bool,
+}
+
+impl GpuOptions {
+    /// The options the environment asks for: `CAV_GPU_TIMING` and `CAV_GPU_STATS`, each on when
+    /// set to anything.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let set = |name: &str| std::env::var_os(name).is_some();
+        Self { timing: set("CAV_GPU_TIMING") || set("CAV_GPU_STATS"), statistics: set("CAV_GPU_STATS") }
+    }
+}
+
+/// How many times a thread has waited for the GPU with a blocking poll ([`Gpu::wait_idle`]) in
+/// this process. A frame that draws must not add to it (`gpu.blocking_polls`, PR-G1); the
+/// picture-taking read-backs do, by design.
+pub(crate) static BLOCKING_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The process's count of blocking waits for the GPU so far ([`Gpu::wait_idle`]).
+#[must_use]
+pub fn blocking_polls() -> u64 {
+    BLOCKING_POLLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The instance, adapter, device and queue, kept together. Cloning is cheap: wgpu's handles are
@@ -41,6 +77,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     /// The device's queue: what commands and buffer writes are submitted to.
     pub queue: wgpu::Queue,
+    /// Shared per-kind GPU memory ledger (`docs/research/profiler.md` §3.3).
+    ledger: std::sync::Arc<memory::GpuLedger>,
 }
 
 /// What `cav doctor` prints about one adapter.
@@ -89,13 +127,13 @@ impl Gpu {
     /// its own, and has one already). The four handles must belong together: the adapter the
     /// device was made on, from that instance, with the device's own queue.
     #[must_use]
-    pub const fn from_parts(
+    pub fn from_parts(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
-        Self { instance, adapter, device, queue }
+        Self { instance, adapter, device, queue, ledger: memory::GpuLedger::new() }
     }
 
     /// The adapter the device was created on.

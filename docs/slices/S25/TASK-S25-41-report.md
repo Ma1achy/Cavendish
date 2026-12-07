@@ -1,6 +1,6 @@
 # TASK-S25-41: debug views and counters on every interface; the MCP profile tools
 
-Branch `task/TASK-S25-41`. Slice entry: `docs/slices/S25.md` §7.44. Recipe: `docs/extending/a-debug-view.md`.
+Branch `task/TASK-S25-41`. Slice entry: `docs/slices/S25.md` §7.50. Recipe: `docs/extending/a-debug-view.md`.
 Requirements: `docs/research/profiler.md` §7.2, §8, §11 (`PR-I1` .. `PR-I4`).
 
 ## What the owner and an agent can now do
@@ -68,7 +68,7 @@ those added locally and removed, so its own tests (`cargo xtask quick` on Window
 - The summary is the subset of `cav-profile/1` a snapshot holds; TASK-S25-37's writer replaces
   `cav_debug::summary::build`. Likely merge touch points with the parallel profiler tasks: `mcp.rs`
   (tool list and count), `main.rs` (`USAGE`, one `debug` arm), `docs/profile/spans.md`
-  (rows), `docs/slices/S25.md` §7.44 (renumber), `Cargo.toml` and `Cargo.lock`.
+  (rows), `docs/slices/S25.md` §7.50, `Cargo.toml` and `Cargo.lock`.
 - `profile start` takes `level`, not `detail`/`gpu_stats` (-38 adds the latter).
 - `cargo xtask quick` does not complete on this Linux box for reasons outside this change: clippy
   builds `cav-app`, whose winit has no x11/wayland feature, and pyright objects to the numpy installed
@@ -90,5 +90,5 @@ Fixed, each with a test whose control fails on the stated mutant: out-of-range p
 quoted words for paths and names (`console::word` bare); all-sets `profile_counters` capped and
 stated; the window's `profile start` frame not counted (`partial` skip off); dropped-span note and
 a bounded span walk; gauges before counters; `cav debug profile` docs and its empty frame; `save`
-documented as written as named; the `cav-app` row of `plan/REBUILD.md` §3.1. PR-I3 reworded (§7.44).
+documented as written as named; the `cav-app` row of `plan/REBUILD.md` §3.1. PR-I3 reworded (§7.50).
 Not changed: the mixed `work-rose` verdict word, the `compiled_in()` probe, the `mcp_face` control.

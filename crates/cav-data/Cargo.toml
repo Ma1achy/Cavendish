@@ -6,10 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# `serde_json` only, so far: the field reference is plain data that is written out as
-# JSON (MCP's `fields`). `cav-core` and `cav-sim` arrive with the dataset spec (TASK-S11-13).
+# `serde_json` for the field reference (MCP's `fields`) and the scene as a value that paths edit;
+# `ron` and `serde` for the dataset spec; `sha2` for the scene's digest (TASK-S11-13). `cav-core`
+# and `cav-sim` are the scene and its read.
 [dependencies]
+cav-core.workspace = true
+cav-sim.workspace = true
+ron.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
