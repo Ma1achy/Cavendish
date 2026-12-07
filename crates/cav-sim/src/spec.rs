@@ -139,6 +139,13 @@ pub struct SceneSpec {
     #[schemars(length(max = 64))]
     #[schemars(extend("x-stage" = "forward"))]
     pub injections: Vec<crate::channels::Injection>,
+    /// How the bodies with `contact` are simulated (S7, [`crate::dynamics`]): the tier (how
+    /// finely it steps), the dynamics' gravity, when islands sleep and when an island is solved
+    /// exactly. Absent (the default) for the defaults; nothing is simulated while no body has
+    /// `contact`. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub dynamics: Option<crate::dynamics::DynamicsSpec>,
 }
 
 /// The array of gradiometer towers.
@@ -628,6 +635,14 @@ pub struct BodySpec {
     #[serde(default, skip_serializing_if = "crate::channels::Channel::is_default")]
     #[schemars(extend("x-stage" = "forward"))]
     pub channel: crate::channels::Channel,
+    /// Whether and how it collides (S7, [`crate::dynamics`]): none (the default) for a body that
+    /// collides with nothing and passes through everything, as before. With `contact` and a
+    /// `Live` motion it is **dynamic** (it falls, strikes, bounces, slides and sleeps); with any
+    /// other motion **kinematic** (infinite mass, its pose prescribed: a platform, a car); with
+    /// `Static` a **static collider**. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub contact: Option<crate::dynamics::ContactRef>,
     /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
     /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
     /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
@@ -873,6 +888,17 @@ pub struct FloorSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-unit" = "kg/m^4"))]
     pub gradient: Option<f64>,
+    /// Friction of the floor's top surface for bodies in contact with it (S7), dimensionless, 0 to
+    /// 5; absent for [`crate::dynamics::DEFAULT_FRICTION`]. The floor is an analytic half-space at
+    /// `height`. Not written when absent, so files made before it keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 5.0), extend("x-unit" = "1"))]
+    pub friction: Option<f64>,
+    /// Restitution of the floor's top surface (S7), dimensionless, 0 (dead) to 1 (elastic); absent
+    /// for [`crate::dynamics::DEFAULT_RESTITUTION`]. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub restitution: Option<f64>,
 }
 
 impl FloorSpec {
@@ -983,6 +1009,7 @@ impl BodySpec {
     #[must_use]
     pub fn moving(label: &str, mass: f64, motion: Motion) -> Self {
         Self {
+            contact: None,
             label: label.to_owned(),
             mass,
             radius: 0.0,
@@ -1209,6 +1236,7 @@ impl SceneSpec {
             materials: Vec::new(),
             folders: Vec::new(),
             injections: Vec::new(),
+            dynamics: None,
         }
     }
 
@@ -1466,6 +1494,7 @@ impl SceneSpec {
             injection.validate(&format!("injections[{n}]"), self.array.towers.len()).map_err(SpecError)?;
         }
         crate::live::validate_scene(self).map_err(SpecError)?;
+        self.validate_dynamics()?;
         crate::noise::check(self).map_err(SpecError)?;
         // What only the whole scene can say: frames that name bodies, that do not go in a circle,
         // and sequences and repeats that meet with the frames in place (TASK-S6-10).
@@ -1764,6 +1793,8 @@ mod tests {
         spec.array.towers[1].position = [std::f64::consts::PI, -1.0 / 3.0, 5e-324];
         spec.array.instrument.launch_velocity = 3.86 * (1.0 + f64::EPSILON);
         spec.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: -1e-17,
             kind: FloorKind::Slab { thickness: 0.7 },
             density: 2.4e3,
@@ -1948,6 +1979,8 @@ mod tests {
             ("array.instrument.atom_mass", |s| s.array.instrument.atom_mass = 1.0),
             ("floor.height", |s| {
                 s.floor = Some(FloorSpec {
+                    friction: None,
+                    restitution: None,
                     height: 0.5,
                     kind: FloorKind::HalfSpace,
                     density: 2400.0,
@@ -2090,8 +2123,14 @@ mod tests {
             ("floor.density", |s| s.floor.as_mut().unwrap().density = f64::INFINITY),
         ];
         let mut base = SceneSpec::room();
-        base.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
+        base.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
+            height: 0.0,
+            kind: FloorKind::HalfSpace,
+            density: 2400.0,
+            gradient: None,
+        });
         assert_eq!(base.validate(), Ok(()), "the control: the unbroken spec is valid");
         for (field, break_it) in cases {
             let mut spec = base.clone();
@@ -2123,6 +2162,8 @@ mod tests {
         let mut names = Vec::new();
         let mut spec = SceneSpec::room();
         spec.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: 0.0,
             kind: FloorKind::Slab { thickness: 1.0 },
             density: 1.0,
@@ -2294,8 +2335,14 @@ mod tests {
             }),
         ];
         let mut base = SceneSpec::room();
-        base.floor =
-            Some(FloorSpec { height: 0.0, kind: FloorKind::HalfSpace, density: 2400.0, gradient: None });
+        base.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
+            height: 0.0,
+            kind: FloorKind::HalfSpace,
+            density: 2400.0,
+            gradient: None,
+        });
         base.bodies.push(BodySpec::point("mass", 1.0, [3.0, 0.0, 1.0]));
         for (field, break_it) in cases {
             let mut spec = base.clone();
@@ -2378,6 +2425,8 @@ mod tests {
     fn every_field() -> SceneSpec {
         let mut spec = SceneSpec::room();
         spec.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: -1.0,
             kind: FloorKind::Slab { thickness: 1.0 },
             density: 2400.0,
@@ -2549,6 +2598,8 @@ mod tests {
         let schema = SceneSpec::schema();
         let mut base = SceneSpec::room();
         base.floor = Some(FloorSpec {
+            friction: None,
+            restitution: None,
             height: 0.0,
             kind: FloorKind::Slab { thickness: 1.0 },
             density: 2400.0,
