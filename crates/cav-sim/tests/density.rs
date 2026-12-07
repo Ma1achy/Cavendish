@@ -134,8 +134,14 @@ fn floor_scene(density: f64, gradient: Option<f64>) -> SceneSpec {
     let mut scene = dev::void();
     scene.array.towers = vec![TowerSpec::at("tower 1", [0.0, 0.0, 0.0])];
     scene.duration = 3.0;
-    scene.floor =
-        Some(FloorSpec { height: -0.5, kind: FloorKind::Slab { thickness: 4.0 }, density, gradient });
+    scene.floor = Some(FloorSpec {
+        friction: None,
+        restitution: None,
+        height: -0.5,
+        kind: FloorKind::Slab { thickness: 4.0 },
+        density,
+        gradient,
+    });
     assert_eq!(scene.validate(), Ok(()));
     scene
 }

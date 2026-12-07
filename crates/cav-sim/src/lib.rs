@@ -36,6 +36,7 @@ pub mod bundle;
 pub mod channels;
 mod curve;
 pub mod dev;
+pub mod dynamics;
 pub mod exact;
 pub mod folders;
 pub mod import;
@@ -67,6 +68,7 @@ pub mod voxel_view;
 pub mod world;
 
 pub use channels::{Channel as SourceChannel, Injection, Towers};
+pub use dynamics::{Collider, ContactRef, ContactRole, ContactSpec, DynamicsSpec, SleepSpec, Tier};
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;

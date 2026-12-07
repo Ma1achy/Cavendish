@@ -2338,7 +2338,7 @@ mod tests {
             };
             // The half-space of the dev scene, and a slab under towers standing at different heights.
             let mut slab = dev::infinite_floor();
-            slab.floor = Some(FloorSpec { height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
+            slab.floor = Some(FloorSpec { friction: None, restitution: None, height: -0.3, kind: FloorKind::Slab { thickness: 1.0 }, density: 2400.0, gradient: None });
             for (n, tower) in slab.array.towers.iter_mut().enumerate() {
                 tower.position[2] = 0.37 * n as f64;
             }
