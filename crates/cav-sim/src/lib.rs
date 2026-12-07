@@ -55,6 +55,7 @@ pub mod presets;
 pub mod probe;
 pub mod profile;
 pub mod read;
+pub mod road;
 pub mod schedule;
 pub mod shape;
 pub mod spec;

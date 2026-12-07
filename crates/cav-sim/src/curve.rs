@@ -113,6 +113,28 @@ impl Cubic {
         norm(self.derivative(u))
     }
 
+    /// `B''(u)`, metres per unit of the parameter squared.
+    fn second_derivative(&self, u: f64) -> V {
+        let [b0, b1, b2, b3] = self.b;
+        let (e0, e1) = (add(sub(b2, mul(b1, 2.0)), b0), add(sub(b3, mul(b2, 2.0)), b1));
+        mul(add(mul(e0, 1.0 - u), mul(e1, u)), 6.0)
+    }
+
+    /// `dT/ds` at distance `distance` along the piece: the curvature vector, per metre.
+    fn turning(&self, distance: f64) -> V {
+        let u = if distance <= 0.0 {
+            0.0
+        } else if distance >= self.length() {
+            1.0
+        } else {
+            self.u_at(distance)
+        };
+        let (d1, d2) = (self.derivative(u), self.second_derivative(u));
+        let speed2 = dot(d1, d1);
+        // dT/ds = (B'' − (B''·T) T) / |B'|², T = B' / |B'|.
+        sub(mul(d2, 1.0 / speed2), mul(d1, dot(d2, d1) / (speed2 * speed2)))
+    }
+
     fn point(&self, u: f64) -> V {
         let w = 1.0 - u;
         let [b0, b1, b2, b3] = self.b;
@@ -259,6 +281,20 @@ impl Piece {
                 add(mul(*radial, -sin / radius), mul(*tangent, cos))
             }
             Self::Cubic(c) => c.tangent(distance),
+        }
+    }
+
+    /// `dT/ds`, the rate at which the unit tangent turns, per metre: zero on a line, `−(p − c)/r²`
+    /// on an arc, the curvature vector of a cubic.
+    fn turning(&self, distance: f64) -> V {
+        match self {
+            Self::Line { .. } => [0.0; 3],
+            Self::Arc { radial, tangent, radius, .. } => {
+                let (sin, cos) = cav_core::trig::sin_cos_turns(distance / radius / std::f64::consts::TAU);
+                let from_centre = add(mul(*radial, cos), mul(*tangent, radius * sin));
+                mul(from_centre, -1.0 / (radius * radius))
+            }
+            Self::Cubic(c) => c.turning(distance),
         }
     }
 }
@@ -476,6 +512,23 @@ impl Route {
         }
         let k = self.starts.partition_point(|&s| s <= distance).saturating_sub(1).min(self.pieces.len() - 1);
         self.pieces[k].at(distance - self.starts[k])
+    }
+
+    /// How fast the unit tangent turns, `dT/ds`, at `distance` metres along the route, per metre
+    /// (right-hand at a joint). Its length is the curvature; the road kinematics
+    /// (`crate::road`) sign it by the side it turns to.
+    pub(crate) fn turning(&self, distance: f64) -> V {
+        let s = distance.clamp(0.0, self.length());
+        let k = self.starts.partition_point(|&start| start <= s).saturating_sub(1).min(self.pieces.len() - 1);
+        self.pieces[k].turning(s - self.starts[k])
+    }
+
+    /// Whether the piece at `distance` is a line or an arc, whose curvature is known exactly (a
+    /// cubic's is estimated by sampling).
+    pub(crate) fn is_exact_curve(&self, distance: f64) -> bool {
+        let s = distance.clamp(0.0, self.length());
+        let k = self.starts.partition_point(|&start| start <= s).saturating_sub(1).min(self.pieces.len() - 1);
+        !matches!(self.pieces[k], Piece::Cubic(_))
     }
 
     /// The unit tangent at `distance` metres along the route (right-hand at a sharp corner).
