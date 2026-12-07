@@ -224,6 +224,7 @@ dependencies = [
  "base64",
  "cav-core",
  "cav-data",
+ "cav-debug",
  "cav-engine",
  "cav-gpu",
  "cav-infer",
@@ -244,6 +245,7 @@ name = "cav-app"
 version = "0.0.0"
 dependencies = [
  "cav-core",
+ "cav-debug",
  "cav-engine",
  "cav-gpu",
  "cav-plot",
@@ -284,6 +286,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cav-debug"
+version = "0.0.0"
+dependencies = [
+ "cav-engine",
+ "cav-prof",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
 name = "cav-engine"
 version = "0.0.0"
 dependencies = [
@@ -292,6 +304,7 @@ dependencies = [
  "cav-sim",
  "cav-validate",
  "miniz_oxide 0.9.1",
+ "ron",
  "schemars",
  "serde",
  "serde_json",
