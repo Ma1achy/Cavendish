@@ -432,6 +432,9 @@ pub struct World {
     pub densities: Vec<f64>,
     /// Each material's colour, sRGB.
     pub colours: Vec<[u8; 3]>,
+    /// Each material's glow by index (`[r, g, b, kind]`, [`crate::materials::glow_palette`]):
+    /// empty when no material glows. Only the beauty look reads it.
+    pub glow: Vec<[f32; 4]>,
     /// The base under the pieces, `None` for a patch ([`base`]).
     pub base: Option<base::Base>,
     solids: Vec<(Box<dyn Solid>, u8)>,
@@ -479,6 +482,7 @@ impl World {
             grid: spec.grid(),
             densities: spec.materials.iter().map(|m| m.density).collect(),
             colours: spec.materials.iter().map(|m| parse_colour(&m.colour).unwrap_or([128; 3])).collect(),
+            glow: crate::materials::glow_palette(&spec.materials),
             base: base::Base::of(&spec.base),
             solids,
             generator,
@@ -533,6 +537,7 @@ impl World {
         });
         self.densities.capacity() * size_of::<f64>()
             + self.colours.capacity() * size_of::<[u8; 3]>()
+            + self.glow.capacity() * size_of::<[f32; 4]>()
             + self.solids.capacity() * size_of::<(Box<dyn Solid>, u8)>()
             + self.solids.len() * 64
             + made_bytes
