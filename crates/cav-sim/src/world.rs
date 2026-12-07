@@ -447,6 +447,8 @@ pub struct World {
     /// How many brick boxes [`Self::reaches`] has tested when counting ([`Self::counting`]);
     /// `None` otherwise.
     reaches_counted: Option<AtomicUsize>,
+    /// How far bricks are made ([`coarse::CoarseMode`]).
+    coarse: coarse::CoarseMode,
 }
 
 impl World {
@@ -489,6 +491,7 @@ impl World {
             overrides: Arc::new(BTreeMap::new()),
             made: None,
             reaches_counted: None,
+            coarse: coarse::CoarseMode::default(),
         }
     }
 
@@ -753,7 +756,10 @@ impl World {
     }
 
     /// Brick `key` of level `level` (1 and up) of the far field, from the pieces, recipe layers,
-    /// and any sparse chunk overrides.
+    /// and any sparse chunk overrides: by default the old any-cover rule
+    /// ([`coarse::CoarseMode::AnyCover`]), or the half-fraction cells of the coarse matter when
+    /// the world is set to [`coarse::CoarseMode::Fraction`] (`TASK-S25-56`; a chunk that cannot be
+    /// made falls back to any-cover for that brick, never a hole).
     #[must_use]
     pub fn brick(&self, level: u8, key: ChunkKey) -> Option<Brick> {
         if level == 0 {
@@ -761,6 +767,14 @@ impl World {
         }
         if level > 31 {
             return None;
+        }
+        if self.coarse == coarse::CoarseMode::Fraction {
+            // A fresh cache per call: a shared one would hold every brick's 400 KB for good (a
+            // memory bound is the cache's design, `plan/IDEAS.md`).
+            let cache = &mut cav_core::voxel::coarse::CoarseCache::new();
+            if let Ok(made) = self.coarse_brick(level, key, cache) {
+                return made.and_then(|c| c.to_brick());
+            }
         }
         let all_pieces = self.all_pieces();
         if self.overrides.is_empty() {
@@ -2400,6 +2414,7 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 
 pub mod base;
 pub mod clipmap;
+pub mod coarse;
 pub mod emitters;
 pub mod inner;
 pub mod local;
