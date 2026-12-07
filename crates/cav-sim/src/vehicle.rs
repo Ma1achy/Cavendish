@@ -28,9 +28,12 @@
 pub mod classes;
 pub mod fit;
 pub mod fixtures;
+pub mod library;
 pub mod nhtsa;
 pub mod rig;
 
+#[cfg(test)]
+mod library_tests;
 #[cfg(test)]
 mod tests;
 

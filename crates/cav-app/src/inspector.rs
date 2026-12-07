@@ -524,7 +524,7 @@ fn under(entries: &[Entry], path: &str) -> Vec<Entry> {
 /// A body's cards, in the order `docs/design/panels.md` draws them (S19's review, I5): Transform
 /// (where it is), Shape (its kind: a point mass or a shape, and the shape), Material (what it is
 /// made of and what that makes it weigh; Mass for a point), Parts (a body of materials: each part
-/// under a header of its own), Motion (its kind and its numbers), Lifetime (when it is there).
+/// under a header of its own), Motion (its kind and its numbers), Lifetime (when it is there), Contact (whether and how it collides).
 /// Info comes after, from [`info`]. Every card has a ⋮.
 pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
     let spec = shell.engine.spec().clone();
@@ -645,6 +645,31 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
     card(shell, ui, "inspector", "inspector/lifetime", title, salt, !always, Some(&menu), |shell, ui| {
         crate::editors::draw_rows(shell, ui, "inspector/lifetime", &at, &lifetime);
     });
+
+    // Contact (S7): whether it collides and how. A body without it passes through everything, so
+    // the card is folded and says so; with it the title says the part it plays (dynamic,
+    // kinematic or a static collider), which its motion decides.
+    let contact_path = format!("{at}.contact");
+    let contact = under(&entries, &contact_path);
+    let title = match &body.contact {
+        Some(_) => format!("Contact · {}", body.contact_role().name()),
+        None => "Contact · passes through".to_owned(),
+    };
+    let salt = if body.contact.is_some() { "body, contact" } else { "body" };
+    let menu = |shell: &mut Shell, ui: &mut egui::Ui| fields_menu(shell, ui, &at, &["contact"]);
+    card(
+        shell,
+        ui,
+        "inspector",
+        "inspector/contact",
+        &title,
+        salt,
+        body.contact.is_some(),
+        Some(&menu),
+        |shell, ui| {
+            crate::editors::draw_rows(shell, ui, "inspector/contact", &at, &contact);
+        },
+    );
 }
 
 /// The Shape card's first row: whether the body is a point mass (a sphere, with a radius) or a

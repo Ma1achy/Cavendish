@@ -664,6 +664,8 @@ impl Shell {
         let mut engine = Engine::new();
         // The console's `figure` line is drawn by cav-plot: the engine does not draw.
         cav_plot::figure::install(&mut engine);
+        // The console's `debug dump` and `profile` lines read the profiler through cav-debug.
+        cav_debug::install(&mut engine);
         Self {
             engine,
             console_open: false,
@@ -2465,6 +2467,8 @@ impl Shell {
         cav_prof::begin_frame();
         self.ui_inner(ui, surface);
         cav_prof::end_frame();
+        // A recording started by `profile start` counts this frame and may stop on it.
+        cav_debug::frame_ended();
     }
 
     fn ui_inner(&mut self, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {

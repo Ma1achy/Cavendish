@@ -1,5 +1,42 @@
 # Adding a vehicle class, or changing a layout
 
+1. **A new class** needs a line in `Limits::of_class` (the match is exhaustive, so the compiler
+   asks): cruise ceiling, acceleration, comfortable and emergency braking, lateral acceleration
+   (at most `MAX_LATERAL`, 4 m/s², where the bicycle model stops being valid) and the steering
+   lock. Say in a comment which numbers are read and which assumed, as the table does.
+   `the_limits_table_is_usable_and_within_the_models_validity` checks every class.
+2. **The chassis** (wheelbase, and `l_r`, the rear axle to the centre of mass) comes from the
+   class's layout (`Chassis::of_class`); nothing to add. `a_chassis_has_its_centre_where_the_layout_puts_it`
+   holds `l_r = L × the front axle's share`.
+3. **A trailer** is an `Articulation` (tractor wheelbase, fifth wheel ahead of the rear axle,
+   kingpin to the trailer axle). `TRAILER_AXLES` is held to the part layout by
+   `the_trailer_axles_are_the_layouts`; change both together.
+4. **Stops** (a junction, a give-way line) are `Request::stops` as (distance, dwell); S29's events
+   will feed the same list.
+5. Do not lift a limit to make a scene drive: a lane the class cannot take (a bend past the
+   steering lock, a trailer's jackknife) is refused in words, and the fix is the lane.
+A vehicle is driven along a lane (a motion tree's `Path`): `Lane::from_motion` → `Chassis::of_class`
+→ `Drive::plan(&lane, &chassis, &Request::cruising(v))` → `Drive::state(t)`.
+## Road kinematics (`crates/cav-sim/src/road.rs`)
+- A part's solid comes from `shape_for(name, size, car)`: a name that matches gets a profile solid (a
+  car's `floor and lower body` a Catmull-Rom side outline, `roof and pillars` and `glass` a trapezoid,
+  `handlebar` a cylinder, axles and shafts cylinders), anything else a rounded block. A wheel is
+  `wheel_shape(radius, width)`. **No mesh**: do not add one; a profile built from the published outer
+  dimensions carries only facts.
+- Identical solids are one shape and many parts (`VehicleModel::shapes`, `LibraryPart::shape`).
+- Adding a class: its `front_overhang()` (where the outline's front is), a `credits()` entry for every
+  published dimension (`read`, `secondary` or `assumed`: say which), and a line in G1's loops by being
+  in `VehicleClass::ALL`. The model is refused in words if a wheel is not tangent to the road, or no part
+  comes within `MAX_STRETCH` of an outline side. `draw` also refuses a corrupt spec (NaN, no parts, wheels alone) in words and
+  never panics (`a_corrupt_spec_is_refused_in_words_and_never_panics`).
+- Wheels are never moved, except that the articulated lorry's trailer wheels go with the trailer
+  (`TRAILER_SHIFT`). A part's solid is chosen by its **name** (`shape_for`): `the_names_pick_the_intended_profiles`
+  fails if a rename turns a profile into a block.
+- Do not move a part in `layout_parts` to improve the inertia: the library's job is the outline; the
+  checker's layout (`classes`) carries the published inertia.
+`crates/cav-sim/src/vehicle/library.rs` redraws a class's parts as scene solids. **Example to read:**
+`try_model(VehicleClass::Hatchback)` and its test `vehicle_outlines_are_the_published_dimensions`.
+## The part library (profiles)
 **Example to read:** `car_parts()` in `crates/cav-sim/src/vehicle/classes.rs` (a fitted car) and
 `van_parts()` beside it (a layout by hand); the checker is `mass_properties()` in
 `crates/cav-sim/src/vehicle.rs`; the research is `docs/research/vehicles.md`.
@@ -39,6 +76,8 @@ tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layo
 - Do not add a part whose mass is not in the sum: the mass is the spec's by construction.
 - Do not fit the held-out vehicle, and do not re-fit a class to make V1 pass: the targets are the
   published or regressed numbers of `crates/cav-sim/src/vehicle/nhtsa.rs`.
+- The wheels, attitude and loading of a vehicle are later tasks (TASK-S6-24, -26, -27); a
+  class here is the *mass layout* and, below, its road kinematics.
 - The motion, attitude and loading of a vehicle are later tasks (TASK-S6-25 to -27); a class here
   is the *mass layout* and its wheels.
 

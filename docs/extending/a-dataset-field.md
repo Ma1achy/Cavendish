@@ -26,8 +26,11 @@ be shown the column, so choosing it is the one real decision.
 3. **Regenerate**: `CAV_BLESS=1 cargo test -p cav-data` rewrites `docs/datasets/fields.md` and
    `python/cavendish/_fields.pyi`. Commit both. Without it `the_field_docs_and_stubs_are_generated`
    fails and says so.
-4. **Write the column**: the builder's code (later tasks of S11) calls `check_columns` before it
-   writes, so a column without a row fails the build naming it.
+4. **Write the column**: `read_window` (`crates/cav-data/src/window.rs`) fills every column of a window and
+   calls `check_columns` at its end, so a column without a row fails the window naming it. Add the
+   column in `read_window` beside its table's others. A time that must keep its exact span (an event's,
+   the window's) takes a second I64 `*_span` column, as `events.start_span` and `meta.window_span` do. A
+   column the read cannot give for a recorded run is NaN there, not absent (`source.rs`, `read_runs`).
 5. **Add its line to the role map** in `the_roles_are_the_ones_the_plan_says`
    (`crates/cav-data/src/fields.rs`): the qualified name and the role, written by hand. This is the one
    guard of the role itself: `a_target_among_inputs_is_refused` checks that `select` obeys the table,
