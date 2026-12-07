@@ -60,4 +60,8 @@ cut (with `-59`, `-60`): `gpu_the_seams_dither_does_not_crawl`, `gpu_ring_seams_
 
 ## Checks
 
-See the end of `docs/slices/S25.md` §7.50 (filled when the runs finished).
+- `cargo test -p cav-sim --lib world::cut`: 15 tests pass (about 9 s); `cargo test -p cav-core --lib coarse` 12 pass; `cargo test -p cav-sim --test lod_transitions_before` 7 pass; the recipes test (`cargo test -p xtask recipes`) passes.
+- `cargo test -p cav-sim --lib -- --skip slow_`: 282 pass, 2 fail (`the_s1_scene_files_are_their_builders`, `folders_save_and_cost_nothing_unused`), both named as pre-existing in `-55`'s report (platform sin/cos, fixtures); not touched.
+- `cargo clippy --workspace --exclude cav-app --all-targets -- -D warnings` and `cargo fmt` clean (`cav-app` does not build on this box: no x11/wayland for winit).
+- The slow memtest `slow_the_undo_history_is_bounded_by_bytes` passes (release): no scene field was added.
+- `cargo xtask quick` not run in full (pyright and `cav-app` stop it on this box, as in `-55`'s report). GPU, demo and validate tiers not run (no GPU).

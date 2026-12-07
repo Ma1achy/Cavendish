@@ -200,7 +200,10 @@ fn lt1_a_the_cut_does_not_re_coarsen_on_an_approach() {
     assert_eq!(bad, 0, "the target's level rose again on an approach");
     // Control (the `-55` measure, today's snapped boxes): re-coarsens on some such approaches.
     let today = lod_audit::approaches(Rule::Today, 0.05, 150, PITCH, 11);
-    println!("LT-1 (a): cut {bad}/{small} approaches rose again; today's boxes {}/{}", today.rises_small_excursion, today.small_excursion);
+    println!(
+        "LT-1 (a): cut {bad}/{small} approaches rose again; today's boxes {}/{}",
+        today.rises_small_excursion, today.small_excursion
+    );
     assert!(today.rises_small_excursion > 0, "today's boxes do not fail LT-1 (a): the control is dead");
 }
 
