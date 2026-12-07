@@ -277,6 +277,9 @@
 - id: TASK-S4-14
   milestone: S4
   title: "S4's review I4, minor 17: streaming's caps reached in tests; streaming memory bounded (memtest); the resident bytes held within a batch"
+- id: TASK-S4-14b
+  milestone: S4
+  title: "Fix: slow_a_long_message_does_not_grow_the_log flaked on the owner's Windows PC (PR 390): the forward workers started by Engine::new allocated after the before sample; settle then hold both workers, bound asserted on the log's own message bytes (unchanged 40 * (MAX_MESSAGE_BYTES + 256)) plus a stated 1 MiB slack on live(); controls: whole messages are counted, removing the cap or shrink_to_fit fails the test"
 - id: TASK-S4-15
   milestone: S4
   title: "S4's review I5, I6, I7, I9, minors 2, 8, 13: the renderer's caps said to the user; the overdraw budget after frustum culling; no re-meshing at the caps; axis-parallel rays; a chunk re-meshed when a neighbour arrives"
@@ -490,6 +493,9 @@
 - id: TASK-S11-17
   milestone: S11
   title: "S11's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (a dataset field, a baseline, a source's channel), PROGRESS"
+- id: TASK-S11-18
+  milestone: S11
+  title: "The noise PSD case's margin (fix/noise-psd-margin, PR 389): sim.noise_psd_is_the_model read 2.99 of 3.0; the z of 4000 cells over 40 seeds shows no bias, and the case's statistic (the worst of 200 cells) has a null median of 3.0; a multi-seed bias check with controls added, the case's bound left for the owner (plan/PROGRESS.md, Questions for the owner)"
 - id: TASK-S12-01
   milestone: S12
   title: "Beecroft stairwell scene and populations (docs/slices/S12.md 2.1-2.2): cav_sim::site::SITE, every number tagged paper, report or default and every default asked of George; the five populations (stairs, lift, foyer, cars, rodents) on S6's population machinery with the 24-hour rate tables, per-segment route speeds where S6 lacks them, SiteOptions (counterweight), the scenes beecroft-stairwell and beecroft-array, the floor slabs as static mass"
