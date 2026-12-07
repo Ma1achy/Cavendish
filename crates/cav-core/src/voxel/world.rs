@@ -290,6 +290,12 @@ impl Chunk {
         self.tree.bytes() + self.palette.len() + size_of::<Self>()
     }
 
+    /// Resident heap bytes allocated inside this chunk (`tree` capacities + `palette` capacity).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.tree.resident_bytes() + self.palette.capacity()
+    }
+
     /// Whether finest cell `[x, y, z]` (each below 32) holds matter.
     #[must_use]
     pub fn occupied(&self, cell: [u32; 3]) -> bool {
@@ -393,6 +399,12 @@ impl ChunkCells {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.leaves.len() * size_of::<Leaf>() + self.palette.len() + size_of::<Self>()
+    }
+
+    /// Resident heap bytes allocated inside these chunk cells (`leaves` and `palette` capacities).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.leaves.capacity() * size_of::<Leaf>() + self.palette.capacity()
     }
 
     /// Rebuilds the full [`Chunk`] (including its [`VoxTree`] internal nodes and moments) on
@@ -689,6 +701,12 @@ impl Brick {
     #[must_use]
     pub fn count(&self) -> u32 {
         self.bits.iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// Resident heap bytes allocated inside this brick (`bits` vector capacity).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.bits.capacity() * size_of::<u32>()
     }
 
     /// The level-0 brick of a chunk: a cell is occupied when its count is not zero; each

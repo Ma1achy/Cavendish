@@ -237,10 +237,18 @@
 # 7 new quick tests (cav-core: 1 in voxel::kernel::edge_tests; cav-prof: 2 in check::tests;
 # cav-app: 1 in headless::tests; cav: 3 in prof_tests); merged with main after TASK-S25-33:
 # quick 1274 + 7 = 1281.
+# TASK-S25-39 (memory profiling: cav-prof-alloc, per-span alloc_bytes/alloc_count, MemoryLedger,
+# budgets.ron, GpuLedger, owner honesty and 8-cycle leak detector, plus PR #373 review fixes;
+# PR-M1..PR-M4): 14 new quick tests (cav-prof-alloc: 4 in allocator_behaviour; cav-prof: 3 in
+# memory::tests, 1 in span_allocs; cav-gpu: 1 in memory::tests; cav-memtest: 4 in
+# memory_profiler_exits; xtask: 1 in workspace::tests); merged with main after TASK-S25-36:
+# quick 1281 + 14 = 1295.
 # fix/pages-wasm-load (resilient web loader + revision cache-busting across index.html, start.js,
 # worker.js and platform/web.rs): 2 new quick tests in xtask::web::tests
 # (start_js_falls_back_from_streaming_and_retries_transient_loads and
 # web_build_stamps_the_revision_across_the_page_and_its_scripts): quick 1281 + 2 = 1283.
+# TASK-S11-08 (per-tower noise): 18 new quick tests (cav-core portable 4; cav-sim noise 5, tests/noise 6, noise_spectra N4 1; cav-engine 1; cav-infer 1).
+# Merged: 1295 + 2 (web loader tests from main) = 1297.
 # TASK-S24-07 (saved worlds as recipe + canonical sparse edit delta, and RecipeSpec in WorldSpec;
 # K6, X6): 11 new quick tests (cav-core: recipe_bytes_round_trip_and_refuse_corrupt_headers,
 # canonical_cells_and_per_cell_deltas_round_trip_and_elide_reverts; cav-sim:
@@ -252,7 +260,11 @@
 # cav-memtest: a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice; cav-app:
 # recipe_world_underside_lowers_walk_net_below_zero; cav-plot:
 # paper_draws_recipe_and_overridden_world_outlines): quick 1283 + 11 = 1294.
-quick 1325
+# TASK-S29-05 (main): quick 1294 + 3 = 1297; TASK-S6-11 (main): quick 1325; merged with TASK-S25-39: quick 1325 + 14 = 1339.
+# TASK-S25-38 (blocking_poll_choke_point in cav-gpu), measured on the build PC after the merge with
+# TASK-S11-08: quick 1360 + 1 = 1361.
+# Test tiers memory-safe (xtask guard): 11 new quick tests (xtask: guard::tests), quick 1361 -> 1372.
+quick 1401
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -261,7 +273,11 @@ quick 1325
 # TASK-S25-36 (gpu_pr_p1_town_render_pixels_identical_across_prof_states,
 # gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ, and
 # gpu_pr_p6a_and_p7_town_flythrough_attribution_and_grain_rule in cav): gpu 85 + 3 = 88.
-gpu 88
+# TASK-S25-39 (gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer and
+# gpu_pr_m2a_eight_cycle_render_holds_gpu_ledger_exact in cav-render): gpu 88 + 2 = 90.
+# PR #373 re-review M1: gpu_ui_textures_are_gpu_bytes_not_cpu_owners in cav-plot: gpu 90 + 1 = 91.
+# TASK-S25-38, measured on the build PC (verifier A) with main at a62819fc: gpu 106.
+gpu 106
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
@@ -274,7 +290,9 @@ gpu 88
 # B6 whitening algebra), slow 77 + 3 = 80.
 # TASK-S25-35: 1 new slow test (cav-prof: slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound),
 # slow 80 + 1 = 81.
-slow 81
+# TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
+# TASK-S11-18 (fix/noise-psd-margin): 1 new slow test (cav-sim: slow_the_psd_z_is_unbiased_over_seeds).
+slow 84
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read

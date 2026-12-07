@@ -393,6 +393,50 @@ pub fn clear_body_mesh_cache() {
     BODY_MESH_CACHE.with(|c| c.borrow_mut().clear());
 }
 
+/// Resident heap bytes currently held by the calling thread's body-local greedy mesh cache (and
+/// its reusable mesher scratch buffers).
+#[must_use]
+pub fn body_mesh_cache_resident_bytes() -> usize {
+    let cache_bytes = BODY_MESH_CACHE.with(|c| {
+        let c = c.borrow();
+        c.entries.capacity() * size_of::<(BodyMeshKey, std::sync::Arc<BodyLocalMesh>)>()
+            + c.entries.iter().map(|(_, m)| 16 + m.bytes()).sum::<usize>()
+    });
+    let scratch_bytes = BODY_MESHER_SCRATCH.with(|s| {
+        let s = s.borrow();
+        s.blocks.capacity() * size_of::<BodyBlock>()
+            + (s.starts_next.capacity()
+                + s.ends_next.capacity()
+                + s.starts_head.capacity()
+                + s.ends_head.capacity())
+                * size_of::<u32>()
+            + s.plane_entries.capacity() * size_of::<(u32, u32)>()
+            + (s.occ_bits.capacity() + s.mat_bits.capacity()) * size_of::<u64>()
+    });
+    cache_bytes + scratch_bytes
+}
+
+/// Clears both the calling thread's body mesh cache and its reusable mesher scratch vectors
+/// (`shrink_to_fit`), for isolated `PR-M2b` memory measurements.
+pub fn reset_body_mesh_cache_heap() {
+    BODY_MESH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.clear();
+        c.entries.shrink_to_fit();
+    });
+    BODY_MESHER_SCRATCH.with(|s| *s.borrow_mut() = BodyMesherScratch::default());
+}
+
+/// Reports the calling thread's body-local greedy mesh cache footprint and
+/// [`MAX_BODY_MESH_CACHE_BYTES`] (`PR-M4`) into `ledger` under `"mesh_cache.body"`.
+pub fn body_mesh_cache_memory(ledger: &mut cav_prof::memory::MemoryLedger) {
+    ledger.record(
+        "mesh_cache.body",
+        body_mesh_cache_resident_bytes() as u64,
+        Some(MAX_BODY_MESH_CACHE_BYTES as u64),
+    );
+}
+
 /// For `WL-M4` tests: toggles body-local greedy meshing (`true`, default) against the pre-S25-46
 /// naive per-leaf cuboid loop (`false`) on the calling thread. Never set `false` in the app.
 #[doc(hidden)]

@@ -144,7 +144,20 @@ impl TimeFunction {
         }
     }
 
-    fn validate(&self, at: &str) -> Result<(), String> {
+    /// [`Self::at`] for an instant on the scene's clock, `τ` taken as the time itself: a periodic
+    /// law's phase is reduced exactly by [`cav_core::time::turns`], so it keeps every digit at
+    /// year 29, where `f64` seconds are 1.2e-7 s apart.
+    #[must_use]
+    pub fn at_time(&self, t: Time) -> f64 {
+        match self {
+            Self::Periodic { frequency, phase } => {
+                cav_core::trig::cos_turns(turns(*frequency, t) + phase / 360.0)
+            }
+            _ => self.at(t.seconds()),
+        }
+    }
+
+    pub(crate) fn validate(&self, at: &str) -> Result<(), String> {
         match self {
             Self::Constant => Ok(()),
             Self::Keyframes { points } => {

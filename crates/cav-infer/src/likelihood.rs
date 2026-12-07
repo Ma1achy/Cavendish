@@ -119,7 +119,9 @@ impl Model {
     /// # Errors
     /// When the scene cannot be read.
     pub fn new(scene: &SceneSpec, family: Family, t_ref: f64) -> Result<Self, InferError> {
-        let spec = scene.clone();
+        // The model is matter alone: the scene's noise is the data's and Σ's, never the model's.
+        let mut spec = scene.clone();
+        cav_sim::noise::strip(&mut spec);
         let shots = shots(&spec).map_err(InferError::Read)?;
         let counts: Vec<usize> =
             (0..shots.towers()).map(|d| shots.taken_all(d).iter().filter(|t| **t).count()).collect();

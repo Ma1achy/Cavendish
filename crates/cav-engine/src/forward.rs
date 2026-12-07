@@ -92,8 +92,20 @@ pub mod wire;
 /// [`wire::serve`]) read the world through. Made empty at its first use; held to
 /// [`cav_sim::world::store::MAX_WORLD_STORE_BYTES`].
 pub fn world_store() -> &'static cav_sim::world::store::WorldStore {
+    world_store_cell()
+        .get_or_init(|| cav_sim::world::store::WorldStore::new(cav_sim::world::store::MAX_WORLD_STORE_BYTES))
+}
+
+/// Returns the process's [`cav_sim::world::store::WorldStore`] if it has already been initialised,
+/// without allocating it lazily when no world scene has been read.
+#[must_use]
+pub fn world_store_if_init() -> Option<&'static cav_sim::world::store::WorldStore> {
+    world_store_cell().get()
+}
+
+fn world_store_cell() -> &'static std::sync::OnceLock<cav_sim::world::store::WorldStore> {
     static STORE: std::sync::OnceLock<cav_sim::world::store::WorldStore> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| cav_sim::world::store::WorldStore::new(cav_sim::world::store::MAX_WORLD_STORE_BYTES))
+    &STORE
 }
 
 // The platform seam: where the two workers run. See the module's notes.
@@ -219,6 +231,8 @@ pub struct Forward {
     wanted_channels: Vec<cav_sim::SourceChannel>,
     /// The scene's injections, put on the signal after its sources (TASK-S11-11).
     injections: Vec<cav_sim::Injection>,
+    /// The scene's noise, compiled with the sources (TASK-S11-08); put on the signal after the injections.
+    noise: Option<Arc<cav_sim::NoiseModel>>,
     shots: Arc<Shots>,
     /// The window of a long run the signal is of (`[from, to)`, launch times), or `None` for the
     /// whole run. A reading setting, not part of the scene: it is in every contribution's key.
@@ -275,8 +289,14 @@ fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     let json = |value: &dyn erased::Json| value.text();
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
-    if spec.array.towers.iter().any(|t| t.folder.is_some()) {
+    // Nor is a tower's noise, which is put on the assembled signal and changes no source's read.
+    if spec.array.towers.iter().any(|t| t.folder.is_some())
+        || spec.array.noise.is_some()
+        || !spec.array.tower_noise.is_empty()
+    {
         let mut array = spec.array.clone();
+        array.noise = None;
+        array.tower_noise.clear();
         array.towers.iter_mut().for_each(|t| t.folder = None);
         return hash(&format!("{} {} {} {window:?}", json(&array), spec.duration, read::MAX_SHOTS));
     }
@@ -476,6 +496,7 @@ impl Forward {
             wanted: Vec::new(),
             wanted_channels: Vec::new(),
             injections: Vec::new(),
+            noise: None,
             shots: Arc::new(Shots::default()),
             window: None,
             signal: None,
@@ -569,6 +590,12 @@ impl Forward {
         self.wanted_channels =
             sources.iter().map(|&source| cav_sim::read::channel_of(spec, source)).collect();
         self.injections.clone_from(&spec.injections);
+        // A compile error cannot reach here: `SceneSpec::validate` compiles the noise first and refuses the scene.
+        // The noise is not in any source's key (`common` leaves it out), so editing it keeps every contribution.
+        self.noise = match cav_sim::NoiseModel::compile(spec) {
+            Ok(model) if !model.is_empty() => Some(Arc::new(model)),
+            _ => None,
+        };
         (self.shots, self.why) = (readouts, None);
         let work: Vec<(SourceId, u64)> = sources
             .iter()
@@ -627,6 +654,10 @@ impl Forward {
             signal.add_in(&self.kept[key].contribution, *channel);
         }
         signal.inject_all(&self.injections);
+        match &self.noise {
+            Some(model) => signal.put_noise(model),
+            None => signal.put_noise(&cav_sim::NoiseModel::default()),
+        }
         cav_prof::count!(work, "bake.shots", self.shots.total() as u64);
         self.signal = Some(Arc::new(signal));
         self.state = SignalState::Refined;
@@ -798,6 +829,38 @@ impl Forward {
     #[must_use]
     pub fn shots(&self) -> &Shots {
         &self.shots
+    }
+
+    /// Resident heap bytes held across kept contributions, the assembled signal, the shot schedule,
+    /// and the latest playhead reading.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::hashmap_heap_bytes;
+        use std::mem::size_of as mem_size_of;
+        let kept_heap = hashmap_heap_bytes::<u64, Kept>(self.kept.capacity())
+            + self
+                .kept
+                .values()
+                .map(|k| 16 + mem_size_of::<Contribution>() + k.contribution.resident_bytes())
+                .sum::<usize>();
+        let sig_heap = self.signal.as_ref().map_or(0, |s| 16 + mem_size_of::<Signal>() + s.resident_bytes());
+        let shots_heap = 16 + mem_size_of::<Shots>() + self.shots.resident_bytes();
+        let read_heap = self.reading.as_ref().map_or(0, |r| {
+            16 + mem_size_of::<ReadingAt>() + r.towers.capacity() * mem_size_of::<cav_sim::read::Phases>()
+        });
+        kept_heap
+            + sig_heap
+            + shots_heap
+            + read_heap
+            + self.wanted.capacity() * mem_size_of::<u64>()
+            + self.wanted_channels.capacity() * mem_size_of::<cav_sim::SourceChannel>()
+            + self.injections.capacity() * mem_size_of::<cav_sim::Injection>()
+            + self.why.as_ref().map_or(0, String::capacity)
+    }
+
+    /// Reports resident forward-stage bytes and [`FORWARD_STORE_BYTES`] into `ledger` under `"forward"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("forward", self.resident_bytes() as u64, Some(FORWARD_STORE_BYTES as u64));
     }
 }
 

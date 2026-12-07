@@ -224,7 +224,10 @@ fn web_options() -> eframe::WebOptions {
         let base = std::sync::Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
-            descriptor.required_features |= cav_gpu::wanted_features(adapter);
+            // Per-pass GPU timing (TASK-S25-38) wherever the browser offers `timestamp-query`
+            // (no timestamps inside passes or encoders on the web; Chrome quantises to 100 µs).
+            descriptor.required_features |= cav_gpu::wanted_features(adapter)
+                | (adapter.features() & cav_gpu::wgpu::Features::TIMESTAMP_QUERY);
             descriptor
         });
     }

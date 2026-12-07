@@ -1,0 +1,30 @@
+// A small dataset spec, to read first (docs/datasets/README via `cav fields`; the whole format is
+// `cav_data::spec`, docs/slices/S11.md §2). One scene family: the `pass` scene with its body's mass
+// and speed varied, 200 scenes, a 6 s window each. `cargo test -p cav-data` builds a few of its
+// windows (tests/spec.rs), so this file cannot rot.
+//
+// Units: kilograms for a mass, metres per second for a speed, seconds for a window.
+DatasetSpec(
+    name: "pass-masses",
+    root_seed: 2026,
+    source: Scenes(
+        scene: "pass",
+        vary: [
+            (path: "bodies[0].mass", law: Uniform(low: 5.0, high: 50.0)),
+            (path: "bodies[0].motion.Pass.speed", law: LogUniform(low: 1.0, high: 4.0)),
+            (path: "array.schedule.loss", law: Choice(values: [Number(0.0), Number(0.1)], weights: Some([0.7, 0.3]))),
+        ],
+        count: 200,
+    ),
+    window: (length: Seconds(6.0), reference: Centre),
+    fields: (
+        inputs: ["phase", "readout_time", "mask"],
+        targets: ["tracks.position@ref", "sources.mass"],
+        meta: [],
+        allow_leak: None,
+    ),
+    noise: (draw: None, seed: 7),
+    store: Full,
+    split: (by: SceneSeed, salt: "pass-masses", val: 0.1, test: 0.1, block: 86400.0),
+    shard: (windows: 64),
+)
