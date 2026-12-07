@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**177 of 177 cases pass; worst margin: materials.shared_cells_are_within_their_dipole_bound at 99% of its tolerance.**
+**178 of 178 cases pass; worst margin: sim.noise_psd_is_the_model at 100% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -220,6 +220,12 @@ is shown as **missing**, never left out.
 | `scenes.ring_orbit` (S1) | closed form: ring-orbit: a mass circling the centre tower at fixed radius and height reads the same every shot; largest departure from the mean as a fraction of it | 7.603e-16 | 1.000e-12 | relative | 0% |  | pass |
 | `scenes.mirror_pair` (S1) | exact self-consistency: mirror-pair: towers 2 and 3 swap their readings of the two bodies, and towers 1, 4 and 5 read the same from each; values that differ, to the bit | 0 | 0 | count | 0% |  | pass |
 | `scenes.superposition` (S1) | exact self-consistency: superposition: A alone, B alone, A + B; values of any channel, tower and shot where the reading of both is not the sum of the two, to the bit | 0 | 0 | count | 0% |  | pass |
+
+## sim
+
+| Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
+|---|---|---|---|---|---|---|---|
+| `sim.noise_psd_is_the_model` (S11) | closed form: the sampled closed form of each kind's term list (2T s^2 (1 - r^2)/(1 - 2 r cos 2 pi f T + r^2) per OU term, q T^2/(2 sin^2 pi f T) for a random walk, white^2 for white): 1e6 shots at a 2 s cycle, Welch (Hann, 50 % overlap, segments of 2^16), 20 log bins up to Nyquist, worst /measured - model//SE (SE from the segments) over white, a 1/f law, a random walk and a Lorentzian, seeds 2026 and 2027 (the second added after the first passed, to see the pass is not one seed's luck); the white level within 1 % and a line's power within 3 % of A^2/2; the control arms (exponent 1.2, tau 25 % off, a 2 % white level, a 10 % stronger line) all fail | 2.9936 | 3 | count | 100% |  | pass |
 
 ## spec
 

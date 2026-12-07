@@ -451,6 +451,59 @@ impl Voxels {
     pub fn cached_bytes(&self) -> usize {
         self.cache.iter().map(|(_, t)| t.bytes()).sum()
     }
+
+    /// Resident heap bytes split into `(trees_and_frames_bytes, occupancy_bytes)`.
+    #[must_use]
+    pub fn resident_split_bytes(&self) -> (usize, usize) {
+        let mut seen_ptrs: Vec<*const VoxTree> = Vec::with_capacity(self.cache.len() + self.clipped.len());
+        let mut tree_heap = self.cache.capacity() * size_of::<(String, Arc<VoxTree>)>()
+            + self.trees.capacity() * size_of::<Option<Arc<VoxTree>>>()
+            + self.clipped.capacity() * size_of::<Option<Arc<VoxTree>>>()
+            + self.said.capacity() * size_of::<String>()
+            + self.said.iter().map(String::capacity).sum::<usize>()
+            + self.refused.capacity() * size_of::<(String, usize)>()
+            + self.refused.iter().map(|(s, _)| s.capacity()).sum::<usize>();
+        for (key, tree) in &self.cache {
+            tree_heap += key.capacity();
+            let p = Arc::as_ptr(tree);
+            if !seen_ptrs.contains(&p) {
+                seen_ptrs.push(p);
+                tree_heap += 16 + size_of::<VoxTree>() + tree.resident_bytes();
+            }
+        }
+        for tree in self.trees.iter().flatten().chain(self.clipped.iter().flatten()) {
+            let p = Arc::as_ptr(tree);
+            if !seen_ptrs.contains(&p) {
+                seen_ptrs.push(p);
+                tree_heap += 16 + size_of::<VoxTree>() + tree.resident_bytes();
+            }
+        }
+        for vf in self.frames.iter().flatten() {
+            tree_heap += vf.bodies.capacity() * size_of::<cav_sim::voxel_view::BodyCubes>()
+                + vf.boxes.capacity() * size_of::<cav_sim::voxel_view::OverlayBox>()
+                + vf.bodies
+                    .iter()
+                    .map(|b| {
+                        b.cubes.capacity() * size_of::<cav_sim::voxel_view::Cube>()
+                            + b.cells.capacity() * size_of::<cav_sim::voxel_view::Cell>()
+                    })
+                    .sum::<usize>()
+                + vf.notes.capacity() * size_of::<String>()
+                + vf.notes.iter().map(String::capacity).sum::<usize>();
+        }
+
+        let occ_guard = self.occupancies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let occ_heap = occ_guard.capacity() * size_of::<(Weak<VoxTree>, Arc<Occupancy>)>()
+            + occ_guard.iter().map(|(_, o)| 16 + size_of::<Occupancy>() + o.resident_bytes()).sum::<usize>();
+        (tree_heap, occ_heap)
+    }
+
+    /// Reports resident voxel-tree and occupancy bytes and their budgets (`PR-M4`) into `ledger`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        let (trees_bytes, occ_bytes) = self.resident_split_bytes();
+        ledger.record("voxels.trees", trees_bytes as u64, Some(self.budget as u64));
+        ledger.record("voxels.occupancy", occ_bytes as u64, Some(self.occupancy_budget as u64));
+    }
 }
 
 #[cfg(test)]

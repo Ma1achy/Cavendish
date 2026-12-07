@@ -225,6 +225,20 @@ impl Shots {
         self.clock.len()
     }
 
+    /// Resident heap bytes owned by this schedule's vectors.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.clock.capacity() * size_of::<Time>()
+            + self.starts.capacity() * size_of::<usize>()
+            + self.first.capacity() * size_of::<u64>()
+            + self.run.capacity() * size_of::<Option<u64>>()
+            + self.offsets.capacity() * size_of::<f64>()
+            + self.valid.capacity() * size_of::<bool>()
+            + self.flights.capacity() * size_of::<f64>()
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+    }
+
     /// The most shots any one tower has: the rows of the padded view of a bundle. Zero with no
     /// towers.
     #[must_use]
@@ -671,6 +685,33 @@ pub struct Contribution {
     /// For the world: the octree's nodes and each tower's cut, for the views that draw them
     /// (`crate::world::lod_view`); not in a bundle. `None` for every other source.
     pub view: Option<std::sync::Arc<crate::world::lod_view::ReadView>>,
+}
+
+impl Contribution {
+    /// Resident heap bytes owned by this contribution (including any attached [`crate::world::lod_view::ReadView`]).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let world_bytes = self.world.as_ref().map_or(0, |w| {
+            w.towers.capacity() * size_of::<TowerLedger>()
+                + w.towers
+                    .iter()
+                    .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
+                    .sum::<usize>()
+        });
+        let view_bytes = self
+            .view
+            .as_ref()
+            .map_or(0, |v| 16 + size_of::<crate::world::lod_view::ReadView>() + v.resident_bytes());
+        (self.lower.capacity()
+            + self.upper.capacity()
+            + self.gradiometer.capacity()
+            + self.estimates.capacity())
+            * size_of::<f64>()
+            + world_bytes
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+            + view_bytes
+    }
 }
 
 /// Two truncations together: the nearer radius, when either left matter out.
@@ -1661,6 +1702,46 @@ pub struct Signal {
     pub warnings: Vec<Warning>,
 }
 
+/// The shots of a tower made together by one block of work in [`Signal::put_noise`].
+pub const NOISE_BLOCK: usize = 4096;
+
+impl Signal {
+    /// Resident heap bytes owned by this signal's channel and schedule arrays.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let world_bytes = self.world.as_ref().map_or(0, |w| {
+            w.towers.capacity() * size_of::<TowerLedger>()
+                + w.towers
+                    .iter()
+                    .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
+                    .sum::<usize>()
+        });
+        self.clock.capacity() * size_of::<Time>()
+            + self.starts.capacity() * size_of::<usize>()
+            + self.first.capacity() * size_of::<u64>()
+            + (self.offsets.capacity()
+                + self.flights.capacity()
+                + self.lower.capacity()
+                + self.upper.capacity()
+                + self.gradiometer.capacity()
+                + self.targets.capacity()
+                + self.ambient.capacity()
+                + self.uldm.capacity()
+                + self.noise.capacity()
+                + self.estimates.capacity())
+                * size_of::<f64>()
+            + self.valid.capacity() * size_of::<bool>()
+            + world_bytes
+            + self.warnings.capacity() * size_of::<Warning>()
+            + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
+    }
+
+    /// Reports this signal's resident bytes into `ledger` under `"forward"`.
+    pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record("forward", self.resident_bytes() as u64, None);
+    }
+}
+
 impl Signal {
     /// A signal of zeros for the scene's towers and shots: what the void reads, and what the sum
     /// starts from.
@@ -1850,6 +1931,61 @@ impl Signal {
         self.resum();
     }
 
+    /// Puts the noise of `model` on the signal: the `noise` channel is made again from it (so
+    /// calling it twice is the same as once), shot `k` of tower `d` getting
+    /// [`crate::noise::TowerNoise::phase`] of the run's shot number `first[d] + k` at its readout
+    /// time, and a shot not taken holding 0. A model with no noise empties the channel, so a
+    /// scene without noise keeps every bit of every channel (N6).
+    ///
+    /// Each tower is made in blocks of [`NOISE_BLOCK`] shots on the pool; a shot's value does not
+    /// depend on its block (it is a function of its key and time), so the bits are the same on
+    /// any number of threads.
+    pub fn put_noise(&mut self, model: &crate::noise::NoiseModel) {
+        if model.is_empty() {
+            if !self.noise.is_empty() {
+                self.noise = Vec::new();
+                self.resum();
+            }
+            return;
+        }
+        cav_prof::span!("noise.put");
+        let mut values = vec![0.0; self.gradiometer.len()];
+        for tower in 0..self.towers {
+            let Some(noise) = model.tower(tower) else { continue };
+            let count = self.count(tower);
+            let start = self.starts[tower];
+            let blocks = count.div_ceil(NOISE_BLOCK);
+            let made = crate::pool::map(crate::read::threads(), blocks, &|block| {
+                let mut sweep = noise.sweep();
+                (block * NOISE_BLOCK..count.min((block + 1) * NOISE_BLOCK))
+                    .map(|k| {
+                        if self.valid[start + k] {
+                            noise.phase_with(&mut sweep, self.first[tower] + k as u64, self.readout(tower, k))
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect::<Vec<f64>>()
+            });
+            for (block, part) in made.into_iter().enumerate() {
+                values[start + block * NOISE_BLOCK..][..part.len()].copy_from_slice(&part);
+            }
+            cav_prof::count!(work, "noise.shots", count as u64);
+        }
+        self.split();
+        self.noise = values;
+        self.resum();
+    }
+
+    /// [`Self::put_noise`] for the noise a scene's spec describes.
+    ///
+    /// # Errors
+    /// When the spec's noise does not compile ([`crate::noise::NoiseModel::compile`]).
+    pub fn put_noise_of(&mut self, spec: &SceneSpec) -> Result<(), String> {
+        self.put_noise(&crate::noise::NoiseModel::compile(spec)?);
+        Ok(())
+    }
+
     /// How many shots tower `tower` (from 0) has, taken or not.
     #[must_use]
     pub fn count(&self, tower: usize) -> usize {
@@ -1950,6 +2086,7 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
         total.add_for(spec, source, &part);
     }
     total.inject(spec);
+    total.put_noise_of(spec)?;
     // Every channel of the summed signal must also be finite (except the two interferometers' own
     // +∞ over a half-space floor), and no estimate may be NaN or negative.
     for (name, values) in [

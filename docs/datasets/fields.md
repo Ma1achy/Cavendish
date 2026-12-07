@@ -64,8 +64,10 @@ One row for each event: a spawn, a removal, a motion, an impulse, a mark or a ga
 | Name | dtype | Shape | Unit | Role | Description |
 |---|---|---|---|---|---|
 | `kind` | str | `[E]` | text | target | What happened: `spawn`, `remove`, `motion`, `impulse`, `mark` or `gap` (S29's firings, marks and Record gaps). |
-| `start` | f64 | `[E]` | s | target | When it began, seconds from the start of the window's span, on the same clock as `readout_time`. |
-| `end` | f64 | `[E]` | s | target | When it ended, seconds on the same clock; equal to `start` for an instant. |
+| `start` | f64 | `[E]` | s | target | When it began, seconds within the span named by `start_span`: the same clock as `readout_time`. An event belongs to the one window whose interval holds its start. |
+| `start_span` | i64 | `[E]` | 1 | target | Which span of the exact clock `start` lies in: the event began at `start_span` x SPAN + `start` seconds. |
+| `end` | f64 | `[E]` | s | target | When it ended, seconds within the span named by `end_span`; equal to `start` for an instant. |
+| `end_span` | i64 | `[E]` | 1 | target | Which span of the exact clock `end` lies in. |
 | `source` | i64 | `[E]` | 1 | target | The index of the source the event is about, or -1 for none. |
 | `label` | str | `[E]` | text | target | A mark's label (`label` and `label/end` make a pair), empty otherwise. |
 
@@ -79,7 +81,8 @@ One row for each window: the record of how it was made.
 | `preset` | str | `[]` | text | internal | The array preset the window was read with (`aion10`, `aice100`, ...). |
 | `scene_seed` | u64 | `[]` | 1 | internal | The seed the scene's varied values and its own seeds were drawn from. |
 | `noise_seed` | u64 | `[]` | 1 | internal | The seed noise is keyed by. |
-| `window_start` | f64 | `[]` | s | internal | Where the window begins, seconds on the same clock as `readout_time`. |
+| `window_start` | f64 | `[]` | s | internal | Where the window begins, seconds within the span named by `window_span`: the same clock as `readout_time`. |
+| `window_span` | i64 | `[]` | 1 | internal | Which span of the exact clock `window_start` lies in. |
 | `snr` | f64 | `[]` | 1 | internal | The window's signal-to-noise ratio under its noise model, where asked for. |
 | `fisher` | f64 | `[P, P]` | 1/(theta_i theta_j) | internal | The Fisher matrix of the window's parameters, each entry in the inverse units of its two parameters. Only where asked for: it costs 2P + 1 reads a window. |
 | `log_r` | f64 | `[]` | 1 | internal | Vallisneri's check, the absolute value of log r at 1 sigma,: how far the linear (Fisher) model is from the true read. Only where asked for. |

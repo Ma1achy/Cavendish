@@ -251,6 +251,27 @@ impl Occupancy {
             + self.above.iter().map(set_bytes).sum::<usize>()
     }
 
+    /// Resident heap bytes owned by this occupancy (matching `std::collections` SwissTable buckets
+    /// and brick `Vec<u32>` capacities for `PR-M2b` accounting).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        const fn table_bytes<T>(cap: usize) -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let scaled = cap.saturating_mul(8);
+            let min_b = scaled.div_ceil(7);
+            let buckets = if min_b <= 4 { 4 } else { min_b.next_power_of_two() };
+            buckets.saturating_mul(size_of::<T>()).saturating_add(buckets).saturating_add(16)
+        }
+        table_bytes::<(ChunkKey, Brick)>(self.bricks.capacity())
+            + self.bricks.values().map(Brick::resident_bytes).sum::<usize>()
+            + self.full.capacity() * size_of::<HashSet<ChunkKey>>()
+            + self.full.iter().map(|s| table_bytes::<ChunkKey>(s.capacity())).sum::<usize>()
+            + self.above.capacity() * size_of::<HashSet<ChunkKey>>()
+            + self.above.iter().map(|s| table_bytes::<ChunkKey>(s.capacity())).sum::<usize>()
+    }
+
     /// The level-0 brick of chunk `key`, if it holds matter as an explicit brick.
     #[must_use]
     pub fn brick(&self, key: ChunkKey) -> Option<&Brick> {
