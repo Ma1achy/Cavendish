@@ -291,17 +291,58 @@ fn the_journal_is_bounded_and_says_when_it_is_no_longer_whole() {
     assert_eq!(Engine::replay(&journal).unwrap().digest(), short.digest());
 }
 
+/// The bytes the log's messages hold (their capacities, not their lengths: a message cut to the
+/// cap but still sitting in its 50 MB buffer must count). Counts the log's own data and nothing
+/// else, so no thread of the engine's can move it.
+fn log_message_bytes(engine: &Engine) -> usize {
+    engine.log().iter().map(|entry| entry.message.capacity()).sum()
+}
+
 #[test]
 fn slow_a_long_message_does_not_grow_the_log() {
     let mut engine = Engine::new();
+    // `Engine::new` has started the forward workers on the first scene, and they allocate and
+    // free for a while (one experiment, `Engine::settle` after a `live()` sample, saw +2 KB, +458 KB
+    // and +405 KB). Let both finish, then hold both, so `live()` below moves only with the log:
+    // a hold stops the next job only, so it is the settle that drains the one already running.
+    assert!(engine.settle(LONG), "the first signal and reading arrived");
+    engine.hold_workers(true);
+    engine.hold_series(true);
     let long = "a line of an answer\n".repeat(2_500_000);
     assert_eq!(long.len(), 50_000_000);
-    let before = live();
+    // Forty messages, each cut to the cap (and its suffix), is what the log may keep. Unchanged
+    // from the first version of this test; it is exact (the cut messages fill it to within 6 KB),
+    // so it is asserted on the log's own bytes, where nothing else can add to it.
+    let bound = 40 * (cav_engine::log::MAX_MESSAGE_BYTES + 256);
+    let live_before = live();
+    let log_before = log_message_bytes(&engine);
     for _ in 0..40 {
         engine.note(Level::Info, cav_engine::Subsystem::App, long.as_str());
     }
-    let grew = live() - before;
-    assert!(grew <= 40 * (cav_engine::log::MAX_MESSAGE_BYTES + 256), "forty long messages hold {grew} bytes");
+    let kept = log_message_bytes(&engine) - log_before;
+    assert!(kept <= bound, "forty long messages hold {kept} bytes in the log, the bound is {bound}");
+    // The process's own live bytes, as a second witness that nothing but the log's text is kept
+    // (a buffer cut but not shrunk, a copy). The slack is new and stated: 1 MiB, against 0.4 MB
+    // seen from workers before they were held and the 2 GB that forty uncut messages would hold.
+    // `saturating_sub`: a block freed that was live at the sample is not growth.
+    let grew = live().saturating_sub(live_before);
+    assert!(
+        grew <= bound + MIB,
+        "forty long messages grow the process by {grew} bytes, the bound is {bound} + 1 MiB"
+    );
+    // Control: the measure sees growth. Forty messages of half the cap are kept whole, so the
+    // log's bytes rise by at least their length, and the cut ones above are not what it reads.
+    let mut small = Engine::new();
+    assert!(small.settle(LONG));
+    small.hold_workers(true);
+    small.hold_series(true);
+    let half = "b".repeat(cav_engine::log::MAX_MESSAGE_BYTES / 2);
+    let before = log_message_bytes(&small);
+    for _ in 0..40 {
+        small.note(Level::Info, cav_engine::Subsystem::App, half.as_str());
+    }
+    let whole = log_message_bytes(&small) - before;
+    assert!(whole >= 40 * half.len() && whole < kept, "{whole} bytes of whole messages, {kept} of cut ones");
     let last = engine.log().iter().next_back().unwrap().message.clone();
     assert!(last.ends_with("of 50000000 bytes kept"), "{}", &last[last.len() - 80..]);
     assert!(last.starts_with("a line of an answer\n"));

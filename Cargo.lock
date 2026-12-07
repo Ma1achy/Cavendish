@@ -275,7 +275,12 @@ dependencies = [
 name = "cav-data"
 version = "0.0.0"
 dependencies = [
+ "cav-core",
+ "cav-sim",
+ "ron",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
