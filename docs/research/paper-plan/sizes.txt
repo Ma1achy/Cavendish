@@ -1,0 +1,47 @@
+paper.pdf: 28 pages [measured]
+first page of each heading [measured]:
+  p 1  1 The question
+  p 3  2 What the instrument reads
+  p 4  4.4 Hz [derived]; near a source the response departs from sinc2 by factors of 0.3–3 above 0.3 Hz (flight over
+  p 5  3 The exact field of a polyhedron
+  p10  4 Representing a body on a grid
+  p18  5 How good is good enough: the error budget
+  p21  6 Cost and cheaper representations
+  p24  7 Limitations and future work
+  p24  A The Python cross-check
+  p25  C Mesh sources and repair
+  p25  D Reproducing this paper
+words of .tex per section, markup included [measured]:
+    547  The question
+      431  Related work, and what is new
+   1488  What the instrument reads
+     70  The exact field of a polyhedron
+      540  The closed form and its derivation
+      761  Stable evaluation in double precision
+      470  Against independent implementations and 40 digits
+      127  The engine's kernel
+      389  The derivation, machine-checked
+     47  Representing a body on a grid
+      592  What a boundary cell carries
+      372  Error orders, derived
+      879  Measured on five simple bodies
+     1164  Measured on ten shapes
+      529  Distance, orientation and motion
+      682  The mesh, not the voxels, limits the accuracy
+    220  How good is good enough: the error budget
+      737  The bias on a fitted body
+      197  Against what is not known about the body
+      558  Against what the model leaves out
+     27  Cost and cheaper representations
+      135  What the kernels cost
+      410  Error against cost
+      467  Cheaper leaves near the body
+      203  Single precision
+     59  Limitations and future work
+      283  Future work: the world octree and its read
+       89  Data and code availability
+    169  The Python cross-check
+    167  Notes on the Lean formalisation
+    346  Mesh sources and repair
+    157  Reproducing this paper
+  total 13312

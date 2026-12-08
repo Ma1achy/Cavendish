@@ -1,0 +1,7 @@
+point (x, y, z down)    prism gz     polyprism gz      polyprism / prism
+above the top     [2.0, 1.0, -1.5]   2.625639e-07   2.625639e-07   1
+above the top     [1.0, 0.3, -0.6]   1.166674e-06   1.166674e-06   1
+inside the slab   [1.0, 0.3, 0.1]  -2.808269e-07   4.164687e-05  -148
+inside the slab   [1.0, 0.3, 0.0]   7.408518e-22   3.354216e-05   nan
+below the bottom  [1.0, 0.3, 0.5]  -1.086478e-06   6.599784e-05  -60.7
+below the bottom  [0.3, 0.2, 1.0]  -2.824304e-06   6.426001e-05  -22.8
