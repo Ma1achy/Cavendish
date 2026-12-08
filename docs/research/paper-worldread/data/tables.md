@@ -126,6 +126,10 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | suzanne | 1136 | 9484 | 0 of 4 |
 | bunny | 69664 | 14152 | 4 of 4 |
 | spot | 5856 | 11302 | 0 of 4 |
+| bracket | 5280 | 9415 | 0 of 4 |
+| dragon | 49138 | 10341 | 4 of 4 |
+| armadillo | 59996 | 9964 | 4 of 4 |
+| buddha | 47974 | 7765 | 4 of 4 |
 
 
 ### The near family: error against how far the arms pass from the surface (RMS worst, rad)
@@ -156,24 +160,40 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | spot | 1/64 | 0.1 | 6.2e-7 | 3.2e-8 | 6.2e-7 | 3.2e-8 | 1.5e-8 | 3.0e-13 |
 | spot | 1/64 | 0.3 | 9.1e-8 | 3.3e-9 | 9.1e-8 | 3.3e-9 | 3.3e-9 | 1.8e-13 |
 | spot | 1/64 | 1.0 | 2.9e-9 | 2.0e-10 | 2.9e-9 | 2.0e-10 | 2.0e-10 | 3.0e-13 |
+| bracket | 1/64 | 0.03 | 1.0e-7 | 1.5e-8 | 1.0e-7 | 1.5e-8 | 7.7e-9 | 9.1e-14 |
+| bracket | 1/64 | 0.1 | 4.2e-8 | 4.3e-9 | 4.2e-8 | 4.3e-9 | 4.3e-9 | 1.9e-13 |
+| bracket | 1/64 | 0.3 | 1.8e-8 | 9.1e-10 | 1.8e-8 | 9.1e-10 | 9.1e-10 | 4.9e-13 |
+| bracket | 1/64 | 1.0 | 1.3e-9 | 8.4e-11 | 1.3e-9 | 8.4e-11 | 8.4e-11 | 5.1e-13 |
+| dragon | 1/64 | 0.03 | 2.2e-6 | n/a | n/a | n/a | n/a | n/a |
+| dragon | 1/64 | 0.1 | 8.8e-8 | n/a | n/a | n/a | n/a | n/a |
+| dragon | 1/64 | 0.3 | 2.1e-8 | n/a | n/a | n/a | n/a | n/a |
+| dragon | 1/64 | 1.0 | 1.9e-9 | n/a | n/a | n/a | n/a | n/a |
+| armadillo | 1/64 | 0.03 | 3.3e-7 | n/a | n/a | n/a | n/a | n/a |
+| armadillo | 1/64 | 0.1 | 2.7e-7 | n/a | n/a | n/a | n/a | n/a |
+| armadillo | 1/64 | 0.3 | 4.4e-8 | n/a | n/a | n/a | n/a | n/a |
+| armadillo | 1/64 | 1.0 | 2.9e-9 | n/a | n/a | n/a | n/a | n/a |
+| buddha | 1/64 | 0.03 | 5.8e-7 | n/a | n/a | n/a | n/a | n/a |
+| buddha | 1/64 | 0.1 | 1.5e-7 | n/a | n/a | n/a | n/a | n/a |
+| buddha | 1/64 | 0.3 | 8.8e-9 | n/a | n/a | n/a | n/a | n/a |
+| buddha | 1/64 | 1.0 | 8.4e-10 | n/a | n/a | n/a | n/a | n/a |
 
 ### W4: the ledger against the error, every Pieces and root read with a finite bound
 
-- reads with a finite, non-zero bound: 3594; error above bound + 2e-12 rad: **0**
-- every cell exact (bound identically 0; 280 reads): the worst error is the closed form's rounding, 3.7e-11 rad, 1.6e-10 of the signal
-- where the error is above 1e-10 rad (2623 reads): bound / error min 18.4, median 1402.5, 90th percentile 11325, max 1090955775; 1072 of 2623 within 1000
-- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 2990 reads): bound / error median 1492; within 1000 for 1212 (41 %)
-- Pieces, octupole off: bound / error median 1966.4, max 203133 (1014 reads)
-- Pieces, octupole on: bound / error median 1153.3, max 663251 (849 reads)
+- reads with a finite, non-zero bound: 4610; error above bound + 2e-12 rad: **10**
+- every cell exact (bound identically 0; 336 reads): the worst error is the closed form's rounding, 3.7e-11 rad, 6.1e-10 of the signal
+- where the error is above 1e-10 rad (3375 reads): bound / error min 18.4, median 1143.8, 90th percentile 9874, max 1090955775; 1586 of 3375 within 1000
+- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 3876 reads): bound / error median 1192; within 1000 for 1796 (46 %)
+- Pieces, octupole off: bound / error median 2192.5, max 203133 (1174 reads)
+- Pieces, octupole on: bound / error median 969.5, max 663251 (989 reads)
 
 ### W6: the layered read L(tau): worst error over bodies, pitches, placements and towers, against tau
 
 | tau (rad) | reads | worst error | above tau + 2e-12 | root | Pieces (reach 0/3/6/12/24/every) |
 |---|---|---|---|---|---|
-| 0.0001 | 288 | 2.0e-7 | 0 | 56 | 150/0/3/20/59/0 |
-| 1e-06 | 280 | 6.1e-9 | 0 | 24 | 109/0/0/0/1/146 |
-| 1e-08 | 280 | 3.2e-11 | 0 | 0 | 96/0/0/0/0/184 |
-| 1e-10 | 280 | 3.7e-11 | 0 | 0 | 56/0/0/0/0/224 |
+| 0.0001 | 392 | 4.8e-7 | 0 | 112 | 191/0/3/27/59/0 |
+| 1e-06 | 360 | 6.1e-9 | 0 | 56 | 133/0/0/0/1/170 |
+| 1e-08 | 336 | 3.2e-11 | 0 | 0 | 120/0/0/0/0/216 |
+| 1e-10 | 336 | 3.7e-11 | 0 | 0 | 72/0/0/0/0/264 |
 
 ### Far family: error against the distance from the origin, finest pitch (RMS worst, rad)
 
@@ -197,6 +217,18 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | spot | 5 | 2.2e-11 | 2.2e-11 | 6.5e-13 | 4.7e-5 |
 | spot | 10 | 8.2e-13 | 8.2e-13 | 9.0e-14 | 1.4e-6 |
 | spot | 30 | 2.4e-13 | 2.4e-13 | 2.4e-13 | 4.7e-10 |
+| bracket | 5 | 3.8e-12 | 3.8e-12 | 7.1e-13 | 3.0e-5 |
+| bracket | 10 | 2.1e-13 | 2.1e-13 | 4.4e-13 | 8.4e-7 |
+| bracket | 30 | 2.1e-12 | 2.1e-12 | 2.1e-12 | 5.1e-10 |
+| dragon | 5 | 8.7e-12 | n/a | n/a | 4.7e-6 |
+| dragon | 10 | 6.6e-13 | n/a | n/a | 1.3e-7 |
+| dragon | 30 | 5.3e-13 | n/a | n/a | 1.4e-10 |
+| armadillo | 5 | 1.3e-11 | n/a | n/a | 1.8e-5 |
+| armadillo | 10 | 2.7e-13 | n/a | n/a | 4.8e-7 |
+| armadillo | 30 | 2.5e-13 | n/a | n/a | 2.3e-10 |
+| buddha | 5 | 8.1e-12 | n/a | n/a | 1.2e-5 |
+| buddha | 10 | 1.6e-13 | n/a | n/a | 2.3e-7 |
+| buddha | 30 | 4.2e-13 | n/a | n/a | 2.9e-10 |
 
 ### Cost: one tower's read (both interferometers, Gauss order 6 on panels of 0.4 s), one thread, microseconds, least of three
 
@@ -214,6 +246,14 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | bunny | 1/64 | 10 m | 487347 | 550771 | 37831 | - | - | - | 5 | - | - |
 | spot | 1/64 | 0.3 m clear | 40066 | 35696 | 31692 | 60787 | 40020 | 13052178 | 4 | 13638721 | 12690527 |
 | spot | 1/64 | 10 m | 35104 | 35455 | 20738 | 49759 | 26667 | 12051385 | 4 | 85796 | 83096 |
+| bracket | 1/64 | 0.3 m clear | 32564 | 34258 | 24834 | 44999 | 37082 | 15612504 | 5 | 77517 | 15781207 |
+| bracket | 1/64 | 10 m | 34474 | 32283 | 17657 | 38262 | 19303 | 15113940 | 4 | 70292 | 72683 |
+| dragon | 1/64 | 0.3 m clear | 353493 | 348357 | 22383 | - | - | - | 4 | - | - |
+| dragon | 1/64 | 10 m | 448343 | 411030 | 16557 | - | - | - | 4 | - | - |
+| armadillo | 1/64 | 0.3 m clear | 447581 | 504583 | 27460 | - | - | - | 5 | - | - |
+| armadillo | 1/64 | 10 m | 449051 | 431833 | 18509 | - | - | - | 4 | - | - |
+| buddha | 1/64 | 0.3 m clear | 370007 | 388492 | 25780 | - | - | - | 5 | - | - |
+| buddha | 1/64 | 10 m | 381051 | 339272 | 11805 | - | - | - | 4 | - | - |
 
 ### W5: the root read: the least clearance (m) beyond which the error stays at most tau, by order
 

@@ -397,6 +397,42 @@ def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[
     lines += [r"\bottomrule", r"\end{tabular}"]
     (target / "tables" / "worldread-root.tex").write_text("\n".join(lines) + "\n")
 
+    # tab-budget: the budget geometry, h = 1/64 m, tower 1.5 m, RMS over four placements.
+    lines = [r"\begin{tabular}{lrrrrr}\toprule", r"body & centroid & \texttt{Second} & pieces, 3 cells & pieces + octupole & every cell\\\midrule"]
+    for b in bodies:
+        rr = near_rows(acc, b, 1 / 64, "budget")
+        vals = [err(rr, "centroid"), err(rr, "second"), err(rr, "pieces", reach=3.0, oct=0), err(rr, "pieces", reach=3.0, oct=1), err(rr, "pieces", reach=math.inf, oct=1)]
+        lines.append(b.replace("_", r"\_") + " & " + " & ".join(tex(v) for v in vals) + r"\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (target / "tables" / "worldread-budget.tex").write_text("\n".join(lines) + "\n")
+    # tab-layered: L(tau) over the five bodies and the shapes.
+    lines = [r"\begin{tabular}{rrrrrr}\toprule", r"$\tau$ (rad) & reads & worst error (rad) & above $\tau$ & by root moments & by pieces (reach 0 / 12--24 / every cell)\\\midrule"]
+    for tau in TAUS:
+        rr = [r for r in acc + shapes if r["variant"] == "layered" and r["tau"] == tau]
+        if not rr:
+            continue
+        above = sum(1 for r in rr if abs(r["err"]) > tau + FLOOR)
+        root_n = sum(1 for r in rr if r["kind"] == 0)
+        by = lambda lo, hi: sum(1 for r in rr if r["kind"] == 1 and lo <= r["reach"] <= hi)
+        lines.append(f"{tex(tau)} & {len(rr)} & {tex(max(abs(r['err']) for r in rr))} & {above} & {root_n} & {by(0, 0)} / {by(12, 24)} / {by(math.inf, math.inf)}" + r"\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (target / "tables" / "worldread-layered.tex").write_text("\n".join(lines) + "\n")
+    # tab-cost: one tower, milliseconds, 10 m from the origin and 0.3 m clear, one thread.
+    lines = [r"\begin{tabular}{lrrrrrrr}\toprule", r"body & triangles & whole mesh & \texttt{Second} & pieces + oct. & root & $L(10^{-6})$ & $L(10^{-8})$\\\midrule"]
+    for b in [x for x in PAPER_FIVE + SHAPES_MESH if any(r["body"] == x for r in costs)]:
+        hs = sorted({r["h"] for r in costs if r["body"] == b})
+        sub = [r for r in costs if r["body"] == b and close(r["h"], hs[0]) and r["family"] == "far" and close(r["d"], 10.0)]
+        if not sub:
+            continue
+
+        def ms(variant: str, **kw: object) -> str:
+            hit = where(sub, variant=variant, **kw)
+            return f"{hit[0]['us'] / 1e3:.3g}" if hit else "--"
+
+        lines.append(f"{b.replace('_', chr(92) + '_')} & {sub[0]['triangles']} & {ms('whole')} & {ms('second')} & {ms('pieces', reach=3.0, oct=1)} & {ms('root')} & {ms('layered', tau=1e-6)} & {ms('layered', tau=1e-8)}" + r"\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (target / "tables" / "worldread-cost.tex").write_text("\n".join(lines) + "\n")
+
 
 def finest(rows: list[dict], body: str) -> float | None:
     hs = [r["h"] for r in rows if r["body"] == body and r.get("p") is not None]
@@ -463,7 +499,7 @@ def main() -> None:
     if (DATA / "cav-run.json").exists() and (DATA / "harness-scenes.jsonl").exists():
         scene_table(out)
     if "--paper" in sys.argv:
-        paper_outputs(Path(sys.argv[sys.argv.index("--paper") + 1]), acc, [r for r in shapes if r.get("p") is not None and "family" in r], root, costs)
+        paper_outputs(Path(sys.argv[sys.argv.index("--paper") + 1]), acc, [r for r in shapes if r.get("p") is not None and "family" in r], root, costs + [r for r in shapes if "us" in r])
     (DATA / "tables.md").write_text("\n".join(out) + "\n")
     print("\n".join(out))
 
