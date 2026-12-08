@@ -1,0 +1,31 @@
+% Proposed replacement for Table 3 (tab:lean) of paper.tex: the statements of proofs/polyhedral-gravity,
+% 23 theorems under \#print axioms. New rows are marked (new). \input from sections/lean.tex.
+\begin{table}[tbp]\centering\small
+\caption{What is machine-checked, and what is assumed (Lean~4, Mathlib; 23 theorems audited with
+\texttt{\#print axioms}, all on Lean's three standard axioms).}\label{tab:lean}
+\begin{tabular}{>{\raggedright}p{0.4\linewidth}>{\raggedright\arraybackslash}p{0.54\linewidth}}\toprule
+statement (Lean name) & status\\\midrule
+edge integral (\ref{eq:edge}), any real inner-product space (\texttt{edge\_integral}) & proven, by FTC
+from the antiderivative; point off the edge's line\\
+log1p form and near-edge form (\ref{eq:hk}) (\texttt{edge\_integral\_log1p}, \texttt{gap\_near\_edge\_vec}) & proven; the closed form below uses the ratio form (\texttt{edgeLog}), which \texttt{edge\_integral\_log1p} proves equal to the log1p form\\
+(new) edge-length form $2\operatorname{artanh}(\ell/(r_1+r_2))$ with $\ell$ the edge's own length (\texttt{edge\_integral\_artanh}, \texttt{edge\_length}) & proven, $\ell\ge0$, point off the edge's line\\
+numerator rule $N = h_f\,2A_f$; height the same from every vertex (\texttt{numerator\_rule}, \texttt{height\_const}) & proven\\
+(new) rounding of the numerator: the triple product is within $32\varepsilon\alpha\beta\gamma$ of exact, and the offsets $(R,R,R)$ and the edges $(R,s,s)$ give $32\varepsilon R^3$ and $32\varepsilon Rs^2$ (\texttt{triple\_error}, \texttt{numerator\_error\_ratio}) & proven \textbf{under the standard rounding model} $\mathrm{fl}(x\circ y)=(x\circ y)(1+\delta)$, $|\delta|\le\varepsilon\le10^{-2}$, over $\mathbb{R}$ (inputs exact, no overflow); not a theorem about IEEE hardware or Lean's \texttt{Float}; upper bounds only\\
+(new) numerator error to solid-angle error: $\arctan$ is 1-Lipschitz; far face $\le(32\varepsilon+6\rho_0)/(\kappa(1-\rho_0))\,(s/R)^2$ for $D\ge\kappa R^3$ (\texttt{omega\_error}, \texttt{omega\_far\_field}) & proven; $D\ge\kappa R^3$ is a hypothesis\\
+$D^2+N^2 = 2\prod(r_ir_j+\vr_i\cdot\vr_j)$, factors $\ge0$; $(D,N)\neq(0,0)$ when every factor is positive (\texttt{vos\_modulus}, \texttt{vos\_ne\_zero}) & proven; that a factor vanishes only on a closed edge is \textbf{not proven}\\
+Van Oosterom--Strackee formula (\ref{eq:vos}) itself & \textbf{cited, not proven}; $\omega_f$ is
+\emph{defined} as $\int_f h/r^3\,dS$\\
+divergences: $\nabla\cdot(\vr/2r)=1/r$, $\nabla\cdot(\vr/r^3)=0$, in-plane $1/r+h^2/r^3$, $\nabla\cdot(\hat{\mathbf{e}}_k/r)$ (\texttt{Divergence.lean}) & proven, with explicit derivatives\\
+box: $U$, $\mathbf{g}$ to face integrals, $\sum$ solid angles $=0$ (\texttt{box\_potential}, \texttt{box\_attraction}, \texttt{box\_gauss}) & proven from Mathlib's divergence theorem on boxes: \textbf{no hypotheses}\\
+box faces: a rectangle's $\int dS/R$ = edge terms $- h\,\omega$; each rectangle edge in closed form
+(\texttt{rect\_face}, \texttt{rect\_edge}) & proven from Mathlib's divergence theorem in the plane:
+\textbf{no hypotheses}; not composed with \texttt{box\_potential} into one theorem\\
+(new) union of boxes: $U$ of finitely many disjoint half-open boxes is the sum of the boxes' face integrals (\texttt{voxel\_potential}) & proven, \textbf{no hypotheses} beyond $\mathbf{p}$ outside every box; faces shared by two boxes are \textbf{not} cancelled\\
+general polyhedron: eqs.~(\ref{eq:result}) and $\sum_f\omega_f=0$ outside (\texttt{potential\_faces\_edges}, \texttt{attraction\_faces\_edges}, \texttt{solid\_angles\_sum\_zero}) & proven \textbf{given} the divergence theorem for $V$ and Green's theorem on each face, stated as hypotheses; frames orthonormal (Parseval stated as a field); point outside a compact set holding the body and off every edge's line\\
+$\sum_f\omega_f = 4\pi$ inside & \textbf{not proven}\\
+pieces sum to the body; phase and its quadrature linear in $V$ with the arm trajectories fixed; exact
+pieces give the exact quadrature phase (\texttt{Superposition.lean}, \texttt{phase\_sum},
+\texttt{quadrature\_error\_additive}) & proven; superposition therefore holds at first order in the
+source, as eq.~(\ref{eq:phase})\\\bottomrule
+\end{tabular}
+\end{table}
