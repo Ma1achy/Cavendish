@@ -744,3 +744,21 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
 - The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
 - F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
+
+## From TASK-S21-10 (the light volume on the GPU)
+- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
+- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
+- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
+- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+
+## From the sound research (docs/research/audio.md, 8 Dec 2026)
+- Fill the reverb probe field on the GPU with integer atomics (exact, order-free) once the CPU cost is measured in S31-06.
+- Adaptive rectangular decomposition (ARD) for the low-frequency wave rung, 10 to 100 times cheaper than FDTD in the literature.
+- Crosstalk cancellation for loudspeakers and VBAP for 5.1 (only headphones and stereo panning are planned).
+- Humidity as a field in the air solver, for absorption that follows the weather.
+- Steam Audio built natively as a comparison oracle (never shipped).
+- An in-scene microphone or pressure sensor object that records what a point hears or feels.
+- Time-aligned HRIR interpolation measured against dense datasets (the sample-wise blend loses 3 to 9 dB at 4 kHz beyond 30 degrees).
+- A Biot-Tolstoy-Medwin check of the 3 dB gap between Maekawa and the Fresnel knife edge.
+- The `web-audio-api` crate as an alternative to a hand-written worklet host.
+- Outdoor ambient beds (birds, distant traffic) from CC0 recordings, placed by biome.
