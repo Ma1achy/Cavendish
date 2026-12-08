@@ -431,8 +431,7 @@ pub(super) mod tests {
         let view = view_at([0.0, 0.0, 0.0], 20.0);
         let views = std::slice::from_ref(&view);
         let run = |budget: u64| {
-            let mut cuts = PaneCuts::default();
-            cuts.budget = budget;
+            let mut cuts = PaneCuts { budget, ..PaneCuts::default() };
             cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
             cuts.complete();
             cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);

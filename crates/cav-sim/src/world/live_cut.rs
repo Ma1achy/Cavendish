@@ -33,7 +33,9 @@ use cav_core::voxel::coarse::CoarseCache;
 use cav_core::voxel::world::ChunkKey;
 
 use super::World;
-use super::cut::{Budget, Cut, CutOptions, CutSource, CutState, NodeInfo, NodeKey, View, WorldCut, to_error_units};
+use super::cut::{
+    Budget, Cut, CutOptions, CutSource, CutState, NodeInfo, NodeKey, View, WorldCut, to_error_units,
+};
 
 /// The most nodes a cut for a window may draw: the renderer's chunk slots and brick slots
 /// (`cav_render::world::MAX_CHUNK_SLOTS`, `MAX_BRICK_SLOTS`, each 8,192; a test in `cav-render`

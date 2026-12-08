@@ -29,7 +29,8 @@ use crate::world::{PieceKind, PieceSpec, World, WorldSpec};
 
 /// Terrain, a house and a thin wall at 0.2 m pitch (the same world as the cut's own tests).
 fn spec() -> WorldSpec {
-    let piece = |label: &str, material: usize, kind: PieceKind| PieceSpec { label: label.into(), material, kind };
+    let piece =
+        |label: &str, material: usize, kind: PieceKind| PieceSpec { label: label.into(), material, kind };
     let mut spec = world_of(
         0.2,
         vec![
@@ -81,7 +82,8 @@ fn a_live_cut_with_all_it_needs_is_the_world_cut() {
     let coarse = |c: &Cut| c.drawn.iter().copied().filter(|n| n.0 >= 1).collect::<Vec<_>>();
     assert_eq!(coarse(&run.cut), coarse(&reference), "levels 1 and up are the rule's");
     assert!(coarse(&run.cut).len() > 3, "the test needs some coarse node");
-    let fine = |c: &Cut| c.drawn.iter().copied().filter(|n| n.0 == 0).collect::<std::collections::BTreeSet<_>>();
+    let fine =
+        |c: &Cut| c.drawn.iter().copied().filter(|n| n.0 == 0).collect::<std::collections::BTreeSet<_>>();
     assert!(fine(&reference).is_subset(&fine(&run.cut)), "every chunk with matter is drawn");
     // Control: with no allowance nothing is known, and the roots alone are drawn.
     let none = LiveCut::new(world()).expect("matter");
@@ -95,7 +97,13 @@ fn a_live_cut_with_all_it_needs_is_the_world_cut() {
 fn a_cut_is_a_partition_at_every_allowance_and_grows_to_the_rule() {
     let live = LiveCut::new(world()).expect("matter");
     let v = view(live.world(), EYE);
-    let full = LiveCut::new(world()).expect("matter").cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    let full = LiveCut::new(world()).expect("matter").cut(
+        &v,
+        None,
+        CutOptions::default(),
+        &CutState::default(),
+        PLENTY,
+    );
     let mut state = CutState::default();
     let mut calls = 0;
     loop {
@@ -146,7 +154,11 @@ fn the_budget_is_in_nodes() {
     assert!(free.cut.drawn.len() > 40, "the unbudgeted cut has {} nodes", free.cut.drawn.len());
     let tight = live.cut(&v, Some(Budget { cost: 40 }), CutOptions::default(), &CutState::default(), PLENTY);
     assert!(tight.cut.cost <= 40, "cost {}", tight.cut.cost);
-    assert!(tight.cut.limited && tight.cut.tau_eff_milli > v.tau_milli, "tau_eff {}", tight.cut.tau_eff_milli);
+    assert!(
+        tight.cut.limited && tight.cut.tau_eff_milli > v.tau_milli,
+        "tau_eff {}",
+        tight.cut.tau_eff_milli
+    );
     assert_eq!(partition_defects(&live, &tight.cut.drawn), (0, 0));
     assert_eq!(tight.cut.cost, tight.cut.drawn.len() as u64, "a node costs 1");
 }
@@ -167,7 +179,13 @@ fn the_same_world_and_view_give_the_same_cut() {
     // Control: another eye gives another cut (the test is not comparing constants).
     let l = LiveCut::new(world()).expect("matter");
     let near = l.cut(&view(l.world(), eyes[0]), None, CutOptions::default(), &CutState::default(), PLENTY);
-    let far = l.cut(&view(l.world(), Vec3::new(400.0, 400.0, 60.0)), None, CutOptions::default(), &CutState::default(), PLENTY);
+    let far = l.cut(
+        &view(l.world(), Vec3::new(400.0, 400.0, 60.0)),
+        None,
+        CutOptions::default(),
+        &CutState::default(),
+        PLENTY,
+    );
     assert_ne!(near.cut.drawn, far.cut.drawn);
 }
 
