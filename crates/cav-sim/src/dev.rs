@@ -5,6 +5,7 @@
 //! moving matter; S1 adds the scenes with a point mass. Their known answers are validation cases
 //! in `read.rs`.
 
+use crate::materials::{BlendFaces, BlendSpec, ColourRuleSpec};
 use crate::{BodySpec, FloorKind, FloorSpec, Motion, SceneSpec};
 
 /// `void`: the array and nothing else.
@@ -632,6 +633,16 @@ fn material(label: &str, density: f64, colour: &str) -> crate::world::MaterialSp
     crate::world::MaterialSpec::plain(label, density, colour)
 }
 
+/// A world material with a colour rule (the beauty look's voxel colour, TASK-S21-05).
+fn ruled(label: &str, density: f64, colour: &str, rule: ColourRuleSpec) -> crate::world::MaterialSpec {
+    crate::world::MaterialSpec { colour_rule: Some(rule), ..material(label, density, colour) }
+}
+
+/// A rule of lightness jitter alone.
+fn jitter_only(jitter: f64) -> ColourRuleSpec {
+    ColourRuleSpec { jitter, blend: None }
+}
+
 /// A box piece of the S4 scenes, from its corners.
 fn block(label: &str, material: usize, lo: [f64; 3], hi: [f64; 3]) -> crate::world::PieceSpec {
     crate::world::PieceSpec {
@@ -740,10 +751,26 @@ pub fn stress_1e10() -> SceneSpec {
             supersample: 1,
             origin: [0.0; 3],
             materials: vec![
-                material("ground", 1800.0, "#708054"),
-                material("concrete", 2400.0, "#b2b0a8"),
-                material("asphalt", 2300.0, "#46484c"),
-                material("brick", 1900.0, "#9c5440"),
+                // The beauty look varies each cell's colour by these rules (TASK-S21-05); the data
+                // look never reads them. The ground shows bare rock on its steep faces; the rock is
+                // no piece's material, only the ground's blend target.
+                ruled(
+                    "ground",
+                    1800.0,
+                    "#708054",
+                    ColourRuleSpec {
+                        jitter: 0.12,
+                        blend: Some(BlendSpec {
+                            to: "rock".into(),
+                            height: None,
+                            faces: BlendFaces::Steep,
+                        }),
+                    },
+                ),
+                ruled("concrete", 2400.0, "#b2b0a8", jitter_only(0.06)),
+                ruled("asphalt", 2300.0, "#46484c", jitter_only(0.05)),
+                ruled("brick", 1900.0, "#9c5440", jitter_only(0.12)),
+                material("rock", 2600.0, "#76705c"),
             ],
             pieces,
             stream: crate::world::StreamSpec::default(),
