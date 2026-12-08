@@ -36,6 +36,8 @@ pub mod rig;
 pub mod slosh;
 
 #[cfg(test)]
+mod effects;
+#[cfg(test)]
 mod library_tests;
 #[cfg(test)]
 mod tests;
