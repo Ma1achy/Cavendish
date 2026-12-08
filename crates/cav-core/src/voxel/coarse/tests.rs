@@ -743,3 +743,97 @@ fn a_full_cells_plane_is_the_face_it_shows() {
     let (at, _) = q.residual([10.5, 10.5, 9.5]);
     assert!((at[2] - 10.0).abs() < 0.05, "the plane is at {} cells, the face is at 10", at[2]);
 }
+
+/// The mesh of brick (`level`, `key`) with its neighbours made from `src` (air where nothing is).
+fn mesh_in_world(
+    src: &PieceSource<'_>,
+    level: u8,
+    key: ChunkKey,
+    cache: &mut CoarseCache,
+    mesher: &mut mesh::Mesher,
+) -> Option<mesh::SurfaceMesh> {
+    let centre = make(src, level, key, cache)?;
+    let mut around = Vec::new();
+    for dz in -1..=1i32 {
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if (dx, dy, dz) == (0, 0, 0) {
+                    continue;
+                }
+                let k = ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
+                if let Some(b) = make(src, level, k, cache) {
+                    around.push(([dx, dy, dz], b));
+                }
+            }
+        }
+    }
+    let mut hood = mesh::Neighbourhood::alone(&centre);
+    for (d, b) in &around {
+        hood = hood.with(*d, b);
+    }
+    Some(mesher.mesh(&hood, &COLOURS))
+}
+
+/// **`LT-5` volume at every placement** (`TASK-S25-57`, moved here from `-56`; the criterion's words, written
+/// before measuring): a 10 × 9 × 5 m box drawn by the surface mesh encloses at most **1.05×** its volume at
+/// levels 1, 2 and 3 (cells 0.2, 0.4, 0.8 m), **for each of sixteen placements** against the cells. Also at
+/// least 0.95× (a mesh that shrank the box would pass the first alone). Control: the cell draw (`f ≥ 0.5`) of
+/// `-56`, which measured 1.162 at its worst placement at 0.8 m.
+#[test]
+fn the_surface_mesh_draws_a_box_at_its_volume_at_every_placement() {
+    let g = grid(0.1, 2);
+    let volume = 10.0 * 9.0 * 5.0;
+    let mut mesher = mesh::Mesher::new();
+    let mut cache = CoarseCache::new();
+    let mut worst = [(f64::MAX, 0.0f64); 3];
+    let mut cubic_worst = [0.0f64; 3];
+    for phase in 0..16usize {
+        let p = phase as f64;
+        let at = [
+            20.0 + 0.8 * (p * 0.618_034).fract(),
+            20.0 + 0.8 * (p * 0.414_214 + 0.1).fract(),
+            0.8 * (p * 0.732_051 + 0.2).fract(),
+        ];
+        let b = cuboid(at, [at[0] + 10.0, at[1] + 9.0, at[2] + 5.0]);
+        let pieces = [Piece { solid: &b, material: 1 }];
+        let src = source(&pieces, g);
+        cache.clear();
+        for level in 1..=3u8 {
+            let cell = g.pitch * f64::from(1u32 << level);
+            let (mut enclosed, mut cubic) = (0.0, 0.0);
+            for key in keys_over(
+                &g,
+                level,
+                [at[0] - 0.1, at[1] - 0.1, at[2] - 0.1],
+                [at[0] + 10.1, at[1] + 9.1, at[2] + 5.1],
+            ) {
+                if let Some(m) = mesh_in_world(&src, level, key, &mut cache, &mut mesher) {
+                    let o = [key.x, key.y, key.z].map(|k| (k * SIDE as i64) as f64);
+                    enclosed += m.signed_volume(o) * cell * cell * cell;
+                }
+                if let Some(brick) = make(&src, level, key, &mut cache) {
+                    cubic += brick.fraction.iter().filter(|&&f| f >= DRAW_FRACTION).count() as f64
+                        * cell
+                        * cell
+                        * cell;
+                }
+            }
+            let l = usize::from(level) - 1;
+            let r = enclosed / volume;
+            worst[l] = (worst[l].0.min(r), worst[l].1.max(r));
+            cubic_worst[l] = cubic_worst[l].max(cubic / volume);
+        }
+    }
+    for l in 0..3 {
+        println!(
+            "box at level {}: mesh volume {:.4} to {:.4} of the box's over 16 placements; cell draw worst {:.3}",
+            l + 1,
+            worst[l].0,
+            worst[l].1,
+            cubic_worst[l]
+        );
+        assert!(worst[l].1 <= 1.05, "level {}: a placement encloses {}", l + 1, worst[l].1);
+        assert!(worst[l].0 >= 0.95, "level {}: a placement encloses only {}", l + 1, worst[l].0);
+    }
+    assert!(cubic_worst[2] > 1.05, "control: the cell draw's worst placement is {}", cubic_worst[2]);
+}

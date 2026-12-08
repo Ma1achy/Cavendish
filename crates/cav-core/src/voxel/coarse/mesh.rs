@@ -14,11 +14,16 @@
 //!   pinch them into one; the mesh stays a manifold. On a face with two inside corners opposite
 //!   each other (the ambiguous case) the inside corners are *separated*: matter does not bridge a
 //!   diagonal, so a gap (the air under a bridge, the arch's opening) is never closed by the rule;
-//! - where a piece's crossing normals agree to [`FEATURE_COS`] it is a smooth surface and its vertex is
-//!   the mass point of the edge crossings (linear interpolation of the fraction to 0.5: exact on a
-//!   plane at any angle); where they do not it holds a feature (a box's edge or corner) and the vertex is the
-//!   minimiser of the quadratic error of its crossings' planes (a truncated eigen solve, pulled to the mass point
-//!   where the planes leave a direction free) if that lies inside the dual cell, else the mass point;
+//! - a **crossing** on a grid edge is placed by the matter in its column: where four cells in a row run from matter
+//!   to air (or back) the surface is as far along as their fractions sum to (exact for a plane at any tilt, since a cell's
+//!   fraction is the mean height of the surface over its footprint), else by the linear crossing of the fraction at 0.5
+//!   (off by up to 0.086 cell for a plane); its normal is the fraction's Sobel gradient, so it does not step with the cell grid;
+//! - where a piece's crossing normals agree to [`FEATURE_COS`] it is a smooth surface and its vertex is the mass
+//!   point of its crossings (a surface net); where they do not it holds a feature (a box's edge or corner) and the vertex
+//!   is the minimiser of the quadratic error of its crossings' planes (a truncated eigen solve, pulled to the mass
+//!   point where the planes leave a direction free) if that lies inside the dual cell, else the mass point. The planes
+//!   are the crossings' own Hermite data, not the bricks' stored quadrics: those were tried and sharpened the corner no
+//!   better, since a box edge's cell holds the blurred planes of the finest cells (`docs/slices/S25.md` §7);
 //! - each edge of the sample grid where the inside changes gets one quad from the four dual cells around it, wound
 //!   **counter-clockwise seen from outside** (the renderer's front face; `Face::Back` is culled),
 //!   split along its shorter diagonal.
@@ -164,7 +169,9 @@ impl SurfaceMesh {
             [f64::from(p[0]) + origin[0], f64::from(p[1]) + origin[1], f64::from(p[2]) + origin[2]]
         };
         self.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
                 (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
@@ -391,6 +398,7 @@ fn piece_table() -> &'static [Pieces; 256] {
             }
             let mut of_edge = [NO_PIECE; 12];
             let mut labels: Vec<u8> = Vec::new();
+            #[allow(clippy::needless_range_loop)]
             for e in 0..12 {
                 if !crosses(e) {
                     continue;
@@ -422,25 +430,33 @@ struct Crossing {
 #[derive(Clone, Copy)]
 struct Record {
     first: u32,
+    slot: u32,
+    /// The dual cell's lowest sample, window units.
+    w: [u8; 3],
     mask: u8,
 }
 
 /// Makes surface meshes, keeping its working memory between bricks (a worker holds one).
 pub struct Mesher {
     fraction: Vec<f32>,
-    material: Vec<u8>,
-    weight: Vec<f32>,
     inside: Vec<u8>,
     gradient_slot: Vec<u32>,
     gradients: Vec<[f64; 3]>,
+    gradient_keys: Vec<u32>,
     edge_slot: Vec<u32>,
     crossings: Vec<Crossing>,
+    edge_keys: Vec<u32>,
+    /// Per row of the window along x (`y + 36 z`): 0 all air, 1 all matter, 2 both.
+    row_state: Vec<u8>,
     records: Vec<Record>,
     record_of: Vec<u32>,
     /// Control arms of the tests: one vertex a dual cell (plain dual contouring, which pinches).
     pub(crate) single_vertex: bool,
     /// Control arm of the tests: do not clear the working memory between bricks.
     pub(crate) skip_reset: bool,
+    /// Control arm and switch: place a crossing by the matter in its column (on), or by the fraction's linear
+    /// crossing of 0.5 alone (off).
+    pub(crate) exact_columns: bool,
 }
 
 impl Default for Mesher {
@@ -455,17 +471,19 @@ impl Mesher {
     pub fn new() -> Self {
         Self {
             fraction: vec![0.0; WINDOW_CELLS],
-            material: vec![0; WINDOW_CELLS],
-            weight: vec![0.0; WINDOW_CELLS],
             inside: vec![0; WINDOW_CELLS],
             gradient_slot: vec![NONE; WINDOW_CELLS],
             gradients: Vec::new(),
+            gradient_keys: Vec::new(),
             edge_slot: vec![NONE; 3 * WINDOW_CELLS],
             crossings: Vec::new(),
+            edge_keys: Vec::new(),
+            row_state: vec![0; WINDOW * WINDOW],
             records: Vec::new(),
             record_of: vec![NONE; DUALS * DUALS * DUALS],
             single_vertex: false,
             skip_reset: false,
+            exact_columns: true,
         }
     }
 
@@ -493,18 +511,28 @@ impl Mesher {
         self.fill_window(hood);
         let mut mesh =
             SurfaceMesh { level: brick.level, key: brick.key, vertices: Vec::new(), indices: Vec::new() };
-        self.make_vertices(colours, &mut mesh);
+        let t1 = std::time::Instant::now();
+        self.make_vertices(hood, colours, &mut mesh);
+        let t2 = std::time::Instant::now();
         self.make_quads(&mut mesh);
+        if std::env::var("MESHPROF").is_ok() {
+            eprintln!(
+                "vertices {:?} quads {:?}: {} verts {} crossings {} grads {} tris",
+                t2 - t1,
+                t2.elapsed(),
+                mesh.vertices.len(),
+                self.crossings.len(),
+                self.gradients.len(),
+                mesh.triangle_count()
+            );
+        }
         self.reset();
         mesh
     }
 
-    /// Copies the brick and its neighbours' cells into the window (`fraction`, the material and its
-    /// weight), air where a neighbour is absent.
+    /// Copies the brick and its neighbours' fractions into the window, air where a neighbour is absent.
     fn fill_window(&mut self, hood: &Neighbourhood<'_>) {
         self.fraction.fill(0.0);
-        self.material.fill(0);
-        self.weight.fill(0.0);
         // For each axis the three bands of the window: (neighbour offset, window range, cell range).
         let band = |d: i32| -> (usize, usize, usize) {
             match d {
@@ -523,10 +551,6 @@ impl Mesher {
                             let src = super::index([cx, cy + y, cz + z]);
                             let dst = wx + WINDOW * (wy + y + WINDOW * (wz + z));
                             self.fraction[dst..dst + nx].copy_from_slice(&b.fraction[src..src + nx]);
-                            self.material[dst..dst + nx].copy_from_slice(&b.material[src..src + nx]);
-                            for x in 0..nx {
-                                self.weight[dst + x] = b.mass[src + x].abs() as f32;
-                            }
                         }
                     }
                 }
@@ -535,6 +559,17 @@ impl Mesher {
         for (s, &f) in self.inside.iter_mut().zip(&self.fraction) {
             *s = u8::from(f >= DRAW_FRACTION);
         }
+        for (r, state) in self.row_state.iter_mut().enumerate() {
+            let row = &self.inside[r * WINDOW..(r + 1) * WINDOW];
+            let n: usize = row.iter().map(|&v| usize::from(v)).sum();
+            *state = if n == 0 {
+                0
+            } else if n == WINDOW {
+                1
+            } else {
+                2
+            };
+        }
     }
 
     /// Clears what a mesh's making set, for the next brick.
@@ -542,13 +577,21 @@ impl Mesher {
         if self.skip_reset {
             return;
         }
-        // Only the entries a mesh touched are cleared: the crossings and gradients say which.
-        self.gradient_slot.fill(NONE);
-        self.edge_slot.fill(NONE);
+        // Only the entries a mesh touched are cleared.
+        for &i in &self.gradient_keys {
+            self.gradient_slot[i as usize] = NONE;
+        }
+        for &i in &self.edge_keys {
+            self.edge_slot[i as usize] = NONE;
+        }
+        for r in &self.records {
+            self.record_of[r.slot as usize] = NONE;
+        }
+        self.gradient_keys.clear();
+        self.edge_keys.clear();
         self.gradients.clear();
         self.crossings.clear();
         self.records.clear();
-        self.record_of.fill(NONE);
     }
 
     /// The Sobel gradient of the fraction at window sample `q` (1-2-1 weights across), cached.
@@ -557,22 +600,30 @@ impl Mesher {
         if self.gradient_slot[i] != NONE {
             return self.gradients[self.gradient_slot[i] as usize];
         }
-        let f = |x: usize, y: usize, z: usize| f64::from(self.fraction[x + WINDOW * (y + WINDOW * z)]);
-        const W: [f64; 3] = [1.0, 2.0, 1.0];
-        let mut g = [0.0f64; 3];
-        for (ib, wb) in W.iter().enumerate() {
-            for (ic, wc) in W.iter().enumerate() {
-                let w = wb * wc;
-                let (b, c) = (ib, ic);
-                g[0] +=
-                    w * (f(q[0] + 1, q[1] + b - 1, q[2] + c - 1) - f(q[0] - 1, q[1] + b - 1, q[2] + c - 1));
-                g[1] +=
-                    w * (f(q[0] + b - 1, q[1] + 1, q[2] + c - 1) - f(q[0] + b - 1, q[1] - 1, q[2] + c - 1));
-                g[2] +=
-                    w * (f(q[0] + b - 1, q[1] + c - 1, q[2] + 1) - f(q[0] + b - 1, q[1] + c - 1, q[2] - 1));
+        let g = {
+            // The 27 fractions of the cell's neighbourhood, one slice a row along x.
+            let mut v = [[[0.0f64; 3]; 3]; 3];
+            for (b, plane) in v.iter_mut().enumerate() {
+                for (c, row) in plane.iter_mut().enumerate() {
+                    let at = (q[0] - 1) + WINDOW * ((q[1] + b - 1) + WINDOW * (q[2] + c - 1));
+                    let s = &self.fraction[at..at + 3];
+                    *row = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2])];
+                }
             }
-        }
+            const W: [f64; 3] = [1.0, 2.0, 1.0];
+            let mut g = [0.0f64; 3];
+            for (j, wj) in W.iter().enumerate() {
+                for (k, wk) in W.iter().enumerate() {
+                    let w = wj * wk;
+                    g[0] += w * (v[j][k][2] - v[j][k][0]);
+                    g[1] += w * (v[2][k][j] - v[0][k][j]);
+                    g[2] += w * (v[k][2][j] - v[k][0][j]);
+                }
+            }
+            g
+        };
         self.gradient_slot[i] = self.gradients.len() as u32;
+        self.gradient_keys.push(i as u32);
         self.gradients.push(g);
         g
     }
@@ -588,7 +639,29 @@ impl Mesher {
         q1[axis] += 1;
         let at = |s: &Self, q: [usize; 3]| f64::from(s.fraction[q[0] + WINDOW * (q[1] + WINDOW * q[2])]);
         let (f0, f1) = (at(self, q), at(self, q1));
-        let t = ((f64::from(DRAW_FRACTION) - f0) / (f1 - f0)).clamp(0.0, 1.0);
+        let iso = f64::from(DRAW_FRACTION);
+        let mut t = ((iso - f0) / (f1 - f0)).clamp(0.0, 1.0);
+        // Where the column through this edge runs from matter to air (or back) over four cells, the
+        // matter in it says where the surface is (exact for a plane at any tilt: a cell's fraction is
+        // its footprint's mean height); otherwise the linear crossing of the fraction (off by up to
+        // 0.086 cell for a plane) stands.
+        if self.exact_columns {
+            let step = |k: i32| {
+                let mut r = q;
+                r[axis] = (q[axis] as i32 + k) as usize;
+                f64::from(self.fraction[r[0] + WINDOW * (r[1] + WINDOW * r[2])])
+            };
+            let (a, b) = (step(-1), step(2));
+            const EDGE: f64 = 1e-3;
+            let sum = a + f0 + f1 + b;
+            if f0 >= iso && a >= 1.0 - EDGE && b <= EDGE {
+                // Matter below: its surface is `sum` above the start of cell `q − 1`; `t` from `q`'s centre.
+                t = (sum - 1.5).clamp(0.0, 1.0);
+            } else if f0 < iso && a <= EDGE && b >= 1.0 - EDGE {
+                // Matter above: the surface is `sum` below the end of cell `q + 2`.
+                t = (2.5 - sum).clamp(0.0, 1.0);
+            }
+        }
         let mut position = [0, 1, 2].map(|a| q[a] as f64 - PAD as f64 + 0.5);
         position[axis] += t;
         let (g0, g1) = (self.gradient(q), self.gradient(q1));
@@ -605,21 +678,33 @@ impl Mesher {
         };
         let c = Crossing { position, normal };
         self.edge_slot[i] = self.crossings.len() as u32;
+        self.edge_keys.push(i as u32);
         self.crossings.push(c);
         c
     }
 
     /// Makes a vertex for every piece of surface of every dual cell.
-    fn make_vertices(&mut self, colours: &[[u8; 3]], mesh: &mut SurfaceMesh) {
-        // Dual cell lowest corners run window 1..=33 (cell units −1..=31).
+    fn make_vertices(&mut self, hood: &Neighbourhood<'_>, colours: &[[u8; 3]], mesh: &mut SurfaceMesh) {
+        // Dual cell lowest corners run window 1..=33 (cell units −1..=31). A row of cells whose four
+        // rows of samples are all air or all matter holds no surface: skipped without a look.
         for wz in 1..=SIDE + 1 {
             for wy in 1..=SIDE + 1 {
+                let rows = [
+                    wy + WINDOW * wz,
+                    wy + 1 + WINDOW * wz,
+                    wy + WINDOW * (wz + 1),
+                    wy + 1 + WINDOW * (wz + 1),
+                ];
+                let states = rows.map(|r| self.row_state[r]);
+                if states[0] != 2 && states.iter().all(|&v| v == states[0]) {
+                    continue;
+                }
                 for wx in 1..=SIDE + 1 {
                     let mut mask = 0usize;
-                    for c in 0..8 {
-                        let o = corner_offset(c);
-                        let s = self.inside[(wx + o[0]) + WINDOW * ((wy + o[1]) + WINDOW * (wz + o[2]))];
-                        mask |= usize::from(s) << c;
+                    for (k, &r) in rows.iter().enumerate() {
+                        let base = r * WINDOW + wx;
+                        mask |= usize::from(self.inside[base]) << (2 * k);
+                        mask |= usize::from(self.inside[base + 1]) << (2 * k + 1);
                     }
                     if mask == 0 || mask == 255 {
                         continue;
@@ -627,7 +712,7 @@ impl Mesher {
                     let pieces = self.pieces_of(mask);
                     let first = mesh.vertices.len() as u32;
                     for piece in 0..pieces.count {
-                        let vertex = self.vertex([wx, wy, wz], mask, piece, &pieces, colours);
+                        let vertex = self.vertex(hood, [wx, wy, wz], mask, piece, &pieces, colours);
                         mesh.vertices.push(SurfaceVertex {
                             flags: vertex.flags | if pieces.count > 1 { FLAG_SPLIT } else { 0 },
                             ..vertex
@@ -635,7 +720,12 @@ impl Mesher {
                     }
                     let slot = (wx - 1) + DUALS * ((wy - 1) + DUALS * (wz - 1));
                     self.record_of[slot] = self.records.len() as u32;
-                    self.records.push(Record { first, mask: mask as u8 });
+                    self.records.push(Record {
+                        first,
+                        slot: slot as u32,
+                        w: [wx as u8, wy as u8, wz as u8],
+                        mask: mask as u8,
+                    });
                 }
             }
         }
@@ -644,25 +734,30 @@ impl Mesher {
     /// The vertex of piece `piece` of the dual cell whose lowest sample is window `w`.
     fn vertex(
         &mut self,
+        hood: &Neighbourhood<'_>,
         w: [usize; 3],
         mask: usize,
         piece: u8,
         pieces: &Pieces,
         colours: &[[u8; 3]],
     ) -> SurfaceVertex {
-        let mut points: Vec<Crossing> = Vec::with_capacity(6);
+        let mut points = [Crossing { position: [0.0; 3], normal: [0.0; 3] }; 12];
+        let mut count = 0;
+        #[allow(clippy::needless_range_loop)]
         for e in 0..12 {
             if pieces.of_edge[e] != piece {
                 continue;
             }
             let (c0, _) = edge_corners(e);
             let o = corner_offset(c0);
-            points.push(self.crossing([w[0] + o[0], w[1] + o[1], w[2] + o[2]], e / 4));
+            points[count] = self.crossing([w[0] + o[0], w[1] + o[1], w[2] + o[2]], e / 4);
+            count += 1;
         }
-        let n = points.len() as f64;
+        let points = &points[..count];
+        let n = count as f64;
         let mut mass_point = [0.0f64; 3];
         let mut normal_sum = [0.0f64; 3];
-        for p in &points {
+        for p in points {
             for a in 0..3 {
                 mass_point[a] += p.position[a] / n;
                 normal_sum[a] += p.normal[a];
@@ -672,43 +767,57 @@ impl Mesher {
             (normal_sum[0] * normal_sum[0] + normal_sum[1] * normal_sum[1] + normal_sum[2] * normal_sum[2])
                 .sqrt();
         let mean = if l > 1e-12 { normal_sum.map(|c| c / l) } else { [0.0, 0.0, 1.0] };
+        let mut position = mass_point;
+        let mut flags = 0;
+        let inside_cell = |x: [f64; 3]| {
+            (0..3).all(|a| {
+                let lo = w[a] as f64 - PAD as f64 + 0.5;
+                x[a] >= lo && x[a] <= lo + 1.0
+            })
+        };
+        // A feature: the crossings' normals disagree by more than `FEATURE_COS`.
         let feature = points
             .iter()
             .any(|p| p.normal[0] * mean[0] + p.normal[1] * mean[1] + p.normal[2] * mean[2] < FEATURE_COS);
-        let mut position = mass_point;
-        let mut flags = 0;
         if feature {
-            let x = minimise(&points, mass_point);
-            // A solution outside the dual cell (from the centre of its lowest sample to the centre of its
-            // highest) means the planes disagree too much to name one point (a thin, strongly curved
-            // piece): keep the mass point, which is always inside.
-            let inside = (0..3).all(|a| {
-                let lo = w[a] as f64 - PAD as f64 + 0.5;
-                x[a] >= lo && x[a] <= lo + 1.0
-            });
-            if inside {
+            let x = minimise(points, mass_point);
+            // A solution outside the dual cell means the planes disagree too much to name one point (a
+            // thin, strongly curved piece): keep the mass point, which is always inside.
+            if inside_cell(x) {
                 position = x;
                 flags |= FLAG_FEATURE;
             }
         }
         // The mass-majority material of the inside corners.
-        let mut tally: Vec<(u8, f32, f32)> = Vec::with_capacity(8);
+        let mut tally = [(0u8, 0.0f32, 0.0f32); 8];
+        let mut kinds = 0;
         for c in 0..8 {
             if (mask >> c) & 1 == 0 {
                 continue;
             }
             let o = corner_offset(c);
-            let i = (w[0] + o[0]) + WINDOW * ((w[1] + o[1]) + WINDOW * (w[2] + o[2]));
-            let (m, score, vol) = (self.material[i], self.weight[i], self.fraction[i]);
-            match tally.iter_mut().find(|t| t.0 == m) {
+            let r = [0, 1, 2].map(|k| (w[k] + o[k]) as i64 - PAD as i64);
+            let (brick, cell) = if r.iter().all(|&v| (0..SIDE as i64).contains(&v)) {
+                (hood.centre(), super::index(r.map(|v| v as usize)))
+            } else {
+                let d = r.map(|v| v.div_euclid(SIDE as i64) as i32);
+                let cell = super::index(r.map(|v| v.rem_euclid(SIDE as i64) as usize));
+                let Some(brick) = hood.bricks[Neighbourhood::slot(d)] else { continue };
+                (brick, cell)
+            };
+            let (m, score, vol) = (brick.material[cell], brick.mass[cell].abs() as f32, brick.fraction[cell]);
+            match tally[..kinds].iter_mut().find(|t| t.0 == m) {
                 Some(t) => {
                     t.1 += score;
                     t.2 += vol;
                 }
-                None => tally.push((m, score, vol)),
+                None => {
+                    tally[kinds] = (m, score, vol);
+                    kinds += 1;
+                }
             }
         }
-        let best = tally
+        let best = tally[..kinds]
             .iter()
             .fold(None::<&(u8, f32, f32)>, |b, t| match b {
                 Some(x) if (x.1, x.2) > (t.1, t.2) || ((x.1, x.2) == (t.1, t.2) && x.0 <= t.0) => Some(x),
@@ -731,54 +840,51 @@ impl Mesher {
         }
     }
 
-    /// The quads over every grid edge the brick owns where the inside changes.
+    /// The quads over every grid edge the brick owns (it starts at one of the brick's own samples) where the
+    /// inside changes: found from the dual cells that hold a surface, each owning the three edges that leave its
+    /// lowest sample.
     fn make_quads(&mut self, mesh: &mut SurfaceMesh) {
-        for z in 0..SIDE {
-            for y in 0..SIDE {
-                for x in 0..SIDE {
-                    let q = [x + PAD, y + PAD, z + PAD];
-                    let here = self.inside[q[0] + WINDOW * (q[1] + WINDOW * q[2])];
-                    for axis in 0..3 {
-                        let mut q1 = q;
-                        q1[axis] += 1;
-                        if self.inside[q1[0] + WINDOW * (q1[1] + WINDOW * q1[2])] == here {
-                            continue;
-                        }
-                        let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
-                        let mut ids = [0u32; 4];
-                        for (k, (db, dc)) in
-                            [(0usize, 0usize), (1, 0), (1, 1), (0, 1)].into_iter().enumerate()
-                        {
-                            let mut w = q;
-                            w[b] -= db;
-                            w[c] -= dc;
-                            let slot = (w[0] - 1) + DUALS * ((w[1] - 1) + DUALS * (w[2] - 1));
-                            let r = self.records[self.record_of[slot] as usize];
-                            let piece = self.pieces_of(usize::from(r.mask)).of_edge[4 * axis + db + 2 * dc];
-                            debug_assert_ne!(piece, NO_PIECE, "a crossing edge belongs to a piece");
-                            ids[k] = r.first + u32::from(piece);
-                        }
-                        // Counter-clockwise about +axis; reversed when the inside is on the high side.
-                        if here == 0 {
-                            ids.reverse();
-                        }
-                        let d = |i: usize, j: usize| {
-                            let (p, q) = (
-                                mesh.vertices[ids[i] as usize].position,
-                                mesh.vertices[ids[j] as usize].position,
-                            );
-                            (0..3).map(|a| (p[a] - q[a]) * (p[a] - q[a])).sum::<f32>()
-                        };
-                        let tris = if d(0, 2) <= d(1, 3) {
-                            [[ids[0], ids[1], ids[2]], [ids[0], ids[2], ids[3]]]
-                        } else {
-                            [[ids[1], ids[2], ids[3]], [ids[1], ids[3], ids[0]]]
-                        };
-                        for t in tris {
-                            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
-                                mesh.indices.extend_from_slice(&t);
-                            }
-                        }
+        let own = PAD..PAD + SIDE;
+        for ri in 0..self.records.len() {
+            let r = self.records[ri];
+            let w = r.w.map(usize::from);
+            if !w.iter().all(|v| own.contains(v)) {
+                continue;
+            }
+            let here = r.mask & 1;
+            for axis in 0..3 {
+                if (r.mask >> (1 << axis)) & 1 == here {
+                    continue;
+                }
+                let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut ids = [0u32; 4];
+                for (k, (db, dc)) in [(0usize, 0usize), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
+                    let mut v = w;
+                    v[b] -= db;
+                    v[c] -= dc;
+                    let slot = (v[0] - 1) + DUALS * ((v[1] - 1) + DUALS * (v[2] - 1));
+                    let n = self.records[self.record_of[slot] as usize];
+                    let piece = self.pieces_of(usize::from(n.mask)).of_edge[4 * axis + db + 2 * dc];
+                    debug_assert_ne!(piece, NO_PIECE, "a crossing edge belongs to a piece");
+                    ids[k] = n.first + u32::from(piece);
+                }
+                // Counter-clockwise about +axis; reversed when the inside is on the high side.
+                if here == 0 {
+                    ids.reverse();
+                }
+                let d = |i: usize, j: usize| {
+                    let (p, q) =
+                        (mesh.vertices[ids[i] as usize].position, mesh.vertices[ids[j] as usize].position);
+                    (0..3).map(|a| (p[a] - q[a]) * (p[a] - q[a])).sum::<f32>()
+                };
+                let tris = if d(0, 2) <= d(1, 3) {
+                    [[ids[0], ids[1], ids[2]], [ids[0], ids[2], ids[3]]]
+                } else {
+                    [[ids[1], ids[2], ids[3]], [ids[1], ids[3], ids[0]]]
+                };
+                for t in tris {
+                    if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                        mesh.indices.extend_from_slice(&t);
                     }
                 }
             }

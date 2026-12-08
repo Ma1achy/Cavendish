@@ -4,7 +4,9 @@
 //! **Pass criteria, written before measuring** (from `docs/research/lod-transitions.md` §5.2, §5.4, §6):
 //!
 //! - **Plane** (`LT-3`'s plane, the note's 0.086 cell): on a plane tilted by `(0.2, 0.1)`, away from the brick's
-//!   faces, every vertex lies within **0.1 cell** of it. Control: the dual cells' centres (where a
+//!   faces, every vertex lies within **0.1 cell** of it. (Added after the box's volume was measured: with the
+//!   matter in each column placing a crossing, the plane is exact, within 1e-3 cell; the linear crossing alone is
+//!   off by 0.065, its control.) Control: the dual cells' centres (where a
 //!   cubic rule puts the surface) are more than 0.2 cell off somewhere.
 //! - **`LT-4` no terraces**: over a 3° plane and a 10-cell hill (slopes to about 40°), away from the faces, the
 //!   angle between each triangle's normal and the true terrain's at its centre is **at most 10°** and each
@@ -125,7 +127,7 @@ fn edge_counts(meshes: &[&SurfaceMesh]) -> std::collections::BTreeMap<(Id, Id), 
                 (g, *n - 1)
             })
             .collect();
-        for t in mesh.indices.chunks_exact(3) {
+        for t in mesh.indices.as_chunks::<3>().0 {
             for k in 0..3 {
                 let (a, b) = (ids[t[k] as usize], ids[t[(k + 1) % 3] as usize]);
                 let (key, forward) = if a < b { ((a, b), true) } else { ((b, a), false) };
@@ -166,8 +168,23 @@ fn a_plane_is_placed_to_a_tenth_of_a_cell() {
         .filter(|v| interior(v.position))
         .map(|v| off(v.cell.map(|c| f64::from(c) + 1.0)).abs())
         .fold(0.0, f64::max);
-    println!("plane: worst vertex {worst:.4} cell off; the dual cells' centres {control:.3}");
+    // The linear crossing of the fraction alone (the column rule off) is the note's 0.086 cell.
+    let mut linear = Mesher::new();
+    linear.exact_columns = false;
+    let rough = linear.mesh(&Neighbourhood::alone(&brick), &COLOURS);
+    let rough_worst = rough
+        .vertices
+        .iter()
+        .filter(|v| interior(v.position))
+        .map(|v| off(v.position.map(f64::from)).abs())
+        .fold(0.0, f64::max);
+    println!(
+        "plane: worst vertex {worst:.4} cell off; linear crossings {rough_worst:.4}; the dual cells' centres {control:.3}"
+    );
     assert!(worst <= 0.1, "vertex {worst} cell off the plane");
+    // With the matter in each column the plane is exact to the fraction's rounding (`f32`).
+    assert!(worst <= 1e-3, "the column rule leaves {worst} cell");
+    assert!(rough_worst > 0.03 && rough_worst <= 0.1, "control: the linear crossing is {rough_worst} off");
     assert!(control > 0.2, "control: the lattice corners are {control} off");
 }
 
@@ -416,11 +433,73 @@ fn the_same_brick_gives_the_same_bits_whatever_the_mesher_made_before() {
     let mut dirty = Mesher::new();
     dirty.skip_reset = true;
     let _ = dirty.mesh(&Neighbourhood::alone(&b), &COLOURS);
-    let bad = dirty.mesh(&Neighbourhood::alone(&a), &COLOURS);
-    assert_ne!(first, bad, "control: an uncleared mesher should differ");
+    // It panics on a stale index or gives another mesh; either is the property failing.
+    let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dirty.mesh(&Neighbourhood::alone(&a), &COLOURS)
+    }))
+    .is_ok_and(|m| m == first);
+    assert!(!broken, "control: an uncleared mesher should not give the same mesh");
 }
 
 fn hill_inside() -> impl Fn([f64; 3]) -> bool {
     let t = hill();
     move |p| p[2] < (t.height)(p[0], p[1])
+}
+
+/// **Build cost** (the task's "≤ 0.5 ms a brick off the frame"; written before measuring): the median of 200
+/// meshes of a hill brick with its 26 neighbours (a surface of about 2,000 vertices and 3,700 triangles, a dense
+/// brick: the hill's top across the whole brick) on a [`Mesher`] kept between bricks is **at most 0.5 ms** in an
+/// optimised build. The clock is only asserted in release (`cargo test --release -p cav-core`): there it is
+/// held at 1.0 ms, **twice the target, as a regression guard that a busy machine does not trip**, and the number
+/// is printed (0.44 to 0.47 ms on the cloud box that built this: the target is met by a margin the machine's noise can
+/// eat, which the report says). Control: a fresh `Mesher` a brick (the working memory, 1.4 MB, allocated
+/// and cleared each time) is slower by at least 10 % at the fastest of the 200 runs, which is why a worker keeps one.
+#[test]
+fn slow_a_brick_is_meshed_in_half_a_millisecond() {
+    // A hill whose top is in the brick's middle, the 26 neighbours made (below it solid, above it air): the surface
+    // is the hill alone, as in a world, not the brick's own faces.
+    let terrain = hill();
+    let bricks: Vec<([i32; 3], CoarseBrick)> = (-1..=1)
+        .flat_map(|dz| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| [dx, dy, dz])))
+        .map(|d| {
+            let key = ChunkKey::new(i64::from(d[0]), i64::from(d[1]), i64::from(d[2]));
+            (d, column_field(0, key, &|x, y| (terrain.height)(x, y)))
+        })
+        .collect();
+    let centre = &bricks[13].1;
+    let mut hood = Neighbourhood::alone(centre);
+    for (d, b) in &bricks {
+        hood = hood.with(*d, b);
+    }
+    let mut mesher = Mesher::new();
+    let mut run = |fresh: bool| -> Vec<f64> {
+        let mut times: Vec<f64> = (0..200)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let m =
+                    if fresh { Mesher::new().mesh(&hood, &COLOURS) } else { mesher.mesh(&hood, &COLOURS) };
+                let t = start.elapsed().as_secs_f64() * 1e3;
+                assert!(m.triangle_count() > 1000, "{}", m.triangle_count());
+                t
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times
+    };
+    let kept = run(false);
+    let fresh = run(true);
+    let median = kept[100];
+    println!(
+        "mesh of a hill brick: kept mesher median {median:.3} ms (min {:.3}, max {:.3}); fresh mesher min {:.3}",
+        kept[0], kept[199], fresh[0]
+    );
+    if !cfg!(debug_assertions) {
+        assert!(median <= 1.0, "a brick takes {median} ms");
+        assert!(
+            fresh[0] >= 1.1 * kept[0],
+            "control: a fresh mesher ({}) should cost more than a kept one ({})",
+            fresh[0],
+            kept[0]
+        );
+    }
 }
