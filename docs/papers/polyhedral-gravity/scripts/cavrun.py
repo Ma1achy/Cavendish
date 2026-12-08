@@ -137,9 +137,10 @@ def run(name: str, duration: float, towers: list[tuple[tuple[float, float, float
 
 
 def read(bundle: pathlib.Path, towers: int) -> Shots:
-    """The bundle's `detector_time.npy` and `signal.npy` as `[shot, tower]` arrays (launch times, rad)."""
+    """The bundle's `detector_time.npy` and `signal.npy`, both `[shot, tower]` (readout times, rad), as
+    launch times and phases; a shot a tower does not have is NaN."""
     t = np.load(bundle / "detector_time.npy")
     s = np.load(bundle / "signal.npy")
-    t = t.reshape(-1, towers) if t.ndim == 1 or t.shape[-1] != towers else t
-    s = s.reshape(t.shape)
+    if t.shape[1] != towers or s.shape != t.shape:
+        raise ValueError(f"bundle {bundle}: shapes {t.shape}, {s.shape} for {towers} towers")
     return Shots(launch=t - 2.0 * HALF, phase=s)
