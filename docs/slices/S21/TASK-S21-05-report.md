@@ -89,3 +89,16 @@ ground's steps; no sparkle in the far view (the fade).
 ## Checks run here
 
 See the slice notes (`docs/slices/S21.md` section 7) for the list and the pre-existing failures on this box.
+
+
+## Checks run here (no GPU, no winit)
+
+- `cargo test -p cav-render --lib` (95 passed, 1 ignored) and `--test wgsl_grammar`; `cargo test -p cav-sim --test colour_rules` (4); `cargo test -p cav-engine -- --skip gpu_` (all pass); `cargo test -p cav prof_tests` (the three non-gpu pass; no counter or span was added); `slow_the_undo_history_is_bounded_by_bytes` passes (the rule is a `Vec` beside `glow`, not an inline field).
+- `cargo clippy --workspace --exclude cav-app --all-targets -- -D warnings` and `cargo fmt --check`: clean.
+- `cargo test -p cav-sim --lib` (465 passed): two failures, both **pre-existing on this Linux box** (the platform's sin/cos): `dev::the_s1_scene_files_are_their_builders` (`cut-cells`) and `spec::folders_save_and_cost_nothing_unused`, whose hash is `11535635088860653287` on `origin/main` and on this branch alike (checked in a worktree of main).
+- `cargo xtask quick` cannot finish here: `cav-app` does not compile (winit's platform) and pyright fails on `python/tests/test_figures.py`, neither near this change.
+- No speed claim is made: the data look takes one uniform branch; the beauty look's added cost is unmeasured (no GPU). The coordinator should read `gpu.scene` before and after on the owner's PC.
+
+## Merge notes
+
+Built on `task/TASK-S25-48` (PR 370) and merged `origin/task/TASK-S21-06` (the `LookSpec`); both merge again when they move, and `origin/main` was merged last at the head of this branch. After 370 and S21-06 merge, their commits drop out of this PR's diff.
