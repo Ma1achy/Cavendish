@@ -1678,7 +1678,7 @@ struct WorldUniform {
     /// thin faces as they are).
     tests: [u32; 4],
     /// x: 1 to vary each cell's colour by its material's rule (TASK-S21-05, `voxel_colour.wgsl`),
-    /// the beauty look's `voxel_colour` layer, else 0; y: the target's height above the world's
+    /// the beauty look's `voxel_colour` layer on a world with a rule, else 0; y: the target's height above the world's
     /// origin plane, metres; z, w: 0.
     colour: [f32; 4],
 }
@@ -4167,6 +4167,9 @@ impl WorldGpu {
                 *ring = [at.x as f32, at.y as f32, at.z as f32, 0.0];
             }
         }
+        // Voxel colour is on only where the look asks and the world has a rule: the buffer is then
+        // this frame's, and a world with none never reads a stale one (TASK-S21-05).
+        let rules_on = look.voxel_colour && !frame.colour_rules.is_empty();
         let uniform = WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye[0], eye[1], eye[2], ortho],
@@ -4187,7 +4190,7 @@ impl WorldGpu {
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
             ],
-            colour: [f32::from(u8::from(look.voxel_colour)), camera.origin.z as f32, 0.0, 0.0],
+            colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -4207,7 +4210,7 @@ impl WorldGpu {
         }
         // The colour rules go in a buffer of their own, only for a look that reads them: the data
         // look writes nothing and its shader never reads the buffer (TASK-S21-05).
-        if look.voxel_colour && !frame.colour_rules.is_empty() {
+        if rules_on {
             let rules = colour_rules_table(&frame.colour_rules);
             crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(&rules));
             uploaded_bytes += size_of_val(&rules) as u64;
