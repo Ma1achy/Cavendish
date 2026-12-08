@@ -27,7 +27,8 @@
 //! `docs/research/paper-worldread/data/<name>.jsonl`. Environment: `CAV_WORLDREAD_BODIES` (comma
 //! list, default the paper's five), `CAV_WORLDREAD_MESHES` (a directory of
 //! `<name>/triangles.npy`, from `docs/research/paper-worldread/export_meshes.py`; the meshes are
-//! never committed), `CAV_WORLDREAD_OUT` (the file's name stem).
+//! never committed), `CAV_WORLDREAD_OUT` (the file's name stem), `CAV_WORLDREAD_THREADS` (workers; one for a body
+//! whose pieces are large, else memory runs out).
 
 use cav_core::Vec3;
 use cav_core::forward::{Instrument, Quadrature, Reader, Reading, Sign, Source};
@@ -536,7 +537,10 @@ fn the_layered_read_for_the_paper() {
     let stem = std::env::var("CAV_WORLDREAD_OUT").unwrap_or_else(|_| "worldread".into());
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/research/paper-worldread/data");
     std::fs::create_dir_all(&dir).unwrap();
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let threads = std::env::var("CAV_WORLDREAD_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()));
     for name in asked() {
         let started = std::time::Instant::now();
         let body = load(&name);
