@@ -1,5 +1,16 @@
 # Ideas backlog
 
+## From TASK-S29-06 (events on readings, towers and the record)
+- **An asynchronous resolver.** A scene with a `Reading` rule is resolved by reading shots (up to each firing, a block at a time) on the thread that applies a command. The engine skips it when a command changes nothing in the scene (`Rules::input`), but an edit of such a scene still reads the shots up to its firings again. A worker that resolves off the command thread, with the last resolution kept (marked stale) until the new one arrives, as the forward stage does for sources, would keep a long scene's editing smooth. A resolution that reuses the shots before the edit's first changed instant (the read of a shot before it is the same bits) would make it incremental.
+- A `Schedule` action that changes a tower's **cycle** (its instrument's, not the schedule's): needs a clock whose cycle changes at an instant, and the flight (2T) of the tower is the instrument's; today a piece cannot.
+- `Reading` conditions on the **noise** or **ambient** channel alone, and on a reading *between* a tower and its pair (a difference of two towers): one more `ReadingChannel` each; the check is the same.
+- A `Record` action that also drops the unrecorded shots from a dataset's windows (S11's `cav-data` reads `recorded.npy` today only if a consumer asks).
+- A launch-ordered check of **jitter that crosses a piece's end** (a grid-jittered shot of one piece late past the next piece's first launch): `PiecedClock` assumes launches rise from piece to piece, which any jitter under a cycle keeps.
+## From TASK-S21-10 (the light volume on the GPU)
+- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
+- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
+- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
+- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
 - **Portable trig for body attitude** (TASK-S6-26): `Attitude::tilt_matrix`, `tilt_quat` and the lean law use the platform's `sin`, `cos` and `atan`, and `Lane::grade` uses `atan2` and `hypot`; move them to `cav_core::trig` with TASK-S29-04 ("every pose through it") so a vehicle's attitude is the same digest natively and in wasm.
 ## From TASK-S6-02 (walkers)
 - **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
@@ -723,6 +734,15 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
+
+## From TASK-S6-28 (the vehicle-effects ledger)
+- E1 holds the held rows only. The oscillation rows (roll at 1.2 Hz, bounce at 1.2 Hz; note §5 rows 6 and 7) need a moving source and wait for S29's live motion: then a `Cloud` whose points move by the sprung parts' attitude through the flight.
+- The fuel (33 kg moved 5 cm), tanker (10.65 t moved 10 cm) and trunk-lean rows could be E1 rows too, from the loading model's own fuel box and payload (S6-27), once the note's probe is re-run on the Rust layouts.
+- The path rows (row 9: lane position, along-road position, a pass at 13 m/s, braking) are a point mass in the note; with S6-25's `Drive` they could be read for a laid-out vehicle moving along its lane.
+- Re-run `engine_sizes.py` on the Rust layouts (export them from `classes::spec` as the Python classes) and replace the note's table by one made on the layouts the engine now carries; E1 would then hold the engine to itself to 1e-3, not to the note's 10 %. The hatchback, saloon and electric hatchback shape rows read 5 % below the note's, probably the sill knob.
+- E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
+- The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
+- F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
 
 ## From TASK-S21-10 (the light volume on the GPU)
 - Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
