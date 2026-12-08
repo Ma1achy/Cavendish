@@ -7,10 +7,33 @@
 
 use std::sync::Arc;
 
-use cav_sim::world::lod_view::{LodFrame, ReadView, lod_frame};
+use cav_sim::voxel_view::Overlay;
+use cav_sim::world::lod_view::{LodFrame, ReadView, WorldOverlay, lod_frame};
 use cav_sim::{PaneContent, ViewSpec};
 
 use crate::MAX_PANES;
+
+/// The world overlay a pane draws for `overlay`: the one it names, or else, for the voxel
+/// overlays that have a world's counterpart, `leaves` as the octree's leaves
+/// ([`WorldOverlay::Leaves`]) and `tree` as its nodes by depth ([`WorldOverlay::Depth`]), so that
+/// `overlay.leaf_bounds` and `overlay.octree_depth` draw for a scene whose matter is the world.
+#[must_use]
+pub fn world_overlay(overlay: &Overlay) -> WorldOverlay {
+    match overlay.world {
+        WorldOverlay::None if overlay.leaves => WorldOverlay::Leaves,
+        WorldOverlay::None if overlay.tree.is_some() => WorldOverlay::Depth,
+        named => named,
+    }
+}
+
+/// Whether a pane's world overlay needs the world's read (the octree's nodes, the towers' cuts)
+/// to have arrived before it can be drawn: every one but none and the level tint, which the
+/// renderer works out itself.
+#[must_use]
+pub fn needs_read(view: &ViewSpec) -> bool {
+    !matches!(world_overlay(&view.overlay), WorldOverlay::None | WorldOverlay::Level)
+        || !matches!(view.lod_view, cav_sim::world::lod_view::LodView::Camera)
+}
 
 /// Each pane's LOD frame, and the read they were made from.
 #[derive(Debug, Default)]
@@ -34,15 +57,9 @@ impl Lods {
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             *slot = match (views.get(pane), contents.get(pane)) {
                 (Some(view), Some(PaneContent::Scene)) if world => {
-                    let has_cut = self.read.is_some()
-                        && (!matches!(view.lod_view, cav_sim::world::lod_view::LodView::Camera)
-                            || view.overlay.world != cav_sim::world::lod_view::WorldOverlay::None);
-                    if has_cut {
-                        cav_prof::span!(L2, "lod.cut", pane as u32);
-                        Some(lod_frame(&view.lod_view, view.overlay.world, self.read.as_deref()))
-                    } else {
-                        Some(lod_frame(&view.lod_view, view.overlay.world, self.read.as_deref()))
-                    }
+                    let overlay = world_overlay(&view.overlay);
+                    cav_prof::span!(L2, "lod.cut", pane as u32);
+                    Some(lod_frame(&view.lod_view, overlay, self.read.as_deref()))
                 }
                 _ => None,
             };

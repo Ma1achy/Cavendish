@@ -1036,6 +1036,7 @@ fn material_weighed_live_bodies_use_their_material_mass_everywhere() {
         expansion: None,
         source: None,
         field: None,
+        glow: None,
     });
     let mut ghost_shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
     ghost_shape.material = Some("weightless".into());
