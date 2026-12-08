@@ -1,0 +1,48 @@
+## B1 a uniform cantilever: oak, 7 m, r = 0.2 m, E = 11 GPa (the library's oak), ρ = 750 kg/m³
+   Euler-Bernoulli: f1 4.37361 Hz, f2 27.40897 Hz   (EI 1.3823e+07 N m², ρA 94.2 kg/m)
+   N pieces       f1 Hz   err1 %       f2 Hz   err2 %
+          1     3.04695  -30.333         nan      nan
+          2     3.92608  -10.233    20.22358   -26.22
+          3     4.16174   -4.844    23.49242   -14.29
+          4     4.25174   -2.787    24.99064    -8.82
+          6     4.31858   -1.258    26.25783    -4.20
+          8     4.34248   -0.712    26.74608    -2.42
+         12     4.35972   -0.318    27.10950    -1.09
+         16     4.36579   -0.179    27.23957    -0.62
+         24     4.37013   -0.080    27.33338    -0.28
+         32     4.37166   -0.045    27.36640    -0.16
+         64     4.37312   -0.011    27.39832    -0.04
+   smallest sampled N with f1 within 1 %: 8; within 0.3 %: 16; f2 within 5 %: 6
+   control (N = 1): f1 error -30.3 %  (fails as it should)
+
+## B2 a crown mass at the tip (500 kg), N = 8, 16
+   N   4: f1 2.12047 Hz against 3EI/(L³(M+0.2357m)) 2.16147 Hz: -1.897 %
+   N   8: f1 2.14973 Hz against 3EI/(L³(M+0.2357m)) 2.16147 Hz: -0.543 %
+   N  16: f1 2.15718 Hz against 3EI/(L³(M+0.2357m)) 2.16147 Hz: -0.198 %
+   N  32: f1 2.15906 Hz against 3EI/(L³(M+0.2357m)) 2.16147 Hz: -0.112 %
+
+## B3 gravity: the geometric stiffness the articulated tree has and a linear modal model does not
+   tip mass      0 kg: f1 without gravity 4.36579 Hz, with 4.35941 Hz (-0.15 %)
+   tip mass    500 kg: f1 without gravity 2.15718 Hz, with 2.14660 Hz (-0.49 %)
+   tip mass   2000 kg: f1 without gravity 1.19064 Hz, with 1.17225 Hz (-1.54 %)
+
+## B4 the solver: free decay of a 16-piece oak stem (7 m, r 0.2 m) with a 500 kg crown, ζ = 0.05, gravity on
+   linear eigenvalue with gravity: f1 2.14660 Hz (ζ set 0.05 on the no-gravity first mode)
+   implicit, h = 1/240: f 2.15755 Hz (+0.51 %), ζ 0.0263, finite True, energy rose in 0 of 4799 samples
+   implicit, h = 1/60: f 2.11967 Hz (-1.25 %), ζ 0.0529, finite True, energy rose in 0 of 1199 samples
+   control: explicit spring and damper at h = 1/60: finite = False, final |x| = 0.848  (fails as it should)
+   a 40-piece tree (stem 10 pieces, 30 stiff leaf-cluster pieces on a branch), joint stiffness ratio 1e3
+      implicit h = 1/240: finite True, max energy / initial 1.0000 (≤ 1 + a few 1e-3 expected for a stable step)
+      implicit h = 1/60: finite True, max energy / initial 1.0100 (≤ 1 + a few 1e-3 expected for a stable step)
+      control: explicit at h = 1/60: finite False (fails as it should)
+
+## B5 determinism: the same bits twice, and from a restart at any step
+   two runs of 2 400 steps: 03ffc4d25d9d6d69 03ffc4d25d9d6d69  identical
+   restart from the saved state at step 1 000: 03ffc4d25d9d6d69 against 03ffc4d25d9d6d69: identical
+   control: the same tree with the leaf chain numbered before the stem top: 4a892ddff12d29a2  (differs as it should)
+
+## B6 a pendulum on the same solver: period against the exact elliptic value, energy drift
+   θ0   10°: exact T/T0 1.001907; measured T/T0 1.001794 (-0.0113 %); small-angle T0 is -0.2 % off; energy: secular drift over 300 periods +7.89e-07, largest excursion 4.08e-04
+   θ0   90°: exact T/T0 1.180341; measured T/T0 1.180341 (+0.0000 %); small-angle T0 is -15.3 % off; energy: secular drift over 300 periods -1.93e-04, largest excursion 2.34e-02
+   (the period T0 = 0.500 s, h = 1/240 s: 120 steps a period; run 300 periods here, not 10⁴: the cost of the Python solver, the secular drift is the quantity gated and is per the periods run)
+   a 1 m bar pivoted at its end, 3° swing: measured 1.63820 s against 2π√(I/(m g d)) = 1.63795 s (+0.0154 %)

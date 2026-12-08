@@ -1,0 +1,11 @@
+planar ABA, implicit joint spring/damper, f64, one thread: ns per piece per step
+chain    N     16:    72.1 ns/piece/step; a whole step      1.15 µs; q[0] -3.648e-4 (so the loop is not removed)
+chain    N     64:    73.6 ns/piece/step; a whole step      4.71 µs; q[0] +9.281e-3 (so the loop is not removed)
+chain    N    200:    74.9 ns/piece/step; a whole step     14.98 µs; q[0] +6.054e-3 (so the loop is not removed)
+chain    N   1000:    74.9 ns/piece/step; a whole step     74.87 µs; q[0] +1.000e-2 (so the loop is not removed)
+chain    N  10000:    80.9 ns/piece/step; a whole step    808.77 µs; q[0] +1.000e-2 (so the loop is not removed)
+branched N     16:    61.2 ns/piece/step; a whole step      0.98 µs; q[0] +3.991e-4 (so the loop is not removed)
+branched N     64:    62.2 ns/piece/step; a whole step      3.98 µs; q[0] -5.465e-3 (so the loop is not removed)
+branched N    200:    51.5 ns/piece/step; a whole step     10.30 µs; q[0] -3.099e-3 (so the loop is not removed)
+branched N   1000:    44.0 ns/piece/step; a whole step     43.98 µs; q[0] +1.339e-3 (so the loop is not removed)
+branched N  10000:    61.7 ns/piece/step; a whole step    617.25 µs; q[0] -2.178e-1 (so the loop is not removed)

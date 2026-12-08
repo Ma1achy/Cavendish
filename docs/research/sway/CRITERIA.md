@@ -117,3 +117,45 @@ material is a number set, not a feature. Planar for the measurement (bend only; 
 - **G7 stiffness range and the solver.** Stable and within 1 % in frequency at 1/60 s from yarn (E = 10⁹ Pa class, 200 segments)
   to steel (2×10¹¹ Pa) at 16 segments: report the stiffness ratio at which the implicit or direct solver is needed and the
   explicit relaxation fails (control).
+
+---
+
+# Scoreboard and amendments (8 Dec 2026, written after the measurements; nothing above this line was edited)
+
+The criteria above stand as written. Where a measurement missed, the miss is listed here with the number and, if the
+criterion itself was wrong, a labelled amendment. No threshold above was moved to pass. Output files: `results/*.out.txt`.
+
+| Criterion | Result | Number |
+|---|---|---|
+| A1 first-order = full read ≤ 1 %, frozen and 10× controls | **pass** | 9e-6 at 0.1 m, 9e-4 at 1 m; frozen control 27.7 % and 476 % off |
+| A1 *growth of the linear-vs-full difference is quadratic* | **missed (the prediction)** | ×993 for ×10 amplitude on the fundamental (cubic); the 2f term grows ×100 (quadratic) as written. Amendment: the fundamental's error is cubic because the second-order terms fall at DC and 2f, not at f |
+| A2 bound ≥ amplitude and ≤ 10× | **pass** | 1.34 to 3.22× at 5 to 100 m |
+| A2 control "far law (1/d⁴) underestimates near" | **missed (the direction)** | the law *over*-predicts: ×15 at 1.5 m, ×4.1 at 3 m. The control still shows the far law is unusable near the tower; the sentence was wrong about the sign |
+| A3 classes reported | pass | tree MATTERS to 20 to 70 m; flag and leaves AUDIT/LOOK |
+| A4 independent parts add in power | pass | ratio 0.996 |
+| A4 *coherent / incoherent ≥ 5* | **missed** | 4.2 (spread positions flip gradient signs) |
+| B1 chain f₁ within 1 %, f₂ within 5 %, N = 1 control | **pass after a fix** | N = 8: −0.71 %; N = 6 f₂ −4.2 %; N = 1 −30 %. First version (uniform springs) converged as 1/N (−1.5 % at N = 64): the clamp plane is half a cell from the first joint, so the **base spring is doubled** (2EI/ℓ). Recorded as a design rule |
+| B2 tip mass | pass | N = 8: −0.54 % against 3EI/(L³(M+0.2357m)) |
+| B3 gravity (P-Δ) | pass | −0.15 % to −1.5 % on f₁ (0 to 2 000 kg crown), in the solver for free |
+| B4 implicit step within 1 % f and 10 % ζ at 1/60 and 1/240 | **missed at 1/60** | 1/240: f +0.51 %, ζ 7 % over the intended; 1/60: f −1.25 %, ζ 0.0529 against 0.0246 intended (the backward-Euler joint adds numerical damping). Energy never rose (0 of 4 799 samples at 1/240, 0 of 1 199 at 1/60). Explicit control diverges. Design rule: dynamic joints run at 1/240 s |
+| B5 bitwise determinism | **pass; control weak** | identical digests, restart identical; the "reordered" control adds a body, it does not renumber the tree: it shows digest sensitivity only |
+| B6 period 10° and 90° within 0.1 %; compound bar | **pass** | −0.011 %, 0.0000 %, bar +0.015 % |
+| B6 energy drift ≤ 1e-6 over 10⁴ periods | **missed, and not run to 10⁴** | 300 periods only (Python cost): 10° drift +7.9e-7 (2.6e-9 a period, so ~2.6e-5 over 10⁴); 90° drift −1.9e-4 (−6.4e-7 a period, ~−6e-3 over 10⁴). Semi-implicit Euler at 1/240 is not good enough for a pendulum run for hours; needs a symplectic or variational step (task) |
+| C1 error ≤ ledger | pass | every distance |
+| C1 ledger ≤ 1000× error | **missed at long range** | worst 5·10⁶, 1.6·10⁴, 2.7·10⁴ for the three amplitudes; the first-moment ledger is loose where the error is second-order. A second-moment ledger is needed (task) |
+| C1 fixed-centre control fails | pass | equals the full signal |
+| C2 | pass | as C1 |
+| D1, D2 | pass | 1 px: 1 208 m for 0.5 m, 242 m for 0.1 m, 72 m for 3 cm; modal field 1 + L = 1.06, per-leaf flutter 2.14 (breaks the bound) |
+| E1 catenary | pass | static energy solve (no XPBD): sag +0.8 % at N = 8, +0.04 % at N = 64 (sag/span 1/10, 1/4); H constant to 0.0000 %; parabola's H is −1.3 % (1/10) and −6.9 % (1/4) off |
+| E2 stretch | pass (stretchy, statics) | +0.00 % of μgL²/(2EA); XPBD step-independence **not measured** (no XPBD here) |
+| E3 rope gravity as rods | pass | rod vs 20 000 points 9e-12 rad; error ∝ 1/N²; under 1 µrad at N = 32 (10 m), N = 2 (30 m); at 3 m N = 128 is still 1.1 µrad |
+| E4 rope swing | **not measured** | needs a rope dynamics solver; the rigid pendulum of B6 stands in |
+| E5 cloth | **not measured** | needs the engine's cloth |
+| F1 ≤ 100 µs a step for 200 pieces | pass (planar) | 15 µs chain, 10 µs branched; spatial estimated at 4 to 8× = 60 to 120 µs: **borderline**, stated as an estimate |
+| G1 cantilever | **pass after a fix** | N = 17: −0.09 %, N = 9: −0.35 %; control (EI halved) +99.8 %. First version clamped at the node and converged as 1/N; the clamp plane is the middle of the first segment |
+| G2 simply supported | pass | N = 16: −0.32 %, N = 32 −0.08 %; doubling E gives 1.4142 |
+| G3 taut string | pass | f₁ −0.04 %, f₂/f₁ 1.9994; halved tension 0.7069; stiff string 2.0062 against the law's 2.0092 |
+| G4 suspension cable | pass | as E1 |
+| G5 materials | pass at small load | ratios exact at 1 % deflection (oak 18.18, nylon 74.07, yarn 40.00); at 0.24 m deflection on 1 m nylon is 6 % off the linear closed form (geometric nonlinearity, not an error) |
+| G6 rigid bound δ = min(1 mm, L/500) | **missed: the 1 mm default is unsafe** | a 46 kg bar flexed 1 mm at its tip, read rigid, changes the read by 59 µrad at 3 m and 4.6 µrad at 10 m. Amendment: δ_rigid = tol/(m·G(d)) per member and distance (the first-order bound itself), not a fixed length; the bound held (183 µrad ≥ 59) |
+| G7 within 1 % at 1/60 s from yarn to steel | **missed for steel** | steel bar 16 segments: ω_max h = 2.7e3 (explicit unstable, control), trapezoidal error on its 15 Hz first mode −15 % at 1/60; yarn −0.0055 %. 1 % needs h ≤ ~1/270 s for a 15 Hz member, or the rigid fallback (above the 5 Hz sway band, steel is rigid by G6 anyway) |
