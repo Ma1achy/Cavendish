@@ -159,7 +159,7 @@ pub struct ProfileSummaryArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ProfileSpanArgs {
-    /// The span's name, as `docs/profile/spans.md` lists it, for example `read.tower`.
+    /// The span's name, as `docs/profile/spans.md` lists it, as the span catalogue lists it.
     pub name: String,
     /// A frame of the recording's ring (default: the slowest frame the span ran in).
     pub frame: Option<u64>,

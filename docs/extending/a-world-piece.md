@@ -35,8 +35,14 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
 4. **Build it.** A match arm in `World::new` that makes the solid from the variant, and one in
    `World::cells` (its volume, for saying how big a world is).
 5. **The paper drawing** draws pieces from their chunks and bricks, so a new kind needs nothing
-   there; the far field draws it from `cover` (`brick_of_pieces`), which is why `cover` must be
-   cheap as well as conservative.
+   there. The far field draws it as **coarse matter** (S25, `TASK-S25-56`,
+   `cav_core::voxel::coarse`): a block no piece reaches or one wholly inside the first piece is
+   found from `cover` without making a chunk (`probe_pieces`), every other block is the mean of
+   its eight children down to the chunks the voxeliser makes, so `cover` must be cheap as well as
+   conservative, and a new kind needs nothing else: its fractions, masses, normals and `E` come
+   from its chunks. Its mass is then the octree node's `Summary.mass` (`LT-5`, `LT-12`). Where a
+   brick would need more than `COARSE_CHUNK_BUDGET` chunks the brick is sampled from `contains`,
+   so `contains` too must be cheap. (`brick_of_pieces`, the any-cover rule, is the control arm.)
 6. **The cache.** A new kind makes no old chunk differ, so the region cache needs nothing. But a
    change to how an existing kind (or the voxeliser, or the precedence of pieces) makes its
    chunks must bump `VOXELISER_VERSION` in `crates/cav-core/src/voxel/world.rs`: cached chunks
@@ -60,6 +66,8 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
 ## Tests that then hold it
 
 - `a_chunk_is_the_raster_of_its_pieces` and `a_coarse_brick_holds_its_children` (`cav-core`).
+- `mass_is_the_summary_and_any_cover_is_not` (`cav-core`) and `a_coarse_brick_has_the_octree_nodes_mass`
+  (`cav-sim`): add the new piece to their scene and the brick's mass must still be the octree's.
 - `the_world_is_bounded_in_the_spec` and `paths::tests::every_leaf_has_a_unit_or_is_dimensionless_and_a_stage`
   (`cav-sim`): a field without a unit fails.
 - The read: `world.box_reads_as_a_voxel_body` holds the world's read to a voxel body's; a piece

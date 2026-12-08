@@ -303,6 +303,15 @@ fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     hash(&format!("{} {} {} {window:?}", json(&spec.array), spec.duration, read::MAX_SHOTS))
 }
 
+/// Every bone's palette of materials (library or the scene's own), in bone order: what a walker's
+/// read depends on besides its spec. A palette that cannot be found is its error's words.
+fn rig_materials(
+    rig: &cav_sim::RigSpec,
+    scene: &[cav_sim::MaterialSpec],
+) -> Vec<Result<Vec<cav_sim::MaterialSpec>, String>> {
+    rig.bones.iter().map(|b| b.part.materials(scene, "").map(|m| m.into_iter().cloned().collect())).collect()
+}
+
 /// The key of one source's contribution: everything it depends on, and nothing else. serde_json
 /// writes the shortest text that reads back to the same number, so different inputs differ.
 fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
@@ -314,7 +323,7 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
         SourceId::World => format!(
             "world {} {}",
             json(&spec.world),
-            spec.bodies.iter().filter(|b| b.shape.is_some()).count()
+            spec.bodies.iter().filter(|b| b.shape.is_some() || b.rig.is_some()).count()
         ),
         // A body of materials depends on what they are too (a scene's own lead may change);
         // a uniform body names none, so its key is what it was before materials (S19).
@@ -339,6 +348,11 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
                 }
                 _ => format!("body {}", json(body)),
             };
+            // A walker's bones have materials too (TASK-S6-02): a scene's own may change.
+            if let Some(rig) = &body.rig {
+                let palettes = rig_materials(rig, &spec.materials);
+                this = format!("{this} {}", json(&palettes));
+            }
             // A body in another body's frame (`Motion::In`, directly or through a chain of frames)
             // is placed and turned by every reachable frame body's motion and orientation; its mass,
             // shape, lifetime, folder and channel do not move a pre-baked frame and are left out so
@@ -349,6 +363,13 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
             if !body.motion.frame_labels().is_empty() || body.motion.as_live().is_some() {
                 let live_inputs = |b: &cav_sim::BodySpec| -> String {
                     let mass_bits = if b.mass == 0.0 { 0 } else { b.mass.to_bits() };
+                    if let Some(rig) = &b.rig {
+                        return format!(
+                            "{mass_bits:016x} {} {}",
+                            json(rig),
+                            json(&rig_materials(rig, &spec.materials))
+                        );
+                    }
                     match &b.shape {
                         Some(shape) => match shape.materials(&spec.materials, "") {
                             Ok(materials) => {
@@ -902,6 +923,36 @@ mod tests {
         let mut moved = filed;
         moved.array.towers[1].position[0] += 1.0;
         assert_ne!(keys(&moved).0, keys(&plain).0, "control: a tower's place is in the common key");
+    }
+
+    /// TASK-S6-02 review I2. Criterion (written first): a walker's contribution key changes when a
+    /// scene material one of its bones names changes its density, and the world's key changes when a
+    /// walker is added (the kernel's share counts it). Mutants: (a) leaving `rig_materials` out of the
+    /// body key makes the first assert fail; (b) counting only `shape.is_some()` in the world key makes
+    /// the second fail. Control: a material no bone names changes neither body key.
+    #[test]
+    fn a_walkers_key_holds_its_bones_materials_and_the_world_counts_it() {
+        let mut walker = cav_sim::starters::find("walker").unwrap().body.clone().unwrap();
+        walker.rig.as_mut().unwrap().bones[0].part.material = Some("flesh".into());
+        let mut spec = cav_sim::dev::void();
+        spec.materials.push(cav_sim::MaterialSpec::plain("flesh", 1000.0, "#aa8866"));
+        spec.materials.push(cav_sim::MaterialSpec::plain("other", 500.0, "#222222"));
+        spec.bodies = vec![walker];
+        let body_key = |s: &SceneSpec| key(common(s, None), s, SourceId::Body(0));
+        let before = body_key(&spec);
+        let mut denser = spec.clone();
+        denser.materials[0].density = 1100.0;
+        assert_ne!(body_key(&denser), before, "a bone's material is in the walker's key");
+        let mut unrelated = spec.clone();
+        unrelated.materials[1].density = 600.0;
+        assert_eq!(body_key(&unrelated), before, "control: a material no bone names is not");
+
+        let mut with_world = cav_sim::dev::void();
+        with_world.world = spec.world.clone();
+        let world_key = |s: &SceneSpec| key(common(s, None), s, SourceId::World);
+        let mut walking = with_world.clone();
+        walking.bodies = spec.bodies.clone();
+        assert_ne!(world_key(&walking), world_key(&with_world), "the world's share counts a walker");
     }
 
     /// The signal's bits and the reading's of `spec`, from a new forward stage (nothing kept in

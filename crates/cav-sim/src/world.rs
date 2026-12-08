@@ -442,6 +442,9 @@ pub struct World {
     pub densities: Vec<f64>,
     /// Each material's colour, sRGB.
     pub colours: Vec<[u8; 3]>,
+    /// Each material's glow by index (`[r, g, b, kind]`, [`crate::materials::glow_palette`]):
+    /// empty when no material glows. Only the beauty look reads it.
+    pub glow: Vec<[f32; 4]>,
     /// The base under the pieces, `None` for a patch ([`base`]).
     pub base: Option<base::Base>,
     solids: Vec<(Box<dyn Solid>, u8)>,
@@ -454,6 +457,8 @@ pub struct World {
     /// How many brick boxes [`Self::reaches`] has tested when counting ([`Self::counting`]);
     /// `None` otherwise.
     reaches_counted: Option<AtomicUsize>,
+    /// How far bricks are made ([`coarse::CoarseMode`]).
+    coarse: coarse::CoarseMode,
 }
 
 impl World {
@@ -491,12 +496,14 @@ impl World {
             grid: spec.grid(),
             densities: spec.materials.iter().map(|m| m.density).collect(),
             colours: spec.materials.iter().map(|m| parse_colour(&m.colour).unwrap_or([128; 3])).collect(),
+            glow: crate::materials::glow_palette(&spec.materials),
             base: base::Base::of(&spec.base),
             solids,
             generator,
             overrides: Arc::new(BTreeMap::new()),
             made: None,
             reaches_counted: None,
+            coarse: coarse::CoarseMode::default(),
         }
     }
 
@@ -545,6 +552,7 @@ impl World {
         });
         self.densities.capacity() * size_of::<f64>()
             + self.colours.capacity() * size_of::<[u8; 3]>()
+            + self.glow.capacity() * size_of::<[f32; 4]>()
             + self.solids.capacity() * size_of::<(Box<dyn Solid>, u8)>()
             + self.solids.len() * 64
             + made_bytes
@@ -760,7 +768,10 @@ impl World {
     }
 
     /// Brick `key` of level `level` (1 and up) of the far field, from the pieces, recipe layers,
-    /// and any sparse chunk overrides.
+    /// and any sparse chunk overrides: by default the old any-cover rule
+    /// ([`coarse::CoarseMode::AnyCover`]), or the half-fraction cells of the coarse matter when
+    /// the world is set to [`coarse::CoarseMode::Fraction`] (`TASK-S25-56`; a chunk that cannot be
+    /// made falls back to any-cover for that brick, never a hole).
     #[must_use]
     pub fn brick(&self, level: u8, key: ChunkKey) -> Option<Brick> {
         if level == 0 {
@@ -768,6 +779,14 @@ impl World {
         }
         if level > 31 {
             return None;
+        }
+        if self.coarse == coarse::CoarseMode::Fraction {
+            // A fresh cache per call: a shared one would hold every brick's 400 KB for good (a
+            // memory bound is the cache's design, `plan/IDEAS.md`).
+            let cache = &mut cav_core::voxel::coarse::CoarseCache::new();
+            if let Ok(made) = self.coarse_brick(level, key, cache) {
+                return made.and_then(|c| c.to_brick());
+            }
         }
         let all_pieces = self.all_pieces();
         if self.overrides.is_empty() {
@@ -856,6 +875,8 @@ impl World {
                         CoreLayer::Slab { lo, hi, .. } => {
                             (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (hi[2] - lo[2]).max(0.0)
                         }
+                        // Its bounding box: an upper bound on a thin shape's cells.
+                        CoreLayer::Structure { kind, .. } => kind.size().iter().product::<f64>(),
                         CoreLayer::HeightField { lo, hi, bottom, height, .. } => {
                             let (r_lo, r_hi) = height.range();
                             let mean_h = 0.5 * (r_lo + r_hi);
@@ -2407,6 +2428,8 @@ pub fn work_share(spec: &crate::SceneSpec) -> u64 {
 
 pub mod base;
 pub mod clipmap;
+pub mod coarse;
+pub mod cut;
 pub mod emitters;
 pub mod inner;
 pub mod local;
@@ -2417,6 +2440,7 @@ pub mod recipe;
 pub mod rings;
 pub mod saved;
 pub mod store;
+pub mod structures;
 pub mod swap_log;
 pub mod walk;
 

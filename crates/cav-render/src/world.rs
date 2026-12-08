@@ -254,6 +254,31 @@ impl Default for GpuCaps {
     }
 }
 
+/// The colour palette as the GPU's buffer holds it: 256 rows of linear RGB and 1, by world material,
+/// black past `colours`. The data look's whole colour input; it is a function of `colours` alone,
+/// so a world's glow cannot reach it (TASK-S21-07).
+#[must_use]
+pub fn colour_palette(colours: &[[u8; 3]]) -> [[f32; 4]; 256] {
+    let mut palette = [[0f32; 4]; 256];
+    for (i, c) in colours.iter().enumerate().take(256) {
+        palette[i] = [linear(c[0]), linear(c[1]), linear(c[2]), 1.0];
+    }
+    palette
+}
+
+/// The glow palette as the GPU's buffer holds it: 256 rows of `[r, g, b, kind]` (linear RGB
+/// radiance relative to the look's reference white; `kind` 0 none, 1 surface, 2 volume), a row
+/// of zeros for every material past `glow` (TASK-S21-07). A pure function of `glow`, so a test
+/// holds the upload without a GPU.
+#[must_use]
+pub fn glow_palette(glow: &[[f32; 4]]) -> [[f32; 4]; 256] {
+    let mut out = [[0f32; 4]; 256];
+    for (row, g) in out.iter_mut().zip(glow) {
+        *row = *g;
+    }
+    out
+}
+
 /// One vertex of a chunk's mesh: its corner in cells from the chunk's origin and the chunk's
 /// slot (for its origin), then the face it is on and its world material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -261,7 +286,9 @@ impl Default for GpuCaps {
 pub struct ChunkVertex {
     /// `[x, y, z, slot]`: cells from the chunk's corner (0 to 32), and the chunk's slot.
     pub cell: [u16; 4],
-    /// `[face, material, 0, 0]`: the face (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), the world material.
+    /// `[face, material, glow, 0]`: the face (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), the world
+    /// material, and the cell's glow scale (TASK-S21-07: 0 to 255 for 0 to 1 of the material's
+    /// radiance; 0 for matter that does not shine, and always 0 from the unscaled meshers).
     pub attributes: [u8; 4],
 }
 
@@ -278,7 +305,9 @@ pub struct Mesh {
 /// the vertex shader (`vs_quad`): word 0 the quad's plane (6 bits, 0 to 32 cells along its face's
 /// axis), its corner along the two other axes (5 bits each, `u = (axis + 1) % 3` then
 /// `v = (axis + 2) % 3`), its width and height less one (5 bits each) and its face (3 bits); word 1
-/// its world material (8 bits) and its chunk's slot (16 bits). Its four corners are
+/// its world material (8 bits), its chunk's slot (16 bits) and the quad's glow scale (8 bits,
+/// TASK-S21-07; 0 for matter that does not shine, so a world without glow packs the bytes it
+/// always did). Its four corners are
 /// [`greedy_mesh`]'s, in its order, so the two triangles are the same: [`unpack_quad`] gives them
 /// back (held by `quads_pack_the_mesh_s_corners`).
 ///
@@ -301,7 +330,7 @@ pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
             let plane = u32::from(v[0].cell[axis]);
             [
                 plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
-                u32::from(v[0].attributes[1]) | slot << 8,
+                u32::from(v[0].attributes[1]) | slot << 8 | u32::from(v[0].attributes[2]) << 24,
             ]
         })
         .collect()
@@ -323,8 +352,8 @@ pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
         p[axis] = plane as u16;
         p[u] = (a + du) as u16;
         p[w] = (b + dv) as u16;
-        p[3] = (m >> 8) as u16;
-        ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, 0, 0] }
+        p[3] = ((m >> 8) & 0xFFFF) as u16;
+        ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, 0] }
     };
     [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
 }
@@ -438,6 +467,9 @@ impl QuadArena {
 struct Persistent {
     uniform: crate::tracked::TrackedBuffer,
     palette: crate::tracked::TrackedBuffer,
+    /// Each material's glow (`[r, g, b, kind]`, linear, [`glow_palette`]), beside the colour
+    /// palette and bound by no shader yet: the data look's passes cannot read it (TASK-S21-07).
+    glow_palette: crate::tracked::TrackedBuffer,
     origins: crate::tracked::TrackedBuffer,
     draws: crate::tracked::TrackedBuffer,
     indirect: crate::tracked::TrackedBuffer,
@@ -1116,6 +1148,70 @@ pub fn greedy_mesh_into(materials: &[u8], neighbours: [Option<&[u8]>; 6], slot: 
                 mesh_from_occ::<true>(materials, uniform_mat, occ_z_mask, 0, &mut scratch.state, slot, out);
         }
     });
+}
+
+/// [`greedy_mesh_into`] with a glow scale for each cell (TASK-S21-07): quads merge only across
+/// cells of equal material **and** equal scale, and each quad's vertices carry the scale in
+/// `attributes[2]`.
+///
+/// `scales` is one byte a cell, laid out as `materials` (0 to 255 for 0 to 1 of the material's
+/// radiance); `emits[m]` says whether material + 1 `m` glows (a cell of one that does not has its
+/// scale taken as 0, so matter that does not shine never splits a quad). With no emitting cell
+/// the result is [`greedy_mesh_into`]'s, byte for byte.
+///
+/// The mesher runs on each cell's *merge key* (its material and scale made one id), so the
+/// merge rule is the unscaled mesher's and its hot path is untouched. A chunk has at most 255
+/// keys; if more are present the scales are quantised, dropping the fewest low bits that fit
+/// (error below `2^k` of 256 for `k` bits dropped, recorded in the S21-07 report).
+///
+/// # Panics
+/// When `materials` or `scales` has fewer than [`CHUNK_CELLS`] bytes, or a neighbour does.
+pub fn greedy_mesh_scaled_into(
+    materials: &[u8],
+    scales: &[u8],
+    emits: &[bool],
+    neighbours: [Option<&[u8]>; 6],
+    slot: u16,
+    out: &mut Mesh,
+) {
+    assert!(materials.len() >= CHUNK_CELLS && scales.len() >= CHUNK_CELLS, "CHUNK_CELLS bytes");
+    let scale_of = |i: usize| {
+        let m = usize::from(materials[i]);
+        if m != 0 && emits.get(m).copied().unwrap_or(false) { scales[i] } else { 0 }
+    };
+    if (0..CHUNK_CELLS).all(|i| scale_of(i) == 0) {
+        greedy_mesh_into(materials, neighbours, slot, out);
+        return;
+    }
+    // The fewest low bits to drop so that the (material, scale) keys fit in 1..=255.
+    let keys_at = |drop: u32| {
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, &m) in materials[..CHUNK_CELLS].iter().enumerate() {
+            if m != 0 {
+                seen.insert((m, scale_of(i) >> drop));
+            }
+        }
+        seen
+    };
+    let (drop, keys) = (0..=8)
+        .map(|d| (d, keys_at(d)))
+        .find(|(_, k)| k.len() <= 255)
+        .expect("at 8 bits dropped there is one key a material, at most 255");
+    let keys: Vec<(u8, u8)> = keys.into_iter().collect();
+    let mut remapped = vec![0u8; CHUNK_CELLS];
+    for (i, &m) in materials[..CHUNK_CELLS].iter().enumerate() {
+        if m != 0 {
+            let key = (m, scale_of(i) >> drop);
+            remapped[i] = 1 + keys.binary_search(&key).expect("every key was collected") as u8;
+        }
+    }
+    greedy_mesh_into(&remapped, neighbours, slot, out);
+    for v in &mut out.vertices {
+        let (m, s) = keys[usize::from(v.attributes[1])];
+        // The mesher stored `id - 1`; the material it means is `m - 1`.
+        v.attributes[1] = m - 1;
+        v.attributes[2] = if drop >= 8 { 0 } else { s << drop };
+    }
 }
 
 /// The chunk's exposed faces as rectangles, merged greedily per slice and material: a face of an
@@ -2034,6 +2130,9 @@ pub struct WorldGpu {
     bricks: HashMap<(u8, ChunkKey), (u32, Arc<Brick>)>,
     /// True when `bricks` has changed since the neighbours' table was last written.
     around_stale: bool,
+    /// True while the glow palette buffer holds a frame's glow (TASK-S21-07): a frame with none
+    /// then clears it once; a scene that never glows never writes it.
+    glow_uploaded: bool,
     free_bricks: Vec<u32>,
     store: Option<crate::tracked::TrackedBuffer>,
     /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
@@ -2472,6 +2571,47 @@ impl WorldGpu {
         self.prepare_list(gpu, pipelines, frame, view, camera, pixels, complete, None)
     }
 
+    /// Starts over for a new world (its identity `world`): everything made from the old one is
+    /// dropped; the stores, the caps and every test knob and instrument (the swap log) are kept.
+    /// A field left out of this list is reset to its default, which for a knob set before the
+    /// first frame means the knob never took effect (`TASK-S25-55`'s `swap_log` was lost this way).
+    fn reset_for_world(&mut self, world: u64) {
+        *self = Self {
+            world,
+            store: self.store.take(),
+            arena: self.arena.take(),
+            persistent: self.persistent.take(),
+            per_chunk_draw: self.per_chunk_draw,
+            cell_mesher_reference: self.cell_mesher_reference,
+            caps: self.caps,
+            without_stand_ins: self.without_stand_ins,
+            without_resident_stand_ins: self.without_resident_stand_ins,
+            stand_ins_dithered: self.stand_ins_dithered,
+            meshes_a_frame: self.meshes_a_frame,
+            background: self.background,
+            accept_stale_meshes: self.accept_stale_meshes,
+            draw_offsets_off_by_one: self.draw_offsets_off_by_one,
+            dither_in_the_screen: self.dither_in_the_screen,
+            band_dithered_without_finer: self.band_dithered_without_finer,
+            band_in_one_pass: self.band_in_one_pass,
+            band_pass_skipped: self.band_pass_skipped,
+            band_skip: self.band_skip,
+            buried_faces_drawn: self.buried_faces_drawn,
+            stand_ins_hidden: self.stand_ins_hidden,
+            stand_ins_over_the_ready: self.stand_ins_over_the_ready,
+            one_stencil_value: self.one_stencil_value,
+            tint_by_region: self.tint_by_region,
+            tint_by_item: self.tint_by_item,
+            far_left_out_of_regions: self.far_left_out_of_regions,
+            retired_held: self.retired_held,
+            // The instrument rides over a world change (the first frame of a run is one: the
+            // renderer's starts with no world); dropped here it is `None` when the test reads it.
+            swap_log: self.swap_log.take(),
+            seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
+            ..Self::default()
+        };
+    }
+
     #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
     /// [`Self::prepare`] drawing `list` (a LOD view's draw list, `(level, key)`: a chunk's mesh at
     /// level 0, a brick above; `cav_sim::world::lod_view`) in place of the camera's clipmap when
@@ -2491,37 +2631,7 @@ impl WorldGpu {
         let grid = frame.grid?;
         self.notes.clear();
         if self.world != frame.world {
-            *self = Self {
-                world: frame.world,
-                store: self.store.take(),
-                arena: self.arena.take(),
-                persistent: self.persistent.take(),
-                per_chunk_draw: self.per_chunk_draw,
-                cell_mesher_reference: self.cell_mesher_reference,
-                caps: self.caps,
-                without_stand_ins: self.without_stand_ins,
-                without_resident_stand_ins: self.without_resident_stand_ins,
-                stand_ins_dithered: self.stand_ins_dithered,
-                meshes_a_frame: self.meshes_a_frame,
-                background: self.background,
-                accept_stale_meshes: self.accept_stale_meshes,
-                draw_offsets_off_by_one: self.draw_offsets_off_by_one,
-                dither_in_the_screen: self.dither_in_the_screen,
-                band_dithered_without_finer: self.band_dithered_without_finer,
-                band_in_one_pass: self.band_in_one_pass,
-                band_pass_skipped: self.band_pass_skipped,
-                band_skip: self.band_skip,
-                buried_faces_drawn: self.buried_faces_drawn,
-                stand_ins_hidden: self.stand_ins_hidden,
-                stand_ins_over_the_ready: self.stand_ins_over_the_ready,
-                one_stencil_value: self.one_stencil_value,
-                tint_by_region: self.tint_by_region,
-                tint_by_item: self.tint_by_item,
-                far_left_out_of_regions: self.far_left_out_of_regions,
-                retired_held: self.retired_held,
-                seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
-                ..Self::default()
-            };
+            self.reset_for_world(frame.world);
         }
         if self.free_meshes.is_empty() && self.meshes.is_empty() {
             self.free_meshes = (0..self.caps.meshes as u32).rev().collect();
@@ -3372,15 +3482,20 @@ impl WorldGpu {
             ],
             tests: [self.band_skip as u32, 0, 0, 0],
         };
-        let mut palette = [[0f32; 4]; 256];
-        for (i, c) in frame.colours.iter().enumerate().take(256) {
-            palette[i] = [linear(c[0]), linear(c[1]), linear(c[2]), 1.0];
-        }
+        let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
         // and no bind group is made a frame.
         let p = self.persistent.as_ref().expect("made above");
         crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(&uniform));
         crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(&palette));
+        // The glow goes in a buffer of its own, only when the world has any (or to clear what a
+        // world that had some left): the colour palette above is the same bytes either way.
+        if !frame.glow.is_empty() || self.glow_uploaded {
+            let glow = glow_palette(&frame.glow);
+            crate::tracked::write_buffer(gpu, &p.glow_palette, 0, bytemuck::cast_slice(&glow));
+            uploaded_bytes += size_of_val(&glow) as u64;
+            self.glow_uploaded = !frame.glow.is_empty();
+        }
         let slots = draws.iter().map(|d| d[0] as usize + 1).max().unwrap_or(0);
         crate::tracked::write_buffer(gpu, &p.origins, 0, bytemuck::cast_slice(&origins[..slots]));
         uploaded_bytes +=
@@ -3612,6 +3727,7 @@ impl Persistent {
         use wgpu::BufferUsages as U;
         let uniform = buffer(K::Globals, "world", size_of::<WorldUniform>(), U::UNIFORM);
         let palette = buffer(K::Globals, "world palette", 256 * 16, U::UNIFORM);
+        let glow_palette = buffer(K::Globals, "world glow palette", 256 * 16, U::UNIFORM);
         let origins = buffer(K::ChunkMeshes, "world origins", MAX_CHUNK_SLOTS * 16, U::STORAGE);
         let draws = buffer(K::ChunkMeshes, "world draws", MAX_CHUNK_SLOTS * 16, U::STORAGE);
         let indirect = buffer(
@@ -3655,6 +3771,7 @@ impl Persistent {
         Self {
             uniform,
             palette,
+            glow_palette,
             origins,
             draws,
             indirect,
@@ -3669,6 +3786,23 @@ impl Persistent {
 
 #[cfg(test)]
 mod tests {
+    /// `TASK-S25-55` fix: a world change keeps the swap log (and its frames), as it keeps the other
+    /// knobs. Before, `gpu_lod_swaps` read `None` at the end of its first flight. Control: the log
+    /// is lost if the line that carries it is removed (checked by hand, then restored).
+    #[test]
+    fn a_world_change_keeps_the_swap_log() {
+        use cav_sim::world::swap_log::SwapLog;
+        let mut gpu = super::WorldGpu::default();
+        let mut log = SwapLog::new();
+        log.observe(&[(0, cav_core::voxel::world::ChunkKey::new(0, 0, 0))]);
+        gpu.swap_log = Some(Box::new(log));
+        gpu.meshes_a_frame = Some(7);
+        gpu.reset_for_world(42);
+        assert_eq!(gpu.meshes_a_frame, Some(7), "a knob was lost");
+        let kept = gpu.swap_log.as_ref().expect("the swap log was dropped by a world change");
+        assert_eq!(kept.frames(), 1, "the log was replaced, not kept");
+    }
+
     use super::*;
 
     #[test]
@@ -3768,6 +3902,185 @@ mod tests {
         let full = vec![1u8; 32 * 32 * 32];
         assert!(greedy_mesh(&full, [Some(&full[..]); 6], 0).indices.is_empty());
         assert_eq!(greedy_mesh(&full, [None; 6], 0).vertices.len(), 6 * 4);
+    }
+
+    /// A chunk with a floor of material 1 (z < 3) and, on it, a row of eight cells of material 2
+    /// (z = 3, y = 5, x = 4..12) with the given scales. Returns materials, scales, `emits`.
+    fn glow_row(row: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+        let at = |x: usize, y: usize, z: usize| x + 32 * (y + 32 * z);
+        let mut materials = vec![0u8; CHUNK_CELLS];
+        let mut scales = vec![0u8; CHUNK_CELLS];
+        for z in 0..3 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    materials[at(x, y, z)] = 1;
+                }
+            }
+        }
+        for (k, &s) in row.iter().enumerate() {
+            materials[at(4 + k, 5, 3)] = 2;
+            scales[at(4 + k, 5, 3)] = s;
+        }
+        (materials, scales, vec![false, false, true])
+    }
+
+    /// Each quad's scale, over every cell of its face: the scale a cell was given.
+    fn quad_scales_match(mesh: &Mesh, scales: &[u8]) -> bool {
+        mesh.vertices.chunks(4).filter(|q| q[0].attributes[1] == 1).all(|q| {
+            let axis = usize::from(q[0].attributes[0] / 2);
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (a, c) = (q[0], q[2]);
+            let sign = q[0].attributes[0] % 2;
+            (a.cell[u]..c.cell[u]).all(|i| {
+                (a.cell[w]..c.cell[w]).all(|j| {
+                    let mut p = [0usize; 3];
+                    p[axis] = usize::from(a.cell[axis]) - usize::from(sign == 1);
+                    p[u] = usize::from(i);
+                    p[w] = usize::from(j);
+                    scales[p[0] + 32 * (p[1] + 32 * p[2])] == a.attributes[2]
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn glow_never_reaches_the_data_look_s_inputs() {
+        // TASK-S21-07's CPU half of "the data look renders the same bytes with glow materials
+        // present as without". Criteria (written first): (1) the colour palette uploaded for a
+        // frame is the same bytes whether the world's materials glow or not; (2) the world's
+        // shader source never names the glow buffer (it is bound to no shader: the data look
+        // cannot read it) ; (3) the glow palette is its own buffer, zero past the materials and
+        // all zero for a world with none. Controls: the glow palette of the glowing world is not
+        // zero (so (1) is not vacuous), and a source that did name `glow` would fail (2).
+        use cav_sim::world::{BaseSpec, LodSpec, StreamSpec, WorldReadSpec, WorldSpec};
+        let mut spec = WorldSpec {
+            pitch: 0.25,
+            supersample: 2,
+            origin: [0.0; 3],
+            materials: vec![cav_sim::MaterialSpec::plain("stone", 2600.0, "#7c7c7c")],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: BaseSpec::Patch,
+            recipe: None,
+        };
+        let plain = cav_sim::world::World::new(&spec);
+        spec.materials[0].glow = Some(cav_sim::GlowSpec {
+            colour: "#ff6a20".into(),
+            radiance: 40.0,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let lit = cav_sim::world::World::new(&spec);
+        assert_eq!(colour_palette(&plain.colours), colour_palette(&lit.colours));
+        let shader = include_str!("world_render.wgsl");
+        assert!(!shader.to_lowercase().contains("glow"));
+        assert!("a glow palette".contains("glow"), "control: the check sees the word");
+        assert_eq!(glow_palette(&plain.glow), [[0f32; 4]; 256]);
+        let rows = glow_palette(&lit.glow);
+        assert!(rows[0][..3].iter().any(|v| *v > 1.0) && rows[0][3] == 1.0);
+        assert!(rows[1..].iter().all(|r| *r == [0.0; 4]));
+    }
+
+    #[test]
+    fn a_glow_scale_splits_the_merge_and_rides_the_vertex() {
+        // TASK-S21-07: quads merge only on equal material and scale, and carry the scale.
+        // Criteria (written first): (1) a row of eight emitter cells of one scale is one top quad
+        // as before, with that scale; (2) a row of 3 + 5 cells of two scales is two top quads and
+        // every quad's scale equals the scale of each cell it covers; (3) with no scale anywhere
+        // the mesh is the unscaled mesher's, byte for byte, and its attributes[2] are 0; (4)
+        // control: the unscaled mesher merges the two-scale row into one top quad, so (2)
+        // fails when the scale is not part of the key.
+        let top = |mesh: &Mesh| {
+            mesh.vertices.chunks(4).filter(|q| q[0].attributes[1] == 1 && q[0].attributes[0] == 5).count()
+        };
+        let none = std::array::from_fn(|_| None);
+        let mut out = Mesh::default();
+        let (m, s, e) = glow_row(&[200; 8]);
+        greedy_mesh_scaled_into(&m, &s, &e, none, 7, &mut out);
+        assert_eq!(top(&out), 1);
+        assert!(out.vertices.iter().filter(|v| v.attributes[1] == 1).all(|v| v.attributes[2] == 200));
+        assert!(quad_scales_match(&out, &s));
+
+        let (m, s, e) = glow_row(&[40, 40, 40, 90, 90, 90, 90, 90]);
+        greedy_mesh_scaled_into(&m, &s, &e, none, 7, &mut out);
+        assert_eq!(top(&out), 2, "two scales, two top quads");
+        assert!(quad_scales_match(&out, &s));
+        assert_eq!(top(&greedy_mesh(&m, none, 7)), 1, "control: unscaled merges across the scales");
+
+        // No emitting cell (all scales 0, or the material does not emit): the plain mesh.
+        let plain = greedy_mesh(&m, none, 7);
+        greedy_mesh_scaled_into(&m, &vec![0; CHUNK_CELLS], &e, none, 7, &mut out);
+        assert_eq!(out, plain);
+        greedy_mesh_scaled_into(&m, &s, &[false; 3], none, 7, &mut out);
+        assert_eq!(out, plain);
+        assert!(plain.vertices.iter().all(|v| v.attributes[2] == 0 && v.attributes[3] == 0));
+    }
+
+    #[test]
+    fn more_glow_keys_than_ids_are_quantised_within_a_bound() {
+        // A chunk of 255 emitter scales on one material plus the floor is 256 keys: one over, so
+        // one low bit is dropped (the quantisation of greedy_mesh_scaled_into). Criteria: the
+        // scales come back within 1 of those given, and none exceeds 255. Control: with 254
+        // scales (255 keys) nothing is dropped and the scales come back exactly.
+        let at = |x: usize, y: usize, z: usize| x + 32 * (y + 32 * z);
+        let build = |n: usize| {
+            let mut materials = vec![0u8; CHUNK_CELLS];
+            let mut scales = vec![0u8; CHUNK_CELLS];
+            for z in 0..3 {
+                for y in 0..32 {
+                    for x in 0..32 {
+                        materials[at(x, y, z)] = 1;
+                    }
+                }
+            }
+            for k in 0..n {
+                materials[at(k % 32, 8 + k / 32, 5)] = 2;
+                scales[at(k % 32, 8 + k / 32, 5)] = (k + 1) as u8;
+            }
+            (materials, scales)
+        };
+        let none = std::array::from_fn(|_| None);
+        let worst = |n: usize| {
+            let (m, s) = build(n);
+            let mut out = Mesh::default();
+            greedy_mesh_scaled_into(&m, &s, &[false, false, true], none, 0, &mut out);
+            let mut worst = 0u8;
+            for q in out.vertices.chunks(4).filter(|q| q[0].attributes[1] == 1 && q[0].attributes[0] == 5) {
+                for i in q[0].cell[0]..q[2].cell[0] {
+                    for j in q[0].cell[1]..q[2].cell[1] {
+                        let want = s[at(usize::from(i), usize::from(j), 5)];
+                        worst = worst.max(want.abs_diff(q[0].attributes[2]));
+                    }
+                }
+            }
+            worst
+        };
+        assert_eq!(worst(253), 0, "control: 253 scales + the floor is 254 keys and exact");
+        assert!((1..=1).contains(&worst(255)), "255 scales + the floor is 256 keys: one bit dropped");
+    }
+
+    #[test]
+    fn a_packed_quad_carries_its_glow_scale_and_a_world_without_glow_packs_as_before() {
+        // The scale takes the free top byte of word 1: a quad with scale 0 packs word 1 as
+        // material | slot << 8 (as before TASK-S21-07), a scaled quad round-trips, and the slot
+        // is not disturbed. Control: a scale put in word 1 changes it.
+        let (m, s, e) = glow_row(&[40, 40, 40, 90, 90, 90, 90, 90]);
+        let none = std::array::from_fn(|_| None);
+        let mut scaled = Mesh::default();
+        greedy_mesh_scaled_into(&m, &s, &e, none, 0xBEEF, &mut scaled);
+        let plain = greedy_mesh(&m, none, 0xBEEF);
+        for q in pack_quads(&plain, 0xBEEF) {
+            assert_eq!(q[1] >> 24, 0, "no glow, nothing above the slot");
+        }
+        let packed = pack_quads(&scaled, 0xBEEF);
+        assert!(packed.iter().any(|q| q[1] >> 24 == 40) && packed.iter().any(|q| q[1] >> 24 == 90));
+        for (q, v) in packed.iter().zip(scaled.vertices.chunks(4)) {
+            assert_eq!(unpack_quad(*q).as_slice(), v);
+            assert_eq!((q[1] >> 8) & 0xFFFF, 0xBEEF);
+        }
+        let q = packed[0];
+        assert_ne!(unpack_quad([q[0], q[1] ^ (1 << 24)]), unpack_quad(q));
     }
 
     #[test]

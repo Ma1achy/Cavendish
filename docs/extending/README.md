@@ -6,6 +6,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 
 | To add | Recipe | Read this example |
 |---|---|---|
+| the rigid solver: an analytic shape, a row of the soft step, a rule of contact | [a-contact-body.md](a-contact-body.md) | `World::step_frame` and `soft_substep` in `crates/cav-sim/src/dynamics/world.rs` |
 | a kind of motion (with how its path is drawn), or a field of a body | [a-body-or-a-motion.md](a-body-or-a-motion.md) | `Motion::Linear` in `crates/cav-sim/src/motion.rs` |
 | something with mass that is not a point or a sphere | [a-source.md](a-source.md) | `Slab` in `crates/cav-core/src/forward.rs` and `SourceId::Floor` in `crates/cav-sim/src/read.rs` |
 | a plot a pane can show, and export as a figure | [a-plot.md](a-plot.md) | the flight diagram (`PaneContent::Flight`) |
@@ -29,8 +30,10 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | something the profiler streams live to a viewer (Tracy): a new kind of event, or running a viewer | [a-live-viewer.md](a-live-viewer.md) | `crates/cav-prof/src/live.rs` |
 | anything a browser page cannot do (threads, files, waiting on the GPU) | [the-web-build.md](the-web-build.md) | `crates/cav-engine/src/forward/inline.rs` |
 | something the first-person camera collides with (a new kind of matter) | [something-the-camera-collides-with.md](something-the-camera-collides-with.md) | `Matter::sphere` in `crates/cav-app/src/occupancy.rs` |
+| a profiling script, a field of the profile summary, or a hot-spot rule | [profiling.md](profiling.md) | `crates/cav/src/profile/run.rs` |
 | to the window: an action (menu item, key, palette entry), a button of the transport, a tool (its flyout, its options row), a layout, a panel or window, a starter | [a-tool-or-panel.md](a-tool-or-panel.md) | `proj-toggle` in `crates/cav-app/ui/actions.ron`; the Place tool |
 | a measure of the level of detail (a rule, a flight, a criterion with its control arm, the swap log) | [a-lod-measurement.md](a-lod-measurement.md) | `lod_transitions_before.rs` in `crates/cav-sim/tests` |
+| the level selection rule (a cut of the brick octree by screen-space error, its source of `E`, a criterion with its control, the golden swap log) | [a-level-selection.md](a-level-selection.md) | `cut/tests.rs` in `crates/cav-sim/src/world` |
 
 Whatever you add: every public item documented with its unit and frame; a test with a control
 arm; and if its size can be set by a scene, a view or a command, a bound and a row in the table

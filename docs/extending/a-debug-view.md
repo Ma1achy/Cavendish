@@ -29,7 +29,10 @@ at most ten lines.
 
 1. **Count it.** The counters and gauges are the profiler's (`cav_prof::count!`,
    `cav_prof::gauge!`), catalogued in `docs/profile/spans.md`; a set only selects by name prefix.
-2. **The row.** `kind: Counters((counters: ["prefix."], gauges: [...], rates: [...]))`; a rate is
+2. **The row.** In `ui/debug.ron` the row is `kind: Counters(())`; its set goes in
+   `ui/debug_counters.ron` under the same id, `(counters: ["prefix."], gauges: [...], rates: [...])`.
+   That file is compiled in only with `prof`, so a build without the profiler holds no profiler
+   name (`PR-P3`); put no counter name in `debug.ron`. A rate is
    `Share(label, part, other)` (a hit rate over the run) or `PerSecond(label, counter)` (since the
    set was last read), and `line` is `debug dump <id>`.
 3. **Its faces.** `profile_counters` takes the id as `set`; add it to `mcp_face`.
