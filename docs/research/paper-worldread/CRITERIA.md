@@ -64,3 +64,17 @@ harness's under the same instrument (the harness is run with the scene's instrum
 `Pieces` is below `Second`. Recorded, not tuned.
 
 Nothing is changed to meet a criterion: a failure is reported with its numbers.
+
+## Amendments, 8 Dec 2026, made before any data run (the harness's own test, `the_harness_reads_what_it_says`, was being written)
+
+- **W5's exception.** Third moments vanish for every centrosymmetric body, not only the sphere and the
+  cuboids: the icosahedron and the plate as well. For those five bodies the octupole's distance equals
+  the quadrupole's; the strict inequality is asked of the asymmetric shapes (teapot, Suzanne, bunny,
+  Spot, bracket, dragon, Armadillo, Buddha), where it is the test of whether third moments buy anything.
+  (The torus is centrosymmetric too.)
+- **W5 and W4's control arm.** Written as "the bound started one order late". Measured on the plate's
+  monopole-only read at 5 to 30 m: the bound is 50 to 70 times the error, so a bound one order late
+  (1.5e-2, 9.8e-4, 3.7e-5, 5.0e-6 rad against errors 2.1e-3, 4.0e-4, 1.9e-5, 2.3e-6) is still above it:
+  the control as written does not fail. The control arm is therefore the bound started **two** orders
+  late (a read that drops the quadrupole, claimed to keep it): 2.1e-3, 7.5e-5, 1.6e-6, 1.5e-7 against
+  the same errors, below it from 10 m. The one-order result is a finding (the bound's slack), kept.
