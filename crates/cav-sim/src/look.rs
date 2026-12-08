@@ -51,6 +51,13 @@ pub struct LookSpec {
     /// what they were without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub emitter_light: bool,
+    /// Ambient occlusion baked into the world's meshes (TASK-S21-01): each face corner darkens
+    /// the ambient light by how many of the three cells touching it on the open side are solid
+    /// (`docs/research/voxel-lighting.md` §3.1). Off in the data look, which keeps the world's
+    /// flat key light and meshes exactly as before; on, the world is meshed with it (more quads
+    /// beside features) and a surface's colour is multiplied, never its field value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambient_occlusion: bool,
 }
 
 impl LookSpec {
@@ -58,19 +65,22 @@ impl LookSpec {
     /// under the key light the world has always had; the same bytes as before looks existed.
     #[must_use]
     pub const fn data() -> Self {
-        Self { emitter_light: false }
+        Self { emitter_light: false, ambient_occlusion: false }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true }
+        Self { emitter_light: true, ambient_occlusion: true }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 1] {
-        [Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true }]
+    pub fn layers(&self) -> [Layer; 2] {
+        [
+            Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
+            Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
+        ]
     }
 
     /// Whether it is the data look (the default, which a file does not write).
@@ -136,7 +146,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&LookSpec::data()).unwrap(), "{}");
         // Control: the beauty look is not it, and writes its layers.
         assert!(!LookSpec::beauty().is_data());
-        assert_eq!(serde_json::to_string(&LookSpec::beauty()).unwrap(), r#"{"emitter_light":true}"#);
+        assert_eq!(
+            serde_json::to_string(&LookSpec::beauty()).unwrap(),
+            r#"{"emitter_light":true,"ambient_occlusion":true}"#
+        );
     }
 
     #[test]

@@ -131,6 +131,8 @@ use cav_sim::world::clipmap::{WorldFrame, levels, lod_centre, stand_in_groups, s
 
 use crate::camera::Camera;
 
+#[path = "world/ao_mesh.rs"]
+pub mod ao_mesh;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "world/mesher_native.rs"]
 mod mesher;
@@ -233,22 +235,29 @@ pub struct Mesh {
     pub vertices: Vec<ChunkVertex>,
     /// Three a triangle.
     pub indices: Vec<u32>,
+    /// Whether the mesh has ambient occlusion baked in (TASK-S21-01, [`ao_mesh::greedy_mesh_chunk_ao`]):
+    /// its quads' vertices carry their AO byte in `attributes[3]` and were merged by the AO rule.
+    /// A mesh made without it has the byte 0 everywhere, which reads as open.
+    pub ao: bool,
 }
 
 /// A mesh's quads as the world's one buffer holds them (TASK-S25-11), 8 bytes a quad, pulled by
 /// the vertex shader (`vs_quad`): word 0 the quad's plane (6 bits, 0 to 32 cells along its face's
 /// axis), its corner along the two other axes (5 bits each, `u = (axis + 1) % 3` then
 /// `v = (axis + 2) % 3`), its width and height less one (5 bits each) and its face (3 bits); word 1
-/// its world material (8 bits), its chunk's slot (16 bits) and the quad's glow scale (8 bits,
-/// TASK-S21-07; 0 for matter that does not shine, so a world without glow packs the bytes it
-/// always did). Its four corners are
+/// its world material (8 bits, bits 0 to 7), its ambient-occlusion byte (bits 8 to 15,
+/// TASK-S21-01, [`crate::ao`]; 0 for a mesh made without AO, which reads as open), bits 16 to 23
+/// free, and the quad's glow scale (8 bits, TASK-S21-07; 0 for matter that does not shine). The
+/// chunk's slot, which word 1 held in bits 8 to 23 until TASK-S21-01, is not in the quad: the
+/// shader never read it (a draw's record says the slot), so the AO byte took its place, and
+/// [`unpack_quad`] is given the slot. Its four corners are
 /// [`greedy_mesh`]'s, in its order, so the two triangles are the same: [`unpack_quad`] gives them
 /// back (held by `quads_pack_the_mesh_s_corners`).
 ///
 /// # Panics
 /// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
 #[must_use]
-pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
+pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
     let (quads, rest) = mesh.vertices.as_chunks::<4>();
     assert!(rest.is_empty(), "not greedy_mesh's: four vertices a quad");
     quads
@@ -264,17 +273,19 @@ pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
             let plane = u32::from(v[0].cell[axis]);
             [
                 plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
-                u32::from(v[0].attributes[1]) | slot << 8 | u32::from(v[0].attributes[2]) << 24,
+                u32::from(v[0].attributes[1])
+                    | u32::from(v[0].attributes[3]) << 8
+                    | u32::from(v[0].attributes[2]) << 24,
             ]
         })
         .collect()
 }
 
 /// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s counter-clockwise
-/// (`FrontFace::Ccw`) order, with its slot, face and material: the CPU twin of `vs_quad`'s
+/// (`FrontFace::Ccw`) order, with `slot`, its face and material: the CPU twin of `vs_quad`'s
 /// unpacking (`WL-M2`).
 #[must_use]
-pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
+pub fn unpack_quad(quad: [u32; 2], slot: u16) -> [ChunkVertex; 4] {
     let [q, m] = quad;
     let plane = q & 63;
     let (a, b) = ((q >> 6) & 31, (q >> 11) & 31);
@@ -287,8 +298,11 @@ pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
         p[axis] = plane as u16;
         p[u] = (a + du) as u16;
         p[w] = (b + dv) as u16;
-        p[3] = ((m >> 8) & 0xFFFF) as u16;
-        ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, 0] }
+        p[3] = slot;
+        ChunkVertex {
+            cell: p,
+            attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, ((m >> 8) & 255) as u8],
+        }
     };
     if face & 1 == 0 {
         [corner(0, 0), corner(0, height), corner(width, height), corner(width, 0)]
@@ -1663,6 +1677,9 @@ struct WorldUniform {
     /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
     /// thin faces as they are).
     tests: [u32; 4],
+    /// The pane's look (TASK-S21-01, `ao.wgsl`): x the ambient-occlusion strength, 0 for none (the
+    /// data look; then no AO byte is read and the draw is the one made before the layer existed).
+    look: [f32; 4],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -1786,6 +1803,9 @@ struct GpuMesh {
     /// changes, so faces a same-level drawn neighbour buries are not drawn while LOD step rims
     /// stay sealed (`WL-M2`).
     around: [bool; 6],
+    /// Whether it has ambient occlusion baked in ([`Mesh::ao`], TASK-S21-01): re-meshed when a pane's
+    /// look wants AO and it has none.
+    ao: bool,
 }
 
 /// One coarse brick's (`level >= 1`) greedy mesh on the GPU (`TASK-S25-48`, `WL-M2`, `WL-M3`).
@@ -1800,6 +1820,8 @@ struct GpuBrick {
     smeared: bool,
     cell_ref: bool,
     per_chunk: bool,
+    /// As [`GpuMesh::ao`].
+    ao: bool,
 }
 
 /// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
@@ -1887,6 +1909,7 @@ fn to_mesh_with<'f>(
     eye: cav_core::Vec3,
     buried_drawn: bool,
     cull_undrawn_resident: bool,
+    want_ao: bool,
 ) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
     let Some(grid) = frame.grid else { return Vec::new() };
     let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
@@ -1894,7 +1917,9 @@ fn to_mesh_with<'f>(
         .filter_map(|&(key, cells)| {
             let now = around_l0(frame, occluders, key, buried_drawn, cull_undrawn_resident);
             let stale = match (meshes.get(&key), empty.get(&key)) {
-                (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
+                (Some(mesh), _) => {
+                    mesh.around != now || !Arc::ptr_eq(&mesh.source, cells) || (want_ao && !mesh.ao)
+                }
                 (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
                 _ => false,
             };
@@ -2079,7 +2104,12 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 /// fetch (bind group 1, `light_fetch.wgsl`).
 #[must_use]
 pub fn render_source() -> String {
-    format!("{}\n{}", include_str!("world_render.wgsl"), crate::light_volume::fetch_source())
+    format!(
+        "{}\n{}\n{}",
+        include_str!("world_render.wgsl"),
+        include_str!("ao.wgsl"),
+        crate::light_volume::fetch_source()
+    )
 }
 
 /// The parity kernel's source: the march in a compute shader.
@@ -2463,6 +2493,12 @@ pub struct WorldGpu {
     /// True to build meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
     /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`.
     pub cell_mesher_reference: bool,
+    /// True once any pane's look has asked for baked ambient occlusion (TASK-S21-01, `ao_mesh`): the
+    /// world is then meshed with it, every chunk and brick, and stays so (a world shared by panes
+    /// of both looks would otherwise re-mesh twice a frame; the data look's pictures do not change,
+    /// as its shader leaves the AO byte unread). Set by a test or the renderer with
+    /// [`Self::set_bake_ao`]; never cleared by a frame.
+    pub bake_ao: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -2878,6 +2914,7 @@ impl WorldGpu {
             eye,
             self.buried_faces_drawn,
             self.cull_against_undrawn_resident,
+            self.bake_ao && !self.cell_mesher_reference,
         )
     }
 
@@ -2939,6 +2976,7 @@ impl WorldGpu {
             slots_buf: std::mem::take(&mut self.slots_buf),
             per_chunk_draw: self.per_chunk_draw,
             cell_mesher_reference: self.cell_mesher_reference,
+            bake_ao: self.bake_ao,
             caps: self.caps,
             without_stand_ins: self.without_stand_ins,
             without_resident_stand_ins: self.without_resident_stand_ins,
@@ -2994,6 +3032,11 @@ impl WorldGpu {
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
+        // Ambient occlusion is baked into the meshes once any pane's look wants it (TASK-S21-01).
+        let look = crate::look::ResolvedLook::of(view);
+        self.bake_ao |= look.ambient_occlusion;
+        // (The reference mesher of the tests has no AO; it is never asked for it.)
+        let want_ao = self.bake_ao && !self.cell_mesher_reference;
         if self.free_meshes.is_empty() && self.meshes.is_empty() {
             self.free_meshes = (0..self.caps.meshes as u32).rev().collect();
         }
@@ -3151,6 +3194,8 @@ impl WorldGpu {
                     around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
                 });
                 greedy_mesh_by_cells(&cells.materials(), layers.each_ref().map(Option::as_deref), 0)
+            } else if want_ao {
+                ao_mesh::greedy_mesh_chunk_ao(cells, around.each_ref().map(Option::as_deref), 0)
             } else {
                 greedy_mesh_chunk(cells, around.each_ref().map(Option::as_deref), 0)
             }
@@ -3264,6 +3309,7 @@ impl WorldGpu {
                     eye,
                     buried_drawn,
                     cull_undrawn,
+                    want_ao,
                 );
             }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
@@ -3289,7 +3335,7 @@ impl WorldGpu {
                 let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
                 let neighbours = neighbours_of_with(&wave_occluders, key);
                 self.sent_near.insert(key, near_flags_of(key));
-                mesher.send(key, Arc::clone(cells), neighbours, now, cav_prof::context());
+                mesher.send(key, Arc::clone(cells), neighbours, now, want_ao, cav_prof::context());
             }
             skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
                 + self.staged.len()
@@ -3528,7 +3574,7 @@ impl WorldGpu {
                     + mesh.indices.len() * size_of::<u32>()) as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&mesh, slot);
+                let packed = pack_quads(&mesh);
                 let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
@@ -3545,6 +3591,7 @@ impl WorldGpu {
                     vertex_count: mesh.vertices.len(),
                     source: Arc::clone(cells),
                     around: now,
+                    ao: mesh.ao,
                 },
             );
         }
@@ -3619,6 +3666,7 @@ impl WorldGpu {
                     smeared: false,
                     cell_ref: false,
                     per_chunk: false,
+                    ao: false,
                 },
             );
         }
@@ -3685,6 +3733,7 @@ impl WorldGpu {
                     smeared: false,
                     cell_ref: false,
                     per_chunk: false,
+                    ao: false,
                 },
             );
         }
@@ -3939,6 +3988,7 @@ impl WorldGpu {
                     && gb.smeared == smear
                     && gb.cell_ref == use_cell_ref
                     && gb.per_chunk == per_chunk
+                    && (gb.ao || !want_ao)
             });
             if up_to_date {
                 continue;
@@ -3979,8 +4029,11 @@ impl WorldGpu {
                 });
                 coarse_mesh_buf =
                     greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
+            } else if want_ao {
+                coarse_mesh_buf = ao_mesh::greedy_mesh_chunk_ao(&own_cells, nb_refs, 0);
             } else {
                 greedy_mesh_chunk_into(&own_cells, nb_refs, 0, &mut coarse_mesh_buf);
+                coarse_mesh_buf.ao = false;
             }
 
             let slot = match self.bricks.get_mut(&key) {
@@ -4003,6 +4056,7 @@ impl WorldGpu {
                     gb.smeared = smear;
                     gb.cell_ref = use_cell_ref;
                     gb.per_chunk = per_chunk;
+                    gb.ao = want_ao;
                 }
                 continue;
             }
@@ -4052,7 +4106,7 @@ impl WorldGpu {
                     as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&coarse_mesh_buf, slot);
+                let packed = pack_quads(&coarse_mesh_buf);
                 let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 gpu.queue.write_buffer(arena, u64::from(at) * 8, quad_bytes);
@@ -4067,6 +4121,7 @@ impl WorldGpu {
                 gb.smeared = smear;
                 gb.cell_ref = use_cell_ref;
                 gb.per_chunk = per_chunk;
+                gb.ao = coarse_mesh_buf.ao;
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
@@ -4124,7 +4179,6 @@ impl WorldGpu {
         let eye = camera.eye.to_f32();
         let forward = camera.forward.to_f32();
         let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let look = crate::look::ResolvedLook::of(view);
         let lit = f32::from(u8::from(look.key_light));
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
@@ -4163,6 +4217,7 @@ impl WorldGpu {
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
             ],
+            look: [if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -4736,17 +4791,17 @@ mod tests {
         let mut scaled = Mesh::default();
         greedy_mesh_scaled_into(&m, &s, &e, none, 0xBEEF, &mut scaled);
         let plain = greedy_mesh(&m, none, 0xBEEF);
-        for q in pack_quads(&plain, 0xBEEF) {
-            assert_eq!(q[1] >> 24, 0, "no glow, nothing above the slot");
+        for q in pack_quads(&plain) {
+            assert_eq!(q[1] >> 8, 0, "no glow and no AO: word 1 is the material alone");
         }
-        let packed = pack_quads(&scaled, 0xBEEF);
+        let packed = pack_quads(&scaled);
         assert!(packed.iter().any(|q| q[1] >> 24 == 40) && packed.iter().any(|q| q[1] >> 24 == 90));
         for (q, v) in packed.iter().zip(scaled.vertices.chunks(4)) {
-            assert_eq!(unpack_quad(*q).as_slice(), v);
-            assert_eq!((q[1] >> 8) & 0xFFFF, 0xBEEF);
+            assert_eq!(unpack_quad(*q, 0xBEEF).as_slice(), v);
+            assert_eq!((q[1] >> 8) & 0xFFFF, 0, "the slot is not in the quad");
         }
         let q = packed[0];
-        assert_ne!(unpack_quad([q[0], q[1] ^ (1 << 24)]), unpack_quad(q));
+        assert_ne!(unpack_quad([q[0], q[1] ^ (1 << 24)], 0xBEEF), unpack_quad(q, 0xBEEF));
     }
 
     #[test]
@@ -4771,14 +4826,14 @@ mod tests {
         let slot = 8191;
         let mut quads = 0;
         for mesh in &meshes {
-            let packed = pack_quads(mesh, slot);
+            let packed = pack_quads(mesh);
             assert_eq!(packed.len() * 4, mesh.vertices.len());
             for (k, q) in packed.iter().enumerate() {
                 let mut want: [ChunkVertex; 4] = mesh.vertices[4 * k..4 * k + 4].try_into().unwrap();
                 for v in &mut want {
                     v.cell[3] = slot as u16;
                 }
-                assert_eq!(unpack_quad(*q), want, "quad {k}");
+                assert_eq!(unpack_quad(*q, slot as u16), want, "quad {k}");
                 let first = (4 * k) as u32;
                 assert_eq!(
                     mesh.indices[6 * k..6 * k + 6],
@@ -4788,9 +4843,17 @@ mod tests {
             quads += packed.len();
         }
         assert!(quads > 2000 && meshes[1].vertices.len() == 24, "{quads}");
-        let q = pack_quads(&meshes[0], slot)[7];
+        let q = pack_quads(&meshes[0])[7];
         for bit in 0..29 {
-            assert_ne!(unpack_quad([q[0] ^ (1 << bit), q[1]]), unpack_quad(q), "bit {bit}");
+            assert_ne!(unpack_quad([q[0] ^ (1 << bit), q[1]], 0), unpack_quad(q, 0), "bit {bit}");
+        }
+        // Word 1: the material (bits 0 to 7), the AO byte (8 to 15) and the glow scale (24 to 31)
+        // are the quad's; the free bits 16 to 23 are read by nothing (control: flipping a used bit shows).
+        for bit in (0..16).chain(24..32) {
+            assert_ne!(unpack_quad([q[0], q[1] ^ (1 << bit)], 0), unpack_quad(q, 0), "word 1 bit {bit}");
+        }
+        for bit in 16..24 {
+            assert_eq!(unpack_quad([q[0], q[1] ^ (1 << bit)], 0), unpack_quad(q, 0), "free bit {bit}");
         }
     }
 
@@ -5167,7 +5230,7 @@ mod tests {
 
             assert_eq!(got_slice, want, "slice mesher mismatch at {key:?}");
             assert_eq!(got_chunk, want, "chunk mesher mismatch at {key:?}");
-            assert_eq!(pack_quads(&got_chunk, u32::from(slot)), pack_quads(&want, u32::from(slot)));
+            assert_eq!(pack_quads(&got_chunk), pack_quads(&want));
 
             total_scalar_ops += s_ops;
             total_bitwise_ops += b_ops;
@@ -5423,7 +5486,8 @@ mod tests {
             })
             .collect();
 
-        let mut out = Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144) };
+        let mut out =
+            Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144), ao: false };
         // Warm up
         for (mats, nbs) in &expanded {
             greedy_mesh_into(mats, nbs.each_ref().map(Option::as_deref), 0, &mut out);
@@ -5617,7 +5681,7 @@ mod tests {
         }
         let mesh = greedy_mesh(&cells_raw, [None; 6], 42);
         assert_eq!(mesh.vertices.len(), 6 * 4, "box should merge to 6 quads (one per face)");
-        let packed = pack_quads(&mesh, 42);
+        let packed = pack_quads(&mesh);
 
         let normals: [[f64; 3]; 6] = [
             [-1.0, 0.0, 0.0],
@@ -5669,7 +5733,7 @@ mod tests {
             let dist = 80.0 * cell_m;
 
             for (qi, &q) in packed.iter().enumerate() {
-                let unpacked = unpack_quad(q);
+                let unpacked = unpack_quad(q, 42);
                 assert_eq!(&unpacked[..], &mesh.vertices[4 * qi..4 * qi + 4]);
                 let face = usize::from(unpacked[0].attributes[0]);
                 seen_faces[face] = true;
@@ -6410,6 +6474,7 @@ mod tests {
             vertex_count: 24,
             source: Arc::clone(cells),
             around,
+            ao: false,
         };
 
         // Part (a1): Rate-capped (`most = 2`) arrival across `(0,0,0)..(3,0,0)`.
@@ -6442,7 +6507,7 @@ mod tests {
         for step in 0..3 {
             let ready_now = ready_l0_keys(&near_initial, &meshes, &empty);
             let mut todo =
-                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false);
+                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false, false);
             todo.truncate(todo.len().min(2));
             let mut batch_occ = ready_now.clone();
             batch_occ.extend(todo.iter().map(|t| t.2));
@@ -6513,8 +6578,17 @@ mod tests {
 
         // Pre-fix control (b): plain `todo.truncate(2)` meshes only `(-3,0,0)` and `(-2,0,0)`,
         // leaving `(2,0,0)` drawn with `around[+X] == true` against departed `(3,0,0)`!
-        let todo_all =
-            to_mesh_with(&meshes, &empty, &near_shifted, &ready_shifted, &frame, eye_shifted, false, false);
+        let todo_all = to_mesh_with(
+            &meshes,
+            &empty,
+            &near_shifted,
+            &ready_shifted,
+            &frame,
+            eye_shifted,
+            false,
+            false,
+            false,
+        );
         let mut control_b: HashMap<ChunkKey, GpuMesh> =
             meshes.iter().map(|(&k, m)| (k, make_gpu_mesh(m.slot, &m.source, m.around))).collect();
         for (_, _, k, cells) in todo_all.iter().take(2) {
@@ -6707,7 +6781,7 @@ mod tests {
             // calls the same one).
             set_corner_bits(quad);
         }
-        let packed = pack_quads(&single_mesh, 0);
+        let packed = pack_quads(&single_mesh);
         let pad_pos = |cell: [u32; 3], axis: usize, c_uv: [u32; 2], pad_scale: f32| -> [f32; 3] {
             let mut p: [f32; 3] = std::array::from_fn(|i| {
                 if cell[i] >= 32 {

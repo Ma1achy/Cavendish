@@ -21,6 +21,11 @@ pub struct ResolvedLook {
     /// layer on. Off, the pane binds the volume's off group and the bytes are those of a world
     /// without emitters.
     pub emitter_light: bool,
+    /// Whether the pane's draw scales the ambient light by the ambient occlusion baked into the
+    /// meshes (TASK-S21-01, `crate::ao`), and so whether the world is meshed with it. Only in a
+    /// lit (shaded) draw and a look with the layer on; off, the shader reads no AO byte and the
+    /// bytes are those of a world drawn before the layer.
+    pub ambient_occlusion: bool,
 }
 
 impl ResolvedLook {
@@ -28,7 +33,12 @@ impl ResolvedLook {
     #[must_use]
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
-        Self { key_light, emitter_light: key_light && view.look.unwrap_or_default().emitter_light }
+        let look = view.look.unwrap_or_default();
+        Self {
+            key_light,
+            emitter_light: key_light && look.emitter_light,
+            ambient_occlusion: key_light && look.ambient_occlusion,
+        }
     }
 }
 
@@ -63,6 +73,7 @@ mod tests {
             let r = ResolvedLook::of(&view(style, LookSpec::data()));
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
+            assert!(!r.ambient_occlusion, "{style:?}");
         }
     }
 

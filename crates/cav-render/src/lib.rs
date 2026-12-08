@@ -18,6 +18,7 @@
 
 #![warn(missing_docs)]
 
+pub mod ao;
 pub mod camera;
 pub mod colour;
 pub mod gpu_time;
