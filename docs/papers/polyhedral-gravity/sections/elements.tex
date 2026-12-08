@@ -87,8 +87,8 @@ identities $\nabla_\xi\!\cdot(\boldsymbol\xi\,r)=3r-h^2/r$ and $\nabla_\xi r^3=3
 eq.~(\ref{eq:poly}) is larger than the sum. A degree-$k$ monomial of $\vr$ contributes $O(R^{k-1}s^3)$ to the sum
 of its integral while the true $U\approx\bar\rho V/R$; the split therefore multiplies the rounding of the uniform
 pieces by $(R/s)^k$ and the error grows as $\varepsilon(R/s)^{\kappa}$ with $\kappa=2+k$ for edge functions of the
-line class (the artanh form) and $3+k$ for the vertex class (the logarithm of $t+r$), after
-\citet{holstein2003} and \citet{holstein1996} \tagD. Measured on a scalene tetrahedron over 12 directions and
+line class (the artanh form) and $3+k$ for the vertex class (the logarithm of $t+r$), consistent with
+\citet{holstein2003} and \citet{holstein1996} (their statements read second-hand, not re-checked) \tagD. Measured on a scalene tetrahedron over 12 directions and
 $R/s=1.1$--$10^{6}$ ($s$ the largest distance of a corner from the centroid), against the same formulas at 140 digits
 (which agree to $10^{-54}$ or better between the two edge forms at 60 digits, and to $3\times10^{-16}$--$3\times10^{-13}$ with an independent
 multipole evaluation), the fitted exponents (median, range over directions) are: linear, vertex class $3.84$
@@ -179,5 +179,5 @@ cure is the same in each case where it is needed: past a distance the closed for
 and a series with exact moments of the same density, whose error falls as $(s/R)^{L+1}$ and whose rounding does not
 grow, takes over. The hand-over is a measured number per element and order, not a constant. Not shown: one
 tetrahedron per density order and one sheet geometry beyond the square and the pentagon; the cubic order and the
-gradient tensor of the quadratic closed form; a line-class $K_e$; and the series in the engine (it is a Python
+gradient tensor of the quadratic closed form; a line-class $K_e$; the four $\mathbf{g}$ points beside or on a pentagon edge, where $\mathbf{g}$ is logarithmically infinite and the error follows $\varepsilon r/d$; and the series in the engine (it is a Python
 prototype; the engine reads the far field of a graded body through its third-order moments).

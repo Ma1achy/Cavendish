@@ -22,7 +22,7 @@ polygon diameter, tetrahedron: the largest distance of a corner from the centroi
    `data/verdicts-density.md`]
 2. **The far field of a polynomial density needs no closed form.** The multipole series with the *exact* moments of the
    density, by a positive-weight Gauss–Jacobi rule and the Legendre recurrence for `|d|ⁿPₙ`, is rounding-limited
-   (`≤ 8e-16`) from `R/s ≈ 6` (order 10) or `3` (order 14) to `1e6`, with truncation `≤ C (s/R)^{L+1}`, `C ≤ 8e-3`.
+   (`≤ 8e-16`) from `R/s ≈ 18` (order 10) or `5.6` (order 14) to `1e6` (it is good to `1e-10` from `R/s ≈ 6` and `3`; `data/table-density.md`), with truncation `≤ C (s/R)^{L+1}`, `C ≤ 8e-3`.
    Closed form below `R/s = 10`, series of order 10 above: worst `1.4e-14` (linear) and `6.1e-14` (quadratic) over
    `R/s = 1.1 … 1e6`. [measured, Python prototype]
 3. **A gap exists for the engine's order-3 moments**: the series to third order reaches `1e-10` only at `R/s = 100`;
