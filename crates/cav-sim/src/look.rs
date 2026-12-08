@@ -147,7 +147,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&LookSpec::data()).unwrap(), "{}");
         // Control: the beauty look is not it, and writes its layers.
         assert!(!LookSpec::beauty().is_data());
-        assert_eq!(serde_json::to_string(&LookSpec::beauty()).unwrap(), r#"{"emitter_light":true,"daylight":true}"#);
+        assert_eq!(
+            serde_json::to_string(&LookSpec::beauty()).unwrap(),
+            r#"{"emitter_light":true,"daylight":true}"#
+        );
         // Each layer writes only itself.
         let only = LookSpec { daylight: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&only).unwrap(), r#"{"daylight":true}"#);
