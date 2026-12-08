@@ -61,7 +61,8 @@ impl LookSpec {
         Self { emitter_light: false }
     }
 
-    /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
+    /// The beauty look: every layer there is on (today the one, `emitter_light`; its fields grow with the
+    /// tasks of S21).
     #[must_use]
     pub const fn beauty() -> Self {
         Self { emitter_light: true }
@@ -69,8 +70,8 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 1] {
-        [Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true }]
+    pub fn layers(&self) -> Vec<Layer> {
+        vec![Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true }]
     }
 
     /// Whether it is the data look (the default, which a file does not write).
@@ -118,7 +119,7 @@ impl LookSpec {
         let names: Vec<&str> =
             self.layers().iter().filter(|l| l.on && l.shifts_colours).map(|l| l.name).collect();
         Some(format!(
-            "lit: colours shifted by the {} look ({}); the legend is the data look's. `lighting data` restores them",
+            "lit: colours shifted wherever emitters light them (the {} look: {}); the legend is the data look's. `lighting data` restores them",
             self.name(),
             names.join(", ")
         ))
