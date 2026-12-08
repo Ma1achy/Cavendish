@@ -501,6 +501,7 @@ fn two_boxes() -> WorldSpec {
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
         recipe: None,
+        hills_frame: [0.0; 2],
     }
 }
 

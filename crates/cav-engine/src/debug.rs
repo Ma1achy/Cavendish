@@ -31,6 +31,12 @@ use crate::engine::Engine;
 /// The table's compiled-in text (the page has no files to read).
 pub const TABLE_RON: &str = include_str!("../ui/debug.ron");
 
+/// The counter sets by row id (`ui/debug_counters.ron`): which counters and gauges a set shows and
+/// its rates. They name the profiler's counters, so they are compiled in only with `prof` and a
+/// build without the profiler holds no such name (`PR-P3`).
+#[cfg(feature = "prof")]
+pub const COUNTERS_RON: &str = include_str!("../ui/debug_counters.ron");
+
 /// The schema every JSON answer of this module names, and the table declares.
 pub const SCHEMA: &str = "cav-debug/1";
 
@@ -112,8 +118,11 @@ impl Rate {
 }
 
 /// A counter set: which of the profiler's counters and gauges it shows, by name prefix.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+///
+/// Its names come from `ui/debug_counters.ron`, which is compiled in only with `prof`; without it
+/// the set is empty (the table's `Counters(())`), hence `default` on every field.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
 pub struct CounterSet {
     /// Counters whose name starts with any of these (`docs/profile/spans.md`).
     pub counters: Vec<String>,
@@ -211,8 +220,37 @@ pub fn rows() -> &'static [Row] {
     ROWS.get_or_init(|| {
         let table: Table = ron::from_str(TABLE_RON).unwrap_or_else(|why| panic!("ui/debug.ron: {why}"));
         assert_eq!(table.schema, SCHEMA, "ui/debug.ron declares another schema");
-        table.rows
+        #[cfg(feature = "prof")]
+        let rows = fill_counters(table.rows, COUNTERS_RON).unwrap_or_else(|why| panic!("{why}"));
+        #[cfg(not(feature = "prof"))]
+        let rows = table.rows;
+        rows
     })
+}
+
+/// Puts each counter set of `text` (`ui/debug_counters.ron`: `(row id, set)` pairs) into the row of
+/// that id.
+///
+/// # Errors
+/// Text that does not parse, an id that is no counter row, or an id given twice.
+#[cfg(feature = "prof")]
+fn fill_counters(mut rows: Vec<Row>, text: &str) -> Result<Vec<Row>, String> {
+    let sets: Vec<(String, CounterSet)> =
+        ron::from_str(text).map_err(|why| format!("ui/debug_counters.ron: {why}"))?;
+    let mut seen = Vec::new();
+    for (id, set) in sets {
+        if seen.contains(&id) {
+            return Err(format!("ui/debug_counters.ron gives `{id}` twice"));
+        }
+        let Some(Row { kind: Kind::Counters(slot), .. }) = rows.iter_mut().find(|r| r.id == id) else {
+            return Err(format!(
+                "ui/debug_counters.ron names `{id}`, which is no counter set of ui/debug.ron"
+            ));
+        };
+        *slot = set;
+        seen.push(id);
+    }
+    Ok(rows)
 }
 
 /// The row named `id`.

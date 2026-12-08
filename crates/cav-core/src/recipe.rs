@@ -40,6 +40,9 @@
 //! the mass-consistent levels of detail (TASK-S24-08), the Minecraft-style stages (TASK-S24-09).
 //! Those stages are further layers and expressions on this format.
 
+mod structures;
+pub use structures::{ALL_STRUCTURES, Structure};
+
 use crate::Vec3;
 use crate::density::{fade, hash3};
 use crate::trig::sin_turns;
@@ -150,6 +153,17 @@ pub enum Layer {
         bottom: f64,
         /// The surface's height, metres, up.
         height: Expr,
+    },
+    /// A thin or overhanging structure ([`Structure`]: a bridge, a tree, an arch, an overhang, a
+    /// wall, a pole, a wire) with its south-west-bottom corner at `at`: a piece of full 3D that
+    /// no height field can hold (`TASK-S25-62`).
+    Structure {
+        /// The world material, below [`MAX_MATERIALS`].
+        material: u8,
+        /// Which structure.
+        kind: Structure,
+        /// The corner of its bounding box, `[x, y, z]` metres.
+        at: [f64; 3],
     },
 }
 
@@ -750,6 +764,10 @@ impl Recipe {
                         return Err(VoxelError(format!("{at}: lo {lo:?} must be below hi {hi:?}")));
                     }
                 }
+                Layer::Structure { material, at: corner, .. } => {
+                    check_material(&at, *material)?;
+                    check_box(&at, corner.iter())?;
+                }
                 Layer::HeightField { material, lo, hi, bottom, height } => {
                     check_material(&at, *material)?;
                     check_box(&at, lo.iter().chain(hi.iter()).chain([bottom]))?;
@@ -798,6 +816,14 @@ impl Recipe {
                     }
                     height.write(&mut out);
                 }
+                Layer::Structure { material, kind, at } => {
+                    out.push(2);
+                    out.push(*material);
+                    out.push(kind.tag());
+                    for v in at {
+                        out.extend(v.to_bits().to_le_bytes());
+                    }
+                }
             }
         }
         out
@@ -831,8 +857,9 @@ impl Recipe {
             if count > MAX_RECIPE_LAYERS {
                 return Err(format!("{count} layers; at most {MAX_RECIPE_LAYERS}"));
             }
-            // Every layer is at least tag + material + 5 floats = 42 bytes: check before reserving.
-            if count.saturating_mul(42) > cur.bytes.len() {
+            // The smallest layer is a structure: tag + material + kind + 3 floats = 27 bytes (a slab is 50,
+            // a height field more): a bound that is safe for all, checked before reserving.
+            if count.saturating_mul(27) > cur.bytes.len() {
                 return Err("the recipe bytes are cut short".into());
             }
             let mut layers = Vec::with_capacity(count);
@@ -853,7 +880,15 @@ impl Recipe {
                         let height = Expr::read(&mut cur, 1, &mut nodes)?;
                         layers.push(Layer::HeightField { material, lo, hi, bottom, height });
                     }
-                    tag => return Err(format!("layer tag {tag} is not 0 or 1")),
+                    2 => {
+                        let material = cur.byte()?;
+                        let tag = cur.byte()?;
+                        let kind = Structure::from_tag(tag)
+                            .ok_or_else(|| format!("structure tag {tag} is not 0 to 6"))?;
+                        let at = [cur.f64()?, cur.f64()?, cur.f64()?];
+                        layers.push(Layer::Structure { material, kind, at });
+                    }
+                    tag => return Err(format!("layer tag {tag} is not 0, 1 or 2")),
                 }
             }
             if !cur.bytes.is_empty() {
@@ -867,9 +902,14 @@ impl Recipe {
     }
 
     /// The recipe of one `Terrain`'s hills: the rectangle's surface `level + relief·sines`, the
-    /// recipe's seed the terrain's (salt 0), so the same bits as the `Terrain` solid.
+    /// recipe's seed the terrain's (salt 0), so the same bits as the `Terrain` solid with a zero
+    /// `frame`: a recipe's hills count from the world's axes.
+    ///
+    /// # Panics
+    /// When `t.frame` is not zero: the recipe would make other hills than the solid's.
     #[must_use]
     pub fn of_terrain(t: &crate::voxel::world::Terrain, material: u8) -> Self {
+        assert!(t.frame == [0.0; 2], "of_terrain: a terrain with a frame is not a recipe's hills");
         let hills = Expr::Mul(
             Box::new(Expr::Const(t.relief)),
             Box::new(Expr::Sines { wavelength: t.wavelength, salt: 0 }),
@@ -945,6 +985,12 @@ impl<'a> RecipeCursor<'a> {
 // ---------------------------------------------------------------------------------------------
 // Layers as solids.
 
+/// The bounding box of structure `kind` placed at `at`, metres.
+fn structure_box(kind: Structure, at: [f64; 3]) -> Aabb {
+    let size = kind.size();
+    Aabb::new(Vec3::from_array(at), Vec3::new(at[0] + size[0], at[1] + size[1], at[2] + size[2]))
+}
+
 /// One layer made into a [`Solid`], with the recipe's seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSolid {
@@ -961,7 +1007,7 @@ impl LayerSolid {
     #[must_use]
     pub fn new(layer: Layer, seed: u64) -> Self {
         let (range, slope, max_mag, rounding) = match &layer {
-            Layer::Slab { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0),
+            Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0),
             Layer::HeightField { height, .. } => {
                 let c = height.summary();
                 ((c.lo, c.hi), c.slope, c.max_mag, c.rounding)
@@ -974,7 +1020,7 @@ impl LayerSolid {
     #[must_use]
     pub fn height(&self, x: f64, y: f64) -> Option<f64> {
         match &self.layer {
-            Layer::Slab { .. } => None,
+            Layer::Slab { .. } | Layer::Structure { .. } => None,
             Layer::HeightField { height, .. } => Some(height.eval(x, y, self.seed)),
         }
     }
@@ -983,7 +1029,9 @@ impl LayerSolid {
     #[must_use]
     pub fn material(&self) -> u8 {
         match &self.layer {
-            Layer::Slab { material, .. } | Layer::HeightField { material, .. } => *material,
+            Layer::Slab { material, .. }
+            | Layer::HeightField { material, .. }
+            | Layer::Structure { material, .. } => *material,
         }
     }
 }
@@ -992,6 +1040,7 @@ impl Solid for LayerSolid {
     fn bounds(&self) -> Aabb {
         match &self.layer {
             Layer::Slab { lo, hi, .. } => Aabb::new(Vec3::from_array(*lo), Vec3::from_array(*hi)),
+            Layer::Structure { kind, at, .. } => structure_box(*kind, *at),
             Layer::HeightField { lo, hi, bottom, .. } => Aabb::new(
                 Vec3::new(lo[0], lo[1], *bottom),
                 Vec3::new(hi[0], hi[1], self.range.1 + 2.0 * self.rounding),
@@ -1003,6 +1052,9 @@ impl Solid for LayerSolid {
         match &self.layer {
             Layer::Slab { lo, hi, .. } => {
                 (0..3).all(|a| p.to_array()[a] >= lo[a] && p.to_array()[a] <= hi[a])
+            }
+            Layer::Structure { kind, at, .. } => {
+                kind.contains(p.x - at[0], p.y - at[1], p.z - at[2], self.seed)
             }
             Layer::HeightField { lo, hi, bottom, height, .. } => {
                 p.x >= lo[0]
@@ -1027,6 +1079,15 @@ impl Solid for LayerSolid {
                     Cover::Mixed
                 }
             }
+            // Outside its box or Mixed: a structure is mostly air and thin, so it is never
+            // claimed Inside, and every sample inside its box is asked.
+            Layer::Structure { kind, at, .. } => {
+                if b.overlaps(&structure_box(*kind, *at)) {
+                    Cover::Mixed
+                } else {
+                    Cover::Outside
+                }
+            }
             Layer::HeightField { lo, hi, bottom, height, .. } => {
                 let amplitude = self.max_mag.max(2.0e9 * self.rounding);
                 height_field_cover(
@@ -1038,6 +1099,7 @@ impl Solid for LayerSolid {
                         top: self.range.1 + 2.0 * self.rounding,
                         slope: self.slope,
                         amplitude,
+                        frame: [0.0; 2],
                     },
                     |x, y| height.eval(x, y, self.seed),
                 )

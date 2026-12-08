@@ -3473,8 +3473,7 @@ impl WorldGpu {
         // neighbours (`WL-M2`).
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
         let seen = |key: &(u8, ChunkKey)| {
-            let b = grid.brick_box(key.0, key.1);
-            let lo = b.lo - camera.origin;
+            let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
             visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(key.0) as f32)
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self.bricks.keys().filter(|k| !seen(k)).copied().collect();
@@ -3642,9 +3641,11 @@ impl WorldGpu {
         for &(region, stand_in, key) in &chunk_order {
             chunk_marks.push((draw_items.len(), total_quads));
             if let Some(mesh) = self.meshes.get(&key) {
-                let b = grid.chunk_box(key);
-                let lo = b.lo - origin;
-                let hi = grid.chunk_box(ChunkKey::new(key.x + 1, key.y + 1, key.z + 1)).lo - origin;
+                // Corners formed in f64 relative to the view (`brick_lo_from`, TASK-S24-03), so they
+                // stay exact far from the origin; `hi` is `lo` plus the side, never an absolute `f32`.
+                let side = grid.brick_side(0);
+                let lo = grid.brick_lo_from(0, key, origin);
+                let hi = lo + cav_core::Vec3::new(side, side, side);
                 let tag =
                     if self.tint_by_item { self.items.len() as u32 } else { region_tag(region, stand_in) };
                 self.items.push((0, key, stand_in));
@@ -3667,6 +3668,8 @@ impl WorldGpu {
         }
         chunk_marks.push((draw_items.len(), total_quads));
 
+        // What is ready near no stand-in marks READY_STENCIL, not 0: 0 is left to the samples
+        // nothing ready drew, where the seams' band pass draws nothing (TASK-S25-27).
         let one_stencil_value = self.one_stencil_value;
         let stencil = |region: u8| match (one_stencil_value, region) {
             (true, _) => STAND_IN_STENCIL,
@@ -3997,10 +4000,12 @@ impl WorldGpu {
             if gb.quads == 0 {
                 continue;
             }
-            let b = grid.brick_box(key.0, key.1);
-            let lo = b.lo - origin;
-            let hi = grid.brick_box(key.0, ChunkKey::new(key.1.x + 1, key.1.y + 1, key.1.z + 1)).lo - origin;
-            let cell_f32 = (grid.brick_side(key.0) as f32) / 32.0;
+            // Formed in f64 relative to the view (`brick_lo_from`, TASK-S24-03); `hi` is `lo` plus
+            // the side in f64, then one rounding to `f32` (never an absolute `f32` corner).
+            let side = grid.brick_side(key.0);
+            let lo = grid.brick_lo_from(key.0, key.1, origin);
+            let hi = lo + cav_core::Vec3::new(side, side, side);
+            let cell_f32 = (side as f32) / 32.0;
             let slot_idx = gb.slot as usize;
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
             self.slots_buf[slot_idx] = GpuSlot {
@@ -4044,7 +4049,7 @@ impl WorldGpu {
             if let Some(finer) = levels.get(k - 1) {
                 let side = grid.brick_side(finer.level);
                 let mid = |a: usize| 0.5 * (finer.lo[a] + finer.hi[a]) as f64 * side;
-                let at = grid.origin + cav_core::Vec3::new(mid(0), mid(1), mid(2)) - origin;
+                let at = (grid.origin - origin) + cav_core::Vec3::new(mid(0), mid(1), mid(2));
                 *ring = [at.x as f32, at.y as f32, at.z as f32, 0.0];
             }
         }
@@ -4511,6 +4516,7 @@ mod tests {
             pitch: 0.25,
             supersample: 2,
             origin: [0.0; 3],
+            hills_frame: [0.0; 2],
             materials: vec![cav_sim::MaterialSpec::plain("stone", 2600.0, "#7c7c7c")],
             pieces: Vec::new(),
             stream: StreamSpec::default(),

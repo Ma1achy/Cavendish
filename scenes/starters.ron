@@ -129,11 +129,42 @@
     (
         name: "walker",
         label: "Walker",
-        about: "a 70 kg person walking 4 m east at 1.4 m/s",
+        about: "a 70 kg, 1.75 m person of six bones walking 4 m east at 1.2 m/s, limbs swinging",
+        // Six bones (docs/slices/S6.md §2): the root torso turns about the hips (the body's
+        // origin, 0.9 m above the soles); the head hangs from the neck, the arms from the
+        // shoulders and the legs from the hips. The figure faces east (+x) and swings about y.
+        // Masses (kg): torso 35, head 5, arms 4 each, legs 11 each: 70. The legs swing in
+        // antiphase and each arm against its own side's leg; 1.8 steps/s of 0.67 m is 1.2 m/s.
         body: Some((
             label: "walker",
             mass: 70.0,
-            motion: Pass(from: (0.0, 0.0, 0.0), to: (4.0, 0.0, 0.0), start: 0.0, speed: 1.4),
+            motion: Pass(from: (0.0, 0.0, 0.0), to: (4.0, 0.0, 0.0), start: 0.0, speed: 1.2),
+            rig: Some((
+                bones: [
+                    (name: "torso", head: (0.0, 0.0, 0.0), centre: (0.0, 0.0, 0.29),
+                     part: (kind: Cuboid(size: (0.22, 0.34, 0.58)), pitch: 0.05), mass: 35.0),
+                    (name: "head", parent: Some("torso"), head: (0.0, 0.0, 0.62), centre: (0.0, 0.0, 0.74),
+                     part: (kind: Ellipsoid(radii: (0.10, 0.08, 0.12)), pitch: 0.04), mass: 5.0),
+                    (name: "arm left", parent: Some("torso"), head: (0.0, 0.21, 0.52), centre: (0.0, 0.21, 0.21),
+                     part: (kind: Cylinder(radius: 0.045, length: 0.62, axis: Z), pitch: 0.03), mass: 4.0),
+                    (name: "arm right", parent: Some("torso"), head: (0.0, -0.21, 0.52), centre: (0.0, -0.21, 0.21),
+                     part: (kind: Cylinder(radius: 0.045, length: 0.62, axis: Z), pitch: 0.03), mass: 4.0),
+                    (name: "leg left", parent: Some("torso"), head: (0.0, 0.09, 0.0), centre: (0.0, 0.09, -0.45),
+                     part: (kind: Cylinder(radius: 0.075, length: 0.9, axis: Z), pitch: 0.05), mass: 11.0),
+                    (name: "leg right", parent: Some("torso"), head: (0.0, -0.09, 0.0), centre: (0.0, -0.09, -0.45),
+                     part: (kind: Cylinder(radius: 0.075, length: 0.9, axis: Z), pitch: 0.05), mass: 11.0),
+                ],
+                gait: Walk(
+                    step_frequency: 1.8,
+                    stride: 0.67,
+                    swing: [
+                        (bone: "leg left", axis: (0.0, 1.0, 0.0), amplitude: 25.0, phase: 0.0),
+                        (bone: "leg right", axis: (0.0, 1.0, 0.0), amplitude: 25.0, phase: 180.0),
+                        (bone: "arm left", axis: (0.0, 1.0, 0.0), amplitude: 18.0, phase: 180.0),
+                        (bone: "arm right", axis: (0.0, 1.0, 0.0), amplitude: 18.0, phase: 0.0),
+                    ],
+                ),
+            )),
         )),
     ),
     (

@@ -92,6 +92,14 @@ pub struct WorldSpec {
     #[serde(default)]
     #[schemars(extend("x-unit" = "m"))]
     pub origin: [f64; 3],
+    /// Where the terrain pieces' hills are counted from, `[x, y]` metres, the world's frame: a
+    /// terrain's hills are those of `(x − hills_frame.x, y − hills_frame.y)`. Zero (the default,
+    /// not written) is the hills of the world's own axes, as before S25: every older scene and
+    /// file reads and hashes as it did. [`crate::SceneSpec::shifted`] moves it with the world, so
+    /// that the same world far away has the same hills (TASK-S24-03).
+    #[serde(default, skip_serializing_if = "is_zero_frame")]
+    #[schemars(extend("x-unit" = "m"))]
+    pub hills_frame: [f64; 2],
     /// The materials, 1 to 255; a piece names one by its index.
     pub materials: Vec<MaterialSpec>,
     /// The pieces, 0 to 256, in order of precedence: where two overlap, the earlier holds the
@@ -118,6 +126,11 @@ pub struct WorldSpec {
     /// default, not written to a file) for a world of `pieces` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<RecipeSpec>,
+}
+
+/// Whether a hills frame is the default (so that a file that does not say it is unchanged).
+fn is_zero_frame(f: &[f64; 2]) -> bool {
+    *f == [0.0; 2]
 }
 
 const fn default_supersample() -> u8 {
@@ -395,20 +408,17 @@ impl WorldSpec {
     /// The JSON of everything that decides the world's chunks: what [`Self::hash`] hashes.
     fn chunk_text(&self) -> String {
         let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();
-        if let Some(recipe) = &self.recipe {
-            serde_json::to_string(&(
-                self.pitch,
-                self.supersample,
-                self.origin,
-                densities,
-                &self.pieces,
-                recipe.recipe().to_bytes(),
-            ))
-            .unwrap_or_default()
-        } else {
-            serde_json::to_string(&(self.pitch, self.supersample, self.origin, densities, &self.pieces))
-                .unwrap_or_default()
+        // A zero frame hashes as it did before `hills_frame` existed; a moved one is another world.
+        let frame = (self.hills_frame != [0.0; 2]).then_some(self.hills_frame);
+        let (p, k, o, d, pcs) = (self.pitch, self.supersample, self.origin, densities, &self.pieces);
+        // Flat tuples, so that a world without a frame hashes as main's (and S5's) did.
+        match (&self.recipe, frame) {
+            (None, None) => serde_json::to_string(&(p, k, o, d, pcs)),
+            (Some(r), None) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes())),
+            (None, Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, f)),
+            (Some(r), Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes(), f)),
         }
+        .unwrap_or_default()
     }
 }
 
@@ -473,6 +483,8 @@ impl World {
                             relief: *relief,
                             wavelength: *wavelength,
                             seed: u64::from(*seed),
+                            // The hills count from the spec's `hills_frame` (zero unless the scene was shifted).
+                            frame: spec.hills_frame,
                         })
                     }
                 };
@@ -863,6 +875,8 @@ impl World {
                         CoreLayer::Slab { lo, hi, .. } => {
                             (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (hi[2] - lo[2]).max(0.0)
                         }
+                        // Its bounding box: an upper bound on a thin shape's cells.
+                        CoreLayer::Structure { kind, .. } => kind.size().iter().product::<f64>(),
                         CoreLayer::HeightField { lo, hi, bottom, height, .. } => {
                             let (r_lo, r_hi) = height.range();
                             let mean_h = 0.5 * (r_lo + r_hi);
@@ -2426,6 +2440,7 @@ pub mod recipe;
 pub mod rings;
 pub mod saved;
 pub mod store;
+pub mod structures;
 pub mod swap_log;
 pub mod walk;
 

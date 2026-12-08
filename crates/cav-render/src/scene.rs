@@ -1165,7 +1165,13 @@ pub fn drawables_hiding(
     for (n, tower) in scene.array.towers.iter().enumerate() {
         // Each tower at its own height, with its own interferometers' launch points.
         let instrument = &scene.array.instrument_of(n);
-        let base = Vec3::from_array(tower.position);
+        // Built in the view's local frame (TASK-S24-03): the tower's base is taken from the origin
+        // in `f64` first and every tick, cylinder side and ring point added to that small offset,
+        // so that nothing is rounded at the distance from the world's origin (at 2²⁴ m an `f64`
+        // sum rounds at 3.7 nm, enough to move one vertex in a hundred by an `f32` ulp: four
+        // pixels of the picture). The builder's origin is zero until the tower is done.
+        let world_origin = std::mem::replace(&mut b.origin, Vec3::ZERO);
+        let base = Vec3::from_array(tower.position) - world_origin;
         let top = base + Vec3::Z * instrument.tower_height;
         let selected = highlight == Some(Target::Tower(n + 1));
         let colour = linear(palette.towers[n % palette.towers.len()], 1.0);
@@ -1201,6 +1207,7 @@ pub fn drawables_hiding(
                 b.line(at(k), at(k + 1), 2.0, ring);
             }
         }
+        b.origin = world_origin;
         b.end_part(Part::Tower(n));
     }
 
@@ -1372,6 +1379,30 @@ pub fn drawables_hiding(
                     )
                 });
                 b.box_edges(lo, hi, 2.0, linear(palette.selection, 1.0));
+            }
+            b.end_part(Part::Body(n));
+            continue;
+        }
+        // A walker (TASK-S6-02): each bone's part as its box, at the bone's pose composed with the
+        // body's, turned with it. (The voxels are the engine's and the read's; the picture of a
+        // walker is its skeleton's boxes, which move with the gait.)
+        if let Some(rig) = &body.rig {
+            for (i, bone) in rig.bones.iter().enumerate() {
+                let bone_pose = rig.bone_pose(i, time);
+                let local = rig.centre_at(i, time);
+                let centre =
+                    if pose.rotation.is_identity() { at + local } else { at + pose.rotation.rotate(local) };
+                let (lo, hi) = bone
+                    .part
+                    .kind
+                    .bounds()
+                    .map_or((Vec3::new(-0.05, -0.05, -0.05), Vec3::new(0.05, 0.05, 0.05)), |a| (a.lo, a.hi));
+                b.turn = Some((centre, pose.rotation.mul(bone_pose.rotation)));
+                if filled && present {
+                    b.cuboid(centre + lo, centre + hi, colour);
+                } else {
+                    b.box_edges(centre + lo, centre + hi, if selected { 2.0 } else { 1.2 }, colour);
+                }
             }
             b.end_part(Part::Body(n));
             continue;
@@ -2161,6 +2192,59 @@ mod tests {
         worst
     }
 
+    /// K2 (TASK-S24-03), the review of the GPU tier's failure (`gpu_town_draws_the_same_far_from_
+    /// the_origin`: 4 pixels of 129,600 differed at 2²⁴ m). Criterion, written first: the town's
+    /// scene (five towers, the selected one's ring, every tick, cylinder and cloud) built at
+    /// the origin and moved by 2²⁴ m east and 2²³ m south (dyadic), each relative to its own target,
+    /// has every vertex of every line and triangle the same `f32` bits; and moved by 1e7 m not
+    /// dyadic, within 1e-6 m (one `f32` ulp of a few metres). Control (the mutant): the towers' loop
+    /// building in absolute coordinates again (each point formed absolute in `f64`, then offset)
+    /// differs in 564 vertex numbers at 2²⁴ m, measured before the fix.
+    #[test]
+    fn the_towers_are_the_same_bits_far_from_the_origin() {
+        let near = cav_sim::dev::town();
+        let by = [16_777_216.0, -8_388_608.0, 0.0];
+        let far = near.shifted(by).unwrap();
+        let target = Vec3::new(0.0, 0.0, 2.0);
+        let shift = Vec3::from_array(by);
+        let bits = |d: &Drawables| -> Vec<u32> {
+            let mut out = Vec::new();
+            for l in &d.lines {
+                out.extend(l.a.iter().chain(&l.b).map(|v| v.to_bits()));
+            }
+            for t in &d.triangles {
+                out.extend(t.position.iter().map(|v| v.to_bits()));
+            }
+            out
+        };
+        for highlight in [None, Some(Target::Tower(2))] {
+            let a = drawables(&near, DrawStyle::Shaded, highlight, target);
+            let b = drawables(&far, DrawStyle::Shaded, highlight, target + shift);
+            assert!(!a.lines.is_empty() && !a.triangles.is_empty());
+            assert_eq!(bits(&a).len(), bits(&b).len());
+            let different = bits(&a).iter().zip(bits(&b)).filter(|(x, y)| **x != *y).count();
+            assert_eq!(different, 0, "2^24 m away: {different} vertex numbers differ ({highlight:?})");
+        }
+        // 1e7 m, not dyadic: within an ulp.
+        let planet_shift = [10_000_000.3, -7_000_000.7, 0.0];
+        let planet = near.shifted(planet_shift).unwrap();
+        let a = drawables(&near, DrawStyle::Shaded, Some(Target::Tower(2)), target);
+        let b = drawables(
+            &planet,
+            DrawStyle::Shaded,
+            Some(Target::Tower(2)),
+            target + Vec3::from_array(planet_shift),
+        );
+        let worst = a
+            .lines
+            .iter()
+            .zip(&b.lines)
+            .flat_map(|(p, q)| p.a.iter().zip(&q.a).chain(p.b.iter().zip(&q.b)))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst <= 1e-6, "1e7 m away: worst line vertex difference {worst:e} m");
+    }
+
     cav_validate::case! {
         test: validation_vertices_are_local_10_km_from_the_origin,
         name: "render.local_frame_at_10_km",
@@ -2447,6 +2531,33 @@ mod tests {
         assert!(
             wide_leaves > 50 && wide_tris <= 36,
             "80x40x20 notched cuboid: {wide_tris} tris, {wide_leaves} leaves"
+        );
+    }
+
+    /// TASK-S6-02. Criterion (written first): a walker is drawn as one box a bone (six bones, 12
+    /// triangles each, in `Part::Body`), and the boxes move with the gait: the triangles at two times
+    /// of a walk differ. Control: the same walker with `gait: Still` draws the same triangles at the
+    /// two times.
+    #[test]
+    fn a_walker_is_drawn_bone_by_bone_and_moves_with_its_gait() {
+        let mut scene = dev::void();
+        let mut walker = cav_sim::starters::find("walker").unwrap().body.clone().unwrap();
+        // Standing in one place, so that only the gait moves the boxes.
+        walker.motion = cav_sim::Motion::Static { position: [0.0, 0.0, 1.0] };
+        scene.bodies = vec![walker];
+        let body_triangles = |scene: &SceneSpec, t: f64| {
+            let d = drawables_with(scene, DrawStyle::Shaded, None, Vec3::ZERO, t, None);
+            let at = d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
+            let (s0, e0) = (if at == 0 { 0 } else { d.parts[at - 1].2 }, d.parts[at].2);
+            d.triangles[s0..e0].to_vec()
+        };
+        let (a, b) = (body_triangles(&scene, 0.0), body_triangles(&scene, 0.3));
+        assert_eq!(a.len(), 6 * 12 * 3, "six boxes of twelve triangles, three vertices each");
+        assert!(a != b, "a walking figure draws the same at two times");
+        scene.bodies[0].rig.as_mut().unwrap().gait = cav_sim::Gait::Still;
+        assert!(
+            body_triangles(&scene, 0.0) == body_triangles(&scene, 0.3),
+            "control: a figure at rest moves"
         );
     }
 

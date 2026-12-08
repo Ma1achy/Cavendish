@@ -327,6 +327,19 @@ pub fn precision_far_at(shift: [f64; 3]) -> SceneSpec {
     scene
 }
 
+/// How far `precision-far` grows to on the CPU: `[x, y, z]` metres, 10⁷ m east and 7×10⁶ m south,
+/// the planet's own scale (TASK-S24-03; S23 ports the GPU's read to it). Not whole numbers.
+pub const FAR_PLANET: [f64; 3] = [10_000_000.3, -7_000_000.7, 300.1];
+
+/// `precision-far` at [`FAR_PLANET`]: the same scene 10⁷ m from the origin, to read against the
+/// scene at the origin. It is past [`crate::spec::limits::POSITION`] (1e6 m), so it is for the
+/// read, which does not validate positions, and will not pass `SceneSpec::validate` (the limit
+/// is raised with S14's frames).
+#[must_use]
+pub fn precision_far_planet() -> SceneSpec {
+    precision_far_at(FAR_PLANET)
+}
+
 /// `precision-far` as the library has it: 10 km out.
 #[must_use]
 pub fn precision_far() -> SceneSpec {
@@ -655,6 +668,7 @@ pub fn world_box() -> SceneSpec {
             read: crate::world::WorldReadSpec::default(),
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Patch,
+            hills_frame: [0.0; 2],
             recipe: None,
         }),
         ..SceneSpec::room()
@@ -740,6 +754,7 @@ pub fn stress_1e10() -> SceneSpec {
             },
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Patch,
+            hills_frame: [0.0; 2],
             recipe: None,
         }),
         ..SceneSpec::room()
@@ -803,6 +818,50 @@ pub fn town() -> SceneSpec {
     scene
 }
 
+/// `thin3d`: the seven thin and overhanging structures of `docs/research/lod-transitions.md` §11.4
+/// (a bridge, a tree, an arch, an overhang over a cave, a wall, a pole and a wire) in a row on a
+/// slab of ground, at 10 cm, as recipe pieces (`TASK-S25-62`). The scene the level-of-detail
+/// tests and pictures use to see whether a coarse level keeps the gap and the feature.
+#[must_use]
+pub fn thin3d() -> SceneSpec {
+    use crate::world::recipe::{LayerSpec, RecipeSpec};
+    let origin = [8.0, 4.0, 0.0];
+    let mut layers = crate::world::structures::plaza_layers(0, origin);
+    let length = crate::world::structures::row_length();
+    layers.push(LayerSpec::Slab {
+        material: 0,
+        lo: [origin[0] - 4.0, origin[1] - 4.0, -2.0],
+        hi: [origin[0] + length + 4.0, origin[1] + 14.0, 0.0],
+    });
+    SceneSpec {
+        name: "thin3d".into(),
+        description: "A bridge (20 x 8 x 1 m deck, 3 m clearance, railing), a tree, an arch, an overhang over a cave, \
+                      a 0.3 m wall, a 0.1 m pole and a 0.1 m wire in a row on a slab of ground at 10 cm: the 3D structure \
+                      the coarse levels of the world must keep (gaps open, thin parts present)."
+            .into(),
+        room: None,
+        floor: None,
+        duration: 10.0,
+        world: Some(crate::world::WorldSpec {
+            pitch: 0.1,
+            supersample: 2,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![material("concrete", 2400.0, "#b2b0a8")],
+            pieces: Vec::new(),
+            stream: crate::world::StreamSpec::default(),
+            read: crate::world::WorldReadSpec::default(),
+            lod: crate::world::LodSpec::default(),
+            base: crate::world::BaseSpec::Patch,
+            recipe: Some(RecipeSpec { version: cav_core::recipe::RECIPE_VERSION, seed: 1, layers }),
+        }),
+        ..SceneSpec::room()
+    }
+}
+
+/// The scenes S25 added to the library.
+pub const S25_SCENES: [fn() -> SceneSpec; 1] = [thin3d];
+
 /// The scenes S4 added, in the order the library lists them.
 pub const S4_SCENES: [fn() -> SceneSpec; 3] = [world_box, stress_1e10, town];
 
@@ -852,6 +911,7 @@ pub fn plane() -> SceneSpec {
             read: crate::world::WorldReadSpec::default(),
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Plane { surface: 0.0, density: 2000.0, thickness: 8.0 },
+            hills_frame: [0.0; 2],
             recipe: None,
         }),
         ..SceneSpec::room()
@@ -898,6 +958,7 @@ pub fn planet() -> SceneSpec {
                 radius: 2.0e4,
                 layers: vec![layer(4.0e3, 2700.0), layer(1.0e4, 4500.0), layer(6.0e3, 9000.0)],
             },
+            hills_frame: [0.0; 2],
             recipe: None,
         }),
         ..SceneSpec::room()
@@ -974,7 +1035,13 @@ mod tests {
         // is committed.
         let write = std::env::var_os("CAV_WRITE_SCENES").is_some();
         let rewrite = std::env::var_os("CAV_REWRITE_SCENES").is_some();
-        for build in S1_SCENES.into_iter().chain(S2_SCENES).chain(S3_SCENES).chain(S4_SCENES).chain(S5_SCENES)
+        for build in S1_SCENES
+            .into_iter()
+            .chain(S2_SCENES)
+            .chain(S3_SCENES)
+            .chain(S4_SCENES)
+            .chain(S25_SCENES)
+            .chain(S5_SCENES)
         {
             let scene = build();
             assert_eq!(scene.validate(), Ok(()), "{}", scene.name);

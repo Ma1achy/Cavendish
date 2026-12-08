@@ -269,6 +269,7 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         pitch: 0.5,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
         pieces: vec![PieceSpec {
             label: "hills".into(),
@@ -667,6 +668,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             pitch: 0.5,
             supersample: 1,
             origin: [0.0; 3],
+            hills_frame: [0.0; 2],
             materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
             pieces: vec![PieceSpec {
                 label: "hills".into(),
@@ -760,6 +762,7 @@ fn seam_world() -> (World, u64) {
         pitch: 0.5,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
         pieces: vec![PieceSpec {
             label: "hills".into(),
@@ -970,6 +973,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         pitch: 0.25,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![
             MaterialSpec::plain("stone", 2400.0, "#888890"),
             MaterialSpec::plain("brick", 1900.0, "#b85c44"),
@@ -1146,7 +1150,7 @@ fn colour_changes_on_row(picture: &[u8], background: &[u8], width: usize, row: u
 /// cell is reached by two stripes, so no cell's material depends on piece order; the margins keep
 /// the cell edges clear of float fuzz in the pieces' bounds.
 fn smear_wall_spec() -> WorldSpec {
-    let pieces = (0..16)
+    let pieces = (0..16_u32)
         .map(|i| {
             let x0 = 0.8 * f64::from(i) + 0.04;
             PieceSpec {
@@ -1160,6 +1164,7 @@ fn smear_wall_spec() -> WorldSpec {
         pitch: 0.1,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![
             MaterialSpec::plain("turf", 1600.0, "#40a048"),
             MaterialSpec::plain("asphalt", 2300.0, "#484c54"),
@@ -1323,6 +1328,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         pitch: 0.1,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![
             MaterialSpec::plain("turf", 1600.0, "#40a048"),
             MaterialSpec::plain("asphalt", 2300.0, "#484c54"),
@@ -1455,6 +1461,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         pitch: 0.25,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![MaterialSpec::plain("stone", 2400.0, "#889098")],
         pieces: step_pieces,
         stream: Default::default(),

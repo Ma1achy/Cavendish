@@ -142,6 +142,7 @@ pub(crate) fn world_of(pitch: f64, pieces: Vec<PieceSpec>) -> WorldSpec {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: crate::world::BaseSpec::Patch,
+        hills_frame: [0.0; 2],
         recipe: None,
     }
 }
@@ -483,6 +484,7 @@ fn legendre(l: u32, x: f64) -> (f64, f64) {
     (p1, derivative)
 }
 
+mod frame;
 mod recipe;
 mod s4;
 
@@ -1149,6 +1151,7 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
         read: WorldReadSpec::default(),
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
+        hills_frame: [0.0; 2],
         recipe: None,
     };
     spec.validate().unwrap();
@@ -1612,6 +1615,7 @@ fn recipe_terrain_world_spec() -> WorldSpec {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(super::RecipeSpec::from(&core)),
+        hills_frame: [0.0; 2],
     }
 }
 
@@ -1913,6 +1917,7 @@ fn non_dyadic_store_keys_distinguish_recipe_presence_bit_for_bit() {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: None,
+        hills_frame: [0.0; 2],
     };
     spec_none.validate().unwrap();
 
@@ -1973,6 +1978,7 @@ fn world_brick_and_cast_respect_air_carvings_repaints_and_max_key() {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(super::RecipeSpec::from(&recipe)),
+        hills_frame: [0.0; 2],
     };
 
     // Unedited: chunk `(0, 0, 0)` and coarse bricks at levels `1..=6` hold matter, and `World::cast`
