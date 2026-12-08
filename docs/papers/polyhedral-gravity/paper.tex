@@ -829,7 +829,8 @@ the best of all ten shapes, $1.7\times10^{-11}$~rad at order 4.5.
 \caption{Phase error 1.5~m from the surface against cells across the body, RMS over four lattice
 placements, for every technique and shape; solid the flight-integral read, dotted the leading read
 of the same evaluation. Look at (d) falling fastest on every panel; on the sphere it meets (c) at 128
-across. \tagM, \texttt{paper-real-read/analyse\_real.py sweep}. \provisional}
+across. \tagM, Cavendish (\texttt{oracle/tests/shapes.rs}, \texttt{scripts/shapes\_tables.py}); the dotted
+leading read is the research note's (\texttt{paper-real-read}), which Cavendish does not have.}
 \label{fig:sweep}
 \end{figure}
 
@@ -838,7 +839,10 @@ across. \tagM, \texttt{paper-real-read/analyse\_real.py sweep}. \provisional}
 placements, and in brackets the order of the RMS in the pitch over 8 to 128 across; (e) is the largest
 over all pitches and placements. Static flight-integral read; the signal is the body's own phase.
 Upper block: the analytic shapes (their meshes 5120 and 4096 triangles); lower: the meshes (dragon,
-Armadillo, Buddha decimated). \tagM, \texttt{paper-real-read/tables-sweep.md}. \provisional}
+Armadillo, Buddha decimated). (e) is the clipped pieces summed against the closed form of the same
+mesh and is not run (---) where the mesh has more than the engine's 500\,000-triangle limit's worth of
+piece triangles or the exact mesh is too large to build. \tagM, Cavendish
+(\texttt{oracle/tests/shapes.rs}, \texttt{data/cavendish/tables-sweep.md}).}
 \label{tab:sweep}
 \setlength{\tabcolsep}{3pt}
 \resizebox{\linewidth}{!}{\input{generated/rr-sweep.tex}}
@@ -879,7 +883,7 @@ move by at most two grid steps (a factor 2.4) from the leading read's, mostly ne
 $10^{-6}$ / $10^{-10}$~rad (--- never, within 1000 body sizes): grid points of an 18-point log grid
 from 0.5~m (ratio 1.56), so ``0.5'' means at the nearest point run. (e) is below both everywhere;
 (a) never reaches $10^{-10}$~rad. Bodies 1~m across except the sphere (2~m) and torus (2.8~m). Static
-flight-integral read. \tagM, \texttt{paper-real-read/tables-regimes.md}. \provisional}
+flight-integral read, one lattice. \tagM, Cavendish (\texttt{oracle/tests/shapes.rs}).}
 \label{tab:regimes}
 \setlength{\tabcolsep}{3pt}
 \resizebox{\linewidth}{!}{\input{generated/rr-regimes.tex}}
@@ -935,8 +939,10 @@ level with the body, is near its zero and very sensitive to pose.)
 phase walking past at 1.4~m\,s$^{-1}$, centre of mass 2~m from the axis and level with the lower
 launch, flight read integrated over each shot, in three poses and as a point mass; the largest
 difference between poses at any one time; and the point mass's relative departure from the mesh's
-static field with the centre of mass 1.5, 5 and 20~m from the axis. \tagM,
-\texttt{paper-real-read/tables-regimes.md}, \texttt{data/walkpast.json}. \provisional}
+static field with the centre of mass 1.5, 5 and 20~m from the axis. The last column is Cavendish's
+(\texttt{oracle/tests/shapes.rs}, \tagM); the walking-past columns are still the research note's
+(\texttt{paper-real-read/tables-regimes.md}, \texttt{data/walkpast.json}) and need the moving-body
+passes of TASK-S5-29's flight figure run on the six meshes. \provisional}
 \label{tab:walk}
 \setlength{\tabcolsep}{4pt}
 \input{generated/rr-walk.tex}
@@ -1181,10 +1187,14 @@ box carries a series as good as the cube's (\S\ref{sec:cheaper}).
 
 \begin{table}[tbp]\centering\scriptsize
 \caption{Cheapest modelled cost per evaluation point ($\mu$s) to bring the 1.5~m error (RMS over
-placements) below $10^{-4}$ / $10^{-6}$ / $10^{-8}$~rad within 128 cells across (--- not reached);
-(e) at 4 across, the coarsest, which already meets all three. The model sums every interior cell as a
-cube series (8.5~ns), with no octree merging; merging lowers the voxel columns by 1.0--3.2 times
-\citep{paperboxes}. \tagMo, \texttt{paper-real-read/tables-sweep.md}. \provisional}
+placements) below $10^{-4}$ / $10^{-6}$ / $10^{-8}$~rad within 128 cells across (--- not reached); (e)
+the first value only (---: not run, see Table~\ref{tab:sweep}). The model is a direct sum over the
+leaves of Cavendish's trees at each pitch (mean over four placements): every leaf of (a), (b), (c) a
+cube series (8.5~ns), (d) a point with its quadrupole (17~ns) in each cut cell, (e) a polyhedron face
+(55~ns) for every triangle of every piece, an upper bound on the pieces' cost (the clipped faces are
+not merged). The profiler cannot time a body's read, so nothing here is a timing. The per-kernel
+costs are the research note's. \tagMo, Cavendish's trees (\texttt{oracle/tests/shapes.rs},
+\texttt{scripts/shapes\_tables.py}).}
 \label{tab:cost}
 \input{generated/rr-cost.tex}
 \end{table}
