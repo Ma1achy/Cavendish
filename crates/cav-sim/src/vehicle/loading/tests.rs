@@ -199,11 +199,12 @@ fn a_seat_added_changes_nobody_elses_draw_and_no_two_seats_share_one() {
     let mut both = 0;
     for member in 0..2000 {
         let l = m.draw(SEED, member);
-        if let [d, p, ..] = l.occupants.as_slice() {
-            if d.seat == 0 && p.seat == 1 {
-                both += 1;
-                equal += usize::from(d.mass == p.mass);
-            }
+        if let [d, p, ..] = l.occupants.as_slice()
+            && d.seat == 0
+            && p.seat == 1
+        {
+            both += 1;
+            equal += usize::from(d.mass == p.mass);
         }
     }
     assert!(both > 100 && equal == 0, "{equal} equal masses in {both} pairs");
