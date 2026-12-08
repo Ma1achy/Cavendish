@@ -687,8 +687,8 @@ impl GpuTimer {
     /// offline render of a timed run) cannot rely on a fixed sleep between frames: on a slow or
     /// shared GPU the numbers come later than any chosen sleep. It calls this between frames
     /// instead. Only non-blocking polls are made (`gpu.blocking_polls` does not move); the wait is
-    /// on the CPU thread, polling every 200 µs.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// on the CPU thread, polling every 200 µs (`std::thread::sleep`), so it is for native callers
+    /// (tests, offline renders): the page has no thread to sleep and must not call it.
     pub fn settle(&self, gpu: &Gpu, timeout: std::time::Duration) -> bool {
         if !self.available() {
             return true;
@@ -759,7 +759,6 @@ impl GpuTimer {
 /// `done` is always called at least once, and once more at the deadline. Returns whether it
 /// came back `true`. The loop of [`GpuTimer::settle`], with the device taken out so a fake can
 /// drive it.
-#[cfg(not(target_arch = "wasm32"))]
 fn wait_for(
     timeout: std::time::Duration,
     pause: std::time::Duration,
