@@ -112,7 +112,8 @@ fn shape(name: &'static str) -> Option<Shapely> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
-            (w[0] == name).then(|| Vec3::new(w[2].parse().unwrap(), w[3].parse().unwrap(), w[4].parse().unwrap()))
+            (w[0] == name)
+                .then(|| Vec3::new(w[2].parse().unwrap(), w[3].parse().unwrap(), w[4].parse().unwrap()))
         })
         .collect();
     assert_eq!(towers.len(), DISTANCES.len(), "{name}: towers.txt");
@@ -123,7 +124,14 @@ fn shape(name: &'static str) -> Option<Shapely> {
 struct Exact<'a>(&'a Faceted);
 
 impl Source for Exact<'_> {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: cav_core::time::Time) -> [f64; 2] {
+    fn difference(
+        &self,
+        tower: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        _time: cav_core::time::Time,
+    ) -> [f64; 2] {
         let at = Vec3::ZERO - tower;
         heights.map(|h| {
             self.0.difference(DENSITY, [-at.x, -at.y], h + lower - at.z, h + upper - at.z, lower - upper)
@@ -173,7 +181,9 @@ fn one_lattice(s: &Shapely, n: u32, placement: [f64; 3], reference: &[f64], anal
     let counted = voxelise(&s.mesh, &one, mass, 0).unwrap();
     let raw = DENSITY * h.powi(3) * counted.samples as f64 / mass;
     let sampled = voxelise(&s.mesh, &lattice(&s.mesh, h, placement, 4), mass, 0).unwrap();
-    let cut = voxelise_cut(&s.mesh, &lattice(&s.mesh, h, placement, 4), Weight::Density(DENSITY), 0, unbounded).unwrap();
+    let cut =
+        voxelise_cut(&s.mesh, &lattice(&s.mesh, h, placement, 4), Weight::Density(DENSITY), 0, unbounded)
+            .unwrap();
     let read = |tree: &VoxTree, representation: Representation, t: Vec3| {
         gradiometer(reader.read(t, &TreeBody::read_as(tree, representation, |_| Vec3::ZERO), 10.0))
     };
@@ -200,7 +210,9 @@ fn one_lattice(s: &Shapely, n: u32, placement: [f64; 3], reference: &[f64], anal
                     "c" => read(&cut, Representation::Centroid, *t) - reference[i],
                     "d" => read(&cut, Representation::Second, *t) - reference[i],
                     "e" => exact(*t) - reference[i],
-                    "cs" => ball.as_ref().map_or(0.0, |b| read(b, Representation::Centroid, *t) - analytic[i]),
+                    "cs" => {
+                        ball.as_ref().map_or(0.0, |b| read(b, Representation::Centroid, *t) - analytic[i])
+                    }
                     _ => ball.as_ref().map_or(0.0, |b| read(b, Representation::Second, *t) - analytic[i]),
                 })
                 .collect()
@@ -234,7 +246,8 @@ fn sweep_one(s: &Shapely, n: u32) {
     let started = std::time::Instant::now();
     let reader = comparison_reader();
     let engine = Reader::new(Instrument { quadrature: DEFAULT_QUADRATURE, ..Instrument::aion10() });
-    let signal: Vec<f64> = s.towers.iter().map(|t| gradiometer(engine.read(*t, &Exact(&s.faceted), 10.0))).collect();
+    let signal: Vec<f64> =
+        s.towers.iter().map(|t| gradiometer(engine.read(*t, &Exact(&s.faceted), 10.0))).collect();
     let reference: Vec<f64> =
         s.towers.iter().map(|t| gradiometer(reader.read(*t, &Exact(&s.faceted), 10.0))).collect();
     let analytic = if s.name == "sphere" { analytic_sphere(&s.towers) } else { vec![0.0; 3] };
@@ -270,7 +283,11 @@ fn sweep_one(s: &Shapely, n: u32) {
         list(&signal),
         list(&reference),
         list(&analytic),
-        results.iter().map(|l| format!("[{}, {}, {}]", l.leaves[0], l.leaves[1], l.leaves[2])).collect::<Vec<_>>().join(", "),
+        results
+            .iter()
+            .map(|l| format!("[{}, {}, {}]", l.leaves[0], l.leaves[1], l.leaves[2]))
+            .collect::<Vec<_>>()
+            .join(", "),
         results.iter().map(|l| l.cuts.to_string()).collect::<Vec<_>>().join(", "),
         results.iter().map(|l| l.piece_triangles.to_string()).collect::<Vec<_>>().join(", "),
     );
@@ -292,7 +309,8 @@ fn sweep_one(s: &Shapely, n: u32) {
 #[test]
 #[ignore = "writes the paper's data and needs the prepared meshes: cargo test --manifest-path oracle/Cargo.toml --test shapes -- --ignored --nocapture"]
 fn the_shapes_for_the_paper() {
-    let pick = |var: &str| std::env::var(var).ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let pick =
+        |var: &str| std::env::var(var).ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
     let (names, ns) = (pick("CAV_PAPER_SHAPES"), pick("CAV_PAPER_NS"));
     for name in SHAPES {
         if names.as_ref().is_some_and(|l| !l.iter().any(|x| x == name)) {
@@ -386,9 +404,17 @@ impl Series {
 }
 
 impl Source for Series {
-    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: cav_core::time::Time) -> [f64; 2] {
+    fn difference(
+        &self,
+        tower: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        _time: cav_core::time::Time,
+    ) -> [f64; 2] {
         heights.map(|h| {
-            self.potential(tower + Vec3::new(0.0, 0.0, h + upper)) - self.potential(tower + Vec3::new(0.0, 0.0, h + lower))
+            self.potential(tower + Vec3::new(0.0, 0.0, h + upper))
+                - self.potential(tower + Vec3::new(0.0, 0.0, h + lower))
         })
     }
 }
@@ -400,7 +426,10 @@ fn regime_towers(name: &str) -> Vec<(f64, Vec3)> {
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             (w.first() == Some(&"regime") && w[1] == name).then(|| {
-                (w[2].parse().unwrap(), Vec3::new(w[3].parse().unwrap(), w[4].parse().unwrap(), w[5].parse().unwrap()))
+                (
+                    w[2].parse().unwrap(),
+                    Vec3::new(w[3].parse().unwrap(), w[4].parse().unwrap(), w[5].parse().unwrap()),
+                )
             })
         })
         .collect()
@@ -418,7 +447,9 @@ fn regimes_of(s: &Shapely, h: f64) -> (Vec<f64>, Vec<f64>, Vec<[f64; 6]>) {
     let counted = voxelise(&s.mesh, &lattice(&s.mesh, h, placement, 1), mass, 0).unwrap();
     let raw = DENSITY * h.powi(3) * counted.samples as f64 / mass;
     let sampled = voxelise(&s.mesh, &lattice(&s.mesh, h, placement, 4), mass, 0).unwrap();
-    let cut = voxelise_cut(&s.mesh, &lattice(&s.mesh, h, placement, 4), Weight::Density(DENSITY), 0, unbounded).unwrap();
+    let cut =
+        voxelise_cut(&s.mesh, &lattice(&s.mesh, h, placement, 4), Weight::Density(DENSITY), 0, unbounded)
+            .unwrap();
     let m = s.faceted.moments(DENSITY);
     let series = Series { mass: m.mass, centre: m.centre, second: m.second, third: m.third };
     let point = Mass::point(m.mass, move |_| m.centre);
@@ -447,7 +478,8 @@ fn regimes_of(s: &Shapely, h: f64) -> (Vec<f64>, Vec<f64>, Vec<[f64; 6]>) {
 #[test]
 #[ignore = "writes the paper's data and needs the prepared meshes: cargo test --manifest-path oracle/Cargo.toml --test shapes the_regimes -- --ignored --nocapture"]
 fn the_regimes_for_the_paper() {
-    let names = std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let names =
+        std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(", ");
     let mut entries = Vec::new();
     for (name, h) in REGIME_SHAPES {
@@ -460,7 +492,9 @@ fn the_regimes_for_the_paper() {
         let per: Vec<String> = ["a", "b", "c", "d", "f", "g"]
             .iter()
             .enumerate()
-            .map(|(k, key)| format!("\"{key}\": [{}]", list(&errors.iter().map(|e| e[k]).collect::<Vec<_>>())))
+            .map(|(k, key)| {
+                format!("\"{key}\": [{}]", list(&errors.iter().map(|e| e[k]).collect::<Vec<_>>()))
+            })
             .collect();
         entries.push(format!(
             "\"{name}\": {{\"pitch\": {h:e}, \"distances\": [{}], \"signal\": [{}], \"errors\": {{{}}}}}",
@@ -482,8 +516,17 @@ fn the_regimes_for_the_paper() {
 const MAX_FACETED_TRIANGLES: usize = 500_000;
 
 /// The meshes of the whole-mesh table and, with `-original`, the three scans before decimation.
-const WHOLE: [&str; 9] =
-    ["bunny", "spot", "dragon", "armadillo", "buddha", "bracket", "dragon-original", "armadillo-original", "buddha-original"];
+const WHOLE: [&str; 9] = [
+    "bunny",
+    "spot",
+    "dragon",
+    "armadillo",
+    "buddha",
+    "bracket",
+    "dragon-original",
+    "armadillo-original",
+    "buddha-original",
+];
 
 /// For the paper (`make.py whole`): `data/cavendish/whole.json`. Each mesh summed whole by the
 /// closed form, centred on its centre of mass, a tower's lower launch point 1.5, 5 and 20 m from
@@ -493,7 +536,8 @@ const WHOLE: [&str; 9] =
 #[ignore = "writes the paper's data and needs the prepared meshes (and the originals): cargo test --manifest-path oracle/Cargo.toml --test shapes the_whole -- --ignored --nocapture"]
 fn the_whole_meshes_for_the_paper() {
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(", ");
-    let names = std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let names =
+        std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
     let reader = comparison_reader();
     let mut entries = Vec::new();
     for name in WHOLE {
@@ -508,7 +552,10 @@ fn the_whole_meshes_for_the_paper() {
         // The engine's own limit on a closed polyhedron: the dragon (871,414 triangles) and the
         // Buddha (1,087,716) are beyond it, so their rows stay the research harness's (recorded).
         if triangles.len() > MAX_FACETED_TRIANGLES {
-            println!("{name}: {} triangles are more than the engine's {MAX_FACETED_TRIANGLES}: not read", triangles.len());
+            println!(
+                "{name}: {} triangles are more than the engine's {MAX_FACETED_TRIANGLES}: not read",
+                triangles.len()
+            );
             continue;
         }
         let soup: Vec<[Vec3; 3]> = triangles.iter().map(|t| t.map(|i| vertices[i as usize])).collect();
@@ -521,7 +568,9 @@ fn the_whole_meshes_for_the_paper() {
         let l2 = Series { mass: m.mass, centre: Vec3::ZERO, second: m.second, third: [0.0; 10] };
         let l3 = Series { mass: m.mass, centre: Vec3::ZERO, second: m.second, third: m.third };
         let towers: Vec<Vec3> = DISTANCES.iter().map(|d| Vec3::new(-d, 0.0, 0.0)).collect();
-        let read = |s: &(dyn Source)| -> Vec<f64> { towers.iter().map(|t| gradiometer(reader.read(*t, s, 10.0))).collect() };
+        let read = |s: &dyn Source| -> Vec<f64> {
+            towers.iter().map(|t| gradiometer(reader.read(*t, s, 10.0))).collect()
+        };
         let radius = soup.iter().flatten().map(|v| v.length()).fold(0.0, f64::max);
         entries.push(format!(
             "\"{name}\": {{\"triangles\": {}, \"mass\": {:e}, \"radius\": {radius:e}, \"distances\": [{}], \"exact\": [{}], \"point\": [{}], \"l2\": [{}], \"l3\": [{}]}}",
