@@ -192,6 +192,7 @@ impl<'a> Matter<'a> {
             .map(|l| match l {
                 cav_core::recipe::Layer::Slab { lo, .. } => lo[2],
                 cav_core::recipe::Layer::HeightField { bottom, .. } => bottom,
+                cav_core::recipe::Layer::Structure { at, .. } => at[2],
             });
         let net = piece_underside.chain(recipe_underside).fold(ground, f64::min);
         let room = spec.room.as_ref().is_some_and(|room| {
@@ -320,6 +321,13 @@ impl<'a> Matter<'a> {
                 match layer {
                     cav_core::recipe::Layer::Slab { lo, hi, .. } => {
                         add_box(*lo, *hi, &mut used, &mut cells, &mut solids_out);
+                    }
+                    cav_core::recipe::Layer::Structure { kind, at, .. } => {
+                        // The structure's boxes (a bridge's gap, an arch's opening stay open).
+                        for (lo, hi) in kind.boxes() {
+                            let place = |v: [f64; 3]| [0, 1, 2].map(|a| at[a] + v[a]);
+                            add_box(place(lo), place(hi), &mut used, &mut cells, &mut solids_out);
+                        }
                     }
                     cav_core::recipe::Layer::HeightField { lo, hi, bottom, height, .. } => {
                         let (_, r_hi) = height.range();
@@ -902,6 +910,61 @@ mod tests {
         assert!(
             w.on_ground && (w.feet[2] - -4.0).abs() < 1e-6,
             "walker descended below z = 0 onto the z = -4.0 m recipe valley floor: {w:?}"
+        );
+    }
+
+    /// `TASK-S25-62`: a recipe structure is solid where it has matter and open where it has a gap.
+    /// A walker dropped on a recipe bridge lands on the deck (4 m); one dropped under it stands
+    /// on the ground (0 m), not on the deck's underside or in the bridge's box. Control: with the
+    /// bridge a solid block of its box, the walker under it starts inside matter and does not
+    /// stand at the ground.
+    #[test]
+    fn a_recipe_bridge_is_walked_over_and_under() {
+        use crate::walk::{Env, Walker, Wish};
+        use cav_core::recipe::{Layer, Recipe, Structure};
+        use cav_sim::world::{
+            BaseSpec, LodSpec, MaterialSpec, RecipeSpec, StreamSpec, WorldReadSpec, WorldSpec,
+        };
+
+        let stand = |layers: Vec<Layer>, from: [f64; 3]| {
+            let mut scene = cav_sim::load("world-box").unwrap();
+            scene.room = None;
+            scene.floor = None;
+            scene.world = Some(WorldSpec {
+                pitch: 0.1,
+                supersample: 2,
+                origin: [0.0; 3],
+                materials: vec![MaterialSpec::plain("concrete", 2400.0, "#b2b0a8")],
+                pieces: Vec::new(),
+                stream: StreamSpec::default(),
+                read: WorldReadSpec::default(),
+                lod: LodSpec::default(),
+                base: BaseSpec::Patch,
+                recipe: Some(RecipeSpec::from(&Recipe { seed: 1, layers })),
+            });
+            let mut engine = Engine::new();
+            engine.apply(cav_engine::Command::load(scene)).unwrap();
+            let s = crate::camera::Settings::from_data().walk;
+            let env = Env { gravity: 9.81, easing: 0.08 };
+            let mut w = Walker { feet: from, flying: false, ..Walker::default() };
+            let matter = Matter::new(&engine, 0.0, &w.bounds(&s));
+            for _ in 0..240 {
+                w.step(1.0 / 60.0, &Wish::default(), &matter, &s, env);
+            }
+            w
+        };
+        let ground = Layer::Slab { material: 0, lo: [-4.0, -4.0, -1.0], hi: [26.0, 14.0, 0.0] };
+        let bridge = Layer::Structure { material: 0, kind: Structure::Bridge, at: [0.0, 0.0, 0.0] };
+        let layers = vec![bridge, ground.clone()];
+        let over = stand(layers.clone(), [10.0, 4.0, 6.0]);
+        assert!(over.on_ground && (over.feet[2] - 4.0).abs() < 0.11, "on the deck: {over:?}");
+        let under = stand(layers, [10.0, 4.0, 1.0]);
+        assert!(under.on_ground && under.feet[2].abs() < 0.11, "under the deck, on the ground: {under:?}");
+        let solid = Layer::Slab { material: 0, lo: [0.0, 0.0, 0.0], hi: [20.0, 8.0, 5.0] };
+        let blocked = stand(vec![solid, ground], [10.0, 4.0, 1.0]);
+        assert!(
+            blocked.feet[2] > 1.0 || !blocked.on_ground,
+            "the control's solid block is not the open gap: {blocked:?}"
         );
     }
 }

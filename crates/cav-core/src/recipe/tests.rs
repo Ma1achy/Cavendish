@@ -567,6 +567,7 @@ fn generators_call_no_transcendentals() {
     assert!(world_prod.contains("pub fn voxelise_chunk") && world_prod.contains("pub fn height_field_cover"));
     for (file, source) in [
         ("recipe.rs", include_str!("../recipe.rs")),
+        ("recipe/structures.rs", include_str!("structures.rs")),
         ("voxel/world.rs (production)", world_prod),
         ("voxel/mod.rs", include_str!("../voxel/mod.rs")),
         ("density.rs (noise and hash part)", noise_part(include_str!("../density.rs"))),
@@ -688,4 +689,245 @@ fn recipe_bytes_round_trip_and_refuse_corrupt_headers() {
     let mut extra = bytes;
     extra.push(0);
     assert!(Recipe::from_bytes(&extra).unwrap_err().0.contains("trailing"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structures (TASK-S25-62): thin and overhanging pieces. Criteria, written before the numbers:
+// each structure's matter lies inside its box and has the stated parts (matter where it must be,
+// air where it must be: the bridge's gap, the arch's opening, the cave); a structure is a pure
+// function of the recipe (same bits for the same seed, a different canopy for another); it
+// survives the canonical bytes; and the generator's chunk equals the raster oracle's.
+
+/// The matter of `kind` on a lattice of `step` metres over its box and a margin of 1 m round it.
+fn lattice(kind: Structure, seed: u64, step: f64) -> (usize, usize) {
+    let size = kind.size();
+    let (mut inside, mut outside) = (0usize, 0usize);
+    let n = |extent: f64| ((extent + 2.0) / step) as usize;
+    for i in 0..n(size[0]) {
+        for j in 0..n(size[1]) {
+            for k in 0..n(size[2]) {
+                let (x, y, z) = (i as f64 * step - 1.0, j as f64 * step - 1.0, k as f64 * step - 1.0);
+                if kind.contains(x, y, z, seed) {
+                    let within =
+                        x >= 0.0 && x <= size[0] && y >= 0.0 && y <= size[1] && z >= 0.0 && z <= size[2];
+                    if within {
+                        inside += 1;
+                    } else {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+    }
+    (inside, outside)
+}
+
+#[test]
+fn a_structure_has_matter_and_none_outside_its_box() {
+    for kind in ALL_STRUCTURES {
+        let (inside, outside) = lattice(kind, 1, 0.05);
+        assert!(inside > 100, "{}: only {inside} lattice points of matter", kind.name());
+        assert_eq!(outside, 0, "{}: matter outside its box", kind.name());
+        assert_eq!(Structure::from_tag(kind.tag()), Some(kind));
+    }
+    assert_eq!(Structure::from_tag(7), None);
+    // Control: a box that is too small would leave matter outside it. The bridge in the pole's box.
+    let mut leaked = 0;
+    for i in 0..40 {
+        for k in 0..130 {
+            let (x, z) = (i as f64 * 0.05, k as f64 * 0.05 - 1.0);
+            let pole_box = x <= Structure::Pole.size()[0] && z <= Structure::Pole.size()[2];
+            if Structure::Bridge.contains(x, 1.0, z, 1) && !pole_box {
+                leaked += 1;
+            }
+        }
+    }
+    assert!(leaked > 0, "the control cannot see matter outside a box");
+}
+
+#[test]
+fn a_structure_has_the_parts_and_the_air_it_is_named_for() {
+    use Structure::*;
+    let at = |k: Structure, p: [f64; 3]| k.contains(p[0], p[1], p[2], 1);
+    // Bridge: deck, piers, posts every metre, rail, and 18 x 8 x 3 m of air beneath.
+    assert!(at(Bridge, [10.0, 4.0, 3.5]), "deck");
+    assert!(at(Bridge, [0.5, 4.0, 1.5]) && at(Bridge, [19.5, 4.0, 1.5]), "piers");
+    assert!(!at(Bridge, [10.0, 4.0, 1.5]) && !at(Bridge, [2.0, 0.05, 0.5]), "the gap is air");
+    assert!(at(Bridge, [5.05, 0.05, 4.5]) && at(Bridge, [5.05, 7.95, 4.5]), "posts");
+    assert!(!at(Bridge, [5.5, 0.05, 4.5]) && !at(Bridge, [5.05, 4.0, 4.5]), "between posts is air");
+    assert!(at(Bridge, [5.5, 0.05, 4.95]) && at(Bridge, [5.5, 7.95, 4.95]), "rail");
+    // Arch: a ring 0.8 m thick over a 6 m span, air in the opening and over the crown.
+    assert!(at(Arch, [3.8, 1.0, 3.4]), "crown");
+    assert!(at(Arch, [0.4, 1.0, 0.1]) && at(Arch, [7.2, 1.0, 0.1]), "feet");
+    assert!(!at(Arch, [3.8, 1.0, 1.0]) && !at(Arch, [3.8, 1.0, 3.9]), "opening and over the crown");
+    // Overhang: cliff, slab 3 m out, cave beneath.
+    assert!(at(Overhang, [2.0, 3.0, 1.0]) && at(Overhang, [5.5, 3.0, 5.0]));
+    assert!(!at(Overhang, [5.5, 3.0, 2.0]) && !at(Overhang, [5.5, 3.0, 7.0]), "cave and above the slab");
+    // Tree: trunk, a branch off it, canopy over it, air between the trunk and the ground's far side.
+    assert!(at(Tree, [5.0, 5.0, 3.0]) && !at(Tree, [6.0, 5.0, 3.0]));
+    assert!(at(Tree, [5.0 + 0.984_808 * 1.5, 5.0 + 0.173_648 * 1.5, 6.0 + 0.9]), "branch 0 at 1.5 m out");
+    // Wall, pole, wire.
+    assert!(at(Wall, [5.0, 0.15, 1.5]) && !at(Wall, [5.0, 0.35, 1.5]));
+    assert!(at(Pole, [0.05, 0.05, 5.9]) && !at(Pole, [0.15, 0.05, 3.0]));
+    assert!(at(Wire, [2.5, 0.05, 0.05]) && !at(Wire, [2.5, 0.15, 0.05]));
+}
+
+#[test]
+fn a_trees_canopy_is_keyed_by_the_seed() {
+    let canopy = |seed: u64| {
+        let mut bits = Vec::new();
+        for i in 0..100 {
+            for j in 0..100 {
+                for k in 0..60 {
+                    bits.push(Structure::Tree.contains(
+                        1.0 + i as f64 * 0.08,
+                        1.0 + j as f64 * 0.08,
+                        7.0 + k as f64 * 0.08,
+                        seed,
+                    ));
+                }
+            }
+        }
+        bits
+    };
+    let (a, b, c) = (canopy(1), canopy(1), canopy(2));
+    assert_eq!(a, b, "the same seed is the same canopy");
+    assert_ne!(a, c, "another seed is another canopy");
+    // The canopy is clumps: neither empty nor solid.
+    let share = a.iter().filter(|m| **m).count() as f64 / a.len() as f64;
+    assert!((0.03..0.40).contains(&share), "canopy share {share}");
+}
+
+fn structured() -> Recipe {
+    Recipe {
+        seed: 5,
+        layers: vec![
+            Layer::Structure { material: 1, kind: Structure::Tree, at: [3.2, 3.2, 0.0] },
+            Layer::Structure { material: 2, kind: Structure::Wire, at: [0.0, 0.0, 4.0] },
+            Layer::Slab { material: 0, lo: [-2.0, -2.0, -1.0], hi: [14.0, 14.0, 0.0] },
+        ],
+    }
+}
+
+#[test]
+fn a_structure_layer_survives_the_canonical_bytes_and_hashes_by_kind_and_place() {
+    let recipe = structured();
+    assert_eq!(recipe.validate(), Ok(()));
+    let bytes = recipe.to_bytes();
+    assert_eq!(Recipe::from_bytes(&bytes).unwrap(), recipe);
+    let mut other_kind = recipe.clone();
+    other_kind.layers[0] = Layer::Structure { material: 1, kind: Structure::Arch, at: [3.2, 3.2, 0.0] };
+    let mut other_place = recipe.clone();
+    other_place.layers[0] = Layer::Structure { material: 1, kind: Structure::Tree, at: [3.3, 3.2, 0.0] };
+    assert_ne!(recipe.hash(), other_kind.hash());
+    assert_ne!(recipe.hash(), other_place.hash());
+    // Refused: a cut-short layer, an unknown structure, a material past the world's.
+    assert!(Recipe::from_bytes(&bytes[..bytes.len() - 3]).is_err());
+    let mut bad_tag = bytes.clone();
+    let tag_at = 4 + 8 + 4 + 2; // version, seed, count, then the first layer's tag and material
+    assert_eq!(bad_tag[tag_at - 2], 2, "the first layer is a structure");
+    bad_tag[tag_at] = 9;
+    assert!(Recipe::from_bytes(&bad_tag).is_err());
+    let mut bad_material = recipe;
+    bad_material.layers[0] = Layer::Structure { material: 255, kind: Structure::Pole, at: [0.0; 3] };
+    assert!(bad_material.validate().is_err());
+    let mut not_finite = structured();
+    not_finite.layers[0] = Layer::Structure { material: 1, kind: Structure::Pole, at: [f64::NAN, 0.0, 0.0] };
+    assert!(not_finite.validate().is_err());
+}
+
+#[test]
+fn structure_chunks_equal_the_raster_oracle() {
+    let recipe = structured();
+    let generator = Generator::new(&recipe).unwrap();
+    let grid = WorldGrid { origin: Vec3::new(0.05, -0.05, 0.0), pitch: 0.1, supersample: 2 };
+    let (mut chunks, mut matter) = (0, 0);
+    for x in 0..4 {
+        for y in 0..4 {
+            for z in -1..3 {
+                let key = ChunkKey::new(x, y, z);
+                let fast = generator.chunk(&grid, key).unwrap();
+                let (counts, materials) = generator.raster_chunk(&grid, key).unwrap();
+                match fast {
+                    Some(chunk) => {
+                        chunks += 1;
+                        let (c, m) = chunk.expand();
+                        assert_eq!(
+                            (c.as_slice(), m.as_slice()),
+                            (counts.as_slice(), materials.as_slice()),
+                            "{key:?}"
+                        );
+                        matter += c.iter().filter(|n| **n > 0).count();
+                    }
+                    None => assert!(
+                        counts.iter().all(|n| *n == 0),
+                        "{key:?}: the oracle has matter the chunk lacks"
+                    ),
+                }
+            }
+        }
+    }
+    assert!(chunks >= 10 && matter > 5_000, "{chunks} chunks, {matter} cells: the test saw too little");
+    // Control: a generator without the tree has fewer cells of matter in the same chunks.
+    let bare = Recipe { seed: 5, layers: vec![recipe.layers[2].clone()] };
+    let bare_generator = Generator::new(&bare).unwrap();
+    let mut bare_matter = 0;
+    for x in 0..4 {
+        for y in 0..4 {
+            for z in -1..3 {
+                if let Some(chunk) = bare_generator.chunk(&grid, ChunkKey::new(x, y, z)).unwrap() {
+                    bare_matter += chunk.expand().0.iter().filter(|n| **n > 0).count();
+                }
+            }
+        }
+    }
+    assert!(bare_matter < matter, "{bare_matter} against {matter}");
+}
+
+/// Criterion: the collision boxes of a structure hold all of its matter (no matter point outside
+/// every box), keep the air that matters (the bridge's gap, the arch's opening, the cave: no box
+/// reaches the lattice points there), and for the box-shaped structures are exactly the matter.
+/// Control: the boxes of another structure do not hold the matter.
+#[test]
+fn a_structures_collision_boxes_hold_it_and_keep_its_gap() {
+    use Structure::*;
+    let in_boxes = |k: Structure, x: f64, y: f64, z: f64| {
+        k.boxes()
+            .iter()
+            .any(|(lo, hi)| x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2])
+    };
+    for kind in ALL_STRUCTURES {
+        let size = kind.size();
+        let step = 0.05;
+        let (mut matter, mut missed, mut extra) = (0usize, 0usize, 0usize);
+        for i in 0..=((size[0] / step) as usize) {
+            for j in 0..=((size[1] / step) as usize) {
+                for k in 0..=((size[2] / step) as usize) {
+                    let (x, y, z) =
+                        (i as f64 * step + 0.0123, j as f64 * step + 0.0123, k as f64 * step + 0.0123);
+                    let m = kind.contains(x, y, z, 1);
+                    let b = in_boxes(kind, x, y, z);
+                    matter += usize::from(m);
+                    missed += usize::from(m && !b);
+                    extra += usize::from(b && !m);
+                }
+            }
+        }
+        assert!(matter > 0);
+        assert_eq!(missed, 0, "{}: {missed} matter points outside the boxes", kind.name());
+        if !matches!(kind, Tree | Arch) {
+            assert_eq!(extra, 0, "{}: boxes hold {extra} points of air", kind.name());
+        }
+    }
+    // The gaps stay open.
+    assert!(!in_boxes(Bridge, 10.0, 4.0, 1.5) && !in_boxes(Overhang, 5.5, 3.0, 2.0));
+    assert!(
+        !in_boxes(Arch, 3.8, 1.0, 1.0) && !in_boxes(Arch, 2.5, 1.0, 1.5) && in_boxes(Arch, 3.8, 1.0, 3.5)
+    );
+    assert!(
+        in_boxes(Tree, 5.0, 5.0, 3.0) && !in_boxes(Tree, 1.0, 1.0, 3.0),
+        "the trunk is solid and the ground beside it is clear"
+    );
+    // Control: the pole's box does not hold the bridge's deck.
+    assert!(!Pole.boxes().iter().any(|(lo, hi)| lo[0] <= 10.0 && 10.0 <= hi[0]));
 }

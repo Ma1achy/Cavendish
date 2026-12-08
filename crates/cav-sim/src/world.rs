@@ -863,6 +863,8 @@ impl World {
                         CoreLayer::Slab { lo, hi, .. } => {
                             (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (hi[2] - lo[2]).max(0.0)
                         }
+                        // Its bounding box: an upper bound on a thin shape's cells.
+                        CoreLayer::Structure { kind, .. } => kind.size().iter().product::<f64>(),
                         CoreLayer::HeightField { lo, hi, bottom, height, .. } => {
                             let (r_lo, r_hi) = height.range();
                             let mean_h = 0.5 * (r_lo + r_hi);
@@ -2426,6 +2428,7 @@ pub mod recipe;
 pub mod rings;
 pub mod saved;
 pub mod store;
+pub mod structures;
 pub mod swap_log;
 pub mod walk;
 
