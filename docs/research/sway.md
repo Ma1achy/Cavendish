@@ -46,7 +46,7 @@ choice. §11 lists everything not verified and every criterion missed.
 - **Cloth** is not voxelised either: a particle mesh with distance and bending constraints, mass as exact polygon sheets
   (`rod.rs`, eq. 8), merged with a bound at distance. A flag's drawn and mass motion are the same particles.
 - **Place it in S6, S7, S14, S21, S25; no new slice** (§9). 18 tasks with pass criteria and control arms are in
-  `plan/tasks.yaml` (`TASK-S6-30` to `-36`, `TASK-S7-16` to `-23`, `TASK-S14-14`, `TASK-S21-17`, `TASK-S25-65`).
+  `plan/tasks.yaml` (`TASK-S6-30` to `-36`, `TASK-S7-16` to `-23`, `TASK-S14-14`, `TASK-S21-25`, `TASK-S25-65`).
 - **Missed or not measured here**: ten of the written criteria missed or were changed by a finding (list in §11 and the
   scoreboard at the end of `sway/CRITERIA.md`); the dynamic rope and the flag flutter regime are **not measured**; Teardown's
   cable method is **not verified**; two patents (PBD, compliant PBD) are an owner question (§10).
@@ -161,7 +161,7 @@ linear in the number of periods (−4.0e-6 and −5.6e-5 at 3 000 periods; a 300
 
 Because each piece is a body whose voxels are drawn in its own frame, the drawn pose is the pose the mass is read at: one
 `transforms()` call feeds both. Visual polish (a bend field within a piece, leaf flutter) is added **in the shader only**, is
-bounded (a few cm) and is audited by the same ledger line as a visual-only rung (§3). The test (`TASK-S21-17`) compares the drawn
+bounded (a few cm) and is audited by the same ledger line as a visual-only rung (§3). The test (`TASK-S21-25`) compares the drawn
 silhouette's centroid and the read's centre of mass of a swaying rig.
 
 ## 3. The visual-only rung and where the line falls
@@ -279,7 +279,7 @@ the physical cloth is an R2-grade feature for the tower's near field and the vis
 | 3 coupled | R3 with the air solver | air cost (S14) plus 1 sink per piece | web air solver limits apply |
 
 The GPU cost is the instanced draw, not the solver: R1 and R2 run on the CPU in `f64`/`f32`; the shader only receives a transform per piece (a few floats). Numbers
-for the GPU draw are assumptions; the GPU task (`TASK-S21-17`) measures the draw on the 1660 SUPER and in the browser.
+for the GPU draw are assumptions; the GPU task (`TASK-S21-25`) measures the draw on the 1660 SUPER and in the browser.
 
 ## 9. Recommendation and the task split
 
