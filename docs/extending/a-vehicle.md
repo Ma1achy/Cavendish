@@ -140,3 +140,40 @@ holds the class's seats, tank, payload box and spreads; `model.draw(seed, member
 `Live` body on a spring (`k = m ω²`) anchored to a point, which S29's live motion integrates; `rectangular_omega` is the rectangular tank's first mode. The rest of the liquid
 (`rigid`) belongs with the tank. A tanker under way anchors the spring to its own live body (`SpringEnd::Body`): the population's wiring. Abramson's formula is for a vertical
 cylinder and is **not verified against a lying tanker**; `tanker_slosh_period` checks the integrator against the formula, not the formula against a tanker.
+
+## The vehicle-effects ledger (TASK-S6-28)
+
+`crates/cav-sim/src/vehicle/effects.rs` (the engine's read of a layout: `sample`, `Cloud`, `place`, `layout_reading`, `point_reading`, `tilted_points`) and
+`crates/cav-sim/src/vehicle/effects/tests.rs` (E1, `vehicle_effects_hold`). E1 reads the note's §5 effects (`docs/research/vehicles.md`) again with the real forward model on the **spec table's layouts**
+(`classes::spec`, the checker's, **not** `library`'s, whose cars are 6 to 25 % light in inertia) and holds them to the note's printed table, which the test **parses** from
+`docs/research/vehicles/engine_sizes.out.txt` (no number is copied by hand): within 10 % at D = 1 to 10 m and 25 % at 20 to 100 m wherever the note's value is 1 µrad or more, and the same class
+(MATTERS, AUDIT, LOOK) at every tabulated D. Rules to keep:
+
+- **A new class** is read by being in `CLASSES` with its label in `key()` (the note's printed name). A class the note has no row for cannot be held to it: add the row to the note's
+  script first (`engine_sizes.py`, re-run, commit its output), never a number to the test.
+- **A changed layout** that moves a row by more than its band fails `vehicle_effects_hold` and says which cell: that is E1 working. Do not move a band; say in the slice notes whether the layout or the note was wrong
+  (the note's output is regenerated only by its script).
+- **The roll rows** use the note's angles and pivot heights, not `Suspension::of_class`'s gradients; `the_attitude_modules_roll_reads_as_the_notes` ties the module's angle and turn to the note's hatchback row, and
+  `the_modules_pivot_height_is_within_the_notes_own_25_percent` keeps its assumed 0.12 m axis inside the note's own ±25 % claim. The SUV's roll is the note's 3° (7.5 °/g), not the table's 5 °/g (2° at 0.4 g).
+- **Every control** is `Config` set to break one property (`as_point`, `shift_scale`, `angle_scale`, `pivot_dz`, `swap_axis`, `passenger_scale`); add a row and add its control, or it can pass on nothing.
+- The ledger reads about a hundred and fifty clouds of a few hundred points each: about 2 s in a debug build, so it is in the quick tier. It uses no GPU and no threads.
+
+## The far read (TASK-S6-29)
+
+`crates/cav-sim/src/vehicle/far.rs`. A vehicle far from a tower is read by its moments, not its parts:
+`FarVehicle::of_parts(&spec.parts)` (the parts' Gauss points, `sample`; a new part shape needs an arm in `sample`
+that holds its mass, centre and second and third moments, which is what the test of the summary checks against
+`mass_properties` for the boxes). `plan(&reader, tower, at, turn, tolerance)` returns the lowest order (1 the mass at the
+centre of mass, 2 with the second moments, 3 with the third) whose ledger is within the tolerance, with the first order
+left out (`omitted`) and the ledger in radians; `None` is "read it near", never "read it anyway". Rules to keep:
+
+- **The ledger is part of the read.** Put `plan.kept` and `plan.ledger` wherever the read goes (a population's ledger
+  sums them); never read at a lower order than the plan and quote its ledger.
+- **Turn the moments with the vehicle** (`placed(at, turn, kept)` takes the vehicle-to-world turn). Unturned, an
+  articulated lorry end-on breaks the ledger (`the_moments_are_turned_with_the_vehicle`).
+- **Use a layout whose moments you trust**: the checker's (`classes::spec`), not the part library's, whose cars are 6 to
+  25 % light in inertia (TASK-S6-23).
+- The octupole is the last order read; for a vehicle that needs more the answer is the near read.
+
+Tests to extend: add the class to `CLASSES` in `crates/cav-sim/src/vehicle/far/tests.rs`; `far_vehicle_is_within_its_ledger`
+and its controls then cover it (the criteria are at the top of that file).

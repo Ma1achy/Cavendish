@@ -29,4 +29,24 @@ hand, and its test says exactly that.
 4. A test that the firing is within 1e-9 s of the analytic crossing, near 0 s and near 1e9 s, and a
    control that a fixed scan at 1/60 s misses a short excursion.
 
-Not done here: reading conditions and the tower, record and noise actions (TASK-S29-06).
+## A condition on a reading
+`Condition::Reading` is not scanned by a signed distance: it is found at shots (`events/reading.rs`).
+`find` reads a block of the tower's shots and checks it **in shot order**; the cursor (`Cursor`) is
+where the look has got to, and `State::rewind_readings` sends it back when a firing changes the
+history before it. To add a channel, add it to `ReadingChannel` and to `Shotline::read`. The test
+(`crates/cav-sim/tests/event_readings.rs`) fixes the shot against a read of the scene with no rule,
+on 1, 2 and 8 threads and blocks of 5, 256 and more than the run, and has a control that checks a
+block in the other order.
+
+## An action on the array (a tower, the record)
+These do not edit a body: they write a piece of **`array.pieces`** (`crates/cav-sim/src/pieces.rs`) from
+an instant on, as `Schedule`, `Noise`, `Record` and `Mark` do (`State::apply`).
+1. Give the piece a type in `pieces.rs`, with its `at: Time`, and a check in `pieces::validate`
+   (time order, the tower exists, the part valid).
+2. Make the consumer read it by instant: the shots by `timing::PiecedClock`, the noise by
+   `NoiseModel::tower_at`, the bundle by `ArraySpec::records_at`. A shot belongs to the piece its
+   **readout** is in (a schedule piece, by launch).
+3. Keep it out of every source's key (`cav-engine/src/forward.rs::common`) unless it changes which
+   shots are read.
+4. Test it against the same pieces **written by hand** (`a_schedule_action_is_two_pieces_by_hand`),
+   with a control that numbers or times it wrongly.
