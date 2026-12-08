@@ -12,7 +12,7 @@
 //!    background. *Control:* the beauty look's pixel is more than 8 levels from it in a channel.
 //! 2. **The beauty look is the CPU twin.** Each face's middle pixel equals
 //!    `Daylight::BEAUTY.shade(albedo, n, 6 m)` encoded, to ±2 of 255, and no two of the five faces
-//!    share a pixel (the sun and the sky tell them apart). *Control:* a beauty look with the layer
+//!    share a pixel but the two the sun does not reach (east and north, the ambient alone). *Control:* a beauty look with the layer
 //!    off (`emitter_light` alone) is the data picture, byte for byte.
 //! 3. **The fog is the twin's.** With the density raised to 0.1 per metre the middle pixel of a
 //!    face is the twin's at that density, to ±2; *control:* with density 0 it is not (more than
@@ -190,9 +190,12 @@ fn gpu_the_beauty_look_is_the_cpu_twin() {
         let data = picture(&gpu, &renderer, &view(named, DrawStyle::Shaded, Some(LookSpec::data())));
         assert_eq!(off, data, "{named:?}: without the layer the picture is the data look's");
     }
+    // The faces tell apart by the sun and the sky, except the two the sun does not reach (east,
+    // +x, and north, +y: both turned from it and level), which have the ambient alone, equal.
     for i in 0..seen.len() {
         for j in i + 1..seen.len() {
-            assert_ne!(seen[i], seen[j], "faces {i} and {j} must not look alike");
+            let ambient_pair = (i, j) == (1, 3);
+            assert_eq!(seen[i] == seen[j], ambient_pair, "faces {i} and {j}: {:?} {:?}", seen[i], seen[j]);
         }
     }
     // 5. A flat draw has no light to add to.
