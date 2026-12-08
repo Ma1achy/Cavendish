@@ -1232,6 +1232,7 @@ mod tests {
             lod: LodSpec::default(),
             base: BaseSpec::Patch,
             recipe: Some(RecipeSpec::from(&recipe)),
+            hills_frame: [0.0; 2],
         };
         struct FixedMeasure;
         impl Measure for FixedMeasure {

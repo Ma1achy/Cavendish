@@ -651,6 +651,16 @@ pub struct BodySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub contact: Option<crate::dynamics::ContactRef>,
+    /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
+    /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
+    /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
+    /// its `motion` and `orientation` carry the whole figure. Not written when absent. Boxed, so
+    /// that a body with no rig costs one pointer and not a skeleton (a scene of a thousand bodies
+    /// is held whole, twice, in every undo step). Last in the struct on purpose: the editor lists a
+    /// body's fields in this order up to a cap, and a walker's many bones must not push
+    /// `appears`, `folder` or `channel` past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<Box<crate::rig::RigSpec>>,
 }
 
 /// One tower's placement.
@@ -1014,6 +1024,7 @@ impl BodySpec {
             shape: None,
             motion,
             orientation: None,
+            rig: None,
             appears: None,
             vanishes: None,
             folder: None,
@@ -1138,7 +1149,7 @@ impl BodySpec {
     /// `mass` field.
     #[must_use]
     pub fn weighs_its_materials(&self) -> bool {
-        self.shape.as_ref().is_some_and(|s| s.material.is_some())
+        self.rig.is_some() || self.shape.as_ref().is_some_and(|s| s.material.is_some())
     }
 
     /// What the body weighs in `scene`, kilograms: the one rule every consumer of a body's mass
@@ -1163,6 +1174,10 @@ impl BodySpec {
     /// # Errors
     /// As [`Self::mass_in`].
     pub fn mass_from(&self, materials: &[crate::materials::MaterialSpec]) -> Result<f64, String> {
+        if let Some(rig) = &self.rig {
+            // A walker weighs its parts, summed in bone order: the same in every pose.
+            return rig.mass(materials);
+        }
         match &self.shape {
             // An `Exact` body of a material weighs its density times the solid's exact volume.
             Some(shape)
@@ -1429,6 +1444,14 @@ impl SceneSpec {
                 positive(&format!("{at}.mass"), body.mass, limits::MASS)?;
             }
             within(&format!("{at}.radius"), body.radius, (0.0, limits::RADIUS))?;
+            if let Some(rig) = &body.rig {
+                if body.shape.is_some() || body.radius != 0.0 {
+                    return fail(format!(
+                        "{at}.rig: a walker's bones carry its parts; leave `shape` out and the radius at 0"
+                    ));
+                }
+                rig.validate(&format!("{at}.rig"), &self.materials).map_err(SpecError)?;
+            }
             if let Some(shape) = &body.shape {
                 if body.radius != 0.0 {
                     return fail(format!(
@@ -1812,7 +1835,10 @@ mod tests {
     /// Library scenes added after the hash's anchor commit (the one before folders): they had no
     /// bytes then to be held to, so the hash leaves them out. Each must still write no folder
     /// (the loop over the whole library in `folders_save_and_cost_nothing_unused`).
-    const ADDED_SINCE_THE_ANCHOR: [&str; 4] = ["exact-solids", "cut-cells", "plane", "planet"];
+    /// `thin3d` (TASK-S25-62) is one: a new scene has no pre-folders bytes, so a value for it cannot
+    /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
+    /// "writes no folder" by the loop, rather than given a value taken from the code under test.
+    const ADDED_SINCE_THE_ANCHOR: [&str; 5] = ["exact-solids", "cut-cells", "plane", "planet", "thin3d"];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
     /// [`ADDED_SINCE_THE_ANCHOR`].

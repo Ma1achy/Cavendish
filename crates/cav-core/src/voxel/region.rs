@@ -746,6 +746,7 @@ mod tests {
             relief: 0.5,
             wavelength: 4.0,
             seed: 3,
+            frame: [0.0; 2],
         };
         let house = Cuboid { centre: Vec3::new(1.0, 0.5, 1.0), half: Vec3::new(0.7, 0.4, 0.9) };
         (grid, terrain, house)

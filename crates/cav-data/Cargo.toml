@@ -8,10 +8,12 @@ publish.workspace = true
 
 # `serde_json` for the field reference (MCP's `fields`) and the scene as a value that paths edit;
 # `ron` and `serde` for the dataset spec; `sha2` for the scene's digest (TASK-S11-13). `cav-core`
-# and `cav-sim` are the scene and its read.
+# and `cav-sim` are the scene and its read. `cav-sim` is taken without its default features: they
+# switch the profiler on, and Cargo unifies features, so a default here would keep every span in a
+# `cav --no-default-features` build (`PR-P3`). `cav` decides, through its own `prof` feature.
 [dependencies]
 cav-core.workspace = true
-cav-sim.workspace = true
+cav-sim = { workspace = true, default-features = false }
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true

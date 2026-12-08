@@ -218,6 +218,7 @@ fn the_switch_error_lt10_is_far_over_a_pixel_at_todays_band() {
         relief: 0.25,
         wavelength: 60.0,
         seed: 1,
+        frame: [0.0; 2],
     };
     let hill = Terrain { relief: 10.0, level: 0.0, ..town };
     let grid = grid();

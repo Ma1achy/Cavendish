@@ -77,6 +77,15 @@ changes. A world holds at most 255 (`MAX_MATERIALS`).
 
 - A `cover` that says `Inside` for a box only touching the solid: the chunk then holds matter the
   raster does not, and the chunk oracle fails at that cell.
+- **A position is an offset, never an absolute number** (TASK-S24-03, K2). A piece that has a
+  function of position (a terrain's hills) takes it of `p − frame`, where `frame` is the world's
+  `hills_frame` (`Terrain::frame`; zero for every scene that does not say, so older worlds are
+  unchanged, and `SceneSpec::shifted` moves it), so the same world moved
+  far from the origin (`SceneSpec::shifted`) is the same world. A piece whose solid uses `sin` of
+  an absolute coordinate reads differently 10⁷ m out, and fails
+  `town_is_the_same_far_from_the_origin` (`cav-sim/tests/far_town.rs`). Anything handed to the
+  GPU is formed in `f64` as an offset from the camera's origin and rounded after
+  (`WorldGrid::brick_lo_from`); never cast a world position to `f32`.
 - Overlapping pieces: the earlier in `world.pieces` holds the shared matter. A cell two materials
   share takes the one with more of its sample points.
 - The whole world is read (S5): far matter through the octree's nodes, within the walk's ledger,
