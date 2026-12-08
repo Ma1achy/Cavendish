@@ -59,6 +59,17 @@ only gained `look: Default::default()`. No picture is needed for a demo; the bad
 
 ## Checks run
 
+Passed here: `cargo test -p cav-sim -p cav-engine -p cav-render --lib --tests` (every non-gpu test), clippy with
+`-D warnings` over the workspace, `cargo fmt`, the slow memtest `slow_the_undo_history_is_bounded_by_bytes`, the
+`cav` bin's CPU `prof_tests` (58 pass; its three `gpu_` tests need an adapter).
+
+Not clean here, and not caused by this task: `cargo xtask quick` stops at pyright (four numpy-typing errors in
+`python/tests/test_figures.py`, a numpy version on this box); two `cav-app` editor tests
+(`a_held_nudge_is_one_undo_and_esc_cancels_it`, `a_held_session_while_playing_is_one_undo`) fail identically on
+`origin/main` (checked in a clean worktree).
+
+Details:
+
 CPU: `cargo test -p cav-sim -p cav-engine -p cav-render`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo fmt`. No new profiler span or counter, so `docs/profile/spans.md`, `COUNTER_RULES` and `prof_tests`
 are unchanged (the `cav` `prof_tests` were run). The memory test `slow_the_undo_history_is_bounded_by_bytes`:
