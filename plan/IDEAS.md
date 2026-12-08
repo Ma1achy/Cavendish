@@ -729,3 +729,18 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
 - Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
 - A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+
+## From TASK-S21-01 (baked ambient occlusion)
+
+- **Edge and corner neighbours for AO.** The AO mesher reads the six face neighbours; the twelve edge and eight corner
+  chunks read as air, so a face on a chunk's rim next to matter in the diagonal chunk is a little too light, and the
+  streaming does not re-mesh on a diagonal neighbour's change. Reading them needs the 26-neighbourhood in the mesh jobs
+  and in `around`.
+- **AO on the emitter light.** `shade_ao` scales the ambient only; the light volume's term is added unoccluded. A lamp in
+  a concave corner should be occluded by the same corner: multiply `light_irradiance`'s term by the interpolated factor
+  (a one-line change, with a picture to look at).
+- **AO strength as data.** `STRENGTH` (0.6) is a constant; `LookSpec` could carry it (a float layer, 0 off), and the
+  curve could be the multi-bounce fit of the note (§3.3, `G(A, rho)`) instead of linear in the occlusion.
+- **An AO mesh only where it differs.** A chunk whose faces are all open (a floor, a box) has the same quads as the
+  bitwise mesher's; the AO mesher could be skipped for chunks with no feature, and the bitwise mesher's speed kept.
+- **Voxel bodies.** Bodies drawn as trees are not greedy-meshed and have no AO.
