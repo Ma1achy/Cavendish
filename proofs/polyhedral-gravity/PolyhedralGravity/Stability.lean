@@ -25,7 +25,7 @@ import Mathlib
 import PolyhedralGravity.Edge
 import PolyhedralGravity.SolidAngle
 
-open Real
+open Real Matrix
 
 namespace PolyhedralGravity
 
@@ -168,5 +168,222 @@ lemma sum3_err {ε x₁ x₂ x₃ m₁ m₂ m₃ s₂ s₃ : ℝ} (hε : 0 ≤ �
     _ ≤ |x₁| * theta ε 3 + |x₂| * theta ε 3 + |x₃| * theta ε 3 := by
         simp only [abs_mul]; gcongr
     _ = _ := by ring
+
+lemma theta2_le {ε : ℝ} (hε : 0 ≤ ε) (h : ε ≤ 1 / 100) : theta ε 2 ≤ 2.01 * ε := by
+  unfold theta; nlinarith
+
+lemma theta3_le {ε : ℝ} (hε : 0 ≤ ε) (h : ε ≤ 1 / 100) : theta ε 3 ≤ 3.031 * ε := by
+  unfold theta; nlinarith [mul_nonneg hε hε, mul_nonneg (mul_nonneg hε hε) hε]
+
+/-- The rounding multipliers `1 + δ` of one evaluation of `a·(b×c)`: six products and three
+differences in the cross product, then three products and two sums in the dot product. -/
+structure TripleRounding (ε : ℝ) where
+  /-- the six products of the cross product -/
+  p : Fin 6 → ℝ
+  /-- the three differences of the cross product -/
+  q : Fin 3 → ℝ
+  /-- the three products of the dot product -/
+  m : Fin 3 → ℝ
+  /-- the two sums of the dot product -/
+  s : Fin 2 → ℝ
+  hp : ∀ i, |p i| ≤ ε
+  hq : ∀ i, |q i| ≤ ε
+  hm : ∀ i, |m i| ≤ ε
+  hs : ∀ i, |s i| ≤ ε
+
+/-- The cross product `b × c` evaluated with the given roundings: component `k` is
+`(b_{k+1} c_{k+2} (1+p) − b_{k+2} c_{k+1} (1+p')) (1+q)`. -/
+def crossFl {ε : ℝ} (b c : Fin 3 → ℝ) (r : TripleRounding ε) : Fin 3 → ℝ :=
+  ![(b 1 * c 2 * (1 + r.p 0) - b 2 * c 1 * (1 + r.p 1)) * (1 + r.q 0),
+    (b 2 * c 0 * (1 + r.p 2) - b 0 * c 2 * (1 + r.p 3)) * (1 + r.q 1),
+    (b 0 * c 1 * (1 + r.p 4) - b 1 * c 0 * (1 + r.p 5)) * (1 + r.q 2)]
+
+/-- The triple product `a·(b×c)` evaluated left to right with the given roundings. -/
+def tripleFl {ε : ℝ} (a b c : Fin 3 → ℝ) (r : TripleRounding ε) : ℝ :=
+  let w := crossFl b c r
+  ((a 0 * w 0 * (1 + r.m 0) + a 1 * w 1 * (1 + r.m 1)) * (1 + r.s 0) +
+      a 2 * w 2 * (1 + r.m 2)) * (1 + r.s 1)
+
+/-- **Error of the triple product under the rounding model.** If the components of `a`, `b`, `c`
+are bounded by `α`, `β`, `γ` and `ε ≤ 1/100`, the evaluated triple product is within
+`32 ε α β γ` of `a·(b×c)`. -/
+theorem triple_error {ε α β γ : ℝ} (hε : 0 ≤ ε) (hε1 : ε ≤ 1 / 100) (a b c : Fin 3 → ℝ)
+    (r : TripleRounding ε) (ha : ∀ i, |a i| ≤ α) (hb : ∀ i, |b i| ≤ β) (hc : ∀ i, |c i| ≤ γ) :
+    |tripleFl a b c r - a ⬝ᵥ (b ⨯₃ c)| ≤ 32 * ε * (α * β * γ) := by
+  have hα : 0 ≤ α := (abs_nonneg _).trans (ha 0)
+  have hβ : 0 ≤ β := (abs_nonneg _).trans (hb 0)
+  have hγ : 0 ≤ γ := (abs_nonneg _).trans (hc 0)
+  have hbc : ∀ i j, |b i * c j| ≤ β * γ := fun i j => by
+    rw [abs_mul]; exact mul_le_mul (hb i) (hc j) (abs_nonneg _) hβ
+  have θ2 := theta_nonneg hε 2
+  have θ3 := theta_nonneg hε 3
+  -- each component of the evaluated cross product
+  have comp : ∀ (k : Fin 3), |crossFl b c r k - (b ⨯₃ c) k| ≤ 2 * theta ε 2 * (β * γ) := by
+    intro k
+    have key : ∀ (x y z w : ℝ) (p1 p2 q : ℝ), |x * y| ≤ β * γ → |z * w| ≤ β * γ → |p1| ≤ ε →
+        |p2| ≤ ε → |q| ≤ ε →
+        |(x * y * (1 + p1) - z * w * (1 + p2)) * (1 + q) - (x * y - z * w)| ≤
+          2 * theta ε 2 * (β * γ) := by
+      intro x y z w p1 p2 q h1 h2 hp1 hp2 hq
+      have := sub_err (a := x * y) (b := z * w) hε hp1 hp2 hq
+      calc _ ≤ theta ε 2 * (|x * y| + |z * w|) := this
+        _ ≤ theta ε 2 * (β * γ + β * γ) := by gcongr
+        _ = _ := by ring
+    fin_cases k
+    · simpa [crossFl, cross_apply] using key _ _ _ _ _ _ _ (hbc 1 2) (hbc 2 1) (r.hp 0) (r.hp 1) (r.hq 0)
+    · simpa [crossFl, cross_apply] using key _ _ _ _ _ _ _ (hbc 2 0) (hbc 0 2) (r.hp 2) (r.hp 3) (r.hq 1)
+    · simpa [crossFl, cross_apply] using key _ _ _ _ _ _ _ (hbc 0 1) (hbc 1 0) (r.hp 4) (r.hp 5) (r.hq 2)
+  have hcross : ∀ k, |(b ⨯₃ c) k| ≤ 2 * (β * γ) := by
+    intro k
+    fin_cases k <;>
+    · simp only [cross_apply, Fin.zero_eta, Fin.mk_one, Fin.reduceFinMk, Matrix.cons_val_zero,
+        Matrix.cons_val_one, Matrix.cons_val_two, Matrix.head_cons, Matrix.tail_cons]
+      first
+        | exact (abs_sub _ _).trans (by linarith [hbc 1 2, hbc 2 1])
+        | exact (abs_sub _ _).trans (by linarith [hbc 2 0, hbc 0 2])
+        | exact (abs_sub _ _).trans (by linarith [hbc 0 1, hbc 1 0])
+  set w := crossFl b c r with hw
+  have hwb : ∀ k, |w k| ≤ 2 * (1 + theta ε 2) * (β * γ) := by
+    intro k
+    have h1 : |w k| ≤ |(b ⨯₃ c) k| + |w k - (b ⨯₃ c) k| := by
+      calc |w k| = |(b ⨯₃ c) k + (w k - (b ⨯₃ c) k)| := by ring_nf
+        _ ≤ _ := abs_add_le _ _
+    have := hcross k
+    have := comp k
+    nlinarith
+  -- the dot product's rounding
+  have hdot := sum3_err (x₁ := a 0 * w 0) (x₂ := a 1 * w 1) (x₃ := a 2 * w 2) hε (r.hm 0) (r.hm 1)
+    (r.hm 2) (r.hs 0) (r.hs 1)
+  have hx : ∀ k, |a k * w k| ≤ α * (2 * (1 + theta ε 2) * (β * γ)) := fun k => by
+    rw [abs_mul]; exact mul_le_mul (ha k) (hwb k) (abs_nonneg _) hα
+  have hdiff : ∀ k, |a k * w k - a k * (b ⨯₃ c) k| ≤ α * (2 * theta ε 2 * (β * γ)) := fun k => by
+    rw [← mul_sub, abs_mul]; exact mul_le_mul (ha k) (comp k) (abs_nonneg _) hα
+  have hexact : a ⬝ᵥ (b ⨯₃ c) = a 0 * (b ⨯₃ c) 0 + a 1 * (b ⨯₃ c) 1 + a 2 * (b ⨯₃ c) 2 := by
+    simp [dotProduct, Fin.sum_univ_three]
+  have htr : tripleFl a b c r = ((a 0 * w 0 * (1 + r.m 0) + a 1 * w 1 * (1 + r.m 1)) *
+      (1 + r.s 0) + a 2 * w 2 * (1 + r.m 2)) * (1 + r.s 1) := rfl
+  rw [htr, hexact]
+  set P := α * β * γ with hP
+  have hP0 : 0 ≤ P := by positivity
+  have t2 := theta2_le hε hε1
+  have t3 := theta3_le hε hε1
+  have S1 : |a 0 * w 0| + |a 1 * w 1| + |a 2 * w 2| ≤ 6 * (1 + theta ε 2) * P := by
+    have := hx 0; have := hx 1; have := hx 2; rw [hP]; nlinarith
+  have S2 : |a 0 * w 0 - a 0 * (b ⨯₃ c) 0| + |a 1 * w 1 - a 1 * (b ⨯₃ c) 1| +
+      |a 2 * w 2 - a 2 * (b ⨯₃ c) 2| ≤ 6 * theta ε 2 * P := by
+    have := hdiff 0; have := hdiff 1; have := hdiff 2; rw [hP]; nlinarith
+  have tri : |((a 0 * w 0 * (1 + r.m 0) + a 1 * w 1 * (1 + r.m 1)) * (1 + r.s 0) +
+      a 2 * w 2 * (1 + r.m 2)) * (1 + r.s 1) -
+      (a 0 * (b ⨯₃ c) 0 + a 1 * (b ⨯₃ c) 1 + a 2 * (b ⨯₃ c) 2)| ≤
+      |((a 0 * w 0 * (1 + r.m 0) + a 1 * w 1 * (1 + r.m 1)) * (1 + r.s 0) +
+      a 2 * w 2 * (1 + r.m 2)) * (1 + r.s 1) - (a 0 * w 0 + a 1 * w 1 + a 2 * w 2)| +
+      (|a 0 * w 0 - a 0 * (b ⨯₃ c) 0| + |a 1 * w 1 - a 1 * (b ⨯₃ c) 1| +
+      |a 2 * w 2 - a 2 * (b ⨯₃ c) 2|) := by
+    have e : a 0 * w 0 + a 1 * w 1 + a 2 * w 2 -
+        (a 0 * (b ⨯₃ c) 0 + a 1 * (b ⨯₃ c) 1 + a 2 * (b ⨯₃ c) 2) =
+        (a 0 * w 0 - a 0 * (b ⨯₃ c) 0) + (a 1 * w 1 - a 1 * (b ⨯₃ c) 1) +
+          (a 2 * w 2 - a 2 * (b ⨯₃ c) 2) := by ring
+    refine (abs_sub_le _ (a 0 * w 0 + a 1 * w 1 + a 2 * w 2) _).trans ?_
+    rw [e]
+    gcongr
+    exact (abs_add_le _ _).trans (by gcongr; exact abs_add_le _ _)
+  have h3 : theta ε 3 * (|a 0 * w 0| + |a 1 * w 1| + |a 2 * w 2|) ≤
+      theta ε 3 * (6 * (1 + theta ε 2) * P) := by gcongr
+  have hfin : theta ε 3 * (6 * (1 + theta ε 2) * P) + 6 * theta ε 2 * P ≤ 32 * ε * P := by
+    have : theta ε 3 * (6 * (1 + theta ε 2)) + 6 * theta ε 2 ≤ 32 * ε := by nlinarith
+    nlinarith
+  linarith
+
+/-- The exact triple product is at most `6 α β γ` in size (each cross component is at most `2βγ`). -/
+theorem triple_abs_le {α β γ : ℝ} (a b c : Fin 3 → ℝ) (ha : ∀ i, |a i| ≤ α)
+    (hb : ∀ i, |b i| ≤ β) (hc : ∀ i, |c i| ≤ γ) : |a ⬝ᵥ (b ⨯₃ c)| ≤ 6 * (α * β * γ) := by
+  have hα : 0 ≤ α := (abs_nonneg _).trans (ha 0)
+  have hβ : 0 ≤ β := (abs_nonneg _).trans (hb 0)
+  have hγ : 0 ≤ γ := (abs_nonneg _).trans (hc 0)
+  have hbc : ∀ i j, |b i * c j| ≤ β * γ := fun i j => by
+    rw [abs_mul]; exact mul_le_mul (hb i) (hc j) (abs_nonneg _) hβ
+  have hcross : ∀ k, |(b ⨯₃ c) k| ≤ 2 * (β * γ) := by
+    intro k
+    fin_cases k <;>
+    · simp only [cross_apply, Fin.zero_eta, Fin.mk_one, Fin.reduceFinMk, Matrix.cons_val_zero,
+        Matrix.cons_val_one, Matrix.cons_val_two, Matrix.head_cons, Matrix.tail_cons]
+      first
+        | exact (abs_sub _ _).trans (by linarith [hbc 1 2, hbc 2 1])
+        | exact (abs_sub _ _).trans (by linarith [hbc 2 0, hbc 0 2])
+        | exact (abs_sub _ _).trans (by linarith [hbc 0 1, hbc 1 0])
+  have hk : ∀ k, |a k * (b ⨯₃ c) k| ≤ α * (2 * (β * γ)) := fun k => by
+    rw [abs_mul]; exact mul_le_mul (ha k) (hcross k) (abs_nonneg _) hα
+  have : a ⬝ᵥ (b ⨯₃ c) = a 0 * (b ⨯₃ c) 0 + a 1 * (b ⨯₃ c) 1 + a 2 * (b ⨯₃ c) 2 := by
+    simp [dotProduct, Fin.sum_univ_three]
+  rw [this]
+  have := hk 0; have := hk 1; have := hk 2
+  calc _ ≤ |a 0 * (b ⨯₃ c) 0| + |a 1 * (b ⨯₃ c) 1| + |a 2 * (b ⨯₃ c) 2| :=
+        (abs_add_le _ _).trans (by gcongr; exact abs_add_le _ _)
+    _ ≤ 6 * (α * β * γ) := by nlinarith
+
+/-- **The two forms of the numerator.** For a face `v₁ v₂ v₃` and a point `p`, with the offsets
+`rᵢ = vᵢ − p` bounded by `R` componentwise and the edge vectors `vⱼ − v₁` by `s`, the same
+arithmetic evaluated on `(r₁, r₂, r₃)` (triple product) and on `(r₁, v₂−v₁, v₃−v₁)` (numerator rule,
+equal by `triple_eq_edges`) has absolute error at most `32 ε R³` and `32 ε R s²` respectively. The
+second is smaller by `(s/R)²`: that is the rewrite the paper makes for the far field. (Upper bounds
+only: nothing here says the first form's error reaches its bound; the paper measures that.) -/
+theorem numerator_error_ratio {ε R s : ℝ} (hε : 0 ≤ ε) (hε1 : ε ≤ 1 / 100)
+    (v₁ v₂ v₃ p : Fin 3 → ℝ) (rA rB : TripleRounding ε)
+    (hr : ∀ v ∈ ({v₁, v₂, v₃} : Set (Fin 3 → ℝ)), ∀ i, |(v - p) i| ≤ R)
+    (he : ∀ v ∈ ({v₂, v₃} : Set (Fin 3 → ℝ)), ∀ i, |(v - v₁) i| ≤ s) :
+    |tripleFl (v₁ - p) (v₂ - p) (v₃ - p) rA - (v₁ - p) ⬝ᵥ ((v₂ - p) ⨯₃ (v₃ - p))| ≤
+        32 * ε * (R * R * R) ∧
+    |tripleFl (v₁ - p) (v₂ - v₁) (v₃ - v₁) rB - (v₁ - p) ⬝ᵥ ((v₂ - p) ⨯₃ (v₃ - p))| ≤
+        32 * ε * (R * s * s) := by
+  constructor
+  · exact triple_error hε hε1 _ _ _ rA (hr v₁ (by simp)) (hr v₂ (by simp)) (hr v₃ (by simp))
+  · rw [triple_eq_edges]
+    exact triple_error hε hε1 _ _ _ rB (hr v₁ (by simp)) (he v₂ (by simp)) (he v₃ (by simp))
+
+/-- **From numerator error to solid-angle error.** `ω = 2 atan2 (N, D)` is `2 arctan (N/D)` for
+`D > 0`. If `N̂` is within `ν` of `N` and `D̂ = D (1+ρ)` with `|ρ| ≤ ρ₀ < 1`, then
+`|arctan (N̂/D̂) − arctan (N/D)| ≤ (ν + ρ₀ |N|) / (D (1 − ρ₀))`. -/
+theorem omega_error {N D N' D' ν ρ ρ₀ : ℝ} (hD : 0 < D) (hρ₀ : ρ₀ < 1) (hρ : |ρ| ≤ ρ₀)
+    (hD' : D' = D * (1 + ρ)) (hν : |N' - N| ≤ ν) :
+    |Real.arctan (N' / D') - Real.arctan (N / D)| ≤ (ν + ρ₀ * |N|) / (D * (1 - ρ₀)) := by
+  refine (arctan_sub_arctan_le _ _).trans ?_
+  have h1 : 0 < 1 + ρ := by linarith [(abs_le.1 hρ).1]
+  have h1' : 1 - ρ₀ ≤ 1 + ρ := by linarith [(abs_le.1 hρ).1]
+  have hρ₀0 : 0 < 1 - ρ₀ := by linarith
+  have hD'0 : 0 < D' := by rw [hD']; positivity
+  have e : N' / D' - N / D = ((N' - N) - ρ * N) / (D * (1 + ρ)) := by
+    rw [hD']; field_simp; ring
+  rw [e, abs_div, abs_of_pos (by positivity : 0 < D * (1 + ρ))]
+  have hnum : |(N' - N) - ρ * N| ≤ ν + ρ₀ * |N| := by
+    calc _ ≤ |N' - N| + |ρ * N| := abs_sub _ _
+      _ ≤ ν + ρ₀ * |N| := by rw [abs_mul]; gcongr
+  have hden : D * (1 - ρ₀) ≤ D * (1 + ρ) := by gcongr
+  have hnn : 0 ≤ ν + ρ₀ * |N| := (abs_nonneg _).trans hnum
+  calc _ ≤ (ν + ρ₀ * |N|) / (D * (1 + ρ)) := by gcongr
+    _ ≤ (ν + ρ₀ * |N|) / (D * (1 - ρ₀)) := by
+        apply div_le_div_of_nonneg_left hnn (by positivity) hden
+
+/-- **Far-field bound for a face's half solid angle with the numerator rule.** With
+`D ≥ κ R³` (`κ > 0`), `|N| ≤ 6 R s²`, `|N̂ − N| ≤ 32 ε R s²` and `D̂` within relative `ρ₀`:
+`|arctan (N̂/D̂) − arctan (N/D)| ≤ (32 ε + 6 ρ₀) / (κ (1 − ρ₀)) · (s/R)²`. Written for `R > 0`. -/
+theorem omega_far_field {N D N' D' ε ρ ρ₀ R s κ : ℝ} (hR : 0 < R) (hκ : 0 < κ) (hD : κ * R ^ 3 ≤ D)
+    (hρ₀ : ρ₀ < 1) (hρ : |ρ| ≤ ρ₀) (hρ₀0 : 0 ≤ ρ₀) (hD' : D' = D * (1 + ρ)) (hε : 0 ≤ ε)
+    (hN : |N| ≤ 6 * (R * s * s)) (hν : |N' - N| ≤ 32 * ε * (R * s * s)) :
+    |Real.arctan (N' / D') - Real.arctan (N / D)| ≤ (32 * ε + 6 * ρ₀) / (κ * (1 - ρ₀)) * (s / R) ^ 2 := by
+  have hD0 : 0 < D := lt_of_lt_of_le (by positivity) hD
+  refine (omega_error hD0 hρ₀ hρ hD' hν).trans ?_
+  have hρ₀' : 0 < 1 - ρ₀ := by linarith
+  have hnum : 32 * ε * (R * s * s) + ρ₀ * |N| ≤ (32 * ε + 6 * ρ₀) * (R * s * s) := by
+    nlinarith [mul_nonneg hρ₀0 (sub_nonneg.2 hN), sq_nonneg s, mul_nonneg hR.le (mul_self_nonneg s)]
+  have e : (32 * ε + 6 * ρ₀) / (κ * (1 - ρ₀)) * (s / R) ^ 2 =
+      (32 * ε + 6 * ρ₀) * (R * s * s) / ((κ * R ^ 3) * (1 - ρ₀)) := by
+    field_simp
+  rw [e]
+  have hRs : 0 ≤ R * s * s := by nlinarith [mul_nonneg hR.le (mul_self_nonneg s)]
+  have hnn : 0 ≤ (32 * ε + 6 * ρ₀) * (R * s * s) := mul_nonneg (by linarith) hRs
+  calc _ ≤ (32 * ε + 6 * ρ₀) * (R * s * s) / (D * (1 - ρ₀)) := by gcongr
+    _ ≤ _ := by
+        apply div_le_div_of_nonneg_left hnn (by positivity)
+        gcongr
 
 end PolyhedralGravity
