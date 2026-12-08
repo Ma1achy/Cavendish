@@ -20,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
 PAPER_FIVE = ["cube_aligned", "cube", "icosahedron", "plate", "sphere"]
+SHAPES_MESH = ["study_sphere", "torus", "teapot", "suzanne", "bunny", "spot", "bracket", "dragon", "armadillo", "buddha"]
 SHAPES = ["sphere", "torus", "teapot", "suzanne", "bunny", "spot", "bracket", "dragon", "armadillo", "buddha"]
 BUDGET = {"sampled": 4.8e-2, "centroid": 5.1e-6, "second": 2.0e-8, "closed": 1.4e-12, "noise": 5e-5}
 #: The closed form's own rounding, rad: a read at it is at rounding, not in error (Table "budget").
@@ -320,13 +321,47 @@ def scene_table(out: list[str]) -> None:
             out.append(f"| {body} | {rep} | {', '.join(sci(abs(x)) for x in c)} | {', '.join(sci(abs(x)) for x in h)} | {', '.join(f'{x:.2f}' for x in ratio)} |")
 
 
+def finest(rows: list[dict], body: str) -> float | None:
+    hs = [r["h"] for r in rows if r["body"] == body and r.get("p") is not None]
+    return min(hs) if hs else None
+
+
+def shapes_tables(rows: list[dict], costs: list[dict], out: list[str]) -> dict:
+    """W4, W6 and the cost on the ten shapes (pitches extent/32 and extent/64, two placements)."""
+    found: dict = {}
+    bodies = [b for b in SHAPES_MESH if any(r["body"] == b for r in rows)]
+    if not bodies:
+        return found
+    out.append("\n## The ten shapes\n")
+    out.append("Pitches: 32 and 64 cells across the largest extent; two lattice placements, two directions; towers beside the body "
+               "(clearance 0.03, 0.1, 0.3, 1 m from its surface along the direction) and 5, 10, 30 m from the origin.\n")
+    h_of = {b: finest(rows, b) for b in bodies}
+    near_family(rows, bodies, out, {b: h for b, h in h_of.items() if h is not None})
+    found["ledger"] = ledger_table(rows, out)
+    found["layered"] = layered_table(rows, bodies, out)
+    # Far family: error by distance at the finest pitch.
+    out.append("\n### Far family: error against the distance from the origin, finest pitch (RMS worst, rad)\n")
+    out.append("| body | d (m) | Second | 3 cells, no octupole | 3 cells + octupole | root octupole |")
+    out.append("|---|---|---|---|---|---|")
+    for b in bodies:
+        h = h_of[b]
+        for d in (5.0, 10.0, 30.0):
+            rr = [r for r in near_rows(rows, b, h, "far") if close(r["d"], d)]
+            if not rr:
+                continue
+            vals = [err(rr, "second"), err(rr, "pieces", reach=3.0, oct=0), err(rr, "pieces", reach=3.0, oct=1), err(rr, "root", order=3)]
+            out.append(f"| {b} | {d:g} | " + " | ".join(sci(v) for v in vals) + " |")
+    cost_table(costs, bodies, out)
+    return found
+
+
 def main() -> None:
     paper = [r for r in read_rows("paper-*.jsonl") if r["body"] in PAPER_FIVE]
-    shapes = read_rows("shapes-*.jsonl")
-    shapes = [r for r in shapes if "-root-" not in str(r)]
+    shapes = [r for r in read_rows("shapes-*.jsonl") if r["body"] in SHAPES_MESH]
     root = read_rows("*-root-*.jsonl")
     acc = [r for r in paper if r.get("p") is not None]
-    costs = [r for r in paper if "us" in r]
+    # The cost rerun (stem `cost`) carries the octupole's tag; the accuracy files' old rows do not.
+    costs = [r for r in read_rows("cost-*.jsonl") if "us" in r] or [r for r in paper if "us" in r]
     out = ["# Tables of paper-worldread.md (written by analyse.py from data/*.jsonl)\n"]
     paper_tables(paper, out)
     present = [b for b in PAPER_FIVE if any(r["body"] == b for r in acc)]
@@ -335,6 +370,7 @@ def main() -> None:
     ledger_table(acc, out)
     layered_table(acc, present, out)
     cost_table(costs, present, out)
+    shapes_tables([r for r in shapes if r.get("p") is not None], [r for r in shapes if "us" in r], out)
     if root:
         root_tables(root, out)
     if (DATA / "cav-run.json").exists() and (DATA / "harness-scenes.jsonl").exists():
