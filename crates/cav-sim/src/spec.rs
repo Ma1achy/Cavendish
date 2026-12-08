@@ -154,6 +154,12 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub dynamics: Option<crate::dynamics::DynamicsSpec>,
+    /// The look the scene's panes draw in unless a pane has chosen its own (TASK-S21-06): the data
+    /// look (the default, not written) leaves colour maps exactly as they are; the beauty look
+    /// lights and finishes the world ([`crate::look::LookSpec`]). Not read by the towers.
+    #[serde(default, skip_serializing_if = "crate::look::LookSpec::is_data")]
+    #[schemars(extend("x-stage" = "nothing"))]
+    pub look: crate::look::LookSpec,
 }
 
 /// The array of gradiometer towers.
@@ -1254,6 +1260,7 @@ impl SceneSpec {
             injections: Vec::new(),
             events: Vec::new(),
             dynamics: None,
+            look: crate::look::LookSpec::data(),
         }
     }
 

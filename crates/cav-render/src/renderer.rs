@@ -572,6 +572,8 @@ impl Renderer {
             ));
         }
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The pane's look: its own, else the scene's (written into the view the world prepares by).
+        let world_view = crate::look::with_scene_look(frame.view, frame.scene);
         let (camera, things, draw) = {
             cav_prof::span!(L1, "render.prepare");
             let [width, height] = target.size;
@@ -616,7 +618,7 @@ impl Renderer {
                             gpu,
                             &self.world,
                             w,
-                            frame.view,
+                            &world_view,
                             &camera,
                             target.size,
                             complete,

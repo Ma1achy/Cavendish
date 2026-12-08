@@ -2321,6 +2321,8 @@ pub struct WorldDraw {
     /// bricks, those whose box reaches into their band, in runs by region as `brick_runs`. Empty
     /// with the band in one pass.
     band_runs: Vec<Run>,
+    /// Whether the pane's look binds the light volume (`crate::look::ResolvedLook::emitter_light`).
+    emitter_light: bool,
 }
 
 /// A run of a frame's chunks or bricks drawn with one stencil value (TASK-S25-23): ready items
@@ -3472,7 +3474,8 @@ impl WorldGpu {
         let eye = camera.eye.to_f32();
         let forward = camera.forward.to_f32();
         let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let lit = f32::from(u8::from(view.style == cav_sim::DrawStyle::Shaded));
+        let look = crate::look::ResolvedLook::of(view);
+        let lit = f32::from(u8::from(look.key_light));
         // The world tinted by level: `overlay bands`, or `overlay level` (S5).
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
@@ -3557,7 +3560,14 @@ impl WorldGpu {
             })
             .filter(|r| !r.quads.is_empty())
             .collect();
-        Some(WorldDraw { chunks, bricks: instances.len() as u32, chunk_runs, brick_runs, band_runs })
+        Some(WorldDraw {
+            chunks,
+            bricks: instances.len() as u32,
+            chunk_runs,
+            brick_runs,
+            band_runs,
+            emitter_light: look.emitter_light,
+        })
     }
 
     /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
@@ -3621,7 +3631,10 @@ impl WorldGpu {
     ) -> Option<u32> {
         let Some(p) = &self.persistent else { return None };
         pass.set_bind_group(0, &p.bind_group, &[]);
-        pass.set_bind_group(1, self.light.as_ref().unwrap_or(&pipelines.light_dummy), &[]);
+        // The light volume is bound only where the pane's look has emitter light (S21-06): the data
+        // look binds the off group, so its bytes are those of a world without emitters.
+        let light = self.light.as_ref().filter(|_| draw.emitter_light);
+        pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         let over = self.stand_ins_over_the_ready;
         // One pipeline (and the bricks' vertex buffer) a kind; a run sets only its stencil value
         // and draws (TASK-S25-23: a frame may have a few hundred runs while regions wait).
