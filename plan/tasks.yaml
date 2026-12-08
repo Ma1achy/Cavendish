@@ -1387,3 +1387,57 @@
 - id: TASK-S5-29
   milestone: S5
   title: "The paper's remaining provisional rows through cav: the flight-phase figure's passes (point masses, Spot, a moving voxel torus), and the ten shapes' scenes for the sweep, cost, crossover, whole-mesh and decimation tables and the cut-away figure"
+- id: TASK-S31-01
+  milestone: S31
+  title: "Acoustic material data (docs/research/audio.md section 2.2): optional absorption per band, scattering and loss_factor in MaterialSpec with a source per library entry, the mass-law transmission loss and coincidence frequency from E, nu, rho and thickness, the brick's missing E and nu filled or the function refuses; SA-3 band level through a slab below f_c/2 within 0.5 dB of the mass law and f_c within 2 % of c^2/2pi sqrt(m''/B) (controls: half-space impedance only is 28 dB off for 200 mm concrete at 500 Hz; the max_tl cap absent, a thick wall exceeds 60 dB and an opened door raises the level by < 30 dB). After S19 materials"
+- id: TASK-S31-02
+  milestone: S31
+  title: "cav-audio core (docs/research/audio.md sections 6.1 and 9.1): SoundSource with a physical power spectrum, the fixed 128-sample block and ring buffer, cubic and sinc delay lines, ramps >= 30 ms, one-pole bands, the offline render and the byte-identity harness, no I/O dependency and only + - * / and sqrt on the bit-exact path; SA-6 a -20 dB gain change leaks <= -60 dB above 100 Hz (controls: a step -16.8 dB, a 20 ms ramp -53.8 dB), SA-7 bytes identical for callback sizes 1 to 1500, two runs and 1, 2, 6 threads, an impulse at n appears at n + L (controls: partitioned FFT blocks, unordered source sum, float32), SA-8 delay-line error <= -60 dB at 1 kHz and <= -40 dB at 6 kHz (controls: nearest-sample -28.5 dB, linear at 6 kHz -25.2 dB). After S0"
+- id: TASK-S31-03
+  milestone: S31
+  title: "R1 direct sound (docs/research/audio.md sections 2.1, 2.6, 3.4): distance, ISO 9613-1 air absorption, Doppler on the exact trajectory, Woodworth-ITD panning with a head-shadow shelf, cpal output in cav-app, cav audio render; SA-1 level at 10 distances 1 to 200 m within 0.05 dB of 20 lg(r0/r) - alpha r and band alpha within 3 % or 0.05 dB/km of ISO 9613-1 at 0, 10, 20, 35 C and 30, 70 % RH (controls: 1/r intensity law 3.01 dB per doubling, no nitrogen term -20 % at 4 kHz, RH as a fraction -69 %), SA-6 and SA-8 as in -02 with Doppler f c/(c + v_r) within 0.2 Hz, the shelf against the KEMAR ILD table. After -01, -02"
+- id: TASK-S31-04
+  milestone: S31
+  title: "HRTF (docs/research/audio.md sections 2.6 and 8): the SOFA to compact converter in tools/ (Python), loader, direct convolution, nearest and time-aligned interpolation, the order 1 to 2 diffuse ambisonic bus, the licences of SADIE II (default) and MIT KEMAR (fallback) recorded and CIPIC, HUTUBS and the Steam Audio HRTF flagged; SA-5 noise through the pair gives ITD within 1/16 sample (1.4 us), 4 kHz ILD within 0.1 dB and ITD against azimuth within 30 us of the dataset (controls: ears swapped, constant-power panning 293 to 703 us ITD error, an HRIR set with the 4 kHz ILD > 1 dB wrong), SA-5b order-3 binaural decode ITD within 15 us of the direct HRIR and order 1 > 100 us so the test tells them apart (control: an order-1 direct path). After -03"
+- id: TASK-S31-05
+  milestone: S31
+  title: "R2 occlusion and diffraction (docs/research/audio.md sections 2.2 and 2.3): nine occlusion rays, per-band transmission from the materials with max_tl, nearest-edge Fresnel diffraction with a corner-graph path search, the first measured ray cost on the GTX 1660 SUPER and the CPU; SA-3 as in -01 through the engine, SA-4 edge loss within 0.2 dB of A(v) paraxially and within 3 dB of an independent Kirchhoff integral for slots >= 3 lambda beyond one Fresnel zone, arrival delay equals path difference over c (controls: no diffraction, the sqrt(N) parameter 3 dB off). After -01, -03 and S25 ray query"
+- id: TASK-S31-06
+  milestone: S31
+  title: "R3 late reverberation (docs/research/audio.md sections 2.4, 2.5): the world-snapped probe field (counter-based rays, 4096 rays and 24 bounces, fixed-point integer histograms, trilinear mix, incremental edits), the FDN reverb, stair-step normals from coarse nodes below about 500 Hz and Lambert scattering above; SA-2 traced T60 within 2 % of the renewal equation at alpha 0.05 to 0.5 and within 5 % of Eyring for alpha <= 0.2 (controls: Sabine at alpha 0.7 off by > 25 %, energy as amplitude -46 %, a specular-only box +10.7 % must differ by > 5 %), SA-2b a 30 degree wall of 0.1 m voxels reflects within 5 degrees of the true mirror at 125 Hz and spreads at 2 kHz (control: the stair normal gives energy at +-60 degrees), SA-9 probe values bit-identical for any build order and thread count and after 100 random edits equal to a fresh build (controls: a probe field that depends on the previous listener position, float atomics in thread order), SA-10 FDN T60 per band within 5 % of target (control: line gains unmatched to line lengths > 20 % off). After -05 and S25 LOD"
+- id: TASK-S31-07
+  milestone: S31
+  title: "Echoes and early reflections (docs/research/audio.md section 2.4): the 256-ray fan, delay taps with image-source level, per-tap HRIR, R4 diffraction paths behind a flag; SA-11 a flat wall at 40 m gives a tap at 2d/c = 233 ms +- 1 sample, level within 1 dB of 20 lg(1/(2d)) + 10 lg(1 - alpha) and direction within 3 degrees (control: the tracer without the fan gives no tap). After -04, -06"
+- id: TASK-S31-08
+  milestone: S31
+  title: "Source tree (docs/research/audio.md section 7, the pattern of S21-08): integer fixed-point summaries on the octree, the cut and audibility culling, world-snapped with no history; SA-12 flux sums equal the leaf sums exactly through every level, the cut's unshadowed level within epsilon of the all-leaf sum including two equal sources at opposite corners of a node, the cut a pure function (controls: a float-averaged summary that depends on order, a geometric-centre summary whose error goes as s/d not (s/d)^2). After S21-08"
+- id: TASK-S31-09
+  milestone: S31
+  title: "Web audio (docs/research/audio.md sections 3.4 and 6.1): the AudioWorklet host with the control plane and audio plane split, tick-keyed parameter snapshots by postMessage (no SharedArrayBuffer), the Wasm instance in the worklet, cpal and the worklet host checked; SA-7 as in -02 on both targets, SA-20 the offline render's bytes equal between a native and a Wasm build (control: libm sin in the sound path, which differs by platform). After -02 and S17"
+- id: TASK-S31-10
+  milestone: S31
+  title: "Sources (docs/research/audio.md section 8): contact impacts from the physics, footsteps, vehicles (engine orders, tyre rolling), wind noise, user emitters, each a SoundSource with a physical power spectrum, the CC0 sample manifest with licence per file; SA-15a the generator's band powers equal power to 1 % (control: peak instead of rms gives 2x energy). After -03, S6, S7"
+- id: TASK-S31-11
+  milestone: S31
+  title: "The app (docs/research/audio.md section 9.2): a quality setting with per-rung badges and caps (off, panning, occlusion, reverb, full), listener and source debug overlays (rays, probes), output mode Headphones or Speakers, the demo and screenshots, ARCHITECTURE.md and a docs/extending recipe true; each rung's budget met on the GTX 1660 SUPER and in the browser or its badge says so (control: a rung over budget shows its badge). After -03 to -08"
+- id: TASK-S31-12
+  milestone: S31
+  title: "Sonification of readings and events (optional; docs/research/audio.md section 7): audification by time compression, earcons, a separate bus and badge so it is never mistaken for world sound; SA-19 an audified line at f0 with compression s appears at s f0 within one FFT bin and the replay is deterministic (control: a uniform tone independent of the data). After -02, S11"
+- id: TASK-S31-13
+  milestone: S31
+  title: "Medium coupling, after S8 (docs/research/audio.md section 5.1): the (T, u) medium clipmap from the air solver, c from T, curved rays with convection by the wind; SA-13 an RK4 ray in a linear c(z) lands within 1e-9 m of the closed-form arc, the shadow-zone distance equals sqrt(2R)(sqrt(h_s) + sqrt(h_r)) within 3 %, c(T) within 1e-4 of 331.3 sqrt(1 + T/273.15), and coupling off (uniform T, u = 0) is bit-identical to the uncoupled tracer (controls: a straight ray in a gradient is 69 m off after 300 m at g = 0.5, the sign of the Snell bending flipped). After S8 and -05"
+- id: TASK-S31-14
+  milestone: S31
+  title: "Aeroacoustic sources, after S8 to S9 (docs/research/audio.md section 5.2): models driven by resolved flow (Aeolian tones, wind, fans and vents by specific sound power, Proudman subgrid power), not a Lighthill integral, constants fitted to a published case; SA-14 Aeolian f = St U/d within 5 % over U 2 to 20 m/s and zero flow gives exact silence (controls: a constant tone independent of U, a noise floor at zero flow). After -13, -10"
+- id: TASK-S31-15
+  milestone: S31
+  title: "Physical coupling, first half, after S25 and S29 (docs/research/audio.md sections 4.3 and 4.4): the source's infrasound band as a signed delta rho = p/c^2 sidecar in the mass tree read by the towers, the one source power shared with the renderer; SA-15 (b) a plane wave's delta rho = p/c^2 to 1e-8 and the sphere integral of intensity = W to 1e-6, (c) the engine's gravity read of a monopole's delta rho equals the shell-theorem value within its ledger, (d) with physics switched off the readings are bit-identical to a build without audio (controls: isothermal c 40 % off, peak instead of rms 2x energy, a coupling that leaves a residue when off). After -02, S25 octree and S29"
+- id: TASK-S31-16
+  milestone: S31
+  title: "Structural excitation and modal sound, after S28 (docs/research/audio.md sections 4.3 and 8): a source's force (W to Q to cone excursion to F) as a harmonic load on the S28 FE floor, and modal sound synthesis from the FE modes (impact to modes to SoundSource); SA-16 the floor's response equals the S28 harmonic solve of the same slab within 5 % and the power into the floor <= W (controls: a force from the peak instead of rms, a force not derived from W), SA-17 partial frequencies within 1 FFT bin of the FE eigenfrequencies, sum of phi^2 = (M^-1)_ss to 1e-9, synthesis against time integration <= -40 dB, a nodal-line strike removes the excluded modes by >= 60 dB, modal energy <= (1/2) J^2 (M^-1)_ss (controls: thickness 10 % wrong +9.8 %, three modes only -13.8 dB, unbounded amplitudes). After -15, -10 and S28"
+- id: TASK-S31-17
+  milestone: S31
+  title: "Low-frequency wave rung (optional, after S21-03; docs/research/audio.md section 5.3): FDTD on a listener-local clipmap box with a crossover to the tracer at the Schroeder frequency, on the GPU and not bit-exact across devices; SA-18 the first six box modes within 1 %, crossover continuity +-1.5 dB, two runs on the same device identical (controls: no crossover +-6 dB, rigid walls only gives modes too sharp). After -06 and S21-03"
+- id: TASK-S31-18
+  milestone: S31
+  title: "The record (docs/research/audio.md section 11): the validation report regenerated against the previous tag and committed, every SA control run failing as specified, the budgets measured on the GTX 1660 SUPER and in the browser replacing every [G] in the note, ARCHITECTURE.md and docs/extending recipes true, the owner's calls listed (control: omitting any paired control run fails the report). After all of S31"

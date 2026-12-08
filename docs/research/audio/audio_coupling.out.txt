@@ -1,0 +1,35 @@
+G1  d rho/d p (isentrope, numerical) = 8.487540e-06; 1/c^2 with c = sqrt(gamma p0/rho0) = 343.25 m/s: 8.487540e-06; rel diff -1.06e-08  (the 343.2 used elsewhere is 331.3 sqrt(1 + 20/273.15), not this c: -1.4e-04)
+G1  1 Pa = 8.490e-06 kg/m^3 = 7.051e-06 of rho0 = 2.07 mK at constant pressure (drho/rho = -dT/T)
+G1  control, isothermal law: d rho/d p = 1/(p0/rho0) -> ratio to the right value 1.400 (+40 %)
+G2  shell theorem vs receiver-centred quadrature, acceleration toward the source (m/s^2 per unit A = 1 Pa m):
+    f   200 Hz, d = 3.00 lambda, phase 0.00: shell -5.0709e-31   receiver-centred -8.6812e-19   diff / amplitude -0.230%
+    f   200 Hz, d = 3.00 lambda, phase 1.57: shell -3.7775e-16   receiver-centred -3.7787e-16   diff / amplitude -0.032%
+    f   200 Hz, d = 3.00 lambda, phase 2.00: shell -3.4348e-16   receiver-centred -3.4323e-16   diff / amplitude +0.067%
+    f   200 Hz, d = 0.25 lambda, phase 0.00: shell +1.6472e-15   receiver-centred +1.6488e-15   diff / amplitude +0.049%
+    f   200 Hz, d = 0.25 lambda, phase 1.57: shell +2.8858e-15   receiver-centred +2.8864e-15   diff / amplitude +0.019%
+    f   200 Hz, d = 0.25 lambda, phase 2.00: shell +1.9386e-15   receiver-centred +1.9385e-15   diff / amplitude -0.003%
+    f    50 Hz, d = 1.00 lambda, phase 0.00: shell -2.6846e-31   receiver-centred -7.9292e-19   diff / amplitude -0.070%
+    f    50 Hz, d = 1.00 lambda, phase 1.57: shell -1.1332e-15   receiver-centred -1.1335e-15   diff / amplitude -0.022%
+    f    50 Hz, d = 1.00 lambda, phase 2.00: shell -1.0305e-15   receiver-centred -1.0304e-15   diff / amplitude +0.009%
+G2 control: a DC pressure offset has shell mass ratio 8.0 between d = 20 and 10 m (d^3 growth, 8); the wave's shell mass saturates (bounded by 4 pi A/(c^2 k^2)(1+kd) ...)
+G3  gradient and phase at a tower, per source (spherical wave, shell theorem, then x 2.4e10 rad/s^-2 and the sinc^2(pi f T) weight):
+    source                                         f Hz  d m   p_rms Pa   Gamma s^-2      phase rad (unweighted)   weight    phase rad   / shot noise
+    94 dB tone at 1 kHz, 3 m away                        1000.0     3     1.000     3.73e-16       8.96e-06    1.90e-07     1.70e-12     3.4e-08
+    94 dB tone at 50 Hz, 3 m away                          50.0     3     1.000     8.13e-15       1.95e-04    7.61e-05     1.48e-08     3.0e-04
+    120 dB speaker (20 Pa) at 1 kHz, 1 m                 1000.0     1    20.000     2.26e-14       5.43e-04    1.90e-07     1.03e-10     2.1e-06
+    120 dB subwoofer (20 Pa) at 40 Hz, 1 m                 40.0     1    20.000     1.98e-13       4.76e-03    1.19e-04     5.66e-07     1.1e-02
+    lorry, L_W 110 dB (0.1 W), 63 Hz, 10 m                 63.0    10     0.181     3.40e-16       8.17e-06    4.79e-05     3.91e-10     7.8e-06
+    aircraft overhead, L_W 140 dB (100 W), 100 Hz, 300 m  100.0   300     0.191     7.00e-18       1.68e-07    1.90e-05     3.20e-12     6.4e-08
+    infrasound 1 Pa at 1 Hz (rms), 100 m                    1.0   100     1.000     9.17e-15       2.20e-04    1.07e-01     2.35e-05     4.7e-01
+    infrasound 1 Pa at 0.1 Hz, 100 m                        0.1   100     1.000     1.01e-14       2.41e-04    1.00e+00     2.41e-04     4.8e+00
+    reference: environment note row 19, a reflected plane wave: 3.6e-15 s^-2 per Pa = 8.6e-05 rad per Pa (unweighted)
+G4  monopole W = 0.1 W: p_rms at 7 m = 0.2591 Pa, sphere integral of intensity = 0.100000 W (exact 0.1); L_p = 82.2 dB, L_W = 110.0 dB; control peak instead of rms: 2x energy
+G5  0.2 m concrete floor: m'' 480 kg/m2, B 2.083e+07 N m, point mobility 1.25e-06 (m/s)/N; flexural speed at f: c_b = sqrt(omega)(B/m'')^(1/4)
+    F =   100 N at   40 Hz: v 1.25e-04 m/s, u 4.97e-07 m, lambda_b   5.7 m, Gamma ~ 1.2e-13 s^-2, phase 2.9e-03 rad, sinc^2 1.19e-04, weighted 3.4e-07 rad (6.9e-03 of one shot's noise)
+    F =   100 N at   10 Hz: v 1.25e-04 m/s, u 1.99e-06 m, lambda_b  11.4 m, Gamma ~ 1.2e-13 s^-2, phase 2.9e-03 rad, sinc^2 1.90e-03, weighted 5.5e-06 rad (1.1e-01 of one shot's noise)
+    F =   100 N at    5 Hz: v 1.25e-04 m/s, u 3.98e-06 m, lambda_b  16.2 m, Gamma ~ 1.2e-13 s^-2, phase 2.9e-03 rad, sinc^2 7.61e-03, weighted 2.2e-05 rad (4.4e-01 of one shot's noise)
+G5b one acoustic power, two consumers (a monopole-like subwoofer, ka << 1; W = rho w^2 Q^2 / (4 pi c) with Q the RMS volume velocity):
+    W =  1.00 W at   40 Hz: L_p(1 m) 109.1 dB, cone excursion  26.8 mm, floor force  169.3 N, floor velocity 2.1e-04 m/s, power into the floor 17.91 mW (1.8e-02 of W)
+    W =  0.01 W at   40 Hz: L_p(1 m)  89.1 dB, cone excursion   2.7 mm, floor force   16.9 N, floor velocity 2.1e-05 m/s, power into the floor 0.18 mW (1.8e-02 of W)
+    W =  1.00 W at  100 Hz: L_p(1 m) 109.1 dB, cone excursion   4.3 mm, floor force  169.3 N, floor velocity 2.1e-04 m/s, power into the floor 17.91 mW (1.8e-02 of W)
+    (the bound has no 'near-source' multiplier and uses the dipole thickness h / ell; at 5 Hz the flexural wavelength is larger than the hall, so the whole slab moves: use S28.)

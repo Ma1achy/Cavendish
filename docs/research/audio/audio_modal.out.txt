@@ -1,0 +1,34 @@
+H1  dx = 2.0 cm, 551 unknowns; first ten modes (discrete vs closed form):
+    (1,1)  closed form    43.18 Hz   discrete    43.11 Hz   -0.17%
+    (2,1)  closed form    83.04 Hz   discrete    82.79 Hz   -0.31%
+    (1,2)  closed form   132.87 Hz   discrete   131.87 Hz   -0.75%
+    (3,1)  closed form   149.47 Hz   discrete   148.43 Hz   -0.70%
+    (2,2)  closed form   172.73 Hz   discrete   171.55 Hz   -0.68%
+    (3,2)  closed form   239.16 Hz   discrete   237.20 Hz   -0.82%
+    (4,1)  closed form   242.48 Hz   discrete   239.33 Hz   -1.30%
+    (1,3)  closed form   282.34 Hz   discrete   277.39 Hz   -1.75%
+    (2,3)  closed form   322.20 Hz   discrete   317.06 Hz   -1.59%
+    (4,2)  closed form   332.16 Hz   discrete   328.09 Hz   -1.23%
+H1 worst 1.75% (criterion 1 %)
+H1 control: thickness 2.2 mm gives mode 1 at 47.42 Hz, +9.8% from the 2.0 mm closed form (flagged if > 5 %)
+H1b dx = 1 cm (2301 unknowns): worst error 0.44% (dx = 2 cm: 1.75%; ratio 4.0)
+H2  modal synthesis vs Newmark (first 0.1 s, 0-2 kHz, RMS re signal): -56.6 dB (criterion < -40)
+H2 control: only the first 3 modes: -13.8 dB
+H3  synthesised spectral peaks (Hz, level dB re the largest) against closed form f_mn:
+    (1,1) closed form    43.18, discrete    43.11 Hz: nearest peak    43.00 Hz (diff to discrete  -0.11 Hz, bin 1.00 Hz), level    0.0 dB
+    (2,1) closed form    83.04, discrete    82.79 Hz: nearest peak    83.00 Hz (diff to discrete  +0.21 Hz, bin 1.00 Hz), level   -6.3 dB
+    (1,2) closed form   132.87, discrete   131.87 Hz: nearest peak   132.00 Hz (diff to discrete  +0.13 Hz, bin 1.00 Hz), level  -18.6 dB
+    (3,1) closed form   149.47, discrete   148.43 Hz: nearest peak   148.00 Hz (diff to discrete  -0.43 Hz, bin 1.00 Hz), level  -29.7 dB
+    (2,2) closed form   172.73, discrete   171.55 Hz: nearest peak   172.00 Hz (diff to discrete  +0.45 Hz, bin 1.00 Hz), level  -22.4 dB
+    (3,2) closed form   239.16, discrete   237.20 Hz: nearest peak   239.00 Hz (diff to discrete  +1.80 Hz, bin 1.00 Hz), level  -18.0 dB
+    (4,1) closed form   242.48, discrete   239.33 Hz: nearest peak   239.00 Hz (diff to discrete  -0.33 Hz, bin 1.00 Hz), level  -18.0 dB
+    (1,3) closed form   282.34, discrete   277.39 Hz: nearest peak   277.00 Hz (diff to discrete  -0.39 Hz, bin 1.00 Hz), level  -26.8 dB
+    (2,3) closed form   322.20, discrete   317.06 Hz: nearest peak   317.00 Hz (diff to discrete  -0.06 Hz, bin 1.00 Hz), level  -27.7 dB
+    (4,2) closed form   332.16, discrete   328.09 Hz: nearest peak   328.00 Hz (diff to discrete  -0.09 Hz, bin 1.00 Hz), level  -29.2 dB
+H3 nodal-line strike (x = a/2): levels at the even-m modes, dB re the strongest peak of the same signal:
+    (2,1)    83.04 Hz: nodal strike  -111.7 dB; generic strike    -6.3 dB
+    (2,2)   172.73 Hz: nodal strike  -108.6 dB; generic strike   -22.4 dB
+    (4,1)   242.48 Hz: nodal strike   -71.5 dB; generic strike   -19.9 dB
+    (2,3)   322.20 Hz: nodal strike  -115.9 dB; generic strike   -73.0 dB
+    (4,2)   332.16 Hz: nodal strike  -104.4 dB; generic strike   -59.9 dB
+H4  sum_k phi_k(s)^2 = 1.000000000000; (M^-1)_ss = 1 (unit mass nodes): diff 4.4e-16

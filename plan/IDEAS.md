@@ -729,3 +729,15 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
 - Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
 - A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+
+## From the sound research (docs/research/audio.md, 8 Dec 2026)
+- Fill the reverb probe field on the GPU with integer atomics (exact, order-free) once the CPU cost is measured in S31-06.
+- Adaptive rectangular decomposition (ARD) for the low-frequency wave rung, 10 to 100 times cheaper than FDTD in the literature.
+- Crosstalk cancellation for loudspeakers and VBAP for 5.1 (only headphones and stereo panning are planned).
+- Humidity as a field in the air solver, for absorption that follows the weather.
+- Steam Audio built natively as a comparison oracle (never shipped).
+- An in-scene microphone or pressure sensor object that records what a point hears or feels.
+- Time-aligned HRIR interpolation measured against dense datasets (the sample-wise blend loses 3 to 9 dB at 4 kHz beyond 30 degrees).
+- A Biot-Tolstoy-Medwin check of the 3 dB gap between Maekawa and the Fresnel knife edge.
+- The `web-audio-api` crate as an alternative to a hand-written worklet host.
+- Outdoor ambient beds (birds, distant traffic) from CC0 recordings, placed by biome.

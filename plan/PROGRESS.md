@@ -2148,3 +2148,14 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## Research: sound propagation and spatial audio (8 Dec 2026)
+
+`docs/research/audio.md` (with eight measuring scripts in `docs/research/audio/`, each with its criteria at the head and its output beside it) designs sound for Cavendish; no engine code. It proposes slice **S31 "Sound"** (row text in section 10 of the note; `plan/REBUILD.md` is not edited) and adds `TASK-S31-01` to `-18` to `plan/tasks.yaml` (twelve need only the ray query, the materials and S6; six wait for the air slices, S28, S25 and S21-03).
+
+- One `SoundSource` with a physical power spectrum, two consumers: the perceptual renderer (ears, 20 Hz to 20 kHz) and the physical coupling (towers see infrasound and structure only: a 120 dB speaker at 1 kHz is about 1e-10 of a shot at the towers; measured).
+- Deterministic by design: fixed 128-sample block and ring, counter-based RNG, integer fixed-point histograms; the offline render is bit-exact, live is bit-exact when every control tick is on time.
+- Measured here: ISO 9613-1, traced decay against the renewal equation (Eyring holds to alpha 0.2 only), mass-law transmission, Fresnel against a Kirchhoff integral, KEMAR ITD/ILD, click bounds, the modal chain. Criteria that failed as first written are listed in section 11 of the note, not hidden.
+- GPU cost zero on every rung; budgets for the 1660 SUPER and the web are estimates [G] until S31-18 measures them.
+
+**For the owner (licences and calls).** Licence flags: CIPIC, HUTUBS and the Steam Audio bundled HRTF are not recommended (terms unclear or not open); SADIE II is proposed as default (Apache-2.0 per its Zenodo record; its own `LICENSE.txt` should be read before shipping); MIT KEMAR is the fallback (redistribution terms to confirm). No dataset is committed. Calls worth a second look: the default HRTF, the new optional material fields, the promise "offline bit-exact, live bit-exact only when on time", and whether S31-12 (sonification) and S31-17 (wave rung) are wanted. Also noticed: `TASK-S3-20` appears twice in `plan/tasks.yaml` (already so before this branch).
