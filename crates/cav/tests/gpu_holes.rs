@@ -345,6 +345,32 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             let shot = format!("{prefix}-f{f:03}-{n}holes.png");
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
         }
+        if n > 0 {
+            // Where the hole pixels sit, for a rerun on another GPU: the frame drawn again with the
+            // level overlay, and for each of the first few hole pixels the level colours of itself
+            // and its four neighbours (two levels alternating means the seams' band; one level, a
+            // crack in a brick's own mesh).
+            let mut tinted = view.clone();
+            tinted.overlay.bands = true;
+            let levels = draw(&tinted, streaming.frame(), false);
+            let colour = |x: usize, y: usize| {
+                let i = (y * size[0] as usize + x) * 4;
+                [levels[i], levels[i + 1], levels[i + 2]]
+            };
+            for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                let (x, y) = (i % size[0] as usize, i / size[0] as usize);
+                let around = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                let around: Vec<[u8; 3]> = around
+                    .iter()
+                    .filter(|(a, b)| *a < size[0] as usize && *b < size[1] as usize)
+                    .map(|&(a, b)| colour(a, b))
+                    .collect();
+                println!(
+                    "HOLE frame {f} ({x},{y}) level colours: itself {:?}, left/right/up/down {around:?}",
+                    colour(x, y)
+                );
+            }
+        }
         flight.frames += 1;
         if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {
             flight.cut_holes += n;
