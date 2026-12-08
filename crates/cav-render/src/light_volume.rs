@@ -427,9 +427,11 @@ struct FillUniform {
 /// levels (`light_fetch.wgsl`).
 #[must_use]
 pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    // Fragment for the world's draws; compute so that a test shader can read it (`gpu_light`).
+    let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
     let texture = |binding| wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: stages,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D3,
@@ -442,7 +444,7 @@ pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: stages,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
