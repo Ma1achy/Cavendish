@@ -157,14 +157,16 @@ fn scene() -> (FlatLight, BTreeSet<[i64; 3]>) {
 
 struct Drain {
     rays_per_frame: Vec<u64>,
+    work_per_frame: Vec<u64>,
     filled: u64,
     filling_badge_seen: bool,
     badge_at_end: bool,
     frames: usize,
+    cells_first: u64,
 }
 
 /// Drains an 8-cell clipmap from empty at a fixed eye, the counts coming back three frames late.
-fn drain(cap: Option<u64>, ceiling: u64, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Drain {
+fn drain(cap: Option<u64>, ceiling: Option<u64>, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Drain {
     let pitch = flat.pitch;
     let mut grids: Vec<BlockGrid> = (0..3).map(BlockGrid::new).collect();
     for &v in voxels {
@@ -174,15 +176,20 @@ fn drain(cap: Option<u64>, ceiling: u64, flat: &FlatLight, voxels: &BTreeSet<[i6
     }
     let mut clip = Clipmap::with_side(pitch, 8);
     let mut ray_cap = RayCap::new(cap);
-    ray_cap.set_ceiling(ceiling);
+    match ceiling {
+        Some(c) => ray_cap.set_ceiling(c),
+        None => ray_cap.set_guards(false),
+    }
     let eye = [8.0, 8.0, 8.0];
     let mut in_flight: Vec<(usize, Measured)> = Vec::new();
     let mut out = Drain {
         rays_per_frame: Vec::new(),
+        work_per_frame: Vec::new(),
         filled: 0,
         filling_badge_seen: false,
         badge_at_end: false,
         frames: 0,
+        cells_first: 0,
     };
     for frame in 0..4000 {
         for (_, m) in in_flight.iter().filter(|(due, _)| *due == frame) {
@@ -213,7 +220,11 @@ fn drain(cap: Option<u64>, ceiling: u64, flat: &FlatLight, voxels: &BTreeSet<[i6
             }
         }
         out.filled += m.cells;
+        if frame == 0 {
+            out.cells_first = m.cells;
+        }
         out.rays_per_frame.push(m.rays);
+        out.work_per_frame.push(m.work());
         in_flight.push((frame + 3, m));
         let pending: u64 = (0..3).map(|k| clip.pending(k)).sum();
         out.filling_badge_seen |= notes(&ray_cap, pending).iter().any(|n| n.contains("filling"));
@@ -226,10 +237,10 @@ fn drain(cap: Option<u64>, ceiling: u64, flat: &FlatLight, voxels: &BTreeSet<[i6
 #[test]
 fn the_cap_holds_the_rays_of_a_frame_and_without_it_they_exceed_it() {
     let (flat, voxels) = scene();
-    let free = drain(None, u64::MAX, &flat, &voxels);
+    let free = drain(None, None, &flat, &voxels);
     let total: u64 = free.rays_per_frame.iter().sum();
     let cap = total / 25;
-    let capped = drain(Some(cap), u64::MAX, &flat, &voxels);
+    let capped = drain(Some(cap), Some(MAX_SUBMISSION_WORK), &flat, &voxels);
     let worst = capped.rays_per_frame.iter().skip(5).copied().max().unwrap_or(0);
     let worst_free = free.rays_per_frame.iter().copied().max().unwrap_or(0);
     eprintln!(
@@ -254,24 +265,90 @@ fn the_cap_holds_the_rays_of_a_frame_and_without_it_they_exceed_it() {
 #[test]
 fn no_submission_exceeds_the_ceiling_whatever_the_cap() {
     let (flat, voxels) = scene();
-    let free = drain(None, u64::MAX, &flat, &voxels);
-    let total: u64 = free.rays_per_frame.iter().sum();
+    let free = drain(None, None, &flat, &voxels);
+    let total: u64 = free.work_per_frame.iter().sum();
     let ceiling = total / 25;
-    // No cap at all: only the ceiling bounds a submission (the first frames run on the prior).
-    let bounded = drain(None, ceiling, &flat, &voxels);
-    let worst = bounded.rays_per_frame.iter().copied().max().unwrap_or(0);
-    eprintln!("ceiling {ceiling}: worst submission {worst} = {:.2} x ceiling", worst as f64 / ceiling as f64);
-    assert!(worst <= ceiling, "a submission cast {worst} rays under a ceiling of {ceiling}");
+    // No cap at all: only the ceiling (and the probe and growth) bound a submission.
+    let bounded = drain(None, Some(ceiling), &flat, &voxels);
+    let worst = bounded.work_per_frame.iter().copied().max().unwrap_or(0);
+    eprintln!(
+        "ceiling {ceiling} units: worst submission {worst} = {:.2} x ceiling",
+        worst as f64 / ceiling as f64
+    );
+    assert!(worst <= ceiling, "a submission did {worst} units of work under a ceiling of {ceiling}");
     assert_eq!(bounded.filled, free.filled, "every cell is still filled");
-    // A cap above the ceiling changes nothing: the ceiling is the harder of the two.
-    let both = drain(Some(total), ceiling, &flat, &voxels);
-    assert!(both.rays_per_frame.iter().all(|&r| r <= ceiling));
-    // Control: with the ceiling lifted the same scene's worst frame is over it.
-    let worst_free = free.rays_per_frame.iter().copied().max().unwrap_or(0);
+    // A cap far above the ceiling changes nothing: the ceiling is the harder of the two.
+    let both = drain(Some(total), Some(ceiling), &flat, &voxels);
+    assert!(both.work_per_frame.iter().all(|&w| w <= ceiling));
+    // The first frame, before any count, is a probe whatever the scene costs.
+    assert_eq!(bounded.work_per_frame.len(), bounded.rays_per_frame.len());
+    assert!(bounded.cells_first <= PROBE_CELLS.max(4), "the first frame was {} cells", bounded.cells_first);
+    // Control: with the guards off the same scene's worst frame is over the ceiling.
+    let worst_free = free.work_per_frame.iter().copied().max().unwrap_or(0);
     assert!(
         worst_free > ceiling,
         "the unbounded worst frame {worst_free} is within {ceiling}: the test is thin"
     );
-    // The shipped ceiling is what the app runs with.
-    assert_eq!(RayCap::new(None).ceiling(), super::MAX_SUBMISSION_RAYS);
+    // The shipped ceiling is what the app runs with, and is a tenth of the driver's limit on a
+    // card ten times slower than assumed: 50 M units a second for two seconds is 100 M.
+    assert_eq!(RayCap::new(None).ceiling(), MAX_SUBMISSION_WORK);
+    const { assert!(MAX_SUBMISSION_WORK * 3 <= 100_000_000) };
+}
+
+#[test]
+fn a_frame_after_the_probe_grows_by_at_most_the_growth_factor() {
+    let mut cap = RayCap::new(None);
+    assert_eq!(cap.cells_allowed(1 << 40), PROBE_CELLS);
+    cap.observe(&Measured { rays: 40, steps: 400, clipped: 0, cells: 4 });
+    assert_eq!(cap.cells_allowed(1 << 40), GROWTH * 4);
+    cap.observe(&Measured { rays: 80, steps: 800, clipped: 0, cells: 8 });
+    assert_eq!(cap.cells_allowed(1 << 40), GROWTH * 8);
+    // Control: with the guards off the plan is the requested cells.
+    cap.set_guards(false);
+    assert_eq!(cap.cells_allowed(1 << 20), 1 << 20);
+}
+
+/// The most blocks a ray visits: it is cut at the range on every axis.
+const MOST_STEPS: u32 = 3 * RANGE as u32 + 1;
+
+#[test]
+fn every_loop_of_the_shader_has_a_hard_bound_and_the_march_fits_its_own() {
+    let src = include_str!("light_volume.wgsl");
+    let constant = |name: &str| -> usize {
+        let at = src.find(&format!("const {name}: u32 = ")).unwrap_or_else(|| panic!("no {name}"));
+        let rest = &src[at + format!("const {name}: u32 = ").len()..];
+        rest[..rest.find('u').unwrap()].parse().unwrap()
+    };
+    // No unbounded loop: every loop is a `for` whose condition compares its own counter.
+    assert!(!src.contains("loop {"), "an unbounded loop in the shader");
+    assert!(!src.contains("while"), "a while in the shader");
+    for line in src.lines().filter(|l| l.trim_start().starts_with("for (")) {
+        let cond = line.split(';').nth(1).unwrap_or("").trim();
+        assert!(cond.contains('<'), "a loop without a bound: {line}");
+    }
+    // The march's bound is above what a ray can need; the cut's above the tree's size.
+    assert!(constant("MAX_MARCH") as u32 >= MOST_STEPS, "MAX_MARCH is below {MOST_STEPS}");
+    let (flat, voxels) = scene();
+    assert!(flat.nodes.len() / cav_sim::world::light::flat::NODE_VECS < constant("MAX_VISITS"));
+    // Rays across the world, from anywhere to anywhere, never take more steps than that.
+    let mut grid = BlockGrid::new(0);
+    for &v in &voxels {
+        grid.mark_voxel(v);
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |n: i64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as i64
+    };
+    let mut most = 0;
+    for _ in 0..20_000 {
+        let o = [0, 1, 2].map(|_| (next(400) - 100) as i32);
+        let g = [0, 1, 2].map(|_| (next(400) - 100) as i32);
+        most = most.max(grid.cast(o, g).steps);
+    }
+    eprintln!("the most steps of 20 000 rays: {most} (bound {MOST_STEPS})");
+    assert!(most <= MOST_STEPS);
+    assert!(most > 100, "the rays are too short to test the bound");
 }

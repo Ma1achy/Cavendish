@@ -22,10 +22,17 @@
 //! is filled, never what it holds, and the badge says "still filling" while cells wait. Before
 //! the first count arrives the estimate is the prior [`PRIOR_RAYS_PER_CELL`], which is high.
 //!
-//! **The ceiling** ([`MAX_SUBMISSION_RAYS`]). Whatever the cap, no submission is planned to cast more
-//! than the ceiling's rays (with a margin on the estimate): a driver loses the device of a submission
-//! that runs for about two seconds. `LightVolume::update` is one submission a call; a caller fills a
-//! volume with many calls and a non-blocking poll between them, never one call for a whole level.
+//! **The ceiling** ([`MAX_SUBMISSION_WORK`]). Whatever the cap, no submission is planned to do
+//! more work than the ceiling, counted in *work units* ([`Measured::work`]: a march step is one, a
+//! ray [`WORK_PER_RAY`] for its set-up and its light, a cell [`WORK_PER_CELL`] for walking the tree),
+//! with a margin ([`CEILING_MARGIN`]) on the estimate: a driver loses the device of a submission
+//! that runs for about two seconds (Windows' TDR). The ceiling is set for a card ten times slower
+//! than a modest one. Rays alone were not enough (a ray is anything from a few steps to 190), and
+//! an estimate from nothing is not safe, so the plan **ramps**: with no count yet a frame is
+//! [`PROBE_CELLS`] cells, and it never grows past [`GROWTH`] times the largest frame counted.
+//! `LightVolume::update` is one submission a call; a caller fills a volume with many calls and a
+//! poll between them, never one call for a whole level. The loops of the shader have hard bounds
+//! (`MAX_MARCH`, `MAX_VISITS`) that a test checks.
 //!
 //! **The notes** ([`notes`]): `emitter light filling` while the cap, not the budget of cells, is
 //! what left cells waiting; `emitter shadows clipped at the range` while rays ended at the range
@@ -49,17 +56,29 @@ use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer};
 /// at 1 100 on a scene of 150 lamps with six walls, so the prior is twice that.
 pub const PRIOR_RAYS_PER_CELL: f64 = 2048.0;
 
-/// The hard ceiling on the shadow rays one submission may be planned to cast (one frame's
-/// `LightVolume::update`). A driver kills a submission that runs for about two seconds (Windows'
-/// TDR: the device is lost); this is the work, in rays, one is allowed to ask of it, however the
-/// cap is set (or not). A ray is some tens of block visits: a million is a few tens of
-/// milliseconds on a modest card, a fortieth of the limit, which leaves room for a cell dearer than
-/// the estimate ([`CEILING_MARGIN`]).
-pub const MAX_SUBMISSION_RAYS: u64 = 1_000_000;
+/// The hard ceiling on the work one submission may be planned to do (one frame's
+/// `LightVolume::update`), in work units ([`Measured::work`]). A driver kills a submission that
+/// runs for about two seconds. Taking a modest card to do 500 million units a second (a march
+/// step is a memory read and some tens of instructions, and rays diverge), a card ten times
+/// slower does 50 million, 100 million would reach the limit, and the ceiling is 32 million: 0.64 s
+/// there at the very worst, and a plan expects a third of that ([`CEILING_MARGIN`]).
+pub const MAX_SUBMISSION_WORK: u64 = 32_000_000;
 
-/// The ceiling plans against this many times the estimated rays a cell costs, so that a frame of
-/// cells dearer than any lately counted still fits (measured: a frame's mean varied by under 1.5 times).
-pub const CEILING_MARGIN: f64 = 2.0;
+/// The work units one ray is counted as, besides its steps (set-up, the face's light).
+pub const WORK_PER_RAY: u64 = 32;
+
+/// The work units one cell is counted as (walking the emitter tree, the cube's write).
+pub const WORK_PER_CELL: u64 = 128;
+
+/// The cells of a frame while no count has come back: a probe.
+pub const PROBE_CELLS: u64 = 4;
+
+/// A frame is at most this many times the cells of the largest frame counted lately.
+pub const GROWTH: u64 = 2;
+
+/// The ceiling plans against this many times the estimated work a cell costs, so that a frame of
+/// cells dearer than any lately counted (a penumbra costs four times a lit or dark cell) still fits.
+pub const CEILING_MARGIN: f64 = 3.0;
 
 /// How many recent frames' counts the cap's estimate is the largest of.
 pub const HISTORY: usize = 4;
@@ -204,17 +223,32 @@ pub struct Measured {
     pub cells: u64,
 }
 
-/// The per-frame cap on the rays of the fill ([module documentation](self)).
+impl Measured {
+    /// The work, in units a march step is one of ([`WORK_PER_RAY`], [`WORK_PER_CELL`]).
+    #[must_use]
+    pub fn work(&self) -> u64 {
+        self.steps + WORK_PER_RAY * self.rays + WORK_PER_CELL * self.cells
+    }
+}
+
+/// The per-frame cap on the rays of the fill, and the ceiling on the work of a submission
+/// ([module documentation](self)).
 #[derive(Clone, Debug)]
 pub struct RayCap {
     /// Rays a frame may cast (`None`: no cap, the control).
     cap: Option<u64>,
     /// Rays a cell cost in each of the last frames counted, most recent last.
     history: Vec<f64>,
+    /// Work units a cell cost in each of those frames.
+    work_history: Vec<f64>,
+    /// Cells of each of those frames.
+    cells_history: Vec<u64>,
     /// Frames counted that had clipped rays, of the last [`HISTORY`].
     clipped_recent: Vec<bool>,
-    /// The most rays a submission may be planned to cast ([`MAX_SUBMISSION_RAYS`]).
+    /// The most work a submission may be planned to do ([`MAX_SUBMISSION_WORK`]).
     ceiling: u64,
+    /// Whether frames start as a probe and grow by [`GROWTH`] (off only in a control).
+    ramp: bool,
     /// Whether the last plan was cut short by the cap or the ceiling.
     limited: bool,
 }
@@ -226,8 +260,11 @@ impl RayCap {
         Self {
             cap,
             history: Vec::new(),
+            work_history: Vec::new(),
+            cells_history: Vec::new(),
             clipped_recent: Vec::new(),
-            ceiling: MAX_SUBMISSION_RAYS,
+            ceiling: MAX_SUBMISSION_WORK,
+            ramp: true,
             limited: false,
         }
     }
@@ -247,39 +284,60 @@ impl RayCap {
     /// the prior before any.
     #[must_use]
     pub fn rays_per_cell(&self) -> f64 {
-        self.history
-            .iter()
-            .copied()
-            .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
-            .unwrap_or(PRIOR_RAYS_PER_CELL)
+        largest(&self.history).unwrap_or(PRIOR_RAYS_PER_CELL)
     }
 
-    /// The hard ceiling on the rays of a submission.
+    /// The work a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts, or
+    /// the prior before any.
+    #[must_use]
+    pub fn work_per_cell(&self) -> f64 {
+        largest(&self.work_history).unwrap_or(PRIOR_RAYS_PER_CELL * (WORK_PER_RAY + 64) as f64)
+    }
+
+    /// The hard ceiling on the work of a submission, work units.
     #[must_use]
     pub fn ceiling(&self) -> u64 {
         self.ceiling
     }
 
-    /// Sets the ceiling (tests plant a small one, or `u64::MAX` as the control that has none).
-    pub fn set_ceiling(&mut self, rays: u64) {
-        self.ceiling = rays;
+    /// Sets the ceiling (tests plant a small one).
+    pub fn set_ceiling(&mut self, work: u64) {
+        self.ceiling = work;
     }
 
-    /// The rays a frame is planned to stay under: the cap or the ceiling, the lesser.
+    /// For the controls only: lifts the ceiling, the probe and the growth limit, so that a plan is
+    /// the cap's alone. The application never does.
+    pub fn set_guards(&mut self, on: bool) {
+        self.ramp = on;
+        self.ceiling = if on { MAX_SUBMISSION_WORK } else { u64::MAX };
+    }
+
+    /// The most rays a frame is planned to cast: the cap or the work ceiling's share, the lesser.
     #[must_use]
     pub fn limit(&self) -> u64 {
-        self.cap.map_or(self.ceiling, |c| c.min(self.ceiling))
+        let by_ceiling =
+            (self.ceiling as f64 / (CEILING_MARGIN * self.work_per_cell()) * self.rays_per_cell()) as u64;
+        self.cap.map_or(by_ceiling, |c| c.min(by_ceiling))
     }
 
     /// The cells a frame may fill: `requested`, or fewer so that the expected rays are within the
-    /// cap, and so that [`CEILING_MARGIN`] times them are within the ceiling, which holds whatever
-    /// the cap (at least one row of the plan's: the plan rounds up to its rows).
+    /// cap, [`CEILING_MARGIN`] times the expected work is within the ceiling, and (until counts
+    /// have come back) the frame is a probe, never more than [`GROWTH`] times the largest frame
+    /// counted. At least one: the plan rounds up to its rows.
     #[must_use]
     pub fn cells_allowed(&mut self, requested: u64) -> u64 {
-        let per_cell = self.rays_per_cell();
-        let by_cap = self.cap.map_or(u64::MAX, |cap| (cap as f64 / per_cell).floor().max(1.0) as u64);
-        let by_ceiling = (self.ceiling as f64 / (CEILING_MARGIN * per_cell)).floor().max(1.0) as u64;
-        let allowed = requested.min(by_cap).min(by_ceiling);
+        let by_cap =
+            self.cap.map_or(u64::MAX, |cap| (cap as f64 / self.rays_per_cell()).floor().max(1.0) as u64);
+        let by_ceiling =
+            (self.ceiling as f64 / (CEILING_MARGIN * self.work_per_cell())).floor().max(1.0) as u64;
+        let by_ramp = if !self.ramp {
+            u64::MAX
+        } else if let Some(&most) = self.cells_history.iter().max() {
+            most.saturating_mul(GROWTH).max(PROBE_CELLS)
+        } else {
+            PROBE_CELLS
+        };
+        let allowed = requested.min(by_cap).min(by_ceiling).min(by_ramp);
         self.limited = allowed < requested;
         allowed
     }
@@ -290,14 +348,18 @@ impl RayCap {
             return;
         }
         self.history.push(m.rays as f64 / m.cells as f64);
+        self.work_history.push(m.work() as f64 / m.cells as f64);
+        self.cells_history.push(m.cells);
         self.clipped_recent.push(m.clipped > 0);
         if self.history.len() > HISTORY {
             self.history.remove(0);
+            self.work_history.remove(0);
+            self.cells_history.remove(0);
             self.clipped_recent.remove(0);
         }
     }
 
-    /// Whether the last plan was cut short by the cap (cells wait because of it).
+    /// Whether the last plan was cut short by the cap or the ceiling (cells wait because of it).
     #[must_use]
     pub fn limited(&self) -> bool {
         self.limited
@@ -308,6 +370,10 @@ impl RayCap {
     pub fn clipped(&self) -> bool {
         self.clipped_recent.iter().any(|&c| c)
     }
+}
+
+fn largest(v: &[f64]) -> Option<f64> {
+    v.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
 }
 
 /// The badges: what the cap and the range changed. `pending` is the cells still to fill.

@@ -67,6 +67,9 @@ const WINDOW_MASK: i32 = 255;
 const RANGE: i32 = 63;
 const LONGEST: i32 = 1048576;
 const MAX_MARCH: u32 = 512u;
+// The most nodes a cut may pop (a tree is finite, so this only guards a corrupt one: a test checks
+// that no test scene comes near it).
+const MAX_VISITS: u32 = 65536u;
 
 var<private> acc: array<f32, 6>;
 var<private> stack: array<u32, 128>;
@@ -500,7 +503,7 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         stack[sp] = first + i;
         sp = sp + 1u;
     }
-    loop {
+    for (var visit = 0u; visit < MAX_VISITS; visit++) {
         if sp == 0u {
             break;
         }

@@ -205,10 +205,10 @@ fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usi
 }
 
 /// The most frames a test fill may take: each is one bounded submission (the ceiling on its
-/// rays, [`cav_render::light_shadow::MAX_SUBMISSION_RAYS`]), waited for before the next, so that no
+/// work, [`cav_render::light_shadow::MAX_SUBMISSION_WORK`]), waited for before the next, so that no
 /// one submission runs long enough for the driver's watchdog (Windows TDR, about 2 s) to reset the
 /// device.
-const MAX_FRAMES: usize = 20_000;
+const MAX_FRAMES: usize = 200_000;
 
 /// Fills every cell the clipmap wants at `eye` and returns the three levels' bytes.
 fn filled(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3]) -> [Vec<u8>; 3] {
@@ -554,10 +554,9 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
     let mut frames = 0;
     while frame(&gpu, &mut capped, eye, 1 << 22) > 0 {
         frames += 1;
-        assert!(frames < 2000, "the capped fill never finishes");
-        if frames % 3 == 0 {
-            gpu.wait_idle().unwrap();
-        }
+        assert!(frames < MAX_FRAMES, "the capped fill never finishes");
+        // A poll between submissions: the counts come back, and no submission runs on its own.
+        gpu.wait_idle().unwrap();
     }
     gpu.wait_idle().unwrap();
     assert!(frames >= 10, "the cap did not spread the fill ({frames} frames)");
@@ -609,34 +608,42 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         gpu.wait_idle().unwrap();
         start.elapsed().as_secs_f64() * 1e3
     };
-    // Calibration: what a ray costs on this card, summed over bounded frames (the ceiling bounds
-    // each one) until a million rays have been cast, so a fast card and a slow one both measure
-    // something (a single frame can be too small on one and too long on the other).
+    // Calibration: what a ray costs on this card, from bounded frames (the probe grows by doubling
+    // and the ceiling bounds each one) until a million rays have been cast, so a fast card and a
+    // slow one both measure something. Only the frames of at least half the biggest frame's rays
+    // count towards the cost of a ray (the probe frames are mostly the cost of a submission).
     let mut cal = volume_for(&gpu, &built.flat, Some(built.world.source()));
-    let (mut cal_ms, mut cal_frames) = (0.0f64, 0);
+    let mut frames_seen: Vec<(f64, u64)> = Vec::new();
+    let mut before = 0u64;
     loop {
-        cal_ms += timed(&mut cal, 1 << 14);
-        cal_frames += 1;
+        let ms = timed(&mut cal, 1 << 14);
         cal.drain_stats(&gpu).unwrap();
-        let t = cal.totals();
-        if t.rays >= 1_000_000 || cal_frames >= 400 {
+        let rays_now = cal.totals().rays;
+        frames_seen.push((ms, rays_now - before));
+        before = rays_now;
+        if rays_now >= 1_000_000 || frames_seen.len() >= 400 {
             break;
         }
     }
-    cal.drain_stats(&gpu).unwrap();
-    let (rays, cal_cells) = (cal.totals().rays.max(1), cal.totals().cells.max(1));
-    let ms_per_ray = cal_ms / rays as f64;
+    let rays = cal.totals().rays.max(1);
+    let cal_cells = cal.totals().cells.max(1);
+    let biggest = frames_seen.iter().map(|f| f.1).max().unwrap_or(0);
+    let (big_ms, big_rays) =
+        frames_seen.iter().filter(|f| f.1 * 2 >= biggest).fold((0.0, 0u64), |a, f| (a.0 + f.0, a.1 + f.1));
+    let ms_per_ray = big_ms / big_rays.max(1) as f64;
     let cap = (AIM_MS / ms_per_ray) as u64;
     eprintln!(
-        "calibration: {rays} rays, {cal_cells} cells in {cal_frames} frames, {cal_ms:.2} ms; \
-         a cap of {cap} rays aims at {AIM_MS} ms"
+        "calibration: {rays} rays, {cal_cells} cells in {} frames; the biggest frame {biggest} rays; \
+         {ms_per_ray:.3e} ms a ray; a cap of {cap} rays aims at {AIM_MS} ms",
+        frames_seen.len()
     );
     assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
-    // The capped fill.
+    // The capped fill: a bounded number of frames (the whole clipmap of an expensive scene is
+    // many thousands: the CPU test holds the badge going out when it is full).
     let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
     volume.set_ray_cap(Some(cap));
     let (mut worst, mut badge, mut frames) = (0.0f64, false, 0);
-    loop {
+    while frames < 1500 {
         let ms = timed(&mut volume, 1 << 22);
         frames += 1;
         if frames > 5 {
@@ -644,19 +651,18 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         }
         badge |= volume.notes().iter().any(|n| n.contains("filling"));
         if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
+            assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
             break;
         }
-        assert!(frames < 20_000, "the capped fill never finishes");
     }
     eprintln!("capped: {frames} frames, the worst after the fifth {worst:.2} ms");
     assert!(worst <= TIME_CAP_MS, "a capped frame took {worst} ms, over {TIME_CAP_MS}");
     assert!(badge, "the badge never said the light was filling");
-    assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
     // Control: no cap, no ceiling, one frame sized from the calibration to cast the rays of three
     // time caps (about 24 ms: well under the driver's watchdog, over the time cap).
     let cells = (3.0 * TIME_CAP_MS / ms_per_ray / (rays as f64 / cal_cells as f64)) as u64;
     let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
-    free.set_ceiling(u64::MAX);
+    free.set_guards(false);
     let ms = timed(&mut free, cells.max(1));
     eprintln!("no cap: one frame of {cells} cells took {ms:.2} ms");
     assert!(ms > TIME_CAP_MS, "control: the uncapped frame took only {ms} ms");

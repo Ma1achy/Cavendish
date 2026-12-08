@@ -54,6 +54,10 @@ pub const FACES: u32 = 6;
 pub const FILL_SLOTS: usize = 64;
 /// Bytes of one fill's uniform slot (the least alignment of a dynamic uniform offset).
 const SLOT: u64 = 256;
+
+/// The most cells of a frame without shadows (no rays: a cell is a walk of the emitter tree, bounded
+/// by the nodes a point's cut may use).
+const UNSHADOWED_CELLS: u64 = 32_768;
 /// The deepest the shader's stack can hold (`light_volume.wgsl`): a scene that needs more is refused.
 pub const MAX_STACK: usize = 128;
 /// A level's blend starts here, in cells from its box's centre: the outer eighth of [`RAMP_END`].
@@ -923,11 +927,16 @@ impl LightVolume {
         self.cap.cap()
     }
 
-    /// Sets the hard ceiling on the shadow rays one `update` may be planned to cast
-    /// ([`crate::light_shadow::MAX_SUBMISSION_RAYS`] by default). Tests that need a control with
-    /// no ceiling plant a large one; the application never does.
-    pub fn set_ceiling(&mut self, rays: u64) {
-        self.cap.set_ceiling(rays);
+    /// Sets the hard ceiling on the work one `update` may be planned to do, work units
+    /// ([`crate::light_shadow::MAX_SUBMISSION_WORK`] by default).
+    pub fn set_ceiling(&mut self, work: u64) {
+        self.cap.set_ceiling(work);
+    }
+
+    /// For the controls only: `false` lifts the ceiling, the probe frame and the growth limit
+    /// ([`crate::light_shadow::RayCap::set_guards`]); the application never does.
+    pub fn set_guards(&mut self, on: bool) {
+        self.cap.set_guards(on);
     }
 
     /// The learned cost of a cell, rays (the prior before any count).
@@ -1005,7 +1014,8 @@ impl LightVolume {
         solid: &dyn Fn(usize, [i64; 3]) -> bool,
     ) -> Vec<Fill> {
         self.harvest(gpu);
-        let allowed = if self.windows.on() { self.cap.cells_allowed(budget) } else { budget };
+        let allowed =
+            if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
         self.fill(gpu, encoder, &fills, solid);
         fills

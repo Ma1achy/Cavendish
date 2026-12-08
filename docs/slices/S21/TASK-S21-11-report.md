@@ -72,17 +72,27 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
    `cargo xtask quick` cannot run here (winit refuses this platform's cfg; pyright errors in
    `python/tests/test_figures.py`): clippy and tests were run per crate (`cav-sim`, `cav-render`, `cav-prof`, `cav`).
 
-9. **A hard ceiling on a submission (found on the build PC, GTX 1660 SUPER, Windows).** The first GPU run lost the
-   device (`Parent device is lost`) in three tests: one submission ran past the driver's watchdog (TDR, about 2 s). The
-   cap alone did not prevent it: an uncapped fill planned a whole layer in one dispatch, and the cap's prior only
-   bounds frames that have a cap. `RayCap` now has a **ceiling** (`MAX_SUBMISSION_RAYS`, 1 000 000 rays), applied
-   whether or not there is a cap, and planned with a margin of 2 over the expected rays a cell costs; the plan splits
-   by rows or by x-runs of at least four cells so that one row cannot exceed it. Every test fill is now a loop of
-   bounded frames with a `wait_idle` (a poll) between submissions, and the time-cap test calibrates over several
-   frames (up to a million rays) and sizes its control frame from the calibration, so it is the same on a fast card
-   and a slow one. CPU test `no_submission_exceeds_the_ceiling_whatever_the_cap` (control: with the ceiling lifted the
-   worst frame is over it). Not run on a GPU here: the ceiling is a plan, from the measured rays a cell, so the first
-   frame of a scene dearer than 2 048 rays a cell can pass it until its counts arrive.
+9. **A hard ceiling on the work of a submission (found on the build PC, GTX 1660 SUPER, Windows), second attempt.**
+   The first GPU run lost the device in three tests; a ceiling of 1 000 000 *rays* did not cure it (rerun at
+   `3d40d4e6`: the same three lost, after 32 s, 2.9 s and 50 s). A ray is from a few steps to 190, and the first
+   frames planned from a prior, so rays were the wrong unit and the estimate was unsafe. Now:
+   - **Work units** (`Measured::work`): a march step is one, a ray 32 more, a cell 128 (the tree walk). The ceiling is
+     `MAX_SUBMISSION_WORK` = 32 M units: a card ten times slower than a modest one (50 M units a second, assumed, not
+     measured) does that in 0.64 s, a third of the driver's two seconds; a plan expects a third of it
+     (`CEILING_MARGIN` = 3). On the 150-lamp scene a cell is about 43 k units, so a frame is about 250 cells.
+   - **The plan ramps**: no counts yet means a probe of 4 cells; a frame is never more than twice the cells of the
+     largest frame counted. Unshadowed fills are cut at 32 768 cells a frame (`gpu_light`'s `filled` now loops frames).
+   - **Hard bounds on every shader loop**: the cut's node loop was an unbounded `loop`; it is a `for` of `MAX_VISITS`
+     (65 536). The march is `MAX_MARCH` = 512 against 190 at most (3 × 63 + 1, measured: 190 steps in 20 000 rays).
+     Test `every_loop_of_the_shader_has_a_hard_bound_and_the_march_fits_its_own` reads the shader source: no `loop`,
+     no `while`, every `for` compares its counter, the bounds hold, and the tree is smaller than `MAX_VISITS`.
+   - CPU tests: `no_submission_exceeds_the_ceiling_whatever_the_cap` (worst frame 0.32 × the ceiling; control with the
+     guards off exceeds it), `a_frame_after_the_probe_grows_by_at_most_the_growth_factor`.
+   - GPU tests loop bounded frames with a `wait_idle` between each; the time-cap test calibrates on the frames that
+     carry most rays, runs 1 500 frames at most (the badge going out when full is held by the CPU drain test) and
+     sizes its control frame to about three time caps.
+   - **Not shown**: that this was the cause. Nothing here ran on a GPU; if a device is still lost, the unit weights
+     (32, 128) or the 500 M/s assumption are what to measure first (`totals()` gives steps, rays, cells per frame).
 
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
@@ -99,7 +109,7 @@ Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `ca
    ray over several bounded frames, caps at 4 ms and asserts frames under 8 ms; the control frame is sized from the
    calibration to cast about three time caps' worth of rays with the ceiling lifted, and must exceed 8 ms).
 
-Rerun first the four that failed on the build PC (1, 4, 5 and 6); 2 and 3 passed there.
+Rerun first the three that were lost on the build PC (1, 5 and 6); 4 failed the first time for the same reason.
 
 Also the regressions: `gpu_light` (the S21-10 tests: the bind group gained bindings 5 and 6), `gpu_world`, `gpu_glow`,
 `gpu_draw`, `gpu_far`, `gpu_memory_ledger`.
