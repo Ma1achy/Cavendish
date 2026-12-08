@@ -1,0 +1,17 @@
+R1 budget cube: this 42.355176132 paper-script 42.354933184 diff 2.4e-04; kicks down 51.968 -> FAIL
+R1 benchmark cube: this 43.330552917 paper-script 43.330373898 diff 1.8e-04; kicks down 51.223 -> FAIL
+R2 vertical: -4.797004943e+03 vs -K a T^2 -4.797004943e+03 (rel 2.2e-16); horizontal 0.0e+00; with the Earth's rotation: vertical -4.797004931e+03, horizontal -3.161e-01 -> PASS
+R3 transverse 1 cm/s: -4330.261398 rad vs 2K(Omega x v)T^2 -4330.261426 (rel 6.6e-09); lower - upper 0.0e+00 -> PASS
+R4 earth: brute 54.737359171355 formula 54.737359171355 diff -2.1e-14; without B off by -9.4e-03; laser flipped -135.258
+R4 inertial: brute 54.744525217658 formula 54.744525217658 diff 2.1e-14; without B off by 1.4e-07; laser flipped -135.264
+   -> PASS
+cube 2.7 t, 2 m east, 1 m below: 1st 42.3552; earth-laser tot -7.86e-03 (A' +1.04e-03, B -8.91e-03); inertial tot -1.06e-03; per mm -2.99e-02 -7.47e-06
+cube 2.7 t, 2 m north, 1 m below: 1st 42.3552; earth-laser tot -2.85e-07 (A' +3.66e-08, B +2.60e-07); inertial tot -4.54e-09; per mm -7.47e-06 -2.99e-02
+cube 2.7 t, 2 m west, 1 m below: 1st 42.3552; earth-laser tot +7.86e-03 (A' -1.04e-03, B +8.91e-03); inertial tot +1.06e-03; per mm +2.99e-02 -7.47e-06
+cube 1.38 t, 1.5 m east, level: 1st 43.3306; earth-laser tot -1.22e-02 (A' +1.03e-03, B -1.32e-02); inertial tot -1.72e-03; per mm -4.88e-02 -1.63e-05
+bunny 540 kg, 1.9 m east, 1 m below: 1st 9.0872; earth-laser tot -1.66e-03 (A' +2.05e-04, B -1.86e-03); inertial tot -2.25e-04; per mm -6.35e-03 -1.67e-06
+cube 2.7 t, 5 m east, 1 m below: 1st 4.0659; earth-laser tot -1.61e-03 (A' +7.43e-04, B -2.35e-03); inertial tot -1.34e-04; per mm -3.79e-03 -3.79e-07
+R5 gap 0.3164 mm -> 8.42e-06 mm (ratio 2.7e-05); B ratio 1.2e-05 -> PASS
+inertial laser, vertical at 0, T, 2T: {0.0: '-1.519e-03', 0.73: '-1.056e-03', 1.46: '-5.935e-04'}
+R8 centrifugal gradient changes the read by 3.0e-08 rad; rotation x Earth-gradient cross term 4.6e-05... (the Earth gradient alone 4.552e-05, the paper's 4.55e-5) -> PASS
+context: 1 mm/s transverse launch velocity changes the read by +2.184e-02; symmetric launch total -7.8311e-03 (default -7.8638e-03)
