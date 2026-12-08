@@ -1,5 +1,7 @@
 # Progress
 
+`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
+## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
 **Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
 ## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
 First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
@@ -17,10 +19,6 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S20 the workspace | done, tagged `s20-the-workspace` (reviewed, fixes re-checked in `docs/slices/S20-review.md`): TASK-S20-03 to 15 merged (dense panels, the mosaic, viewport headers, the tool palette, the transport, folders, the first-person and walk cameras, the drawn path); validation 116/116 | — | brief and results: `docs/slices/S20.md` (§7); pictures, session and timings: `docs/slices/S20/`; design as built: `docs/design/workspace.md`; recipes: `docs/extending/a-view-or-a-layout.md`, `something-the-camera-collides-with.md` |
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
-
-## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
-
-`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
 
 ## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
 
@@ -2155,3 +2153,7 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## Paper extension: more of the derivation in Lean (8 Dec 2026)
+
+- `proofs/polyhedral-gravity` now has 23 audited theorems (was 17): the edge log as artanh, the triple-product and numerator-rule rounding bounds under the standard model (proven over ℝ, measured in double), a union of disjoint boxes; the polyhedral divergence theorem is still a hypothesis. Note `docs/research/paper-lean.md`; proposed text `docs/papers/polyhedral-gravity/sections/lean.tex` for the editor to merge. Not run: LaTeX (no TeX here).
