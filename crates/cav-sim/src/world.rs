@@ -2432,6 +2432,7 @@ pub mod coarse;
 pub mod cut;
 pub mod emitters;
 pub mod inner;
+pub mod light;
 pub mod local;
 pub mod lod_audit;
 pub mod lod_view;
