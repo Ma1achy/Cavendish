@@ -12,16 +12,25 @@ G2  shell theorem vs receiver-centred quadrature, acceleration toward the source
     f    50 Hz, d = 1.00 lambda, phase 1.57: shell -1.1332e-15   receiver-centred -1.1335e-15   diff / amplitude -0.022%
     f    50 Hz, d = 1.00 lambda, phase 2.00: shell -1.0305e-15   receiver-centred -1.0304e-15   diff / amplitude +0.009%
 G2 control: a DC pressure offset has shell mass ratio 8.0 between d = 20 and 10 m (d^3 growth, 8); the wave's shell mass saturates (bounded by 4 pi A/(c^2 k^2)(1+kd) ...)
-G3  gradient and phase at a tower, per source (spherical wave, shell theorem, then x 2.4e10 rad/s^-2 and the sinc^2(pi f T) weight):
-    source                                         f Hz  d m   p_rms Pa   Gamma s^-2      phase rad (unweighted)   weight    phase rad   / shot noise
-    94 dB tone at 1 kHz, 3 m away                        1000.0     3     1.000     3.73e-16       8.96e-06    1.90e-07     1.70e-12     3.4e-08
-    94 dB tone at 50 Hz, 3 m away                          50.0     3     1.000     8.13e-15       1.95e-04    7.61e-05     1.48e-08     3.0e-04
-    120 dB speaker (20 Pa) at 1 kHz, 1 m                 1000.0     1    20.000     2.26e-14       5.43e-04    1.90e-07     1.03e-10     2.1e-06
-    120 dB subwoofer (20 Pa) at 40 Hz, 1 m                 40.0     1    20.000     1.98e-13       4.76e-03    1.19e-04     5.66e-07     1.1e-02
-    lorry, L_W 110 dB (0.1 W), 63 Hz, 10 m                 63.0    10     0.181     3.40e-16       8.17e-06    4.79e-05     3.91e-10     7.8e-06
-    aircraft overhead, L_W 140 dB (100 W), 100 Hz, 300 m  100.0   300     0.191     7.00e-18       1.68e-07    1.90e-05     3.20e-12     6.4e-08
-    infrasound 1 Pa at 1 Hz (rms), 100 m                    1.0   100     1.000     9.17e-15       2.20e-04    1.07e-01     2.35e-05     4.7e-01
-    infrasound 1 Pa at 0.1 Hz, 100 m                        0.1   100     1.000     1.01e-14       2.41e-04    1.00e+00     2.41e-04     4.8e+00
+G2b gradient of the shell-theorem field: finite difference of g(d) against T_rr = 2GM/d^3 - 4 pi G rho(d); control = the first draft's 2GM/d^3 alone:
+    f  1000.0 Hz d     3 m phase 0.3: FD +3.1469e-15  analytic T_rr +3.1469e-15  rel err 1.4e-06   trace residual 0.0e+00   control (2GM/d^3 only) rel err 0.35
+    f  1000.0 Hz d     3 m phase 1.7: FD +9.9609e-15  analytic T_rr +9.9609e-15  rel err 5.0e-06   trace residual 0.0e+00   control (2GM/d^3 only) rel err 0.98
+    f    50.0 Hz d     3 m phase 0.3: FD +7.8285e-15  analytic T_rr +7.8285e-15  rel err 7.3e-09   trace residual 0.0e+00   control (2GM/d^3 only) rel err 0.97
+    f    50.0 Hz d     3 m phase 1.7: FD +2.9851e-15  analytic T_rr +2.9851e-15  rel err 4.5e-09   trace residual 0.0e+00   control (2GM/d^3 only) rel err 0.63
+    f     1.0 Hz d   100 m phase 0.3: FD +5.0889e-15  analytic T_rr +5.0889e-15  rel err 3.2e-09   trace residual 8.5e-18   control (2GM/d^3 only) rel err 0.07
+    f     1.0 Hz d   100 m phase 1.7: FD -1.8177e-15  analytic T_rr -1.8177e-15  rel err 6.0e-10   trace residual 0.0e+00   control (2GM/d^3 only) rel err 1.73
+    f     0.1 Hz d   100 m phase 0.3: FD -9.9469e-17  analytic T_rr -9.9469e-17  rel err 8.6e-12   trace residual 0.0e+00   control (2GM/d^3 only) rel err 16.28
+    f     0.1 Hz d   100 m phase 1.7: FD -6.1410e-16  analytic T_rr -6.1410e-16  rel err 3.3e-12   trace residual 0.0e+00   control (2GM/d^3 only) rel err 0.88
+G3  gradient and phase at a tower, per source (spherical wave, shell theorem, local density term included, then x 2.4e10 rad/s^-2 and the sinc^2(pi f T) weight):
+    source                                         f Hz  d m   p_rms Pa   Gam_rr s^-2   Gam_tt s^-2  Gam(first draft)  phase rad (unweighted, max of rr/tt)  bounded by 2|g|  weight    phase rad   / shot noise
+    94 dB tone at 1 kHz, 3 m away                        1000.0     3     1.000     1.01e-14     1.87e-16     3.73e-16       2.42e-04     5.38e-06    1.90e-07     1.02e-12     2.0e-08
+    94 dB tone at 50 Hz, 3 m away                          50.0     3     1.000     8.01e-15     4.07e-15     8.13e-15       1.92e-04     1.17e-04    7.61e-05     8.91e-09     1.8e-04
+    120 dB speaker (20 Pa) at 1 kHz, 1 m                 1000.0     1    20.000     2.02e-13     1.13e-14     2.26e-14       4.86e-03     1.09e-04    1.90e-07     2.06e-11     4.1e-07
+    120 dB subwoofer (20 Pa) at 40 Hz, 1 m                 40.0     1    20.000     4.87e-14     9.92e-14     1.98e-13       2.38e-03     9.52e-04    1.19e-04     1.13e-07     2.3e-03
+    lorry, L_W 110 dB (0.1 W), 63 Hz, 10 m                 63.0    10     0.181     1.84e-15     1.70e-16     3.40e-16       4.43e-05     1.63e-05    4.79e-05     7.83e-10     1.6e-05
+    aircraft overhead, L_W 140 dB (100 W), 100 Hz, 300 m  100.0   300     0.191     1.92e-15     3.50e-18     7.00e-18       4.62e-05     1.01e-05    1.90e-05     1.92e-10     3.8e-06
+    infrasound 1 Pa at 1 Hz (rms), 100 m                    1.0   100     1.000     5.77e-15     4.58e-15     9.17e-15       1.39e-04     4.40e-03    1.07e-01     1.48e-05     3.0e-01
+    infrasound 1 Pa at 0.1 Hz, 100 m                        0.1   100     1.000     6.14e-16     5.03e-15     1.01e-14       1.21e-04     4.83e-03    1.00e+00     1.21e-04     2.4e+00
     reference: environment note row 19, a reflected plane wave: 3.6e-15 s^-2 per Pa = 8.6e-05 rad per Pa (unweighted)
 G4  monopole W = 0.1 W: p_rms at 7 m = 0.2591 Pa, sphere integral of intensity = 0.100000 W (exact 0.1); L_p = 82.2 dB, L_W = 110.0 dB; control peak instead of rms: 2x energy
 G5  0.2 m concrete floor: m'' 480 kg/m2, B 2.083e+07 N m, point mobility 1.25e-06 (m/s)/N; flexural speed at f: c_b = sqrt(omega)(B/m'')^(1/4)

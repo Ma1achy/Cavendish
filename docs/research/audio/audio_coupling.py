@@ -13,7 +13,14 @@ Criteria, written BEFORE running:
     and the gradient along the line to the source 2 G M/d^3 (transverse -G M/d^3; field gradient of a point mass).  Criterion: a second, independent integration
     (centred on the receiver, 2-D quadrature over r' and polar angle) agrees with the shell result to 2 % at d = 3 lambda and d = lambda/4.
     Control: the same code with delta rho = p/c^2 replaced by a constant-sign p (a DC offset) fails the oscillation test: the shell mass grows as d^3.
+ G2b (added after the review of PR 422, which found that the first draft's gradient 2 G M / d^3 left out the local density term).  The receiver sits INSIDE the
+    density field, so the gradient of g_r(d) = -G M(<d)/d^2 is  T_rr = dg_r/dd = 2 G M/d^3 - 4 pi G rho(d)  (radial, along the line to the source)
+    and T_tt = -G M/d^3 (transverse); T_rr + 2 T_tt = -4 pi G rho (Poisson).  Criterion: a central finite difference of the shell-theorem g(d) at fixed phase equals the
+    analytic T_rr to 1e-5 of its amplitude, and the trace identity holds to 1e-12.  Control: the first draft's 2 G M/d^3 alone must FAIL this (relative error reported).
  G3 The numbers for the sources the owner named, at the stated distance, converted to phase with the instrument's constants and sinc^2 weight.
+    The columns use the RADIAL gradient T_rr (the tower pair's baseline along the line to the source) and the transverse T_tt (perpendicular); the instrument's
+    own component depends on the geometry, so both are shown and the larger is the bound.  A tower pair differences two accelerations 5 m apart, which is the
+    gradient times 5 m only while k * 5 m << 1: where it is not (audible tones) the phase is bounded by 2 |g| k_eff T^2, also shown.
     No pass/fail; the criterion on the final phase is the proposed test: 'source with physics on' minus 'off' equals this value within 5 %.
  G4 Energy bookkeeping: the intensity of a monopole of acoustic power W integrated over a sphere gives W (pins rms vs peak, the 4 pi, rho c).
  G5 A speaker on a thick floor: an infinite-plate point mobility Y = 1/(8 sqrt(B m'')) and a first bound of the gradient from the surface-density
@@ -87,9 +94,25 @@ def main():
     d1, d2 = 10.0, 20.0
     M1 = 4 * math.pi / 3 * d1 ** 3 / C ** 2; M2 = 4 * math.pi / 3 * d2 ** 3 / C ** 2
     print(f"G2 control: a DC pressure offset has shell mass ratio {M2 / M1:.1f} between d = 20 and 10 m (d^3 growth, 8); the wave's shell mass saturates (bounded by 4 pi A/(c^2 k^2)(1+kd) ...)")
+    # G2b: the gradient including the local density term
+    print("G2b gradient of the shell-theorem field: finite difference of g(d) against T_rr = 2GM/d^3 - 4 pi G rho(d); control = the first draft's 2GM/d^3 alone:")
+    for f, d in ((1000.0, 3.0), (50.0, 3.0), (1.0, 100.0), (0.1, 100.0)):
+        A = 1.0 * math.sqrt(2) * d
+        k = 2 * math.pi * f / C
+        for tp in (0.3, 1.7):
+            h = 1e-4 * d
+            gm = lambda dd: G * (lambda ic, is_: ic * math.cos(tp) + is_ * math.sin(tp))(*shell_mass_amplitude(A, f, dd)) / dd ** 2
+            fd = -(gm(d + h) - gm(d - h)) / (2 * h)               # g_r = -G M/d^2 (inward), so dg_r/dd = -d(GM/d^2)/dd
+            ic, is_ = shell_mass_amplitude(A, f, d)
+            M = ic * math.cos(tp) + is_ * math.sin(tp)
+            rho = A / (d * C ** 2) * (math.cos(k * d) * math.cos(tp) + math.sin(k * d) * math.sin(tp))
+            Trr = 2 * G * M / d ** 3 - 4 * math.pi * G * rho
+            Ttt = -G * M / d ** 3
+            amp = math.hypot(2 * G * ic / d ** 3 - 4 * math.pi * G * A / (d * C ** 2) * math.cos(k * d), 2 * G * is_ / d ** 3 - 4 * math.pi * G * A / (d * C ** 2) * math.sin(k * d))   # amplitude of T_rr itself
+            print(f"    f {f:7.1f} Hz d {d:5.0f} m phase {tp}: FD {fd:+.4e}  analytic T_rr {Trr:+.4e}  rel err {abs(fd - Trr) / amp:.1e}   trace residual {abs(Trr + 2 * Ttt + 4 * math.pi * G * rho) / amp:.1e}   control (2GM/d^3 only) rel err {abs(fd - 2 * G * M / d ** 3) / amp:.2f}")
     # G3: the owner's sources
-    print("G3  gradient and phase at a tower, per source (spherical wave, shell theorem, then x 2.4e10 rad/s^-2 and the sinc^2(pi f T) weight):")
-    print("    source                                         f Hz  d m   p_rms Pa   Gamma s^-2      phase rad (unweighted)   weight    phase rad   / shot noise")
+    print("G3  gradient and phase at a tower, per source (spherical wave, shell theorem, local density term included, then x 2.4e10 rad/s^-2 and the sinc^2(pi f T) weight):")
+    print("    source                                         f Hz  d m   p_rms Pa   Gam_rr s^-2   Gam_tt s^-2  Gam(first draft)  phase rad (unweighted, max of rr/tt)  bounded by 2|g|  weight    phase rad   / shot noise")
     cases = [
         ("94 dB tone at 1 kHz, 3 m away", 1000.0, 3.0, 1.0),
         ("94 dB tone at 50 Hz, 3 m away", 50.0, 3.0, 1.0),
@@ -104,10 +127,17 @@ def main():
         A = prms * math.sqrt(2) * d                          # peak pressure amplitude times distance
         ic, is_ = shell_mass_amplitude(A, f, d)
         Mamp = math.hypot(ic, is_)
-        Gam = 2 * G * Mamp / d ** 3                            # gradient amplitude along the source direction
-        ph = Gam * KEFF_T2_DR
+        k = 2 * math.pi * f / C
+        rc, rs = A / (d * C ** 2) * math.cos(k * d), A / (d * C ** 2) * math.sin(k * d)   # rho(d, t) = rc cos wt + rs sin wt
+        Gam_old = 2 * G * Mamp / d ** 3                        # the first draft: leaves out the local term
+        Gam = math.hypot(2 * G * ic / d ** 3 - 4 * math.pi * G * rc, 2 * G * is_ / d ** 3 - 4 * math.pi * G * rs)   # radial amplitude
+        Gtt = G * Mamp / d ** 3                                # transverse amplitude
+        gmax = max(Gam, Gtt)
+        ph = gmax * KEFF_T2_DR
+        bound = 2 * G * Mamp / d ** 2 * KEFF_T2_DR / 5.0       # 2 |g| k_eff T^2 with Delta_r = 5 m
+        ph_used = min(ph, bound)
         w = sinc2(f)
-        print(f"    {name:52s} {f:6.1f} {d:5.0f} {prms:9.3f}   {Gam:10.2e}   {ph:12.2e}   {w:9.2e}   {ph * w:10.2e}   {ph * w / SHOT:9.1e}")
+        print(f"    {name:52s} {f:6.1f} {d:5.0f} {prms:9.3f}   {Gam:10.2e}   {Gtt:10.2e}   {Gam_old:10.2e}   {ph:12.2e}   {bound:10.2e}   {w:9.2e}   {ph_used * w:10.2e}   {ph_used * w / SHOT:9.1e}")
     # plane-wave reference (environment note row 19): 3.6e-15 s^-2 per Pa
     print(f"    reference: environment note row 19, a reflected plane wave: 3.6e-15 s^-2 per Pa = {3.6e-15 * KEFF_T2_DR:.1e} rad per Pa (unweighted)")
     # G4
