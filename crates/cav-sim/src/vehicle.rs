@@ -11,7 +11,7 @@
 //! exact: each part's own tensor plus the parallel-axis rule, no sampling), the layouts of the 11
 //! classes ([`classes`]) with the fit that places the cars' shells ([`fit`]), the NHTSA rows the
 //! targets come from ([`nhtsa`]) and the measured vehicles held out of every fit ([`fixtures`]).
-//! The wheels' spin and steer are [`rig`] (TASK-S6-24); the part library as profiles and the kinematics are TASK-S6-23 and 25 onwards;
+//! The wheels' spin and steer are [`rig`] (TASK-S6-24) and the body's pitch and roll under the path's acceleration [`attitude`] (TASK-S6-26); the part library as profiles and the kinematics are TASK-S6-23 and 25 onwards;
 //! the voxel body of a part is [`Part::voxel_shape`], which the tests read back.
 //!
 //! ## Frame and units
@@ -25,6 +25,7 @@
 //! `cav-core` only (its voxel shapes, in [`Part::voxel_shape`]). No files, no clock, no threads:
 //! every function here is pure and the table is built, not read.
 
+pub mod attitude;
 pub mod classes;
 pub mod fit;
 pub mod fixtures;

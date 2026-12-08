@@ -867,6 +867,7 @@ fn edt_line(f: &[f64]) -> Vec<f64> {
     out
 }
 
+pub mod mesh;
 mod source;
 pub use source::{CoarseCache, CoarseSource, PieceSource, Probe, build, probe_pieces, sample_pieces};
 
