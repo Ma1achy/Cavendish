@@ -1,9 +1,22 @@
 # Progress
 
+**For the owner: one paper or two?** Draft 6 is 28 pages; with the extensions it is about 43 to 46 (derived). The plan
+(§4) recommends two papers, built first as one draft 7 so that the cut is free: **A**, the stable closed form with the
+40-digit comparison against more codes, Lean, rods and sheets, a benchmark suite and the GPU float-float kernel (about
+16 to 19 pages, for a numerics or geodesy reader), and **B**, the boundary-cell representations, the interferometer's
+read, the error budget, the end-to-end read and the published experiments (about 26 to 30, for a physics or instrument
+reader). Against: A's novelty alone is thin unless the Lean general theorem and the code survey land, and B needs A's
+numbers. Which, if any, and where to publish are yours; nothing has been submitted or sent. Until you answer, the editor
+(TASK-PAPER-13) merges one draft and `TASK-PAPER-14` waits.
+`docs/papers/polyhedral-gravity/PLAN-draft-7.md` plans the owner's extensions of the polyhedral-gravity paper (note:
+`docs/research/paper-plan.md`, sizes by `paper-plan/sizes.py`); `plan/tasks.yaml` has the new milestone PAPER. Seven tasks are
+in parallel sessions (`paper/referee`, `experiments`, `codes`, `lean`, `elements`, `worldread`, `rotation`); moving bodies wait for
+the engine and the GPU for the owner's card. `PAPER` and `TASK-PAPER-nn` needed `xtask`'s task check and the README grid's
+generator widened (they knew only `Sn`). Not done here: the quick tier's clippy fails on the cloud box on `winit` with and
+without this change, and pyright on `python/tests/test_figures.py` (numpy 2.5's `ArrayLike`): both pre-existing, recorded.
+## Paper: plan for draft 7 and the task split (8 Dec 2026) — `paper/plan`, TASK-PAPER-01 to -14
 - `proofs/polyhedral-gravity` now has 23 audited theorems (was 17): the edge log as artanh, the triple-product and numerator-rule rounding bounds under the standard model (proven over ℝ, measured in double), a union of disjoint boxes; the polyhedral divergence theorem is still a hypothesis. Note `docs/research/paper-lean.md`; proposed text `docs/papers/polyhedral-gravity/sections/lean.tex` for the editor to merge. Not run: LaTeX (no TeX here).
 ## Paper extension: more of the derivation in Lean (8 Dec 2026)
-`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
-## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
 **Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
 ## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
 First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
@@ -21,6 +34,14 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S20 the workspace | done, tagged `s20-the-workspace` (reviewed, fixes re-checked in `docs/slices/S20-review.md`): TASK-S20-03 to 15 merged (dense panels, the mosaic, viewport headers, the tool palette, the transport, folders, the first-person and walk cameras, the drawn path); validation 116/116 | — | brief and results: `docs/slices/S20.md` (§7); pictures, session and timings: `docs/slices/S20/`; design as built: `docs/design/workspace.md`; recipes: `docs/extending/a-view-or-a-layout.md`, `something-the-camera-collides-with.md` |
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows): the shapes' sweep, cost model, crossover and whole-mesh tables are Cavendish's, the rest stay provisional with reasons (S5.md §7.23); the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
+
+## Paper: reproducing published source-mass experiments (8 Dec 2026) — `docs/research/paper-experiments.md`, draft PR "Paper: reproducing published source mass experiments"
+
+Rosi et al. 2014 (24 tungsten cylinders, C and F) rebuilt as scenes and read by `cav run` with the experiment's own instrument fields (nothing added to the engine): engine = independent script to 9e-14 rad; prisms converge as N^-4; cylinders-only C-F = 0.53072 rad against the 0.53151 the text implies (1.5e-3, no better than the text fixes); four of the paper's six Table-1 sensitivities do not match (the model is flat in the clouds' height 4.9 mm from the stated reference). Proposed text, table, figure and bibtex are in `docs/papers/polyhedral-gravity/sections/experiments*`; `paper.tex`, `refs.bib` and the README table are untouched. **For the owner (papers I could not open):** Lamporesi et al., Rev. Sci. Instrum. 78, 075109 (2007) (the supports and the apogee reference); the supplemental material of Asenbaum et al., PRL 118, 183602 (2017); Fixler et al., Science 315, 74 (2007); Overstreet et al., Science 375, 226 (2022). For George: none.
+
+## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
+
+`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
 
 ## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
 
@@ -2155,21 +2176,3 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
-
-## Paper: plan for draft 7 and the task split (8 Dec 2026) — `paper/plan`, TASK-PAPER-01 to -14
-
-`docs/papers/polyhedral-gravity/PLAN-draft-7.md` plans the owner's extensions of the polyhedral-gravity paper (note:
-`docs/research/paper-plan.md`, sizes by `paper-plan/sizes.py`); `plan/tasks.yaml` has the new milestone PAPER. Seven tasks are
-in parallel sessions (`paper/referee`, `experiments`, `codes`, `lean`, `elements`, `worldread`, `rotation`); moving bodies wait for
-the engine and the GPU for the owner's card. `PAPER` and `TASK-PAPER-nn` needed `xtask`'s task check and the README grid's
-generator widened (they knew only `Sn`). Not done here: the quick tier's clippy fails on the cloud box on `winit` with and
-without this change, and pyright on `python/tests/test_figures.py` (numpy 2.5's `ArrayLike`): both pre-existing, recorded.
-
-**For the owner: one paper or two?** Draft 6 is 28 pages; with the extensions it is about 43 to 46 (derived). The plan
-(§4) recommends two papers, built first as one draft 7 so that the cut is free: **A**, the stable closed form with the
-40-digit comparison against more codes, Lean, rods and sheets, a benchmark suite and the GPU float-float kernel (about
-16 to 19 pages, for a numerics or geodesy reader), and **B**, the boundary-cell representations, the interferometer's
-read, the error budget, the end-to-end read and the published experiments (about 26 to 30, for a physics or instrument
-reader). Against: A's novelty alone is thin unless the Lean general theorem and the code survey land, and B needs A's
-numbers. Which, if any, and where to publish are yours; nothing has been submitted or sent. Until you answer, the editor
-(TASK-PAPER-13) merges one draft and `TASK-PAPER-14` waits.

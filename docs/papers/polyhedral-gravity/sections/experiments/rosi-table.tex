@@ -1,0 +1,23 @@
+% Written by docs/research/paper-experiments/tables_rosi.py; regenerate rather than edit.
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+quantity & measured & bound & verdict \\
+\midrule
+engine against the script, $\Phi_C$, $\Phi_F$, $\Phi_{C-F}$ (rad) & 9.4e-14 & $\le 10^{-9}$ & met \\
+prism, $N=64$ against the cylinder (rad) & 1.9e-08 & $\le 6.3\times10^{-5}$ & met \\
+prism, $N=256$ against the cylinder (rad) & 7.4e-11 & $\le 10^{-6}$ & met \\
+error ratio per doubling of $N$ & 16 & $4\pm25\,\%$ & \emph{not met} ($N^{-4}$) \\
+$|\Phi_{C-F}|$, cylinders only, cloud-averaged (rad) & 0.53072 & 0.53151 & met (-1.47\,\textperthousand; allowed $\pm2$) \\
+\midrule
+\multicolumn{4}{@{}l}{Effect on $\Phi_{C-F}$ of the uncertainties in Table~1 of Rosi et al.\ (ppm)} \\
+quantity & model & paper & ratio \\
+\midrule
+clouds' vertical size, 0.1\,mm & $68$ & 56 & 1.208 \\
+clouds' horizontal size, 0.5\,mm & $362$ & 24 & 15.1$^{*}$ \\
+clouds' vertical position, 0.1\,mm & $108$ & 5 & 21.54$^{*}$ \\
+clouds' horizontal position, 1\,mm & $56$ & 37 & 1.504$^{*}$ \\
+apogee time, 30\,\textmu s & $14$ & 6 & 2.292$^{*}$ \\
+cylinders' radial position, 10\,\textmu m (each, independent) & $29$ & 38 & 0.7539 \\
+cylinders' radial position, 10\,\textmu m (all together) & $169$ & 38 & 4.437$^{*}$ \\
+\bottomrule
+\end{tabular}
