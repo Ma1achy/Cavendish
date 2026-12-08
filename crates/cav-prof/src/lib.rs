@@ -1890,7 +1890,8 @@ pub fn parse_plant(spec: &str) -> Result<(String, f64), String> {
 
 /// Arms a planted slowdown: every `name` span busy-waits for `fraction` of its own duration after
 /// its work (its whole duration, children included: on a span with children its *self* time grows
-/// by that fraction of the total, so plant a leaf to get exactly `fraction` of its self time), so a comparison against an unplanted run has a real, known difference to find
+/// by that fraction of the total, so plant a leaf to get exactly `fraction` of its self time), so a
+/// comparison against an unplanted run has a real, known difference to find
 /// (`docs/research/profiler.md` §6.4, `PR-S2`). Costs one flag test per span while off; does
 /// nothing without the `prof` feature.
 pub fn set_plant(name: &str, fraction: f64) {

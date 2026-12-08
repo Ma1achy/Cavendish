@@ -735,6 +735,63 @@ fn a_span_only_one_build_ran_is_read_by_the_verdict() {
     assert!(go(&tiny, FailOn::Regression).appeared.is_empty(), "under 1 % of the run is not listed");
 }
 
+/// **Time moved between names is not time added** (second review, IMPORTANT 1). Criterion: a pure
+/// rename of `read.walk` and an extraction of 30 % of its time into a new span, each with the total
+/// unchanged, are never `regression` and never exit 2; the new span still shows as `appeared`. A
+/// rename with noise too large to resolve the total is `inconclusive` (exit 4), not a guess. Control:
+/// the add-only case (`a_span_only_one_build_ran_is_read_by_the_verdict`) is still `regression`, and
+/// so is an extraction that also adds 20 % of the run, because the total then rose.
+#[test]
+fn time_moved_between_span_names_is_not_a_regression() {
+    let total: f64 = SPANS.iter().map(|(_, ms)| ms).sum();
+    let walk = SPANS.iter().find(|(n, _)| *n == "read.walk").unwrap().1;
+
+    let mut rename = pairs(12, 0.005, 1.0, 121, (1, 1));
+    for (_, b) in &mut rename {
+        b.spans.iter_mut().find(|s| s.name == "read.walk").unwrap().name = "read.stride".into();
+    }
+    let r = go(&rename, FailOn::Regression);
+    assert_eq!((r.appeared.len(), r.vanished.len()), (1, 1), "{}", super::compare::render(&r));
+    assert_eq!((r.verdict.word.as_str(), r.verdict.exit), ("unchanged", 0), "{}", r.verdict.text);
+
+    let extract = |extra: f64| {
+        let mut p = pairs(12, 0.005, 1.0, 122, (1, 1));
+        for (_, b) in &mut p {
+            let w = b.spans.iter_mut().find(|s| s.name == "read.walk").unwrap();
+            w.self_ns = (w.self_ns as f64 * 0.7) as u64;
+            b.spans.push(span("read.new", 0.3 * walk + extra, total));
+            if let Some(e) = b.spans.last_mut() {
+                e.self_ns = ((0.3 * walk + extra) * 1e6) as u64;
+            }
+        }
+        go(&p, FailOn::Regression)
+    };
+    let moved = extract(0.0);
+    assert_eq!(moved.appeared.len(), 1, "{}", super::compare::render(&moved));
+    assert_ne!(moved.verdict.word, "regression", "{}", moved.verdict.text);
+    assert_ne!(moved.verdict.exit, 2, "{}", moved.verdict.text);
+    let added = extract(0.2 * total);
+    assert_eq!(
+        (added.verdict.word.as_str(), added.verdict.exit),
+        ("regression", 2),
+        "{}",
+        added.verdict.text
+    );
+
+    // A total too noisy to resolve: the rename cannot be called either way.
+    let mut noisy = pairs(12, 0.005, 1.0, 123, (1, 1));
+    let mut rng = Rng::new(124);
+    for (_, b) in &mut noisy {
+        // Noise only in the renamed span: every tested span resolves, the total does not.
+        let k = (0.3 * rng.normal()).exp();
+        let w = b.spans.iter_mut().find(|s| s.name == "read.walk").unwrap();
+        w.self_ns = (w.self_ns as f64 * k) as u64;
+        w.name = "read.stride".into();
+    }
+    let n = go(&noisy, FailOn::Regression);
+    assert_eq!((n.verdict.word.as_str(), n.verdict.exit), ("inconclusive", 4), "{}", n.verdict.text);
+}
+
 /// **An improvement elsewhere does not hide an unresolved hot span.** Criterion: one span flagged
 /// faster while the hottest span is too noisy to resolve gives `improved` and a line that still says
 /// `1 unresolved` (or more). Control: with no noisy span the line has no such count.

@@ -337,11 +337,16 @@ pub struct Report {
     pub spans: Vec<SpanReport>,
     /// The spans that were not tested: beyond the 20, or present in only some of the runs.
     pub untested: Vec<String>,
-    /// Spans at least 1 % of B's run that A never ran (a build that does new work under a new
-    /// name: a regression, and a rename shows here beside `vanished`).
+    /// Spans at least 1 % of B's run that A never ran (new work under a new name, or a rename:
+    /// the verdict reads them only through `total`, never alone).
     pub appeared: Vec<Presence>,
     /// Spans at least 1 % of A's run that B never ran.
     pub vanished: Vec<Presence>,
+    /// The whole run: the paired log ratio of all instrumented self time per frame, tested alone
+    /// (one test, no BH). It is what judges `appeared` and `vanished`: new work under a new name is a
+    /// regression only if the total rose past the floor, and a rename or an extracted span moves
+    /// time between names and leaves it unchanged. `None` below two usable pairs.
+    pub total: Option<SpanReport>,
     /// The `work.*` counters, exactly.
     pub counters: Vec<CounterReport>,
     /// The machine's load and speed.
@@ -549,6 +554,32 @@ pub fn analyse(
         })
         .collect();
 
+    // The whole run, for the spans that came or went: time moved between names is not time added.
+    let total = (used.len() >= 2).then(|| {
+        let sums =
+            |maps: &[BTreeMap<&str, f64>]| -> Vec<f64> { maps.iter().map(|m| m.values().sum()).collect() };
+        let (sa, sb) = (sums(&per_a), sums(&per_b));
+        let dt: Vec<f64> = sa.iter().zip(&sb).map(|(a, b)| (b / a).ln()).collect();
+        let mut t = test_spans(&[dt], rule).remove(0);
+        if used.len() < rule.min_pairs {
+            t.status = Status::Unresolved;
+        }
+        SpanReport {
+            name: "(all spans)".to_owned(),
+            share_pct: 100.0,
+            a_ms: mean(sa.iter().copied()).unwrap_or(0.0) * 1e-6,
+            b_ms: mean(sb.iter().copied()).unwrap_or(0.0) * 1e-6,
+            change_pct: pct(t.mean_d),
+            ci_lo_pct: pct(t.ci_lo),
+            ci_hi_pct: pct(t.ci_hi),
+            sd_pct: 100.0 * t.sd_d,
+            p: t.p,
+            signed_rank_p: t.signed_rank_p,
+            mde_pct: t.mde.is_finite().then_some(100.0 * t.mde),
+            status: t.status,
+        }
+    });
+
     let counters = counters(pairs);
     let load = {
         let all = |f: fn(&(Summary, Summary)) -> &Summary| {
@@ -587,6 +618,7 @@ pub fn analyse(
         untested,
         appeared,
         vanished,
+        total,
         counters,
         load,
         calibration: noise.map_or_else(|| "none".to_owned(), Noise::describe),
@@ -622,14 +654,23 @@ pub fn wants_more_pairs(r: &Report, max_pairs: usize) -> bool {
 }
 
 fn verdict(r: &Report) -> Verdict {
-    let timing_reg = r.spans.iter().any(|s| s.status == Status::Regression) || !r.appeared.is_empty();
-    let timing_imp = r.spans.iter().any(|s| s.status == Status::Improvement) || !r.vanished.is_empty();
+    // A span that came or went counts only through the whole run (`total`): a regression if the
+    // total rose past the floor, an improvement if it fell; time that only moved between names
+    // (a rename, an extracted span) changes nothing, and a total that cannot be resolved is
+    // `inconclusive`, never a guess either way.
+    let total = r.total.as_ref().map(|t| t.status);
+    let moved = !r.appeared.is_empty() || !r.vanished.is_empty();
+    let timing_reg = r.spans.iter().any(|s| s.status == Status::Regression)
+        || (!r.appeared.is_empty() && total == Some(Status::Regression));
+    let timing_imp = r.spans.iter().any(|s| s.status == Status::Improvement)
+        || (!r.vanished.is_empty() && total == Some(Status::Improvement));
     let rose = r.counters.iter().any(|c| c.status == CounterStatus::Rose);
     let fell = r.counters.iter().any(|c| c.status == CounterStatus::Fell);
     let flagged = timing_reg || timing_imp;
-    let unresolved_hot = r.spans.iter().take(3).any(|s| s.status == Status::Unresolved);
+    let unresolved_hot = r.spans.iter().take(3).any(|s| s.status == Status::Unresolved)
+        || (moved && matches!(total, None | Some(Status::Unresolved)));
     let inconclusive =
-        r.pairs_used < r.rule.min_pairs || (!flagged && (unresolved_hot || r.spans.is_empty()));
+        r.pairs_used < r.rule.min_pairs || (!flagged && (unresolved_hot || (r.spans.is_empty() && !moved)));
 
     let word = if timing_reg || rose {
         "regression"
@@ -665,6 +706,9 @@ fn line(r: &Report, word: &str, exit: i32) -> String {
         .collect();
     if flagged.len() > 3 {
         spans.push(format!("+{} more", flagged.len() - 3));
+    }
+    if let (true, Some(t)) = (!r.appeared.is_empty() || !r.vanished.is_empty(), &r.total) {
+        spans.push(format!("all spans {:+.1}% [{:.1},{:.1}]", t.change_pct, t.ci_lo_pct, t.ci_hi_pct));
     }
     for p in r.appeared.iter().take(2) {
         spans.push(format!("{} appeared {:.1}%", p.name, p.share_pct));
@@ -747,6 +791,13 @@ pub fn render(r: &Report) -> String {
             } else {
                 String::new()
             }
+        );
+    }
+    if let Some(t) = r.total.as_ref().filter(|_| !r.appeared.is_empty() || !r.vanished.is_empty()) {
+        let _ = writeln!(
+            out,
+            "  all spans: {:.3} → {:.3} ms {:+.1}% [{:+.1},{:+.1}]% {:?}",
+            t.a_ms, t.b_ms, t.change_pct, t.ci_lo_pct, t.ci_hi_pct, t.status
         );
     }
     for (what, list) in [("appeared (B only)", &r.appeared), ("vanished (A only)", &r.vanished)] {

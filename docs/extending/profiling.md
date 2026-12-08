@@ -80,9 +80,12 @@ cav profile diff target/prof/compare/a target/prof/compare/b                    
   or trust the work counters. The verdict line prints `n=used/run m=spans mde=` and the load of A
   and B and the canary's change, so a 5 % slower canary on B explains a 5 % slowdown.
 - **A span only one build ran** is not a ratio: it is listed `appeared` (B only) or `vanished` (A only)
-  when it is at least 1 % of that build's run, and the verdict reads it: an appeared span is a
-  regression (real extra time under a new name), a vanished one an improvement. A renamed span shows
-  as both, so read the two lists together.
+  when it is at least 1 % of that build's run. The verdict reads it **only through the whole run**: the
+  paired log ratio of all instrumented self time per frame is tested alone (one test, the same 5 % and
+  2 % floor, printed as `all spans`). An appeared span is a regression only if that total rose past the
+  floor, a vanished one an improvement only if it fell. A rename or an extracted span moves time
+  between names and leaves the total alone, so it is `unchanged` (or whatever the other spans say),
+  never exit 2; a total too noisy to resolve gives `inconclusive` (exit 4).
 - **Calibration.** `calibrate` runs a build against itself and stores `target/prof/noise.json`: each
   span's spread, the load's median, the canary's mean and spread. `compare` reads it (`--noise` to
   name another) to say what the pairs will resolve before it starts and to **drop a pair** whose

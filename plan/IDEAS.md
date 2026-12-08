@@ -711,3 +711,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 
 
 - **Count the skips of the real comparison tests** (TASK-S25-40 review, MINOR 2): `slow_compare_*` print `SKIPPED` at exit 4 and pass; the tier should count skips and flag a run where every real test skipped (research §6.4, PR-S3).
+
+## From TASK-S6-14 (events)
+- Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
+- Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
+- A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
