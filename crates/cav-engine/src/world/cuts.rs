@@ -34,6 +34,11 @@ pub type Entry = (u8, ChunkKey);
 /// The most coarse bricks one [`PaneCuts::step`] may make however long they take: the first is
 /// always made (a step with work to do does some), the rest while the time lasts.
 const MOST_BUILDS_A_STEP: u64 = 64;
+/// How many nodes one `select` pass of a timed step makes (a build is 1 to 250 ms: a few keep the
+/// step near its time).
+const TIMED_BATCH: u64 = 4;
+/// How many nodes one `select` pass of [`PaneCuts::complete`] makes.
+const COMPLETE_BATCH: u64 = 256;
 
 /// The rows of the nominal pane the cut is measured on.
 pub const NOMINAL_ROWS: f64 = 1080.0;
@@ -163,6 +168,14 @@ impl PaneCuts {
     /// Makes unknown nodes' `E`, a few at a time: at least one when any is unknown, then more while
     /// `milliseconds` last (and under [`MOST_BUILDS_A_STEP`]). True when a pane's list changed.
     pub fn step(&mut self, milliseconds: f64) -> bool {
+        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP)
+    }
+
+    /// The steps' loop: each pass is one `select` per pane that makes up to `batch` unknown nodes
+    /// (one `select` over thousands of nodes costs far more than a build of one of them, so a build a
+    /// pass made a settle of N nodes N passes: 87 s over the town, measured, TASK-S25-63), until
+    /// `most` are made or, after the first, `milliseconds` have passed.
+    fn run(&mut self, milliseconds: f64, batch: u64, most: u64) -> bool {
         if self.provisional() == 0 {
             return false;
         }
@@ -170,7 +183,7 @@ impl PaneCuts {
         let started = web_time::Instant::now();
         let mut changed = false;
         let mut made = 0u64;
-        while self.provisional() > 0 && made < MOST_BUILDS_A_STEP {
+        while self.provisional() > 0 && made < most {
             if made > 0 && started.elapsed().as_secs_f64() * 1e3 > milliseconds {
                 break;
             }
@@ -186,7 +199,7 @@ impl PaneCuts {
                     Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
                     self.options,
                     &self.panes[pane].state,
-                    1,
+                    batch.min(most - made).max(1),
                 );
                 made += run.built;
                 progressed |= run.built > 0;
@@ -208,13 +221,7 @@ impl PaneCuts {
     /// Makes every unknown node's `E` and settles the lists (for a client that takes one picture).
     /// True when a pane's list changed.
     pub fn complete(&mut self) -> bool {
-        let mut changed = false;
-        let mut rounds = 0;
-        while self.provisional() > 0 && rounds < 1_000_000 {
-            changed |= self.step(f64::INFINITY);
-            rounds += 1;
-        }
-        changed
+        self.run(f64::INFINITY, COMPLETE_BATCH, u64::MAX)
     }
 
     /// How many drawn nodes, over the panes, are drawn only because their `E` is not made yet.
@@ -414,6 +421,50 @@ pub(super) mod tests {
             }
         }
         worst
+    }
+
+    #[test]
+    fn a_batched_settle_is_the_one_build_a_pass_settle() {
+        // Pass criterion, written first (the PC run of PR 419: a settle of N nodes cost N full
+        // `select`s, 87 s over the town): `complete()` makes up to `COMPLETE_BATCH` nodes a `select`
+        // pass, and the cut it settles to is the list the old one-build-a-pass loop settles to, over
+        // an approach and a climb (eye heights from near to far), with the same nodes built.
+        // Control: the unsettled list (allowance 0) differs from the settled one, so equality is not
+        // two empty settles; and the one-build loop does need more passes than the batch (counted).
+        let world = world();
+        let eyes = [
+            view_at([7.0, 6.0, 0.0], 12.0),
+            view_at([7.0, 6.0, 0.0], 60.0),
+            view_at([-9.0, 6.0, 0.0], 400.0),
+        ];
+        let (mut one, mut many) = (PaneCuts::default(), PaneCuts::default());
+        let mut passes = (0u64, 0u64);
+        for eye in &eyes {
+            let views = std::slice::from_ref(eye);
+            for cuts in [&mut one, &mut many] {
+                cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            }
+            let unsettled = many.list(0).unwrap().to_vec();
+            while one.provisional() > 0 {
+                one.run(f64::INFINITY, 1, 1);
+                passes.0 += 1;
+            }
+            many.complete();
+            passes.1 += 1;
+            for cuts in [&mut one, &mut many] {
+                cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            }
+            let (a, b) = (one.list(0).unwrap().to_vec(), many.list(0).unwrap().to_vec());
+            assert_eq!(a, b, "the batched settle differs from the one-build-a-pass settle");
+            assert_ne!(b, unsettled, "the control: the settle changed nothing");
+            assert_eq!(one.built, many.built, "different nodes were built");
+        }
+        assert!(
+            passes.0 > 20 * passes.1,
+            "the old loop took {} passes against {} settles",
+            passes.0,
+            passes.1
+        );
     }
 
     #[test]
