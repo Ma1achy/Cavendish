@@ -837,3 +837,112 @@ fn the_surface_mesh_draws_a_box_at_its_volume_at_every_placement() {
     }
     assert!(cubic_worst[2] > 1.05, "control: the cell draw's worst placement is {}", cubic_worst[2]);
 }
+
+/// **`LT-4` no terraces** (`TASK-S25-57`; the criterion's words, written before measuring): over a town's ground
+/// (0.36 m of relief, slopes under 3°) and a 10 m hill (slopes to 18°), at levels 1 to 3 (cells 0.2, 0.4,
+/// 0.8 m), in the interior of the brick (cells 3 to 29 across, 1 to 31 up), the angle between each triangle's
+/// normal, and each vertex's stored normal, and the true terrain's at its centre is **at most 10°**; and no triangle
+/// over ground of slope under 5° is **60° or more from vertical**. Control: the cubic faces of the same bricks
+/// (the cells at `f ≥ 0.5`, what the greedy quads draw) have risers 90° from vertical over a gentle ramp (the
+/// town's own relief is under one level-1 cell in the brick measured, so it holds no step to show: recorded).
+#[test]
+fn the_surface_has_no_terraces_where_the_cubic_faces_do() {
+    let g = grid(0.1, 2);
+    let town = terrain(12.0, 0.18, 24.0);
+    let hill = terrain(12.0, 5.0, 48.0);
+    // A long gentle ramp: 0.6 m of relief over 60 m, slopes under 3.7°, a step in the cubic draw every few cells.
+    let ramp = terrain(12.0, 0.6, 60.0);
+    let mut mesher = mesh::Mesher::new();
+    let mut ramp_cubic_risers = 0usize;
+    for (name, scene) in [("town", &town), ("hill", &hill), ("ramp", &ramp)] {
+        let pieces = [Piece { solid: scene, material: 0 }];
+        let src = source(&pieces, g);
+        for level in 1..=3u8 {
+            let cell = g.pitch * f64::from(1u32 << level);
+            let side = g.brick_side(level);
+            let kz = (scene.height(0.5 * side, 0.5 * side) / side).floor() as i64;
+            let key = ChunkKey::new(0, 0, kz);
+            let z_lo = g.brick_box(level, key).lo.z;
+            let mut cache = CoarseCache::new();
+            let m = mesh_in_world(&src, level, key, &mut cache, &mut mesher).expect("a mesh");
+            let brick = make(&src, level, key, &mut cache).expect("a brick");
+            // The true terrain's unit normal and slope at brick-cell position `(x, y)`.
+            let truth = |x: f64, y: f64| {
+                let (px, py) = (x * cell, y * cell);
+                let e = 0.5 * cell;
+                let gx = (scene.height(px + e, py) - scene.height(px - e, py)) / (2.0 * e);
+                let gy = (scene.height(px, py + e) - scene.height(px, py - e)) / (2.0 * e);
+                let l = (gx * gx + gy * gy + 1.0).sqrt();
+                ([-gx / l, -gy / l, 1.0 / l], (gx * gx + gy * gy).sqrt().atan().to_degrees())
+            };
+            let up = |n: [f64; 3]| n[2].clamp(-1.0, 1.0).acos().to_degrees();
+            let off = |a: [f64; 3], b: [f64; 3]| {
+                (0..3).map(|i| a[i] * b[i]).sum::<f64>().clamp(-1.0, 1.0).acos().to_degrees()
+            };
+            let inside = |c: [f64; 3]| {
+                (3.0..29.0).contains(&c[0]) && (3.0..29.0).contains(&c[1]) && (1.0..31.0).contains(&c[2])
+            };
+            let (mut worst_face, mut worst_vertex, mut risers, mut faces) = (0.0f64, 0.0f64, 0usize, 0usize);
+            for t in 0..m.triangle_count() {
+                let Some(n) = m.face_normal(t) else { continue };
+                let c = [0, 1, 2].map(|a| {
+                    (0..3)
+                        .map(|i| f64::from(m.vertices[m.indices[3 * t + i] as usize].position[a]))
+                        .sum::<f64>()
+                        / 3.0
+                });
+                if !inside(c) {
+                    continue;
+                }
+                faces += 1;
+                let (tn, slope) = truth(c[0], c[1]);
+                worst_face = worst_face.max(off(n, tn));
+                if slope < 5.0 && up(n) >= 60.0 {
+                    risers += 1;
+                }
+            }
+            for v in &m.vertices {
+                let c = v.position.map(f64::from);
+                if let (true, Some(n)) = (inside(c), decode_normal(v.normal)) {
+                    worst_vertex = worst_vertex.max(off(n, truth(c[0], c[1]).0));
+                }
+            }
+            // The cubic faces of the same brick.
+            let filled = |x: i64, y: i64, z: i64| {
+                let ok = |v: i64| (0..SIDE as i64).contains(&v);
+                ok(x)
+                    && ok(y)
+                    && ok(z)
+                    && brick.fraction[index([x as usize, y as usize, z as usize])] >= DRAW_FRACTION
+            };
+            let mut cubic_risers = 0usize;
+            for z in 1..31i64 {
+                for y in 3..29i64 {
+                    for x in 3..29i64 {
+                        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                            if filled(x, y, z)
+                                && !filled(x + dx, y + dy, z)
+                                && truth(x as f64 + 0.5, y as f64 + 0.5).1 < 5.0
+                            {
+                                cubic_risers += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "{name} level {level}: {faces} faces, worst face {worst_face:.2}°, worst vertex normal {worst_vertex:.2}°, \
+                 risers {risers}; cubic risers over slopes under 5°: {cubic_risers} (z_lo {z_lo:.1})"
+            );
+            assert!(faces > 100, "{name} level {level}: {faces} faces");
+            assert!(worst_face <= 10.0, "{name} level {level}: a face is {worst_face}° off");
+            assert!(worst_vertex <= 10.0, "{name} level {level}: a vertex normal is {worst_vertex}° off");
+            assert_eq!(risers, 0, "{name} level {level}: {risers} risers");
+            if name == "ramp" {
+                ramp_cubic_risers += cubic_risers;
+            }
+        }
+    }
+    // A brick may hold the ground within one cell's height (no step in it): the control is read over the levels.
+    assert!(ramp_cubic_risers >= 20, "control: the cubic draw has {ramp_cubic_risers} risers over the ramp");
+}

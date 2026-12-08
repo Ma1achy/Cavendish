@@ -50,6 +50,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `noise.put` | `L1` | `noise` | `—` | Keyed instrument noise added to every tower's shots (`Signal::put_noise`) |
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
 | `stream.make` | `L2` | `stream` | `[level]` | Voxelising one streamed chunk (`level = 0`) or coarse brick (`level >= 1`) |
+| `world.coarse_surface` | `L2` | `world` | `[level]` | Meshing one coarse brick's smooth surface (surface nets and manifold dual contouring on its fraction field; its 26 neighbours made first) |
 | `lod.cut` | `L2` | `lod` | `[pane]` | Rebuilding a pane's LOD cut draw list and world overlay boxes |
 | `store.region_read` | `L1` | `store` | `[bytes]` | Reading, verifying, and unsealing a `.cavr` region file from disc |
 | `store.region_write` | `L1` | `store` | `—` | Sealing slots and atomically writing a `.cavr` region file to disc |

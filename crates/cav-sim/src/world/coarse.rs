@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use cav_core::voxel::Aabb;
+use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
 use cav_core::voxel::coarse::{
     CoarseBrick, CoarseCache, CoarseSource, Probe, build, probe_pieces, sample_pieces,
 };
@@ -181,6 +182,65 @@ impl World {
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
         let mut budget = COARSE_CHUNK_BUDGET;
         build(&CoarseWorld::new(self), level, key, cache, &mut budget)
+    }
+
+    /// The smooth surface of the coarse brick of `level` and `key` ([`SurfaceMesh`], `TASK-S25-57`): its
+    /// matter and its 26 neighbours' made through `cache`, meshed by `mesher` (a worker keeps one), `None`
+    /// when the brick holds nothing. The vertices carry no parent link yet: see
+    /// [`Self::coarse_surface_linked`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_surface(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+        mesher: &mut Mesher,
+    ) -> Result<Option<SurfaceMesh>, String> {
+        cav_prof::span!(L2, "world.coarse_surface", u32::from(level));
+        let Some(centre) = self.coarse_brick(level, key, cache)? else { return Ok(None) };
+        let mut around: Vec<([i32; 3], Arc<CoarseBrick>)> = Vec::with_capacity(26);
+        for dz in -1..=1i32 {
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let k =
+                        ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
+                    if let Some(b) = self.coarse_brick(level, k, cache)? {
+                        around.push(([dx, dy, dz], b));
+                    }
+                }
+            }
+        }
+        let mut hood = Neighbourhood::alone(&centre);
+        for (d, b) in &around {
+            hood = hood.with(*d, b);
+        }
+        Ok(Some(mesher.mesh(&hood, &self.colours)))
+    }
+
+    /// As [`Self::coarse_surface`] with every vertex linked to its parent's: the brick one level up that
+    /// holds this one is meshed too ([`SurfaceMesh::link_parent`]). A vertex whose parent cell holds no
+    /// surface is flagged [`cav_core::voxel::coarse::mesh::FLAG_NO_PARENT`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_surface_linked(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+        mesher: &mut Mesher,
+    ) -> Result<Option<SurfaceMesh>, String> {
+        let Some(mut mesh) = self.coarse_surface(level, key, cache, mesher)? else { return Ok(None) };
+        let parent_key = ChunkKey::new(key.x.div_euclid(2), key.y.div_euclid(2), key.z.div_euclid(2));
+        if let Some(parent) = self.coarse_surface(level + 1, parent_key, cache, mesher)? {
+            mesh.link_parent(&parent);
+        }
+        Ok(Some(mesh))
     }
 
     /// Whether any piece, layer or edit may have matter in `boxed` (as [`Self::reaches`]) — the
