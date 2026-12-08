@@ -5,7 +5,9 @@
 //   Profile(verb)    a profiler command of the console (`profile …`).
 // `line` is the console line that does it (the example the tests run). A row whose kind has no
 // handler in the code does not load: `debug::tests::every_row_has_a_handler` names it.
-// Counter names are those of `docs/profile/spans.md`; a prefix ends in `.` or `_`.
+// A counter set is named here and filled from `debug_counters.ron`, which is compiled in only with
+// `prof`: a build without the profiler holds no counter, gauge or span name (`PR-P3`). Names are
+// those of `docs/profile/spans.md`; a prefix ends in `.` or `_`.
 (
     schema: "cav-debug/1",
     rows: [
@@ -48,36 +50,21 @@
             id: "counters.cache",
             label: "cache hit rates",
             about: "region-cache hits and misses, bytes read and written, the world store's bytes",
-            kind: Counters((
-                counters: ["stream.cache_", "store."],
-                gauges: ["gauge.store_bytes"],
-                rates: [
-                    Share("cache hit share", "stream.cache_hits", "stream.cache_misses"),
-                    PerSecond("region bytes read per s", "store.bytes_read"),
-                ],
-            )),
+            kind: Counters(()),
             line: "debug dump counters.cache",
         ),
         (
             id: "counters.stream",
             label: "stream queue",
             about: "chunks made, let go and queued; resident bytes and stand-ins",
-            kind: Counters((
-                counters: ["stream.made", "stream.let_go", "mesh."],
-                gauges: ["gauge.stream_queue", "gauge.stream_resident_bytes", "gauge.stream_standing"],
-                rates: [PerSecond("chunks made per s", "stream.made")],
-            )),
+            kind: Counters(()),
             line: "debug dump counters.stream",
         ),
         (
             id: "counters.read",
             label: "read work",
             about: "leaves, nodes, chunks opened and series terms of the reads so far",
-            kind: Counters((
-                counters: ["read.", "octree.", "world.chunks_made"],
-                gauges: [],
-                rates: [PerSecond("leaves read per s", "read.leaves_read")],
-            )),
+            kind: Counters(()),
             line: "debug dump counters.read",
         ),
         (
