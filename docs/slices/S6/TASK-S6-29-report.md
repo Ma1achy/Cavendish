@@ -17,7 +17,7 @@ The sweep: the note's 10 classes (the checker's layouts, as E1), 14 distances 5 
 | 1e-8 | 204 | 7.8 – 42.5 | all three used |
 
 - Error ≤ ledger ≤ τ on every far read, on the gradiometer and both interferometers (no miss). Largest ledger ≤ 1000× the largest error per class and tolerance: measured 7.2 to 62, so the bound is not slack. The order never falls as τ tightens, read by read.
-- The articulated lorry at 5 m is read leaf by leaf at every τ (reach against distance); the bicycle and motorbike are read far from 5 m.
+- The articulated lorry at 5 m is read leaf by leaf at every τ (reach against distance); the bicycle and motorbike are read far at every distance from 5 m at 1e-4 (all 42 reads).
 - Summary moments: mass 1e-12, centre 1e-9 m, inertia from the second moments 1e-9 relative against `mass_properties`, for every class's boxes.
 
 ## Controls (all fail as written)
@@ -39,3 +39,6 @@ Memtest `slow_the_undo_history_is_bounded_by_bytes` passes (0.55 s): no scene fi
 
 ## For the coordinator on the owner's PC
 No gpu-tier test and no picture. Run `cargo xtask quick` and `cargo xtask validate --report --against <S6 tag>` as usual; F1 adds no validation case.
+
+## Tiers run here
+`cargo fmt`, `cargo clippy -p cav-sim --all-targets -- -D warnings`, `cargo test -p cav-sim --lib vehicle::` (87 pass, E1 included) and the slow memtest: all clean. `cargo xtask quick` could not finish on this box: `winit` does not compile (the system GUI libraries could not be installed here, the install command was refused) and pyright reports 4 errors in `python/tests/test_figures.py` (numpy stubs; I did not touch Python). Neither is related to this change; the coordinator should run `cargo xtask quick` on the owner's PC. `origin/main` was merged (already up to date at the last fetch).
