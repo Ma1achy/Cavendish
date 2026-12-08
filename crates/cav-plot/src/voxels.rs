@@ -628,7 +628,12 @@ pub fn lod_legend(
                     .iter()
                     .map(|&l| (l.to_string(), colour(&LodBox { level: l, ..any })))
                     .collect();
-                ("outline · world level", keys)
+                let title = match lod.overlay {
+                    WorldOverlay::Depth => "outline · octree depth",
+                    WorldOverlay::Leaves => "outline · octree leaves",
+                    _ => "outline · world level",
+                };
+                (title, keys)
             }
         });
     }

@@ -90,6 +90,10 @@ pub struct GpuScopeTime {
     pub name: &'static str,
     /// Pass or inner.
     pub level: ScopeLevel,
+    /// Milliseconds of the GPU's clock from the frame's start (the first timestamp of the frame, as
+    /// [`GpuFrameTimes::frame_source`] says) to this scope's first timestamp; places the scope in
+    /// the frame for a timeline.
+    pub start_ms: f64,
     /// Milliseconds of GPU time between its two timestamps.
     pub ms: f64,
 }
@@ -350,9 +354,25 @@ pub fn derive(
     // is absent, not a pass of zero length at the start of the GPU's clock.
     let written = |s: &&ScopeRecord| ticks[s.begin as usize] != 0 || ticks[s.end as usize] != 0;
     let scopes: Vec<ScopeRecord> = scopes.iter().filter(written).copied().collect();
+    // Where the frame starts on the GPU's clock: its own pair's first timestamp, or the earliest
+    // pass scope's (the same rule as the frame's length below).
+    let frame_start_tick = match frame_pair {
+        Some((begin, _)) => ticks[begin as usize],
+        None => scopes
+            .iter()
+            .filter(|s| s.level == ScopeLevel::Pass)
+            .map(|s| ticks[s.begin as usize])
+            .min()
+            .unwrap_or(0),
+    };
     let timed: Vec<GpuScopeTime> = scopes
         .iter()
-        .map(|s| GpuScopeTime { name: s.name, level: s.level, ms: ms(s.begin, s.end) })
+        .map(|s| GpuScopeTime {
+            name: s.name,
+            level: s.level,
+            start_ms: ticks[s.begin as usize].saturating_sub(frame_start_tick) as f64 * period_ns * 1e-6,
+            ms: ms(s.begin, s.end),
+        })
         .collect();
     let (frame_ms, frame_source) = match frame_pair {
         Some((begin, end)) => (ms(begin, end), FrameSource::Encoder),
@@ -702,6 +722,7 @@ impl GpuTimer {
                         times.vertex_invocations = Some(words[at]);
                         times.fragment_invocations = Some(words[at + 1]);
                     }
+                    send_to_live_view(&times, p.submitted);
                     state.results_store.push(times);
                     state.results += 1;
                 }
@@ -710,6 +731,25 @@ impl GpuTimer {
             state.ring.release(i);
         }
     }
+}
+
+/// Hands a read-back frame's scopes to the live viewer's GPU timeline, where the frame starts
+/// `envelope_ms` after the submit (the alignment of [`Alignment`]); a frame with no alignment (the
+/// queue's work-done callback had not run) is not placed, as the trace does not place it.
+fn send_to_live_view(times: &GpuFrameTimes, submitted: Instant) {
+    if !cav_prof::live::enabled() {
+        return;
+    }
+    let Some(alignment) = times.alignment else { return };
+    // The submit's instant on the facade's clock is now minus how long ago it was.
+    let submitted_ns = cav_prof::now_ns().saturating_sub(submitted.elapsed().as_nanos() as u64);
+    let start_ns = submitted_ns + (alignment.envelope_ms * 1e6).round() as u64;
+    let scopes: Vec<cav_prof::live::GpuScope> = times
+        .scopes
+        .iter()
+        .map(|s| cav_prof::live::GpuScope { name: s.name, start_ms: s.start_ms, ms: s.ms })
+        .collect();
+    cav_prof::live::gpu_frame(start_ns, &scopes);
 }
 
 /// One frame's claim on a slot: the indices it has handed out and the scopes it has recorded.
@@ -1051,6 +1091,46 @@ mod tests {
         let mut envelope = f64::INFINITY;
         let missing = derive(0, &without, &ticks, 1.0, Some((6, 7)), Some(9.0), &mut envelope);
         assert!(missing.pass_share() < 0.85, "share {}", missing.pass_share());
+    }
+
+    /// Whether every scope of `times` lies inside the frame (`0 <= start` and `start + ms <= frame`),
+    /// with a tick of slack for the encoder pair's own two timestamps.
+    fn scopes_lie_in_the_frame(times: &GpuFrameTimes) -> bool {
+        times.scopes.iter().all(|s| s.start_ms >= 0.0 && s.start_ms + s.ms <= times.frame_ms + 0.1)
+    }
+
+    #[test]
+    fn scopes_are_placed_from_the_frame_start_for_a_timeline() {
+        // Criterion (TASK-S25-44, written before the code): with the frame pair, a scope's start is
+        // its first tick minus the pair's first tick (scene 100.2 - 100.0 = 0.2 ms, the inner scope
+        // 1.0 ms), the inner scope lies inside the scene pass, and every scope lies inside the
+        // frame. Without the pair the frame starts at the earliest pass (cull, 100.05), so the scene
+        // is 0.15 ms in.
+        let (scopes, ticks) = frame_ticks();
+        let start = |times: &GpuFrameTimes, name: &str| {
+            times.scopes.iter().find(|s| s.name == name).map(|s| s.start_ms).unwrap()
+        };
+        let mut envelope = f64::INFINITY;
+        let with_pair = derive(0, &scopes, &ticks, 1.0, Some((6, 7)), Some(9.0), &mut envelope);
+        assert!((start(&with_pair, "gpu.scene") - 0.2).abs() < 1e-6);
+        assert!((start(&with_pair, "gpu.scene.bricks") - 1.0).abs() < 1e-6);
+        let scene = with_pair.scopes.iter().find(|s| s.name == "gpu.scene").unwrap();
+        let bricks = with_pair.scopes.iter().find(|s| s.name == "gpu.scene.bricks").unwrap();
+        assert!(
+            bricks.start_ms >= scene.start_ms && bricks.start_ms + bricks.ms <= scene.start_ms + scene.ms
+        );
+        assert!(scopes_lie_in_the_frame(&with_pair));
+        let mut envelope = f64::INFINITY;
+        let without_pair = derive(0, &scopes, &ticks, 1.0, None, Some(9.0), &mut envelope);
+        assert!((start(&without_pair, "gpu.scene") - 0.15).abs() < 1e-6);
+        assert!(scopes_lie_in_the_frame(&without_pair));
+        // Control: the origin forgotten (starts left as raw ticks, 100 ms too late) puts scopes
+        // outside the frame, and the check says so.
+        let mut forgotten = with_pair.clone();
+        for s in &mut forgotten.scopes {
+            s.start_ms += 100.0;
+        }
+        assert!(!scopes_lie_in_the_frame(&forgotten));
     }
 
     #[test]

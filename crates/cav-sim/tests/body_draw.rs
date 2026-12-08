@@ -32,6 +32,7 @@ fn extras(scene: &SceneSpec, trees: &[Option<Arc<VoxTree>>]) -> Vec<Extras> {
             Extras {
                 surface: Some(Arc::new(surface(&shape.kind).unwrap())),
                 pieces: piece_surfaces(solid.as_ref(), tree, &all, MAX_DRAWN_TRIANGLES).ok().map(Arc::new),
+                glow: None,
             }
         })
         .collect()
@@ -149,7 +150,7 @@ fn surfaces_past_the_view_s_cap_are_said() {
     let scene = dev::cut_cells();
     let trees = trees(&scene);
     let half = MAX_DRAWN_TRIANGLES / 2 + 1;
-    let with = |s: &Arc<Surface>| Extras { surface: Some(Arc::clone(s)), pieces: None };
+    let with = |s: &Arc<Surface>| Extras { surface: Some(Arc::clone(s)), pieces: None, glow: None };
     let big = Arc::new(Surface { triangles: vec![[Vec3::ZERO, Vec3::X, Vec3::Y]; half], tessellated: false });
     let frame = voxel_frame_drawn(&scene, &trees, &[with(&big), with(&big)], look(BodyDraw::Mesh), 0.0);
     assert!(frame.bodies[0].surface.is_some() && frame.bodies[1].surface.is_none());
