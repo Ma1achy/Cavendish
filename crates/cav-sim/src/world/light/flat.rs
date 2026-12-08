@@ -286,7 +286,7 @@ const NORMALS: [[f32; 3]; 6] =
 /// The corners of face `lobe` of the cube at `centre`, side `side`, counter-clockwise seen from
 /// outside.
 fn face_corners(centre: [f32; 3], side: f32, lobe: usize) -> [[f32; 3]; 4] {
-    let (axis, positive) = (lobe / 2, lobe % 2 == 0);
+    let (axis, positive) = (lobe / 2, lobe.is_multiple_of(2));
     let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
     let hh = 0.5 * side;
     let mut at = centre;
@@ -440,10 +440,10 @@ impl FlatLight {
         if d - reach <= FAR_CELLS * pitch {
             return false;
         }
-        for a in 0..3 {
+        for (a, &q) in ph.iter().enumerate() {
             let lo = row(&self.nodes, g, W_LO + a) as i32;
             let hi = row(&self.nodes, g, W_HI + a) as i32;
-            if lo < ph[a] && ph[a] < hi {
+            if lo < q && q < hi {
                 return false;
             }
         }
@@ -480,8 +480,8 @@ impl FlatLight {
             // The lobes that face the point, judged from the centroid.
             let x = self.vec3(g, 0);
             let mut facing = 0u32;
-            for l in 0..6 {
-                if dot(NORMALS[l], sub(p, x)) > 0.0 {
+            for (l, normal) in NORMALS.iter().enumerate() {
+                if dot(*normal, sub(p, x)) > 0.0 {
                     facing += row(&self.nodes, g, W_COUNTS + l);
                 }
             }
@@ -492,10 +492,10 @@ impl FlatLight {
             nodes += 1;
             for (i, n) in self.normals().iter().enumerate() {
                 let mut e = 0.0;
-                for l in 0..6 {
+                for (l, normal) in NORMALS.iter().enumerate() {
                     let w = self.nf(g, 4 + 4 * l + 3);
                     if w != 0.0 {
-                        e += lambert_point(p, *n, self.vec3(g, 4 + 4 * l), NORMALS[l], w);
+                        e += lambert_point(p, *n, self.vec3(g, 4 + 4 * l), *normal, w);
                     }
                 }
                 let w = self.nf(g, 4 + 4 * 6 + 3);

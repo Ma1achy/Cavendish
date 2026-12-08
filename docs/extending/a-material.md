@@ -151,3 +151,20 @@ face and of the cut's gate is in `cav-core/src/voxel/light.rs`.
 `one_point_per_face_fails_at_three_sides_and_one_point_at_the_centre_at_six`,
 `a_closed_rooms_walls_sum_to_the_cubes_flux`, `a_volume_cell_is_isotropic_and_six_lambert_lobes_are_not`,
 `the_portable_arctangent_matches_the_platforms`, `the_gate_is_the_notes_formula`.
+
+## Lighting the world with it (the light volume, TASK-S21-10)
+
+The GPU light is a clipmap the world's shaders sample; a material's glow reaches it with no change of yours
+beyond the glow itself.
+
+1. `LightScene::flatten()` (`cav-sim/src/world/light/flat.rs`) turns the emitter tree into the words the shader
+   reads; `LightVolume::set_scene` uploads them and `LightVolume::update(gpu, target, ..)` plans the cells that
+   entered the box (a call a frame, budgeted) and `fill` records the compute pass.
+2. `set_fetch` gives the world's shaders where the target is and which box each level holds; `WorldGpu::set_light`
+   (`LightVolume::fetch_group`) is group 1 of the world's pipelines. With no light the dummy group has `on = 0`.
+3. A new colour channel, lobe or leaf rule goes in **three** places that must agree: `light/flat.rs` (the twin), the
+   f64 reference `cav-sim/src/world/light.rs` and `light_volume.wgsl`.
+
+**Holds it:** `flat_tests.rs` (`the_twin_is_within_two_to_the_minus_ten_of_the_reference`, wrong-cosine control),
+`light_volume/tests.rs` (scrolling, unsnapped and dither controls, 60 fixed frames, seam step, shaders valid in
+naga) and, on a GPU, `cav-render/tests/gpu_light.rs`.

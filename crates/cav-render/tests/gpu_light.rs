@@ -169,7 +169,7 @@ fn gpu_the_volume_is_the_cpu_reference_within_two_to_the_minus_ten() {
         let mut rng = Rng(5);
         let mut pairs = Vec::new();
         let mut alpha_ok = true;
-        for k in 0..LEVELS {
+        for (k, level) in levels.iter().enumerate() {
             let b = volume.clipmap().resident(k).unwrap();
             let mut cells: Vec<[i64; 3]> =
                 (0..1500).map(|_| [0, 1, 2].map(|a| b.lo[a] + rng.below(SIDE as u64) as i64)).collect();
@@ -196,11 +196,11 @@ fn gpu_the_volume_is_the_cpu_reference_within_two_to_the_minus_ten() {
                 let cs = cell_metres(PITCH, k);
                 let want = scene.ambient_cube(cell.map(|c| (c as f64 + 0.5) * cs));
                 let t = texel_of(cell, SIDE);
-                for f in 0..6 {
-                    let got = texel(&levels[k], t, f);
+                for (f, wanted) in want.faces.iter().enumerate() {
+                    let got = texel(level, t, f);
                     alpha_ok &= (got[3] > 0.5) == solid(k, cell);
                     for c in 0..3 {
-                        pairs.push((want.faces[f][c], f64::from(got[c])));
+                        pairs.push((wanted[c], f64::from(got[c])));
                     }
                 }
             }
@@ -290,8 +290,8 @@ fn gpu_sixty_frames_at_a_fixed_camera_are_identical() {
         assert!(fills.is_empty(), "frame {frame} filled cells at a fixed camera");
     }
     gpu.wait_idle().unwrap();
-    for k in 0..LEVELS {
-        assert!(first[k] == volume.read_level(&gpu, k).unwrap(), "level {k} changed over 60 frames");
+    for (k, was) in first.iter().enumerate() {
+        assert!(*was == volume.read_level(&gpu, k).unwrap(), "level {k} changed over 60 frames");
     }
     // Control: with the dither, every frame's fill of the same cells would differ (two fills of one
     // volume: the second invalidates and fills again).
@@ -436,7 +436,9 @@ fn gpu_the_fetch_is_its_rust_twin() {
         rx.recv().unwrap().unwrap();
         let data = slice.get_mapped_range().unwrap();
         let out: Vec<[f32; 4]> = data
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|c| {
                 std::array::from_fn(|i| {
                     f32::from_le_bytes([c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]])

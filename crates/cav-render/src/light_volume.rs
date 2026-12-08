@@ -207,10 +207,8 @@ impl Clipmap {
     /// Forgets every cell's value: the whole of every box is to be computed again (the scene
     /// changed). The boxes stay.
     pub fn invalidate(&mut self) {
-        for slot in &mut self.levels {
-            if let Some((b, pending)) = slot {
-                *pending = vec![*b];
-            }
+        for (b, pending) in self.levels.iter_mut().flatten() {
+            *pending = vec![*b];
         }
     }
 

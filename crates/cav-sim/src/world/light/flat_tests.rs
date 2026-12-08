@@ -52,13 +52,13 @@ fn the_layout_is_the_scene() {
     let scene = b.scene(bare());
     let flat = scene.flatten();
     let mut sums = [0u64; 3];
-    for c in 0..3 {
+    for (c, sum) in sums.iter_mut().enumerate() {
         // The faces of colour c, counted from the leaves of the scene.
         for &chunk in scene.chunks.keys() {
-            sums[c] += (0..7).map(|l| scene.leaves_of(chunk, c, l).len() as u64).sum::<u64>();
+            *sum += (0..7).map(|l| scene.leaves_of(chunk, c, l).len() as u64).sum::<u64>();
         }
-        assert_eq!(root_faces(&flat, c), sums[c], "the roots hold every face of colour {c}");
-        assert!(sums[c] > 100);
+        assert_eq!(root_faces(&flat, c), *sum, "the roots hold every face of colour {c}");
+        assert!(*sum > 100);
     }
     // A group's total is its children's, and a small group holds its faces.
     for g in 0..flat.nodes.len() / NODE_VECS {

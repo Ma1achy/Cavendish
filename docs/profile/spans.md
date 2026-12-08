@@ -54,7 +54,6 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
 | `stream.make` | `L2` | `stream` | `[level]` | Voxelising one streamed chunk (`level = 0`) or coarse brick (`level >= 1`) |
 | `world.coarse_surface` | `L2` | `world` | `[level]` | Meshing one coarse brick's smooth surface (surface nets and manifold dual contouring on its fraction field; its 26 neighbours made first) |
-| `lod.cut` | `L2` | `lod` | `[pane]` | Rebuilding a pane's LOD cut draw list and world overlay boxes |
 | `store.region_read` | `L1` | `store` | `[bytes]` | Reading, verifying, and unsealing a `.cavr` region file from disc |
 | `store.region_write` | `L1` | `store` | `—` | Sealing slots and atomically writing a `.cavr` region file to disc |
 | `store.compress` | `L2` | `store` | `[bytes]` | Deflate compression (`miniz_oxide` level 6) of a packed chunk record |
@@ -111,6 +110,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `lod.cuts` | `lod` | `cuts` | `work` | `work` | `work` | `work` | `work` | A pane's LOD cut and world overlay boxes made (about 0.1 µs each, under a span's grain) |
 | `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
 | `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
+| `light.volume_fills` | `light` | `fills` | `work` | `work` | `work` | `work` | `work` | Fill dispatches the GPU light volume recorded in a frame (`LightVolume::fill`) |
+| `light.volume_cells` | `light` | `cells` | `work` | `work` | `work` | `work` | `work` | Clipmap cells the GPU light volume computed (entering slabs only; a scrolled cell is not recomputed) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |

@@ -53,9 +53,7 @@ fn the_shaders_are_valid_wgsl() {
     );
     validate(&fetch).expect("light_fetch.wgsl");
     // Control: a misspelt name is refused.
-    let broken = compute_source()
-        .replace("fn lambert_point", "fn lambert_pointt")
-        .replace("lambert_point(p, n, at", "lambert_point(p, n, at");
+    let broken = compute_source().replace("fn lambert_point", "fn lambert_pointt");
     assert!(validate(&broken).is_err(), "control: a shader that calls a missing function must be refused");
 }
 
@@ -169,9 +167,12 @@ fn lamps(seed: u64, count: usize, span: u64) -> (FlatLight, Lamps) {
     (flat, field)
 }
 
+/// A cell and its bits.
+type Held = ([i64; 3], u32);
+
 struct Run {
     /// What is at each toroidal texel of each level: the cell and the bits.
-    texels: [HashMap<[u32; 3], ([i64; 3], u32)>; LEVELS],
+    texels: [HashMap<[u32; 3], Held>; LEVELS],
     /// Every cell ever computed, with its bits and how many times.
     seen: HashMap<(usize, [i64; 3]), (u32, u32)>,
     /// Cells computed again while still resident and unchanged.
@@ -230,13 +231,13 @@ fn walk(way: Way, steps: usize, seed: u64) -> Run {
             }
         }
         // After the drain every cell of every box holds its own value.
-        for k in 0..LEVELS {
+        for (k, texels) in run.texels.iter().enumerate() {
             let b = map.resident(k).unwrap();
             for z in b.lo[2]..b.hi[2] {
                 for y in b.lo[1]..b.hi[1] {
                     for x in b.lo[0]..b.hi[0] {
                         let cell = [x, y, z];
-                        let at = run.texels[k].get(&texel_of(cell, SIDE_T));
+                        let at = texels.get(&texel_of(cell, SIDE_T));
                         assert_eq!(
                             at.map(|t| t.0),
                             Some(cell),
@@ -392,13 +393,11 @@ fn seam_step(hard: bool, d: [f64; 3]) -> (f64, usize) {
             let p =
                 [pos[0] + normal[0] * 0.5 * cs, pos[1] + normal[1] * 0.5 * cs, pos[2] + normal[2] * 0.5 * cs];
             let f = fetch.level(k, p, 4, &texel);
-            if let Some((pb, pf, pk)) = last {
-                if pk == k {
-                    let scale = f64::from(b[0]).max(1e-9);
-                    let extra = (f64::from(b[0] - pb[0]) - f64::from(f[0] - pf[0])).abs() / scale;
-                    worst = worst.max(extra);
-                    zone += 1;
-                }
+            if let Some((pb, pf, _)) = last.filter(|l| l.2 == k) {
+                let scale = f64::from(b[0]).max(1e-9);
+                let extra = (f64::from(b[0] - pb[0]) - f64::from(f[0] - pf[0])).abs() / scale;
+                worst = worst.max(extra);
+                zone += 1;
             }
             last = Some((b, f, k));
         } else {
