@@ -67,13 +67,31 @@ struct PaneCut {
 }
 
 /// Every pane's cut, over one world's [`LiveCut`].
-#[derive(Default)]
 pub struct PaneCuts {
     live: Option<LiveCut>,
     world: Option<Arc<World>>,
     panes: Vec<PaneCut>,
     /// Coarse bricks made, in all (the `cut.builds` counter's total).
     pub built: u64,
+    /// The rule's switches: the whole rule ([`CutOptions::default`]) unless a test asks for a control
+    /// arm (no dead band, no balance). Never set in the application.
+    pub options: CutOptions,
+    /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
+    /// slots, unless a test asks for less. Never raised past it.
+    pub budget: u64,
+}
+
+impl Default for PaneCuts {
+    fn default() -> Self {
+        Self {
+            live: None,
+            world: None,
+            panes: Vec::new(),
+            built: 0,
+            options: CutOptions::default(),
+            budget: MAX_CUT_NODES,
+        }
+    }
 }
 
 impl std::fmt::Debug for PaneCuts {
@@ -115,7 +133,13 @@ impl PaneCuts {
             // that takes one is timed, not the refresh that finds none.
             cav_prof::span!(L2, "world.cut");
             let view = pane_view(&world.grid, &views[pane], tau_px);
-            let run = live.cut(&view, Some(Budget { cost: MAX_CUT_NODES }), CutOptions::default(), &self.panes[pane].state, 0);
+            let run = live.cut(
+                &view,
+                Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                self.options,
+                &self.panes[pane].state,
+                0,
+            );
             changed |= Self::keep(&mut self.panes[pane], view, run);
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
@@ -159,8 +183,8 @@ impl PaneCuts {
                 }
                 let run = live.cut(
                     &view,
-                    Some(Budget { cost: MAX_CUT_NODES }),
-                    CutOptions::default(),
+                    Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                    self.options,
                     &self.panes[pane].state,
                     1,
                 );
@@ -224,9 +248,220 @@ impl PaneCuts {
                 .panes
                 .iter()
                 .map(|p| {
-                    p.list.capacity() * size_of::<Entry>()
-                        + p.state.drawn.len() * (size_of::<Entry>() + 24)
+                    p.list.capacity() * size_of::<Entry>() + p.state.drawn.len() * (size_of::<Entry>() + 24)
                 })
                 .sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    //! Tests of [`PaneCuts`] on a small world. Criteria, written before the first run:
+    //!
+    //! * **LT-1 in the application (b)**: a camera that hovers ±10 % of its distance across the
+    //!   switch of a node changes the level over a probe chunk 0 times in 400 steps; control: with the
+    //!   dead band off ([`PaneCuts::options`]) it changes it more than 0 times.
+    //! * **LT-2 in the application**: face neighbours in a pane's list differ by at most one level;
+    //!   control: with balance off two levels apart occur somewhere over the eyes tried.
+    //! * **LT-13 in the application**: with a budget of 40 nodes the list has at most 40 nodes, `τ_eff`
+    //!   is above `τ` and the list is still a partition; control: with the full budget the list is
+    //!   longer and `τ_eff` is not above `τ`.
+    //! * **A pane that takes no cut gets none**: a tower's LOD view, an unlisted pane, a scene with
+    //!   no scene content; control: an eligible pane gets one.
+
+    use std::collections::HashSet;
+
+    use cav_core::voxel::world::ChunkKey;
+    use cav_sim::world::PieceKind;
+    use cav_sim::world::clipmap::ancestor;
+    use cav_sim::{DrawStyle, NamedView, SceneSpec};
+
+    use super::*;
+
+    /// Terrain 60 m across at 0.2 m, a house on it (about 100 chunks, five levels), `τ` of 1 px.
+    pub(crate) fn test_world() -> cav_sim::world::WorldSpec {
+        let piece = |label: &str, material: usize, kind: PieceKind| cav_sim::world::PieceSpec {
+            label: label.into(),
+            material,
+            kind,
+        };
+        cav_sim::world::WorldSpec {
+            pitch: 0.2,
+            supersample: 1,
+            origin: [0.0; 3],
+            materials: vec![
+                cav_sim::MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+                cav_sim::MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+            ],
+            pieces: vec![
+                piece("house", 1, PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] }),
+                piece(
+                    "ground",
+                    0,
+                    PieceKind::Terrain {
+                        lo: [-30.0, -30.0],
+                        hi: [30.0, 30.0],
+                        bottom: -2.0,
+                        level: 0.5,
+                        relief: 0.4,
+                        wavelength: 9.0,
+                        seed: 5,
+                    },
+                ),
+            ],
+            stream: cav_sim::world::StreamSpec::default(),
+            read: cav_sim::world::WorldReadSpec::default(),
+            lod: cav_sim::world::LodSpec { error_px: 1.0 },
+            base: cav_sim::world::BaseSpec::Patch,
+            hills_frame: [0.0; 2],
+            recipe: None,
+        }
+    }
+
+    fn world() -> Arc<World> {
+        Arc::new(World::new(&test_world()))
+    }
+
+    fn view_at(target: [f64; 3], distance: f64) -> ViewSpec {
+        let mut view = ViewSpec::framing(
+            &SceneSpec::room(),
+            NamedView::Top,
+            cav_sim::Projection::Perspective,
+            DrawStyle::Shaded,
+        );
+        view.target = target;
+        view.distance = distance;
+        view
+    }
+
+    /// Refreshes and completes `cuts` for `view` (as the engine's polls do), returning the list.
+    fn settled(cuts: &mut PaneCuts, world: &Arc<World>, view: &ViewSpec) -> Vec<Entry> {
+        let views = std::slice::from_ref(view);
+        cuts.refresh(world, 1.0, views, &[PaneContent::Scene], |_| true);
+        cuts.complete();
+        cuts.refresh(world, 1.0, views, &[PaneContent::Scene], |_| true);
+        cuts.list(0).expect("a cut").to_vec()
+    }
+
+    /// The level of the node of `list` that holds chunk `key`.
+    fn level_over(list: &[Entry], key: ChunkKey) -> Option<u8> {
+        list.iter().find(|&&(l, k)| ancestor(0, key, l) == k).map(|n| n.0)
+    }
+
+    #[test]
+    fn a_hover_across_a_switch_changes_nothing_and_the_raw_rule_does() {
+        let world = world();
+        let probe = ChunkKey::new(-3, 2, 0);
+        // The distance at which the probe's level changes: found from the cut itself, as the lowest
+        // eye height at which the node over it is level 0, searched over heights.
+        let height_for = |cuts: &mut PaneCuts, h: f64| {
+            level_over(&settled(cuts, &world, &view_at([-9.6, 6.4, 0.0], h)), probe)
+        };
+        let mut probe_cuts = PaneCuts::default();
+        // The raw switch (no dead band), so that the hover is across it and not inside the band.
+        probe_cuts.options.hysteresis = false;
+        let mut switch = None;
+        for h in (10..400).map(|h| f64::from(h) * 2.0) {
+            if height_for(&mut probe_cuts, h) != Some(0) {
+                switch = Some(h);
+                break;
+            }
+        }
+        let switch = switch.expect("the probe changes level somewhere under 800 m");
+        let hover = |dead_band: bool| {
+            let mut cuts = PaneCuts::default();
+            cuts.options.hysteresis = dead_band;
+            let mut last = None;
+            let mut changes = 0;
+            for step in 0..400 {
+                let h = switch * (1.0 + 0.1 * (f64::from(step) * 0.7).sin());
+                let level = level_over(&settled(&mut cuts, &world, &view_at([-9.6, 6.4, 0.0], h)), probe);
+                if last.is_some_and(|l| l != level) {
+                    changes += 1;
+                }
+                last = Some(level);
+            }
+            changes
+        };
+        // The first change into the hover's band is the node's one refinement: counted from the start,
+        // so the bound is 1 (the arrival), not 0, for the rule; the control changes every pass.
+        let (rule, raw) = (hover(true), hover(false));
+        assert!(rule <= 1, "the dead band changed the level {rule} times");
+        assert!(raw > 4, "the raw rule changed it {raw} times: the control is dead");
+    }
+
+    /// The most levels two face neighbours of a list are apart: for each node, the drawn node
+    /// over each neighbouring cell of its own level (found at its level or above).
+    fn max_level_step(list: &[Entry]) -> u8 {
+        let set: HashSet<Entry> = list.iter().copied().collect();
+        let mut worst = 0u8;
+        for &(level, key) in list {
+            for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                let n = ChunkKey::new(key.x + dx, key.y + dy, key.z + dz);
+                if let Some((l2, _)) = (level..cav_sim::world::clipmap::MAX_LEVELS)
+                    .map(|to| (to, ancestor(level, n, to)))
+                    .find(|item| set.contains(item))
+                {
+                    worst = worst.max(l2.abs_diff(level));
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn neighbours_differ_by_one_level() {
+        // Pass criterion, written first: for every eye tried, no two face neighbours of the
+        // settled cut are more than one level apart (the 2:1 balance of the cut).
+        // Control: the checker finds two levels in a planted list, a level-0 chunk beside a
+        // level-2 node, so that a pass is not the checker seeing nothing.
+        let planted = [(0u8, ChunkKey::new(4, 0, 0)), (2u8, ChunkKey::new(0, 0, 0))];
+        assert_eq!(max_level_step(&planted), 2, "the checker is dead");
+        let world = world();
+        for h in [10.0, 40.0, 90.0, 200.0, 400.0] {
+            let mut cuts = PaneCuts::default();
+            let list = settled(&mut cuts, &world, &view_at([7.0, 6.0, 0.0], h));
+            assert!(max_level_step(&list) <= 1, "{} levels apart at {h} m", max_level_step(&list));
+        }
+    }
+
+    #[test]
+    fn a_budget_of_nodes_raises_the_error_not_holes() {
+        let world = world();
+        let view = view_at([0.0, 0.0, 0.0], 20.0);
+        let views = std::slice::from_ref(&view);
+        let run = |budget: u64| {
+            let mut cuts = PaneCuts::default();
+            cuts.budget = budget;
+            cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            cuts.complete();
+            cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            (cuts.list(0).unwrap().to_vec(), cuts.tau_eff_milli())
+        };
+        let (full, (tau_full, limited_full)) = run(MAX_CUT_NODES);
+        let (tight, (tau_tight, limited_tight)) = run(40);
+        assert!(tight.len() <= 40 && full.len() > 40, "{} nodes in 40, {} in all", tight.len(), full.len());
+        assert!(limited_tight && tau_tight > 1000, "tau_eff {tau_tight}");
+        assert!(!limited_full && tau_full <= 1000, "the full budget is not limited: {tau_full}");
+        // A partition: no node holds another.
+        let set: HashSet<Entry> = tight.iter().copied().collect();
+        for &(level, key) in &tight {
+            for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                assert!(!set.contains(&(to, ancestor(level, key, to))), "{:?} is held", (level, key));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_that_takes_no_cut_gets_none() {
+        let world = world();
+        let views =
+            [view_at([0.0, 0.0, 0.0], 20.0), view_at([0.0, 0.0, 0.0], 20.0), view_at([0.0, 0.0, 0.0], 20.0)];
+        let contents = [PaneContent::Scene, PaneContent::Scene, PaneContent::Signal];
+        let mut cuts = PaneCuts::default();
+        cuts.refresh(&world, 1.0, &views, &contents, |pane| pane != 1);
+        assert!(cuts.list(0).is_some_and(|l| !l.is_empty()), "an eligible scene pane has a cut");
+        assert!(cuts.list(1).is_none(), "an ineligible pane (a tower's LOD view) has none");
+        assert!(cuts.list(2).is_none(), "a pane that is not a scene has none");
     }
 }

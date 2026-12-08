@@ -205,6 +205,20 @@ enum Fixes {
     /// A brick in the seams' band dithered even where nothing finer is drawn under it
     /// (`WorldGpu::band_dithered_without_finer`, TASK-S25-19).
     BandDitheredWithoutFiner,
+    /// The camera's pane draws and the streaming wants the cut (`cav_sim::world::cut`,
+    /// TASK-S25-63), not the clipmap: what the application draws now, every fix on.
+    Cut,
+    /// [`Self::Cut`] with the streaming dropping what is no longer wanted at once and the
+    /// renderer standing in only what it has a copy of: the cut's control (its handover is the
+    /// stand-ins until TASK-S25-60 replaces them).
+    CutWithoutStandIns,
+}
+
+impl Fixes {
+    /// Whether the camera draws the cut.
+    fn cut(self) -> bool {
+        matches!(self, Self::Cut | Self::CutWithoutStandIns)
+    }
 }
 
 /// What one flight found: frames, the frames with a hole, the hole pixels in all and in the
@@ -260,12 +274,14 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
     let mut bare = spec.clone();
     bare.array.towers.clear();
     let mut streaming = Streaming::default();
-    streaming.without_stand_ins = fixes == Fixes::NoStreamingStandIns;
+    streaming.use_cut = fixes.cut();
+    streaming.without_stand_ins = matches!(fixes, Fixes::NoStreamingStandIns | Fixes::CutWithoutStandIns);
     streaming.stand_ins_go_when_handed_out = fixes == Fixes::StandInsGoWhenHandedOut;
     let off_frame = builds == OFF_FRAME;
     {
         let mut world = renderer.world_parts().1.lock().unwrap();
-        world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
+        world.without_resident_stand_ins =
+            matches!(fixes, Fixes::NoResidentStandIns | Fixes::CutWithoutStandIns);
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
@@ -276,7 +292,15 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         renderer.set_background_meshing(true);
     }
     let contents = [PaneContent::Scene];
-    let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
+    let draw = |view: &ViewSpec,
+                world: Option<&cav_sim::world::clipmap::WorldFrame>,
+                cut: Option<&[cav_engine::world::Entry]>,
+                complete: bool| {
+        // The camera's cut, handed over as the engine hands it (`LodFrame::cut`).
+        let lod = cut.map(|list| cav_sim::world::lod_view::LodFrame {
+            cut: Some(list.to_vec()),
+            ..Default::default()
+        });
         let frame = cav_render::Frame {
             scene: &bare,
             view,
@@ -286,7 +310,7 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             span: None,
             voxels: None,
             world,
-            lod: None,
+            lod: lod.as_ref(),
         };
         if complete {
             renderer.draw_complete(gpu, &target, frame).unwrap();
@@ -296,15 +320,19 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         gpu.read_rgba8(target.texture()).unwrap()
     };
     let first = camera_at(&template, path, 0.0, 0.0);
-    let empty = draw(&first, None, true);
+    let empty = draw(&first, None, None, true);
     let sky = [empty[0], empty[1], empty[2]];
     assert!(empty.chunks(4).all(|p| p[..3] == sky), "the bare scene is the background alone");
     // The first view made whole and drawn whole, as a load does.
     streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
     while streaming.pending() > 0 {
         streaming.step(usize::MAX, f64::INFINITY);
+        // What a cut learnt changes what the camera wants: the engine's poll asks again.
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+        }
     }
-    draw(&first, streaming.frame(), true);
+    draw(&first, streaming.frame(), streaming.cut_list(0), true);
     let mut flight = Flight::default();
     let mut previous = first.clone();
     let mut worst_rgba = Vec::new();
@@ -321,7 +349,10 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         } else {
             streaming.step(builds, f64::INFINITY);
         }
-        let rgba = draw(&view, streaming.frame(), false);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        }
+        let rgba = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         let mask = holes(&rgba, size, sky);
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
@@ -381,13 +412,19 @@ fn picture(name: &str) -> Option<String> {
 /// `high`, `spin`) so that each stays well inside its five-minute watchdog under CPU load
 /// (TASK-S25-34: the nine flights together took 282 s over the terrain and 225 s over town).
 fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
+    no_holes_with(scene, builds, paths, Fixes::All);
+}
+
+/// [`no_holes`] with the application's wants named: the clipmap's ([`Fixes::All`]) or the cut's
+/// ([`Fixes::Cut`], TASK-S25-63).
+fn no_holes_with(scene: &str, builds: usize, paths: &[(&str, Path)], fixes: Fixes) {
     let spec = cav_sim::load(scene).expect("a dev scene");
     let mut found = Vec::new();
     for &(name, path) in paths {
         for speed in [10.0, 40.0, 160.0] {
             let started = std::time::Instant::now();
-            let label = format!("{scene}-{name}-{speed}-{builds}");
-            let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
+            let label = format!("{scene}-{name}-{speed}-{builds}{}", if fixes.cut() { "-cut" } else { "" });
+            let flight = fly(&spec, path, speed, builds, fixes, picture(&label).as_deref());
             println!("G1 {label}: {flight:?} in {:.1} s", started.elapsed().as_secs_f64());
             assert_eq!(flight.frames, 240);
             if flight.holes > 0 {
@@ -399,6 +436,59 @@ fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
 }
 
 const ALL_PATHS: [(&str, Path); 3] = [("low", LOW), ("high", HIGH), ("spin", SPIN)];
+
+// The same flights with the cut as the application's wants (TASK-S25-63): G1 for what the
+// application draws. Not run where they were written (no GPU): the owner's PC runs them.
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_low() {
+    no_holes_with("town", NATIVE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_high() {
+    no_holes_with("town", NATIVE, &[("high", HIGH)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_spin() {
+    no_holes_with("town", NATIVE, &[("spin", SPIN)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate() {
+    no_holes_with("town", PAGE, &ALL_PATHS, Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_a_terrain_low() {
+    no_holes_with("stress-1e10", NATIVE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_a_terrain_spin() {
+    no_holes_with("stress-1e10", NATIVE, &[("spin", SPIN)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_control() {
+    // The cut's handover is the stand-ins (until TASK-S25-60): without them a flight at a page's
+    // rate has holes in some frame, as the clipmap's controls do. If this finds none, the tests
+    // above could not fail.
+    let town = cav_sim::load("town").expect("town");
+    let terrain = cav_sim::load("stress-1e10").expect("stress-1e10");
+    let flights =
+        [(&town, "town", HIGH, 40.0), (&terrain, "terrain", SPIN, 10.0), (&terrain, "terrain", LOW, 160.0)];
+    let mut tried = Vec::new();
+    let found = flights.iter().any(|(spec, name, path, speed)| {
+        let label = format!("{name}-control-cut-without-stand-ins");
+        let flight = fly(spec, *path, *speed, PAGE, Fixes::CutWithoutStandIns, picture(&label).as_deref());
+        println!("G1 control CutWithoutStandIns {name} {speed} m/s: {flight:?}");
+        tried.push(flight.frames_with);
+        flight.frames_with > 0
+    });
+    assert!(found, "the cut without stand-ins finds no hole in any flight: frames with holes {tried:?}");
+}
 
 #[test]
 fn gpu_no_holes_while_flying_over_town_low() {

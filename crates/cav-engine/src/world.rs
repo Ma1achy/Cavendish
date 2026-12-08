@@ -914,12 +914,7 @@ mod tests {
 
     /// Steps `streaming` until nothing is queued, in flight or unknown in the cuts, asking for the
     /// wants again whenever a step changed a cut (what the engine's `poll` does).
-    fn settle_cut(
-        streaming: &mut Streaming,
-        spec: &SceneSpec,
-        views: &[ViewSpec],
-        contents: &[PaneContent],
-    ) {
+    fn settle_cut(streaming: &mut Streaming, spec: &SceneSpec, views: &[ViewSpec], contents: &[PaneContent]) {
         for _ in 0..100_000 {
             if streaming.take_cut_dirty() {
                 streaming.refresh(spec, views, contents);
@@ -932,45 +927,11 @@ mod tests {
         panic!("the streaming did not settle");
     }
 
-    /// The world the cut tests use: terrain 60 m across at 0.2 m, a house and a wall on it (about
-    /// 100 chunks, five levels), no towers (their chunks are wanted by every view), and `τ` of 1 px
-    /// so that the cut has levels near and far.
+    /// The world the cut tests use ([`cuts::tests::test_world`]), as a scene with no towers (their
+    /// chunks are wanted by every view).
     fn cut_spec() -> SceneSpec {
-        use cav_sim::world::{PieceKind, PieceSpec};
-        let piece =
-            |label: &str, material: usize, kind: PieceKind| PieceSpec { label: label.into(), material, kind };
         let mut spec = SceneSpec::room();
-        spec.world = Some(cav_sim::world::WorldSpec {
-            pitch: 0.2,
-            supersample: 1,
-            origin: [0.0; 3],
-            materials: vec![
-                cav_sim::MaterialSpec::plain("soil", 1800.0, "#78b45a"),
-                cav_sim::MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
-            ],
-            pieces: vec![
-                piece("house", 1, PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] }),
-                piece(
-                    "ground",
-                    0,
-                    PieceKind::Terrain {
-                        lo: [-30.0, -30.0],
-                        hi: [30.0, 30.0],
-                        bottom: -2.0,
-                        level: 0.5,
-                        relief: 0.4,
-                        wavelength: 9.0,
-                        seed: 5,
-                    },
-                ),
-            ],
-            stream: cav_sim::world::StreamSpec::default(),
-            read: cav_sim::world::WorldReadSpec::default(),
-            lod: cav_sim::world::LodSpec { error_px: 1.0 },
-            base: cav_sim::world::BaseSpec::Patch,
-            hills_frame: [0.0; 2],
-            recipe: None,
-        });
+        spec.world = Some(cuts::tests::test_world());
         spec.array.towers.clear();
         spec
     }
@@ -1011,7 +972,10 @@ mod tests {
         clip.refresh(&spec, &views, &contents);
         settle(&mut clip);
         assert!(clip.cut_list(0).is_none(), "the control makes no cut");
-        assert!(!resident_in_cut(clip.frame().unwrap(), &nodes), "the clipmap's wants are the cut's: the control is dead");
+        assert!(
+            !resident_in_cut(clip.frame().unwrap(), &nodes),
+            "the clipmap's wants are the cut's: the control is dead"
+        );
     }
 
     #[test]
@@ -1060,7 +1024,10 @@ mod tests {
         let away = [view_above([5.0, 5.0, 0.0], 3000.0)];
         s.refresh(&spec, &away, &contents);
         settle_cut(&mut s, &spec, &away, &contents);
-        assert!(s.cut_list(0).unwrap() != &before[..], "a climb to 3 km changed nothing: the control is dead");
+        assert!(
+            s.cut_list(0).unwrap() != &before[..],
+            "a climb to 3 km changed nothing: the control is dead"
+        );
     }
 
     #[test]
