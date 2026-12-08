@@ -51,10 +51,20 @@ def spacing(dt: float) -> tuple[int, float]:
     return n, CYCLE / n
 
 
+def sampled_pass(first: tuple[float, float, float], last: tuple[float, float, float], speed: float) -> str:
+    """The motion of a source that is at `first` at the first sample's pi pulse (T) and at `last` at the
+    last one's, moving at `speed` throughout each shot's whole flight: it sets off at 0, a half-sequence
+    T before the first pi pulse, from `first` less T of travel, and stops T of travel beyond `last`
+    (a shot's arms are in the field from launch to readout, pi +- T). Sample `j`'s pi pulse is `j dt` later."""
+    a, b = np.array(first), np.array(last)
+    u = (b - a) / np.linalg.norm(b - a)
+    return C.pass_motion(tuple(a - u * speed * T), tuple(b + u * speed * T), 0.0, speed)  # type: ignore[arg-type]
+
+
 def moving_samples(name: str, source: str, n: int, samples: int, shift: float = 0.0, reuse: bool = False) -> np.ndarray:
     """The flight phase of `samples` shots whose pi pulses are `dt = 2/n` apart, from `n` towers at the
-    origin with offsets `k dt + shift` (a tower shoots every 2 s). `source` is the body, whose pass
-    must start at `T` so that sample `j`'s pi pulse (launch `j dt`, plus T) finds it `v j dt` along."""
+    origin with offsets `k dt + shift` (a tower shoots every 2 s). `source` is the body, whose pass (`sampled_pass`)
+    sets off at 0, so that sample `j`'s pi pulse (launch `j dt`, plus T) finds it `v j dt` along."""
     dt = CYCLE / n
     duration = (samples - 1) * dt + 2.0 * T + 0.5
     shots = C.run(name, duration, [((0.0, 0.0, 0.0), k * dt + shift) for k in range(n)], [source], reuse)
@@ -122,7 +132,7 @@ def one_pass(d: float, z: float, v: float, tag: str = "map", speed_error: float 
     n, dt = spacing(reach / v / 120.0)
     samples = int(math.floor(2.0 * reach / (v * dt))) + 1
     along = -reach + v * dt * np.arange(samples)
-    body = C.point("m", 1000.0, C.pass_motion((d, -reach, z), (d, reach, z), T, v * speed_error))
+    body = C.point("m", 1000.0, sampled_pass((d, -reach, z), (d, reach, z), v * speed_error))
     fl = moving_samples(f"{tag}-d{d:g}-z{z:g}-v{v:.3f}", body, n, samples)
     fr = frozen_samples(f"{tag}-fz-d{d:g}-z{z:g}-v{v:.3f}", C.point("m", 1000.0, C.static_motion((0.0, 0.0, 0.0))),
                         np.stack([np.full(samples, d), along, np.full(samples, z)], axis=1))
@@ -184,14 +194,144 @@ def pass_map() -> None:
     ctrl_fails = bool(max(cratio.max(), 1.0 / cratio.min()) > 1.2)
     check_map["F2_pass"] = bool(ok and ctrl_fails)
     out["F2"] = check_map
-    out["seconds"] = time.perf_counter() - t0
+    print(f"{time.perf_counter() - t0:.0f} s")  # not in the JSON: the data are reproducible bytes (F6)
     write("flight-map.json", out)
     print({k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a != "crossings"})
            for k, v in check_map.items()})
 
 
+# ------------------------------------------------------------------ meshes (downloaded, never committed)
+
+def study():  # type: ignore[no-untyped-def]
+    """The shapes study's library (its meshes are downloaded, pinned by SHA-256, into its git-ignored .cache/)."""
+    sys.path.insert(0, str(STUDY))
+    import shapes_lib  # noqa: PLC0415
+
+    return shapes_lib
+
+
+def prepared(name: str) -> tuple[np.ndarray, np.ndarray, float, dict[str, str]]:
+    """A study mesh with its centre of mass at the origin: (vertices, triangles, mass in kg at 2700 kg/m^3,
+    and the SHA-256 of the prepared vertices (float64 little-endian) and triangles (int64))."""
+    import hashlib  # noqa: PLC0415
+
+    lib = study()
+    mesh = lib.mesh_by_name(name)
+    vol, cen, _, _ = lib.body_moments(mesh.tris)
+    verts = np.ascontiguousarray(mesh.verts - cen[None, :], dtype="<f8")
+    faces = np.ascontiguousarray(mesh.faces, dtype="<i8")
+    sha = {"vertices_sha256": hashlib.sha256(verts.tobytes()).hexdigest(),
+           "triangles_sha256": hashlib.sha256(faces.tobytes()).hexdigest()}
+    return verts, faces, RHO * float(vol), sha
+
+
+# ------------------------------------------------------------------ panel (b), Spot walking past
+
+SPOT_SPEED, SPOT_OFFSET = 1.4, 2.0
+POSE_TAGS = {"upright": "up", "turned 90° about z": "turned", "on its side (90° about x)": "side"}
+
+
+def spot() -> None:
+    t0 = time.perf_counter()
+    lib = study()
+    verts, faces, mass, sha = prepared("spot")
+    times = np.round(np.arange(-6.0, 6.0 + 1e-9, 0.1), 10)  # the pi pulse's time from closest approach
+    n, dt = spacing(0.1)
+    assert abs(dt - 0.1) < 1e-12
+    samples = len(times)
+    reach = SPOT_SPEED * 6.0
+    along = SPOT_SPEED * times
+    out: dict[str, object] = {"t": times.tolist(), "mass_kg": mass, "triangles": len(faces), "speed_m_s": SPOT_SPEED,
+                              "offset_m": SPOT_OFFSET, "poses": {}, "mesh": sha,
+                              "source": "cav run: Spot as an Exact body (the closed form), flight against frozen"}
+    rotations = {"upright": np.eye(3), "turned 90° about z": lib.rot_about(np.array([0, 0, 1.0]), 90.0),
+                 "on its side (90° about x)": lib.rot_about(np.array([1.0, 0, 0]), 90.0)}
+    track = ((SPOT_OFFSET, -reach, 0.0), (SPOT_OFFSET, reach, 0.0))
+    positions = np.stack([np.full(samples, SPOT_OFFSET), along, np.zeros(samples)], axis=1)
+    for pose, rot in rotations.items():
+        v = verts @ rot.T
+        tag = POSE_TAGS[pose]
+        move = C.solid("spot", mass, sampled_pass(*track, SPOT_SPEED), v, faces, "Exact")
+        fl = moving_samples(f"spot-{tag}-flight", move, n, samples)
+        rest = C.solid("spot", mass, C.static_motion((0.0, 0.0, 0.0)), v, faces, "Exact")
+        fr = frozen_samples(f"spot-{tag}-frozen", rest, positions)
+        out["poses"][pose] = {"flight": fl.tolist(), "frozen": fr.tolist()}  # type: ignore[index]
+        print(f"spot {pose}: peak flight {np.abs(fl).max():.4f} frozen {np.abs(fr).max():.4f} "
+              f"({time.perf_counter() - t0:.0f} s)", flush=True)
+    move = C.point("point", mass, sampled_pass(*track, SPOT_SPEED))
+    fl = moving_samples("spot-point-flight", move, n, samples)
+    fr = frozen_samples("spot-point-frozen", C.point("point", mass, C.static_motion((0.0, 0.0, 0.0))), positions)
+    out["poses"]["point mass"] = {"flight": fl.tolist(), "frozen": fr.tolist()}  # type: ignore[index]
+    # F3 against the research's walkpast-spot.json.
+    research = json.loads((FLIGHT / "walkpast-spot.json").read_text(encoding="utf-8"))
+    f3 = {}
+    for pose in [*rotations, "point mass"]:
+        ours = np.array(out["poses"][pose]["flight"])  # type: ignore[index]
+        theirs = np.array(research["poses"][pose]["flight"])
+        lead = np.array(research["poses"][pose]["leading"])
+        f3[pose] = {"peak_cavendish": float(np.abs(ours).max()), "peak_research": float(np.abs(theirs).max()),
+                    "peak_relative_diff": float(abs(np.abs(ours).max() - np.abs(theirs).max()) / np.abs(theirs).max()),
+                    "max_abs_diff_rad": float(np.abs(ours - theirs).max()),
+                    "control_leading_peak_relative_diff":
+                        float(abs(np.abs(lead).max() - np.abs(ours).max()) / np.abs(ours).max())}
+    out["F3"] = f3
+    print(f"{time.perf_counter() - t0:.0f} s")  # not in the JSON: the data are reproducible bytes (F6)
+    write("flight-spot.json", out)
+    print(json.dumps(f3, indent=1))
+
+
+# ------------------------------------------------------------------ panel (c), the moving torus
+
+TORUS_SPEED, TORUS_Y, TORUS_H = 1.0, 2.9, 0.1
+
+
+def torus() -> None:
+    t0 = time.perf_counter()
+    lib = study()
+    mesh = lib.torus_mesh()
+    vol, cen, _, _ = lib.body_moments(mesh.tris)
+    mass = RHO * float(vol)
+    verts = np.ascontiguousarray(mesh.verts - cen[None, :])
+    xs = np.round(np.arange(-4.0, 4.0 + 1e-9, 0.25), 10)
+    n, dt = spacing(0.25 / TORUS_SPEED)
+    samples = len(xs)
+    track = ((xs[0], TORUS_Y, 0.0), (xs[-1], TORUS_Y, 0.0))
+    positions = np.stack([xs, np.full(samples, TORUS_Y), np.zeros(samples)], axis=1)
+    reads: dict[str, dict[str, np.ndarray]] = {}
+    for rep in ("Exact", "Centroid", "Second", "Sampled", "Fill"):
+        move = C.solid("torus", mass, sampled_pass(*track, TORUS_SPEED), verts, mesh.faces, rep, TORUS_H)
+        rest = C.solid("torus", mass, C.static_motion((0.0, 0.0, 0.0)), verts, mesh.faces, rep, TORUS_H)
+        reads[rep] = {"flight": moving_samples(f"torus-{rep}-flight", move, n, samples),
+                      "frozen": frozen_samples(f"torus-{rep}-frozen", rest, positions)}
+        print(f"torus {rep}: {time.perf_counter() - t0:.0f} s", flush=True)
+    out: dict[str, object] = {"x": xs.tolist(), "speed_m_s": TORUS_SPEED, "h": TORUS_H, "mass_kg": mass,
+                              "triangles": len(mesh.faces), "centre_y_m": TORUS_Y,
+                              "signal": {k: v.tolist() for k, v in reads["Exact"].items()},
+                              "source": "cav run: the torus read Centroid (c) and Second (d) against Exact"}
+    for key, rep in (("c", "Centroid"), ("d", "Second"), ("sampled", "Sampled"), ("fill", "Fill")):
+        out[key] = {r: (reads[rep][r] - reads["Exact"][r]).tolist() for r in ("flight", "frozen")}
+    research = json.loads((FLIGHT / "torus-body.json").read_text(encoding="utf-8"))
+    big = lambda a: float(np.abs(np.array(a)).max())  # noqa: E731
+    c_f, d_f = np.abs(np.array(out["c"]["flight"])), np.abs(np.array(out["d"]["flight"]))  # type: ignore[index]
+    mask = c_f > 1e-9
+    f4 = {"c_max": float(c_f.max()), "d_max": float(d_f.max()),
+          "research_c_max": big(research["c"]["flight"]), "research_d_max": big(research["d"]["flight"]),
+          "ordering_d_below_c_where_c_above_1e-9": bool(np.all(d_f[mask] < c_f[mask])),
+          "signal_peak": big(out["signal"]["flight"]),  # type: ignore[index]
+          "research_signal_peak": big(research["signal"]["flight"]),
+          "control_sampled_max": big(out["sampled"]["flight"])}  # type: ignore[index]
+    f4["c_ratio_to_research"] = f4["c_max"] / f4["research_c_max"]
+    f4["d_ratio_to_research"] = f4["d_max"] / f4["research_d_max"]
+    f4["pass"] = bool(f4["ordering_d_below_c_where_c_above_1e-9"] and 1 / 3 <= f4["c_ratio_to_research"] <= 3
+                      and 1 / 3 <= f4["d_ratio_to_research"] <= 3 and f4["control_sampled_max"] > f4["c_max"])
+    out["F4"] = f4
+    print(f"{time.perf_counter() - t0:.0f} s")  # not in the JSON: the data are reproducible bytes (F6)
+    write("flight-torus.json", out)
+    print(json.dumps(f4, indent=1))
+
+
 def main() -> None:
-    steps = {"check": check, "map": pass_map}
+    steps = {"check": check, "map": pass_map, "spot": spot, "torus": torus}
     for name in sys.argv[1:] or list(steps):
         steps[name]()
 

@@ -65,7 +65,7 @@ def main() -> None:
                 b.plot(research["t"], research["poses"][pose]["leading"], color=S.SERIES[k], lw=0.8, ls=":")
         b.set_xlabel("time of the π pulse (s)")
         b.set_ylabel("phase (rad)")
-        b.set_title("(b) Spot walking past, 2 m", fontsize=8)
+        b.set_title("(b) Spot walking past, 2 m (dotted: leading, research)", fontsize=7.5)
         b.legend(fontsize=6, loc="lower left")
 
     world = load(FP / "torus-world.json")
@@ -95,7 +95,7 @@ def main() -> None:
                         label=f"({kind}) flight")
             if old is not None:
                 tp.semilogy(old["x"], np.maximum(np.abs(old[kind]["leading"]), 1e-14), color=colour, ls=":", lw=1.0,
-                            label=f"({kind}) leading")
+                            label=f"({kind}) leading, research")
         tp.set_xlabel("torus centre along the track (m), 1 m/s")
         tp.set_ylabel("|phase error| (rad)")
         tp.set_title("(c) torus, body-frame voxels, h = 0.1 m", fontsize=8)
