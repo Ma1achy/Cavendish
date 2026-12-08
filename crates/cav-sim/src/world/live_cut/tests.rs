@@ -1,0 +1,193 @@
+//! Tests of [`LiveCut`]. The criteria were written before any was run:
+//!
+//! 1. **The rule, unchanged.** With all the allowance it needs, the nodes of levels 1 and up are
+//!    exactly those of `select` over a `WorldCut` (the same eye, view and state); the live cut
+//!    differs only in drawing a chunk that pieces reach but that voxelises empty (it never builds
+//!    one), so its level-0 nodes are a superset. Control: no allowance gives the roots alone.
+//! 2. **Never a hole, however little it may build.** At every allowance from 0 up, the drawn set is
+//!    a partition of what the pieces reach (0 holes, 0 overlaps); `built` is at most the allowance;
+//!    and asking again with the same view, a node at a time, reaches the full cut with
+//!    `provisional == 0` in a bounded number of calls (at most the nodes of the full cut's ancestors).
+//!    Control: a source that drops what it cannot make (the unknown node left out) has holes.
+//! 3. **Kept, not remade.** A second cut of the same view builds 0 bricks; the memo holds a few
+//!    bytes a node, and the pyramid cache never keeps more than `MAX_KEPT_BRICKS` bricks after a cut.
+//! 4. **The budget is in nodes.** With a budget of 40 nodes the cost is at most 40, `tau_eff` is
+//!    above `τ`, and the cut is still a partition. Control: no budget draws more than 40.
+//! 5. **The same on every call.** Two fresh live cuts of one world give the same cut (a pure function
+//!    of the world, the view and the state).
+
+use std::sync::Arc;
+
+use cav_core::Vec3;
+use cav_core::voxel::world::ChunkKey;
+
+use super::*;
+use crate::MaterialSpec;
+use crate::world::cut::{CutOptions, CutState, WorldCut, partition_defects, select};
+use crate::world::tests::world_of;
+use crate::world::{PieceKind, PieceSpec, World, WorldSpec};
+
+/// Terrain, a house and a thin wall at 0.2 m pitch (the same world as the cut's own tests).
+fn spec() -> WorldSpec {
+    let piece = |label: &str, material: usize, kind: PieceKind| PieceSpec { label: label.into(), material, kind };
+    let mut spec = world_of(
+        0.2,
+        vec![
+            piece("house", 1, PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] }),
+            piece("wall", 2, PieceKind::Box { centre: [14.0, 5.0, 1.3], size: [0.3, 8.0, 2.6] }),
+            piece(
+                "ground",
+                0,
+                PieceKind::Terrain {
+                    lo: [-10.0, -10.0],
+                    hi: [30.0, 30.0],
+                    bottom: -2.0,
+                    level: 0.5,
+                    relief: 0.4,
+                    wavelength: 9.0,
+                    seed: 5,
+                },
+            ),
+        ],
+    );
+    spec.materials = vec![
+        MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+        MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+        MaterialSpec::plain("timber", 800.0, "#964b32"),
+    ];
+    spec
+}
+
+fn world() -> Arc<World> {
+    Arc::new(World::new(&spec()))
+}
+
+fn view(world: &World, eye: Vec3) -> View {
+    View::perspective(&world.grid, eye, 1080.0, crate::FOV_Y_DEGREES, 16.0 / 9.0, 1.0)
+}
+
+const EYE: Vec3 = Vec3::new(11.0, 3.0, 4.0);
+const PLENTY: u64 = 100_000;
+
+#[test]
+fn a_live_cut_with_all_it_needs_is_the_world_cut() {
+    let live = LiveCut::new(world()).expect("matter");
+    let v = view(live.world(), EYE);
+    let run = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert_eq!(run.provisional, 0);
+    let reference_world = World::new(&spec());
+    let source = WorldCut::new(&reference_world).expect("matter");
+    let reference = select(&source, &v, None, CutOptions::default(), &CutState::default());
+    let coarse = |c: &Cut| c.drawn.iter().copied().filter(|n| n.0 >= 1).collect::<Vec<_>>();
+    assert_eq!(coarse(&run.cut), coarse(&reference), "levels 1 and up are the rule's");
+    assert!(coarse(&run.cut).len() > 3, "the test needs some coarse node");
+    let fine = |c: &Cut| c.drawn.iter().copied().filter(|n| n.0 == 0).collect::<std::collections::BTreeSet<_>>();
+    assert!(fine(&reference).is_subset(&fine(&run.cut)), "every chunk with matter is drawn");
+    // Control: with no allowance nothing is known, and the roots alone are drawn.
+    let none = LiveCut::new(world()).expect("matter");
+    let bare = none.cut(&v, None, CutOptions::default(), &CutState::default(), 0);
+    assert_ne!(coarse(&bare.cut), coarse(&reference), "the control differs: the cut is not the rule's");
+    assert!(bare.cut.drawn.iter().all(|n| n.0 == none.top_level()), "the roots alone");
+    assert_eq!(bare.provisional, bare.cut.drawn.len() as u64);
+}
+
+#[test]
+fn a_cut_is_a_partition_at_every_allowance_and_grows_to_the_rule() {
+    let live = LiveCut::new(world()).expect("matter");
+    let v = view(live.world(), EYE);
+    let full = LiveCut::new(world()).expect("matter").cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    let mut state = CutState::default();
+    let mut calls = 0;
+    loop {
+        let run = live.cut(&v, None, CutOptions::default(), &state, 1);
+        assert!(run.built <= 1, "built {} with an allowance of 1", run.built);
+        assert_eq!(partition_defects(&live, &run.cut.drawn), (0, 0), "call {calls}");
+        state = run.cut.state();
+        calls += 1;
+        if run.provisional == 0 {
+            assert_eq!(run.cut.drawn, full.cut.drawn, "it arrives at the full cut");
+            break;
+        }
+        assert!(calls < 400, "does not arrive");
+    }
+    assert!(calls > 3, "one at a time takes some calls ({calls}), or the test shows nothing");
+    // Control: a source that leaves out what it does not know has holes where the live cut has none.
+    let bare = LiveCut::new(world()).expect("matter");
+    let run = bare.cut(&v, None, CutOptions::default(), &CutState::default(), 2);
+    assert_eq!(partition_defects(&bare, &run.cut.drawn), (0, 0));
+    let mut thinned = run.cut.drawn.clone();
+    thinned.pop();
+    let (holes, _) = partition_defects(&bare, &thinned);
+    assert!(holes > 0, "a cut with a node left out has holes: the check sees them");
+}
+
+#[test]
+fn what_is_known_is_kept_and_the_pyramid_is_bounded() {
+    let live = LiveCut::new(world()).expect("matter");
+    let v = view(live.world(), EYE);
+    let first = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert!(first.built > 3, "the first cut builds {}", first.built);
+    assert!(live.cache.borrow().len() <= MAX_KEPT_BRICKS, "{} bricks kept", live.cache.borrow().len());
+    let again = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert_eq!(again.built, 0, "a second cut makes nothing");
+    assert_eq!(again.cut, first.cut);
+    let per_node = live.resident_bytes() / live.known().max(1);
+    assert!(per_node < 4096, "{per_node} bytes a node");
+    // Control: a fresh live cut builds again (so `built == 0` above is the memo's doing).
+    let fresh = LiveCut::new(world()).expect("matter");
+    assert!(fresh.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY).built > 0);
+}
+
+#[test]
+fn the_budget_is_in_nodes() {
+    let live = LiveCut::new(world()).expect("matter");
+    let v = view(live.world(), EYE);
+    let free = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert!(free.cut.drawn.len() > 40, "the unbudgeted cut has {} nodes", free.cut.drawn.len());
+    let tight = live.cut(&v, Some(Budget { cost: 40 }), CutOptions::default(), &CutState::default(), PLENTY);
+    assert!(tight.cut.cost <= 40, "cost {}", tight.cut.cost);
+    assert!(tight.cut.limited && tight.cut.tau_eff_milli > v.tau_milli, "tau_eff {}", tight.cut.tau_eff_milli);
+    assert_eq!(partition_defects(&live, &tight.cut.drawn), (0, 0));
+    assert_eq!(tight.cut.cost, tight.cut.drawn.len() as u64, "a node costs 1");
+}
+
+#[test]
+fn the_same_world_and_view_give_the_same_cut() {
+    let eyes = [EYE, Vec3::new(-3.0, 20.0, 1.0), Vec3::new(14.0, 5.0, 30.0)];
+    for eye in eyes {
+        let a = LiveCut::new(world()).expect("matter");
+        let b = LiveCut::new(world()).expect("matter");
+        let v = view(a.world(), eye);
+        let (ra, rb) = (
+            a.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY),
+            b.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY),
+        );
+        assert_eq!(ra.cut, rb.cut, "{eye:?}");
+    }
+    // Control: another eye gives another cut (the test is not comparing constants).
+    let l = LiveCut::new(world()).expect("matter");
+    let near = l.cut(&view(l.world(), eyes[0]), None, CutOptions::default(), &CutState::default(), PLENTY);
+    let far = l.cut(&view(l.world(), Vec3::new(400.0, 400.0, 60.0)), None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert_ne!(near.cut.drawn, far.cut.drawn);
+}
+
+#[test]
+fn a_cut_covers_the_world_in_z_as_well_as_in_x_and_y() {
+    // TASK-S25-49's z-bounds: the nodes are 3D. An eye 30 m above the ground, then 3 m under it,
+    // both draw the ground by nodes whose z reaches it; the near ground is finer than the far one
+    // in both; and a node's key z spans at least two values somewhere (a 3D tree, not a column).
+    let live = LiveCut::new(world()).expect("matter");
+    for eye in [Vec3::new(11.0, 3.0, 30.0), Vec3::new(11.0, 3.0, -3.0)] {
+        let v = view(live.world(), eye);
+        let run = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+        assert_eq!(partition_defects(&live, &run.cut.drawn), (0, 0), "{eye:?}");
+        let zs: std::collections::BTreeSet<i64> = run.cut.drawn.iter().map(|(_, k)| k.z).collect();
+        assert!(zs.len() > 1, "{eye:?}: drawn keys all at one z");
+        // The finest drawn level is nearer the eye than the coarsest (distance, not height alone).
+        let centre = |(l, k): (u8, ChunkKey)| live.world().grid.brick_box(l, k).centre();
+        let finest = run.cut.drawn.iter().filter(|n| n.0 == 0).map(|n| (centre(*n) - eye).length());
+        let coarsest = run.cut.drawn.iter().filter(|n| n.0 >= 2).map(|n| (centre(*n) - eye).length());
+        let (f, c) = (finest.fold(f64::MAX, f64::min), coarsest.fold(f64::MAX, f64::min));
+        assert!(f < c, "{eye:?}: the nearest chunk {f:.1} m, the nearest coarse node {c:.1} m");
+    }
+}

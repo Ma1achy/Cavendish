@@ -1,0 +1,194 @@
+//! The cut of a world kept from one frame to the next, for an application that draws it
+//! (S25, `TASK-S25-63`; `docs/research/lod-transitions.md` §5.1, §10).
+//!
+//! [`super::cut::WorldCut`] makes every node's `E` the moment the cut asks for it, which is right
+//! for a test and a read and wrong for a frame: a node's `E` is a coarse brick built from the finest
+//! chunks under it (`World::coarse_brick`, 1 to 250 ms), and the frame may not wait for the first
+//! cut of a world. A [`LiveCut`] keeps what the cuts have learnt (a small [`NodeInfo`] a node; the
+//! bricks themselves are not kept past a bounded memo) and **spends a stated number of builds a
+//! call** ([`LiveCut::cut`]'s `allowance`). A node that is not known and cannot be made within the
+//! allowance is drawn **as a leaf with `E = 0`**, the way a node that cannot be made at all is
+//! ([`CutSource::failures`]): the cut stays a partition, the region is drawn by the node it has,
+//! and the node is counted in [`LiveRun::provisional`] so that the caller asks again next frame.
+//! With enough allowance the cut is exactly [`super::cut::select`] over a [`super::cut::WorldCut`]
+//! (the test `a_live_cut_with_all_it_needs_is_the_world_cut`).
+//!
+//! **Cost.** A node costs 1 in the [`Budget`]: the renderer's limits are in items (a chunk's mesh
+//! slot, a brick's slot: [`MAX_CUT_NODES`]), and the surface cells a smooth-mesh renderer would
+//! count (`WorldCut`) are not what the present renderer pays. A level-0 node (a chunk) is
+//! `empty` when no piece reaches its box and otherwise has `E = 0`, with no brick made for it: the
+//! chunk's own matter is the streaming's to make.
+//!
+//! Frames and units: as [`super::cut`] (the world's frame, units of `1/Q` finest cell).
+//!
+//! Allowed dependencies: `std`, `cav-core`, the world module.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use cav_core::voxel::coarse::CoarseCache;
+use cav_core::voxel::world::ChunkKey;
+
+use super::World;
+use super::cut::{Budget, Cut, CutOptions, CutSource, CutState, NodeInfo, NodeKey, View, WorldCut, to_error_units};
+
+/// The most nodes a cut for a window may draw: the renderer's chunk slots and brick slots
+/// (`cav_render::world::MAX_CHUNK_SLOTS`, `MAX_BRICK_SLOTS`, each 8,192; a test in `cav-render`
+/// holds them equal), so a cut within it never asks a renderer for more than it has room for.
+pub const MAX_CUT_NODES: u64 = 8192;
+
+/// The most coarse bricks the memo keeps between builds (each about 400 KB while held): the
+/// pyramid of one batch of builds is shared, then let go.
+const MAX_KEPT_BRICKS: usize = 48;
+
+/// What one [`LiveCut::cut`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRun {
+    /// The cut, a partition of the matter the world has.
+    pub cut: Cut,
+    /// How many of its drawn nodes are drawn only because their `E` is not known yet (the
+    /// allowance ran out before they were made): 0 when the cut is the rule's. The caller asks
+    /// again while this is not 0.
+    pub provisional: u64,
+    /// How many coarse bricks this call built (at most the allowance, unless one node's build
+    /// itself made others: the pyramid under it is made once and kept for the batch).
+    pub built: u64,
+}
+
+/// A world's cut with its memory. One per world (a different world is a new one).
+pub struct LiveCut {
+    world: Arc<World>,
+    top: u8,
+    roots: Vec<ChunkKey>,
+    /// What is known of each node: `E` and emptiness, a few bytes each.
+    memo: RefCell<BTreeMap<NodeKey, NodeInfo>>,
+    /// The pyramid of the builds of one batch, cleared when it passes [`MAX_KEPT_BRICKS`].
+    cache: RefCell<CoarseCache>,
+    failed: Cell<u64>,
+    /// What the call in progress may still build.
+    allowance: Cell<u64>,
+    built: Cell<u64>,
+}
+
+impl LiveCut {
+    /// The live cut of `world`, or `None` when it holds nothing.
+    #[must_use]
+    pub fn new(world: Arc<World>) -> Option<Self> {
+        let (top, roots) = {
+            let source = WorldCut::new(&world)?;
+            (source.top_level(), source.roots())
+        };
+        Some(Self {
+            world,
+            top,
+            roots,
+            memo: RefCell::default(),
+            cache: RefCell::new(CoarseCache::new()),
+            failed: Cell::new(0),
+            allowance: Cell::new(0),
+            built: Cell::new(0),
+        })
+    }
+
+    /// The world it cuts.
+    #[must_use]
+    pub fn world(&self) -> &Arc<World> {
+        &self.world
+    }
+
+    /// How many nodes are known (for the memory ledger and the tests).
+    #[must_use]
+    pub fn known(&self) -> usize {
+        self.memo.borrow().len()
+    }
+
+    /// Heap bytes held: the memo and the pyramid (a brick's `fraction` and `mass` per cell).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.memo.borrow().len() * (size_of::<NodeKey>() + size_of::<NodeInfo>() + 16)
+            + self.cache.borrow().len() * (400 << 10)
+    }
+
+    /// This frame's cut for `view` ([`super::cut::select`] over the nodes this has made and at most
+    /// `allowance` it makes now), given last frame's `state`. `budget` is in nodes
+    /// ([`MAX_CUT_NODES`] at most).
+    #[must_use]
+    pub fn cut(
+        &self,
+        view: &View,
+        budget: Option<Budget>,
+        options: CutOptions,
+        state: &CutState,
+        allowance: u64,
+    ) -> LiveRun {
+        self.allowance.set(allowance);
+        self.built.set(0);
+        let cut = super::cut::select(self, view, budget, options, state);
+        let provisional = cut
+            .drawn
+            .iter()
+            .filter(|&&(level, key)| level > 0 && !self.memo.borrow().contains_key(&(level, key)))
+            .filter(|&&(level, key)| self.world.reaches_brick(level, key))
+            .count() as u64;
+        if self.cache.borrow().len() > MAX_KEPT_BRICKS {
+            self.cache.borrow_mut().clear();
+        }
+        LiveRun { cut, provisional, built: self.built.get() }
+    }
+}
+
+impl CutSource for LiveCut {
+    fn top_level(&self) -> u8 {
+        self.top
+    }
+
+    fn roots(&self) -> Vec<ChunkKey> {
+        self.roots.clone()
+    }
+
+    fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+        if let Some(info) = self.memo.borrow().get(&(level, key)) {
+            return *info;
+        }
+        if !self.world.reaches_brick(level, key) {
+            let empty = NodeInfo { empty: true, error: 0, cost: 0 };
+            self.memo.borrow_mut().insert((level, key), empty);
+            return empty;
+        }
+        if level == 0 {
+            let chunk = NodeInfo { empty: false, error: 0, cost: 1 };
+            self.memo.borrow_mut().insert((level, key), chunk);
+            return chunk;
+        }
+        let left = self.allowance.get();
+        if left == 0 {
+            // Not known and not to be made now: drawn as it is, asked again later (not kept).
+            return NodeInfo { empty: false, error: 0, cost: 1 };
+        }
+        self.allowance.set(left - 1);
+        self.built.set(self.built.get() + 1);
+        let made = self.world.coarse_brick(level, key, &mut self.cache.borrow_mut());
+        let info = match made {
+            Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
+            Ok(Some(brick)) => NodeInfo {
+                empty: false,
+                error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                cost: 1,
+            },
+            Err(_) => {
+                self.failed.set(self.failed.get() + 1);
+                return NodeInfo { empty: false, error: 0, cost: 1 };
+            }
+        };
+        self.memo.borrow_mut().insert((level, key), info);
+        info
+    }
+
+    fn failures(&self) -> u64 {
+        self.failed.get()
+    }
+}
+
+#[cfg(test)]
+mod tests;
