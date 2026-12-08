@@ -69,6 +69,12 @@ cav <command>
   profile show <summary.json> [--top 8] [--json] [--span <name>]
                                  a summary as text or JSON, or one span in full
   profile schema                 the JSON Schema of cav-profile/1
+  profile compare --a <cav> --b <cav> [--pairs 12] [--resolution 5%] -- <the run's arguments>
+                                 alternate two builds over pairs of one run and judge them by one
+                                 noise-aware rule (exit 0 nothing to stop for, 2 slower, 4 inconclusive)
+  profile diff <a> <b>           the same rule over runs already made
+  profile calibrate [--pairs 10] this machine's noise floor, load and canary, stored for compare
+                                 (all three: `cav profile` lists their options)
   scenes                         list the built-in scene library
   schema [path]                  print the JSON Schema of the scene spec, or of the field at a path
   get <scene> [path]             print a scene, or the value at a path of it, as JSON
