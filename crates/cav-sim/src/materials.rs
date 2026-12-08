@@ -591,13 +591,22 @@ pub fn validate(scene: &[MaterialSpec]) -> Result<(), SpecError> {
             return Err(SpecError(format!("materials[{n}].label: `{}` is used twice", m.label)));
         }
     }
-    for (n, m) in scene.iter().enumerate() {
+    check_blend_targets(scene, "materials")
+}
+
+/// Checks that every colour rule's blend names another material of `list`, under `at`
+/// (`materials`, `world.materials`).
+///
+/// # Errors
+/// The first blend whose target is the material itself or not in the list, by its path.
+pub fn check_blend_targets(list: &[MaterialSpec], at: &str) -> Result<(), SpecError> {
+    for (n, m) in list.iter().enumerate() {
         let target = m.colour_rule.as_ref().and_then(|r| r.blend.as_ref()).map(|b| &b.to);
         if let Some(to) = target
-            && (*to == m.label || !scene.iter().any(|o| o.label == *to))
+            && (*to == m.label || !list.iter().any(|o| o.label == *to))
         {
             return Err(SpecError(format!(
-                "materials[{n}].colour_rule.blend.to: `{to}` must be another material of the list"
+                "{at}[{n}].colour_rule.blend.to: `{to}` must be another material of the list"
             )));
         }
     }

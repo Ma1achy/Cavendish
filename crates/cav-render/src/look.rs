@@ -68,6 +68,7 @@ mod tests {
             let r = ResolvedLook::of(&view(style, LookSpec::data()));
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
+            assert!(!r.voxel_colour, "{style:?}");
         }
     }
 
@@ -84,6 +85,19 @@ mod tests {
         let own = view(DrawStyle::Shaded, LookSpec::data());
         assert!(!ResolvedLook::of(&with_scene_look(&own, &scene)).emitter_light);
         assert!(matches!(with_scene_look(&follows, &SceneSpec::room()), Cow::Borrowed(_)));
+    }
+
+    /// Voxel colour (TASK-S21-05) is a layer of the beauty look alone and, unlike the light, does
+    /// not need a lit draw: it is a colour, not a light. Control: the data look in the same styles
+    /// has it off, and a look with only the emitter layer does not turn it on.
+    #[test]
+    fn the_beauty_look_varies_voxel_colour_in_every_style_and_the_data_look_never_does() {
+        for style in DrawStyle::ALL {
+            assert!(ResolvedLook::of(&view(style, LookSpec::beauty())).voxel_colour, "{style:?}");
+            assert!(!ResolvedLook::of(&view(style, LookSpec::data())).voxel_colour, "{style:?}");
+            let only_light = LookSpec { voxel_colour: false, ..LookSpec::beauty() };
+            assert!(!ResolvedLook::of(&view(style, only_light)).voxel_colour, "{style:?}");
+        }
     }
 
     /// The beauty look lights emitters in a shaded draw; control: a flat draw has no light to add

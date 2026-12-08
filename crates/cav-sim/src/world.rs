@@ -321,6 +321,7 @@ impl WorldSpec {
                 ));
             }
         }
+        crate::materials::check_blend_targets(&self.materials, "world.materials")?;
         if self.pieces.len() > MAX_PIECES {
             return fail(format!("world.pieces: {} pieces is more than {MAX_PIECES}", self.pieces.len()));
         }

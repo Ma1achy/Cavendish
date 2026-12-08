@@ -286,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn the_uploaded_table_is_the_rows_then_zeros() {
+        // Criteria: 512 rows, the sim's rows first and zeros after, so a material past the list
+        // (and a world with none) reads as no rule. Control: a row moved is seen.
+        let rows = [[0.2, 2.0, 5.0, 9.0], [3.0, 0.0, 0.0, 0.0]];
+        let table = crate::world::colour_rules_table(&rows);
+        assert_eq!(table[..2], rows);
+        assert!(table[2..].iter().all(|r| *r == [0.0; 4]));
+        assert_eq!(Rule::of(&table, 200), Rule { row0: [0.0; 4], row1: [0.0; 4] });
+        assert_ne!(crate::world::colour_rules_table(&[rows[1], rows[0]]), table);
+        assert_eq!(std::mem::size_of_val(&table), 512 * 16, "the buffer's size (`Persistent::new`)");
+    }
+
+    #[test]
     fn the_shader_is_the_twin() {
         // The twin proves nothing about the GPU unless the shader's literals are its own. Each of
         // these lines is the shader's arithmetic; a planted change must be seen (the control).
