@@ -259,6 +259,42 @@ turn that is a rigid body's own motion, a conservation check like
 points, `Rᵀẑ` for the line, the `_along` kernels) or say in its documentation that it ignores
 turning (a point and a sphere do, except through a pivot).
 
+## A walker: a rig, a bone, a swing
+
+A body with a `rig` (`BodySpec.rig`, `crates/cav-sim/src/rig.rs`; TASK-S6-02) is a skeleton: bones in
+parent-before-child order, each with a joint (`head`), the centre of its part at rest (`centre`), the
+part (a `ShapeSpec`, voxelised once into a tree in the bone's own frame) and a mass. The body's `motion`
+and `orientation` carry the whole figure; the `gait` turns the bones. It has no `shape`, and weighs its
+parts (`mass` is not read: `BodySpec::mass_in`, `RigSpec::mass`). **Example to read:** the `walker`
+starter in `scenes/starters.ron`.
+
+1. **A new swing or a new gait.** `Gait::Walk` is closed-form sinusoids; a swing is
+   `amplitude · sin(2π · harmonic · step_frequency/2 · t + phase)` about an axis through the bone's
+   head, in `RigSpec::local_turns`. The cycle is `turns(f, t)` and the portable trig, as every periodic
+   law is. A bone with no swing is exactly `Quat::IDENTITY`, so a figure at rest does no arithmetic: a
+   `Still` walker is its parts as separate bodies, bit for bit. A new kind of gait is a variant of `Gait`
+   with a branch in `local_turns`, its refusals in `RigSpec::validate`, and its highest frequency in
+   `RigSpec::frequency`.
+2. **Forward kinematics** is `RigSpec::transforms(t)` (every bone) and `bone_pose(i, t)` (one bone from its
+   ancestors, the same bits): a bone's pose maps a rest-frame point `x` to `c + R x` in the body's frame,
+   turned about its head, the head carried by the parent. Do not compose by hand elsewhere.
+3. **The read.** `rig::Rigged` is one `Source`: each bone's tree is a `TreeBody` at the bone's pose
+   composed with the body's, and the differences are summed in bone order. `read::rigged_body` builds it,
+   counts its leaves against the body's share of `MAX_KERNEL_WORK`, and refuses a bone whose material has
+   a density field (a turned graded body is not read yet). A pose never touches a leaf: the trees are made
+   once at rest, so the mass is the same bits in every pose.
+4. **The drawing** is one box per bone at its pose (`cav-render/src/scene.rs`), moving with the gait; the
+   voxels of a walker are not yet in the voxel view (the S6-08 cage and the S6-20 camera body will want
+   them: `RigSpec::trees` is the place to start).
+5. **The starter** must stay valid, 70 kg and six bones: `starters::tests::every_starter_is_valid_and_unique`
+   and `cav-sim/tests/walker.rs` (kinematics by hand with a control, mass in every pose, rest is rigid,
+   the peak against the signal guide) hold it.
+
+What it does not do yet, said so that nobody looks for it: the feet are not planted (the speed is the
+path's; `Gait::speed` is `stride · step_frequency` for a path to match), a clip of an imported rig
+(`Gait::Clip`) is refused in words until TASK-S6-17, and a skinned cage that blends between bones
+is TASK-S6-08's.
+
 ## A new field of a body
 
 1. Add it to `BodySpec` in `crates/cav-sim/src/spec.rs` with its doc, unit and range, and

@@ -1376,6 +1376,30 @@ pub fn drawables_hiding(
             b.end_part(Part::Body(n));
             continue;
         }
+        // A walker (TASK-S6-02): each bone's part as its box, at the bone's pose composed with the
+        // body's, turned with it. (The voxels are the engine's and the read's; the picture of a
+        // walker is its skeleton's boxes, which move with the gait.)
+        if let Some(rig) = &body.rig {
+            for (i, bone) in rig.bones.iter().enumerate() {
+                let bone_pose = rig.bone_pose(i, time);
+                let local = rig.centre_at(i, time);
+                let centre =
+                    if pose.rotation.is_identity() { at + local } else { at + pose.rotation.rotate(local) };
+                let (lo, hi) = bone
+                    .part
+                    .kind
+                    .bounds()
+                    .map_or((Vec3::new(-0.05, -0.05, -0.05), Vec3::new(0.05, 0.05, 0.05)), |a| (a.lo, a.hi));
+                b.turn = Some((centre, pose.rotation.mul(bone_pose.rotation)));
+                if filled && present {
+                    b.cuboid(centre + lo, centre + hi, colour);
+                } else {
+                    b.box_edges(centre + lo, centre + hi, if selected { 2.0 } else { 1.2 }, colour);
+                }
+            }
+            b.end_part(Part::Body(n));
+            continue;
+        }
         if filled && present {
             b.sphere(at, radius, colour);
         }
@@ -2447,6 +2471,33 @@ mod tests {
         assert!(
             wide_leaves > 50 && wide_tris <= 36,
             "80x40x20 notched cuboid: {wide_tris} tris, {wide_leaves} leaves"
+        );
+    }
+
+    /// TASK-S6-02. Criterion (written first): a walker is drawn as one box a bone (six bones, 12
+    /// triangles each, in `Part::Body`), and the boxes move with the gait: the triangles at two times
+    /// of a walk differ. Control: the same walker with `gait: Still` draws the same triangles at the
+    /// two times.
+    #[test]
+    fn a_walker_is_drawn_bone_by_bone_and_moves_with_its_gait() {
+        let mut scene = dev::void();
+        let mut walker = cav_sim::starters::find("walker").unwrap().body.clone().unwrap();
+        // Standing in one place, so that only the gait moves the boxes.
+        walker.motion = cav_sim::Motion::Static { position: [0.0, 0.0, 1.0] };
+        scene.bodies = vec![walker];
+        let body_triangles = |scene: &SceneSpec, t: f64| {
+            let d = drawables_with(scene, DrawStyle::Shaded, None, Vec3::ZERO, t, None);
+            let at = d.parts.iter().position(|(p, ..)| *p == Part::Body(0)).unwrap();
+            let (s0, e0) = (if at == 0 { 0 } else { d.parts[at - 1].2 }, d.parts[at].2);
+            d.triangles[s0..e0].to_vec()
+        };
+        let (a, b) = (body_triangles(&scene, 0.0), body_triangles(&scene, 0.3));
+        assert_eq!(a.len(), 6 * 12 * 3, "six boxes of twelve triangles, three vertices each");
+        assert!(a != b, "a walking figure draws the same at two times");
+        scene.bodies[0].rig.as_mut().unwrap().gait = cav_sim::Gait::Still;
+        assert!(
+            body_triangles(&scene, 0.0) == body_triangles(&scene, 0.3),
+            "control: a figure at rest moves"
         );
     }
 

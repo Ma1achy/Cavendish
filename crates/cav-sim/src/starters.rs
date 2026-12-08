@@ -72,6 +72,9 @@ fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 #[must_use]
 pub fn lift(body: &BodySpec) -> f64 {
     use crate::ShapeKind;
+    if let Some(rig) = &body.rig {
+        return rig.lowest();
+    }
     match &body.shape {
         Some(shape) => match &shape.kind {
             ShapeKind::Sphere { radius } => *radius,
@@ -135,6 +138,9 @@ pub fn lift(body: &BodySpec) -> f64 {
 #[must_use]
 pub fn reach(body: &BodySpec) -> f64 {
     use crate::ShapeKind;
+    if let Some(rig) = &body.rig {
+        return rig.reach();
+    }
     let solid = match &body.shape {
         Some(shape) => match &shape.kind {
             ShapeKind::Sphere { radius } => *radius,

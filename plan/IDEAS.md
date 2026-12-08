@@ -526,7 +526,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A dev scene of the analytic bodies beside their voxel versions** for the S29 demo
   (`analytic.png`): the nine kinds of `cav-sim/tests/analytic_bodies.rs::kinds`.
 
-
 - **A million bodies (S7's `million-bodies` scene, moved out by `docs/slices/S7.md` §6).** Loose
   particles, granular matter (MPM or cellular) or ballistic bodies, with no exact rest, on the
   GPU, read through a population-style source with its own ledger. It needs its own research note
@@ -541,7 +540,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
   not build.
 
-
 ## From TASK-S6-09 (the pose)
 
 - **Normalise an axis on drag** in the panel (or edit it as two angles): today one component of an
@@ -555,7 +553,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   once per node rather than leaf by leaf.
 - **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
   test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
-
 
 ## From S29
 - **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
@@ -699,3 +696,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
 - **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
 
+## From TASK-S6-02 (walkers)
+- **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
+- **Gait from a speed** (S6-20's camera body): `step_frequency` and `stride` tied to the path's speed by the human relation (step length ≈ 0.41 × height × cadence-dependent), the feet planted by TASK-S25-13's ray query; today `Gait::speed` only reports `stride × step_frequency`.
+- **The gait in the schedule's predicted window**: `RigSpec::frequency` is the walker's fastest swing, but the predicted spectral window and the periodogram's comb do not read it yet (a body's `Orientation::frequency` is not read there either).
+- **Bones that share one tree**: the two arms and the two legs of the starter are separate trees of equal bytes; a mirrored instance of one tree would halve the voxelising and the memory (the read still sums every leaf).
+- **A swing about the bone's own axis, in the bone's frame**: swing axes are in the body's frame at rest, which is simplest to write for a figure facing +x; a rotated rest pose would want axes in each bone's own frame.
