@@ -27,6 +27,7 @@
 
 pub mod attitude;
 pub mod classes;
+pub mod far;
 pub mod fit;
 pub mod fixtures;
 pub mod library;
