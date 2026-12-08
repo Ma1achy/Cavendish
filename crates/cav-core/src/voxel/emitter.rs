@@ -330,13 +330,23 @@ pub struct EmitterSummary {
     pub second: [U256; 3],
     /// The box of positions of everything it holds; `None` when it holds nothing.
     pub bounds: Option<Bounds>,
+    /// The same box for the faces that carry flux in each colour channel (TASK-S21-09): the light
+    /// of one colour is cut by that colour's own reach, so that a lamp of another colour in the
+    /// same node cannot change it (colours add linearly, in the cut as in the sum).
+    pub channel_bounds: [Option<Bounds>; 3],
 }
 
 impl EmitterSummary {
     /// Nothing.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { flux: [[0; 3]; LOBES], first: [[0; 3]; 3], second: [U256::ZERO; 3], bounds: None }
+        Self {
+            flux: [[0; 3]; LOBES],
+            first: [[0; 3]; 3],
+            second: [U256::ZERO; 3],
+            bounds: None,
+            channel_bounds: [None; 3],
+        }
     }
 
     /// Whether it holds no matter at all (a face of zero flux does not count as light, so a dark
@@ -369,6 +379,11 @@ impl EmitterSummary {
             out.second[c] = U256::widening_mul(phi, norm2);
         }
         out.bounds = Some(Bounds { lo: at, hi: at });
+        for c in 0..3 {
+            if flux[c] > 0 {
+                out.channel_bounds[c] = Some(Bounds { lo: at, hi: at });
+            }
+        }
         Ok(out)
     }
 
@@ -414,6 +429,13 @@ impl EmitterSummary {
             (a, None) => a,
             (None, b) => b,
         };
+        for c in 0..3 {
+            out.channel_bounds[c] = match (self.channel_bounds[c], other.channel_bounds[c]) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, None) => a,
+                (None, b) => b,
+            };
+        }
         Ok(out)
     }
 
@@ -460,6 +482,9 @@ impl EmitterSummary {
         out.bounds = self
             .bounds
             .map(|b| Bounds { lo: [0, 1, 2].map(|a| b.lo[a] + t[a]), hi: [0, 1, 2].map(|a| b.hi[a] + t[a]) });
+        for b in out.channel_bounds.iter_mut().flatten() {
+            *b = Bounds { lo: [0, 1, 2].map(|a| b.lo[a] + t[a]), hi: [0, 1, 2].map(|a| b.hi[a] + t[a]) };
+        }
         Ok(out)
     }
 
@@ -516,7 +541,21 @@ impl EmitterSummary {
     /// which is a face's own half-width. 0 for an empty summary.
     #[must_use]
     pub fn reach_about(&self, point: [f64; 3]) -> f64 {
-        let Some(b) = self.bounds else { return 0.0 };
+        Self::reach_of(self.bounds, point)
+    }
+
+    /// [`Self::reach_about`] for the faces that carry flux in colour `c` only: the reach the cut
+    /// of that colour's light uses.
+    ///
+    /// # Panics
+    /// When `c` is not 0, 1 or 2.
+    #[must_use]
+    pub fn reach_about_channel(&self, c: usize, point: [f64; 3]) -> f64 {
+        Self::reach_of(self.channel_bounds[c], point)
+    }
+
+    fn reach_of(bounds: Option<Bounds>, point: [f64; 3]) -> f64 {
+        let Some(b) = bounds else { return 0.0 };
         let mut sum = 0.0;
         for a in 0..3 {
             let far =
