@@ -169,6 +169,14 @@ def towers() -> None:
     for name in SHAPES:
         lowers = lib.tower(lib.mesh_by_name(name), np.array(TOWER_DISTANCES))[: len(TOWER_DISTANCES)]
         lines += [f"{name} {d:g} " + " ".join(f"{x:.17g}" for x in p) for d, p in zip(TOWER_DISTANCES, lowers)]
+    # The crossover table's 18 log-spaced distances (0.5 to 1000 m), on the nine shapes the study runs
+    # it on (Suzanne is not among them); lines "regime <shape> <distance> x y z".
+    grid = np.geomspace(0.5, 1000.0, 18)
+    for name in SHAPES:
+        if name == "suzanne":
+            continue
+        lowers = lib.tower(lib.mesh_by_name(name), grid)[: len(grid)]
+        lines += [f"regime {name} {d:.17g} " + " ".join(f"{x:.17g}" for x in p) for d, p in zip(grid, lowers)]
     (HERE / "data" / "shapes" / "towers.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

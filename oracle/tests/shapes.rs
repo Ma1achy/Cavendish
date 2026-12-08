@@ -307,3 +307,226 @@ fn the_shapes_for_the_paper() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The crossover distances (Table "crossover distances"): each technique's error against distance
+
+/// The shapes of the distance table and the pitch each is read at, metres (the study's
+/// `regimes.DIST_SHAPES`; Suzanne is not among them).
+const REGIME_SHAPES: [(&str, f64); 9] = [
+    ("sphere", 0.0625),
+    ("torus", 0.05),
+    ("teapot", 0.03125),
+    ("bunny", 0.03125),
+    ("spot", 0.03125),
+    ("dragon", 0.03125),
+    ("armadillo", 0.03125),
+    ("buddha", 0.03125),
+    ("bracket", 0.03125),
+];
+
+/// A body's mass, centroid, second and third central moments as a source: the potential of its
+/// multipole series to `l = 3` (`mass`, `second`, `third` as `cav_core::voxel::tree::Moments`).
+struct Series {
+    mass: f64,
+    centre: Vec3,
+    second: [f64; 6],
+    third: [f64; 10],
+}
+
+impl Series {
+    /// `V / G` at `point`, kg/m (negative): −[M/r + ½ S_ab ∂_ab(1/r) − ⅙ T_abc ∂_abc(1/r)], with
+    /// ∂_ab(1/r) = (3 r_a r_b − r² δ_ab)/r⁵ and ∂_abc(1/r) = −(15 r_a r_b r_c − 3 r² (δ_ab r_c +
+    /// δ_ac r_b + δ_bc r_a))/r⁷, `r` from the centroid (the first moments vanish there).
+    fn potential(&self, point: Vec3) -> f64 {
+        let d = (point - self.centre).to_array();
+        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r = r2.sqrt();
+        let delta = |a: usize, b: usize| f64::from(u8::from(a == b));
+        let second = |a: usize, b: usize| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            self.second[match (lo, hi) {
+                (0, 0) => 0,
+                (1, 1) => 1,
+                (2, 2) => 2,
+                (0, 1) => 3,
+                (0, 2) => 4,
+                _ => 5,
+            }]
+        };
+        let third = |a: usize, b: usize, c: usize| {
+            let mut k = [a, b, c];
+            k.sort_unstable();
+            self.third[match k {
+                [0, 0, 0] => 0,
+                [1, 1, 1] => 1,
+                [2, 2, 2] => 2,
+                [0, 0, 1] => 3,
+                [0, 0, 2] => 4,
+                [0, 1, 1] => 5,
+                [1, 1, 2] => 6,
+                [0, 2, 2] => 7,
+                [1, 2, 2] => 8,
+                _ => 9,
+            }]
+        };
+        let (mut s2, mut s3) = (0.0, 0.0);
+        for a in 0..3 {
+            for b in 0..3 {
+                s2 += second(a, b) * (3.0 * d[a] * d[b] - r2 * delta(a, b));
+                for c in 0..3 {
+                    s3 -= third(a, b, c)
+                        * (15.0 * d[a] * d[b] * d[c]
+                            - 3.0 * r2 * (delta(a, b) * d[c] + delta(a, c) * d[b] + delta(b, c) * d[a]));
+                }
+            }
+        }
+        -(self.mass / r + 0.5 * s2 / r.powi(5) - s3 / (6.0 * r.powi(7)))
+    }
+}
+
+impl Source for Series {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: cav_core::time::Time) -> [f64; 2] {
+        heights.map(|h| {
+            self.potential(tower + Vec3::new(0.0, 0.0, h + upper)) - self.potential(tower + Vec3::new(0.0, 0.0, h + lower))
+        })
+    }
+}
+
+/// The 18 distance towers of `name` (`regime` lines of `data/shapes/towers.txt`).
+fn regime_towers(name: &str) -> Vec<(f64, Vec3)> {
+    let text = std::fs::read_to_string(data().join("shapes/towers.txt")).expect("data/shapes/towers.txt");
+    text.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.first() == Some(&"regime") && w[1] == name).then(|| {
+                (w[2].parse().unwrap(), Vec3::new(w[3].parse().unwrap(), w[4].parse().unwrap(), w[5].parse().unwrap()))
+            })
+        })
+        .collect()
+}
+
+/// One shape's errors against distance at its pitch on the first lattice: for each of (a) the count,
+/// (b) the sampled fill, (c) `Centroid`, (d) `Second`, (f) the body's multipole series to l = 3 and
+/// (g) a point mass at its centroid, the phase error at each distance, rad.
+fn regimes_of(s: &Shapely, h: f64) -> (Vec<f64>, Vec<f64>, Vec<[f64; 6]>) {
+    let towers = regime_towers(s.name);
+    let reader = comparison_reader();
+    let mass = DENSITY * s.faceted.volume();
+    let unbounded = Budget { work: u64::MAX, ..Budget::DEFAULT };
+    let placement = PLACEMENTS[0];
+    let counted = voxelise(&s.mesh, &lattice(&s.mesh, h, placement, 1), mass, 0).unwrap();
+    let raw = DENSITY * h.powi(3) * counted.samples as f64 / mass;
+    let sampled = voxelise(&s.mesh, &lattice(&s.mesh, h, placement, 4), mass, 0).unwrap();
+    let cut = voxelise_cut(&s.mesh, &lattice(&s.mesh, h, placement, 4), Weight::Density(DENSITY), 0, unbounded).unwrap();
+    let m = s.faceted.moments(DENSITY);
+    let series = Series { mass: m.mass, centre: m.centre, second: m.second, third: m.third };
+    let point = Mass::point(m.mass, move |_| m.centre);
+    let read = |tree: &VoxTree, r: Representation, t: Vec3| {
+        gradiometer(reader.read(t, &TreeBody::read_as(tree, r, |_| Vec3::ZERO), 10.0))
+    };
+    let mut signal = Vec::new();
+    let mut errors = Vec::new();
+    for (_, t) in &towers {
+        let want = gradiometer(reader.read(*t, &Exact(&s.faceted), 10.0));
+        signal.push(want);
+        errors.push([
+            raw * read(&counted, Representation::Sampled, *t) - want,
+            read(&sampled, Representation::Sampled, *t) - want,
+            read(&cut, Representation::Centroid, *t) - want,
+            read(&cut, Representation::Second, *t) - want,
+            gradiometer(reader.read(*t, &series, 10.0)) - want,
+            gradiometer(reader.read(*t, &point, 10.0)) - want,
+        ]);
+    }
+    (towers.iter().map(|(d, _)| *d).collect(), signal, errors)
+}
+
+/// For the paper (`make.py regimes`): `data/cavendish/regimes.json`, each shape's six techniques'
+/// phase error at 18 distances from 0.5 to 1000 m. `CAV_PAPER_SHAPES` picks shapes as above.
+#[test]
+#[ignore = "writes the paper's data and needs the prepared meshes: cargo test --manifest-path oracle/Cargo.toml --test shapes the_regimes -- --ignored --nocapture"]
+fn the_regimes_for_the_paper() {
+    let names = std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(", ");
+    let mut entries = Vec::new();
+    for (name, h) in REGIME_SHAPES {
+        if names.as_ref().is_some_and(|l| !l.iter().any(|x| x == name)) {
+            continue;
+        }
+        let Some(s) = shape(name) else { continue };
+        let started = std::time::Instant::now();
+        let (d, signal, errors) = regimes_of(&s, h);
+        let per: Vec<String> = ["a", "b", "c", "d", "f", "g"]
+            .iter()
+            .enumerate()
+            .map(|(k, key)| format!("\"{key}\": [{}]", list(&errors.iter().map(|e| e[k]).collect::<Vec<_>>())))
+            .collect();
+        entries.push(format!(
+            "\"{name}\": {{\"pitch\": {h:e}, \"distances\": [{}], \"signal\": [{}], \"errors\": {{{}}}}}",
+            list(&d),
+            list(&signal),
+            per.join(", ")
+        ));
+        println!("{name}: {:.1} s", started.elapsed().as_secs_f64());
+    }
+    let out = data().join("cavendish");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("regimes.json"), format!("{{{}}}\n", entries.join(",\n"))).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Each mesh as one polyhedron (the table of whole meshes and the decimation table)
+
+/// The meshes of the whole-mesh table and, with `-original`, the three scans before decimation.
+const WHOLE: [&str; 9] =
+    ["bunny", "spot", "dragon", "armadillo", "buddha", "bracket", "dragon-original", "armadillo-original", "buddha-original"];
+
+/// For the paper (`make.py whole`): `data/cavendish/whole.json`. Each mesh summed whole by the
+/// closed form, centred on its centre of mass, a tower's lower launch point 1.5, 5 and 20 m from
+/// the centre horizontally (level with it): the read of the mesh, of its point mass, of its mass
+/// and second moments (l ≤ 2) and of its series to l = 3, phase, rad.
+#[test]
+#[ignore = "writes the paper's data and needs the prepared meshes (and the originals): cargo test --manifest-path oracle/Cargo.toml --test shapes the_whole -- --ignored --nocapture"]
+fn the_whole_meshes_for_the_paper() {
+    let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(", ");
+    let names = std::env::var("CAV_PAPER_SHAPES").ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let reader = comparison_reader();
+    let mut entries = Vec::new();
+    for name in WHOLE {
+        if names.as_ref().is_some_and(|l| !l.iter().any(|x| x == name)) {
+            continue;
+        }
+        let Some((vertices, triangles)) = read_obj(&meshes().join(format!("{name}.obj"))) else {
+            eprintln!("{name}: absent: run `python scripts/shapes_meshes.py prepare` (and `originals`)");
+            continue;
+        };
+        let started = std::time::Instant::now();
+        let soup: Vec<[Vec3; 3]> = triangles.iter().map(|t| t.map(|i| vertices[i as usize])).collect();
+        let first = Faceted::new(&soup).unwrap_or_else(|why| panic!("{name}: {}", why.0));
+        let centre = first.moments(DENSITY).centre;
+        let soup: Vec<[Vec3; 3]> = soup.iter().map(|t| t.map(|v| v - centre)).collect();
+        let faceted = Faceted::new(&soup).unwrap();
+        let m = faceted.moments(DENSITY);
+        let point = Mass::point(m.mass, |_| Vec3::ZERO);
+        let l2 = Series { mass: m.mass, centre: Vec3::ZERO, second: m.second, third: [0.0; 10] };
+        let l3 = Series { mass: m.mass, centre: Vec3::ZERO, second: m.second, third: m.third };
+        let towers: Vec<Vec3> = DISTANCES.iter().map(|d| Vec3::new(-d, 0.0, 0.0)).collect();
+        let read = |s: &(dyn Source)| -> Vec<f64> { towers.iter().map(|t| gradiometer(reader.read(*t, s, 10.0))).collect() };
+        let radius = soup.iter().flatten().map(|v| v.length()).fold(0.0, f64::max);
+        entries.push(format!(
+            "\"{name}\": {{\"triangles\": {}, \"mass\": {:e}, \"radius\": {radius:e}, \"distances\": [{}], \"exact\": [{}], \"point\": [{}], \"l2\": [{}], \"l3\": [{}]}}",
+            triangles.len(),
+            m.mass,
+            list(&DISTANCES),
+            list(&read(&Exact(&faceted))),
+            list(&read(&point)),
+            list(&read(&l2)),
+            list(&read(&l3)),
+        ));
+        println!("{name}: {} triangles, {:.1} s", triangles.len(), started.elapsed().as_secs_f64());
+    }
+    let out = data().join("cavendish");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("whole.json"), format!("{{{}}}\n", entries.join(",\n"))).unwrap();
+}
