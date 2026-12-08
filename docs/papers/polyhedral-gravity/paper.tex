@@ -840,8 +840,8 @@ placements, and in brackets the order of the RMS in the pitch over 8 to 128 acro
 over all pitches and placements. Static flight-integral read; the signal is the body's own phase.
 Upper block: the analytic shapes (their meshes 5120 and 4096 triangles); lower: the meshes (dragon,
 Armadillo, Buddha decimated). (e) is the clipped pieces summed against the closed form of the same
-mesh and is not run (---) where the mesh has more than the engine's 500\,000-triangle limit's worth of
-piece triangles or the exact mesh is too large to build. \tagM, Cavendish
+mesh and is not run (---) where the engine refuses the pieces (the cap on their triangles, or a piece
+that is not a closed solid). \tagM, Cavendish
 (\texttt{oracle/tests/shapes.rs}, \texttt{data/cavendish/tables-sweep.md}).}
 \label{tab:sweep}
 \setlength{\tabcolsep}{3pt}
@@ -966,7 +966,8 @@ body must be meshed to the accuracy wanted before its voxels can deliver it. The
 distances). Pass: every original vertex within 1/256~m. The signal change is the decimated mesh's
 static phase against the full scan's, both summed whole, centre of mass 1.5~m from the axis, flight
 read. \tagM, \texttt{shapes/mesh-check.json}, \texttt{paper-real-read/data/exact-distance.json}.
-\provisional}
+Cavendish reads the Armadillo (3.3$\times10^{-3}$~rad); its \texttt{Faceted} takes at most 500\,000
+triangles, so the full dragon and Buddha are not read by it. \provisional}
 \label{tab:decimation}
 \input{generated/rr-decimation.tex}
 \end{table}
