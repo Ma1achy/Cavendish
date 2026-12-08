@@ -13,7 +13,7 @@
 //!
 //! This is not a YAML parser: it checks that every line is one of those, that a plain (unquoted)
 //! value is one YAML reads as plain text, that a quoted one is closed, that ids are new, and that
-//! every milestone is a slice of the plan. No dependency is added for it (xtask must not gain
+//! every milestone is a slice of the plan (or PAPER). No dependency is added for it (xtask must not gain
 //! one). It is a test only: `the_progress_grid_s_tasks_are_readable`, in the quick tier.
 
 use std::collections::BTreeSet;
@@ -69,11 +69,12 @@ pub fn problems(text: &str) -> Vec<String> {
                 }
             }
             "milestone" => {
-                if !(value.starts_with('S')
+                // A slice (S0, S5, …), or PAPER, the milestone of the polyhedral-gravity paper's tasks.
+                let a_slice = value.starts_with('S')
                     && value[1..].chars().all(|c| c.is_ascii_digit())
-                    && value.len() > 1)
-                {
-                    out.push(format!("line {at}: milestone `{value}` is not a slice (S0, S5, …)"));
+                    && value.len() > 1;
+                if !(a_slice || value == "PAPER") {
+                    out.push(format!("line {at}: milestone `{value}` is not a slice (S0, S5, …) or PAPER"));
                 }
             }
             "title" => {
@@ -151,6 +152,8 @@ mod tests {
         // Controls: each mistake that broke the grid, or would, is found.
         let good = "- id: TASK-S9-01\n  milestone: S9\n  title: \"a: b\"\n";
         assert!(problems(good).is_empty(), "{:?}", problems(good));
+        let paper = "- id: TASK-PAPER-01\n  milestone: PAPER\n  title: x\n";
+        assert!(problems(paper).is_empty(), "{:?}", problems(paper));
         for (bad, says) in [
             ("- id: TASK-S9-01\n  milestone: S9\n  title: The walk: one ledger\n", "`: `"),
             ("- id: TASK-S9-01\n  milestone: S9\n  title: a #1 b\n", "` #`"),
@@ -165,6 +168,7 @@ mod tests {
             ("- id: TASK-S9-01\n  milestone: S9\n", "no milestone or no title"),
             ("- id: TASK-S9-01\n  milestone: slice 9\n  title: x\n", "not a slice"),
             ("- id: TASK-S9-01\n  milestone: S9\n  titel: x\n", "not a field"),
+            ("- id: TASK-PAPER-01\n  milestone: PAPERS\n  title: x\n", "not a slice"),
         ] {
             let found = problems(bad);
             assert!(found.iter().any(|p| p.contains(says)), "{bad:?}: {found:?}");
