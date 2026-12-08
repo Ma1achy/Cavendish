@@ -432,3 +432,40 @@ fn a_coarse_face_conserves_flux_and_any_cover_does_not() {
         assert_eq!(coarse_volume_radiance(iso, k)[0], 3.0);
     }
 }
+
+/// Criteria (TASK-S21-09, review of PR 413), written before the run: `lobe_spread(c)` is the sum
+/// over the lobes of each lobe's own `spread(c)` (made from that lobe's faces alone) to 1e-9
+/// relative, for 40 random sets, whole and shifted by a random corner; `lobe_centroid` is each
+/// lobe's own centroid. *Control:* on a node whose lobes sit apart the whole `spread` is large and the
+/// lobe spread under a millionth of it (the case the lobe spread exists for).
+#[test]
+fn the_lobe_spread_is_the_spread_of_each_lobe_about_its_own_centroid() {
+    let mut rng = Rng(77);
+    for _ in 0..40 {
+        let faces = random_faces(&mut rng, 30);
+        let whole = sum_faces(&faces);
+        let t = [0, 1, 2].map(|_| rng.below(1 << 14) as i64);
+        for s in [whole, whole.shifted(t).unwrap()] {
+            for c in 0..3 {
+                let mut expect = 0.0;
+                for (i, lobe) in Lobe::ALL.iter().enumerate() {
+                    let mine: Vec<_> = faces.iter().filter(|f| f.0 == *lobe).copied().collect();
+                    let part = sum_faces(&mine);
+                    let part = if s == whole { part } else { part.shifted(t).unwrap() };
+                    expect += part.spread(c);
+                    match (s.lobe_centroid(i, c), part.centroid(c)) {
+                        (Some(a), Some(b)) => {
+                            assert!((0..3).all(|k| (a[k] - b[k]).abs() <= 1e-9 * (1.0 + b[k].abs())))
+                        }
+                        (a, b) => assert_eq!(a.is_some(), b.is_some() && part.flux[i][c] > 0),
+                    }
+                }
+                let got = s.lobe_spread(c);
+                assert!((got - expect).abs() <= 1e-9 * expect.max(1.0), "colour {c}: {got} against {expect}");
+            }
+        }
+    }
+    // Control: one lamp showing +x at one end, one showing -x at the other.
+    let s = sum_faces(&[(Lobe::PosX, [10, 10, 10], [1 << 20; 3]), (Lobe::NegX, [210, 10, 10], [1 << 20; 3])]);
+    assert!(s.lobe_spread(0) < 1e-6 * s.spread(0).max(1.0), "{} against {}", s.lobe_spread(0), s.spread(0));
+}
