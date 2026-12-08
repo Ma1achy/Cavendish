@@ -1,0 +1,56 @@
+% Proposed text: reproducing a published source-mass experiment (draft; for the editor to merge).
+% Self-contained subsection. Needs: booktabs, graphicx, natbib (as paper.tex), the tags \tagM \tagD of paper.tex
+% (defined below only if missing), sections/experiments/rosi.pdf, sections/experiments/rosi-table.tex and the
+% entries of sections/experiments.bib. Numbers come from docs/research/paper-experiments/ (note:
+% docs/research/paper-experiments.md); the table is written by tables_rosi.py, the figure by fig_rosi.py.
+\providecommand{\tagM}{\textsf{\small[measured]}}
+\providecommand{\tagD}{\textsf{\small[derived]}}
+
+\subsection{Against a published source-mass experiment}\label{sec:rosi}
+
+Every comparison so far is against other codes or against 40-digit arithmetic. The question a reader of an
+instrument paper asks is different: given the geometry a laboratory published, does the forward model give the
+phase the laboratory measured? We looked for the experiment that can answer it best. Of the atom-interferometer
+measurements of a known source mass we could open (Table~\ref{tab:rosi-rank}), one prints enough to build the
+whole scene: the tungsten-cylinder gradiometer of \citet{rosi2014}.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}p{3.2cm}p{3.6cm}p{3.6cm}p{3.6cm}@{}}
+\toprule
+experiment & source mass in the text & timing, launch & phase and uncertainty \\
+\midrule
+\citet{rosi2014}, Rb, $T=160$\,ms & 24 W cylinders: diameter, height, mass, ring radii, platform heights in two configurations & $T$, apogees 328\,mm apart, $\pi$ pulse ``about 6\,ms'' before them & $0.547870(63)$\,rad (C minus F), shares by part \\
+\citet{asenbaum2017}, Rb, $T=600$\,ms & 7 Pb bricks, 84\,kg; positions only on a schematic (25\,cm, 7.2\,cm) & $n$, $T$, baseline, launch height & $\approx1.0$\,rad, no uncertainty in the text; supplement not opened \\
+\citet{lamporesi2008}, same masses & cylinders $100.00\times150.20$\,mm; positions only in figures & $T=160$\,ms; $\pi$ pulse 5\,ms \emph{after} the apogees (Rosi: before) & figures only; $G$ \\
+\citet{fixler2007} & not opened & not opened & not opened \\
+\bottomrule
+\end{tabular}
+\caption{Candidates, ranked by how much of the phase can be rebuilt from the paper alone. Opened: the arXiv versions (Rosi: with its Methods; Asenbaum: without the supplemental material). The rows below the first are not reproduced.}
+\label{tab:rosi-rank}
+\end{table}
+
+\paragraph{The scene.} In the experiment, 24 tungsten-alloy cylinders (diameter 99.90\,mm, height 150.11\,mm, 516\,kg in all) stand on two platforms, six on a circle of radius $2R$ about the tube's axis and six on one of radius $2\sqrt3R$ in the gaps. The platforms' centres are 40 and 261\,mm above the lower cloud's apogee in the close configuration C, and $-74$ and $+377$\,mm in the far one, F. Two Rb-87 clouds, 328\,mm apart, run the same Mach--Zehnder sequence ($T=160$\,ms, the $\pi$ pulse about 6\,ms before the apogees) and the signal is the difference of the two configurations' differential phases, $\Phi_C-\Phi_F=0.547870(63)$\,rad. We built both configurations as scenes of Cavendish with its own bodies: 24 \texttt{Cylinder} bodies read \texttt{Exact}, and the same cylinders as equal-mass, equal-area $N$-gonal prisms read by the polyhedral kernel. The read needed no new code: the instrument's mass, launch velocity, $T$, separation and number of kicks are scene fields. The one fixed parameter, the 698\,nm wavelength, was matched by giving the scene an atom mass $m'=m_{\mathrm{Rb}}\,780.241/698$ with two kicks, which keeps $k_\text{eff}$ and the arms' separation, and dividing the phase by $m'/m_{\mathrm{Rb}}$ (the phase is linear in the mass at fixed arms). The experiment's own analysis, like the engine's, is the phase along the unperturbed arms to first order in the source \citep{storey1994} (Methods of \citealt{rosi2014}: $|L_1/L_0|<10^{-7}$). The inputs are in the note; those the paper does not give (local $g=9.80$\,m\,s$^{-2}$, the $780.241$\,nm wavelength and Rb-87 mass from \citealt{steck2001}, the clouds' sizes at the interferometer, taken as the 3\,mm and 3 or 6\,mm\,s$^{-1}$ of the Methods) are assumed, and the sensitivity to each is measured. The timing is itself uncertain: \citet{sorrentino2014} put the $\pi$ pulse about 5\,ms before the apogees and \citet{lamporesi2008} 5\,ms after, and the signal moves by $4.2\times10^{-4}$ for each millisecond.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{sections/experiments/rosi.pdf}
+\caption{Rosi et al.'s source masses in Cavendish. (a) The gradient of the vertical acceleration on the axis, from the cylinders and Earth's $3.11\times10^{-6}$\,s$^{-2}$, in the two configurations; the black bars are the two interferometers' arms. (b) Error of the $N$-gonal prisms' $\Phi_{C-F}$ against the exact cylinder; it falls as $N^{-4}$. (c) The model's difference from the published value, against what the paper's text leaves unfixed. \tagM}
+\label{fig:rosi}
+\end{figure}
+
+\paragraph{What was found.}
+\emph{The engine is the script.} The flight integral of Section~\ref{sec:read}, written separately in Python with the cylinders' potential by quadrature over the disc, agrees with \texttt{cav run} to $9\times10^{-14}$\,rad on $\Phi_C$, $\Phi_F$ and $\Phi_{C-F}$ (bar $10^{-9}$\,rad; moving the $\pi$ pulse by 1\,ms changes the result by $2.6\times10^{-4}$\,rad and moving every cylinder 1\,mm outwards by $8.9\times10^{-3}$\,rad, so the test can fail). \tagM\
+\emph{The polyhedral route converges.} Prisms with $N=8$, $16$, $64$, $256$ sides differ from the cylinder by $8.4\times10^{-5}$, $5.0\times10^{-6}$, $1.9\times10^{-8}$ and $7.4\times10^{-11}$\,rad: below the experiment's own 63\,\textmu rad from $N=16$. The error falls by $16$ for each doubling, not by the $4$ we had written down beforehand; the reason is that an equal-area $N$-gon has the circle's polar moment to $O(N^{-4})$ (its relative difference is $2.3\times10^{-3}$, $1.4\times10^{-4}$, $5.2\times10^{-7}$ and $2.0\times10^{-9}$ at the same $N$), so the leading term of the potential's difference cancels. \tagM\ \tagD\
+\emph{The absolute value.} The cylinders alone, with the clouds averaged over the sizes the paper gives, make $\Phi_{C-F}=-0.53072$\,rad at the paper's $G$ ($-0.53091$\,rad at the CODATA 2018 value \citep{codata2018}, $+358$\,ppm higher) (the sign is that of the engine's convention, which the paper does not state). The paper says the cylinders make 97.0\,\% of the signal and that its $G$ carries $+137$\,ppm of corrections the ideal model lacks, which implies $0.53151$\,rad: the model is $1.5\times10^{-3}$ below it, inside the $2\times10^{-3}$ we allowed for what the text does not state. \tagM\ That allowance is not small: the cylinder mass is given only as ``about 516\,kg'' ($1\times10^{-3}$ per half-kilogram), the share as ``97.0\,\%'' ($5\times10^{-4}$), and the model moves by $1.0\times10^{-3}$ per millimetre of the clouds' height, so the agreement is the agreement of two numbers the text fixes to a part in a thousand, not the experiment's 150\,ppm (Figure~\ref{fig:rosi}c). The air the cylinders displace changes the signal by $-\rho_\mathrm{air}/\rho_\mathrm{W}=-60$ to $-66$\,ppm for $\rho_\mathrm{air}=1.1$--$1.2$\,kg\,m$^{-3}$, matching the paper's $+60\pm6$\,ppm correction to $G$. \tagD
+
+\begin{table}[t]
+\centering\small
+\input{sections/experiments/rosi-table}
+\caption{The reproduction against the criteria written before it was measured (top), and the effect on $\Phi_{C-F}$ of each uncertainty in Table~1 of \citet{rosi2014}, computed by the model and as the paper states it (bottom). $^{*}$: outside the factor 1.5 allowed. \tagM}
+\label{tab:rosi}
+\end{table}
+
+\paragraph{Where the reproduction is incomplete.} The paper's own sensitivities (Table~\ref{tab:rosi}, bottom) agree for two of six quantities (the clouds' vertical size and, if each cylinder's position error is independent, the radial position), and miss by a factor of 1.5 (the horizontal position), 2.3 (the apogee time), 15 (the horizontal size) and 22 (the vertical position). The last is informative: in the model the signal is stationary in the clouds' height at $+4.9$\,mm from the stated reference, where its sensitivity to 0.1\,mm is below 5\,ppm as the paper says it is by design; at the nominal reference it is 108\,ppm. We read this as the reference ``the apogee of the lower cloud'' differing from ours by a few millimetres, not as a result: a post-hoc scan moves only that sensitivity, not the others. The horizontal-size effect cannot be reconciled by moving the clouds either: the potential is harmonic, so the horizontal curvatures of $\partial_z\Phi$ sum to minus the vertical one, and with the sizes taken equal the two effects cancel; the paper's much smaller horizontal sensitivity would imply horizontal sizes about a tenth of the vertical one, if the effects are Gaussian sizes. \tagD\ The supports ($2.8\,\%$ of the signal), each cylinder's mass, the density map, the detection weighting and the apogee heights to better than ``about 60 and 90\,cm'' are not in the text. The rest of the candidates are not reproduced: for the lead bricks of \citet{asenbaum2017} a standard-brick wall at the schematic's position gives $-0.63$\,rad against the measured $1.0$\,rad, and between $-0.92$ and $+0.13$\,rad as the wall moves $\pm20$\,cm, changing sign about 16\,cm higher, so even the sign depends on the assumed position; that fixes only the order of magnitude, since the brick size and position are assumed. To make the reproduction complete we need the source-mass paper of \citet{lamporesi2007}, which describes the supports and the cylinders' individual masses, and the supplement of \citet{asenbaum2017}; both are listed in the note for the owner.
+
+\paragraph{Cost.} One \texttt{cav run} of one configuration (24 bodies, both interferometers) takes 0.2--1.3\,s wall-clock on a four-core build box, cylinders and prisms alike up to $N=256$ (1\,020 triangles each); the times are recorded per run in \texttt{engine.json} and vary by a factor of two between repeats. \tagM
