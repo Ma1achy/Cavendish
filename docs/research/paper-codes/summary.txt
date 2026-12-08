@@ -1,0 +1,40 @@
+== criteria (criteria.md) ==
+C2 esa                  worst near (R<=3) 9.7e-13 at plate R=3: ok (1e-12)
+C2 graply               worst near (R<=3) 1.3e-12 at plate_aligned R=3: FAIL (1e-12)
+C2 fatiando_prism       worst near (R<=3) 5.7e-13 at plate_aligned R=3: ok (1e-12)
+C2 fatiando_polyprism   worst near (R<=3) 1.1e-08 at plate_aligned R=3: FAIL (1e-12)
+C2 harmonica_prism      worst near (R<=3) 5.8e-13 at plate_aligned R=3: ok (1e-12)
+C2 cavendish            worst near (R<=3) 1.4e-13 at plate R=3: ok (1e-12)
+C3 fitted slope of log10 error against log10 R over 10..1000 m
+   cavendish            cube_aligned=2.04  cube=1.85  icosahedron=1.88  plate=2.08  plate_aligned=2.01  sphere=1.98  stellated=1.91
+   ws_ratio_triple      cube_aligned=2.99  cube=3.04  icosahedron=2.75  plate=3.02  plate_aligned=2.87  sphere=3.01  stellated=3.07
+   ws_artanh_triple     cube_aligned=2.63  cube=2.80  icosahedron=2.61  plate=2.69  plate_aligned=2.70  sphere=2.92  stellated=2.79
+   ws_ratio_h2a         cube_aligned=2.98  cube=3.03  icosahedron=2.76  plate=3.02  plate_aligned=2.87  sphere=3.00  stellated=3.07
+   ws_artanh_h2a        cube_aligned=2.05  cube=2.02  icosahedron=2.02  plate=2.13  plate_aligned=1.89  sphere=1.91  stellated=1.93
+   esa                  cube_aligned=2.89  cube=3.14  icosahedron=2.90  plate=2.97  plate_aligned=2.94  sphere=3.03  stellated=2.92
+   graply               cube_aligned=3.13  cube=3.06  icosahedron=2.95  plate=3.05  plate_aligned=3.09  sphere=2.98
+   harmonica_prism      cube_aligned=3.15  plate_aligned=3.05
+   fatiando_prism       cube_aligned=3.14  plate_aligned=3.04
+C4 ablation, error of g at R=100 and 1000 m (worst of three directions)
+   ws_ratio_triple      cube_aligned 4.8e-10/2.3e-07  sphere 6.0e-10/8.7e-07
+   ws_artanh_triple     cube_aligned 3.1e-11/6.5e-09  sphere 1.6e-10/1.2e-07
+   ws_ratio_h2a         cube_aligned 4.8e-10/2.3e-07  sphere 4.4e-10/8.4e-07
+   ws_artanh_h2a        cube_aligned 7.4e-12/6.2e-10  sphere 7.8e-12/7.3e-10
+   cavendish            cube_aligned 6.4e-12/7.2e-10  sphere 1.1e-11/5.3e-10
+   Rust against numpy at R<=1.5: largest difference of the two errors 1.2e-14
+C5 controls: error at R=1.5 and R=100 m
+   point_mass       cube_aligned 4e-03/2e-10  cube 3e-03/1e-10  icosahedron 2e-04/2e-15  plate 9e-02/2e-05  plate_aligned 9e-02/2e-05  sphere 7e-07/2e-16  stellated 6e-04/7e-15
+   mascon_4         cube_aligned 2e-05/8e-13  cube 2e-01/2e-01  icosahedron 3e-02/2e-02  plate 2e+00/2e+00  plate_aligned 5e-03/1e-06  sphere 4e-02/4e-02  stellated 6e-01/6e-01
+   mascon_8         cube_aligned 1e-06/5e-14  cube 1e-02/3e-03  icosahedron 1e-02/3e-03  plate 2e-01/2e-01  plate_aligned 1e-03/2e-07  sphere 5e-02/5e-02  stellated 1e-01/1e-01
+   mascon_16        cube_aligned 6e-08/5e-15  cube 1e-02/1e-02  icosahedron 2e-03/6e-04  plate 3e-02/3e-02  plate_aligned 1e-04/3e-08  sphere 2e-02/2e-02  stellated 6e-04/8e-05
+   mascon_32        cube_aligned 4e-09/1e-15  cube 3e-03/3e-03  icosahedron 1e-03/7e-04  plate 4e-02/4e-02  plate_aligned 3e-05/7e-09  sphere 7e-03/7e-03  stellated 1e-02/1e-02
+   mascon_4_norm    cube_aligned 2e-05/8e-13  cube 7e-02/1e-05  icosahedron 2e-02/3e-06  plate 1e-01/2e-05  plate_aligned 5e-03/1e-06  sphere 2e-03/3e-08  stellated 2e-03/1e-10
+   mascon_32_norm   cube_aligned 4e-09/1e-15  cube 6e-04/2e-07  icosahedron 3e-04/7e-08  plate 6e-03/1e-06  plate_aligned 3e-05/7e-09  sphere 2e-04/5e-08  stellated 4e-05/9e-13
+C6 near edge and surface (bar 1e-9)
+   cavendish          edge 4.2e-15; face 3.3e-15; surface 7.5e-15
+   ws_ratio_triple    edge inf FAIL; face 3.3e-15; surface inf FAIL
+   ws_artanh_h2a      edge inf FAIL; face 2.2e-15; surface inf FAIL
+   esa                edge 1.0e-06 FAIL; face 5.1e-14; surface 4.0e-14
+   graply             edge 1.4e-08 FAIL; face 1.0e+01 FAIL; surface 1.4e-14
+   harmonica_prism    edge 1.5e-15; face 3.5e-16; surface 4.9e-15
+   fatiando_prism     edge 1.4e-08 FAIL; face 4.2e-15; surface 4.4e-14

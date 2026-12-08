@@ -237,7 +237,8 @@ FATIANDO_SRC = os.environ.get("FATIANDO_SRC", "")
 
 
 def fatiando_boxes(lo: F64, hi: F64, pts: F64, kind: str = "polyprism") -> F64:
-    """Fatiando a Terra 0.5 on one aligned box at density 1: g (M, 3) = ∇U.
+    """Fatiando a Terra 0.5 on one aligned box at density 1: g (M, 3) = ∇U for `prism`; for
+    `polyprism` only g_z (M,), NaN at points not above the box's top (where that code is wrong).
 
     Run in its own interpreter (`fatiando_run.py`: the 2016 code needs Python 3.11 and NumPy 1.26).
     `kind` is `polyprism` (Plouff 1976, a square polygon extruded) or `prism` (Nagy 1966).
@@ -326,12 +327,12 @@ def inside(tris: F64, pts: F64) -> npt.NDArray[np.bool_]:
     return out
 
 
-def mascon(tris: F64, pts: F64, n: int) -> tuple[F64, int]:
+def mascon(tris: F64, pts: F64, n: int, normalise: bool = False) -> tuple[F64, int]:
     """g (M, 3) of an n-per-longest-side lattice of point masses (a mascon), and its point count.
 
     The lattice tiles the body's bounding box with cells of the box's own aspect (so an axis-aligned
     box is tiled exactly); a cell whose centre is inside the mesh is a point of mass equal to its
-    volume. This is the standard mascon of Castalia and Eros studies, without any rounding in the
+    volume (with `normalise`, scaled to the mesh's exact volume). This is the standard mascon of Castalia and Eros studies, without any rounding in the
     sum to speak of: its error is the discretisation, which is what the control shows.
     """
     lo, hi = tris.reshape(-1, 3).min(axis = 0), tris.reshape(-1, 3).max(axis = 0)
@@ -342,6 +343,9 @@ def mascon(tris: F64, pts: F64, n: int) -> tuple[F64, int]:
     grid = np.stack(np.meshgrid(*axes, indexing = "ij"), axis = -1).reshape(-1, 3)
     pm = grid[inside(tris, grid)]
     m = float(np.prod(cell))
+    if normalise:  # scale the masses so that they sum to the mesh's exact volume
+        v0 = tris[:, 0]
+        m *= float(np.einsum("fk,fk->f", v0, np.cross(tris[:, 1], tris[:, 2])).sum() / 6.0) / (m * len(pm))
     g = np.zeros((len(pts), 3))
     for s in range(0, len(pm), 4096):
         d = pm[None, s : s + 4096, :] - pts[:, None, :]

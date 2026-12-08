@@ -3,7 +3,8 @@ environment, because the 2016 code needs them; see `README.md` here for the buil
 
     python fatiando_run.py <in.npz> <out.npy> <polyprism|prism>
 
-`in.npz` holds `lo`, `hi` (3,) and `pts` (M, 3) in (east, north, up) metres. Writes g = ∇U (M, 3),
+`in.npz` holds `lo`, `hi` (3,) and `pts` (M, 3) in (east, north, up) metres. Writes g = ∇U (M, 3) for
+`prism`, and only g_z (M,) for `polyprism` (NaN where the point is not above the top face), 
 density 1, no G, same axes. Fatiando's axes are x north, y east, z down, its output mGal at SI
 density; the deprecated NumPy aliases the old code uses (`numpy.float` ...) are restored first and
 nothing else is patched.
@@ -36,7 +37,13 @@ def up(lo_: np.ndarray, hi_: np.ndarray, p_: np.ndarray) -> np.ndarray:
     return -polyprism.gz(n, e, dn, [PolygonalPrism(corners, -hi_[2], -lo_[2], props)]) * scale
 
 
-# polyprism has no gx or gy: each component is the vertical one of the same box with axis k turned up
-out = np.stack([up(np.roll(lo, -(k + 1)), np.roll(hi, -(k + 1)), np.roll(pts, -(k + 1), axis = 1))
-                for k in range(3)], axis = 1)
-np.save(sys.argv[2], out)
+if kind == "prism":
+    np.save(sys.argv[2], np.stack([up(np.roll(lo, -(k + 1)), np.roll(hi, -(k + 1)), np.roll(pts, -(k + 1), axis = 1))
+                                   for k in range(3)], axis = 1))
+else:
+    # polyprism (Plouff 1976, Cython) has only the vertical component g_z, and is right only for points
+    # above the prism's top: measured at points beside and below it, it is wrong (see paper-codes.md).
+    # So: g_up where the point is above the top face, NaN elsewhere.
+    g = up(lo, hi, pts)
+    g[pts[:, 2] <= hi[2]] = np.nan
+    np.save(sys.argv[2], g)
