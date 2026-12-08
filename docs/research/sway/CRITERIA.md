@@ -92,3 +92,28 @@ the shot phase of **≥ 250 µrad** is MATTERS (above the generous per-shot nois
 - **F1 the budget.** One articulated tree of 200 pieces costs ≤ 100 µs a fixed step on this CPU with the planar
   algorithm (the spatial one is estimated at 4 to 8×, stated as an estimate); if not, the lead design's piece budget
   per tree is cut until it is. Measured on this container's CPU, **not** the build PC's 1660 SUPER host: reported as the order only.
+
+## G. `rod.py`: one line element for yarn, string, rope, cable, rod and beam (added 8 Dec 2026 on the owner's direction, before any of G was measured)
+
+One element, a chain of segments with stretch (EA), bend (EI) and twist (GJ) from the material and the section; the
+material is a number set, not a feature. Planar for the measurement (bend only; twist is the same form and is tested by the task).
+
+- **G1 the cantilever.** Tip deflection of a clamped chain under a tip load P equals `P L³/(3EI)` within 1 % at the N the
+  note recommends (N = 16 and 32 reported); **control:** N = 2 misses by ≥ 5 %, and dropping bend stiffness (a rope) by ≥ 50 %.
+- **G2 simply supported beam.** First frequency within 1 % of `(π/L)²√(EI/ρA)/(2π)`; **control:** doubling E moves it
+  by √2 ± 1 % (so the test is live).
+- **G3 the taut string.** First mode `√(T/μ)/(2L)` within 1 %, second at twice that within 1 %; **control:** the same
+  chain with the tension halved moves f₁ by 1/√2 ± 1 %; with bending stiffness added the partials rise by the
+  stiff-string law `f_n = n f₁ √(1 + B n²)` (reported, B = π²EI/(T L²)).
+- **G4 the suspension cable.** A cable under a uniform load per horizontal length matches the parabola
+  `y = w x(L−x)/(2H)`, and under its own weight the catenary; sag within 1 % for sag/span 1/10 and sag/span 1/4 (where the
+  two differ by the amount reported); the horizontal tension H constant along the span within 1 %.
+- **G5 materials.** The same element with steel, nylon-rope and yarn numbers gives deflections, sags and frequencies that
+  differ from each other by the ratios the closed forms give (E ratio, ρ ratio) within 2 %.
+- **G6 the rigid bound.** A member is treated as rigid when its static tip deflection under its own weight and the stated
+  load is under δ_rigid = 1 mm or 1/500 of its length (whichever is smaller; the criterion is written here, the numbers
+  are the starting values). Read as one rigid piece it equals the flexible read within the first-order bound
+  `Σ m |u| G(d)` of `signal_sizes.py` at every distance; **control:** a member over the bound read rigid breaks it.
+- **G7 stiffness range and the solver.** Stable and within 1 % in frequency at 1/60 s from yarn (E = 10⁹ Pa class, 200 segments)
+  to steel (2×10¹¹ Pa) at 16 segments: report the stiffness ratio at which the implicit or direct solver is needed and the
+  explicit relaxation fails (control).
