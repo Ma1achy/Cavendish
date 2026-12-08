@@ -223,27 +223,25 @@ CAV_SRC = "data/cavendish/tables-sweep.md (scripts/shapes_tables.py, oracle/test
 def table_sweep() -> dict[str, object]:
     secs = md_sections(CAVT)
     body = section(secs, "1.5 m")
-    cols = ["(a)", "(b)", "(c)", "(d)", "(e)", "(c★)", "(d★)"]
+    cols = ["(a)", "(b)", "(c)", "(d)", "(e)", "(c★)", "(d★)", "(e′)"]
     rows = [r"\begin{tabular}{lr" + "r" * len(cols) + "}", r"\toprule",
-            r"shape & signal & (a) & (b) & (c) & (d) & (e) & (c$^\star$) & (d$^\star$) \\", r"\midrule"]
+            r"shape & signal & (a) & (b) & (c) & (d) & (e) & (c$^\star$) & (d$^\star$) & (e$'$) \\", r"\midrule"]
     d_vals, c_vals, b_vals, b_orders, d_orders = [], [], [], [], []
     for r in body[1:]:
         if r[1] != "real":
             continue
         shape = r[0]
         cells = [f"{num(r[2]):+.1f}"]
-        for k, cell in enumerate(r[3:10]):
+        for k, cell in enumerate(r[3:11]):
             if not cell:
                 cells.append("")
                 continue
             v, o, _ = rms_order(cell)
-            if v != v:  # a mesh over the engine's 500 000-triangle limit for the exact closed form's pieces
+            if v != v:  # the engine refused the pieces (not run)
                 cells.append("---")
                 continue
-            if cols[k] == "(e)":
-                cells.append(f"$\\leq${sci(v, 0)}")
-            else:
-                cells.append(f"{sci(v)} ({o:.1f})")
+            # No order where the error is at the closed form's floor (fewer than three values above 1e-13).
+            cells.append(f"{sci(v)} ({o:.1f})" if o == o else sci(v))
             if shape not in ("sphere", "torus"):
                 if cols[k] == "(d)":
                     d_vals.append(v)

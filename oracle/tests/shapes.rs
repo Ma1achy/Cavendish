@@ -47,7 +47,7 @@ const DISTANCES: [f64; 3] = [1.5, 5.0, 20.0];
 const PLACEMENTS: [[f64; 3]; 4] =
     [[0.85, 0.39, 0.15], [0.96, 0.39, 0.85], [0.15, 0.21, 0.25], [0.16, 0.62, 0.41]];
 /// The techniques, with the key the data files give each.
-const TECHNIQUES: [&str; 7] = ["a", "b", "c", "d", "e", "cs", "ds"];
+const TECHNIQUES: [&str; 8] = ["a", "b", "c", "d", "e", "cs", "ds", "ep"];
 
 /// Where the prepared meshes are.
 fn meshes() -> PathBuf {
@@ -172,6 +172,24 @@ struct Lattice {
 
 /// One lattice's error for each of [`TECHNIQUES`] at each tower; (c*) and (d*) are zero unless the
 /// shape is the sphere.
+/// The git revision the data were made at (with `-dirty` if the tree differs), written into every
+/// sweep file so that `shapes_tables.py` can refuse a mixture of engines.
+fn revision() -> &'static str {
+    static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REVISION.get_or_init(revision_now)
+}
+
+/// [`revision`], asked of git once a run, so that a commit made while the sweep runs does not split it.
+fn revision_now() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success())
+    };
+    let head = git(&["rev-parse", "--short=12", "HEAD"])
+        .map_or_else(|| "unknown".to_owned(), |o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let dirty = git(&["status", "--porcelain", "--", "../crates"]).is_some_and(|o| !o.stdout.is_empty());
+    if dirty { format!("{head}-dirty") } else { head }
+}
+
 fn one_lattice(s: &Shapely, n: u32, placement: [f64; 3], reference: &[f64], analytic: &[f64]) -> Lattice {
     let reader = comparison_reader();
     let h = s.size / f64::from(n);
@@ -187,13 +205,20 @@ fn one_lattice(s: &Shapely, n: u32, placement: [f64; 3], reference: &[f64], anal
     let read = |tree: &VoxTree, representation: Representation, t: Vec3| {
         gradiometer(reader.read(t, &TreeBody::read_as(tree, representation, |_| Vec3::ZERO), 10.0))
     };
-    // (e): the exact pieces within three cells of an arm; none if they would pass the pieces' budget.
+    // (e): every cut cell as its exact piece (the research's meaning: `with_pieces_within` with an
+    // infinite reach); (ep): the engine's `Pieces`, exact only within `PIECE_WITHIN` cells of an arm
+    // and `Second` plus the octupole beyond (the owner's ruling C3). None if the pieces are refused.
     let solids = piece_solids(&s.mesh, &cut).ok();
     let piece_triangles =
         solids.as_ref().map_or(0, |v| v.iter().flat_map(|p| &p.parts).map(|(_, f)| f.faces().len()).sum());
-    let pieces =
-        solids.map(|solids| TreeBody::with_pieces(&cut, solids, |_: cav_core::time::Time| Vec3::ZERO));
-    let exact = |t: Vec3| pieces.as_ref().map_or(f64::NAN, |body| gradiometer(reader.read(t, body, 10.0)));
+    let at_rest = |_: cav_core::time::Time| Vec3::ZERO;
+    let engine_pieces = solids.clone().map(|solids| TreeBody::with_pieces(&cut, solids, at_rest));
+    let all_pieces =
+        solids.map(|solids| TreeBody::with_pieces_within(&cut, solids, f64::INFINITY, true, at_rest));
+    let exact =
+        |t: Vec3| all_pieces.as_ref().map_or(f64::NAN, |body| gradiometer(reader.read(t, body, 10.0)));
+    let engine =
+        |t: Vec3| engine_pieces.as_ref().map_or(f64::NAN, |body| gradiometer(reader.read(t, body, 10.0)));
     let ball = (s.name == "sphere").then(|| {
         let ball = Sphere { centre: Vec3::ZERO, radius: 1.0 };
         voxelise_cut(&ball, &lattice(&ball, h, placement, 4), Weight::Density(DENSITY), 0, unbounded).unwrap()
@@ -210,6 +235,7 @@ fn one_lattice(s: &Shapely, n: u32, placement: [f64; 3], reference: &[f64], anal
                     "c" => read(&cut, Representation::Centroid, *t) - reference[i],
                     "d" => read(&cut, Representation::Second, *t) - reference[i],
                     "e" => exact(*t) - reference[i],
+                    "ep" => engine(*t) - reference[i],
                     "cs" => {
                         ball.as_ref().map_or(0.0, |b| read(b, Representation::Centroid, *t) - analytic[i])
                     }
@@ -273,9 +299,10 @@ fn sweep_one(s: &Shapely, n: u32) {
     });
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(", ");
     let mut json = format!(
-        "{{\"shape\": \"{}\", \"n\": {n}, \"size\": {:e}, \"pitch\": {:e}, \"triangles\": {}, \"distances\": [{}], \
+        "{{\"shape\": \"{}\", \"revision\": \"{}\", \"n\": {n}, \"size\": {:e}, \"pitch\": {:e}, \"triangles\": {}, \"distances\": [{}], \
          \"signal\": [{}], \"reference\": [{}], \"analytic\": [{}], \"leaves\": [{}], \"cuts\": [{}], \"piece_triangles\": [{}], \"errors\": {{",
         s.name,
+        revision(),
         s.size,
         s.size / f64::from(n),
         s.mesh.triangles.len(),

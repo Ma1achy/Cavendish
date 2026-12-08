@@ -34,8 +34,8 @@ SWEEP = HERE / "data" / "cavendish" / "sweep"
 RR_DATA = REPO / "docs" / "research" / "paper-real-read" / "data"
 SHAPES = ["sphere", "torus", "teapot", "suzanne", "bunny", "spot", "dragon", "armadillo", "buddha", "bracket"]
 LABEL = {"suzanne": "Suzanne", "spot": "Spot", "armadillo": "Armadillo", "buddha": "Buddha", "bracket": "mk7 part"}
-KEYS = ["a", "b", "c", "d", "e", "cs", "ds"]
-SHORT = {"a": "(a)", "b": "(b)", "c": "(c)", "d": "(d)", "e": "(e)", "cs": "(c★)", "ds": "(d★)"}
+KEYS = ["a", "b", "c", "d", "e", "cs", "ds", "ep"]
+SHORT = {"a": "(a)", "b": "(b)", "c": "(c)", "d": "(d)", "e": "(e)", "cs": "(c★)", "ds": "(d★)", "ep": "(e′)"}
 DISTANCES = (1.5, 5.0, 20.0)
 INK, INK2, GRID = "#0b0b0b", "#52514e", "#d9d8d4"
 SERIES = ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7"]
@@ -64,14 +64,18 @@ def load() -> dict[str, dict]:
     """Per shape: the pitches present at all four placements, and each technique's errors
     `[n][tower][placement]`."""
     out: dict[str, dict] = {}
+    revisions: set[str] = set()
     for name in SHAPES:
         rows = sorted((json.loads(p.read_text(encoding="utf-8")) for p in SWEEP.glob(f"{name}-n*.json")),
                       key=lambda r: r["n"])
         if not rows:
             continue
+        revisions |= {r.get("revision", "none") for r in rows}
         out[name] = {"n": [r["n"] for r in rows], "size": rows[0]["size"], "signal": rows[0]["signal"],
                      "triangles": rows[0]["triangles"], "rows": rows,
                      "err": {k: np.array([r["errors"][k] for r in rows]) for k in KEYS}}
+    if len(revisions) > 1:  # data of two engines are not one table: rerun the sweep (make.py sweep)
+        raise SystemExit(f"the sweep files come from more than one revision: {sorted(revisions)}")
     return out
 
 
@@ -163,14 +167,19 @@ def gate(data: dict[str, dict], der: dict[str, dict]) -> tuple[list[str], list[s
     lines.append(f"- SW1 (1e-9): worst {worst:.1e}: {'pass' if ok else 'FAIL'}")
     if not ok:
         stop.append("SW1")
+    # Control of the 1e-9 comparison itself: a signal 1e-8 off (relative) must fail it.
+    shifted = max(abs(a * (1 + 1e-8) / b - 1) for n in names if (path := RR_DATA / f"sweep-{n}-s0.json").exists()
+                  for a, b in zip(data[n]["signal"], json.loads(path.read_text(encoding="utf-8"))["signal"][:3]))
+    lines.append(f"- SW1 control (the signals moved by 1e-8): worst {shifted:.1e} must reach 1e-9")
+    if not shifted >= 1e-9:
+        stop.append("SW1 comparison control")
     lines.append(f"- SW1 control (the leading read differs by more than 10 %): smallest over the meshes {min(ctrl):.2f}")
     if not min(ctrl) > 0.1:
         stop.append("SW1 control")
     # SW2: on RMS over placements, nine shapes other than the sphere; the control is the reverse order.
     meshes = [n for n in names if n != "sphere"]
-    fwd = [n for n in meshes if all(
-        abs(der[n]["d"]["rms"][-1][0]) < abs(der[n]["c"]["rms"][-1][0]) < abs(der[n]["b"]["rms"][-1][0])
-        < abs(der[n]["a"]["rms"][-1][0]) for _ in (0,))]
+    fwd = [n for n in meshes if abs(der[n]["d"]["rms"][-1][0]) < abs(der[n]["c"]["rms"][-1][0])
+           < abs(der[n]["b"]["rms"][-1][0]) < abs(der[n]["a"]["rms"][-1][0])]
     rev = [n for n in meshes if (abs(der[n]["a"]["rms"][-1][0]) < abs(der[n]["b"]["rms"][-1][0])
                                   < abs(der[n]["c"]["rms"][-1][0]) < abs(der[n]["d"]["rms"][-1][0]))]
     bad = [n for n in meshes if n not in fwd]

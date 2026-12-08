@@ -330,10 +330,69 @@ def torus() -> None:
     print(json.dumps(f4, indent=1))
 
 
+def verdict(ran: list[str]) -> list[str]:
+    """The criteria F0 to F4 of docs/slices/S5/TASK-S5-29-flight-criteria.md that the data just written
+    fail (each with its control arm already inside the flag): empty is a pass. `main` exits non-zero on
+    a failure, so a regression stops `make.py flight` instead of waiting in a JSON."""
+    failed: list[str] = []
+    read = lambda name: json.loads((OUT / name).read_text(encoding="utf-8"))  # noqa: E731
+    if "check" in ran:
+        c = read("flight-check.json")
+        failed += [k for k in ("F0_pass", "F1_pass") if not c[k]]
+    if "map" in ran and not read("flight-map.json")["F2"].get("F2_pass", False):
+        failed.append("F2_pass")
+    if "spot" in ran:
+        for pose, f3 in read("flight-spot.json")["F3"].items():
+            # F3: the peak within 1e-6 relative of the research's; control: the leading read differs by > 10 %.
+            if pose != "point mass" and not (f3["peak_relative_diff"] <= 1e-6
+                                             and f3["control_leading_peak_relative_diff"] > 0.1):
+                failed.append(f"F3 {pose}")
+    if "torus" in ran and not read("flight-torus.json")["F4"].get("pass", False):
+        failed.append("F4")
+    return failed
+
+
+def selftest() -> None:
+    """The control arm of `verdict`: the committed data pass, and each criterion fails when its
+    record is made to (a flag turned off, Spot's peak moved by 1e-3, the torus' ordering broken)."""
+    global OUT
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    real = OUT
+    every = ["check", "map", "spot", "torus"]
+    try:
+        assert verdict(every) == [], verdict(every)
+        broken = {"flight-check.json": lambda d: d.update(F0_pass=False),
+                  "flight-map.json": lambda d: d["F2"].update(F2_pass=False),
+                  "flight-spot.json": lambda d: d["F3"]["upright"].update(peak_relative_diff=1e-3),
+                  "flight-torus.json": lambda d: d["F4"].update(**{"pass": False})}
+        for name, spoil in broken.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                for f in real.glob("flight-*.json"):
+                    shutil.copy(f, tmp)
+                path = pathlib.Path(tmp) / name
+                data = json.loads(path.read_text(encoding="utf-8"))
+                spoil(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                OUT = pathlib.Path(tmp)
+                assert verdict(every), f"{name}: the spoiled record still passes"
+    finally:
+        OUT = real
+    print("flight verdict: the data pass, and each of the four records fails when spoiled")
+
+
 def main() -> None:
+    if sys.argv[1:] == ["selftest"]:
+        selftest()
+        return
     steps = {"check": check, "map": pass_map, "spot": spot, "torus": torus}
-    for name in sys.argv[1:] or list(steps):
+    ran = sys.argv[1:] or list(steps)
+    for name in ran:
         steps[name]()
+    failed = verdict(ran)
+    if failed:
+        raise SystemExit("flight criteria failed: " + ", ".join(failed))
 
 
 if __name__ == "__main__":
