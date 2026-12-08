@@ -701,6 +701,9 @@ impl TowerNoise {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoiseModel {
     towers: Vec<Option<TowerNoise>>,
+    /// Towers whose noise a rule changed (`array.pieces`): from each instant, in time order, the
+    /// noise (none for silent) a shot read out at or after it has.
+    later: BTreeMap<usize, Vec<(Time, Option<TowerNoise>)>>,
 }
 
 impl NoiseModel {
@@ -719,60 +722,101 @@ impl NoiseModel {
         }
         let mut groups: BTreeMap<&str, (&[Psd], u64, usize)> = BTreeMap::new();
         let mut towers = Vec::with_capacity(array.towers.len());
+        let mut later: BTreeMap<usize, Vec<(Time, Option<TowerNoise>)>> = BTreeMap::new();
         for n in 0..array.towers.len() {
             let (noise, at) = match array.tower_noise.get(&n) {
-                Some(own) => (own, format!("array.tower_noise.{n}")),
+                Some(own) => (Some(own), format!("array.tower_noise.{n}")),
                 None => match array.noise.as_ref() {
-                    Some(default) => (default, "array.noise".to_owned()),
-                    None => {
-                        towers.push(None);
-                        continue;
-                    }
+                    Some(default) => (Some(default), "array.noise".to_owned()),
+                    None => (None, String::new()),
                 },
             };
-            if noise.is_silent() && noise.shared.is_empty() {
-                towers.push(None);
-                continue;
+            towers.push(match noise {
+                Some(noise) => Self::one(array, n, noise, &at, &mut groups)?,
+                None => None,
+            });
+        }
+        // What a rule's `Noise` action wrote (TASK-S29-06): from its instant on a tower has this noise.
+        for n in 0..array.towers.len() {
+            for (k, piece) in array.noise_pieces(n).iter().enumerate() {
+                let at = format!("array.pieces.towers.{n}.noise[{k}].noise");
+                let made = Self::one(array, n, &piece.noise, &at, &mut groups)?;
+                later.entry(n).or_default().push((piece.at, made));
             }
-            noise.validate(&at)?;
-            for share in &noise.shared {
-                match groups.get(share.group.as_str()) {
-                    None => {
-                        groups.insert(&share.group, (&noise.colour, share.seed, n));
+        }
+        Ok(Self { towers, later })
+    }
+
+    /// One tower's noise from one spec: `None` for a silent one; the spec checked, its groups agreed on
+    /// with the others', and compiled.
+    fn one<'a>(
+        array: &crate::spec::ArraySpec,
+        n: usize,
+        noise: &'a NoiseSpec,
+        at: &str,
+        groups: &mut BTreeMap<&'a str, (&'a [Psd], u64, usize)>,
+    ) -> Result<Option<TowerNoise>, String> {
+        if noise.is_silent() && noise.shared.is_empty() {
+            return Ok(None);
+        }
+        noise.validate(at)?;
+        for share in &noise.shared {
+            match groups.get(share.group.as_str()) {
+                None => {
+                    groups.insert(&share.group, (&noise.colour, share.seed, n));
+                }
+                Some((colour, seed, first)) => {
+                    if *colour != noise.colour.as_slice() {
+                        return Err(format!(
+                            "{at}.shared: group {:?} has the `colour` of tower {first} and this tower's differs: members must list the same terms",
+                            share.group
+                        ));
                     }
-                    Some((colour, seed, first)) => {
-                        if *colour != noise.colour.as_slice() {
-                            return Err(format!(
-                                "{at}.shared: group {:?} has the `colour` of tower {first} and this tower's differs: members must list the same terms",
-                                share.group
-                            ));
-                        }
-                        if *seed != share.seed {
-                            return Err(format!(
-                                "{at}.shared: group {:?} has seed {seed} in tower {first} and {} here: members share one seed",
-                                share.group, share.seed
-                            ));
-                        }
+                    if *seed != share.seed {
+                        return Err(format!(
+                            "{at}.shared: group {:?} has seed {seed} in tower {first} and {} here: members share one seed",
+                            share.group, share.seed
+                        ));
                     }
                 }
             }
-            if groups.len() > MAX_NOISE_GROUPS {
-                return Err(format!("{at}.shared: more than {MAX_NOISE_GROUPS} groups in the scene"));
-            }
-            let instrument = array.instrument_of(n);
-            let shortest = array.schedule.shortest_cycle(instrument.cycle);
-            towers.push(Some(
-                TowerNoise::compile(n, noise, instrument.cycle, shortest)
-                    .map_err(|e| format!("array.towers[{n}].{e}"))?,
-            ));
         }
-        Ok(Self { towers })
+        if groups.len() > MAX_NOISE_GROUPS {
+            return Err(format!("{at}.shared: more than {MAX_NOISE_GROUPS} groups in the scene"));
+        }
+        let instrument = array.instrument_of(n);
+        let shortest = array.schedule.shortest_cycle(instrument.cycle);
+        Ok(Some(TowerNoise::compile(n, noise, instrument.cycle, shortest).map_err(|e| format!("array.towers[{n}].{e}"))?))
     }
 
-    /// Whether no tower has any noise.
+    /// Whether no tower has any noise, from the start or after a rule.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.towers.iter().all(Option::is_none)
+        self.towers.iter().all(Option::is_none) && self.later.values().all(|v| v.iter().all(|p| p.1.is_none()))
+    }
+
+    /// How many pieces of noise a rule left tower `tower` (from 0): 0 for a tower whose noise never
+    /// changes. The noise of a shot read out at `readout` is [`Self::tower_at`].
+    #[must_use]
+    pub fn pieces(&self, tower: usize) -> usize {
+        self.later.get(&tower).map_or(0, Vec::len)
+    }
+
+    /// The noise of tower `tower` for a shot read out at `readout`: the last piece at or before it,
+    /// else the tower's own ([`Self::tower`]). Returns the piece's number (0 for the tower's own, `n` for
+    /// the `n`th piece) with it, so that a caller can keep one [`Sweep`] for each.
+    #[must_use]
+    pub fn tower_at(&self, tower: usize, readout: Time) -> (usize, Option<&TowerNoise>) {
+        match self.later.get(&tower) {
+            Some(pieces) => {
+                let n = pieces.partition_point(|(at, _)| *at <= readout);
+                match n.checked_sub(1) {
+                    Some(last) => (n, pieces[last].1.as_ref()),
+                    None => (0, self.tower(tower)),
+                }
+            }
+            None => (0, self.tower(tower)),
+        }
     }
 
     /// Tower `tower`'s noise (from 0), or `None` for a tower with none.
@@ -796,7 +840,7 @@ impl NoiseModel {
     /// with none.
     #[must_use]
     pub fn phase(&self, tower: usize, shot: u64, readout: Time) -> f64 {
-        self.tower(tower).map_or(0.0, |noise| noise.phase(shot, readout))
+        self.tower_at(tower, readout).1.map_or(0.0, |noise| noise.phase(shot, readout))
     }
 }
 

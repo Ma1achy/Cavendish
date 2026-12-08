@@ -52,6 +52,7 @@ pub mod noise;
 pub mod orientation;
 pub mod paths;
 pub mod pool;
+pub mod pieces;
 pub mod pose;
 pub mod presets;
 pub mod probe;
