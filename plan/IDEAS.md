@@ -713,3 +713,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Shadow rays for an island** (TASK-S21-09): a run sampled at both ends and between cannot hide a half-plane's edge, but a pillar's shadow inside a run can be missed by all four rays; an adaptive probe at the run's middle after a unanimous four would catch it for four more rays, to be measured against the cap.
 - **Per-colour reach in the GPU summary** (TASK-S21-09): `EmitterSummary::channel_bounds` is 144 bytes a node on the CPU; the GPU's summary may keep one box and give up the exact colour independence of the cut (bounded by the gate).
 
+
+## From TASK-S6-14 (events)
+- Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
+- Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
+- A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
