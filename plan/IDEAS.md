@@ -714,3 +714,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
+
+## From TASK-S29-06 (events on readings, towers and the record)
+- **An asynchronous resolver.** A scene with a `Reading` rule is resolved by reading shots (up to each firing, a block at a time) on the thread that applies a command. The engine skips it when a command changes nothing in the scene (`Rules::input`), but an edit of such a scene still reads the shots up to its firings again. A worker that resolves off the command thread, with the last resolution kept (marked stale) until the new one arrives, as the forward stage does for sources, would keep a long scene's editing smooth. A resolution that reuses the shots before the edit's first changed instant (the read of a shot before it is the same bits) would make it incremental.
+- A `Schedule` action that changes a tower's **cycle** (its instrument's, not the schedule's): needs a clock whose cycle changes at an instant, and the flight (2T) of the tower is the instrument's; today a piece cannot.
+- `Reading` conditions on the **noise** or **ambient** channel alone, and on a reading *between* a tower and its pair (a difference of two towers): one more `ReadingChannel` each; the check is the same.
+- A `Record` action that also drops the unrecorded shots from a dataset's windows (S11's `cav-data` reads `recorded.npy` today only if a consumer asks).
+- A launch-ordered check of **jitter that crosses a piece's end** (a grid-jittered shot of one piece late past the next piece's first launch): `PiecedClock` assumes launches rise from piece to piece, which any jitter under a cycle keeps.
