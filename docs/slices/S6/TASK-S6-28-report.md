@@ -68,7 +68,16 @@ A sign trap found on the way: one sign of roll reads 15 % under the note at D = 
 2. **Production passenger seat against the note's box** (−18.6 % at D = 20 m, above): the production seat is the model's, and the note's was a placeholder.
 3. **The attitude table's assumed pivot (0.12 m)** reads 4 to 5 % under the note's at every D; the pitch pivot of the note is 0 m and the table has one axis height for both (0.12 m): not tested here (the table's pitch is not an E1 row).
 
+## What was run, and what was not
+
+- Run here: `cargo fmt --check` (clean); `cargo clippy -p cav-sim --all-targets -- -D warnings` (clean); `cargo nextest run -p cav-sim` without `slow_` and `gpu_`: **629 pass, 3 fail**, the three being the platform-trig failures already on `origin/main`
+  and recorded in TASK-S6-02's notes (`the_s1_scene_files_are_their_builders`, `folders_save_and_cost_nothing_unused`, `short_scenes_keep_their_bits`), none touching vehicles; `cargo test -p xtask` (72 pass, including the recipes held to the code, so `a-vehicle.md`'s new names exist);
+  `slow_the_undo_history_is_bounded_by_bytes` (passes, 0.9 s; no scene field was added).
+- **`cargo xtask quick` could not complete on the cloud box**, as for TASK-S6-26: its workspace clippy stops on `winit` ("the platform you're compiling for is not supported") and its pyright on four numpy-stub errors in
+  `python/tests/test_figures.py`; neither is in this change. Its style check and `cargo fmt` pass. The `cav` crate's `prof_tests` do not compile here for the same `winit` reason; this task adds no span, counter or catalogue line.
+- Not run, by the brief: the gpu, demo and validate tiers.
+
 ## For the coordinator on the owner's PC
 
-No GPU test and no picture belongs to this task. The tiers to run: `cargo xtask quick` (the 12 new tests in `vehicle::effects::tests`, about 7 s together), `cargo xtask slow` (unchanged by this task), and
-`cargo xtask validate --report --against <S6's last tag>` is not affected (E1 is a test, not a validation case). `cargo xtask quick` could not be completed on the cloud box (see the notes below).
+No GPU test and no picture belongs to this task. Run `cargo xtask quick` (the 12 new tests are `vehicle::effects::tests::*`, about 7 s together; the floor in `xtask/floors.txt` can rise by 12). E1 is a test and not a validation case, so
+`cargo xtask validate --report` is unaffected. If any E1 cell misses on that machine, the platform's `sin` and `cos` (the wheels' ring points and `place`'s heading) are the only things that differ: the miss table prints the row, range, the note's value and the read.
