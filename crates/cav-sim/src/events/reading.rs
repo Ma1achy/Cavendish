@@ -136,11 +136,12 @@ pub(super) fn find(
         if line.readout(cursor.next) > horizon && !cursor.quiet {
             return Ok(None);
         }
-        let end = (cursor.next + block()).min(line.count);
-        let read = line.read(scene, cursor.next..end, channel)?;
+        let first = cursor.next;
+        let end = (first + block()).min(line.count);
+        let read = line.read(scene, first..end, channel)?;
         *reads += read.len() as u64;
         for (i, (readout, value)) in read.into_iter().enumerate() {
-            let k = cursor.next + i as u64;
+            let k = first + i as u64;
             if readout > horizon && !cursor.quiet {
                 cursor.next = k;
                 return Ok(None);
