@@ -635,6 +635,17 @@ fn an_answer_is_one_log_entry_and_log_is_not_echoed() {
     assert_eq!(listed.lines().filter(|l| l.contains("  info ")).count(), 5);
     assert_eq!(shell.engine.log().len(), entries, "`log` left the log as it was");
     assert!(shell.console_open);
+    // Whatever the size of an answer: five of 400 kB each (control: 2 MB whole, over the cap) are
+    // still five entries in `log 5`, and `log` still leaves the log as it was.
+    let big = (0..12_000).map(|i| format!("line {i:05} of a long answer")).collect::<Vec<_>>().join("\n");
+    assert!(5 * big.len() > cav_engine::console::MAX_ANSWER_BYTES, "control: {} bytes whole", 5 * big.len());
+    for _ in 0..5 {
+        shell.engine.note(cav_engine::Level::Info, cav_engine::Subsystem::App, big.clone());
+    }
+    let entries = shell.engine.log().len();
+    let listed = shell.run("log 5").unwrap();
+    assert_eq!(listed.lines().filter(|l| l.contains("  info ")).count(), 5);
+    assert_eq!(shell.engine.log().len(), entries);
 }
 
 #[test]
