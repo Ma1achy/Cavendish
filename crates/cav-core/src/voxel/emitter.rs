@@ -326,6 +326,12 @@ pub struct EmitterSummary {
     pub flux: [[u128; 3]; LOBES],
     /// `first[colour][axis] = Σ Φ x`, half-voxel units of flux, summed over every lobe.
     pub first: [[i128; 3]; 3],
+    /// `lobe_first[lobe][colour][axis] = Σ Φ x` over the faces of one lobe (TASK-S21-09): the sum of
+    /// these over the lobes is `first`. With them each lobe's light is placed at its own centroid
+    /// and the cut is bounded by the spread about those ([`Self::lobe_spread`]), which holds when
+    /// the lobes of a node sit in different places (a lamp that shows only its +x face beside one
+    /// that shows only −x).
+    pub lobe_first: [[[i128; 3]; 3]; LOBES],
     /// `second[colour] = Σ Φ |x|²`, half-voxel² units of flux, summed over every lobe.
     pub second: [U256; 3],
     /// The box of positions of everything it holds; `None` when it holds nothing.
@@ -343,6 +349,7 @@ impl EmitterSummary {
         Self {
             flux: [[0; 3]; LOBES],
             first: [[0; 3]; 3],
+            lobe_first: [[[0; 3]; 3]; LOBES],
             second: [U256::ZERO; 3],
             bounds: None,
             channel_bounds: [None; 3],
@@ -375,6 +382,7 @@ impl EmitterSummary {
             for a in 0..3 {
                 // phi < 2^64 and at <= 2^42: the product is below 2^106 and fits.
                 out.first[c][a] = (phi as i128) * i128::from(at[a]);
+                out.lobe_first[lobe.index()][c][a] = out.first[c][a];
             }
             out.second[c] = U256::widening_mul(phi, norm2);
         }
@@ -412,6 +420,15 @@ impl EmitterSummary {
             for c in 0..3 {
                 out.flux[l][c] =
                     self.flux[l][c].checked_add(other.flux[l][c]).ok_or(EmitterError::FluxOverflow)?;
+            }
+        }
+        for l in 0..LOBES {
+            for c in 0..3 {
+                for a in 0..3 {
+                    out.lobe_first[l][c][a] = self.lobe_first[l][c][a]
+                        .checked_add(other.lobe_first[l][c][a])
+                        .ok_or(EmitterError::FirstMomentOverflow)?;
+                }
             }
         }
         for c in 0..3 {
@@ -458,6 +475,19 @@ impl EmitterSummary {
         let t = nonneg(t)?;
         let mut out = *self;
         let t2: u128 = t.iter().map(|&v| (v as u128) * (v as u128)).sum();
+        for l in 0..LOBES {
+            for c in 0..3 {
+                for a in 0..3 {
+                    let shift = self.flux[l][c]
+                        .checked_mul(u128::from(t[a].unsigned_abs()))
+                        .and_then(|p| i128::try_from(p).ok())
+                        .ok_or(EmitterError::FirstMomentOverflow)?;
+                    out.lobe_first[l][c][a] = self.lobe_first[l][c][a]
+                        .checked_add(shift)
+                        .ok_or(EmitterError::FirstMomentOverflow)?;
+                }
+            }
+        }
         for c in 0..3 {
             let phi = self.channel_flux(c)?;
             let mut cross = U256::ZERO;
@@ -534,6 +564,59 @@ impl EmitterSummary {
         }
         let Some(i) = plus.checked_sub(minus) else { return f64::NAN };
         (i.to_f64() - rem / phi as f64).max(0.0)
+    }
+
+    /// The centroid of the faces of one lobe in colour `c`, half-voxels about the corner; `None`
+    /// when that lobe has no flux in that colour.
+    ///
+    /// # Panics
+    /// When `lobe` is not below [`LOBES`] or `c` is not 0, 1 or 2.
+    #[must_use]
+    pub fn lobe_centroid(&self, lobe: usize, c: usize) -> Option<[f64; 3]> {
+        let phi = self.flux[lobe][c];
+        (phi > 0).then(|| self.lobe_first[lobe][c].map(|m| m as f64 / phi as f64))
+    }
+
+    /// `Σ_l Σ_i Φ_i |x_i − c_l|²` of colour `c`, half-voxel² units: the spread of each lobe about
+    /// its own centroid, summed over the lobes. It is [`Self::spread`] less `Σ_l Φ_l |c_l − c|²`
+    /// (the parallel-axis theorem), so it is never more than `spread` and is the `A₂` the cut is
+    /// bounded by when each lobe is placed at its own centroid. Both terms are made about the
+    /// integer nearest the centroid, so a compact node far from its corner does not lose it to
+    /// rounding. NaN when a moment passes its range.
+    ///
+    /// # Panics
+    /// When `c` is not 0, 1 or 2.
+    #[must_use]
+    pub fn lobe_spread(&self, c: usize) -> f64 {
+        let whole = self.spread(c);
+        let Some(phi) = self.channel_flux(c).ok().filter(|&p| p > 0) else { return 0.0 };
+        let Ok(phi_i) = i128::try_from(phi) else { return f64::NAN };
+        let near: [i128; 3] = self.first[c].map(|m| (m + phi_i / 2) / phi_i);
+        // Σ_l Φ_l |c_l − n|² = Σ_l |M_l − Φ_l n|² / Φ_l, in f64 (the differences are exact).
+        let mut between = 0.0f64;
+        for l in 0..LOBES {
+            let phi_l = self.flux[l][c];
+            if phi_l == 0 {
+                continue;
+            }
+            for a in 0..3 {
+                let d = i128::try_from(phi_l)
+                    .ok()
+                    .and_then(|p| near[a].checked_mul(p))
+                    .and_then(|v| self.lobe_first[l][c][a].checked_sub(v));
+                let Some(d) = d else { return f64::NAN };
+                between += (d as f64) * (d as f64) / phi_l as f64;
+            }
+        }
+        // About n the whole is spread + Φ |c − n|²: remove that and the between-lobe part.
+        let mut offset = 0.0f64;
+        for a in 0..3 {
+            let d = self.first[c][a] as f64 / phi as f64 - near[a] as f64;
+            offset += d * d;
+        }
+        // whole = (within) + Σ Φ_l |c_l − c|²; about the centroid c the between part is
+        // Σ Φ_l |c_l − n|² − Φ |c − n|².
+        (whole - (between - phi as f64 * offset)).max(0.0)
     }
 
     /// An upper bound on the distance, half-voxels, from `point` (about the same corner) to the

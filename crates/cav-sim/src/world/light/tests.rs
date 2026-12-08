@@ -678,3 +678,92 @@ fn the_light_is_the_same_bits_on_any_thread_count() {
     };
     assert!(partial(1) != partial(2) || partial(2) != partial(6), "the control sum never differed");
 }
+
+// --- Lobes in different places (review of PR 413, IMPORTANT 1) ---------------------------------
+
+/// Lamps of one chunk that each show one face only (the other five covered by blocks): four show
+/// `+x` at cell `x = 4`, four show `−x` at `x = 27`. Their `+x` and `−x` lobes sit 23 cells apart
+/// while their flux-weighted centroid is midway, so a node that put every lobe at that centroid
+/// would put each 11 cells from where it is.
+fn corridor() -> Built {
+    let mut field = TestField::default();
+    let walls = |field: &mut TestField, cell: [i64; 3], open: usize| {
+        for (i, lobe) in Lobe::FACES.iter().enumerate() {
+            if i != open {
+                let n = lobe.normal();
+                field.block.insert([0, 1, 2].map(|a| cell[a] + n[a]));
+            }
+        }
+    };
+    for (y, z) in [(8, 8), (11, 8), (8, 11), (11, 11)] {
+        field.lamp([4, y, z], [1.0, 1.0, 1.0], false);
+        walls(&mut field, [4, y, z], Lobe::PosX.index());
+        field.lamp([27, y, z], [1.0, 1.0, 1.0], false);
+        walls(&mut field, [27, y, z], Lobe::NegX.index());
+    }
+    build(field)
+}
+
+/// The worst cut error, as a fraction of the normal-incidence irradiance, over the six normals at
+/// 200 points 20 to 300 cells from the corridor's middle on every side, and the groups used.
+fn corridor_error(b: &Built, epsilon: f64) -> (f64, u32) {
+    let scene = b.scene(LightParams { shadows: false, epsilon, max_nodes: usize::MAX, ..params() });
+    let middle = [16.0, 10.0, 10.0].map(|c| c * PITCH);
+    let (mut worst, mut used) = (0.0f64, 0);
+    for i in 0..200 {
+        let z = 1.0 - 2.0 * (f64::from(i) + 0.5) / 200.0;
+        let r = (1.0 - z * z).sqrt();
+        let a = 2.399_963_229_728_653 * f64::from(i);
+        let dist = (20.0 + 280.0 * f64::from(i) / 199.0) * PITCH;
+        let p = [0, 1, 2].map(|k| middle[k] + dist * [r * a.cos(), r * a.sin(), z][k]);
+        for k in 0..6 {
+            let (e, stats) = cut_error(&scene, p, axis(k));
+            worst = worst.max(e);
+            used += stats.nodes;
+        }
+    }
+    (worst, used)
+}
+
+#[test]
+fn lobes_that_sit_in_different_places_are_cut_where_they_are() {
+    // Criterion, written before the run: the cut's error stays within 5 % of the normal-incidence
+    // irradiance at ε = 5 % and within ε itself at ε = 1 % (the gate bounds it by ε), and the cut
+    // is exercised. With every lobe placed at the group's centroid the review measured 7.6 % at
+    // ε = 5 %: this test goes red on that behaviour.
+    let b = corridor();
+    let (at5, used5) = corridor_error(&b, 0.05);
+    let (at1, used1) = corridor_error(&b, 0.01);
+    println!("corridor: worst {at5} at ε = 5 %, {at1} at ε = 1 % ({used5}, {used1} groups)");
+    assert!(used5 > 0 && used1 > 0, "the cut never used a group: the test is vacuous");
+    assert!(at5 <= 0.05, "ε = 5 %: {at5} of the normal-incidence irradiance");
+    assert!(at1 <= 0.01, "ε = 1 %: {at1} of the normal-incidence irradiance");
+}
+
+// --- The far guard (review of PR 413, MINOR 1) -------------------------------------------------
+
+#[test]
+fn a_group_is_not_used_where_the_leaf_rule_is_not_yet_a_point() {
+    // Criterion, written before the run: one lamp (a group of zero spread, which the gate would
+    // let stand for its faces at any distance) seen from 4.5 to 7.5 cells, at ε = 0.02 %, is cut
+    // within ε of the normal-incidence irradiance of the sum of its faces by the leaf evaluator.
+    // Within 8 cells the leaf rule has 2 × 2 points a face, which the one point of a group is not:
+    // a point there is a percent out. *Control:* `FAR_OVER_SIDE = 0` fails this (run by hand).
+    let mut field = TestField::default();
+    field.lamp([16, 16, 16], [1.0, 1.0, 1.0], false);
+    let b = build(field);
+    let scene = b.scene(LightParams { shadows: false, epsilon: 0.0002, ..params() });
+    let mut worst = 0.0f64;
+    for i in 0..60 {
+        let z = 1.0 - 2.0 * (f64::from(i) + 0.5) / 60.0;
+        let r = (1.0 - z * z).sqrt();
+        let a = 2.399_963_229_728_653 * f64::from(i);
+        let dist = (4.5 + 3.0 * f64::from(i) / 59.0) * PITCH;
+        let p = [0, 1, 2].map(|k| centre([16, 16, 16])[k] + dist * [r * a.cos(), r * a.sin(), z][k]);
+        for k in 0..6 {
+            let (e, _) = cut_error(&scene, p, axis(k));
+            worst = worst.max(e);
+        }
+    }
+    assert!(worst <= 0.0002, "worst {worst} of the normal-incidence irradiance at ε = 0.02 %");
+}

@@ -45,6 +45,9 @@ and the S21 row of `plan/REBUILD.md` carry the record. Say if the brief file is 
 | T8: the cap raises epsilon, never drops a node, and the error is within the epsilon it reports | pass (cap 6 nodes a colour; 200 points) | the cap off keeps epsilon and uses more nodes |
 | T14: ambient cubes of 300 points the same bits on 1, 2 and 6 threads and one at a time | pass | a sum by thread-partitioned partials differs between thread counts |
 | The scene's leaves are the tree's summaries (every chunk, colour, lobe, moment, box) | pass | a recoloured lamp differs |
+| Review of PR 413, IMPORTANT 1: lamps whose lobes sit in different places (four showing only +x at one end of a chunk, four showing only −x at the other), 200 points 20 to 300 cells out, six normals: cut within 5 % of normal incidence at epsilon 5 % and within 1 % at epsilon 1 % | pass: **0.062 %** and **0.027 %** (3078 and 2862 groups) | each lobe at the group's one centroid (the first build): **6.5 %** at epsilon 5 % (the reviewer measured 7.6 % on theirs) |
+| Review, MINOR 1: one lamp seen from 4.5 to 7.5 cells at epsilon 0.02 %: the cut equals the leaf sum within epsilon | pass | `FAR_OVER_SIDE = 0` (run by hand): fails |
+| Review, MINOR 3: the Monte Carlo reference of the straddling cases at 4a (the greatest leaf error): the 10^4-point value against a 9 x 10^4-point one, 184 cases | pass: differ by **0.002 %** of normal incidence at most (the standard error is far under the 0.81 % it checks) | 25 points a face: 0.71 % |
 | The plane rule (below) | pass: worst error **0.13 %** with it, **1.0 %** without (7.9 times), for points in the plane of 60 lamps spread over a chunk | — |
 
 Not claimed: no speed (no profiler measurement; the work is reported as rays, groups and faces in `Stats` and
@@ -67,10 +70,14 @@ as the counters `light.rays` and `light.cells`). The test run is 2 s in the debu
    the horizon cuts; without the rule a group at the point's own height errs at first order in `s/d` (1.0 %
    against 0.13 % here, and 1.8 % against 0.19 % at epsilon 20 %). It costs 2.0 times the groups on that test
    (27 666 against 13 770): a cheaper split at the plane is in `plan/IDEAS.md`. The measured error is far
-   below 5 %, so a reviewer may prefer to drop it; `CutRule::GateOnly` is the switch.
+   below 5 %, so a reviewer may prefer to drop it; `CutRule::GateOnly` is the switch. **For S21-10's budget:**
+   the rule roughly doubles the groups a point uses where a cluster is cut by one of the point's planes
+   (here 2.0 times, and nothing where no plane cuts), so the per-point group count to budget is the
+   `max_nodes` cap (256 a colour by default), not the unplaned average; the cap raises epsilon, reported.
 4. **A group is also used only beyond 8 cells from its nearest part** (`FAR_OVER_SIDE`): the gate bounds a
    node against its faces as points, which is the leaf rule only beyond 8a. Both guards make the delivered
-   error about 100 times below the 5 % bound on the random scene (worst 0.045 %).
+   error about 100 times below the 5 % bound on the random scene (worst 0.045 %; see call 9 for the scene
+   it did not cover). The 8-cell guard has its own test (one lamp at 4.5 to 7.5 cells, epsilon 0.02 %).
 5. **The error is measured against the normal-incidence irradiance of the flux** (`Sum Phi/(pi d^2)`), which is
    what the gate bounds (a receiver at a graze sees a tiny sum, and a ratio of it says nothing). The note's
    wording is "5 % of the sum": the two-corner test holds both, the sum's only where it is at least a fifth of
@@ -85,14 +92,23 @@ as the counters `light.rays` and `light.cells`). The test run is 2 s in the debu
    four; a ray goes to the air cell in front of a face, to the cell itself for a `Volume` cell (blocked unless
    the cell first met is it); faces pointing away from the point are not asked.
 8. A `Volume` cell's flux is six times a face's (S21-08's call); its intensity is `Phi/(4 pi)`.
-9. `EmitterSummary` gained `channel_bounds` (144 bytes a node), the only change to S21-08's types.
+9. `EmitterSummary` gained `channel_bounds` (144 bytes a node) and `lobe_first` (the first moment of each
+   lobe in each colour, 1008 bytes a node), the only changes to S21-08's types. `lobe_first` is the review's
+   fix (below): with it each lobe of a group is placed at its own centroid and the gate's `A2` is the spread
+   of each lobe about its own centroid (`EmitterSummary::lobe_spread`, the parallel-axis theorem: never more
+   than the whole spread), so lobes in different places (a lamp showing only +x beside one showing only -x)
+   are a case the gate covers. The first build placed every lobe at the group's one centroid, which leaves a
+   first-order term the gate's second-order bound does not hold (6.5 % at epsilon 5 % on the corridor test);
+   the "about 100 times below 5 %" of call 4 was true of scenes where every lobe shared a centroid. The
+   gate is the same formula and still bounds the error against the faces as points, because every lobe's
+   centroid is inside the group's box, so every lobe is at least `d - e` away.
 10. Not done (by the brief's split): the GPU, incremental relight, the per-frame ray cap and badge, far-emitter
     clip radius `r_cut` (a source farther than `E_min` allows is still summed), saving the sidecar.
 
 ## Checks run
 
-`cargo test -p cav-core --lib voxel::light` (7), `voxel::emitter` (13); `cargo test -p cav-sim --lib
-world::light` (11), `world::emitters` (9); `cargo clippy -p cav-core -p cav-sim --all-targets -- -D warnings`
+`cargo test -p cav-core --lib voxel::light` (8), `voxel::emitter` (14); `cargo test -p cav-sim --lib
+world::light` (13), `world::emitters` (9); `cargo clippy -p cav-core -p cav-sim --all-targets -- -D warnings`
 and `cargo fmt` clean; `the_recipes_name_things_that_exist` passes; `slow_the_undo_history_is_bounded_by_bytes`
 passes.
 

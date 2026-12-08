@@ -22,17 +22,19 @@
 //! - **2 × 2 points** from `4a` to `8a` ([`LeafMode::Grid2`]), each a quarter of the face;
 //! - **one point** at the face's centre beyond `8a` ([`LeafMode::Point`]).
 //!
-//! **A node** is evaluated as sources at its flux-weighted centroid, one for each of its seven
-//! lobes ([`node_irradiance`]): six Lambertian faces' worth of flux in the six normal directions
+//! **A node** is evaluated as sources, one for each of its seven lobes, each at the flux-weighted
+//! centroid of that lobe's own faces ([`node_irradiance`]; the lobes of a node can sit far apart):
+//! six Lambertian faces' worth of flux in the six normal directions
 //! and an isotropic one. A [`Lobe::Isotropic`] source is a point of intensity `Φ / 4π`: a cell
-//! that glows from within does not favour the corners of the lattice (six Lambert lobes would be
-//! up to 73 % too bright on a body diagonal).
+//! that glows from within does not favour the corners of the lattice (at the same flux six
+//! Lambert lobes are a third too dim on an axis and 15 % too bright on a body diagonal).
 //!
 //! **The gate** ([`gate_passes`]): a node is used instead of its leaves for the receiver at
-//! distance `d` from its centroid, with the reach `e` and the second moment `A₂` of the flux about
-//! the centroid, when `d > e` and `3 A₂ / (d − e)⁴ ≤ ε Φ / d²`; derivation in the note §4.2. It
-//! bounds the node's error against its own **faces as points** (the dipole about the centroid
-//! vanishes); the leaf evaluator's own error is the separate and smaller one above. A node is also
+//! distance `d` from its centroid, with the reach `e` and the second moment `A₂` of the flux of each
+//! lobe about that lobe's own centroid (summed over the lobes), when `d > e` and `3 A₂ / (d − e)⁴ ≤ ε Φ / d²`; derivation in the note §4.2. It
+//! bounds the node's error against its own **faces as points** (the dipole of each lobe about
+//! its own centroid vanishes, so lobes in different places are no weaker a case; every lobe's
+//! centroid is within the reach, so every lobe is at least `d − e` away); the leaf evaluator's own error is the separate and smaller one above. A node is also
 //! used only beyond [`FAR_OVER_SIDE`] cells from its nearest part, where the leaf rule is one
 //! point per face, so that the gate's bound is a bound on the same model the leaf uses.
 //!
@@ -289,24 +291,28 @@ pub fn grid_points(p: [f64; 3], n: [f64; 3], cube: &Cube, lobe: Lobe, g: u32) ->
 /// the receiver's horizon plane.
 fn exact_rectangle(p: [f64; 3], n: [f64; 3], corners: &[[f64; 3]; 4]) -> f64 {
     // Vertices relative to the receiver, cut by n · v ≥ 0 (Sutherland–Hodgman against one plane).
-    let mut poly: Vec<[f64; 3]> = Vec::with_capacity(6);
+    // A quad cut by one plane has at most five corners (eight is room to spare).
+    let mut poly = [[0.0f64; 3]; 8];
+    let mut len = 0;
     for i in 0..4 {
         let (a, b) = (sub(corners[i], p), sub(corners[(i + 1) % 4], p));
         let (da, db) = (dot(n, a), dot(n, b));
         if da >= 0.0 {
-            poly.push(a);
+            poly[len] = a;
+            len += 1;
         }
         if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
             let t = da / (da - db);
-            poly.push([0, 1, 2].map(|k| a[k] + t * (b[k] - a[k])));
+            poly[len] = [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
+            len += 1;
         }
     }
-    if poly.len() < 3 {
+    if len < 3 {
         return 0.0;
     }
     let mut sum = 0.0;
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+    for i in 0..len {
+        let (a, b) = (poly[i], poly[(i + 1) % len]);
         let (la, lb) = (dot(a, a).sqrt(), dot(b, b).sqrt());
         if la == 0.0 || lb == 0.0 {
             continue;
@@ -334,20 +340,21 @@ pub fn volume_irradiance(p: [f64; 3], n: [f64; 3], cube: &Cube) -> f64 {
     isotropic_point(p, n, cube.centre, 6.0 * cube.side * cube.side)
 }
 
-/// The irradiance at `p` (normal `n`) of a node's sources at `x` (its centroid): `weights[l]` is
-/// `Φ_l / π` (m²) of lobe `l`, in [`Lobe::index`] order; six Lambert lobes and the isotropic one.
+/// The irradiance at `p` (normal `n`) of a node's sources, each lobe a point at its own centroid
+/// `xs[l]` (metres): `weights[l]` is `Φ_l / π` (m²) of lobe `l`, in [`Lobe::index`] order; six
+/// Lambert lobes and the isotropic one.
 #[must_use]
-pub fn node_irradiance(p: [f64; 3], n: [f64; 3], x: [f64; 3], weights: &[f64; 7]) -> f64 {
+pub fn node_irradiance(p: [f64; 3], n: [f64; 3], xs: &[[f64; 3]; 7], weights: &[f64; 7]) -> f64 {
     let mut sum = 0.0;
     for lobe in Lobe::FACES {
         let w = weights[lobe.index()];
         if w != 0.0 {
-            sum += lambert_point(p, n, x, lobe.normal().map(|v| v as f64), w);
+            sum += lambert_point(p, n, xs[lobe.index()], lobe.normal().map(|v| v as f64), w);
         }
     }
     let w = weights[Lobe::Isotropic.index()];
     if w != 0.0 {
-        sum += isotropic_point(p, n, x, w);
+        sum += isotropic_point(p, n, xs[Lobe::Isotropic.index()], w);
     }
     sum
 }

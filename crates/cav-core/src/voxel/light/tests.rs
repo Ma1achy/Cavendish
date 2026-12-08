@@ -193,7 +193,7 @@ fn one_point_per_face_fails_at_three_sides_and_one_point_at_the_centre_at_six() 
     assert!(at_3 > 0.01, "one point per face at 3a: {at_3}");
     let centre_only = |p, n, c: &Cube| -> f64 {
         let w: [f64; 7] = [0, 1, 2, 3, 4, 5, 6].map(|i| if i < 6 { c.side * c.side } else { 0.0 });
-        node_irradiance(p, n, c.centre, &w)
+        node_irradiance(p, n, &[c.centre; 7], &w)
     };
     let (at_6, _) = worst_leaf_error(6.0, centre_only);
     assert!(at_6 > 0.01, "the one point at the centre at 6a: {at_6}");
@@ -254,7 +254,7 @@ fn a_closed_rooms_walls_sum_to_the_cubes_flux() {
         c.side * c.side,
         0.0,
     ];
-    let node_sum = wall_sum(|p, n| node_irradiance(p, n, c.centre, &w6), None);
+    let node_sum = wall_sum(|p, n| node_irradiance(p, n, &[c.centre; 7], &w6), None);
     assert!((node_sum / flux - 1.0).abs() <= 0.005, "node lobes: {}", node_sum / flux);
     let volume_sum = wall_sum(|p, n| volume_irradiance(p, n, &c), None);
     assert!((volume_sum / flux - 1.0).abs() <= 0.005, "volume: {}", volume_sum / flux);
@@ -301,7 +301,7 @@ fn a_volume_cell_is_isotropic_and_six_lambert_lobes_are_not() {
             }
         }
         worst = worst.max((volume_irradiance(p, n, &c) / truth - 1.0).abs());
-        worst_lobes = worst_lobes.max((node_irradiance(p, n, c.centre, &w6) / truth - 1.0).abs());
+        worst_lobes = worst_lobes.max((node_irradiance(p, n, &[c.centre; 7], &w6) / truth - 1.0).abs());
     }
     assert!(worst <= 0.01, "a volume cell against the glowing cube: {worst}");
     assert!(worst_lobes >= 0.3, "six Lambert lobes differ by only {worst_lobes}");
@@ -342,4 +342,35 @@ fn the_gate_is_the_notes_formula() {
     assert!(!gate_passes(f64::NAN, 1000.0, 10.0, 2.0, 1.0));
     // The fit rule it is compared against.
     assert!(fit_passes(1.0, 10.0, 0.05) && !fit_passes(1.0, 1.0, 0.05));
+}
+
+/// Criterion (review of PR 413, MINOR 3), written before the run: the Monte Carlo reference of the
+/// straddling cases at `r = 4 a` (where the leaf error is greatest) has a standard error well under
+/// the tolerance it checks: the 10⁴-point reference differs from one of 9 × 10⁴ points, seeded
+/// otherwise, by at most **0.1 %** of normal incidence over 40 directions and every normal.
+/// *Control:* a reference of 25 points a face differs by more than that.
+#[test]
+fn the_monte_carlo_reference_is_finer_than_the_tolerance_it_checks() {
+    let c = cube(0.5);
+    let r = 4.0 * c.side;
+    let normal_incidence = c.side * c.side / (r * r);
+    let (mut fine, mut coarse, mut straddling) = (0.0f64, 0.0f64, 0);
+    for (i, dir) in fibonacci(40).into_iter().enumerate() {
+        let p = dir.map(|v| v * r);
+        for (j, n) in normals(p).into_iter().enumerate() {
+            if wholly_above(p, n, &c) {
+                continue;
+            }
+            straddling += 1;
+            let seed = (i * 16 + j) as u64;
+            let base = monte_carlo(p, n, &c, 10_000, seed);
+            let big = monte_carlo(p, n, &c, 90_000, seed + 1000);
+            fine = fine.max((base - big).abs() / normal_incidence);
+            coarse = coarse.max((monte_carlo(p, n, &c, 25, seed) - big).abs() / normal_incidence);
+        }
+    }
+    println!("monte carlo: {straddling} cases, 10^4 vs 9e4: {fine:.5}, 25 vs 9e4: {coarse:.5}");
+    assert!(straddling > 40, "only {straddling} straddling cases");
+    assert!(fine <= 0.001, "the reference moves {fine} of normal incidence between 10^4 and 9e4 points");
+    assert!(coarse > 0.001, "a coarse reference moves only {coarse}: the test cannot tell");
 }

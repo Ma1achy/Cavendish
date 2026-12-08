@@ -10,8 +10,11 @@
 //! depend on the colour of its neighbour, and colours add linearly in the cut as in the sum.
 //!
 //! **A group** is what is evaluated as one source: a tree node (the faces under it), or a slice of
-//! the faces of one lobe in a chunk. Its sources are at its flux-weighted centroid, a lobe each
-//! ([`node_irradiance`]).
+//! the faces of one lobe in a chunk. Its sources are a lobe each, each at that lobe's own flux-weighted
+//! centroid ([`node_irradiance`]), and the gate's `A₂` is the spread of each lobe about its own
+//! centroid ([`EmitterSummary::lobe_spread`]): lamps that show only +x beside lamps that show only
+//! −x are cut where they are, not at their common centroid (a review of PR 413 measured 7.6 % at
+//! `ε = 5 %` when they were).
 //!
 //! **The cut** is a pure function of the point and the world; nothing remembers a camera. Walk
 //! from the tree's top: a group of at most [`DIRECT`] faces is evaluated face by face, by the leaf
@@ -153,7 +156,8 @@ impl Stats {
 pub struct AmbientCube {
     /// `faces[i][c]`: the irradiance on the face whose normal is [`Lobe::FACES`]`[i]`, colour `c`.
     pub faces: [[f64; 3]; 6],
-    /// The cost.
+    /// The cost: `nodes`, `leaves` and `rays` are sums over the three colours (each is cut and cast
+    /// on its own), `epsilon` is the largest any colour used.
     pub stats: Stats,
 }
 
@@ -195,6 +199,8 @@ enum Group {
 struct Info {
     /// The centroid, metres.
     x: [f64; 3],
+    /// The centroid of each lobe, metres (the lobe's own place; `x` where it has no flux).
+    lobe_x: [[f64; 3]; 7],
     /// `Φ/π` of each lobe, m².
     weights: [f64; 7],
     /// The flux, units.
@@ -428,15 +434,20 @@ impl<'a> LightScene<'a> {
         let at = |half: f64, a: usize| self.params.origin[a] + half * h;
         let x = [0, 1, 2].map(|a| at(corner[a] as f64 + cen[a], a));
         let scale = self.params.pitch * self.params.pitch * UNIT;
+        let lobe_x: [[f64; 3]; 7] = std::array::from_fn(|l| match summary.lobe_centroid(l, c) {
+            Some(lc) => [0, 1, 2].map(|a| at(corner[a] as f64 + lc[a], a)),
+            None => x,
+        });
         let weights = [0, 1, 2, 3, 4, 5, 6].map(|l| summary.flux[l][c] as f64 * scale);
         // Faces extend half a voxel (one half-voxel unit) either side of their centres.
         let lo = [0, 1, 2].map(|a| at(corner[a] as f64 + bounds.lo[a] as f64 - 1.0, a));
         let hi = [0, 1, 2].map(|a| at(corner[a] as f64 + bounds.hi[a] as f64 + 1.0, a));
         Some(Info {
             x,
+            lobe_x,
             weights,
             flux: phi as f64,
-            spread: summary.spread(c) * h * h,
+            spread: summary.lobe_spread(c) * h * h,
             reach: summary.reach_about_channel(c, cen) * h,
             lo,
             hi,
@@ -478,7 +489,7 @@ impl<'a> LightScene<'a> {
             return;
         }
         for (i, &n) in ctx.normals.iter().enumerate() {
-            ctx.acc[i] += node_irradiance(ctx.p, n, info.x, &info.weights);
+            ctx.acc[i] += node_irradiance(ctx.p, n, &info.lobe_x, &info.weights);
         }
     }
 
