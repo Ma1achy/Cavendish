@@ -134,8 +134,9 @@ fn under(set: &BTreeSet<NodeKey>, node: NodeKey, top: u8) -> bool {
 
 /// Whether `node` breaks the 2:1 rule against its face neighbours in `drawn`: one drawn two or more
 /// levels coarser, or one whose side of the shared face is two or more levels finer. Exact for a
-/// partition; a neighbour that is bare (not drawn and not refined: at start, before a root is
-/// ready) reads as finer, so it blocks rather than passes.
+/// partition; a neighbour under a root that is bare (not drawn and not refined: at start, before a
+/// root is ready) reads as finer, so it blocks rather than passes; a cell outside every root is not
+/// a neighbour.
 fn crowded(source: &dyn CutSource, drawn: &BTreeSet<NodeKey>, node: NodeKey) -> bool {
     let top = source.top_level();
     let (level, key) = node;
@@ -147,12 +148,25 @@ fn crowded(source: &dyn CutSource, drawn: &BTreeSet<NodeKey>, node: NodeKey) -> 
             return true;
         }
         // A neighbour cell that is neither drawn nor under a drawn node of its level or coarser is
-        // refined (or bare): the four children against the face must each be drawn, or empty.
-        if level >= 2 && holder(drawn, level, next, level, top).is_none() && !source.info(level, next).empty {
-            for child in children(level, next) {
-                let c = [child.1.x, child.1.y, child.1.z][axis] & 1;
-                let against = if sign < 0 { c == 1 } else { c == 0 };
-                if against && !source.info(child.0, child.1).empty && !drawn.contains(&child) {
+        // refined (or bare): of the four children against the face, one that is not drawn is
+        // refined, and any non-empty one of the four grandchildren of it against the face is two
+        // levels finer than `node`.
+        if level >= 2
+            && holder(drawn, level, next, level, top).is_none()
+            && source.roots().contains(&ancestor(level, next, top))
+            && !source.info(level, next).empty
+        {
+            let against = |cell: ChunkKey, at_level: u8| {
+                children(at_level, cell).filter(move |c| {
+                    let bit = [c.1.x, c.1.y, c.1.z][axis] & 1;
+                    if sign < 0 { bit == 1 } else { bit == 0 }
+                })
+            };
+            for child in against(next, level) {
+                if source.info(child.0, child.1).empty || drawn.contains(&child) {
+                    continue;
+                }
+                if against(child.1, child.0).any(|g| !source.info(g.0, g.1).empty) {
                     return true;
                 }
             }

@@ -157,6 +157,8 @@ struct Run {
     held_at_end: u32,
     /// Frames the warm-up took: the first frame of the flight.
     warm: u32,
+    grid: WorldGrid,
+    first_wanted: usize,
 }
 
 /// Replays `moves` on `before` and compares with `after`: false when a move's precondition fails
@@ -191,6 +193,8 @@ struct Setup {
     never: Vec<NodeKey>,
     /// Drops one non-root child from the replay (the control of `H2`).
     tamper: bool,
+    /// The grid the pane is made on (the test grid when `None`).
+    grid: Option<WorldGrid>,
 }
 
 impl Default for Setup {
@@ -200,6 +204,7 @@ impl Default for Setup {
             cut: CutOptions::default(),
             never: Vec::new(),
             tamper: false,
+            grid: None,
         }
     }
 }
@@ -207,7 +212,7 @@ impl Default for Setup {
 /// Flies `camera` (frame → eye, metres) for `frames` frames after the warm-up at its first
 /// position.
 fn fly(source: &dyn CutSource, frames: u32, camera: &dyn Fn(u32) -> Vec3, setup: &Setup) -> Run {
-    let grid = grid();
+    let grid = setup.grid.unwrap_or_else(grid);
     let mut handover = Handover::with_options(setup.handover);
     let mut stream = Stream::new(source);
     stream.never.extend(setup.never.iter().copied());
@@ -227,6 +232,8 @@ fn fly(source: &dyn CutSource, frames: u32, camera: &dyn Fn(u32) -> Vec3, setup:
         cameras: Vec::new(),
         held_at_end: 0,
         warm: 0,
+        grid,
+        first_wanted: 0,
     };
     // The roots are drawn from the first frame without a move (a first appearance).
     let mut before: Vec<NodeKey> = stream.roots.iter().copied().collect();
@@ -271,6 +278,9 @@ fn fly(source: &dyn CutSource, frames: u32, camera: &dyn Fn(u32) -> Vec3, setup:
             measured += 1;
         }
         run.held_at_end = step.held;
+        if frame == 0 {
+            run.first_wanted = cut.drawn.len();
+        }
         run.last_wanted = cut.drawn.clone();
         run.last_drawn = drawn.clone();
         before = drawn;
@@ -424,7 +434,7 @@ fn distance(grid: &WorldGrid, node: NodeKey, p: Vec3) -> f64 {
 /// Chatter: a region (the coarser node of a swap) refined and then made coarse again (or the
 /// reverse) with the camera's distance to it within 25 % between the two.
 fn chatter(run: &Run) -> u64 {
-    let grid = grid();
+    let grid = run.grid;
     let mut last: HashMap<NodeKey, (bool, f64)> = HashMap::new();
     let mut n = 0;
     for m in &run.moves {
@@ -514,4 +524,58 @@ fn the_same_flight_gives_the_same_moves_in_four_threads() {
             assert_eq!(h.join().unwrap(), reference);
         }
     });
+}
+
+/// The real `town` scene's bricks (E from the coarse matter), flown with the streaming model: the
+/// partition, balance, readiness and `LT-7` hold on the world the owner flies, not only on the slab.
+/// The town's levels change only far out (every brick of its 200 m square holds thin matter, so the
+/// cut is level 0 to 100 m and more), so the flights are the audit's, scaled: the climb and the dive
+/// between 2 m and 1.5 km at the middle, the sweep along the diagonal at 150 m.
+#[test]
+fn slow_the_town_flights_hold_h1_and_lt7() {
+    use crate::dev;
+    use crate::world::World;
+    use crate::world::cut::WorldCut;
+    let world = World::new(dev::town().world.as_ref().expect("a world"));
+    let source = WorldCut::new(&world).expect("the town holds matter");
+    let setup = Setup { grid: Some(world.grid), ..Setup::default() };
+    let up = |f: u32| 2.0 + 1498.0 * f64::from(f) / 599.0;
+    let flights: [(&str, Box<dyn Fn(u32, f64) -> Vec3>); 3] = [
+        ("climb", Box::new(move |f, w| Vec3::new(w, 0.0, up(f)))),
+        ("dive", Box::new(move |f, w| Vec3::new(w, 0.0, up(599 - f)))),
+        ("sweep", Box::new(|f, w| Vec3::new(-400.0 + 800.0 * f64::from(f) / 599.0, w, 150.0))),
+    ];
+    for (name, path) in &flights {
+        let straight = fly(&source, 600, &|f| path(f, 0.0), &setup);
+        let wobble = fly(
+            &source,
+            600,
+            &|f| path(f, 4.0 * (std::f64::consts::TAU * f64::from(f) / 150.0).sin()),
+            &setup,
+        );
+        let tally = straight.log.tally();
+        println!(
+            "LT-7 town {name}: {tally:?}, moves {} (wobble: {} moves, chatter {})",
+            straight.moves.len(),
+            wobble.moves.len(),
+            chatter(&wobble)
+        );
+        assert_h1(&format!("town {name}"), &straight);
+        assert_h1(&format!("town {name} wobble"), &wobble);
+        assert!(!straight.moves.is_empty(), "town {name}: nothing moved, the criterion is vacuous");
+        let limit = if *name == "sweep" { 2 } else { 1 };
+        assert!(
+            tally.most_appearances <= limit,
+            "town {name}: a node appeared {} times",
+            tally.most_appearances
+        );
+        match *name {
+            "dive" => assert_eq!(tally.coarsenings, 0, "town dive re-coarsens"),
+            "climb" => {
+                assert!(straight.moves.iter().all(|m| m.kind == MoveKind::Coarsen), "town climb refines")
+            }
+            _ => {}
+        }
+        assert_eq!(chatter(&wobble), 0, "town {name}: chatter with a wobble");
+    }
 }
