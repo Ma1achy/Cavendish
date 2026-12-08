@@ -1,5 +1,6 @@
 # Progress
 
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
 The builder updates this after every slice. The owner reads it at checkpoints.
 
 | Slice | State | Tag | Notes |

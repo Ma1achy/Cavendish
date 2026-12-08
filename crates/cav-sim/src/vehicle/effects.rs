@@ -17,7 +17,7 @@
 //! of mass is put at `(0, D)`. `heading` 0 is broadside (the vehicle's x along the road), `π/2` is
 //! end-on. Metres, kilograms, radians.
 
-use super::{Group, Part, PartShape, mass_properties};
+use super::{Group, Part, mass_properties};
 use cav_core::forward::{Instrument, Mass, Reader, Sign, Source};
 use cav_core::maths::Vec3;
 use cav_core::time::Time;
@@ -36,57 +36,7 @@ pub const READOUT: f64 = 10.0;
 /// centre of mass.
 pub const RANGES: [f64; 9] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0];
 
-/// Points of equal mass, a part's sampling: `(position, kilograms)`.
-pub type Points = Vec<([f64; 3], f64)>;
-
-/// A part sampled as the note samples it: a box by the two-point Gauss rule on each axis (8 points, so
-/// its mass, centre, second and third moments are exact); a wheel by three equal-area rings of twelve
-/// angles and two Gauss points across its width (72 points).
-#[must_use]
-pub fn sample(part: &Part) -> Points {
-    match part.shape {
-        PartShape::Cuboid { centre, size } => {
-            let g = 0.5 / 3.0_f64.sqrt();
-            let mut out = Vec::with_capacity(8);
-            for sx in [-g, g] {
-                for sy in [-g, g] {
-                    for sz in [-g, g] {
-                        out.push((
-                            [centre[0] + sx * size[0], centre[1] + sy * size[1], centre[2] + sz * size[2]],
-                            part.mass / 8.0,
-                        ));
-                    }
-                }
-            }
-            out
-        }
-        PartShape::Wheel { centre, radius, width } => {
-            let (rings, angles) = (3_usize, 12_usize);
-            let g = 0.5 * width / 3.0_f64.sqrt();
-            let n = (rings * angles * 2) as f64;
-            let mut out = Vec::with_capacity(rings * angles * 2);
-            for i in 0..rings {
-                let r = radius * ((i as f64 + 0.5) / rings as f64).sqrt();
-                for j in 0..angles {
-                    let a = (j as f64 + 0.5) / angles as f64 * std::f64::consts::TAU;
-                    for y in [-g, g] {
-                        out.push((
-                            [centre[0] + r * a.cos(), centre[1] + y, centre[2] + r * a.sin()],
-                            part.mass / n,
-                        ));
-                    }
-                }
-            }
-            out
-        }
-    }
-}
-
-/// All the points of a layout.
-#[must_use]
-pub fn sample_all(parts: &[Part]) -> Points {
-    parts.iter().flat_map(sample).collect()
-}
+pub use super::far::{Points, sample, sample_all};
 
 /// A static cloud of point masses as a [`Source`], positions in the tower's frame (base at the
 /// origin, z up).

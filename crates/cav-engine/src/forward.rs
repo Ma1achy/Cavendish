@@ -290,13 +290,29 @@ fn common(spec: &SceneSpec, window: Option<[Time; 2]>) -> u64 {
     // A tower's folder is the scene tree's, not the read's (`cav_sim::folders`): left out, so
     // that moving a tower into a folder keeps every contribution.
     // Nor is a tower's noise, which is put on the assembled signal and changes no source's read.
+    // Nor are the noise pieces, the record and the marks a rule wrote (`array.pieces`): only the schedule's
+    // pieces change which shots are read.
+    let kept_pieces = |array: &cav_sim::ArraySpec| -> bool {
+        array.pieces.as_ref().is_some_and(|p| {
+            !p.record.is_empty() || !p.marks.is_empty() || p.towers.iter().any(|t| !t.noise.is_empty())
+        })
+    };
     if spec.array.towers.iter().any(|t| t.folder.is_some())
         || spec.array.noise.is_some()
         || !spec.array.tower_noise.is_empty()
+        || kept_pieces(&spec.array)
     {
         let mut array = spec.array.clone();
         array.noise = None;
         array.tower_noise.clear();
+        if let Some(pieces) = array.pieces.as_mut() {
+            pieces.record.clear();
+            pieces.marks.clear();
+            pieces.towers.iter_mut().for_each(|t| t.noise.clear());
+            if pieces.is_empty() {
+                array.pieces = None;
+            }
+        }
         array.towers.iter_mut().for_each(|t| t.folder = None);
         return hash(&format!("{} {} {} {window:?}", json(&array), spec.duration, read::MAX_SHOTS));
     }

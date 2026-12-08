@@ -4,7 +4,7 @@ Written by `cargo xtask validate --report`; do not edit by hand. Every case is d
 `cav_validate::case!` beside the code it checks, and all of them are listed here: one that did not run
 is shown as **missing**, never left out.
 
-**181 of 181 cases pass; worst margin: sim.noise_psd_is_the_model at 100% of its tolerance.**
+**182 of 182 cases pass; worst margin: sim.noise_psd_is_the_model at 100% of its tolerance.**
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="error-vs-tolerance-dark.svg"><img src="error-vs-tolerance-light.svg" alt="Each case's measured error against its tolerance, on a log scale." width="100%"></picture>
 
@@ -208,15 +208,16 @@ is shown as **missing**, never left out.
 |---|---|---|---|---|---|---|---|
 | `render.gpu_projection` (S0) | closed form: the f64 camera's projection of a point on each tower; distance to the centre of the nearest pixel of that tower's colour, worst over five towers and four views. The measure resolves no finer than half a pixel's diagonal, 0.71 px | 0.7071 | 2 | pixels | 35% |  | pass |
 | `render.gpu_perspective_ratio` (S0) | closed form: the ratio of the on-screen heights of a near and a far tower, as the f64 camera predicts it | 0.0023 | 0.03 | relative | 8% |  | pass |
+| `render.local_frame_at_10_km` (S0) | exact self-consistency: CPU geometry only: the vertices of the same scene built at the world origin, each relative to its own target | 7.276e-13 | 1.000e-5 | metres | 0% |  | pass |
 | `render.gpu_determinism` (S0) | exact self-consistency: the same frame drawn twice, and by a second renderer on the same device; bytes that differ | 0 | 0 | count | 0% |  | pass |
 | `render.gpu_local_frame_at_10_km` (S0) | exact self-consistency: end to end on the GPU: the infinite-floor scene moved by (10000, -7000, 300) m, camera and all, against the same scene at the origin; bytes of the picture that differ | 0 | 0 | count | 0% |  | pass |
-| `render.local_frame_at_10_km` (S0) | exact self-consistency: CPU geometry only: the vertices of the same scene built at the world origin, each relative to its own target | 0 | 1.000e-5 | metres | 0% |  | pass |
 
 ## scenes
 
 | Case | Checked against | Measured | Tolerance | Unit | Of tolerance | Order | Result |
 |---|---|---|---|---|---|---|---|
 | `scenes.flash` (S1) | closed form: flash: a mass that exists for 1 ms reads, in the one shot in flight, the integrand at the middle of that millisecond times its length; largest difference over five towers as a fraction of that | 2.121e-6 | 1.000e-5 | relative | 21% |  | pass |
+| `scenes.precision_far_planet` (S25) | exact self-consistency: precision-far at the planet's scale (TASK-S24-03): the scene 10^7 m from the origin against the same scene at the origin, all five towers; largest difference as a fraction of each tower's peak | 1.050e-9 | 1.000e-8 | relative | 11% |  | pass |
 | `scenes.precision_far` (S1) | exact self-consistency: precision-far: the scene 10 km from the origin against the same scene at the origin, all five towers; largest difference as a fraction of each tower's peak | 1.024e-12 | 1.000e-11 | relative | 10% |  | pass |
 | `scenes.switch_on` (S1) | exact self-consistency: switch-on: the shot in flight when the mass appears reads the always-there mass's integral from the switch to the readout (12 nodes on 2 ms panels); shots before read nothing, shots after read all of it; largest difference as a fraction of the full reading | 1.107e-13 | 1.000e-10 | relative | 0% |  | pass |
 | `scenes.time_reversal` (S1) | closed form: time-reversal: with the launch that closes the arms at 2T (u0 = gT - v_kick/2), a pass played backwards reads the forward pass's series in reverse; largest difference over five towers as a fraction of the peak | 8.712e-16 | 1.000e-12 | relative | 0% |  | pass |
