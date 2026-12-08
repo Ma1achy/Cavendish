@@ -53,4 +53,5 @@ point mass 4e-3 to 9e-2 at 1.5 and 5 m, 2e-4 to 6e-4 at 20 m.
 - `cargo fmt`, `cargo clippy` (oracle, `--tests -D warnings`): clean.
 - `cargo xtask quick`: stopped at the workspace clippy (`winit` does not compile on this platform) and pyright (4 errors, all in `python/tests/test_figures.py`, untouched by this task); the style check passes (181 files). Both failures are not this task's; to be confirmed on `origin/main` by the coordinator.
 - cav `prof_tests`: 3 passed, 3 failed; two of the failures are `gpu_pr_*` tests (no GPU here), the third not read; no `crates/` file changed in this task.
-- No `count!` counter or span was added; no engine struct changed, so the memory rules and the slow memtest are not touched by this diff.
+- No `count!` counter or span was added; no engine struct changed (`git diff origin/main -- crates` is empty), so the memory rules are not touched by this diff.
+- `cargo test -p cav-memtest --test spec_bounds slow_the_undo_history_is_bounded_by_bytes` (a plain `#[test]`, not `#[ignore]`): passes 4 of 7 runs here and fails 3 of 7 at `spec_bounds.rs:215` (the live-bytes bound, a process-wide counting allocator). The crate's code is the same as `origin/main`'s, so this is pre-existing; recorded, not fixed (the owner's call: run it under nextest, one process a test, as the file's header says).
