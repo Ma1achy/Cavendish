@@ -341,3 +341,6 @@ walk.
   read at an arbitrary instant and breaks replay.
 - Forgetting `breaks()`: the read still settles, with more halvings, or says it did not.
 - A field without `x-unit`: `quick` fails in `cav-sim`, naming the path.
+
+For the solver side of a body that collides (a new analytic shape, a new row of the soft step, how a
+body is stepped), see [a contact body](a-contact-body.md).
