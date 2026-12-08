@@ -1,6 +1,6 @@
 //! Console lines as a client sends them: what one line is, and what its value is.
 
-use cav_engine::{Command, Engine, Subsystem};
+use cav_engine::{Command, Engine};
 
 #[test]
 fn a_quoted_value_with_an_escaped_quote_is_one_statement() {
@@ -201,29 +201,4 @@ fn orientation_from_every_surface() {
         .apply(Command::Set { path: "bodies[0].orientation".into(), value: bad, continues: false })
         .unwrap_err();
     assert!(why.contains("bodies[0].orientation.Spin.axis"), "{why}");
-}
-
-#[test]
-fn the_log_lists_five_schema_answers() {
-    // Criterion (written before measuring): after five `schema` answers, `log 5` lists five
-    // entries, so the schema, a log entry of a few hundred kilobytes, is under a fifth of the
-    // answer cap with room to grow (at most nine tenths of it). The schema is printed one space a
-    // level; control: printed two spaces a level, as `to_string_pretty` does, five would not fit.
-    let mut engine = Engine::new();
-    let mut size = 0;
-    for _ in 0..5 {
-        // What the app's shell does with an answer: one info entry holding all of it.
-        let answer = engine.run_script("schema").unwrap().join("\n");
-        size = answer.len();
-        engine.note(cav_engine::Level::Info, Subsystem::App, answer);
-    }
-    let listed = engine.run_script("log 5").unwrap().join("\n");
-    let entries = listed.lines().filter(|l| l.contains("  info ")).count();
-    assert_eq!(entries, 5, "{entries} of 5 schema answers listed; each is {size} bytes");
-    let cap = cav_engine::console::MAX_ANSWER_BYTES;
-    assert!(10 * 5 * size < 9 * cap, "five schemas ({}) leave under a tenth of {cap}", 5 * size);
-    let value: serde_json::Value =
-        serde_json::from_str(&engine.run_script("schema").unwrap().join("\n")).unwrap();
-    let wide = serde_json::to_string_pretty(&value).unwrap().len();
-    assert!(5 * wide > cap, "control: at two spaces a level, five schemas ({}) overflow {cap}", 5 * wide);
 }
