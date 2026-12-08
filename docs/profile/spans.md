@@ -116,6 +116,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `light.gpu_rays_clipped` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Of those, the rays that ended at the 63-block range and not at their target (the badge `emitter shadows reach 63 blocks`) |
 | `light.shadow_blocks` | `light` | `blocks` | `work` | `work` | `work` | `work` | `work` | Occupancy blocks asked of the world for the shadow windows (the entering slabs of a level's window; `ShadowWindows::sync`) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
+| `events.readings` | `events` | `readings` | `work` | `work` | `work` | `work` | `work` | Tower shots read while looking for the shot at which a `Reading` condition is first past its level (a block at a time, up to the next other firing) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
 | `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |

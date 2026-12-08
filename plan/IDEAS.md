@@ -1,5 +1,11 @@
 # Ideas backlog
 
+## From TASK-S6-28 (the vehicle-effects ledger)
+- E1 holds the held rows only. The oscillation rows (roll at 1.2 Hz, bounce at 1.2 Hz; note §5 rows 6 and 7) need a moving source and wait for S29's live motion: then a `Cloud` whose points move by the sprung parts' attitude through the flight.
+- The fuel (33 kg moved 5 cm), tanker (10.65 t moved 10 cm) and trunk-lean rows could be E1 rows too, from the loading model's own fuel box and payload (S6-27), once the note's probe is re-run on the Rust layouts.
+- The path rows (row 9: lane position, along-road position, a pass at 13 m/s, braking) are a point mass in the note; with S6-25's `Drive` they could be read for a laid-out vehicle moving along its lane.
+- Re-run `engine_sizes.py` on the Rust layouts (export them from `classes::spec` as the Python classes) and replace the note's table by one made on the layouts the engine now carries; E1 would then hold the engine to itself to 1e-3, not to the note's 10 %. The hatchback, saloon and electric hatchback shape rows read 5 % below the note's, probably the sill knob.
+- E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
 - **Portable trig for body attitude** (TASK-S6-26): `Attitude::tilt_matrix`, `tilt_quat` and the lean law use the platform's `sin`, `cos` and `atan`, and `Lane::grade` uses `atan2` and `hypot`; move them to `cav_core::trig` with TASK-S29-04 ("every pose through it") so a vehicle's attitude is the same digest natively and in wasm.
 ## From TASK-S6-02 (walkers)
 - **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
@@ -714,6 +720,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Shadow rays for an island** (TASK-S21-09): a run sampled at both ends and between cannot hide a half-plane's edge, but a pillar's shadow inside a run can be missed by all four rays; an adaptive probe at the run's middle after a unanimous four would catch it for four more rays, to be measured against the cap.
 - **Per-colour reach in the GPU summary** (TASK-S21-09): `EmitterSummary::channel_bounds` is 144 bytes a node on the CPU; the GPU's summary may keep one box and give up the exact colour independence of the cut (bounded by the gate).
 
+
 - **Sharper box edges at coarse levels** (TASK-S25-57): the smooth surface chamfers edges and corners at levels ≥ 2 (a level-3 box loses up to 4.6 % of its volume) because the Sobel normals blur at edge cells; a QEF over the crossings of the edge's own cells (feature normals from the quadric) would keep the corner. The parent link already carries a feature flag.
 - **Mesh a brick's missing neighbour as a skirt** (TASK-S25-57): a brick whose neighbour is not made is open at that face; a skirt of the neighbour's own parent cells would close it without waiting.
 
@@ -723,6 +730,16 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
+
+## From TASK-S29-06 (events on readings, towers and the record)
+- **An asynchronous resolver.** A scene with a `Reading` rule is resolved by reading shots (up to each firing, a block at a time) on the thread that applies a command. The engine skips it when a command changes nothing in the scene (`Rules::input`), but an edit of such a scene still reads the shots up to its firings again. A worker that resolves off the command thread, with the last resolution kept (marked stale) until the new one arrives, as the forward stage does for sources, would keep a long scene's editing smooth. A resolution that reuses the shots before the edit's first changed instant (the read of a shot before it is the same bits) would make it incremental.
+- A `Schedule` action that changes a tower's **cycle** (its instrument's, not the schedule's): needs a clock whose cycle changes at an instant, and the flight (2T) of the tower is the instrument's; today a piece cannot.
+- `Reading` conditions on the **noise** or **ambient** channel alone, and on a reading *between* a tower and its pair (a difference of two towers): one more `ReadingChannel` each; the check is the same.
+- A `Record` action that also drops the unrecorded shots from a dataset's windows (S11's `cav-data` reads `recorded.npy` today only if a consumer asks).
+- A launch-ordered check of **jitter that crosses a piece's end** (a grid-jittered shot of one piece late past the next piece's first launch): `PiecedClock` assumes launches rise from piece to piece, which any jitter under a cycle keeps.
+
+- **Portable trig for body attitude** (TASK-S6-26): `Attitude::tilt_matrix`, `tilt_quat` and the lean law use the platform's `sin`, `cos` and `atan`, and `Lane::grade` uses `atan2` and `hypot`; move them to `cav_core::trig` with TASK-S29-04 ("every pose through it") so a vehicle's attitude is the same digest natively and in wasm.
+
 
 ## From TASK-S21-10 (the light volume on the GPU)
 - Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
