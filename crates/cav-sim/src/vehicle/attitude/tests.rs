@@ -85,7 +85,7 @@ fn a1_misses(drive: &Drive, model: &Suspension, truth: &Suspension, flip: bool) 
         let a_x = d5(&|u| drive.state(u).speed, t, h);
         let psi = |u: f64| wrap(drive.state(u).heading - steady.heading);
         let a_y = steady.speed * d5(&psi, t, h);
-        let got = drive.attitude(t, model);
+        let got = drive.attitude(t, model).expect("a usable suspension");
         let sign = if flip { -1.0 } else { 1.0 };
         let want_pitch = sign * truth.pitch_gradient * a_x;
         let want_roll = match truth.roll {
@@ -159,17 +159,17 @@ fn elevation(q: Quat, e: Vec3) -> f64 {
 fn the_signs_are_the_stated_ones() {
     let car = Suspension::of_class(VehicleClass::Hatchback);
     // Braking: a_x < 0, nose down.
-    let braking = Attitude::steady(&car, -4.0, 0.0, 0.0);
+    let braking = Attitude::steady(&car, -4.0, 0.0, 0.0).unwrap();
     assert!(elevation(braking.tilt_quat(), Vec3::X) < 0.0);
     assert!((elevation(braking.tilt_quat(), Vec3::X) - braking.pitch).abs() < 1e-12);
     // Accelerating squats: nose up.
-    assert!(elevation(Attitude::steady(&car, 2.0, 0.0, 0.0).tilt_quat(), Vec3::X) > 0.0);
+    assert!(elevation(Attitude::steady(&car, 2.0, 0.0, 0.0).unwrap().tilt_quat(), Vec3::X) > 0.0);
     // A left turn: left side up on a car, left side down on a bicycle.
-    let left = Attitude::steady(&car, 0.0, 3.0, 0.0);
+    let left = Attitude::steady(&car, 0.0, 3.0, 0.0).unwrap();
     assert!(elevation(left.tilt_quat(), Vec3::Y) > 0.0);
     assert!((elevation(left.tilt_quat(), Vec3::Y) - left.roll).abs() < 1e-12);
     let bike = Suspension::of_class(VehicleClass::Bicycle);
-    let lean = Attitude::steady(&bike, 0.0, 3.0, 0.0);
+    let lean = Attitude::steady(&bike, 0.0, 3.0, 0.0).unwrap();
     assert!(elevation(lean.tilt_quat(), Vec3::Y) < 0.0);
     assert!(((-lean.roll).tan() * STANDARD_GRAVITY - 3.0).abs() < 1e-12);
     // The quaternion is the matrix.
@@ -197,7 +197,7 @@ fn an_uphill_lane_pitches_by_its_own_slope() {
     // A 5 % straight climb: the slope is atan(1/20).
     let lane = lane_with(&[[0.0, 0.0, 0.0], [200.0, 0.0, 10.0]]);
     let drive = drive_of(&lane, VehicleClass::Saloon);
-    let a = drive.attitude(5.0, &Suspension::of_class(VehicleClass::Saloon));
+    let a = drive.attitude(5.0, &Suspension::of_class(VehicleClass::Saloon)).unwrap();
     let want = (10.0_f64 / 200.0).atan();
     assert!((a.grade - want).abs() < 1e-12, "grade {} against {want}", a.grade);
     assert!(elevation(a.grade_quat(), Vec3::X) > 0.0);
@@ -206,6 +206,7 @@ fn an_uphill_lane_pitches_by_its_own_slope() {
     assert_eq!(
         drive_of(&s_lane(), VehicleClass::Saloon)
             .attitude(5.0, &Suspension::of_class(VehicleClass::Saloon))
+            .unwrap()
             .grade,
         0.0
     );
@@ -286,7 +287,7 @@ fn tilt_conserves_mass_and_moves_the_centre_by_the_formula() {
         let spec = classes::spec(class);
         let s = Suspension::of_class(class);
         let level = mass_properties(&spec.parts);
-        let flat = tilted_properties(&spec.parts, &s, &Attitude::LEVEL);
+        let flat = tilted_properties(&spec.parts, &s, &Attitude::LEVEL).unwrap();
         assert_eq!(flat.mass.to_bits(), level.mass.to_bits(), "{class:?}: level mass");
         for a in 0..3 {
             assert!((flat.centre[a] - level.centre[a]).abs() < 1e-12, "{class:?}: level centre {a}");
@@ -303,7 +304,7 @@ fn tilt_conserves_mass_and_moves_the_centre_by_the_formula() {
         let mut worst = 0.0_f64;
         for (pitch, roll) in [(0.0, 0.1), (0.0, -0.05), (0.07, 0.0), (-0.03, 0.0), (0.05, -0.08)] {
             let att = Attitude { pitch, roll, grade: 0.0 };
-            let t = tilted_properties(&spec.parts, &s, &att);
+            let t = tilted_properties(&spec.parts, &s, &att).unwrap();
             assert_eq!(t.mass.to_bits(), level.mass.to_bits(), "{class:?}: tilted mass");
             let want = shift_by_formula(m_s, level.mass, c_s, pivot, pitch, roll);
             let got = [0, 1, 2].map(|a| t.centre[a] - flat.centre[a]);
@@ -314,7 +315,7 @@ fn tilt_conserves_mass_and_moves_the_centre_by_the_formula() {
                 "{class:?} pitch {pitch} roll {roll}: centre moved {got:?}, formula {want:?}"
             );
             // `centre_shift` is the same thing.
-            let cs = centre_shift(&spec.parts, &s, &att);
+            let cs = centre_shift(&spec.parts, &s, &att).unwrap();
             assert!(
                 (0..3).all(|a| (cs[a] - got[a]).abs() <= 1e-9),
                 "{class:?}: centre_shift {cs:?} against {got:?}"
@@ -377,7 +378,7 @@ fn a_whole_body_tilt_turns_the_tensor() {
     let s = Suspension::of_class(VehicleClass::Hatchback);
     let level = mass_properties(&parts);
     let att = Attitude { pitch: 0.3, roll: 0.4, grade: 0.0 };
-    let t = tilted_properties(&parts, &s, &att);
+    let t = tilted_properties(&parts, &s, &att).unwrap();
     let r = att.tilt_matrix();
     let rt = [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]];
     let want = matmul(&matmul(&r, &level.inertia), &rt);
@@ -409,6 +410,60 @@ fn a_whole_body_tilt_turns_the_tensor() {
 fn a_car_in_a_corner_tilts_by_the_amount_the_research_stated() {
     // The note's own number: 1.5 degrees at 0.4 g for a hatchback.
     let a =
-        Attitude::steady(&Suspension::of_class(VehicleClass::Hatchback), 0.0, 0.4 * STANDARD_GRAVITY, 0.0);
+        Attitude::steady(&Suspension::of_class(VehicleClass::Hatchback), 0.0, 0.4 * STANDARD_GRAVITY, 0.0)
+            .unwrap();
     assert!((a.roll.to_degrees() - 1.5).abs() < 1e-12, "{}", a.roll.to_degrees());
+}
+
+#[test]
+fn a_nose_up_pitch_alone_moves_the_sprung_mass_back_and_down() {
+    // Written from the turn R_y(-θ) by hand: a point h above the pivot goes to x = -h sin θ,
+    // z = h cos θ. So a nose-up pitch moves the sprung mass BACK (a squatting car's body goes back).
+    let theta = 0.05_f64;
+    for class in [VehicleClass::Hatchback, VehicleClass::Van, VehicleClass::RigidLorry] {
+        let spec = classes::spec(class);
+        let s = Suspension::of_class(class);
+        let up = Attitude { pitch: theta, roll: 0.0, grade: 0.0 };
+        let shift = centre_shift(&spec.parts, &s, &up).unwrap();
+        let (m_s, c_s) = tilting_mass(&spec.parts, &s).expect("sprung parts");
+        let h = c_s[2] - s.axis_height;
+        let m: f64 = spec.parts.iter().map(|p| p.mass).sum();
+        let hand_x = -(m_s / m) * h * theta.sin();
+        let hand_z = -(m_s / m) * h * (1.0 - theta.cos());
+        assert!(shift[0] < 0.0, "{class:?}: nose up must move the mass back, got dx {}", shift[0]);
+        assert!(
+            (shift[0] - hand_x).abs() < 1e-12 && (shift[2] - hand_z).abs() < 1e-12,
+            "{class:?}: {shift:?} against ({hand_x}, {hand_z})"
+        );
+        assert!(shift[1].abs() < 1e-12, "{class:?}: a pitch alone moves nothing sideways");
+        // Nose down is the opposite way: forward.
+        let down = centre_shift(&spec.parts, &s, &Attitude { pitch: -theta, ..up }).unwrap();
+        assert!(down[0] > 0.0, "{class:?}: nose down must move the mass forward");
+        // Control: the old doc's sign (+h sin θ) is far from the code's value.
+        assert!((shift[0] - (-hand_x)).abs() > 1e-4, "{class:?}: the flipped sign must be seen");
+    }
+}
+
+#[test]
+fn a_suspension_that_cannot_be_used_is_refused_on_every_working_path() {
+    let spec = classes::spec(VehicleClass::Hatchback);
+    let drive = drive_of(&s_lane(), VehicleClass::Hatchback);
+    let good = Suspension::of_class(VehicleClass::Hatchback);
+    let mut nan = good;
+    nan.roll = RollLaw::Gradient(f64::NAN);
+    let mut negative = good;
+    negative.pitch_gradient = -0.01;
+    let mut low = good;
+    low.axis_height = -0.2;
+    for bad in [nan, negative, low] {
+        assert!(Attitude::steady(&bad, 1.0, 1.0, 0.0).is_err(), "{bad:?}");
+        assert!(drive.attitude(5.0, &bad).is_err(), "{bad:?}");
+        assert!(tilted_properties(&spec.parts, &bad, &Attitude::LEVEL).is_err(), "{bad:?}");
+        assert!(centre_shift(&spec.parts, &bad, &Attitude::LEVEL).is_err(), "{bad:?}");
+    }
+    // Control: the good one is accepted on all four.
+    assert!(Attitude::steady(&good, 1.0, 1.0, 0.0).is_ok());
+    assert!(drive.attitude(5.0, &good).is_ok());
+    assert!(tilted_properties(&spec.parts, &good, &Attitude::LEVEL).is_ok());
+    assert!(centre_shift(&spec.parts, &good, &Attitude::LEVEL).is_ok());
 }

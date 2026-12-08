@@ -17,7 +17,8 @@
 //!   junction stops for their dwell;
 //! - [`Drive::state`]: at a time, the rear axle's position and heading, the front wheels' steering
 //!   angle `δ = atan(L κ)`, the centre of mass's side-slip angle `β = atan(l_r κ)`, and the
-//!   lateral and longitudinal acceleration (which [`Drive::attitude`], TASK-S6-26, turns into pitch and roll);
+//!   lateral and longitudinal acceleration (which [`Drive::attitude`], TASK-S6-26, turns into
+//!   pitch and roll);
 //! - [`Articulation`]: a tractor and semi-trailer in a steady turn (hitch angle, off-tracking),
 //!   **refusing** a radius too tight for the trailer to follow.
 //!
@@ -29,7 +30,8 @@
 //! reference point). There are no tyre forces: the model is valid up to a lateral acceleration
 //! of about 0.5 µg = 4 m/s² (Polack 2017, read), and no class here is allowed above it. The
 //! road is taken as flat for the heading and the bicycle (`z` of the lane moves the position
-//! only); the lane's slope is [`Lane::grade`] and its pitch is [`Drive::attitude`]'s (TASK-S6-26). The trailer is **quasi-steady**: it takes the
+//! only); the lane's slope is [`Lane::grade`] and its pitch is
+//! [`Drive::attitude`]'s (TASK-S6-26). The trailer is **quasi-steady**: it takes the
 //! hitch angle of the curvature the tractor is on now, with no lag (a real trailer needs about
 //! its own length of road to settle), so a rapid change of curvature makes the trailer jump
 //! where a real one would swing; recorded in `docs/slices/S6.md` §7.
@@ -60,7 +62,7 @@ use crate::curve::{Route, Through};
 use crate::motion::Motion;
 use crate::motion_tree::CurveKind;
 use crate::vehicle::VehicleClass;
-use crate::vehicle::attitude::{Attitude, Suspension};
+use crate::vehicle::attitude::{Attitude, AttitudeError, Suspension};
 
 #[cfg(test)]
 mod tests;
@@ -773,8 +775,10 @@ impl Drive {
     /// this drive's longitudinal and lateral acceleration then, and the lane's slope there. See
     /// [`Attitude::steady`] for the signs; the closed form, with no lag (the second-order live
     /// filter waits for TASK-S29).
-    #[must_use]
-    pub fn attitude(&self, time: f64, suspension: &Suspension) -> Attitude {
+    ///
+    /// # Errors
+    /// A [`Suspension::check`] refusal.
+    pub fn attitude(&self, time: f64, suspension: &Suspension) -> Result<Attitude, AttitudeError> {
         let state = self.state(time);
         Attitude::steady(suspension, state.accel, state.lateral, self.lane.grade(state.distance))
     }

@@ -54,3 +54,10 @@ No GPU test or picture belongs to this task (nothing is drawn or read yet). `car
 - Memory: `cargo test -p cav-memtest --release slow_the_undo_history_is_bounded_by_bytes -- --include-ignored` passes (no `SceneSpec` field was added).
 - `cargo xtask quick` **did not complete here, for reasons outside this change**: workspace clippy stops on `winit` ("the platform you're compiling for is not supported by winit", this cloud box's
   target) and pyright reports 4 numpy-stub errors in `python/tests/test_figures.py`; neither file is touched by this task. The coordinator should run `cargo xtask quick` on the PC.
+
+## After the review of PR 412
+
+- IMPORTANT: `centre_shift`'s pitch doc corrected (nose up moves the sprung mass back); test `a_nose_up_pitch_alone_moves_the_sprung_mass_back_and_down` pins it by a hand value, and a flipped pitch sign in `tilt_matrix` fails it.
+- Minor 1: `steady`, `Drive::attitude`, `tilted_properties`, `centre_shift` return `Result` and call `Suspension::check`; test `a_suspension_that_cannot_be_used_is_refused_on_every_working_path` (good suspension accepted as the control).
+- Minor 2: portable trig noted in `plan/IDEAS.md`. Minor 3: closed by the hand-value test. Minor 4: unchanged, recorded.
+- Nits: long `road.rs` doc lines wrapped; `xtask quick` has not completed anywhere (stated in the slice notes).

@@ -14,7 +14,7 @@
 //!   balance law `tan(lean) = a_y / g` for a two-wheeler, which leans instead of rolling on springs;
 //! * [`tilted_properties`]: the mass, centre and inertia of a layout once its sprung parts are
 //!   turned about the axis. The **mass is the same to the bit**; the centre moves by
-//!   `(m_s / m) · h · sin φ` (roll) and `(m_s / m) · h · sin θ` (pitch), with `m_s` the sprung
+//!   `(m_s / m) · h · sin φ` sideways (roll, towards the side that went down) and `−(m_s / m) · h · sin θ` along x (pitch: nose up moves the sprung mass **back**, as a squatting car's body goes), with `m_s` the sprung
 //!   mass and `h` the sprung centre's height over the axis ([`centre_shift`]).
 //!
 //! ## What is not here
@@ -197,13 +197,16 @@ impl Attitude {
     /// The steady attitude under the longitudinal acceleration `a_x` and the lateral `a_y` (m/s²,
     /// the module's signs) on a road of slope `grade` (radians): `pitch = g_p · a_x`, and
     /// `roll = g_r · a_y` or `−atan(a_y / g)` by the class's [`RollLaw`].
-    #[must_use]
-    pub fn steady(suspension: &Suspension, a_x: f64, a_y: f64, grade: f64) -> Self {
+    ///
+    /// # Errors
+    /// A [`Suspension::check`] refusal (a NaN or non-positive gradient, a negative axis height).
+    pub fn steady(suspension: &Suspension, a_x: f64, a_y: f64, grade: f64) -> Result<Self, AttitudeError> {
+        suspension.check()?;
         let roll = match suspension.roll {
             RollLaw::Gradient(g) => g * a_y,
             RollLaw::Lean => -(a_y / STANDARD_GRAVITY).atan(),
         };
-        Self { pitch: suspension.pitch_gradient * a_x, roll, grade }
+        Ok(Self { pitch: suspension.pitch_gradient * a_x, roll, grade })
     }
 
     /// The turn of the tilting parts about the pivot, as a matrix `R_y(−pitch) · R_x(roll)`, rows
@@ -259,18 +262,26 @@ pub fn pivot(parts: &[Part], suspension: &Suspension) -> [f64; 3] {
 /// metres, vehicle frame: `(m_s / m) · (R − I)(c_s − pivot)`, the **closed form** of the module's
 /// tests. For a pure roll with the tilting centre on the mid-line it is `(0, −(m_s/m) h sin φ,
 /// −(m_s/m) h (1 − cos φ))`, `h` the height of `c_s` over the axis; for a pure pitch
-/// `(+(m_s/m) h sin θ, 0, −(m_s/m) h (1 − cos θ))` (nose up moves the mass forward and down).
-#[must_use]
-pub fn centre_shift(parts: &[Part], suspension: &Suspension, attitude: &Attitude) -> [f64; 3] {
+/// `(−(m_s/m) h sin θ, 0, −(m_s/m) h (1 − cos θ))`: nose up moves the sprung mass **back** and down (the
+/// turn is `R_y(−θ)`, which takes a point `h` above the pivot to `x = −h sin θ`).
+///
+/// # Errors
+/// A [`Suspension::check`] refusal.
+pub fn centre_shift(
+    parts: &[Part],
+    suspension: &Suspension,
+    attitude: &Attitude,
+) -> Result<[f64; 3], AttitudeError> {
+    suspension.check()?;
     let Some((ms, cs)) = tilting_mass(parts, suspension) else {
-        return [0.0; 3];
+        return Ok([0.0; 3]);
     };
     let m: f64 = parts.iter().map(|p| p.mass).sum();
     let p = pivot(parts, suspension);
     let r = attitude.tilt_matrix();
     let d = [cs[0] - p[0], cs[1] - p[1], cs[2] - p[2]];
     let rd = apply(&r, d);
-    [0, 1, 2].map(|a| ms / m * (rd[a] - d[a]))
+    Ok([0, 1, 2].map(|a| ms / m * (rd[a] - d[a])))
 }
 
 /// The mass, centre and inertia of `parts` once the tilting parts are turned by `attitude` about
@@ -280,10 +291,17 @@ pub fn centre_shift(parts: &[Part], suspension: &Suspension, attitude: &Attitude
 /// the same number to the bit**; with [`Attitude::LEVEL`] the whole result agrees with it to
 /// rounding. The grade is not applied (it turns the whole vehicle, which is the pose's).
 ///
+/// # Errors
+/// A [`Suspension::check`] refusal.
+///
 /// # Panics
 /// On a layout [`super::mass_properties`] would panic on (no parts, no mass).
-#[must_use]
-pub fn tilted_properties(parts: &[Part], suspension: &Suspension, attitude: &Attitude) -> MassProperties {
+pub fn tilted_properties(
+    parts: &[Part],
+    suspension: &Suspension,
+    attitude: &Attitude,
+) -> Result<MassProperties, AttitudeError> {
+    suspension.check()?;
     let mass: f64 = parts.iter().map(|p| p.mass).sum();
     assert!(mass.is_finite() && mass > 0.0, "tilted_properties: the parts' mass is {mass} kg");
     let r = attitude.tilt_matrix();
@@ -324,7 +342,7 @@ pub fn tilted_properties(parts: &[Part], suspension: &Suspension, attitude: &Att
             }
         }
     }
-    MassProperties { mass, centre, inertia }
+    Ok(MassProperties { mass, centre, inertia })
 }
 
 #[cfg(test)]
