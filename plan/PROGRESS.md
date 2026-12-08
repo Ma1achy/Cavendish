@@ -2152,3 +2152,5 @@ check, stated there. Could not be reproduced on Linux; the owner's Windows PC is
 ## Paper: rods, sheets and polynomial density (8 Dec 2026) — `paper/elements`
 
 `docs/research/paper-elements.md` (+ `paper-elements/`, proposed text `docs/papers/polyhedral-gravity/sections/elements.tex`): rod flat, sheet `ε R/s`, polynomial density `ε (R/s)^{2…5}` against 80 digits, a stable exact-moment far field; five defects in `rod.rs` found and fixed (sheet on an edge, corner or plane; near-plane fan; rod `g`, `T`), guarded by `crates/cav-core/tests/paper_elements.rs`; three `cav-core` tests fail on the base too (platform `sin`/`cos`).
+
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
