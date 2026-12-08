@@ -46,6 +46,9 @@ def run_one(code: str, name: str, tris: np.ndarray, pts: np.ndarray, box: bool) 
     if code == "harmonica_prism":
         lo, hi = lib.BOXES[name]
         return lib.harmonica_boxes(np.array([[lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]]]), pts)
+    if code == "geoana_prism":
+        lo, hi = lib.BOXES[name]
+        return lib.geoana_prism(lo, hi, pts)
     if code in ("fatiando_polyprism", "fatiando_prism"):
         lo, hi = lib.BOXES[name]
         return None, lib.fatiando_boxes(lo, hi, pts, code.split("_")[1])  # polyprism: g_z only
@@ -59,13 +62,13 @@ def run_one(code: str, name: str, tris: np.ndarray, pts: np.ndarray, box: bool) 
 def applicable(code: str, name: str) -> bool:
     if code == "graply":
         return name in lib.CONVEX
-    if code in ("harmonica_prism", "fatiando_polyprism", "fatiando_prism"):
+    if code in ("harmonica_prism", "fatiando_polyprism", "fatiando_prism", "geoana_prism"):
         return name in lib.BOXES
     return True
 
 
-CODES = (["cavendish"] + list(WS) + ["esa", "graply", "harmonica_prism", "fatiando_polyprism", "fatiando_prism",
-                                     "point_mass"] + [f"mascon_{n}" for n in MASCON_N]
+CODES = (["cavendish"] + list(WS) + ["esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_polyprism",
+                                     "fatiando_prism", "point_mass"] + [f"mascon_{n}" for n in MASCON_N]
          + [f"mascon_{n}_norm" for n in MASCON_N])
 
 

@@ -47,6 +47,7 @@ STYLE = {
     "esa":                ("ESA", "ESA polyhedral-gravity 3.4.1", "#D55E00", "s", "-"),
     "graply":             ("GraPly", "GraPly (Ren et al.)", "#CC79A7", "P", "-"),
     "harmonica_prism":    ("Harmonica", "Harmonica 0.7.0 prism", "#009E73", "^", "-"),
+    "geoana_prism":       ("geoana prism", "geoana 0.9.0 prism", "#44aa99", "<", "-"),
     "fatiando_prism":     ("Fatiando prism", "Fatiando 0.5 prism", "#E69F00", "v", "-"),
     "fatiando_polyprism": ("Fatiando polyprism ($g_z$)", "Fatiando 0.5 polyprism", "#8c564b", "X", "-"),
     "point_mass":         ("point mass", "point mass at the centroid", "#000000", "", ":"),
@@ -92,8 +93,8 @@ def slope(code: str, body: str, lo: float = 10.0) -> float | None:
 
 
 # ---------------------------------------------------------------- tables
-FAR_CODES = ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "fatiando_prism",
-             "fatiando_polyprism", "point_mass", "mascon_32_norm"]
+FAR_CODES = ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_prism",
+             "fatiando_polyprism", "mascon_32_norm"]
 BODIES = [("cube_aligned", "aligned cube (12)"), ("plate_aligned", "aligned plate (12)"),
           ("sphere", "icosphere (1\\,280)"), ("stellated", "stellated (60)")]
 
@@ -116,7 +117,7 @@ NEAR_ROWS = [("edge", f"edge-{d:.0e}", f"{d:g} m from an edge") for d in (1e-2, 
     ("surface", "surf-face-centre", "face centre, on it"), ("surface", "surf-face-generic", "on a face"),
     ("surface", "surf-edge", "on an edge"), ("surface", "surf-vertex", "at a vertex"),
     ("surface", "out-face-plane", "in a face's plane, outside"), ("surface", "out-edge-line", "on an edge's line, outside")]
-NEAR_CODES = ["cavendish", "ws_ratio_triple", "ws_artanh_h2a", "esa", "graply", "harmonica_prism", "fatiando_prism"]
+NEAR_CODES = ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_prism"]
 
 
 def near_table(body: str = "cube_aligned") -> str:
@@ -129,7 +130,7 @@ def near_table(body: str = "cube_aligned") -> str:
 
 
 SLOPE_CODES = ["cavendish", "ws_ratio_triple", "ws_artanh_triple", "ws_ratio_h2a", "ws_artanh_h2a", "esa", "graply",
-               "harmonica_prism", "fatiando_prism"]
+               "harmonica_prism", "geoana_prism", "fatiando_prism"]
 
 
 def slope_table() -> str:
@@ -180,7 +181,7 @@ def plot_far(ax: plt.Axes, body: str, codes: list[str], title: str) -> None:
 
 
 def figure_far() -> None:
-    codes = ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "fatiando_prism",
+    codes = ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_prism",
              "fatiando_polyprism", "point_mass", "mascon_32_norm"]
     fig, axs = plt.subplots(2, 2, figsize = (7.2, 5.6), constrained_layout = True)
     plot_far(axs[0, 0], "cube_aligned", codes, "(a) aligned cube, 0.8 m, 12 triangles")
@@ -189,7 +190,7 @@ def figure_far() -> None:
     ax = axs[1, 1]
     style_axes(ax)
     deltas = (1e-2, 1e-4, 1e-6, 1e-8, 1e-10)
-    for c in ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "fatiando_prism"]:
+    for c in ["cavendish", "ws_ratio_triple", "esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_prism"]:
         y = [point_err(c, "cube_aligned", "edge", f"edge-{d:.0e}") for d in deltas]
         y = [1.0 if (v is None or not math.isfinite(v)) else max(v, 1e-17) for v in y]
         _, name, col, mk, ls = STYLE[c]
@@ -225,7 +226,7 @@ def figure_ablation() -> None:
 def criteria() -> None:
     say("== criteria (criteria.md) ==")
     # C2
-    for code in ("esa", "graply", "fatiando_prism", "fatiando_polyprism", "harmonica_prism", "cavendish"):
+    for code in ("esa", "graply", "fatiando_prism", "fatiando_polyprism", "harmonica_prism", "geoana_prism", "cavendish"):
         worst = 0.0
         which = ""
         for body in SUITE["bodies"]:
@@ -253,7 +254,7 @@ def criteria() -> None:
                                           for b in SUITE["bodies"]))
     # C6
     say("C6 near edge and surface (bar 1e-9)")
-    for code in ("cavendish", "ws_ratio_triple", "ws_artanh_h2a", "esa", "graply", "harmonica_prism", "fatiando_prism"):
+    for code in ("cavendish", "ws_ratio_triple", "ws_artanh_h2a", "esa", "graply", "harmonica_prism", "geoana_prism", "fatiando_prism"):
         parts = []
         for kind in ("edge", "face", "surface"):
             vals = [E[code]["errors"][b][kind]["worst_g"] for b in SUITE["bodies"]

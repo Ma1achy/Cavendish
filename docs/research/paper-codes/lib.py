@@ -9,6 +9,7 @@ Codes wrapped here (licence, version and how each is run are recorded in `docs/r
     cavendish    Cavendish's `cav_core::polyhedral::Faceted`, through paper-benchmarks/kernel_bench
     esa          ESA polyhedral-gravity-model 3.4.1 (GPL-3.0, run as a tool)
     graply       GraPly (Ren et al.), built from source (GPL-3.0), run as a tool
+    geoana       geoana 0.9.0 `gravity.Prism` (MIT), boxes only
     harmonica    Harmonica 0.7.0 / choclo 0.5.0 `prism_gravity` (BSD-3-Clause), boxes only
     fatiando     Fatiando a Terra 0.5 `polyprism` and `prism` (BSD-3-Clause), boxes only
     ws           the Werner & Scheeres 1997 closed form in numpy, with the two switches below
@@ -196,11 +197,23 @@ def harmonica_point(mass_points: F64, masses: F64, pts: F64) -> F64:
 
     coords = (pts[:, 0], pts[:, 1], pts[:, 2])
     pm = (mass_points[:, 0], mass_points[:, 1], mass_points[:, 2])
-    kw = {"parallel": False, "disable_checks": True}
+    kw = {"parallel": False}
     ge = hm.point_gravity(coords, pm, masses, field = "g_e", **kw) * 1e-5 / GC
     gn = hm.point_gravity(coords, pm, masses, field = "g_n", **kw) * 1e-5 / GC
     gz = -hm.point_gravity(coords, pm, masses, field = "g_z", **kw) * 1e-5 / GC
     return np.stack([ge, gn, gz], axis = 1)
+
+
+def geoana_prism(lo: F64, hi: F64, pts: F64) -> tuple[F64, F64]:
+    """geoana 0.9.0 (SimPEG, MIT) `gravity.Prism` at density 1: U (M,), g (M, 3); G divided out.
+
+    geoana returns the potential and field of a prism with scipy's G (6.6743e-11) in SI.
+    """
+    from geoana.gravity import Prism
+    from scipy.constants import G
+
+    p = Prism(lo, hi, 1.0)
+    return np.asarray(p.gravitational_potential(pts)) / G, np.asarray(p.gravitational_field(pts)) / G
 
 
 GRAPLY = pathlib.Path(os.environ.get("GRAPLY", "GraPly"))
