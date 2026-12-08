@@ -1,0 +1,961 @@
+//! The light volume on the GPU (TASK-S21-10, `docs/research/emissive-light.md` §5, §7, §8 T6, T6b,
+//! T13): a camera-centred, **world-snapped clipmap of ambient-cube irradiance**, filled by a
+//! compute pass from the emitter tree and sampled by the near meshes and the far march.
+//!
+//! **The volume.** Three levels, cells of 2, 4 and 8 voxels ([`cell_voxels`]); each a 3D
+//! `rgba16float` texture of 64 × 64 × 64 cells with the six axis faces stacked along z (face `f`'s
+//! cell `(x, y, z)` is the texel `(x, y, 64 f + z)`, `f` in `Lobe::FACES` order: +x, −x, +y, −y,
+//! +z, −z), 12 MiB a level. The alpha of a texel is 1 where the cell is solid. A level holds the
+//! 64³ cells around the camera, **snapped to whole cells of the world** (cell `i` covers
+//! `[i, i + 1)` cells of its level from the grid's origin): nothing about a cell's place depends
+//! on where the camera is, so its value is a function of the world and the cell's index alone
+//! ([`cav_sim::world::light::flat`]; `T6`). Cells are stored **toroidally** (cell `i` at texel
+//! `i mod 64`): a camera step into the next cell rewrites one slab of 4 096 cells and nothing else.
+//!
+//! **Filling** ([`Clipmap`], [`LightVolume::fill`]). The clipmap says which boxes of cells to
+//! compute ([`Fill`]): the whole box of a level the first time (coarsest level first, a few layers
+//! a frame under a budget) and the cells that entered the box when it moved. The compute pass
+//! (`light_volume.wgsl`) makes one cell a thread: the cut of the emitter tree by the rigorous gate
+//! and the leaf evaluator, in `f32`, unshadowed (S21-11 adds the shadows).
+//!
+//! **Reading** (`light_fetch.wgsl`, [`Fetch`] its twin). Eight `textureLoad`s and a trilinear mix
+//! in the shader (a hardware filter cannot wrap a toroid): at the surface point moved half a cell
+//! along its normal, solid cells' weights taken out and renormalised (a dilated fill), and the three
+//! levels blended **at fetch time** over each level's outer eighth, never stored (a stored blend
+//! would make a cell's value depend on the camera). The world's shaders read it through
+//! [`fetch_layout`] at bind group 1; with no volume bound a dummy ([`LightVolume::dummy_group`])
+//! with `on = 0` makes the draw what it was.
+//!
+//! **Frames and units.** Cell indices are the grid's: metres from `LightParams::origin` over the
+//! cell's side; irradiance is in the unit of the materials' `glow.radiance`, per colour channel
+//! (`π` for a white diffuse surface under a hemisphere of radiance 1).
+//!
+//! **Limits.** Positions are `f32` from the grid's origin (a world within a few kilometres of it
+//! keeps the cut's `0.1 %`); the scene's cut may stack at most [`MAX_STACK`] groups (checked);
+//! the unshadowed volume lights a point through walls until S21-11.
+
+use bytemuck::{Pod, Zeroable};
+use cav_gpu::Gpu;
+use cav_sim::world::light::flat::{FlatLight, NODE_VECS};
+
+use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
+
+/// Levels in the clipmap.
+pub const LEVELS: usize = 3;
+/// Cells a side of a level (a power of two: the toroid's address is a mask).
+pub const SIDE: i64 = 64;
+/// Faces stacked in a level's texture.
+pub const FACES: u32 = 6;
+/// Fills one frame's compute pass may carry (one 256-byte uniform slot each).
+pub const FILL_SLOTS: usize = 64;
+/// Bytes of one fill's uniform slot (the least alignment of a dynamic uniform offset).
+const SLOT: u64 = 256;
+/// The deepest the shader's stack can hold (`light_volume.wgsl`): a scene that needs more is refused.
+pub const MAX_STACK: usize = 128;
+/// A level's blend starts here, in cells from its box's centre: the outer eighth of [`RAMP_END`].
+pub const RAMP_START: f32 = 26.25;
+/// A level's blend ends here: eight-tap footprints within it are surely inside the box.
+pub const RAMP_END: f32 = 30.0;
+
+/// The side of a level's cells in voxels: 2, 4, 8.
+#[must_use]
+pub const fn cell_voxels(level: usize) -> i64 {
+    2 << level
+}
+
+/// The side of a level's cells, metres, for a grid of voxels `pitch` metres across.
+#[must_use]
+pub fn cell_metres(pitch: f64, level: usize) -> f64 {
+    pitch * cell_voxels(level) as f64
+}
+
+/// The compute shader's source.
+#[must_use]
+pub fn compute_source() -> &'static str {
+    include_str!("light_volume.wgsl")
+}
+
+/// The fetch functions' source, to be appended to a render module's (`world::render_source`).
+#[must_use]
+pub fn fetch_source() -> &'static str {
+    include_str!("light_fetch.wgsl")
+}
+
+// ---- boxes of cells ----------------------------------------------------------------------------
+
+/// A box of cells, `lo` inclusive and `hi` exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Box3 {
+    /// The first cell on each axis.
+    pub lo: [i64; 3],
+    /// One past the last.
+    pub hi: [i64; 3],
+}
+
+impl Box3 {
+    /// The cells inside.
+    #[must_use]
+    pub fn cells(&self) -> u64 {
+        (0..3).map(|a| (self.hi[a] - self.lo[a]).max(0) as u64).product()
+    }
+
+    /// Whether it holds no cell.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells() == 0
+    }
+
+    /// The cells both hold, `None` when there are none.
+    #[must_use]
+    pub fn intersect(&self, o: &Self) -> Option<Self> {
+        let b = Self {
+            lo: [0, 1, 2].map(|a| self.lo[a].max(o.lo[a])),
+            hi: [0, 1, 2].map(|a| self.hi[a].min(o.hi[a])),
+        };
+        (!b.is_empty()).then_some(b)
+    }
+
+    /// Whether `cell` is inside.
+    #[must_use]
+    pub fn contains(&self, cell: [i64; 3]) -> bool {
+        (0..3).all(|a| self.lo[a] <= cell[a] && cell[a] < self.hi[a])
+    }
+
+    /// The cells of `self` that `o` does not hold, as at most six disjoint boxes.
+    #[must_use]
+    pub fn minus(&self, o: &Self) -> Vec<Self> {
+        let Some(mid) = self.intersect(o) else { return vec![*self] };
+        let mut out = Vec::new();
+        let mut rest = *self;
+        for a in 0..3 {
+            if rest.lo[a] < mid.lo[a] {
+                let mut part = rest;
+                part.hi[a] = mid.lo[a];
+                out.push(part);
+                rest.lo[a] = mid.lo[a];
+            }
+            if rest.hi[a] > mid.hi[a] {
+                let mut part = rest;
+                part.lo[a] = mid.hi[a];
+                out.push(part);
+                rest.hi[a] = mid.hi[a];
+            }
+        }
+        out
+    }
+}
+
+/// One box of cells of one level to compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// The level, 0 (the finest) to 2.
+    pub level: u8,
+    /// The cells.
+    pub cells: Box3,
+}
+
+/// Where each level's box is and which of its cells still wait to be computed. A pure state
+/// machine: nothing here touches a GPU, so the scrolling is testable (T6).
+#[derive(Clone, Debug)]
+pub struct Clipmap {
+    /// Cells a side (64; the tests use a smaller toroid).
+    side: i64,
+    /// The side of a finest cell, metres.
+    pitch: f64,
+    /// Each level's resident box and the cells in it that are not computed yet.
+    levels: [Option<(Box3, Vec<Box3>)>; LEVELS],
+    /// A control for the tests, never set by the application: keeps the pending cells that left a
+    /// box in the list, so that [`Self::plan`] computes cells it should not.
+    #[doc(hidden)]
+    pub keep_left: bool,
+}
+
+impl Clipmap {
+    /// A clipmap of [`SIDE`]-cell levels for a grid of voxels `pitch` metres across.
+    #[must_use]
+    pub fn new(pitch: f64) -> Self {
+        Self::with_side(pitch, SIDE)
+    }
+
+    /// As [`Self::new`] with levels of `side` cells (a power of two; for tests).
+    ///
+    /// # Panics
+    /// When `side` is not a power of two.
+    #[must_use]
+    pub fn with_side(pitch: f64, side: i64) -> Self {
+        assert!(side > 0 && side & (side - 1) == 0, "the toroid's side must be a power of two");
+        Self { side, pitch, levels: [None, None, None], keep_left: false }
+    }
+
+    /// The box a level holds when the camera is at `eye` (metres from the grid's origin): the cells
+    /// around the one the camera is in, whole cells of the world.
+    #[must_use]
+    pub fn box_at(&self, level: usize, eye: [f64; 3]) -> Box3 {
+        let cell = cell_metres(self.pitch, level);
+        let lo = eye.map(|e| (e / cell).floor() as i64 - self.side / 2);
+        Box3 { lo, hi: lo.map(|v| v + self.side) }
+    }
+
+    /// The resident box of `level`, if it has one.
+    #[must_use]
+    pub fn resident(&self, level: usize) -> Option<Box3> {
+        self.levels[level].as_ref().map(|(b, _)| *b)
+    }
+
+    /// The cells of `level`'s box still to be computed.
+    #[must_use]
+    pub fn pending(&self, level: usize) -> u64 {
+        self.levels[level].as_ref().map_or(0, |(_, p)| p.iter().map(Box3::cells).sum())
+    }
+
+    /// Forgets every cell's value: the whole of every box is to be computed again (the scene
+    /// changed). The boxes stay.
+    pub fn invalidate(&mut self) {
+        for (b, pending) in self.levels.iter_mut().flatten() {
+            *pending = vec![*b];
+        }
+    }
+
+    /// Moves every level's box to follow `eye`, and returns up to `budget` cells of work (at least
+    /// one layer when anything is pending), coarsest level first, at most [`FILL_SLOTS`] boxes.
+    /// The cells that entered a box are pending; those that left are dropped from the list; cells
+    /// still in the box keep their value (their texel is the same one).
+    pub fn plan(&mut self, eye: [f64; 3], budget: u64) -> Vec<Fill> {
+        let keep_left = self.keep_left;
+        for level in 0..LEVELS {
+            let want = self.box_at(level, eye);
+            match &mut self.levels[level] {
+                slot @ None => *slot = Some((want, vec![want])),
+                Some((have, pending)) if *have != want => {
+                    let mut next: Vec<Box3> = if keep_left {
+                        pending.clone()
+                    } else {
+                        pending.iter().filter_map(|p| p.intersect(&want)).collect()
+                    };
+                    next.extend(want.minus(have));
+                    *have = want;
+                    *pending = next;
+                }
+                Some(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        let mut left = budget;
+        for level in (0..LEVELS).rev() {
+            let Some((_, pending)) = &mut self.levels[level] else { continue };
+            while let Some(b) = pending.pop() {
+                if out.len() >= FILL_SLOTS || (left == 0 && !out.is_empty()) {
+                    pending.push(b);
+                    break;
+                }
+                let layer = ((b.hi[0] - b.lo[0]) * (b.hi[1] - b.lo[1])).max(1) as u64;
+                let layers = ((left / layer).max(1) as i64).min(b.hi[2] - b.lo[2]);
+                let mut now = b;
+                now.hi[2] = b.lo[2] + layers;
+                if layers < b.hi[2] - b.lo[2] {
+                    let mut rest = b;
+                    rest.lo[2] = now.hi[2];
+                    pending.push(rest);
+                }
+                left = left.saturating_sub(now.cells());
+                out.push(Fill { level: level as u8, cells: now });
+            }
+        }
+        out
+    }
+}
+
+/// The toroidal texel of `cell` in a level of `side` cells, as `(x, y, z)` of one face's slab.
+#[must_use]
+pub fn texel_of(cell: [i64; 3], side: i64) -> [u32; 3] {
+    cell.map(|c| (c & (side - 1)) as u32)
+}
+
+// ---- the fetch's twin --------------------------------------------------------------------------
+
+/// What the fetch needs of the frame: where the view's target is in each level's cells and which
+/// box each level holds (`light_fetch.wgsl`'s `LightFetch`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fetch {
+    /// Whether the light is read at all.
+    pub on: bool,
+    /// For a control: switch level at the blend's start instead of blending (T6b's hard switch).
+    pub hard_switch: bool,
+    /// Each level's box's first cell.
+    pub lo: [[i64; 3]; LEVELS],
+    /// The target in each level's cells: the whole part ...
+    pub base: [[i64; 3]; LEVELS],
+    /// ... the fraction ...
+    pub frac: [[f32; 3]; LEVELS],
+    /// ... and the level's cell side, metres.
+    pub cell: [f32; LEVELS],
+}
+
+impl Fetch {
+    /// The frame for a view whose target is at `target` (metres from the grid's origin) with each
+    /// level holding the box `boxes`, on a grid of voxels `pitch` metres across.
+    #[must_use]
+    pub fn new(pitch: f64, target: [f64; 3], boxes: [Box3; LEVELS]) -> Self {
+        let mut out = Self {
+            on: true,
+            hard_switch: false,
+            lo: boxes.map(|b| b.lo),
+            base: [[0; 3]; LEVELS],
+            frac: [[0.0; 3]; LEVELS],
+            cell: [0.0; LEVELS],
+        };
+        for k in 0..LEVELS {
+            let cell = cell_metres(pitch, k);
+            for a in 0..3 {
+                let c = target[a] / cell;
+                let whole = c.floor();
+                out.base[k][a] = whole as i64;
+                out.frac[k][a] = (c - whole) as f32;
+            }
+            out.cell[k] = cell as f32;
+        }
+        out
+    }
+
+    /// One level's irradiance of `face` at `pos` (metres from the target): the trilinear mix of
+    /// eight cells, `texel(level, cell, face)` giving a cell's `[r, g, b, solid]` (the stored
+    /// texel); solid cells' weights taken out and the rest renormalised.
+    #[must_use]
+    pub fn level(
+        &self,
+        level: usize,
+        pos: [f32; 3],
+        face: usize,
+        texel: &dyn Fn(usize, [i64; 3], usize) -> [f32; 4],
+    ) -> [f32; 3] {
+        let cell = self.cell[level];
+        let at: [f32; 3] = std::array::from_fn(|a| self.frac[level][a] + pos[a] / cell - 0.5);
+        let f = at.map(f32::floor);
+        let t: [f32; 3] = std::array::from_fn(|a| at[a] - f[a]);
+        let c0: [i64; 3] = std::array::from_fn(|a| self.base[level][a] + f[a] as i64);
+        let (mut masked, mut plain, mut kept) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+        for i in 0..8usize {
+            let o = [(i & 1) as i64, ((i >> 1) & 1) as i64, ((i >> 2) & 1) as i64];
+            let w = (0..3).map(|a| if o[a] == 1 { t[a] } else { 1.0 - t[a] }).product::<f32>();
+            let v = texel(level, [c0[0] + o[0], c0[1] + o[1], c0[2] + o[2]], face);
+            for c in 0..3 {
+                plain[c] += w * v[c];
+            }
+            if v[3] < 0.5 {
+                for c in 0..3 {
+                    masked[c] += w * v[c];
+                }
+                kept += w;
+            }
+        }
+        if kept > 1.0e-4 { masked.map(|m| m / kept) } else { plain }
+    }
+
+    /// The irradiance on a surface at `pos` facing `normal` (an axis normal) whose lobe face is
+    /// `face`: the levels read at the point moved half a cell along the normal, blended over
+    /// each level's outer eighth.
+    #[must_use]
+    pub fn irradiance(
+        &self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        face: usize,
+        texel: &dyn Fn(usize, [i64; 3], usize) -> [f32; 4],
+    ) -> [f32; 3] {
+        let mut result = [0.0f32; 3];
+        let mut share = 1.0f32;
+        for k in 0..LEVELS {
+            let cell = self.cell[k];
+            let p: [f32; 3] = std::array::from_fn(|a| pos[a] + normal[a] * (0.5 * cell));
+            let q = (0..3)
+                .map(|a| {
+                    let centre = self.lo[k][a] + 32;
+                    ((self.base[k][a] - centre) as f32 + self.frac[k][a] + p[a] / cell).abs()
+                })
+                .fold(0.0f32, f32::max);
+            let t = if self.hard_switch {
+                if q >= RAMP_START { 1.0 } else { 0.0 }
+            } else {
+                ((q - RAMP_START) / (RAMP_END - RAMP_START)).clamp(0.0, 1.0)
+            };
+            let mine = share * (1.0 - t);
+            if mine > 0.0 {
+                let v = self.level(k, p, face, texel);
+                for c in 0..3 {
+                    result[c] += mine * v[c];
+                }
+            }
+            share *= t;
+            if share <= 0.0 {
+                break;
+            }
+        }
+        result
+    }
+}
+
+/// `LightFetch` as the shader's uniform holds it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FetchUniform {
+    on: [u32; 4],
+    lo: [[i32; 4]; LEVELS],
+    base: [[i32; 4]; LEVELS],
+    frac: [[f32; 4]; LEVELS],
+}
+
+impl From<&Fetch> for FetchUniform {
+    fn from(f: &Fetch) -> Self {
+        let c = |v: [i64; 3]| [v[0] as i32, v[1] as i32, v[2] as i32, 0];
+        Self {
+            on: [u32::from(f.on), u32::from(f.hard_switch), 0, 0],
+            lo: f.lo.map(c),
+            base: f.base.map(c),
+            frac: std::array::from_fn(|k| [f.frac[k][0], f.frac[k][1], f.frac[k][2], f.cell[k]]),
+        }
+    }
+}
+
+/// One fill's uniform (`light_volume.wgsl`'s `Fill`, 128 bytes), one to a [`SLOT`].
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FillUniform {
+    lo: [i32; 4],
+    size: [u32; 4],
+    scene: [f32; 4],
+    shift: [f32; 4],
+    caps: [u32; 4],
+    roots: [[u32; 4]; 3],
+}
+
+// ---- the GPU's side ----------------------------------------------------------------------------
+
+/// The layout of bind group 1 of the world's render pipelines: the fetch's uniform and the three
+/// levels (`light_fetch.wgsl`).
+#[must_use]
+pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    // Fragment for the world's draws; compute so that a test shader can read it (`gpu_light`).
+    let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+    let texture = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: stages,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("light fetch"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: stages,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture(1),
+            texture(2),
+            texture(3),
+        ],
+    })
+}
+
+fn level_texture(gpu: &Gpu, label: &str, side: u32) -> TrackedTexture {
+    tracked::texture(
+        gpu,
+        K::Other,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side * FACES },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        },
+    )
+}
+
+/// The scene's numbers the compute pass is told.
+#[derive(Clone, Copy, Debug)]
+struct SceneNumbers {
+    pitch: f32,
+    epsilon: f32,
+    max_nodes: u32,
+    roots: [[u32; 2]; 3],
+}
+
+/// Why a scene cannot be given to the volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LightError {
+    /// The cut may stack more groups than the shader's stack holds.
+    TooDeep(usize),
+}
+
+impl std::fmt::Display for LightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooDeep(n) => {
+                write!(f, "the emitter tree needs a stack of {n}, the shader has {MAX_STACK}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LightError {}
+
+/// The stack the depth-first cut of `flat` needs at most.
+#[must_use]
+pub fn stack_depth(flat: &FlatLight) -> usize {
+    fn below(flat: &FlatLight, g: usize) -> usize {
+        let w = |word: usize| flat.nodes[g * NODE_VECS + word / 4][word % 4];
+        let (total, first, kids) = (w(33) as usize, w(39) as usize, w(43) as usize);
+        if total <= 4 || kids == 0 {
+            return 1;
+        }
+        let deepest = (first..first + kids).map(|k| below(flat, k)).max().unwrap_or(0);
+        kids - 1 + deepest
+    }
+    (0..3)
+        .map(|c| {
+            let [first, count] = flat.roots[c];
+            let deepest = (first..first + count).map(|g| below(flat, g as usize)).max().unwrap_or(0);
+            (count as usize).saturating_sub(1) + deepest
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The light volume's GPU resources and the clipmap that drives them ([module documentation](self)).
+pub struct LightVolume {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    fetch_layout: wgpu::BindGroupLayout,
+    textures: [TrackedTexture; LEVELS],
+    views: [wgpu::TextureView; LEVELS],
+    uniforms: TrackedBuffer,
+    fetch_uniform: TrackedBuffer,
+    solid: [TrackedBuffer; LEVELS],
+    solid_bits: [Vec<u32>; LEVELS],
+    nodes: TrackedBuffer,
+    faces: TrackedBuffer,
+    groups: [wgpu::BindGroup; LEVELS],
+    fetch_group: wgpu::BindGroup,
+    scene: Option<SceneNumbers>,
+    clipmap: Clipmap,
+    /// For the controls: 0 none, 1 a wrong cosine on +x, 2 a per-frame dither.
+    fault: u32,
+    /// For the control of an unsnapped volume: metres added to every cell's point.
+    shift: [f32; 3],
+    frame: u32,
+}
+
+impl LightVolume {
+    /// The volume for a grid of voxels `pitch` metres across: the textures, the pipeline and an
+    /// empty scene (every cell reads as dark until [`Self::set_scene`] and [`Self::fill`]).
+    #[must_use]
+    pub fn new(gpu: &Gpu, pitch: f64) -> Self {
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light volume"),
+            source: wgpu::ShaderSource::Wgsl(compute_source().into()),
+        });
+        let buffer_entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: binding == 0, min_binding_size: None },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light volume"),
+            entries: &[
+                buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("light volume"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light volume"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("cs_fill"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let textures = std::array::from_fn(|k| level_texture(gpu, &format!("light level {k}"), SIDE as u32));
+        let views =
+            std::array::from_fn(|k| textures[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
+        use wgpu::BufferUsages as U;
+        let uniforms = tracked::buffer(
+            gpu,
+            K::Globals,
+            "light fills",
+            SLOT * FILL_SLOTS as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        let fetch_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "light fetch",
+            size_of::<FetchUniform>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        let words = (SIDE * SIDE * SIDE / 32) as usize;
+        let solid = std::array::from_fn(|k| {
+            tracked::buffer(
+                gpu,
+                K::Globals,
+                &format!("light solid {k}"),
+                words as u64 * 4,
+                U::STORAGE | U::COPY_DST,
+            )
+        });
+        let empty = |label: &str| tracked::buffer(gpu, K::Other, label, 64, U::STORAGE | U::COPY_DST);
+        let (nodes, faces) = (empty("light nodes"), empty("light faces"));
+        let fetch_layout = fetch_layout(device);
+        let groups = Self::groups(gpu, &layout, &uniforms, &nodes, &faces, &solid, &views);
+        let fetch_group = Self::fetch_group_of(gpu, &fetch_layout, &fetch_uniform, &views);
+        Self {
+            pipeline,
+            layout,
+            fetch_layout,
+            textures,
+            views,
+            uniforms,
+            fetch_uniform,
+            solid,
+            solid_bits: std::array::from_fn(|_| vec![0; words]),
+            nodes,
+            faces,
+            groups,
+            fetch_group,
+            scene: None,
+            clipmap: Clipmap::new(pitch),
+            fault: 0,
+            shift: [0.0; 3],
+            frame: 0,
+        }
+    }
+
+    fn groups(
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &TrackedBuffer,
+        nodes: &TrackedBuffer,
+        faces: &TrackedBuffer,
+        solid: &[TrackedBuffer; LEVELS],
+        views: &[wgpu::TextureView; LEVELS],
+    ) -> [wgpu::BindGroup; LEVELS] {
+        std::array::from_fn(|k| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("light volume"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniforms,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(size_of::<FillUniform>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: nodes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: faces.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: solid[k].as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&views[k]),
+                    },
+                ],
+            })
+        })
+    }
+
+    fn fetch_group_of(
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &TrackedBuffer,
+        views: &[wgpu::TextureView; LEVELS],
+    ) -> wgpu::BindGroup {
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light fetch"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+            ],
+        })
+    }
+
+    /// A bind group 1 for a world draw with no light: three 1-cell textures and `on = 0`, so that
+    /// the world's shaders read nothing and the picture is what it was without the volume.
+    #[must_use]
+    pub fn dummy_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
+        let views: [wgpu::TextureView; LEVELS] = std::array::from_fn(|k| {
+            let t = tracked::texture(
+                gpu,
+                K::Other,
+                &wgpu::TextureDescriptor {
+                    label: Some(&format!("light dummy {k}")),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            );
+            t.raw().create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let uniform = tracked::buffer_init(
+            gpu,
+            K::Globals,
+            "light fetch off",
+            bytemuck::bytes_of(&FetchUniform::zeroed()),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        Self::fetch_group_of(gpu, layout, &uniform, &views)
+    }
+
+    /// The bind group the world's render pipelines read at group 1 ([`fetch_layout`]).
+    #[must_use]
+    pub fn fetch_group(&self) -> &wgpu::BindGroup {
+        &self.fetch_group
+    }
+
+    /// The layout [`Self::fetch_group`] has.
+    #[must_use]
+    pub fn fetch_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.fetch_layout
+    }
+
+    /// The clipmap, for tests and tools.
+    #[must_use]
+    pub fn clipmap(&self) -> &Clipmap {
+        &self.clipmap
+    }
+
+    /// Plants a fault for a control arm (T6, T13): 1 a wrong cosine on +x, 2 a per-frame dither.
+    pub fn set_fault(&mut self, fault: u32) {
+        self.fault = fault;
+    }
+
+    /// For the control of an unsnapped volume: every cell's point is moved by `shift` metres.
+    pub fn set_shift(&mut self, shift: [f32; 3]) {
+        self.shift = shift;
+    }
+
+    /// Gives the volume a scene: uploads its tree and asks for every cell to be computed again.
+    ///
+    /// # Errors
+    /// [`LightError::TooDeep`] when the cut could stack more groups than the shader's stack.
+    pub fn set_scene(&mut self, gpu: &Gpu, flat: &FlatLight) -> Result<(), LightError> {
+        let depth = stack_depth(flat);
+        if depth > MAX_STACK {
+            return Err(LightError::TooDeep(depth));
+        }
+        use wgpu::BufferUsages as U;
+        let rows = |v: &[[u32; 4]]| -> Vec<u8> {
+            let mut bytes = bytemuck::cast_slice(v).to_vec();
+            bytes.resize(bytes.len().max(64), 0);
+            bytes
+        };
+        self.nodes =
+            tracked::buffer_init(gpu, K::Other, "light nodes", &rows(&flat.nodes), U::STORAGE | U::COPY_DST);
+        self.faces =
+            tracked::buffer_init(gpu, K::Other, "light faces", &rows(&flat.faces), U::STORAGE | U::COPY_DST);
+        self.groups = Self::groups(
+            gpu,
+            &self.layout,
+            &self.uniforms,
+            &self.nodes,
+            &self.faces,
+            &self.solid,
+            &self.views,
+        );
+        self.fault = flat.fault;
+        self.scene = Some(SceneNumbers {
+            pitch: flat.pitch as f32,
+            epsilon: flat.epsilon,
+            max_nodes: flat.max_nodes,
+            roots: flat.roots,
+        });
+        self.clipmap.invalidate();
+        Ok(())
+    }
+
+    /// Moves the clipmap to follow `eye` (metres from the grid's origin) and computes up to
+    /// `budget` cells of what is pending, recording the work into `encoder`. `solid(level, cell)`
+    /// says whether the cell's centre is inside matter (its texel's alpha). Returns the fills
+    /// made.
+    pub fn update(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        eye: [f64; 3],
+        budget: u64,
+        solid: &dyn Fn(usize, [i64; 3]) -> bool,
+    ) -> Vec<Fill> {
+        let fills = self.clipmap.plan(eye, budget);
+        self.fill(gpu, encoder, &fills, solid);
+        fills
+    }
+
+    /// Records the compute pass for `fills` (at most [`FILL_SLOTS`]); a scene must have been set.
+    pub fn fill(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        fills: &[Fill],
+        solid: &dyn Fn(usize, [i64; 3]) -> bool,
+    ) {
+        let Some(scene) = self.scene else { return };
+        if fills.is_empty() {
+            return;
+        }
+        assert!(fills.len() <= FILL_SLOTS, "more fills than a frame has slots");
+        let mut touched = [false; LEVELS];
+        for fill in fills {
+            let k = usize::from(fill.level);
+            for z in fill.cells.lo[2]..fill.cells.hi[2] {
+                for y in fill.cells.lo[1]..fill.cells.hi[1] {
+                    for x in fill.cells.lo[0]..fill.cells.hi[0] {
+                        let t = texel_of([x, y, z], SIDE);
+                        let bit = (t[0] + 64 * (t[1] + 64 * t[2])) as usize;
+                        let word = &mut self.solid_bits[k][bit / 32];
+                        if solid(k, [x, y, z]) {
+                            *word |= 1 << (bit % 32);
+                        } else {
+                            *word &= !(1 << (bit % 32));
+                        }
+                    }
+                }
+            }
+            touched[k] = true;
+        }
+        for (k, &t) in touched.iter().enumerate() {
+            if t {
+                tracked::write_buffer(gpu, &self.solid[k], 0, bytemuck::cast_slice(&self.solid_bits[k]));
+            }
+        }
+        for (slot, fill) in fills.iter().enumerate() {
+            let size: [u32; 3] = std::array::from_fn(|a| (fill.cells.hi[a] - fill.cells.lo[a]) as u32);
+            let u = FillUniform {
+                lo: [
+                    fill.cells.lo[0] as i32,
+                    fill.cells.lo[1] as i32,
+                    fill.cells.lo[2] as i32,
+                    i32::from(fill.level),
+                ],
+                size: [size[0], size[1], size[2], 0],
+                scene: [scene.pitch, scene.epsilon, 0.0, 0.0],
+                shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
+                caps: [scene.max_nodes, self.fault, self.frame, 0],
+                roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
+            };
+            tracked::write_buffer(gpu, &self.uniforms, slot as u64 * SLOT, bytemuck::bytes_of(&u));
+        }
+        self.frame = self.frame.wrapping_add(1);
+        cav_prof::count!(work, "light.volume_fills", fills.len() as u64);
+        cav_prof::count!(work, "light.volume_cells", fills.iter().map(|f| f.cells.cells()).sum::<u64>());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("light volume"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        for (slot, fill) in fills.iter().enumerate() {
+            pass.set_bind_group(0, &self.groups[usize::from(fill.level)], &[(slot as u64 * SLOT) as u32]);
+            let n = |a: usize| ((fill.cells.hi[a] - fill.cells.lo[a]) as u32).div_ceil(4);
+            pass.dispatch_workgroups(n(0), n(1), n(2));
+        }
+    }
+
+    /// Sets the frame the world's shaders read: where the target is and which box each level
+    /// holds (`light_fetch.wgsl`). Call after [`Self::update`], before the frame is drawn.
+    pub fn set_fetch(&self, gpu: &Gpu, fetch: &Fetch) {
+        tracked::write_buffer(gpu, &self.fetch_uniform, 0, bytemuck::bytes_of(&FetchUniform::from(fetch)));
+    }
+
+    /// The fetch frame for a view whose target is at `target`, with the boxes the clipmap holds.
+    #[must_use]
+    pub fn fetch_for(&self, target: [f64; 3]) -> Fetch {
+        let boxes =
+            std::array::from_fn(|k| self.clipmap.resident(k).unwrap_or(Box3 { lo: [0; 3], hi: [0; 3] }));
+        let mut f = Fetch::new(self.clipmap.pitch, target, boxes);
+        f.on = self.scene.is_some();
+        f
+    }
+
+    /// The bytes of `level`'s texture, `64 × 64 × 384` texels of `[r, g, b, a]` half floats, rows
+    /// then layers then the six faces (waits for the GPU: tests and tools only).
+    ///
+    /// # Errors
+    /// When the device is lost or the buffer cannot be mapped.
+    pub fn read_level(&self, gpu: &Gpu, level: usize) -> Result<Vec<u8>, String> {
+        let side = SIDE as u32;
+        let (row, rows) = (side * 8, side * FACES * side);
+        let buffer = tracked::buffer(
+            gpu,
+            K::Readback,
+            "light read-back",
+            u64::from(row) * u64::from(rows),
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            self.textures[level].raw().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(side),
+                },
+            },
+            self.textures[level].raw().size(),
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = sender.send(r);
+        });
+        gpu.wait_idle()?;
+        receiver
+            .recv()
+            .map_err(|e| format!("the read-back never completed: {e}"))?
+            .map_err(|e| format!("mapping the read-back buffer: {e}"))?;
+        let data = slice.get_mapped_range().map_err(|e| format!("reading the mapped buffer: {e}"))?;
+        Ok(data.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests;
