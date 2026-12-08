@@ -3957,6 +3957,7 @@ mod tests {
             pitch: 0.25,
             supersample: 2,
             origin: [0.0; 3],
+            hills_frame: [0.0; 2],
             materials: vec![cav_sim::MaterialSpec::plain("stone", 2600.0, "#7c7c7c")],
             pieces: Vec::new(),
             stream: StreamSpec::default(),

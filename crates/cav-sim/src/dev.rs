@@ -846,6 +846,7 @@ pub fn thin3d() -> SceneSpec {
             pitch: 0.1,
             supersample: 2,
             origin: [0.0; 3],
+            hills_frame: [0.0; 2],
             materials: vec![material("concrete", 2400.0, "#b2b0a8")],
             pieces: Vec::new(),
             stream: crate::world::StreamSpec::default(),
