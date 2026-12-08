@@ -41,6 +41,17 @@ The cav-sim look tests, the cav-engine `lighting` tests and `wgsl_grammar` pass;
 criteria now use an emitter-only look (the beauty look also shifts every colour now; the property is unchanged).
 The tolerances were chosen before any run and have not been tried on a GPU; if one fails, explain it first.
 
+## Run here on lavapipe (software Vulkan; indicative, not the owner's card)
+
+`cargo test -p cav-render` ran the gpu tests on lavapipe: `gpu_the_data_look_is_the_picture_it_was`,
+`gpu_the_beauty_look_is_the_cpu_twin` and `gpu_the_fog_fades_to_the_sky` pass (the twin within +-2). One
+assertion of mine was wrong at first (the east and north faces both turn from the sun and share the ambient, so
+they are equal by design); the test now says so. `gpu_look`'s emitter test fails on lavapipe with 0 changed pixels
+**also on the commit before my work** (the merge of S21-06 into the mesh renderer), so it is not this task's; it
+needs the owner's card. `slow_the_undo_history_is_bounded_by_bytes` passes. `cargo xtask quick` cannot build
+`winit` in this container; the crates' own tests (`cav-render`, `cav-sim`, `cav-engine`), `cargo fmt` and clippy on
+the files touched pass.
+
 ## Pictures
 
 Rendered here on lavapipe (software Vulkan), not the owner's card, so treat them as indicative:
