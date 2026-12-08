@@ -402,7 +402,7 @@ def finest(rows: list[dict], body: str) -> float | None:
     return min(hs) if hs else None
 
 
-def shapes_tables(rows: list[dict], costs: list[dict], out: list[str]) -> dict:
+def shapes_tables(rows: list[dict], costs: list[dict], out: list[str], declined: list[dict]) -> dict:
     """W4, W6 and the cost on the ten shapes (pitches extent/32 and extent/64, two placements)."""
     found: dict = {}
     bodies = [b for b in SHAPES_MESH if any(r["body"] == b for r in rows)]
@@ -412,6 +412,16 @@ def shapes_tables(rows: list[dict], costs: list[dict], out: list[str]) -> dict:
     out.append("Pitches: 32 and 64 cells across the largest extent; two lattice placements, two directions; towers beside the body "
                "(clearance 0.03, 0.1, 0.3, 1 m from its surface along the direction) and 5, 10, 30 m from the origin.\n")
     h_of = {b: finest(rows, b) for b in bodies}
+    out.append("### Where the engine builds the exact pieces\n")
+    out.append("`declined` counts the lattices (of two pitches times two placements) whose pieces would pass `MAX_PIECE_TRIANGLES` = 4,000,000, so only Second, Centroid and the root read exist there.\n")
+    out.append("| body | triangles | cut cells at the finest pitch | declined |")
+    out.append("|---|---|---|---|")
+    for b in bodies:
+        tri = next((r["triangles"] for r in costs if r["body"] == b), "-")
+        cuts = max((r["cuts"] for r in rows if r["body"] == b), default=0)
+        n = sum(1 for r in declined if r["body"] == b)
+        out.append(f"| {b} | {tri} | {cuts} | {n} of 4 |")
+    out.append("")
     near_family(rows, bodies, out, {b: h for b, h in h_of.items() if h is not None})
     found["ledger"] = ledger_table(rows, out)
     found["layered"] = layered_table(rows, bodies, out)
@@ -446,13 +456,13 @@ def main() -> None:
     ledger_table(acc, out)
     layered_table(acc, present, out)
     cost_table(costs, present, out)
-    shapes_tables([r for r in shapes if r.get("p") is not None], [r for r in shapes if "us" in r], out)
+    shapes_tables([r for r in shapes if r.get("p") is not None and "family" in r], [r for r in shapes if "us" in r], out, [r for r in shapes if r.get("variant") == "nopieces"])
     if root:
         root_tables(root, out)
     if (DATA / "cav-run.json").exists() and (DATA / "harness-scenes.jsonl").exists():
         scene_table(out)
     if "--paper" in sys.argv:
-        paper_outputs(Path(sys.argv[sys.argv.index("--paper") + 1]), acc, [r for r in shapes if r.get("p") is not None], root, costs)
+        paper_outputs(Path(sys.argv[sys.argv.index("--paper") + 1]), acc, [r for r in shapes if r.get("p") is not None and "family" in r], root, costs)
     (DATA / "tables.md").write_text("\n".join(out) + "\n")
     print("\n".join(out))
 

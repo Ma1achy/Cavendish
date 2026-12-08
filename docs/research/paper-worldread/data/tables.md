@@ -114,6 +114,19 @@ Bodies where the octupole lowers the error: 4 of 5 at 1.5 m, 4 of 5 at 10 m; the
 
 Pitches: 32 and 64 cells across the largest extent; two lattice placements, two directions; towers beside the body (clearance 0.03, 0.1, 0.3, 1 m from its surface along the direction) and 5, 10, 30 m from the origin.
 
+### Where the engine builds the exact pieces
+
+`declined` counts the lattices (of two pitches times two placements) whose pieces would pass `MAX_PIECE_TRIANGLES` = 4,000,000, so only Second, Centroid and the root read exist there.
+
+| body | triangles | cut cells at the finest pitch | declined |
+|---|---|---|---|
+| study_sphere | 5120 | 19271 | 0 of 4 |
+| torus | 4096 | 11821 | 0 of 4 |
+| teapot | 6646 | 7237 | 0 of 4 |
+| suzanne | 1136 | 9484 | 0 of 4 |
+| bunny | 69664 | 14152 | 4 of 4 |
+| spot | 5856 | 11302 | 0 of 4 |
+
 
 ### The near family: error against how far the arms pass from the surface (RMS worst, rad)
 
@@ -123,24 +136,44 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | study_sphere | 1/32 | 0.1 | 3.6e-6 | 3.3e-7 | 3.6e-6 | 3.3e-7 | 8.8e-8 | 1.5e-12 |
 | study_sphere | 1/32 | 0.3 | 2.7e-6 | 7.1e-8 | 2.7e-6 | 7.1e-8 | 4.2e-8 | 1.1e-12 |
 | study_sphere | 1/32 | 1.0 | 6.8e-7 | 1.2e-8 | 6.8e-7 | 1.2e-8 | 1.2e-8 | 1.1e-12 |
+| torus | 1/23 | 0.03 | 1.1e-3 | 1.8e-5 | 1.8e-5 | 2.8e-6 | 2.6e-7 | 4.6e-12 |
+| torus | 1/23 | 0.1 | 1.2e-4 | 2.5e-6 | 1.9e-5 | 1.4e-6 | 3.6e-7 | 4.5e-12 |
+| torus | 1/23 | 0.3 | 5.8e-6 | 1.9e-7 | 5.8e-6 | 1.9e-7 | 3.5e-7 | 5.2e-12 |
+| torus | 1/23 | 1.0 | 9.3e-7 | 4.1e-8 | 9.3e-7 | 4.1e-8 | 4.1e-8 | 6.2e-12 |
+| teapot | 1/64 | 0.03 | 6.5e-8 | 9.2e-9 | 6.5e-8 | 9.2e-9 | 5.4e-9 | 2.1e-13 |
+| teapot | 1/64 | 0.1 | 5.6e-8 | 3.7e-9 | 5.6e-8 | 3.7e-9 | 6.9e-9 | 1.9e-13 |
+| teapot | 1/64 | 0.3 | 3.4e-8 | 9.0e-10 | 3.4e-8 | 9.0e-10 | 9.0e-10 | 4.7e-14 |
+| teapot | 1/64 | 1.0 | 1.6e-9 | 7.2e-11 | 1.6e-9 | 7.2e-11 | 7.2e-11 | 2.4e-13 |
+| suzanne | 1/64 | 0.03 | 3.7e-6 | 3.4e-7 | 3.7e-6 | 3.4e-7 | 7.3e-9 | 1.2e-13 |
+| suzanne | 1/64 | 0.1 | 1.3e-7 | 1.8e-8 | 1.3e-7 | 1.8e-8 | 1.1e-8 | 1.5e-13 |
+| suzanne | 1/64 | 0.3 | 2.3e-8 | 1.2e-9 | 2.3e-8 | 1.2e-9 | 1.2e-9 | 2.8e-13 |
+| suzanne | 1/64 | 1.0 | 4.1e-9 | 1.6e-10 | 4.1e-9 | 1.6e-10 | 1.6e-10 | 3.0e-13 |
+| bunny | 1/64 | 0.03 | 1.9e-6 | n/a | n/a | n/a | n/a | n/a |
+| bunny | 1/64 | 0.1 | 3.4e-7 | n/a | n/a | n/a | n/a | n/a |
+| bunny | 1/64 | 0.3 | 5.7e-8 | n/a | n/a | n/a | n/a | n/a |
+| bunny | 1/64 | 1.0 | 4.2e-9 | n/a | n/a | n/a | n/a | n/a |
+| spot | 1/64 | 0.03 | 1.8e-6 | 8.9e-8 | 1.9e-6 | 1.1e-7 | 2.3e-8 | 1.3e-13 |
+| spot | 1/64 | 0.1 | 6.2e-7 | 3.2e-8 | 6.2e-7 | 3.2e-8 | 1.5e-8 | 3.0e-13 |
+| spot | 1/64 | 0.3 | 9.1e-8 | 3.3e-9 | 9.1e-8 | 3.3e-9 | 3.3e-9 | 1.8e-13 |
+| spot | 1/64 | 1.0 | 2.9e-9 | 2.0e-10 | 2.9e-9 | 2.0e-10 | 2.0e-10 | 3.0e-13 |
 
 ### W4: the ledger against the error, every Pieces and root read with a finite bound
 
-- reads with a finite, non-zero bound: 726; error above bound + 2e-12 rad: **0**
-- every cell exact (bound identically 0; 56 reads): the worst error is the closed form's rounding, 3.3e-12 rad, 5.6e-12 of the signal
-- where the error is above 1e-10 rad (592 reads): bound / error min 163.5, median 2158.4, 90th percentile 13073724, max 1090955775; 195 of 592 within 1000
-- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 642 reads): bound / error median 2145; within 1000 for 225 (35 %)
-- Pieces, octupole off: bound / error median 1463.1, max 110281 (239 reads)
-- Pieces, octupole on: bound / error median 1502.9, max 251976 (209 reads)
+- reads with a finite, non-zero bound: 3594; error above bound + 2e-12 rad: **0**
+- every cell exact (bound identically 0; 280 reads): the worst error is the closed form's rounding, 3.7e-11 rad, 1.6e-10 of the signal
+- where the error is above 1e-10 rad (2623 reads): bound / error min 18.4, median 1402.5, 90th percentile 11325, max 1090955775; 1072 of 2623 within 1000
+- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 2990 reads): bound / error median 1492; within 1000 for 1212 (41 %)
+- Pieces, octupole off: bound / error median 1966.4, max 203133 (1014 reads)
+- Pieces, octupole on: bound / error median 1153.3, max 663251 (849 reads)
 
 ### W6: the layered read L(tau): worst error over bodies, pitches, placements and towers, against tau
 
 | tau (rad) | reads | worst error | above tau + 2e-12 | root | Pieces (reach 0/3/6/12/24/every) |
 |---|---|---|---|---|---|
-| 0.0001 | 56 | 9.1e-8 | 0 | 8 | 20/0/0/3/25/0 |
-| 1e-06 | 56 | 6.1e-9 | 0 | 0 | 23/0/0/0/0/33 |
-| 1e-08 | 56 | 3.3e-12 | 0 | 0 | 12/0/0/0/0/44 |
-| 1e-10 | 56 | 2.7e-12 | 0 | 0 | 8/0/0/0/0/48 |
+| 0.0001 | 288 | 2.0e-7 | 0 | 56 | 150/0/3/20/59/0 |
+| 1e-06 | 280 | 6.1e-9 | 0 | 24 | 109/0/0/0/1/146 |
+| 1e-08 | 280 | 3.2e-11 | 0 | 0 | 96/0/0/0/0/184 |
+| 1e-10 | 280 | 3.7e-11 | 0 | 0 | 56/0/0/0/0/224 |
 
 ### Far family: error against the distance from the origin, finest pitch (RMS worst, rad)
 
@@ -149,6 +182,21 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 | study_sphere | 5 | 1.1e-8 | 1.1e-8 | 2.0e-10 | 2.0e-7 |
 | study_sphere | 10 | 2.0e-10 | 2.0e-10 | 3.3e-12 | 1.8e-9 |
 | study_sphere | 30 | 6.9e-13 | 6.9e-13 | 4.7e-13 | 3.7e-13 |
+| torus | 5 | 3.4e-8 | 3.4e-8 | 1.5e-9 | 5.6e-2 |
+| torus | 10 | 5.4e-10 | 5.4e-10 | 2.4e-11 | 1.3e-3 |
+| torus | 30 | 6.7e-13 | 6.7e-13 | 1.0e-12 | 1.1e-6 |
+| teapot | 5 | 1.6e-11 | 1.6e-11 | 2.9e-13 | 3.5e-6 |
+| teapot | 10 | 7.8e-13 | 7.8e-13 | 1.8e-14 | 4.7e-8 |
+| teapot | 30 | 1.7e-13 | 1.7e-13 | 1.7e-13 | 7.6e-11 |
+| suzanne | 5 | 1.8e-11 | 1.8e-11 | 7.8e-13 | 7.9e-6 |
+| suzanne | 10 | 2.9e-13 | 2.9e-13 | 1.4e-13 | 1.5e-7 |
+| suzanne | 30 | 2.4e-13 | 2.4e-13 | 2.4e-13 | 2.0e-10 |
+| bunny | 5 | 2.7e-11 | n/a | n/a | 2.7e-5 |
+| bunny | 10 | 1.3e-12 | n/a | n/a | 1.3e-6 |
+| bunny | 30 | 6.7e-13 | n/a | n/a | 7.5e-10 |
+| spot | 5 | 2.2e-11 | 2.2e-11 | 6.5e-13 | 4.7e-5 |
+| spot | 10 | 8.2e-13 | 8.2e-13 | 9.0e-14 | 1.4e-6 |
+| spot | 30 | 2.4e-13 | 2.4e-13 | 2.4e-13 | 4.7e-10 |
 
 ### Cost: one tower's read (both interferometers, Gauss order 6 on panels of 0.4 s), one thread, microseconds, least of three
 
@@ -156,6 +204,16 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | study_sphere | 1/32 | 0.3 m clear | 28639 | 28177 | 57986 | 105994 | 111944 | 14659481 | 5 | 15170694 | 14943174 |
 | study_sphere | 1/32 | 10 m | 48412 | 48240 | 84801 | 108546 | 55978 | 16146789 | 16 | 218321 | 172499 |
+| torus | 1/23 | 0.3 m clear | 21571 | 22502 | 37244 | 60904 | 40734 | 7536024 | 4 | 8473634 | 8916381 |
+| torus | 1/23 | 10 m | 22855 | 23285 | 29199 | 58988 | 31012 | 8007083 | 7 | 93682 | 94755 |
+| teapot | 1/64 | 0.3 m clear | 50588 | 46398 | 23008 | 42476 | 19984 | 9476414 | 4 | 58459 | 9425627 |
+| teapot | 1/64 | 10 m | 53689 | 54116 | 18594 | 30249 | 25732 | 9399453 | 6 | 86653 | 79804 |
+| suzanne | 1/64 | 0.3 m clear | 7569 | 6700 | 23399 | 44886 | 40630 | 6053162 | 5 | 5714310 | 6027620 |
+| suzanne | 1/64 | 10 m | 8969 | 9030 | 23874 | 55389 | 20080 | 5694041 | 4 | 72671 | 70150 |
+| bunny | 1/64 | 0.3 m clear | 460247 | 453141 | 34236 | - | - | - | 3 | - | - |
+| bunny | 1/64 | 10 m | 487347 | 550771 | 37831 | - | - | - | 5 | - | - |
+| spot | 1/64 | 0.3 m clear | 40066 | 35696 | 31692 | 60787 | 40020 | 13052178 | 4 | 13638721 | 12690527 |
+| spot | 1/64 | 10 m | 35104 | 35455 | 20738 | 49759 | 26667 | 12051385 | 4 | 85796 | 83096 |
 
 ### W5: the root read: the least clearance (m) beyond which the error stays at most tau, by order
 
