@@ -67,3 +67,29 @@ and keep the cut between frames. To change how it does:
 4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_cut(false)`, bare
    `Streaming`) for the GPU tests, a planted list for a checker (`max_level_step`).
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
+
+## Handing the cut over to what is drawn (`TASK-S25-60`)
+
+The cut says what *should* be drawn; `crates/cav-sim/src/world/handover.rs` holds what *is*. To use or
+change it:
+
+1. **Call `Handover::step(source, &cut.drawn, &cut.needed, &ready)` once a frame**, after `select`.
+   `ready(node)` is the caller's word that the node can be drawn this frame (resident, meshed,
+   uploaded). It returns the `Step`: `moves` (each atomic refine or coarsen, with its frame: the swap
+   log), `waiting` (the nodes to make first: children to refine, the parent to coarsen) and `held`.
+   `Handover::drawn()` is the picture and what must stay resident. The first frame draws the roots as
+   they become ready.
+2. **Keep the three rules.** A refine needs all non-empty children ready and 2:1 to hold with them in;
+   a coarsen needs the parent ready, every non-empty child drawn (a refined child coarsens first, in an
+   earlier pass of the same step) and 2:1 to hold; nothing else changes the picture. `crowded` is the
+   exact local 2:1 test (a coarser neighbour by two levels, or a neighbour whose face side holds a
+   non-empty node two levels finer; a cell outside every root is not a neighbour).
+3. **A criterion** (`H1` partition, `H2` only atomic moves, `H3` converges, `LT-7` once) is written in
+   the head of `handover/tests.rs` before it is measured, with its control arm: `HandoverOptions`
+   switches (non-atomic, no balance gate, no waiting), a never-made node, the cut without a dead band,
+   today's snapped boxes. The streaming is a model there (`Stream`: a node is ready 1 to 5 frames after
+   it is asked for, let go when nothing draws or waits for it); `Coverage::defects` checks holes and
+   overlaps in the size of the drawn set, where `partition_defects` walks every level-0 brick.
+4. **Not drawn yet.** The renderer and the engine's streaming still use the clipmap and its stand-ins;
+   `TASK-S25-64` puts them on the handover and deletes the stand-ins (its list is in the task).
+5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.

@@ -1018,3 +1018,38 @@ fn a_node_that_could_not_be_made_is_reported_by_the_cut() {
     assert_eq!((ok.failed, bad.failed), (0, 3));
     assert_eq!(ok.drawn, bad.drawn, "a failure does not change what the rule draws");
 }
+
+/// `Cut::needed` (`TASK-S25-60`): the cut with no memory, which the handover reads to refine only
+/// what is worth refining now. Criteria, written first: it is a partition; every drawn node is the
+/// same as, or under, a needed node (the dead band only ever holds a node finer); and when the eye
+/// backs off by 2 to 20 % after an approach the dead band holds some node finer than needed (they
+/// differ for at least one of those distances).
+/// Control: with the dead band off, needed is exactly the drawn cut.
+#[test]
+fn the_needed_cut_is_the_memoryless_one_and_the_dead_band_holds_drawn_finer() {
+    let source = Solid { top: 6, percent: 5, wire: None };
+    let near = pane(bricks(31.5, 20.2, 3.0));
+    let first = select(&source, &near, None, CutOptions::default(), &CutState::default());
+    let mut held = false;
+    for factor in [1.02, 1.05, 1.1, 1.15, 1.2] {
+        let back = pane(bricks(31.5, 20.2, 3.0 * factor));
+        let cut = select(&source, &back, None, CutOptions::default(), &first.state());
+        assert_eq!(partition_defects(&source, &cut.needed), (0, 0));
+        let needed: BTreeSet<NodeKey> = cut.needed.iter().copied().collect();
+        for &(l, k) in &cut.drawn {
+            let covered = (l..=source.top).any(|m| needed.contains(&(m, ancestor(l, k, m))));
+            assert!(covered, "drawn node {l} {k:?} is coarser than needed at {factor}");
+        }
+        held |= cut.needed != cut.drawn;
+    }
+    assert!(held, "backing off by up to 20 % the dead band holds nothing finer: the criterion is vacuous");
+    let back = pane(bricks(31.5, 20.2, 3.0 * 1.1));
+    let raw = select(
+        &source,
+        &back,
+        None,
+        CutOptions { hysteresis: false, ..CutOptions::default() },
+        &first.state(),
+    );
+    assert_eq!(raw.needed, raw.drawn, "control: with no dead band needed is the drawn cut");
+}

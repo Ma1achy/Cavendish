@@ -2431,6 +2431,7 @@ pub mod clipmap;
 pub mod coarse;
 pub mod cut;
 pub mod emitters;
+pub mod handover;
 pub mod inner;
 pub mod light;
 pub mod live_cut;
