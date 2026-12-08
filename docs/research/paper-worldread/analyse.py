@@ -321,6 +321,76 @@ def scene_table(out: list[str]) -> None:
             out.append(f"| {body} | {rep} | {', '.join(sci(abs(x)) for x in c)} | {', '.join(sci(abs(x)) for x in h)} | {', '.join(f'{x:.2f}' for x in ratio)} |")
 
 
+
+# ---------------------------------------------------------------- the paper's section: figures and tables
+
+def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[dict], costs: list[dict]) -> None:
+    """Write `fig-near.pdf`, `fig-root.pdf` and `tab-*.tex` into `target` (the section's folder)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    target.mkdir(parents=True, exist_ok=True)
+    plt.rcParams.update({"font.size": 8, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False, "axes.spines.right": False})
+    # fig-near: the near family at h = 1/64 m, error against clearance, one panel per representation.
+    bodies = [b for b in PAPER_FIVE if any(r["body"] == b for r in acc)]
+    panels = [("Second", dict(variant="second")), ("Pieces, 3 cells + octupole", dict(variant="pieces", reach=3.0, oct=1)),
+              ("Pieces, 12 cells + octupole", dict(variant="pieces", reach=12.0, oct=1))]
+    fig, axes = plt.subplots(1, len(panels), figsize=(7.0, 2.3), sharey=True)
+    for ax, (title, kw) in zip(axes, panels):
+        for b in bodies:
+            xs, ys = [], []
+            for c in (0.03, 0.1, 0.3, 1.0):
+                rr = near_rows(acc, b, 1 / 64, "near", c)
+                if rr:
+                    xs.append(c)
+                    ys.append(err(rr, **kw))
+            ax.loglog(xs, ys, marker="o", ms=3, label=b.replace("_", " "))
+        ax.axhline(BUDGET["second"], color="k", ls=":", lw=0.8)
+        ax.set_title(title)
+        ax.set_xlabel("clearance from the surface (m)")
+    axes[0].set_ylabel("phase error (rad)")
+    axes[0].legend(fontsize=6)
+    fig.tight_layout()
+    fig.savefig(target / "fig-near.pdf")
+    plt.close(fig)
+    # fig-root: the root read's error against clearance for an asymmetric shape and the plate, three orders, with bounds.
+    picks = [b for b in ("plate", "bunny") if any(r["body"] == b for r in root)]
+    fig, axes = plt.subplots(1, len(picks), figsize=(7.0, 2.4), sharey=True)
+    axes = [axes] if len(picks) == 1 else list(axes)
+    for ax, b in zip(axes, picks):
+        rr = [r for r in root if r["body"] == b and "order" in r]
+        clearances = sorted({r["clearance"] for r in rr})
+        for order, colour in ((0, "C0"), (2, "C1"), (3, "C2")):
+            e = [max(abs(r["err"]) for r in rr if r["order"] == order and r["clearance"] == c) for c in clearances]
+            bd = [max(r["bound"] for r in rr if r["order"] == order and r["clearance"] == c) for c in clearances]
+            ax.loglog(clearances, [max(x, 1e-14) for x in e], colour, marker="o", ms=3, label=f"order {order}: error")
+            ax.loglog(clearances, bd, colour, ls="--", lw=0.8, label=f"order {order}: bound")
+        ax.set_title(b)
+        ax.set_xlabel("clearance from the surface (m)")
+    axes[0].set_ylabel("phase error (rad)")
+    axes[0].legend(fontsize=6, ncol=2)
+    fig.tight_layout()
+    fig.savefig(target / "fig-root.pdf")
+    plt.close(fig)
+    # tab-root: the least clearance (m) at which the root read stays within tau, by order.
+    lines = [r"\begin{tabular}{lrrrrrr}\toprule", r"body & \multicolumn{3}{c}{$\tau=10^{-6}$ rad} & \multicolumn{3}{c}{$\tau=10^{-8}$ rad}\\",
+             r"\cmidrule(lr){2-4}\cmidrule(lr){5-7}", r" & mono. & quad. & oct. & mono. & quad. & oct.\\\midrule"]
+    for b in sorted({r["body"] for r in root}, key=lambda b: (b not in PAPER_FIVE, b)):
+        rr = [r for r in root if r["body"] == b and "order" in r]
+        clearances = sorted({r["clearance"] for r in rr})
+        cells = []
+        for tau in (1e-6, 1e-8):
+            for order in (0, 2, 3):
+                worst = {c: max(abs(r["err"]) for r in rr if r["order"] == order and r["clearance"] == c) for c in clearances}
+                least = next((c for i, c in enumerate(clearances) if all(worst[k] <= tau for k in clearances[i:])), None)
+                cells.append(r"$>\!100$" if least is None else f"{least:g}")
+        lines.append(b.replace("_", r"\_") + " & " + " & ".join(cells) + r"\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (target / "tab-root.tex").write_text("\n".join(lines) + "\n")
+
+
 def finest(rows: list[dict], body: str) -> float | None:
     hs = [r["h"] for r in rows if r["body"] == body and r.get("p") is not None]
     return min(hs) if hs else None
@@ -375,6 +445,8 @@ def main() -> None:
         root_tables(root, out)
     if (DATA / "cav-run.json").exists() and (DATA / "harness-scenes.jsonl").exists():
         scene_table(out)
+    if "--paper" in sys.argv:
+        paper_outputs(Path(sys.argv[sys.argv.index("--paper") + 1]), acc, [r for r in shapes if r.get("p") is not None], root, costs)
     (DATA / "tables.md").write_text("\n".join(out) + "\n")
     print("\n".join(out))
 

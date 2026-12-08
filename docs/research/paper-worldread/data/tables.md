@@ -109,6 +109,52 @@ Bodies where the octupole lowers the error: 4 of 5 at 1.5 m, 4 of 5 at 10 m; the
 | sphere | 1/64 | 0.3 m clear | 7078 | 7105 | 62751 | 115924 | 64690 | 8623770 | 8 | 8272387 | 8970810 |
 | sphere | 1/64 | 10 m | 9722 | 10253 | 47012 | 112668 | 49772 | 8424588 | 7 | 249461 | 201581 |
 
+## The ten shapes
+
+Pitches: 32 and 64 cells across the largest extent; two lattice placements, two directions; towers beside the body (clearance 0.03, 0.1, 0.3, 1 m from its surface along the direction) and 5, 10, 30 m from the origin.
+
+
+### The near family: error against how far the arms pass from the surface (RMS worst, rad)
+
+| body | h | clearance (m) | Second | Pieces 0 cells + octupole | 3 cells, no octupole | 3 cells + octupole | 12 cells + octupole | every cell |
+|---|---|---|---|---|---|---|---|---|
+| study_sphere | 1/32 | 0.03 | 8.2e-4 | 1.8e-5 | 1.9e-5 | 3.5e-6 | 8.0e-8 | 2.0e-12 |
+| study_sphere | 1/32 | 0.1 | 3.6e-6 | 3.3e-7 | 3.6e-6 | 3.3e-7 | 8.8e-8 | 1.5e-12 |
+| study_sphere | 1/32 | 0.3 | 2.7e-6 | 7.1e-8 | 2.7e-6 | 7.1e-8 | 4.2e-8 | 1.1e-12 |
+| study_sphere | 1/32 | 1.0 | 6.8e-7 | 1.2e-8 | 6.8e-7 | 1.2e-8 | 1.2e-8 | 1.1e-12 |
+
+### W4: the ledger against the error, every Pieces and root read with a finite bound
+
+- reads with a finite, non-zero bound: 726; error above bound + 2e-12 rad: **0**
+- every cell exact (bound identically 0; 56 reads): the worst error is the closed form's rounding, 3.3e-12 rad, 5.6e-12 of the signal
+- where the error is above 1e-10 rad (592 reads): bound / error min 163.5, median 2158.4, 90th percentile 13073724, max 1090955775; 195 of 592 within 1000
+- Pieces, octupole off: bound / error median 1463.1, max 110281 (239 reads)
+- Pieces, octupole on: bound / error median 1502.9, max 251976 (209 reads)
+
+### W6: the layered read L(tau): worst error over bodies, pitches, placements and towers, against tau
+
+| tau (rad) | reads | worst error | above tau + 2e-12 | root | Pieces (reach 0/3/6/12/24/every) |
+|---|---|---|---|---|---|
+| 0.0001 | 56 | 9.1e-8 | 0 | 8 | 20/0/0/3/25/0 |
+| 1e-06 | 56 | 6.1e-9 | 0 | 0 | 23/0/0/0/0/33 |
+| 1e-08 | 56 | 3.3e-12 | 0 | 0 | 12/0/0/0/0/44 |
+| 1e-10 | 56 | 2.7e-12 | 0 | 0 | 8/0/0/0/0/48 |
+
+### Far family: error against the distance from the origin, finest pitch (RMS worst, rad)
+
+| body | d (m) | Second | 3 cells, no octupole | 3 cells + octupole | root octupole |
+|---|---|---|---|---|---|
+| study_sphere | 5 | 1.1e-8 | 1.1e-8 | 2.0e-10 | 2.0e-7 |
+| study_sphere | 10 | 2.0e-10 | 2.0e-10 | 3.3e-12 | 1.8e-9 |
+| study_sphere | 30 | 6.9e-13 | 6.9e-13 | 4.7e-13 | 3.7e-13 |
+
+### Cost: one tower's read (both interferometers, Gauss order 6 on panels of 0.4 s), one thread, microseconds, least of three
+
+| body | h | tower | whole mesh | ExactBody | Second | Pieces 3 + oct | Pieces 3, no oct | every cell | root | L(1e-6) | L(1e-8) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| study_sphere | 1/32 | 0.3 m clear | 28639 | 28177 | 57986 | 105994 | 111944 | 14659481 | 5 | 15170694 | 14943174 |
+| study_sphere | 1/32 | 10 m | 48412 | 48240 | 84801 | 108546 | 55978 | 16146789 | 16 | 218321 | 172499 |
+
 ### W5: the root read: the least clearance (m) beyond which the error stays at most tau, by order
 
 Clearance is the arms' distance from the body's surface; grid 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 50, 70, 100 m, three directions, the worst of them. `>100` means not reached.
