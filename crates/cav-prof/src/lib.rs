@@ -492,6 +492,10 @@ mod imp {
     pub const FLAG_SPAN_SPIN_2US: u8 = 0x40;
     /// Bit set in `PROF_STATE` for the `PR-P2a` planted 200 ns site delay control.
     pub const FLAG_SITE_DELAY_200NS: u8 = 0x80;
+    /// Bit set in `PROF_STATE` while a planted slowdown (`CAV_PROF_PLANT`, `PR-S2`) is armed.
+    pub const FLAG_PLANT: u8 = 0x10;
+    /// Bit set in a span's saved state when this span is the planted one (never in `PROF_STATE`).
+    const FLAG_PLANTED_HERE: u8 = 0x08;
 
     /// Maximum registered callsites / counters / gauges / cross-thread edges so memory stays bounded.
     const MAX_CALLSITES: usize = 4096;
@@ -513,6 +517,12 @@ mod imp {
     static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     static MUTED_CALLSITES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    /// The planted slowdown's span name as an FNV-1a hash (`PR-S2`); read only while
+    /// [`FLAG_PLANT`] is set. A hash and not the name, so that a span entered while a plant is armed
+    /// takes no lock: the other threads' bystander spans must not queue behind one.
+    static PLANTED_SPAN_HASH: AtomicU64 = AtomicU64::new(0);
+    /// The planted slowdown's extra time as a fraction of the span's own duration, as `f64` bits.
+    static PLANT_FRACTION_BITS: AtomicU64 = AtomicU64::new(0);
     static HAS_ALLOC_HOOKS: AtomicBool = AtomicBool::new(false);
     static ALLOC_HOOKS: OnceLock<AllocHooks> = OnceLock::new();
 
@@ -1203,6 +1213,11 @@ mod imp {
         FAST_DEPTH.set(depth + 1);
         FAST_TOP_CALLSITE.set(id);
         let alloc_tracked = alloc_tracking_enabled();
+        let raw_state = if (raw_state & FLAG_PLANT) != 0 && is_planted_span(meta.name) {
+            raw_state | FLAG_PLANTED_HERE
+        } else {
+            raw_state & !FLAG_PLANTED_HERE
+        };
         let start_ns = now_ns();
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
@@ -1271,6 +1286,11 @@ mod imp {
                 let (end_b, end_c) = if open.alloc_tracked { read_alloc_exit() } else { (0, 0) };
                 let final_end_ns = if (open.raw_state & FLAG_SPAN_SPIN_2US) != 0 {
                     spin_ns(2_000);
+                    now_ns()
+                } else if (open.raw_state & FLAG_PLANTED_HERE) != 0 {
+                    // A planted slowdown: busy-wait for a fraction of the span's own duration.
+                    let fraction = f64::from_bits(PLANT_FRACTION_BITS.load(Ordering::Relaxed));
+                    spin_ns((end_ns.saturating_sub(open.start_ns) as f64 * fraction) as u64);
                     now_ns()
                 } else {
                     end_ns
@@ -1483,18 +1503,37 @@ mod imp {
         PROF_STATE.store(next, Ordering::Relaxed);
     }
 
+    fn fnv1a(name: &str) -> u64 {
+        name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    fn is_planted_span(name: &str) -> bool {
+        fnv1a(name) == PLANTED_SPAN_HASH.load(Ordering::Relaxed)
+    }
+
+    pub fn set_plant(name: &str, fraction: f64) {
+        PLANTED_SPAN_HASH.store(fnv1a(name), Ordering::Relaxed);
+        PLANT_FRACTION_BITS.store(fraction.max(0.0).to_bits(), Ordering::Relaxed);
+        PROF_STATE.fetch_or(FLAG_PLANT, Ordering::Relaxed);
+    }
+
+    pub fn clear_plant() {
+        PROF_STATE.fetch_and(!FLAG_PLANT, Ordering::Relaxed);
+        PLANTED_SPAN_HASH.store(0, Ordering::Relaxed);
+    }
+
     pub fn state() -> State {
         State::from_raw(PROF_STATE.load(Ordering::Relaxed))
     }
 
     pub fn set_state(new_state: State) {
         let flags = PROF_STATE.load(Ordering::Relaxed)
-            & (FLAG_MUTE_CALLSITES | FLAG_SPAN_SPIN_2US | FLAG_SITE_DELAY_200NS);
+            & (FLAG_MUTE_CALLSITES | FLAG_SPAN_SPIN_2US | FLAG_SITE_DELAY_200NS | FLAG_PLANT);
         PROF_STATE.store(flags | (new_state as u8), Ordering::Relaxed);
     }
 
     pub fn set_planted_fault(fault: PlantedFault) {
-        let keep = PROF_STATE.load(Ordering::Relaxed) & (0x03 | FLAG_MUTE_CALLSITES);
+        let keep = PROF_STATE.load(Ordering::Relaxed) & (0x03 | FLAG_MUTE_CALLSITES | FLAG_PLANT);
         let flags = match fault {
             PlantedFault::None => 0,
             PlantedFault::SiteDelay200Ns => FLAG_SITE_DELAY_200NS,
@@ -1826,6 +1865,46 @@ pub fn with_planted_fault<R>(fault: PlantedFault, f: impl FnOnce() -> R) -> R {
         let _ = fault;
         f()
     }
+}
+
+/// Parses a planted slowdown, `span.name:+50%` (the form of `CAV_PROF_PLANT`): the span's name and
+/// the extra time as a fraction of its own duration (`0.5`). `+0%` is a valid plant that adds
+/// nothing (the control arm of `PR-S2`).
+///
+/// # Errors
+/// A spec with no `:`, an empty name, or an amount that is not `+<number>%` with a finite,
+/// non-negative number.
+pub fn parse_plant(spec: &str) -> Result<(String, f64), String> {
+    let (name, amount) = spec.rsplit_once(':').ok_or_else(|| format!("`{spec}`: want span.name:+50%"))?;
+    let percent = amount
+        .strip_prefix('+')
+        .and_then(|a| a.strip_suffix('%'))
+        .and_then(|a| a.parse::<f64>().ok())
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        .ok_or_else(|| format!("`{amount}`: want +<percent>%, for example +50%"))?;
+    if name.is_empty() {
+        return Err(format!("`{spec}`: the span's name is empty"));
+    }
+    Ok((name.to_owned(), percent / 100.0))
+}
+
+/// Arms a planted slowdown: every `name` span busy-waits for `fraction` of its own duration after
+/// its work (its whole duration, children included: on a span with children its *self* time grows
+/// by that fraction of the total, so plant a leaf to get exactly `fraction` of its self time), so a
+/// comparison against an unplanted run has a real, known difference to find
+/// (`docs/research/profiler.md` §6.4, `PR-S2`). Costs one flag test per span while off; does
+/// nothing without the `prof` feature.
+pub fn set_plant(name: &str, fraction: f64) {
+    #[cfg(feature = "prof")]
+    imp::set_plant(name, fraction);
+    #[cfg(not(feature = "prof"))]
+    let _ = (name, fraction);
+}
+
+/// Disarms the planted slowdown.
+pub fn clear_plant() {
+    #[cfg(feature = "prof")]
+    imp::clear_plant();
 }
 
 /// Runs `f` with the given span callsite `names` muted (skipped at `enter_span`), restoring an

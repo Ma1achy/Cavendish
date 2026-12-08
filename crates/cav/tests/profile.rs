@@ -149,7 +149,7 @@ fn exit_1_a_mistake_is_an_error_with_the_reason_and_no_verdict() {
     assert_eq!(nothing.status.code(), Some(1));
     let later = cav(&["profile", "compare"]);
     assert_eq!(later.status.code(), Some(1));
-    assert!(stderr(&later).contains("TASK-S25-40"));
+    assert!(stderr(&later).contains("compare needs --a"), "{}", stderr(&later));
 }
 
 /// **A hostile size is refused before anything runs (review of PR 381).** Criterion: `--size

@@ -58,7 +58,8 @@ impl Lods {
             *slot = match (views.get(pane), contents.get(pane)) {
                 (Some(view), Some(PaneContent::Scene)) if world => {
                     let overlay = world_overlay(&view.overlay);
-                    cav_prof::span!(L2, "lod.cut", pane as u32);
+                    // A cut takes about 0.1 µs, under the spans' 5 µs grain (PR-P7): a counter.
+                    cav_prof::count!(work, "lod.cuts", 1);
                     Some(lod_frame(&view.lod_view, overlay, self.read.as_deref()))
                 }
                 _ => None,
