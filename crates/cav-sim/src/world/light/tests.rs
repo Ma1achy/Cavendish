@@ -52,7 +52,7 @@ use super::*;
 use crate::world::emitters::{EmittingCell, chunk_of};
 
 /// SplitMix64.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -63,38 +63,38 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(super) fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn between(&mut self, lo: i64, hi: i64) -> i64 {
+    pub(super) fn between(&mut self, lo: i64, hi: i64) -> i64 {
         lo + self.below((hi - lo) as u64) as i64
     }
 }
 
-const PITCH: f64 = 0.25;
+pub(super) const PITCH: f64 = 0.25;
 
 /// Glowing cells and plain solid ones.
 #[derive(Clone, Default)]
-struct TestField {
-    emit: BTreeMap<[i64; 3], Emission>,
-    block: BTreeSet<[i64; 3]>,
+pub(super) struct TestField {
+    pub(super) emit: BTreeMap<[i64; 3], Emission>,
+    pub(super) block: BTreeSet<[i64; 3]>,
 }
 
 impl TestField {
-    fn lamp(&mut self, cell: [i64; 3], rgb: [f64; 3], volume: bool) {
+    pub(super) fn lamp(&mut self, cell: [i64; 3], rgb: [f64; 3], volume: bool) {
         self.emit.insert(cell, Emission::from_linear_rgb(rgb, volume).unwrap());
     }
 
-    fn is_solid(&self, cell: [i64; 3]) -> bool {
+    pub(super) fn is_solid(&self, cell: [i64; 3]) -> bool {
         self.block.contains(&cell) || self.emit.contains_key(&cell)
     }
 
-    fn fill(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+    pub(super) fn fill(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         for x in lo[0]..hi[0] {
             for y in lo[1]..hi[1] {
                 for z in lo[2]..hi[2] {
@@ -122,13 +122,13 @@ impl EmitterField for TestField {
 }
 
 /// A field with its tree and its occupancy.
-struct Built {
-    field: TestField,
-    tree: EmitterTree,
-    occupancy: Occupancy,
+pub(super) struct Built {
+    pub(super) field: TestField,
+    pub(super) tree: EmitterTree,
+    pub(super) occupancy: Occupancy,
 }
 
-fn build(field: TestField) -> Built {
+pub(super) fn build(field: TestField) -> Built {
     let chunks: Vec<ChunkKey> =
         field.emit.keys().map(|&c| chunk_of(c)).collect::<BTreeSet<_>>().into_iter().collect();
     let tree = EmitterTree::build(&field, &chunks, 4, 1).unwrap();
@@ -143,12 +143,12 @@ fn build(field: TestField) -> Built {
 }
 
 impl Built {
-    fn scene(&self, params: LightParams) -> LightScene<'_> {
+    pub(super) fn scene(&self, params: LightParams) -> LightScene<'_> {
         LightScene::new(&self.field, &self.tree, Some(&self.occupancy), params).unwrap()
     }
 }
 
-fn params() -> LightParams {
+pub(super) fn params() -> LightParams {
     LightParams::new(PITCH, [0.0; 3])
 }
 
@@ -163,7 +163,7 @@ fn axis(i: usize) -> [f64; 3] {
 
 // --- The scene is the tree ---------------------------------------------------------------------
 
-fn random_lamps(seed: u64, count: usize, span: i64) -> TestField {
+pub(super) fn random_lamps(seed: u64, count: usize, span: i64) -> TestField {
     let mut rng = Rng(seed);
     let mut field = TestField::default();
     for _ in 0..count {

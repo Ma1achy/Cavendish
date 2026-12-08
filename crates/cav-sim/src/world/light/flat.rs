@@ -1,0 +1,544 @@
+//! The light scene as flat arrays for the GPU (TASK-S21-10), and the same cut run over them on the
+//! CPU in `f32`: the shader's twin.
+//!
+//! **Why flat.** The compute pass cannot walk a `BTreeMap`. [`LightScene::flatten`] lays the cut's
+//! tree out once per colour as a list of [`NODE_WORDS`]-word records whose children are contiguous
+//! (`first_child`, `child_count`), with the faces of every group of at most [`DIRECT`] faces in
+//! one list (`first_face`, `face_count`). The groups are exactly the CPU reference's: the world's
+//! octree nodes, below a chunk its lobes' runs of faces in Morton order, and below those the
+//! halves of a run ([`LightScene::children`]). Nothing is rounded but the conversion of the
+//! per-group numbers to `f32`.
+//!
+//! **What the GPU is given** (words are `u32`; a float is its bits, `f32::to_bits`):
+//!
+//! | node word(s)  | what                                                                          |
+//! |---------------|-------------------------------------------------------------------------------|
+//! | `0..3`        | the centroid `x`, metres from the grid's origin                               |
+//! | `3`           | the reach about it, metres                                                    |
+//! | `4 + 4 l ..`  | lobe `l`'s centroid (3 words) and its `Φ_l / π`, m² (1 word), `l = 0..7`      |
+//! | `32`          | `A₂ / Φ`, m² (the flux cancels in the gate)                                   |
+//! | `33`          | the faces the group holds, all lobes                                          |
+//! | `34`, `35`    | its first face, and how many (only a group of at most [`DIRECT`] faces)       |
+//! | `36..39`      | the box of its faces' cells, **half-voxels** from the origin, `i32`           |
+//! | `39`          | its first child                                                               |
+//! | `40..43`      | the same box's top corner                                                     |
+//! | `43`          | its child count                                                               |
+//! | `44..51`      | the faces it holds in each lobe                                               |
+//!
+//! A face is two `vec4`s: its cell (`i32`, three words) and lobe, then its radiance (the flux over
+//! `2^16`, the unit of the materials' `glow.radiance`). The box and the point are **integers** so
+//! that the plane rule (`lo < p < hi` on an axis) is decided exactly on every target; a cell's
+//! centre is on a voxel boundary, where the box's edges are.
+//!
+//! **The twin.** [`FlatLight::ambient_cube`] runs the cut and the leaf evaluator over these
+//! arrays in `f32` with the shader's own function names and steps, so that the layout and the
+//! arithmetic are tested on the CPU (against [`LightScene::ambient_cube`] to `2^-10`) and the
+//! WGSL is a transliteration. What it does not do, by design, is shadows (TASK-S21-11): the
+//! volume is the **unshadowed** field; the plane rule, the far rule, the cap that raises `ε` and
+//! the leaf rules are the reference's.
+//!
+//! Frames and units: metres from the grid's origin (`LightParams::origin`), x east, y north, z up;
+//! radiance relative to the look's reference white; irradiance in radiance · steradians.
+
+use super::{DIRECT, Group, LightScene, UNIT};
+
+/// Words in a node's record: four `vec4<u32>` rows of four, sixteen in all (one spare row).
+pub const NODE_WORDS: usize = 64;
+/// `vec4`s in a node's record.
+pub const NODE_VECS: usize = NODE_WORDS / 4;
+/// `vec4`s in a face's record.
+pub const FACE_VECS: usize = 2;
+/// A node's `A₂/Φ` word.
+const W_S2: usize = 32;
+/// The total faces.
+const W_TOTAL: usize = 33;
+/// The first face, and the face count.
+const W_FACE: usize = 34;
+/// The box's low corner (three words) and the first child (the fourth).
+const W_LO: usize = 36;
+/// The box's high corner (three words) and the child count (the fourth).
+const W_HI: usize = 40;
+/// The faces in each lobe (seven words).
+const W_COUNTS: usize = 44;
+/// A node is used only beyond this many cells from its nearest part ([`cav_core::voxel::light::FAR_OVER_SIDE`]).
+const FAR_CELLS: f32 = 8.0;
+
+/// The light scene as the GPU reads it: see the [module documentation](self).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatLight {
+    /// The side of a finest cell, metres.
+    pub pitch: f64,
+    /// The gate's `ε` (a fraction of the normal-incidence irradiance).
+    pub epsilon: f32,
+    /// The most nodes a point's cut may use before `ε` is doubled.
+    pub max_nodes: u32,
+    /// Every colour's nodes, [`NODE_VECS`] `[u32; 4]` rows each, red then green then blue; child
+    /// indices are into this whole list.
+    pub nodes: Vec<[u32; 4]>,
+    /// Every leaf group's faces, [`FACE_VECS`] rows each.
+    pub faces: Vec<[u32; 4]>,
+    /// For tests, a planted fault the control arms use: 0 none; 1 a wrong cosine on the +x face
+    /// (its normal turned 30° towards +y, the receiver's cosine wrong everywhere it is used).
+    pub fault: u32,
+    /// For each colour, the index of its first root node and how many roots it has.
+    pub roots: [[u32; 2]; 3],
+}
+
+/// The ambient cube of one point from the flat arrays, in `f32`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatCube {
+    /// `faces[i][c]`: the irradiance on the face whose normal is `Lobe::FACES[i]`, colour `c`.
+    pub faces: [[f32; 3]; 6],
+    /// Groups used as sources, summed over the colours.
+    pub nodes: u32,
+    /// The largest `ε` a colour's cut ended on (the parameter's unless the cap raised it).
+    pub epsilon: f32,
+    /// Whether some colour was still over the cap at the largest `ε` tried.
+    pub over_cap: bool,
+}
+
+/// The records' words for a node of `nodes`, as `vec4` rows.
+fn row(nodes: &[[u32; 4]], g: usize, word: usize) -> u32 {
+    nodes[g * NODE_VECS + word / 4][word % 4]
+}
+
+fn rowf(nodes: &[[u32; 4]], g: usize, word: usize) -> f32 {
+    f32::from_bits(row(nodes, g, word))
+}
+
+impl LightScene<'_> {
+    /// The scene as flat arrays for the GPU ([module documentation](self)).
+    ///
+    /// # Panics
+    /// When a count or an index passes `u32`, or a cell is farther from the origin than `i32`'s
+    /// half-voxels (a world of 2 000 km at 1 m cells).
+    #[must_use]
+    pub fn flatten(&self) -> FlatLight {
+        let mut out = FlatLight {
+            pitch: self.params.pitch,
+            epsilon: self.params.epsilon as f32,
+            max_nodes: u32::try_from(self.params.max_nodes).expect("the cap fits u32"),
+            nodes: Vec::new(),
+            faces: Vec::new(),
+            fault: 0,
+            roots: [[0; 2]; 3],
+        };
+        for c in 0..3 {
+            let mut roots: Vec<Group> = self
+                .tree
+                .level(usize::from(self.top))
+                .map(|(n, _)| Group::Node(n))
+                .filter(|&g| self.count(g, c, &[true; 7]) > 0)
+                .collect();
+            roots.sort_by_key(|g| match g {
+                Group::Node(n) => n.key,
+                Group::Slice { chunk, .. } => *chunk,
+            });
+            let first = out.nodes.len() / NODE_VECS;
+            out.roots[c] = [first as u32, roots.len() as u32];
+            out.nodes.resize(out.nodes.len() + roots.len() * NODE_VECS, [0; 4]);
+            for (i, g) in roots.into_iter().enumerate() {
+                self.put(g, c, first + i, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Writes group `g`'s record at slot `at` and, below it, its children's.
+    fn put(&self, g: Group, c: usize, at: usize, out: &mut FlatLight) {
+        let h = 0.5 * self.params.pitch;
+        let counts: [u32; 7] = std::array::from_fn(|l| {
+            let mut which = [false; 7];
+            which[l] = true;
+            self.count(g, c, &which) as u32
+        });
+        let total: u32 = counts.iter().sum();
+        let mut w = [0u32; NODE_WORDS];
+        w[W_TOTAL] = total;
+        for (l, &n) in counts.iter().enumerate() {
+            w[W_COUNTS + l] = n;
+        }
+        if total as usize <= DIRECT {
+            w[W_FACE] = (out.faces.len() / FACE_VECS) as u32;
+            w[W_FACE + 1] = total;
+            self.each_face(g, c, &mut |leaf, lobe| {
+                let [x, y, z] = leaf.cell.map(|v| i32::try_from(v).expect("a cell within i32"));
+                out.faces.push([x as u32, y as u32, z as u32, lobe as u32]);
+                out.faces.push([((leaf.flux as f64 * UNIT) as f32).to_bits(), 0, 0, 0]);
+            });
+            store(out, at, &w);
+            return;
+        }
+        let Some(info) = self.info(g, c) else {
+            w[W_TOTAL] = 0;
+            store(out, at, &w);
+            return;
+        };
+        let rel = |v: [f64; 3]| [0, 1, 2].map(|a| (v[a] - self.params.origin[a]) as f32);
+        let x = rel(info.x);
+        for a in 0..3 {
+            w[a] = x[a].to_bits();
+        }
+        w[3] = (info.reach as f32).to_bits();
+        for l in 0..7 {
+            let lx = rel(info.lobe_x[l]);
+            for a in 0..3 {
+                w[4 + 4 * l + a] = lx[a].to_bits();
+            }
+            w[4 + 4 * l + 3] = (info.weights[l] as f32).to_bits();
+        }
+        w[W_S2] = ((info.spread / info.flux) as f32).to_bits();
+        let half = |m: f64, a: usize| {
+            let v = ((m - self.params.origin[a]) / h).round();
+            i32::try_from(v as i64).expect("a box within i32 half-voxels") as u32
+        };
+        for a in 0..3 {
+            w[W_LO + a] = half(info.lo[a], a);
+            w[W_HI + a] = half(info.hi[a], a);
+        }
+        let kids = self.children(g, c);
+        let first = out.nodes.len() / NODE_VECS;
+        w[W_LO + 3] = first as u32;
+        w[W_HI + 3] = kids.len() as u32;
+        out.nodes.resize(out.nodes.len() + kids.len() * NODE_VECS, [0; 4]);
+        store(out, at, &w);
+        for (i, k) in kids.into_iter().enumerate() {
+            self.put(k, c, first + i, out);
+        }
+    }
+}
+
+/// Stores a node's words at slot `at`.
+fn store(out: &mut FlatLight, at: usize, w: &[u32; NODE_WORDS]) {
+    for v in 0..NODE_VECS {
+        out.nodes[at * NODE_VECS + v] = [w[4 * v], w[4 * v + 1], w[4 * v + 2], w[4 * v + 3]];
+    }
+}
+
+// ---- the twin: the shader's functions in f32 ---------------------------------------------------
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// `atan(x)` for `x ≥ 0`: three halvings, then the series to `t⁹` (within `tan(π/32)` the next term
+/// is `10⁻¹⁰` of the value), the shader's `atan_portable`.
+#[must_use]
+pub fn atan_f32(x: f32) -> f32 {
+    let flip = x > 1.0;
+    let mut t = if flip { 1.0 / x } else { x };
+    for _ in 0..3 {
+        t /= 1.0 + (1.0 + t * t).sqrt();
+    }
+    let z = -(t * t);
+    let s = t * (1.0 + z * (1.0 / 3.0 + z * (1.0 / 5.0 + z * (1.0 / 7.0 + z * (1.0 / 9.0)))));
+    let r = 8.0 * s;
+    if flip { std::f32::consts::FRAC_PI_2 - r } else { r }
+}
+
+/// `atan2(y, x)` for `y ≥ 0`, in `[0, π]`.
+#[must_use]
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    if x > 0.0 {
+        atan_f32(y / x)
+    } else if x < 0.0 {
+        std::f32::consts::PI - atan_f32(y / -x)
+    } else if y > 0.0 {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    }
+}
+
+fn lambert_point(p: [f32; 3], n: [f32; 3], x: [f32; 3], nf: [f32; 3], weight: f32) -> f32 {
+    let u = sub(p, x);
+    let r2 = dot(u, u);
+    let a = dot(nf, u);
+    let b = -dot(n, u);
+    if r2 == 0.0 || a <= 0.0 || b <= 0.0 {
+        return 0.0;
+    }
+    weight * a * b / (r2 * r2)
+}
+
+fn isotropic_point(p: [f32; 3], n: [f32; 3], x: [f32; 3], weight: f32) -> f32 {
+    let u = sub(p, x);
+    let r2 = dot(u, u);
+    let b = -dot(n, u);
+    if r2 == 0.0 || b <= 0.0 {
+        return 0.0;
+    }
+    0.25 * weight * b / (r2 * r2.sqrt())
+}
+
+/// The face normals in [`Lobe::FACES` (in `cav_core::voxel::emitter`)] order.
+const NORMALS: [[f32; 3]; 6] =
+    [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+
+/// The corners of face `lobe` of the cube at `centre`, side `side`, counter-clockwise seen from
+/// outside.
+fn face_corners(centre: [f32; 3], side: f32, lobe: usize) -> [[f32; 3]; 4] {
+    let (axis, positive) = (lobe / 2, lobe.is_multiple_of(2));
+    let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+    let hh = 0.5 * side;
+    let mut at = centre;
+    at[axis] += if positive { hh } else { -hh };
+    let corner = |sb: f32, sc: f32| {
+        let mut v = at;
+        v[b] += sb * hh;
+        v[c] += sc * hh;
+        v
+    };
+    let ccw = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+    if positive { ccw } else { [ccw[0], ccw[3], ccw[2], ccw[1]] }
+}
+
+fn straddles(p: [f32; 3], n: [f32; 3], corners: &[[f32; 3]; 4]) -> bool {
+    let (mut above, mut below) = (false, false);
+    for &c in corners {
+        let h = dot(n, sub(c, p));
+        above |= h > 0.0;
+        below |= h < 0.0;
+    }
+    above && below
+}
+
+/// Lambert's formula for the quad `corners` as the receiver `p`, normal `n` sees it above its horizon.
+fn exact_rectangle(p: [f32; 3], n: [f32; 3], corners: &[[f32; 3]; 4]) -> f32 {
+    let mut poly = [[0.0f32; 3]; 8];
+    let mut len = 0;
+    for i in 0..4 {
+        let (a, b) = (sub(corners[i], p), sub(corners[(i + 1) % 4], p));
+        let (da, db) = (dot(n, a), dot(n, b));
+        if da >= 0.0 {
+            poly[len] = a;
+            len += 1;
+        }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let t = da / (da - db);
+            poly[len] = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+            len += 1;
+        }
+    }
+    if len < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..len {
+        let (a, b) = (poly[i], poly[(i + 1) % len]);
+        let (la, lb) = (dot(a, a).sqrt(), dot(b, b).sqrt());
+        if la == 0.0 || lb == 0.0 {
+            continue;
+        }
+        let g = cross(a, b);
+        let s = dot(g, g).sqrt();
+        if s == 0.0 {
+            continue;
+        }
+        let m = la * lb;
+        let (s, c) = (s / m, dot(a, b) / m);
+        let g = [g[0] / m, g[1] / m, g[2] / m];
+        sum += atan2_f32(s, c) / s * dot(n, g);
+    }
+    -0.5 * sum
+}
+
+/// One face of the cube at `centre` (side `side`) at `p`, normal `n`, per unit radiance, by the
+/// leaf rule: exact below 4 sides, 2 × 2 points to 8, one point beyond, exact where the horizon
+/// cuts the face. `r2` is the squared distance from `p` to the cube's centre.
+fn face_irradiance(p: [f32; 3], n: [f32; 3], centre: [f32; 3], side: f32, lobe: usize, r2: f32) -> f32 {
+    let nf = NORMALS[lobe];
+    let hh = 0.5 * side;
+    let at = [centre[0] + hh * nf[0], centre[1] + hh * nf[1], centre[2] + hh * nf[2]];
+    if dot(nf, sub(p, at)) <= 0.0 {
+        return 0.0;
+    }
+    let corners = face_corners(centre, side, lobe);
+    let (exact_below, point_beyond) = (16.0 * side * side, 64.0 * side * side);
+    let exact = r2 < exact_below || straddles(p, n, &corners);
+    if exact {
+        return exact_rectangle(p, n, &corners);
+    }
+    if r2 > point_beyond {
+        return lambert_point(p, n, at, nf, side * side);
+    }
+    // Four points, one in each quarter of the face.
+    let axis = lobe / 2;
+    let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+    let step = 0.5 * side;
+    let mut sum = 0.0;
+    for i in 0..2 {
+        for j in 0..2 {
+            let mut x = at;
+            x[b] += (i as f32 + 0.5) * step - hh;
+            x[c] += (j as f32 + 0.5) * step - hh;
+            sum += lambert_point(p, n, x, nf, step * step);
+        }
+    }
+    sum
+}
+
+impl FlatLight {
+    /// The six receiver normals, the planted fault applied.
+    fn normals(&self) -> [[f32; 3]; 6] {
+        let mut n = NORMALS;
+        if self.fault == 1 {
+            n[0] = [0.866_025_4, 0.5, 0.0];
+        }
+        n
+    }
+
+    fn nf(&self, g: usize, word: usize) -> f32 {
+        rowf(&self.nodes, g, word)
+    }
+
+    fn vec3(&self, g: usize, word: usize) -> [f32; 3] {
+        [self.nf(g, word), self.nf(g, word + 1), self.nf(g, word + 2)]
+    }
+
+    /// One face of a leaf group, at `p`, into `acc` (the six faces' irradiance).
+    fn add_leaf(&self, face: usize, p: [f32; 3], pitch: f32, acc: &mut [f32; 6]) {
+        let normals = self.normals();
+        let a = self.faces[face * FACE_VECS];
+        let radiance = f32::from_bits(self.faces[face * FACE_VECS + 1][0]);
+        let cell = [a[0] as i32, a[1] as i32, a[2] as i32];
+        let lobe = a[3] as usize;
+        let centre = cell.map(|v| (v as f32 + 0.5) * pitch);
+        if lobe != 6 {
+            let nf = NORMALS[lobe];
+            let hh = 0.5 * pitch;
+            let at = [centre[0] + hh * nf[0], centre[1] + hh * nf[1], centre[2] + hh * nf[2]];
+            if dot(nf, sub(p, at)) <= 0.0 {
+                return;
+            }
+        }
+        let u = sub(p, centre);
+        let r2 = dot(u, u);
+        for (i, n) in normals.iter().enumerate() {
+            acc[i] += if lobe == 6 {
+                isotropic_point(p, *n, centre, 6.0 * pitch * pitch) * (radiance / 6.0)
+            } else {
+                face_irradiance(p, *n, centre, pitch, lobe, r2) * radiance
+            };
+        }
+    }
+
+    /// Whether group `g` may stand for its faces at `p` (`ph` the same point in half-voxels).
+    fn usable(&self, g: usize, p: [f32; 3], ph: [i32; 3], pitch: f32, eps: f32) -> bool {
+        let x = self.vec3(g, 0);
+        let u = sub(p, x);
+        let d = dot(u, u).sqrt();
+        let reach = self.nf(g, 3);
+        if d - reach <= FAR_CELLS * pitch {
+            return false;
+        }
+        for (a, &q) in ph.iter().enumerate() {
+            let lo = row(&self.nodes, g, W_LO + a) as i32;
+            let hi = row(&self.nodes, g, W_HI + a) as i32;
+            if lo < q && q < hi {
+                return false;
+            }
+        }
+        let gap = d - reach;
+        let s2 = self.nf(g, W_S2);
+        3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap)
+    }
+
+    /// One colour's light at `p` with the cut at `eps`: the six faces and how many groups it used.
+    fn cut(&self, colour: usize, p: [f32; 3], ph: [i32; 3], eps: f32) -> ([f32; 6], u32) {
+        let pitch = self.pitch as f32;
+        let mut acc = [0.0f32; 6];
+        let mut nodes = 0u32;
+        let [first, count] = self.roots[colour];
+        let mut stack: Vec<usize> = (first..first + count).map(|g| g as usize).collect();
+        while let Some(g) = stack.pop() {
+            let total = row(&self.nodes, g, W_TOTAL) as usize;
+            if total == 0 {
+                continue;
+            }
+            if total <= DIRECT {
+                let first = row(&self.nodes, g, W_FACE) as usize;
+                for f in first..first + total {
+                    self.add_leaf(f, p, pitch, &mut acc);
+                }
+                continue;
+            }
+            let first_child = row(&self.nodes, g, W_LO + 3) as usize;
+            let child_count = row(&self.nodes, g, W_HI + 3) as usize;
+            if !self.usable(g, p, ph, pitch, eps) {
+                stack.extend(first_child..first_child + child_count);
+                continue;
+            }
+            // The lobes that face the point, judged from the centroid.
+            let x = self.vec3(g, 0);
+            let mut facing = 0u32;
+            for (l, normal) in NORMALS.iter().enumerate() {
+                if dot(*normal, sub(p, x)) > 0.0 {
+                    facing += row(&self.nodes, g, W_COUNTS + l);
+                }
+            }
+            facing += row(&self.nodes, g, W_COUNTS + 6);
+            if facing == 0 {
+                continue;
+            }
+            nodes += 1;
+            for (i, n) in self.normals().iter().enumerate() {
+                let mut e = 0.0;
+                for (l, normal) in NORMALS.iter().enumerate() {
+                    let w = self.nf(g, 4 + 4 * l + 3);
+                    if w != 0.0 {
+                        e += lambert_point(p, *n, self.vec3(g, 4 + 4 * l), *normal, w);
+                    }
+                }
+                let w = self.nf(g, 4 + 4 * 6 + 3);
+                if w != 0.0 {
+                    e += isotropic_point(p, *n, self.vec3(g, 4 + 4 * 6), w);
+                }
+                acc[i] += e;
+            }
+        }
+        (acc, nodes)
+    }
+
+    /// The ambient cube at the point `ph` half-voxels from the grid's origin on each axis (a
+    /// volume cell's centre is `(2 i + 1) · cell` there, `cell` its side in voxels).
+    #[must_use]
+    pub fn ambient_cube(&self, ph: [i32; 3]) -> FlatCube {
+        let h = (0.5 * self.pitch) as f32;
+        let p = ph.map(|v| v as f32 * h);
+        let mut faces = [[0.0f32; 3]; 6];
+        let mut nodes = 0;
+        let mut epsilon = self.epsilon;
+        let mut over_cap = false;
+        for c in 0..3 {
+            let mut eps = self.epsilon;
+            let mut found = None;
+            let mut over = false;
+            for _ in 0..64 {
+                let r = self.cut(c, p, ph, eps);
+                if r.1 <= self.max_nodes {
+                    found = Some(r);
+                    break;
+                }
+                over = true;
+                eps *= 2.0;
+            }
+            let (acc, n) = found.unwrap_or_else(|| self.cut(c, p, ph, eps));
+            for (face, &e) in faces.iter_mut().zip(&acc) {
+                face[c] = e;
+            }
+            nodes += n;
+            epsilon = epsilon.max(eps);
+            over_cap |= over;
+        }
+        FlatCube { faces, nodes, epsilon, over_cap }
+    }
+}
