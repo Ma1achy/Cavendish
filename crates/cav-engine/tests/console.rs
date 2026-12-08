@@ -1,6 +1,6 @@
 //! Console lines as a client sends them: what one line is, and what its value is.
 
-use cav_engine::{Command, Engine};
+use cav_engine::{Command, Engine, Subsystem};
 
 #[test]
 fn a_quoted_value_with_an_escaped_quote_is_one_statement() {
@@ -201,4 +201,34 @@ fn orientation_from_every_surface() {
         .apply(Command::Set { path: "bodies[0].orientation".into(), value: bad, continues: false })
         .unwrap_err();
     assert!(why.contains("bodies[0].orientation.Spin.axis"), "{why}");
+}
+
+#[test]
+fn log_lists_five_long_answers_whatever_their_size() {
+    // Criterion (written before measuring): after five answers of 400 KB each (twice the schema
+    // today, which grows with every field), `log 5` lists all five, each cut to its first
+    // MAX_LOG_ENTRY_BYTES with a line saying how much it left out, and the log keeps more of each
+    // than `log` prints (up to the log's own cap per entry). Control: the five entries as kept
+    // (over 1.2 MB) would not fit the 1 MiB answer cap, so printed whole `log 5` lists fewer.
+    let mut engine = Engine::new();
+    let long = "x".repeat(400_000);
+    for k in 0..5 {
+        engine.note(cav_engine::Level::Info, Subsystem::App, format!("answer {k}\n{long}"));
+    }
+    let listed = engine.run_script("log 5").unwrap().join("\n");
+    let entries = listed.lines().filter(|l| l.contains("  info ")).count();
+    assert_eq!(entries, 5, "{entries} of 5 long answers listed");
+    assert_eq!(listed.matches("more bytes of this entry").count(), 5);
+    assert!(listed.len() <= cav_engine::console::MAX_ANSWER_BYTES, "{} bytes", listed.len());
+    let kept = engine.log().iter().next_back().unwrap().message.len();
+    assert!(
+        kept > 4 * cav_engine::console::MAX_LOG_ENTRY_BYTES,
+        "the log keeps more than `log` prints: {kept}"
+    );
+    // Control: printed whole, five such entries overflow the cap.
+    assert!(5 * kept > cav_engine::console::MAX_ANSWER_BYTES);
+    // A short entry is printed whole, with no note.
+    engine.note(cav_engine::Level::Info, Subsystem::App, "short".to_owned());
+    let last = engine.run_script("log 1").unwrap().join("\n");
+    assert!(last.ends_with("short") && !last.contains("more bytes"), "{last}");
 }
