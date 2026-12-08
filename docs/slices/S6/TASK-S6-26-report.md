@@ -46,4 +46,11 @@ Built on a cloud session (Linux, CPU only). Branch `task/TASK-S6-26`. Code: `cra
 ## Coordinator on the owner's PC
 
 No GPU test or picture belongs to this task (nothing is drawn or read yet). `cargo xtask quick` and the platform-trig tests below are the only tiers.
-Pre-existing platform-trig failures on `origin/main` (also failing there): see the slice notes.
+
+## Tiers run here (Linux, CPU)
+
+- `cargo clippy -p cav-sim --all-targets -- -D warnings` and `cargo fmt`: clean. `cargo test -p cav-sim --lib`: 387 passed, 2 failed, both the **pre-existing platform-trig** failures
+  listed in the S6-02 notes (`the_s1_scene_files_are_their_builders`, `folders_save_and_cost_nothing_unused`); the 8 attitude tests pass.
+- Memory: `cargo test -p cav-memtest --release slow_the_undo_history_is_bounded_by_bytes -- --include-ignored` passes (no `SceneSpec` field was added).
+- `cargo xtask quick` **did not complete here, for reasons outside this change**: workspace clippy stops on `winit` ("the platform you're compiling for is not supported by winit", this cloud box's
+  target) and pyright reports 4 numpy-stub errors in `python/tests/test_figures.py`; neither file is touched by this task. The coordinator should run `cargo xtask quick` on the PC.
