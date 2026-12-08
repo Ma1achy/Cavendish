@@ -219,7 +219,12 @@ the corner fan; the uniform kernel). Existing analytic tests (21) pass.
 
 `cargo test -p cav-core`: **3 failures, all pre-existing** (they fail identically on `a70b46d`, the base, without my changes):
 `polyhedral::linear::tests::the_linear_kernel_s_far_slope`, `voxel::cut::tests::validation_c3b_s_far_cells_are_within_their_terms`,
-`validation_c3b_s_ledger_is_not_vacuous` (the platform's `sin`/`cos`, a stale fixture). Left alone, as instructed.
+`validation_c3b_s_ledger_is_not_vacuous` (the platform's `sin`/`cos`, a stale fixture). Left alone, as instructed. `cargo test -p cav-sim` (it uses `Rod` and `Sheet`): 452 pass, **2 fail, both also failing on `origin/main`**
+(`dev::tests::the_s1_scene_files_are_their_builders`, `spec::tests::folders_save_and_cost_nothing_unused`: scene-file bytes).
+`cargo clippy -p cav-core -p cav-sim -p cav-validate -p cav-plot --all-targets -- -D warnings` and `cargo fmt` are clean.
+`cargo xtask quick` **cannot finish on this Linux box and failed before my change too**: pyright reports 4 errors in
+`python/tests/test_figures.py` (numpy `ArrayLike` stubs; a file I did not touch) and `cav-app` does not compile (`winit`
+"platform not supported", the workspace targets Windows). Its fmt, style-check (182 files) and the Rust clippy of every other crate pass.
 
 **For the coordinator (owner's PC):** none of this touches the GPU. No gpu-tier test, demo or picture is needed for this part.
 `cargo xtask oracle` and `validate --report` were not run here (no GPU, and the brief says not to run those tiers); the sheet/rod
