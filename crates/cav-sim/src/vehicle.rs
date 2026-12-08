@@ -30,8 +30,10 @@ pub mod classes;
 pub mod fit;
 pub mod fixtures;
 pub mod library;
+pub mod loading;
 pub mod nhtsa;
 pub mod rig;
+pub mod slosh;
 
 #[cfg(test)]
 mod library_tests;
