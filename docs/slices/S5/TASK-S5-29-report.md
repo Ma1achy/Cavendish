@@ -11,7 +11,7 @@ Results and criteria: `docs/slices/S5.md` §7.23. This file is the report for th
 | Crossover distances (Table 6) | `the_regimes_for_the_paper`, 9 shapes, 18 distances | from Cavendish, one lattice; (e) not run |
 | Table 7's last column | `the_whole_meshes_for_the_paper` | from Cavendish |
 | Decimation | Armadillo read by Cavendish (3.262e-3 rad against 3.256e-3) | the dragon and Buddha stay provisional |
-| Flight-phase figure | the flight-figure agent's branch (`make.py flight`, `docs/slices/S5/TASK-S5-29-flight-criteria.md`) | see the end of this file |
+| Flight-phase figure, panels (a) point-mass pass map, (b) Spot, (c) moving torus | `make.py flight`: `cav run` of the passes (`scripts/flight_run.py`); criteria `TASK-S5-29-flight-criteria.md`, results `TASK-S5-29-flight-results.md` | from Cavendish; F0 to F4 and F6 pass; Spot's peaks equal the research's to 1e-13, the torus's (c)/(d) errors to 0.2 %. Panel (d), the world-fixed lines, cannot be a scene (the engine's voxels move with the body): provisional. The dotted leading read stays the research's |
 
 Meshes: downloaded and prepared by `make.py meshes` (`scripts/shapes_meshes.py`) into
 `target/paper-meshes/`, never committed. `data/shapes/meshes.json` holds each source URL, licence
@@ -21,7 +21,7 @@ on this machine. Rerun on other library versions can differ in the last digits o
 
 ## Still provisional, and why
 
-- Table 7's walking columns, and the flight figure's panels beyond what the flight agent finished: moving-body passes of the six meshes.
+- Table 7's walking columns (moving-body passes of the six meshes; the flight figure's Spot run is one of the six) and the flight figure's panel (d).
 - The cut-away figure: needs a GPU render of the piece view.
 - The omitted-effects table: Earth's rotation and finite pulses are not in the engine.
 - The error budget, thresholds table and the bunny's budget figure: a Gradar-side inference, not Cavendish's.
@@ -52,4 +52,5 @@ point mass 4e-3 to 9e-2 at 1.5 and 5 m, 2e-4 to 6e-4 at 20 m.
 
 - `cargo fmt`, `cargo clippy` (oracle, `--tests -D warnings`): clean.
 - `cargo xtask quick`: stopped at the workspace clippy (`winit` does not compile on this platform) and pyright (4 errors, all in `python/tests/test_figures.py`, untouched by this task); the style check passes (181 files). Both failures are not this task's; to be confirmed on `origin/main` by the coordinator.
+- cav `prof_tests`: 3 passed, 3 failed; two of the failures are `gpu_pr_*` tests (no GPU here), the third not read; no `crates/` file changed in this task.
 - No `count!` counter or span was added; no engine struct changed, so the memory rules and the slow memtest are not touched by this diff.
