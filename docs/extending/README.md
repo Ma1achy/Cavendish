@@ -11,6 +11,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | an event: a condition or an action of a rule (*when, do*), with its crossing and its resolved form | [an-event-action.md](an-event-action.md) | `Action::Material` in `crates/cav-sim/src/events/resolve.rs` |
 | something with mass that is not a point or a sphere | [a-source.md](a-source.md) | `Slab` in `crates/cav-core/src/forward.rs` and `SourceId::Floor` in `crates/cav-sim/src/read.rs` |
 | a plot a pane can show, and export as a figure | [a-plot.md](a-plot.md) | the flight diagram (`PaneContent::Flight`) |
+| a layer of the beauty look (sun and sky, tone curve, fog, ambient occlusion, colour) | [a-look-layer.md](a-look-layer.md) | `crates/cav-render/src/daylight.rs` and `daylight.wgsl`; `LookSpec` in `crates/cav-sim/src/look.rs` |
 | a view type a viewport can show, a control of a viewport's header, or a layout of the figure (a mosaic) | [a-view-or-a-layout.md](a-view-or-a-layout.md) | the Analysis layout in `crates/cav-app/ui/layouts.ron`; `Mosaic` in `crates/cav-sim/src/mosaic.rs` |
 | a column of a dataset, with its role (what a model may be shown) | [a-dataset-field.md](a-dataset-field.md) | `shots.phase` in `REFERENCE`, `crates/cav-data/src/fields.rs` |
 | a kind of noise on a tower (white, coloured from a PSD, shared, a line, a drift), keyed by shot | [a-noise-kind.md](a-noise-kind.md) | `Psd::Lorentzian` in `crates/cav-sim/src/noise.rs` |

@@ -33,8 +33,6 @@
 //!   the file; the control edits one); the GPU test (`tests/gpu_daylight.rs`) holds the picture
 //!   to this file's arithmetic.
 
-use bytemuck::{Pod, Zeroable};
-
 /// The knee of the tone curve: below it the curve is the identity less [`TONE_OFFSET`]. 0.8 less
 /// the offset, as the Khronos reference has it.
 pub const TONE_KNEE: f32 = 0.8 - 0.04;
