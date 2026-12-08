@@ -12,7 +12,8 @@ use crate::args::Args;
 pub const USAGE: &str = "\
   profile compare --a <cav> --b <cav> [--pairs 12] [--max-pairs 20] [--resolution 5%] [--threshold 2%]
                   [--fail-on regression|work|any] [--noise target/prof/noise.json] [--env-a K=V,..]
-                  [--env-b K=V,..] [--keep-traces] [--out target/prof/compare] -- <the run's arguments>
+                  [--env-b K=V,..] [--no-calibration] [--keep-traces] [--out target/prof/compare]
+                  -- <the run's arguments>
                                  alternates two binaries over pairs of the same run (A,B then B,A, ..),
                                  adds four pairs at a time while the hottest spans' resolution is worse
                                  than --resolution, and judges by one rule (paired t on log ratios,
@@ -123,16 +124,23 @@ pub fn compare(rest: &[String]) -> Result<i32, String> {
             "env-b",
             "out",
         ],
-        &["keep-traces"],
+        &["keep-traces", "no-calibration"],
     )?;
     let keep_traces = args.flag("keep-traces");
+    let no_calibration = args.flag("no-calibration");
     let a = args.option("a").ok_or("compare needs --a <cav binary>")?;
     let b = args.option("b").ok_or("compare needs --b <cav binary>")?;
     let pairs_asked = count(&mut args, "pairs", 12, 2..=20)?;
     let max_pairs = count(&mut args, "max-pairs", 20, 2..=20)?.max(pairs_asked);
     let rule = rule_from(&mut args)?;
     let fail = fail_on(&mut args)?;
-    let noise = noise_for(&mut args, false)?;
+    let noise = if no_calibration && args.option("noise").is_none() {
+        None
+    } else if no_calibration {
+        return Err("--no-calibration and --noise say opposite things".into());
+    } else {
+        noise_for(&mut args, false)?
+    };
     let env_a = args.option("env-a").map(|s| pairs::parse_env(&s)).transpose()?.unwrap_or_default();
     let env_b = args.option("env-b").map(|s| pairs::parse_env(&s)).transpose()?.unwrap_or_default();
     let out = PathBuf::from(args.option("out").unwrap_or_else(|| "target/prof/compare".to_owned()));

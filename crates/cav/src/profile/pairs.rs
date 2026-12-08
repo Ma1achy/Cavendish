@@ -91,7 +91,7 @@ pub fn run_one(side: &Side, run_args: &[String], dir: &Path, keep_trace: bool) -
 pub fn run_pair(job: &Job, i: usize) -> Result<(Summary, Summary), String> {
     let dir = |side: &str| job.out.join(side).join(format!("{:02}", i + 1));
     let go = |side: &Side, name: &str| run_one(side, &job.run_args, &dir(name), job.keep_traces);
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         let a = go(&job.a, "a")?;
         let b = go(&job.b, "b")?;
         Ok((a, b))

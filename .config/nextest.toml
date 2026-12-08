@@ -147,3 +147,10 @@ threads-required = 3
 [[profile.default.overrides]]
 filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(gpu_)'
 threads-required = 2
+
+# The real comparisons of `cav profile compare` (TASK-S25-40, PR-S2 and PR-S3) time the binary
+# against itself 16 times each: one at a time, and up to six minutes each in a debug build.
+[[profile.default.overrides]]
+filter = 'test(slow_compare_)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 6 }
