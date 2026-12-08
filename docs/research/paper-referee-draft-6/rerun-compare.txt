@@ -1,0 +1,18 @@
+(1) worst relative difference of a signal: 4.8e-13  [pass]
+(2) worst difference of a fitted order: 0.032  [pass]
+(3) cube_aligned  R<=1.5 new 1.68e-15 committed 2.12e-15 ratio 0.79
+(3) cube_aligned  R=100  new 6.39e-12 committed 9.90e-12 ratio 0.65
+    cube_aligned growth 10 -> 100 on the rerun: x95 (committed x116)
+(3) cube          R<=1.5 new 3.96e-15 committed 4.25e-15 ratio 0.93
+(3) cube          R=100  new 1.28e-11 committed 1.24e-11 ratio 1.03
+(3) icosahedron   R<=1.5 new 2.96e-15 committed 2.88e-15 ratio 1.03
+(3) icosahedron   R=100  new 7.79e-12 committed 7.05e-12 ratio 1.10
+(3) plate         R<=1.5 new 2.78e-14 committed 3.05e-14 ratio 0.91
+(3) plate         R=100  new 1.64e-10 committed 1.61e-10 ratio 1.02
+(3) sphere        R<=1.5 new 3.49e-15 committed 2.14e-15 ratio 1.63
+(3) sphere        R=100  new 1.08e-11 committed 8.64e-12 ratio 1.24
+(3) stellated     R<=1.5 new 1.62e-15 committed 1.90e-15 ratio 0.85
+(3) stellated     R=100  new 1.01e-11 committed 1.01e-11 ratio 1.00
+(3) plate_aligned R<=1.5 new 8.52e-15 committed 1.33e-14 ratio 0.64
+(3) plate_aligned R=100  new 2.77e-11 committed 8.70e-11 ratio 0.32
+(3) overall [pass]
