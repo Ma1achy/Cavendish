@@ -230,3 +230,55 @@ fn gpu_the_fog_fades_to_the_sky() {
     assert!(within(sky(&thick), encode3(Daylight::BEAUTY.horizon), 1), "{:?}", sky(&thick));
     assert!(within(middle(&thick), sky(&thick), 2), "{:?} against the sky {:?}", middle(&thick), sky(&thick));
 }
+
+/// The pixel's tangent from the middle, horizontally, in a 320 × 180 picture of the camera
+/// (`FOV_Y_DEGREES` high, `FRAMING_ASPECT` or wider): `ndc · slope · aspect`.
+fn horizontal_tangent(x: u32) -> f32 {
+    let ndc = (x as f32 + 0.5) / (SIZE[0] as f32 / 2.0) - 1.0;
+    let slope = (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan() as f32;
+    ndc * slope * (SIZE[0] as f32 / SIZE[1] as f32)
+}
+
+/// The fog's distance is the eye's in perspective and the depth in an orthographic view
+/// (TASK-S21-02 review, M2). Pass criterion, before any run: at density 0.2 an off-centre pixel
+/// of the east face (x = 288 in perspective, 240 in orthographic, both on the 8 m face) is the
+/// twin's at `6 √(1 + tan²θ)` metres in perspective and at 6 m in orthographic, to ±2 of 255.
+/// *Controls:* in each, the other distance's twin is more than 3 levels off (about 6 and 5 by
+/// arithmetic), so a shader that took the wrong distance for either projection fails.
+#[test]
+fn gpu_the_fog_distance_is_the_eyes_in_perspective_and_the_depth_in_orthographic() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::new(&gpu);
+    let misty = Daylight { fog_density: 0.2, ..Daylight::BEAUTY };
+    set_daylight(&renderer, misty);
+    let albedo = ALBEDO.map(decode);
+    let normal = [1.0, 0.0, 0.0];
+    let twin = |distance: f32| encode3(misty.shade(albedo, normal, distance));
+
+    let east = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    let persp = picture(&gpu, &renderer, &east);
+    let x = 288;
+    let tangent = horizontal_tangent(x);
+    let along_the_ray = DISTANCE * (1.0 + tangent * tangent).sqrt();
+    let got = pixel(&persp, x, SIZE[1] / 2);
+    assert!(
+        within(got, twin(along_the_ray), 2),
+        "{got:?} against the twin at {along_the_ray} m {:?}",
+        twin(along_the_ray)
+    );
+    assert!(farthest(got, twin(DISTANCE)) > 3, "{got:?}: the depth's twin must be told apart");
+
+    let mut ortho = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    ortho.projection = Projection::Orthographic;
+    let flat = picture(&gpu, &renderer, &ortho);
+    let x = 240;
+    let got = pixel(&flat, x, SIZE[1] / 2);
+    assert!(within(got, twin(DISTANCE), 2), "{got:?} against the twin at the depth {:?}", twin(DISTANCE));
+    // The control distance: the eye's, from the lateral offset of an orthographic pixel (the
+    // half-width of the view is `distance · slope · aspect`).
+    let slope = (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan() as f32;
+    let ndc = (x as f32 + 0.5) / (SIZE[0] as f32 / 2.0) - 1.0;
+    let lateral = ndc * 10.0 * slope * (SIZE[0] as f32 / SIZE[1] as f32);
+    let eyes = (DISTANCE * DISTANCE + lateral * lateral).sqrt();
+    assert!(farthest(got, twin(eyes)) > 3, "{got:?}: the eye's twin ({eyes} m) must be told apart");
+}

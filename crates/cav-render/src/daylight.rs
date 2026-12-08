@@ -46,6 +46,12 @@ pub const TONE_DARK: f32 = 0.08;
 pub const TONE_DESATURATION: f32 = 0.15;
 
 /// The numbers of the daylight layer. All colours are linear light.
+///
+/// **Units.** A colour is the radiance a *white* (albedo 1) face returns per unit of what lights
+/// it, in the same convention as the glow of emitters (`emissive-light.md` §2.2: the face's
+/// colour is `albedo × irradiance / π`, irradiance in units where the reference white is π). So
+/// `sun_colour` 1.0 is an irradiance of π on a face square to the sun, `0.26` of sky is 0.26 π,
+/// and a glow term adds to the same number before the tone curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Daylight {
     /// The unit vector toward the sun, in the world's frame (z up). The direction the key light
@@ -60,7 +66,7 @@ pub struct Daylight {
     /// The colour of the sky at the horizon, which the fog fades to and the pane is cleared to.
     pub horizon: [f32; 3],
     /// The fog's density `ρ`, per metre: the colour is `1 − e⁻¹` of the way to the horizon's at
-    /// `1/ρ`. About 700 m at the default, so a town's streets are clear and the far rings are not.
+    /// `1/ρ`. About 670 m at the default, so a town's streets are clear and the far rings are not.
     pub fog_density: f32,
 }
 
@@ -225,7 +231,7 @@ mod tests {
         assert!(up[2] > down[2] * 1.5, "the sky above is bluer and brighter than the ground below");
         assert_eq!(D.ambient([0.0, 0.0, 1.0]), D.sky);
         assert_eq!(D.ambient([0.0, 0.0, -1.0]), D.ground);
-        // Control: a ambient that ignores the normal gives the same light up and down away from the sun.
+        // Control: an ambient that ignores the normal gives the same light up and down away from the sun.
         let flat = Daylight { ground: D.sky, ..D };
         assert_eq!(flat.ambient([0.0, 0.0, 1.0]), flat.ambient([0.0, 0.0, -1.0]));
         assert_ne!(D.ambient([0.0, 0.0, 1.0]), D.ambient([0.0, 0.0, -1.0]));
@@ -246,6 +252,13 @@ mod tests {
         }
         // Black stays black.
         assert_eq!(tone([0.0; 3]), [0.0; 3]);
+        // The dark ramp (darkest channel under TONE_DARK): offset x - 6.25 x², so a grey of 0.04
+        // comes out at 6.25 x² = 0.01 exactly, and the curve is continuous across 0.08 where the
+        // constant offset takes over. Control: a coefficient of 6.0 moves the first by 4e-4 and
+        // opens a step of 1.6e-3 at 0.08, both over these bounds.
+        assert!((tone([0.04; 3])[0] - 6.25 * 0.04 * 0.04).abs() < 1e-6);
+        let (lo, hi) = (tone([TONE_DARK - 1e-5; 3])[0], tone([TONE_DARK + 1e-5; 3])[0]);
+        assert!((lo - hi).abs() < 1e-4, "{lo} {hi}");
         // Continuous at the knee (peak of c - offset = knee).
         let below = tone([TONE_KNEE + TONE_OFFSET - 1e-5; 3]);
         let above = tone([TONE_KNEE + TONE_OFFSET + 1e-5; 3]);
@@ -322,7 +335,7 @@ mod tests {
     }
 
     /// C6, the module as a whole: the world's render module with the layer in it parses and
-    /// validates, and has the layer's two entry points' callees. Control: a module without the
+    /// validates (its two functions called from `shade` and `shade_quad` need the layer's source). Control: a module without the
     /// layer's source (the call left dangling) does not.
     #[test]
     fn the_render_module_validates_with_the_layer() {

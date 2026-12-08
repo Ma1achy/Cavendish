@@ -37,7 +37,8 @@ The cav-sim look tests, the cav-engine `lighting` tests and `wgsl_grammar` pass;
 `cargo xtask gpu` (all in `crates/cav-render/tests/gpu_daylight.rs`, criteria in its header):
 `gpu_the_data_look_is_the_picture_it_was` (data pixel = the old key light on the CPU, +-1),
 `gpu_the_beauty_look_is_the_cpu_twin` (+-2, five faces distinct, layer-off = data bytes, flat unchanged),
-`gpu_the_fog_fades_to_the_sky` (twin at density 0.1; thick fog = the sky row). Also `gpu_look.rs`, whose emitter
+`gpu_the_fog_fades_to_the_sky` (twin at density 0.1; thick fog = the sky row),
+`gpu_the_fog_distance_is_the_eyes_in_perspective_and_the_depth_in_orthographic` (an off-centre pixel in each projection; the other distance's twin is more than 3 levels off). Also `gpu_look.rs`, whose emitter
 criteria now use an emitter-only look (the beauty look also shifts every colour now; the property is unchanged).
 The tolerances were chosen before any run and have not been tried on a GPU; if one fails, explain it first.
 
@@ -66,5 +67,6 @@ To make them on the PC: `cav render town --out out.png --size 960x540 --exec "li
 - Fog is plain exponential by distance from the eye (depth along the view in an orthographic view); density 0.0015
   makes 400 m already hazy (see the far picture); S21-04 replaces the sky with a gradient and scattering.
 - `xtask/floors.txt` kept this branch's `quick 1834` after the merge with S21-06; `cargo xtask quick` prints the true count.
-- `cargo clippy` flags `chunks_exact(4)` in `gpu_look.rs` (S21-06's code) with this toolchain; not changed here.
+- Review fixes (PR 437): clippy's `chunks_exact(4)` in `gpu_look.rs` is now `as_chunks::<4>()`, and `cargo clippy -p cav-render --all-targets -D warnings` is clean; the tone curve's dark ramp and its continuity at 0.08 are tested (a 6.0 coefficient fails them); the fog distance is tested off-centre and orthographic; `Daylight`'s units are written down. The data anchor's +-1 and the other tolerances were written before any run; a card that trips them gets an explanation first, not a wider bound.
+- The emitter arm of `gpu_look.rs` has not been seen to pass anywhere (it fails on lavapipe before this task too): the owner's card must run it.
 - No profiler counters or spans were added; the layer is arithmetic in the existing fragment shader (no speed claim made).
