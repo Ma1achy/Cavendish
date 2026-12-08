@@ -320,6 +320,12 @@ pub struct Cut {
     pub limited: bool,
     /// The source's [`CutSource::failures`] after this cut: nodes it could not make.
     pub failed: u64,
+    /// The cut the rule makes **with no memory** (no dead band) at the same `τ_eff`: what is worth
+    /// refining *now*. [`Self::drawn`] is as fine as this everywhere and finer where the dead band
+    /// holds a node refined that the eye has since backed away from. The handover
+    /// ([`crate::world::handover`]) refines only where this is finer than its picture, so a node the
+    /// dead band merely holds is never refined late (a pop it would undo a few frames after).
+    pub needed: Vec<NodeKey>,
 }
 
 impl Cut {
@@ -330,7 +336,7 @@ impl Cut {
     }
 }
 
-fn children(level: u8, key: ChunkKey) -> impl Iterator<Item = NodeKey> {
+pub(crate) fn children(level: u8, key: ChunkKey) -> impl Iterator<Item = NodeKey> {
     (0..8i64).map(move |o| {
         (level - 1, ChunkKey::new(key.x * 2 + (o & 1), key.y * 2 + (o >> 1 & 1), key.z * 2 + (o >> 2 & 1)))
     })
@@ -384,14 +390,20 @@ fn rule_cut(
 }
 
 /// The face neighbours of `(level, key)`.
-fn face_neighbours(level: u8, key: ChunkKey) -> [NodeKey; 6] {
+pub(crate) fn face_neighbours(level: u8, key: ChunkKey) -> [NodeKey; 6] {
     let k = |x, y, z| (level, ChunkKey::new(key.x + x, key.y + y, key.z + z));
     [k(-1, 0, 0), k(1, 0, 0), k(0, -1, 0), k(0, 1, 0), k(0, 0, -1), k(0, 0, 1)]
 }
 
 /// The leaf of `leaves` that holds the cell `(level, key)` and is at least `min_level` (coarser or
 /// equal), if any.
-fn holder(leaves: &BTreeSet<NodeKey>, level: u8, key: ChunkKey, min_level: u8, top: u8) -> Option<NodeKey> {
+pub(crate) fn holder(
+    leaves: &BTreeSet<NodeKey>,
+    level: u8,
+    key: ChunkKey,
+    min_level: u8,
+    top: u8,
+) -> Option<NodeKey> {
     (min_level.max(level)..=top).find_map(|m| {
         let a = (m, ancestor(level, key, m));
         leaves.contains(&a).then_some(a)
@@ -594,12 +606,22 @@ pub fn select(
             drawn = best;
         }
     }
+    let needed = if options.hysteresis {
+        let mut raw = rule_cut(source, view, tau_eff, CutOptions { hysteresis: false, ..options }, &refined);
+        if options.balance {
+            balance(source, &mut raw);
+        }
+        raw
+    } else {
+        drawn.clone()
+    };
     Cut {
         drawn: drawn.into_iter().collect(),
         tau_eff_milli: tau_eff,
         cost,
         limited,
         failed: source.failures(),
+        needed: needed.into_iter().collect(),
     }
 }
 
