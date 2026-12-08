@@ -120,8 +120,18 @@ Clearance is the arms' distance from the body's surface; grid 1, 1.5, 2, 3, 4, 5
 | icosahedron | 2.2e-15 / 7.7e+01 | 2 / 2 / 2 | 5 / 5 / 5 | 10 / 10 / 10 |
 | plate | 3.2e-16 / 1.1e+01 | 15 / 3 / 3 | 50 / 12 / 12 | 100 / 20 / 20 |
 | sphere | 2.6e-14 / 7.0e+01 | 1 / 1 / 1 | 1.5 / 1.5 / 1.5 | 3 / 3 / 3 |
+| armadillo | 2.0e+00 / 9.9e+00 | 12 / 6 / 4 | 50 / 20 / 10 | 100 / 50 / 20 |
+| bracket | 1.7e+00 / 1.3e+01 | 10 / 8 / 4 | 50 / 12 / 10 | >100 / 50 / 20 |
+| buddha | 3.7e-01 / 8.1e+00 | 10 / 3 / 3 | 50 / 15 / 8 | 100 / 30 / 15 |
+| bunny | 1.8e+00 / 2.8e+01 | 20 / 8 / 4 | 50 / 15 / 10 | >100 / 50 / 25 |
+| dragon | 4.4e-01 / 7.6e+00 | 10 / 5 / 3 | 50 / 15 / 8 | 100 / 50 / 20 |
+| spot | 1.5e+00 / 2.2e+01 | 20 / 8 / 4 | 50 / 20 / 12 | >100 / 50 / 20 |
+| study_sphere | 1.5e-12 / 2.3e+03 | 1 / 1 / 1 | 4 / 4 / 4 | 8 / 8 / 8 |
+| suzanne | 3.8e-01 / 6.4e+00 | 12 / 5 / 3 | 30 / 15 / 8 | 70 / 30 / 20 |
+| teapot | 5.3e-02 / 6.1e+00 | 8 / 3 / 2 | 30 / 10 / 6 | 100 / 25 / 12 |
+| torus | 2.8e-12 / 4.7e+03 | 50 / 15 / 15 | >100 / 30 / 30 | >100 / 70 / 70 |
 
-Bound against error beyond twice the reach: 765 reads, 0 with the error above bound + 2e-12 rad. Control (the bound started two orders late, monopole read): below the error in 35 reads.
+Bound against error beyond twice the reach: 2265 reads, 0 with the error above bound + 2e-12 rad. Control (the bound started two orders late, monopole read): below the error in 295 reads.
 
 ### W7: `cav run` against the harness (errors against the same scene read Exact, rad; three towers 1.5 m away)
 
