@@ -723,3 +723,9 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
+
+## From TASK-S21-10 (the light volume on the GPU)
+- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
+- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
+- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
+- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.

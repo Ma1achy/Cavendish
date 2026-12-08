@@ -142,6 +142,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     // CPU emitter light (S21, TASK-S21-09): a function of the world and the points (deterministic)
     always_work("light.rays", "light", "rays"),
     always_work("light.cells", "light", "points"),
+    always_work("light.volume_fills", "light", "fills"),
+    always_work("light.volume_cells", "light", "cells"),
     // LOD cuts made for scene panes (deterministic for any fixed script)
     always_work("lod.cuts", "lod", "cuts"),
     // Events resolver (deterministic everywhere)

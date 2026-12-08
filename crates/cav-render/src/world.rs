@@ -1800,6 +1800,10 @@ pub const READY_STENCIL: u32 = 255;
 #[derive(Debug)]
 pub struct WorldPipelines {
     layout: wgpu::BindGroupLayout,
+    /// Bind group 1 of the render pipelines: the light volume's fetch (`light_fetch.wgsl`).
+    light_layout: wgpu::BindGroupLayout,
+    /// What group 1 is when no light volume is set: `on = 0`, so nothing is read.
+    light_dummy: wgpu::BindGroup,
     chunk: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     brick: wgpu::RenderPipeline,
@@ -1849,7 +1853,12 @@ pub const fn band_colour(level: u8) -> [f32; 3] {
 /// The render module's source: its own part and the march it shares with the parity kernel.
 #[must_use]
 pub fn render_source() -> String {
-    format!("{}\n{}", include_str!("world_render.wgsl"), include_str!("world_common.wgsl"))
+    format!(
+        "{}\n{}\n{}",
+        include_str!("world_render.wgsl"),
+        include_str!("world_common.wgsl"),
+        crate::light_volume::fetch_source()
+    )
 }
 
 /// The parity kernel's source: the march in a compute shader.
@@ -1859,6 +1868,12 @@ pub fn march_source() -> String {
 }
 
 impl WorldPipelines {
+    /// The layout of bind group 1, which the light volume's fetch group must have.
+    #[must_use]
+    pub fn light_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.light_layout
+    }
+
     /// Compiles the world's shaders for targets of `format`, `samples` samples and depth
     /// `depth`.
     #[must_use]
@@ -1897,9 +1912,11 @@ impl WorldPipelines {
                 entry(7, storage),
             ],
         });
+        let light_layout = crate::light_volume::fetch_layout(device);
+        let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&light_layout)],
             immediate_size: 0,
         });
         // What is ready writes its region in the stencil; a stand-in draws only where it is not its own.
@@ -2088,6 +2105,8 @@ impl WorldPipelines {
         });
         Self {
             layout,
+            light_layout,
+            light_dummy,
             chunk,
             quads,
             brick,
@@ -2109,6 +2128,8 @@ impl WorldPipelines {
 /// [`Self::marched`] describe the last pane prepared.
 #[derive(Default)]
 pub struct WorldGpu {
+    /// The light volume's fetch group, when the frame has one ([`Self::set_light`]).
+    light: Option<wgpu::BindGroup>,
     caps: GpuCaps,
     world: u64,
     meshes: HashMap<ChunkKey, GpuMesh>,
@@ -2374,6 +2395,12 @@ fn linear(c: u8) -> f32 {
 }
 
 impl WorldGpu {
+    /// Sets the light volume's fetch group the world's draws read (`None`: no light, the
+    /// picture is what it was without the volume). From [`crate::light_volume::LightVolume::fetch_group`].
+    pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
+        self.light = group;
+    }
+
     /// Whether chunk meshes are made on threads of their own, natively (the application's
     /// window): a frame then hands out what is to be meshed and uploads what is done, never
     /// waiting for a mesh (TASK-S25-10). Off by default and always in a page (one thread), and a
@@ -3594,6 +3621,7 @@ impl WorldGpu {
     ) -> Option<u32> {
         let Some(p) = &self.persistent else { return None };
         pass.set_bind_group(0, &p.bind_group, &[]);
+        pass.set_bind_group(1, self.light.as_ref().unwrap_or(&pipelines.light_dummy), &[]);
         let over = self.stand_ins_over_the_ready;
         // One pipeline (and the bricks' vertex buffer) a kind; a run sets only its stencil value
         // and draws (TASK-S25-23: a frame may have a few hundred runs while regions wait).

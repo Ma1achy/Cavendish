@@ -848,5 +848,9 @@ impl<'a> LightScene<'a> {
     }
 }
 
+pub mod flat;
+
+#[cfg(test)]
+mod flat_tests;
 #[cfg(test)]
 mod tests;

@@ -114,6 +114,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `cut.builds` | `cut` | `bricks` | `state` | `state` | `work` | `state` | `work` | Coarse bricks built to learn nodes' error for the cameras' cuts (`PaneCuts::step`) |
 | `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
 | `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
+| `light.volume_fills` | `light` | `fills` | `work` | `work` | `work` | `work` | `work` | Fill dispatches the GPU light volume recorded in a frame (`LightVolume::fill`) |
+| `light.volume_cells` | `light` | `cells` | `work` | `work` | `work` | `work` | `work` | Clipmap cells the GPU light volume computed (entering slabs only; a scrolled cell is not recomputed) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |

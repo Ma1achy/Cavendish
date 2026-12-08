@@ -1,0 +1,98 @@
+// Cavendish S21 (TASK-S21-10): reading the light volume. Included in the world's render module
+// (`world::render_source`). The Rust twin is `light_volume::Fetch` (the same steps, held to the
+// stored cells by `light_volume`'s tests and to this code by `gpu_light`).
+//
+// The volume is three levels (cells of 2, 4 and 8 voxels) of 64³ cells, each a 3D texture of the
+// six axis faces stacked along z (face `f`'s cell `(x, y, z)` is the texel `(x, y, 64 f + z)`),
+// stored **toroidally**: cell `i` is at texel `i mod 64`, so a camera step rewrites one slab. A
+// hardware filter cannot wrap a volume, so the fetch is eight `textureLoad`s and a trilinear mix
+// made here. A texel's alpha is 1 where the cell is solid: its weight is taken out and the rest
+// renormalised (the dilated fill: a solid cell borrows what its air neighbours hold), and a
+// footprint with no air in it falls back to the plain mix.
+
+struct LightFetch {
+    // x: 1 when the light is read; y: for a control, 1 to switch level at the ramp's start instead
+    // of blending (the hard switch of T6b).
+    on: vec4<u32>,
+    // Each level's resident box: its first cell.
+    lo: array<vec4<i32>, 3>,
+    // The view's target in each level's cells, the whole part (xyz) ...
+    base: array<vec4<i32>, 3>,
+    // ... its fraction (xyz) and the level's cell side, metres (w).
+    frac: array<vec4<f32>, 3>,
+};
+
+@group(1) @binding(0) var<uniform> light: LightFetch;
+@group(1) @binding(1) var light_0: texture_3d<f32>;
+@group(1) @binding(2) var light_1: texture_3d<f32>;
+@group(1) @binding(3) var light_2: texture_3d<f32>;
+
+// A level's blend runs from `RAMP_START` to `RAMP_END` cells (the larger of the three axes) from its
+// box's centre: the outer eighth of the 30 cells whose eight-tap footprint is surely resident.
+const RAMP_START: f32 = 26.25;
+const RAMP_END: f32 = 30.0;
+
+fn light_texel(level: u32, t: vec3<i32>) -> vec4<f32> {
+    if level == 0u {
+        return textureLoad(light_0, t, 0);
+    }
+    if level == 1u {
+        return textureLoad(light_1, t, 0);
+    }
+    return textureLoad(light_2, t, 0);
+}
+
+// The irradiance of lobe face `face` (0 to 5: +x, −x, +y, −y, +z, −z) at the point `pos` (metres
+// from the view's target) in one level, trilinear over the eight cells around it.
+fn light_level(level: u32, pos: vec3<f32>, face: u32) -> vec3<f32> {
+    let cell = light.frac[level].w;
+    let at = light.frac[level].xyz + pos / cell - vec3<f32>(0.5);
+    let f = floor(at);
+    let t = at - f;
+    let c0 = light.base[level].xyz + vec3<i32>(f);
+    var masked = vec3<f32>(0.0);
+    var plain = vec3<f32>(0.0);
+    var kept = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let o = vec3<i32>(i32(i & 1u), i32((i >> 1u) & 1u), i32((i >> 2u) & 1u));
+        let w3 = mix(vec3<f32>(1.0) - t, t, vec3<f32>(o));
+        let w = w3.x * w3.y * w3.z;
+        let m = (c0 + o) & vec3<i32>(63);
+        let v = light_texel(level, vec3<i32>(m.x, m.y, i32(face) * 64 + m.z));
+        plain = plain + w * v.rgb;
+        if v.a < 0.5 {
+            masked = masked + w * v.rgb;
+            kept = kept + w;
+        }
+    }
+    return select(plain, masked / kept, kept > 1.0e-4);
+}
+
+// The irradiance at `pos` (metres from the view's target) on a surface facing `normal` (an axis
+// normal, outward) whose lobe face is `face`, linear RGB, in the unit of the materials' glow
+// radiance (`pi` for a white diffuse surface lit by a hemisphere of radiance 1): the levels read
+// at the point moved half a cell along the normal and blended over each level's outer eighth.
+fn light_irradiance(pos: vec3<f32>, normal: vec3<f32>, face: u32) -> vec3<f32> {
+    var result = vec3<f32>(0.0);
+    var share = 1.0;
+    for (var k = 0u; k < 3u; k++) {
+        let cell = light.frac[k].w;
+        let p = pos + normal * (0.5 * cell);
+        let centre = light.lo[k].xyz + vec3<i32>(32);
+        let rel = vec3<f32>(light.base[k].xyz - centre) + light.frac[k].xyz + p / cell;
+        let q = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
+        var t = clamp((q - RAMP_START) / (RAMP_END - RAMP_START), 0.0, 1.0);
+        if light.on.y == 1u {
+            t = select(0.0, 1.0, q >= RAMP_START);
+        }
+        let mine = share * (1.0 - t);
+        if mine > 0.0 {
+            result = result + mine * light_level(k, p, face);
+        }
+        share = share * t;
+        if share <= 0.0 {
+            break;
+        }
+    }
+    return result;
+}
