@@ -287,8 +287,8 @@ def table_cost() -> None:
 
 def copy_figures() -> None:
     """The research notes' figures, in the paper's style already (Okabe-Ito, the rc above)."""
-    for src, dst in ((RR / "fig-sweep.pdf", "sweep.pdf"), (RR / "fig-bias.pdf", "bias.pdf"),
-                     (FP / "flight-phase.pdf", "flight-phase.pdf")):
+    # figures/flight-phase.pdf is drawn by scripts/flightphase.py (`make.py flight`) from Cavendish's runs.
+    for src, dst in ((RR / "fig-sweep.pdf", "sweep.pdf"), (RR / "fig-bias.pdf", "bias.pdf")):
         shutil.copyfile(src, FIG / dst)
 
 
