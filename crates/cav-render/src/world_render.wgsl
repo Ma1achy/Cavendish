@@ -328,7 +328,24 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     return out;
 }
 
-fn shade_quad(in: MeshOut) -> vec4<f32> {
+// For tests (`WorldGpu::tint_by_pass`, coding 5): a fragment's pass (0 the opaque and stand-in
+// pipelines, 1 the band's ready pass, 2 the band's own pass), its level (at most 7) and whether
+// its brick is drawn whole, one digit of eight each in the red, green and blue, as `region_colour`
+// writes its digits.
+fn pass_colour(pass_id: u32, level: u32, whole: u32) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i++) {
+        let d = select(select(whole, min(level, 7u), i == 1u), pass_id, i == 0u);
+        let v = f32(d) / 7.0;
+        c[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
+    }
+    return c;
+}
+
+fn shade_quad(in: MeshOut, pass_id: u32) -> vec4<f32> {
+    if w.draws.w == 5u {
+        return vec4<f32>(pass_colour(pass_id, (in.info.x >> 16u) & 255u, (in.info.x >> 24u) & 1u), 1.0);
+    }
     if w.draws.w > 0u {
         return vec4<f32>(region_colour(in.info.y, w.draws.w), 1.0);
     }
@@ -345,7 +362,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
 @fragment
 fn fs_chunk(in: MeshOut) -> @location(0) vec4<f32> {
-    return shade_quad(in);
+    return shade_quad(in, 0u);
 }
 
 fn quad_band_discard(in: MeshOut, band_pass: bool) -> bool {
@@ -424,7 +441,7 @@ fn fs_quad_band_ready(in: MeshOut) -> @location(0) vec4<f32> {
     if quad_band_discard(in, false) {
         discard;
     }
-    return shade_quad(in);
+    return shade_quad(in, 1u);
 }
 
 // Second pass for seam-band coarse bricks (`TASK-S25-27` / `TASK-S25-48`): draws dithered
@@ -434,7 +451,7 @@ fn fs_quad_band(in: MeshOut) -> @location(0) vec4<f32> {
     if quad_band_discard(in, true) {
         discard;
     }
-    return shade_quad(in);
+    return shade_quad(in, 2u);
 }
 
 // Full-screen clip-Z triangles for sky-stencil masking (`stencil == 0`) around `fs_quad_band`,
