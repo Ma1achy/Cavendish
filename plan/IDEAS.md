@@ -709,3 +709,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
 - **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
 
+- **Sharper box edges at coarse levels** (TASK-S25-57): the smooth surface chamfers edges and corners at levels ≥ 2 (a level-3 box loses up to 4.6 % of its volume) because the Sobel normals blur at edge cells; a QEF over the crossings of the edge's own cells (feature normals from the quadric) would keep the corner. The parent link already carries a feature flag.
+- **Mesh a brick's missing neighbour as a skirt** (TASK-S25-57): a brick whose neighbour is not made is open at that face; a skirt of the neighbour's own parent cells would close it without waiting.
