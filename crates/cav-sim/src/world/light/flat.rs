@@ -33,14 +33,17 @@
 //! **The twin.** [`FlatLight::ambient_cube`] runs the cut and the leaf evaluator over these
 //! arrays in `f32` with the shader's own function names and steps, so that the layout and the
 //! arithmetic are tested on the CPU (against [`LightScene::ambient_cube`] to `2^-10`) and the
-//! WGSL is a transliteration. What it does not do, by design, is shadows (TASK-S21-11): the
-//! volume is the **unshadowed** field; the plane rule, the far rule, the cap that raises `ε` and
-//! the leaf rules are the reference's.
+//! WGSL is a transliteration. **Shadows** (TASK-S21-11) are optional ([`Shadows`]): with none the
+//! volume is the **unshadowed** field; with a [`BlockGrid`](super::shadow::BlockGrid) the leaf
+//! rays and the adaptive rule of the reference run over the integer march of
+//! [`shadow`](super::shadow), as the shader's do. The plane rule, the far rule, the cap that
+//! raises `ε` and the leaf rules are the reference's.
 //!
 //! Frames and units: metres from the grid's origin (`LightParams::origin`), x east, y north, z up;
 //! radiance relative to the look's reference white; irradiance in radiance · steradians.
 
-use super::{DIRECT, Group, LightScene, UNIT};
+use super::shadow::BlockGrid;
+use super::{DIRECT, Group, LightScene, STRATA, UNIT};
 
 /// Words in a node's record: four `vec4<u32>` rows of four, sixteen in all (one spare row).
 pub const NODE_WORDS: usize = 64;
@@ -95,6 +98,47 @@ pub struct FlatCube {
     pub epsilon: f32,
     /// Whether some colour was still over the cap at the largest `ε` tried.
     pub over_cap: bool,
+}
+
+/// How a node's faces are asked about the shadows (the controls plant the others).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayRule {
+    /// The reference's: `strata` rays a lobe that faces the point, the node split where they
+    /// disagree.
+    Adaptive,
+    /// A control: one ray, to a face chosen by a hash of the point, for the whole node, which is
+    /// used or dropped on its answer.
+    OneHashed,
+}
+
+/// The shadows a cell's rays are cast through, and the rule they are cast by.
+#[derive(Clone, Copy, Debug)]
+pub struct Shadows<'a> {
+    /// The level's window of blocks.
+    pub grid: &'a BlockGrid,
+    /// Rays a lobe in the adaptive rule (the reference's [`STRATA`]; 1 is a control).
+    pub strata: u32,
+    /// The rule.
+    pub rule: RayRule,
+}
+
+impl<'a> Shadows<'a> {
+    /// The reference's rule over `grid`.
+    #[must_use]
+    pub fn new(grid: &'a BlockGrid) -> Self {
+        Self { grid, strata: STRATA as u32, rule: RayRule::Adaptive }
+    }
+}
+
+/// What the rays of a cell cost: the shader's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RayStats {
+    /// Rays cast.
+    pub rays: u32,
+    /// Blocks they visited.
+    pub steps: u32,
+    /// Rays that ended at the range, not at their target.
+    pub clipped: u32,
 }
 
 /// The records' words for a node of `nodes`, as `vec4` rows.
@@ -404,8 +448,33 @@ impl FlatLight {
         [self.nf(g, word), self.nf(g, word + 1), self.nf(g, word + 2)]
     }
 
-    /// One face of a leaf group, at `p`, into `acc` (the six faces' irradiance).
-    fn add_leaf(&self, face: usize, p: [f32; 3], pitch: f32, acc: &mut [f32; 6]) {
+    /// Whether the way from `ph` to the air in front of `face` (the cell of a volume cell) is
+    /// clear of the blocks of `sh`.
+    fn clear(&self, face: usize, ph: [i32; 3], sh: &Shadows<'_>, st: &mut RayStats) -> bool {
+        let a = self.faces[face * FACE_VECS];
+        let lobe = a[3] as usize;
+        let cell = [a[0] as i32, a[1] as i32, a[2] as i32];
+        let front = if lobe == 6 { cell } else { [0, 1, 2].map(|k| cell[k] + NORMALS[lobe][k] as i32) };
+        let ray = sh.grid.cast(ph, front.map(|c| 2 * c + 1));
+        st.rays += 1;
+        st.steps += ray.steps;
+        st.clipped += u32::from(ray.clipped);
+        !ray.blocked
+    }
+
+    /// One face of a leaf group, at `p` (`ph` in half-voxels), into `acc` (the six faces'
+    /// irradiance); with `sh`, only if its ray is clear.
+    #[allow(clippy::too_many_arguments)] // the shader's own parameter list, kept one for one
+    fn add_leaf(
+        &self,
+        face: usize,
+        p: [f32; 3],
+        ph: [i32; 3],
+        pitch: f32,
+        acc: &mut [f32; 6],
+        sh: Option<&Shadows<'_>>,
+        st: &mut RayStats,
+    ) {
         let normals = self.normals();
         let a = self.faces[face * FACE_VECS];
         let radiance = f32::from_bits(self.faces[face * FACE_VECS + 1][0]);
@@ -422,12 +491,53 @@ impl FlatLight {
         }
         let u = sub(p, centre);
         let r2 = dot(u, u);
+        let mut e = [0.0f32; 6];
+        let mut any = false;
         for (i, n) in normals.iter().enumerate() {
-            acc[i] += if lobe == 6 {
+            e[i] = if lobe == 6 {
                 isotropic_point(p, *n, centre, 6.0 * pitch * pitch) * (radiance / 6.0)
             } else {
                 face_irradiance(p, *n, centre, pitch, lobe, r2) * radiance
             };
+            any |= e[i] != 0.0;
+        }
+        if !any || sh.is_some_and(|sh| !self.clear(face, ph, sh, st)) {
+            return;
+        }
+        for (a, e) in acc.iter_mut().zip(e) {
+            *a += e;
+        }
+    }
+
+    /// The `k`-th face (in the order the reference walks them) of lobe `lobe` below group `g`.
+    fn nth_face(&self, mut g: usize, lobe: usize, mut k: u32) -> Option<usize> {
+        loop {
+            let total = row(&self.nodes, g, W_TOTAL) as usize;
+            if total <= DIRECT {
+                let first = row(&self.nodes, g, W_FACE) as usize;
+                let mut seen = 0;
+                for f in first..first + total {
+                    if self.faces[f * FACE_VECS][3] as usize == lobe {
+                        if seen == k {
+                            return Some(f);
+                        }
+                        seen += 1;
+                    }
+                }
+                return None;
+            }
+            let first = row(&self.nodes, g, W_LO + 3) as usize;
+            let n = row(&self.nodes, g, W_HI + 3) as usize;
+            let mut next = None;
+            for c in first..first + n {
+                let count = row(&self.nodes, c, W_COUNTS + lobe);
+                if k < count {
+                    next = Some(c);
+                    break;
+                }
+                k -= count;
+            }
+            g = next?;
         }
     }
 
@@ -452,8 +562,35 @@ impl FlatLight {
         3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap)
     }
 
+    /// The node's analytic light at `p`, added to `acc`.
+    fn add_node(&self, g: usize, p: [f32; 3], acc: &mut [f32; 6]) {
+        for (i, n) in self.normals().iter().enumerate() {
+            let mut e = 0.0;
+            for (l, normal) in NORMALS.iter().enumerate() {
+                let w = self.nf(g, 4 + 4 * l + 3);
+                if w != 0.0 {
+                    e += lambert_point(p, *n, self.vec3(g, 4 + 4 * l), *normal, w);
+                }
+            }
+            let w = self.nf(g, 4 + 4 * 6 + 3);
+            if w != 0.0 {
+                e += isotropic_point(p, *n, self.vec3(g, 4 + 4 * 6), w);
+            }
+            acc[i] += e;
+        }
+    }
+
     /// One colour's light at `p` with the cut at `eps`: the six faces and how many groups it used.
-    fn cut(&self, colour: usize, p: [f32; 3], ph: [i32; 3], eps: f32) -> ([f32; 6], u32) {
+    #[allow(clippy::too_many_lines)]
+    fn cut(
+        &self,
+        colour: usize,
+        p: [f32; 3],
+        ph: [i32; 3],
+        eps: f32,
+        sh: Option<&Shadows<'_>>,
+        st: &mut RayStats,
+    ) -> ([f32; 6], u32) {
         let pitch = self.pitch as f32;
         let mut acc = [0.0f32; 6];
         let mut nodes = 0u32;
@@ -467,7 +604,7 @@ impl FlatLight {
             if total <= DIRECT {
                 let first = row(&self.nodes, g, W_FACE) as usize;
                 for f in first..first + total {
-                    self.add_leaf(f, p, pitch, &mut acc);
+                    self.add_leaf(f, p, ph, pitch, &mut acc, sh, st);
                 }
                 continue;
             }
@@ -479,51 +616,102 @@ impl FlatLight {
             }
             // The lobes that face the point, judged from the centroid.
             let x = self.vec3(g, 0);
-            let mut facing = 0u32;
+            let mut facing_lobe = [false; 7];
+            facing_lobe[6] = true;
+            let mut facing = row(&self.nodes, g, W_COUNTS + 6);
             for (l, normal) in NORMALS.iter().enumerate() {
                 if dot(*normal, sub(p, x)) > 0.0 {
+                    facing_lobe[l] = true;
                     facing += row(&self.nodes, g, W_COUNTS + l);
                 }
             }
-            facing += row(&self.nodes, g, W_COUNTS + 6);
             if facing == 0 {
                 continue;
             }
-            nodes += 1;
-            for (i, n) in self.normals().iter().enumerate() {
-                let mut e = 0.0;
-                for (l, normal) in NORMALS.iter().enumerate() {
-                    let w = self.nf(g, 4 + 4 * l + 3);
-                    if w != 0.0 {
-                        e += lambert_point(p, *n, self.vec3(g, 4 + 4 * l), *normal, w);
+            let Some(sh) = sh else {
+                nodes += 1;
+                self.add_node(g, p, &mut acc);
+                continue;
+            };
+            if facing as usize <= DIRECT {
+                for (l, &on) in facing_lobe.iter().enumerate().filter(|(_, on)| **on) {
+                    debug_assert!(on);
+                    for k in 0..row(&self.nodes, g, W_COUNTS + l) {
+                        if let Some(f) = self.nth_face(g, l, k) {
+                            self.add_leaf(f, p, ph, pitch, &mut acc, Some(sh), st);
+                        }
                     }
                 }
-                let w = self.nf(g, 4 + 4 * 6 + 3);
-                if w != 0.0 {
-                    e += isotropic_point(p, *n, self.vec3(g, 4 + 4 * 6), w);
+                continue;
+            }
+            // Rays: `strata` a lobe that faces the point, at both ends of its run of faces and
+            // between (or, as a control, one for the whole node).
+            let (mut lit, mut asked) = (0u32, 0u32);
+            match sh.rule {
+                RayRule::Adaptive => {
+                    for (l, &on) in facing_lobe.iter().enumerate() {
+                        let n = row(&self.nodes, g, W_COUNTS + l);
+                        if !on || n == 0 {
+                            continue;
+                        }
+                        for j in 0..sh.strata {
+                            let k = if sh.strata == 1 { (n - 1) / 2 } else { j * (n - 1) / (sh.strata - 1) };
+                            let f = self.nth_face(g, l, k).expect("a rank below the count");
+                            lit += u32::from(self.clear(f, ph, sh, st));
+                            asked += 1;
+                        }
+                    }
                 }
-                acc[i] += e;
+                RayRule::OneHashed => {
+                    let mut k = hash_unit(ph) % facing;
+                    for (l, &on) in facing_lobe.iter().enumerate() {
+                        let n = row(&self.nodes, g, W_COUNTS + l);
+                        if !on {
+                            continue;
+                        }
+                        if k < n {
+                            let f = self.nth_face(g, l, k).expect("a rank below the count");
+                            lit += u32::from(self.clear(f, ph, sh, st));
+                            asked += 1;
+                            break;
+                        }
+                        k -= n;
+                    }
+                }
+            }
+            if lit == asked {
+                nodes += 1;
+                self.add_node(g, p, &mut acc);
+            } else if lit > 0 && sh.rule == RayRule::Adaptive {
+                stack.extend(first_child..first_child + child_count);
             }
         }
         (acc, nodes)
     }
 
     /// The ambient cube at the point `ph` half-voxels from the grid's origin on each axis (a
-    /// volume cell's centre is `(2 i + 1) · cell` there, `cell` its side in voxels).
+    /// volume cell's centre is `(2 i + 1) · cell` there, `cell` its side in voxels), unshadowed.
     #[must_use]
     pub fn ambient_cube(&self, ph: [i32; 3]) -> FlatCube {
+        self.ambient_cube_with(ph, None).0
+    }
+
+    /// The same, with the rays of `sh` (if any), and what they cost.
+    #[must_use]
+    pub fn ambient_cube_with(&self, ph: [i32; 3], sh: Option<&Shadows<'_>>) -> (FlatCube, RayStats) {
         let h = (0.5 * self.pitch) as f32;
         let p = ph.map(|v| v as f32 * h);
         let mut faces = [[0.0f32; 3]; 6];
         let mut nodes = 0;
         let mut epsilon = self.epsilon;
         let mut over_cap = false;
+        let mut st = RayStats::default();
         for c in 0..3 {
             let mut eps = self.epsilon;
             let mut found = None;
             let mut over = false;
             for _ in 0..64 {
-                let r = self.cut(c, p, ph, eps);
+                let r = self.cut(c, p, ph, eps, sh, &mut st);
                 if r.1 <= self.max_nodes {
                     found = Some(r);
                     break;
@@ -531,7 +719,7 @@ impl FlatLight {
                 over = true;
                 eps *= 2.0;
             }
-            let (acc, n) = found.unwrap_or_else(|| self.cut(c, p, ph, eps));
+            let (acc, n) = found.unwrap_or_else(|| self.cut(c, p, ph, eps, sh, &mut st));
             for (face, &e) in faces.iter_mut().zip(&acc) {
                 face[c] = e;
             }
@@ -539,6 +727,16 @@ impl FlatLight {
             epsilon = epsilon.max(eps);
             over_cap |= over;
         }
-        FlatCube { faces, nodes, epsilon, over_cap }
+        (FlatCube { faces, nodes, epsilon, over_cap }, st)
     }
+}
+
+/// A number from a point (the control's hash, PCG's output step over the three indices).
+fn hash_unit(ph: [i32; 3]) -> u32 {
+    let mut x = (ph[0] as u32).wrapping_mul(73_856_093)
+        ^ (ph[1] as u32).wrapping_mul(19_349_663)
+        ^ (ph[2] as u32).wrapping_mul(83_492_791);
+    x = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277_803_737);
+    (x >> 22) ^ x
 }
