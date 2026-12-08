@@ -57,14 +57,14 @@ geoana and Fatiando's prism, three packages with different authors, are within 5
 other at 100 sizes ($6.1$--$6.4\times10^{-9}$): geoana's and Fatiando's source evaluate the same Nagy
 corner antiderivative of $1/r$.
 
-\begin{table}[tbp]\centering\tiny
+\begin{table}[tbp]\centering\scriptsize
 \caption{Relative error of $\mathbf{g}$ against a 40-digit evaluation, worst of three directions, at distance
 $R$ from the body's centre. ``W\&S'': eq.~(\ref{eq:result}) as published (log of a ratio, triple product), numpy.
 Prism codes run the aligned boxes only; GraPly convex bodies only; Fatiando's polygonal prism gives
 $g_z$ where the point is above the top face, and its column is the error of $g_z$ alone. Mascon: $32^3$
 points per side, mass scaled to the exact volume. \tagM, \texttt{docs/research/paper-codes/errors.json}.}\label{tab:codes2}
 \setlength\tabcolsep{3pt}
-\input{sections/codes-far.tex}
+\resizebox{\linewidth}{!}{\input{sections/codes-far.tex}}
 \end{table}
 
 \begin{table}[tbp]\centering\small
@@ -80,7 +80,7 @@ worst of three directions). 2 is the class of an edge-sized largest term, 3 of a
 dotted lines are $\varepsilon(R/s)^2$ and $\varepsilon(R/s)^3$ with $s=1$~m. (d) By distance from an edge of
 the aligned cube; a value is drawn at 1 where a code returned NaN or infinity. The point mass and the
 mascon have no rounding to speak of: their error is the truncation of the model, and the mascon of the
-aligned cube is exact to rounding beyond 30 sizes. \tagM}
+aligned cube is at rounding from 100 sizes. \tagM}
 \label{fig:codes2}
 \end{figure}
 

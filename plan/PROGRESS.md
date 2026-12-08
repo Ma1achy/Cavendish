@@ -15,6 +15,10 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
+
+`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
+
 ## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
 
 `docs/research/lod-transitions.md` (+ `lod-transitions/lod_audit.py`, CPU): the owner's six complaints (a)–(f) traced to file:line. Two roots: coarse cells are occupied by *any cover* (surface up to a cell
