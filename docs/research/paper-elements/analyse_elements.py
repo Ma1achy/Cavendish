@@ -108,6 +108,7 @@ axs[0].set_ylabel("relative error of U")
 axs[0].legend(frameon=False, loc="upper left")
 fig.tight_layout()
 fig.savefig(os.path.join(HERE, "figures/rod.pdf"))
+_ = fig.savefig(os.path.join(os.environ.get("PNGDIR", HERE), "rod.png"), dpi=130) if os.environ.get("PNGDIR") else None
 plt.close(fig)
 
 fig, axs = plt.subplots(1, 2, figsize=(7.2, 2.9))
@@ -123,12 +124,16 @@ axs[0].set_xlabel("R / s (centre to point over diameter)")
 axs[0].set_ylabel("relative error")
 axs[0].set_ylim(1e-17, 10)
 axs[0].legend(frameon=False, fontsize=6, loc="upper left")
-for sn, col in (("square", BLUE), ("pentagon", GREEN)):
-    for fam, mk in (("above_centre", "o"), ("above_edge", "s"), ("above_vertex", "^"), ("in_plane_outside_edge", "D")):
-        rows = sorted([r for r in sheet if r["sheet"] == sn and r["family"] == fam and r["d_over_diam"] <= 1], key=lambda r: r["d_over_diam"])
-        axs[1].loglog([r["d_over_diam"] for r in rows], [max(r["U_err"], 1e-17) for r in rows], mk + "-", color=col, ms=3, lw=0.6, alpha=0.8)
+for fam, mk, ls in (("above_centre", "o", "-"), ("generic", "D", "-")):
+    rows = sorted([r for r in sheet if r["sheet"] == "square" and r["family"] == fam and r["d_over_diam"] <= 1 and r["R_over_diam"] <= 1 and "omega_control_err" in r], key=lambda r: r["d_over_diam"] if fam != "generic" else r["R_over_diam"])
+    xs = [r["d_over_diam"] if fam != "generic" else r["R_over_diam"] for r in rows]
+    axs[1].loglog(xs, [max(r["g_err"], 1e-17) for r in rows], mk + ls, color=BLUE, ms=3, lw=0.8, label=f"engine, foot fan ({fam.replace('_', ' ')})")
+    axs[1].loglog(xs, [max(r["omega_control_err"], 1e-17) for r in rows], mk + "--", color=ORANGE, ms=3, lw=0.8, label=f"corner fan ({fam.replace('_', ' ')})")
+axs[1].legend(frameon=False, fontsize=6, loc="upper right")
+axs[1].set_ylabel("relative error of the normal attraction")
 axs[1].axhline(200 * EPS, color=GREY, lw=0.8, ls=":")
-axs[1].set_xlabel("distance from the sheet / s (blue square, green pentagon)")
+axs[1].set_xlabel("height above the 1 m square (on a fan diagonal) / s")
 axs[1].set_ylim(1e-17, 10)
 fig.tight_layout()
 fig.savefig(os.path.join(HERE, "figures/sheet.pdf"))
+_ = fig.savefig(os.path.join(os.environ.get("PNGDIR", HERE), "sheet.png"), dpi=130) if os.environ.get("PNGDIR") else None

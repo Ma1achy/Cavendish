@@ -83,3 +83,10 @@ Added 8 Dec 2026. None moves a tolerance; each says what the first run showed an
   finite number), the sheet's normal attraction on its plane (±π–2π, neither limit nor their mean), and the
   loss of digits within 1e-8 sizes of the plane beside a fan diagonal; plus, for the rod, `g` and `T` lost
   `ε r/d` between the ends even for an axis rod (the cancellation of `e₁ + e₂`).
+- **S3's absolute number was too high.** The control (triple-product numerator) is 105–495 times worse than the
+  engine at R/s = 1e3 (need ≥ 10: passes) but reaches 2.5–3.0e-8 at 1e5, not the > 1e-6 written (that figure assumed the
+  engine's documented `ε (R/s)²` for the control with the constant 100; the control's measured constant is about 3 ε).
+- **D1 by an independent method reached 3e-13, not 1e-30.** The independent evaluation is the f64 multipole series, so
+  its own rounding and truncation set the agreement (2.8e-13 at R/s = 3 with L = 16; 3e-16 at 10 and 100). The two closed
+  forms (textbook edges and line class) agree with each other to 1e-54 at 60 digits, and an error in either
+  derivation would show as a difference of order 1e-3. A 40-digit quadrature was not run.

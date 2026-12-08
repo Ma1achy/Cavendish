@@ -201,6 +201,31 @@ def control_U(verts, p):
     return edges - abs(h) * abs(om) if h != 0 else edges
 
 
+def control_omega(verts, p):
+    """|ω| by the corner fan (apex at the first corner, h·2A numerator): the engine's form before the foot fan,
+    in plain f64. Its arctangent denominator cancels beside a fan diagonal near the sheet."""
+    sub = lambda a, b: [x - y for x, y in zip(a, b)]
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    m = len(verts)
+    raw = [0.0] * 3
+    for i in range(m):
+        c = cross(verts[i], verts[(i + 1) % m])
+        raw = [x + y for x, y in zip(raw, c)]
+    nn = math.sqrt(dot(raw, raw))
+    n = [x / nn for x in raw]
+    h = -dot(sub(p, verts[0]), n)
+    r0 = sub(verts[0], p)
+    l0 = math.sqrt(dot(r0, r0))
+    om = 0.0
+    for k in range(1, m - 1):
+        ra, rb = sub(verts[k], p), sub(verts[k + 1], p)
+        la, lb = math.sqrt(dot(ra, ra)), math.sqrt(dot(rb, rb))
+        area2 = dot(n, cross(sub(verts[k], verts[0]), sub(verts[k + 1], verts[0])))
+        om += 2.0 * math.atan2(h * area2, l0 * la * lb + l0 * dot(ra, rb) + la * dot(rb, r0) + lb * dot(r0, ra))
+    return abs(om)
+
+
 def sheet_study():
     rows = []
     for name, verts in SHEETS.items():
@@ -225,6 +250,14 @@ def sheet_study():
                 row["U_control_err"] = float("nan")
             if g is not None:
                 row["g_err"] = relvec(r[1:4], g)
+                vm = [mpv(v) for v in verts]
+                raw = [mp.mpf(0)] * 3
+                for i in range(len(vm)):
+                    raw = [a + b for a, b in zip(raw, refs.cross(vm[i], vm[(i + 1) % len(vm)]))]
+                nref = refs.unit(raw)
+                om_ref = abs(refs.dot(g, nref))
+                if om_ref > 0.1:
+                    row["omega_control_err"] = float(abs(mp.mpf(control_omega(verts, pf)) - om_ref) / om_ref)
             rows.append(row)
     return rows
 

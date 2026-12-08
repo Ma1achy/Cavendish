@@ -1,0 +1,183 @@
+% Proposed text for the polyhedral-gravity paper: rods, sheets and polynomial density as further elements of the same
+% stability argument. Self-contained: a subsection (\S\ref{sec:elements}) that fits after \S\ref{sec:stability} or
+% as a section of its own if the paper is split. Figures and tables are in sections/elements/ (elements-rod.pdf,
+% elements-sheet.pdf, elements-density.pdf, tab-rodsheet.tex, tab-density.tex), written by
+% docs/research/paper-elements/make_section_assets.py. Needs the macros \tagM, \tagD, \vr, \vn of paper.tex and the
+% entries of elements.bib. Every number is in docs/research/paper-elements.md with its source file. Not for merging
+% without a read by the author: the owner decides what goes in and where.
+
+\subsection{Three more elements: the rod, the sheet and a density that varies}\label{sec:elements}
+
+The stability result of \S\ref{sec:stability} is a statement about how a closed form is \emph{written}: a sum of
+terms of the size of the answer, each formed without a subtraction of nearly equal numbers, has a rounding error of
+$\varepsilon$ times its largest term. This subsection applies it to three further elements that a world of masses
+needs and that share the polyhedron's structure: a rod (an edge with a line density), a polygon sheet (a face with a
+surface density) and a polyhedron whose density is a polynomial in position. All three are in Cavendish
+(\texttt{cav-core}), the first two as analytic bodies and the third as the linear-density kernel of the polyhedral
+module. The references are 80-digit values by mpmath, from the surface of each element to $10^{6}$ lengths and on it;
+the controls are the textbook forms. Pass criteria were written before any measurement
+(\texttt{docs/research/paper-elements/criteria.md}); where a first run broke one, the note says which and why.
+
+\paragraph{The rod.} A segment of length $L$ and line density $\lambda$ has the potential of Werner and Scheeres
+\citep[eq.~7]{werner1997},
+$U=\lambda\ln\frac{s+L}{s-L}=2\lambda L\,R_C\!\bigl(s^2,(s-L)(s+L)\bigr)$, $s=r_1+r_2$ (the sum of the distances to
+the ends), the second form by \citet[eq.~71]{carlson1995}. The logarithm as written loses every digit beside the rod,
+where $s-L$ is a difference of nearly equal numbers, and $\varepsilon s/L$ far from it. With the signed projections
+$t_1=(\mathbf p-\mathbf a)\cdot\hat u$ and $t_2=(\mathbf b-\mathbf p)\cdot\hat u$ and $d$ the distance from the
+rod's line, $r-t=d^2/(r+t)$ for $t\ge0$ and $r-t$ is itself a sum of positive numbers otherwise, so
+$s-L=(r_1-t_1)+(r_2-t_2)$ is a sum of positive terms whichever way the point lies. This is the edge logarithm of
+eq.~(\ref{eq:hk}) with the rod as its own element. The attraction and the gradient tensor carry the sum of the two
+unit vectors $\mathbf e_1+\mathbf e_2$ from the ends to the point, and between the ends their components along the
+rod nearly cancel (to $d^2/r^2$); formed as the sum, $\mathbf g$ and $T$ lose $\varepsilon r/d$ even for a rod
+along an axis, which is the first thing the measurement found (3--6$\times10^{-9}$ at $d=10^{-8}L$). Writing
+$t/r=\pm\bigl(1-d^2/(r(r+|t|))\bigr)$ makes the difference of the two components a difference of the small parts
+$d^2/(r(r+t))$, which has no cancellation of the order of the terms; and taking the part of the point across the
+rod from the nearer end, whose rounding is relative to its own size, removes the $\varepsilon r_{\rm far}/d$ that
+using one fixed end gave beyond the other end. Measured over 19 distances from $10^{-12}L$ to $10^{6}L$, broadside,
+beyond an end, across an end and in a generic direction (Figure~\ref{fig:elements-rod}, Table~\ref{tab:elements}):
+for a rod whose direction is exact $U$, $\mathbf g$ and $T$ are within $5\times10^{-16}$, $5\times10^{-16}$ and
+$7\times10^{-16}$ at every point \tagM; for a rod whose direction is rounded they follow $\varepsilon\,r/d$, with $r$ the
+distance from the nearer end, at $3$, $5$ and $7$ times that bound, which is the conditioning of subtracting the
+point from a rounded end and no form removes it \tagM. The textbook logarithm is wrong by $3\times10^{-3}$
+beside the rod and by $4\times10^{-11}$ at $10^{6}L$. On the rod the potential is infinite: the code returns a huge
+finite number on the segment and NaN at an end, not an ordinary one, and says so
+(\texttt{rod\_potential\_or\_infinite}).
+
+\paragraph{The sheet.} One face of the polyhedral form, $U=\sigma\bigl[\sum_e(\hat{\boldsymbol\nu}_e\!\cdot\!\vr_e)L_e-h\omega\bigr]$
+\citep[eq.~8]{werner1997}, with $L_e$ the rod potential per unit density, $h$ the height above the plane and $\omega$
+the signed solid angle by the van Oosterom--Strackee arctangent \citep{vanoosterom1983}, its numerator written
+$h\cdot2A$ from the triangle's own corners as in eq.~(\ref{eq:vos}). Three behaviours the polyhedron does not meet
+were found by measuring on and beside the sheet, and were wrong in the code until fixed. (i) On an edge or at a corner
+the edge term is a vanishing factor times an infinite logarithm; the code added the logarithm's clamped value and
+returned NaN at a corner and $-1687$ for $3.07$ at an edge midpoint of a tilted pentagon. As for a face of the
+polyhedron, a term whose logarithm is infinite is left out; $U$ is then within $5\times10^{-16}$ on an edge or
+corner. (ii) The sheet's normal attraction jumps by $4\pi\sigma$ through it. On the sheet the code returned a value of
+magnitude $0$, $\pi$ or $2\pi$ (measured on a square and a pentagon), depending on which fan triangle held the point
+and the sign of a rounding; as for a face of the polyhedron, a point within
+$8\varepsilon(|\mathbf p|+s)$ of the plane now has $\omega=0$, the mean of the two limits. (iii) The fan of
+triangles from a corner puts diagonals through the sheet, and the arctangent's denominator cancels to $h/s$ of its
+terms beside one: the normal attraction at $10^{-12}$ of a diameter from the centre of a square (on a diagonal) was wrong by
+$2.5\times10^{-5}$ straight above it and $7\times10^{-5}$ in a generic direction \tagM. Within a quarter of the sheet's size of its plane the angle is now summed from the point's
+foot on the plane, whose fan has no diagonal near the point; farther away the corner fan's $h\cdot2A$ numerator is
+used, since the foot fan's would cancel by $R/s$. Measured, on a square and an irregular tilted pentagon
+(Figure~\ref{fig:elements-sheet}): $U$ is within $1\times10^{-15}$ at every distance within one diameter and on the
+sheet \tagM, $\mathbf g$ to $\varepsilon r/d$ beside an edge. Far away the error grows as $\varepsilon R/s$, not the
+$\varepsilon(R/s)^2$ of the polyhedron: the fitted slope from $10^{2}$ to $10^{5}$ diameters is $0.8$--$1.3$ for $U$ and
+$1.0$ for $\mathbf g$ (error $9\times10^{-11}$ and $3\times10^{-10}$ at $10^{6}$ diameters), against $1.7$--$2.1$ for
+the triple-product control (which is $8\times10^{-6}$--$2.5\times10^{-5}$ there) \tagM. A sheet therefore needs no hand-over to its
+moments within the spec's range ($\pm10^{6}$ m); there is no cancellation between faces to make the second power.
+
+\paragraph{A density that varies: where the far field fails and what replaces it.} For $\rho(\mathbf x)=\rho_P+\mathbf g\cdot\vr
++\tfrac12\vr^{\mathsf T}\!H\vr$ about the field point $P$ ($\vr=\mathbf x-P$, $\rho_P=\rho(P)$, $\mathbf g=\nabla\rho(P)$),
+\begin{equation}
+U=\rho_P I+\mathbf g\cdot\mathbf W+\tfrac12 H\!:\!Q,\quad I=\!\int\!\frac{dV}{r},\;\mathbf W=\!\int\!\frac{\vr\,dV}{r},\;Q=\!\int\!\frac{\vr\vr^{\mathsf T}dV}{r},
+\label{eq:poly}
+\end{equation}
+which for linear density is Holstein's split \citep{holstein2003} and for higher orders that of
+\citet{ren2018} and \citet{durso2017}. The three volume integrals reduce to faces and edges by the divergence
+theorem on $\nabla\!\cdot(\vr/r)=2/r$, $\nabla r=\vr/r$, $\partial_j(r_ir)=\delta_{ij}r+r_ir_j/r$ and $\nabla\!\cdot(\vr\,r)=4r$:
+\begin{align}
+I&=\tfrac12\textstyle\sum_f h_fF_f, & \mathbf W&=\textstyle\sum_f \vn_fG_f, \notag\\
+Q_{ij}&=\textstyle\sum_f n_{fj}\bigl[h_fn_{fi}G_f+\tfrac13\sum_e\nu_{ei}K_e\bigr]-\tfrac14\delta_{ij}\textstyle\sum_f h_fG_f, &&\label{eq:poly-reduce}
+\end{align}
+with $F_f=\int_f\!dS/r=\sum_e(\hat{\boldsymbol\nu}_e\!\cdot\!\vr_e)L_e-|h_f|\Omega_f$ (the face term of the uniform case),
+$G_f=\int_f r\,dS=\tfrac13\bigl[\sum_e(\hat{\boldsymbol\nu}_e\!\cdot\!\vr_e)J_e+h_f^2F_f\bigr]$ and edge integrals
+$L_e=\int_e dl/r$, $J_e=\int_e r\,dl$, $K_e=\int_e r^3dl$ along the edge's line; the last two follow from the plane
+identities $\nabla_\xi\!\cdot(\boldsymbol\xi\,r)=3r-h^2/r$ and $\nabla_\xi r^3=3r\boldsymbol\xi$ \tagD. Every term of
+eq.~(\ref{eq:poly}) is larger than the sum. A degree-$k$ monomial of $\vr$ contributes $O(R^{k-1}s^3)$ to the sum
+of its integral while the true $U\approx\bar\rho V/R$; the split therefore multiplies the rounding of the uniform
+pieces by $(R/s)^k$ and the error grows as $\varepsilon(R/s)^{\kappa}$ with $\kappa=2+k$ for edge functions of the
+line class (the artanh form) and $3+k$ for the vertex class (the logarithm of $t+r$), after
+\citet{holstein2003} and \citet{holstein1996} \tagD. Measured on a scalene tetrahedron over 12 directions and
+$R/s=1.1$--$10^{6}$ ($s$ the largest distance of a corner from the centroid), against the same formulas at 140 digits
+(which agree to $10^{-54}$ or better between the two edge forms at 60 digits, and to $3\times10^{-16}$--$3\times10^{-13}$ with an independent
+multipole evaluation), the fitted exponents (median, range over directions) are: linear, vertex class $3.84$
+($3.58$--$4.19$); linear, line class $2.80$ ($2.39$--$3.41$); quadratic, vertex class $4.82$ ($4.39$--$5.40$);
+quadratic, line class $4.97$ ($4.69$--$5.29$) \tagM. The engine's linear-density kernel, in Rust, gives $2.98$
+($2.65$--$3.24$) and the same errors as the Python port to $2\times10^{-14}$ at $R/s\le5.6$, and keeps $10^{-9}$ in $U$ to
+$R/s=178$ and in $\mathbf g$ to $100$ (four distances a decade) (Table~\ref{tab:elements-density}). The quadratic's line-class exponent is the
+vertex class's: $K_e$ is formed as $\tfrac14(t_bb^3-t_aa^3)+\tfrac34r_0^2J_e$, a difference, and has no line-class form
+here; whether one lowers $\kappa$ to 4 is the prediction of the argument above and is not tested.
+
+The far field of a polynomial density needs no closed form. With $\mathbf d=\mathbf x-\mathbf c$ about the centroid and
+$\hat u=(P-\mathbf c)/R$, $1/|\vr|=\sum_n|\mathbf d|^nP_n(\hat d\!\cdot\!\hat u)/R^{n+1}$ converges for $R>s$, so
+\begin{equation}
+U=\sum_{n\le L}R^{-(n+1)}\!\int\rho(\mathbf x)\,\Pi_n(\mathbf d)\,dV+O\!\bigl((s/R)^{L+1}M/R\bigr),\qquad
+n\,\Pi_n=(2n-1)(\mathbf d\!\cdot\!\hat u)\Pi_{n-1}-(n-1)|\mathbf d|^2\Pi_{n-2},
+\label{eq:series}
+\end{equation}
+$\Pi_n=|\mathbf d|^nP_n$ a homogeneous harmonic polynomial of degree $n$, $M=\int|\rho|dV$. The integral is a
+polynomial of degree $n+k$ and is exact by a conical-product Gauss--Jacobi rule on the tetrahedron with positive
+weights (degree of exactness $2m-1$ with $m$ points per axis); $\Pi_n$ is formed at each node by the three-term
+recurrence, stable for $|\hat d\cdot\hat u|\le1$. All terms are bounded by $M s^n/R^{n+1}$, so no cancellation larger than
+the Legendre signs occurs and the rounding is $\varepsilon M/R$ times a constant, at every distance \tagD. Measured
+(Figure~\ref{fig:elements-density}): the error is at most $C(s/R)^{L+1}$ with $C\le8\times10^{-3}$ for $L=3$ and
+$\le6\times10^{-4}$ for $L=10$ (the moments of a tetrahedron are concentrated well inside the $s$-sphere), and below
+$10^{-10}$ from $R/s=5.6$ for $L=10$ and $3.2$ for $L=14$, at the rounding floor ($7\times10^{-16}$ for linear and
+$8\times10^{-16}$ for quadratic density) from $R/s=18$ and $5.6$ respectively, out to $10^{6}$ \tagM. Control: the same series with its moments rounded to 8 digits is wrong by $1.4\times10^{-9}$ at $10^{3}$
+sizes, so the bound can tell a wrong moment (the exact moments give $7.6\times10^{-16}$). The two regimes meet:
+the line-class closed form below $R/s=10$ and the series of order 10 above give a worst error of $1.4\times10^{-14}$
+(linear) and $6.1\times10^{-14}$ (quadratic) over $R/s=1.1$--$10^{6}$ \tagM. This is more than a body read only through the
+engine's \texttt{Moments} (mass, second and third central moments) gets: that is the series to order 3, whose error is $8\times10^{-10}$ at $R/s=56$ and
+$8\times10^{-11}$ at 100, so for a quadratic density, whose closed form is $10^{-10}$ only to $R/s=18$ ($10^{-9}$ to
+32), there is a stretch of $R/s\approx18$--$100$ in which neither read is good to $10^{-10}$. The engine's own
+switch ($20$ engine sizes, $R/s=40$) hands a linear body to a series that is good to between $8\times10^{-9}$ and $8\times10^{-10}$.
+Moments of order 6 reach $10^{-10}$ at $R/s=18$ and of order 10 at 6, so either closes the gap.
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/elements/elements-rod.pdf}
+\caption{Relative error of $U$ of a rod of length $L$ against 80 digits, broadside, beyond an end, across an end and
+in a generic direction (four markers), by distance from the rod. Left: a rod along $x$ (exact direction); right: a
+rod with a rounded direction, where the error follows $\varepsilon r/d$. Blue: the engine; orange dashed: the
+logarithm as written. The dotted line is $16\varepsilon$. \tagM, \texttt{cav-core} (\texttt{element\_sweep},
+\texttt{tests/paper\_elements.rs}).}
+\label{fig:elements-rod}
+\end{figure}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/elements/elements-sheet.pdf}
+\caption{Left: relative error of $U$ and $\mathbf g$ of a $1\,$m square and of an irregular tilted pentagon in a generic
+direction, against distance over diameter, with the face term's triple-product numerator (orange) and the
+documented $100\varepsilon(R/s)^2$ (dotted). Right: the normal attraction at a height above the square's centre
+(a fan diagonal) and in a generic direction nearby: the foot fan (blue) against the corner fan (orange), which was
+the code before. \tagM.}
+\label{fig:elements-sheet}
+\end{figure}
+
+\begin{table}[tbp]\centering\small
+\input{sections/elements/tab-rodsheet.tex}
+\caption{Worst relative error of the rod and the sheet over the sweep. Rod: 19 distances from $10^{-12}L$ to $10^{6}L$
+in four families; the second row is the largest ratio to $\varepsilon\max(1,r/d)$. Sheet: within one diameter and on it
+(a square and a pentagon; $\mathbf g$ beside an edge carries $\varepsilon r/d$), and at $10^{6}$ diameters. The control
+column is the textbook logarithm (rod), the corner fan (sheet, above the centre) and the triple-product numerator.
+\tagM.}
+\label{tab:elements}
+\end{table}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/elements/elements-density.pdf}
+\caption{Worst relative error of $U$ over 12 directions of a tetrahedron of linear (left) and quadratic (right) density,
+by distance over size $s$: the closed form (orange: vertex-class edge functions; blue: line class) and the series
+of eq.~(\ref{eq:series}) with exact moments to orders 3, 6 and 10. Dotted: $10^{-10}$. \tagM,
+\texttt{docs/research/paper-elements/density\_far.py}.}
+\label{fig:elements-density}
+\end{figure}
+
+\begin{table}[tbp]\centering\small
+\input{sections/elements/tab-density.tex}
+\caption{Worst relative error of $U$ of a tetrahedron over 12 directions at distance $R$ over size $s$ (the largest
+distance of a corner from the centroid): linear density (vertex class, line class, the engine's Rust kernel) and
+quadratic density (the Python port of both edge forms and the series of order 10). \tagM.}
+\label{tab:elements-density}
+\end{table}
+
+\paragraph{What carries over, and what does not.} The same two moves stabilise every element: form each edge and
+face term as a sum of positive parts, and take the point's part across the element from the nearer end or corner.
+What differs is the exponent. The rod is flat at every distance because it has no sum of terms; the sheet has one more
+sum than the rod and gains one power; a polyhedron has two; a density of degree $k$ adds $k$ to the polyhedron's. The
+cure is the same in each case where it is needed: past a distance the closed form's error is $\varepsilon(R/s)^{\kappa}$
+and a series with exact moments of the same density, whose error falls as $(s/R)^{L+1}$ and whose rounding does not
+grow, takes over. The hand-over is a measured number per element and order, not a constant. Not shown: one
+tetrahedron per density order and one sheet geometry beyond the square and the pentagon; the cubic order and the
+gradient tensor of the quadratic closed form; a line-class $K_e$; and the series in the engine (it is a Python
+prototype; the engine reads the far field of a graded body through its third-order moments).

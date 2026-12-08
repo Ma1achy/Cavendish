@@ -2148,3 +2148,7 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## Paper: rods, sheets and polynomial density (8 Dec 2026) — `paper/elements`
+
+`docs/research/paper-elements.md` (+ `paper-elements/`, proposed text `docs/papers/polyhedral-gravity/sections/elements.tex`): rod flat, sheet `ε R/s`, polynomial density `ε (R/s)^{2…5}` against 80 digits, a stable exact-moment far field; five defects in `rod.rs` found and fixed (sheet on an edge, corner or plane; near-plane fan; rod `g`, `T`), guarded by `crates/cav-core/tests/paper_elements.rs`; three `cav-core` tests fail on the base too (platform `sin`/`cos`).

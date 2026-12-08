@@ -143,3 +143,4 @@ axs[0].set_ylabel("worst relative error of U (12 directions)")
 axs[0].legend(frameon=False, fontsize=6, loc="upper left")
 fig.tight_layout()
 fig.savefig(os.path.join(HERE, "figures/density.pdf"))
+_ = fig.savefig(os.path.join(os.environ.get("PNGDIR", HERE), "density.png"), dpi=130) if os.environ.get("PNGDIR") else None
