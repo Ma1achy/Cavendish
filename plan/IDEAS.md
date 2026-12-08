@@ -717,6 +717,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Sharper box edges at coarse levels** (TASK-S25-57): the smooth surface chamfers edges and corners at levels ≥ 2 (a level-3 box loses up to 4.6 % of its volume) because the Sobel normals blur at edge cells; a QEF over the crossings of the edge's own cells (feature normals from the quadric) would keep the corner. The parent link already carries a feature flag.
 - **Mesh a brick's missing neighbour as a skirt** (TASK-S25-57): a brick whose neighbour is not made is open at that face; a skirt of the neighbour's own parent cells would close it without waiting.
 
+- **Count the skips of the real comparison tests** (TASK-S25-40 review, MINOR 2): `slow_compare_*` print `SKIPPED` at exit 4 and pass; the tier should count skips and flag a run where every real test skipped (research §6.4, PR-S3).
+
 ## From TASK-S6-14 (events)
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
