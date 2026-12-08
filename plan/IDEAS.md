@@ -743,3 +743,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
 - The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
 - F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
+
+## From TASK-S21-05 (voxel colour)
+- A real slope: the rule's `Steep`/`Flat` is the face's (a top is flat, a wall steep), so a gentle hill shows its stair-step walls as rock. A slope from the surface (the coarse level's normal, or the height difference of neighbouring columns, evaluated at the cell) would make rock show only where the ground is steep. Needs a per-cell normal at draw time.
+- Voxel bodies are not varied: their pipeline (`shaders.wgsl`) has no cell index in the fragment. A per-body seed in the sidecar and the same hash on the body's own cell index would give them the same look.
+- The jitter's fade with level (`1 / (1 + level)`) is a guess, to be judged by eye on the town at 100 m and 400 m; a screen-space rule (fade as the cell nears a pixel) would be exact.
+- A hue jitter (a few degrees) beside the lightness, and a per-cell jitter of the blend's height (a ragged snow line), both fields of `ColourRuleSpec`.
+- The library's materials (`scenes/materials.ron`) carry no rules; a `grass`/`rock`/`snow` set with a height ramp for the planet world.
