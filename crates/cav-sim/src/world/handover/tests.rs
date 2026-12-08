@@ -187,6 +187,7 @@ fn replay(source: &dyn CutSource, before: &[NodeKey], moves: &[Move], after: &[N
     set == after
 }
 
+#[derive(Default)]
 struct Setup {
     handover: HandoverOptions,
     cut: CutOptions,
@@ -195,18 +196,6 @@ struct Setup {
     tamper: bool,
     /// The grid the pane is made on (the test grid when `None`).
     grid: Option<WorldGrid>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            handover: HandoverOptions::default(),
-            cut: CutOptions::default(),
-            never: Vec::new(),
-            tamper: false,
-            grid: None,
-        }
-    }
 }
 
 /// Flies `camera` (frame → eye, metres) for `frames` frames after the warm-up at its first
@@ -315,10 +304,13 @@ fn wobbled(path: fn(u32) -> Vec3) -> impl Fn(u32) -> Vec3 {
     }
 }
 
-const FLIGHTS: [(&str, fn(u32) -> Vec3); 3] = [("climb", climb), ("dive", dive), ("sweep", sweep)];
+/// A camera path: the frame of the flight to the eye, metres.
+type Path = fn(u32) -> Vec3;
+
+const FLIGHTS: [(&str, Path); 3] = [("climb", climb), ("dive", dive), ("sweep", sweep)];
 
 /// Both sources under each flight: the plain slab and the slab with a wire at brick (20, 40).
-fn sources_and_flights() -> Vec<(Slab, String, fn(u32) -> Vec3)> {
+fn sources_and_flights() -> Vec<(Slab, String, Path)> {
     let mut out = Vec::new();
     for wire in [None, Some(ChunkKey::new(20, 40, 0))] {
         for (name, path) in FLIGHTS {
@@ -540,7 +532,8 @@ fn slow_the_town_flights_hold_h1_and_lt7() {
     let source = WorldCut::new(&world).expect("the town holds matter");
     let setup = Setup { grid: Some(world.grid), ..Setup::default() };
     let up = |f: u32| 2.0 + 1498.0 * f64::from(f) / 599.0;
-    let flights: [(&str, Box<dyn Fn(u32, f64) -> Vec3>); 3] = [
+    type Wobbled = Box<dyn Fn(u32, f64) -> Vec3>;
+    let flights: [(&str, Wobbled); 3] = [
         ("climb", Box::new(move |f, w| Vec3::new(w, 0.0, up(f)))),
         ("dive", Box::new(move |f, w| Vec3::new(w, 0.0, up(599 - f)))),
         ("sweep", Box::new(|f, w| Vec3::new(-400.0 + 800.0 * f64::from(f) / 599.0, w, 150.0))),
