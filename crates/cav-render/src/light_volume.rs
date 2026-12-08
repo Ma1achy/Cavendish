@@ -16,7 +16,8 @@
 //! compute ([`Fill`]): the whole box of a level the first time (coarsest level first, a few layers
 //! a frame under a budget) and the cells that entered the box when it moved. The compute pass
 //! (`light_volume.wgsl`) makes one cell a thread: the cut of the emitter tree by the rigorous gate
-//! and the leaf evaluator, in `f32`, unshadowed (S21-11 adds the shadows).
+//! and the leaf evaluator, in `f32`; with a world to see ([`LightVolume::set_shadows`], TASK-S21-11) each face is asked
+//! by a shadow ray and each node it would use whole by the adaptive four-ray rule ([`crate::light_shadow`]).
 //!
 //! **Reading** (`light_fetch.wgsl`, [`Fetch`] its twin). Eight `textureLoad`s and a trilinear mix
 //! in the shader (a hardware filter cannot wrap a toroid): at the surface point moved half a cell
@@ -32,7 +33,8 @@
 //!
 //! **Limits.** Positions are `f32` from the grid's origin (a world within a few kilometres of it
 //! keeps the cut's `0.1 %`); the scene's cut may stack at most [`MAX_STACK`] groups (checked);
-//! the unshadowed volume lights a point through walls until S21-11.
+//! with no shadows set the volume lights a point through walls; with them, a ray sees at most 63 blocks
+//! of its level (`light_shadow`), and light from farther is not shadowed.
 
 use bytemuck::{Pod, Zeroable};
 use cav_gpu::Gpu;

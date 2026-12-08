@@ -729,3 +729,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
 - Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
 - A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+
+## From TASK-S21-11 (shadows on the GPU)
+- An empty-brick skip in the shadow march (a coarse bit a brick of 8³ blocks, the fine DDA fast-forwarded across empty ones by integer division of the crossing fractions): the march visits every block of its path, at most 190; unmeasured, no card here.
+- Upload a window by slabs (the entering z-planes) instead of whole (2 MiB a move); the world is already asked only for the entering blocks.
+- Rays past the 63-block range continue in the next coarser level's window instead of ending clear (the lamp 40 m away behind a wall at the receiver's far side is not shadowed today).
+- The cap's estimate per region of the box (the cost of a cell varies with where the lamps are), instead of the largest of the last four frames' means.
+- Wire the volume into the application (S21-14): the world's occupancy as the `VoxelSource`, `LightVolume::notes()` as the badges, a `LookSpec` field for the cap; a `cav render` line for the pictures.

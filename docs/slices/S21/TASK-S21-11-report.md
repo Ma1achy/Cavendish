@@ -1,0 +1,106 @@
+# TASK-S21-11: emitter shadows and leaks on the GPU
+
+Built in a cloud session with **no GPU** (no Vulkan adapter at all, so not even a software one): the shader is
+validated as WGSL on the CPU (naga), its `f32` twin is held to the reference, the host logic is tested on the CPU,
+and the six `gpu_` tests below are **written but not run**. Design: `docs/research/emissive-light.md` §3.3, §8 (T5, T11).
+
+## What was built
+
+- `cav-sim/src/world/light/shadow.rs`: `BlockGrid`, a level's window of occupancy bits (256³ blocks of `2^level`
+  voxels, toroidal, any-cover) and `cast`, the **integer** march the shader runs: every cell centre, face front and
+  block plane is a whole number of half-voxels, so the crossing times are fractions of integers and a tie (a ray
+  through an edge or a corner) is decided, not rounded. Ends: the target (clear; the target's own block is not
+  tested), a set block (blocked), or 63 blocks from the start (clear, counted as clipped).
+- `cav-sim/src/world/light/flat.rs`: the twin gains `Shadows`, `RayRule`, `RayStats` and `ambient_cube_with`: the
+  leaf ray, `nth_face` (the k-th face of a lobe below a group, by the children's counts), and the reference's rule
+  (four rays per lobe facing the point, both ends of the run included; all clear: use the node, none: drop it,
+  else split into its children).
+- `cav-render/src/light_volume.wgsl`: the same, line for line (`shadow_ray`, `clear_face`, `nth_face`, `add_node`,
+  the cut), bindings 5 (the level's window) and 6 (counters: rays, steps, clipped, cells; one atomic add a thread).
+- `cav-render/src/light_shadow.rs`: `ShadowWindows` (only the blocks that entered are asked of a `VoxelSource`),
+  `RayCap` (cap / the largest rays a cell cost in the last four counted frames, prior 2 048), `StatsReadback`
+  (a ring of four, never waits), `notes` (the badges). `LightVolume` gained `set_shadows`, `set_ray_cap`,
+  `set_strata` (a control), `notes`, `submitted`, `totals`, `drain_stats`; `Clipmap::plan` now cuts by rows when
+  the budget is under a layer (it used to round up to a whole layer of 4 096 cells, which no cap can use).
+- Counters `light.gpu_rays`, `light.gpu_rays_clipped`, `light.shadow_blocks` (`spans.md`, `COUNTER_RULES`, scanned
+  count 44; the catalogue test passes). No span (all GPU work). Docs: `ARCHITECTURE.md`, `extending/a-material.md`.
+- Memory: nothing is in a scene spec (render resources only): three windows of 2 MiB and 16 bytes of counters;
+  `slow_the_undo_history_is_bounded_by_bytes` passes.
+
+## Criteria (written in the test headers before the first run) and results (CPU)
+
+| Criterion | Result | Control (fails the same test) |
+|---|---|---|
+| The march is the shared ray query | **0 of 20 000 rays differ** (15 000 random, 5 000 through lattice edges and corners) | a march that steps one axis of a tie at a time disagrees at some ray |
+| A coarser level is the reference over grown voxels | 0 of 8 000 differ at levels 1 and 2 | the level-0 marks answer differently |
+| A ray needs no more window than the range, and says when it stopped there | 3 000 rays identical with a window cut to `RANGE + 1`; over 500 clipped | a window 10 blocks short answers some ray differently |
+| The twin's rays are the reference's (60 lamps, walls, 400 cells, every face and colour) | excess over 2⁻¹⁰: **0**; rays **137 699 = 137 699** | unshadowed twin leaves the bound (6.3e-2 of the peak) |
+| Pillar shadow centre and width within one volume cell (2 voxels) | at the volume's own cells: dark voxels 4..10, centre 7, width 6 against (5.47, 5.17): **1.5 and 0.8** | unshadowed: no dark cell |
+| One-voxel wall, 25+ points two voxels behind | **0** (35 points) of the open value, under 2 % | unshadowed: 100 % of it |
+| Penumbra RMS ≤ 5 % of the open light (48 points; 23 at cell centres) | **0.05 %** | one ray a lobe **16.8 %**; one hash-chosen ray for the node **38.5 %** (the note's 40 %) |
+| A cell depends on the world within the range only | identical with blocks beyond it removed | an empty window differs at some cell |
+| The cap holds a frame's rays (150 lamps, 1 536 cells, counts three frames late) | cap 66 701 rays: worst frame after the fifth **1.05 ×** the cap (the first frames, before any count, 0.5 ×); 26 frames; every cell filled; the badge on while filling, off when full | no cap: one frame of **25 ×** the cap, badge silent |
+| The window follows the world | a window moved three cells equals a fresh one at every block; under a tenth of its blocks asked | the window not brought up to date differs |
+
+The brief's "one ray per node gives 40 %" is the note's audit on another bar; on this bar one ray a lobe is 16.8 %
+and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is what the control must do.
+
+## Calls worth a second look
+
+1. **The ray range is 63 blocks and past it light is unshadowed** (the note's rule: a ray leaving the occupancy is
+   unshadowed, with a badge). The ray is **truncated** at the range, not dropped, so a wall beside the cell still
+   shadows a lamp 100 blocks away. The range is in blocks of the level (63 voxels at level 0 = 16 m at 0.25 m; 126
+   and 252 voxels at levels 1 and 2) and it is what makes a cell's value a function of the world, not the camera.
+2. **Coarse levels use any-cover blocks** (1, 2, 4 voxels): a thin wall is thicker there, shadows err dark. Equal to
+   the reference run on a world with those blocks grown (tested). The target's own block is never tested.
+3. **The cap is a rule of the plan, not of the shader.** Cells are always computed at full quality, so the bytes do
+   not depend on the cap (T6); a cap changes when. The first frames use the prior (2 048 rays a cell, twice the
+   measured 1 100 on the 150-lamp scene), so they cast under the cap; a very expensive scene can still exceed it
+   until its first counts arrive (two or three frames). The estimate is the largest of the last four frames' means,
+   so one frame of dearer cells than any recent frame can exceed it a little (1.05 × measured).
+4. **No hierarchical skip.** The march visits every block of its path (at most 190). An empty-brick skip would cut
+   the cost a lot; I could not measure it here (`plan/IDEAS.md`). Nothing here claims a speed.
+5. **The windows are uploaded whole** (2 MiB) when a level's box moves; only the entering slabs are *asked of the
+   world*. A slab-wise upload is in `plan/IDEAS.md`.
+6. **Nothing in the app switches the volume on.** The brief's rows are the GPU volume; the application wiring (a
+   `LookSpec` field, the badge in the scene view, the world's occupancy as the `VoxelSource`) is S21-14. `notes()` is
+   ready for it.
+7. `Clipmap::plan` splits by rows under a layer's budget: the S21-10 tests still pass (the fixed-camera test, the
+   partial-drain test, scrolling).
+8. Pre-existing failures on this box, on `origin/main` too: `cav-sim` `dev::tests::the_s1_scene_files_are_their_builders`
+   and `spec::tests::folders_save_and_cost_nothing_unused`; `cav-prof` `slow_no_default_features_strips_symbols…`.
+   `cargo xtask quick` cannot run here (winit refuses this platform's cfg; pyright errors in
+   `python/tests/test_figures.py`): clippy and tests were run per crate (`cav-sim`, `cav-render`, `cav-prof`, `cav`).
+
+## For the coordinator on the owner's PC (nothing here has run on a GPU)
+
+Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
+
+1. `gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted`: every sampled cell within 2⁻¹⁰ of the twin;
+   the shader's ray count within 0.5 % of the twin's over a 6³ box. If it fails: the worst cell, level and face; a
+   count off by more than 0.5 % means a march or rule differs from `shadow.rs` / `flat.rs`.
+2. `gpu_a_pillars_shadow_is_where_the_geometry_puts_it`: dark cells equal the twin's (`[2, 3, 4]`).
+3. `gpu_a_one_voxel_wall_does_not_leak`.
+4. `gpu_the_penumbra_rule_holds_and_one_ray_a_lobe_does_not`.
+5. `gpu_a_cap_never_changes_what_a_cell_holds` (cap vs no cap, 70-cell scroll and back, dither control).
+6. `gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown` (2 000 lamps; it calibrates the cost of a
+   ray on the card, caps at 4 ms and asserts frames under 8 ms; the control frame of 65 536 cells must exceed 8 ms:
+   on a very fast card that control may need a larger budget, say so rather than change the cap).
+
+Also the regressions: `gpu_light` (the S21-10 tests: the bind group gained bindings 5 and 6), `gpu_world`, `gpu_glow`,
+`gpu_draw`, `gpu_far`, `gpu_memory_ledger`.
+
+## Pictures
+
+The application does not draw the volume yet (S21-14), so there is no `cav render` line; the volume itself is
+drawn by the tests. With an existing directory `D`:
+
+```
+CAV_LIGHT_PICTURES=D cargo nextest run -p cav-render --test gpu_light_shadow --no-capture
+```
+
+writes `pillar_shadowed.png`, `pillar_unshadowed.png`, `wall_shadowed.png`, `wall_unshadowed.png` (a slab of the
+volume at the lamp's level, 8 pixels a cell, gamma 2.2, scaled to the slab's brightest) and
+`walls_level0_shadowed.png`, `walls_level0_unshadowed.png`, `walls_level2_shadowed.png`,
+`walls_level2_unshadowed.png` (near, level 0, and far, level 2, of the 60-lamp room world). The pictures to look at: a
+pillar's wedge of shadow, the wall's dark half-space, the rooms lit and unlit.

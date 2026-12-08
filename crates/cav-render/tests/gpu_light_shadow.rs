@@ -34,6 +34,9 @@
 //!    in the end filled. *Control:* the same scene with the cap off, one frame of 65 536 cells,
 //!    takes over 8 ms (the test could fail).
 //!
+//! Pictures: with `CAV_LIGHT_PICTURES=<an existing directory>` the tests write a slab of the volume
+//! as a PNG (the volume lit and unlit, near and far); see [`picture`].
+//!
 //! Not run by the builder (the cloud box has no GPU): the coordinator runs them on the owner's PC.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -204,7 +207,10 @@ fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usi
 /// Fills every cell the clipmap wants at `eye` and returns the three levels' bytes.
 fn filled(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3]) -> [Vec<u8>; 3] {
     for _ in 0..16 {
-        if frame(gpu, volume, eye, 1 << 22) == 0 {
+        let fills = frame(gpu, volume, eye, 1 << 22);
+        // Each frame waited for, so that every frame's counts are kept (a busy ring drops them).
+        gpu.wait_idle().unwrap();
+        if fills == 0 {
             break;
         }
     }
@@ -217,6 +223,43 @@ fn filled(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3]) -> [Vec<u8>; 3] {
 fn excess(pairs: &[(f64, f64)]) -> f64 {
     let peak = pairs.iter().map(|p| p.0).fold(0.0, f64::max);
     pairs.iter().map(|&(w, g)| ((g - w).abs() - w.abs() / 1024.0) / peak).fold(f64::MIN, f64::max)
+}
+
+/// Writes a picture of one slab of a level (the cells `x`, `y` of the level's box at cell
+/// height `z`, `face`'s colour, scaled to the slab's brightest, gamma 2.2, 8 pixels a cell) to
+/// `$CAV_LIGHT_PICTURES/<name>.png`, if that variable names a directory; otherwise does nothing.
+/// The pictures the owner asked for: the volume lit and unlit, near (level 0) and far (level 2).
+fn picture(name: &str, bytes: &[u8], level: &LightVolume, k: usize, z: i64, face: usize) {
+    let Some(dir) = std::env::var_os("CAV_LIGHT_PICTURES") else { return };
+    let b = level.clipmap().resident(k).unwrap();
+    let rgb: Vec<[f32; 3]> = (0..SIDE * SIDE)
+        .map(|i| {
+            let cell = [b.lo[0] + i % SIDE, b.lo[1] + i / SIDE, z];
+            let t = texel(bytes, texel_of(cell, SIDE), face);
+            if t[3] > 0.5 { [0.0; 3] } else { [t[0], t[1], t[2]] }
+        })
+        .collect();
+    let peak = rgb.iter().flatten().copied().fold(1e-9f32, f32::max);
+    let scale = 8usize;
+    let side = SIDE as usize;
+    let mut pixels = vec![0u8; side * scale * side * scale * 3];
+    for y in 0..side * scale {
+        for x in 0..side * scale {
+            // Image row 0 is the greatest y (north up).
+            let c = rgb[(side - 1 - y / scale) * side + x / scale];
+            for a in 0..3 {
+                pixels[(y * side * scale + x) * 3 + a] =
+                    ((c[a] / peak).powf(1.0 / 2.2) * 255.0).round() as u8;
+            }
+        }
+    }
+    let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+    let file = std::io::BufWriter::new(std::fs::File::create(&path).expect("the picture directory exists"));
+    let mut encoder = png::Encoder::new(file, (side * scale) as u32, (side * scale) as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+    eprintln!("picture: {}", path.display());
 }
 
 fn random_world(seed: u64) -> World {
@@ -252,6 +295,8 @@ fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
     let eye = [16.0, 16.0, 16.0];
     let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
     let levels = filled(&gpu, &mut volume, eye);
+    picture("walls_level0_shadowed", &levels[0], &volume, 0, 32, 4);
+    picture("walls_level2_shadowed", &levels[2], &volume, 2, 32, 4);
     let compare = |levels: &[Vec<u8>; 3], volume: &LightVolume| {
         let mut rng = Rng(5);
         let mut pairs = Vec::new();
@@ -280,6 +325,8 @@ fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
     // Control: no shadows (no source) leaves the bound, against the twin that has them.
     let mut open = volume_for(&gpu, &built.flat, None);
     let open_levels = filled(&gpu, &mut open, eye);
+    picture("walls_level0_unshadowed", &open_levels[0], &open, 0, 32, 4);
+    picture("walls_level2_unshadowed", &open_levels[2], &open, 2, 32, 4);
     let pairs = compare(&open_levels, &open);
     let leak = excess(&pairs);
     assert!(leak > 1e-4, "control: the unshadowed volume must leave the bound, excess {leak:.3e}");
@@ -345,6 +392,7 @@ fn gpu_a_pillars_shadow_is_where_the_geometry_puts_it() {
     let dark_cells = |built: &Built, shadows: bool, reference: &[Vec<u8>; 3]| -> Vec<i64> {
         let mut v = volume_for(&gpu, &built.flat, shadows.then(|| built.world.source()));
         let levels = filled(&gpu, &mut v, eye);
+        picture(if shadows { "pillar_shadowed" } else { "pillar_unshadowed" }, &levels[0], &v, 0, 0, 4);
         let lo = v.clipmap().resident(0).unwrap().lo;
         let mut dark = Vec::new();
         for x in -5..10i64 {
@@ -409,6 +457,7 @@ fn gpu_a_one_voxel_wall_does_not_leak() {
     let worst = |built: &Built, shadows: bool| -> (f64, usize) {
         let mut v = volume_for(&gpu, &built.flat, shadows.then(|| built.world.source()));
         let levels = filled(&gpu, &mut v, eye);
+        picture(if shadows { "wall_shadowed" } else { "wall_unshadowed" }, &levels[0], &v, 0, 5, 1);
         let (mut worst, mut points) = (0.0f64, 0usize);
         for jy in -3..2i64 {
             for jz in 3..8i64 {

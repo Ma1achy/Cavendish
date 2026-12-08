@@ -144,6 +144,11 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("light.cells", "light", "points"),
     always_work("light.volume_fills", "light", "fills"),
     always_work("light.volume_cells", "light", "cells"),
+    // GPU shadow rays (S21, TASK-S21-11): counted by the shader, read back a few frames late; a
+    // function of the world and the cells filled, so deterministic for a fixed script
+    always_work("light.gpu_rays", "light", "rays"),
+    always_work("light.gpu_rays_clipped", "light", "rays"),
+    always_work("light.shadow_blocks", "light", "blocks"),
     // LOD cuts made for scene panes (deterministic for any fixed script)
     always_work("lod.cuts", "lod", "cuts"),
     // Events resolver (deterministic everywhere)
