@@ -80,7 +80,7 @@ hash (`voxel_colour.wgsl`, twin `voxel_colour.rs`). Where it goes: `World::colou
 `WorldFrame::colour_rules` (`materials::colour_rules`, **empty when no material has one**), a
 uniform bound only in the beauty look, and the saved-world file (material mask bit 7). To add a
 field to the rule: the struct and its `validate` in `materials.rs`, its row in `colour_rules`, the
-twin and the shader together (`the_shader_is_the_twin` fails until the text matches), and a case in
+twin and the shader together (`the_shader_still_says_the_twins_arithmetic` fails until the text matches), and a case in
 `gpu_voxel_colour.rs`. Voxel bodies are not varied yet.
 
 ## A body of a material, and of several

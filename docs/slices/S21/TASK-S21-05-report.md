@@ -43,7 +43,7 @@ lint) and held to its Rust twin; the three `gpu_voxel_colour` tests and the pict
 | File forms: no key without a rule; a rule round-trips; a typo refused. Saved world keeps it, without a rule keeps its bytes, unknown flags refused | pass | the two worlds' bytes differ |
 | The compiled world holds the table beside the colours, empty without a rule, colours equal either way | pass | the rows are not all zero |
 | The shader's literals are the twin's (11 lines held as text), the render module is valid WGSL (naga), the grammar lint passes | pass | each line removed is told; a call to a missing function is refused |
-| The data look is byte for byte what it was; the beauty look differs; a re-mesh changes nothing | **GPU, not run** (`gpu_the_data_look_is_what_it_was_and_a_remesh_changes_nothing`) | the beauty look differs from the data look in >= 200 pixels |
+| The data look is byte for byte what it was; the beauty look differs; a new world hash changes nothing | **GPU, not run** (`gpu_the_data_look_is_what_it_was_and_a_new_world_hash_changes_nothing`) | the beauty look differs from the data look in >= 200 pixels |
 | The shader is the twin cell by cell (1024 cells, +-3 of 255) | **GPU, not run** (`gpu_the_shader_is_the_twin_cell_by_cell`) | no rule: one colour; another brick's hash disagrees on >= 1/3 of the cells |
 | The blend follows height and face on the east wall and the top | **GPU, not run** (`gpu_the_blend_follows_the_height_and_the_face`) | heights shifted 5 m disagree on >= 8 rows; the face sets swapped |
 
@@ -66,7 +66,7 @@ lint) and held to its Rust twin; the three `gpu_voxel_colour` tests and the pict
 ## For the coordinator on the owner's PC
 
 GPU tests (not run here): `cargo test -p cav-render --test gpu_voxel_colour` (three tests: `gpu_the_shader_is_the_twin_cell_by_cell`,
-`gpu_the_blend_follows_the_height_and_the_face`, `gpu_the_data_look_is_what_it_was_and_a_remesh_changes_nothing`), and the
+`gpu_the_blend_follows_the_height_and_the_face`, `gpu_the_data_look_is_what_it_was_and_a_new_world_hash_changes_nothing`), and the
 existing `gpu_look` and the world's golden `gpu_*` (the data look must not move a byte).
 
 ## Pictures
@@ -102,3 +102,17 @@ See the slice notes (`docs/slices/S21.md` section 7) for the list and the pre-ex
 ## Merge notes
 
 Built on `task/TASK-S25-48` (PR 370) and merged `origin/task/TASK-S21-06` (the `LookSpec`); both merge again when they move, and `origin/main` was merged last at the head of this branch. After 370 and S21-06 merge, their commits drop out of this PR's diff.
+
+## Review round 2 (PR 436)
+
+- **Heights are validated as the GPU gets them (f32).** A range finite and rising in f64 (`[-1e300, 1e300]`,
+  `[1.0, 1.000000000001]`, `[1e38, 1e39]`) became infinite or two equal edges in f32 and `smoothstep` gave NaN.
+  `ColourRuleSpec::validate` now requires `|edge| <= MAX_BLEND_HEIGHT` (1e7 m) and `from < to` after the cast
+  to f32; test `a_bad_rule_is_refused_with_its_path_and_the_mended_rule_is_not` has each case plus accepted
+  controls. Reverting the check makes the test fail.
+- The text-match test is renamed `the_shader_still_says_the_twins_arithmetic` and says it is a text guard only; its
+  control plants a changed constant in each line. The real guard is the GPU twin test (not run here).
+- GPU test 4 is renamed: it changes the world hash only, it does not evict and re-mesh.
+- `slot_brick_hash` folds `key.x as u32`, so bricks 2^32 apart in a coordinate alias: unreachable at world scale, noted.
+- The jitter factor can exceed 1 (up to 1 + jitter/2 = 1.5); the framebuffer clamps it, so no clamp is added.
+- The `--against` validation report is the slice close-out's, not this task's.

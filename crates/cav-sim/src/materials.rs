@@ -153,7 +153,12 @@ impl BlendFaces {
     }
 }
 
-/// The most cells a colour rule's `jitter` may be (it is a fraction of lightness).
+/// The most a blend's height edge may be, metres: heights are f32 on the GPU, exact to a
+/// millimetre within this.
+pub const MAX_BLEND_HEIGHT: f64 = 1.0e7;
+
+/// The most a colour rule's `jitter` may be (it is a fraction of lightness; the colour then
+/// reaches 1 + jitter/2 of its own, which may exceed 1 and is clamped by the framebuffer).
 pub const MAX_JITTER: f64 = 1.0;
 
 impl ColourRuleSpec {
@@ -165,11 +170,16 @@ impl ColourRuleSpec {
     pub fn validate(&self, at: &str) -> Result<(), SpecError> {
         crate::spec::within(&format!("{at}.jitter"), self.jitter, (0.0, MAX_JITTER))?;
         if let Some(b) = &self.blend {
+            // Checked as the GPU receives it (f32): a range that is finite and rising in f64 can
+            // round to infinity or to two equal edges, and `smoothstep` of that is NaN.
             if let Some([lo, hi]) = b.height
-                && !(lo.is_finite() && hi.is_finite() && lo < hi)
+                && !(lo.abs() <= MAX_BLEND_HEIGHT
+                    && hi.abs() <= MAX_BLEND_HEIGHT
+                    && (lo as f32) < (hi as f32))
             {
                 return Err(SpecError(format!(
-                    "{at}.blend.height: [{lo}, {hi}] must be finite and rise (from < to)"
+                    "{at}.blend.height: [{lo}, {hi}] must be within +-{MAX_BLEND_HEIGHT:e} m and rise (from < to) \
+                     by more than an f32 can tell apart"
                 )));
             }
             if b.to.trim().is_empty() {
@@ -515,7 +525,8 @@ pub fn glow_palette(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
 
 /// The colour rules of a list of materials (by index) as the GPU's table holds them: two rows a
 /// material, `[jitter, to, from, to_height]` then `[flags, 0, 0, 0]`, where `to` is the target's
-/// index plus one (0 for none, so a row of zeros is a material with no rule), `[from, to_height]` the height range in metres (the shader reads it only
+/// index plus one (0 for none, so a row of zeros is a material with no rule), `[from, to_height]` the
+/// height range in metres (the shader reads it only
 /// when `flags & 1`) and `flags` is bit 0 for a height range, bits 1 and 2 for the faces (0 all,
 /// 1 steep, 2 flat; `(flags >> 1) & 3`). A target the list does not hold reads as none.
 ///

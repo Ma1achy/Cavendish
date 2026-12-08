@@ -343,28 +343,37 @@ mod tests {
         assert_eq!(std::mem::size_of_val(&table), 512 * 16, "the buffer's size (`Persistent::new`)");
     }
 
+    /// The shader lines that are the twin's arithmetic and that the text must still say.
+    const SHADER_LINES: [&str; 11] = [
+        "var x = v * 747796405u + 2891336453u;",
+        "x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;",
+        "return (x >> 22u) ^ x;",
+        "let index = cell.x + 32u * cell.y + 1024u * cell.z;",
+        "let h = vc_pcg(brick ^ vc_pcg(index));",
+        "return f32(h >> 8u) / 16777216.0;",
+        "return colour * (1.0 + r0.x * (h - 0.5) / (1.0 + f32(level)));",
+        "if (faces == 1u && up) || (faces == 2u && !up) {",
+        "let up = face == 5u;",
+        "t = smoothstep(r0.z, r0.w, height);",
+        "colour = mix(base, palette[u32(r0.y) - 1u].rgb, t);",
+    ];
+
+    fn missing_lines(source: &str) -> Vec<&'static str> {
+        SHADER_LINES.into_iter().filter(|l| !source.contains(l)).collect()
+    }
+
+    /// A text guard only: it catches an edit to the shader's arithmetic that the twin does not
+    /// share. That the shader *computes* what the twin does is `gpu_the_shader_is_the_twin_cell_by_cell`
+    /// (run by the coordinator on a real GPU); this test does not stand in for it.
     #[test]
-    fn the_shader_is_the_twin() {
-        // The twin proves nothing about the GPU unless the shader's literals are its own. Each of
-        // these lines is the shader's arithmetic; a planted change must be seen (the control).
+    fn the_shader_still_says_the_twins_arithmetic() {
         let source = include_str!("voxel_colour.wgsl");
-        let lines = [
-            "var x = v * 747796405u + 2891336453u;",
-            "x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;",
-            "return (x >> 22u) ^ x;",
-            "let index = cell.x + 32u * cell.y + 1024u * cell.z;",
-            "let h = vc_pcg(brick ^ vc_pcg(index));",
-            "return f32(h >> 8u) / 16777216.0;",
-            "return colour * (1.0 + r0.x * (h - 0.5) / (1.0 + f32(level)));",
-            "if (faces == 1u && up) || (faces == 2u && !up) {",
-            "let up = face == 5u;",
-            "t = smoothstep(r0.z, r0.w, height);",
-            "colour = mix(base, palette[u32(r0.y) - 1u].rgb, t);",
-        ];
-        for line in lines {
-            assert!(source.contains(line), "the shader no longer says `{line}`");
-            let planted = source.replace(line, "");
-            assert!(!planted.contains(line), "control: a shader without the line is told");
+        assert_eq!(missing_lines(source), Vec::<&str>::new());
+        // Control: change each line in turn (a stray character) and the guard names that line.
+        for line in SHADER_LINES {
+            let changed = format!("{}~{}", &line[..4], &line[4..]);
+            let planted = source.replace(line, &changed);
+            assert_eq!(missing_lines(&planted), vec![line], "a change to `{line}` goes unseen");
         }
     }
 }

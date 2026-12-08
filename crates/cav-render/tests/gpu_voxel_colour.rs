@@ -20,8 +20,10 @@
 //! 3. **The data look is what it was.** The world with its rules drawn in the data look, and in no
 //!    look at all, is **byte for byte** the world with no rules; the beauty look differs from them
 //!    in at least 200 pixels (*control:* a beauty look that ignored the rules would not).
-//! 4. **A re-mesh changes nothing.** The picture of 1 drawn again after the renderer was handed a
-//!    different world hash (all its GPU copies rebuilt) is byte for byte the same.
+//! 4. **A new world hash changes nothing.** The picture of 1 drawn again after the renderer was
+//!    handed a different world hash is byte for byte the same. (This does not evict and re-mesh
+//!    the bricks: the colour comes from the cell and the brick's key, not from mesh order, which
+//!    `the_hash_is_pure_even_and_depends_on_every_axis_and_the_brick` checks on the CPU.)
 
 use std::sync::Arc;
 
@@ -261,7 +263,7 @@ fn gpu_the_blend_follows_the_height_and_the_face() {
 }
 
 #[test]
-fn gpu_the_data_look_is_what_it_was_and_a_remesh_changes_nothing() {
+fn gpu_the_data_look_is_what_it_was_and_a_new_world_hash_changes_nothing() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
     let ruled = materials(Some(ColourRuleSpec {
@@ -275,13 +277,12 @@ fn gpu_the_data_look_is_what_it_was_and_a_remesh_changes_nothing() {
         let data = picture(&ruled, 5, &view(named, Some(LookSpec::data())), &gpu, &renderer);
         assert_eq!(in_none, none, "{named:?}: no look chosen must ignore the rules");
         assert_eq!(data, none, "{named:?}: the data look must be the picture of a world with no rules");
-        // The beauty look shows them, and a re-mesh (a new world hash: every copy rebuilt) draws
-        // the same bytes.
+        // The beauty look shows them, and a new world hash draws the same bytes.
         let beauty = picture(&ruled, 5, &view(named, Some(LookSpec::beauty())), &gpu, &renderer);
         let changed =
             (0..beauty.len() / 4).filter(|i| beauty[4 * i..4 * i + 3] != none[4 * i..4 * i + 3]).count();
         assert!(changed >= 200, "{named:?}: the beauty look must show the rules: {changed} pixels");
         let again = picture(&ruled, 6, &view(named, Some(LookSpec::beauty())), &gpu, &renderer);
-        assert_eq!(again, beauty, "{named:?}: a re-mesh must draw the same bytes");
+        assert_eq!(again, beauty, "{named:?}: a new world hash must draw the same bytes");
     }
 }

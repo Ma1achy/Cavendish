@@ -48,7 +48,18 @@ fn a_bad_rule_is_refused_with_its_path_and_the_mended_rule_is_not() {
         let why = refused(ColourRuleSpec { jitter, ..good() });
         assert!(why.starts_with("materials[0].colour_rule.jitter"), "{jitter}: {why}");
     }
-    for height in [[9.0, 5.0], [5.0, 5.0], [f64::NAN, 9.0], [5.0, f64::INFINITY]] {
+    // Finite and rising in f64 but not in the f32 the GPU gets: each gave a NaN colour (PR 436 review).
+    for height in [
+        [9.0, 5.0],
+        [5.0, 5.0],
+        [f64::NAN, 9.0],
+        [5.0, f64::INFINITY],
+        [-1e300, 1e300],
+        [1.0, 1.000_000_000_001],
+        [0.0, 1e300],
+        [1e38, 1e39],
+        [0.0, 2e7],
+    ] {
         let why = refused(ColourRuleSpec { blend: blend("rock", Some(height), BlendFaces::All), ..good() });
         assert!(why.starts_with("materials[0].colour_rule.blend.height"), "{height:?}: {why}");
     }
@@ -58,6 +69,11 @@ fn a_bad_rule_is_refused_with_its_path_and_the_mended_rule_is_not() {
     }
     let constant = refused(ColourRuleSpec { blend: blend("rock", None, BlendFaces::All), ..good() });
     assert!(constant.starts_with("materials[0].colour_rule.blend"), "{constant}");
+    // Control: the widest range allowed and a one-millimetre step are accepted.
+    for height in [[-1.0e7, 1.0e7], [0.0, 0.001]] {
+        let ok = ColourRuleSpec { blend: blend("rock", Some(height), BlendFaces::All), ..good() };
+        assert_eq!(materials::validate(&[grass(ok), rock()]), Ok(()), "{height:?}");
+    }
     // A world's own list is checked the same way (its path says `world.materials`).
     let mut world = one_material_world();
     world.materials[0].colour_rule =
