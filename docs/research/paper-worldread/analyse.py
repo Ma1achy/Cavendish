@@ -215,6 +215,12 @@ def ledger_table(rows: list[dict], out: list[str]) -> dict:
             f"- where the error is above 1e-10 rad ({len(big)} reads): bound / error min {q(0):.1f}, median {q(0.5):.1f}, "
             f"90th percentile {q(0.9):.0f}, max {big[-1]:.0f}; {sum(1 for x in big if x <= 1000)} of {len(big)} within 1000"
         )
+    written = sorted(b / e for e, b, _, _ in pairs if e > 1e-12)
+    if written:
+        out.append(
+            f"- as CRITERIA.md W4 wrote it (error above 1e-12 rad, {len(written)} reads): bound / error median {written[len(written) // 2]:.0f}; "
+            f"within 1000 for {sum(1 for x in written if x <= 1000)} ({100 * sum(1 for x in written if x <= 1000) / len(written):.0f} %)"
+        )
     for oct_ in (0, 1):
         sub = sorted(b / e for e, b, v, o in pairs if v == "pieces" and o == oct_ and e > 1e-10)
         if sub:

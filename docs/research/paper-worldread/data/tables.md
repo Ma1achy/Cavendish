@@ -77,6 +77,7 @@ Bodies where the octupole lowers the error: 4 of 5 at 1.5 m, 4 of 5 at 10 m; the
 - reads with a finite, non-zero bound: 18128; error above bound + 2e-12 rad: **0**
 - every cell exact (bound identically 0; 1440 reads): the worst error is the closed form's rounding, 1.3e-11 rad, 2.5e-10 of the signal
 - where the error is above 1e-10 rad (13051 reads): bound / error min 26.5, median 1560.5, 90th percentile 44570, max 4070445364; 5326 of 13051 within 1000
+- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 15119 reads): bound / error median 1619; within 1000 for 6106 (40 %)
 - Pieces, octupole off: bound / error median 2127.5, max 2935232 (5100 reads)
 - Pieces, octupole on: bound / error median 816.5, max 379457 (4531 reads)
 
@@ -128,6 +129,7 @@ Pitches: 32 and 64 cells across the largest extent; two lattice placements, two 
 - reads with a finite, non-zero bound: 726; error above bound + 2e-12 rad: **0**
 - every cell exact (bound identically 0; 56 reads): the worst error is the closed form's rounding, 3.3e-12 rad, 5.6e-12 of the signal
 - where the error is above 1e-10 rad (592 reads): bound / error min 163.5, median 2158.4, 90th percentile 13073724, max 1090955775; 195 of 592 within 1000
+- as CRITERIA.md W4 wrote it (error above 1e-12 rad, 642 reads): bound / error median 2145; within 1000 for 225 (35 %)
 - Pieces, octupole off: bound / error median 1463.1, max 110281 (239 reads)
 - Pieces, octupole on: bound / error median 1502.9, max 251976 (209 reads)
 
