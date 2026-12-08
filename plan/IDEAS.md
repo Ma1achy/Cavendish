@@ -729,3 +729,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
 - Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
 - A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+
+## From TASK-S25-63 (the cut drawn)
+- The coarse builds run on the engine thread (at least one a step): move them to the background threads of `Streaming::set_background`, or measure and keep.
+- A cheap proxy for `E` (from the parent's error and the child's size) so the cut can refine without building every node it visits.
+- Build nearest first: the provisional leaves are built in the cut's order, not by their distance to the eye.
+- `CoarseMode::Fraction` for the drawn bricks (`LT-10`): the cut's `E` is the fraction field's while the renderer still draws any-cover.
+- The seams' dither on the cut path (`-59` retires the band).

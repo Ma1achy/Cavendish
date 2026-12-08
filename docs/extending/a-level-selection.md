@@ -47,3 +47,23 @@ The cut says *which* bricks; the mesher says *how* a coarse one is drawn
 4. **A mesh is not yet drawn.** `SurfaceMesh::pack` gives the arena's words; the arena, its WGSL and
    the GPU tests wait for `TASK-S25-48`'s quad arena.
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
+
+## Making the application draw the cut (`TASK-S25-63`)
+
+`select` is a function of a source; the application has to supply a source that costs something
+and keep the cut between frames. To change how it does:
+
+1. **The source** is `LiveCut` (`cav-sim/src/world/live_cut.rs`): `cut(view, budget, options,
+   state, allowance)` runs `select` over the world, building at most `allowance` coarse bricks
+   not yet known. An unbuilt node is a provisional leaf (`E = 0`, counted in `LiveRun::provisional`):
+   the cut is still a partition, and later builds refine it. A build that fails is memoised as an
+   exact leaf and counted once.
+2. **The engine** keeps a `CutState` per camera pane (`PaneCuts`, `cav-engine/src/world/cuts.rs`).
+   `refresh` runs with allowance 0 (it never builds: it runs on every camera command) and
+   `step` spends the builds. Change the pane (nominal rows, aspect) only in `pane_view`, so that
+   the cut is a function of the camera and the setting `world.lod.error_px` alone.
+3. **The renderer** takes the list as `LodFrame::cut` and draws it as it draws any list; do not
+   add a second path.
+4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_clipmap`, bare
+   `Streaming`) for the GPU tests, a planted list for a checker (`max_level_step`).
+5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
