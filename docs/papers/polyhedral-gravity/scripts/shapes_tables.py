@@ -141,6 +141,57 @@ def tables(data: dict[str, dict], der: dict[str, dict]) -> list[str]:
     return md
 
 
+def gate(data: dict[str, dict], der: dict[str, dict]) -> tuple[list[str], list[str]]:
+    """The criteria SW1 to SW3 of docs/slices/S5.md §7.23, each with its control arm. Returns the
+    report lines and the failures that matter: a control arm that does not fail means the check is
+    vacuous (these stop the build); a criterion that fails is recorded in the lines, never moved."""
+    names = [n for n in SHAPES if n in data]
+    lines = ["\n## Gate: SW1 to SW3 and their control arms\n"]
+    stop: list[str] = []
+    # SW1: the exact read at the three towers equals the research's to 1e-9; the leading read does not (> 10 %).
+    worst, ctrl = 0.0, []
+    for name in names:
+        path = RR_DATA / f"sweep-{name}-s0.json"
+        if not path.exists():
+            continue
+        ref = json.loads(path.read_text(encoding="utf-8"))["signal"]
+        sig = data[name]["signal"]
+        worst = max(worst, max(abs(a / b - 1) for a, b in zip(sig, ref[:3])))
+        if name not in ("sphere", "torus"):
+            ctrl.append(max(abs(a / b - 1) for a, b in zip(sig, ref[3:6])))
+    ok = worst < 1e-9
+    lines.append(f"- SW1 (1e-9): worst {worst:.1e}: {'pass' if ok else 'FAIL'}")
+    if not ok:
+        stop.append("SW1")
+    lines.append(f"- SW1 control (the leading read differs by more than 10 %): smallest over the meshes {min(ctrl):.2f}")
+    if not min(ctrl) > 0.1:
+        stop.append("SW1 control")
+    # SW2: on RMS over placements, nine shapes other than the sphere; the control is the reverse order.
+    meshes = [n for n in names if n != "sphere"]
+    fwd = [n for n in meshes if all(
+        abs(der[n]["d"]["rms"][-1][0]) < abs(der[n]["c"]["rms"][-1][0]) < abs(der[n]["b"]["rms"][-1][0])
+        < abs(der[n]["a"]["rms"][-1][0]) for _ in (0,))]
+    rev = [n for n in meshes if (abs(der[n]["a"]["rms"][-1][0]) < abs(der[n]["b"]["rms"][-1][0])
+                                  < abs(der[n]["c"]["rms"][-1][0]) < abs(der[n]["d"]["rms"][-1][0]))]
+    bad = [n for n in meshes if n not in fwd]
+    lines.append(f"- SW2 (d) < (c) < (b) < (a) on the RMS at the finest pitch: {len(fwd)} of {len(meshes)}"
+                 + (f"; fails on {', '.join(LABEL.get(n, n) for n in bad)}" if bad else ": pass"))
+    lines.append(f"- SW2 control (the reverse order): holds on {len(rev)}")
+    if rev:
+        stop.append("SW2 control")
+    # SW3: (c) and (d) orders at least 2.7; (b) between 0.5 and 2.6; control: a flat error has order 0.
+    low = [(n, k) for n in names for k in "cd" if not der[n][k]["order"][0] >= 2.7]
+    outb = [n for n in names if not 0.5 <= der[n]["b"]["order"][0] <= 2.6]
+    lines.append("- SW3 orders: " + ("pass" if not low and not outb else
+                                     "; ".join([f"{LABEL.get(n, n)} ({k}) {der[n][k]['order'][0]:.2f} < 2.7" for n, k in low]
+                                               + [f"{LABEL.get(n, n)} (b) out of range" for n in outb])))
+    flat = order(np.array([4.0, 8.0, 16.0, 32.0]), np.full(4, 1e-6))
+    lines.append(f"- SW3 control (a flat error): order {flat:.2f} must not reach 2.7")
+    if flat >= 2.7:
+        stop.append("SW3 control")
+    return lines, stop
+
+
 def figure(data: dict[str, dict], der: dict[str, dict]) -> None:
     import matplotlib as mpl
 
@@ -300,10 +351,13 @@ def whole_tables() -> list[str]:
 def main() -> None:
     data = load()
     der = {n: derived(s) for n, s in data.items()}
-    md = tables(data, der) + cost_table(data, der) + regimes_tables() + whole_tables()
+    gl, stop = gate(data, der)
+    md = tables(data, der) + gl + cost_table(data, der) + regimes_tables() + whole_tables()
     (HERE / "data" / "cavendish" / "tables-sweep.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     figure(data, der)
-    print("\n".join(md[-40:]))
+    print("\n".join(gl))
+    if stop:
+        raise SystemExit("a control arm or SW1 failed: " + ", ".join(stop))
 
 
 if __name__ == "__main__":

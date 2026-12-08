@@ -92,6 +92,15 @@ Error at the finest pitch: RMS over the four placements [min–max], (order of t
 ## Launch points and clearance
 
 
+## Gate: SW1 to SW3 and their control arms
+
+- SW1 (1e-9): worst 7.1e-12: pass
+- SW1 control (the leading read differs by more than 10 %): smallest over the meshes 1.44
+- SW2 (d) < (c) < (b) < (a) on the RMS at the finest pitch: 9 of 9: pass
+- SW2 control (the reverse order): holds on 0
+- SW3 orders: pass
+- SW3 control (a flat error): order 0.00 must not reach 2.7
+
 ## Table 5 by Cavendish's trees: cheapest modelled cost per point (µs) to bring the 1.5 m error (RMS over placements) below 1e-4 / 1e-6 / 1e-8 rad
 
 | technique | sphere | torus | teapot | Suzanne | bunny | Spot | dragon | Armadillo | Buddha | mk7 part |
