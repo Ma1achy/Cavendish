@@ -164,7 +164,7 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     let beauty =
         picture(&gpu, &renderer, Some(&volume), &scene, &view(DrawStyle::Shaded, Some(LookSpec::beauty())));
     let (mut changed, mut darker, mut right_half) = (0, 0, 0);
-    for (i, (b, a)) in beauty.chunks_exact(4).zip(chosen_nothing.chunks_exact(4)).enumerate() {
+    for (i, (b, a)) in beauty.as_chunks::<4>().0.iter().zip(chosen_nothing.as_chunks::<4>().0).enumerate() {
         if b[..3] != a[..3] {
             changed += 1;
             right_half += usize::from(i % SIZE[0] as usize >= SIZE[0] as usize / 2);

@@ -750,3 +750,4 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The jitter's fade with level (`1 / (1 + level)`) is a guess, to be judged by eye on the town at 100 m and 400 m; a screen-space rule (fade as the cell nears a pixel) would be exact.
 - A hue jitter (a few degrees) beside the lightness, and a per-cell jitter of the blend's height (a ragged snow line), both fields of `ColourRuleSpec`.
 - The library's materials (`scenes/materials.ron`) carry no rules; a `grass`/`rock`/`snow` set with a height ramp for the planet world.
+- The look (TASK-S21-06): a "shape" layer of mild ambient occlusion that stays in the data look as an opt-in (voxel-lighting §8; the owner's call, default none); a legend for the world's own materials so the badge counts them (with S21-05's voxel colour); `lighting` in the layout files so a layout names its look; a look per detail tier (preview, standard, reference) once S21-02 has fog and a tone curve.
