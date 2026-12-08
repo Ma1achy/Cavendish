@@ -235,8 +235,13 @@ fn a_counter_set_answers_in_ten_lines_and_in_capped_json() {
     let text = dump(r, set, &many(50), false, MAX_JSON_BYTES);
     assert!(text.lines().count() <= MAX_TEXT_LINES, "{text}");
     assert!(text.lines().next().unwrap().starts_with("cav-debug/1 counters.cache profiler=spans"), "{text}");
-    assert!(text.contains("cache hit share: 0.9000 share"), "a hit share of 90 / 100: {text}");
-    assert!(text.contains("region bytes read per s: 500.0000 per second"), "1000 bytes over 2 s: {text}");
+    if cfg!(feature = "prof") {
+        assert!(text.contains("cache hit share: 0.9000 share"), "a hit share of 90 / 100: {text}");
+        assert!(text.contains("region bytes read per s: 500.0000 per second"), "1000 bytes over 2 s: {text}");
+    } else {
+        // Without the profiler the table holds no counter name, so the set has no rates (`PR-P3`).
+        assert!(set.rates.is_empty(), "{:?}", set.rates);
+    }
     assert!(text.contains("… truncated"), "fifty counters do not fit ten lines: {text}");
     // The gauges are what a set is for: the line cap cuts counters, not them. (Mutant: the gauge
     // loop after the counter loop drops this line.)
@@ -254,7 +259,8 @@ fn a_counter_set_answers_in_ten_lines_and_in_capped_json() {
     // Control: with a share of nothing the rate is n/a, not 0 or NaN.
     let empty = Reading { profiler: "off".into(), ..Reading::default() };
     let text = dump(r, set, &empty, false, MAX_JSON_BYTES);
-    assert!(text.contains("cache hit share: n/a") && text.contains("the profiler is off"), "{text}");
+    assert!(text.contains("the profiler is off"), "{text}");
+    assert_eq!(text.contains("cache hit share: n/a"), cfg!(feature = "prof"), "{text}");
 }
 
 #[test]
@@ -332,4 +338,60 @@ fn a_pane_that_does_not_exist_is_refused_not_indexed() {
     // Control: the last real pane answers.
     let line = format!("debug show overlay.bands on @{}", crate::MAX_PANES);
     assert!(engine.run_line(&line).is_ok(), "{line}");
+}
+
+/// Every profiler name the counter sets use, as `ui/debug_counters.ron` spells them.
+fn counter_set_names() -> Vec<String> {
+    let sets: Vec<(String, CounterSet)> = ron::from_str(include_str!("../../ui/debug_counters.ron")).unwrap();
+    let mut names = Vec::new();
+    for (_, set) in sets {
+        names.extend(set.counters);
+        names.extend(set.gauges);
+        for rate in set.rates {
+            match rate {
+                Rate::Share(_, a, b) => names.extend([a, b]),
+                Rate::PerSecond(_, a) => names.push(a),
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn the_plain_table_names_no_profiler_counter() {
+    // `PR-P3`: a build without the profiler holds none of the profiler's names, and the plain table
+    // is in every build. The control: the names are many, and the profiler's own file holds them.
+    let names = counter_set_names();
+    assert!(names.len() >= 10, "the control arm needs the names to look for: {names:?}");
+    let counters_file = include_str!("../../ui/debug_counters.ron");
+    for name in &names {
+        assert!(counters_file.contains(name.as_str()), "control: `{name}` is in the counters file");
+        assert!(
+            !TABLE_RON.contains(name.as_str()),
+            "`{name}` is in ui/debug.ron, so in a build without the profiler"
+        );
+    }
+}
+
+#[test]
+fn a_counter_set_is_empty_exactly_when_the_profiler_is_compiled_out() {
+    for r in rows() {
+        let Kind::Counters(set) = &r.kind else { continue };
+        let empty = set.counters.is_empty() && set.gauges.is_empty() && set.rates.is_empty();
+        assert_eq!(empty, !cfg!(feature = "prof"), "{}: {set:?}", r.id);
+    }
+}
+
+#[cfg(feature = "prof")]
+#[test]
+fn the_counter_sets_fill_their_rows_and_a_wrong_file_is_refused() {
+    let plain: Table = ron::from_str(TABLE_RON).unwrap();
+    let filled = fill_counters(plain.rows.clone(), COUNTERS_RON).unwrap();
+    assert!(filled.iter().any(|r| matches!(&r.kind, Kind::Counters(s) if !s.rates.is_empty())));
+    // Controls: a set given twice, and one for a row that is no counter set, are errors, not a
+    // silent overwrite.
+    let twice = r#"[("counters.read", (counters: ["a."])), ("counters.read", (counters: ["b."]))]"#;
+    assert!(fill_counters(plain.rows.clone(), twice).unwrap_err().contains("twice"));
+    let stray = r#"[("overlay.bands", (counters: ["a."]))]"#;
+    assert!(fill_counters(plain.rows, stray).unwrap_err().contains("no counter set"));
 }

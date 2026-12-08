@@ -56,6 +56,7 @@ pub mod presets;
 pub mod probe;
 pub mod profile;
 pub mod read;
+pub mod rig;
 pub mod road;
 pub mod schedule;
 pub mod shape;
@@ -73,13 +74,14 @@ pub use dynamics::{Collider, ContactRef, ContactRole, ContactSpec, DynamicsSpec,
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;
-pub use materials::MaterialSpec;
+pub use materials::{GlowMode, GlowSpec, MaterialSpec};
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
+pub use rig::{BoneSpec, Gait, RigSpec, Rigged, Skin, Swing};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,

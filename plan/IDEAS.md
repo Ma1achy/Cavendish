@@ -526,7 +526,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A dev scene of the analytic bodies beside their voxel versions** for the S29 demo
   (`analytic.png`): the nine kinds of `cav-sim/tests/analytic_bodies.rs::kinds`.
 
-
 - **A million bodies (S7's `million-bodies` scene, moved out by `docs/slices/S7.md` §6).** Loose
   particles, granular matter (MPM or cellular) or ballistic bodies, with no exact rest, on the
   GPU, read through a population-style source with its own ledger. It needs its own research note
@@ -541,7 +540,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **XPBD as the second solver** on the stack scenes ([R] §1.2 "C"), as a comparison that S7 did
   not build.
 
-
 ## From TASK-S6-09 (the pose)
 
 - **Normalise an axis on drag** in the panel (or edit it as two angles): today one component of an
@@ -555,7 +553,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   once per node rather than leaf by leaf.
 - **Turned `Pieces`** (a curved voxel body turning): covered by the kernels' tests only; a scene-level
   test of a turning torus against its exact closed form wants a polyhedral reference for a turned solid.
-
 
 ## From S29
 - **A portable `atan2` and `ln`** (TASK-S29-04, `docs/slices/S29.md` §6): the kernels' (polyhedral,
@@ -722,9 +719,18 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Hair rule for sub-pixel line features** (from `docs/research/lod-transitions.md` §11.3): a wire, rail or pole thinner than a pixel is drawn at a minimum width of 1 px so it does not shimmer or vanish; connected line-like components flagged at build.
 
 - Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.
+- Profiler (S25-37): a Windows `GetProcessTimes`/`GetSystemTimes` reader for CPU time and load in the unsafe-allowed crate of S25-39 (today `typeperf` and `/proc` only); `cav profile flame` and `compare` (S25-40).
+- **Coarse matter, TASK-S25-56 follow-ups.** (a) Share one `CoarseCache` between levels and with streaming's level-0 chunks, so a level-k brick costs its own 8 children and not the chunks again (exact bricks cost 40–250 ms against 0.1–1 ms for any-cover on a 40 m world, debug build). (b) A halo of one cell from the neighbouring bricks for the normals and quadrics on a brick's faces (one-sided there, up to 61° off at 0.2 m cells). (c) Quantise the stored fraction to a byte and the mass to a shared density per cell to cut the 12 bytes a cell. (d) Give the stored normal to the shader for the `Fraction` first picture (needs a buffer; no GPU here). (e) A thickness measure that is exact for even thicknesses (ball centred between two voxels).
+- **A bounded shared `CoarseCache` for `World::brick`** (review of PR 393): a fresh cache per call rebuilds a level's children each time; a shared one holds about 400 KB a brick, so it needs an LRU bound by bytes (the memory ledger) before it is kept.
 - **Re-fit a car's library layout inside the outline** (TASK-S6-23): the drawn cars' pitch and yaw inertia are 16 to 25 % under the published regression because the S6-22 fitted shells overshoot the outline. Solve the knobs again with every part held inside the box (shell trims, `zs` and `ls` at most 1, mass moved to the ends, a roof rail and sills carried at the edges) and see how close the regression can get; or add mass-carrying parts the real car has (bumper beams, crash boxes, spare wheel). Until then the far read of a car (TASK-S6-29) uses the checker's layout.
 - **Mudguards and the published two-wheeler lengths** (TASK-S6-23): the motorbike (2.085 m published, 2.005 m here) and bicycle lengths are the wheelbase plus the two radii; a front mudguard and tail part would carry the real overhang.
 - **An incremental front-wheel arc** (TASK-S6-24): `Rig::at` integrates a steered wheel's arc from the lane's start on every call (cost proportional to `s`, 8-point rules on 2 m stretches); a live vehicle wants the integral carried forward (add the new stretch each step) and kept in the vehicle's state.
 - **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
 - **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
 
+## From TASK-S6-02 (walkers)
+- **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
+- **Gait from a speed** (S6-20's camera body): `step_frequency` and `stride` tied to the path's speed by the human relation (step length ≈ 0.41 × height × cadence-dependent), the feet planted by TASK-S25-13's ray query; today `Gait::speed` only reports `stride × step_frequency`.
+- **The gait in the schedule's predicted window**: `RigSpec::frequency` is the walker's fastest swing, but the predicted spectral window and the periodogram's comb do not read it yet (a body's `Orientation::frequency` is not read there either).
+- **Bones that share one tree**: the two arms and the two legs of the starter are separate trees of equal bytes; a mirrored instance of one tree would halve the voxelising and the memory (the read still sums every leaf).
+- **A swing about the bone's own axis, in the bone's frame**: swing axes are in the body's frame at rest, which is simplest to write for a figure facing +x; a rotated rest pose would want axes in each bone's own frame.

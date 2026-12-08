@@ -30,6 +30,7 @@ fn frame(scene: &SceneSpec, view: &ViewSpec) -> VoxelFrame {
             Extras {
                 surface: Some(Arc::new(surface(&shape.kind).unwrap())),
                 pieces: piece_surfaces(solid.as_ref(), tree, &all, MAX_DRAWN_TRIANGLES).ok().map(Arc::new),
+                glow: None,
             }
         })
         .collect();

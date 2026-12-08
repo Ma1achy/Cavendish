@@ -162,7 +162,7 @@ pub enum ReadMode {
 }
 
 /// Extra options for [`flythrough_with_options`] (`docs/research/profiler.md` §5, `TASK-S25-36`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FlythroughOptions {
     /// Synchronous drain (`flythrough --drain`): drains streaming and meshing queues before each
     /// scripted frame so `stream.*`, `mesh.*`, and `gpu.*` counters are exact (`work.*`).
@@ -170,6 +170,10 @@ pub struct FlythroughOptions {
     /// Resets [`cav_prof`] after the initial first-view load (`settle_world`) so profiler
     /// snapshots cover solely the `frames` flythrough loop.
     pub reset_prof_after_load: bool,
+    /// Called once the first view is resident and before the first scripted frame, so that a
+    /// profile run (`cav profile run`) can start its own collection there; runs after
+    /// `reset_prof_after_load`'s reset.
+    pub on_loaded: Option<fn()>,
 }
 
 /// Flies `frames` frames (stopping at the first that takes over `max_frame_ms`) at `size` pixels and `speed` metres a second (taking a frame as a
@@ -264,6 +268,9 @@ pub fn flythrough_with_options(
     let load = started.elapsed().as_secs_f64();
     if options.reset_prof_after_load {
         cav_prof::reset();
+    }
+    if let Some(hook) = options.on_loaded {
+        hook();
     }
     cav_prof::tag!("scene", scene);
     cav_prof::tag!("script", if options.drain { "flythrough --drain" } else { "flythrough" });
@@ -510,6 +517,78 @@ fn edit_of(spec: &cav_sim::SceneSpec, label: &str) -> Result<cav_engine::Command
 /// When the scene does not load, has no world, has no tower `tower` (from 1), or the read is
 /// refused.
 pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String> {
+    Ok(tower_text(scene, tower, tolerance, &tower_read(scene, tower, tolerance)?))
+}
+
+/// The lines [`tower`] prints for a measured [`TowerRead`].
+#[must_use]
+pub fn tower_text(scene: &str, tower: usize, tolerance: f64, t: &TowerRead) -> String {
+    format!(
+        "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
+         octree {:.3} s; walk and chunks made {:.3} s (the walk alone {:.3} s); read {:.3} s; {} chunks opened; \
+         {} leaves read; walk settled {}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
+        cav_sim::read::threads(),
+        t.octree_s,
+        t.walk_s,
+        t.walk_alone_s,
+        t.read_s,
+        t.opened,
+        t.leaves,
+        t.walk_settled,
+        t.read_settled,
+        t.nodes,
+        t.ledger,
+        t.estimate,
+    )
+}
+
+/// CPU seconds this process has used, where the operating system tells (Linux), else `None`.
+#[cfg(feature = "prof")]
+fn process_cpu_seconds() -> Option<f64> {
+    crate::profile::load::process_cpu_seconds()
+}
+
+/// Without the profiler's module there is no reader of the CPU time.
+#[cfg(not(feature = "prof"))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
+/// What [`tower_read`] measured.
+#[derive(Clone, Copy, Debug)]
+pub struct TowerRead {
+    /// The octree's build, seconds.
+    pub octree_s: f64,
+    /// The walk, chunks made included, seconds.
+    pub walk_s: f64,
+    /// The walk again over the chunks made, seconds.
+    pub walk_alone_s: f64,
+    /// The read of the cut (`read_tower`), seconds: what `read.tower` spans.
+    pub read_s: f64,
+    /// Chunks the walk opened.
+    pub opened: usize,
+    /// Leaves read.
+    pub leaves: u64,
+    /// Whether the walk settled.
+    pub walk_settled: bool,
+    /// Whether the read settled.
+    pub read_settled: bool,
+    /// Nodes the read's audit visited.
+    pub nodes: u64,
+    /// The ledger's bound, radians.
+    pub ledger: f64,
+    /// The audited estimate, radians.
+    pub estimate: f64,
+    /// CPU seconds the whole process used during the read (user plus system, every thread), where
+    /// the operating system says so (Linux): the work, as against `read_s`, the wall.
+    pub read_cpu_s: Option<f64>,
+}
+
+/// [`tower`]'s measurement as numbers: see there.
+///
+/// # Errors
+/// As [`tower`].
+pub fn tower_read(scene: &str, tower: usize, tolerance: f64) -> Result<TowerRead, String> {
     use cav_core::Vec3;
     use cav_sim::world::{self, local, octree::Octree, walk};
     let spec = cav_sim::load(scene).map_err(|e| e.0)?;
@@ -545,19 +624,25 @@ pub fn tower(scene: &str, tower: usize, tolerance: f64) -> Result<String, String
     let again = walk::walk_with(&octree, &aim, &trees);
     let walk_alone = started.elapsed().as_secs_f64();
     debug_assert_eq!(again.leaves, cut.leaves);
+    let cpu_before = process_cpu_seconds();
     let started = Instant::now();
     let read = world::read_tower(&octree, &trees, reader, &aim, 0.0, tolerance, cut, share)?;
     let reading = started.elapsed().as_secs_f64();
-    Ok(format!(
-        "# {scene} tower {tower} at {tolerance:.0e} rad on {} thread(s)\n\
-         octree {built:.3} s; walk and chunks made {walked:.3} s (the walk alone {walk_alone:.3} s); read {reading:.3} s; {opened} chunks opened; \
-         {leaves} leaves read; walk settled {cut_settled}; read settled {} ({} nodes); ledger {:.2e}, estimate {:.2e}\n",
-        cav_sim::read::threads(),
-        read.audited.settled,
-        read.audited.nodes,
-        read.ledger[0] + read.ledger[1],
-        read.audited.estimate.unwrap_or(0.0),
-    ))
+    let read_cpu_s = cpu_before.zip(process_cpu_seconds()).map(|(a, b)| b - a);
+    Ok(TowerRead {
+        octree_s: built,
+        walk_s: walked,
+        walk_alone_s: walk_alone,
+        read_s: reading,
+        opened,
+        leaves,
+        walk_settled: cut_settled,
+        read_settled: read.audited.settled,
+        nodes: read.audited.nodes as u64,
+        ledger: read.ledger[0] + read.ledger[1],
+        estimate: read.audited.estimate.unwrap_or(0.0),
+        read_cpu_s,
+    })
 }
 
 /// The tolerances `cav bench lod-radii` measures at, radians: the stored table's
