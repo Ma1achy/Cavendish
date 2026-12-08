@@ -38,7 +38,7 @@ The cav-sim look tests, the cav-engine `lighting` tests and `wgsl_grammar` pass;
 `gpu_the_data_look_is_the_picture_it_was` (data pixel = the old key light on the CPU, +-1),
 `gpu_the_beauty_look_is_the_cpu_twin` (+-2, five faces distinct, layer-off = data bytes, flat unchanged),
 `gpu_the_fog_fades_to_the_sky` (twin at density 0.1; thick fog = the sky row),
-`gpu_the_fog_distance_is_the_eyes_in_perspective_and_the_depth_in_orthographic` (an off-centre pixel in each projection; the other distance's twin is more than 3 levels off). Also `gpu_look.rs`, whose emitter
+`gpu_the_fog_distance_is_the_eyes_in_perspective_and_the_depth_in_orthographic` (an off-centre pixel in each projection at density 0.1; the wrong distance's twin is 6 and 8 levels off, 9 and 12 unrounded, asserted by the CPU test `the_fog_distance_cases_are_told_apart_by_five_levels`; with the shader taking the eye's distance in orthographic the test fails by 8 levels on lavapipe). Also `gpu_look.rs`, whose emitter
 criteria now use an emitter-only look (the beauty look also shifts every colour now; the property is unchanged).
 The tolerances were chosen before any run and have not been tried on a GPU; if one fails, explain it first.
 

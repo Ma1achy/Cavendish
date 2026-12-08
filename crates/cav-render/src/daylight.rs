@@ -335,7 +335,7 @@ mod tests {
     }
 
     /// C6, the module as a whole: the world's render module with the layer in it parses and
-    /// validates (its two functions called from `shade` and `shade_quad` need the layer's source). Control: a module without the
+    /// validates (the calls in `shade` and `shade_quad` need the layer's source). Control: a module without the
     /// layer's source (the call left dangling) does not.
     #[test]
     fn the_render_module_validates_with_the_layer() {

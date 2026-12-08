@@ -231,54 +231,99 @@ fn gpu_the_fog_fades_to_the_sky() {
     assert!(within(middle(&thick), sky(&thick), 2), "{:?} against the sky {:?}", middle(&thick), sky(&thick));
 }
 
-/// The pixel's tangent from the middle, horizontally, in a 320 × 180 picture of the camera
-/// (`FOV_Y_DEGREES` high, `FRAMING_ASPECT` or wider): `ndc · slope · aspect`.
-fn horizontal_tangent(x: u32) -> f32 {
+/// The lateral distance on the east face, metres from its middle, of pixel column `x` in a
+/// picture of the camera of `view`: perspective, `depth · ndc · slope · aspect`; orthographic,
+/// `distance · ndc · slope · aspect` (the same apparent size at the target). `FOV_Y_DEGREES`
+/// high, the picture wider than `FRAMING_ASPECT`.
+fn lateral(view: &ViewSpec, x: u32) -> f32 {
     let ndc = (x as f32 + 0.5) / (SIZE[0] as f32 / 2.0) - 1.0;
     let slope = (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan() as f32;
-    ndc * slope * (SIZE[0] as f32 / SIZE[1] as f32)
+    let reach = match view.projection {
+        Projection::Perspective => DISTANCE,
+        Projection::Orthographic => view.distance as f32,
+    };
+    ndc * reach * slope * (SIZE[0] as f32 / SIZE[1] as f32)
 }
 
-/// The fog's distance is the eye's in perspective and the depth in an orthographic view
-/// (TASK-S21-02 review, M2). Pass criterion, before any run: at density 0.2 an off-centre pixel
-/// of the east face (x = 288 in perspective, 240 in orthographic, both on the 8 m face) is the
-/// twin's at `6 √(1 + tan²θ)` metres in perspective and at 6 m in orthographic, to ±2 of 255.
-/// *Controls:* in each, the other distance's twin is more than 3 levels off (about 6 and 5 by
-/// arithmetic), so a shader that took the wrong distance for either projection fails.
+/// One case of the fog-distance test: a view of the east face, the pixel column read, and the two
+/// distances that could be fogged, `(right, wrong)`: the eye's and the depth's in perspective,
+/// the reverse in orthographic.
+struct DistanceCase {
+    view: ViewSpec,
+    x: u32,
+    right: f32,
+    wrong: f32,
+}
+
+/// The density of the distance test: where the fog's difference between the two distances is
+/// largest (it peaks near 0.08 to 0.12 and falls on either side).
+const DISTANCE_DENSITY: f32 = 0.1;
+
+fn distance_cases(x_perspective: u32, x_orthographic: u32) -> [DistanceCase; 2] {
+    let persp = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    let along = lateral(&persp, x_perspective).hypot(DISTANCE);
+    let mut ortho = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    ortho.projection = Projection::Orthographic;
+    let eyes = lateral(&ortho, x_orthographic).hypot(DISTANCE);
+    [
+        DistanceCase { view: persp, x: x_perspective, right: along, wrong: DISTANCE },
+        DistanceCase { view: ortho, x: x_orthographic, right: DISTANCE, wrong: eyes },
+    ]
+}
+
+/// The twin's pixel of the east face at `distance` and `density`.
+fn east_twin(density: f32, distance: f32) -> [u8; 3] {
+    let misty = Daylight { fog_density: density, ..Daylight::BEAUTY };
+    encode3(misty.shade(ALBEDO.map(decode), [1.0, 0.0, 0.0], distance))
+}
+
+/// The margin of the distance test, on the CPU (it runs in `quick`, not on a card): pass
+/// criterion, written before the numbers: the twins at the right and the wrong distance are at
+/// least 5 levels apart in a channel, so that a shader taking the wrong distance misses by at
+/// least 3 beyond the +-2 the GPU test grants, and both pixels lie on the 8 m face (lateral
+/// under 3.9 m). *Control:* the first choice (density 0.2, columns 288 and 240) is under 5 levels
+/// apart (4 by arithmetic), and is the reason for this one.
+#[test]
+fn the_fog_distance_cases_are_told_apart_by_five_levels() {
+    for case in distance_cases(310, 265) {
+        let gap = farthest(east_twin(DISTANCE_DENSITY, case.right), east_twin(DISTANCE_DENSITY, case.wrong));
+        assert!(
+            gap >= 5,
+            "{:?}: right {} m, wrong {} m, {gap} levels",
+            case.view.projection,
+            case.right,
+            case.wrong
+        );
+        assert!(
+            lateral(&case.view, case.x) < 3.9,
+            "{:?}: the pixel must be on the face",
+            case.view.projection
+        );
+    }
+    for case in distance_cases(288, 240) {
+        let gap = farthest(east_twin(0.2, case.right), east_twin(0.2, case.wrong));
+        assert!(gap < 5, "the first choice had a margin of {gap}");
+    }
+}
+
+/// The fog's distance is the eye's in perspective and the depth in orthographic (TASK-S21-02
+/// review). Pass criterion, before any run: an off-centre pixel of the east face at density 0.1
+/// is the twin's at the right distance to +-2 of 255 in each projection; the margin to the wrong
+/// distance (at least 5 levels) is the CPU test's. *Control:* a shader that took the other
+/// distance is at least 5 levels from the twin and fails the +-2.
 #[test]
 fn gpu_the_fog_distance_is_the_eyes_in_perspective_and_the_depth_in_orthographic() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
-    let misty = Daylight { fog_density: 0.2, ..Daylight::BEAUTY };
-    set_daylight(&renderer, misty);
-    let albedo = ALBEDO.map(decode);
-    let normal = [1.0, 0.0, 0.0];
-    let twin = |distance: f32| encode3(misty.shade(albedo, normal, distance));
-
-    let east = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
-    let persp = picture(&gpu, &renderer, &east);
-    let x = 288;
-    let tangent = horizontal_tangent(x);
-    let along_the_ray = DISTANCE * (1.0 + tangent * tangent).sqrt();
-    let got = pixel(&persp, x, SIZE[1] / 2);
-    assert!(
-        within(got, twin(along_the_ray), 2),
-        "{got:?} against the twin at {along_the_ray} m {:?}",
-        twin(along_the_ray)
-    );
-    assert!(farthest(got, twin(DISTANCE)) > 3, "{got:?}: the depth's twin must be told apart");
-
-    let mut ortho = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
-    ortho.projection = Projection::Orthographic;
-    let flat = picture(&gpu, &renderer, &ortho);
-    let x = 240;
-    let got = pixel(&flat, x, SIZE[1] / 2);
-    assert!(within(got, twin(DISTANCE), 2), "{got:?} against the twin at the depth {:?}", twin(DISTANCE));
-    // The control distance: the eye's, from the lateral offset of an orthographic pixel (the
-    // half-width of the view is `distance · slope · aspect`).
-    let slope = (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan() as f32;
-    let ndc = (x as f32 + 0.5) / (SIZE[0] as f32 / 2.0) - 1.0;
-    let lateral = ndc * 10.0 * slope * (SIZE[0] as f32 / SIZE[1] as f32);
-    let eyes = (DISTANCE * DISTANCE + lateral * lateral).sqrt();
-    assert!(farthest(got, twin(eyes)) > 3, "{got:?}: the eye's twin ({eyes} m) must be told apart");
+    set_daylight(&renderer, Daylight { fog_density: DISTANCE_DENSITY, ..Daylight::BEAUTY });
+    for case in distance_cases(310, 265) {
+        let got = pixel(&picture(&gpu, &renderer, &case.view), case.x, SIZE[1] / 2);
+        let right = east_twin(DISTANCE_DENSITY, case.right);
+        assert!(
+            within(got, right, 2),
+            "{:?}: {got:?} against the twin at {} m {right:?}",
+            case.view.projection,
+            case.right
+        );
+    }
 }
