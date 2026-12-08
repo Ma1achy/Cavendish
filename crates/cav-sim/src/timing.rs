@@ -464,7 +464,8 @@ pub fn clock_pieces(array: &crate::spec::ArraySpec, tower: usize, duration: f64)
     made
 }
 
-/// What a join of two pieces may fall short of a shot by: the resolver's bracket, 2⁻³⁰ s.
+/// What a join of two pieces may fall short of a shot by: the resolver's bracket, 2⁻³⁰ s
+/// (`2.0_f64.powi(-30)`, written out because `powi` is not `const`).
 const JOIN_SLACK: f64 = 9.313_225_746_154_785e-10;
 
 /// A tower's clock as the rules leave it: [`TowerClock`]s one after another, the shots numbered

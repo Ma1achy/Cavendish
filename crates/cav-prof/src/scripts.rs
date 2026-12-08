@@ -146,6 +146,7 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("lod.cuts", "lod", "cuts"),
     // Events resolver (deterministic everywhere)
     always_work("events.evaluations", "events", "evaluations"),
+    always_work("events.readings", "events", "readings"),
     // Signal bake (deterministic everywhere)
     always_work("bake.shots", "bake", "shots"),
     always_work("bake.steps", "bake", "steps"),

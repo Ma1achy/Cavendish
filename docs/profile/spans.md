@@ -111,6 +111,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
 | `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
+| `events.readings` | `events` | `readings` | `work` | `work` | `work` | `work` | `work` | Tower shots read while looking for the shot at which a `Reading` condition is first past its level (a block at a time, up to the next other firing) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
 | `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |

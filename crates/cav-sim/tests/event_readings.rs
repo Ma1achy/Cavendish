@@ -604,8 +604,8 @@ fn a_schedule_piece_never_launches_into_a_shot_in_flight() {
     let bad = at(11.0, 0.0);
     let why = bad.resolved().map(|_| ()).unwrap_err();
     assert!(
-        why.contains(TOWER) && why.contains("11") && why.contains("less than a shot"),
-        "the refusal names the tower, the instant and the rule: {why}"
+        why.contains(TOWER) && why.contains("11") && why.contains("less than a shot") && why.contains("slow"),
+        "the refusal names the rule, the tower and the instant: {why}"
     );
     let mut hand = base(40.0, vec![], vec![]);
     hand.array.pieces = Some(Box::new(Pieces {
@@ -659,4 +659,34 @@ fn two_rules_on_one_readout_both_fire_there() {
     assert_eq!(at, vec![readout, readout], "both rules fire at the readout of the same shot");
     let marks = &resolved.scene.array.pieces.as_ref().expect("the mark is a piece").marks;
     assert_eq!((marks.len(), marks[0].at), (1, readout));
+}
+
+/// A measurement for `docs/slices/S29.md` §7.4 (round 2, MINOR 2), not a test: how long resolving
+/// the 10⁴-shot scene of `a_reading_condition_fires_at_its_shot` takes, and how many shots are
+/// read. Run in release: `cargo test --release -p cav-sim --test event_readings measured -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: run in release"]
+fn measured_the_cost_of_resolving_a_reading_rule() {
+    let plain_scene = base(20_000.0, vec![passing()], vec![]);
+    let plain = read::signal(&plain_scene).unwrap();
+    let level = 0.5 * (plain.gradiometer[6000] + plain.gradiometer[6001]);
+    let ruled = base(
+        20_000.0,
+        vec![passing()],
+        vec![rule("fall", reading(Level::Below(level)), vec![Action::Spawn(Box::new(marker()))])],
+    );
+    let expected = first_fall(&plain, level).unwrap();
+    for _ in 0..2 {
+        let start = std::time::Instant::now();
+        let resolved = resolve(&ruled).unwrap();
+        let took = start.elapsed().as_secs_f64();
+        println!(
+            "resolve: {took:.4} s for a firing at shot {expected} ({} firing): {:.0} shots/s",
+            resolved.firings.len(),
+            expected as f64 / took
+        );
+    }
+    let start = std::time::Instant::now();
+    let _ = read::signal(&plain_scene).unwrap();
+    println!("the whole read of the {} shots: {:.4} s", plain.count(0), start.elapsed().as_secs_f64());
 }
