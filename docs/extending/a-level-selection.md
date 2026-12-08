@@ -28,3 +28,22 @@ to give it a new source of `E`, or to add a criterion. Design: `docs/research/lo
    rule. If a change to the rule moves it, say why in the slice notes and rewrite it once, by
    hand, from the new run: never to make a failing run pass.
 6. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
+
+## Drawing a chosen brick as a smooth surface (`TASK-S25-57`)
+
+The cut says *which* bricks; the mesher says *how* a coarse one is drawn
+(`crates/cav-core/src/voxel/coarse/mesh.rs`). To change the surface:
+
+1. **Mesh with the neighbours.** `Mesher::mesh(&Neighbourhood, colours)` reads a 36³ window of the
+   brick and its 26 neighbours; an absent neighbour is air, so a brick drawn alone is open at its face.
+   `World::coarse_surface` makes the neighbours; `coarse_surface_linked` adds the parent's mesh for
+   each vertex's parent position, normal and colour.
+2. **Use only `+ − × ÷ √`** (no `sin`, `cos`, `ln`, `atan2`) so the bits are the same on every platform.
+   `the_same_brick_gives_the_same_bits_whatever_the_mesher_made_before` guards scratch reuse.
+3. **A criterion** (`LT-4`, `LT-5`, `LT-11`) is written in the test's head before it is measured and
+   has a control arm: cubic faces for terraces, the cells' draw for box volume, a height field or a
+   deleted feature for `LT-11` (`cav-sim/src/world/structures/surface.rs` rasterises the mesh back to
+   the fixtures' finest cells).
+4. **A mesh is not yet drawn.** `SurfaceMesh::pack` gives the arena's words; the arena, its WGSL and
+   the GPU tests wait for `TASK-S25-48`'s quad arena.
+5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.

@@ -396,6 +396,36 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                 }
                 println!("HOLE   letters {letters:?}");
             }
+            // Which draw-time knob closes the first frame's holes, for a rerun on another GPU: the
+            // same view drawn again with one knob flipped at a time (a knob that empties the
+            // frame's holes names the pass at fault; none does means a crack in the quads' own
+            // coverage). The drawn levels are listed too.
+            if flight.frames_with == 0 {
+                let mut levels_drawn = [0usize; 16];
+                for (level, _) in &renderer.world_parts().1.lock().unwrap().drawn {
+                    levels_drawn[usize::from(*level).min(15)] += 1;
+                }
+                println!("HOLE frame {f} chunks drawn by level: {levels_drawn:?}");
+                let count = |label: &str, set: &dyn Fn(&mut cav_render::world::WorldGpu, bool)| {
+                    set(&mut renderer.world_parts().1.lock().unwrap(), true);
+                    let again = draw(&view, streaming.frame(), false);
+                    set(&mut renderer.world_parts().1.lock().unwrap(), false);
+                    let holes = holes(&again, size, sky).iter().filter(|h| **h).count();
+                    println!("HOLE frame {f} redrawn with {label}: {holes} hole pixels (first draw {n})");
+                };
+                count("nothing changed", &|_, _| {});
+                count("the band's second pass skipped", &|w, on| w.band_pass_skipped = on);
+                count("the band in one pass", &|w, on| w.band_in_one_pass = on);
+                count("stand-ins hidden", &|w, on| w.stand_ins_hidden = on);
+                count("buried faces drawn", &|w, on| w.buried_faces_drawn = on);
+                count("no band skip", &|w, on| {
+                    w.band_skip = if on {
+                        cav_render::world::BandSkip::Never
+                    } else {
+                        cav_render::world::BandSkip::AsBuilt
+                    };
+                });
+            }
         }
         flight.frames += 1;
         if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {

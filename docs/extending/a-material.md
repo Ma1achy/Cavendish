@@ -118,3 +118,53 @@ it reads an `EmitterField`, and `WorldEmitters` is the field of a world's chunks
 `a_total_beyond_its_range_is_refused_and_a_wrapping_sum_is_not` (`cav-sim`, `world/emitters`);
 `the_sum_is_the_same_bytes_in_any_order` and `a_total_beyond_its_range_is_refused_with_its_name`
 (`cav-core`, `voxel/emitter`).
+
+## Reading the light of an emitter (the CPU light, TASK-S21-09)
+
+What a glowing material does to the points around it is computed by `LightScene`
+(`cav-sim/src/world/light.rs`), the CPU reference the GPU light volume is held to; the maths of one
+face and of the cut's gate is in `cav-core/src/voxel/light.rs`.
+
+1. Build the emitter tree as above (`EmitterTree::for_octree`, or `build` over the chunks that
+   glow), and an `Occupancy` of the world's solid cells on the same grid (`Brick::of_chunk` or
+   `Brick::of_cells` of each chunk; a glowing cell is solid) if the light is to be shadowed.
+2. `LightScene::new(&field, &tree, Some(&occupancy), LightParams::new(pitch, origin))`: the
+   `field` must be the one the tree was made from (the scene is checked against it in
+   `the_scenes_leaves_are_the_trees_summaries`); pass `None` for no shadows.
+3. `scene.ambient_cube(point)` (six normals, linear RGB, `Lobe::FACES` order), `scene.irradiance(point,
+   normal)` for one, `scene.ambient_cubes(&points, threads)` for many (the same bits on any thread
+   count). A point on a surface must be given a little in front of it (rays start at the point).
+   `Stats` says how many rays, groups and faces it took and the ε the cap raised it to.
+4. To check the cut or the rays against what they stand for, `brute_force(point, normal, shadowed)` is
+   every face one by one by the same leaf evaluator, and `normal_incidence(point)` is the scale the
+   cut's error is measured against.
+
+**Holds it** (`cav-sim`, `world/light`): `the_cut_is_within_the_gate_of_every_face`,
+`two_equal_lamps_at_opposite_corners_stay_within_the_gate_and_the_fit_rule_does_not`,
+`a_group_at_the_points_own_height_needs_the_plane_rule`,
+`a_cap_raises_epsilon_and_the_bound_holds_at_the_epsilon_it_reports`,
+`a_closed_rooms_walls_sum_to_the_lamps_flux`, `colours_add_in_the_implementation`,
+`a_pillars_shadow_is_where_the_geometry_puts_it`, `a_one_voxel_wall_does_not_leak`,
+`adaptive_rays_hold_the_penumbra_and_one_ray_a_group_does_not`,
+`the_light_is_the_same_bits_on_any_thread_count`; (`cav-core`, `voxel/light`):
+`the_leaf_rule_is_within_one_per_cent_of_the_normal_incidence_irradiance`,
+`one_point_per_face_fails_at_three_sides_and_one_point_at_the_centre_at_six`,
+`a_closed_rooms_walls_sum_to_the_cubes_flux`, `a_volume_cell_is_isotropic_and_six_lambert_lobes_are_not`,
+`the_portable_arctangent_matches_the_platforms`, `the_gate_is_the_notes_formula`.
+
+## Lighting the world with it (the light volume, TASK-S21-10)
+
+The GPU light is a clipmap the world's shaders sample; a material's glow reaches it with no change of yours
+beyond the glow itself.
+
+1. `LightScene::flatten()` (`cav-sim/src/world/light/flat.rs`) turns the emitter tree into the words the shader
+   reads; `LightVolume::set_scene` uploads them and `LightVolume::update(gpu, encoder, eye, budget, solid)` plans the cells that
+   entered the box (a call a frame, budgeted) and `fill` records the compute pass.
+2. `set_fetch` gives the world's shaders where the target is and which box each level holds; `WorldGpu::set_light`
+   (`LightVolume::fetch_group`) is group 1 of the world's pipelines. With no light the dummy group has `on = 0`.
+3. A new colour channel, lobe or leaf rule goes in **three** places that must agree: `light/flat.rs` (the twin), the
+   f64 reference `cav-sim/src/world/light.rs` and `light_volume.wgsl`.
+
+**Holds it:** `flat_tests.rs` (`the_twin_is_within_two_to_the_minus_ten_of_the_reference`, wrong-cosine control),
+`light_volume/tests.rs` (scrolling, unsnapped and dither controls, 60 fixed frames, seam step, shaders valid in
+naga) and, on a GPU, `cav-render/tests/gpu_light.rs`.

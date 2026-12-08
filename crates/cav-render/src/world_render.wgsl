@@ -54,8 +54,8 @@ struct Draw {
 @group(0) @binding(4) var<storage, read> draws: array<Draw>;
 @group(0) @binding(5) var<storage, read> culled: array<u32>;
 
+// The world's face normal: 0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z.
 fn axis_normal(face: u32) -> vec3<f32> {
-    // 0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z
     let axis = face / 2u;
     let sign = select(-1.0, 1.0, face % 2u == 1u);
     var n = vec3<f32>(0.0);
@@ -117,6 +117,21 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     }
     let key = max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
     return base * (0.38 + 0.62 * key);
+}
+
+// `shade` and, where the light volume is on (bind group 1, `light_fetch.wgsl`) and the draw is lit,
+// the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
+// added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
+// in metres from the target. With the volume off the result is `shade`'s, bit for bit.
+fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>) -> vec3<f32> {
+    let normal = axis_normal(face);
+    var colour = shade(base, normal);
+    if w.params.z > 0.5 && light.on.x == 1u {
+        // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
+        let lobe = (face / 2u) * 2u + 1u - (face % 2u);
+        colour = colour + base * light_irradiance(pos, normal, lobe) * 0.3183099;
+    }
+    return colour;
 }
 
 struct MeshOut {
@@ -243,7 +258,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     if w.params.y > 0.5 {
         base = band(level);
     }
-    return vec4<f32>(shade(base, axis_normal(face)), 1.0);
+    return vec4<f32>(shade_lit(base, face, in.local), 1.0);
 }
 
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.

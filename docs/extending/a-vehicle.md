@@ -76,10 +76,7 @@ tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layo
 - Do not add a part whose mass is not in the sum: the mass is the spec's by construction.
 - Do not fit the held-out vehicle, and do not re-fit a class to make V1 pass: the targets are the
   published or regressed numbers of `crates/cav-sim/src/vehicle/nhtsa.rs`.
-- The wheels, attitude and loading of a vehicle are later tasks (TASK-S6-24, -26, -27); a
-  class here is the *mass layout* and, below, its road kinematics.
-- The motion, attitude and loading of a vehicle are later tasks (TASK-S6-25 to -27); a class here
-  is the *mass layout* and its wheels.
+- A class here is the *mass layout*; its wheels, road kinematics, attitude and loading are the sections below.
 
 ## The wheels and steering rig (TASK-S6-24)
 
@@ -98,3 +95,48 @@ by having wheel parts at the right places; nothing else to add. Three rules to k
 
 Tests to extend: `wheels_roll_without_slip` and `ackermann_holds` in `crates/cav-sim/src/vehicle/rig/tests.rs` (add the class to
 their lists), and `spin_does_not_change_the_read` in `crates/cav-sim/tests/wheels.rs`.
+
+## Body attitude (TASK-S6-26)
+
+`crates/cav-sim/src/vehicle/attitude.rs`. A new class needs one arm in `Suspension::of_class`: a pitch gradient
+and a roll gradient (degrees per g through `per_g`, **inside the research's brackets**, and say in the comment that
+it is assumed unless you have a source), and a roll-axis height below the sprung centre's. A two-wheeler takes
+`RollLaw::Lean` and axis height 0. Rules to keep:
+
+- **Signs.** Pitch is nose up positive (braking is negative); roll is the right-handed turn about +x (a car turning
+  left rolls positive, a bicycle leaning into it negative). `Attitude::tilt_quat` and `tilt_matrix` agree (tested).
+- **Mass first.** Tilting turns parts about the pivot `(x_s, 0, z_axis)`; the total mass must come out the same to
+  the bit, which `tilted_properties` does by summing in `mass_properties`' order. Mark a wheel, axle or anything on the
+  hubs `Group::Unsprung`, or it will roll with the body: the centre's shift is `(m_s/m)·h·sin φ`.
+- **Grade is not tilt.** `Attitude::grade` turns the whole vehicle (`grade_quat`), wheels included.
+- The live filter (second order, ζ and ω per class) is TASK-S29's; the gradients here are its DC gain, so keep them
+  as the steady state when the filter lands.
+
+Tests to extend: add the class to the lists in `steady_attitude_is_the_gradient_times_a`, `the_gradients_sit_in_the_notes_brackets`
+and `tilt_conserves_mass_and_moves_the_centre_by_the_formula` (all loop over `VehicleClass::ALL`).
+
+## Loading and spread (TASK-S6-27)
+
+`crates/cav-sim/src/vehicle/loading.rs`. A `VehicleSpec` is one loading (a car: a 75 kg driver and 90 % fuel). `LoadingModel::of_spec(&spec)`
+finds the parts a loading replaces **by name** (`driver …` or `rider …`, the class's fuel part, `payload`), keeps the rest as it is, and
+holds the class's seats, tank, payload box and spreads; `model.draw(seed, member)` gives one member's `Loading` (numbers only) and
+`model.build(&spec, &loading)` its layout. `model.member(&spec, seed, k)` is both. Rules to keep:
+
+- **Every number is keyed** (`cadence::unit(seed, STREAM_VEHICLE_LOADING, member, slot)`), a slot being a kind of number and a seat or part: member `k` never depends on the
+  others, and a new seat takes a new slot instead of shifting the old ones. Never add a counter or a shared stream.
+- **A spread has an exact mean and deviation** (`Spread`: fixed, uniform, triangular, four-uniform bell), so L2 can state its 3 σ bar; add a kind only with its mean, variance
+  and kurtosis, and `+ − × √` only (the same bits everywhere). No clipped normals.
+- **A new class** needs a `match` arm in `LoadingModel::of_spec` for its seats, fuel part (name, how full the layout has it, the shell that is not fuel) and payload, with each number
+  marked read or assumed. A part the loading replaces must have the name `of_spec` looks for (a rename is refused in words: `a_loading_that_cannot_be_built_is_refused_in_words`).
+  The test loops over `VehicleClass::ALL`, so the new class is held to L1, the placement checks and `the_nominal_loading_gives_back_the_spec`.
+- **Fuel stands on the tank floor** (depth = share × the tank's height), a **payload** stands on its load floor with the **centre height drawn** (UMTRI's 2.03 m is the
+  articulated lorry's mode, 70 to 105 in the span), and occupants are `classes::occupant`'s de Leva layout at the seat's hip. The built spec's `mass` is the parts' sum and its
+  `targets` are `None` (the published targets are the nominal loading's).
+- Not wired to a scene (populations are TASK-S6-01): `member` is what a population's template will call.
+
+## Tanker slosh (TASK-S6-27)
+
+`crates/cav-sim/src/vehicle/slosh.rs`. `Slosh::cylindrical(radius, depth, liquid_mass, g)` is the note's §4.5 pendulum (`l`, `m`, `ω`); `Slosh::live` is the sloshing mass as a
+`Live` body on a spring (`k = m ω²`) anchored to a point, which S29's live motion integrates; `rectangular_omega` is the rectangular tank's first mode. The rest of the liquid
+(`rigid`) belongs with the tank. A tanker under way anchors the spring to its own live body (`SpringEnd::Body`): the population's wiring. Abramson's formula is for a vertical
+cylinder and is **not verified against a lying tanker**; `tanker_slosh_period` checks the integrator against the formula, not the formula against a tanker.

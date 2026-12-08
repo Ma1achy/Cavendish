@@ -65,6 +65,8 @@ web-time = "=1.1.0"
 # rights on Windows). Never a default of any crate: `cav-prof/tests/graph.rs` checks the graph.
 tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 tokio = { version = "1.54", default-features = false, features = ["rt", "macros", "io-std"] }
+# The shader front end wgpu uses, for the tests that validate a WGSL module without a GPU (cav-render).
+naga = { version = "=30.0.2", default-features = false, features = ["wgsl-in"] }
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl", "counters"] }
 
 [workspace.lints.rust]

@@ -390,6 +390,7 @@ dependencies = [
  "cav-prof",
  "cav-sim",
  "cav-validate",
+ "naga",
  "png",
  "web-time",
  "wgpu",
