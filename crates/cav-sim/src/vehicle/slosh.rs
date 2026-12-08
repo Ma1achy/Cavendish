@@ -127,7 +127,7 @@ impl Slosh {
             at,
             state: LiveState::at_rest([anchor[0] + displacement, anchor[1], anchor[2]]),
             law,
-            step: 1.0 / 1024.0,
+            step: 1.0 / 256.0,
         }
     }
 }

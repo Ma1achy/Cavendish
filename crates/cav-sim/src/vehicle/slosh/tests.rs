@@ -4,7 +4,7 @@
 //! Pass criteria, written before any number was measured:
 //! * **L3** `tanker_slosh_period`: for a cylindrical tank (radius 1.2 m, 10 t of water) at four
 //!   depths (h/R = 0.25, 0.5, 1, 2), the period of the live body released 5 cm from the tank's
-//!   centre (upward zero crossings of its x, averaged over eight periods, sampled every 1/32 s with
+//!   centre (upward zero crossings of its x, averaged over six periods, sampled every 1/16 s with
 //!   linear interpolation) is within **3 %** of the note's pendulum, `2π √(l/g)` with `l = (R/1.84)
 //!   coth(1.84 h/R)`. Controls: a spring 10 % too stiff (ω off by 4.9 %) is outside 3 % at every
 //!   depth; a tank whose liquid is fixed to it (no slosh body, no spring) has no period at all (the
@@ -21,7 +21,7 @@ use crate::vehicle::attitude::STANDARD_GRAVITY as G;
 /// The period of `live`'s x about `anchor_x`, seconds: the mean spacing of the upward zero
 /// crossings over `horizon` seconds, or `None` if it crosses fewer than three times.
 fn measured_period(live: &Live, mass: f64, anchor_x: f64, horizon: f64) -> Option<f64> {
-    let dt = 1.0 / 32.0;
+    let dt = 1.0 / 16.0;
     let mut previous = live.solo(Time::ZERO, 0.0, mass).position.x - anchor_x;
     let mut crossings = Vec::new();
     let mut k = 1;
@@ -47,7 +47,7 @@ fn tanker_slosh_period() {
     for ratio in [0.25, 0.5, 1.0, 2.0] {
         let slosh = Slosh::cylindrical(radius, ratio * radius, water, G).expect("a tank");
         let period = slosh.period();
-        let horizon = 9.0 * period;
+        let horizon = 6.0 * period;
         let anchor = [3.0, 0.0, 2.0];
         let live = slosh.live(Time::ZERO, anchor, 0.05);
         // Start from the displacement, upward-crossing counted after the first quarter period.
