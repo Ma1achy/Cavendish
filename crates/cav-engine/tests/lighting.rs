@@ -35,7 +35,8 @@ fn the_look_is_per_pane() {
 fn the_session_keeps_the_look_and_a_replay_restores_it() {
     let mut engine = Engine::new();
     engine.run_line("lighting beauty").unwrap();
-    let Some(Command::View(ViewCommand::Lighting { pane: 0, look: Some(look) })) = engine.journal().last().cloned()
+    let Some(Command::View(ViewCommand::Lighting { pane: 0, look: Some(look) })) =
+        engine.journal().last().cloned()
     else {
         panic!("the journal's last command is the lighting")
     };
@@ -45,8 +46,12 @@ fn the_session_keeps_the_look_and_a_replay_restores_it() {
     let replayed = Engine::replay(engine.journal()).unwrap();
     assert_eq!(replayed.view(0).look, Some(LookSpec::beauty()));
     // Control: a journal without the line replays to the default.
-    let without: Vec<Command> =
-        engine.journal().iter().filter(|c| !matches!(c, Command::View(ViewCommand::Lighting { .. }))).cloned().collect();
+    let without: Vec<Command> = engine
+        .journal()
+        .iter()
+        .filter(|c| !matches!(c, Command::View(ViewCommand::Lighting { .. })))
+        .cloned()
+        .collect();
     assert_eq!(Engine::replay(&without).unwrap().view(0).look, None);
 }
 
