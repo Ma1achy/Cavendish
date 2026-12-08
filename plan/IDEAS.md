@@ -1,5 +1,6 @@
 # Ideas backlog
 
+- **Portable trig for body attitude** (TASK-S6-26): `Attitude::tilt_matrix`, `tilt_quat` and the lean law use the platform's `sin`, `cos` and `atan`, and `Lane::grade` uses `atan2` and `hypot`; move them to `cav_core::trig` with TASK-S29-04 ("every pose through it") so a vehicle's attitude is the same digest natively and in wasm.
 ## From TASK-S6-02 (walkers)
 - **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
 - **Gait from a speed** (S6-20's camera body): `step_frequency` and `stride` tied to the path's speed by the human relation (step length ≈ 0.41 × height × cadence-dependent), the feet planted by TASK-S25-13's ray query; today `Gait::speed` only reports `stride × step_frequency`.
