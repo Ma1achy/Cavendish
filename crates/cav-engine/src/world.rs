@@ -888,7 +888,7 @@ fn make_one(world: &World, (level, key): Want) -> Made {
 const BRICK_BYTES: usize = cav_core::voxel::world::Brick::WORDS * 4 + 8 + 64 + 64;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cav_sim::{DrawStyle, NamedView, Projection};
 
@@ -928,7 +928,7 @@ mod tests {
 
     /// The world the cut tests use ([`cuts::tests::test_world`]), as a scene with no towers (their
     /// chunks are wanted by every view).
-    fn cut_spec() -> SceneSpec {
+    pub(crate) fn cut_spec() -> SceneSpec {
         let mut spec = SceneSpec::room();
         spec.world = Some(cuts::tests::test_world());
         spec.array.towers.clear();

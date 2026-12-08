@@ -5,7 +5,7 @@
   (provisional leaves, memoised failures, a pruned pyramid), budget `MAX_CUT_NODES` = 8192 nodes.
 - `cav_engine::world::cuts::PaneCuts`: one `CutState` per camera pane, run on every refresh
   (allowance 0) and built in `Streaming::step`; spans `world.cut`, `world.cut_step`, counters
-  `cut.nodes`, `cut.builds` (catalogue and `COUNTER_RULES` updated; scanned counters 43).
+  `cut.nodes`, `cut.builds` (catalogue and `COUNTER_RULES` updated; scanned counters 44).
 - `Streaming::use_cut` (off in the bare struct: the control; on in `Engine::new`;
   `CAV_CUT=1` or `Engine::set_cut(true)` turns it on in the application, which keeps the clipmap by default until the GPU tier has run on the cut), `LodFrame::cut`, and the renderer draws the cut
   through its existing list path.
