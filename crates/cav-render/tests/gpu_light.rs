@@ -258,14 +258,25 @@ fn gpu_scrolling_gives_a_cell_the_same_bytes_whichever_way_it_came() {
         assert!(stepped[k] == direct[k], "level {k}: a scrolled volume differs from a fresh one");
     }
     assert_ne!(first[0], stepped[0]);
-    // Controls: a dither of the point gives two fills of one eye different bytes ...
+    // Controls: a dither of the point gives two fills of one eye on *different frames* different
+    // bytes (two fresh volumes both at frame 0 would dither alike on a deterministic GPU, so the
+    // control is one volume filled twice: the second `set_scene` invalidates every cell and the frame
+    // counter has moved on) ...
     let mut dither = volume_with(&gpu, &flat);
     dither.set_fault(2);
     let a = filled(&gpu, &mut dither, eye, &no_solid);
-    let mut dither2 = volume_with(&gpu, &flat);
-    dither2.set_fault(2);
-    let b = filled(&gpu, &mut dither2, eye, &no_solid);
+    let mut dithered = flat.clone();
+    dithered.fault = 2;
+    dither.set_scene(&gpu, &dithered).unwrap();
+    let b = filled(&gpu, &mut dither, eye, &no_solid);
     assert!(a[0] != b[0], "control: a per-frame dither must change the bytes");
+    // ... and, so that the control above is the dither and not a refill, the same refill without the
+    // fault gives the same bytes.
+    let mut plain = volume_with(&gpu, &flat);
+    let p0 = filled(&gpu, &mut plain, eye, &no_solid);
+    plain.set_scene(&gpu, &flat).unwrap();
+    let p1 = filled(&gpu, &mut plain, eye, &no_solid);
+    assert!(p0[0] == p1[0], "a refill at a later frame without the fault must give the same bytes");
     // ... and a volume not snapped to the world (every point moved by a fraction of a cell) differs
     // from the snapped one at the same cells.
     let mut shifted = volume_with(&gpu, &flat);
