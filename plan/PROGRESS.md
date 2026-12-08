@@ -15,6 +15,9 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 | S5 the world as one octree; exact skins | reviewed (`docs/slices/S5-review.md`); its findings fixed in TASK-S5-31, and I3 by the owner's ruling (a) in TASK-S5-32; TASK-S5-04, 06, 08 to 22, 24 to 28, 30 merged, the record TASK-S5-23; TASK-S5-29 (the paper's provisional rows) open; the owner's rulings on W3, A2, L1, P8, C3 and (delegated) B3 recorded as restated after measuring | — (the coordinator tags after the fixes are re-checked) | brief and results: `docs/slices/S5.md` (§7.1–§7.22); pictures and transcripts: `docs/slices/S5/`; validation: `docs/validation/report.md` |
 | S17 in the browser | done: TASK-S17-01 to 10 merged; live at https://ma1achy.github.io/Cavendish/; reviewed twice, nothing important remains | `s17-in-the-browser` | brief and results: `docs/slices/S17.md` (§7.8: the fixes); screenshots: `docs/slices/S17/`; research: `docs/research/web-build-and-pages.md`; site: https://ma1achy.github.io/Cavendish/ |
 
+## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
+First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
+
 ## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
 
 `docs/research/lod-transitions.md` (+ `lod-transitions/lod_audit.py`, CPU): the owner's six complaints (a)–(f) traced to file:line. Two roots: coarse cells are occupied by *any cover* (surface up to a cell
