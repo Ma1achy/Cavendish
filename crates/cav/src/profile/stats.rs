@@ -118,8 +118,7 @@ pub fn t_cdf(t: f64, df: f64) -> f64 {
 /// The quantile of Student's *t*: the `t` with `P(T <= t) = p`, for `0 < p < 1` (bisection on the
 /// monotone distribution function, to 1e-13).
 ///
-/// # Panics
-/// Not for any `p` in `(0, 1)`; outside it the answer is infinite.
+/// Outside `(0, 1)` the answer is infinite.
 #[must_use]
 pub fn t_quantile(p: f64, df: f64) -> f64 {
     if p <= 0.0 {

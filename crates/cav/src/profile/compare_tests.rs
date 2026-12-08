@@ -19,22 +19,23 @@ use super::stats::{self, Rng};
 // ---------------------------------------------------------------------------------------------
 
 /// **The t distribution is right.** Criterion: quantiles and two-sided p-values agree with SciPy's
-/// (`scipy.stats.t.ppf`, `.sf`) to 1e-9, the exact signed-rank p with `scipy.stats.wilcoxon`'s
+/// (`scipy.stats.t.ppf`, `.sf`) to a relative 1e-9, the exact signed-rank p with `scipy.stats.wilcoxon`'s
 /// exact method, and the quantile inverts the distribution. Control: a normal quantile (1.96) is
 /// not the 11-degree one (2.2010), so a function that ignored the degrees of freedom fails here.
 #[test]
 fn the_t_distribution_matches_scipy() {
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9 * b.abs().max(1.0), "{a} against {b}");
+    // Relative 1e-9 (a p-value of 4e-4 is held to 4e-13), against SciPy's own digits.
+    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-9 * b.abs(), "{a} against {b}");
     close(stats::t_quantile(0.975, 6.0), 2.446_911_851_144_978_6);
     close(stats::t_quantile(0.975, 7.0), 2.364_624_251_592_784);
     close(stats::t_quantile(0.975, 11.0), 2.200_985_160_091_639);
     close(stats::t_quantile(0.975, 19.0), 2.093_024_054_408_657_5);
     close(stats::t_quantile(0.9, 11.0), 1.363_430_318_020_5);
-    close(stats::t_quantile(1.0 - 0.05 / 40.0, 11.0), 3.894_531_663_8);
+    close(stats::t_quantile(1.0 - 0.05 / 40.0, 11.0), 3.894_531_663_820_5);
     close(stats::t_two_sided_p(0.5, 11.0), 0.626_926_219_183_846_8);
     close(stats::t_two_sided_p(2.0, 11.0), 0.070_803_955_062_8);
     close(stats::t_two_sided_p(3.3, 7.0), 0.013_120_714_938_438_112);
-    close(stats::t_two_sided_p(5.0, 11.0), 0.000_402_529_885_5);
+    close(stats::t_two_sided_p(5.0, 11.0), 0.000_402_529_818_12);
     for df in [2.0, 5.0, 11.0, 30.0] {
         for p in [0.6, 0.9, 0.975, 0.999] {
             close(stats::t_cdf(stats::t_quantile(p, df), df), p);
@@ -49,7 +50,7 @@ fn the_t_distribution_matches_scipy() {
 
 /// **Benjamini–Hochberg rejects what it should.** Criterion: for p = (0.001, 0.2, 0.04, 0.9) it
 /// rejects only the first; for (0.01, 0.04, 0.03, 0.005) all four (the step-up). Control:
-/// Bonferroni at the same level rejects one of the second four, so the step-up is what makes the
+/// Bonferroni at the same level rejects two of the second four, so the step-up is what makes the
 /// difference.
 #[test]
 fn benjamini_hochberg_is_the_step_up() {
@@ -645,4 +646,112 @@ fn diff_reads_the_directories_compare_writes() {
         super::compare::read_side(dir.join("nothing").to_str().unwrap()).unwrap_err().contains("nothing")
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The review of PR 411: the floor, the alternation, a span only one build ran
+// ---------------------------------------------------------------------------------------------
+
+/// **The 2 % size floor is part of the rule.** Criterion: a true +1 % change measured to 0.2 %
+/// (12 pairs) is significant (p below 1e-6) and is still `unchanged`, not flagged, because it is
+/// under the 2 % floor; the same noise at +3 % is flagged. Controls: with `--threshold 0` the +1 %
+/// is flagged (so a build without the floor fails this test), and at +3 % the floor does not hide it.
+#[test]
+fn the_size_floor_keeps_a_significant_but_small_change_from_being_flagged() {
+    let mut rng = Rng::new(7);
+    let mut run = |change: f64, rule: &Rule| {
+        let d = draw(&mut rng, 12, 1, |_| (1.0 + change).ln(), 0.002);
+        test_spans(&d, rule)[0]
+    };
+    let floor = Rule::default();
+    let small = run(0.01, &floor);
+    assert!(small.p < 1e-6, "the change is significant: p {}", small.p);
+    assert_eq!(small.status, Status::Unchanged, "under the 2 % floor");
+    assert_eq!(run(0.03, &floor).status, Status::Regression);
+    let no_floor = Rule { threshold: 0.0, ..Rule::default() };
+    assert_eq!(run(0.01, &no_floor).status, Status::Regression, "control: without the floor it is flagged");
+}
+
+/// **Pairs alternate.** Criterion: pair `i` runs A then B for even `i` and B then A for odd, so ten
+/// pairs run A,B,B,A,A,B,B,A,A,B,B,A,...; `run_pair_with` calls its runner in that order and returns
+/// A's summary first whatever the order. Control: a runner order forced to "A then B" (what a
+/// build that forgot to alternate would do) differs from the criterion from the second pair on.
+#[test]
+fn pairs_alternate_a_then_b_and_b_then_a() {
+    use super::pairs::{Which, pair_order, run_pair_with};
+    let mut seen = Vec::new();
+    for i in 0..10 {
+        let mut order = Vec::new();
+        let (a, b) = run_pair_with(i, &mut |w| {
+            order.push(w);
+            Ok(summary(&[("x", if w == Which::A { 1.0 } else { 2.0 })], &[], 0.0, 5.0))
+        })
+        .unwrap();
+        assert_eq!((a.spans[0].self_ns, b.spans[0].self_ns), (1_000_000, 2_000_000), "A first in the result");
+        seen.extend(order);
+    }
+    let expected: Vec<Which> = (0..5).flat_map(|_| [Which::A, Which::B, Which::B, Which::A]).collect();
+    assert_eq!(seen, expected);
+    let forced: Vec<Which> = (0..10).flat_map(|_| [Which::A, Which::B]).collect();
+    assert_ne!(seen, forced, "control: no alternation is a different order");
+    assert_eq!(pair_order(3), [Which::B, Which::A]);
+    // A failed run stops the pair.
+    assert!(run_pair_with(0, &mut |_| Err("boom".to_owned())).is_err());
+}
+
+/// **A build that does new work under a new name is a regression.** Criterion: 12 identical pairs
+/// where B also runs a span `read.new` that is 23 % of B's run (A has no such span) give the verdict
+/// `regression`, exit 2, the span listed under `appeared` and in the line; the same with the span in
+/// A only is `improved`, exit 0 (`vanished`). Controls: the same pairs without the extra span are
+/// `unchanged`, exit 0; a new span under 1 % of the run is not listed; under `--fail-on work` the
+/// appearance does not fail.
+#[test]
+fn a_span_only_one_build_ran_is_read_by_the_verdict() {
+    let mut p = pairs(12, 0.005, 1.0, 101, (1, 1));
+    for (_, b) in &mut p {
+        b.spans.push(span("read.new", 300.0, 1000.0 + 300.0));
+    }
+    let r = go(&p, FailOn::Regression);
+    assert_eq!(r.appeared.len(), 1, "{}", super::compare::render(&r));
+    assert_eq!(r.appeared[0].name, "read.new");
+    assert!((r.appeared[0].share_pct - 23.0).abs() < 1.0, "{}", r.appeared[0].share_pct);
+    assert_eq!((r.verdict.word.as_str(), r.verdict.exit), ("regression", 2), "{}", r.verdict.text);
+    assert!(r.verdict.text.contains("read.new appeared"), "{}", r.verdict.text);
+    assert_eq!(go(&p, FailOn::Work).verdict.exit, 0);
+
+    let swapped: Vec<_> = p.iter().cloned().map(|(a, b)| (b, a)).collect();
+    let v = go(&swapped, FailOn::Regression);
+    assert_eq!(v.vanished.len(), 1);
+    assert_eq!((v.verdict.word.as_str(), v.verdict.exit), ("improved", 0), "{}", v.verdict.text);
+
+    let none = go(&pairs(12, 0.005, 1.0, 101, (1, 1)), FailOn::Regression);
+    assert!(none.appeared.is_empty() && none.vanished.is_empty());
+    assert_eq!((none.verdict.word.as_str(), none.verdict.exit), ("unchanged", 0), "{}", none.verdict.text);
+
+    let mut tiny = pairs(12, 0.005, 1.0, 101, (1, 1));
+    for (_, b) in &mut tiny {
+        b.spans.push(span("read.tiny", 3.0, 1003.0));
+    }
+    assert!(go(&tiny, FailOn::Regression).appeared.is_empty(), "under 1 % of the run is not listed");
+}
+
+/// **An improvement elsewhere does not hide an unresolved hot span.** Criterion: one span flagged
+/// faster while the hottest span is too noisy to resolve gives `improved` and a line that still says
+/// `1 unresolved` (or more). Control: with no noisy span the line has no such count.
+#[test]
+fn an_improvement_with_an_unresolved_hot_span_says_so() {
+    let mut p = pairs(12, 0.002, 1.0, 111, (1, 1));
+    let mut rng = Rng::new(112);
+    for (a, b) in &mut p {
+        // Noise (sigma 15 %) in the hottest span of B only; read.local 30 % faster in B.
+        b.spans[0].self_ns = (b.spans[0].self_ns as f64 * (0.15 * rng.normal()).exp()) as u64;
+        let _ = a;
+        let local = b.spans.iter_mut().find(|s| s.name == "read.local").unwrap();
+        local.self_ns = (local.self_ns as f64 * 0.7) as u64;
+    }
+    let r = go(&p, FailOn::Regression);
+    assert!(r.verdict.text.contains("unresolved"), "{}", r.verdict.text);
+    assert!(r.spans.iter().any(|s| s.status == Status::Improvement), "{}", super::compare::render(&r));
+    let quiet = go(&pairs(12, 0.002, 0.7, 111, (1, 1)), FailOn::Regression);
+    assert!(!quiet.verdict.text.contains("unresolved"), "{}", quiet.verdict.text);
 }

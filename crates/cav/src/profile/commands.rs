@@ -14,7 +14,8 @@ pub const USAGE: &str = "\
                   [--fail-on regression|work|any] [--noise target/prof/noise.json] [--env-a K=V,..]
                   [--env-b K=V,..] [--no-calibration] [--keep-traces] [--out target/prof/compare]
                   -- <the run's arguments>
-                                 alternates two binaries over pairs of the same run (A,B then B,A, ..),
+                                 alternates two binaries over pairs of the same run (fewer than 8 usable pairs can only be
+                                 inconclusive for time; counters still speak) (A,B then B,A, ..),
                                  adds four pairs at a time while the hottest spans' resolution is worse
                                  than --resolution, and judges by one rule (paired t on log ratios,
                                  Benjamini-Hochberg over at most 20 spans, a size floor); writes

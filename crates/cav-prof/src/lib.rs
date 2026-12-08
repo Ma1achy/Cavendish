@@ -517,8 +517,10 @@ mod imp {
     static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     static MUTED_CALLSITES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
-    /// The planted slowdown's span name (`PR-S2`); read only while [`FLAG_PLANT`] is set.
-    static PLANTED_SPAN: Mutex<Option<String>> = Mutex::new(None);
+    /// The planted slowdown's span name as an FNV-1a hash (`PR-S2`); read only while
+    /// [`FLAG_PLANT`] is set. A hash and not the name, so that a span entered while a plant is armed
+    /// takes no lock: the other threads' bystander spans must not queue behind one.
+    static PLANTED_SPAN_HASH: AtomicU64 = AtomicU64::new(0);
     /// The planted slowdown's extra time as a fraction of the span's own duration, as `f64` bits.
     static PLANT_FRACTION_BITS: AtomicU64 = AtomicU64::new(0);
     static HAS_ALLOC_HOOKS: AtomicBool = AtomicBool::new(false);
@@ -1501,19 +1503,23 @@ mod imp {
         PROF_STATE.store(next, Ordering::Relaxed);
     }
 
+    fn fnv1a(name: &str) -> u64 {
+        name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
     fn is_planted_span(name: &str) -> bool {
-        PLANTED_SPAN.lock().unwrap_or_else(PoisonError::into_inner).as_deref() == Some(name)
+        fnv1a(name) == PLANTED_SPAN_HASH.load(Ordering::Relaxed)
     }
 
     pub fn set_plant(name: &str, fraction: f64) {
-        *PLANTED_SPAN.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+        PLANTED_SPAN_HASH.store(fnv1a(name), Ordering::Relaxed);
         PLANT_FRACTION_BITS.store(fraction.max(0.0).to_bits(), Ordering::Relaxed);
         PROF_STATE.fetch_or(FLAG_PLANT, Ordering::Relaxed);
     }
 
     pub fn clear_plant() {
         PROF_STATE.fetch_and(!FLAG_PLANT, Ordering::Relaxed);
-        *PLANTED_SPAN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        PLANTED_SPAN_HASH.store(0, Ordering::Relaxed);
     }
 
     pub fn state() -> State {
@@ -1883,7 +1889,8 @@ pub fn parse_plant(spec: &str) -> Result<(String, f64), String> {
 }
 
 /// Arms a planted slowdown: every `name` span busy-waits for `fraction` of its own duration after
-/// its work, so a comparison against an unplanted run has a real, known difference to find
+/// its work (its whole duration, children included: on a span with children its *self* time grows
+/// by that fraction of the total, so plant a leaf to get exactly `fraction` of its self time), so a comparison against an unplanted run has a real, known difference to find
 /// (`docs/research/profiler.md` §6.4, `PR-S2`). Costs one flag test per span while off; does
 /// nothing without the `prof` feature.
 pub fn set_plant(name: &str, fraction: f64) {

@@ -709,3 +709,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
 - **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
 
+
+- **Count the skips of the real comparison tests** (TASK-S25-40 review, MINOR 2): `slow_compare_*` print `SKIPPED` at exit 4 and pass; the tier should count skips and flag a run where every real test skipped (research §6.4, PR-S3).

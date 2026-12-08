@@ -79,6 +79,10 @@ cav profile diff target/prof/compare/a target/prof/compare/b                    
   `--max-pairs 20` while the three hottest spans' MDE is above `--resolution`), a quieter machine,
   or trust the work counters. The verdict line prints `n=used/run m=spans mde=` and the load of A
   and B and the canary's change, so a 5 % slower canary on B explains a 5 % slowdown.
+- **A span only one build ran** is not a ratio: it is listed `appeared` (B only) or `vanished` (A only)
+  when it is at least 1 % of that build's run, and the verdict reads it: an appeared span is a
+  regression (real extra time under a new name), a vanished one an improvement. A renamed span shows
+  as both, so read the two lists together.
 - **Calibration.** `calibrate` runs a build against itself and stores `target/prof/noise.json`: each
   span's spread, the load's median, the canary's mean and spread. `compare` reads it (`--noise` to
   name another) to say what the pairs will resolve before it starts and to **drop a pair** whose
@@ -91,7 +95,7 @@ cav profile diff target/prof/compare/a target/prof/compare/b                    
   `summary.json`, a run's directory or a directory of runs in pair order; one run a side is one
   pair, which can only speak of counters.
 - **A planted slowdown.** `CAV_PROF_PLANT=span.name:+50%` makes a named span busy-wait for that
-  fraction of its own duration (`cav_prof::set_plant`; recorded as `plant` in the summary's
+  fraction of its own duration, children included, so plant a leaf span to get that fraction of its self time (`cav_prof::set_plant`; recorded as `plant` in the summary's
   params). Use it to see that a comparison finds a known change, and `+0%` for the control.
 - **The size floor and false flags.** The default floor flags nothing by chance in 4 to 5.5 % of
   comparisons over 20 spans (the Benjamini–Hochberg level), so a script that asserts "nothing

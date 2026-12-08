@@ -29,6 +29,9 @@ Method: `docs/research/profiler.md` §6.4. Notes with every number: `docs/slices
 | PR-S3 | real A/A: exit 0 or a loud skip on 4, never 2; counters exact | **exit 4, reported as skipped** on this sandbox (noise below); counters unchanged; the planted twin is not allowed to pass on 4 |
 | PR-S4 | counter +1 flagged, exit 2; unchanged 0; a fall 0, and 3 under `--fail-on any` | pass, with the unstable-counter case |
 
+## Review of PR 411
+See `docs/slices/S25.md` §7.53 ("Review of PR 411"): appeared/vanished spans, the floor test, the alternation test, the minors; skip counting is not done (`plan/IDEAS.md`).
+
 ## Machine facts (this sandbox, debug build; the PC's numbers are for the coordinator)
 `calibrate`, 10 pairs, town read of tower 1 at 1e-3, load median 1 %: a pair's log ratio has sigma 6.9 %
 (`octree.build`, 72 % of the run) to 22.3 %; canary 12.35 +- 2.01 ms. **12 pairs resolve 28.6 %, 20 pairs 20.0 %.**

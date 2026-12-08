@@ -112,6 +112,7 @@ pub struct SpanTest {
 /// This is the whole of the rule; the synthetic tests of `PR-S1` call it directly.
 #[must_use]
 pub fn test_spans(d: &[Vec<f64>], rule: &Rule) -> Vec<SpanTest> {
+    debug_assert!(d.len() <= rule.max_spans, "the caller picks at most {} spans", rule.max_spans);
     let m = d.len();
     if m == 0 {
         return Vec::new();
@@ -235,6 +236,17 @@ pub struct SpanReport {
     pub status: Status,
 }
 
+/// A span that one build ran and the other never did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Presence {
+    /// The span's name.
+    pub name: String,
+    /// Its share of the run that has it, percent of instrumented self time.
+    pub share_pct: f64,
+    /// Its mean self time per frame (per run for frameless scripts) in the run that has it, milliseconds.
+    pub ms: f64,
+}
+
 /// What a `work.*` counter did between the builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -323,8 +335,13 @@ pub struct Report {
     pub tested: usize,
     /// The tested spans, hottest in A first.
     pub spans: Vec<SpanReport>,
-    /// The spans that were not tested: below 1 % of the run, beyond the 20, or absent in a run.
+    /// The spans that were not tested: beyond the 20, or present in only some of the runs.
     pub untested: Vec<String>,
+    /// Spans at least 1 % of B's run that A never ran (a build that does new work under a new
+    /// name: a regression, and a rename shows here beside `vanished`).
+    pub appeared: Vec<Presence>,
+    /// Spans at least 1 % of A's run that B never ran.
+    pub vanished: Vec<Presence>,
     /// The `work.*` counters, exactly.
     pub counters: Vec<CounterReport>,
     /// The machine's load and speed.
@@ -448,27 +465,56 @@ pub fn analyse(
     let per_a: Vec<BTreeMap<&str, f64>> = used.iter().map(|p| per_frame_self(&p.0)).collect();
     let per_b: Vec<BTreeMap<&str, f64>> = used.iter().map(|p| per_frame_self(&p.1)).collect();
 
-    // The candidates: A's spans by mean self time, each at least `min_share_pct` of the run.
-    let mut names: Vec<&str> = per_a.iter().flat_map(|m| m.keys().copied()).collect();
+    // The candidates: every span either build ran, by A's mean self time, each at least
+    // `min_share_pct` of the run that has it. A span only one build ran is not a ratio: it is
+    // listed as `appeared` or `vanished` and the verdict reads it (a build that adds work under a
+    // new name is the commonest way to get slower).
+    let mut names: Vec<&str> = per_a.iter().chain(&per_b).flat_map(|m| m.keys().copied()).collect();
     names.sort_unstable();
     names.dedup();
-    let share = |name: &str| -> f64 {
-        mean(used.iter().map(|p| p.0.spans.iter().find(|e| e.name == name).map_or(0.0, |e| e.self_pct)))
-            .unwrap_or(0.0)
+    let share = |side: usize, name: &str| -> f64 {
+        mean(used.iter().map(|p| {
+            let s = if side == 0 { &p.0 } else { &p.1 };
+            s.spans.iter().find(|e| e.name == name).map_or(0.0, |e| e.self_pct)
+        }))
+        .unwrap_or(0.0)
     };
-    let a_mean = |name: &str| mean(per_a.iter().map(|m| m.get(name).copied().unwrap_or(0.0))).unwrap_or(0.0);
+    let mean_ms = |maps: &[BTreeMap<&str, f64>], name: &str| {
+        mean(maps.iter().map(|m| m.get(name).copied().unwrap_or(0.0))).unwrap_or(0.0)
+    };
+    let a_mean = |name: &str| mean_ms(&per_a, name);
     names.sort_by(|x, y| a_mean(y).total_cmp(&a_mean(x)).then(x.cmp(y)));
     let mut tested: Vec<&str> = Vec::new();
     let mut untested: Vec<String> = Vec::new();
+    let (mut appeared, mut vanished) = (Vec::new(), Vec::new());
     for name in names {
-        let positive = per_a.iter().chain(&per_b).all(|m| m.get(name).is_some_and(|v| *v > 0.0));
-        if share(name) < rule.min_share_pct {
+        let (share_a, share_b) = (share(0, name), share(1, name));
+        if share_a.max(share_b) < rule.min_share_pct {
             continue;
         }
-        if tested.len() >= rule.max_spans || !positive {
-            untested.push(name.to_owned());
+        let there = |maps: &[BTreeMap<&str, f64>]| maps.iter().all(|m| m.get(name).is_some_and(|v| *v > 0.0));
+        let absent =
+            |maps: &[BTreeMap<&str, f64>]| maps.iter().all(|m| m.get(name).is_none_or(|v| *v <= 0.0));
+        if there(&per_a) && there(&per_b) {
+            if tested.len() >= rule.max_spans {
+                untested.push(name.to_owned());
+            } else {
+                tested.push(name);
+            }
+        } else if absent(&per_a) && there(&per_b) && share_b >= rule.min_share_pct {
+            appeared.push(Presence {
+                name: name.to_owned(),
+                share_pct: share_b,
+                ms: mean_ms(&per_b, name) * 1e-6,
+            });
+        } else if there(&per_a) && absent(&per_b) && share_a >= rule.min_share_pct {
+            vanished.push(Presence {
+                name: name.to_owned(),
+                share_pct: share_a,
+                ms: mean_ms(&per_a, name) * 1e-6,
+            });
         } else {
-            tested.push(name);
+            untested.push(name.to_owned());
         }
     }
 
@@ -489,7 +535,7 @@ pub fn analyse(
         .zip(&tests)
         .map(|(name, t)| SpanReport {
             name: (*name).to_owned(),
-            share_pct: share(name),
+            share_pct: share(0, name),
             a_ms: a_mean(name) * 1e-6,
             b_ms: mean(per_b.iter().map(|m| m[name])).unwrap_or(0.0) * 1e-6,
             change_pct: pct(t.mean_d),
@@ -539,6 +585,8 @@ pub fn analyse(
         tested: tested.len(),
         spans,
         untested,
+        appeared,
+        vanished,
         counters,
         load,
         calibration: noise.map_or_else(|| "none".to_owned(), Noise::describe),
@@ -574,8 +622,8 @@ pub fn wants_more_pairs(r: &Report, max_pairs: usize) -> bool {
 }
 
 fn verdict(r: &Report) -> Verdict {
-    let timing_reg = r.spans.iter().any(|s| s.status == Status::Regression);
-    let timing_imp = r.spans.iter().any(|s| s.status == Status::Improvement);
+    let timing_reg = r.spans.iter().any(|s| s.status == Status::Regression) || !r.appeared.is_empty();
+    let timing_imp = r.spans.iter().any(|s| s.status == Status::Improvement) || !r.vanished.is_empty();
     let rose = r.counters.iter().any(|c| c.status == CounterStatus::Rose);
     let fell = r.counters.iter().any(|c| c.status == CounterStatus::Fell);
     let flagged = timing_reg || timing_imp;
@@ -618,13 +666,22 @@ fn line(r: &Report, word: &str, exit: i32) -> String {
     if flagged.len() > 3 {
         spans.push(format!("+{} more", flagged.len() - 3));
     }
+    for p in r.appeared.iter().take(2) {
+        spans.push(format!("{} appeared {:.1}%", p.name, p.share_pct));
+    }
+    for p in r.vanished.iter().take(2) {
+        spans.push(format!("{} vanished {:.1}%", p.name, p.share_pct));
+    }
+    // A span flagged elsewhere does not make an unresolved hot span resolved: say how many are.
+    let unresolved = r.spans.iter().filter(|s| s.status == Status::Unresolved).count();
     let timing = if spans.is_empty() {
-        let unresolved = r.spans.iter().filter(|s| s.status == Status::Unresolved).count();
         if unresolved > 0 {
             format!("none flagged, {unresolved} unresolved")
         } else {
             "none flagged".to_owned()
         }
+    } else if unresolved > 0 {
+        format!("{}, {unresolved} unresolved", spans.join(", "))
     } else {
         spans.join(", ")
     };
@@ -691,6 +748,11 @@ pub fn render(r: &Report) -> String {
                 String::new()
             }
         );
+    }
+    for (what, list) in [("appeared (B only)", &r.appeared), ("vanished (A only)", &r.vanished)] {
+        for p in list {
+            let _ = writeln!(out, "  {what}: {} {:.1}% of the run, {:.3} ms", p.name, p.share_pct, p.ms);
+        }
     }
     if !r.untested.is_empty() {
         let shown: Vec<&str> = r.untested.iter().take(8).map(String::as_str).collect();

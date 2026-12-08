@@ -84,22 +84,47 @@ pub fn run_one(side: &Side, run_args: &[String], dir: &Path, keep_trace: bool) -
     Ok(summary)
 }
 
+/// One of the two builds in a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The first build (`--a`).
+    A,
+    /// The second build (`--b`).
+    B,
+}
+
+/// The order pair `i` (from 0) runs its two builds in: A then B for even `i`, B then A for odd,
+/// so that slow drift (thermal, boost clocks, another process) falls on both builds alike.
+#[must_use]
+pub fn pair_order(i: usize) -> [Which; 2] {
+    if i.is_multiple_of(2) { [Which::A, Which::B] } else { [Which::B, Which::A] }
+}
+
+/// Runs pair `i` by calling `run` for each build in [`pair_order`]; returns `(A's, B's)` whatever
+/// the order they ran in.
+///
+/// # Errors
+/// Either run failed.
+pub fn run_pair_with(
+    i: usize,
+    run: &mut dyn FnMut(Which) -> Result<Summary, String>,
+) -> Result<(Summary, Summary), String> {
+    let [first, _] = pair_order(i);
+    let one = run(first)?;
+    let other = run(if first == Which::A { Which::B } else { Which::A })?;
+    Ok(if first == Which::A { (one, other) } else { (other, one) })
+}
+
 /// Runs pair `i` (from 0): A then B for even `i`, B then A for odd.
 ///
 /// # Errors
 /// Either run failed ([`run_one`]).
 pub fn run_pair(job: &Job, i: usize) -> Result<(Summary, Summary), String> {
     let dir = |side: &str| job.out.join(side).join(format!("{:02}", i + 1));
-    let go = |side: &Side, name: &str| run_one(side, &job.run_args, &dir(name), job.keep_traces);
-    if i.is_multiple_of(2) {
-        let a = go(&job.a, "a")?;
-        let b = go(&job.b, "b")?;
-        Ok((a, b))
-    } else {
-        let b = go(&job.b, "b")?;
-        let a = go(&job.a, "a")?;
-        Ok((a, b))
-    }
+    run_pair_with(i, &mut |which| match which {
+        Which::A => run_one(&job.a, &job.run_args, &dir("a"), job.keep_traces),
+        Which::B => run_one(&job.b, &job.run_args, &dir("b"), job.keep_traces),
+    })
 }
 
 /// Clears the two directories a comparison writes into (`a` and `b` under `out`), so that a
