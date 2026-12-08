@@ -13,7 +13,7 @@
             half_sequence: 0.16,
             launch_velocity: 1.6366000000000003,
             cycle: 2.0,
-            atom_mass: 1.6132000059419787e-25,
+            atom_mass: 1.6132000035581843e-25,
             gravity: 9.8,
             kicks: 2,
             launch_floor: false,

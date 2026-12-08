@@ -28,9 +28,10 @@ import flight as F  # noqa: E402  (Cavendish's flight integral, validated agains
 
 F64 = npt.NDArray[np.float64]
 
-# Rb-87 atomic mass, u * 1.66053906892e-27 kg (CODATA 2022 u): Steck, "Rubidium 87 D Line Data", table 1.
-RB87_MASS = 86.909_180_527 * 1.660_539_068_92e-27
-# The Raman lasers sit near the D2 line: Steck, table 3 (vacuum wavelength 780.241209686 nm). The paper does not
+# Rb-87 atomic mass 86.909180520(15) u (Steck, "Rubidium 87 D Line Data", rev. 2.3.4, 2025, physical properties) times
+# u = 1.66053906660e-27 kg (CODATA 2018, the set Steck's revision uses).
+RB87_MASS = 86.909_180_520 * 1.660_539_066_60e-27
+# The Raman lasers sit near the D2 line: Steck, D2 optical properties (vacuum wavelength 780.241209686(13) nm). The paper does not
 # state the wavelength (assumed); a 1e-5 relative change moves the answer by less than 1e-5.
 WAVELENGTH = 780.241_209_686e-9
 F.SR87_MASS = RB87_MASS  # flight.py takes the atom's mass from this module constant
