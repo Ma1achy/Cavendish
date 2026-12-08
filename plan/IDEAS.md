@@ -723,3 +723,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
+
+## From TASK-S6-28 (the vehicle-effects ledger)
+- E1 holds the held rows only. The oscillation rows (roll at 1.2 Hz, bounce at 1.2 Hz; note §5 rows 6 and 7) need a moving source and wait for S29's live motion: then a `Cloud` whose points move by the sprung parts' attitude through the flight.
+- The fuel (33 kg moved 5 cm), tanker (10.65 t moved 10 cm) and trunk-lean rows could be E1 rows too, from the loading model's own fuel box and payload (S6-27), once the note's probe is re-run on the Rust layouts.
+- The path rows (row 9: lane position, along-road position, a pass at 13 m/s, braking) are a point mass in the note; with S6-25's `Drive` they could be read for a laid-out vehicle moving along its lane.
+- Re-run `engine_sizes.py` on the Rust layouts (export them from `classes::spec` as the Python classes) and replace the note's table by one made on the layouts the engine now carries; E1 would then hold the engine to itself to 1e-3, not to the note's 10 %. The hatchback, saloon and electric hatchback shape rows read 5 % below the note's, probably the sill knob.
+- E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).

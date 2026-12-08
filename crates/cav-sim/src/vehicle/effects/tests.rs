@@ -409,6 +409,12 @@ fn print_table(rows: &[Row]) {
             .fold(0.0_f64, |a, b| if b.abs() > a.abs() { b } else { a });
         println!("{:<62} {:>9.2e} {:>9.2e}   {:+.1} %", r.name, r.got[0], r.got[8], worst);
     }
+    println!(
+        "{} rows, {} cells ({} at 1 µrad or more in the note: held to a band; all held to a class)",
+        rows.len(),
+        rows.len() * 9,
+        audited_cells(rows)
+    );
 }
 
 /// The cells of a ledger the note holds at 1 µrad or more: the ones a band can be asked of.
