@@ -82,42 +82,21 @@
                 label: "ground",
                 density: 1800.0,
                 colour: "#708054",
-                colour_rule: Some((
-                    jitter: 0.12,
-                    blend: Some((
-                        to: "rock",
-                        faces: Steep,
-                    )),
-                )),
             ),
             (
                 label: "concrete",
                 density: 2400.0,
                 colour: "#b2b0a8",
-                colour_rule: Some((
-                    jitter: 0.06,
-                )),
             ),
             (
                 label: "asphalt",
                 density: 2300.0,
                 colour: "#46484c",
-                colour_rule: Some((
-                    jitter: 0.05,
-                )),
             ),
             (
                 label: "brick",
                 density: 1900.0,
                 colour: "#9c5440",
-                colour_rule: Some((
-                    jitter: 0.12,
-                )),
-            ),
-            (
-                label: "rock",
-                density: 2600.0,
-                colour: "#76705c",
             ),
         ],
         pieces: [

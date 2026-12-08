@@ -751,22 +751,10 @@ pub fn stress_1e10() -> SceneSpec {
             supersample: 1,
             origin: [0.0; 3],
             materials: vec![
-                // The beauty look varies each cell's colour by these rules (TASK-S21-05); the data
-                // look never reads them. The ground shows bare rock on its steep faces; the rock is
-                // no piece's material, only the ground's blend target.
-                ruled(
-                    "ground",
-                    1800.0,
-                    "#708054",
-                    ColourRuleSpec {
-                        jitter: 0.12,
-                        blend: Some(BlendSpec { to: "rock".into(), height: None, faces: BlendFaces::Steep }),
-                    },
-                ),
-                ruled("concrete", 2400.0, "#b2b0a8", jitter_only(0.06)),
-                ruled("asphalt", 2300.0, "#46484c", jitter_only(0.05)),
-                ruled("brick", 1900.0, "#9c5440", jitter_only(0.12)),
-                material("rock", 2600.0, "#76705c"),
+                material("ground", 1800.0, "#708054"),
+                material("concrete", 2400.0, "#b2b0a8"),
+                material("asphalt", 2300.0, "#46484c"),
+                material("brick", 1900.0, "#9c5440"),
             ],
             pieces,
             stream: crate::world::StreamSpec::default(),
@@ -837,6 +825,36 @@ pub fn town() -> SceneSpec {
          finest cells. For pictures on a modest GPU. The instrument reads the whole world: what is within 2 m of each tower \
          leaf by leaf, the rest through the octree within 1e-2 rad.",
         n - 2
+    );
+    scene
+}
+
+/// `town-colour`: `town` with the colour rules of the beauty look (TASK-S21-05) on its materials:
+/// the ground a lightness jitter of 0.12 and bare rock on its steep faces, the concrete 0.06, the
+/// asphalt 0.05 and the brick 0.12. The scene the voxel colour's pictures are of; in the data look
+/// it is the picture of `town`, byte for byte. `rock` is no piece's material, only the ground's
+/// blend target. A scene of its own, so that `town`'s file and the library's anchored bytes are
+/// what they were.
+#[must_use]
+pub fn town_colour() -> SceneSpec {
+    let mut scene = town();
+    let world = scene.world.as_mut().expect("town has a world");
+    let rule = |jitter: f64, blend: Option<BlendSpec>| Some(ColourRuleSpec { jitter, blend });
+    let rock = BlendSpec { to: "rock".into(), height: None, faces: BlendFaces::Steep };
+    for (material, colour_rule) in world.materials.iter_mut().zip([
+        rule(0.12, Some(rock)),
+        rule(0.06, None),
+        rule(0.05, None),
+        rule(0.12, None),
+    ]) {
+        material.colour_rule = colour_rule;
+    }
+    world.materials.push(material("rock", 2600.0, "#76705c"));
+    scene.name = "town-colour".into();
+    scene.description = format!(
+        "{} With the beauty look's voxel colour: each cell's lightness jittered by a hash of its place, and the ground's steep \
+         faces blended to rock. In the data look it is the same picture as `town`.",
+        scene.description
     );
     scene
 }
@@ -1027,6 +1045,9 @@ pub fn cut_cells() -> SceneSpec {
 /// The scenes S5 added, in the order the library lists them.
 pub const S5_SCENES: [fn() -> SceneSpec; 4] = [exact_solids, cut_cells, plane, planet];
 
+/// The scenes of S21 (the look of the world).
+pub const S21_SCENES: [fn() -> SceneSpec; 1] = [town_colour];
+
 /// The text of a dev scene's file: a comment that says where it comes from, then the builder's RON.
 #[must_use]
 pub fn file_text(scene: &SceneSpec) -> String {
@@ -1065,6 +1086,7 @@ mod tests {
             .chain(S4_SCENES)
             .chain(S25_SCENES)
             .chain(S5_SCENES)
+            .chain(S21_SCENES)
         {
             let scene = build();
             assert_eq!(scene.validate(), Ok(()), "{}", scene.name);
