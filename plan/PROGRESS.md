@@ -2151,3 +2151,5 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
