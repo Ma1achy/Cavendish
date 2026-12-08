@@ -21,7 +21,8 @@ use std::io::BufRead;
 
 use cav_core::Vec3;
 use cav_core::analytic::rod::{
-    Polygon, rod_attraction, rod_hessian, rod_potential, rod_potential_naive, sheet_attraction, sheet_potential,
+    Polygon, rod_attraction, rod_hessian, rod_potential, rod_potential_naive, sheet_attraction,
+    sheet_potential,
 };
 use cav_core::polyhedral::Faceted;
 

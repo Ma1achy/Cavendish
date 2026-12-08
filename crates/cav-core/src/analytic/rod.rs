@@ -15,8 +15,25 @@
 //! signed solid angle (the sign of `h`), by van Oosterom–Strackee per fan triangle with its
 //! arctangent through [`rc`](super::special::rc). The numerator is `h · 2A` from the triangle's own
 //! corners (equal to the triple product `r₀·(r₁×r₂)`, but not formed from vectors of length `R`),
-//! as `polyhedral::Faceted` does. The error still grows as `ε (R/s)²` (a difference of edge terms
-//! of size `s` that sum to `s²/R`), so a sheet hands over to its moments as `Faceted` does.
+//! as `polyhedral::Faceted` does. The error grows with the distance as `ε R/s` for `U` and `g`
+//! (measured on a square and a pentagon: slope 1.0 ± 0.3 from 1e2 to 1e5 sizes, 7e-11 at 1e6;
+//! the triple-product numerator's slope is 2, which is the order `Rounding::Grows` still declares
+//! for a sheet: an upper bound), so a sheet is readable to the spec's range without a hand-over.
+//!
+//! **On the sheet.** As `Faceted`: within `8ε(|p| + size)` of the plane the solid angle is 0, so the
+//! normal attraction is the mean of the two one-sided limits (0), not one of them; an edge whose
+//! logarithm is infinite (the point on it) is left out of the potential and the attraction, so `U` is
+//! the finite continuous value on an edge or a corner (before: NaN or wrong by hundreds). Within a
+//! quarter of the polygon's size of its plane the solid angle is summed from the point's foot, not
+//! from the first corner: the corner fan's arctangent denominator cancels to `h/s` beside a fan
+//! diagonal (error `ε s/h`, 1e-4 at 1e-12 sizes). `g` beside an edge carries the rod's `ε r/d`.
+//!
+//! **Rod, g and T.** `e₁ + e₂` is formed from the small parts of its components along the rod
+//! (`t/r = 1 − d²/(r(r+t))`), not by adding two unit vectors whose components cancel between the
+//! ends; and `P − A` (or `P − B`, the nearer) gives the part across the rod, so the rounding is
+//! relative to the distance from the nearer end. `g`, `T` and `U` then keep every digit to `ε r/d`
+//! (`d` the distance from the line, `r` from the nearer end), which for a rod of exact direction is
+//! 16 ε at every distance from 1e-12 to 1e6 lengths (`crates/cav-core/tests/paper_elements.rs`).
 //!
 //! Frames: the body's own, metres. Densities per unit length or area; `U` positive, `g = ∇U`.
 
