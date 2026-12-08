@@ -25,7 +25,7 @@ fn cost() {
     let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     let contents = [PaneContent::Scene];
     let mut s = Streaming::default();
-    s.use_cut = true;
+    s.use_cut = std::env::var_os("CLIP").is_none();
     let first = cam(&template, 30.0, 30.0, 24.0, 0.0);
     let t = Instant::now();
     s.refresh(&bare, std::slice::from_ref(&first), &contents);
