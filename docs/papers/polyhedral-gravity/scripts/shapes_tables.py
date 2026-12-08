@@ -43,11 +43,14 @@ MARKERS = ["o", "s", "^", "D", "v"]
 
 
 def order(h: np.ndarray, e: np.ndarray) -> float:
-    """Least-squares slope of ln error on ln h (nan if an error is not positive)."""
-    if not np.all(e > 0):
+    """The research note's rule (`analyse_real.order`): the slope of ln|e| on ln h over the values
+    above 1e-13 rad (the floor the closed form's rounding sets), nan with fewer than three of them
+    or when none reaches 1e-10 rad."""
+    e = np.abs(e)
+    ok = e > 1e-13
+    if ok.sum() < 3 or e.max() < 1e-10:
         return float("nan")
-    x, y = np.log(h), np.log(e)
-    return float(((x - x.mean()) * (y - y.mean())).sum() / ((x - x.mean()) ** 2).sum())
+    return float(np.polyfit(np.log(h[ok]), np.log(e[ok]), 1)[0])
 
 
 def fmt(x: float, digits: int = 1) -> str:
@@ -168,10 +171,136 @@ def figure(data: dict[str, dict], der: dict[str, dict]) -> None:
     plt.close(fig)
 
 
+# ----------------------------------------------------------------------------- the cost model
+
+# The per-kernel costs of the research note (`paper-real-read.md` §3; Cavendish's kernels, one
+# thread): ns for a cube's series term (also a point mass), a point with its quadrupole, and a
+# polyhedron's triangle. A model of a direct sum over what each technique stores, not a timing: the
+# profiler's `read.*` spans time the world's walk, which a body in a scene does not go through.
+NS_CUBE, NS_QUAD, NS_TRI = 8.5, 17.0, 55.0
+
+
+def cost_to_reach(cost: np.ndarray, err: np.ndarray, tol: float) -> float:
+    """The research's rule: the cost at the first pitch below `tol`, interpolated in log-log."""
+    e = np.abs(err)
+    below = np.nonzero(e < tol)[0]
+    if len(below) == 0:
+        return float("inf")
+    k = int(below[0])
+    if k == 0:
+        return float(cost[0])
+    lc, le = np.log(cost[k - 1 : k + 1]), np.log(e[k - 1 : k + 1])
+    return float(np.exp(lc[0] + (np.log(tol) - le[0]) * (lc[1] - lc[0]) / (le[1] - le[0])))
+
+
+def costs(s: dict) -> dict[str, np.ndarray]:
+    """Modelled ns per evaluation point at each pitch (mean over placements) from the trees' leaf
+    counts: (a), (b) every leaf a cube; (c) the cut tree's leaves cubes; (d) its cut cells points
+    with a quadrupole; (e) its other leaves cubes and every piece triangle a polyhedron face."""
+    out: dict[str, list[float]] = {k: [] for k in "abcde"}
+    for r in s["rows"]:
+        leaves = np.array(r["leaves"], dtype=float)  # [placement][a, b, cut]
+        cuts = np.array(r["cuts"], dtype=float)
+        tri = np.array(r["piece_triangles"], dtype=float)
+        out["a"].append(float((leaves[:, 0] * NS_CUBE).mean()))
+        out["b"].append(float((leaves[:, 1] * NS_CUBE).mean()))
+        out["c"].append(float((leaves[:, 2] * NS_CUBE).mean()))
+        out["d"].append(float(((leaves[:, 2] - cuts) * NS_CUBE + cuts * NS_QUAD).mean()))
+        out["e"].append(float(((leaves[:, 2] - cuts) * NS_CUBE + tri * NS_TRI).mean()))
+    return {k: np.array(v) for k, v in out.items()}
+
+
+def cost_table(data: dict[str, dict], der: dict[str, dict]) -> list[str]:
+    names = [n for n in SHAPES if n in data]
+    md = ["\n## Table 5 by Cavendish's trees: cheapest modelled cost per point (µs) to bring the 1.5 m error "
+          "(RMS over placements) below 1e-4 / 1e-6 / 1e-8 rad\n",
+          "| technique | " + " | ".join(LABEL.get(n, n) for n in names) + " |", "|---|" + "---|" * len(names)]
+    for key, label in (("a", "(a) cubes"), ("b", "(b) sampled fill"), ("c", "(c) fill at centroid"),
+                       ("d", "(d) + second moment"), ("e", "(e) clipped pieces")):
+        cells = []
+        for name in names:
+            c = costs(data[name])[key] * 1e-3
+            err = der[name][key]["rms"][:, 0]
+            if not np.all(np.isfinite(err)):
+                cells.append("n/a")
+                continue
+            cells.append(" / ".join("—" if not np.isfinite(x) else f"{x:.3g}"
+                                    for x in (cost_to_reach(c, err, tol) for tol in (1e-4, 1e-6, 1e-8))))
+        md.append(f"| {label} | " + " | ".join(cells) + " |")
+    md.append("| whole mesh, direct | " + " | ".join(f"{data[n]['triangles'] * NS_TRI * 1e-3:.3g}" for n in names) + " |")
+    return md
+
+
+# ----------------------------------------------------------------------------- crossover distances
+
+TECH6 = [("a", "(a) cubes"), ("b", "(b) sampled fill"), ("c", "(c) fill at centroid"),
+         ("d", "(d) + second moment"), ("f", "(f) body multipole"), ("g", "(g) point mass")]
+
+
+def crossover(d: np.ndarray, err: np.ndarray, tol: float) -> float:
+    """The research's rule: the first grid distance beyond which the error stays below `tol`
+    (the nearest if it always is, inf if it is not at the farthest)."""
+    bad = np.nonzero(np.abs(err) >= tol)[0]
+    if len(bad) == 0:
+        return float(d[0])
+    return float(d[bad[-1] + 1]) if bad[-1] + 1 < len(d) else float("inf")
+
+
+def regimes_tables() -> list[str]:
+    path = HERE / "data" / "cavendish" / "regimes.json"
+    if not path.exists():
+        return []
+    rg = json.loads(path.read_text(encoding="utf-8"))
+    names = [n for n in SHAPES if n in rg]
+    md = ["\n## Table 6: distance from the surface (m) beyond which the error stays below 1e-6 / 1e-10 rad "
+          "(Cavendish, the flight read, one lattice). Grid: 18 log-spaced distances 0.5–1000 m.\n",
+          "| technique | " + " | ".join(LABEL.get(n, n) for n in names) + " |", "|---|" + "---|" * len(names),
+          "| pitch (m) | " + " | ".join(f"{rg[n]['pitch']:g}" for n in names) + " |"]
+    for key, label in TECH6:
+        cells = []
+        for n in names:
+            d = np.array(rg[n]["distances"])
+            c = [crossover(d, np.array(rg[n]["errors"][key]), tol) for tol in (1e-6, 1e-10)]
+            cells.append(" / ".join("—" if not np.isfinite(x) else f"{x:.3g}" for x in c))
+        md.append(f"| {label} | " + " | ".join(cells) + " |")
+    return md
+
+
+WHOLE_LABEL = {"bunny": "bunny", "spot": "Spot", "dragon": "dragon", "armadillo": "Armadillo", "buddha": "Buddha",
+               "bracket": "mk7 part"}
+
+
+def whole_tables() -> list[str]:
+    path = HERE / "data" / "cavendish" / "whole.json"
+    if not path.exists():
+        return []
+    w = json.loads(path.read_text(encoding="utf-8"))
+    md = ["\n## Table 7's last column: the point mass's relative departure from the mesh at 1.5 / 5 / 20 m "
+          "(centre of mass to axis, level with the lower launch), Cavendish\n",
+          "| mesh | point mass | + second moments | + third |", "|---|---|---|---|"]
+    for name, label in WHOLE_LABEL.items():
+        if name not in w:
+            continue
+        e = w[name]
+        cells = [" / ".join(f"{abs(p / x - 1):.0e}".replace("e-0", "e-") for p, x in zip(e[k], e["exact"]))
+                 for k in ("point", "l2", "l3")]
+        md.append(f"| {label} | " + " | ".join(cells) + " |")
+    md += ["\n## Decimation: the decimated mesh's read against the full scan's (Cavendish, 1.5 m, rad)\n",
+           "| mesh | full scan's phase | decimated mesh's | change |", "|---|---|---|---|"]
+    for name in ("dragon", "armadillo", "buddha"):
+        full, dec = w.get(f"{name}-original"), w.get(name)
+        if full and dec:
+            a, b = full["exact"][0], dec["exact"][0]
+            md.append(f"| {name} | {a:.8g} | {b:.8g} | {abs(b - a):.3e} |")
+        else:
+            md.append(f"| {name} | not read: {'more than 500,000 triangles' if not full else 'absent'} | | |")
+    return md
+
+
 def main() -> None:
     data = load()
     der = {n: derived(s) for n, s in data.items()}
-    md = tables(data, der)
+    md = tables(data, der) + cost_table(data, der) + regimes_tables() + whole_tables()
     (HERE / "data" / "cavendish" / "tables-sweep.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     figure(data, der)
     print("\n".join(md[-40:]))

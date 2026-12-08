@@ -478,6 +478,9 @@ fn the_regimes_for_the_paper() {
 // ---------------------------------------------------------------------------------------------
 // Each mesh as one polyhedron (the table of whole meshes and the decimation table)
 
+/// The most triangles `Faceted::new` takes (the engine's limit on a closed polyhedron).
+const MAX_FACETED_TRIANGLES: usize = 500_000;
+
 /// The meshes of the whole-mesh table and, with `-original`, the three scans before decimation.
 const WHOLE: [&str; 9] =
     ["bunny", "spot", "dragon", "armadillo", "buddha", "bracket", "dragon-original", "armadillo-original", "buddha-original"];
@@ -502,6 +505,12 @@ fn the_whole_meshes_for_the_paper() {
             continue;
         };
         let started = std::time::Instant::now();
+        // The engine's own limit on a closed polyhedron: the dragon (871,414 triangles) and the
+        // Buddha (1,087,716) are beyond it, so their rows stay the research harness's (recorded).
+        if triangles.len() > MAX_FACETED_TRIANGLES {
+            println!("{name}: {} triangles are more than the engine's {MAX_FACETED_TRIANGLES}: not read", triangles.len());
+            continue;
+        }
         let soup: Vec<[Vec3; 3]> = triangles.iter().map(|t| t.map(|i| vertices[i as usize])).collect();
         let first = Faceted::new(&soup).unwrap_or_else(|why| panic!("{name}: {}", why.0));
         let centre = first.moments(DENSITY).centre;
