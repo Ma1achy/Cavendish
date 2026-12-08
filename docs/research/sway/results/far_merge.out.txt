@@ -1,0 +1,66 @@
+## C1 the merges of one tree (stem 1 470 kg, branches 400, foliage 55; 0.4 Hz; first mode), error against the full first-order read
+
+   top amplitude 0.6 m (5 %, 2 %, 0.5 % of 12 m): centre of mass moves 0.1104 m
+     d (m)    full µrad  L1 lean err L2 point err    L2 ledger  ledger/err  fixed-centre err (=full)
+         5    2.421e+05    2.261e+04     2.77e+05     1.31e+06         4.7                 2.421e+05
+         7    1.204e+05         4652    6.886e+04    4.211e+05         6.1                 1.204e+05
+        10    4.448e+04        786.4    1.296e+04    1.135e+05         8.8                 4.448e+04
+        15    1.165e+04         70.3         1506    2.303e+04        15.3                 1.165e+04
+        20         4106        14.51        305.8         7165        23.4                      4106
+        30        880.2        1.605         30.1         1355        45.0                     880.2
+        50        119.3      0.09846        1.523        165.8       108.8                     119.3
+       100        7.603    0.0003862      0.02178        9.759       448.1                     7.603
+       200       0.4767    2.538e-05    0.0003824       0.5874      1535.9                    0.4767
+       400       0.0298    6.239e-07    3.733e-06      0.03596      9633.1                    0.0298
+       800     0.001865    3.924e-08    4.433e-10     0.002228   5025900.2                  0.001865
+   error ≤ 1e-06 rad for L1 one rigid piece                : from d = 50.0 m
+   error ≤ 1e-06 rad for L2 one point                      : from d = 100.0 m
+   error ≤ 1e-06 rad for no motion at all (fixed centre)   : from d = 200.0 m
+   error ≤ 1e-10 rad for L1 one rigid piece                : from d = 200.0 m
+   error ≤ 1e-10 rad for L2 one point                      : from d = 400.0 m
+   error ≤ 1e-10 rad for no motion at all (fixed centre)   : from d = > 800 m
+   ledger ≥ error at every distance: True; largest ledger/error 5025900 (the criterion's ≤ 1000: MISSED)
+
+   top amplitude 0.24 m (5 %, 2 %, 0.5 % of 12 m): centre of mass moves 0.0441 m
+     d (m)    full µrad  L1 lean err L2 point err    L2 ledger  ledger/err  fixed-centre err (=full)
+         5    9.755e+04         8727      1.1e+05    5.242e+05         4.8                 9.755e+04
+         7    4.808e+04         1924    2.779e+04    1.688e+05         6.1                 4.808e+04
+        10    1.784e+04        301.3         5115    4.525e+04         8.8                 1.784e+04
+        15         4656         31.1        610.3         9214        15.1                      4656
+        20         1646        5.399        122.1         2875        23.5                      1646
+        30        352.3       0.4009        11.47        541.6        47.2                     352.3
+        50        47.71      0.03184       0.5889        66.25       112.5                     47.71
+       100        3.041      0.00015     0.008774        3.903       444.8                     3.041
+       200       0.1906    6.119e-06    0.0001443       0.2348      1626.5                    0.1906
+       400      0.01194     9.09e-08    1.808e-06      0.01441      7969.9                   0.01194
+       800    0.0007466    1.082e-08    5.635e-08    0.0008925     15836.6                 0.0007466
+   error ≤ 1e-06 rad for L1 one rigid piece                : from d = 30.0 m
+   error ≤ 1e-06 rad for L2 one point                      : from d = 50.0 m
+   error ≤ 1e-06 rad for no motion at all (fixed centre)   : from d = 200.0 m
+   error ≤ 1e-10 rad for L1 one rigid piece                : from d = 200.0 m
+   error ≤ 1e-10 rad for L2 one point                      : from d = 400.0 m
+   error ≤ 1e-10 rad for no motion at all (fixed centre)   : from d = > 800 m
+   ledger ≥ error at every distance: True; largest ledger/error 15837 (the criterion's ≤ 1000: MISSED)
+
+   top amplitude 0.06 m (5 %, 2 %, 0.5 % of 12 m): centre of mass moves 0.0111 m
+     d (m)    full µrad  L1 lean err L2 point err    L2 ledger  ledger/err  fixed-centre err (=full)
+         5    2.434e+04         2186    2.749e+04     1.31e+05         4.8                 2.434e+04
+         7    1.209e+04        446.6         6805    4.199e+04         6.2                 1.209e+04
+        10         4461         72.2         1270    1.129e+04         8.9                      4461
+        15         1165        7.611        152.6         2306        15.1                      1165
+        20          411        1.144        29.84        716.3        24.0                       411
+        30        88.28      0.03213         2.74        135.7        49.5                     88.28
+        50        11.92     0.003868        0.138        16.54       119.8                     11.92
+       100       0.7598    6.024e-05     0.002239       0.9751       435.5                    0.7598
+       200      0.04777    4.307e-06    2.369e-05       0.0589      2486.4                   0.04777
+       400     0.002982    1.089e-07    7.436e-07     0.003601      4842.3                  0.002982
+       800    0.0001865    7.494e-11     8.12e-09    0.0002229     27447.1                 0.0001865
+   error ≤ 1e-06 rad for L1 one rigid piece                : from d = 30.0 m
+   error ≤ 1e-06 rad for L2 one point                      : from d = 50.0 m
+   error ≤ 1e-06 rad for no motion at all (fixed centre)   : from d = 100.0 m
+   error ≤ 1e-10 rad for L1 one rigid piece                : from d = 100.0 m
+   error ≤ 1e-10 rad for L2 one point                      : from d = 200.0 m
+   error ≤ 1e-10 rad for no motion at all (fixed centre)   : from d = > 800 m
+   ledger ≥ error at every distance: True; largest ledger/error 27447 (the criterion's ≤ 1000: MISSED)
+
+   the same four numbers for the 0.4 Hz leaf flutter alone: not merged (it is incoherent, §A4 of signal_sizes); at 1 Hz and 5 m it is 35 µrad, at 10 m 2.7 µrad
