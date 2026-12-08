@@ -33,6 +33,7 @@ import pathlib
 import sys
 import time
 from importlib import metadata
+from typing import Any
 
 import numpy as np
 
@@ -87,7 +88,7 @@ def write_obj(path: pathlib.Path, verts: np.ndarray, faces: np.ndarray) -> None:
 
 def study():  # noqa: ANN201 (the study's own module; not typed there either)
     sys.path.insert(0, str(STUDY))
-    import shapes_lib
+    import shapes_lib  # pyright: ignore[reportMissingImports]
 
     return shapes_lib
 
@@ -105,7 +106,8 @@ def versions() -> dict[str, str]:
 
 def prepare(record: bool) -> None:
     lib = study()
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {"shapes": {}}
+    manifest: dict[str, Any] = (json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists()
+                                else {"shapes": {}})
     OUT.mkdir(parents=True, exist_ok=True)
     for name in SHAPES:
         started = time.time()
