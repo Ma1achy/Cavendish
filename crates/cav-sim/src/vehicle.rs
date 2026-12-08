@@ -27,6 +27,7 @@
 
 pub mod attitude;
 pub mod classes;
+pub mod far;
 pub mod fit;
 pub mod fixtures;
 pub mod library;
@@ -35,6 +36,8 @@ pub mod nhtsa;
 pub mod rig;
 pub mod slosh;
 
+#[cfg(test)]
+mod effects;
 #[cfg(test)]
 mod library_tests;
 #[cfg(test)]

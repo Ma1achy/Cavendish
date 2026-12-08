@@ -27,9 +27,9 @@
    tip mass   2000 kg: f1 without gravity 1.19064 Hz, with 1.17225 Hz (-1.54 %)
 
 ## B4 the solver: free decay of a 16-piece oak stem (7 m, r 0.2 m) with a 500 kg crown, ζ = 0.05, gravity on
-   linear eigenvalue with gravity: f1 2.14660 Hz (ζ set 0.05 on the no-gravity first mode)
-   implicit, h = 1/240: f 2.15755 Hz (+0.51 %), ζ 0.0263, finite True, energy rose in 0 of 4799 samples
-   implicit, h = 1/60: f 2.11967 Hz (-1.25 %), ζ 0.0529, finite True, energy rose in 0 of 1199 samples
+   linear eigenvalue with gravity: f1 2.14660 Hz; c is set for ζ 0.05 at the bare beam's 4.37361 Hz, so the intended ζ at this mode is 0.05 f/f1(bare) = 0.0245
+   implicit, h = 1/240: f 2.15518 Hz (+0.40 %), ζ 0.0211 (-13.9 % of the intended 0.0245), finite True, energy rose in 0 of 9599 samples
+   implicit, h = 1/60: f 2.12099 Hz (-1.19 %), ζ 0.0552 (+125.0 % of the intended 0.0245), finite True, energy rose in 0 of 2399 samples
    control: explicit spring and damper at h = 1/60: finite = False, final |x| = 0.848  (fails as it should)
    a 40-piece tree (stem 10 pieces, 30 stiff leaf-cluster pieces on a branch), joint stiffness ratio 1e3
       implicit h = 1/240: finite True, max energy / initial 1.0000 (≤ 1 + a few 1e-3 expected for a stable step)
@@ -42,7 +42,7 @@
    control: the same tree with the leaf chain numbered before the stem top: 4a892ddff12d29a2  (differs as it should)
 
 ## B6 a pendulum on the same solver: period against the exact elliptic value, energy drift
-   θ0   10°: exact T/T0 1.001907; measured T/T0 1.001794 (-0.0113 %); small-angle T0 is -0.2 % off; energy: secular drift over 300 periods +7.89e-07, largest excursion 4.08e-04
-   θ0   90°: exact T/T0 1.180341; measured T/T0 1.180341 (+0.0000 %); small-angle T0 is -15.3 % off; energy: secular drift over 300 periods -1.93e-04, largest excursion 2.34e-02
-   (the period T0 = 0.500 s, h = 1/240 s: 120 steps a period; run 300 periods here, not 10⁴: the cost of the Python solver, the secular drift is the quantity gated and is per the periods run)
+   θ0   10°: exact T/T0 1.001907; measured T/T0 1.001794 (-0.0113 %); small-angle T0 is -0.2 % off; energy: secular drift over 10000 periods -2.42e-06, largest excursion 4.08e-04
+   θ0   90°: exact T/T0 1.180341; measured T/T0 1.180341 (+0.0000 %); small-angle T0 is -15.3 % off; energy: secular drift over 10000 periods -9.59e-05, largest excursion 2.34e-02
+   (the period T0 = 0.500 s, h = 1/240 s: 120 steps a period; 10000 periods run: the criterion is 10⁴, `quick` runs 300 and its drift is a transient, not secular; the drift is the mean energy of the last 100 periods less the first 100, as a fraction of m g L)
    a 1 m bar pivoted at its end, 3° swing: measured 1.63820 s against 2π√(I/(m g d)) = 1.63795 s (+0.0154 %)

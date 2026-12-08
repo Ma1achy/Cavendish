@@ -159,3 +159,13 @@ criterion itself was wrong, a labelled amendment. No threshold above was moved t
 | G5 materials | pass at small load | ratios exact at 1 % deflection (oak 18.18, nylon 74.07, yarn 40.00); at 0.24 m deflection on 1 m nylon is 6 % off the linear closed form (geometric nonlinearity, not an error) |
 | G6 rigid bound δ = min(1 mm, L/500) | **missed: the 1 mm default is unsafe** | a 46 kg bar flexed 1 mm at its tip, read rigid, changes the read by 59 µrad at 3 m and 4.6 µrad at 10 m. Amendment: δ_rigid = tol/(m·G(d)) per member and distance (the first-order bound itself), not a fixed length; the bound held (183 µrad ≥ 59) |
 | G7 within 1 % at 1/60 s from yarn to steel | **missed for steel** | steel bar 16 segments: ω_max h = 2.7e3 (explicit unstable, control), trapezoidal error on its 15 Hz first mode −15 % at 1/60; yarn −0.0055 %. 1 % needs h ≤ ~1/270 s for a 15 Hz member, or the rigid fallback (above the 5 Hz sway band, steel is rigid by G6 anyway) |
+
+---
+
+# Corrections after review (8 Dec 2026, PR 423 review)
+
+The scoreboard above was written from the 300-period `quick` run; the review reran everything. Corrected rows (the rows above stay as first written):
+
+- **How the stored files were made.** `results/articulated.out.txt` is `python3 -I articulated.py` (the default run: 40 s decays, **10⁴ pendulum periods**, as the criterion says); `results/articulated_quick.out.txt` is `python3 -I articulated.py quick` (20 s decays, 300 periods). The first scoreboard quoted `quick` values without saying so.
+- **B4.** 1/240 s: f +0.40 % (full), +0.51 % (`quick`); ζ −13.9 % (full) and +7.1 % (`quick`) of the intended 0.05·f/f₁(bare) = 0.0245 (the script now computes and prints it; the log-decrement estimate is good to ~±15 %), so the 10 % damping criterion is **missed in the full run**. 1/60 s: f −1.19 %, ζ +125 % (missed). The stiffness-proportional damper makes the intended ratio at the loaded mode 0.0245, not 0.05.
+- **B6 energy drift.** The 300-period figures (+7.9e-7, −1.9e-4) were a transient and their extrapolation was wrong. Over the full 10⁴ periods: **−2.42e-6 at 10° and −9.59e-5 at 90°** (mean energy of the last 100 periods less the first 100, as a fraction of m g L), both against a criterion of ≤ 1e-6: **missed**. At 3 000 periods the values were −4.03e-6 and −5.63e-5, so the drift is not linear in the period count.

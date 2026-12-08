@@ -48,11 +48,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MERGE_RE = re.compile(r"^Merge pull request #\d+ from [^/\s]+/task/(TASK-S\d+-\d+)\s*$")
-HEAD_RE = re.compile(r"^task/(TASK-S\d+-\d+)$")
+MERGE_RE = re.compile(r"^Merge pull request #\d+ from [^/\s]+/task/(TASK-(?:S\d+|PAPER)-\d+)\s*$")
+HEAD_RE = re.compile(r"^task/(TASK-(?:S\d+|PAPER)-\d+)$")
 # Slice names from the slice table in plan/REBUILD.md: "| S0 | **The shell** | ...".
 MILESTONE_RE = re.compile(r"^\| (S\d+) \| \*\*(.+?)\*\* \|")
-TASK_ID_RE = re.compile(r"^TASK-S(\d+)-(\d+)$")
+# The paper has a milestone of its own beside the slices (PAPER, ids TASK-PAPER-nn): it sorts after them.
+TASK_ID_RE = re.compile(r"^TASK-(?:S(\d+)|(PAPER))-(\d+)$")
+EXTRA_MILESTONES = {"PAPER": "The paper"}
+AFTER_THE_SLICES = 10**6
 
 DONE, REVIEW, TODO = "done", "in review", "not started"
 
@@ -99,8 +102,13 @@ def style(theme):
 def task_key(task_id):
     m = TASK_ID_RE.match(task_id)
     if not m:
-        raise ValueError(f"task id {task_id!r} is not TASK-Sn-nn")
-    return int(m.group(1)), int(m.group(2))
+        raise ValueError(f"task id {task_id!r} is not TASK-Sn-nn or TASK-PAPER-nn")
+    return (AFTER_THE_SLICES if m.group(2) else int(m.group(1))), int(m.group(3))
+
+
+def milestone_key(milestone):
+    """Slices in order, then the paper's milestone."""
+    return AFTER_THE_SLICES if milestone in EXTRA_MILESTONES else int(milestone[1:])
 
 
 def load_tasks(path):
@@ -113,7 +121,7 @@ def load_tasks(path):
 
 
 def milestone_names(path):
-    names = {}
+    names = dict(EXTRA_MILESTONES)
     try:
         text = Path(path).read_text(encoding = "utf-8")
     except OSError:
@@ -176,7 +184,7 @@ def clip(text, n):
 
 
 def svg(tasks, state, names, commit, generated_at, theme = "light"):
-    milestones = sorted({t["milestone"] for t in tasks}, key = lambda m: int(m[1:]))
+    milestones = sorted({t["milestone"] for t in tasks}, key = milestone_key)
     by_m = {m: [t for t in tasks if t["milestone"] == m] for m in milestones}
     total = len(tasks)
     done = sum(1 for s in state.values() if s == DONE)

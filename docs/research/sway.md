@@ -23,7 +23,7 @@ choice. §11 lists everything not verified and every criterion missed.
   0.1 m at its top at 0.4 Hz reads 40.7 mrad at 5 m, 7.4 mrad at 10 m, 685 µrad at 20 m, 147 µrad at 30 m and 1.3 µrad at
   100 m: it **matters** (≥ 250 µrad) out to 20 to 70 m depending on mass and amplitude, and is audible in an audit out to 100 to
   300 m. Its leaf flutter (55 kg in 400 clusters, 3 cm) is **audit-only** (35 µrad at 5 m, 1 Hz, incoherent). A flag (0.25 kg) is
-  audit-only at ≤ 5 m for 1 to 2 Hz and invisible to the read beyond; a lawn matters only near the tower and when the lean is
+  audit-only at ≤ 5 m at 1 Hz and ≤ 1.5 m at 2 Hz and invisible to the read beyond; a lawn matters only near the tower and when the lean is
   correlated over metres (a meadow does, a mown lawn does not); a 2 000 t block with 2 mm sway matters to ~50 m.
 - **Lead design: a tree is an articulated rig**, as walkers are. Pieces are rigid, each on its own voxel grid and frame, joined
   by joints whose stiffness comes from beam theory (`k = EI/ℓ`, base joint `2EI/ℓ`) and whose damping is a ratio. Mass moves
@@ -46,7 +46,7 @@ choice. §11 lists everything not verified and every criterion missed.
 - **Cloth** is not voxelised either: a particle mesh with distance and bending constraints, mass as exact polygon sheets
   (`rod.rs`, eq. 8), merged with a bound at distance. A flag's drawn and mass motion are the same particles.
 - **Place it in S6, S7, S14, S21, S25; no new slice** (§9). 18 tasks with pass criteria and control arms are in
-  `plan/tasks.yaml` (`TASK-S6-30` to `-36`, `TASK-S7-16` to `-23`, `TASK-S14-14`, `TASK-S21-17`, `TASK-S25-64`).
+  `plan/tasks.yaml` (`TASK-S6-30` to `-36`, `TASK-S7-16` to `-23`, `TASK-S14-14`, `TASK-S21-17`, `TASK-S25-65`).
 - **Missed or not measured here**: ten of the written criteria missed or were changed by a finding (list in §11 and the
   scoreboard at the end of `sway/CRITERIA.md`); the dynamic rope and the flag flutter regime are **not measured**; Teardown's
   cable method is **not verified**; two patents (PBD, compliant PBD) are an owner question (§10).
@@ -73,8 +73,8 @@ far-field law over-predicts near the tower by ×4.1 at 3 m and ×15 at 1.5 m (so
 | tree, 0.5 m top (storm) | 205 000 | 37 100 | 3 430 | 734 | 99 | 6.3 | MATTERS |
 | leaf flutter 3 cm, 1 Hz, incoherent | 35.2 | 2.65 | 0.16 | 0.04 | 0.005 | 0.0003 | AUDIT |
 | leaf flutter 3 cm, 1 Hz, all in phase | 50 | 55.6 | 4.95 | 1.05 | 0.135 | 0.008 | AUDIT |
-| flag 0.25 kg, 1 Hz, vertical flap | 2.06 | 0.26 | 0.016 | 0.003 | 0.0002 | 8e-6 | AUDIT at ≤ 5 m |
-| flag pole 6 kg, 1 cm tip, 3 Hz | 0.11 | 0.023 | 0.003 | 0.0008 | 0.0001 | 7e-6 | AUDIT at ≤ 1.5 m |
+| flag 0.25 kg, 1 Hz, vertical flap | 2.06 | 0.26 | 0.016 | 0.003 | 0.0002 | 8e-6 | AUDIT at ≤ 5 m (1 Hz); at 2 Hz only ≤ 1.5 m (4.5 µrad there, 0.33 at 3 m) |
+| flag pole 6 kg, 1 cm tip, 3 Hz | 0.11 | 0.023 | 0.003 | 0.0008 | 0.0001 | 7e-6 | AUDIT at ≤ 3 m (1.45 µrad there) |
 | tower block 2 000 t, 2 mm, 0.5 Hz | – | – | – | 1 900 (30 m) | 456 | 37 | MATTERS to ~50 m |
 
 Notes: the sweep (mass and amplitude each ×0.1, ×1, ×10) puts the tree's MATTERS distance at 5 m to 70 m and the AUDIT distance at 30 m to
@@ -104,7 +104,7 @@ exact and the engine's moments, skins and far read apply unchanged. Joint `i` be
   plane is half a cell from the first joint. Uniform springs converge as 1/N (−1.5 % at N = 64, never within 1 % in the sampled N) while
   the doubled base spring converges as 1/N² (N = 8: −0.71 %; N = 16: −0.18 %) (`articulated.py` B1);
 - damping `c_i = 2 ζ k_i/ω₁` (stiffness-proportional, so higher modes are damped more); damping ratios for trees are a few
-  per cent (Sellier, Brunet and Fourcaud; James, Haritos and Ades [R, citations corrected by an agent: §12]);
+  per cent (Sellier, Brunet and Fourcaud; James, Haritos and Ades [R: §12]);
 - gravity's geometric (P-Δ) stiffening comes free in reduced coordinates: it lowers the first frequency by 0.15 to 1.5 % for crowns of 0 to
   2 000 kg **[M]** (a linear modal model must add it by hand).
 
@@ -128,9 +128,9 @@ sinusoids of §5. Exact gravity follows because `Rigged` already carries the sam
 **R2** is new machinery but small: the joint's spring and damper are made implicit by adding `h c + h² k` to the joint-space
 inertia `d_i` and `−h k q̇` to the joint force in the ABA's second pass (a backward-Euler step on the joint term only). I did
 not find this exact form in the literature (MuJoCo's `implicitfast` integrator is analogous [S]); I derived and tested it.
-**[M]** Free decay of the 16-piece stem with a 500 kg crown at 1/240 s: f +0.51 %, ζ 7 % over the intended; energy never rose in 4 799 samples; a 40-piece
+**[M]** Free decay of the 16-piece stem with a 500 kg crown at 1/240 s (the damper is stiffness-proportional, so the intended ratio at the loaded mode is 0.05·f/f₁(bare) = 0.0245, not 0.05): f +0.40 % over 40 s and +0.51 % over the 20 s `quick` run; ζ −13.9 % (40 s) and +7.1 % (`quick`) of the intended, so the log-decrement estimate is good to ~±15 % and **the 10 % damping criterion is not met in the full run**; energy never rose in 9 599 samples; a 40-piece
 tree with joint stiffnesses ×10³ apart is stable at 1/240 and 1/60; the explicit joint control diverges at 1/60. **At 1/60 s the implicit
-step is stable but wrong** (f −1.25 %, ζ 0.053 against 0.025: backward Euler adds damping), so R2 runs at 1/240 s (substeps or
+step is stable but wrong** (f −1.19 %, ζ 0.0552 against 0.0245, +125 %: backward Euler adds damping), so R2 runs at 1/240 s (substeps or
 its own fixed clock). The bit digests of two runs and of a restart from step 1 000 are identical **[M]**.
 
 ### 2.3 How many pieces, and what they cost
@@ -152,8 +152,9 @@ its own fixed clock). The bit digests of two runs and of a restart from step 1 0
 Fixed step, fixed piece order (parents before children, siblings by index), no thread-order dependence, no `exp`/`sin` of libm
 (portable trig only); the digests above show the same bits twice and across a restart. A control that *renumbers* the tree
 was not built (the one I wrote adds a body: it shows the digest is sensitive, not that order matters); the task builds it
-(`TASK-S7-16`). Energy: **semi-implicit Euler is not good enough for a pendulum run for hours**: the 10° pendulum drifts +7.9e-7 in 300
-periods (~2.6e-5 over 10⁴) and the 90° one −1.9e-4 (~−6e-3 over 10⁴), against a written criterion of ≤ 1e-6 over 10⁴ periods: missed. Periods are right (10°:
+(`TASK-S7-16`). Energy: **semi-implicit Euler is not good enough for a pendulum run for hours**: over the full 10⁴ periods the mean energy
+of the last 100 periods is below the first 100 by 2.4e-6 of m g L at 10° and 9.6e-5 at 90°, against a written criterion of ≤ 1e-6: **missed** (2.4× and 96×). The drift is not
+linear in the number of periods (−4.0e-6 and −5.6e-5 at 3 000 periods; a 300-period `quick` run gives +7.9e-7 and −1.9e-4, a transient, which an earlier draft of this note wrongly extrapolated), so quote only the 10⁴ run. Periods are right (10°:
 −0.011 %; 90°: 0.0000 % of the exact elliptic value; a compound bar +0.015 %). A symplectic or variational step is a task (`TASK-S7-17`).
 
 ### 2.5 Drawn motion equals mass motion
@@ -311,7 +312,7 @@ so R2 is new machinery.
 ## 11. What was missed, not measured, not verified
 
 Missed or changed by a finding (full list in the scoreboard at the end of `sway/CRITERIA.md`): A1's growth law (cubic, not quadratic), A2's control direction, A4's ratio (4.2), B1/G1 (first versions
-converged as 1/N: clamp half a cell), B4 at 1/60 s (f −1.25 %, ζ ×2), B6's energy drift (and only 300 periods run, not 10⁴), C1's ledger ratio (≤ 10⁷× not ≤ 1000×), G6's 1 mm bound (unsafe), G7's steel
+converged as 1/N: clamp half a cell), B4 at 1/60 s (f −1.19 %, ζ +125 %) and its ζ at 1/240 s in the full run (−13.9 %, not within 10 %), B6's energy drift (2.4e-6 at 10° and 9.6e-5 at 90° over 10⁴ periods), C1's ledger ratio (≤ 10⁷× not ≤ 1000×), G6's 1 mm bound (unsafe), G7's steel
 at 1/60 s. **Not measured:** E4 (a rope swing), E5 (cloth flutter), XPBD step-independence, a spatial (3-D) ABA's cost (estimated), GPU and WebGPU costs (assumed), any field comparison of tree
 frequencies beyond the beam theory, Teardown's cable method, `GJ` twist (planar only), the colliding of a sway with the light volume (argued, not measured).
 **Not verified:** wire-rope moduli and breaking strengths, material tables beyond `materials.ron`, the clamped-string form, Hart's Lipschitz wording, Wejchert-Haumann's formula, Vogel exponents.
@@ -327,13 +328,13 @@ frequencies beyond the beam theory, Teardown's cable method, `GJ` twist (planar 
 | Müller, Heidelberger, Hennix, Ratcliff, *Position based dynamics*, J. Vis. Commun. Image Represent. 18(2), 2007; Macklin, Müller, Chentanez, *XPBD*, MIG 2016; Jakobsen, *Advanced character physics*, GDC 2001 | rope/cloth methods | named from memory; not re-opened |
 | Werner and Scheeres, *Exterior gravitation of a polyhedron derived and compared with harmonic and mascon gravitation representations of asteroid 4769 Castalia*, Celest. Mech. Dyn. Astron. 65:313–344, 1997 | exact rod and sheet potentials | as in `rod.rs` |
 | Storey and Cohen-Tannoudji, J. Phys. II France 4:1999, 1994 | first-order read | cited as in the paper note |
-| Sellier, Brunet, Fourcaud, *A numerical model of the wind-induced motion of a tree*, Forestry 81(3):279–297, 2008 (an agent corrected the venue from Trees 22) | tree frequencies and damping | agent-read; citation corrected |
-| James, Haritos, Ades, *Mechanical stability of trees under dynamic loads*, Am. J. Bot. 93(10), 2006 (pages disputed between 1522–1530 and 1361–1369; DOI 10.3732/ajb.93.10.1522 to be checked) | tree damping | agent-read; **pages unverified** |
+| Sellier, Brunet, Fourcaud, *A numerical model of tree aerodynamic response to a turbulent airflow*, DOI 10.1093/forestry/cpn024, Forestry 81(3):279–297, 2008 (venue and title corrected on review against Crossref) | tree frequencies and damping | title, venue and pages checked on Crossref by the reviewer |
+| James, Haritos, Ades, *Mechanical stability of trees under dynamic loads*, Am. J. Bot. 93(10), 2006 (1522–1530, DOI 10.3732/ajb.93.10.1522) | tree damping | checked on Crossref by the reviewer |
 | Chave et al. 2014 (tropical allometry) | rejected: tropical, wrong biome | read |
-| Jenkins et al. 2003 (US allometry) | tree masses 1 470/400/55 kg | agent-read |
+| Jenkins, Chojnacky, Heath, Birdsey, *National-scale biomass estimators for United States tree species*, Forest Science 49(1):12–35, 2003 (title and venue from memory, not re-opened) | the 1 470/400/55 kg split is a modelling input derived from it, not a checked number | recalled |
 | Kaimal et al., Q. J. R. Meteorol. Soc. 98:563, 1972, via Simiu et al. 2019 | gust spectrum | secondary |
 | Shelley and Zhang, Annu. Rev. Fluid Mech. 43:449, 2011; Argentina and Mahadevan, PNAS 102(6):1829, 2005 | flag scaling | named; the Strouhal range is recalled |
-| Lima and Arun, *An accurate formula for the period of a simple pendulum oscillating beyond the small-angle regime*, Am. J. Phys. 2006 (title corrected by an agent) | pendulum check | the AGM value used instead |
+| Lima and Arun, *An accurate formula for the period of a simple pendulum oscillating beyond the small-angle regime*, Am. J. Phys. 74(10):892–895, 2006 | pendulum check | checked on Crossref by the reviewer; the AGM value is what the script uses |
 | Bridson, Marino, Fedkiw 2003; Baraff and Witkin 1998; Wejchert and Haumann 1991; Finnigan 2000; Howell; Taylor; Vogel | cloth, canopy, PRB | recalled, **not verified** |
 
 Subagent research reports supplied the allometry, citation corrections, wood properties and the rope/cloth literature; every number used in a pass criterion was measured here, not taken from a report.

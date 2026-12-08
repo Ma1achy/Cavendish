@@ -1,6 +1,7 @@
 """A tree as rigid pieces on joints with beam-theory springs: modes, a planar articulated-body solver, a pendulum.
 
-    python3 -I articulated.py [quick] > results/articulated.out.txt
+    python3 -I articulated.py > results/articulated.out.txt          # the full run: 40 s decays, 10^4 pendulum periods (about 2 minutes)
+    python3 -I articulated.py quick > results/articulated_quick.out.txt   # 20 s decays, 300 periods
 
 Criteria B1 to B6 of `CRITERIA.md`, written before this ran. Planar (bend in one plane), standard library
 plus numpy. The solver is Featherstone's articulated-body algorithm (Featherstone 1983, 2008) in planar spatial
@@ -287,12 +288,14 @@ def b4() -> None:
     ell = L / n
     f_lin = chain_modes(n, L, ei, ra, tip_mass = 500.0, gravity = True)[0]
     q0 = np.zeros(n); q0[:] = 0.002 * (np.arange(n) + 1) / n
-    print(f"   linear eigenvalue with gravity: f1 {f_lin:.5f} Hz (ζ set 0.05 on the no-gravity first mode)")
+    # the joint damper is stiffness-proportional, c = 2 ζ k / ω₁ with ω₁ the bare beam's first frequency, so the ratio at the loaded mode is ζ f/f₁(bare)
+    z_int = 0.05 * f_lin / eb_cantilever(L, ei, ra)
+    print(f"   linear eigenvalue with gravity: f1 {f_lin:.5f} Hz; c is set for ζ 0.05 at the bare beam's {eb_cantilever(L, ei, ra):.5f} Hz, so the intended ζ at this mode is 0.05 f/f1(bare) = {z_int:.4f}")
     for h in (1 / 240, 1 / 60):
         ts, xs, es, ok = decay(tree, h, 40.0 if not QUICK else 20.0, True, q0)
         f, z = freq_and_damping(ts, xs)
         rises = sum(1 for a, b in zip(es, es[1:]) if b > a * (1 + 1e-9))
-        print(f"   implicit, h = 1/{round(1 / h)}: f {f:.5f} Hz ({(f / f_lin - 1) * 100:+.2f} %), ζ {z:.4f}, finite {ok}, energy rose in {rises} of {len(es) - 1} samples")
+        print(f"   implicit, h = 1/{round(1 / h)}: f {f:.5f} Hz ({(f / f_lin - 1) * 100:+.2f} %), ζ {z:.4f} ({(z / z_int - 1) * 100:+.1f} % of the intended {z_int:.4f}), finite {ok}, energy rose in {rises} of {len(es) - 1} samples")
     ts, xs, es, ok = decay(tree, 1 / 60, 20.0, False, q0)
     print(f"   control: explicit spring and damper at h = 1/60: finite = {ok}, final |x| = {abs(xs[-1]):.3g}"
           f"  ({'fails as it should' if (not ok or abs(xs[-1]) > 1) else 'DOES NOT FAIL'})")
@@ -441,15 +444,15 @@ def b6() -> None:
     print("\n## B6 a pendulum on the same solver: period against the exact elliptic value, energy drift")
     L = G / (4 * math.pi**2) * 0.25        # a length of T0 = 0.5 s
     T0 = 2 * math.pi * math.sqrt(L / G)
-    periods = 300 if QUICK else 3000
+    periods = 300 if QUICK else 10000
     for deg in (10.0, 90.0):
         th = math.radians(deg)
         exact = T0 * 2 / math.pi * k_ellip(math.sin(th / 2))
         per, drift, emax, n = pendulum(th, L, periods, 1 / 240)
         print(f"   θ0 {deg:4.0f}°: exact T/T0 {exact / T0:.6f}; measured T/T0 {per / T0:.6f} ({(per / exact - 1) * 100:+.4f} %);"
               f" small-angle T0 is {(T0 / exact - 1) * 100:+.1f} % off; energy: secular drift over {n} periods {drift:+.2e}, largest excursion {emax:.2e}")
-    print(f"   (the period T0 = {T0:.3f} s, h = 1/240 s: {T0 * 240:.0f} steps a period; run {periods} periods here, not 10⁴: the cost of the Python solver,"
-          " the secular drift is the quantity gated and is per the periods run)")
+    print(f"   (the period T0 = {T0:.3f} s, h = 1/240 s: {T0 * 240:.0f} steps a period; {periods} periods run: the criterion is 10⁴, `quick` runs 300 and its drift is a transient, not secular;"
+          " the drift is the mean energy of the last 100 periods less the first 100, as a fraction of m g L)")
     # compound pendulum: a uniform bar of length 1 m pivoted at one end
     Lb, mb = 1.0, 2.0
     Ic = mb * Lb**2 / 12
