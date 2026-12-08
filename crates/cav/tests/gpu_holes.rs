@@ -396,6 +396,54 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                 }
                 println!("HOLE   letters {letters:?}");
             }
+            // Which pass wrote each pixel around the first hole, for a rerun on another GPU: the
+            // frame drawn again with `tint_by_region = 5`, each pixel's red, green and blue then
+            // the digits (pass, level, whole) of the fragment that wrote it. Pass 0 is the opaque
+            // and stand-in pipelines, 1 the band's ready pass, 2 the band's own pass.
+            if let Some(first) = mask.iter().position(|h| *h) {
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 5;
+                let passes = draw(&view, streaming.frame(), false);
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 0;
+                let digits = |x: usize, y: usize| {
+                    let i = (y * size[0] as usize + x) * 4;
+                    [0, 1, 2].map(|k| (f32::from(passes[i + k]) * 7.0 / 255.0).round() as u8)
+                };
+                let (cx, cy) = (first % size[0] as usize, first / size[0] as usize);
+                let mut codes: Vec<[u8; 3]> = Vec::new();
+                println!("HOLE frame {f} pass map around ({cx},{cy}) (a letter per (pass, level, whole)):");
+                for y in cy.saturating_sub(7)..(cy + 8).min(size[1] as usize) {
+                    let mut row = String::new();
+                    for x in cx.saturating_sub(15)..(cx + 16).min(size[0] as usize) {
+                        let i = (y * size[0] as usize + x) * 4;
+                        row.push(if mask[y * size[0] as usize + x] {
+                            'X'
+                        } else if passes[i..i + 3] == sky {
+                            '.'
+                        } else {
+                            let d = digits(x, y);
+                            let at = codes.iter().position(|l| *l == d).unwrap_or_else(|| {
+                                codes.push(d);
+                                codes.len() - 1
+                            });
+                            char::from(b'a' + at.min(25) as u8)
+                        });
+                    }
+                    println!("HOLE   {row}");
+                }
+                println!("HOLE   letters (pass, level, whole): {codes:?}");
+                for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                    let (x, y) = (i % size[0] as usize, i / size[0] as usize);
+                    let near: Vec<[u8; 3]> =
+                        [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]
+                            .iter()
+                            .filter(|(a, b)| *a < size[0] as usize && *b < size[1] as usize)
+                            .map(|&(a, b)| digits(a, b))
+                            .collect();
+                    println!(
+                        "HOLE frame {f} ({x},{y}) written by (pass, level, whole), left/right/up/down: {near:?}"
+                    );
+                }
+            }
             // Which draw-time knob closes the first frame's holes, for a rerun on another GPU: the
             // same view drawn again with one knob flipped at a time (a knob that empties the
             // frame's holes names the pass at fault; none does means a crack in the quads' own
