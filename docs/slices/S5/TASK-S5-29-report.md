@@ -11,7 +11,7 @@ Results and criteria: `docs/slices/S5.md` §7.23. This file is the report for th
 | Crossover distances (Table 6) | `the_regimes_for_the_paper`, 9 shapes, 18 distances | from Cavendish, one lattice; (e) not run |
 | Table 7's last column | `the_whole_meshes_for_the_paper` | from Cavendish |
 | Decimation | Armadillo read by Cavendish (3.262e-3 rad against 3.256e-3) | the dragon and Buddha stay provisional |
-| Flight-phase figure, panels (a) point-mass pass map, (b) Spot, (c) moving torus | `make.py flight`: `cav run` of the passes (`scripts/flight_run.py`); criteria `TASK-S5-29-flight-criteria.md`, results `TASK-S5-29-flight-results.md` | from Cavendish; F0 to F4 and F6 pass; Spot's peaks equal the research's to 1e-13, the torus's (c)/(d) errors to 0.2 %. Panel (d), the world-fixed lines, cannot be a scene (the engine's voxels move with the body): provisional. The dotted leading read stays the research's |
+| Flight-phase figure, panels (a) point-mass pass map, (b) Spot, (c) moving torus | `make.py flight`: `cav run` of the passes (`scripts/flight_run.py`); criteria `TASK-S5-29-flight-criteria.md`, results `TASK-S5-29-flight-results.md` | from Cavendish; F0 to F4 and F6 pass; Spot's peaks equal the research's to 1e-13 (the research harness is the same engine's closed form and flight rule, so this checks the wiring, not an independent method), the torus's (c)/(d) errors to 0.2 %. Panel (d), the world-fixed lines, cannot be a scene (the engine's voxels move with the body): provisional. The dotted leading read stays the research's |
 
 Meshes: downloaded and prepared by `make.py meshes` (`scripts/shapes_meshes.py`) into
 `target/paper-meshes/`, never committed. `data/shapes/meshes.json` holds each source URL, licence
@@ -29,7 +29,7 @@ on this machine. Rerun on other library versions can differ in the last digits o
 
 ## Findings the author must read
 
-1. **(e) does not agree with the research** and is not explained: Cavendish's clipped pieces are 2.6e-12 to 1.3e-9 against the closed form where the research had 1e-13 or better. Where `piece_solids` is refused (bunny, dragon, Armadillo, Buddha, CAD part) the cell is "not run". `plan/IDEAS.md` asks for this to be measured.
+1. **(e)** was first run as the engine's 3-cell `Pieces` against the research's every-cell-exact pieces (found by the PR review). The sweep now has both: (e), every cell exact, is at rounding (1e-13 to 1e-11 rad) as the research's; (e'), the engine's `Pieces`, falls at order 4.6 to 4.9. Where `piece_solids` refuses (bunny, dragon, Armadillo, Buddha from 64 across; the CAD part at 128) both are "not run".
 2. SW5 as written (a measured cost) cannot be met; the cost is a model and says so.
 3. Per placement, the sphere (placement 2: (c) < (d)) and the torus (placement 1: (b) > (a)) break the ranking that holds on the RMS.
 4. Prose in the paper that now disagrees with its table is listed in S5.md §7.23 (not edited).

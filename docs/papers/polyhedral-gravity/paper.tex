@@ -841,12 +841,13 @@ leading read is the research note's (\texttt{paper-real-read}), which Cavendish 
 
 \begin{table}[tbp]\centering\scriptsize
 \caption{Phase error (rad) at 1.5~m from the surface with 128 cells across, RMS over four lattice
-placements, and in brackets the order of the RMS in the pitch over 8 to 128 across; (e) is the largest
-over all pitches and placements. Static flight-integral read; the signal is the body's own phase.
+placements, and in brackets the order of the RMS in the pitch over 8 to 128 across (none where the
+error is at the closed form's floor). (e) has every cut cell as its exact clipped piece; (e$'$) is the
+engine's \texttt{Pieces}, exact only within three cells of an arm and \texttt{Second} plus the piece's
+octupole beyond (its order-5 fall is that far read). Static flight-integral read; the signal is the body's own phase.
 Upper block: the analytic shapes (their meshes 5120 and 4096 triangles); lower: the meshes (dragon,
-Armadillo, Buddha decimated). (e) is the clipped pieces summed against the closed form of the same
-mesh and is not run (---) where the engine refuses the pieces (the cap on their triangles, or a piece
-that is not a closed solid). \tagM, Cavendish
+Armadillo, Buddha decimated). (e) and (e$'$) are not run (---) where the engine refuses the pieces
+(the cap on their triangles, or a piece that is not a closed solid). \tagM, Cavendish
 (\texttt{oracle/tests/shapes.rs}, \texttt{data/cavendish/tables-sweep.md}).}
 \label{tab:sweep}
 \setlength{\tabcolsep}{3pt}
@@ -888,7 +889,9 @@ move by at most two grid steps (a factor 2.4) from the leading read's, mostly ne
 $10^{-6}$ / $10^{-10}$~rad (--- never, within 1000 body sizes): grid points of an 18-point log grid
 from 0.5~m (ratio 1.56), so ``0.5'' means at the nearest point run. (e) is not run in this read;
 (a) never reaches $10^{-10}$~rad. Bodies 1~m across except the sphere (2~m) and torus (2.8~m). Static
-flight-integral read, one lattice. \tagM, Cavendish (\texttt{oracle/tests/shapes.rs}).}
+flight-integral read, one lattice. Beyond about 100~m the closed form's own rounding, 4--10$\times10^{-12}$~rad,
+is the floor of (c), (d), (f) and (g) alike, so the $10^{-10}$ distances are limited by it. \tagM, Cavendish
+(\texttt{oracle/tests/shapes.rs}).
 \label{tab:regimes}
 \setlength{\tabcolsep}{3pt}
 \resizebox{\linewidth}{!}{\input{generated/rr-regimes.tex}}
