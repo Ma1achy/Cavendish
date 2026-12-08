@@ -1,0 +1,55 @@
+# TASK-S5-29: the paper's remaining provisional rows through Cavendish
+
+Results and criteria: `docs/slices/S5.md` §7.23. This file is the report for the owner.
+
+## What is now Cavendish's
+
+| Paper row | Source now | Status |
+|---|---|---|
+| Sweep table and figure (ten shapes, 4 to 128 cells across, 1.5, 5, 20 m) | `oracle/tests/shapes.rs` (`the_shapes_for_the_paper`) → `scripts/shapes_tables.py` | from Cavendish; the dotted leading read is gone (Cavendish has none) |
+| Cost table | the leaf counts of Cavendish's trees, with the research's per-kernel costs | from Cavendish **as a model** (`\tagMo`); the profiler cannot time a body's read |
+| Crossover distances (Table 6) | `the_regimes_for_the_paper`, 9 shapes, 18 distances | from Cavendish, one lattice; (e) not run |
+| Table 7's last column | `the_whole_meshes_for_the_paper` | from Cavendish |
+| Decimation | Armadillo read by Cavendish (3.262e-3 rad against 3.256e-3) | the dragon and Buddha stay provisional |
+| Flight-phase figure | the flight-figure agent's branch (`make.py flight`, `docs/slices/S5/TASK-S5-29-flight-criteria.md`) | see the end of this file |
+
+Meshes: downloaded and prepared by `make.py meshes` (`scripts/shapes_meshes.py`) into
+`target/paper-meshes/`, never committed. `data/shapes/meshes.json` holds each source URL, licence
+(as read on the source's page), the SHA-256 of the download and of the prepared mesh; `check` passes
+on this machine. Rerun on other library versions can differ in the last digits of a decimated mesh;
+`check` says which.
+
+## Still provisional, and why
+
+- Table 7's walking columns, and the flight figure's panels beyond what the flight agent finished: moving-body passes of the six meshes.
+- The cut-away figure: needs a GPU render of the piece view.
+- The omitted-effects table: Earth's rotation and finite pulses are not in the engine.
+- The error budget, thresholds table and the bunny's budget figure: a Gradar-side inference, not Cavendish's.
+- The dragon and Buddha decimation signal: the full scans (871,414 and 1,087,716 triangles) are over `Faceted::new`'s 500,000-triangle limit.
+
+## Findings the author must read
+
+1. **(e) does not agree with the research** and is not explained: Cavendish's clipped pieces are 2.6e-12 to 1.3e-9 against the closed form where the research had 1e-13 or better. Where `piece_solids` is refused (bunny, dragon, Armadillo, Buddha, CAD part) the cell is "not run". `plan/IDEAS.md` asks for this to be measured.
+2. SW5 as written (a measured cost) cannot be met; the cost is a model and says so.
+3. Per placement, the sphere (placement 2: (c) < (d)) and the torus (placement 1: (b) > (a)) break the ranking that holds on the RMS.
+4. Prose in the paper that now disagrees with its table is listed in S5.md §7.23 (not edited).
+
+## Every number that changed
+
+The sweep's RMS errors at 128 across and 1.5 m, old (research) to new (Cavendish), are in the table in
+S5.md §7.23. The crossover distances differ from the research's by up to one grid step (the
+point-mass row by up to a factor 2.4, mostly nearer). Table 7's last column is re-read from Cavendish:
+point mass 4e-3 to 9e-2 at 1.5 and 5 m, 2e-4 to 6e-4 at 20 m.
+
+## For the coordinator (GPU and the owner's machine)
+
+- `cargo xtask gpu` and `cargo xtask oracle` (not run here: no GPU).
+- The cut-away figure: render Cavendish's piece view for the torus and bunny (`make.py meshes`, then `make.py render` with the scenes), and the flight figure's Spot and torus passes if they need a picture.
+- `cargo xtask validate --report --against <tag>` (not run here: the brief forbids the validate tier). No validation case was added; the new oracle tests are `#[ignore]`d data generators whose gate (SW1 to SW3 with control arms) runs in `scripts/shapes_tables.py`.
+- Rebuild `paper.pdf`: `tectonic` is not installed in this session, so `paper.pdf` is not rebuilt.
+
+## Checks run here
+
+- `cargo fmt`, `cargo clippy` (oracle, `--tests -D warnings`): clean.
+- `cargo xtask quick`: stopped at the workspace clippy (`winit` does not compile on this platform) and pyright (4 errors, all in `python/tests/test_figures.py`, untouched by this task); the style check passes (181 files). Both failures are not this task's; to be confirmed on `origin/main` by the coordinator.
+- No `count!` counter or span was added; no engine struct changed, so the memory rules and the slow memtest are not touched by this diff.
