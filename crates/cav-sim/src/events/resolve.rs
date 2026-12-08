@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use cav_core::time::Time;
 
+use super::reading::{Cursor, Shotline, find};
 use super::scan::{Bound, Work, first_crossing};
 use super::{Action, Condition, FOREVER, MAX_CASCADE, MAX_FIRINGS, RuleSpec, validate as validate_rules};
 use crate::live::Live;
@@ -89,6 +90,7 @@ pub fn resolve_until(spec: &SceneSpec, until: Time) -> Result<Resolved, String> 
     state.run()?;
     let State { scene, firings, work, .. } = state;
     cav_prof::count!(work, "events.evaluations", work.evaluations);
+    cav_prof::count!(work, "events.readings", work.readings);
     if !firings.is_empty() {
         // A switched motion meets the old one at the crossing; it is applied up to 2⁻³⁰ s later
         // (`TOLERANCE`), so the joint may be that long a step of the faster of them.
@@ -114,6 +116,10 @@ struct State<'a> {
     logical: Vec<String>,
     fired: Vec<u32>,
     candidates: Vec<Option<Cand>>,
+    /// Where each `Reading` rule's look along its tower's shots has got to (none for other rules).
+    cursors: Vec<Option<Cursor>>,
+    /// The towers whose clock the firing being applied changed (by label).
+    scheduled: HashSet<String>,
     /// Firings the rule `Fired` chain has made certain.
     pending: Vec<Cand>,
     firings: Vec<Firing>,
@@ -138,6 +144,11 @@ impl<'a> State<'a> {
             logical,
             fired: vec![0; rules.len()],
             candidates: vec![None; rules.len()],
+            cursors: rules
+                .iter()
+                .map(|r| matches!(r.when, Condition::Reading { .. }).then(Cursor::default))
+                .collect(),
+            scheduled: HashSet::new(),
             pending: Vec::new(),
             firings: Vec::new(),
             work: Work::default(),
@@ -155,16 +166,17 @@ impl<'a> State<'a> {
         let mut at_instant = (Time::MIN, 0usize);
         loop {
             // The earliest: by (instant, rule, count).
-            let mut best: Option<(Cand, Option<usize>)> = None;
-            for c in self.candidates.iter().flatten() {
-                if best.as_ref().is_none_or(|(b, _)| c.key() < b.key()) {
-                    best = Some((*c, None));
+            let mut best = self.earliest();
+            // The readings are looked at up to there, and no further: a shot read out after the
+            // earliest firing may be read again under what it makes.
+            let horizon = best.map_or(self.until, |(c, _)| c.instant);
+            for j in 0..self.rules.len() {
+                if self.cursors[j].is_some() && self.candidates[j].is_none() {
+                    self.candidates[j] = self.scan_reading(j, horizon)?;
                 }
             }
-            for (p, c) in self.pending.iter().enumerate() {
-                if best.as_ref().is_none_or(|(b, _)| c.key() < b.key()) {
-                    best = Some((*c, Some(p)));
-                }
+            if self.candidates.iter().flatten().any(|c| best.is_none_or(|(b, _)| c.key() < b.key())) {
+                best = self.earliest();
             }
             let Some((cand, from_pending)) = best else { break };
             match from_pending {
@@ -200,8 +212,71 @@ impl<'a> State<'a> {
         Ok(())
     }
 
+    /// The earliest firing waiting: by `(instant, rule, count)`, and whether it is a pending one's index.
+    fn earliest(&self) -> Option<(Cand, Option<usize>)> {
+        let mut best: Option<(Cand, Option<usize>)> = None;
+        for c in self.candidates.iter().flatten() {
+            if best.as_ref().is_none_or(|(b, _)| c.key() < b.key()) {
+                best = Some((*c, None));
+            }
+        }
+        for (p, c) in self.pending.iter().enumerate() {
+            if best.as_ref().is_none_or(|(b, _)| c.key() < b.key()) {
+                best = Some((*c, Some(p)));
+            }
+        }
+        best
+    }
+
     fn poses(&self) -> Result<Poses, String> {
         Poses::try_new(&self.scene)
+    }
+
+    /// Looks along the shots of rule `j`'s tower, under the scene as it stands, for the first
+    /// that becomes past its level among those read out at or before `horizon`.
+    fn scan_reading(&mut self, j: usize, horizon: Time) -> Result<Option<Cand>, String> {
+        let rule = &self.rules[j];
+        let Condition::Reading { tower, channel, level } = &rule.when else { return Ok(None) };
+        if rule.repeat.most().is_some_and(|most| self.fired[j] >= most) {
+            return Ok(None);
+        }
+        let line = Shotline::new(&self.scene, tower)?;
+        let mut cursor = self.cursors[j].expect("a reading rule has a cursor");
+        let mut reads = 0;
+        let found = find(&self.scene, &line, &mut cursor, *channel, *level, horizon, &mut reads);
+        self.cursors[j] = Some(cursor);
+        self.work.readings += reads;
+        Ok(found?.and_then(|(_, crossing)| {
+            (crossing + rule.after <= self.until).then_some(Cand {
+                rule: j,
+                crossing,
+                instant: crossing + rule.after,
+                count: self.fired[j],
+            })
+        }))
+    }
+
+    /// After a firing at `instant`: the readings read out after it are read again. A rule whose
+    /// candidate is of a shot read out at or before `instant` keeps it (it is the old history's);
+    /// any other whose look has gone past `instant` looks again from the last shot before it.
+    fn rewind_readings(&mut self, instant: Time) -> Result<(), String> {
+        for j in 0..self.rules.len() {
+            let Some(cursor) = self.cursors[j] else { continue };
+            if self.candidates[j].is_some_and(|c| c.crossing <= instant) {
+                continue;
+            }
+            let Condition::Reading { tower, .. } = &self.rules[j].when else { continue };
+            let line = Shotline::new(&self.scene, tower)?;
+            let first = line.first_after(instant)?;
+            if cursor.next > first {
+                self.candidates[j] = None;
+                self.cursors[j] = Some(match first.checked_sub(1) {
+                    Some(before) => Cursor { next: before, prev: None, quiet: true },
+                    None => Cursor::default(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn fire(&mut self, cand: Cand) -> Result<(), String> {
@@ -216,6 +291,7 @@ impl<'a> State<'a> {
             instant: cand.instant,
         });
         let mut affected: HashSet<String> = HashSet::new();
+        self.scheduled.clear();
         for (k, action) in rule.then.iter().enumerate() {
             self.apply(action, cand.instant, n, &mut affected).map_err(|why| {
                 format!("events: rule `{}`, action {}, at t = {} s: {why}", rule.label, k + 1, cand.instant)
@@ -234,6 +310,18 @@ impl<'a> State<'a> {
                         count: self.fired[j] + waiting,
                     });
                 }
+            }
+        }
+        self.rewind_readings(cand.instant)?;
+        // A rule on a shot of a tower whose clock changed is found again on the new clock.
+        for j in 0..self.rules.len() {
+            if let Condition::Shot { tower, .. } = &self.rules[j].when
+                && self.scheduled.contains(tower)
+                && self.fired[j] == 0
+                && !self.candidates[j].is_some_and(|c| c.crossing <= cand.instant)
+            {
+                let poses = self.poses()?;
+                self.candidates[j] = self.scan_rule(&poses, j, cand.instant)?;
             }
         }
         // Scan again the rules the edits can have moved, from this instant: the ones whose
@@ -306,7 +394,7 @@ impl<'a> State<'a> {
         let found = match &rule.when {
             Condition::At(t) => (*t >= from || from == Time::ZERO).then_some(*t),
             Condition::Shot { tower, k } => self.launch_of(tower, *k)?.filter(|t| *t >= from),
-            Condition::Fired { .. } => None,
+            Condition::Fired { .. } | Condition::Reading { .. } => None,
             Condition::Enters { .. } | Condition::Leaves { .. } | Condition::Meet { .. } => {
                 self.scan_motion(poses, j, from)?
             }
@@ -319,11 +407,12 @@ impl<'a> State<'a> {
         let Some(n) = self.scene.array.towers.iter().position(|t| t.label == tower) else {
             return Err(format!("`{tower}` is not a tower"));
         };
-        let clock = crate::timing::TowerClock::new(
-            &self.scene.array.schedule_of(n),
+        let clock = crate::timing::PiecedClock::new(
+            &self.scene.array,
+            n,
             self.scene.array.instrument_of(n).cycle,
             self.scene.duration,
-        );
+        )?;
         if clock.count()? <= k {
             return Ok(None);
         }
@@ -412,6 +501,26 @@ impl<'a> State<'a> {
         Err(format!("`{label}` had already vanished, at {} s", exists(last).1))
     }
 
+    /// The number of the tower with this label.
+    fn tower(&self, label: &str) -> Result<usize, String> {
+        self.scene
+            .array
+            .towers
+            .iter()
+            .position(|t| t.label == label)
+            .ok_or_else(|| format!("`{label}` is not a tower of the array"))
+    }
+
+    /// The array's pieces, made when a rule first writes one.
+    fn array_pieces(&mut self) -> &mut crate::pieces::Pieces {
+        self.scene.array.pieces.get_or_insert_with(Default::default)
+    }
+
+    /// Tower `n`'s pieces.
+    fn pieces_of(&mut self, n: usize) -> &mut crate::pieces::TowerPieces {
+        self.array_pieces().tower_mut(n)
+    }
+
     fn fresh_label(&self, base: &str) -> String {
         let base: String = base.chars().take(limits::LABEL - 12).collect();
         (2u32..).map(|n| format!("{base}#{n}")).find(|l| !self.labels.contains(l)).expect("a free label")
@@ -477,6 +586,50 @@ impl<'a> State<'a> {
                 self.segments.insert(body.label.clone(), vec![self.scene.bodies.len()]);
                 self.logical.push(body.label.clone());
                 self.scene.bodies.push(body);
+            }
+            Action::Schedule { tower, schedule } => {
+                let n = self.tower(tower)?;
+                let pieces = self.pieces_of(n);
+                if pieces.schedule.len() >= crate::pieces::MAX_PIECES {
+                    return Err(format!(
+                        "tower `{tower}` would hold more than {} schedule pieces",
+                        crate::pieces::MAX_PIECES
+                    ));
+                }
+                pieces.schedule.push(crate::pieces::SchedulePiece { at, schedule: (**schedule).clone() });
+                crate::pieces::check_joins(&self.scene.array, n, self.scene.duration)?;
+                self.scheduled.insert(tower.clone());
+            }
+            Action::Noise { tower, noise } => {
+                let n = self.tower(tower)?;
+                let pieces = self.pieces_of(n);
+                if pieces.noise.len() >= crate::pieces::MAX_PIECES {
+                    return Err(format!(
+                        "tower `{tower}` would hold more than {} noise pieces",
+                        crate::pieces::MAX_PIECES
+                    ));
+                }
+                pieces.noise.push(crate::pieces::NoisePiece { at, noise: (**noise).clone() });
+            }
+            Action::Record(on) => {
+                let pieces = self.array_pieces();
+                if pieces.record.len() >= crate::pieces::MAX_PIECES {
+                    return Err(format!(
+                        "the record would hold more than {} changes",
+                        crate::pieces::MAX_PIECES
+                    ));
+                }
+                pieces.record.push(crate::pieces::RecordPiece { at, on: *on });
+            }
+            Action::Mark(label) => {
+                let pieces = self.array_pieces();
+                if pieces.marks.len() >= crate::pieces::MAX_PIECES {
+                    return Err(format!(
+                        "the dataset would hold more than {} marks",
+                        crate::pieces::MAX_PIECES
+                    ));
+                }
+                pieces.marks.push(crate::pieces::Mark { at, label: label.clone() });
             }
             Action::Remove { body } => {
                 let n = self.current(body, at)?;
