@@ -33,6 +33,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `chunk.mesh` | `L2` | `mesh` | `—` | Greedy meshing of one `32³` world chunk (`ChunkCells`) |
 | `octree.build` | `L1` | `octree` | `—` | Whole-world chunk search, parallel summaries, and octree assembly |
 | `octree.update` | `L1` | `octree` | `—` | Incremental post-edit octree re-summarisation and ancestor update |
+| `emitters.build` | `L1` | `emitters` | `—` | Emitter tree (S21 light sidecar of the octree): chunk summaries on the pool, then levels summed upward |
+| `emitters.update` | `L1` | `emitters` | `—` | Emitter tree after an edit: changed chunks and their six neighbours re-summarised, ancestors summed again |
 | `read.world` | `L1` | `read` | `[towers]` | Whole-world forward read across all towers via `WorldStore` |
 | `read.walk` | `L1` | `read` | `—` | Priority-queue Sum-MAC or rings octree cut walk for one tower |
 | `read.chunk_open` | `L1` | `read` | `[chunks]` | Parallel voxelisation and inner `ChunkTree` build for opened chunks |
@@ -101,6 +103,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `read.series_terms` | `kernel` | `terms` | `work` | `work` | `work` | `work` | `work` | Monopole plus Legendre `q(l, n)` terms evaluated across series calls |
 | `octree.nodes_built` | `octree` | `nodes` | `work` | `work` | `work` | `work` | `work` | Octree nodes assembled during `Octree::build` or `Octree::update_with` |
 | `world.chunks_made` | `world` | `chunks` | `work` | `work` | `work` | `work` | `work` | World chunks voxelised for the forward read (`World::read_leaves`) |
+| `emitters.chunks_made` | `emitters` | `chunks` | `work` | `work` | `work` | `work` | `work` | Chunks whose emitter summary was made from the field (`EmitterTree::build` or `update`) |
+| `emitters.ancestors_summed` | `emitters` | `nodes` | `work` | `work` | `work` | `work` | `work` | Emitter-tree nodes above the chunks summed again after an edit (`EmitterTree::update`) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
