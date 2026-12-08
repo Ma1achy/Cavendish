@@ -1,5 +1,11 @@
 # Ideas backlog
 
+## From TASK-S29-06 (events on readings, towers and the record)
+- **An asynchronous resolver.** A scene with a `Reading` rule is resolved by reading shots (up to each firing, a block at a time) on the thread that applies a command. The engine skips it when a command changes nothing in the scene (`Rules::input`), but an edit of such a scene still reads the shots up to its firings again. A worker that resolves off the command thread, with the last resolution kept (marked stale) until the new one arrives, as the forward stage does for sources, would keep a long scene's editing smooth. A resolution that reuses the shots before the edit's first changed instant (the read of a shot before it is the same bits) would make it incremental.
+- A `Schedule` action that changes a tower's **cycle** (its instrument's, not the schedule's): needs a clock whose cycle changes at an instant, and the flight (2T) of the tower is the instrument's; today a piece cannot.
+- `Reading` conditions on the **noise** or **ambient** channel alone, and on a reading *between* a tower and its pair (a difference of two towers): one more `ReadingChannel` each; the check is the same.
+- A `Record` action that also drops the unrecorded shots from a dataset's windows (S11's `cav-data` reads `recorded.npy` today only if a consumer asks).
+- A launch-ordered check of **jitter that crosses a piece's end** (a grid-jittered shot of one piece late past the next piece's first launch): `PiecedClock` assumes launches rise from piece to piece, which any jitter under a cycle keeps.
 ## From TASK-S21-10 (the light volume on the GPU)
 - Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
 - The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
@@ -747,3 +753,5 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The path rows (row 9: lane position, along-road position, a pass at 13 m/s, braking) are a point mass in the note; with S6-25's `Drive` they could be read for a laid-out vehicle moving along its lane.
 - Re-run `engine_sizes.py` on the Rust layouts (export them from `classes::spec` as the Python classes) and replace the note's table by one made on the layouts the engine now carries; E1 would then hold the engine to itself to 1e-3, not to the note's 10 %. The hatchback, saloon and electric hatchback shape rows read 5 % below the note's, probably the sill knob.
 - E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
+- The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
+- F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.

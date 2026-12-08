@@ -3,12 +3,23 @@
 //! **without** them, [`resolve`]d: each rule fired at the instant its condition is met, found by
 //! root-finding and not at the next frame, and its actions written into the scene as the plain data
 //! a person would have written by hand (a body that `appears`, a motion that is a
-//! [`crate::Motion::Sequence`], a body of a new material from that instant).
+//! [`crate::Motion::Sequence`], a body of a new material from that instant, and, for the array, the
+//! [`crate::pieces`] of a clock, a noise and a record).
 //!
 //! ## What this module is for
 //! The rule types ([`RuleSpec`], [`Condition`], [`Action`], [`Region`]) and their checks; the
-//! crossing scan ([`scan`]); the resolver ([`resolve`]) with its [`Firing`]s. Reading conditions,
-//! tower and record actions come with TASK-S29-06 and are not here.
+//! crossing scan ([`scan`]); the resolver ([`resolve`]) with its [`Firing`]s.
+//!
+//! ## Readings as conditions (TASK-S29-06)
+//! A [`Condition::Reading`] is found **at shots**, not between them: the instant it is met is the
+//! readout of the first shot whose reading is past the level. A scene with any is read in
+//! *time-ordered blocks*: a block of a tower's shots is read together (each shot is a pure
+//! function of the scene as it stands, so the block may be read on any number of threads), then
+//! **checked in shot order**; a firing at a shot changes the scene from its instant, and the shots
+//! after it are read again under the new history. A rule fires on a *transition* (a reading that
+//! becomes past the level), as a region's does: a reading already past at the first shot has not
+//! crossed. The result does not depend on the thread count, the block's size or the order the
+//! block's shots finish in (row E5).
 //!
 //! ## Frames, units
 //! Metres in the world's frame, seconds on the scene's clock ([`cav_core::time::Time`]).
@@ -35,10 +46,12 @@ pub use self::resolve::{Firing, Resolved, resolve, resolve_until};
 use crate::Motion;
 use crate::spec::{BodySpec, SceneSpec, SpecError, limits};
 
+mod reading;
 mod region;
 mod resolve;
 pub mod scan;
 
+pub use reading::{BLOCK, with_block};
 pub use region::Region;
 
 /// The most rules a scene holds.
@@ -134,11 +147,65 @@ pub enum Condition {
         #[schemars(extend("x-unit" = "m"))]
         distance: f64,
     },
+    /// When a tower's reading becomes past a level, found at its shots (see the module's
+    /// documentation): the first shot whose `channel` is above (or below) the level after one that
+    /// was not. A shot the tower does not take has no reading and is passed over. The rule fires at
+    /// that shot's **readout**, and the shots read out after it are read again under the history it
+    /// makes.
+    Reading {
+        /// The tower's label.
+        tower: String,
+        /// Which of the tower's phases is watched.
+        channel: ReadingChannel,
+        /// The level, and which side of it fires the rule.
+        level: Level,
+    },
     /// Whenever the rule with this label fires, `after` this rule's own `after` seconds later.
     Fired {
         /// The other rule's label.
         rule: String,
     },
+}
+
+/// Which phase of a tower a [`Condition::Reading`] watches, radians.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ReadingChannel {
+    /// ΔΦ, the gradiometer's phase with its noise: what the tower reports.
+    Gradiometer,
+    /// δφ₁, the lower interferometer's phase.
+    Lower,
+    /// δφ₂, the upper interferometer's.
+    Upper,
+    /// ΔΦ of the matter declared `Target` alone: no noise, no injected tone, no ambient body.
+    Targets,
+}
+
+/// A level a reading is compared with, radians, and which side fires a rule.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum Level {
+    /// Past the level when the reading is greater than it.
+    Above(#[schemars(extend("x-unit" = "rad"))] f64),
+    /// Past the level when the reading is less than it.
+    Below(#[schemars(extend("x-unit" = "rad"))] f64),
+}
+
+impl Level {
+    /// Whether `reading` is past the level.
+    #[must_use]
+    pub fn past(&self, reading: f64) -> bool {
+        match *self {
+            Self::Above(level) => reading > level,
+            Self::Below(level) => reading < level,
+        }
+    }
+
+    /// The level, radians.
+    #[must_use]
+    pub const fn value(&self) -> f64 {
+        match *self {
+            Self::Above(level) | Self::Below(level) => level,
+        }
+    }
 }
 
 /// What a rule does, at the instant it fires and after its `after`.
@@ -195,14 +262,51 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         field: Option<crate::materials::DensityFieldSpec>,
     },
+    /// Changes a tower's schedule from the instant on: a [`crate::pieces::SchedulePiece`]. The
+    /// tower's shots go on being numbered from where they were (jitter and loss, keyed by the
+    /// number, run on); its `start`, `end` and `count` are the piece's own. The tower's cycle is
+    /// its instrument's and does not change.
+    Schedule {
+        /// The tower's label.
+        tower: String,
+        /// The fields that change; the rest are the tower's schedule's as it was.
+        schedule: Box<crate::spec::ScheduleOverride>,
+    },
+    /// Gives a tower another noise from the instant on, a [`crate::pieces::NoisePiece`]: the
+    /// shots read out after it have this noise (a [`crate::NoiseSpec`] with none in it makes the
+    /// tower silent). Keyed by the tower and the run's shot number, so a draw does not depend on
+    /// where the piece began.
+    Noise {
+        /// The tower's label.
+        tower: String,
+        /// The noise from then on.
+        noise: Box<crate::noise::NoiseSpec>,
+    },
+    /// Starts (`true`) or stops (`false`) recording from the instant on: the bundle's `recorded`
+    /// mask says which shots were read out while the array was recording. It records until a rule
+    /// says otherwise.
+    Record(bool),
+    /// Marks the instant in the dataset: an entry of the bundle's `marks.json`, with this label.
+    Mark(String),
 }
 
 impl Action {
-    /// The body this action is about, `None` for a spawn.
+    /// The tower this action is about, `None` if it is not about one.
+    #[must_use]
+    pub fn tower(&self) -> Option<&str> {
+        match self {
+            Self::Schedule { tower, .. } | Self::Noise { tower, .. } => Some(tower),
+            _ => None,
+        }
+    }
+
+    /// The body this action is about, `None` for a spawn and for the actions on the array.
     #[must_use]
     pub fn body(&self) -> Option<&str> {
         match self {
-            Self::Spawn(_) => None,
+            Self::Spawn(_) | Self::Schedule { .. } | Self::Noise { .. } | Self::Record(_) | Self::Mark(_) => {
+                None
+            }
             Self::Remove { body }
             | Self::Motion { body, .. }
             | Self::Impulse { body, .. }
@@ -339,6 +443,18 @@ pub fn validate(spec: &SceneSpec) -> Result<(), SpecError> {
                 }
                 crate::spec::positive(&format!("{at}.when.Meet.distance"), *distance, 1.0e6)?;
             }
+            Condition::Reading { tower, level, .. } => {
+                if !towers.contains(tower.as_str()) {
+                    return fail(format!("{at}.when.Reading.tower: `{tower}` is not a tower of the array"));
+                }
+                if !level.value().is_finite() || level.value().abs() > crate::channels::MAX_AMPLITUDE {
+                    return fail(format!(
+                        "{at}.when.Reading.level: {} rad is not a level a reading can have (at most {} rad)",
+                        level.value(),
+                        crate::channels::MAX_AMPLITUDE
+                    ));
+                }
+            }
             Condition::Fired { rule: other } => {
                 if !rules.iter().any(|r| &r.label == other) {
                     return fail(format!("{at}.when.Fired.rule: `{other}` is not a rule of the scene"));
@@ -372,7 +488,24 @@ pub fn validate(spec: &SceneSpec) -> Result<(), SpecError> {
                 Action::Motion { motion, .. } => {
                     motion.validate(&format!("{here}.Motion.motion")).map_err(SpecError)?;
                 }
-                Action::Remove { .. } | Action::Material { .. } | Action::Density { .. } => {}
+                Action::Schedule { tower, .. } | Action::Noise { tower, .. } => {
+                    if !towers.contains(tower.as_str()) {
+                        return fail(format!("{here}.tower: `{tower}` is not a tower of the array"));
+                    }
+                    if let Action::Noise { noise, .. } = action {
+                        noise.validate(&format!("{here}.Noise.noise")).map_err(SpecError)?;
+                    }
+                }
+                Action::Mark(label) => {
+                    if label.trim().is_empty() {
+                        return fail(format!("{here}.Mark: the label must not be empty"));
+                    }
+                    crate::spec::short(&format!("{here}.Mark"), label, limits::LABEL)?;
+                }
+                Action::Remove { .. }
+                | Action::Material { .. }
+                | Action::Density { .. }
+                | Action::Record(_) => {}
             }
         }
     }
