@@ -1,5 +1,8 @@
 # Progress
 
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
+## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
+First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
 The builder updates this after every slice. The owner reads it at checkpoints.
 
 | Slice | State | Tag | Notes |
@@ -18,6 +21,10 @@ The builder updates this after every slice. The owner reads it at checkpoints.
 ## Paper: reproducing published source-mass experiments (8 Dec 2026) — `docs/research/paper-experiments.md`, draft PR "Paper: reproducing published source mass experiments"
 
 Rosi et al. 2014 (24 tungsten cylinders, C and F) rebuilt as scenes and read by `cav run` with the experiment's own instrument fields (nothing added to the engine): engine = independent script to 9e-14 rad; prisms converge as N^-4; cylinders-only C-F = 0.53072 rad against the 0.53151 the text implies (1.5e-3, no better than the text fixes); four of the paper's six Table-1 sensitivities do not match (the model is flat in the clouds' height 4.9 mm from the stated reference). Proposed text, table, figure and bibtex are in `docs/papers/polyhedral-gravity/sections/experiments*`; `paper.tex`, `refs.bib` and the README table are untouched. **For the owner (papers I could not open):** Lamporesi et al., Rev. Sci. Instrum. 78, 075109 (2007) (the supports and the apogee reference); the supplemental material of Asenbaum et al., PRL 118, 183602 (2017); Fixler et al., Science 315, 74 (2007); Overstreet et al., Science 375, 226 (2022). For George: none.
+
+## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
+
+`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
 
 ## Research: LOD transitions done once and smooth (5 Dec 2026) — `research/lod-transitions`, TASK-S25-55 to -62, reviewed once (review of PR 386, answered)
 

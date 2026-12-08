@@ -65,7 +65,7 @@ then a published phase with an uncertainty, then access.
   $R\sqrt{2\pi/(N\sin(2\pi/N))}$ and the cylinder's mass and height.
 - **Interferometer.** Rb-87, $T$ = 0.160 s, separation 0.328 m, launch velocity of the unkicked arm at the first
   pulse $u_0 = g(T + t_a)$ with $t_a = 6$ ms and $g = 9.80$, floor off, `LowerMinusUpper`. The lower cloud's height at
-  the first pulse is $-\tfrac12 g (T + t_a)^2 = -134.8$ mm below its apogee (z = 0). The two clouds are launched at
+  the first pulse is $-\tfrac12 g (T + t_a)^2 = -135.0$ mm below its apogee (z = 0). The two clouds are launched at
   different times but are interrogated by the same pulses at the same phase of their flight, so they have the same
   arms, 0.328 m apart: the engine's `ifo_separation` model.
 - **The wavelength.** The scene format has no wavelength field; the engine's is 698 nm. The experiment's $k_{\rm eff}
@@ -108,7 +108,7 @@ Neither is a statement about $G$: the mass alone is uncertain by $\pm1\times10^{
 ## 4. Why the absolute agreement carries less weight than it appears
 
 The model's sensitivity to what the text leaves open is the same size as the agreement: $-1.2\times10^{-3}$ per mm
-of the cylinders' height (or the opposite for the atoms'), $1.9\times10^{-3}$ per kg of the cylinders'
+of the cylinders' height (+1.0e-3 per mm for the atoms', not equal and opposite: the response is nonlinear, stationary at +4.9 mm), $1.9\times10^{-3}$ per kg of the cylinders'
 total mass of 516 kg ($1\times10^{-3}$ per half-kilogram, the rounding of "about 516 kg"), $4.2\times10^{-4}$ per ms of π-pulse time, $1.4\times10^{-4}$ per
 0.01 m s⁻² of $g$, and $-3.0\times10^{-3}$ if the vertical cloud size is 6 mm instead of 3. So the result says: **no
 inconsistency in the geometry, to a part in a thousand**, not that the model reproduces the experiment to the
@@ -207,7 +207,7 @@ Already in `refs.bib`: `hogan2008`, `cheinet2008`, `carlton2023`.
 ```
 cargo build --release -p cav
 cd docs/research/paper-experiments
-python3 make_scenes.py && python3 run_engine.py     # engine.json   (0.2–0.8 s per scene)
+python3 make_scenes.py && python3 run_engine.py     # engine.json   (0.2–1.3 s per scene, recorded in engine.json)
 python3 crosscheck.py                               # E1, E2        -> crosscheck.json
 python3 reproduce.py                                # E3-E6         -> reproduce.json (about 2 min)
 python3 reference_scan.py                           # §5            -> reference_scan.json (about 4 min)

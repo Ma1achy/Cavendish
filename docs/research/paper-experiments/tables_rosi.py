@@ -44,7 +44,7 @@ def main() -> None:
         v = e4[k]
         r = v["ratio_model_over_paper"]
         mark = "" if r <= 1.5 else "$^{*}$"
-        lines.append(f"{q} & ${abs(v['model_ppm']):.0f}$ & {v['paper_ppm']} & {r:.2f}{mark} \\\\")
+        lines.append(f"{q} & ${abs(v['model_ppm']):.0f}$ & {v['paper_ppm']} & {r:.4g}{mark} \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     (OUT / "rosi-table.tex").write_text("\n".join(lines) + "\n", encoding = "utf-8")
     print("\n".join(lines))
