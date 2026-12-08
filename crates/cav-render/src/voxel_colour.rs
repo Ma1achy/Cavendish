@@ -76,21 +76,27 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Where a fragment is: the cell it is on and the face it sees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellAt {
+    /// The face (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z).
+    pub face: u32,
+    /// The brick's level (0 for a chunk).
+    pub level: u32,
+    /// The slot's stable hash (`world::slot_brick_hash`).
+    pub brick: u32,
+    /// The cell's index in the brick, each 0 to 31.
+    pub cell: [u32; 3],
+    /// The cell's centre, metres above the world's origin plane.
+    pub height: f32,
+}
+
 /// What the shader's `voxel_colour` returns (`voxel_colour.wgsl`): the colour of the cell `cell` of
-/// the brick `brick` at `level`, on the face `face` (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), whose
-/// centre is `height` metres above the world's origin plane, for a material with `rule` whose own
-/// colour is `base` and whose blend target (if it has one) is coloured `target`.
+/// the place `at`, for a material with `rule` whose own colour is `base` and whose blend target (if
+/// it has one) is coloured `target`.
 #[must_use]
-pub fn voxel_colour(
-    base: [f32; 3],
-    target: [f32; 3],
-    rule: Rule,
-    face: u32,
-    level: u32,
-    brick: u32,
-    cell: [u32; 3],
-    height: f32,
-) -> [f32; 3] {
+pub fn voxel_colour(base: [f32; 3], target: [f32; 3], rule: Rule, at: CellAt) -> [f32; 3] {
+    let CellAt { face, level, brick, cell, height } = at;
     let [jitter, to, h0, h1] = rule.row0;
     if jitter == 0.0 && to == 0.0 {
         return base;
@@ -192,7 +198,12 @@ mod tests {
             let bound = j / 2.0 / (1.0 + level as f32);
             let (mut lo, mut hi) = (f32::MAX, f32::MIN);
             for cell in cells() {
-                let c = voxel_colour(base, base, rule(j), 5, level, BRICK, cell, 0.0);
+                let c = voxel_colour(
+                    base,
+                    base,
+                    rule(j),
+                    CellAt { face: 5, level, brick: BRICK, cell, height: 0.0 },
+                );
                 let factor = c[0] / base[0];
                 lo = lo.min(factor);
                 hi = hi.max(factor);
@@ -205,11 +216,25 @@ mod tests {
             assert!(hi - 1.0 > 0.95 * bound && 1.0 - lo > 0.95 * bound, "level {level}: {lo}..{hi}");
         }
         // Control: the level-0 spread breaks level 3's bound, so a fade that is not applied is seen.
-        let at_zero = voxel_colour(base, base, rule(j), 5, 0, BRICK, [3, 4, 5], 0.0);
+        let at_zero = voxel_colour(
+            base,
+            base,
+            rule(j),
+            CellAt { face: 5, level: 0, brick: BRICK, cell: [3, 4, 5], height: 0.0 },
+        );
         let h = cell_unit(BRICK, [3, 4, 5]);
         assert!(((at_zero[0] / base[0] - 1.0) - j * (h - 0.5)).abs() < 1e-6);
         let widest = cells()
-            .map(|c| (voxel_colour(base, base, rule(j), 5, 0, BRICK, c, 0.0)[0] / base[0] - 1.0).abs())
+            .map(|c| {
+                (voxel_colour(
+                    base,
+                    base,
+                    rule(j),
+                    CellAt { face: 5, level: 0, brick: BRICK, cell: c, height: 0.0 },
+                )[0] / base[0]
+                    - 1.0)
+                    .abs()
+            })
             .fold(0.0_f32, f32::max);
         assert!(widest > j / 2.0 / 4.0 * 1.5, "the unfaded spread {widest} is wider than level 3's bound");
     }
@@ -223,22 +248,42 @@ mod tests {
             for level in [0, 4] {
                 for h in [-3.0, 0.0, 250.0] {
                     for cell in [[0, 0, 0], [31, 17, 2]] {
-                        let c = voxel_colour(base, [1.0; 3], none, face, level, BRICK, cell, h);
+                        let c = voxel_colour(
+                            base,
+                            [1.0; 3],
+                            none,
+                            CellAt { face, level, brick: BRICK, cell, height: h },
+                        );
                         assert_eq!(c.map(f32::to_bits), base.map(f32::to_bits));
-                        let zero = voxel_colour(base, [1.0; 3], rule(0.0), face, level, BRICK, cell, h);
+                        let zero = voxel_colour(
+                            base,
+                            [1.0; 3],
+                            rule(0.0),
+                            CellAt { face, level, brick: BRICK, cell, height: h },
+                        );
                         assert_eq!(zero.map(f32::to_bits), base.map(f32::to_bits));
                     }
                 }
             }
         }
         // Control: a rule with a jitter is not the identity.
-        assert_ne!(voxel_colour(base, base, rule(0.5), 5, 0, BRICK, [1, 2, 3], 0.0), base);
+        assert_ne!(
+            voxel_colour(
+                base,
+                base,
+                rule(0.5),
+                CellAt { face: 5, level: 0, brick: BRICK, cell: [1, 2, 3], height: 0.0 }
+            ),
+            base
+        );
     }
 
     #[test]
     fn the_blend_follows_the_height_and_the_face() {
         let (own, other) = ([0.2, 0.4, 0.1], [0.8, 0.8, 0.9]);
-        let at = |r: Rule, face, h| voxel_colour(own, other, r, face, 0, BRICK, [1, 1, 1], h);
+        let at = |r: Rule, face, h| {
+            voxel_colour(own, other, r, CellAt { face, level: 0, brick: BRICK, cell: [1, 1, 1], height: h })
+        };
         let all = blend(10.0, 20.0, 0);
         assert_eq!(at(all, 5, 9.0), own, "below the range: its own");
         assert_eq!(at(all, 5, 21.0), other, "above the range: the target's");

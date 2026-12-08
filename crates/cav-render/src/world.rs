@@ -1644,9 +1644,12 @@ struct GpuSlot {
     info: [u32; 4],
 }
 
-/// Stable 32-bit hash of a `(level, key)` brick or chunk for world-locked seam dithering.
+/// Stable 32-bit hash of a `(level, key)` brick or chunk for world-locked seam dithering, and the
+/// seed of its cells' colour jitter (`voxel_colour.wgsl`, TASK-S21-05), so public for the GPU test
+/// that holds the shader to its Rust twin.
 #[inline]
-fn slot_brick_hash(level: u8, key: ChunkKey) -> u32 {
+#[must_use]
+pub fn slot_brick_hash(level: u8, key: ChunkKey) -> u32 {
     (key.x as u32).wrapping_mul(0x9E37_79B9)
         ^ (key.y as u32).wrapping_mul(0x85EB_CA6B)
         ^ (key.z as u32).wrapping_mul(0xC2B2_AE35)
@@ -4235,7 +4238,14 @@ impl WorldGpu {
             uploaded_bytes += (size_of::<CullUniform>() + draws.len() * size_of::<[u32; 4]>()) as u64;
         }
         cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
-        Some(WorldDraw { chunks, draw_items, chunk_runs, brick_runs, band_runs, emitter_light: look.emitter_light })
+        Some(WorldDraw {
+            chunks,
+            draw_items,
+            chunk_runs,
+            brick_runs,
+            band_runs,
+            emitter_light: look.emitter_light,
+        })
     }
 
     /// The cull pass: one thread per drawn chunk or coarse brick (`draw.draw_items`), writing
@@ -4475,7 +4485,18 @@ impl Persistent {
                 wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
             ],
         });
-        Self { uniform, palette, colour_rules, slots, glow_palette, draws, indirect, cull_uniform, bind_group, cull_group }
+        Self {
+            uniform,
+            palette,
+            colour_rules,
+            slots,
+            glow_palette,
+            draws,
+            indirect,
+            cull_uniform,
+            bind_group,
+            cull_group,
+        }
     }
 }
 
