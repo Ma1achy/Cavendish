@@ -22,6 +22,7 @@ pub mod camera;
 pub mod colour;
 pub mod gpu_time;
 pub mod light_volume;
+pub mod look;
 pub mod path;
 pub mod renderer;
 pub mod scene;

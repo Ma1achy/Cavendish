@@ -175,6 +175,7 @@ fn chosen(shell: &Shell, pane: usize, line: &str) -> Option<bool> {
             ViewCommand::Draw { draw, .. } => Some(view.body_draw == draw),
             ViewCommand::LodView { view: ref lod, .. } => Some(view.lod_view == *lod),
             ViewCommand::Seams { seams, .. } => Some(view.seams == seams),
+            ViewCommand::Lighting { look, .. } => Some(view.look == look),
             ViewCommand::Section { section, .. } => {
                 Some(view.section.map(|s| s.axis) == section.map(|s| s.axis))
             }
@@ -632,6 +633,9 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
                 && let Some(voxels) = frame.voxels
             {
                 notes.extend(voxels.notes.iter().cloned());
+                // A look that shifts colours over a colour map (a field's, a material legend's).
+                let map_shown = voxels.range.is_some() || !voxels.materials.is_empty();
+                notes.extend(frame.view.effective_look(frame.scene).badge(map_shown));
             }
         }
         PaneContent::Signal | PaneContent::Periodogram => match shell.engine.signal() {
