@@ -17,7 +17,9 @@
 //! ## What it may depend on
 //! Only `cav-prof-alloc` (optional, behind `prof-alloc`, off by default and off in shipped
 //! release builds) from the workspace, and `web-time` from outside (optional, enabled solely by
-//! the `prof` feature). `#![forbid(unsafe_code)]` is enforced across the crate. Without the
+//! the `prof` feature), and `tracy-client` (optional, enabled solely by the `tracy` feature: the
+//! live back-end of [`live`], absent from the crate graph without it). `#![forbid(unsafe_code)]`
+//! is enforced across the crate. Without the
 //! test-only `prof-poison` feature, nothing in this crate has any path to alter an engine value.
 
 #![forbid(unsafe_code)]
@@ -27,12 +29,18 @@
 pub mod check;
 #[cfg(feature = "prof")]
 pub mod histogram;
+pub mod live;
 pub mod memory;
 #[cfg(feature = "prof")]
 pub mod overhead;
 #[cfg(feature = "prof")]
 pub mod ring;
 pub mod scripts;
+
+/// The live back-end's own crate, for the facade's macros to name (`$crate::__tracy`); not for use.
+#[cfg(feature = "tracy")]
+#[doc(hidden)]
+pub use tracy_client as __tracy;
 
 use std::collections::BTreeMap;
 
@@ -346,6 +354,18 @@ pub struct Snapshot {
     pub counter_adds: u64,
     /// Counting-allocator summary when `prof-alloc` or [`install_alloc_hooks`] is active.
     pub allocator: Option<AllocatorSnapshot>,
+}
+
+/// What [`drain_trace`] hands over: the span records, adoption links and drop counts buffered
+/// since the last drain (or the last [`reset`]), so a long run is not cut at the registry's cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceChunk {
+    /// Span records in the order they reached the registry (not sorted by start).
+    pub records: Vec<SpanRecord>,
+    /// Records dropped because the registry's buffer was full when they arrived.
+    pub dropped_records: u64,
+    /// Cross-thread adoption links recorded since the last drain.
+    pub cross_thread: Vec<CrossThreadEdge>,
 }
 
 /// Cross-thread parent span handle captured by [`context`] and installed on a worker by [`adopt`].
@@ -1152,6 +1172,7 @@ mod imp {
         callsite_slot: &AtomicU32,
         meta: &CallsiteMeta,
         args: [u32; 2],
+        loc: crate::live::ZoneLoc,
     ) -> Option<SpanGuard> {
         if (raw_state & FLAG_SITE_DELAY_200NS) != 0 {
             spin_ns(200);
@@ -1206,6 +1227,11 @@ mod imp {
                 }
             }
         });
+        // After our own start time was taken, so the viewer's cost is outside the recorded interval.
+        #[cfg(feature = "tracy")]
+        crate::live::zone_begin(loc, d_idx);
+        #[cfg(not(feature = "tracy"))]
+        let () = loc;
         let packed = (((cur_epoch as u32) & GUARD_EPOCH_MASK) << 7) | ((d_idx as u32) + 1);
         let token = NonZeroU32::new(packed).unwrap_or(NonZeroU32::MIN);
         Some(SpanGuard(token))
@@ -1231,6 +1257,10 @@ mod imp {
             return;
         }
         let end_ns = now_ns();
+        // Straight after our own end time is taken, so the viewer's zone ends where the recorded
+        // span does, not after the bookkeeping below.
+        #[cfg(feature = "tracy")]
+        crate::live::zone_end(d_idx);
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
                 let open = tls.open_spans[d_idx];
@@ -1473,6 +1503,16 @@ mod imp {
         PROF_STATE.store(flags | keep, Ordering::Relaxed);
     }
 
+    pub fn drain_trace() -> crate::TraceChunk {
+        flush_current_thread();
+        let mut reg = lock_registry();
+        crate::TraceChunk {
+            records: std::mem::take(&mut reg.records),
+            dropped_records: std::mem::take(&mut reg.dropped_records),
+            cross_thread: std::mem::take(&mut reg.cross_thread),
+        }
+    }
+
     pub fn flush_current_thread() {
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
@@ -1487,6 +1527,9 @@ mod imp {
         if let Some(slot) = reg.threads.get_mut(tid as usize) {
             name.clone_into(slot);
         }
+        drop(reg);
+        #[cfg(feature = "tracy")]
+        crate::live::set_thread_name(name);
     }
 
     pub fn begin_frame() {
@@ -1516,6 +1559,18 @@ mod imp {
         let mut reg = lock_registry();
         let dur = reg.frame_ring.end_frame(t);
         reg.frame_histogram.record(dur);
+        #[cfg(feature = "tracy")]
+        if crate::live::enabled() {
+            for (i, c) in reg.counters.iter().enumerate() {
+                crate::live::plot_counter(i, c.name, c.value);
+            }
+            for (i, g) in reg.gauges.iter().enumerate() {
+                if g.count > 0 {
+                    crate::live::plot_gauge(i, g.name, g.last);
+                }
+            }
+            crate::live::frame_mark();
+        }
     }
 
     pub fn reset() {
@@ -1814,13 +1869,35 @@ pub fn enter_manual_span_for_test(level: Level, name: &'static str) -> ManualSpa
         let slot = AtomicU32::new(u32::MAX);
         let meta = CallsiteMeta { name, module: module_path!(), file: file!(), line: line!(), level };
         let raw = imp::PROF_STATE.load(Ordering::Relaxed);
-        let guard = imp::enter_span(raw, level.min_state_raw(), &slot, &meta, [0, 0]);
+        let guard = imp::enter_span(
+            raw,
+            level.min_state_raw(),
+            &slot,
+            &meta,
+            [0, 0],
+            crate::__zone_loc!("manual.test"),
+        );
         ManualSpanGuard { _inner: guard }
     }
     #[cfg(not(feature = "prof"))]
     {
         let _ = (level, name);
         ManualSpanGuard {}
+    }
+}
+
+/// Nanoseconds on the facade's monotonic clock now (0 without `prof`): the clock every span and
+/// [`live::gpu_frame`] is placed on.
+#[inline(always)]
+#[must_use]
+pub fn now_ns() -> u64 {
+    #[cfg(feature = "prof")]
+    {
+        imp::now_ns()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        0
     }
 }
 
@@ -1834,6 +1911,23 @@ pub fn register_thread(name: &str) {
     #[cfg(not(feature = "prof"))]
     {
         let _ = name;
+    }
+}
+
+/// Takes the span records and adoption links buffered in the registry, leaving it empty, so a
+/// run of any length can be collected piecewise (`cav profile run` drains every 100 ms). The
+/// per-span statistics, counters and gauges in [`snapshot`] are unaffected. Empty when `prof`
+/// is compiled out.
+#[inline(always)]
+#[must_use]
+pub fn drain_trace() -> TraceChunk {
+    #[cfg(feature = "prof")]
+    {
+        imp::drain_trace()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        TraceChunk::default()
     }
 }
 
@@ -2045,7 +2139,14 @@ macro_rules! __span_impl {
             const MIN_RAW: ::core::primitive::u8 = ($level).min_state_raw();
             let raw = $crate::__private::PROF_STATE.load(::core::sync::atomic::Ordering::Relaxed);
             if raw >= MIN_RAW {
-                $crate::__private::enter_span(raw, MIN_RAW, &CALLSITE, &META, [$a0, $a1])
+                $crate::__private::enter_span(
+                    raw,
+                    MIN_RAW,
+                    &CALLSITE,
+                    &META,
+                    [$a0, $a1],
+                    $crate::__zone_loc!($name),
+                )
             } else {
                 ::core::option::Option::None
             }
@@ -3383,6 +3484,11 @@ pub fn probe_nonempty_control_7401(a0: u32, _a1: u32, _d: u64, _s: f64) -> u32 {
                 &b"read.leaf_block"[..],
                 &b"read.leaves_read"[..],
                 &b"read.kernel_calls"[..],
+                // Names that were once left behind as data (the MCP schema example, the debug table).
+                &b"read.setup"[..],
+                &b"stream.made"[..],
+                &b"gauge.store_bytes"[..],
+                &b"world.chunks_made"[..],
             ] {
                 let label = std::str::from_utf8(site).unwrap();
                 assert!(

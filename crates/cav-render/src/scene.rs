@@ -2584,7 +2584,7 @@ mod tests {
         let mov_frame = voxel_frame_drawn(
             &scene,
             &trees,
-            &[Extras { surface: Some(surface), pieces: None }],
+            &[Extras { surface: Some(surface), pieces: None, glow: None }],
             Look { draw: BodyDraw::MeshOverVoxels, ..look },
             0.0,
         );

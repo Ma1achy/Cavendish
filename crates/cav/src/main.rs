@@ -7,13 +7,21 @@ mod doctor;
 mod mcp;
 #[cfg(all(test, feature = "prof"))]
 mod prof_tests;
+#[cfg(feature = "prof")]
+mod profile;
 mod session;
 
 use std::process::ExitCode;
 
+// The counting allocator (`prof-alloc`), the viewer's memory view (`tracy`), both, or neither.
 #[cfg(feature = "prof-alloc")]
 #[global_allocator]
-static ALLOCATOR: cav_prof_alloc::Counting = cav_prof_alloc::Counting;
+static ALLOCATOR: cav_prof::live::Allocator<cav_prof_alloc::Counting> =
+    cav_prof::live::allocator(cav_prof_alloc::Counting);
+#[cfg(all(feature = "tracy", not(feature = "prof-alloc")))]
+#[global_allocator]
+static ALLOCATOR: cav_prof::live::Allocator<std::alloc::System> =
+    cav_prof::live::allocator(std::alloc::System);
 
 use args::Args;
 use session::Session;
@@ -53,6 +61,14 @@ cav <command>
                                  B4's Cramér–Rao bound and matched-filter + Gauss–Newton study on the
                                  walker family: prints the Markdown CRB table and the time shares
                                  (bank, Fisher + |log r|, Gauss–Newton)
+  profile run <scene> --script flythrough|read|bake|exec:<file> [--frames 600] [--drain] [--tower n]
+          [--tolerance t] [--threads n] [--detail] [--budget-ms ms] [--budget-s s] [--out dir]
+                                 run a script under the profiler: a Perfetto trace, summary.json
+                                 (cav-profile/1) and a 40-line summary.txt, a hot-spot report and a
+                                 one-line verdict last (exit 0 ran, 2 an enforced budget exceeded)
+  profile show <summary.json> [--top 8] [--json] [--span <name>]
+                                 a summary as text or JSON, or one span in full
+  profile schema                 the JSON Schema of cav-profile/1
   scenes                         list the built-in scene library
   schema [path]                  print the JSON Schema of the scene spec, or of the field at a path
   get <scene> [path]             print a scene, or the value at a path of it, as JSON
@@ -97,6 +113,7 @@ cav <command>
 ";
 
 fn main() -> ExitCode {
+    cav_prof::live::init_from_env();
     cav_prof::register_thread("main");
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match run(&raw) {
@@ -189,6 +206,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             cav_prof::span!(L1, "cli.bench");
             bench(rest)
         }
+        "profile" => profile_command(rest),
         "debug" => {
             cav_prof::span!(L1, "cli.debug");
             debug_cli::run(rest)
@@ -212,6 +230,25 @@ fn run(raw: &[String]) -> Result<(), String> {
         "fonts" => fonts(rest),
         other => Err(format!("`{other}` is not a command\n\n{USAGE}")),
     }
+}
+
+/// `cav profile`: see `profile/mod.rs`. A nonzero exit code that is not an error (an enforced
+/// budget exceeded, 2) is returned by exiting the process once the verdict is printed.
+#[cfg(feature = "prof")]
+fn profile_command(rest: &[String]) -> Result<(), String> {
+    let code = profile::main(rest)?;
+    if code != 0 {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Without the `prof` feature there is nothing to profile with.
+#[cfg(not(feature = "prof"))]
+fn profile_command(_rest: &[String]) -> Result<(), String> {
+    Err("this binary was built without the `prof` feature: `cav profile` has nothing to profile".into())
 }
 
 /// `cav fonts`: the two faces the binaries carry, unmodified, and their licence beside them, so
@@ -691,7 +728,7 @@ fn bench(rest: &[String]) -> Result<(), String> {
             cache,
             max_frame_ms,
             read,
-            bench::FlythroughOptions { drain: true, reset_prof_after_load: false },
+            bench::FlythroughOptions { drain: true, reset_prof_after_load: false, on_loaded: None },
         )?
     } else {
         bench::flythrough(&scene, frames, size, speed, cache, max_frame_ms, read)?
