@@ -519,6 +519,9 @@ pub struct WorldFrame {
     /// Each material's glow by world index, `[r, g, b, kind]` ([`crate::materials::glow_palette`]);
     /// empty when none glows. Uploaded beside the colours, never mixed into them.
     pub glow: Vec<[f32; 4]>,
+    /// Each material's colour rule, two rows a material ([`crate::materials::colour_rules`]);
+    /// empty when none has one. Uploaded beside the colours, never mixed into them.
+    pub colour_rules: Vec<[f32; 4]>,
     /// The half-width of every level, in bricks ([`ring`]).
     pub ring: i64,
     /// The levels a camera uses: enough to reach over the world from anywhere in it.
@@ -550,6 +553,7 @@ impl WorldFrame {
             self.bricks.values().map(|b| 16 + size_of::<Brick>() + b.resident_bytes()).sum();
         self.colours.capacity() * size_of::<[u8; 3]>()
             + self.glow.capacity() * size_of::<[f32; 4]>()
+            + self.colour_rules.capacity() * size_of::<[f32; 4]>()
             + btreemap_heap_bytes::<ChunkKey, Arc<ChunkCells>>(self.chunks.len())
             + chunk_arc_bytes
             + btreemap_heap_bytes::<(u8, ChunkKey), Arc<Brick>>(self.bricks.len())

@@ -51,6 +51,12 @@ pub struct LookSpec {
     /// what they were without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub emitter_light: bool,
+    /// Voxel colour (TASK-S21-05): each cell's colour jittered in lightness by a hash of its place
+    /// and blended by height and face, by the rules in its material's `colour_rule`
+    /// ([`crate::materials::ColourRuleSpec`]), computed at draw time. A material without a rule is
+    /// untouched. Off in the data look, so a colour map is exact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voxel_colour: bool,
 }
 
 impl LookSpec {
@@ -58,19 +64,22 @@ impl LookSpec {
     /// under the key light the world has always had; the same bytes as before looks existed.
     #[must_use]
     pub const fn data() -> Self {
-        Self { emitter_light: false }
+        Self { emitter_light: false, voxel_colour: false }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true }
+        Self { emitter_light: true, voxel_colour: true }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 1] {
-        [Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true }]
+    pub fn layers(&self) -> [Layer; 2] {
+        [
+            Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
+            Layer { name: "voxel_colour", on: self.voxel_colour, shifts_colours: true },
+        ]
     }
 
     /// Whether it is the data look (the default, which a file does not write).
@@ -136,7 +145,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&LookSpec::data()).unwrap(), "{}");
         // Control: the beauty look is not it, and writes its layers.
         assert!(!LookSpec::beauty().is_data());
-        assert_eq!(serde_json::to_string(&LookSpec::beauty()).unwrap(), r#"{"emitter_light":true}"#);
+        assert_eq!(serde_json::to_string(&LookSpec::beauty()).unwrap(), r#"{"emitter_light":true,"voxel_colour":true}"#);
     }
 
     #[test]

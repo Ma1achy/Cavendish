@@ -21,6 +21,10 @@ pub struct ResolvedLook {
     /// layer on. Off, the pane binds the volume's off group and the bytes are those of a world
     /// without emitters.
     pub emitter_light: bool,
+    /// Whether each cell's colour varies by its material's `colour_rule` (cell-hash lightness
+    /// jitter, blends by height and face; TASK-S21-05, `voxel_colour.wgsl`). In any draw style,
+    /// and only in a look with the layer on: the data look's colours are the palette's.
+    pub voxel_colour: bool,
 }
 
 impl ResolvedLook {
@@ -28,7 +32,8 @@ impl ResolvedLook {
     #[must_use]
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
-        Self { key_light, emitter_light: key_light && view.look.unwrap_or_default().emitter_light }
+        let look = view.look.unwrap_or_default();
+        Self { key_light, emitter_light: key_light && look.emitter_light, voxel_colour: look.voxel_colour }
     }
 }
 

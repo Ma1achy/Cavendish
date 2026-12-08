@@ -62,7 +62,7 @@ use super::{
     LodSpec, MAX_PIECES, MIN_PITCH, MaterialSpec, PieceKind, PieceSpec, StreamSpec, WalkKind, World,
     WorldReadSpec, WorldSpec,
 };
-use crate::materials::{GlowMode, GlowSpec};
+use crate::materials::{BlendFaces, BlendSpec, ColourRuleSpec, GlowMode, GlowSpec};
 use crate::spec::limits;
 
 /// Magic bytes of a saved recipe+delta world file.
@@ -908,7 +908,8 @@ fn encode_materials(materials: &[MaterialSpec]) -> Vec<u8> {
             | (u8::from(m.heat_capacity.is_some()) << 3)
             | (u8::from(m.expansion.is_some()) << 4)
             | (u8::from(m.source.is_some()) << 5)
-            | (u8::from(m.glow.is_some()) << 6);
+            | (u8::from(m.glow.is_some()) << 6)
+            | (u8::from(m.colour_rule.is_some()) << 7);
         out.push(mask);
         for opt in [m.young, m.poisson, m.conductivity, m.heat_capacity, m.expansion].into_iter().flatten() {
             out.extend(opt.to_bits().to_le_bytes());
@@ -925,6 +926,26 @@ fn encode_materials(materials: &[MaterialSpec]) -> Vec<u8> {
                 GlowMode::Volume => 1,
             });
         }
+        // TASK-S21-05: the colour rule, after the glow (mask bit 7): jitter, a flags byte (bit 0 a
+        // blend, bit 1 its height range, bits 2 and 3 its faces), then the blend's target text and
+        // its two heights where it has them.
+        if let Some(rule) = &m.colour_rule {
+            out.extend(rule.jitter.to_bits().to_le_bytes());
+            let blend = rule.blend.as_ref();
+            let faces = match blend.map_or(BlendFaces::All, |b| b.faces) {
+                BlendFaces::All => 0u8,
+                BlendFaces::Steep => 1,
+                BlendFaces::Flat => 2,
+            };
+            let height = blend.and_then(|b| b.height);
+            out.push(u8::from(blend.is_some()) | (u8::from(height.is_some()) << 1) | (faces << 2));
+            if let Some(b) = blend {
+                put_string(&mut out, &b.to);
+                for h in height.into_iter().flatten() {
+                    out.extend(h.to_bits().to_le_bytes());
+                }
+            }
+        }
     }
     out
 }
@@ -940,9 +961,6 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
         let density = cur.f64()?;
         let colour = cur.string(16)?;
         let mask = cur.byte()?;
-        if mask & !0x7F != 0 {
-            return Err("material property mask has unknown bits".into());
-        }
         let young = cur.opt_f64(mask, 0)?;
         let poisson = cur.opt_f64(mask, 1)?;
         let conductivity = cur.opt_f64(mask, 2)?;
@@ -961,6 +979,30 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
         } else {
             None
         };
+        let colour_rule = if mask & (1 << 7) != 0 {
+            let jitter = cur.f64()?;
+            let flags = cur.byte()?;
+            if flags & !0x0F != 0 || (flags >> 2) & 3 == 3 {
+                return Err("material colour rule has unknown flags".into());
+            }
+            let blend = if flags & 1 != 0 {
+                let to = cur.string(MAX_STRING_BYTES)?;
+                let height = if flags & 2 != 0 { Some([cur.f64()?, cur.f64()?]) } else { None };
+                let faces = match (flags >> 2) & 3 {
+                    0 => BlendFaces::All,
+                    1 => BlendFaces::Steep,
+                    _ => BlendFaces::Flat,
+                };
+                Some(BlendSpec { to, height, faces })
+            } else if flags != 0 {
+                return Err("material colour rule has a height or faces without a blend".into());
+            } else {
+                None
+            };
+            Some(ColourRuleSpec { jitter, blend })
+        } else {
+            None
+        };
         out.push(MaterialSpec {
             label,
             density,
@@ -973,6 +1015,7 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             source,
             field: None,
             glow,
+            colour_rule,
             // The saved format (TASK-S24-07) has no slot for friction or restitution (S7): a saved
             // world's materials read back with the defaults. `plan/IDEAS.md` has the format change.
             friction: None,

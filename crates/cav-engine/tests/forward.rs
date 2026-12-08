@@ -1767,6 +1767,7 @@ fn editing_a_live_frame_or_its_coupled_partner_recomputes_a_rider() {
         source: None,
         field: None,
         glow: None,
+            colour_rule: None,
     }];
     let mut cube = ShapeSpec::new(ShapeKind::Cuboid { size: [0.5; 3] }, 0.25, 2);
     cube.material = Some("carrier_alloy".into());

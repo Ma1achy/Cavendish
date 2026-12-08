@@ -213,6 +213,18 @@ pub fn glow_palette(glow: &[[f32; 4]]) -> [[f32; 4]; 256] {
     out
 }
 
+/// The colour rules as the GPU's buffer holds them: 512 rows (two a material, 256 materials), zero
+/// past `rules` (TASK-S21-05; [`cav_sim::materials::colour_rules`]). A pure function of `rules`,
+/// so a test holds the upload without a GPU.
+#[must_use]
+pub fn colour_rules_table(rules: &[[f32; 4]]) -> [[f32; 4]; 512] {
+    let mut out = [[0f32; 4]; 512];
+    for (row, r) in out.iter_mut().zip(rules) {
+        *row = *r;
+    }
+    out
+}
+
 /// One vertex of a chunk's mesh: its corner in cells from the chunk's origin and the chunk's
 /// slot (for its origin), then the face it is on and its world material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -407,6 +419,8 @@ impl QuadArena {
 struct Persistent {
     uniform: crate::tracked::TrackedBuffer,
     palette: crate::tracked::TrackedBuffer,
+    /// Each material's colour rule (`colour_rules_table`), read by the beauty look's voxel colour.
+    colour_rules: crate::tracked::TrackedBuffer,
     slots: crate::tracked::TrackedBuffer,
     /// Each material's glow (`[r, g, b, kind]`, linear, [`glow_palette`]), beside the colour
     /// palette and bound by no shader yet: the data look's passes cannot read it (TASK-S21-07).
@@ -1663,6 +1677,10 @@ struct WorldUniform {
     /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
     /// thin faces as they are).
     tests: [u32; 4],
+    /// x: 1 to vary each cell's colour by its material's rule (TASK-S21-05, `voxel_colour.wgsl`),
+    /// the beauty look's `voxel_colour` layer, else 0; y: the target's height above the world's
+    /// origin plane, metres; z, w: 0.
+    colour: [f32; 4],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -2079,7 +2097,12 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 /// fetch (bind group 1, `light_fetch.wgsl`).
 #[must_use]
 pub fn render_source() -> String {
-    format!("{}\n{}", include_str!("world_render.wgsl"), crate::light_volume::fetch_source())
+    format!(
+        "{}\n{}\n{}",
+        include_str!("world_render.wgsl"),
+        crate::light_volume::fetch_source(),
+        include_str!("voxel_colour.wgsl")
+    )
 }
 
 /// The parity kernel's source: the march in a compute shader.
@@ -2135,6 +2158,7 @@ impl WorldPipelines {
                 entry(3, storage),
                 entry(4, storage),
                 entry(5, storage),
+                entry(6, uniform),
             ],
         });
         let light_layout = crate::light_volume::fetch_layout(device);
@@ -4163,6 +4187,7 @@ impl WorldGpu {
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
             ],
+            colour: [f32::from(u8::from(look.voxel_colour)), camera.origin.z as f32, 0.0, 0.0],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -4179,6 +4204,13 @@ impl WorldGpu {
             crate::tracked::write_buffer(gpu, &p.glow_palette, 0, bytemuck::cast_slice(&glow));
             uploaded_bytes += size_of_val(&glow) as u64;
             self.glow_uploaded = !frame.glow.is_empty();
+        }
+        // The colour rules go in a buffer of their own, only for a look that reads them: the data
+        // look writes nothing and its shader never reads the buffer (TASK-S21-05).
+        if look.voxel_colour && !frame.colour_rules.is_empty() {
+            let rules = colour_rules_table(&frame.colour_rules);
+            crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(&rules));
+            uploaded_bytes += size_of_val(&rules) as u64;
         }
         if max_mesh_slot > 0 {
             crate::tracked::write_buffer(gpu, &p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
@@ -4408,6 +4440,7 @@ impl Persistent {
         let palette = buffer(K::Globals, "world palette", 256 * 16, U::UNIFORM);
         let slots = buffer(K::ChunkMeshes, "world slots", MAX_WORLD_SLOTS * size_of::<GpuSlot>(), U::STORAGE);
         let glow_palette = buffer(K::Globals, "world glow palette", 256 * 16, U::UNIFORM);
+        let colour_rules = buffer(K::Globals, "world colour rules", 512 * 16, U::UNIFORM);
         let draws = buffer(K::ChunkMeshes, "world draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let indirect = buffer(
             K::Indirect,
@@ -4426,6 +4459,7 @@ impl Persistent {
                 wgpu::BindGroupEntry { binding: 3, resource: arena.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: draws.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: indirect.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: colour_rules.as_entire_binding() },
             ],
         });
         let cull_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4438,7 +4472,7 @@ impl Persistent {
                 wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
             ],
         });
-        Self { uniform, palette, slots, glow_palette, draws, indirect, cull_uniform, bind_group, cull_group }
+        Self { uniform, palette, colour_rules, slots, glow_palette, draws, indirect, cull_uniform, bind_group, cull_group }
     }
 }
 

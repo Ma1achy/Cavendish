@@ -29,6 +29,9 @@ struct World {
     // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
     // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
     tests: vec4<u32>,
+    // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
+    // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
+    colour: vec4<f32>,
 };
 
 struct Slot {
@@ -338,6 +341,8 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
+    } else if w.colour.x > 0.5 {
+        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     return vec4<f32>(shade_lit(base, face, in.local), 1.0);
 }

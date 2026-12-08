@@ -68,6 +68,7 @@ fn mat(label: &str, density: f64, colour: &str) -> MaterialSpec {
         source: None,
         field: None,
         glow: None,
+            colour_rule: None,
     }
 }
 
