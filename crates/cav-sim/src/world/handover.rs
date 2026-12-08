@@ -93,9 +93,14 @@ pub struct Step {
     /// The nodes that are not ready and are needed for a refine or a coarsen (or for a root),
     /// ascending: the streaming makes these first.
     pub waiting: Vec<NodeKey>,
-    /// The refines and coarsens the wanted cut calls for that this step did not make (a node not
-    /// ready, or the 2:1 rule holding it).
+    /// How many nodes that the wanted cut still wants changed are unchanged at the end of the step: a
+    /// drawn node to refine (a child not ready, or 2:1 not yet holding), or a parent to coarsen to (not
+    /// ready, or a child still refined, or 2:1). Counted once per node, after the last pass.
     pub held: u32,
+    /// Whether the passes hit [`Handover::pass_cap`] with moves still being made: `wanted` was not a
+    /// partition (a node and one of its descendants), so a refine and a coarsen undo each other. The
+    /// picture is still a partition; the rest is left for the next step.
+    pub capped: bool,
 }
 
 /// The drawn partition and its changes.
@@ -176,6 +181,14 @@ fn crowded(source: &dyn CutSource, drawn: &BTreeSet<NodeKey>, node: NodeKey) -> 
 }
 
 impl Handover {
+    /// The most passes a step makes. A partition needs at most one pass a level to settle (a node
+    /// moves one level a pass) and one more to see nothing change; past that the input is not a
+    /// partition, and the step stops instead of hanging the frame.
+    #[must_use]
+    pub const fn pass_cap(top: u8) -> usize {
+        top as usize + 2
+    }
+
     /// A handover that draws nothing yet; the first [`Handover::step`] draws the roots.
     #[must_use]
     pub fn new() -> Self {
@@ -238,7 +251,13 @@ impl Handover {
         let wanted: BTreeSet<NodeKey> = wanted.iter().copied().collect();
         let above = strict_ancestors(&wanted, top);
         let worth = strict_ancestors(&needed.iter().copied().collect(), top);
+        let mut passes = 0;
         loop {
+            if passes >= Self::pass_cap(top) {
+                step.capped = true;
+                break;
+            }
+            passes += 1;
             let mut changed = false;
 
             // Refine: a drawn node with wanted nodes below it.

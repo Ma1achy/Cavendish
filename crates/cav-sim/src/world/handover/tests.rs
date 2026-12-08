@@ -159,6 +159,7 @@ struct Run {
     warm: u32,
     grid: WorldGrid,
     first_wanted: usize,
+    capped: bool,
 }
 
 /// Replays `moves` on `before` and compares with `after`: false when a move's precondition fails
@@ -223,6 +224,7 @@ fn fly(source: &dyn CutSource, frames: u32, camera: &dyn Fn(u32) -> Vec3, setup:
         warm: 0,
         grid,
         first_wanted: 0,
+        capped: false,
     };
     // The roots are drawn from the first frame without a move (a first appearance).
     let mut before: Vec<NodeKey> = stream.roots.iter().copied().collect();
@@ -266,6 +268,7 @@ fn fly(source: &dyn CutSource, frames: u32, camera: &dyn Fn(u32) -> Vec3, setup:
             log.observe(&drawn);
             measured += 1;
         }
+        run.capped |= step.capped;
         run.held_at_end = step.held;
         if frame == 0 {
             run.first_wanted = cut.drawn.len();
@@ -574,5 +577,27 @@ fn slow_the_town_flights_hold_h1_and_lt7() {
             _ => {}
         }
         assert_eq!(chatter(&wobble), 0, "town {name}: chatter with a wobble");
+    }
+}
+
+/// A `wanted` that is not a partition (a node and its descendant) must not hang the step: the
+/// passes are capped, the step says so, and the picture stays a partition. Control: the same
+/// `wanted` cleaned to a partition settles without the cap; a valid flight never hits the cap.
+#[test]
+fn a_wanted_that_is_not_a_partition_is_capped_and_a_valid_one_is_not() {
+    let source = Slab { top: 6, wire: None };
+    let root = (6, ChunkKey::new(0, 0, 0));
+    let bad = [root, (5, ChunkKey::new(0, 0, 0))];
+    let mut h = Handover::new();
+    let step = h.step(&source, &bad, &bad, &|_| true);
+    assert!(step.capped, "a non-partition wanted ended without the cap");
+    assert_eq!(Coverage::new().defects(&source, &h.drawn()), (0, 0));
+    let good: Vec<NodeKey> =
+        children(6, ChunkKey::new(0, 0, 0)).filter(|&(l, k)| !source.info(l, k).empty).collect();
+    let mut h = Handover::new();
+    assert!(!h.step(&source, &good, &good, &|_| true).capped);
+    for (name, path) in FLIGHTS {
+        let run = fly(&source, 200, &path, &Setup::default());
+        assert!(!run.capped, "{name}: a valid flight hit the cap");
     }
 }
