@@ -297,7 +297,12 @@ pass; look at how much larger the flight read's errors are --- the leading read 
 mirror plane. (d) The torus's lines from world-fixed voxels: flight against leading, with
 $\operatorname{sinc}^2(\pi fT)$; above $1/T$ the instrument reads them at $\lesssim0.05$ of their
 instantaneous size (sinc$^2$'s first sidelobe), and at $\lesssim10^{-2}$ only above about 4~Hz; near
-the torus the response departs from sinc$^2$ by factors of 0.3--3. \tagM, \texttt{paper-flight-phase/fig\_paper.py}. \provisional}
+the torus the response departs from sinc$^2$ by factors of 0.3--3. \tagM, Cavendish
+(\texttt{cav run}; \texttt{scripts/flight\_run.py}) for (a), (b), (c) and the solid curves: the
+flight read is a moving source, the frozen read a static one at the $\pi$ pulse's position, and the
+bodies are read exactly. The dotted leading read of (b) and (c), and the whole of (d), are the
+research scripts' (\texttt{paper-flight-phase/}): Cavendish has no leading read, and its voxels move
+with the body, so it cannot hold a lattice fixed in the world while the body passes through it.}
 \label{fig:flight}
 \end{figure}
 

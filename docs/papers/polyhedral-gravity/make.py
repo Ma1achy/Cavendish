@@ -333,6 +333,15 @@ def shapes_tables() -> None:
     realread()
 
 
+def flight() -> None:
+    """The flight-phase figure through Cavendish (TASK-S5-29): `cav run` of the passes (needs
+    `cargo build --release -p cav`; Spot and the torus's mesh are downloaded by the shapes study's
+    library, pinned by SHA-256) -> data/cavendish/flight-*.json -> figures/flight-phase.pdf."""
+    for step in ("check", "map", "spot", "torus"):
+        print(run([sys.executable, str(HERE / "scripts" / "flight_run.py"), step]))
+    run([sys.executable, str(HERE / "scripts" / "flightphase.py")])
+
+
 def figures() -> None:
     FIG.mkdir(exist_ok=True)
     style()
@@ -358,8 +367,9 @@ def pdf() -> None:
 TARGETS = {"bench": bench, "tables": tables, "farfield": farfield, "nearedge": nearedge,
            "forty": forty, "conv": conv, "engine": engine,
            "crosscheck": crosscheck, "mp": mp, "omitted": omitted, "scenes": scenes, "render": render,
-           "figures": figures, "diagrams": diagrams, "shapes": shapes, "shapes-study": shapes_study,
-           "level": level, "meshes": meshes, "sweep": sweep, "shapes-tables": shapes_tables, "realread": realread, "realread-rerun": realread_rerun, "pdf": pdf}
+           "figures": figures, "flight": flight, "diagrams": diagrams, "shapes": shapes, "shapes-study": shapes_study,
+           "level": level, "meshes": meshes, "sweep": sweep, "shapes-tables": shapes_tables, "realread": realread,
+           "realread-rerun": realread_rerun, "pdf": pdf}
 
 
 def main() -> None:
@@ -369,7 +379,7 @@ def main() -> None:
         return
     if args == ["all"]:
         args = ["tables", "farfield", "nearedge", "forty", "crosscheck", "mp", "omitted", "scenes",
-                "diagrams", "shapes", "figures", "engine", "realread", "pdf"]
+                "diagrams", "shapes", "figures", "engine", "flight", "realread", "pdf"]
     for t in args:
         print("==", t)
         TARGETS[t]()
