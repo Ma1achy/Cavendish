@@ -139,6 +139,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     // sums, no timing, no streaming), so deterministic everywhere; no profiled script builds one yet.
     always_work("emitters.chunks_made", "emitters", "chunks"),
     always_work("emitters.ancestors_summed", "emitters", "nodes"),
+    // LOD cuts made for scene panes (deterministic for any fixed script)
+    always_work("lod.cuts", "lod", "cuts"),
     // Events resolver (deterministic everywhere)
     always_work("events.evaluations", "events", "evaluations"),
     // Signal bake (deterministic everywhere)
