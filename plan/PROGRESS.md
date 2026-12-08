@@ -2148,3 +2148,21 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## Paper: plan for draft 7 and the task split (8 Dec 2026) — `paper/plan`, TASK-PAPER-01 to -14
+
+`docs/papers/polyhedral-gravity/PLAN-draft-7.md` plans the owner's extensions of the polyhedral-gravity paper (note:
+`docs/research/paper-plan.md`, sizes by `paper-plan/sizes.py`); `plan/tasks.yaml` has the new milestone PAPER. Seven tasks are
+in parallel sessions (`paper/referee`, `experiments`, `codes`, `lean`, `elements`, `worldread`, `rotation`); moving bodies wait for
+the engine and the GPU for the owner's card. `PAPER` and `TASK-PAPER-nn` needed `xtask`'s task check and the README grid's
+generator widened (they knew only `Sn`). Not done here: the quick tier's clippy fails on the cloud box on `winit` with and
+without this change, and pyright on `python/tests/test_figures.py` (numpy 2.5's `ArrayLike`): both pre-existing, recorded.
+
+**For the owner: one paper or two?** Draft 6 is 28 pages; with the extensions it is about 43 to 46 (derived). The plan
+(§4) recommends two papers, built first as one draft 7 so that the cut is free: **A**, the stable closed form with the
+40-digit comparison against more codes, Lean, rods and sheets, a benchmark suite and the GPU float-float kernel (about
+16 to 19 pages, for a numerics or geodesy reader), and **B**, the boundary-cell representations, the interferometer's
+read, the error budget, the end-to-end read and the published experiments (about 26 to 30, for a physics or instrument
+reader). Against: A's novelty alone is thin unless the Lean general theorem and the code survey land, and B needs A's
+numbers. Which, if any, and where to publish are yours; nothing has been submitted or sent. Until you answer, the editor
+(TASK-PAPER-13) merges one draft and `TASK-PAPER-14` waits.
