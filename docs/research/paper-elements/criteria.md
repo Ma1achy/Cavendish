@@ -64,3 +64,22 @@ Errors are relative: |got − ref| / |ref| for scalars, ‖got − ref‖ / ‖r
   their hash. Each property has a control arm that fails when the property is broken (R3, S3 above; for the linear
   kernel, the P-centred closed form must be *worse* than 1e-9 at 1e4 sizes, which is what the hand-over is for).
 - Tolerances are R1, R2, S1, S2 above, unchanged by whatever is measured. Any miss is reported in the note first.
+
+## Amendments (after the first measurement; the measurement is in `data/verdicts-elements.md`)
+
+Added 8 Dec 2026. None moves a tolerance; each says what the first run showed and what was done.
+
+- **R3's far number was derived wrongly.** The textbook `ln` at 1e6 L loses `ε s/L`-ish: measured 3.8e-11, not
+  the ≥ 1e-10 written. The control's purpose (the bound 16 ε distinguishes the forms) holds, 2e5 times over. The Rust
+  test's control arm for the far distance uses ≥ 1e-12 (still 1e4 times the engine's bound), written with this line.
+- **S1 (g) was too strict at tilted edges.** `g` within 1e-5 of a tilted polygon's edge carries the R2 law
+  `ε r/d` (the edge is a generic rod). It is the engine's input-conditioning limit and is reported as such.
+  `g` *on* an edge is logarithmically infinite; the engine drops the divergent edge term (as `Faceted` does), so no
+  reference exists to compare.
+- **S2's slope part failed in the helpful direction**: the engine's U and g error grow with slope ≈ 1, not 2
+  (the bound `100 ε (R/s)²` holds at every point). The triple-product control has slope ≈ 2.
+- Three kernel defects were found by the first run and fixed in `rod.rs` before the numbers above were taken
+  (the run before the fix is in the git history): the sheet's potential on an edge or corner (NaN or a wrong
+  finite number), the sheet's normal attraction on its plane (±π–2π, neither limit nor their mean), and the
+  loss of digits within 1e-8 sizes of the plane beside a fan diagonal; plus, for the rod, `g` and `T` lost
+  `ε r/d` between the ends even for an axis rod (the cancellation of `e₁ + e₂`).

@@ -64,6 +64,8 @@ pub(crate) struct RodTerms<T> {
     pub r2: T,
     pub e1: [T; 3],
     pub e2: [T; 3],
+    /// `e₁ + e₂`, formed without the cancellation of their components along the rod.
+    pub w: [T; 3],
 }
 
 pub(crate) fn rod_terms<T: Real>(a: [f64; 3], b: [f64; 3], p: [T; 3]) -> RodTerms<T> {
@@ -76,11 +78,31 @@ pub(crate) fn rod_terms<T: Real>(a: [f64; 3], b: [f64; 3], p: [T; 3]) -> RodTerm
     let r2 = dot(pb, pb).root();
     let t1 = dot_const(pa, u);
     let t2 = -dot_const(pb, u);
-    let cr = cross_const(pa, u);
+    // The part of P across the rod, from the nearer end: `P − A` and `P − B` differ by `L u`, so
+    // either gives the same `ρ`, but the rounding of a difference is relative to its size, so the
+    // nearer end's has the smaller error (`ε r_near`, not `ε r_far`).
+    let near = if dot(pa, pa).value() <= dot(pb, pb).value() { pa } else { pb };
+    let cr = cross_const(near, u);
     let d2 = dot(cr, cr);
+    let t_near = dot_const(near, u);
+    let rho = [0, 1, 2].map(|k| near[k] - t_near * u[k]);
     // r − t, never as a difference of nearly equal numbers.
     let gap = |r: T, t: T| if t.value() >= 0.0 { d2 / (r + t) } else { r - t };
     let s_minus = gap(r1, t1) + gap(r2, t2);
+    // w = e₁ + e₂ = u (t₁/r₁ − t₂/r₂) + ρ (1/r₁ + 1/r₂), ρ the part of P − A across the rod. Between
+    // the ends the two unit vectors' components along the rod nearly cancel (to d²/r²): each
+    // `t/r = ±(1 − d²/(r(r + |t|)))`, so with both `t ≥ 0` the difference is the difference of the
+    // small parts, whose rounding is relative to themselves.
+    let small = |r: T, t: T| d2 / (r * (r + if t.value() >= 0.0 { t } else { -t }));
+    let (a1, a2) = (small(r1, t1), small(r2, t2));
+    let along = if t1.value() >= 0.0 && t2.value() >= 0.0 {
+        a2 - a1
+    } else {
+        let tau = |t: T, a: T| if t.value() >= 0.0 { T::constant(1.0) - a } else { a - 1.0 };
+        tau(t1, a1) - tau(t2, a2)
+    };
+    let inv = T::constant(1.0) / r1 + T::constant(1.0) / r2;
+    let w = [0, 1, 2].map(|k| along * u[k] + rho[k] * inv);
     RodTerms {
         s: r1 + r2,
         length,
@@ -89,15 +111,32 @@ pub(crate) fn rod_terms<T: Real>(a: [f64; 3], b: [f64; 3], p: [T; 3]) -> RodTerm
         r2,
         e1: [pa[0] / r1, pa[1] / r1, pa[2] / r1],
         e2: [pb[0] / r2, pb[1] / r2, pb[2] / r2],
+        w,
     }
 }
 
 /// `U` of the segment `a`–`b` at unit line density at `p`: `2L R_C(s², (s−L)(s+L))`.
+///
+/// On the segment itself the potential is infinite (`s − L = 0`); the function returns a large
+/// finite number there (`R_C(x, 0)` is cut off by the duplication's step limit), not `inf`. A point
+/// within rounding of the segment is indistinguishable from one on it. Use
+/// [`rod_potential_or_infinite`] where the difference matters.
 #[must_use]
 pub fn rod_potential<T: Real>(a: [f64; 3], b: [f64; 3], p: [T; 3]) -> T {
     let t = rod_terms(a, b, p);
     let d = t.s_minus * (t.s + t.length);
     rc(t.s * t.s, d) * (2.0 * t.length)
+}
+
+/// [`rod_potential`], or `None` where `s − L` is exactly zero: the point is on the segment (to
+/// rounding), where the potential is infinite. The sheet drops such an edge's term (its factor
+/// `n_e·r_e` vanishes there faster than the logarithm grows).
+#[must_use]
+pub fn rod_potential_or_infinite<T: Real>(a: [f64; 3], b: [f64; 3], p: [T; 3]) -> Option<T> {
+    let t = rod_terms(a, b, p);
+    let d = t.s_minus * (t.s + t.length);
+    // NaN (the point is an end: `e = 0/0`) also counts as on the segment.
+    if t.s_minus.value() > 0.0 { Some(rc(t.s * t.s, d) * (2.0 * t.length)) } else { None }
 }
 
 /// The control: `ln((r₁+r₂+L)/(r₁+r₂−L))` as written, which loses every digit near the rod and
@@ -116,7 +155,7 @@ pub fn rod_attraction(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> [f64; 3] {
     let t = rod_terms(a, b, p);
     let d = t.s_minus * (t.s + t.length);
     let c = -2.0 * t.length / d;
-    [c * (t.e1[0] + t.e2[0]), c * (t.e1[1] + t.e2[1]), c * (t.e1[2] + t.e2[2])]
+    [c * t.w[0], c * t.w[1], c * t.w[2]]
 }
 
 /// `T = ∇∇U` of the segment at unit line density, in closed form:
@@ -125,7 +164,7 @@ pub fn rod_attraction(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> [f64; 3] {
 pub fn rod_hessian(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> [[f64; 3]; 3] {
     let t = rod_terms(a, b, p);
     let d = t.s_minus * (t.s + t.length);
-    let w = [t.e1[0] + t.e2[0], t.e1[1] + t.e2[1], t.e1[2] + t.e2[2]];
+    let w = t.w;
     let mut out = [[0.0; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -144,6 +183,8 @@ pub struct Polygon {
     pub(crate) normal: [f64; 3],
     pub(crate) edge_normals: Vec<[f64; 3]>,
     pub(crate) fan_areas: Vec<f64>,
+    /// The largest distance of a corner from the first, metres.
+    pub(crate) size: f64,
 }
 
 impl Polygon {
@@ -184,7 +225,7 @@ impl Polygon {
         }
         let fan_areas =
             (1..m - 1).map(|i| dot3(normal, cross3(minus3(v[i], v[0]), minus3(v[i + 1], v[0])))).collect();
-        Ok(Self { verts: v, normal, edge_normals, fan_areas })
+        Ok(Self { verts: v, normal, edge_normals, fan_areas, size })
     }
 
     /// The plane's unit normal.
@@ -206,8 +247,26 @@ impl Polygon {
     }
 }
 
+/// A point within `PLANE_ROUNDING × (|p| + size)` of the sheet's plane is on it: its solid angle
+/// is taken as 0, the mean of the two one-sided limits (`±ω`), as [`crate::polyhedral::Faceted`]
+/// does for a face.
+const PLANE_ROUNDING: f64 = 8.0 * f64::EPSILON;
+
+/// Within this many polygon sizes of its plane the solid angle is summed from the point's foot
+/// on the plane (the fan's apex there) instead of from the first corner: the fan's inner diagonals
+/// then pass nowhere near the point, whose arctangent's denominator would otherwise cancel to
+/// `h/s` of its terms (measured: relative error `ε s/h` of the normal attraction beside a
+/// diagonal). Farther away the corner fan's numerator `h · 2A` has no cancellation and the foot
+/// fan's would (`R/s`).
+const NEAR_PLANE: f64 = 0.25;
+
+fn cross_t<T: Real>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
 /// The signed solid angle `ω` and the solid-angle-free part of the potential, for the sheet at
-/// unit surface density: `(Σ_e (n_e·r_e) L_e, h, ω)`.
+/// unit surface density: `(Σ_e (n_e·r_e) L_e, h, ω)`. On the sheet's plane `ω = 0`; an edge whose
+/// logarithm is infinite (the point on it) is left out.
 fn sheet_parts<T: Real>(poly: &Polygon, p: [T; 3], with_edges: bool) -> (T, T, T) {
     let m = poly.verts.len();
     let h = dot_const(sub_const(p, poly.verts[0]), poly.normal) * -1.0;
@@ -216,20 +275,41 @@ fn sheet_parts<T: Real>(poly: &Polygon, p: [T; 3], with_edges: bool) -> (T, T, T
         for i in 0..m {
             let (a, b) = (poly.verts[i], poly.verts[(i + 1) % m]);
             let ne = poly.edge_normals[i];
-            let lu = rod_potential(a, b, p);
-            edges = edges + lu * (-dot_const(sub_const(p, a), ne));
+            if let Some(lu) = rod_potential_or_infinite(a, b, p) {
+                edges = edges + lu * (-dot_const(sub_const(p, a), ne));
+            }
         }
     }
-    let r0 = sub_const(p, poly.verts[0]);
+    let reach = dot(p, p).value().sqrt() + poly.size;
+    let hv = h.value().abs();
+    if hv <= PLANE_ROUNDING * reach {
+        return (edges, h, T::constant(0.0));
+    }
     // r = v − p = −(p − v).
-    let r0 = [-r0[0], -r0[1], -r0[2]];
-    let l0 = dot(r0, r0).root();
+    let to = |v: [f64; 3]| {
+        let d = sub_const(p, v);
+        [-d[0], -d[1], -d[2]]
+    };
     let mut omega = T::constant(0.0);
+    if hv < NEAR_PLANE * poly.size {
+        // Fan from the foot of `p` on the plane: `r₀ = h n`, `r₀·(rₐ × r_b) = h n·(rₐ × r_b)`.
+        let l0 = (h * h).root();
+        for i in 0..m {
+            let (ra, rb) = (to(poly.verts[i]), to(poly.verts[(i + 1) % m]));
+            let (la, lb) = (dot(ra, ra).root(), dot(rb, rb).root());
+            let num = h * dot_const(cross_t(ra, rb), poly.normal);
+            let den = l0 * la * lb
+                + l0 * dot(ra, rb)
+                + la * (h * dot_const(rb, poly.normal))
+                + lb * (h * dot_const(ra, poly.normal));
+            omega = omega + atan2(num, den) * 2.0;
+        }
+        return (edges, h, omega);
+    }
+    let r0 = to(poly.verts[0]);
+    let l0 = dot(r0, r0).root();
     for (k, area2) in poly.fan_areas.iter().enumerate() {
-        let (va, vb) = (poly.verts[k + 1], poly.verts[k + 2]);
-        let ra = sub_const(p, va);
-        let rb = sub_const(p, vb);
-        let (ra, rb) = ([-ra[0], -ra[1], -ra[2]], [-rb[0], -rb[1], -rb[2]]);
+        let (ra, rb) = (to(poly.verts[k + 1]), to(poly.verts[k + 2]));
         let (la, lb) = (dot(ra, ra).root(), dot(rb, rb).root());
         let num = h * *area2;
         let den = l0 * la * lb + l0 * dot(ra, rb) + la * dot(rb, r0) + lb * dot(r0, ra);
@@ -258,7 +338,8 @@ pub fn sheet_attraction(poly: &Polygon, p: [f64; 3]) -> [f64; 3] {
     let mut g = [omega * poly.normal[0], omega * poly.normal[1], omega * poly.normal[2]];
     for i in 0..poly.verts.len() {
         let (a, b) = (poly.verts[i], poly.verts[(i + 1) % poly.verts.len()]);
-        let lu = rod_potential(a, b, p);
+        // On an edge's line the log component is infinite: left out, as in the potential.
+        let Some(lu) = rod_potential_or_infinite(a, b, p) else { continue };
         for k in 0..3 {
             g[k] -= poly.edge_normals[i][k] * lu;
         }
