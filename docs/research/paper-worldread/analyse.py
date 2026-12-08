@@ -331,13 +331,14 @@ def scene_table(out: list[str]) -> None:
 # ---------------------------------------------------------------- the paper's section: figures and tables
 
 def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[dict], costs: list[dict]) -> None:
-    """Write `fig-near.pdf`, `fig-root.pdf` and `tab-*.tex` into `target` (the section's folder)."""
+    """Write `figures/worldread-*.pdf` and `tables/worldread-*.tex` into `target` (the paper's `sections/` folder)."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    target.mkdir(parents=True, exist_ok=True)
+    (target / "figures").mkdir(parents=True, exist_ok=True)
+    (target / "tables").mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.size": 8, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False, "axes.spines.right": False})
     # fig-near: the near family at h = 1/64 m, error against clearance, one panel per representation.
     bodies = [b for b in PAPER_FIVE if any(r["body"] == b for r in acc)]
@@ -359,7 +360,7 @@ def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[
     axes[0].set_ylabel("phase error (rad)")
     axes[0].legend(fontsize=6)
     fig.tight_layout()
-    fig.savefig(target / "fig-near.pdf")
+    fig.savefig(target / "figures" / "worldread-near.pdf")
     plt.close(fig)
     # fig-root: the root read's error against clearance for an asymmetric shape and the plate, three orders, with bounds.
     picks = [b for b in ("plate", "bunny") if any(r["body"] == b for r in root)]
@@ -378,7 +379,7 @@ def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[
     axes[0].set_ylabel("phase error (rad)")
     axes[0].legend(fontsize=6, ncol=2)
     fig.tight_layout()
-    fig.savefig(target / "fig-root.pdf")
+    fig.savefig(target / "figures" / "worldread-root.pdf")
     plt.close(fig)
     # tab-root: the least clearance (m) at which the root read stays within tau, by order.
     lines = [r"\begin{tabular}{lrrrrrr}\toprule", r"body & \multicolumn{3}{c}{$\tau=10^{-6}$ rad} & \multicolumn{3}{c}{$\tau=10^{-8}$ rad}\\",
@@ -394,7 +395,7 @@ def paper_outputs(target: Path, acc: list[dict], shapes: list[dict], root: list[
                 cells.append(r"$>\!100$" if least is None else f"{least:g}")
         lines.append(b.replace("_", r"\_") + " & " + " & ".join(cells) + r"\\")
     lines += [r"\bottomrule", r"\end{tabular}"]
-    (target / "tab-root.tex").write_text("\n".join(lines) + "\n")
+    (target / "tables" / "worldread-root.tex").write_text("\n".join(lines) + "\n")
 
 
 def finest(rows: list[dict], body: str) -> float | None:
