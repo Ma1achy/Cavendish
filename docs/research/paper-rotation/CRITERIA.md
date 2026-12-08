@@ -19,7 +19,10 @@ upper arm minus lower arm: δφ_k = (m/ħ)∫[V(upper) − V(lower)]dt at Ω = 0
 - **R1, the machinery at Ω = 0 is the paper's read.** For the paper's two stand-in scenes (2.7 t at
   2 m east and 1 m below; 1.38 t at 1.5 m east, level) the gradiometer phase of the first-order
   formula equals `scripts/omitted.py`'s first-order number (+42.35, +43.33 rad) to ≤ 1e-9 rad.
-  Control: with the laser term's sign flipped the same code differs from it by ≥ 1 rad.
+  In the first-order formula the laser terms cancel the action's end terms analytically, so the control
+  is a different one (reworded before measuring): the same code with the kick's sign reversed (arms
+  flying down) differs from the paper's number by ≥ 1 rad. The laser terms themselves are tested in
+  R4, where they are not cancelled by hand (control there: the laser sign flipped).
 - **R2, uniform field.** For a uniform acceleration a (vertical) the one-interferometer phase is
   −K·a·T² (K = nk) to a relative 1e-9 at Ω = 0. With Ω ≠ 0 the change is reported, not judged (no
   number had been computed when this clause was replaced: the first wording asked for a bound that
