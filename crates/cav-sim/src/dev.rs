@@ -633,16 +633,6 @@ fn material(label: &str, density: f64, colour: &str) -> crate::world::MaterialSp
     crate::world::MaterialSpec::plain(label, density, colour)
 }
 
-/// A world material with a colour rule (the beauty look's voxel colour, TASK-S21-05).
-fn ruled(label: &str, density: f64, colour: &str, rule: ColourRuleSpec) -> crate::world::MaterialSpec {
-    crate::world::MaterialSpec { colour_rule: Some(rule), ..material(label, density, colour) }
-}
-
-/// A rule of lightness jitter alone.
-fn jitter_only(jitter: f64) -> ColourRuleSpec {
-    ColourRuleSpec { jitter, blend: None }
-}
-
 /// A box piece of the S4 scenes, from its corners.
 fn block(label: &str, material: usize, lo: [f64; 3], hi: [f64; 3]) -> crate::world::PieceSpec {
     crate::world::PieceSpec {
