@@ -44,7 +44,7 @@ Memory: three levels of 64 × 64 × 384 texels at 8 bytes = 37.7 MB of texture, 
 5. **Decision flips.** The cut's gate is decided in f32 on the GPU and f64 in the reference; a cell at a gate's
    boundary may flip. None seen on the CPU (the twin agrees at every sampled point); the GPU test would show one as
    an error over 2⁻¹⁰ and the answer is to widen the gate by an ulp-scale margin, never the tolerance.
-6. The level blend ramps from 26.25 to 30 cells (the outer eighth of 32 cells); the outermost level fades to zero.
+6. The level blend ramps from 26.25 to 30 cells (the outer eighth of `RAMP_END` = 30 cells); the outermost level fades to zero.
 
 ## Checks run
 
@@ -64,3 +64,16 @@ Run, on a GPU:
 3. Pictures: a world with an emitter, lit and unlit (the light volume off and on), near and far, and one across a
    level seam. Nothing in the app switches the volume on yet (S21-11), so the picture needs a test harness that
    calls `LightVolume::update`, `fill`, `set_fetch` and `WorldGpu::set_light`.
+
+## Review fixes (PR 417)
+
+- IMPORTANT 1 (the pending-cell drop had no failing test): `a_partial_drain_never_computes_a_cell_that_left_its_box`
+  plans once a frame with a 10-cell budget, jumps every fifth frame, and asserts that no planned cell is outside its
+  level's box and that every texel holds its own cell after the final drain. Control: `Clipmap::keep_left`
+  (a test control, off in the app) keeps the pending cells that left, and the same walk then plans cells outside.
+  Replacing the `filter_map` in `plan` by `pending.clone()` makes the first assertion fail (checked).
+- Nits fixed: the recipe's `update` signature, the "outer eighth" wording, the stale `drop_left` comment.
+- Unrelated to this task: the `lod.cut` row removal in `spans.md` (the span became the counter `lod.cuts`).
+- Minor findings 1 to 6 are carried as stated: the seam at under 5 cells from a path stays a named item for the
+  next light task, stale cells while a fill is pending belong to S21-11, and the GPU tests prove what the twin
+  cannot (the tolerance there has an absolute floor of 1e-4 of the peak, as the test headers say).

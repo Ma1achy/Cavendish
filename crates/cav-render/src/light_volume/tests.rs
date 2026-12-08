@@ -12,7 +12,8 @@
 //!   entered. The value is the flat twin's ambient cube at the cell's centre. *Controls:* a volume
 //!   centred on the camera without snapping (every cell's point moved by the camera's fraction of a
 //!   cell) computes a cell twice with different bits; a per-frame dither does too; a clipmap that
-//!   forgets to drop pending cells that left the box computes cells it should not.
+//!   forgets to drop pending cells that left the box computes cells it should not (that one under a
+//!   partial drain, `a_partial_drain_never_computes_a_cell_that_left_its_box`: one budgeted plan a frame).
 //! - **60 frames at a fixed camera** plan nothing after the first drain.
 //! - **T6b, the seam (CPU, the fetch's twin).** Along a straight path through a lit room, 0.2 of a
 //!   finest cell a step, from the camera to beyond the middle level's blend, the irradiance the
@@ -182,8 +183,7 @@ struct Run {
     computed: u64,
 }
 
-/// Walks the camera and keeps the toroid as the shader would; `drop_left` is the control that
-/// leaves pending cells that left the box in the list.
+/// Walks the camera and keeps the toroid as the shader would, draining every frame.
 fn walk(way: Way, steps: usize, seed: u64) -> Run {
     let flat = scene();
     let mut map = Clipmap::with_side(PITCH, SIDE_T);
@@ -249,6 +249,84 @@ fn walk(way: Way, steps: usize, seed: u64) -> Run {
         }
     }
     run
+}
+
+/// The app's real case: one budgeted plan a frame (a partial drain) and a camera that moves on
+/// before the list is empty. Returns the cells planned outside the box their level held at the
+/// time, and the texels that hold another cell after a final drain.
+fn partial_walk(keep_left: bool, steps: usize, seed: u64) -> (u64, u64) {
+    let flat = scene();
+    let mut map = Clipmap::with_side(PITCH, SIDE_T);
+    map.keep_left = keep_left;
+    let mut rng = Rng(seed);
+    let mut eye = [12.0f64, 12.0, 6.0];
+    let mut texels: [HashMap<[u32; 3], Held>; LEVELS] = Default::default();
+    let (mut outside, mut computed) = (0u64, 0u64);
+    let apply = |map: &Clipmap,
+                 fills: Vec<Fill>,
+                 outside: &mut u64,
+                 texels: &mut [HashMap<[u32; 3], Held>; LEVELS]| {
+        for f in fills {
+            let k = usize::from(f.level);
+            let held = map.resident(k).unwrap();
+            for z in f.cells.lo[2]..f.cells.hi[2] {
+                for y in f.cells.lo[1]..f.cells.hi[1] {
+                    for x in f.cells.lo[0]..f.cells.hi[0] {
+                        let cell = [x, y, z];
+                        if !held.contains(cell) {
+                            *outside += 1;
+                        }
+                        let bits = value(&flat, k, cell, Way::Snapped, [0.0; 3], 0);
+                        texels[k].insert(texel_of(cell, SIDE_T), (cell, bits));
+                    }
+                }
+            }
+        }
+    };
+    for _ in 0..steps {
+        let jump = rng.below(5) == 0;
+        for e in &mut eye {
+            let d = if jump { rng.below(400) as f64 - 200.0 } else { rng.below(7) as f64 - 3.0 };
+            *e += 0.37 * d;
+        }
+        let fills = map.plan(eye, 10);
+        computed += fills.iter().map(|f| f.cells.cells()).sum::<u64>();
+        apply(&map, fills, &mut outside, &mut texels);
+    }
+    assert!(computed > 500, "the walk must plan something: {computed} cells");
+    // The camera stops: drain what is left, then every box holds its own cells.
+    loop {
+        let fills = map.plan(eye, 40);
+        if fills.is_empty() {
+            break;
+        }
+        apply(&map, fills, &mut outside, &mut texels);
+    }
+    let mut wrong = 0u64;
+    for (k, held) in texels.iter().enumerate() {
+        let b = map.resident(k).unwrap();
+        for z in b.lo[2]..b.hi[2] {
+            for y in b.lo[1]..b.hi[1] {
+                for x in b.lo[0]..b.hi[0] {
+                    let cell = [x, y, z];
+                    wrong += u64::from(held.get(&texel_of(cell, SIDE_T)).map(|t| t.0) != Some(cell));
+                }
+            }
+        }
+    }
+    (outside, wrong)
+}
+
+#[test]
+fn a_partial_drain_never_computes_a_cell_that_left_its_box() {
+    // Criterion (written first): over 400 frames of one 10-cell plan each with jumps every fifth
+    // frame, no planned cell is outside its level's box when planned, and after the final drain no
+    // texel holds another cell.
+    let (outside, wrong) = partial_walk(false, 400, 5);
+    assert_eq!((outside, wrong), (0, 0));
+    // Control: a clipmap that keeps the pending cells that left the box plans them.
+    let (outside, _) = partial_walk(true, 400, 5);
+    assert!(outside > 0, "control: keeping the cells that left must plan cells outside the box");
 }
 
 #[test]

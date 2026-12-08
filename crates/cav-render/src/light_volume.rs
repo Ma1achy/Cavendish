@@ -164,6 +164,10 @@ pub struct Clipmap {
     pitch: f64,
     /// Each level's resident box and the cells in it that are not computed yet.
     levels: [Option<(Box3, Vec<Box3>)>; LEVELS],
+    /// A control for the tests, never set by the application: keeps the pending cells that left a
+    /// box in the list, so that [`Self::plan`] computes cells it should not.
+    #[doc(hidden)]
+    pub keep_left: bool,
 }
 
 impl Clipmap {
@@ -180,7 +184,7 @@ impl Clipmap {
     #[must_use]
     pub fn with_side(pitch: f64, side: i64) -> Self {
         assert!(side > 0 && side & (side - 1) == 0, "the toroid's side must be a power of two");
-        Self { side, pitch, levels: [None, None, None] }
+        Self { side, pitch, levels: [None, None, None], keep_left: false }
     }
 
     /// The box a level holds when the camera is at `eye` (metres from the grid's origin): the cells
@@ -217,12 +221,17 @@ impl Clipmap {
     /// The cells that entered a box are pending; those that left are dropped from the list; cells
     /// still in the box keep their value (their texel is the same one).
     pub fn plan(&mut self, eye: [f64; 3], budget: u64) -> Vec<Fill> {
+        let keep_left = self.keep_left;
         for level in 0..LEVELS {
             let want = self.box_at(level, eye);
             match &mut self.levels[level] {
                 slot @ None => *slot = Some((want, vec![want])),
                 Some((have, pending)) if *have != want => {
-                    let mut next: Vec<Box3> = pending.iter().filter_map(|p| p.intersect(&want)).collect();
+                    let mut next: Vec<Box3> = if keep_left {
+                        pending.clone()
+                    } else {
+                        pending.iter().filter_map(|p| p.intersect(&want)).collect()
+                    };
                     next.extend(want.minus(have));
                     *have = want;
                     *pending = next;

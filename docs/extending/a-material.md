@@ -158,7 +158,7 @@ The GPU light is a clipmap the world's shaders sample; a material's glow reaches
 beyond the glow itself.
 
 1. `LightScene::flatten()` (`cav-sim/src/world/light/flat.rs`) turns the emitter tree into the words the shader
-   reads; `LightVolume::set_scene` uploads them and `LightVolume::update(gpu, target, ..)` plans the cells that
+   reads; `LightVolume::set_scene` uploads them and `LightVolume::update(gpu, encoder, eye, budget, solid)` plans the cells that
    entered the box (a call a frame, budgeted) and `fill` records the compute pass.
 2. `set_fetch` gives the world's shaders where the target is and which box each level holds; `WorldGpu::set_light`
    (`LightVolume::fetch_group`) is group 1 of the world's pipelines. With no light the dummy group has `on = 0`.
