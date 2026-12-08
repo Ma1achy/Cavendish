@@ -1,5 +1,22 @@
 # Progress
 
+**For the owner: one paper or two?** Draft 6 is 28 pages; with the extensions it is about 43 to 46 (derived). The plan
+(§4) recommends two papers, built first as one draft 7 so that the cut is free: **A**, the stable closed form with the
+40-digit comparison against more codes, Lean, rods and sheets, a benchmark suite and the GPU float-float kernel (about
+16 to 19 pages, for a numerics or geodesy reader), and **B**, the boundary-cell representations, the interferometer's
+read, the error budget, the end-to-end read and the published experiments (about 26 to 30, for a physics or instrument
+reader). Against: A's novelty alone is thin unless the Lean general theorem and the code survey land, and B needs A's
+numbers. Which, if any, and where to publish are yours; nothing has been submitted or sent. Until you answer, the editor
+(TASK-PAPER-13) merges one draft and `TASK-PAPER-14` waits.
+`docs/papers/polyhedral-gravity/PLAN-draft-7.md` plans the owner's extensions of the polyhedral-gravity paper (note:
+`docs/research/paper-plan.md`, sizes by `paper-plan/sizes.py`); `plan/tasks.yaml` has the new milestone PAPER. Seven tasks are
+in parallel sessions (`paper/referee`, `experiments`, `codes`, `lean`, `elements`, `worldread`, `rotation`); moving bodies wait for
+the engine and the GPU for the owner's card. `PAPER` and `TASK-PAPER-nn` needed `xtask`'s task check and the README grid's
+generator widened (they knew only `Sn`). Not done here: the quick tier's clippy fails on the cloud box on `winit` with and
+without this change, and pyright on `python/tests/test_figures.py` (numpy 2.5's `ArrayLike`): both pre-existing, recorded.
+## Paper: plan for draft 7 and the task split (8 Dec 2026) — `paper/plan`, TASK-PAPER-01 to -14
+- `proofs/polyhedral-gravity` now has 23 audited theorems (was 17): the edge log as artanh, the triple-product and numerator-rule rounding bounds under the standard model (proven over ℝ, measured in double), a union of disjoint boxes; the polyhedral divergence theorem is still a hypothesis. Note `docs/research/paper-lean.md`; proposed text `docs/papers/polyhedral-gravity/sections/lean.tex` for the editor to merge. Not run: LaTeX (no TeX here).
+## Paper extension: more of the derivation in Lean (8 Dec 2026)
 **Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
 ## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
 First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
