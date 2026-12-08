@@ -76,8 +76,8 @@ tolerance (`the_yaris_centre_position_miss_is_the_class_targets_and_not_the_layo
 - Do not add a part whose mass is not in the sum: the mass is the spec's by construction.
 - Do not fit the held-out vehicle, and do not re-fit a class to make V1 pass: the targets are the
   published or regressed numbers of `crates/cav-sim/src/vehicle/nhtsa.rs`.
-- The wheels, attitude and loading of a vehicle are later tasks (TASK-S6-24, -26, -27); a
-  class here is the *mass layout* and, below, its road kinematics.
+- Loading of a vehicle is a later task (TASK-S6-27); a class here is the *mass layout*, its
+  road kinematics and its attitude.
 - The motion, attitude and loading of a vehicle are later tasks (TASK-S6-25 to -27); a class here
   is the *mass layout* and its wheels.
 
@@ -98,3 +98,22 @@ by having wheel parts at the right places; nothing else to add. Three rules to k
 
 Tests to extend: `wheels_roll_without_slip` and `ackermann_holds` in `crates/cav-sim/src/vehicle/rig/tests.rs` (add the class to
 their lists), and `spin_does_not_change_the_read` in `crates/cav-sim/tests/wheels.rs`.
+
+## Body attitude (TASK-S6-26)
+
+`crates/cav-sim/src/vehicle/attitude.rs`. A new class needs one arm in `Suspension::of_class`: a pitch gradient
+and a roll gradient (degrees per g through `per_g`, **inside the research's brackets**, and say in the comment that
+it is assumed unless you have a source), and a roll-axis height below the sprung centre's. A two-wheeler takes
+`RollLaw::Lean` and axis height 0. Rules to keep:
+
+- **Signs.** Pitch is nose up positive (braking is negative); roll is the right-handed turn about +x (a car turning
+  left rolls positive, a bicycle leaning into it negative). `Attitude::tilt_quat` and `tilt_matrix` agree (tested).
+- **Mass first.** Tilting turns parts about the pivot `(x_s, 0, z_axis)`; the total mass must come out the same to
+  the bit, which `tilted_properties` does by summing in `mass_properties`' order. Mark a wheel, axle or anything on the
+  hubs `Group::Unsprung`, or it will roll with the body: the centre's shift is `(m_s/m)·h·sin φ`.
+- **Grade is not tilt.** `Attitude::grade` turns the whole vehicle (`grade_quat`), wheels included.
+- The live filter (second order, ζ and ω per class) is TASK-S29's; the gradients here are its DC gain, so keep them
+  as the steady state when the filter lands.
+
+Tests to extend: add the class to the lists in `steady_attitude_is_the_gradient_times_a`, `the_gradients_sit_in_the_notes_brackets`
+and `tilt_conserves_mass_and_moves_the_centre_by_the_formula` (all loop over `VehicleClass::ALL`).

@@ -1,5 +1,6 @@
 # Ideas backlog
 
+- **Portable trig for body attitude** (TASK-S6-26): `Attitude::tilt_matrix`, `tilt_quat` and the lean law use the platform's `sin`, `cos` and `atan`, and `Lane::grade` uses `atan2` and `hypot`; move them to `cav_core::trig` with TASK-S29-04 ("every pose through it") so a vehicle's attitude is the same digest natively and in wasm.
 ## From TASK-S6-02 (walkers)
 - **A walker's voxels in the voxel view**: the viewport draws a walker as a box a bone; `voxel_view` (colouring by leaf field, the sections, the tree overlay) has no walker, so a walker's leaves cannot be coloured, cut or counted. `RigSpec::trees` is where to start, with each bone's tree placed by its pose, one `BodyCubes` a bone.
 - **Gait from a speed** (S6-20's camera body): `step_frequency` and `stride` tied to the path's speed by the human relation (step length ≈ 0.41 × height × cadence-dependent), the feet planted by TASK-S25-13's ray query; today `Gait::speed` only reports `stride × step_frequency`.
@@ -713,6 +714,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Shadow rays for an island** (TASK-S21-09): a run sampled at both ends and between cannot hide a half-plane's edge, but a pillar's shadow inside a run can be missed by all four rays; an adaptive probe at the run's middle after a unanimous four would catch it for four more rays, to be measured against the cap.
 - **Per-colour reach in the GPU summary** (TASK-S21-09): `EmitterSummary::channel_bounds` is 144 bytes a node on the CPU; the GPU's summary may keep one box and give up the exact colour independence of the cut (bounded by the gate).
 
+- **Sharper box edges at coarse levels** (TASK-S25-57): the smooth surface chamfers edges and corners at levels ≥ 2 (a level-3 box loses up to 4.6 % of its volume) because the Sobel normals blur at edge cells; a QEF over the crossings of the edge's own cells (feature normals from the quadric) would keep the corner. The parent link already carries a feature flag.
+- **Mesh a brick's missing neighbour as a skirt** (TASK-S25-57): a brick whose neighbour is not made is open at that face; a skirt of the neighbour's own parent cells would close it without waiting.
 
 ## From TASK-S6-14 (events)
 - Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.

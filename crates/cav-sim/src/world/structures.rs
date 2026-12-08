@@ -644,4 +644,6 @@ impl Fixture {
 }
 
 #[cfg(test)]
+mod surface;
+#[cfg(test)]
 mod tests;
