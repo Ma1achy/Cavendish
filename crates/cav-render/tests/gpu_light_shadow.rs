@@ -1,0 +1,588 @@
+//! TASK-S21-11 (T5, T6 and T11 of `docs/research/emissive-light.md` §8), the GPU half: the light
+//! volume's shadow rays are the CPU twin's and the reference's, a pillar's shadow is where the
+//! geometry puts it, a one-voxel wall passes no light, the penumbra rule holds, a cap changes when a
+//! cell is filled and never what it holds, and the capped scene stays under its time with the
+//! badge shown. The GPU tier: `cargo xtask gpu`; every test has `gpu_` in its name. Pass criteria,
+//! written before the first run:
+//!
+//! 1. **The shadowed volume is the twin.** On a world of 60 lamps and four walls in 128 voxels
+//!    cubed, a level of each of the three filled with shadows on, 1 200 random cells of each (every
+//!    face, every colour) are within **2⁻¹⁰ relative plus 1e-4 of the largest value** of
+//!    [`FlatLight::ambient_cube_with`] (the same rays, `f32`). The rays the shader counts for a
+//!    fill of a 6 × 6 × 6 box of level 0 are within **0.5 %** of the twin's. *Controls:* the same
+//!    fill with no source for the shadows (the light passes through the walls) leaves the bound;
+//!    one ray a lobe (`set_strata(1)`) changes the count by over 5 %.
+//! 2. **A pillar's shadow (T5).** A lamp 20 voxels over a floor and a pillar one voxel across and
+//!    12 high: the level-0 cells (2 voxels) whose `+z` light is under half of the pillar-less
+//!    volume's are the twin's cells exactly, and their run's centre and width are each within **2
+//!    voxels (one volume cell)** of the geometric shadow. *Control:* the volume with no shadows has no
+//!    dark cell.
+//! 3. **A one-voxel wall (T5).** Behind a wall one voxel thick, in the 25 cells two voxels from it,
+//!    the light is under **2 %** of the wall-less volume's. *Control:* with no shadows it is over
+//!    half.
+//! 4. **The penumbra (T5).** A half-plane over a bar of 16 lamps: over the cells in the penumbra
+//!    (2 % to 98 % of the open light) the RMS of `|volume − per-face truth|` over the open light
+//!    is **≤ 5 %**. *Controls:* one ray a lobe exceeds 5 %.
+//! 5. **A cap never changes what a cell holds (T6, T11).** The first level filled in one frame
+//!    with no cap, and the same filled under a cap of a twentieth of its rays over many frames (the
+//!    counts coming back late), have **identical bytes**; a fixed eye that scrolls 70 cells and
+//!    back gives identical bytes too. *Control:* a per-frame dither (fault 2) gives two fills of one
+//!    eye different bytes.
+//! 6. **The time cap (T11).** A scene of 2 000 lamps: a calibration fill measures the seconds a ray
+//!    costs on this card, the cap is set to what **4 ms** buys, and then, after five frames, no
+//!    frame takes over **8 ms** while the badge says the light is filling and every cell is
+//!    in the end filled. *Control:* the same scene with the cap off, one frame of 65 536 cells,
+//!    takes over 8 ms (the test could fail).
+//!
+//! Not run by the builder (the cloud box has no GPU): the coordinator runs them on the owner's PC.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+use cav_core::Vec3;
+use cav_core::voxel::emitter::Emission;
+use cav_core::voxel::ray::Occupancy;
+use cav_core::voxel::world::{Brick, ChunkKey, WorldGrid};
+use cav_gpu::Gpu;
+use cav_render::light_shadow::VoxelSource;
+use cav_render::light_volume::{LightVolume, SIDE, cell_metres, cell_voxels, texel_of};
+use cav_sim::world::emitters::{EmitterField, EmitterTree, EmittingCell, chunk_of};
+use cav_sim::world::light::flat::{FlatLight, Shadows};
+use cav_sim::world::light::shadow::BlockGrid;
+use cav_sim::world::light::{LightParams, LightScene};
+
+const PITCH: f64 = 0.25;
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Lamps (each solid) and plain solid voxels.
+#[derive(Clone, Default)]
+struct World {
+    lamps: BTreeMap<[i64; 3], Emission>,
+    blocks: BTreeSet<[i64; 3]>,
+}
+
+impl World {
+    fn lamp(&mut self, cell: [i64; 3], rgb: [f64; 3]) {
+        self.lamps.insert(cell, Emission::from_linear_rgb(rgb, false).unwrap());
+    }
+
+    fn fill(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        for x in lo[0]..hi[0] {
+            for y in lo[1]..hi[1] {
+                for z in lo[2]..hi[2] {
+                    self.blocks.insert([x, y, z]);
+                }
+            }
+        }
+    }
+
+    fn solid_voxels(&self) -> BTreeSet<[i64; 3]> {
+        self.blocks.iter().chain(self.lamps.keys()).copied().collect()
+    }
+
+    fn source(&self) -> VoxelSource {
+        let solid = self.solid_voxels();
+        Box::new(move |lo, hi| {
+            solid.iter().copied().filter(|v| (0..3).all(|a| lo[a] <= v[a] && v[a] < hi[a])).collect()
+        })
+    }
+}
+
+impl EmitterField for World {
+    fn emitters_in(&self, key: ChunkKey) -> Result<Vec<EmittingCell>, String> {
+        let lo = key.to_array().map(|k| k * 32);
+        Ok(self
+            .lamps
+            .iter()
+            .filter(|(c, _)| (0..3).all(|a| lo[a] <= c[a] && c[a] < lo[a] + 32))
+            .map(|(&cell, &emission)| EmittingCell { cell, emission })
+            .collect())
+    }
+
+    fn solid(&self, cell: [i64; 3]) -> Result<bool, String> {
+        Ok(self.blocks.contains(&cell) || self.lamps.contains_key(&cell))
+    }
+}
+
+/// The world's tree, occupancy (the reference's ray query) and flat arrays.
+struct Built {
+    world: World,
+    tree: EmitterTree,
+    occupancy: Occupancy,
+    flat: FlatLight,
+}
+
+fn build(world: World) -> Built {
+    let chunks: Vec<ChunkKey> =
+        world.lamps.keys().map(|&c| chunk_of(c)).collect::<BTreeSet<_>>().into_iter().collect();
+    let tree = EmitterTree::build(&world, &chunks, 4, 1).unwrap();
+    let mut bricks: BTreeMap<ChunkKey, Brick> = BTreeMap::new();
+    for &c in &world.solid_voxels() {
+        let key = chunk_of(c);
+        let b = bricks.entry(key).or_insert_with(|| Brick::empty(0, key));
+        b.set([0, 1, 2].map(|a| c[a].rem_euclid(32) as u32));
+    }
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: PITCH, supersample: 1 };
+    let occupancy = Occupancy::new(grid, bricks.into_values());
+    let flat = LightScene::new(&world, &tree, Some(&occupancy), LightParams::new(PITCH, [0.0; 3]))
+        .unwrap()
+        .flatten();
+    Built { world, tree, occupancy, flat }
+}
+
+impl Built {
+    fn scene(&self) -> LightScene<'_> {
+        LightScene::new(&self.world, &self.tree, Some(&self.occupancy), LightParams::new(PITCH, [0.0; 3]))
+            .unwrap()
+    }
+
+    fn grids(&self) -> [BlockGrid; 3] {
+        std::array::from_fn(|k| {
+            let mut g = BlockGrid::new(k as u32);
+            for &v in &self.world.solid_voxels() {
+                g.mark_voxel(v);
+            }
+            g
+        })
+    }
+}
+
+/// The half-float `bits` as an `f32`.
+fn half(bits: u16) -> f32 {
+    let (sign, exp, frac) = ((bits >> 15) & 1, i32::from((bits >> 10) & 31), u32::from(bits & 1023));
+    let v = match exp {
+        0 => frac as f32 * 2.0f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + frac as f32 / 1024.0) * 2.0f32.powi(exp - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// The texel of face `face` at toroidal `(x, y, z)` of a level's bytes, as `[r, g, b, a]`.
+fn texel(bytes: &[u8], t: [u32; 3], face: usize) -> [f32; 4] {
+    let at = ((face as u32 * 64 + t[2]) * 64 + t[1]) * 64 + t[0];
+    let o = at as usize * 8;
+    std::array::from_fn(|c| half(u16::from_le_bytes([bytes[o + 2 * c], bytes[o + 2 * c + 1]])))
+}
+
+fn no_solid(_: usize, _: [i64; 3]) -> bool {
+    false
+}
+
+fn volume_for(gpu: &Gpu, flat: &FlatLight, source: Option<VoxelSource>) -> LightVolume {
+    let mut v = LightVolume::new(gpu, PITCH);
+    v.set_scene(gpu, flat).unwrap();
+    v.set_shadows(source);
+    v
+}
+
+/// One frame: plans, records and submits, then asks for the counts.
+fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usize {
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let fills = volume.update(gpu, &mut encoder, eye, budget, &no_solid);
+    gpu.queue.submit([encoder.finish()]);
+    volume.submitted();
+    fills.len()
+}
+
+/// Fills every cell the clipmap wants at `eye` and returns the three levels' bytes.
+fn filled(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3]) -> [Vec<u8>; 3] {
+    for _ in 0..16 {
+        if frame(gpu, volume, eye, 1 << 22) == 0 {
+            break;
+        }
+    }
+    gpu.wait_idle().unwrap();
+    volume.drain_stats(gpu).unwrap();
+    std::array::from_fn(|k| volume.read_level(gpu, k).unwrap())
+}
+
+/// `|got − want| − want / 1024`, over the peak of `want`.
+fn excess(pairs: &[(f64, f64)]) -> f64 {
+    let peak = pairs.iter().map(|p| p.0).fold(0.0, f64::max);
+    pairs.iter().map(|&(w, g)| ((g - w).abs() - w.abs() / 1024.0) / peak).fold(f64::MIN, f64::max)
+}
+
+fn random_world(seed: u64) -> World {
+    let mut rng = Rng(seed);
+    let mut world = World::default();
+    for i in 0..60 {
+        let cell = [0, 1, 2].map(|_| rng.below(128) as i64);
+        let rgb = [0, 1, 2].map(|_| rng.below(3000) as f64 / 1000.0);
+        world.lamps.insert(cell, Emission::from_linear_rgb(rgb, i % 7 == 3).unwrap());
+    }
+    for w in 0..4i64 {
+        let axis = (w % 3) as usize;
+        let at = 30 + 20 * w;
+        let (lo, hi) = (10i64, 110i64);
+        for u in lo..hi {
+            for v in lo..hi {
+                let mut c = [0i64; 3];
+                c[axis] = at;
+                c[(axis + 1) % 3] = u;
+                c[(axis + 2) % 3] = v;
+                world.blocks.insert(c);
+            }
+        }
+    }
+    world
+}
+
+#[test]
+fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let built = build(random_world(41));
+    let grids = built.grids();
+    let eye = [16.0, 16.0, 16.0];
+    let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let levels = filled(&gpu, &mut volume, eye);
+    let compare = |levels: &[Vec<u8>; 3], volume: &LightVolume| {
+        let mut rng = Rng(5);
+        let mut pairs = Vec::new();
+        for (k, level) in levels.iter().enumerate() {
+            let b = volume.clipmap().resident(k).unwrap();
+            let side = cell_voxels(k) as i32;
+            for _ in 0..1200 {
+                let cell = [0, 1, 2].map(|a| b.lo[a] + rng.below(SIDE as u64) as i64);
+                let ph = cell.map(|c| (2 * c as i32 + 1) * side);
+                let (want, _) = built.flat.ambient_cube_with(ph, Some(&Shadows::new(&grids[k])));
+                let t = texel_of(cell, SIDE);
+                for (f, wanted) in want.faces.iter().enumerate() {
+                    let got = texel(level, t, f);
+                    for c in 0..3 {
+                        pairs.push((f64::from(wanted[c]), f64::from(got[c])));
+                    }
+                }
+            }
+        }
+        pairs
+    };
+    let pairs = compare(&levels, &volume);
+    let worst = excess(&pairs);
+    eprintln!("shadowed volume: {} values, worst excess over 2^-10 {worst:.3e} of the peak", pairs.len());
+    assert!(worst <= 1e-4, "the shadowed volume leaves the bound by {worst:.3e} of the peak");
+    // Control: no shadows (no source) leaves the bound, against the twin that has them.
+    let mut open = volume_for(&gpu, &built.flat, None);
+    let open_levels = filled(&gpu, &mut open, eye);
+    let pairs = compare(&open_levels, &open);
+    let leak = excess(&pairs);
+    assert!(leak > 1e-4, "control: the unshadowed volume must leave the bound, excess {leak:.3e}");
+
+    // The rays counted for a small fill against the twin's.
+    let count = |strata: u32| -> u64 {
+        let mut v = volume_for(&gpu, &built.flat, Some(built.world.source()));
+        v.set_strata(strata);
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // One fill of a 6 x 6 x 6 box of level 0 cells: made by hand, off the plan.
+        let cells = cav_render::light_volume::Box3 { lo: [20, 20, 20], hi: [26, 26, 26] };
+        v.fill(&gpu, &mut encoder, &[cav_render::light_volume::Fill { level: 0, cells }], &no_solid);
+        gpu.queue.submit([encoder.finish()]);
+        v.submitted();
+        gpu.wait_idle().unwrap();
+        v.drain_stats(&gpu).unwrap();
+        v.totals().rays
+    };
+    let counted = count(4);
+    let mut twin = 0u64;
+    for x in 20..26i32 {
+        for y in 20..26i32 {
+            for z in 20..26i32 {
+                let ph = [x, y, z].map(|c| (2 * c + 1) * 2);
+                twin += u64::from(built.flat.ambient_cube_with(ph, Some(&Shadows::new(&grids[0]))).1.rays);
+            }
+        }
+    }
+    eprintln!("rays: shader {counted}, twin {twin}");
+    assert!(twin > 1000, "the box casts only {twin} rays: the test is thin");
+    assert!(
+        (counted as f64 - twin as f64).abs() <= 0.005 * twin as f64,
+        "shader {counted} rays, twin {twin}"
+    );
+    let one = count(1);
+    assert!(
+        (one as f64 - counted as f64).abs() > 0.05 * counted as f64,
+        "control: one ray a lobe counts {one}, four count {counted}"
+    );
+}
+
+/// The `+z` face's red of the cell `(cx, cy, cz)` of level 0 in `levels`.
+fn up(levels: &[Vec<u8>; 3], cell: [i64; 3]) -> f64 {
+    f64::from(texel(&levels[0], texel_of(cell, SIDE), 4)[0])
+}
+
+fn floor_world(pillar: bool) -> World {
+    let mut w = World::default();
+    w.fill([-40, -40, -2], [40, 40, 0]);
+    w.lamp([0, 0, 20], [1.0, 1.0, 1.0]);
+    if pillar {
+        w.fill([3, 0, 0], [4, 1, 12]);
+    }
+    w
+}
+
+#[test]
+fn gpu_a_pillars_shadow_is_where_the_geometry_puts_it() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let (with, without) = (build(floor_world(true)), build(floor_world(false)));
+    // The eye over the floor near the pillar: level 0 holds cells -32..32 around it (2 voxels each).
+    let eye = [0.5, 0.5, 1.0];
+    let dark_cells = |built: &Built, shadows: bool, reference: &[Vec<u8>; 3]| -> Vec<i64> {
+        let mut v = volume_for(&gpu, &built.flat, shadows.then(|| built.world.source()));
+        let levels = filled(&gpu, &mut v, eye);
+        let lo = v.clipmap().resident(0).unwrap().lo;
+        let mut dark = Vec::new();
+        for x in -5..10i64 {
+            let cell = [x, 0, 0];
+            assert!(v.clipmap().resident(0).unwrap().contains(cell), "{lo:?}");
+            if up(&levels, cell) < 0.5 * up(reference, cell) {
+                dark.push(x);
+            }
+        }
+        dark
+    };
+    let mut open = volume_for(&gpu, &without.flat, Some(without.world.source()));
+    let reference = filled(&gpu, &mut open, eye);
+    let dark = dark_cells(&with, true, &reference);
+    // The twin's cells.
+    let grids = with.grids();
+    let twin_open = without.grids();
+    let twin_dark: Vec<i64> = (-5..10i64)
+        .filter(|&x| {
+            let ph = [x, 0, 0].map(|c| (2 * c as i32 + 1) * 2);
+            let a = with.flat.ambient_cube_with(ph, Some(&Shadows::new(&grids[0]))).0.faces[4][0];
+            let b = without.flat.ambient_cube_with(ph, Some(&Shadows::new(&twin_open[0]))).0.faces[4][0];
+            a < 0.5 * b
+        })
+        .collect();
+    assert_eq!(dark, twin_dark, "the dark cells are the twin's");
+    assert!(!dark.is_empty(), "no shadow at all");
+    // Geometry, in voxels: the pillar [3, 4] x [0, 1] x [0, 12] from the lamp's top face's front
+    // cell (0.5, 0.5, 21.5) on the cells' plane (a cell's centre is at voxel x = 2 i + 1).
+    let from = |x: f64, h: f64, z: f64| 0.5 + (x - 0.5) * (21.5 - z) / (21.5 - h);
+    let (geo_lo, geo_hi) = (from(3.0, 0.0, 1.0), from(4.0, 12.0, 1.0));
+    // The cells' extent in voxels: cell i covers [2 i, 2 i + 2).
+    let (lo, hi) = (2.0 * *dark.first().unwrap() as f64, 2.0 * (*dark.last().unwrap() + 1) as f64);
+    let (centre_m, width_m) = (0.5 * (lo + hi), hi - lo);
+    let (centre_g, width_g) = (0.5 * (geo_lo + geo_hi), geo_hi - geo_lo);
+    eprintln!(
+        "pillar: dark voxels {lo}..{hi} (centre {centre_m}, width {width_m}) against ({centre_g:.2}, {width_g:.2})"
+    );
+    assert!((centre_m - centre_g).abs() <= 2.0, "centre {centre_m} against {centre_g}");
+    assert!((width_m - width_g).abs() <= 2.0, "width {width_m} against {width_g}");
+    // Control: no shadows, no dark cell.
+    let none = dark_cells(&with, false, &reference);
+    assert!(none.is_empty(), "control: the unshadowed volume has dark cells {none:?}");
+}
+
+fn wall_world(wall: bool) -> World {
+    let mut w = World::default();
+    w.lamp([0, 0, 10], [1.0, 1.0, 1.0]);
+    if wall {
+        w.fill([10, -30, -30], [11, 30, 50]);
+    }
+    w
+}
+
+#[test]
+fn gpu_a_one_voxel_wall_does_not_leak() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let (with, without) = (build(wall_world(true)), build(wall_world(false)));
+    let eye = [3.25, 0.0, 2.6];
+    let mut open = volume_for(&gpu, &without.flat, Some(without.world.source()));
+    let reference = filled(&gpu, &mut open, eye);
+    let worst = |built: &Built, shadows: bool| -> (f64, usize) {
+        let mut v = volume_for(&gpu, &built.flat, shadows.then(|| built.world.source()));
+        let levels = filled(&gpu, &mut v, eye);
+        let (mut worst, mut points) = (0.0f64, 0usize);
+        for jy in -3..2i64 {
+            for jz in 3..8i64 {
+                // The cell whose centre is two voxels behind the wall (voxel x = 13).
+                let cell = [6, jy, jz];
+                for face in [4usize, 1] {
+                    let at = texel_of(cell, SIDE);
+                    let open = f64::from(texel(&reference[0], at, face)[0]);
+                    if open == 0.0 {
+                        continue;
+                    }
+                    points += 1;
+                    worst = worst.max(f64::from(texel(&levels[0], at, face)[0]) / open);
+                }
+            }
+        }
+        (worst, points)
+    };
+    let (shadowed, points) = worst(&with, true);
+    eprintln!("wall: {points} points, worst {shadowed:.3e} of the open value");
+    assert!(points >= 25);
+    assert!(shadowed < 0.02, "light behind the wall: {shadowed} of the open value");
+    let (leaked, _) = worst(&with, false);
+    assert!(leaked > 0.5, "control: the unshadowed volume passes only {leaked} of the open value");
+}
+
+fn bar_world() -> World {
+    let mut w = World::default();
+    for j in 0..16 {
+        w.lamp([j, 0, 80], [1.0, 1.0, 1.0]);
+    }
+    w.fill([8, -10, 60], [60, 12, 61]);
+    w
+}
+
+#[test]
+fn gpu_the_penumbra_rule_holds_and_one_ray_a_lobe_does_not() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let built = build(bar_world());
+    let scene = built.scene();
+    let eye = [2.5, 1.25, 0.5];
+    let rms = |strata: u32| -> (f64, usize) {
+        let mut v = volume_for(&gpu, &built.flat, Some(built.world.source()));
+        v.set_strata(strata);
+        let levels = filled(&gpu, &mut v, eye);
+        let b = v.clipmap().resident(0).unwrap();
+        let (mut sum, mut count) = (0.0, 0usize);
+        for cx in -10..20i64 {
+            // The cell's centre in voxels is (2 i + 1, 2 j + 1, 2 k + 1): the row at y = 5, z = 1.
+            let cell = [cx, 2, 0];
+            assert!(b.contains(cell));
+            let cs = cell_metres(PITCH, 0);
+            let p = cell.map(|c| (c as f64 + 0.5) * cs);
+            let n = [0.0, 0.0, 1.0];
+            let open = scene.brute_force(p, n, false)[0];
+            let truth = scene.brute_force(p, n, true)[0];
+            if truth > 0.02 * open && truth < 0.98 * open {
+                let got = up(&levels, cell);
+                sum += ((got - truth) / open).powi(2);
+                count += 1;
+            }
+        }
+        ((sum / count.max(1) as f64).sqrt(), count)
+    };
+    let (adaptive, n) = rms(4);
+    let (single, _) = rms(1);
+    eprintln!("penumbra over {n} cells: adaptive {adaptive:.4}, one ray a lobe {single:.4}");
+    assert!(n >= 5, "only {n} penumbra cells");
+    assert!(adaptive <= 0.05, "adaptive: RMS {adaptive} of the open light");
+    assert!(single > 0.05, "control: one ray a lobe has RMS {single}");
+}
+
+#[test]
+fn gpu_a_cap_never_changes_what_a_cell_holds() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let built = build(random_world(42));
+    let eye = [16.0, 16.0, 16.0];
+    // One frame, no cap.
+    let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let all = filled(&gpu, &mut free, eye);
+    let rays = free.totals().rays;
+    assert!(rays > 0, "the fill counted no rays");
+    // The same under a cap of a twentieth of its rays, many frames, the counts coming back late.
+    let mut capped = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    capped.set_ray_cap(Some(rays / 20));
+    let mut frames = 0;
+    while frame(&gpu, &mut capped, eye, 1 << 22) > 0 {
+        frames += 1;
+        assert!(frames < 2000, "the capped fill never finishes");
+        if frames % 3 == 0 {
+            gpu.wait_idle().unwrap();
+        }
+    }
+    gpu.wait_idle().unwrap();
+    assert!(frames >= 10, "the cap did not spread the fill ({frames} frames)");
+    for (k, bytes) in all.iter().enumerate() {
+        assert_eq!(&capped.read_level(&gpu, k).unwrap(), bytes, "level {k}: the cap changed a cell");
+    }
+    // Scrolling away by 70 cells and back is the same bytes (the window follows the camera).
+    let mut walker = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let first = filled(&gpu, &mut walker, eye);
+    let away = [eye[0] + 70.0 * cell_metres(PITCH, 2), eye[1], eye[2]];
+    let _ = filled(&gpu, &mut walker, away);
+    let back = filled(&gpu, &mut walker, eye);
+    assert_eq!(first[0], back[0]);
+    assert_eq!(first[1], back[1]);
+    assert_eq!(first[2], back[2]);
+    // Control: a per-frame dither gives two fills of one eye different bytes.
+    let mut a = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    a.set_fault(2);
+    let one = filled(&gpu, &mut a, eye);
+    let mut b = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    b.set_fault(2);
+    let _ = frame(&gpu, &mut b, eye, 1);
+    let two = filled(&gpu, &mut b, eye);
+    assert!(one.iter().zip(&two).any(|(x, y)| x != y), "control: the dither is not seen");
+}
+
+fn crowd(count: usize) -> World {
+    let mut rng = Rng(7);
+    let mut w = World::default();
+    for _ in 0..count {
+        let cell = [0, 1, 2].map(|_| rng.below(200) as i64);
+        let rgb = [0, 1, 2].map(|_| rng.below(3000) as f64 / 1000.0);
+        w.lamps.insert(cell, Emission::from_linear_rgb(rgb, false).unwrap());
+    }
+    w.fill([20, 20, 20], [21, 180, 180]);
+    w
+}
+
+#[test]
+fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
+    const TIME_CAP_MS: f64 = 8.0;
+    const AIM_MS: f64 = 4.0;
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let built = build(crowd(2000));
+    let eye = [25.0, 25.0, 25.0];
+    let timed = |volume: &mut LightVolume, budget: u64| -> f64 {
+        let start = Instant::now();
+        frame(&gpu, volume, eye, budget);
+        gpu.wait_idle().unwrap();
+        start.elapsed().as_secs_f64() * 1e3
+    };
+    // Calibration: what a ray costs on this card, from a fill of 16 384 cells.
+    let mut cal = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let ms = timed(&mut cal, 1 << 14);
+    cal.drain_stats(&gpu).unwrap();
+    let rays = cal.totals().rays.max(1);
+    let cap = ((AIM_MS / ms) * rays as f64) as u64;
+    eprintln!("calibration: {rays} rays in {ms:.2} ms; a cap of {cap} rays aims at {AIM_MS} ms");
+    assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
+    // The capped fill.
+    let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    volume.set_ray_cap(Some(cap));
+    let (mut worst, mut badge, mut frames) = (0.0f64, false, 0);
+    loop {
+        let ms = timed(&mut volume, 1 << 22);
+        frames += 1;
+        if frames > 5 {
+            worst = worst.max(ms);
+        }
+        badge |= volume.notes().iter().any(|n| n.contains("filling"));
+        if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
+            break;
+        }
+        assert!(frames < 20_000, "the capped fill never finishes");
+    }
+    eprintln!("capped: {frames} frames, the worst after the fifth {worst:.2} ms");
+    assert!(worst <= TIME_CAP_MS, "a capped frame took {worst} ms, over {TIME_CAP_MS}");
+    assert!(badge, "the badge never said the light was filling");
+    assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
+    // Control: no cap, one frame of 65 536 cells, takes longer than the time cap.
+    let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let ms = timed(&mut free, 1 << 16);
+    eprintln!("no cap: one frame of 65 536 cells took {ms:.2} ms");
+    assert!(ms > TIME_CAP_MS, "control: the uncapped frame took only {ms} ms");
+}

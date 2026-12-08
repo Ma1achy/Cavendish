@@ -38,7 +38,9 @@ use bytemuck::{Pod, Zeroable};
 use cav_gpu::Gpu;
 use cav_sim::world::light::flat::{FlatLight, NODE_VECS};
 
+use crate::light_shadow::{Measured, RayCap, ShadowWindows, StatsReadback, VoxelSource};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
+use cav_sim::world::light::shadow::WINDOW_WORDS;
 
 /// Levels in the clipmap.
 pub const LEVELS: usize = 3;
@@ -217,7 +219,7 @@ impl Clipmap {
     }
 
     /// Moves every level's box to follow `eye`, and returns up to `budget` cells of work (at least
-    /// one layer when anything is pending), coarsest level first, at most [`FILL_SLOTS`] boxes.
+    /// one row when anything is pending), coarsest level first, at most [`FILL_SLOTS`] boxes.
     /// The cells that entered a box are pending; those that left are dropped from the list; cells
     /// still in the box keep their value (their texel is the same one).
     pub fn plan(&mut self, eye: [f64; 3], budget: u64) -> Vec<Fill> {
@@ -248,14 +250,35 @@ impl Clipmap {
                     pending.push(b);
                     break;
                 }
-                let layer = ((b.hi[0] - b.lo[0]) * (b.hi[1] - b.lo[1])).max(1) as u64;
-                let layers = ((left / layer).max(1) as i64).min(b.hi[2] - b.lo[2]);
+                let (dx, dy, dz) = (b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]);
+                let layer = (dx * dy).max(1) as u64;
                 let mut now = b;
-                now.hi[2] = b.lo[2] + layers;
-                if layers < b.hi[2] - b.lo[2] {
-                    let mut rest = b;
-                    rest.lo[2] = now.hi[2];
-                    pending.push(rest);
+                if left >= layer {
+                    // Whole layers.
+                    let layers = ((left / layer) as i64).min(dz);
+                    now.hi[2] = b.lo[2] + layers;
+                    if layers < dz {
+                        let mut rest = b;
+                        rest.lo[2] = now.hi[2];
+                        pending.push(rest);
+                    }
+                } else {
+                    // Less than a layer left of the budget (a ray cap can make it so): whole rows
+                    // of the first layer, at least one.
+                    let rows = ((left / dx.max(1) as u64).max(1) as i64).min(dy);
+                    now.hi[2] = b.lo[2] + 1;
+                    now.hi[1] = b.lo[1] + rows;
+                    if rows < dy {
+                        let mut rest = b;
+                        rest.hi[2] = b.lo[2] + 1;
+                        rest.lo[1] = now.hi[1];
+                        pending.push(rest);
+                    }
+                    if dz > 1 {
+                        let mut rest = b;
+                        rest.lo[2] = b.lo[2] + 1;
+                        pending.push(rest);
+                    }
                 }
                 left = left.saturating_sub(now.cells());
                 out.push(Fill { level: level as u8, cells: now });
@@ -426,6 +449,7 @@ struct FillUniform {
     shift: [f32; 4],
     caps: [u32; 4],
     roots: [[u32; 4]; 3],
+    shadow: [u32; 4],
 }
 
 // ---- the GPU's side ----------------------------------------------------------------------------
@@ -546,6 +570,13 @@ pub struct LightVolume {
     fetch_uniform: TrackedBuffer,
     solid: [TrackedBuffer; LEVELS],
     solid_bits: [Vec<u32>; LEVELS],
+    /// The windows of occupancy bits the shadow rays march through, and their GPU buffers.
+    occ: [TrackedBuffer; LEVELS],
+    windows: ShadowWindows,
+    cap: RayCap,
+    stats: StatsReadback,
+    /// Rays and cells counted so far, for tests and the counters.
+    totals: Measured,
     nodes: TrackedBuffer,
     faces: TrackedBuffer,
     groups: [wgpu::BindGroup; LEVELS],
@@ -557,6 +588,8 @@ pub struct LightVolume {
     /// For the control of an unsnapped volume: metres added to every cell's point.
     shift: [f32; 3],
     frame: u32,
+    /// Rays a lobe in the adaptive rule: 4, the reference's (1 is a control).
+    strata: u32,
 }
 
 impl LightVolume {
@@ -582,6 +615,8 @@ impl LightVolume {
                 buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer_entry(5, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer_entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -636,8 +671,19 @@ impl LightVolume {
         });
         let empty = |label: &str| tracked::buffer(gpu, K::Other, label, 64, U::STORAGE | U::COPY_DST);
         let (nodes, faces) = (empty("light nodes"), empty("light faces"));
+        let occ = std::array::from_fn(|k| {
+            tracked::buffer(
+                gpu,
+                K::Other,
+                &format!("light occupancy {k}"),
+                WINDOW_WORDS as u64 * 4,
+                U::STORAGE | U::COPY_DST,
+            )
+        });
+        let stats = StatsReadback::new(gpu);
         let fetch_layout = fetch_layout(device);
-        let groups = Self::groups(gpu, &layout, &uniforms, &nodes, &faces, &solid, &views);
+        let groups =
+            Self::groups(gpu, &layout, &uniforms, &nodes, &faces, &solid, &occ, &stats.counters, &views);
         let fetch_group = Self::fetch_group_of(gpu, &fetch_layout, &fetch_uniform, &views);
         Self {
             pipeline,
@@ -649,6 +695,11 @@ impl LightVolume {
             fetch_uniform,
             solid,
             solid_bits: std::array::from_fn(|_| vec![0; words]),
+            occ,
+            windows: ShadowWindows::new(),
+            cap: RayCap::new(None),
+            stats,
+            totals: Measured::default(),
             nodes,
             faces,
             groups,
@@ -658,9 +709,11 @@ impl LightVolume {
             fault: 0,
             shift: [0.0; 3],
             frame: 0,
+            strata: 4,
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // one buffer or view for each binding of the layout
     fn groups(
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
@@ -668,6 +721,8 @@ impl LightVolume {
         nodes: &TrackedBuffer,
         faces: &TrackedBuffer,
         solid: &[TrackedBuffer; LEVELS],
+        occ: &[TrackedBuffer; LEVELS],
+        counters: &TrackedBuffer,
         views: &[wgpu::TextureView; LEVELS],
     ) -> [wgpu::BindGroup; LEVELS] {
         std::array::from_fn(|k| {
@@ -686,6 +741,8 @@ impl LightVolume {
                     wgpu::BindGroupEntry { binding: 1, resource: nodes.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: faces.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: solid[k].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: occ[k].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: counters.as_entire_binding() },
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(&views[k]),
@@ -798,6 +855,8 @@ impl LightVolume {
             &self.nodes,
             &self.faces,
             &self.solid,
+            &self.occ,
+            &self.stats.counters,
             &self.views,
         );
         self.fault = flat.fault;
@@ -811,9 +870,92 @@ impl LightVolume {
         Ok(())
     }
 
+    /// Gives the volume the world its shadow rays see, or `None` to switch the shadows off (the
+    /// light then passes through everything, as before S21-11). `source(lo, hi)` lists the solid
+    /// voxels in the half-open box of voxels `lo..hi` (indices from the grid's origin). Every cell
+    /// is computed again.
+    pub fn set_shadows(&mut self, source: Option<VoxelSource>) {
+        self.windows.set_source(source);
+        self.clipmap.invalidate();
+    }
+
+    /// Whether shadow rays are cast.
+    #[must_use]
+    pub fn shadows_on(&self) -> bool {
+        self.windows.on()
+    }
+
+    /// Sets the cap on the shadow rays a frame's fill may cast (`None`: no cap, the control of
+    /// T11). See [`crate::light_shadow`].
+    pub fn set_ray_cap(&mut self, cap: Option<u64>) {
+        self.cap.set_cap(cap);
+    }
+
+    /// The cap, rays a frame.
+    #[must_use]
+    pub fn ray_cap(&self) -> Option<u64> {
+        self.cap.cap()
+    }
+
+    /// For the controls: rays a lobe in the adaptive rule (4 is the reference's; 1 is one ray a
+    /// lobe, which the penumbra criterion refuses).
+    pub fn set_strata(&mut self, strata: u32) {
+        self.strata = strata.max(1);
+    }
+
+    /// The badges for the application to show: what the cap or the range changed
+    /// ([`crate::light_shadow::notes`]).
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        let pending = (0..LEVELS).map(|k| self.clipmap.pending(k)).sum();
+        crate::light_shadow::notes(&self.cap, pending)
+    }
+
+    /// The rays, steps, clipped rays and cells the shader has counted so far (the counts that
+    /// have come back).
+    #[must_use]
+    pub fn totals(&self) -> Measured {
+        self.totals
+    }
+
+    /// Takes in the counts that have come back from the GPU, never waiting.
+    fn harvest(&mut self, gpu: &Gpu) {
+        for m in self.stats.harvest(gpu) {
+            self.cap.observe(&m);
+            self.totals.rays += m.rays;
+            self.totals.steps += m.steps;
+            self.totals.clipped += m.clipped;
+            self.totals.cells += m.cells;
+            cav_prof::count!(work, "light.gpu_rays", m.rays);
+            cav_prof::count!(work, "light.gpu_rays_clipped", m.clipped);
+        }
+    }
+
+    /// Call right after the encoder given to [`Self::update`] or [`Self::fill`] is submitted: asks
+    /// for the frame's ray counts (they arrive two or three frames later and never block).
+    pub fn submitted(&mut self) {
+        self.stats.submitted();
+    }
+
+    /// Waits for every count in flight and takes it in (tests and tools only).
+    ///
+    /// # Errors
+    /// When the device is lost.
+    pub fn drain_stats(&mut self, gpu: &Gpu) -> Result<(), String> {
+        for m in self.stats.drain(gpu)? {
+            self.cap.observe(&m);
+            self.totals.rays += m.rays;
+            self.totals.steps += m.steps;
+            self.totals.clipped += m.clipped;
+            self.totals.cells += m.cells;
+        }
+        Ok(())
+    }
+
     /// Moves the clipmap to follow `eye` (metres from the grid's origin) and computes up to
-    /// `budget` cells of what is pending, recording the work into `encoder`. `solid(level, cell)`
-    /// says whether the cell's centre is inside matter (its texel's alpha). Returns the fills
+    /// `budget` cells of what is pending (fewer if the ray cap says so), recording the work into
+    /// `encoder`. `solid(level, cell)` says whether the cell's centre is inside matter (its
+    /// texel's alpha). Call [`Self::submitted`] after the encoder is submitted. Returns the fills
     /// made.
     pub fn update(
         &mut self,
@@ -823,7 +965,9 @@ impl LightVolume {
         budget: u64,
         solid: &dyn Fn(usize, [i64; 3]) -> bool,
     ) -> Vec<Fill> {
-        let fills = self.clipmap.plan(eye, budget);
+        self.harvest(gpu);
+        let allowed = if self.windows.on() { self.cap.cells_allowed(budget) } else { budget };
+        let fills = self.clipmap.plan(eye, allowed);
         self.fill(gpu, encoder, &fills, solid);
         fills
     }
@@ -865,6 +1009,26 @@ impl LightVolume {
                 tracked::write_buffer(gpu, &self.solid[k], 0, bytemuck::cast_slice(&self.solid_bits[k]));
             }
         }
+        // The shadow windows hold the blocks the level's rays may meet: the level's box (or, for
+        // fills made without a plan, the box the fills lie in).
+        let shadows = self.windows.on();
+        if shadows {
+            for (k, &t) in touched.iter().enumerate().filter(|(_, t)| **t) {
+                debug_assert!(t);
+                let cells = self.clipmap.resident(k).unwrap_or_else(|| {
+                    fills.iter().filter(|f| usize::from(f.level) == k).fold(fills[0].cells, |a, f| Box3 {
+                        lo: [0, 1, 2].map(|d| a.lo[d].min(f.cells.lo[d])),
+                        hi: [0, 1, 2].map(|d| a.hi[d].max(f.cells.hi[d])),
+                    })
+                });
+                self.windows.sync(k, &cells);
+                if self.windows.is_dirty(k) {
+                    tracked::write_buffer(gpu, &self.occ[k], 0, bytemuck::cast_slice(self.windows.words(k)));
+                    self.windows.clean(k);
+                }
+            }
+            cav_prof::count!(work, "light.shadow_blocks", self.windows.take_asked());
+        }
         for (slot, fill) in fills.iter().enumerate() {
             let size: [u32; 3] = std::array::from_fn(|a| (fill.cells.hi[a] - fill.cells.lo[a]) as u32);
             let u = FillUniform {
@@ -879,21 +1043,30 @@ impl LightVolume {
                 shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
                 caps: [scene.max_nodes, self.fault, self.frame, 0],
                 roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
+                shadow: [u32::from(shadows), self.strata, 0, 0],
             };
             tracked::write_buffer(gpu, &self.uniforms, slot as u64 * SLOT, bytemuck::bytes_of(&u));
         }
         self.frame = self.frame.wrapping_add(1);
         cav_prof::count!(work, "light.volume_fills", fills.len() as u64);
         cav_prof::count!(work, "light.volume_cells", fills.iter().map(|f| f.cells.cells()).sum::<u64>());
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("light volume"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        for (slot, fill) in fills.iter().enumerate() {
-            pass.set_bind_group(0, &self.groups[usize::from(fill.level)], &[(slot as u64 * SLOT) as u32]);
-            let n = |a: usize| ((fill.cells.hi[a] - fill.cells.lo[a]) as u32).div_ceil(4);
-            pass.dispatch_workgroups(n(0), n(1), n(2));
+        if shadows {
+            self.stats.begin(encoder);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("light volume"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            for (slot, fill) in fills.iter().enumerate() {
+                pass.set_bind_group(0, &self.groups[usize::from(fill.level)], &[(slot as u64 * SLOT) as u32]);
+                let n = |a: usize| ((fill.cells.hi[a] - fill.cells.lo[a]) as u32).div_ceil(4);
+                pass.dispatch_workgroups(n(0), n(1), n(2));
+            }
+        }
+        if shadows {
+            self.stats.end(encoder);
         }
     }
 

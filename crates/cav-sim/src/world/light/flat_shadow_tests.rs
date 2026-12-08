@@ -276,3 +276,91 @@ fn a_cell_depends_on_the_world_within_the_range_and_on_nothing_else() {
     }
     assert!(seen > 0, "control: no cell is shadowed by anything");
 }
+
+// --- The same criteria at the volume's own cells (2 voxels, centres on voxel corners) ----------
+//
+// What the GPU tier measures (`gpu_light_shadow.rs`), computed here by the twin so that the gpu
+// tests' expected numbers are known before they are run on a card.
+
+/// The centre of level-0 cell `(x, y, z)` in half-voxels.
+fn cell_ph(c: [i64; 3]) -> [i32; 3] {
+    c.map(|i| (4 * i + 2) as i32)
+}
+
+#[test]
+fn the_pillar_at_the_volumes_own_cells_is_within_one_cell_of_the_geometry() {
+    let (with, without) = (floor_with(true), floor_with(false));
+    let (fa, fb) = (flat_of(&with), flat_of(&without));
+    let (ga, gb) = (grid_of(&with.field, 0), grid_of(&without.field, 0));
+    let dark: Vec<i64> = (-5..10)
+        .filter(|&x| {
+            let ph = cell_ph([x, 0, 0]);
+            up(&fa, ph, Some(&Shadows::new(&ga))) < 0.5 * up(&fb, ph, Some(&Shadows::new(&gb)))
+        })
+        .collect();
+    assert!(!dark.is_empty());
+    let (lo, hi) = (2.0 * *dark.first().unwrap() as f64, 2.0 * (*dark.last().unwrap() + 1) as f64);
+    // The lamp's top face's front cell, (0.5, 0.5, 21.5), onto the cells' plane z = 1.
+    let from = |x: f64, h: f64, z: f64| 0.5 + (x - 0.5) * (21.5 - z) / (21.5 - h);
+    let (geo_lo, geo_hi) = (from(3.0, 0.0, 1.0), from(4.0, 12.0, 1.0));
+    let (centre_m, width_m) = (0.5 * (lo + hi), hi - lo);
+    let (centre_g, width_g) = (0.5 * (geo_lo + geo_hi), geo_hi - geo_lo);
+    eprintln!(
+        "pillar at cells: dark {dark:?}: voxels {lo}..{hi} (centre {centre_m}, width {width_m}) against ({centre_g:.2}, {width_g:.2})"
+    );
+    assert!((centre_m - centre_g).abs() <= 2.0, "centre {centre_m} against {centre_g}");
+    assert!((width_m - width_g).abs() <= 2.0, "width {width_m} against {width_g}");
+}
+
+#[test]
+fn the_wall_at_the_volumes_own_cells_passes_under_two_per_cent() {
+    let (with, without) = (wall_between(true), wall_between(false));
+    let (fa, fb) = (flat_of(&with), flat_of(&without));
+    let (ga, gb) = (grid_of(&with.field, 0), grid_of(&without.field, 0));
+    let (mut worst, mut points) = (0.0f64, 0);
+    for jy in -3..2 {
+        for jz in 3..8 {
+            let ph = cell_ph([6, jy, jz]);
+            for face in [4usize, 1] {
+                let open = f64::from(fb.ambient_cube_with(ph, Some(&Shadows::new(&gb))).0.faces[face][0]);
+                if open == 0.0 {
+                    continue;
+                }
+                points += 1;
+                worst = worst.max(
+                    f64::from(fa.ambient_cube_with(ph, Some(&Shadows::new(&ga))).0.faces[face][0]) / open,
+                );
+            }
+        }
+    }
+    eprintln!("wall at cells: {points} points, worst {worst:.3e}");
+    assert!(points >= 25 && worst < 0.02);
+}
+
+#[test]
+fn the_penumbra_at_the_volumes_own_cells_holds() {
+    let b = bar_with_half_plane();
+    let scene = b.scene(params());
+    let flat = scene.flatten();
+    let grid = grid_of(&b.field, 0);
+    let rms = |strata: u32| {
+        let sh = Shadows { grid: &grid, strata, rule: RayRule::Adaptive };
+        let (mut sum, mut count) = (0.0, 0usize);
+        for cx in -10..20i64 {
+            let cell = [cx, 2, 0];
+            let p = cell.map(|c| (c as f64 + 0.5) * 2.0 * PITCH);
+            let open = scene.brute_force(p, [0.0, 0.0, 1.0], false)[0];
+            let truth = scene.brute_force(p, [0.0, 0.0, 1.0], true)[0];
+            if truth > 0.02 * open && truth < 0.98 * open {
+                let got = f64::from(flat.ambient_cube_with(cell_ph(cell), Some(&sh)).0.faces[4][0]);
+                sum += ((got - truth) / open).powi(2);
+                count += 1;
+            }
+        }
+        ((sum / count.max(1) as f64).sqrt(), count)
+    };
+    let (adaptive, n) = rms(4);
+    let (single, _) = rms(1);
+    eprintln!("penumbra at cells: {n} points, adaptive {adaptive:.4}, one ray a lobe {single:.4}");
+    assert!(n >= 5 && adaptive <= 0.05 && single > 0.05);
+}
