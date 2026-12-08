@@ -33,11 +33,15 @@
 //!   spec's fuel is a full-height box at any level, the built fuel stands on the tank floor, so z
 //!   drops by `m_fuel (1 − fill) H / (2 M)` (the first draft said 1e-9 m flat and failed at 0.3 mm
 //!   on the hatchback; the cause is this, found before the bound was changed); the cars' inertia
-//!   within 1e-3 of the larger diagonal. Control: adding one 75 kg passenger moves a car's centre by
+//!   within 1e-9 of the larger diagonal of a **hand prediction** (the spec's parts with the fuel box
+//!   replaced by one standing on the floor); the first draft's 1e-3 was a bound set after measuring
+//!   (3.2e-4 to 3.8e-4 on the four petrol cars) and was replaced after PR 415's review, I1. Controls:
+//!   the unadjusted spec is off by more than 1e-4 where there is a tank, and the electric car, which
+//!   has none, matches the spec to 1e-9. Control: adding one 75 kg passenger moves a car's centre by
 //!   more than 1 cm.
 
 use super::*;
-use crate::vehicle::{classes, mass_properties};
+use crate::vehicle::{MassProperties, classes, mass_properties};
 use cav_core::cadence;
 
 const SEED: u64 = 2026;
@@ -491,15 +495,15 @@ fn a_payloads_centre_is_the_drawn_height_and_it_stands_on_the_load_floor() {
         l.payload = Some(PayloadLoad { mass: 20_000.0, centre_height: h });
         m.build(&spec, &l).expect("builds")
     };
-    let (low, high) = (build(1.78), build(2.67));
-    for (built, h) in [(&low, 1.78), (&high, 2.67)] {
+    let (low, high) = (build(1.78), build(2.6375));
+    for (built, h) in [(&low, 1.78), (&high, 2.6375)] {
         let part = built.parts.iter().find(|q| q.name == "payload").expect("payload part");
         assert!((part.centre()[2] - h).abs() <= 1e-12);
         assert!((part.bounds().0[2] - p.floor).abs() <= 1e-12, "it stands on the floor at {}", p.floor);
         assert_eq!(part.mass, 20_000.0);
     }
     let (a, b) = (low.properties(), high.properties());
-    let expected = 20_000.0 * (2.67 - 1.78) / a.mass;
+    let expected = 20_000.0 * (2.6375 - 1.78) / a.mass;
     assert!(((b.centre[2] - a.centre[2]) - expected).abs() <= 1e-9, "centre height moves by m Δz / M");
     // The tallest load drawn stays under the Directive's 4 m: 2 (top − floor) + floor.
     let top = p.centre_height.support().1;
@@ -596,15 +600,47 @@ fn the_nominal_loading_gives_back_the_spec() {
             );
         }
         if class.is_car() {
-            // The same cause: a few parts per 10⁴ of the inertia (measured; 1e-3 is the bound).
-            for a in 0..3 {
-                for b in 0..3 {
-                    let scale = want.inertia[a][a].abs().max(want.inertia[b][b].abs());
-                    assert!(
-                        (got.inertia[a][b] - want.inertia[a][b]).abs() <= 1e-3 * scale,
-                        "{class:?} I[{a}][{b}]"
-                    );
+            // The inertia, predicted by hand from the same cause: the spec's parts with the fuel box
+            // replaced by one standing on the tank floor (depth = fill × H, same mass), to 1e-9.
+            let mut hand = spec.parts.clone();
+            if let (Some(f), Some(fill)) = (&m.fuel, m.nominal().fuel) {
+                let at = hand.iter().position(|p| p.name == "fuel").expect("fuel part");
+                let floor = f.tank_centre[2] - f.tank_size[2] / 2.0;
+                let depth = fill * f.tank_size[2];
+                hand[at] = Part::cuboid(
+                    "fuel",
+                    hand[at].mass,
+                    [f.tank_centre[0], f.tank_centre[1], floor + depth / 2.0],
+                    [f.tank_size[0], f.tank_size[1], depth],
+                    Group::Sprung,
+                );
+            }
+            let predicted = mass_properties(&hand);
+            let worst_vs = |other: &MassProperties| {
+                let mut worst = 0.0_f64;
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let scale = want.inertia[a][a].abs().max(want.inertia[b][b].abs());
+                        worst = worst.max((got.inertia[a][b] - other.inertia[a][b]).abs() / scale);
+                    }
                 }
+                worst
+            };
+            assert!(
+                worst_vs(&predicted) <= 1e-9,
+                "{class:?}: inertia misses its hand prediction by {}",
+                worst_vs(&predicted)
+            );
+            // Control: the unadjusted spec is off by more than 1e-4 wherever a tank is (the cause),
+            // and the electric car, which has none, matches the spec itself to 1e-9.
+            if m.fuel.is_some() {
+                assert!(
+                    worst_vs(&want) > 1e-4,
+                    "{class:?}: control: the fuel level must show in the inertia ({})",
+                    worst_vs(&want)
+                );
+            } else {
+                assert!(worst_vs(&want) <= 1e-9, "{class:?}: no tank, no change ({})", worst_vs(&want));
             }
         }
         assert_eq!(back.targets, None, "a loaded vehicle no longer stands for the published targets");
@@ -636,9 +672,25 @@ fn a_loading_that_cannot_be_built_is_refused_in_words() {
     refused(with(&|l| l.occupants[0].mass = f64::NAN), "mass");
     refused(with(&|l| l.occupants[0].mass = -1.0), "mass");
     refused(with(&|l| l.occupants[0].luggage = f64::INFINITY), "luggage");
+    refused(with(&|l| l.occupants[0].mass = 1e300), "mass");
+    refused(with(&|l| l.occupants[0].luggage = 1e300), "luggage");
     refused(with(&|l| l.fuel = Some(1.5)), "full");
     refused(with(&|l| l.fuel = Some(f64::NAN)), "full");
     refused(with(&|l| l.payload = Some(PayloadLoad { mass: 10.0, centre_height: 1.0 })), "no payload");
+    // A model built for one class refuses another class's spec.
+    assert!(
+        m.build(&classes::spec(VehicleClass::Bus), &base).expect_err("wrong spec").0.contains("not for the")
+    );
+    // A payload over its capacity, or with its centre over the ceiling, is refused.
+    let (aspec, am) = model(VehicleClass::ArticulatedLorry);
+    let cap = am.payload.as_ref().expect("payload").capacity;
+    let mut l = am.nominal().clone();
+    l.payload = Some(PayloadLoad { mass: 1e9, centre_height: 2.0 });
+    assert!(am.build(&aspec, &l).expect_err("over capacity").0.contains("capacity"));
+    l.payload = Some(PayloadLoad { mass: cap, centre_height: 50.0 });
+    assert!(am.build(&aspec, &l).expect_err("a 97 m box").0.contains("ceiling"));
+    l.payload = Some(PayloadLoad { mass: cap, centre_height: 2.0 });
+    assert!(am.build(&aspec, &l).is_ok(), "control: the same load inside its limits builds");
     let (vspec, vm) = model(VehicleClass::Van);
     let mut l = vm.nominal().clone();
     l.payload = Some(PayloadLoad { mass: 100.0, centre_height: 0.3 });
@@ -689,7 +741,7 @@ fn the_buses_passengers_do_not_stand_on_each_other() {
 #[test]
 fn a_loaded_vehicle_is_heavier_by_the_people_it_carries() {
     // The research's §5 row 8: one more adult is worth the adult's mass, and a whole bus load is
-    // 17,3xx kg as the note's 60-passenger figure says (13,243 + 60 × 68 = 17,323 kg).
+    // 13,243 + 50 × 68 kg here (the note's 60-passenger bus is 17,323 kg; ours seats 50).
     let (spec, m) = model(VehicleClass::Bus);
     let mut l = m.nominal().clone();
     for seat in 1..=50 {
@@ -702,4 +754,113 @@ fn a_loaded_vehicle_is_heavier_by_the_people_it_carries() {
         built.mass,
         spec.mass + 3400.0
     );
+}
+
+/// The sample correlation of two series.
+fn correlation(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len() as f64;
+    let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(b) {
+        sab += (x - ma) * (y - mb);
+        saa += (x - ma) * (x - ma);
+        sbb += (y - mb) * (y - mb);
+    }
+    sab / (saa * sbb).sqrt()
+}
+
+/// Whether two series are uncorrelated to 3 standard errors, 3/√n.
+fn uncorrelated(a: &[f64], b: &[f64]) -> Result<(), String> {
+    let r = correlation(a, b);
+    let bound = 3.0 / (a.len() as f64).sqrt();
+    if r.abs() <= bound { Ok(()) } else { Err(format!("r = {r} over {} pairs (3/√n = {bound})", a.len())) }
+}
+
+/// Independence of the drawn quantities (PR 415 review, I2). Criterion, written before the
+/// controls were run: over 10⁴ members the sample correlation of every pair below is within
+/// **3/√n** of zero. Pairs: the articulated lorry's laden payload share against its centre height;
+/// its payload share against whether it runs empty; a hatchback's driver mass against its front
+/// passenger's; the driver's luggage against the passenger's; an occupant's mass against their own
+/// luggage; the fuel level against the number of occupants; the rigid lorry's fuel against its
+/// payload share. Controls: two kinds of number routed through one slot (the two mutations the
+/// review applied: luggage of every seat on seat 0's slot, payload height on the payload share's
+/// slot) have correlation near 1 and fail the same check.
+#[test]
+fn drawn_quantities_are_independent_of_each_other() {
+    let mut failures = Vec::new();
+    let mut check = |what: &str, a: &[f64], b: &[f64]| {
+        if let Err(e) = uncorrelated(a, b) {
+            failures.push(format!("{what}: {e}"));
+        }
+    };
+    {
+        let (_, m) = model(VehicleClass::ArticulatedLorry);
+        let l: Vec<Loading> = (0..MEMBERS).map(|k| m.draw(SEED, k)).collect();
+        let cap = m.payload.as_ref().expect("payload").capacity;
+        let laden: Vec<PayloadLoad> = l.iter().filter_map(|x| x.payload).collect();
+        let share: Vec<f64> = laden.iter().map(|p| p.mass / cap).collect();
+        let height: Vec<f64> = laden.iter().map(|p| p.centre_height).collect();
+        check("payload share against height", &share, &height);
+        // The empty flag against the share it would have had: the share of the member's own slot.
+        let empty: Vec<f64> = l.iter().map(|x| f64::from(x.payload.is_none())).collect();
+        let would: Vec<f64> = (0..MEMBERS)
+            .map(|k| {
+                m.payload
+                    .as_ref()
+                    .expect("payload")
+                    .fraction
+                    .draw(Key { seed: SEED, member: k }, slot(kind::PAYLOAD, 0))
+            })
+            .collect();
+        check("empty flag against the share", &empty, &would);
+    }
+    {
+        let (_, m) = model(VehicleClass::Hatchback);
+        let l: Vec<Loading> = (0..MEMBERS).map(|k| m.draw(SEED, k)).collect();
+        let pairs: Vec<(Occupant, Occupant)> = l
+            .iter()
+            .filter_map(|x| match x.occupants.as_slice() {
+                [d, p, ..] if d.seat == 0 && p.seat == 1 => Some((*d, *p)),
+                _ => None,
+            })
+            .collect();
+        assert!(pairs.len() > 1000, "front passengers are drawn ({})", pairs.len());
+        let col = |f: &dyn Fn(&(Occupant, Occupant)) -> f64| pairs.iter().map(f).collect::<Vec<f64>>();
+        check("driver mass against passenger mass", &col(&|p| p.0.mass), &col(&|p| p.1.mass));
+        check("driver luggage against passenger luggage", &col(&|p| p.0.luggage), &col(&|p| p.1.luggage));
+        check("driver mass against own luggage", &col(&|p| p.0.mass), &col(&|p| p.0.luggage));
+        check("passenger mass against own luggage", &col(&|p| p.1.mass), &col(&|p| p.1.luggage));
+        let fuel: Vec<f64> = l.iter().map(|x| x.fuel.expect("level")).collect();
+        let count: Vec<f64> = l.iter().map(|x| x.occupants.len() as f64).collect();
+        check("fuel against occupancy", &fuel, &count);
+        let driver: Vec<f64> = l.iter().map(|x| x.occupants[0].mass).collect();
+        check("fuel against driver mass", &fuel, &driver);
+    }
+    {
+        let (_, m) = model(VehicleClass::RigidLorry);
+        let l: Vec<Loading> = (0..MEMBERS).map(|k| m.draw(SEED, k)).collect();
+        let cap = m.payload.as_ref().expect("payload").capacity;
+        let laden: Vec<&Loading> = l.iter().filter(|x| x.payload.is_some()).collect();
+        let fuel: Vec<f64> = laden.iter().map(|x| x.fuel.expect("level")).collect();
+        let share: Vec<f64> = laden.iter().map(|x| x.payload.expect("laden").mass / cap).collect();
+        check("rigid fuel against payload share", &fuel, &share);
+    }
+    assert!(failures.is_empty(), "quantities that are not independent:\n{}", failures.join("\n"));
+
+    // Controls: the review's two mutations, as the routing they make.
+    let key = |k| Key { seed: SEED, member: k };
+    let luggage = Spread::Uniform { lo: 0.0, hi: 14.0 };
+    let seat0: Vec<f64> = (0..MEMBERS).map(|k| luggage.draw(key(k), slot(kind::LUGGAGE, 0))).collect();
+    let seat1_on_seat0_slot: Vec<f64> =
+        (0..MEMBERS).map(|k| luggage.draw(key(k), slot(kind::LUGGAGE, 0))).collect();
+    assert!(
+        uncorrelated(&seat0, &seat1_on_seat0_slot).is_err(),
+        "control: one slot for two seats' luggage must be seen"
+    );
+    let share = Spread::Uniform { lo: 0.2, hi: 1.0 };
+    let height = Spread::Triangular { lo: 1.78, mode: 2.03, hi: 2.6375 };
+    let a: Vec<f64> = (0..MEMBERS).map(|k| share.draw(key(k), slot(kind::PAYLOAD, 0))).collect();
+    let b: Vec<f64> = (0..MEMBERS).map(|k| height.draw(key(k), slot(kind::PAYLOAD, 0))).collect();
+    assert!(correlation(&a, &b) > 0.9, "control: a height on the share's slot is a monotone function of it");
+    assert!(uncorrelated(&a, &b).is_err());
 }

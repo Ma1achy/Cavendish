@@ -41,7 +41,7 @@
 //! ## Frames and units
 //! The vehicle frame of [`super`]: x forward, y left, z up, metres, kilograms.
 
-use super::classes::{self, PETROL_KG_PER_L};
+use super::classes;
 use super::{Group, LayoutError, Part, VehicleClass, VehicleSpec, try_mass_properties};
 use cav_core::cadence;
 
@@ -50,8 +50,11 @@ use cav_core::cadence;
 /// from 8 up) is this one; a test holds the two apart.
 pub const STREAM_VEHICLE_LOADING: u64 = 0x5645_4800;
 
-/// Diesel density, kg per litre (assumed; 0.82 to 0.86): the rigid lorry's fuel part is built on it.
-const DIESEL_KG_PER_L: f64 = 0.84;
+/// The most one person weighs in a loading, kilograms (a corrupt file's 1e300 is refused).
+const MAX_PERSON_KG: f64 = 300.0;
+
+/// The most one person's luggage weighs, kilograms.
+const MAX_LUGGAGE_KG: f64 = 100.0;
 
 /// The tallest a lorry may be, metres (Directive 96/53/EC, read).
 const MAX_HEIGHT: f64 = 4.0;
@@ -358,8 +361,8 @@ impl LoadingModel {
     /// so the means here are the standards', not the population's), the seats' probabilities (a
     /// car's mean occupancy 1.5, memory of the National Travel Survey, unverified), luggage's 0 to
     /// 14 kg, the bus's load factor 5 % to 80 %, the share of lorries that run empty (25 %), the
-    /// payload fractions, the fuel gauge's uniform 10 % to 100 %, and the petrol and diesel
-    /// densities (0.74 and 0.84 kg/L).
+    /// payload fractions and the fuel gauge's uniform 10 % to 100 %. (A tank's capacity is read
+    /// off the spec's own fuel part, so no fuel density is used here.)
     ///
     /// The parts it replaces are found by name: the driver or rider (`driver …`, `rider …`), the
     /// fuel part, the `payload`. The rest is kept as it is. The nominal loading
@@ -443,16 +446,16 @@ impl LoadingModel {
             C::RigidLorry | C::ArticulatedLorry | C::Bicycle => {}
         }
         // Fuel: the part's name, how full the layout has it, and the shell that is not fuel.
-        let fuel_spec: Option<(&str, f64, f64, f64)> = match spec.class {
-            C::Hatchback | C::Saloon | C::Suv | C::Supermini => Some(("fuel", 0.9, 0.0, PETROL_KG_PER_L)),
-            C::Van => Some(("fuel (full)", 1.0, 0.0, PETROL_KG_PER_L)),
-            C::Motorbike => Some(("fuel (full, 14 L)", 1.0, 0.0, PETROL_KG_PER_L)),
-            C::RigidLorry => Some(("fuel tank, 20 % full (saddle)", 0.2, 55.0, DIESEL_KG_PER_L)),
+        let fuel_spec: Option<(&str, f64, f64)> = match spec.class {
+            C::Hatchback | C::Saloon | C::Suv | C::Supermini => Some(("fuel", 0.9, 0.0)),
+            C::Van => Some(("fuel (full)", 1.0, 0.0)),
+            C::Motorbike => Some(("fuel (full, 14 L)", 1.0, 0.0)),
+            C::RigidLorry => Some(("fuel tank, 20 % full (saddle)", 0.2, 55.0)),
             C::ElectricHatchback | C::Bus | C::ArticulatedLorry | C::Bicycle => None,
         };
         let mut fuel = None;
         let mut nominal_fuel = None;
-        if let Some((name, fill, shell, _density)) = fuel_spec {
+        if let Some((name, fill, shell)) = fuel_spec {
             let part = take_named(&mut fixed, name).ok_or_else(|| missing(spec, name))?;
             let (c, s) = box_of(&part)?;
             if shell > 0.0 {
@@ -603,6 +606,12 @@ impl LoadingModel {
     /// negative or whose centre is not above its floor, or luggage or a payload the class does not
     /// have.
     pub fn build(&self, spec: &VehicleSpec, loading: &Loading) -> Result<VehicleSpec, LoadingError> {
+        if spec.class != self.class {
+            return Err(LoadingError(format!(
+                "this model was made for a {:?}, not for the {:?} spec given",
+                self.class, spec.class
+            )));
+        }
         let mut parts = self.fixed.clone();
         let mut luggage_kg = 0.0;
         let mut last: Option<usize> = None;
@@ -618,8 +627,8 @@ impl LoadingModel {
                 return Err(LoadingError(format!("seat {} is taken twice or out of order", o.seat)));
             }
             last = Some(o.seat);
-            for (what, v) in [("mass", o.mass), ("luggage", o.luggage)] {
-                if !(v.is_finite() && v >= 0.0) {
+            for (what, v, cap) in [("mass", o.mass, MAX_PERSON_KG), ("luggage", o.luggage, MAX_LUGGAGE_KG)] {
+                if !(v.is_finite() && (0.0..=cap).contains(&v)) {
                     return Err(LoadingError(format!(
                         "seat {}: {what} {v} kg must be a number of at least zero",
                         o.seat
@@ -662,12 +671,19 @@ impl LoadingModel {
                 .payload
                 .as_ref()
                 .ok_or_else(|| LoadingError(format!("a {:?} carries no payload", self.class)))?;
-            if !(load.mass.is_finite() && load.mass >= 0.0) {
-                return Err(LoadingError(format!("a payload of {} kg", load.mass)));
-            }
-            if !(load.centre_height.is_finite() && load.centre_height > p.floor) {
+            if !(load.mass.is_finite() && load.mass >= 0.0 && load.mass <= p.capacity * (1.0 + 1e-9)) {
                 return Err(LoadingError(format!(
-                    "the payload's centre at {} m is not above its floor at {} m",
+                    "a payload of {} kg (capacity {} kg)",
+                    load.mass, p.capacity
+                )));
+            }
+            let top = p.centre_height.support().1;
+            if !(load.centre_height.is_finite()
+                && load.centre_height > p.floor
+                && load.centre_height <= top + 1e-9)
+            {
+                return Err(LoadingError(format!(
+                    "the payload's centre at {} m is not between its floor at {} m and its ceiling's {top} m",
                     load.centre_height, p.floor
                 )));
             }

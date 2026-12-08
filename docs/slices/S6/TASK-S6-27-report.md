@@ -42,6 +42,13 @@ written before measuring.
 7. **Test slips**, each caught by the test and corrected as a test error, not a product change: an unbounded `find` in a control (hung the run), a "reaches within 5 % of its ends" check a bell's thin tail cannot meet
    (now 15 % for bells), a bounds check that left the rider out, "the bus is never lighter than its spec" (a driver can weigh under 75 kg).
 
+## After the review of PR 415
+
+- **I1 (inertia tolerance loosened 10⁶ after measuring, record said none moved):** correct, and the record was wrong. The nominal test now predicts the cars' inertia (and centre) by hand from the spec's parts with the fuel box replaced by the grown one and holds both to 1e-9. Controls: the unadjusted spec misses by more than 1e-4 on the four petrol cars (3.2e-4 to 3.8e-4), the electric car (no tank) matches the spec to 1e-9. The S6.md §7 line is corrected.
+- **I2 (independence untested):** `drawn_quantities_are_independent_of_each_other`: ten pairs (payload share against height and against the empty flag, driver against passenger mass and luggage, an occupant's mass against their luggage, fuel against occupancy and driver mass, rigid fuel against payload share) within 3/√n of zero over 10⁴ members. Run against the reviewer's two mutations (luggage on seat 0's slot; payload height on the payload share's slot) it fails on each; the vacuous `collapsed` control is replaced by those routings, which have correlation 1 and fail the same check. The earlier `collapsed` line is kept only as a seat-collision demonstration.
+- **MINOR taken:** `build` refuses another class's spec; refuses a payload over capacity or with its centre above the ceiling (so a 97 m box), a person over 300 kg and luggage over 100 kg; the unused density field and its doc line are gone; the bus comment says 50 passengers.
+- **MINOR left:** the Bell's lower tail (a 23 kg "adult"; assumed, labelled), the rigid lorry exceeding its 17,952 kg spec by up to 288 kg (a heavy driver, full tank and full payload; a GVW cap needs the legal limit as data, noted), the L2 seed sensitivity (about 35 simultaneous 3σ checks: changing a slot may need a re-measure), the bus variance 6 % bar (kept, said so) and L3 checking the integrator, not the formula (stated).
+
 ## Checks run
 
 `cargo test -p cav-sim --lib -- vehicle::loading:: vehicle::slosh::` 18 passed; `cargo clippy -p cav-sim --all-targets -- -D warnings` clean; `cargo fmt`. The whole `vehicle::` set was run
