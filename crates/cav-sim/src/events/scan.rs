@@ -40,6 +40,8 @@ pub struct Bound {
 pub struct Work {
     /// Evaluations of `h`.
     pub evaluations: u64,
+    /// Shots read for `Reading` conditions (counting a shot read again after a firing).
+    pub readings: u64,
 }
 
 /// The first instant in `(from, to]` at which the condition's state is `want` (`h < 0` is true),

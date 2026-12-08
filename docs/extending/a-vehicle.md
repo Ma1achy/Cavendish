@@ -157,3 +157,23 @@ cylinder and is **not verified against a lying tanker**; `tanker_slosh_period` c
   `the_modules_pivot_height_is_within_the_notes_own_25_percent` keeps its assumed 0.12 m axis inside the note's own ±25 % claim. The SUV's roll is the note's 3° (7.5 °/g), not the table's 5 °/g (2° at 0.4 g).
 - **Every control** is `Config` set to break one property (`as_point`, `shift_scale`, `angle_scale`, `pivot_dz`, `swap_axis`, `passenger_scale`); add a row and add its control, or it can pass on nothing.
 - The ledger reads about a hundred and fifty clouds of a few hundred points each: about 2 s in a debug build, so it is in the quick tier. It uses no GPU and no threads.
+
+## The far read (TASK-S6-29)
+
+`crates/cav-sim/src/vehicle/far.rs`. A vehicle far from a tower is read by its moments, not its parts:
+`FarVehicle::of_parts(&spec.parts)` (the parts' Gauss points, `sample`; a new part shape needs an arm in `sample`
+that holds its mass, centre and second and third moments, which is what the test of the summary checks against
+`mass_properties` for the boxes). `plan(&reader, tower, at, turn, tolerance)` returns the lowest order (1 the mass at the
+centre of mass, 2 with the second moments, 3 with the third) whose ledger is within the tolerance, with the first order
+left out (`omitted`) and the ledger in radians; `None` is "read it near", never "read it anyway". Rules to keep:
+
+- **The ledger is part of the read.** Put `plan.kept` and `plan.ledger` wherever the read goes (a population's ledger
+  sums them); never read at a lower order than the plan and quote its ledger.
+- **Turn the moments with the vehicle** (`placed(at, turn, kept)` takes the vehicle-to-world turn). Unturned, an
+  articulated lorry end-on breaks the ledger (`the_moments_are_turned_with_the_vehicle`).
+- **Use a layout whose moments you trust**: the checker's (`classes::spec`), not the part library's, whose cars are 6 to
+  25 % light in inertia (TASK-S6-23).
+- The octupole is the last order read; for a vehicle that needs more the answer is the near read.
+
+Tests to extend: add the class to `CLASSES` in `crates/cav-sim/src/vehicle/far/tests.rs`; `far_vehicle_is_within_its_ledger`
+and its controls then cover it (the criteria are at the top of that file).
