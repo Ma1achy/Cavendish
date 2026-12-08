@@ -10,7 +10,8 @@
 
 \paragraph{What was run.} The comparison of \S\ref{sec:codes} is extended from two other codes to
 seven. All were run as tools at density 1 without $G$, in the paper's convention, on the six
-benchmark bodies and the 5~cm plate with its faces on the axes (Appendix~\ref{app:suite}), against
+benchmark bodies and the 5~cm plate with its faces on the axes (the benchmark is described under
+\texttt{docs/research/paper-codes/suite/}), against
 eq.~(\ref{eq:result}) evaluated at 40 digits on the same f64 vertices. The codes, and what each
 sums:
 \begin{itemize}\setlength\itemsep{0pt}
@@ -48,10 +49,13 @@ $10^{-8}$. Beyond that every published code grows as $\varepsilon(R/s)^3$ (fitte
 $2.9$--$3.1$) and ours as $\varepsilon(R/s)^2$ ($1.9$--$2.0$): at 100 sizes on the aligned cube
 Cavendish is at $6\times10^{-12}$ and ESA, GraPly, Harmonica, geoana and Fatiando's prism at
 $1.9\times10^{-9}$ to $6.4\times10^{-9}$, and at 1000 sizes $7\times10^{-10}$ against $1.2\times10^{-6}$
-to $5.4\times10^{-6}$ \tagM. (These are one realisation of the rounding on a Linux build; the
-Windows-run values of Table~\ref{tab:codes} differ from them in the second digit for Cavendish and
-match to all digits for ESA and Harmonica.) Three prism codes with three authors give the same
-$6\times10^{-9}$ at 100 sizes because they sum the same eight corner terms.
+to $5.4\times10^{-6}$ \tagM. (These are one realisation of the rounding on a Linux build. The
+Windows-run values of Table~\ref{tab:codes} are the same for ESA and Harmonica at the two digits
+tabulated and differ for Cavendish by up to a factor of 1.6: $9.9\times10^{-12}$ there against
+$6.4\times10^{-12}$ here at 100 sizes, $4.9\times10^{-10}$ against $7.2\times10^{-10}$ at 1000.) Harmonica,
+geoana and Fatiando's prism, three packages with different authors, are within 5\,\% of each
+other at 100 sizes ($6.1$--$6.4\times10^{-9}$): geoana's and Fatiando's source evaluate the same Nagy
+corner antiderivative of $1/r$.
 
 \begin{table}[tbp]\centering\tiny
 \caption{Relative error of $\mathbf{g}$ against a 40-digit evaluation, worst of three directions, at distance
@@ -82,7 +86,7 @@ aligned cube is exact to rounding beyond 30 sizes. \tagM}
 
 \paragraph{Which terms cancel.} The field of a body of size $s$ at distance $R$ is $O(s^3/R^2)$
 (volume times $1/R^2$). In Nagy's form (Harmonica, geoana, Fatiando's prism) it is a signed sum of
-eight corner terms $x\ln(y+r)$, $y\ln(x+r)$, $z\arctan(xy/zr)$, each of size $R\ln R$ and of
+eight corner terms $x\ln(y+r)$, $y\ln(x+r)$, $z\arctan(xy/zr)$, each of size $R$ up to a logarithm and of
 alternating sign; the sum cancels from $R$ to $s^3/R^2$ and the roundings of the eight terms do not
 cancel with it, so the relative error is $\varepsilon(R/s)^3$ \tagD, and Fukushima's safe logarithm
 \citep{fukushima2020} cures the sign trouble near an edge, not this. In the line-integral forms (ESA;
@@ -101,8 +105,8 @@ gives $4.8\times10^{-10}$, no change; both give $7.4\times10^{-12}$ (at 1000 siz
 $2.3\times10^{-7}$, $6.5\times10^{-9}$, $2.3\times10^{-7}$, $6.2\times10^{-10}$) \tagM. The numerator
 matters only once the logarithm is fixed, because until then the logarithm's $\varepsilon R$ is the
 larger of the two; and the fitted slopes of the four variants ($3.0$, $2.6$--$2.9$, $3.0$, $2.0$) are
-those of the classes. Cavendish's Rust kernel is within $1.2\times10^{-14}$ of the numpy form near
-the body \tagM.
+those of the classes. The Rust kernel and the numpy form with both changes have errors that differ
+by at most $1.2\times10^{-14}$ at $R\le1.5$~m and are in the same class beyond \tagM.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{sections/codes-ablation.pdf}
@@ -113,19 +117,20 @@ numerator changes nothing until the logarithm is fixed. \tagM}
 \label{fig:ablation}
 \end{figure}
 
-\paragraph{Near an edge and on the surface.} Table~\ref{tab:near2} gives the aligned cube. Cavendish and
-Harmonica hold $4\times10^{-16}$ at every distance from the edge down to $10^{-10}$~m. The other codes lose
-digits close to the edge: ESA $2.2\times10^{-7}$ at $10^{-8}$~m, geoana and Fatiando's prism
-$1.6\times10^{-9}$ there, GraPly $1.1\times10^{-11}$ already at $10^{-6}$~m, and the numpy form of
-eq.~(\ref{eq:result}) without the near-edge rule returns NaN at $10^{-10}$~m and on every edge and
-vertex \tagM. This is the cancellation of eq.~(\ref{eq:hk}) in $a+b-\ell$, the part of
+\paragraph{Near an edge and on the surface.} Table~\ref{tab:near2} gives the aligned cube. Cavendish holds
+$2\times10^{-16}$ and Harmonica $\le5\times10^{-16}$ at every distance from the edge down to $10^{-10}$~m.
+The other codes lose digits close to the edge: ESA $2.2\times10^{-7}$ at $10^{-8}$~m, geoana and
+Fatiando's prism $1.6\times10^{-9}$ there, GraPly $1.1\times10^{-11}$ already at $10^{-6}$~m, and the
+numpy form of eq.~(\ref{eq:result}) without the near-edge rule returns NaN at $10^{-10}$~m and on every edge,
+vertex and triangulation diagonal \tagM. This is the cancellation of eq.~(\ref{eq:hk}) in $a+b-\ell$, the part of
 \S\ref{sec:stability} that is Holstein and Ketteridge's and that Harmonica also has by another route.
 On the surface (face centre, generic, edge, vertex) and on a face's plane and an edge's line outside, all
 the closed-form codes except the numpy form agree with Nagy's 40-digit sum to $\le10^{-14}$ \tagM.
 One more observation, from the same data: GraPly returned a value wrong by 0.6 on the turned cube and by
-10 on the turned plate at exactly $10^{-9}$~m above a face (accurate to $10^{-15}$ at $3\times10^{-9}$~m and
-above, wrong in proportion to the height below $3\times10^{-10}$~m), which the aligned bodies did not
-show \tagM; it is recorded, not explained.
+10 on the turned plate at exactly $10^{-9}$~m above a face, though accurate to $10^{-15}$ at
+$3\times10^{-9}$~m and above; below $3\times10^{-10}$~m its error grows in proportion to the height on the
+three bodies scanned (about $0.4h$ on the cube, $2.7h$ on the plate, $h$ in metres) \tagM. It is recorded,
+not explained.
 
 \begin{table}[tbp]\centering\scriptsize
 \caption{Relative error of $\mathbf{g}$ against a 40-digit evaluation at points near and on the surface of the
@@ -136,14 +141,15 @@ the code returned NaN or infinity. \tagM}\label{tab:near2}
 \end{table}
 
 \paragraph{The controls.} A point mass at the centroid is wrong by $4\times10^{-3}$ at 1.5~m from the
-aligned cube and by $2\times10^{-10}$ at 100~m (the cube has no quadrupole), and by $9\times10^{-2}$ and
-$2\times10^{-5}$ for the plate, so for a body of this size it fails the $10^{-12}$ bar at every
-distance the closed forms pass it. The mascon of $32^3$ points is at $4\times10^{-9}$ near the aligned cube
-(it stays above $10^{-12}$ at every $n\le32$) and, having no cancellation, at $9\times10^{-16}$ at 1000~m,
-better than every closed form there; for a body whose surface is not on the lattice it is at
-$10^{-3}$ to $10^{-4}$ near the body, from the boundary voxels. This is the argument for the
-paper's own choice: closed forms near the body, moments (a sum of positive terms) beyond some tens of
-sizes (\S\ref{sec:engine}). The controls also warn about the benchmark: the point mass is exact to
+aligned cube, $2\times10^{-10}$ at 100~m and $2\times10^{-14}$ at 1000~m (the cube has no quadrupole or
+octupole), and by $9\times10^{-2}$ and $2\times10^{-5}$ at 1.5 and 100~m for the aligned plate, so it
+misses $10^{-12}$ out to 300 sizes for the cube. A mascon of $32^3$ points per side with its mass scaled
+to the volume, a sum of positive terms with no cancellation, is at $4\times10^{-9}$ near the aligned cube (it
+stays above $10^{-12}$ at every $n\le32$) and at rounding from 100 sizes ($10^{-15}$), better than every
+closed form there; for bodies whose surface is not on the lattice its error is that of the boundary
+voxels, $4\times10^{-5}$ to $6\times10^{-3}$ at 1.5~m and $9\times10^{-13}$ to $10^{-6}$ at 100~m \tagM.
+This is the argument for the paper's own choice: closed forms near the body, moments beyond some
+tens of sizes (\S\ref{sec:engine}). The controls also warn about the benchmark: the point mass is exact to
 $2\times10^{-16}$ at 100~m for the icosphere and $2\times10^{-15}$ for the regular icosahedron, whose
 low multipoles vanish by symmetry, so a far-field test on a symmetric body does not test a kernel
 \tagM.
