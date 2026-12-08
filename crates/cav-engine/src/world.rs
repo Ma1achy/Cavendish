@@ -174,9 +174,8 @@ pub struct Streaming {
     pub levels_to_the_edge: bool,
     /// Whether the camera's panes want and draw the cut (`TASK-S25-63`, [`cuts::PaneCuts`]) and not
     /// the clipmap (`cav_sim::world::clipmap`: levels in snapped boxes, the seams' band), which is
-    /// the control. Off in a bare `Streaming` (the tests of the machinery under it are the
-    /// clipmap's, and the gpu tests hand the renderer no cut); the engine turns it on
-    /// ([`crate::Engine::set_clipmap`] turns it off again, for the controls).
+    /// the control. Off by default, in a bare `Streaming` and in the engine, until the gpu tier has
+    /// run on the cut; `CAV_CUT=1` or [`crate::Engine::set_cut`] turns it on in the application.
     pub use_cut: bool,
     /// Each camera pane's cut (the nodes it wants and the renderer draws), and what is not yet known
     /// of it ([`Self::step`] makes it).

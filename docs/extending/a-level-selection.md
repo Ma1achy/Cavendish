@@ -64,6 +64,6 @@ and keep the cut between frames. To change how it does:
    the cut is a function of the camera and the setting `world.lod.error_px` alone.
 3. **The renderer** takes the list as `LodFrame::cut` and draws it as it draws any list; do not
    add a second path.
-4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_clipmap`, bare
+4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_cut(false)`, bare
    `Streaming`) for the GPU tests, a planted list for a checker (`max_level_step`).
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.

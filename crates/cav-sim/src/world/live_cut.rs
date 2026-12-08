@@ -38,8 +38,10 @@ use super::cut::{
 };
 
 /// The most nodes a cut for a window may draw: the renderer's chunk slots and brick slots
-/// (`cav_render::world::MAX_CHUNK_SLOTS`, `MAX_BRICK_SLOTS`, each 8,192; a test in `cav-render`
-/// holds them equal), so a cut within it never asks a renderer for more than it has room for.
+/// (`cav_render::world::MAX_CHUNK_SLOTS`, `MAX_BRICK_SLOTS`, each 8,192; the test
+/// `crates/cav/tests/cut_budget.rs` holds it within them), so a cut within it never asks a
+/// renderer for more than it has room for. Stand-ins and retained copies take slots too: the
+/// budget is the cut's, not the pool's whole use.
 pub const MAX_CUT_NODES: u64 = 8192;
 
 /// The most coarse bricks the memo keeps between builds (each about 400 KB while held): the

@@ -261,8 +261,15 @@ pub(super) mod tests {
     //! * **LT-1 in the application (b)**: a camera that hovers ±10 % of its distance across the
     //!   switch of a node changes the level over a probe chunk 0 times in 400 steps; control: with the
     //!   dead band off ([`PaneCuts::options`]) it changes it more than 0 times.
-    //! * **LT-2 in the application**: face neighbours in a pane's list differ by at most one level;
-    //!   control: with balance off two levels apart occur somewhere over the eyes tried.
+    //! * **LT-2 in the application**: face neighbours in a pane's list differ by at most one level
+    //!   over the eyes tried; control: the checker reads two in a planted list. **Measured, and a
+    //!   limit** (the review of PR 419): with balance off the lists are *identical* to the balanced
+    //!   ones over about forty eyes and `τ` of 1 to 64 px, on terrain and house and on a flat plain
+    //!   with a 0.2 m pole; the real `E` is about proportional to a node's size, so the Euclidean
+    //!   rule is 2:1 without the pass, and balance binds only where `E` jumps (the `wire` source of
+    //!   `cav-sim`'s `lt2_..._balance_is_what_does_it`, whose control is live). The engine passes
+    //!   `CutOptions` whole to `select` (the hover test's dead-band control proves the pass), so
+    //!   `balance` is evidenced by that test and not by an engine world.
     //! * **LT-13 in the application**: with a budget of 40 nodes the list has at most 40 nodes, `τ_eff`
     //!   is above `τ` and the list is still a partition; control: with the full budget the list is
     //!   longer and `τ_eff` is not above `τ`.
@@ -407,6 +414,17 @@ pub(super) mod tests {
             }
         }
         worst
+    }
+
+    #[test]
+    fn the_application_runs_the_whole_rule() {
+        // Pass criterion: a pane's default options are the whole rule (balance and the dead band),
+        // which the tests that turn one off then differ from (the review of PR 419).
+        let whole = PaneCuts::default().options;
+        assert!(whole.balance && whole.hysteresis, "the default is not the whole rule: {whole:?}");
+        let mut off = PaneCuts::default();
+        off.options.balance = false;
+        assert_ne!(off.options, whole, "the control does not differ");
     }
 
     #[test]

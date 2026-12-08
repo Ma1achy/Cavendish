@@ -7,7 +7,7 @@
   (allowance 0) and built in `Streaming::step`; spans `world.cut`, `world.cut_step`, counters
   `cut.nodes`, `cut.builds` (catalogue and `COUNTER_RULES` updated; scanned counters 43).
 - `Streaming::use_cut` (off in the bare struct: the control; on in `Engine::new`;
-  `Engine::set_clipmap(true)` turns it off), `LodFrame::cut`, and the renderer draws the cut
+  `CAV_CUT=1` or `Engine::set_cut(true)` turns it on in the application, which keeps the clipmap by default until the GPU tier has run on the cut), `LodFrame::cut`, and the renderer draws the cut
   through its existing list path.
 
 ## Results (CPU tiers, with controls)
@@ -28,11 +28,12 @@ are not written (see IDEAS).
 
 ## Pictures (not run here; the owner's PC)
 The town drawn from the cut near and far, with and without the `lod_cut` overlay:
+(The cut is opt-in, so `CAV_CUT=1`; without it the same commands draw the clipmap, the "before".)
 ```
-cav render town --out near.png --exec "camera 40 20 2 -60 20 20"
-cav render town --out near-cut.png --exec "camera 40 20 2 -60 20 20; debug show overlay.lod_cut on"
-cav render town --out far.png --exec "camera 0 0 0 -60 25 400"
-cav render town --out far-cut.png --exec "camera 0 0 0 -60 25 400; debug show overlay.lod_cut on"
+CAV_CUT=1 cav render town --out near.png --exec "camera 40 20 2 -60 20 20"
+CAV_CUT=1 cav render town --out near-cut.png --exec "camera 40 20 2 -60 20 20; debug show overlay.lod_cut on"
+CAV_CUT=1 cav render town --out far.png --exec "camera 0 0 0 -60 25 400"
+CAV_CUT=1 cav render town --out far-cut.png --exec "camera 0 0 0 -60 25 400; debug show overlay.lod_cut on"
 ```
 (command names checked against the console's list; the pictures themselves are not seen.)
 

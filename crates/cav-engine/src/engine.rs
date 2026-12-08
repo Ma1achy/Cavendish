@@ -366,8 +366,9 @@ impl Engine {
                 // Natively the world's chunks are made off the frame (TASK-S25-10).
                 let mut world = crate::world::Streaming::default();
                 world.set_background(true);
-                // The cameras draw the cut (TASK-S25-63); `set_clipmap` is the control.
-                world.use_cut = true;
+                // The cut (TASK-S25-63) is opt-in until the owner's PC has run the gpu tier on it
+                // (the review of PR 419): `CAV_CUT=1`, or `set_cut`. The default is the clipmap.
+                world.use_cut = std::env::var_os("CAV_CUT").is_some_and(|v| v != "0");
                 world
             },
             dropped: Vec::new(),
@@ -1939,11 +1940,11 @@ impl Engine {
         self.world.pending() == 0
     }
 
-    /// The control of the cut's tests (`TASK-S25-63`): the cameras want and draw the clipmap, as
-    /// before the cut, with `true`; the cut again with `false` (the default). Not part of the scene
-    /// and not journalled; never set in the application.
-    pub fn set_clipmap(&mut self, on: bool) {
-        self.world.use_cut = !on;
+    /// Whether the cameras want and draw the cut (`TASK-S25-63`) with `true`, or the clipmap, as
+    /// before the cut, with `false` (the default, unless `CAV_CUT=1` is set when the engine is
+    /// made). Not part of the scene and not journalled.
+    pub fn set_cut(&mut self, on: bool) {
+        self.world.use_cut = on;
         self.refresh_lods();
         self.generation += 1;
     }
