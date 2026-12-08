@@ -8,17 +8,27 @@
 //! * `cav profile schema` prints the JSON Schema of `cav-profile/1` (the committed copy is
 //!   `docs/profile/schema-1.json`).
 //!
-//! `compare`, `diff` and `calibrate` are `TASK-S25-40`'s.
+//! * `cav profile compare --a <cav> --b <cav> -- <run>` alternates two builds over pairs of the same
+//!   run and judges them by one rule; `diff <a> <b>` applies the rule to runs already made;
+//!   `calibrate` times a build against itself to find the machine's noise floor
+//!   (`compare.rs`, `noise.rs`, `commands.rs`; `TASK-S25-40`).
 
 pub mod analysis;
 pub mod collect;
+pub mod commands;
+pub mod compare;
 pub mod load;
 pub mod model;
+pub mod noise;
+pub mod pairs;
 pub mod run;
+pub mod stats;
 pub mod summary;
 pub mod text;
 pub mod trace;
 
+#[cfg(test)]
+mod compare_tests;
 #[cfg(test)]
 mod tests;
 
@@ -45,7 +55,10 @@ pub const USAGE: &str = "\
 /// A bad command line or a failed run: exit code 1, the message on stderr.
 pub fn main(rest: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = rest.split_first() else {
-        return Err(format!("profile takes run, show or schema:\n{USAGE}"));
+        return Err(format!(
+            "profile takes run, show, schema, compare, diff or calibrate:\n{USAGE}\n{}",
+            commands::USAGE
+        ));
     };
     match sub.as_str() {
         "run" => {
@@ -72,10 +85,12 @@ pub fn main(rest: &[String]) -> Result<i32, String> {
             print!("{}", schema_text());
             Ok(0)
         }
-        "compare" | "diff" | "calibrate" => {
-            Err(format!("`cav profile {sub}` is not built yet (TASK-S25-40)"))
+        "compare" => commands::compare(rest),
+        "diff" => commands::diff(rest),
+        "calibrate" => commands::calibrate(rest),
+        other => {
+            Err(format!("`{other}` is not a profile command: run, show, schema, compare, diff or calibrate"))
         }
-        other => Err(format!("`{other}` is not a profile command: run, show or schema")),
     }
 }
 

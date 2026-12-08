@@ -30,6 +30,9 @@ use crate::bench;
 /// The `wgpu` the workspace pins (`Cargo.toml`; a test keeps the two equal).
 pub const WGPU_VERSION: &str = "30.0.2";
 
+/// The environment variable that plants a slowdown in one span (`span.name:+50%`).
+pub const PLANT_ENV: &str = "CAV_PROF_PLANT";
+
 /// The script a run plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Script {
@@ -335,9 +338,17 @@ pub fn run(a: &RunArgs) -> Result<Summary, String> {
         return Err("this binary was built without the `prof` feature: there is nothing to profile".into());
     }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+    // A planted slowdown (`CAV_PROF_PLANT=read.walk:+50%`): a known, real difference for
+    // `cav profile compare` to find (PR-S2). It is recorded in the summary's params.
+    let plant = std::env::var(PLANT_ENV).ok().filter(|v| !v.is_empty());
+    let planted =
+        plant.as_deref().map(cav_prof::parse_plant).transpose().map_err(|e| format!("{PLANT_ENV}: {e}"))?;
     let sampler = LoadSampler::start();
     cav_prof::reset();
     cav_prof::set_state(if a.detail { State::Detail } else { State::Spans });
+    if let Some((name, fraction)) = &planted {
+        cav_prof::set_plant(name, *fraction);
+    }
     cav_prof::tag!("scene", &a.scene);
     cav_prof::tag!("script", a.script.mode().as_str());
     let collector = Collector::start();
@@ -347,6 +358,7 @@ pub fn run(a: &RunArgs) -> Result<Summary, String> {
     let wall_s = started.elapsed().as_secs_f64();
     let capture = collector.finish();
     cav_prof::set_state(State::Off);
+    cav_prof::clear_plant();
     let load = sampler.finish();
     let played = match played {
         Ok(played) => played,
@@ -381,6 +393,9 @@ pub fn run(a: &RunArgs) -> Result<Summary, String> {
     let mut params = played.params;
     params.insert("frames_asked".into(), a.frames.to_string());
     params.insert("state".into(), if a.detail { "detail" } else { "spans" }.into());
+    if let Some(spec) = plant {
+        params.insert("plant".into(), spec);
+    }
     if matches!(a.script, Script::Flythrough { .. }) {
         params.insert("read_mode".into(), if a.read_beside { "beside" } else { "off" }.into());
         params.insert("size".into(), format!("{}x{}", a.size[0], a.size[1]));
