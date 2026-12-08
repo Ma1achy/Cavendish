@@ -202,7 +202,9 @@ impl Source for Root {
 /// Everything about one body on one lattice that a read needs.
 struct Lattice {
     tree: VoxTree,
-    solids: Vec<PieceSolid>,
+    /// The cut cells' exact pieces; `None` where the engine declines them (more than
+    /// `MAX_PIECE_TRIANGLES` triangles at this pitch), when only `Second`, `Centroid` and the root read.
+    solids: Option<Vec<PieceSolid>>,
 }
 
 fn build(body: &Body, h: f64, placement: [f64; 3]) -> Lattice {
@@ -210,12 +212,16 @@ fn build(body: &Body, h: f64, placement: [f64; 3]) -> Lattice {
     let tree =
         voxelise_cut(&body.mesh, &lattice(&body.mesh, h, placement), Weight::Density(DENSITY), 0, unbounded)
             .expect("voxelised");
-    let solids = piece_solids(&body.mesh, &tree).expect("pieces");
+    let solids = match piece_solids(&body.mesh, &tree) {
+        Ok(solids) => Some(solids),
+        Err(e) if e.0.contains("more than") => None,
+        Err(e) => panic!("pieces: {e:?}"),
+    };
     Lattice { tree, solids }
 }
 
 fn pieces(l: &Lattice, reach: f64, octupole: bool) -> TreeBody<Zero> {
-    TreeBody::with_pieces_within(&l.tree, l.solids.clone(), reach, octupole, zero as Zero)
+    TreeBody::with_pieces_within(&l.tree, l.solids.clone().expect("pieces"), reach, octupole, zero as Zero)
 }
 
 fn root(l: &Lattice, body: &Body, order: usize, bound: bool, late: usize) -> Root {
@@ -339,8 +345,19 @@ fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
     let mut out = Vec::new();
     let second = TreeBody::read_as(&l.tree, Representation::Second, zero as Zero);
     let centroid = TreeBody::read_as(&l.tree, Representation::Centroid, zero as Zero);
-    let rungs: Vec<(f64, TreeBody<Zero>, TreeBody<Zero>)> =
-        REACHES.iter().map(|&r| (r, pieces(&l, r, false), pieces(&l, r, true))).collect();
+    let have = l.solids.is_some();
+    let rungs: Vec<(f64, TreeBody<Zero>, TreeBody<Zero>)> = if have {
+        REACHES.iter().map(|&r| (r, pieces(&l, r, false), pieces(&l, r, true))).collect()
+    } else {
+        out.push(record(&[
+            ("body", text(&body.name)),
+            ("h", num(h)),
+            ("p", p.to_string()),
+            ("variant", text("nopieces")),
+            ("cuts", cuts.to_string()),
+        ]));
+        Vec::new()
+    };
     for direction in 0..directions {
         for (family, d, clearance) in towers(body, direction) {
             let t = tower(d, direction);
@@ -398,6 +415,9 @@ fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
                 out.push(common("root", &[("order", order.to_string())], got, Some(b)));
             }
             for tau in TAUS {
+                if !have && root3.1 > tau {
+                    continue;
+                }
                 let (kind, reach, phase, bound) = if root3.1 <= tau {
                     (0, 0.0, root3.0, root3.1)
                 } else {
@@ -442,7 +462,7 @@ fn cost(body: &Body, h: f64) -> Vec<String> {
         reader.instrument().kick_velocity().abs() * reader.instrument().half_sequence,
         zero as Zero,
     );
-    let rungs = ladder(&l);
+    let rungs = if l.solids.is_some() { ladder(&l) } else { Vec::new() };
     for (family, d, clearance) in towers(body, 0) {
         let t = tower(d, 0);
         let mut row = |variant: &str, extra: &[(&str, String)], us: f64| {
@@ -472,7 +492,7 @@ fn cost(body: &Body, h: f64) -> Vec<String> {
             );
         }
         // The octupole's cost: the same reads without it, at the reaches that matter.
-        for reach in [0.0, 3.0, 12.0] {
+        for reach in [0.0, 3.0, 12.0].into_iter().filter(|_| !rungs.is_empty()) {
             let plain = pieces(&l, reach, false);
             row(
                 "pieces",
@@ -485,7 +505,7 @@ fn cost(body: &Body, h: f64) -> Vec<String> {
             &[("order", "3".into())],
             time(&|| gradiometer(reader.read(t, &root(&l, body, 3, false, 0), 10.0))),
         );
-        for tau in TAUS {
+        for tau in TAUS.into_iter().filter(|_| !rungs.is_empty()) {
             row("layered", &[("tau", num(tau))], time(&|| layered(&reader, &l, &rungs, body, t, tau).phase));
         }
     }
