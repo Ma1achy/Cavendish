@@ -295,7 +295,20 @@ impl TowerClock {
             if cap == 0 {
                 return Ok(0);
             }
-            let mut chunk = 0usize;
+            // A run that ends inside the first chunk is found by scanning, one increment a step,
+            // with no checkpoint made: a piece of two shots costs two increments, not a chunk's
+            // 2¹⁶ (a tower with a thousand pieces counts each of them).
+            {
+                let (mut k, mut sum) = (0u64, 0i128);
+                while k < cap.min(CHECKPOINT_EVERY) && time_of(self.start_ticks + sum) < self.duration {
+                    sum += self.increment(k);
+                    k += 1;
+                }
+                if k < CHECKPOINT_EVERY || k >= cap {
+                    return Ok(k);
+                }
+            }
+            let mut chunk = 1usize;
             loop {
                 let first = chunk as u64 * CHECKPOINT_EVERY;
                 if first >= cap {
@@ -716,6 +729,31 @@ mod tests {
     /// to 3 · 2¹⁶ + 5 (past three checkpoints), in any order of asking. The test's sum is made
     /// independently: `x · 2⁶⁴ as i128` of the `f64` increment. Control: an `f64` running sum of
     /// the same increments is not the exact sum's time at the last shot.
+    /// Review of PR 414, round 3, IMPORTANT 1. Criterion, written before the fix: counting a
+    /// walk-jittered run that ends inside the first chunk of 2¹⁶ shots makes **no checkpoint** (the
+    /// work is the shots' own increments, not a chunk's), and the count is the one the chunked path
+    /// gives. Control: the same walk on a timeline long enough to pass the first chunk does make
+    /// one (so the counter of checkpoints sees the chunked path), and the short counts equal the
+    /// counts found by launching shot by shot.
+    #[test]
+    fn counting_a_short_walk_makes_no_checkpoint() {
+        for duration in [0.0, 3.0, 8.0, 41.0, 1000.0] {
+            let clock = TowerClock::new(&walk(0.1, JitterKind::Positive), 2.0, duration);
+            let n = clock.count().unwrap();
+            assert_eq!(
+                clock.checkpoints.lock().unwrap().len(),
+                1,
+                "a run of {n} shots makes no checkpoint (duration {duration})"
+            );
+            // The same count by the definition: the shots whose place is before the end.
+            let by_hand = (0..).take_while(|&k| clock.place(k) < Time::from_seconds(duration)).count() as u64;
+            assert_eq!(n, by_hand, "duration {duration}");
+        }
+        let long = TowerClock::new(&walk(0.1, JitterKind::Positive), 2.0, 5.0 * CHECKPOINT_EVERY as f64);
+        let _ = long.count().unwrap();
+        assert!(long.checkpoints.lock().unwrap().len() > 1, "a long run does use its checkpoints");
+    }
+
     #[test]
     fn a_walk_is_its_exact_sum_through_the_checkpoints() {
         let schedule = walk(0.6, JitterKind::Symmetric);

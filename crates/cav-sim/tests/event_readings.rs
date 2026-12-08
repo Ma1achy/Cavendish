@@ -690,3 +690,37 @@ fn measured_the_cost_of_resolving_a_reading_rule() {
     let _ = read::signal(&plain_scene).unwrap();
     println!("the whole read of the {} shots: {:.4} s", plain.count(0), start.elapsed().as_secs_f64());
 }
+
+/// Review of PR 414, round 3, IMPORTANT 1. Criterion, written before the fix: a tower with 200
+/// `Schedule` pieces, each a walk jitter (the reference scripts' model), resolves in seconds, not
+/// minutes: the cost is the shots the pieces hold, not 2¹⁶ increments a piece (measured before the
+/// fix: 13 s in release for these 200 pieces, quadratic in them). The bound, 10 s in a debug
+/// build, is under half what the old path took there (20.3 s measured with the fix removed, the
+/// test red) and a thousand times what this takes (0.01 s); the structural control (no checkpoint is made for a short walk) is
+/// `timing::tests::counting_a_short_walk_makes_no_checkpoint`, which fails on the old path. The
+/// resolved scene has all 200 pieces and the shots run on across them.
+#[test]
+fn many_walk_pieces_resolve_quickly() {
+    let n = 200usize;
+    let walk = ScheduleOverride {
+        jitter: Some(Some(JitterSpec { model: JitterModel::Walk, kind: JitterKind::Positive, delta: 0.1 })),
+        ..ScheduleOverride::default()
+    };
+    let rules = (0..n)
+        .map(|i| {
+            rule(
+                &format!("walk {i}"),
+                Condition::At(Time::from_seconds(4.0 * i as f64 + 4.0)),
+                vec![Action::Schedule { tower: TOWER.into(), schedule: Box::new(walk.clone()) }],
+            )
+        })
+        .collect();
+    let scene = base(4.0 * n as f64 + 100.0, vec![], rules);
+    let start = std::time::Instant::now();
+    let resolved = scene.resolved().unwrap().into_owned();
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(resolved.array.schedule_pieces(0).len(), n);
+    assert!(took < 10.0, "200 walk pieces took {took} s to resolve");
+    let shots = read::shots(&resolved).unwrap();
+    assert!(shots.count(0) > 4 * n / 2, "the shots run on across the pieces");
+}

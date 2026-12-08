@@ -53,3 +53,7 @@ A block of the tower's shots (256; `with_block` varies it in a test) is read tog
 - **MINOR 1:** the apply-time `check_joins` is kept for its message (it names the rule and the instant); `a_schedule_piece_never_launches_into_a_shot_in_flight` now asserts the refusal names the rule `slow`, and fails with that call removed.
 - **MINOR 2:** measured (§7.4): 0.11 s to resolve the 10⁴-shot scene, about 53,000 shots/s, release, wall clock.
 - **MINOR 3:** `JOIN_SLACK` says it is `2.0_f64.powi(-30)`, written out because `powi` is not `const`.
+
+## Review of PR 414 (round 3): what changed
+- **IMPORTANT 1, many walk-jittered `Schedule` pieces were quadratic (minutes): fixed.** The cause: `TowerClock::counted` made a whole checkpoint chunk (2¹⁶ keyed increments) to count even a two-shot piece, and `PiecedClock::of` counts every earlier piece, rebuilt per firing. A run that ends inside the first chunk is now counted by scanning (no checkpoint), the same count by definition. Tests: `timing::tests::counting_a_short_walk_makes_no_checkpoint` (no checkpoint after counting short walks, the count equal to the by-definition count; control: a long run does use checkpoints; red with the fix removed) and `many_walk_pieces_resolve_quickly` (200 walk pieces: 0.01 s; 20.3 s in debug with the fix removed, red against the 10 s bound).
+- **MINOR 1:** §7.4 now says what was and was not measured (one rule; many pieces before and after; the per-firing rebuild remains and is not measured).
