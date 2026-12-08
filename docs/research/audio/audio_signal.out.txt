@@ -1,0 +1,26 @@
+F1  error of the delay-line Doppler render against the exact retarded-time signal (dB re signal), window t in [-0.5, 0.5] s:
+      1000 Hz  nearest    -28.5 dB
+      1000 Hz  linear     -56.2 dB
+      1000 Hz  cubic     -106.2 dB
+      1000 Hz  sinc16     -74.4 dB
+      6000 Hz  nearest    -13.0 dB
+      6000 Hz  linear     -25.2 dB
+      6000 Hz  cubic      -44.4 dB
+      6000 Hz  sinc16     -71.4 dB
+F1  instantaneous frequency at t = -0.9 s: measured 1061.69 Hz, expected f c/(c + v_r) = 1061.52 Hz (v_r = -19.9 m/s)
+F2  splatter (energy > 100 Hz from the 1 kHz line, dB re the carrier) of a -20 dB gain change, 100 ms window:
+    ramp   0 ms (raised cosine):   -16.8 dB
+    ramp   1 ms (raised cosine):   -18.0 dB
+    ramp   5 ms (raised cosine):   -24.6 dB
+    ramp  20 ms (raised cosine):   -53.8 dB
+    ramp  50 ms (raised cosine):   -69.0 dB
+F3  determinism of the render:
+    (a) same inputs twice: True
+    (b) device callback 64             : identical bytes = True
+    (b) device callback 128            : identical bytes = True
+    (b) device callback 480            : identical bytes = True
+    (b) device callback 1000           : identical bytes = True
+    (b) device callback random 1..1500 : identical bytes = True
+    (c) control, FFT convolver with block 128 vs 256: bit identical = False; max |diff| 2.13e-14
+    (d) control, float32 vs float64 render: max |diff| 5.96e-08
+    (e) control, sum of 64 sources in two orders: bit identical = False; max |diff| 2.84e-14
