@@ -496,7 +496,12 @@ impl PiecedClock {
     ///
     /// # Errors
     /// When an earlier piece's shots cannot be counted ([`TowerClock::count`]).
-    pub fn new(array: &crate::spec::ArraySpec, tower: usize, cycle: f64, duration: f64) -> Result<Self, String> {
+    pub fn new(
+        array: &crate::spec::ArraySpec,
+        tower: usize,
+        cycle: f64,
+        duration: f64,
+    ) -> Result<Self, String> {
         Self::of(&clock_pieces(array, tower, duration), cycle)
     }
 

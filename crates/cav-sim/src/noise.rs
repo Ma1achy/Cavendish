@@ -786,13 +786,17 @@ impl NoiseModel {
         }
         let instrument = array.instrument_of(n);
         let shortest = array.schedule.shortest_cycle(instrument.cycle);
-        Ok(Some(TowerNoise::compile(n, noise, instrument.cycle, shortest).map_err(|e| format!("array.towers[{n}].{e}"))?))
+        Ok(Some(
+            TowerNoise::compile(n, noise, instrument.cycle, shortest)
+                .map_err(|e| format!("array.towers[{n}].{e}"))?,
+        ))
     }
 
     /// Whether no tower has any noise, from the start or after a rule.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.towers.iter().all(Option::is_none) && self.later.values().all(|v| v.iter().all(|p| p.1.is_none()))
+        self.towers.iter().all(Option::is_none)
+            && self.later.values().all(|v| v.iter().all(|p| p.1.is_none()))
     }
 
     /// How many pieces of noise a rule left tower `tower` (from 0): 0 for a tower whose noise never

@@ -207,7 +207,8 @@ impl Shots {
         range: std::ops::Range<u64>,
     ) -> Self {
         let towers = spec.array.towers.len();
-        let flights: Vec<f64> = (0..towers).map(|d| 2.0 * spec.array.instrument_of(d).half_sequence).collect();
+        let flights: Vec<f64> =
+            (0..towers).map(|d| 2.0 * spec.array.instrument_of(d).half_sequence).collect();
         let flight = flights[tower];
         let (mut times, mut valid) = (Vec::new(), Vec::new());
         for (k, launch) in clock.launches(range.clone()) {

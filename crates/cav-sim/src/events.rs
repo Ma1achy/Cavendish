@@ -304,7 +304,9 @@ impl Action {
     #[must_use]
     pub fn body(&self) -> Option<&str> {
         match self {
-            Self::Spawn(_) | Self::Schedule { .. } | Self::Noise { .. } | Self::Record(_) | Self::Mark(_) => None,
+            Self::Spawn(_) | Self::Schedule { .. } | Self::Noise { .. } | Self::Record(_) | Self::Mark(_) => {
+                None
+            }
             Self::Remove { body }
             | Self::Motion { body, .. }
             | Self::Impulse { body, .. }

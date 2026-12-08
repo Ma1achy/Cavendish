@@ -26,8 +26,6 @@
 //! ## What it may depend on
 //! `cav-core` and the schedule and noise types of this crate.
 
-use std::collections::BTreeMap;
-
 use cav_core::time::Time;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -105,6 +103,8 @@ pub struct Mark {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TowerPieces {
+    /// The tower's number in the array, from 0.
+    pub tower: usize,
     /// Changes of the tower's clock, in time order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 4096))]
@@ -119,9 +119,10 @@ pub struct TowerPieces {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pieces {
-    /// Towers (by number, from 0) with pieces of their own.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub towers: BTreeMap<usize, TowerPieces>,
+    /// The towers with pieces of their own, each once, in the order of their numbers (a list and
+    /// not a map, so that every field can be edited by its path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub towers: Vec<TowerPieces>,
     /// Whether the array records, from instants on, in time order (it records until the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 4096))]
@@ -133,10 +134,28 @@ pub struct Pieces {
 }
 
 impl Pieces {
+    /// Tower `tower`'s pieces, if it has any.
+    #[must_use]
+    pub fn tower(&self, tower: usize) -> Option<&TowerPieces> {
+        self.towers.binary_search_by_key(&tower, |t| t.tower).ok().map(|at| &self.towers[at])
+    }
+
+    /// Tower `tower`'s pieces, made (in its place in the order) if it has none.
+    pub fn tower_mut(&mut self, tower: usize) -> &mut TowerPieces {
+        let at = match self.towers.binary_search_by_key(&tower, |t| t.tower) {
+            Ok(at) => at,
+            Err(at) => {
+                self.towers.insert(at, TowerPieces { tower, ..TowerPieces::default() });
+                at
+            }
+        };
+        &mut self.towers[at]
+    }
+
     /// Whether there is nothing here (so a scene leaves the field out).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.towers.values().all(|t| t.schedule.is_empty() && t.noise.is_empty())
+        self.towers.iter().all(|t| t.schedule.is_empty() && t.noise.is_empty())
             && self.record.is_empty()
             && self.marks.is_empty()
     }
@@ -154,13 +173,13 @@ impl ArraySpec {
     /// Tower `tower`'s schedule pieces (none when the rules wrote none).
     #[must_use]
     pub fn schedule_pieces(&self, tower: usize) -> &[SchedulePiece] {
-        self.pieces.as_ref().and_then(|p| p.towers.get(&tower)).map_or(&[], |t| t.schedule.as_slice())
+        self.pieces.as_ref().and_then(|p| p.tower(tower)).map_or(&[], |t| t.schedule.as_slice())
     }
 
     /// Tower `tower`'s noise pieces (none when the rules wrote none).
     #[must_use]
     pub fn noise_pieces(&self, tower: usize) -> &[NoisePiece] {
-        self.pieces.as_ref().and_then(|p| p.towers.get(&tower)).map_or(&[], |t| t.noise.as_slice())
+        self.pieces.as_ref().and_then(|p| p.tower(tower)).map_or(&[], |t| t.noise.as_slice())
     }
 
     /// Whether the array records a shot read out at `readout` (see [`Pieces::recorded_at`]).
@@ -215,14 +234,18 @@ pub fn validate(spec: &crate::spec::SceneSpec) -> Result<(), SpecError> {
         }
         Ok(())
     };
-    for (&tower, own) in &pieces.towers {
+    for (n, own) in pieces.towers.iter().enumerate() {
+        let tower = own.tower;
+        let at = format!("array.pieces.towers[{n}]");
         if tower >= array.towers.len() {
             return fail(format!(
-                "array.pieces.towers.{tower}: there is no tower {tower} (the array has {})",
+                "{at}.tower: there is no tower {tower} (the array has {})",
                 array.towers.len()
             ));
         }
-        let at = format!("array.pieces.towers.{tower}");
+        if n > 0 && pieces.towers[n - 1].tower >= tower {
+            return fail(format!("{at}.tower: towers are listed once each, in the order of their numbers"));
+        }
         instants(&format!("{at}.schedule"), own.schedule.iter().map(|p| p.at).collect())?;
         instants(&format!("{at}.noise"), own.noise.iter().map(|p| p.at).collect())?;
         let instrument = array.instrument_of(tower);
@@ -240,12 +263,19 @@ pub fn validate(spec: &crate::spec::SceneSpec) -> Result<(), SpecError> {
     instants("array.pieces.record", pieces.record.iter().map(|p| p.at).collect())?;
     instants("array.pieces.marks", pieces.marks.iter().map(|m| m.at).collect())?;
     for (k, mark) in pieces.marks.iter().enumerate() {
-        crate::spec::short(&format!("array.pieces.marks[{k}].label"), &mark.label, crate::spec::limits::LABEL)?;
+        crate::spec::short(
+            &format!("array.pieces.marks[{k}].label"),
+            &mark.label,
+            crate::spec::limits::LABEL,
+        )?;
         if mark.label.trim().is_empty() {
             return fail(format!("array.pieces.marks[{k}].label: must not be empty"));
         }
         if mark.at > limit + 1.0e6 {
-            return fail(format!("array.pieces.marks[{k}].at: {} s is long past the timeline's end", mark.at));
+            return fail(format!(
+                "array.pieces.marks[{k}].at: {} s is long past the timeline's end",
+                mark.at
+            ));
         }
     }
     Ok(())

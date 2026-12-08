@@ -518,7 +518,7 @@ impl<'a> State<'a> {
 
     /// Tower `n`'s pieces.
     fn pieces_of(&mut self, n: usize) -> &mut crate::pieces::TowerPieces {
-        self.array_pieces().towers.entry(n).or_default()
+        self.array_pieces().tower_mut(n)
     }
 
     fn fresh_label(&self, base: &str) -> String {
@@ -591,7 +591,10 @@ impl<'a> State<'a> {
                 let n = self.tower(tower)?;
                 let pieces = self.pieces_of(n);
                 if pieces.schedule.len() >= crate::pieces::MAX_PIECES {
-                    return Err(format!("tower `{tower}` would hold more than {} schedule pieces", crate::pieces::MAX_PIECES));
+                    return Err(format!(
+                        "tower `{tower}` would hold more than {} schedule pieces",
+                        crate::pieces::MAX_PIECES
+                    ));
                 }
                 pieces.schedule.push(crate::pieces::SchedulePiece { at, schedule: (**schedule).clone() });
                 self.scheduled.insert(tower.clone());
@@ -600,21 +603,30 @@ impl<'a> State<'a> {
                 let n = self.tower(tower)?;
                 let pieces = self.pieces_of(n);
                 if pieces.noise.len() >= crate::pieces::MAX_PIECES {
-                    return Err(format!("tower `{tower}` would hold more than {} noise pieces", crate::pieces::MAX_PIECES));
+                    return Err(format!(
+                        "tower `{tower}` would hold more than {} noise pieces",
+                        crate::pieces::MAX_PIECES
+                    ));
                 }
                 pieces.noise.push(crate::pieces::NoisePiece { at, noise: (**noise).clone() });
             }
             Action::Record(on) => {
                 let pieces = self.array_pieces();
                 if pieces.record.len() >= crate::pieces::MAX_PIECES {
-                    return Err(format!("the record would hold more than {} changes", crate::pieces::MAX_PIECES));
+                    return Err(format!(
+                        "the record would hold more than {} changes",
+                        crate::pieces::MAX_PIECES
+                    ));
                 }
                 pieces.record.push(crate::pieces::RecordPiece { at, on: *on });
             }
             Action::Mark(label) => {
                 let pieces = self.array_pieces();
                 if pieces.marks.len() >= crate::pieces::MAX_PIECES {
-                    return Err(format!("the dataset would hold more than {} marks", crate::pieces::MAX_PIECES));
+                    return Err(format!(
+                        "the dataset would hold more than {} marks",
+                        crate::pieces::MAX_PIECES
+                    ));
                 }
                 pieces.marks.push(crate::pieces::Mark { at, label: label.clone() });
             }

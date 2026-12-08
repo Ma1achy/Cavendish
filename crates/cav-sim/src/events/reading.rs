@@ -80,7 +80,13 @@ impl Shotline {
                 crate::read::MAX_SHOTS
             ));
         }
-        Ok(Self { tower, clock, flight: 2.0 * instrument.half_sequence, offset: scene.array.towers[tower].timing.offset, count })
+        Ok(Self {
+            tower,
+            clock,
+            flight: 2.0 * instrument.half_sequence,
+            offset: scene.array.towers[tower].timing.offset,
+            count,
+        })
     }
 
     /// When the tower reads shot `k` out: the launch, 2T and the tower's offset, as the signal has it.
@@ -109,7 +115,9 @@ impl Shotline {
             ReadingChannel::Gradiometer => signal.gradiometer[at..].to_vec(),
             ReadingChannel::Lower => signal.lower[at..].to_vec(),
             ReadingChannel::Upper => signal.upper[at..].to_vec(),
-            ReadingChannel::Targets => signal.part(crate::channels::Part::Targets).into_owned()[at..].to_vec(),
+            ReadingChannel::Targets => {
+                signal.part(crate::channels::Part::Targets).into_owned()[at..].to_vec()
+            }
         };
         Ok((0..shots.count(self.tower))
             .map(|i| (shots.readout(self.tower, i), shots.taken(self.tower, i).then_some(values[i])))
