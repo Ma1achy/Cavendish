@@ -10,6 +10,8 @@
 //! allowance is drawn **as a leaf with `E = 0`**, the way a node that cannot be made at all is
 //! ([`CutSource::failures`]): the cut stays a partition, the region is drawn by the node it has,
 //! and the node is counted in [`LiveRun::provisional`] so that the caller asks again next frame.
+//! A node that cannot be made at all is counted once in [`CutSource::failures`] and kept as an exact
+//! leaf: it is not provisional, and nothing waits for it.
 //! With enough allowance the cut is exactly [`super::cut::select`] over a [`super::cut::WorldCut`]
 //! (the test `a_live_cut_with_all_it_needs_is_the_world_cut`).
 //!
@@ -177,8 +179,10 @@ impl CutSource for LiveCut {
                 cost: 1,
             },
             Err(_) => {
+                // Drawn as it is, counted once and remembered: the caller must not wait for a node
+                // that cannot be made (a world over its caps does not heal).
                 self.failed.set(self.failed.get() + 1);
-                return NodeInfo { empty: false, error: 0, cost: 1 };
+                NodeInfo { empty: false, error: 0, cost: 1 }
             }
         };
         self.memo.borrow_mut().insert((level, key), info);

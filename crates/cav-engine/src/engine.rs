@@ -366,6 +366,8 @@ impl Engine {
                 // Natively the world's chunks are made off the frame (TASK-S25-10).
                 let mut world = crate::world::Streaming::default();
                 world.set_background(true);
+                // The cameras draw the cut (TASK-S25-63); `set_clipmap` is the control.
+                world.use_cut = true;
                 world
             },
             dropped: Vec::new(),
@@ -1857,6 +1859,11 @@ impl Engine {
         if streamed {
             self.generation += 1;
         }
+        // A cut that learnt a node's error wants other chunks and bricks (and draws other nodes).
+        if self.world.take_cut_dirty() {
+            self.refresh_lods();
+            self.generation += 1;
+        }
         let arrived = self.forward.poll();
         let compared = self.compare.as_mut().is_some_and(|(_, forward)| forward.poll().0);
         if compared {
@@ -1920,11 +1927,25 @@ impl Engine {
             if self.world.step(crate::world::MAX_BUILDS_PER_POLL, f64::INFINITY) {
                 self.generation += 1;
             }
+            // The cut was completed by the step: the cameras want what it draws.
+            if self.world.take_cut_dirty() {
+                self.refresh_lods();
+                self.generation += 1;
+            }
         }
         for note in self.world.take_notes() {
             self.log.push(Level::Warn, Subsystem::Render, note);
         }
         self.world.pending() == 0
+    }
+
+    /// The control of the cut's tests (`TASK-S25-63`): the cameras want and draw the clipmap, as
+    /// before the cut, with `true`; the cut again with `false` (the default). Not part of the scene
+    /// and not journalled; never set in the application.
+    pub fn set_clipmap(&mut self, on: bool) {
+        self.world.use_cut = !on;
+        self.refresh_lods();
+        self.generation += 1;
     }
 
     /// The world's streaming: what is resident and queued, its cache and its picture's bands.
@@ -2005,6 +2026,9 @@ impl Engine {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
         self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
+        // The cut each camera draws, for the renderer (the streaming wants the same nodes).
+        let world = &self.world;
+        self.lods.set_cuts(|pane| world.cut_list(pane).map(<[_]>::to_vec));
     }
 
     fn took(&mut self, (signal, reading): (bool, bool)) -> bool {

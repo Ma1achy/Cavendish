@@ -155,6 +155,9 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("engine.commands", "engine", "commands"),
     // Streaming, meshing, and GPU draw/upload (deterministic when drained, state when async)
     work_when_drained("stream.made", "stream", "chunks"),
+    // The cameras' cuts (`TASK-S25-63`): made when a view moves and as the streaming learns a node's error.
+    work_when_drained("cut.nodes", "cut", "nodes"),
+    work_when_drained("cut.builds", "cut", "bricks"),
     work_when_drained("mesh.chunks_meshed", "mesh", "chunks"),
     work_when_drained("mesh.vertices", "mesh", "vertices"),
     work_when_drained("gpu.passes", "gpu", "passes"),
