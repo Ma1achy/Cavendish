@@ -24,9 +24,12 @@ lint) and held to its Rust twin; the three `gpu_voxel_colour` tests and the pict
   re-mesh changes nothing. The table is a 512-row uniform at binding 6 of bind group 0, written only for a pane whose
   look has the layer and whose world has a rule (`rules_on`), so the data look writes nothing and its branch is not taken.
 - **The twin** (`cav-render/src/voxel_colour.rs`): the same arithmetic in `f32`, in the same order.
-- **The town** (`cav-sim/src/dev.rs`, so `stress-1e10` too; both `.ron` files rewritten from the builder, the diff is the
-  rules and one added material): ground jitter 0.12 with rock on its steep faces, concrete 0.06, asphalt 0.05, brick 0.12.
-  `rock` is no piece's material, only the ground's blend target.
+- **A scene to look at**: `town-colour` (`cav-sim/src/dev.rs`, `scenes/dev/town-colour.ron`): `town` with ground jitter 0.12
+  and rock on its steep faces, concrete 0.06, asphalt 0.05, brick 0.12, and a `rock` material that is no piece's, only the
+  ground's blend target. A scene of its own so that `town`'s and `stress-1e10`'s files and the **anchored bytes** of
+  `folders_save_and_cost_nothing_unused` are untouched (a first attempt that put the rules on `town` moved that hash and
+  was backed out; the new scene is listed in the test's `ADDED_SINCE_THE_ANCHOR`, as `thin3d` is: no value was moved).
+  In the data look it is the picture of `town`.
 
 ## Criteria (written before measuring) and results
 
@@ -57,8 +60,8 @@ lint) and held to its Rust twin; the three `gpu_voxel_colour` tests and the pict
    material's. In `plan/IDEAS.md`.
 5. **The layer applies in every draw style**, not only the shaded one: it is a colour, not a light.
 6. **Heights are f32 metres from the world's origin plane**: exact to a millimetre within 10 km of it.
-7. The `town` and `stress-1e10` files gained rules and a `rock` material; their world hash changed, so a cache keyed by it
-   is rebuilt once. The data look's pictures do not change.
+7. `town-colour` is a new library scene (a second copy of `town`'s world in the library); `ADDED_SINCE_THE_ANCHOR` in
+   `spec.rs` gained its name, the sanctioned way for a new scene (no hash value was changed).
 
 ## For the coordinator on the owner's PC
 
@@ -71,12 +74,12 @@ existing `gpu_look` and the world's golden `gpu_*` (the data look must not move 
 Before (the data look, as today) and after (the beauty look); near, far and the town. From the repository's root:
 
 ```
-cav render town --out docs/slices/S21/s21-05-near-before.png --size 1280x720 --exec "style shaded; camera 0 12 1 200 25 8"
-cav render town --out docs/slices/S21/s21-05-near-after.png  --size 1280x720 --exec "style shaded; lighting beauty; camera 0 12 1 200 25 8"
-cav render town --out docs/slices/S21/s21-05-far-before.png  --size 1280x720 --exec "style shaded; camera 0 0 5 215 30 160"
-cav render town --out docs/slices/S21/s21-05-far-after.png   --size 1280x720 --exec "style shaded; lighting beauty; camera 0 0 5 215 30 160"
-cav render town --out docs/slices/S21/s21-05-town-before.png --size 1280x720 --exec "style shaded; camera -34 40 8 215 25 90"
-cav render town --out docs/slices/S21/s21-05-town-after.png  --size 1280x720 --exec "style shaded; lighting beauty; camera -34 40 8 215 25 90"
+cav render town-colour --out docs/slices/S21/s21-05-near-before.png --size 1280x720 --exec "style shaded; camera 0 12 1 200 25 8"
+cav render town-colour --out docs/slices/S21/s21-05-near-after.png  --size 1280x720 --exec "style shaded; lighting beauty; camera 0 12 1 200 25 8"
+cav render town-colour --out docs/slices/S21/s21-05-far-before.png  --size 1280x720 --exec "style shaded; camera 0 0 5 215 30 160"
+cav render town-colour --out docs/slices/S21/s21-05-far-after.png   --size 1280x720 --exec "style shaded; lighting beauty; camera 0 0 5 215 30 160"
+cav render town-colour --out docs/slices/S21/s21-05-town-before.png --size 1280x720 --exec "style shaded; camera -34 40 8 215 25 90"
+cav render town-colour --out docs/slices/S21/s21-05-town-after.png  --size 1280x720 --exec "style shaded; lighting beauty; camera -34 40 8 215 25 90"
 ```
 
 The `camera` arguments are `x y z yaw pitch distance` (target in metres, angles in degrees): adjust them if a view
