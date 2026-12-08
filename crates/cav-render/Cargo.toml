@@ -22,6 +22,7 @@ wgpu.workspace = true
 
 [dev-dependencies]
 cav-memtest.workspace = true
+naga.workspace = true
 cav-validate.workspace = true
 
 [lints]

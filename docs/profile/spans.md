@@ -110,6 +110,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `lod.cuts` | `lod` | `cuts` | `work` | `work` | `work` | `work` | `work` | A pane's LOD cut and world overlay boxes made (about 0.1 µs each, under a span's grain) |
 | `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
 | `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
+| `light.volume_fills` | `light` | `fills` | `work` | `work` | `work` | `work` | `work` | Fill dispatches the GPU light volume recorded in a frame (`LightVolume::fill`) |
+| `light.volume_cells` | `light` | `cells` | `work` | `work` | `work` | `work` | `work` | Clipmap cells the GPU light volume computed (entering slabs only; a scrolled cell is not recomputed) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `events.readings` | `events` | `readings` | `work` | `work` | `work` | `work` | `work` | Tower shots read while looking for the shot at which a `Reading` condition is first past its level (a block at a time, up to the next other firing) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
