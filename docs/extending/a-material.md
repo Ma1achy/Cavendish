@@ -60,6 +60,29 @@ body's sparse `GlowSidecar` (`Extras::glow`, `Cube::glow`). The **data look neve
 it**: its draw cannot see the buffer, and a field's colour map reaches the screen unchanged.
 Nothing is lit by it yet; the light is S21-08 onwards (`docs/research/emissive-light.md`).
 
+## A material whose colour varies: `colour_rule` (TASK-S21-05)
+
+A material may carry `colour_rule: Some((jitter: 0.12, blend: Some((to: "rock", height: Some((2.0, 6.0)), faces: Steep))))`
+(`ColourRuleSpec`), read by the **beauty look only** (its `voxel_colour` layer; the data look shows
+the plain colour, byte for byte, with the rule present or not). Both parts are optional:
+
+- `jitter`, 0 to 1: each cell's colour is scaled, in linear light, by `1 + jitter × (h − ½)` for a
+  hash `h` of the cell's place, so the hue is kept; coarser levels get `1 / (1 + level)` of it, so
+  distant ground does not sparkle.
+- `blend`: towards the colour of `to`, a **label of another material of the same list** (a scene's
+  `materials`, or the world's), by `height` (`(from, to)` metres above the origin plane with
+  `from < to`, read at the cell's centre; omit it for any height) and `faces` (`All`, `Steep`: the
+  faces that do not face up, `Flat`: those that do). It needs a height or a face set. The slope of a
+  voxel surface is its face's; a measured slope is in `plan/IDEAS.md`.
+
+Nothing is stored per cell: the shader computes it from the cell's index and its brick's stable
+hash (`voxel_colour.wgsl`, twin `voxel_colour.rs`). Where it goes: `World::colour_rules` /
+`WorldFrame::colour_rules` (`materials::colour_rules`, **empty when no material has one**), a
+uniform bound only in the beauty look, and the saved-world file (material mask bit 7). To add a
+field to the rule: the struct and its `validate` in `materials.rs`, its row in `colour_rules`, the
+twin and the shader together (`the_shader_is_the_twin` fails until the text matches), and a case in
+`gpu_voxel_colour.rs`. Voxel bodies are not varied yet.
+
 ## A body of a material, and of several
 
 A voxel body's `shape.material` names one; the body then weighs its density times its volume as

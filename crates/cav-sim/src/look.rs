@@ -145,7 +145,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&LookSpec::data()).unwrap(), "{}");
         // Control: the beauty look is not it, and writes its layers.
         assert!(!LookSpec::beauty().is_data());
-        assert_eq!(serde_json::to_string(&LookSpec::beauty()).unwrap(), r#"{"emitter_light":true,"voxel_colour":true}"#);
+        assert_eq!(
+            serde_json::to_string(&LookSpec::beauty()).unwrap(),
+            r#"{"emitter_light":true,"voxel_colour":true}"#
+        );
     }
 
     #[test]

@@ -760,11 +760,7 @@ pub fn stress_1e10() -> SceneSpec {
                     "#708054",
                     ColourRuleSpec {
                         jitter: 0.12,
-                        blend: Some(BlendSpec {
-                            to: "rock".into(),
-                            height: None,
-                            faces: BlendFaces::Steep,
-                        }),
+                        blend: Some(BlendSpec { to: "rock".into(), height: None, faces: BlendFaces::Steep }),
                     },
                 ),
                 ruled("concrete", 2400.0, "#b2b0a8", jitter_only(0.06)),

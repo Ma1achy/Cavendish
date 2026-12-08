@@ -60,7 +60,8 @@ fn a_bad_rule_is_refused_with_its_path_and_the_mended_rule_is_not() {
     assert!(constant.starts_with("materials[0].colour_rule.blend"), "{constant}");
     // A world's own list is checked the same way (its path says `world.materials`).
     let mut world = one_material_world();
-    world.materials[0].colour_rule = Some(ColourRuleSpec { blend: blend("granite", Some([5.0, 9.0]), BlendFaces::All), ..good() });
+    world.materials[0].colour_rule =
+        Some(ColourRuleSpec { blend: blend("granite", Some([5.0, 9.0]), BlendFaces::All), ..good() });
     let why = world.validate().unwrap_err().0;
     assert!(why.starts_with("world.materials[0].colour_rule.blend.to"), "{why}");
     // A face set alone (rock on every steep face at any height) is a rule.
