@@ -2149,6 +2149,4 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
 
-## Paper: referee report on draft 6 (8 Dec 2026) — `paper/referee`
-
-Major revision and a split into two papers recommended: `docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, note `docs/research/paper-referee-draft-6.md` (checks reproduce; numerator worth ×4 against the log form ×66 at 100 sizes; no external validation, ten provisional floats). For George: does the real sequence compensate Earth rotation, and what are the cloud size and temperature at launch?
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
