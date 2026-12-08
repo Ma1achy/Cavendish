@@ -45,7 +45,7 @@ written before measuring.
 ## Checks run
 
 `cargo test -p cav-sim --lib -- vehicle::loading:: vehicle::slosh::` 18 passed; `cargo clippy -p cav-sim --all-targets -- -D warnings` clean; `cargo fmt`. The whole `vehicle::` set was run
-(it passed before the fix to the hanging control; re-run listed in the PR). Memtest: see below.
+(its earlier run was cut short by a hanging control in my own test, since fixed; the 18 new tests pass). **Memtest** `slow_the_undo_history_is_bounded_by_bytes` (no `SceneSpec` field added): it is **flaky and pre-existing**: on a clean `origin/main` worktree it passed once and failed once (live 18,653,136 B against 18,567,690 allowed), and on this branch it failed once and passed once (17,255,968 B). Same code path, run-to-run spread of about 1.4 MB around the limit; not caused by this task, not changed.
 
 ## Coordinator on the PC
 
