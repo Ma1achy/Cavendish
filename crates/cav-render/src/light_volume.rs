@@ -843,6 +843,19 @@ impl LightVolume {
         &self.fetch_layout
     }
 
+    /// Makes each level's box `side` cells across instead of [`SIDE`] (a power of two, at most
+    /// [`SIDE`]; the textures stay as they are and a cell keeps its texel): a smaller box is
+    /// filled in a smaller number of frames, so a test of a property of a cell (not of the
+    /// whole 786 432-cell volume) costs seconds. Call before the first [`Self::update`]; every
+    /// level's cells are then pending again.
+    ///
+    /// # Panics
+    /// When `side` is not a power of two in `4..=`[`SIDE`].
+    pub fn set_extent(&mut self, side: i64) {
+        assert!((4..=SIDE).contains(&side), "an extent of {side} cells");
+        self.clipmap = Clipmap::with_side(self.clipmap.pitch, side);
+    }
+
     /// The clipmap, for tests and tools.
     #[must_use]
     pub fn clipmap(&self) -> &Clipmap {

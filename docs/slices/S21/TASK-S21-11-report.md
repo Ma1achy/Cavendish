@@ -94,6 +94,31 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
    - **Not shown**: that this was the cause. Nothing here ran on a GPU; if a device is still lost, the unit weights
      (32, 128) or the 500 M/s assumption are what to measure first (`totals()` gives steps, rays, cells per frame).
 
+10. **Third GPU run (build PC, `9d9e50c8`): the sum was bounded, the size of the tests and the longest cell were not.**
+    Two tests timed out at 120 s and the capped scene still lost the device after 3.2 s. Measured on the CPU twin
+    (`the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not`, and a one-off sampling of cells):
+    - A cell costs about **1 000 march steps and 9 rays a lamp** (about 100 steps a ray), whatever the scene: the
+      walls scene (60 lamps, 4 walls) 20 000 to 65 000 steps a cell, the 8-lamp crowd 8 000 to 16 000, the **2 000-lamp
+      crowd 2 million on average and 5 million at worst**.
+    - The old tests filled the whole 3 × 64³ = 786 432-cell volume: about 4e10 steps a fill for the walls scene, and
+      `gpu_a_cap_never_changes_what_a_cell_holds` filled it eight times (about 3e11 steps): minutes at 1e9 steps a
+      second, which is the 120 s timeouts (frames were bounded, there were just too many).
+    - **The capped scene's unbounded submission was one cell, not the sum.** A GPU thread walks its cell's rays one
+      after another, a step is a dependent read, so a frame lasts as long as its longest cell, however few the cells:
+      even the 4-cell probe frame of the 2 000-lamp scene is 2 to 5 million steps on one thread, seconds at 150 to
+      500 ns a step. No plan over the *sum* can bound that; only a smaller scene or a bound on a cell can.
+    Changes: the tests that hold a property of a cell fill boxes of 16 cells a side (`LightVolume::set_extent`: 12 288
+    cells, 2.7e8 steps a fill, about 80 frames); the capped scene is 8 lamps and a wall, in boxes of 32 (98 304 cells), and
+    runs to the end, so the badge going out is held on the GPU again; its control is a sweep (1 024 cells, doubled)
+    of uncapped frames until one takes over 8 ms, since a frame of many cells is bound by the card's threads and not
+    by the ray count (the linear model of the first control was wrong in that regime); the cap is no more than a
+    thirtieth of the scene's rays, so that a fast card still has frames to hold. A CPU test bounds a sampled cell of
+    every test scene to 60 000 steps, with the old 2 000-lamp scene as its control (2.1 million).
+    **Not done, for the owner:** the application can meet a scene like the old one (a dense emitter field). A cell
+    then takes seconds on one thread and the device is lost. A per-cell budget of rays in the shader (the rest of the
+    cut taken unshadowed or at the node level, in the twin too) is the fix and changes a cell's value, so it is a
+    decision (`plan/IDEAS.md`).
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
@@ -109,7 +134,7 @@ Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `ca
    ray over several bounded frames, caps at 4 ms and asserts frames under 8 ms; the control frame is sized from the
    calibration to cast about three time caps' worth of rays with the ceiling lifted, and must exceed 8 ms).
 
-Rerun first the three that were lost on the build PC (1, 5 and 6); 4 failed the first time for the same reason.
+Rerun first 1, 5 and 6 (and `the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not`, which needs no GPU). Expect seconds each, not minutes; a `calibration:` and `no cap:` line are printed by 6.
 
 Also the regressions: `gpu_light` (the S21-10 tests: the bind group gained bindings 5 and 6), `gpu_world`, `gpu_glow`,
 `gpu_draw`, `gpu_far`, `gpu_memory_ledger`.

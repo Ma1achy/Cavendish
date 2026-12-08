@@ -766,3 +766,10 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
 - The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
 - F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
+
+- **A per-cell ray budget in the light volume's shader (S21-11).** A cell's rays are walked one after another by one
+  thread, so a cell in a dense emitter field (2 000 lamps: 2 million march steps, 18 000 rays) takes seconds and a
+  driver loses the device, whatever the plan does with the sum over cells (`MAX_SUBMISSION_WORK`). A budget of rays
+  a cell (say 2 000), after which the rest of the cut is taken at node level unshadowed, bounds the longest thread;
+  it changes a cell's value in dense fields (twin and shader alike) so it wants the owner's say. The cut could also
+  be spread over several threads of a workgroup (one node's lobes a thread) with the same values.

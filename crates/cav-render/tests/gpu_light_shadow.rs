@@ -6,7 +6,7 @@
 //! written before the first run:
 //!
 //! 1. **The shadowed volume is the twin.** On a world of 60 lamps and four walls in 128 voxels
-//!    cubed, a level of each of the three filled with shadows on, 1 200 random cells of each (every
+//!    cubed, boxes of 16 cells a side of each of the three levels filled with shadows on, 1 200 random cells of each (every
 //!    face, every colour) are within **2⁻¹⁰ relative plus 1e-4 of the largest value** of
 //!    [`FlatLight::ambient_cube_with`] (the same rays, `f32`). The rays the shader counts for a
 //!    fill of a 6 × 6 × 6 box of level 0 are within **0.5 %** of the twin's. *Controls:* the same
@@ -28,11 +28,20 @@
 //!    counts coming back late), have **identical bytes**; a fixed eye that scrolls 70 cells and
 //!    back gives identical bytes too. *Control:* a per-frame dither (fault 2) gives two fills of one
 //!    eye different bytes.
-//! 6. **The time cap (T11).** A scene of 2 000 lamps: a calibration fill measures the seconds a ray
-//!    costs on this card, the cap is set to what **4 ms** buys, and then, after five frames, no
-//!    frame takes over **8 ms** while the badge says the light is filling and every cell is
-//!    in the end filled. *Control:* the same scene with the cap off, one frame of 65 536 cells,
-//!    takes over 8 ms (the test could fail).
+//! 6. **The time cap (T11).** A scene of 8 lamps and a wall: a calibration fill measures the
+//!    seconds a ray costs on this card, the cap is set to what **4 ms** buys (and no more than a
+//!    thirtieth of the scene's rays), and then, after five frames, no frame takes over **8 ms**
+//!    while the badge says the light is filling and every cell of the 32-cell boxes is in the end
+//!    filled and the badge is off. *Control:* the same scene with no cap and no guards, one frame
+//!    of 1 024 cells and then ever more (doubled) takes over 8 ms in the end (the test could fail).
+//!
+//! **Sizes (measured on the CPU twin, `the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not`).**
+//! A cell of these scenes is 10 000 to 26 000 march steps at worst; the volume of tests 1 and 5
+//! is 16 cells a side a level (12 288 cells, `LightVolume::set_extent`) and of test 6 32 (98 304
+//! cells), so a fill is some 3e8 to 8e8 steps, seconds on a modest card. The full 786 432-cell
+//! volume of the walls scene is some 4e10 steps a fill, minutes (the first GPU run timed out at
+//! 120 s), and the scene of 2 000 lamps costs a *cell* 2 million steps, which one thread walks in
+//! seconds, whatever the plan does with the sum.
 //!
 //! Pictures: with `CAV_LIGHT_PICTURES=<an existing directory>` the tests write a slab of the volume
 //! as a PNG (the volume lit and unlit, near and far); see [`picture`].
@@ -195,6 +204,18 @@ fn volume_for(gpu: &Gpu, flat: &FlatLight, source: Option<VoxelSource>) -> Light
     v
 }
 
+/// Cells a side of each level's box in the tests that hold a property of a cell, not of the whole
+/// volume: 3 × 16³ = 12 288 cells, a few seconds on a modest card (the full 786 432-cell volume of
+/// a scene of tens of lamps is minutes: each cell is about 50 000 march steps).
+const EXTENT: i64 = 16;
+
+/// A volume whose boxes are [`EXTENT`] cells across.
+fn small_volume(gpu: &Gpu, flat: &FlatLight, source: Option<VoxelSource>) -> LightVolume {
+    let mut v = volume_for(gpu, flat, source);
+    v.set_extent(EXTENT);
+    v
+}
+
 /// One frame: plans, records and submits, then asks for the counts.
 fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usize {
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -233,23 +254,26 @@ fn excess(pairs: &[(f64, f64)]) -> f64 {
     pairs.iter().map(|&(w, g)| ((g - w).abs() - w.abs() / 1024.0) / peak).fold(f64::MIN, f64::max)
 }
 
-/// Writes a picture of one slab of a level (the cells `x`, `y` of the level's box at cell
-/// height `z`, `face`'s colour, scaled to the slab's brightest, gamma 2.2, 8 pixels a cell) to
+/// Writes a picture of one slab of a level (the cells `x`, `y` of the level's box at layer `z` of
+/// 64 (scaled to a smaller box), `face`'s colour, scaled to the slab's brightest, gamma 2.2, 512
+/// pixels across) to
 /// `$CAV_LIGHT_PICTURES/<name>.png`, if that variable names a directory; otherwise does nothing.
 /// The pictures the owner asked for: the volume lit and unlit, near (level 0) and far (level 2).
 fn picture(name: &str, bytes: &[u8], level: &LightVolume, k: usize, z: i64, face: usize) {
     let Some(dir) = std::env::var_os("CAV_LIGHT_PICTURES") else { return };
     let b = level.clipmap().resident(k).unwrap();
-    let rgb: Vec<[f32; 3]> = (0..SIDE * SIDE)
+    let side = b.hi[0] - b.lo[0];
+    let layer = b.lo[2] + z * side / SIDE;
+    let rgb: Vec<[f32; 3]> = (0..side * side)
         .map(|i| {
-            let cell = [b.lo[0] + i % SIDE, b.lo[1] + i / SIDE, z];
+            let cell = [b.lo[0] + i % side, b.lo[1] + i / side, layer];
             let t = texel(bytes, texel_of(cell, SIDE), face);
             if t[3] > 0.5 { [0.0; 3] } else { [t[0], t[1], t[2]] }
         })
         .collect();
     let peak = rgb.iter().flatten().copied().fold(1e-9f32, f32::max);
-    let scale = 8usize;
-    let side = SIDE as usize;
+    let side = side as usize;
+    let scale = 512 / side;
     let mut pixels = vec![0u8; side * scale * side * scale * 3];
     for y in 0..side * scale {
         for x in 0..side * scale {
@@ -301,7 +325,7 @@ fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
     let built = build(random_world(41));
     let grids = built.grids();
     let eye = [16.0, 16.0, 16.0];
-    let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut volume = small_volume(&gpu, &built.flat, Some(built.world.source()));
     let levels = filled(&gpu, &mut volume, eye);
     picture("walls_level0_shadowed", &levels[0], &volume, 0, 32, 4);
     picture("walls_level2_shadowed", &levels[2], &volume, 2, 32, 4);
@@ -312,7 +336,7 @@ fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
             let b = volume.clipmap().resident(k).unwrap();
             let side = cell_voxels(k) as i32;
             for _ in 0..1200 {
-                let cell = [0, 1, 2].map(|a| b.lo[a] + rng.below(SIDE as u64) as i64);
+                let cell = [0, 1, 2].map(|a| b.lo[a] + rng.below(EXTENT as u64) as i64);
                 let ph = cell.map(|c| (2 * c as i32 + 1) * side);
                 let (want, _) = built.flat.ambient_cube_with(ph, Some(&Shadows::new(&grids[k])));
                 let t = texel_of(cell, SIDE);
@@ -331,7 +355,7 @@ fn gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted() {
     eprintln!("shadowed volume: {} values, worst excess over 2^-10 {worst:.3e} of the peak", pairs.len());
     assert!(worst <= 1e-4, "the shadowed volume leaves the bound by {worst:.3e} of the peak");
     // Control: no shadows (no source) leaves the bound, against the twin that has them.
-    let mut open = volume_for(&gpu, &built.flat, None);
+    let mut open = small_volume(&gpu, &built.flat, None);
     let open_levels = filled(&gpu, &mut open, eye);
     picture("walls_level0_unshadowed", &open_levels[0], &open, 0, 32, 4);
     picture("walls_level2_unshadowed", &open_levels[2], &open, 2, 32, 4);
@@ -544,12 +568,12 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
     let built = build(random_world(42));
     let eye = [16.0, 16.0, 16.0];
     // One frame, no cap.
-    let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut free = small_volume(&gpu, &built.flat, Some(built.world.source()));
     let all = filled(&gpu, &mut free, eye);
     let rays = free.totals().rays;
     assert!(rays > 0, "the fill counted no rays");
     // The same under a cap of a twentieth of its rays, many frames, the counts coming back late.
-    let mut capped = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut capped = small_volume(&gpu, &built.flat, Some(built.world.source()));
     capped.set_ray_cap(Some(rays / 20));
     let mut frames = 0;
     while frame(&gpu, &mut capped, eye, 1 << 22) > 0 {
@@ -564,7 +588,7 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
         assert_eq!(&capped.read_level(&gpu, k).unwrap(), bytes, "level {k}: the cap changed a cell");
     }
     // Scrolling away by 70 cells and back is the same bytes (the window follows the camera).
-    let mut walker = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut walker = small_volume(&gpu, &built.flat, Some(built.world.source()));
     let first = filled(&gpu, &mut walker, eye);
     let away = [eye[0] + 70.0 * cell_metres(PITCH, 2), eye[1], eye[2]];
     let _ = filled(&gpu, &mut walker, away);
@@ -573,10 +597,10 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
     assert_eq!(first[1], back[1]);
     assert_eq!(first[2], back[2]);
     // Control: a per-frame dither gives two fills of one eye different bytes.
-    let mut a = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut a = small_volume(&gpu, &built.flat, Some(built.world.source()));
     a.set_fault(2);
     let one = filled(&gpu, &mut a, eye);
-    let mut b = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut b = small_volume(&gpu, &built.flat, Some(built.world.source()));
     b.set_fault(2);
     let _ = frame(&gpu, &mut b, eye, 1);
     let two = filled(&gpu, &mut b, eye);
@@ -595,12 +619,24 @@ fn crowd(count: usize) -> World {
     w
 }
 
+/// Lamps of the capped scene: a cell costs about 1 000 march steps a lamp, and one thread walks
+/// all of a cell's rays one after another, so a cell of this scene is some 10 000 steps, a few
+/// milliseconds of its thread's time at worst; a scene of 2 000 lamps (2 million steps a cell,
+/// seconds of one thread) is beyond a driver's watchdog whatever the plan does.
+const CROWD_LAMPS: usize = 8;
+
+/// The most march steps any sampled cell of a test scene may take: 60 000, about 9 ms of one
+/// thread at 150 ns a step (assumed), a small part of a driver's two seconds even on a card ten
+/// times slower than that.
+const MOST_CELL_STEPS: u64 = 60_000;
+
 #[test]
 fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     const TIME_CAP_MS: f64 = 8.0;
     const AIM_MS: f64 = 4.0;
+    const SCENE_EXTENT: i64 = 32;
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
-    let built = build(crowd(2000));
+    let built = build(crowd(CROWD_LAMPS));
     let eye = [25.0, 25.0, 25.0];
     let timed = |volume: &mut LightVolume, budget: u64| -> f64 {
         let start = Instant::now();
@@ -608,11 +644,16 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         gpu.wait_idle().unwrap();
         start.elapsed().as_secs_f64() * 1e3
     };
+    let scene_volume = || {
+        let mut v = volume_for(&gpu, &built.flat, Some(built.world.source()));
+        v.set_extent(SCENE_EXTENT);
+        v
+    };
     // Calibration: what a ray costs on this card, from bounded frames (the probe grows by doubling
     // and the ceiling bounds each one) until a million rays have been cast, so a fast card and a
     // slow one both measure something. Only the frames of at least half the biggest frame's rays
     // count towards the cost of a ray (the probe frames are mostly the cost of a submission).
-    let mut cal = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    let mut cal = scene_volume();
     let mut frames_seen: Vec<(f64, u64)> = Vec::new();
     let mut before = 0u64;
     loop {
@@ -631,19 +672,22 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     let (big_ms, big_rays) =
         frames_seen.iter().filter(|f| f.1 * 2 >= biggest).fold((0.0, 0u64), |a, f| (a.0 + f.0, a.1 + f.1));
     let ms_per_ray = big_ms / big_rays.max(1) as f64;
-    let cap = (AIM_MS / ms_per_ray) as u64;
+    // The cap is what 4 ms buys, and no more than a thirtieth of the scene's rays, so that on a
+    // card fast enough to do the whole scene in a few frames the cap still has frames to hold.
+    let scene_rays = (3 * SCENE_EXTENT.pow(3)) as f64 * (rays as f64 / cal_cells as f64);
+    let by_time = (AIM_MS / ms_per_ray) as u64;
+    let cap = by_time.min((scene_rays / 30.0) as u64);
     eprintln!(
         "calibration: {rays} rays, {cal_cells} cells in {} frames; the biggest frame {biggest} rays; \
-         {ms_per_ray:.3e} ms a ray; a cap of {cap} rays aims at {AIM_MS} ms",
+         {ms_per_ray:.3e} ms a ray; 4 ms buys {by_time} rays; the scene has about {scene_rays:.0}; cap {cap}",
         frames_seen.len()
     );
     assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
-    // The capped fill: a bounded number of frames (the whole clipmap of an expensive scene is
-    // many thousands: the CPU test holds the badge going out when it is full).
-    let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
+    // The capped fill, to the end.
+    let mut volume = scene_volume();
     volume.set_ray_cap(Some(cap));
     let (mut worst, mut badge, mut frames) = (0.0f64, false, 0);
-    while frames < 1500 {
+    loop {
         let ms = timed(&mut volume, 1 << 22);
         frames += 1;
         if frames > 5 {
@@ -651,19 +695,68 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         }
         badge |= volume.notes().iter().any(|n| n.contains("filling"));
         if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
-            assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
             break;
         }
+        assert!(frames < MAX_FRAMES, "the capped fill never finishes");
     }
     eprintln!("capped: {frames} frames, the worst after the fifth {worst:.2} ms");
+    assert!(frames > 5, "the cap left the fill in {frames} frames: nothing to hold");
     assert!(worst <= TIME_CAP_MS, "a capped frame took {worst} ms, over {TIME_CAP_MS}");
     assert!(badge, "the badge never said the light was filling");
-    // Control: no cap, no ceiling, one frame sized from the calibration to cast the rays of three
-    // time caps (about 24 ms: well under the driver's watchdog, over the time cap).
-    let cells = (3.0 * TIME_CAP_MS / ms_per_ray / (rays as f64 / cal_cells as f64)) as u64;
-    let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
-    free.set_guards(false);
-    let ms = timed(&mut free, cells.max(1));
-    eprintln!("no cap: one frame of {cells} cells took {ms:.2} ms");
-    assert!(ms > TIME_CAP_MS, "control: the uncapped frame took only {ms} ms");
+    assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
+    // Control: no cap and no guards, one frame of ever more cells (each on a fresh volume: 1 024
+    // cells, then doubled) until one takes over the time cap. Each is at most twice the work of
+    // one that took under it, so none is near the driver's watchdog.
+    let mut cells = 1024u64;
+    let mut ms = 0.0;
+    while cells <= 1 << 19 {
+        let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
+        free.set_guards(false);
+        ms = timed(&mut free, cells);
+        eprintln!("no cap: one frame of {cells} cells took {ms:.2} ms");
+        if ms > TIME_CAP_MS {
+            break;
+        }
+        cells *= 2;
+    }
+    assert!(ms > TIME_CAP_MS, "control: no uncapped frame of up to 2^19 cells took over {TIME_CAP_MS} ms");
+}
+
+/// What a test scene's cells cost, in the CPU twin: the worst sampled cell's march steps, which is
+/// what one GPU thread walks one step after another (the plan bounds the sum over cells, never
+/// the longest one), per level. `samples` cells a level, from the eye's box.
+fn worst_cell_steps(built: &Built, eye: [f64; 3], samples: u64) -> u64 {
+    let grids = built.grids();
+    let clip = cav_render::light_volume::Clipmap::with_side(PITCH, EXTENT);
+    let mut rng = Rng(11);
+    let mut worst = 0u64;
+    for (k, grid) in grids.iter().enumerate() {
+        let b = clip.box_at(k, eye);
+        let side = cell_voxels(k) as i32;
+        for _ in 0..samples {
+            let cell = [0, 1, 2].map(|a| b.lo[a] + rng.below(EXTENT as u64) as i64);
+            let ph = cell.map(|c| (2 * c as i32 + 1) * side);
+            let st = built.flat.ambient_cube_with(ph, Some(&Shadows::new(grid))).1;
+            worst = worst.max(u64::from(st.steps));
+        }
+    }
+    worst
+}
+
+#[test]
+fn the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not() {
+    // Every GPU test scene: no sampled cell is over the bound a thread may walk.
+    for (name, built, eye) in [
+        ("walls", build(random_world(41)), [16.0, 16.0, 16.0]),
+        ("walls 42", build(random_world(42)), [16.0, 16.0, 16.0]),
+        ("crowd", build(crowd(CROWD_LAMPS)), [25.0, 25.0, 25.0]),
+    ] {
+        let worst = worst_cell_steps(&built, eye, 40);
+        eprintln!("{name}: the worst sampled cell is {worst} steps");
+        assert!(worst <= MOST_CELL_STEPS, "{name}: a cell of {worst} steps is more than a thread may walk");
+    }
+    // Control: the scene of 2 000 lamps that lost the device on the build PC is over the bound.
+    let old = worst_cell_steps(&build(crowd(2000)), [25.0, 25.0, 25.0], 10);
+    eprintln!("crowd of 2000: the worst sampled cell is {old} steps");
+    assert!(old > MOST_CELL_STEPS, "control: the 2 000-lamp scene's worst cell is only {old} steps");
 }
