@@ -35,6 +35,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `octree.update` | `L1` | `octree` | `—` | Incremental post-edit octree re-summarisation and ancestor update |
 | `emitters.build` | `L1` | `emitters` | `—` | Emitter tree (S21 light sidecar of the octree): chunk summaries on the pool, then levels summed upward |
 | `emitters.update` | `L1` | `emitters` | `—` | Emitter tree after an edit: changed chunks and their six neighbours re-summarised, ancestors summed again |
+| `light.scene` | `L1` | `light` | `—` | CPU emitter light (S21-09): the leaves of every emitting chunk made from the field and counted up the tree |
+| `light.cubes` | `L1` | `light` | `—` | CPU emitter light: the ambient cubes of a list of points on the pool (`LightScene::ambient_cubes`) |
 | `read.world` | `L1` | `read` | `[towers]` | Whole-world forward read across all towers via `WorldStore` |
 | `read.walk` | `L1` | `read` | `—` | Priority-queue Sum-MAC or rings octree cut walk for one tower |
 | `read.chunk_open` | `L1` | `read` | `[chunks]` | Parallel voxelisation and inner `ChunkTree` build for opened chunks |
@@ -51,7 +53,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `noise.put` | `L1` | `noise` | `—` | Keyed instrument noise added to every tower's shots (`Signal::put_noise`) |
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
 | `stream.make` | `L2` | `stream` | `[level]` | Voxelising one streamed chunk (`level = 0`) or coarse brick (`level >= 1`) |
-| `lod.cut` | `L2` | `lod` | `[pane]` | Rebuilding a pane's LOD cut draw list and world overlay boxes |
+| `world.coarse_surface` | `L2` | `world` | `[level]` | Meshing one coarse brick's smooth surface (surface nets and manifold dual contouring on its fraction field; its 26 neighbours made first) |
 | `store.region_read` | `L1` | `store` | `[bytes]` | Reading, verifying, and unsealing a `.cavr` region file from disc |
 | `store.region_write` | `L1` | `store` | `—` | Sealing slots and atomically writing a `.cavr` region file to disc |
 | `store.compress` | `L2` | `store` | `[bytes]` | Deflate compression (`miniz_oxide` level 6) of a packed chunk record |
@@ -105,6 +107,9 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `world.chunks_made` | `world` | `chunks` | `work` | `work` | `work` | `work` | `work` | World chunks voxelised for the forward read (`World::read_leaves`) |
 | `emitters.chunks_made` | `emitters` | `chunks` | `work` | `work` | `work` | `work` | `work` | Chunks whose emitter summary was made from the field (`EmitterTree::build` or `update`) |
 | `emitters.ancestors_summed` | `emitters` | `nodes` | `work` | `work` | `work` | `work` | `work` | Emitter-tree nodes above the chunks summed again after an edit (`EmitterTree::update`) |
+| `lod.cuts` | `lod` | `cuts` | `work` | `work` | `work` | `work` | `work` | A pane's LOD cut and world overlay boxes made (about 0.1 µs each, under a span's grain) |
+| `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
+| `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |

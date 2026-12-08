@@ -238,3 +238,49 @@ fn a_sampled_brick_sees_the_edits_under_it() {
     assert!(!a.exact && !b.exact);
     assert!(a.total_mass() - b.total_mass() > 0.5 * gone, "{} against {}", a.total_mass(), b.total_mass());
 }
+
+/// Criterion (written before running): a world's brick at level 1 and 2 gives a surface mesh with
+/// triangles, every vertex inside its brick's box (± one cell), and the linked mesh gives every
+/// vertex either a parent within `2√3` cells of its own (in its own units) or `FLAG_NO_PARENT`.
+/// Control: the unlinked mesh has every vertex its own parent, so a link that did nothing fails.
+#[test]
+fn a_world_brick_has_a_surface_mesh_with_parent_links() {
+    use cav_core::voxel::coarse::mesh::{FLAG_NO_PARENT, Mesher};
+    let world = World::new(&spec());
+    let mut mesher = Mesher::new();
+    let mut linked_any = false;
+    for level in 1..=2u8 {
+        let key = ChunkKey::new(0, 0, 0);
+        let mut cache = CoarseCache::new();
+        let plain = world.coarse_surface(level, key, &mut cache, &mut mesher).unwrap().expect("a mesh");
+        assert!(plain.triangle_count() > 0, "level {level}: no triangles");
+        assert!(
+            plain.vertices.iter().all(|v| v.parent_position == v.position),
+            "control: unlinked vertices are their own parents"
+        );
+        let linked =
+            world.coarse_surface_linked(level, key, &mut cache, &mut mesher).unwrap().expect("a mesh");
+        assert_eq!(linked.vertices.len(), plain.vertices.len());
+        for v in &linked.vertices {
+            assert!(
+                v.position.iter().all(|c| (-1.0..=33.0).contains(c)),
+                "vertex {:?} outside its brick",
+                v.position
+            );
+        }
+        // A linked vertex's parent lies within 2√3 cells of it (the parent's place is in the child's units).
+        let far = linked
+            .vertices
+            .iter()
+            .filter(|v| v.flags & FLAG_NO_PARENT == 0)
+            .map(|v| {
+                (0..3).map(|a| f64::from(v.position[a] - v.parent_position[a]).powi(2)).sum::<f64>().sqrt()
+            })
+            .fold(0.0, f64::max);
+        println!("level {level}: worst parent distance {far:.2} cells");
+        assert!(far <= 2.0 * 3.0f64.sqrt(), "level {level}: a parent is {far} cells away");
+        linked_any |=
+            linked.vertices.iter().any(|v| v.flags & FLAG_NO_PARENT == 0 && v.parent_position != v.position);
+    }
+    assert!(linked_any, "no vertex found its parent");
+}
