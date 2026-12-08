@@ -189,6 +189,17 @@ def gaussian_fft(img, sigma):
 def emitter_image(cx, cy, side, radiance, how):
     """A square emitter centred at (cx, cy) pixels (pixel i spans [i, i+1)), as seen by one of three rasterisers."""
     img = np.zeros((N, N))
+    if how == "splat":
+        # a bilinear splat of the emitter's flux (radiance x side^2) at its centre: exact flux, smooth in position
+        flux = radiance * side * side
+        px, py = cx - 0.5, cy - 0.5
+        ix, iy = int(np.floor(px)), int(np.floor(py))
+        fx, fy = px - ix, py - iy
+        img[iy, ix] = flux * (1 - fx) * (1 - fy)
+        img[iy, ix + 1] = flux * fx * (1 - fy)
+        img[iy + 1, ix] = flux * (1 - fx) * fy
+        img[iy + 1, ix + 1] = flux * fx * fy
+        return img
     x0, x1 = cx - side / 2, cx + side / 2
     y0, y1 = cy - side / 2, cy + side / 2
     ix0, ix1 = int(np.floor(x0)) - 1, int(np.floor(x1)) + 2
