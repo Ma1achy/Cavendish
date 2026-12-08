@@ -66,6 +66,8 @@ struct Body {
     faceted: Faceted,
     mesh: Mesh,
     triangles: usize,
+    /// The mesh's vertices, metres.
+    vertices: Vec<Vec3>,
     /// Its mass, kg.
     mass: f64,
     /// Farthest vertex from the origin, metres: arms 5 m or more from it stay outside.
@@ -116,6 +118,7 @@ fn load(name: &str) -> Body {
     Body {
         name: name.to_string(),
         faceted,
+        vertices: vertices.clone(),
         mesh: Mesh::new(vertices, triangles).expect("a mesh"),
         triangles: soup.len(),
         mass: moments.mass,
@@ -227,29 +230,45 @@ struct Layered {
     bound: f64,
 }
 
-/// The layered read for `tolerance` at `tower`: the root octupole where its bound is at most the
-/// tolerance, else the least reach of [`REACHES`] whose ledger is, else every cell exact.
-fn layered(reader: &Reader, l: &Lattice, body: &Body, tower: Vec3, tolerance: f64) -> Layered {
-    let at_root = root(l, body, 3, false, 0);
-    let bound = bound_of(reader, tower, &root(l, body, 3, true, 0));
-    if bound <= tolerance {
-        return Layered { kind: 0, reach: 0.0, phase: gradiometer(reader.read(tower, &at_root, 10.0)), bound };
-    }
-    for &reach in &REACHES[..REACHES.len() - 1] {
-        let tree_body = pieces(l, reach, true);
-        let ledger = bound_of(reader, tower, &tree_body.ledger().expect("a Pieces body has a ledger"));
-        if ledger <= tolerance {
-            return Layered { kind: 1, reach, phase: gradiometer(reader.read(tower, &tree_body, 10.0)), bound: ledger };
-        }
-    }
-    let all = pieces(l, f64::INFINITY, true);
-    Layered { kind: 1, reach: f64::INFINITY, phase: gradiometer(reader.read(tower, &all, 10.0)), bound: 0.0 }
+/// One rung of the ladder: the `Pieces` read (with octupole) at one reach.
+type Ladder = Vec<(f64, TreeBody<Zero>)>;
+
+fn ladder(l: &Lattice) -> Ladder {
+    REACHES.iter().map(|&r| (r, pieces(l, r, true))).collect()
 }
 
-/// The towers' lower launch points: horizontal distance `d` from the origin along each direction.
+/// The layered read for `tolerance` at `tower`: the root octupole where its bound is at most the
+/// tolerance, else the least reach of [`REACHES`] whose ledger is, else every cell exact. The
+/// bounds are read as they are needed, so this is the read's whole cost.
+fn layered(reader: &Reader, l: &Lattice, ladder: &Ladder, body: &Body, tower: Vec3, tolerance: f64) -> Layered {
+    let bound = bound_of(reader, tower, &root(l, body, 3, true, 0));
+    if bound <= tolerance {
+        let phase = gradiometer(reader.read(tower, &root(l, body, 3, false, 0), 10.0));
+        return Layered { kind: 0, reach: 0.0, phase, bound };
+    }
+    for (reach, tree_body) in &ladder[..ladder.len() - 1] {
+        let ledger = bound_of(reader, tower, &tree_body.ledger().expect("a Pieces body has a ledger"));
+        if ledger <= tolerance {
+            let phase = gradiometer(reader.read(tower, tree_body, 10.0));
+            return Layered { kind: 1, reach: *reach, phase, bound: ledger };
+        }
+    }
+    let (reach, all) = ladder.last().expect("a ladder");
+    Layered { kind: 1, reach: *reach, phase: gradiometer(reader.read(tower, all, 10.0)), bound: 0.0 }
+}
+
+/// A tower's lower launch point: horizontal distance `d` from the origin along direction
+/// `direction`.
 fn tower(d: f64, direction: usize) -> Vec3 {
     let h = Vec3::new(DIRECTIONS[direction][0], DIRECTIONS[direction][1], 0.0);
     h * (d / h.length())
+}
+
+/// The body's horizontal extent along `direction` from the origin: the arm at that distance plus
+/// the clearance asked has the body's nearest surface point that far from it.
+fn support(body: &Body, direction: usize) -> f64 {
+    let u = tower(1.0, direction);
+    body.vertices.iter().map(|v| v.x * u.x + v.y * u.y).fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// One record, as a JSON line.
@@ -273,15 +292,33 @@ fn num(x: f64) -> String {
     if x.is_infinite() { "\"inf\"".into() } else { format!("{x:e}") }
 }
 
-/// The distances of a body's towers, metres from the origin: beside the body (its bounding
-/// sphere's radius and half a metre, or the benchmark's 1.5 m where that is beyond it), then 5, 10
-/// and 30 m.
-fn distances(body: &Body) -> Vec<f64> {
-    let near = if PAPER.contains(&body.name.as_str()) { 1.5 } else { body.radius + 0.5 };
-    vec![near, 5.0, 10.0, 30.0]
+/// The clearances of the near family, metres: how far the arms pass from the body's surface
+/// (measured along the tower's direction from the origin, so the body's horizontal extent in that
+/// direction), from within a few cells of it to a metre.
+const CLEARANCES: [f64; 4] = [0.03, 0.1, 0.3, 1.0];
+/// The distances of the far family, metres from the origin.
+const FAR: [f64; 3] = [5.0, 10.0, 30.0];
+
+/// A tower of the study: `(label, family, horizontal distance from the origin, m, clearance, m)`.
+/// Family `"budget"` is the benchmark's 1.5 m (the paper's five bodies only), `"near"` the
+/// clearances, `"far"` the distances; the distance and clearance depend on the direction.
+fn towers(body: &Body, direction: usize) -> Vec<(&'static str, f64, f64)> {
+    let mut out = Vec::new();
+    if PAPER.contains(&body.name.as_str()) {
+        out.push(("budget", 1.5, 1.5 - support(body, direction)));
+    }
+    for c in CLEARANCES {
+        out.push(("near", support(body, direction) + c, c));
+    }
+    for d in FAR {
+        out.push(("far", d, d - support(body, direction)));
+    }
+    out
 }
 
-/// Accuracy: every variant at every tower on one lattice, as JSON lines.
+/// Accuracy: every variant at every tower on one lattice, as JSON lines. The layered read's
+/// choices and phases are taken from the bounds and phases read for the rest (the same numbers the
+/// read itself would find: [`layered`] is timed separately).
 fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
     let reader = reader();
     let l = build(body, h, PLACEMENTS[p]);
@@ -289,10 +326,10 @@ fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
     let mut out = Vec::new();
     let second = TreeBody::read_as(&l.tree, Representation::Second, zero as Zero);
     let centroid = TreeBody::read_as(&l.tree, Representation::Centroid, zero as Zero);
-    let ladder: Vec<(f64, TreeBody<Zero>, TreeBody<Zero>)> =
+    let rungs: Vec<(f64, TreeBody<Zero>, TreeBody<Zero>)> =
         REACHES.iter().map(|&r| (r, pieces(&l, r, false), pieces(&l, r, true))).collect();
-    for d in distances(body) {
-        for direction in 0..directions {
+    for direction in 0..directions {
+        for (family, d, clearance) in towers(body, direction) {
             let t = tower(d, direction);
             let want = gradiometer(reader.read(t, &Whole(&body.faceted), 10.0));
             let common = |variant: &str, extra: &[(&str, String)], got: f64, bound: Option<f64>| {
@@ -300,7 +337,9 @@ fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
                     ("body", text(&body.name)),
                     ("h", num(h)),
                     ("p", p.to_string()),
+                    ("family", text(family)),
                     ("d", num(d)),
+                    ("clearance", num(clearance)),
                     ("dir", direction.to_string()),
                     ("variant", text(variant)),
                     ("signal", num(want)),
@@ -316,25 +355,44 @@ fn accuracy(body: &Body, h: f64, p: usize, directions: usize) -> Vec<String> {
             };
             out.push(common("second", &[], gradiometer(reader.read(t, &second, 10.0)), None));
             out.push(common("centroid", &[], gradiometer(reader.read(t, &centroid, 10.0)), None));
-            for (reach, plain, with) in &ladder {
-                for (oct, tb) in [(0, plain), (1, with)] {
-                    let got = gradiometer(reader.read(t, tb, 10.0));
-                    let b = tb.ledger().map(|led| bound_of(&reader, t, &led));
-                    out.push(common("pieces", &[("reach", num(*reach)), ("oct", oct.to_string())], got, b));
-                }
+            // (reach, phase and ledger with the octupole), for the layered read below.
+            let mut with: Vec<(f64, f64, f64)> = Vec::new();
+            for (reach, plain, third) in &rungs {
+                let every = reach.is_infinite();
+                let got1 = gradiometer(reader.read(t, third, 10.0));
+                let b1 = third.ledger().map(|led| bound_of(&reader, t, &led));
+                with.push((*reach, got1, b1.unwrap_or(0.0)));
+                // Every cell exact has no cell read by moments: with and without the octupole
+                // is one read.
+                let (got0, b0) = if every {
+                    (got1, b1)
+                } else {
+                    (gradiometer(reader.read(t, plain, 10.0)), plain.ledger().map(|led| bound_of(&reader, t, &led)))
+                };
+                out.push(common("pieces", &[("reach", num(*reach)), ("oct", "0".into())], got0, b0));
+                out.push(common("pieces", &[("reach", num(*reach)), ("oct", "1".into())], got1, b1));
             }
+            let mut root3 = (0.0, 0.0);
             for order in [0, 2, 3] {
                 let got = gradiometer(reader.read(t, &root(&l, body, order, false, 0), 10.0));
                 let b = bound_of(&reader, t, &root(&l, body, order, true, 0));
+                if order == 3 {
+                    root3 = (got, b);
+                }
                 out.push(common("root", &[("order", order.to_string())], got, Some(b)));
             }
             for tau in TAUS {
-                let r = layered(&reader, &l, body, t, tau);
+                let (kind, reach, phase, bound) = if root3.1 <= tau {
+                    (0, 0.0, root3.0, root3.1)
+                } else {
+                    let rung = with[..with.len() - 1].iter().find(|(_, _, b)| *b <= tau).unwrap_or(&with[with.len() - 1]);
+                    (1, rung.0, rung.1, rung.2)
+                };
                 out.push(common(
                     "layered",
-                    &[("tau", num(tau)), ("kind", r.kind.to_string()), ("reach", num(r.reach))],
-                    r.phase,
-                    Some(r.bound),
+                    &[("tau", num(tau)), ("kind", kind.to_string()), ("reach", num(reach))],
+                    phase,
+                    Some(bound),
                 ));
             }
         }
@@ -365,14 +423,16 @@ fn cost(body: &Body, h: f64) -> Vec<String> {
         reader.instrument().kick_velocity().abs() * reader.instrument().half_sequence,
         zero as Zero,
     );
-    let ladder: Vec<(f64, TreeBody<Zero>)> = REACHES.iter().map(|&r| (r, pieces(&l, r, true))).collect();
-    for d in distances(body) {
+    let rungs = ladder(&l);
+    for (family, d, clearance) in towers(body, 0) {
         let t = tower(d, 0);
         let mut row = |variant: &str, extra: &[(&str, String)], us: f64| {
             let mut f = vec![
                 ("body", text(&body.name)),
                 ("h", num(h)),
+                ("family", text(family)),
                 ("d", num(d)),
+                ("clearance", num(clearance)),
                 ("variant", text(variant)),
                 ("us", num(us)),
                 ("triangles", body.triangles.to_string()),
@@ -385,12 +445,17 @@ fn cost(body: &Body, h: f64) -> Vec<String> {
         row("whole", &[], time(&|| gradiometer(reader.read(t, &Whole(&body.faceted), 10.0))));
         row("exactbody", &[], time(&|| gradiometer(reader.read(t, &exact, 10.0))));
         row("second", &[], time(&|| gradiometer(reader.read(t, &second, 10.0))));
-        for (reach, tb) in &ladder {
-            row("pieces", &[("reach", num(*reach))], time(&|| gradiometer(reader.read(t, tb, 10.0))));
+        for (reach, tb) in &rungs {
+            row("pieces", &[("reach", num(*reach)), ("oct", "1".into())], time(&|| gradiometer(reader.read(t, tb, 10.0))));
+        }
+        // The octupole's cost: the same reads without it, at the reaches that matter.
+        for reach in [0.0, 3.0, 12.0] {
+            let plain = pieces(&l, reach, false);
+            row("pieces", &[("reach", num(reach)), ("oct", "0".into())], time(&|| gradiometer(reader.read(t, &plain, 10.0))));
         }
         row("root", &[("order", "3".into())], time(&|| gradiometer(reader.read(t, &root(&l, body, 3, false, 0), 10.0))));
         for tau in TAUS {
-            row("layered", &[("tau", num(tau))], time(&|| layered(&reader, &l, body, t, tau).phase));
+            row("layered", &[("tau", num(tau))], time(&|| layered(&reader, &l, &rungs, body, t, tau).phase));
         }
     }
     out
@@ -427,9 +492,11 @@ fn the_layered_read_for_the_paper() {
         let placements = if paper { 4 } else { 2 };
         let jobs: Vec<(f64, usize)> =
             pitches(&body).into_iter().flat_map(|h| (0..placements).map(move |p| (h, p))).collect();
+        let modes = std::env::var("CAV_WORLDREAD_MODES").unwrap_or_else(|_| "accuracy,cost".into());
+        let jobs = if modes.contains("accuracy") { jobs } else { Vec::new() };
         let mut lines: Vec<String> = std::thread::scope(|scope| {
             let handles: Vec<_> = jobs
-                .chunks(jobs.len().div_ceil(threads))
+                .chunks(jobs.len().div_ceil(threads).max(1))
                 .map(|chunk| {
                     let body = &body;
                     scope.spawn(move || chunk.iter().flat_map(|&(h, p)| accuracy(body, h, p, directions)).collect::<Vec<_>>())
@@ -437,8 +504,10 @@ fn the_layered_read_for_the_paper() {
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
-        for h in pitches(&body) {
-            lines.extend(cost(&body, h));
+        if modes.contains("cost") {
+            for h in pitches(&body) {
+                lines.extend(cost(&body, h));
+            }
         }
         lines.push(record(&[
             ("body", text(&body.name)),
@@ -503,10 +572,11 @@ fn the_harness_reads_what_it_says() {
     assert!(broken > 0, "the control (the bound started two orders late) must fall below the error somewhere");
     // The layered read at tau is within tau + rounding of the closed form, and costs a different
     // branch at 30 m (root) from 1.5 m (pieces).
-    let nearer = layered(&reader, &l, &body, t, 1e-6);
+    let rungs = ladder(&l);
+    let nearer = layered(&reader, &l, &rungs, &body, t, 1e-6);
     assert_eq!(nearer.kind, 1);
     assert!((nearer.phase - gradiometer(reader.read(t, &Whole(&body.faceted), 10.0))).abs() <= 1e-6);
-    let far_read = layered(&reader, &l, &body, far, 1e-6);
+    let far_read = layered(&reader, &l, &rungs, &body, far, 1e-6);
     assert_eq!(far_read.kind, 0);
     assert!((far_read.phase - want).abs() <= 1e-6);
 }
@@ -576,4 +646,59 @@ fn the_scenes_agree() {
         ]));
     }
     std::fs::write(out.join("harness-scenes.jsonl"), lines.join("\n") + "\n").unwrap();
+}
+
+/// The root read alone, on a fine grid of distances: for each body, the whole body as one point
+/// with its exact moments (`Faceted::moments`, equal to the tree's root to rounding: the harness's
+/// own test) to the monopole, the quadrupole and the octupole, each with the omitted-order bound
+/// (and the bound started two orders late, the control), against the closed form of the whole
+/// mesh. Writes `<stem>-root-<name>.jsonl`.
+#[test]
+#[ignore = "writes the paper's data (minutes): cargo test --manifest-path oracle/Cargo.toml --test worldread the_root_read_for_the_paper -- --ignored"]
+fn the_root_read_for_the_paper() {
+    const DISTANCES: [f64; 17] =
+        [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 50.0, 70.0, 100.0];
+    let stem = std::env::var("CAV_WORLDREAD_OUT").unwrap_or_else(|_| "worldread".into());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/research/paper-worldread/data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let reader = reader();
+    for name in asked() {
+        let body = load(&name);
+        let moments = body.faceted.moments(DENSITY);
+        let mut lines = Vec::new();
+        for direction in 0..3 {
+            for d in DISTANCES {
+                let t = tower(d + support(&body, direction), direction);
+                let want = gradiometer(reader.read(t, &Whole(&body.faceted), 10.0));
+                for order in [0, 2, 3] {
+                    let at = |bound: bool, late: usize| Root { moments, order, reach: body.reach, bound, late };
+                    let got = gradiometer(reader.read(t, &at(false, 0), 10.0));
+                    lines.push(record(&[
+                        ("body", text(&name)),
+                        ("dir", direction.to_string()),
+                        ("clearance", num(d)),
+                        ("d", num(d + support(&body, direction))),
+                        ("order", order.to_string()),
+                        ("signal", num(want)),
+                        ("err", num(got - want)),
+                        ("bound", num(bound_of(&reader, t, &at(true, 0)))),
+                        ("late2", num(bound_of(&reader, t, &at(true, 2)))),
+                    ]));
+                }
+            }
+        }
+        lines.push(record(&[
+            ("body", text(&name)),
+            ("variant", text("body")),
+            ("triangles", body.triangles.to_string()),
+            ("mass", num(body.mass)),
+            ("radius", num(body.radius)),
+            ("reach", num(body.reach)),
+            ("extent", num(body.extent)),
+            ("third", num(moments.third.iter().fold(0.0, |m: f64, x| m.max(x.abs())))),
+            ("second", num(moments.second.iter().fold(0.0, |m: f64, x| m.max(x.abs())))),
+        ]));
+        std::fs::write(dir.join(format!("{stem}-root-{name}.jsonl")), lines.join("\n") + "\n").unwrap();
+        eprintln!("{name}: root read written");
+    }
 }
