@@ -30,22 +30,3 @@
 
 ## For the coordinator on the owner PC
 `cav-app` and the GPU do not build here (winit), so nothing in them was touched or run. Please run: `cargo xtask quick`, `cargo xtask gpu`, `cargo xtask oracle`; `cargo test -p cav-app --test shell every_schema_field_has_a_widget` (the schema gained `events`); and look at a scene with a spawning rule (Engine::frame now returns the resolved scene, so spawned bodies should be drawn; the voxel trees are of the authored bodies only, check a spawned voxel body draws). Not done (TASK-S29-06): `Reading` conditions, `Schedule`/`Record`/`Mark`/`Noise`, the lanes' firing marks (`gpu_firings_draw_on_the_lanes`), the inspector card; `dev-events` scene and L5's wasm half.
-
-## Merge fix: `log` abridges each entry (the answer cap no longer depends on the schema's size)
-
-Merged with main and the other open PRs on the owner's PC, `the_log_lists_five_schema_answers` failed:
-five schemas (963,180 bytes) left under a tenth of the 1 MiB answer cap, and the app's
-`an_answer_is_one_log_entry_and_log_is_not_echoed` listed 4 of `log 5`. The schema grows with every
-slice, so holding five whole schemas under nine tenths of the cap was a test of the schema's size, not
-of the property. The design is changed, not the numbers: `log` now prints each entry abridged to
-`MAX_ENTRY_LINES` (24) lines and `MAX_ENTRY_BYTES` (8 KiB), then one line saying how many lines and
-bytes were left out. The log keeps the whole entry (an answer is still one entry); `cav exec` still
-prints an answer whole. So `log N` fits in the cap for any N up to a few hundred, at any schema size.
-
-- Engine test renamed `the_log_lists_five_long_answers_whatever_their_size`: the schema, three
-  answers of 250 kB and a 2 MiB line, `log 5` lists five, under a quarter of the cap, each marked as
-  abridged. Control: the five whole answers are over the cap, so only the abridging lets them fit.
-- App test: a second arm with five 400 kB answers (control: 2 MB whole, over the cap); `log 5` lists
-  five and leaves the log as it was.
-- The whole-schema size bound was removed because it guarded nothing the abridging does not now hold.
-  No tolerance or fixture moved. Floors: no test added or removed (one renamed), so quick stays 1656.

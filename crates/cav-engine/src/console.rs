@@ -1951,17 +1951,11 @@ pub fn render(reply: &Reply) -> String {
             lines.join("\n")
         }
         Reply::Log(entries) => {
-            // The newest entries that fit: the log is asked for what has just happened. Each entry is
-            // printed abridged (see `abridged_entry`), so the count asked for fits at any answer size.
+            // The newest entries that fit: the log is asked for what has just happened.
             let (mut lines, mut bytes) = (Vec::new(), 0);
             for e in entries.iter().rev() {
-                let line = format!(
-                    "{:>9.3}  {:<5}  {:<6}  {}",
-                    e.at,
-                    e.level.name(),
-                    e.subsystem.name(),
-                    abridged_entry(&e.message)
-                );
+                let line =
+                    format!("{:>9.3}  {:<5}  {:<6}  {}", e.at, e.level.name(), e.subsystem.name(), e.message);
                 bytes += line.len() + 1;
                 if bytes > MAX_ANSWER_BYTES {
                     break;
@@ -1980,38 +1974,6 @@ pub fn render(reply: &Reply) -> String {
             lines.join("\n")
         }
     }
-}
-
-/// The most lines of one log entry `log` prints.
-pub const MAX_ENTRY_LINES: usize = 24;
-/// The most bytes of one log entry `log` prints.
-pub const MAX_ENTRY_BYTES: usize = 8 << 10;
-
-/// A log entry's text as `log` prints it: at most [`MAX_ENTRY_LINES`] lines and
-/// [`MAX_ENTRY_BYTES`] bytes of it, then one line saying how much was left out. The log keeps the
-/// whole entry (an answer is one entry, however long); `log` only lists, so a long answer, such as
-/// the schema, cannot crowd the other entries out of the answer cap, whatever size it grows to.
-fn abridged_entry(message: &str) -> String {
-    let mut kept = String::new();
-    for (n, line) in message.lines().enumerate() {
-        if n == MAX_ENTRY_LINES || kept.len() >= MAX_ENTRY_BYTES {
-            break;
-        }
-        if n > 0 {
-            kept.push('\n');
-        }
-        // A line that would pass the byte cap is cut at a character boundary.
-        let room = MAX_ENTRY_BYTES.saturating_sub(kept.len());
-        let end = (0..=room.min(line.len())).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
-        kept.push_str(&line[..end]);
-    }
-    if kept.len() == message.len() {
-        return kept;
-    }
-    let (lines, bytes) = (message.lines().count() - kept.lines().count(), message.len() - kept.len());
-    format!(
-        "{kept}\n# … {lines} more lines, {bytes} bytes of this entry are not printed (`cav exec` prints an answer whole)"
-    )
 }
 
 /// The most bytes of a journal or of log entries an answer prints: 1 MiB. A journal may hold
