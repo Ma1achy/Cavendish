@@ -127,6 +127,21 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return base * (0.38 + 0.62 * key);
 }
 
+// `shade` and, where the light volume is on (bind group 1, `light_fetch.wgsl`) and the draw is lit,
+// the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
+// added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
+// in metres from the target. With the volume off the result is `shade`'s, bit for bit.
+fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>) -> vec3<f32> {
+    let normal = axis_normal(face);
+    var colour = shade(base, normal);
+    if w.params.z > 0.5 && light.on.x == 1u {
+        // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
+        let lobe = (face / 2u) * 2u + 1u - (face % 2u);
+        colour = colour + base * light_irradiance(pos, normal, lobe) * 0.3183099;
+    }
+    return colour;
+}
+
 // ---- near field: meshed chunks ----------------------------------------------------------------
 
 struct MeshOut {
@@ -134,6 +149,8 @@ struct MeshOut {
     @location(0) @interpolate(flat) face: u32,
     @location(1) @interpolate(flat) material: u32,
     @location(2) @interpolate(flat) tag: u32,
+    // The point, metres from the target (for the light volume's fetch).
+    @location(3) world: vec3<f32>,
 };
 
 @vertex
@@ -145,6 +162,7 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     out.face = attributes.x;
     out.material = attributes.y;
     out.tag = u32(origins[cell.w].w);
+    out.world = position;
     return out;
 }
 
@@ -171,6 +189,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.face = 0u;
     out.material = 0u;
     out.tag = 0u;
+    out.world = vec3<f32>(0.0);
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return out;
@@ -197,6 +216,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.face = face;
     out.material = word.y & 255u;
     out.tag = u32(origins[d.slot].w);
+    out.world = position;
     return out;
 }
 
@@ -209,7 +229,7 @@ fn fs_chunk(in: MeshOut) -> @location(0) vec4<f32> {
     if w.params.y > 0.5 {
         base = band(0u);
     }
-    return vec4<f32>(shade(base, axis_normal(in.face)), 1.0);
+    return vec4<f32>(shade_lit(base, in.face, in.world), 1.0);
 }
 
 struct BrickOut {
@@ -555,7 +575,7 @@ fn brick_fragment(in: BrickOut, band_pass: bool) -> FragOut {
         base_colour = band(u32(in.params.y));
     }
     var out: FragOut;
-    out.colour = vec4<f32>(shade(base_colour, axis_normal(hit.face)), 1.0);
+    out.colour = vec4<f32>(shade_lit(base_colour, hit.face, at), 1.0);
     if w.draws.w > 0u {
         out.colour = vec4<f32>(region_colour(u32(in.params.w), w.draws.w), 1.0);
     }
