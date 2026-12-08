@@ -129,36 +129,42 @@ pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>
         return out;
     }
     let padded = Padded::new(cells, neighbours);
+    // Every exposed face of every cell, by face and slice: `(material + 1, AO byte)`, material 0
+    // for none. One pass over the cells; each solid cell tests its six sides once.
+    let mut grids = vec![[[(0u8, 0u8); 32]; 32]; 6 * 32];
+    let mut any = [0u32; 6];
+    for z in 0..32i32 {
+        for y in 0..32i32 {
+            for x in 0..32i32 {
+                let p = [x, y, z];
+                let m = padded.material(p);
+                if m == 0 {
+                    continue;
+                }
+                for face in 0..6usize {
+                    let axis = face / 2;
+                    let mut beyond = p;
+                    beyond[axis] += if face % 2 == 1 { 1 } else { -1 };
+                    if padded.solid(beyond) {
+                        continue;
+                    }
+                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                    grids[face * 32 + p[axis] as usize][p[v] as usize][p[u] as usize] =
+                        (m, padded.face_ao(p, face));
+                    any[face] |= 1 << p[axis];
+                }
+            }
+        }
+    }
     for face in 0..6usize {
         let axis = face / 2;
         let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
         let positive = face % 2 == 1;
         for slice in 0..32usize {
-            // The slice's exposed cells: (material + 1, AO byte), material 0 for none.
-            let mut grid = [[(0u8, 0u8); 32]; 32];
-            let mut any = false;
-            for (b, row) in grid.iter_mut().enumerate() {
-                for (a, cell) in row.iter_mut().enumerate() {
-                    let mut p = [0i32; 3];
-                    p[axis] = slice as i32;
-                    p[u] = a as i32;
-                    p[v] = b as i32;
-                    let m = padded.material(p);
-                    if m == 0 {
-                        continue;
-                    }
-                    let mut beyond = p;
-                    beyond[axis] += if positive { 1 } else { -1 };
-                    if padded.solid(beyond) {
-                        continue;
-                    }
-                    *cell = (m, padded.face_ao(p, face));
-                    any = true;
-                }
-            }
-            if !any {
+            if (any[face] >> slice) & 1 == 0 {
                 continue;
             }
+            let grid = &grids[face * 32 + slice];
             let plane = (slice + usize::from(positive)) as u16;
             let mut used = [[false; 32]; 32];
             for b in 0..32usize {
@@ -304,8 +310,11 @@ mod tests {
         }
     }
 
-    /// The quads of a mesh: `(face, plane, a, b, width, height, material, byte)`.
-    fn quads(mesh: &Mesh) -> Vec<(usize, i32, i32, i32, i32, i32, u8, u8)> {
+    /// A quad of a mesh: `(face, plane, a, b, width, height, material, byte)`.
+    type Quad = (usize, i32, i32, i32, i32, i32, u8, u8);
+
+    /// The quads of a mesh.
+    fn quads(mesh: &Mesh) -> Vec<Quad> {
         mesh.vertices
             .chunks(4)
             .map(|v| {
@@ -361,7 +370,7 @@ mod tests {
 
     /// The first AO byte of each face-cell the quads cover whose reconstructed corners differ from
     /// the oracle's; and how many cells are covered more than once or not at all.
-    fn check(cells: &[u8], quads: &[(usize, i32, i32, i32, i32, i32, u8, u8)]) -> (usize, usize) {
+    fn check(cells: &[u8], quads: &[Quad]) -> (usize, usize) {
         let solid = solid_of(cells);
         let want = exposed(cells);
         let mut seen: HashMap<(usize, [i32; 3]), u32> = HashMap::new();
@@ -523,5 +532,57 @@ mod tests {
         // Control: the AO mesh of the same world has bytes (so the check above looks at something).
         let with = greedy_mesh_chunk_ao(&cells, [None; 6], 0);
         assert!(pack_quads(&with).iter().any(|q| (q[1] >> 8) & 255 != 0));
+    }
+
+    /// The cost of the AO mesher on the town's chunks, measured (run with `--ignored --release
+    /// --nocapture`). Criteria, fixed before the first run: over the sampled chunks the AO meshes
+    /// have at most 2.5 times the quads of the plain ones (the vertex budget `MAX_WORLD_VERTICES`
+    /// has room for it), and a chunk takes at most 1.5 ms on one thread in release (the plain
+    /// mesher takes about 0.08 ms; the AO path is a plain loop, not bitwise, and is used only by
+    /// a look that asks). Every chunk's AO is also the oracle's (`check`).
+    #[test]
+    #[ignore = "a measurement: cargo test -p cav-render --release --lib ao_cost -- --ignored --nocapture"]
+    fn ao_cost_on_the_town() {
+        use cav_core::voxel::world::{ChunkCells, ChunkKey};
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let mut chunks: HashMap<ChunkKey, ChunkCells> = HashMap::new();
+        for kz in -1..=1 {
+            for ky in -18..=-12 {
+                for kx in 9..=16 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Some(c) = world.chunk(key).expect("voxelise") {
+                        chunks.insert(key, ChunkCells { key, leaves: c.tree.leaves, palette: c.palette });
+                    }
+                }
+            }
+        }
+        let around = |key: ChunkKey| -> [Option<&ChunkCells>; 6] {
+            let d = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+            std::array::from_fn(|f| {
+                chunks.get(&ChunkKey::new(key.x + d[f][0], key.y + d[f][1], key.z + d[f][2]))
+            })
+        };
+        let (mut plain_quads, mut ao_quads) = (0usize, 0usize);
+        let (mut plain_time, mut ao_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for (&key, cells) in &chunks {
+            let t = std::time::Instant::now();
+            let plain = greedy_mesh_chunk(cells, around(key), 0);
+            plain_time += t.elapsed();
+            let t = std::time::Instant::now();
+            let with = greedy_mesh_chunk_ao(cells, around(key), 0);
+            ao_time += t.elapsed();
+            plain_quads += plain.vertices.len() / 4;
+            ao_quads += with.vertices.len() / 4;
+        }
+        let n = chunks.len() as f64;
+        let (plain_ms, ao_ms) = (plain_time.as_secs_f64() * 1e3 / n, ao_time.as_secs_f64() * 1e3 / n);
+        eprintln!(
+            "town: {} chunks; quads {plain_quads} plain, {ao_quads} with AO ({:.2}x); {plain_ms:.3} ms plain, {ao_ms:.3} ms with AO a chunk",
+            chunks.len(),
+            ao_quads as f64 / plain_quads as f64
+        );
+        assert!(ao_quads as f64 <= 2.5 * plain_quads as f64);
+        assert!(ao_ms <= 1.5, "{ao_ms} ms a chunk");
     }
 }

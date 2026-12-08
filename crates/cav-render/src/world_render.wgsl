@@ -29,7 +29,8 @@ struct World {
     // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
     // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
     tests: vec4<u32>,
-    // x: the ambient-occlusion strength of the pane's look (TASK-S21-01, `ao.wgsl`), 0 for none.
+    // x: the ambient-occlusion strength of the pane's look (TASK-S21-01, `ao.wgsl`), 0 for none;
+    // y: 1 for the test control that never flips an AO quad's cut.
     look: vec4<f32>,
 };
 
@@ -299,7 +300,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     // corner (`ao_flips`); without it the quad is cut as it always was.
     let ao_on = w.look.x > 0.0;
     let ao_bits = ao_byte(word.y);
-    if ao_on && ao_flips(ao_bits) {
+    if ao_on && w.look.y < 0.5 && ao_flips(ao_bits) {
         corners = array<vec2<u32>, 6>(
             vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),
             vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));

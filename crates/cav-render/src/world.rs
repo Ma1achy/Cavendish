@@ -1678,7 +1678,8 @@ struct WorldUniform {
     /// thin faces as they are).
     tests: [u32; 4],
     /// The pane's look (TASK-S21-01, `ao.wgsl`): x the ambient-occlusion strength, 0 for none (the
-    /// data look; then no AO byte is read and the draw is the one made before the layer existed).
+    /// data look; then no AO byte is read and the draw is the one made before the layer existed);
+    /// y: 1 for the test control that never flips an AO quad's cut.
     look: [f32; 4],
 }
 
@@ -2499,6 +2500,9 @@ pub struct WorldGpu {
     /// as its shader leaves the AO byte unread). Set by a test or the renderer with
     /// [`Self::set_bake_ao`]; never cleared by a frame.
     pub bake_ao: bool,
+    /// True to cut every AO quad along its usual diagonal, never through its odd corner
+    /// (`gpu_the_ao_is_symmetric_about_a_cube` control: the picture of a symmetric scene stops being symmetric).
+    pub ao_diagonal_unflipped: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -2977,6 +2981,7 @@ impl WorldGpu {
             per_chunk_draw: self.per_chunk_draw,
             cell_mesher_reference: self.cell_mesher_reference,
             bake_ao: self.bake_ao,
+            ao_diagonal_unflipped: self.ao_diagonal_unflipped,
             caps: self.caps,
             without_stand_ins: self.without_stand_ins,
             without_resident_stand_ins: self.without_resident_stand_ins,
@@ -4217,7 +4222,12 @@ impl WorldGpu {
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
             ],
-            look: [if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 }, 0.0, 0.0, 0.0],
+            look: [
+                if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 },
+                f32::from(u8::from(self.ao_diagonal_unflipped)),
+                0.0,
+                0.0,
+            ],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -4855,6 +4865,53 @@ mod tests {
         for bit in 16..24 {
             assert_eq!(unpack_quad([q[0], q[1] ^ (1 << bit)], 0), unpack_quad(q, 0), "free bit {bit}");
         }
+    }
+
+    #[test]
+    fn a_mesh_without_ao_is_made_again_when_a_look_wants_ao_and_not_otherwise() {
+        // TASK-S21-01. Criteria, written before the run: a chunk whose mesh was made without AO
+        // is stale (to be made again) exactly when AO is wanted; a mesh made with AO is never
+        // stale for it, wanted or not (a world once baked stays baked); the data look's world,
+        // never asking, is never made again for it. Control: a mesh with AO but wanting none is
+        // left alone, and one without AO wanting it is not (the two differ).
+        let key = ChunkKey::new(0, 0, 0);
+        let cells = Arc::new(ChunkCells {
+            key,
+            leaves: vec![cav_core::voxel::Leaf { key: 0, level: 5, count: 1, material: 0 }],
+            palette: vec![0],
+        });
+        let mut frame = WorldFrame {
+            grid: Some(WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 }),
+            ..WorldFrame::default()
+        };
+        frame.chunks.insert(key, Arc::clone(&cells));
+        let near = [(key, frame.chunks.get(&key).unwrap())];
+        let occluders: HashSet<ChunkKey> = [key].into_iter().collect();
+        let empty: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])> = HashMap::default();
+        let around = around_l0(&frame, &occluders, key, false, false);
+        let stale = |ao: bool, want: bool| {
+            let mut meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+            meshes.insert(
+                key,
+                GpuMesh {
+                    slot: 0,
+                    buffers: None,
+                    block: None,
+                    quads: 6,
+                    count: 36,
+                    vertex_count: 24,
+                    source: Arc::clone(&cells),
+                    around,
+                    ao,
+                },
+            );
+            let eye = cav_core::Vec3::new(1.0, 1.0, 1.0);
+            to_mesh_with(&meshes, &empty, &near, &occluders, &frame, eye, false, false, want).len()
+        };
+        assert_eq!(stale(false, false), 0, "no AO made, none wanted: left alone");
+        assert_eq!(stale(false, true), 1, "no AO made, AO wanted: made again");
+        assert_eq!(stale(true, true), 0, "AO made, AO wanted: left alone");
+        assert_eq!(stale(true, false), 0, "AO made, none wanted: left alone (the shader ignores the byte)");
     }
 
     #[test]

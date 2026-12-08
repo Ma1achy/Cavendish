@@ -222,4 +222,63 @@ mod tests {
         assert!((factor(3.0, STRENGTH) - (1.0 - STRENGTH)).abs() < 1e-6);
         assert!(factor(1.0, STRENGTH) > factor(2.0, STRENGTH));
     }
+
+    /// The `vec2<u32>(a, b)` literals that follow `marker` in `source`, six of them, as pairs.
+    fn corner_literals(source: &str, marker: &str) -> [[u8; 2]; 6] {
+        let at = source.find(marker).unwrap_or_else(|| panic!("`{marker}` in the shader"));
+        let mut out = [[0u8; 2]; 6];
+        let mut rest = &source[at..];
+        for pair in &mut out {
+            let k = rest.find("vec2<u32>(").expect("six corners") + "vec2<u32>(".len();
+            rest = &rest[k..];
+            let end = rest.find(')').unwrap();
+            let v: Vec<u8> =
+                rest[..end].split(',').map(|x| x.trim().trim_end_matches('u').parse().unwrap()).collect();
+            *pair = [v[0], v[1]];
+        }
+        out
+    }
+
+    /// The shader draws the cuts `triangles` says, flips on the comparison `flips_diagonal` makes,
+    /// reads the corner at the bits `corner` does, and scales by the factor `factor` is.
+    /// *Control:* each reading of a changed source differs.
+    #[test]
+    fn the_shader_is_this_module_s_twin() {
+        let render = include_str!("world_render.wgsl");
+        let ao_wgsl = include_str!("ao.wgsl");
+        let usual = corner_literals(render, "var corners = array<vec2<u32>, 6>(");
+        let flipped =
+            corner_literals(render, "corners = array<vec2<u32>, 6>(\n            vec2<u32>(0u, 0u)");
+        assert_eq!(usual, triangles(false));
+        assert_eq!(flipped, triangles(true));
+        let changed = render.replacen(
+            "vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),",
+            "vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),",
+            1,
+        );
+        assert_ne!(
+            corner_literals(&changed, "var corners = array<vec2<u32>, 6>("),
+            triangles(false),
+            "control"
+        );
+        // The comparison, the bit layout and the factor, as text.
+        assert!(ao_wgsl.contains("return o.x + o.w < o.y + o.z;"), "flip rule: o00 + o11 < o01 + o10");
+        assert!(ao_wgsl.contains("(byte >> (2u * (c.x + 2u * c.y))) & 3u"), "corner = cu + 2 cv, two bits");
+        assert!(
+            ao_wgsl.contains("1.0 - w.look.x * occlusion / 3.0"),
+            "factor = 1 - strength * o / MAX_OCCLUSION"
+        );
+        assert!(ao_wgsl.contains("(word_y >> 8u) & 255u"), "the byte is bits 8 to 15 of word 1");
+        assert_eq!(MAX_OCCLUSION, 3);
+        // The data look's path: with the layer off, `shade_ao` is `shade`, untouched, and `shade`
+        // keeps its expression.
+        assert!(ao_wgsl.contains("return shade(base, normal);"));
+        assert!(render.contains("return base * (0.38 + 0.62 * key);"));
+        assert!(
+            ao_wgsl.contains("w.look.x > 0.0 && w.params.z > 0.5"),
+            "only in a lit draw of a look with AO"
+        );
+        assert!(render.contains("if ao_on && w.look.y < 0.5 && ao_flips(ao_bits)"));
+        assert!(!ao_wgsl.replace("w.look.x > 0.0", "true").contains("w.look.x > 0.0"), "control");
+    }
 }
