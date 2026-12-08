@@ -380,6 +380,7 @@ fn slow_h1_controls_a_non_atomic_refine_leaves_holes_an_unbalanced_one_breaks_2_
         )
         .unready;
     }
+    println!("H1 controls over the 6 flights: holes {holes}, unbalanced {unbalanced}, unready {unready}");
     assert!(holes > 0, "the non-atomic control leaves no hole");
     assert!(unbalanced > 0, "the unbalanced control breaks nothing");
     assert!(unready > 0, "the impatient control draws nothing unready");
@@ -480,9 +481,12 @@ fn lt7_hover_across_a_switch_makes_no_move_and_the_cut_without_a_dead_band_does(
         let run = fly(&source, 400, &hover, setup);
         run.moves.len()
     };
-    assert_eq!(moves_after_settling(&Setup::default()), 0, "the hover moves the picture");
+    let held = moves_after_settling(&Setup::default());
     let raw = Setup { cut: CutOptions { hysteresis: false, ..CutOptions::default() }, ..Setup::default() };
-    assert!(moves_after_settling(&raw) > 0, "the control (no dead band) does not move in the hover");
+    let loose = moves_after_settling(&raw);
+    println!("hover moves: handover {held}, no dead band {loose}");
+    assert_eq!(held, 0, "the hover moves the picture");
+    assert!(loose > 0, "the control (no dead band) does not move in the hover");
 }
 
 #[test]
