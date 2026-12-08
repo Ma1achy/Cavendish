@@ -1,0 +1,124 @@
+% Proposed text for the polyhedral-gravity paper: a replacement for Section 7.1, "Future work: the world
+% octree and its read" (\label{sec:future}), and for the sentence in the abstract-level summary that calls the
+% layered read a projection. Self-contained: it needs the paper's macros \tagM and \tagD, \cutcell, the keys in
+% worldread.bib and refs.bib, and these files in this folder:
+%   figures/worldread-near.pdf, figures/worldread-root.pdf,
+%   tables/worldread-budget.tex, tables/worldread-root.tex, tables/worldread-layered.tex, tables/worldread-cost.tex
+% Every number is from docs/research/paper-worldread/data/ (tables.md) and the note docs/research/paper-worldread.md,
+% which says where each comes from. The files in tables/ and figures/ are written by
+% docs/research/paper-worldread/analyse.py --paper docs/papers/polyhedral-gravity/sections.
+% Not merged into paper.tex: the editor decides.
+
+\subsection{The world read, end to end}\label{sec:worldread}
+
+Cavendish stores each body as a sparse octree in its own frame, in which eight equal children merge into
+their parent, so a body's interior collapses into large blocks while cut cells stay at the finest level, and
+every node carries the sums of its leaves' moments --- with \cutcell{} at the leaves, the moments of the body
+as the mesh defines it, not of a staircase. A read walks that tree per tower in the manner of
+\citet{barnes1986}, accepting a node when a bound on its error in the \emph{phase}, rather than an opening
+angle, is below its share of a tolerance \citep{salmon1994,dehnen2014}, with clipped pieces near each arm,
+\cutcell{} beyond, and the whole body's moments far away. The engine has the parts of that read: exact
+clipped pieces within a chosen number of cells of an arm point (the leaves of \S\ref{sec:cheaper}), the cut
+cells' second moments and the octupole beyond them, the body's exact root moments, and for each an
+omitted-order bound in radians. It has no walk over a body's own tree. What is measured here is the layered
+read $L(\tau)$ that these parts make: the root's octupole where its bound is at most $\tau$, else the least
+reach of $\{0,3,6,12,24\}$ cells whose bound is, else every cell exact. Every error below is against the
+closed form of the same mesh, read through the same flight (Gauss order~6, panels of at most 0.4~s), as the
+RMS over lattice placements of the worst of the directions; the mesh's own error is not in it
+\citep{paperworldread}. Five bodies at $1/16$, $1/32$ and $1/64$~m, the ten shapes of
+\S\ref{sec:shapes} at 32 and 64 cells across, towers 1.5~m from the centre, 0.03 to 1~m from the surface, and
+5, 10 and 30~m away.
+
+\paragraph{It holds the budget.} At $h=1/64$~m and 1.5~m, exact pieces within three cells of an arm and
+second and third moments beyond read at $2.5$--$3.1\times10^{-10}$~rad on the five bodies, against
+$2\times10^{-8}$~rad for second moments alone in Table~\ref{tab:budget}: 64 times below it on the worst body
+(Table~\ref{tab:wr-budget}) \tagM. The octupole beyond the reach is what does it: it lowers the error 10--80
+times on four of the five bodies at 1.5~m (the aligned cube's third moment is zero) and 1.4--15 times at 10~m,
+and it never raised it \tagM. It also moves the reach needed for $10^{-8}$~rad at 1.5~m from every cell to none
+at $1/32$ and $1/64$~m. Within a few cells of the surface nothing short of every cell reaches $10^{-12}$~rad
+(Figure~\ref{fig:wr-near}): at 3~cm the layered read is $3\times10^{-8}$--$3\times10^{-7}$~rad with three cells and
+$5\times10^{-9}$--$4.5\times10^{-8}$~rad with twelve \tagM. The layered read never exceeded its tolerance:
+0 of 1\,776 reads at $\tau=10^{-8}$, and none at the three other tolerances (Table~\ref{tab:wr-layered}) \tagM.
+
+\begin{table}[!htb]\centering\small
+\caption{Static phase error at 1.5~m, $h=1/64$~m, RMS over four placements of the worst of three directions
+(rad) \tagM. ``Pieces'' reads exact clipped pieces within three cells of an arm point and second moments
+(``+ octupole'': second and third) beyond. The \texttt{Second} column is Table~\ref{tab:budget}'s row; the
+worst body, the rotated cube, is its $2.0\times10^{-8}$.}\label{tab:wr-budget}
+\input{tables/worldread-budget}
+\end{table}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\textwidth]{figures/worldread-near}
+\caption{Error against how far the arms pass from the body's surface, $h=1/64$~m, five bodies \tagM. The
+dotted line is $2\times10^{-8}$~rad, Table~\ref{tab:budget}'s second-moment row. Left to right: second
+moments; pieces within three cells and the octupole beyond; pieces within twelve.}\label{fig:wr-near}
+\end{figure}
+
+\paragraph{Far away the whole body is a point, and the octupole halves the distance.} Read as one point at its
+exact mass, centre, second and third moments, Table~\ref{tab:wr-root} gives the least clearance beyond which the error stays below $\tau$:
+for an asymmetric shape the octupole brings the distance for $10^{-8}$~rad to 12--25~m, from 25--100~m with the
+quadrupole alone (the bunny $50\to25$~m, Spot $50\to20$, the teapot $25\to12$), strictly less on all eight
+asymmetric shapes \tagM. For the five symmetric bodies and the torus the third moment is zero and the two
+orders coincide. The omitted-order bound ($A_l=Mr^l$, $r$ the farthest vertex from the centre of mass)
+held on 2\,265 reads beyond twice the radius; the same bound started two orders late was below the error on
+295 (Figure~\ref{fig:wr-root}) \tagM. At 10~m from the origin the root octupole is still
+$5\times10^{-8}$--$1.4\times10^{-6}$~rad on the asymmetric shapes, so for a $10^{-8}$~rad target ``far''
+is beyond 12 to 25~m of clearance for an asymmetric shape about 1~m across, and 70~m for the torus.
+
+\begin{table}[!htb]\centering\small
+\caption{The root read: the least clearance from the surface (m) beyond which the error stays below $\tau$,
+by the order the body's moments are taken to (monopole, quadrupole, octupole); $>100$ is not reached by
+100~m. Three directions, the worst \tagM.}\label{tab:wr-root}
+\input{tables/worldread-root}
+\end{table}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\textwidth]{figures/worldread-root}
+\caption{The root read's error (solid) and its omitted-order bound (dashed) against clearance from the surface,
+for the plate (second moments matter, third are zero) and the bunny (both matter) \tagM.}\label{fig:wr-root}
+\end{figure}
+
+\paragraph{The bounds are sound and loose.} On 4\,610 reads with a finite omitted-order bound the error
+exceeded it ten times, all on the bracket (0.31~m in its smallest extent) at 30~m, where it is the closed form's own rounding
+($2.08\times10^{-12}$~rad, $8\times10^{-14}$ above the allowance; reading every cell exact there errs by the same
+amount) \tagM. The bound is a median 1\,200 times the error and 46\,\% of reads are within 1\,000 times, so
+it does not tell a walk how little work it can do: at $\tau\le10^{-8}$~rad the layered read falls to every cell
+exact on two thirds of its reads (Table~\ref{tab:wr-layered}).
+
+\begin{table}[!htb]\centering\small
+\caption{The layered read $L(\tau)$ over the five bodies and the ten shapes: reads, worst error, reads above
+$\tau$, and what each read used \tagM.}\label{tab:wr-layered}
+\input{tables/worldread-layered}
+\end{table}
+
+\paragraph{What it costs, and for whom.} One tower's read costs 4--16~\textmu s from the root's moments, 12--85~ms
+from second moments and 30--115~ms from pieces and the octupole, one thread; the octupole itself costs about
+1.8 times the pieces read without it \tagM (Table~\ref{tab:wr-cost}). But the engine's reads sum every cut cell at
+every node of the flight, and the closed form of the whole mesh costs 6.7~\textmu s a triangle: 0.07~ms for a cube,
+9.7~ms for a 1\,280-triangle sphere, 35~ms for a 5\,000-triangle shape, 380--490~ms for the 48\,000- to
+70\,000-triangle scans \tagM. The layered read at $10^{-8}$~rad at 0.3~m from the surface reads every cell
+exact: 2.2--16~s. So for the bodies of the paper and for any shape under about 10\,000 triangles the whole mesh
+is the cheaper read, by a factor 2--3 at 10~m and by two to three orders near the surface. The layered
+read could pay only for the scans, and for them the engine declines the pieces: at 32 and 64 cells across the
+bunny, dragon, Armadillo and Buddha would pass its limit of $4\times10^{6}$ clipped triangles. What a scan has is
+second moments, 12--38~ms at 10~m against 380--490~ms for the mesh, off by $9\times10^{-9}$ to
+$6\times10^{-8}$~rad at 0.3~m and $1.6\times10^{-13}$ to $1.3\times10^{-12}$ at 10~m \tagM.
+
+\begin{table}[!htb]\centering\small
+\caption{One tower's read, 10~m from the origin, both interferometers, one thread, least of three timings
+(ms) \tagM. ``none'': the engine declines the pieces of a mesh this dense at 64 cells across.}\label{tab:wr-cost}
+\input{tables/worldread-cost}
+\end{table}
+
+\paragraph{What is still projection.} The walk itself: a per-node, per-arm acceptance, which would make cost fall
+with the tolerance, is not built, and the looseness of the bounds suggests it needs a tighter one first. The
+measurements above say what it has to beat: a layered read at a tolerance of $10^{-8}$~rad that costs less than
+the whole mesh for a body of 5\,000 triangles, and pieces for a scan's cells near an arm without the cells far
+from it. Whether the layered read holds the representation error near Table~\ref{tab:budget}'s values is no longer a
+projection: it does, to $2.5\times10^{-10}$~rad at 1.5~m and to the requested tolerance on every read tried,
+and what third moments cost (1.8 times the time) and buy (10--80 times the accuracy near the arms, half the distance at
+which a body is a point) is measured. Two measurements from before still stand: with pieces within three cells and
+second moments beyond, an icosahedron read at $1/16$~m is off by $1.3\times10^{-6}$ relative (S5.md \S7.7, \tagM),
+and a walk whose budget is shared by mass with worst-case bounds costs 23--140 times a tree chosen by measured
+error within 5~m \citep[\S3]{papersurface} \tagMo.
