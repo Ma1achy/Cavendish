@@ -53,7 +53,10 @@ fn tanker_slosh_period() {
         // Start from the displacement, upward-crossing counted after the first quarter period.
         let measured = measured_period(&live, slosh.mass, anchor[0], horizon).expect("it oscillates");
         let miss = (measured - period).abs() / period;
-        assert!(miss <= 0.03, "h/R = {ratio}: the live body's period {measured} s against the pendulum's {period} s ({miss})");
+        assert!(
+            miss <= 0.03,
+            "h/R = {ratio}: the live body's period {measured} s against the pendulum's {period} s ({miss})"
+        );
         // Control 1: a spring 10 % too stiff has a period outside 3 %.
         let mut stiff = live.clone();
         stiff.law.springs[0].stiffness *= 1.10;
@@ -67,7 +70,10 @@ fn tanker_slosh_period() {
         fixed.law.springs.clear();
         assert_eq!(measured_period(&fixed, slosh.mass, anchor[0], horizon), None, "no slosh body, no period");
         // The two masses are the liquid's.
-        assert!((slosh.mass + slosh.rigid - water).abs() <= 1e-15 * water, "h/R = {ratio}: the masses add up");
+        assert!(
+            (slosh.mass + slosh.rigid - water).abs() <= 1e-15 * water,
+            "h/R = {ratio}: the masses add up"
+        );
         // The spring is what the pendulum says: k = m g / l.
         assert!((slosh.stiffness() - slosh.mass * G / slosh.length).abs() <= 1e-9 * slosh.stiffness());
     }
@@ -97,7 +103,9 @@ fn the_pendulum_has_the_notes_limits() {
 
 #[test]
 fn a_tank_that_is_not_one_is_refused() {
-    for (r, h, m, g) in [(0.0, 1.0, 1.0, G), (1.0, -1.0, 1.0, G), (1.0, 1.0, f64::NAN, G), (1.0, 1.0, 1.0, 0.0)] {
+    for (r, h, m, g) in
+        [(0.0, 1.0, 1.0, G), (1.0, -1.0, 1.0, G), (1.0, 1.0, f64::NAN, G), (1.0, 1.0, 1.0, 0.0)]
+    {
         assert!(Slosh::cylindrical(r, h, m, g).is_err(), "{r} {h} {m} {g}");
     }
     assert!(rectangular_omega(0.0, 1.0, G).is_err());

@@ -53,6 +53,9 @@ pub const STREAM_VEHICLE_LOADING: u64 = 0x5645_4800;
 /// Diesel density, kg per litre (assumed; 0.82 to 0.86): the rigid lorry's fuel part is built on it.
 const DIESEL_KG_PER_L: f64 = 0.84;
 
+/// The tallest a lorry may be, metres (Directive 96/53/EC, read).
+const MAX_HEIGHT: f64 = 4.0;
+
 /// What an occupied part of the key is for: the high bits of a slot.
 mod kind {
     pub const OCCUPIED: u64 = 1;
@@ -431,7 +434,11 @@ impl LoadingModel {
                 }
             }
             C::Motorbike => {
-                seats.push(Seat { name: "pillion".to_string(), hip: [hip[0] - 0.45, hip[1], hip[2] + 0.02], p: 0.10 });
+                seats.push(Seat {
+                    name: "pillion".to_string(),
+                    hip: [hip[0] - 0.45, hip[1], hip[2] + 0.02],
+                    p: 0.10,
+                });
             }
             C::RigidLorry | C::ArticulatedLorry | C::Bicycle => {}
         }
@@ -473,12 +480,21 @@ impl LoadingModel {
                 let (c, s) = box_of(&part)?;
                 // UMTRI's nominal 80 in (2.03 m) for the articulated; the rigid's own base height.
                 let nominal = if spec.class == C::ArticulatedLorry { 2.03 } else { c[2] };
+                let floor = c[2] - s[2] / 2.0;
+                // UMTRI's 105 in (2.67 m) practical maximum would stack a box 4.07 m high on this
+                // floor, over the Directive's 4 m: the span stops where the box top reaches 4 m (a rigid lorry's: its box body's top, 3.6 m).
+                // A rigid lorry's load is inside its box body: the ceiling is the body's top.
+                let ceiling = fixed
+                    .iter()
+                    .find(|q| q.name == "box body")
+                    .map_or(MAX_HEIGHT, |q| q.bounds().1[2].min(MAX_HEIGHT));
+                let top = (nominal + 0.64).min((ceiling + floor) / 2.0);
                 payload = Some(PayloadModel {
                     capacity: part.mass,
                     p_empty: 0.25,
                     fraction: Spread::Uniform { lo: 0.20, hi: 1.0 },
-                    centre_height: Spread::Triangular { lo: nominal - 0.25, mode: nominal, hi: nominal + 0.64 },
-                    floor: c[2] - s[2] / 2.0,
+                    centre_height: Spread::Triangular { lo: nominal - 0.25, mode: nominal, hi: top },
+                    floor,
                     centre_xy: [c[0], c[1]],
                     footprint: [s[0], s[1]],
                 });
@@ -560,7 +576,8 @@ impl LoadingModel {
             if key.unit(slot(kind::OCCUPIED, i), 0) >= p {
                 continue;
             }
-            let luggage = self.luggage.as_ref().map_or(0.0, |l| l.per_person.draw(key, slot(kind::LUGGAGE, i)));
+            let luggage =
+                self.luggage.as_ref().map_or(0.0, |l| l.per_person.draw(key, slot(kind::LUGGAGE, i)));
             occupants.push(Occupant { seat: i, mass: mass.draw(key, slot(kind::MASS, i)), luggage });
         }
         let payload = self.payload.as_ref().and_then(|p| {
@@ -591,7 +608,11 @@ impl LoadingModel {
         let mut last: Option<usize> = None;
         for o in &loading.occupants {
             if o.seat >= self.seats.len() {
-                return Err(LoadingError(format!("seat {} does not exist ({} seats)", o.seat, self.seats.len())));
+                return Err(LoadingError(format!(
+                    "seat {} does not exist ({} seats)",
+                    o.seat,
+                    self.seats.len()
+                )));
             }
             if last.is_some_and(|l| o.seat <= l) {
                 return Err(LoadingError(format!("seat {} is taken twice or out of order", o.seat)));
@@ -599,7 +620,10 @@ impl LoadingModel {
             last = Some(o.seat);
             for (what, v) in [("mass", o.mass), ("luggage", o.luggage)] {
                 if !(v.is_finite() && v >= 0.0) {
-                    return Err(LoadingError(format!("seat {}: {what} {v} kg must be a number of at least zero", o.seat)));
+                    return Err(LoadingError(format!(
+                        "seat {}: {what} {v} kg must be a number of at least zero",
+                        o.seat
+                    )));
                 }
             }
             luggage_kg += o.luggage;
@@ -628,7 +652,9 @@ impl LoadingModel {
                     ));
                 }
             }
-            (None, Some(_)) => return Err(LoadingError(format!("a {:?} has no fuel level to set", self.class))),
+            (None, Some(_)) => {
+                return Err(LoadingError(format!("a {:?} has no fuel level to set", self.class)));
+            }
             _ => {}
         }
         if let Some(load) = loading.payload {
@@ -676,7 +702,9 @@ impl LoadingModel {
 fn box_of(part: &Part) -> Result<([f64; 3], [f64; 3]), LoadingError> {
     match part.shape {
         super::PartShape::Cuboid { centre, size } => Ok((centre, size)),
-        super::PartShape::Wheel { .. } => Err(LoadingError(format!("part `{}` is a wheel, not a box", part.name))),
+        super::PartShape::Wheel { .. } => {
+            Err(LoadingError(format!("part `{}` is a wheel, not a box", part.name)))
+        }
     }
 }
 
