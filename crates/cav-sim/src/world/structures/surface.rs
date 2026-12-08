@@ -15,8 +15,9 @@
 //! said QEF placement has to empty it **or** the criterion has to say "at the audit's alignment" with a reason,
 //! which is the owner's call; what is asserted here is only what was measured, the set pinned, with its
 //! controls. Controls: the same scene with its feature deleted fails the present check; a height field (the
-//! cells' control) fails the gap at 0 %; the drawn volume of the mesh is a closed surface's (a rasteriser that
-//! counted every crossing the same would give negative or doubled matter).
+//! cells' control) fails the gap at 0 %; the rasteriser draws the volume the meshes enclose
+//! (`the_rasteriser_draws_the_volume_the_mesh_encloses`: within 2 % of the sum of `signed_volume`; counting every
+//! crossing the same is off by far more).
 
 use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
 use cav_core::voxel::coarse::{CoarseBrick, SIDE, index};
@@ -105,6 +106,12 @@ fn meshes(bricks: &[(ChunkKey, CoarseBrick)]) -> Vec<SurfaceMesh> {
 
 /// The finest cells whose centres are inside the closed surface of `meshes`.
 fn rasterise(meshes: &[SurfaceMesh], n: [usize; 3], s: usize) -> Grid {
+    rasterise_with(meshes, n, s, true)
+}
+
+/// As [`rasterise`]; with `facing` false every crossing counts the same (the control of
+/// `the_rasteriser_draws_the_volume_the_mesh_encloses`).
+fn rasterise_with(meshes: &[SurfaceMesh], n: [usize; 3], s: usize, facing: bool) -> Grid {
     // Per column of finest cells: the crossings of a vertical line through its centre, `(z, +1 facing up)`.
     let mut columns: Vec<Vec<(f64, i8)>> = vec![Vec::new(); n[0] * n[1]];
     // An offset that no vertex lies on, so a column through a shared edge falls to one triangle.
@@ -121,7 +128,7 @@ fn rasterise(meshes: &[SurfaceMesh], n: [usize; 3], s: usize) -> Grid {
             if area == 0.0 {
                 continue;
             }
-            let up: i8 = if area > 0.0 { 1 } else { -1 };
+            let up: i8 = if area > 0.0 || !facing { 1 } else { -1 };
             let lo = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1])];
             let hi = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
             let (x0, x1) = ((lo[0] - ox).ceil().max(0.0) as usize, (hi[0] - ox).floor().max(-1.0) as i64);
@@ -263,4 +270,41 @@ fn slow_the_mesh_alignment_sweep_is_recorded() {
     }
     println!("mesh failing set: {failing:?}");
     assert!(failing.is_empty(), "{failing:?}");
+}
+
+/// Criterion (written before measuring; review of PR 410, I3): on a hollow ball (radius 22 finest cells, a cavity
+/// of radius 9, in a grid of 64³ with air all round, so its meshes are closed) the cells the rasteriser draws
+/// hold the volume the meshes enclose, to **2 %** (the sum of `signed_volume` about each brick's corner,
+/// in finest cells³), at cells of 2 and of 4 finest cells. Control: with every crossing counted alike the drawn
+/// count is more than 20 % off (the cavity is drawn as matter). The first draft measured the bridge and the tree
+/// instead; their meshes are open at the fixtures' floor and sides (the ground runs to the grid's edge), where
+/// the divergence theorem has no closed surface to sum, and the 2 % failed (2.7 %) for that reason, not the
+/// rasteriser's; the ball has no such edge.
+#[test]
+fn the_rasteriser_draws_the_volume_the_mesh_encloses() {
+    let mut grid = Grid::new([64; 3]);
+    for z in 0..64 {
+        for y in 0..64 {
+            for x in 0..64 {
+                let r2 = [x, y, z].map(|c| (c as f64 + 0.5 - 32.0).powi(2)).iter().sum::<f64>();
+                if (9.0 * 9.0..22.0 * 22.0).contains(&r2) {
+                    grid.set([x, y, z], true);
+                }
+            }
+        }
+    }
+    for level in [1u8, 2] {
+        let s = 1usize << level;
+        let meshes = meshes(&pool(&grid, level));
+        let enclosed: f64 = meshes
+            .iter()
+            .map(|m| m.signed_volume([m.key.x, m.key.y, m.key.z].map(|k| (k * SIDE as i64) as f64)))
+            .sum::<f64>()
+            * (s * s * s) as f64;
+        let drawn = rasterise(&meshes, grid.n, s).count() as f64;
+        let alike = rasterise_with(&meshes, grid.n, s, false).count() as f64;
+        println!("level {level}: drawn {drawn}, enclosed {enclosed:.0}, crossings alike {alike}");
+        assert!((drawn / enclosed - 1.0).abs() < 0.02, "level {level}: drawn {drawn} against {enclosed}");
+        assert!((alike / enclosed - 1.0).abs() > 0.2, "control: crossings alike give {alike}");
+    }
 }

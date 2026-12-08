@@ -511,21 +511,8 @@ impl Mesher {
         self.fill_window(hood);
         let mut mesh =
             SurfaceMesh { level: brick.level, key: brick.key, vertices: Vec::new(), indices: Vec::new() };
-        let t1 = std::time::Instant::now();
         self.make_vertices(hood, colours, &mut mesh);
-        let t2 = std::time::Instant::now();
         self.make_quads(&mut mesh);
-        if std::env::var("MESHPROF").is_ok() {
-            eprintln!(
-                "vertices {:?} quads {:?}: {} verts {} crossings {} grads {} tris",
-                t2 - t1,
-                t2.elapsed(),
-                mesh.vertices.len(),
-                self.crossings.len(),
-                self.gradients.len(),
-                mesh.triangle_count()
-            );
-        }
         self.reset();
         mesh
     }
@@ -554,6 +541,12 @@ impl Mesher {
                         }
                     }
                 }
+            }
+        }
+        // A fraction that is not a number (a brick read from damaged data) is air, never a NaN vertex.
+        for f in &mut self.fraction {
+            if !f.is_finite() {
+                *f = 0.0;
             }
         }
         for (s, &f) in self.inside.iter_mut().zip(&self.fraction) {

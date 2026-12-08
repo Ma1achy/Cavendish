@@ -21,8 +21,10 @@
 //!   edge, by the bits of its ends' places, in two triangles). Control: each meshed alone leaves open edges.
 //! - **The parent link** (`link_parent`): on a hill meshed at levels 0 and 1, for a child brick of key
 //!   `(1, 0, 0)` under parent `(0, 0, 0)`, every vertex has a parent and it lies within a parent dual cell's
-//!   diagonal, **2√3 child cells**, of it (**restated after measuring**: the first draft said 2 cells, which a
-//!   vertex anywhere in a cell two across can exceed; measured worst 2.28). Control: the parent's own cell
+//!   diagonal, **2√3 child cells**, of it (**restated after measuring**: the first draft said 2 cells; measured worst
+//!   2.30. The bound is empirical, not derived: a child dual cell at `g = 2p` starts half a child cell below the
+//!   parent's, so the worst case that a derivation gives is nearer 2.5√3, and 2√3 is what the hill's 1,813 vertices
+//!   keep under). Control: the parent's own cell
 //!   units used as the child's put most of them more than that away.
 //! - **The same bits**: meshing the same brick twice, and after another brick on the same [`Mesher`], gives an
 //!   equal mesh. Control: a mesher that does not clear its working memory differs.
@@ -451,8 +453,10 @@ fn hill_inside() -> impl Fn([f64; 3]) -> bool {
 /// brick: the hill's top across the whole brick) on a [`Mesher`] kept between bricks is **at most 0.5 ms** in an
 /// optimised build. The clock is only asserted in release (`cargo test --release -p cav-core`): there it is
 /// held at 1.0 ms, **twice the target, as a regression guard that a busy machine does not trip**, and the number
-/// is printed (0.44 to 0.47 ms on the cloud box that built this: the target is met by a margin the machine's noise can
-/// eat, which the report says). Control: a fresh `Mesher` a brick (the working memory, 1.4 MB, allocated
+/// is printed (0.32 to 0.34 ms on the reviewer's box, 0.43 quiet and 0.7 to 0.8 ms loaded on the builder's: the target
+/// is met on a quiet machine only, which the report says; the assert is the 1.0 ms guard, not the 0.5 ms target).
+/// A brick of **features** (a box's edges and corners, a ball: QEF solves and split pieces) is timed the same way and
+/// held to the same 1.0 ms. Control: a fresh `Mesher` a brick (the working memory, 1.4 MB, allocated
 /// and cleared each time) is slower by at least 10 % at the fastest of the 200 runs, which is why a worker keeps one.
 #[test]
 fn slow_a_brick_is_meshed_in_half_a_millisecond() {
@@ -493,7 +497,27 @@ fn slow_a_brick_is_meshed_in_half_a_millisecond() {
         "mesh of a hill brick: kept mesher median {median:.3} ms (min {:.3}, max {:.3}); fresh mesher min {:.3}",
         kept[0], kept[199], fresh[0]
     );
+    // A brick with features: a box and a ball side by side, QEF solves at every edge and corner.
+    let featured = field(0, ChunkKey::new(0, 0, 0), &|p| {
+        ((6.3..16.7).contains(&p[0]) && (6.2..17.9).contains(&p[1]) && (6.4..16.1).contains(&p[2]))
+            || ball([24.0, 16.0, 16.0], 6.0)(p)
+    });
+    let mut feature_times: Vec<f64> = (0..200)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            let m = mesher.mesh(&Neighbourhood::alone(&featured), &COLOURS);
+            let t = start.elapsed().as_secs_f64() * 1e3;
+            assert!(m.vertices.iter().any(|v| v.flags & FLAG_FEATURE != 0));
+            t
+        })
+        .collect();
+    feature_times.sort_by(f64::total_cmp);
+    println!(
+        "mesh of a brick of features: median {:.3} ms (min {:.3})",
+        feature_times[100], feature_times[0]
+    );
     if !cfg!(debug_assertions) {
+        assert!(feature_times[100] <= 1.0, "a brick of features takes {} ms", feature_times[100]);
         assert!(median <= 1.0, "a brick takes {median} ms");
         assert!(
             fresh[0] >= 1.1 * kept[0],
@@ -502,4 +526,181 @@ fn slow_a_brick_is_meshed_in_half_a_millisecond() {
             kept[0]
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Colour, the parent's colour and normal, `FLAG_FEATURE` and the arena's words (review of PR 410, I2).
+//
+// **Pass criteria, written before running:**
+// - *Colour*: a flat slab whose cells are material 0 but for one cell at its top, material 1, gives every vertex
+//   of that cell's dual cells the colour of material 0 (its seven fellow corners outweigh it by mass), and a
+//   slab whose right half is material 1 gives vertices well inside each half that half's colour. Control: the
+//   half and the single cell give two different colours, so a rule that always took the first, last or
+//   minority material fails one of the two.
+// - *Parent colour and normal*: a child of material 0 under a parent of material 1, linked, has `colour` of
+//   material 0 and `parent_colour` of material 1 at every linked vertex, and `parent_normal` within 20° of its
+//   own normal on a gentle hill. Control: before linking `parent_colour == colour` and `parent_normal ==
+//   normal` everywhere.
+// - *`FLAG_FEATURE`*: a box's edges and corners (interior ones, away from the faces) carry it, a flat plane's
+//   vertices none. Control: the plane and the box differ, so a flag set always, or never, fails.
+// - *`pack`*: each vertex's nine words equal an independent decoding of the fields, with every field a distinct
+//   non-zero value in a linked mesh. Control: the packing of the unlinked mesh differs in the parent words.
+
+#[test]
+fn a_vertex_takes_the_colour_of_the_material_that_outweighs_the_rest() {
+    let top = 12.3;
+    let slab = |p: [f64; 3]| p[2] < top;
+    let mut brick = field(0, ChunkKey::new(0, 0, 0), &slab);
+    // One minority cell in the surface layer, at (10, 10, 11), and the right half of the slab, x ≥ 20.
+    brick.material[index([10, 10, 11])] = 1;
+    for z in 0..SIDE {
+        for y in 0..SIDE {
+            for x in 20..SIDE {
+                brick.material[index([x, y, z])] = 1;
+            }
+        }
+    }
+    let mesh = mesh_alone(&brick);
+    let near_minority: Vec<_> = mesh
+        .vertices
+        .iter()
+        .filter(|v| (9.0..12.0).contains(&v.position[0]) && (9.0..12.0).contains(&v.position[1]))
+        .collect();
+    let right: Vec<_> =
+        mesh.vertices.iter().filter(|v| v.position[0] > 22.0 && v.position[0] < 30.0).collect();
+    let left: Vec<_> = mesh.vertices.iter().filter(|v| v.position[0] > 3.0 && v.position[0] < 17.0).collect();
+    assert!(near_minority.len() >= 4 && right.len() > 100 && left.len() > 100);
+    assert!(
+        near_minority.iter().all(|v| v.colour == COLOURS[0]),
+        "a lone cell outvotes its seven neighbours"
+    );
+    assert!(left.iter().all(|v| v.colour == COLOURS[0]));
+    assert!(right.iter().all(|v| v.colour == COLOURS[1]), "the right half is material 1");
+    assert_ne!(COLOURS[0], COLOURS[1], "control: the two colours differ");
+}
+
+#[test]
+fn a_linked_vertex_carries_its_parents_colour_and_normal() {
+    let h = |x: f64, y: f64| 18.0 - ((x - 48.0).powi(2) + (y - 16.0).powi(2)) / 90.0;
+    let fine = field(0, ChunkKey::new(1, 0, 0), &|p| p[2] < h(p[0], p[1]));
+    let mut coarse = field(1, ChunkKey::new(0, 0, 0), &|p| 2.0 * p[2] < h(2.0 * p[0], 2.0 * p[1]));
+    coarse.material.fill(1);
+    let mut child = mesh_alone(&fine);
+    let parent = mesh_alone(&coarse);
+    assert!(
+        child.vertices.iter().all(|v| v.parent_colour == v.colour && v.parent_normal == v.normal),
+        "control"
+    );
+    child.link_parent(&parent);
+    // Away from the brick's sides, where the parent mesh alone is open and its vertices there are not the surface's.
+    let linked: Vec<_> = child
+        .vertices
+        .iter()
+        .filter(|v| v.flags & FLAG_NO_PARENT == 0)
+        .filter(|v| (4.0..28.0).contains(&v.position[0]) && (4.0..28.0).contains(&v.position[1]))
+        .collect();
+    assert!(linked.len() > 500);
+    assert!(linked.iter().all(|v| v.colour == COLOURS[0] && v.parent_colour == COLOURS[1]));
+    let worst = linked
+        .iter()
+        .filter_map(|v| Some(angle(decode_normal(v.normal)?, decode_normal(v.parent_normal)?)))
+        .fold(0.0, f64::max);
+    println!("worst angle between a vertex's normal and its parent's: {worst:.1}°");
+    assert!(worst < 20.0, "a parent's normal is {worst}° from its child's");
+    assert!(
+        linked.iter().any(|v| v.parent_normal != v.normal),
+        "the parent's normal is the child's own: no link was made"
+    );
+}
+
+#[test]
+fn a_box_edge_is_a_feature_and_a_plane_is_not() {
+    let boxed = field(1, ChunkKey::new(0, 0, 0), &|p| {
+        (8.37..23.61).contains(&p[0]) && (8.2..23.9).contains(&p[1]) && p[2] < 20.4
+    });
+    let plane = column_field(1, ChunkKey::new(0, 0, 0), &|_, _| 12.3);
+    let (b, p) = (mesh_alone(&boxed), mesh_alone(&plane));
+    // Away from the brick's sides and floor, where the window ends in air and the sheet's edge is a real edge.
+    let features = |m: &SurfaceMesh| {
+        m.vertices
+            .iter()
+            .filter(|v| {
+                (3.0..29.0).contains(&v.position[0])
+                    && (3.0..29.0).contains(&v.position[1])
+                    && v.position[2] > 3.0
+            })
+            .filter(|v| v.flags & FLAG_FEATURE != 0)
+            .count()
+    };
+    println!(
+        "box: {} of {} vertices are features; plane: {} of {}",
+        features(&b),
+        b.vertices.len(),
+        features(&p),
+        p.vertices.len()
+    );
+    assert!(features(&b) >= 8, "the box's corners are features");
+    assert!(features(&b) < b.vertices.len() / 2, "control: its faces are not");
+    assert!(
+        b.vertices.iter().any(|v| v.flags & FLAG_FEATURE == 0),
+        "control: a flag set everywhere says nothing"
+    );
+    assert_eq!(features(&p), 0, "a plane has no feature");
+}
+
+#[test]
+fn the_arena_words_are_the_fields_in_order() {
+    let h = |x: f64, y: f64| 18.0 - ((x - 48.0).powi(2) + (y - 16.0).powi(2)) / 90.0;
+    let fine = field(0, ChunkKey::new(1, 0, 0), &|p| p[2] < h(p[0], p[1]));
+    let mut coarse = field(1, ChunkKey::new(0, 0, 0), &|p| 2.0 * p[2] < h(2.0 * p[0], 2.0 * p[1]));
+    coarse.material.fill(1);
+    let mut child = mesh_alone(&fine);
+    let unlinked = child.pack();
+    child.link_parent(&mesh_alone(&coarse));
+    let words = child.pack();
+    assert_eq!(words.len(), child.vertices.len());
+    let mut parent_words_differ = false;
+    for (v, w) in child.vertices.iter().zip(&words) {
+        assert_eq!(w[0..3], v.position.map(f32::to_bits));
+        assert_eq!(
+            w[3],
+            u32::from_le_bytes([v.normal[0], v.normal[1], v.parent_normal[0], v.parent_normal[1]])
+        );
+        assert_eq!(w[4], u32::from_le_bytes([v.colour[0], v.colour[1], v.colour[2], v.flags]));
+        assert_eq!(w[5..8], v.parent_position.map(f32::to_bits));
+        assert_eq!(w[8], u32::from_le_bytes([v.parent_colour[0], v.parent_colour[1], v.parent_colour[2], 0]));
+        parent_words_differ |= w[8] != unlinked[0][8];
+    }
+    for (a, b) in words.iter().zip(&unlinked) {
+        assert!(
+            a[..3] == b[..3] && a[4] & 0x00ff_ffff == b[4] & 0x00ff_ffff,
+            "linking changes only the parent's words"
+        );
+    }
+    assert!(parent_words_differ, "control: the packing of a linked mesh carries the parent");
+    assert!(words.iter().zip(&unlinked).any(|(a, b)| a[5..] != b[5..]));
+}
+
+/// Criterion (written before running; review of PR 410, minor): a fraction that is not a number is read as air:
+/// a brick with a NaN and an infinity in its surface layer meshes to finite vertices, equal to the mesh of the same
+/// brick with those cells at 0. Control: the same brick with the cells at 0.9 (matter) differs, so the cells are
+/// read at all.
+#[test]
+fn a_fraction_that_is_not_a_number_is_air() {
+    let plane = column_field(0, ChunkKey::new(0, 0, 0), &|_, _| 12.3);
+    let at = |v: f32| {
+        let mut b = plane.clone();
+        b.fraction[index([10, 10, 12])] = v;
+        b.fraction[index([11, 10, 12])] = v;
+        mesh_alone(&b)
+    };
+    let bad = {
+        let mut b = plane.clone();
+        b.fraction[index([10, 10, 12])] = f32::NAN;
+        b.fraction[index([11, 10, 12])] = f32::INFINITY;
+        mesh_alone(&b)
+    };
+    assert!(bad.vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
+    assert!(bad == at(0.0), "not a number is air");
+    assert!(bad != at(0.9), "control: matter there changes the surface");
 }

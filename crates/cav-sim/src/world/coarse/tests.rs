@@ -268,6 +268,17 @@ fn a_world_brick_has_a_surface_mesh_with_parent_links() {
                 v.position
             );
         }
+        // A linked vertex's parent lies within 2√3 cells of it (the parent's place is in the child's units).
+        let far = linked
+            .vertices
+            .iter()
+            .filter(|v| v.flags & FLAG_NO_PARENT == 0)
+            .map(|v| {
+                (0..3).map(|a| f64::from(v.position[a] - v.parent_position[a]).powi(2)).sum::<f64>().sqrt()
+            })
+            .fold(0.0, f64::max);
+        println!("level {level}: worst parent distance {far:.2} cells");
+        assert!(far <= 2.0 * 3.0f64.sqrt(), "level {level}: a parent is {far} cells away");
         linked_any |=
             linked.vertices.iter().any(|v| v.flags & FLAG_NO_PARENT == 0 && v.parent_position != v.position);
     }
