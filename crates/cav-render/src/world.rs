@@ -2441,6 +2441,9 @@ pub struct WorldGpu {
     /// True to cull boundary faces against resident-but-undrawn chunks/bricks across LOD steps,
     /// leaking T-junction cracks (`WL-M2` control).
     pub cull_against_undrawn_resident: bool,
+    /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
+    /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
+    pub cull_against_dithered: bool,
     /// True to mesh coarse bricks (`level >= 1`) from their `4×4×4` (`8³`-cell) sub-block material
     /// table (`brick.materials`) instead of exact per-cell `brick.cells` (`WL-M3` control).
     pub smear_coarse_subblock_materials: bool,
@@ -2614,6 +2617,19 @@ pub fn colour_tag(rgb: [u8; 3], coding: u32) -> Option<u32> {
 fn linear(c: u8) -> f32 {
     let v = f32::from(c) / 255.0;
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Whether a coarse brick's boundary face is left out because a same-level neighbour that is drawn
+/// this frame covers it.
+///
+/// A neighbour in the seams' band is dithered: its fragments near the shared face are discarded
+/// wherever the finer ring is drawn instead, so a ray can pass through where it is not drawn and
+/// then enter this brick through the face, which must therefore be kept (cracks found by
+/// `gpu_holes` on the owner's GTX 1660 SUPER). `cull_against_dithered` keeps the old behaviour for
+/// the control arm.
+#[must_use]
+fn coarse_face_is_culled_against(neighbour_dithered: bool, cull_against_dithered: bool) -> bool {
+    cull_against_dithered || !neighbour_dithered
 }
 
 impl WorldGpu {
@@ -2852,6 +2868,7 @@ impl WorldGpu {
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
+            cull_against_dithered: self.cull_against_dithered,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
             stand_ins_hidden: self.stand_ins_hidden,
             stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -2978,8 +2995,9 @@ impl WorldGpu {
             }
         }
         let eye = camera.origin + camera.eye;
-        let fault_bits =
-            u64::from(self.buried_faces_drawn) | (u64::from(self.cull_against_undrawn_resident) << 1);
+        let fault_bits = u64::from(self.buried_faces_drawn)
+            | (u64::from(self.cull_against_undrawn_resident) << 1)
+            | (u64::from(self.cull_against_dithered) << 2);
         let print = {
             let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
             let key = |k: &ChunkKey| {
@@ -3001,6 +3019,7 @@ impl WorldGpu {
         };
         let buried_drawn = self.buried_faces_drawn;
         let cull_undrawn = self.cull_against_undrawn_resident;
+        let cull_dithered = self.cull_against_dithered;
         let accept_stale = self.accept_stale_meshes;
         let use_cell_ref = self.cell_mesher_reference;
         let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
@@ -3782,28 +3801,6 @@ impl WorldGpu {
         let drawn_stand_in_coarse: HashMap<(u8, ChunkKey), u8> =
             order[ready_bricks..].iter().copied().map(|k| (k, region_of_standing[&k])).collect();
         let is_dithered_coarse = |k: &(u8, ChunkKey)| blend && k.0 > 0 && !whole_set.contains(k);
-        let shared_face_past_band = |key_p: (u8, ChunkKey), face: usize| -> bool {
-            if seams_snapped || key_p.0 == 0 {
-                return false;
-            }
-            let b = grid.brick_box(key_p.0, key_p.1);
-            let finer = grid.brick_side(key_p.0 - 1);
-            let cell_m = grid.brick_side(key_p.0) / f64::from(BRICK_SIDE);
-            let end = (band.0 + band.1) * finer + 1.1 * cell_m;
-            let interval_min_abs = |c: f64, lo: f64, hi: f64| (lo - c).max(c - hi).max(0.0);
-            let min_xy = match face {
-                0 => (b.lo.x - centre_world.x).abs().max(interval_min_abs(centre_world.y, b.lo.y, b.hi.y)),
-                1 => (b.hi.x - centre_world.x).abs().max(interval_min_abs(centre_world.y, b.lo.y, b.hi.y)),
-                2 => (b.lo.y - centre_world.y).abs().max(interval_min_abs(centre_world.x, b.lo.x, b.hi.x)),
-                3 => (b.hi.y - centre_world.y).abs().max(interval_min_abs(centre_world.x, b.lo.x, b.hi.x)),
-                _ => interval_min_abs(centre_world.x, b.lo.x, b.hi.x).max(interval_min_abs(
-                    centre_world.y,
-                    b.lo.y,
-                    b.hi.y,
-                )),
-            };
-            min_xy >= end
-        };
 
         // Update / mesh visible coarse bricks whose source, flags, or same-level drawn neighbours changed.
         let smear = self.smear_coarse_subblock_materials;
@@ -3841,7 +3838,7 @@ impl WorldGpu {
                 if !nb_drawn_compatible {
                     return false;
                 }
-                !is_dithered_coarse(&nb) || is_dithered_coarse(&key) || shared_face_past_band(key, face)
+                coarse_face_is_culled_against(is_dithered_coarse(&nb), cull_dithered)
             });
             let up_to_date = self.bricks.get(&key).is_some_and(|gb| {
                 gb.count != u32::MAX
@@ -5633,6 +5630,102 @@ mod tests {
         }
         assert!(seen_faces.iter().all(|&s| s));
         assert_eq!(cw_control_culled, 4 * 3 * 2 * 2);
+    }
+
+    #[test]
+    fn wl_m2_a_face_next_to_a_dithered_neighbour_is_kept_so_no_ray_leaks() {
+        // `gpu_holes` on the owner's GTX 1660 SUPER (PR #370): background through a few frames of every
+        // flight. A coarse brick `Q` in the seams' band is dithered, so its fragments beside the
+        // shared face are discarded wherever the finer ring is drawn instead; a ray through that gap
+        // entered `P` through its face, which had been culled against `Q`, and left through the back.
+        // The wall must stay when `Q` is dithered (and may go when it is opaque).
+        let grid =
+            cav_core::voxel::world::WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        let slab = cav_core::voxel::shape::Cuboid {
+            centre: cav_core::Vec3::new(8.0, 16.0, 4.0),
+            half: cav_core::Vec3::new(6.0, 12.0, 4.0),
+        };
+        let pieces = [cav_core::voxel::world::Piece { solid: &slab, material: 0 }];
+        let p_key = ChunkKey::new(0, 0, 0);
+        let q_key = ChunkKey::new(0, 1, 0);
+        let p = cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, p_key).unwrap();
+        let q = cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, q_key).unwrap();
+        let (p_lo, q_lo) = (grid.brick_box(1, p_key).lo, grid.brick_box(1, q_key).lo);
+        let cell = 0.5;
+        // Q's drawn triangles with the band's discards applied: everything within 2 m of the shared face.
+        let triangles = |p_culls_q: bool| -> Vec<[cav_core::Vec3; 3]> {
+            let to_world = |mesh: &Mesh, lo: cav_core::Vec3| -> Vec<[cav_core::Vec3; 3]> {
+                mesh.indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|idx| {
+                        idx.map(|vi| {
+                            let c = mesh.vertices[vi as usize].cell;
+                            lo + cav_core::Vec3::new(
+                                f64::from(c[0]) * cell,
+                                f64::from(c[1]) * cell,
+                                f64::from(c[2]) * cell,
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let nbs: [Option<&ChunkCells>; 6] = [None, None, None, p_culls_q.then_some(&q.cells), None, None];
+            let mut tris = to_world(&greedy_mesh_chunk(&p.cells, nbs, 0), p_lo);
+            let nbs_q: [Option<&ChunkCells>; 6] = [None; 6];
+            let discarded_to = q_lo.y + 2.0;
+            tris.extend(
+                to_world(&greedy_mesh_chunk(&q.cells, nbs_q, 0), q_lo)
+                    .into_iter()
+                    .filter(|t| !t.iter().all(|v| v.y < discarded_to + 1e-9)),
+            );
+            tris
+        };
+        // Front-facing (`Face::Back` culled) ray-triangle test, as in the lod-step test above.
+        let hit = |tris: &[[cav_core::Vec3; 3]], orig: cav_core::Vec3, dir: cav_core::Vec3| {
+            tris.iter().any(|&[v0, v1, v2]| {
+                let (e1, e2) = (v1 - v0, v2 - v0);
+                if dir.dot(e1.cross(e2)) >= -1e-12 {
+                    return false;
+                }
+                let pvec = dir.cross(e2);
+                let det = e1.dot(pvec);
+                if det.abs() <= 1e-12 {
+                    return false;
+                }
+                let tvec = orig - v0;
+                let u = tvec.dot(pvec) / det;
+                let qvec = tvec.cross(e1);
+                let v = dir.dot(qvec) / det;
+                (0.0..=1.0).contains(&u) && v >= 0.0 && u + v <= 1.0 && e2.dot(qvec) / det > 1e-6
+            })
+        };
+        // Rays down -Y from inside the discarded gap, as a camera beside the brick would see it.
+        let leaks = |tris: &[[cav_core::Vec3; 3]]| -> usize {
+            let mut n = 0;
+            for xi in 0..24 {
+                for zi in 0..14 {
+                    let orig = cav_core::Vec3::new(
+                        2.25 + 0.25 * f64::from(xi),
+                        q_lo.y + 1.0,
+                        0.25 + 0.5 * f64::from(zi),
+                    );
+                    if !hit(tris, orig, cav_core::Vec3::new(0.0, -1.0, 0.0)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let kept = coarse_face_is_culled_against(true, false);
+        assert!(!kept, "a dithered neighbour must not cull the face");
+        assert!(coarse_face_is_culled_against(false, false), "an opaque neighbour still culls it");
+        assert_eq!(leaks(&triangles(kept)), 0, "rays leak through the gap although the face is kept");
+        // Control: the old rule culls the face against the dithered neighbour and the rays leak.
+        let old = coarse_face_is_culled_against(true, true);
+        assert!(old);
+        assert!(leaks(&triangles(old)) > 100, "the control finds no leak: the test guards nothing");
     }
 
     #[test]

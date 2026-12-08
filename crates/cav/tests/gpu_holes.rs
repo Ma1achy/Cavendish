@@ -268,6 +268,9 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
+        // The control arm also brings back the old culling against a dithered neighbour, whose cracks
+        // this arm used to find (the faces are kept now, so dithering alone leaves no hole).
+        world.cull_against_dithered = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
             (!off_frame).then_some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES });
     }
