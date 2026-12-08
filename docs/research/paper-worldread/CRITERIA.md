@@ -78,3 +78,13 @@ Nothing is changed to meet a criterion: a failure is reported with its numbers.
   the control as written does not fail. The control arm is therefore the bound started **two** orders
   late (a read that drops the quadrupole, claimed to keep it): 2.1e-3, 7.5e-5, 1.6e-6, 1.5e-7 against
   the same errors, below it from 10 m. The one-order result is a finding (the bound's slack), kept.
+
+## Amendment, 8 Dec 2026, after the first review (made after the data were in; recorded here, no criterion or tolerance moved)
+
+- **W2's control arm** (the octupole of a different cell added) was not built. It is replaced by the octupole-off read
+  as the comparison and by the harness test's control (the reach-0, no-octupole read is not at rounding). The result
+  stands as "passes" only against that arm.
+- **W6's "at most the ledger"** was tested after the fact: of 7,184 layered reads, 4 exceed their ledger (the bracket's
+  rounding, as in W4) and 208 every-cell reads (ledger 0) err by the closed form's rounding up to 3.7e-11 rad, above the 2e-12 allowance and
+  below every tau used. Reported in the note's table.
+- **W4's thresholds** were read at "error above 1e-12" in the note's headline and also at 1e-10 in `data/tables.md`; both are printed.

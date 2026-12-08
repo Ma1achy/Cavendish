@@ -55,11 +55,11 @@ dotted line is $2\times10^{-8}$~rad, Table~\ref{tab:budget}'s second-moment row.
 moments; pieces within three cells and the octupole beyond; pieces within twelve.}\label{fig:wr-near}
 \end{figure}
 
-\paragraph{Far away the whole body is a point, and the octupole halves the distance.} Read as one point at its
+\paragraph{Far away the whole body is a point, and the octupole shortens the distance.} Read as one point at its
 exact mass, centre, second and third moments, Table~\ref{tab:wr-root} gives the least clearance beyond which the error stays below $\tau$:
-for an asymmetric shape the octupole brings the distance for $10^{-8}$~rad to 12--25~m, from 25--100~m with the
-quadrupole alone (the bunny $50\to25$~m, Spot $50\to20$, the teapot $25\to12$), strictly less on all eight
-asymmetric shapes \tagM. For the five symmetric bodies and the torus the third moment is zero and the two
+for an asymmetric shape the octupole brings the distance for $10^{-8}$~rad to 12--25~m, from 25--50~m with the
+quadrupole alone (the bunny $50\to25$~m, Spot $50\to20$, the teapot $25\to12$): to half or less on seven of the
+eight asymmetric shapes and to 0.67 on Suzanne ($30\to20$~m) \tagM. For the five symmetric bodies and the torus the third moment is zero and the two
 orders coincide. The omitted-order bound ($A_l=Mr^l$, $r$ the farthest vertex from the centre of mass)
 held on 2\,265 reads beyond twice the radius; the same bound started two orders late was below the error on
 295 (Figure~\ref{fig:wr-root}) \tagM. At 10~m from the origin the root octupole is still
@@ -79,10 +79,10 @@ by the order the body's moments are taken to (monopole, quadrupole, octupole); $
 for the plate (second moments matter, third are zero) and the bunny (both matter) \tagM.}\label{fig:wr-root}
 \end{figure}
 
-\paragraph{The bounds are sound and loose.} On 4\,610 reads with a finite omitted-order bound the error
+\paragraph{The bounds are sound and loose.} On 22\,738 reads with a finite omitted-order bound (18\,128 on the five bodies, 4\,610 on the ten shapes) the error
 exceeded it ten times, all on the bracket (0.31~m in its smallest extent) at 30~m, where it is the closed form's own rounding
 ($2.08\times10^{-12}$~rad, $8\times10^{-14}$ above the allowance; reading every cell exact there errs by the same
-amount) \tagM. The bound is a median 1\,200 times the error and 46\,\% of reads are within 1\,000 times, so
+amount) \tagM. The bound is a median 1\,540 times the error and 42\,\% of reads are within 1\,000 times, so
 it does not tell a walk how little work it can do: at $\tau\le10^{-8}$~rad the layered read falls to every cell
 exact on two thirds of its reads (Table~\ref{tab:wr-layered}).
 
@@ -98,9 +98,13 @@ from second moments and 30--115~ms from pieces and the octupole, one thread; the
 every node of the flight, and the closed form of the whole mesh costs 6.7~\textmu s a triangle: 0.07~ms for a cube,
 9.7~ms for a 1\,280-triangle sphere, 35~ms for a 5\,000-triangle shape, 380--490~ms for the 48\,000- to
 70\,000-triangle scans \tagM. The layered read at $10^{-8}$~rad at 0.3~m from the surface reads every cell
-exact: 2.2--16~s. So for the bodies of the paper and for any shape under about 10\,000 triangles the whole mesh
-is the cheaper read, by a factor 2--3 at 10~m and by two to three orders near the surface. The layered
-read could pay only for the scans, and for them the engine declines the pieces: at 32 and 64 cells across the
+exact: 2.2--16~s. So wherever pieces exist the whole mesh is the cheaper read: the layered read at $10^{-8}$~rad costs 1.5--2.4 times
+the mesh at 10~m on the three 5\,000-triangle shapes with pieces, and two to three orders more near the surface
+\tagM. Second moments alone cost about 2~\textmu s a cut cell (1.5--4.4) and so beat the mesh once its triangles exceed
+about 0.3 times the cut cells \tagD: by 1.7--2.9 times on the teapot, Spot and bracket, whose error there is
+$2\times10^{-13}$--$8\times10^{-13}$~rad, and by 13--32 times on the scans; not on the sphere, torus, Suzanne or the
+cubes \tagM. The crossover lies between 4\,096 and 5\,280 triangles at about $10^4$ cut cells. The layered read
+could pay only for the scans, and for them the engine declines the pieces: at 32 and 64 cells across the
 bunny, dragon, Armadillo and Buddha would pass its limit of $4\times10^{6}$ clipped triangles. What a scan has is
 second moments, 12--38~ms at 10~m against 380--490~ms for the mesh, off by $9\times10^{-9}$ to
 $6\times10^{-8}$~rad at 0.3~m and $1.6\times10^{-13}$ to $1.3\times10^{-12}$ at 10~m \tagM.

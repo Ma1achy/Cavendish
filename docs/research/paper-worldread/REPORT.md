@@ -12,13 +12,14 @@ moments far, with and without third moments, at the budget table's tolerances. N
 `ignored` tests write the data). No other engine code was changed.
 
 **Findings.** Accuracy holds: 0 of 1,776 reads above τ = 10⁻⁸ rad (and none at 10⁻⁴, 10⁻⁶, 10⁻¹⁰); 2.5–3.1×10⁻¹⁰ rad
-at 1.5 m, 64 times below the table's `Second` value. Third moments: 10–80× on four of five bodies, half the root's
-distance on all eight asymmetric shapes, 1.8× the time. Cost: the whole mesh (6.7 µs a triangle) is cheaper than
-the layered read for bodies under about 10,000 triangles, by two to three orders near the surface; the ledger is
-sound but a median 1,200 times the error (the written "≤ 1,000×" criterion fails); ten reads on the bracket at
-30 m exceed it by 8×10⁻¹⁴ rad at the closed form's rounding. The engine declines the exact pieces of the four
-dense scans (bunny, dragon, Armadillo, Buddha) at 4,000,000 clipped triangles; they have `Second` and the root
-only. A walk over a body's own tree is not built.
+at 1.5 m, 64 times below the table's `Second` value. Third moments: 10–80× at 1.5 m on four of five bodies, 0.4–0.67 of
+the quadrupole's root distance on all eight asymmetric shapes, 1.8× the time. Cost: the layered read and the pieces
+reads cost more than the whole mesh (6.7 µs a triangle) on every body here that has pieces, by two to three orders
+near the surface; `Second` alone beats the mesh once triangles exceed about 0.3 times the cut cells (teapot, Spot,
+bracket 1.7–2.9×, scans 13–32×). The ledger is sound but a median 1,537 times the error over 22,738 reads (five bodies
+1,619, shapes 1,192; the written "≤ 1,000×" criterion fails); ten reads on the bracket at 30 m exceed it by 8×10⁻¹⁴ rad at
+the closed form's rounding. The engine declines the exact pieces of the four dense scans (bunny, dragon, Armadillo,
+Buddha) at 4,000,000 clipped triangles; they have `Second` and the root only. A walk over a body's own tree is not built.
 
 **Calls for a second look.** (1) The W2 control (a wrong cell's octupole) was not built; the harness's own
 controls guard the read instead. (2) W5's exception list and control were amended before any data run

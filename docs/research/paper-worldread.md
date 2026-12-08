@@ -21,24 +21,30 @@ Every number is tagged **[measured]** (a run of the harness, in `paper-worldread
   `L(τ)` (root octupole where its bound allows, else the least reach whose ledger allows, else every cell
   exact) was never above τ + 2×10⁻¹² rad in 1,776 to 1,832 reads for each of τ = 10⁻⁴, 10⁻⁶, 10⁻⁸, 10⁻¹⁰
   [measured].
-- **Third moments buy a factor 6 to 80 on four of the five bodies at 1.5 m and at 10 m.** At 1.5 m, with
-  the reach held at 3 cells, the octupole lowers the error by 10–80 times on four of the five bodies (the aligned cube has none: its third moment is zero)
-  [measured]. For the whole body read as one point they halve the distance at which 10⁻⁸ rad is reached on
-  every asymmetric shape (bunny 50 → 25 m, Spot 50 → 20 m, teapot 25 → 12 m of clearance) [measured].
+- **Third moments buy 10–80 times at 1.5 m and 1.4–15 times at 10 m on four of the five bodies.** With the
+  reach held at 3 cells the octupole lowers the error by those factors (the aligned cube has none: its third
+  moment is zero) [measured]. For the whole body read as one point they bring the clearance for 10⁻⁸ rad to
+  0.4–0.67 of the quadrupole's on all eight asymmetric shapes: half or less on seven (bunny 50 → 25 m, Spot
+  50 → 20 m, teapot 25 → 12 m), Suzanne 30 → 20 m [measured].
   They cost about 1.8 times the time of the pieces read without them (median over 204 timings, range
   0.7–4.4) [measured]; the root read's octupole costs nothing visible (4–16 µs either way).
-- **The ledger is sound and loose.** Of 4,610 reads with a finite omitted-order bound, ten have the error above
-  it, all on one body at 30 m, where the error is the closed form's own rounding (2.08×10⁻¹² rad, 8×10⁻¹⁴
-  above the allowance) [measured]. The bound is a median 1,200 times the error, so the written criterion
-  (at most 1,000 times) **fails**: 46 % of reads are within it [measured]. Soundness is the property the walk
+- **The ledger is sound and loose.** Of 22,738 reads with a finite non-zero omitted-order bound (18,128 on the
+  five bodies, 4,610 on the ten shapes), ten have the error above it, all on the shapes' bracket at 30 m, where
+  the error is the closed form's own rounding (2.08×10⁻¹² rad, 8×10⁻¹⁴ above the allowance) [measured]. The
+  bound is a median 1,537 times the error (1,619 on the five bodies, 1,192 on the shapes), so the written
+  criterion (at most 1,000 times) **fails**: 42 % of reads are within it (40 % and 46 %) [measured]. Soundness is the property the walk
   needs; the looseness costs reads (below).
 - **The cost is the problem, not the accuracy.** One tower's read takes 4–16 µs from the root's moments,
   12–85 ms from `Second` and 30–115 ms from pieces at 10 m, but the layered read at 10⁻⁸ rad at 0.3 m from
   the surface reads every cell exactly: 2.2–16 s [measured]. The whole mesh by the closed form takes
   6.7 µs per triangle (median, range 4.3–13): 66 µs for a cube, 9.7 ms for a 1,280-triangle sphere, 380–490 ms
-  for the 48,000–70,000-triangle scans [measured]. The layered read beats the whole mesh only for meshes of
-  roughly 10,000 triangles and more, and then only far from the surface, where `Second` (12–38 ms)
-  replaces the scans' 380–490 ms.
+  for the 48,000–70,000-triangle scans [measured]. `L(τ)` and the pieces reads cost more than the whole mesh on
+  every body here that has pieces (`L(10⁻⁸)` is 1.5–2.4 times the mesh at 10 m on the teapot, Spot and bracket);
+  `Second` costs about 2 µs per cut cell (1.5–4.4) [measured] and so beats the whole mesh where
+  triangles exceed about 0.3 times the cut cells [derived]: by 1.7–2.9 times on the teapot, Spot and bracket
+  (error 2×10⁻¹³–8×10⁻¹³ at 10 m) and 13–32 times on the scans, not on the sphere, torus, Suzanne or cubes
+  [measured]. The crossover lies between 4,096 and 5,280 triangles at about 10,000 cut cells; no body lies
+  between 6,646 and 47,974.
 - **The engine declines the pieces of the four dense scans.** The bunny, dragon, Armadillo and Buddha
   (48,000–70,000 triangles) at 32 and 64 cells across would pass `MAX_PIECE_TRIANGLES` = 4,000,000, so
   `Pieces` does not exist for them at those pitches: only `Second`, `Centroid` and root reads [measured]. For
@@ -93,10 +99,10 @@ The criteria are `paper-worldread/CRITERIA.md`, as committed before the data.
 |---|---|---|
 | W1 | `Pieces` (3 cells + octupole) ≤ 2.0×10⁻⁸ on each of the five bodies at 1.5 m, 1/64 m; control: `Centroid` above it | **passes**: 2.5×10⁻¹⁰, 2.5, 2.8, 3.1, 2.5×10⁻¹⁰; control passes: 4.9×10⁻⁶, 1.1×10⁻⁶, 1.9×10⁻⁷, 5.1×10⁻⁶, 3.5×10⁻⁸ [measured] |
 | W2 | octupole lowers the error on ≥ 4 of 5 bodies, never raises it above 2× | **passes**: 4 of 5 at 1.5 m and at 10 m, largest ratio with/without 1.00. Its written control (a wrong cell's octupole added) **was not built**: the octupole-off read is the comparison, and the harness's own control (reach 0, no octupole, is not at rounding) guards the read |
-| W3 | octupole's reach ≤ without; does not grow with pitch | **passes** (table below). The reach to 10⁻⁸ rad at 1.5 m falls from every cell (1/16 m) to 0 (1/32, 1/64 m) |
-| W4 | error ≤ ledger everywhere; ledger ≤ 1,000 × error above 1×10⁻¹² | **half passes**: sound on 4,600 reads except ten at the rounding floor (above); **looseness fails**: median 1,192×, 46 % within 1,000 [measured] |
+| W3 | octupole's reach ≤ without; does not grow with pitch | **passes at 1.5 m** (text below): the reach to 10⁻⁸ rad falls from every cell (1/16 m) to 0 (1/32, 1/64 m). At 0.03 m it is not monotone on the aligned cube (24 cells at 1/16 m, every cell at 1/32 m, 24 at 1/64 m): the rotation of the lattice placement of a face-aligned body, not a trend; recorded, not tuned [measured] |
+| W4 | error ≤ ledger everywhere; ledger ≤ 1,000 × error above 1×10⁻¹² | **half passes**: sound on 22,738 reads except ten at the rounding floor (above); **looseness fails**: median 1,537×, 42 % within 1,000 (five bodies 1,619×, 40 %; shapes 1,192×, 46 %) [measured] |
 | W5 | root distance(octupole) ≤ (quadrupole) ≤ (monopole), strictly less for τ = 10⁻⁸ on the asymmetric shapes; bound ≥ error beyond 2r; control fails | **passes**: strict on all eight asymmetric shapes; bound held on 2,265 reads; the bound started two orders late was below the error on 295 reads [measured] |
-| W6 | `L(τ)` ≤ τ at τ = 10⁻⁶, 10⁻⁸, ≤ ledger | **passes where it exists**: 0 of 1,800 and 0 of 1,776 reads above τ; the four dense scans have no pieces, so `L(10⁻⁸)` is defined on 336 of the shapes' 392 reads |
+| W6 | `L(τ)` ≤ τ at τ = 10⁻⁶, 10⁻⁸, ≤ ledger | **passes where it exists**: 0 of 1,800 and 0 of 1,776 reads above τ; the four dense scans have no pieces, so `L(10⁻⁸)` is defined on 336 of the shapes' 392 reads. The "≤ ledger" half was tested too: of 7,184 `L(τ)` reads, 4 exceed their ledger by the same bracket rounding as above, and 208 every-cell reads (ledger 0) err by rounding, up to 3.7×10⁻¹¹ rad, which is above the 2×10⁻¹² allowance but below τ for every τ used [measured] |
 | W6 cost | recorded; whole mesh cheaper for 4,000-triangle bodies, dearer for a scan | **confirmed for the first, not for the second as a layered read**: below |
 | W7 | `cav run` agrees with the harness within 2× and `Pieces` < `Second` | **passes**: ratios 0.95–1.11 on icosahedron, Spot, bracket; `Pieces` 6–17× below `Second` [measured] |
 
@@ -129,22 +135,25 @@ metres: at 1/64 m it is 0.19–0.38 m [derived], about the same as the clearance
 
 Error against clearance at h = 1/64 m (Figure `worldread-near`): at 0.03 m from the surface `Second` is
 3×10⁻⁸–3×10⁻⁵ on the five bodies, pieces within 3 cells + octupole 3×10⁻⁸–3.4×10⁻⁷, 12 cells 5×10⁻⁹–4.5×10⁻⁸; at
-1 m all three are 2×10⁻¹⁰–2.5×10⁻¹⁰ [measured]. Nothing short of every cell reaches the budget's 10⁻¹² at 3 cm.
+1 m the two pieces reads are 2.1×10⁻¹⁰–2.5×10⁻¹⁰, while `Second` is 2.1×10⁻¹⁰ on the aligned cube and
+1.4×10⁻⁸–1.5×10⁻⁸ on the rotated cube, icosahedron and sphere, 2.5×10⁻⁹ on the plate [measured]. Nothing short of every cell reaches the budget's 10⁻¹² at 3 cm.
 So the layered read near the surface is below the table's `Second` value (2×10⁻⁸) at reach 0 (octupole only)
 from 0.3 m outward on all five bodies, from 0.1 m on three of them (the plate and the aligned cube need a
-reach of 12 cells), and from 3 cm only on the icosahedron, plate and rotated cube at a reach of 12 cells;
+reach of 12 cells), and from 3 cm only on the icosahedron, plate, rotated cube and sphere at a reach of 12 cells;
 the closed form's 1.4×10⁻¹² only by every cell.
 
 ### 2.3 The ledger (W4)
 
-On 4,610 reads with a finite non-zero bound (the five bodies and the ten shapes), error above bound + 2×10⁻¹²: 10
-[measured]. All ten are the bracket, 30 m, direction 1, pitch 1/64 m, reaches 0–24 with the octupole:
+On 22,738 reads with a finite non-zero bound (the five bodies 18,128, the ten shapes 4,610), error above
+bound + 2×10⁻¹²: 0 on the five bodies and 10 on the shapes [measured]. All ten are the bracket, 30 m, direction 1, pitch 1/64 m, reaches 0–24 with the octupole:
 error 2.080×10⁻¹² against a bound of 6×10⁻¹⁵. The same reading with every cell exact (no moment read at all)
 errs by 1.0–2.7×10⁻¹² and `Second` by 2.079×10⁻¹², on both placements [measured]: this is the reader's and
 the closed form's rounding on a 0.31 m thick bracket at R/s ≈ 100 (the paper's ε(R/s)²), not an omitted
 order. The allowance is not moved; the ten reads are reported.
-The looseness: bound / error where the error exceeds 10⁻¹² rad, median 1,192; 90th percentile
-about 10⁴; the pieces read without the octupole has a median 2,192, with it 970. This is the "bounds add,
+The looseness: bound / error where the error exceeds 10⁻¹² rad, median 1,619 on the five bodies (18,995
+reads over both populations: median 1,537, 42 % within 1,000), 1,192 on the shapes; 90th percentile about 10⁴.
+The medians for the pieces read without the octupole, 2,128 (five bodies) and 2,192 (shapes), against 817 and
+970 with it, are population by population. This is the "bounds add,
 errors cancel" of the paper's earlier finding (`papersurface` §3) in a form that can be read off.
 
 ### 2.4 The root read (W5)
@@ -250,11 +259,11 @@ engine's CLI reads; the paper's numbers can be regenerated from `cav run` bundle
 
 "Whether the layered read holds the representation error near the values of Table 1" — yes: the layered
 read with the third moment is 64 times below the table's `Second` value at 1.5 m and meets any τ from 10⁻⁴ to
-10⁻¹⁰ rad on 1,776 reads without exception. "What third moments cost and buy" — they buy a factor 6–80 in
-accuracy at the same reach (or about half the reach, or half the root distance), for 1.8 times the time.
-What the projection did not say: with the engine's reads as they are, the layered read is slower than the
-whole mesh by up to three orders for bodies under 10,000 triangles, and not available for the scans'
-pieces.
+10⁻¹⁰ rad on 1,776 reads without exception. "What third moments cost and buy" — they buy a factor 1.4–80 in
+accuracy at the same reach (or about half the reach, or 0.4–0.67 of the root's distance), for 1.8 times the
+time. What the projection did not say: with the engine's reads as they are, the layered read is slower than the
+whole mesh on every body here that has pieces (by up to three orders near the surface), moments alone beat the
+mesh from about 5,000 triangles up, and the scans' pieces are not available.
 
 ## 5. Citations checked (8 Dec 2026)
 
@@ -273,6 +282,11 @@ The two in-repository reports (`papersurface`, `paperrealread`) and the new `pap
 - The sentence in the paper's limitations section, "Table 1 is therefore a projection", is then false and
   has to go with §7.1.
 - Not merged: `paper.tex` is not edited.
+- Placement: `\input{tables/worldread-*}` and `\includegraphics{figures/worldread-*}` resolve from `paper.tex` only if
+  `sections/tables/` and `sections/figures/` are used as `\input{sections/tables/…}`, or the files are moved beside
+  `paper.tex`; the section's `\label{sec:worldread}` replaces `sec:future`, so `paper.tex`'s reference to
+  `sec:future` (in the limitations section) must be renamed, and the data-availability paragraph's citation list may add
+  `paperworldread`.
 
 ## 7. Ideas not done (`plan/IDEAS.md` is not edited here: other sessions write it)
 
@@ -288,7 +302,7 @@ The two in-repository reports (`papersurface`, `paperrealread`) and the new `pap
 
 ## 8. Reproduction
 
-`paper-worldread/README.md` is not written; the commands are these (CPU only, no GPU tiers; hours in total).
+`paper-worldread/README.md` has the table of files; the commands are these (CPU only, no GPU tiers; hours in total).
 `python3 -I docs/research/paper-worldread/export_meshes.py <dir>` (downloads the ten meshes, pinned by the shapes
 study), then
 `CAV_WORLDREAD_MESHES=<dir> CAV_WORLDREAD_BODIES=<names> CAV_WORLDREAD_OUT=<stem> cargo test --manifest-path oracle/Cargo.toml --test worldread <test> -- --ignored --nocapture`
