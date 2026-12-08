@@ -370,6 +370,32 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                     colour(x, y)
                 );
             }
+            // A map of the first hole's surroundings (`.` background, `X` a hole, a letter for each
+            // distinct level colour in order of first sight), up to 31 across and 15 down.
+            if let Some(first) = mask.iter().position(|h| *h) {
+                let (cx, cy) = (first % size[0] as usize, first / size[0] as usize);
+                let mut letters: Vec<[u8; 3]> = Vec::new();
+                println!("HOLE frame {f} map around ({cx},{cy}), columns from {}:", cx.saturating_sub(15));
+                for y in cy.saturating_sub(7)..(cy + 8).min(size[1] as usize) {
+                    let mut row = String::new();
+                    for x in cx.saturating_sub(15)..(cx + 16).min(size[0] as usize) {
+                        let c = colour(x, y);
+                        row.push(if mask[y * size[0] as usize + x] {
+                            'X'
+                        } else if c == sky {
+                            '.'
+                        } else {
+                            let at = letters.iter().position(|l| *l == c).unwrap_or_else(|| {
+                                letters.push(c);
+                                letters.len() - 1
+                            });
+                            char::from(b'a' + at.min(25) as u8)
+                        });
+                    }
+                    println!("HOLE   {row}");
+                }
+                println!("HOLE   letters {letters:?}");
+            }
         }
         flight.frames += 1;
         if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {
