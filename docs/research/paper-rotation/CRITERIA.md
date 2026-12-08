@@ -21,9 +21,9 @@ upper arm minus lower arm: δφ_k = (m/ħ)∫[V(upper) − V(lower)]dt at Ω = 0
   formula equals `scripts/omitted.py`'s first-order number (+42.35, +43.33 rad) to ≤ 1e-9 rad.
   Control: with the laser term's sign flipped the same code differs from it by ≥ 1 rad.
 - **R2, uniform field.** For a uniform acceleration a (vertical) the one-interferometer phase is
-  −K·a·T² (K = nk) to a relative 1e-9 at Ω = 0, and with Ω ≠ 0 differs from it by no more than the
-  Coriolis-path term (the same code, the arms' deflection switched off, returns −K·a·T² to 1e-9).
-  Control: a (horizontal) with Ω = 0 returns 0 to 1e-12 rad.
+  −K·a·T² (K = nk) to a relative 1e-9 at Ω = 0. With Ω ≠ 0 the change is reported, not judged (no
+  number had been computed when this clause was replaced: the first wording asked for a bound that
+  needs the answer to set). Control: a (horizontal) with Ω = 0 returns 0 to 1e-12 rad.
 - **R3, the textbook Coriolis phase.** With the source off and a transverse launch velocity v_x =
   1 cm/s, the phase of one interferometer is 2 K·(Ω×v)·T² (Peters et al. 2001; Lan et al. 2012) to
   a relative 1e-3, and it is the same for the lower and the upper interferometer to 1e-9 rad (it
