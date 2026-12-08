@@ -356,6 +356,18 @@ pub struct Snapshot {
     pub allocator: Option<AllocatorSnapshot>,
 }
 
+/// What [`drain_trace`] hands over: the span records, adoption links and drop counts buffered
+/// since the last drain (or the last [`reset`]), so a long run is not cut at the registry's cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceChunk {
+    /// Span records in the order they reached the registry (not sorted by start).
+    pub records: Vec<SpanRecord>,
+    /// Records dropped because the registry's buffer was full when they arrived.
+    pub dropped_records: u64,
+    /// Cross-thread adoption links recorded since the last drain.
+    pub cross_thread: Vec<CrossThreadEdge>,
+}
+
 /// Cross-thread parent span handle captured by [`context`] and installed on a worker by [`adopt`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Context {
@@ -1491,6 +1503,16 @@ mod imp {
         PROF_STATE.store(flags | keep, Ordering::Relaxed);
     }
 
+    pub fn drain_trace() -> crate::TraceChunk {
+        flush_current_thread();
+        let mut reg = lock_registry();
+        crate::TraceChunk {
+            records: std::mem::take(&mut reg.records),
+            dropped_records: std::mem::take(&mut reg.dropped_records),
+            cross_thread: std::mem::take(&mut reg.cross_thread),
+        }
+    }
+
     pub fn flush_current_thread() {
         let _ = TLS.try_with(|cell| {
             if let Ok(mut tls) = cell.try_borrow_mut() {
@@ -1889,6 +1911,23 @@ pub fn register_thread(name: &str) {
     #[cfg(not(feature = "prof"))]
     {
         let _ = name;
+    }
+}
+
+/// Takes the span records and adoption links buffered in the registry, leaving it empty, so a
+/// run of any length can be collected piecewise (`cav profile run` drains every 100 ms). The
+/// per-span statistics, counters and gauges in [`snapshot`] are unaffected. Empty when `prof`
+/// is compiled out.
+#[inline(always)]
+#[must_use]
+pub fn drain_trace() -> TraceChunk {
+    #[cfg(feature = "prof")]
+    {
+        imp::drain_trace()
+    }
+    #[cfg(not(feature = "prof"))]
+    {
+        TraceChunk::default()
     }
 }
 

@@ -19,14 +19,14 @@
         (
             id: "overlay.leaf_bounds",
             label: "leaf bounds",
-            about: "each voxel leaf's bounds, outlined in a colour for its level",
+            about: "each voxel leaf's bounds, outlined in a colour for its level; for the world, its octree's leaves (the chunks)",
             kind: View(Leaves),
             line: "debug show overlay.leaf_bounds on",
         ),
         (
             id: "overlay.octree_depth",
             label: "octree depth",
-            about: "every node of a voxel body's tree, coloured by its depth",
+            about: "every node of a voxel body's tree, coloured by its depth; for the world, its octree's nodes by depth below the root",
             kind: View(TreeDepth),
             line: "debug show overlay.octree_depth on",
         ),

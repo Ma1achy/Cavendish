@@ -1769,6 +1769,30 @@ impl Engine {
             && self.forward.reading().0 != SignalState::Stale
     }
 
+    /// Waits, at most `patience`, for the world's read (a part of the signal's first contribution) to arrive when a scene pane draws something
+    /// of it (the octree's nodes, a tower's cut), for clients that take one picture (`cav render`,
+    /// MCP `render_view`): the application's `poll` does the same by the frame. True when nothing
+    /// is waited for or the read is here.
+    pub fn settle_overlays(&mut self, patience: std::time::Duration) -> bool {
+        let wanted = self.spec.world.is_some()
+            && (0..self.panes).any(|pane| {
+                self.contents.get(pane) == Some(&PaneContent::Scene)
+                    && self.views.get(pane).is_some_and(crate::lod::needs_read)
+            });
+        if !wanted {
+            return true;
+        }
+        // The read's view comes with the world's contribution to the signal, which is kept as it
+        // arrives: wait in short turns for it rather than for the whole signal.
+        let started = web_time::Instant::now();
+        while self.forward.world_view().is_none() && started.elapsed() < patience {
+            if self.settle(std::time::Duration::from_millis(20)) {
+                break;
+            }
+        }
+        self.forward.world_view().is_some()
+    }
+
     /// Makes the world's wanted chunks and bricks until none is left or `patience` has passed: for
     /// clients that take one picture (`cav render`, MCP `render_view`, the headless app) rather
     /// than poll. True when the whole of what the cameras and towers want is resident.

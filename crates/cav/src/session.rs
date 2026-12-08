@@ -93,6 +93,9 @@ impl Session {
             return self.plots.as_mut().expect("just created").plot_png(&self.engine, pane, size);
         }
         // The world's chunks and bricks this pane and the towers want, made before the picture.
+        // The world's read, when an overlay draws its octree or a tower's cut; then its streaming
+        // for what the cut names.
+        self.engine.settle_overlays(PLOT_PATIENCE);
         self.engine.settle_world(WORLD_PATIENCE);
         self.gpu()?;
         let (gpu, renderer) = self.gpu.as_ref().expect("just created");
