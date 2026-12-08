@@ -1032,7 +1032,7 @@ mod tests {
         let mut ring = Ring::new(SLOTS);
         let mut in_flight: Vec<(u64, usize)> = Vec::new(); // (tick the map completes at, slot)
         let mut now = 0;
-        let mut tick = |ring: &mut Ring, in_flight: &mut Vec<(u64, usize)>, now: &mut u64| {
+        let tick = |ring: &mut Ring, in_flight: &mut Vec<(u64, usize)>, now: &mut u64| {
             *now += 1;
             let (due, rest): (Vec<_>, Vec<_>) = in_flight.iter().partition(|(at, _)| *at <= *now);
             *in_flight = rest;
@@ -1060,12 +1060,12 @@ mod tests {
     #[test]
     fn a_slow_gpu_skips_frames_after_a_fixed_pause_but_not_after_a_settle() {
         // Criterion (written first, from the build PC's flake: one frame untimed while another
-        // GPU test shared the device): numbers that take 8 ticks to come back, a pause of 3 ticks
+        // GPU test shared the device): numbers that take 12 ticks to come back, a pause of 3 ticks
         // between frames, three slots. The fixed pause fills the ring (the old test's way: the
         // control, which must skip); settling after every frame leaves it empty for the next, so
         // no frame is skipped whatever the latency.
-        assert!(slow_gpu(8, 3, false, 100) > 0, "the control: a fixed pause on a slow GPU must skip");
-        assert_eq!(slow_gpu(8, 3, true, 100), 0, "settling after each frame must time every frame");
+        assert!(slow_gpu(12, 3, false, 100) > 0, "the control: a fixed pause on a slow GPU must skip");
+        assert_eq!(slow_gpu(12, 3, true, 100), 0, "settling after each frame must time every frame");
         assert_eq!(slow_gpu(500, 3, true, 100), 0, "however slow the GPU");
         // And the pause was enough when the GPU is fast: the control is not skipping for no reason.
         assert_eq!(slow_gpu(2, 3, false, 100), 0);
