@@ -283,6 +283,10 @@ struct Rules {
     firings: Vec<cav_sim::events::Firing>,
     /// Why the rules cannot be resolved, if they cannot; `scene` is then the scene without them.
     error: Option<String>,
+    /// For a scene with a rule on a reading (which resolves by reading shots): a hash of the
+    /// scene it was resolved from, so that a command that changes nothing in it (a click, a
+    /// playhead, a view) does not read them again. 0 otherwise.
+    input: u64,
 }
 
 /// The most bytes of dropped files the engine keeps at once: older ones are let go first.
@@ -1304,13 +1308,28 @@ impl Engine {
             self.rules = None;
             return;
         }
+        // A rule on a reading is resolved by reading shots: not again for a scene that has not changed.
+        let reads =
+            self.spec.events.iter().any(|r| matches!(r.when, cav_sim::events::Condition::Reading { .. }));
+        let input = if reads {
+            let text = serde_json::to_vec(&self.spec).unwrap_or_default();
+            // FNV-1a, never 0.
+            text.iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+                | 1
+        } else {
+            0
+        };
+        if input != 0 && self.rules.as_ref().is_some_and(|r| r.input == input) {
+            return;
+        }
         let before = self.rules.as_ref().map(|r| (r.firings.clone(), r.error.clone()));
         let rules = match cav_sim::events::resolve(&self.spec) {
-            Ok(resolved) => Rules { scene: resolved.scene, firings: resolved.firings, error: None },
+            Ok(resolved) => Rules { scene: resolved.scene, firings: resolved.firings, error: None, input },
             Err(why) => {
                 let mut scene = self.spec.clone();
                 scene.events.clear();
-                Rules { scene, firings: Vec::new(), error: Some(why) }
+                Rules { scene, firings: Vec::new(), error: Some(why), input }
             }
         };
         if before.as_ref() != Some(&(rules.firings.clone(), rules.error.clone())) {
