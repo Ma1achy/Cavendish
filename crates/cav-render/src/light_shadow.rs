@@ -22,6 +22,11 @@
 //! is filled, never what it holds, and the badge says "still filling" while cells wait. Before
 //! the first count arrives the estimate is the prior [`PRIOR_RAYS_PER_CELL`], which is high.
 //!
+//! **The ceiling** ([`MAX_SUBMISSION_RAYS`]). Whatever the cap, no submission is planned to cast more
+//! than the ceiling's rays (with a margin on the estimate): a driver loses the device of a submission
+//! that runs for about two seconds. `LightVolume::update` is one submission a call; a caller fills a
+//! volume with many calls and a non-blocking poll between them, never one call for a whole level.
+//!
 //! **The notes** ([`notes`]): `emitter light filling` while the cap, not the budget of cells, is
 //! what left cells waiting; `emitter shadows clipped at the range` while rays ended at the range
 //! (the light beyond it is not asked about: the one rule that keeps a cell's value a function of
@@ -43,6 +48,18 @@ use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer};
 /// colours, a cut of about 120 nodes of which a tenth are split, four rays each, and then some: measured
 /// at 1 100 on a scene of 150 lamps with six walls, so the prior is twice that.
 pub const PRIOR_RAYS_PER_CELL: f64 = 2048.0;
+
+/// The hard ceiling on the shadow rays one submission may be planned to cast (one frame's
+/// `LightVolume::update`). A driver kills a submission that runs for about two seconds (Windows'
+/// TDR: the device is lost); this is the work, in rays, one is allowed to ask of it, however the
+/// cap is set (or not). A ray is some tens of block visits: a million is a few tens of
+/// milliseconds on a modest card, a fortieth of the limit, which leaves room for a cell dearer than
+/// the estimate ([`CEILING_MARGIN`]).
+pub const MAX_SUBMISSION_RAYS: u64 = 1_000_000;
+
+/// The ceiling plans against this many times the estimated rays a cell costs, so that a frame of
+/// cells dearer than any lately counted still fits (measured: a frame's mean varied by under 1.5 times).
+pub const CEILING_MARGIN: f64 = 2.0;
 
 /// How many recent frames' counts the cap's estimate is the largest of.
 pub const HISTORY: usize = 4;
@@ -196,7 +213,9 @@ pub struct RayCap {
     history: Vec<f64>,
     /// Frames counted that had clipped rays, of the last [`HISTORY`].
     clipped_recent: Vec<bool>,
-    /// Whether the last plan was cut short by the cap.
+    /// The most rays a submission may be planned to cast ([`MAX_SUBMISSION_RAYS`]).
+    ceiling: u64,
+    /// Whether the last plan was cut short by the cap or the ceiling.
     limited: bool,
 }
 
@@ -204,7 +223,13 @@ impl RayCap {
     /// A cap of `rays` a frame (`None` for none).
     #[must_use]
     pub fn new(cap: Option<u64>) -> Self {
-        Self { cap, history: Vec::new(), clipped_recent: Vec::new(), limited: false }
+        Self {
+            cap,
+            history: Vec::new(),
+            clipped_recent: Vec::new(),
+            ceiling: MAX_SUBMISSION_RAYS,
+            limited: false,
+        }
     }
 
     /// The cap, rays a frame.
@@ -229,17 +254,34 @@ impl RayCap {
             .unwrap_or(PRIOR_RAYS_PER_CELL)
     }
 
+    /// The hard ceiling on the rays of a submission.
+    #[must_use]
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling
+    }
+
+    /// Sets the ceiling (tests plant a small one, or `u64::MAX` as the control that has none).
+    pub fn set_ceiling(&mut self, rays: u64) {
+        self.ceiling = rays;
+    }
+
+    /// The rays a frame is planned to stay under: the cap or the ceiling, the lesser.
+    #[must_use]
+    pub fn limit(&self) -> u64 {
+        self.cap.map_or(self.ceiling, |c| c.min(self.ceiling))
+    }
+
     /// The cells a frame may fill: `requested`, or fewer so that the expected rays are within the
-    /// cap (at least one row of the plan's: the plan rounds up to its rows).
+    /// cap, and so that [`CEILING_MARGIN`] times them are within the ceiling, which holds whatever
+    /// the cap (at least one row of the plan's: the plan rounds up to its rows).
     #[must_use]
     pub fn cells_allowed(&mut self, requested: u64) -> u64 {
-        let Some(cap) = self.cap else {
-            self.limited = false;
-            return requested;
-        };
-        let by_cap = (cap as f64 / self.rays_per_cell()).floor().max(1.0) as u64;
-        self.limited = by_cap < requested;
-        requested.min(by_cap)
+        let per_cell = self.rays_per_cell();
+        let by_cap = self.cap.map_or(u64::MAX, |cap| (cap as f64 / per_cell).floor().max(1.0) as u64);
+        let by_ceiling = (self.ceiling as f64 / (CEILING_MARGIN * per_cell)).floor().max(1.0) as u64;
+        let allowed = requested.min(by_cap).min(by_ceiling);
+        self.limited = allowed < requested;
+        allowed
     }
 
     /// Records what a past frame cost.
@@ -272,10 +314,8 @@ impl RayCap {
 #[must_use]
 pub fn notes(cap: &RayCap, pending: u64) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(rays) = cap.cap()
-        && cap.limited()
-        && pending > 0
-    {
+    if cap.limited() && pending > 0 {
+        let rays = cap.limit();
         out.push(format!("emitter light filling: {pending} cells to go, at most {rays} shadow rays a frame"));
     }
     if cap.clipped() {

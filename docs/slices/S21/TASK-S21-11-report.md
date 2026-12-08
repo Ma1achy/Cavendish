@@ -72,6 +72,18 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
    `cargo xtask quick` cannot run here (winit refuses this platform's cfg; pyright errors in
    `python/tests/test_figures.py`): clippy and tests were run per crate (`cav-sim`, `cav-render`, `cav-prof`, `cav`).
 
+9. **A hard ceiling on a submission (found on the build PC, GTX 1660 SUPER, Windows).** The first GPU run lost the
+   device (`Parent device is lost`) in three tests: one submission ran past the driver's watchdog (TDR, about 2 s). The
+   cap alone did not prevent it: an uncapped fill planned a whole layer in one dispatch, and the cap's prior only
+   bounds frames that have a cap. `RayCap` now has a **ceiling** (`MAX_SUBMISSION_RAYS`, 1 000 000 rays), applied
+   whether or not there is a cap, and planned with a margin of 2 over the expected rays a cell costs; the plan splits
+   by rows or by x-runs of at least four cells so that one row cannot exceed it. Every test fill is now a loop of
+   bounded frames with a `wait_idle` (a poll) between submissions, and the time-cap test calibrates over several
+   frames (up to a million rays) and sizes its control frame from the calibration, so it is the same on a fast card
+   and a slow one. CPU test `no_submission_exceeds_the_ceiling_whatever_the_cap` (control: with the ceiling lifted the
+   worst frame is over it). Not run on a GPU here: the ceiling is a plan, from the measured rays a cell, so the first
+   frame of a scene dearer than 2 048 rays a cell can pass it until its counts arrive.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
@@ -84,8 +96,10 @@ Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `ca
 4. `gpu_the_penumbra_rule_holds_and_one_ray_a_lobe_does_not`.
 5. `gpu_a_cap_never_changes_what_a_cell_holds` (cap vs no cap, 70-cell scroll and back, dither control).
 6. `gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown` (2 000 lamps; it calibrates the cost of a
-   ray on the card, caps at 4 ms and asserts frames under 8 ms; the control frame of 65 536 cells must exceed 8 ms:
-   on a very fast card that control may need a larger budget, say so rather than change the cap).
+   ray over several bounded frames, caps at 4 ms and asserts frames under 8 ms; the control frame is sized from the
+   calibration to cast about three time caps' worth of rays with the ceiling lifted, and must exceed 8 ms).
+
+Rerun first the four that failed on the build PC (1, 4, 5 and 6); 2 and 3 passed there.
 
 Also the regressions: `gpu_light` (the S21-10 tests: the bind group gained bindings 5 and 6), `gpu_world`, `gpu_glow`,
 `gpu_draw`, `gpu_far`, `gpu_memory_ledger`.

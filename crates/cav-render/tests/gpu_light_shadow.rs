@@ -204,17 +204,25 @@ fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usi
     fills.len()
 }
 
+/// The most frames a test fill may take: each is one bounded submission (the ceiling on its
+/// rays, [`cav_render::light_shadow::MAX_SUBMISSION_RAYS`]), waited for before the next, so that no
+/// one submission runs long enough for the driver's watchdog (Windows TDR, about 2 s) to reset the
+/// device.
+const MAX_FRAMES: usize = 20_000;
+
 /// Fills every cell the clipmap wants at `eye` and returns the three levels' bytes.
 fn filled(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3]) -> [Vec<u8>; 3] {
-    for _ in 0..16 {
+    let mut frames = 0;
+    loop {
         let fills = frame(gpu, volume, eye, 1 << 22);
-        // Each frame waited for, so that every frame's counts are kept (a busy ring drops them).
+        // Each frame waited for (a poll between submissions), so every frame's counts are kept.
         gpu.wait_idle().unwrap();
         if fills == 0 {
             break;
         }
+        frames += 1;
+        assert!(frames < MAX_FRAMES, "the fill never finishes");
     }
-    gpu.wait_idle().unwrap();
     volume.drain_stats(gpu).unwrap();
     std::array::from_fn(|k| volume.read_level(gpu, k).unwrap())
 }
@@ -601,13 +609,28 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         gpu.wait_idle().unwrap();
         start.elapsed().as_secs_f64() * 1e3
     };
-    // Calibration: what a ray costs on this card, from a fill of 16 384 cells.
+    // Calibration: what a ray costs on this card, summed over bounded frames (the ceiling bounds
+    // each one) until a million rays have been cast, so a fast card and a slow one both measure
+    // something (a single frame can be too small on one and too long on the other).
     let mut cal = volume_for(&gpu, &built.flat, Some(built.world.source()));
-    let ms = timed(&mut cal, 1 << 14);
+    let (mut cal_ms, mut cal_frames) = (0.0f64, 0);
+    loop {
+        cal_ms += timed(&mut cal, 1 << 14);
+        cal_frames += 1;
+        cal.drain_stats(&gpu).unwrap();
+        let t = cal.totals();
+        if t.rays >= 1_000_000 || cal_frames >= 400 {
+            break;
+        }
+    }
     cal.drain_stats(&gpu).unwrap();
-    let rays = cal.totals().rays.max(1);
-    let cap = ((AIM_MS / ms) * rays as f64) as u64;
-    eprintln!("calibration: {rays} rays in {ms:.2} ms; a cap of {cap} rays aims at {AIM_MS} ms");
+    let (rays, cal_cells) = (cal.totals().rays.max(1), cal.totals().cells.max(1));
+    let ms_per_ray = cal_ms / rays as f64;
+    let cap = (AIM_MS / ms_per_ray) as u64;
+    eprintln!(
+        "calibration: {rays} rays, {cal_cells} cells in {cal_frames} frames, {cal_ms:.2} ms; \
+         a cap of {cap} rays aims at {AIM_MS} ms"
+    );
     assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
     // The capped fill.
     let mut volume = volume_for(&gpu, &built.flat, Some(built.world.source()));
@@ -629,9 +652,12 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     assert!(worst <= TIME_CAP_MS, "a capped frame took {worst} ms, over {TIME_CAP_MS}");
     assert!(badge, "the badge never said the light was filling");
     assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
-    // Control: no cap, one frame of 65 536 cells, takes longer than the time cap.
+    // Control: no cap, no ceiling, one frame sized from the calibration to cast the rays of three
+    // time caps (about 24 ms: well under the driver's watchdog, over the time cap).
+    let cells = (3.0 * TIME_CAP_MS / ms_per_ray / (rays as f64 / cal_cells as f64)) as u64;
     let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
-    let ms = timed(&mut free, 1 << 16);
-    eprintln!("no cap: one frame of 65 536 cells took {ms:.2} ms");
+    free.set_ceiling(u64::MAX);
+    let ms = timed(&mut free, cells.max(1));
+    eprintln!("no cap: one frame of {cells} cells took {ms:.2} ms");
     assert!(ms > TIME_CAP_MS, "control: the uncapped frame took only {ms} ms");
 }

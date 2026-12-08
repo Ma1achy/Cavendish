@@ -164,7 +164,7 @@ struct Drain {
 }
 
 /// Drains an 8-cell clipmap from empty at a fixed eye, the counts coming back three frames late.
-fn drain(cap: Option<u64>, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Drain {
+fn drain(cap: Option<u64>, ceiling: u64, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Drain {
     let pitch = flat.pitch;
     let mut grids: Vec<BlockGrid> = (0..3).map(BlockGrid::new).collect();
     for &v in voxels {
@@ -174,6 +174,7 @@ fn drain(cap: Option<u64>, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Dra
     }
     let mut clip = Clipmap::with_side(pitch, 8);
     let mut ray_cap = RayCap::new(cap);
+    ray_cap.set_ceiling(ceiling);
     let eye = [8.0, 8.0, 8.0];
     let mut in_flight: Vec<(usize, Measured)> = Vec::new();
     let mut out = Drain {
@@ -225,10 +226,10 @@ fn drain(cap: Option<u64>, flat: &FlatLight, voxels: &BTreeSet<[i64; 3]>) -> Dra
 #[test]
 fn the_cap_holds_the_rays_of_a_frame_and_without_it_they_exceed_it() {
     let (flat, voxels) = scene();
-    let free = drain(None, &flat, &voxels);
+    let free = drain(None, u64::MAX, &flat, &voxels);
     let total: u64 = free.rays_per_frame.iter().sum();
     let cap = total / 25;
-    let capped = drain(Some(cap), &flat, &voxels);
+    let capped = drain(Some(cap), u64::MAX, &flat, &voxels);
     let worst = capped.rays_per_frame.iter().skip(5).copied().max().unwrap_or(0);
     let worst_free = free.rays_per_frame.iter().copied().max().unwrap_or(0);
     eprintln!(
@@ -248,4 +249,29 @@ fn the_cap_holds_the_rays_of_a_frame_and_without_it_they_exceed_it() {
     // Control: no cap exceeds it, and says nothing.
     assert!(worst_free as f64 > 3.0 * cap as f64, "the uncapped worst frame is only {worst_free}");
     assert!(!free.filling_badge_seen);
+}
+
+#[test]
+fn no_submission_exceeds_the_ceiling_whatever_the_cap() {
+    let (flat, voxels) = scene();
+    let free = drain(None, u64::MAX, &flat, &voxels);
+    let total: u64 = free.rays_per_frame.iter().sum();
+    let ceiling = total / 25;
+    // No cap at all: only the ceiling bounds a submission (the first frames run on the prior).
+    let bounded = drain(None, ceiling, &flat, &voxels);
+    let worst = bounded.rays_per_frame.iter().copied().max().unwrap_or(0);
+    eprintln!("ceiling {ceiling}: worst submission {worst} = {:.2} x ceiling", worst as f64 / ceiling as f64);
+    assert!(worst <= ceiling, "a submission cast {worst} rays under a ceiling of {ceiling}");
+    assert_eq!(bounded.filled, free.filled, "every cell is still filled");
+    // A cap above the ceiling changes nothing: the ceiling is the harder of the two.
+    let both = drain(Some(total), ceiling, &flat, &voxels);
+    assert!(both.rays_per_frame.iter().all(|&r| r <= ceiling));
+    // Control: with the ceiling lifted the same scene's worst frame is over it.
+    let worst_free = free.rays_per_frame.iter().copied().max().unwrap_or(0);
+    assert!(
+        worst_free > ceiling,
+        "the unbounded worst frame {worst_free} is within {ceiling}: the test is thin"
+    );
+    // The shipped ceiling is what the app runs with.
+    assert_eq!(RayCap::new(None).ceiling(), super::MAX_SUBMISSION_RAYS);
 }

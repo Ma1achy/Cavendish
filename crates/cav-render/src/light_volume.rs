@@ -221,7 +221,7 @@ impl Clipmap {
     }
 
     /// Moves every level's box to follow `eye`, and returns up to `budget` cells of work (at least
-    /// one row when anything is pending), coarsest level first, at most [`FILL_SLOTS`] boxes.
+    /// four cells when anything is pending), coarsest level first, at most [`FILL_SLOTS`] boxes.
     /// The cells that entered a box are pending; those that left are dropped from the list; cells
     /// still in the box keep their value (their texel is the same one).
     pub fn plan(&mut self, eye: [f64; 3], budget: u64) -> Vec<Fill> {
@@ -266,14 +266,38 @@ impl Clipmap {
                     }
                 } else {
                     // Less than a layer left of the budget (a ray cap can make it so): whole rows
-                    // of the first layer, at least one.
-                    let rows = ((left / dx.max(1) as u64).max(1) as i64).min(dy);
+                    // of the first layer, or under a row a run of at least four cells of its
+                    // first row (a workgroup's side).
                     now.hi[2] = b.lo[2] + 1;
-                    now.hi[1] = b.lo[1] + rows;
-                    if rows < dy {
-                        let mut rest = b;
-                        rest.hi[2] = b.lo[2] + 1;
-                        rest.lo[1] = now.hi[1];
+                    let mut rows_left = None;
+                    if left >= dx.max(1) as u64 {
+                        let rows = ((left / dx.max(1) as u64) as i64).min(dy);
+                        now.hi[1] = b.lo[1] + rows;
+                        if rows < dy {
+                            let mut rest = b;
+                            rest.hi[2] = b.lo[2] + 1;
+                            rest.lo[1] = now.hi[1];
+                            rows_left = Some(rest);
+                        }
+                    } else {
+                        let run = (left.max(4) as i64).min(dx);
+                        now.hi[1] = b.lo[1] + 1;
+                        now.hi[0] = b.lo[0] + run;
+                        if run < dx {
+                            let mut rest = b;
+                            rest.hi[2] = b.lo[2] + 1;
+                            rest.hi[1] = b.lo[1] + 1;
+                            rest.lo[0] = now.hi[0];
+                            pending.push(rest);
+                        }
+                        if dy > 1 {
+                            let mut rest = b;
+                            rest.hi[2] = b.lo[2] + 1;
+                            rest.lo[1] = b.lo[1] + 1;
+                            rows_left = Some(rest);
+                        }
+                    }
+                    if let Some(rest) = rows_left {
                         pending.push(rest);
                     }
                     if dz > 1 {
@@ -897,6 +921,19 @@ impl LightVolume {
     #[must_use]
     pub fn ray_cap(&self) -> Option<u64> {
         self.cap.cap()
+    }
+
+    /// Sets the hard ceiling on the shadow rays one `update` may be planned to cast
+    /// ([`crate::light_shadow::MAX_SUBMISSION_RAYS`] by default). Tests that need a control with
+    /// no ceiling plant a large one; the application never does.
+    pub fn set_ceiling(&mut self, rays: u64) {
+        self.cap.set_ceiling(rays);
+    }
+
+    /// The learned cost of a cell, rays (the prior before any count).
+    #[must_use]
+    pub fn rays_per_cell(&self) -> f64 {
+        self.cap.rays_per_cell()
     }
 
     /// For the controls: rays a lobe in the adaptive rule (4 is the reference's; 1 is one ray a
