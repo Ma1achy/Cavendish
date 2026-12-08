@@ -1040,6 +1040,10 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
             wg.per_chunk_draw = per_chunk;
             wg.cell_mesher_reference = cell_ref;
             wg.draw_offsets_off_by_one = offset_fault;
+            // The per-chunk path has no thin-face widening (`vs_chunk` sees one vertex of a quad), so
+            // this comparison of the paths is made with it off in all of them; the widening has its
+            // own checks (`a_face_seen_nearly_edge_on_covers_a_pixel_centre_in_every_column`).
+            wg.thin_faces_unwidened = true;
         }
         r
     };
@@ -1047,6 +1051,10 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
     let r_cell_ref = make_renderer(false, true, false);
     let r_per_chunk = make_renderer(true, false, false);
     let r_fault = make_renderer(false, false, true);
+    // The widening of faces seen edge-on, on (the default).
+    let r_widened = Renderer::with_samples(&gpu, 1);
+    let mut widened_pixels = 0usize;
+    let mut overpainted = 0usize;
 
     let render_on = |r: &Renderer, view: &ViewSpec, wf: Option<&WorldFrame>| -> Vec<u8> {
         let f = Frame {
@@ -1095,6 +1103,25 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         assert_eq!(got_quads, got_cell_ref, "6-axis view {named:?}: bitwise mesher != by_cells reference");
         assert_eq!(got_quads, got_per_chunk, "6-axis view {named:?}: vs_quad != per-chunk vs_chunk");
 
+        // The thin-face widening mostly adds pixels where nothing was drawn; a few it paints over a
+        // surface farther away than the edge-on wall (the wall's own line), counted at the end.
+        let got_widened = render_on(&r_widened, &v, Some(&wframe));
+        for ((wide, plain), bg) in got_widened
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(got_quads.as_chunks::<4>().0)
+            .zip(empty_bg.as_chunks::<4>().0)
+        {
+            if wide != plain {
+                if plain == bg {
+                    widened_pixels += 1;
+                } else {
+                    overpainted += 1;
+                }
+            }
+        }
+
         // Control 1: `draw_offsets_off_by_one` skips quad 0 (`-X` vertical wall, edge-on in `Top`/
         // `Bottom`) and must fail pixel equality on the horizontal views where `-X` faces show.
         let broken = render_on(&r_fault, &v, Some(&wframe));
@@ -1112,6 +1139,12 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
     );
     // Control 2: distinct axis views of the asymmetric multi-material scene produce distinct images.
     assert_ne!(top_picture, north_picture, "Top and North views must differ");
+    // Control 3: the widening does something on these views (the walls seen exactly edge-on).
+    assert!(widened_pixels > 0, "the thin-face widening drew no pixel on the six axis views");
+    assert!(
+        overpainted * 10 <= widened_pixels,
+        "widening painted over {overpainted} drawn pixels against {widened_pixels} filled"
+    );
 }
 
 /// A drawn depth at or below this fraction of the reference's (reversed-Z, so "below" is "farther
@@ -1287,6 +1320,8 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
     //    of coarse multi-material pixels.
     let gpu = gpu();
     let base_renderer = Renderer::with_samples(&gpu, 1);
+    // As in the 6-axis test: the per-chunk reference path has no thin-face widening.
+    base_renderer.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
     assert_eq!(base_renderer.world_parts().0.world_cull_mode(), Some(wgpu::Face::Back));
     assert_eq!(base_renderer.world_parts().1.lock().unwrap().brick_store_bytes(), 0);
 
@@ -1390,10 +1425,13 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
 
     let r_per_chunk = Renderer::with_samples(&gpu, 1);
     r_per_chunk.world_parts().1.lock().unwrap().per_chunk_draw = true;
+    r_per_chunk.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
     let r_cell_ref = Renderer::with_samples(&gpu, 1);
     r_cell_ref.world_parts().1.lock().unwrap().cell_mesher_reference = true;
+    r_cell_ref.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
     let r_cw_fault = Renderer::with_samples(&gpu, 1);
     r_cw_fault.world_parts().1.lock().unwrap().cw_negative_faces = true;
+    r_cw_fault.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
 
     for named in [
         NamedView::Top,

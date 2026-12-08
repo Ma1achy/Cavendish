@@ -160,6 +160,65 @@ fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>)
     return p;
 }
 
+// A face seen nearly edge-on is thinner than a pixel on the screen and can lie between the pixel
+// centres, leaving a hole along a silhouette or a level's interface (the owner's GTX 1660 SUPER,
+// `town-dive-turn-1000-off-frame`). Such a quad, thinner than `THIN_TARGET` pixels across and at
+// least `THIN_LONG_MIN` pixels long, is widened to `THIN_TARGET` across its long axis, each corner
+// pushed away from the middle line, and moved `THIN_PUSH` back in depth so that a real surface
+// beside it still wins. `world.rs::thin_face_offset` is the Rust twin (kept equal by a test that
+// reads these three literals).
+const THIN_TARGET: f32 = 1.05;
+const THIN_LONG_MIN: f32 = 1.5;
+const THIN_PUSH: f32 = 5.0e-5;
+
+// The corner `c` of a quad in clip space, padded as `vs_quad` pads it.
+fn quad_corner_clip(slot: Slot, axis: u32, plane: u32, a: u32, b: u32, width: u32, height: u32, c: vec2<u32>) -> vec4<f32> {
+    var cell = vec3<u32>(0u);
+    cell[axis] = plane;
+    cell[(axis + 1u) % 3u] = a + c.x * width;
+    cell[(axis + 2u) % 3u] = b + c.y * height;
+    let position = slot_position(slot, cell);
+    return w.view_proj * vec4<f32>(pad_quad_tangent(position, slot, axis, c), 1.0);
+}
+
+// The screen offset, pixels, of corner `c` (`c.x + 2 c.y` in `px`) that widens a thin quad; zero
+// for any other. `px`: the four corners in pixels.
+fn thin_face_offset(px: array<vec2<f32>, 4>, c: vec2<u32>) -> vec2<f32> {
+    let eu = px[1] - px[0];
+    let ev = px[2] - px[0];
+    var long_axis = eu;
+    if dot(ev, ev) > dot(long_axis, long_axis) { long_axis = ev; }
+    let long_length = length(long_axis);
+    if long_length < THIN_LONG_MIN {
+        return vec2<f32>(0.0);
+    }
+    let dir = long_axis / long_length;
+    let perp = vec2<f32>(-dir.y, dir.x);
+    var lo = dot(px[0], perp);
+    var hi = lo;
+    for (var k = 1u; k < 4u; k = k + 1u) {
+        let t = dot(px[k], perp);
+        lo = min(lo, t);
+        hi = max(hi, t);
+    }
+    let across = hi - lo;
+    if across >= THIN_TARGET {
+        return vec2<f32>(0.0);
+    }
+    // Which side of the middle line a corner is on: by the quad's short edge (a sliver has no
+    // geometry to say), turned to agree with the geometry when it has any.
+    let u_long = dot(eu, eu) >= dot(ev, ev);
+    let group_gap = select(
+        0.5 * (px[1] + px[3]) - 0.5 * (px[0] + px[2]),
+        0.5 * (px[2] + px[3]) - 0.5 * (px[0] + px[1]),
+        u_long);
+    var side = select(f32(c.x) * 2.0 - 1.0, f32(c.y) * 2.0 - 1.0, u_long);
+    if dot(group_gap, perp) < 0.0 {
+        side = -side;
+    }
+    return perp * side * 0.5 * (THIN_TARGET - across);
+}
+
 fn apply_buried_edge_fault(clip: vec4<f32>, face: u32, plane: u32) -> vec4<f32> {
     if (w.draws.z == 1u) && ((face / 2u) < 2u) && ((plane == 0u) || (plane == 32u)) {
         return vec4<f32>(clip.xy, min(clip.z + 2.0e-3 * clip.w, 0.9999 * clip.w), clip.w);
@@ -237,6 +296,28 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     let clip_pos = pad_quad_tangent(position, slot, axis, c);
     let material = word.y & 255u;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
+    let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
+    if viewport.x > 0.0 {
+        var clips = array<vec4<f32>, 4>(
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u)),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u)),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u)),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u)));
+        let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
+        if ahead {
+            var px: array<vec2<f32>, 4>;
+            for (var k = 0u; k < 4u; k = k + 1u) {
+                px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
+            }
+            let off = thin_face_offset(px, c);
+            if off.x != 0.0 || off.y != 0.0 {
+                out.clip = vec4<f32>(
+                    out.clip.xy + off / (0.5 * viewport) * out.clip.w,
+                    out.clip.z * (1.0 - THIN_PUSH),
+                    out.clip.w);
+            }
+        }
+    }
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u) | ((slot.info.y & 1u) << 24u),

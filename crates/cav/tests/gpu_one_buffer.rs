@@ -35,6 +35,9 @@ fn picture_with(
             *world = cav_render::world::WorldGpu::with_caps(caps);
         }
         world.per_chunk_draw = per_chunk;
+        // The per-chunk path has no thin-face widening (`vs_chunk` sees one corner of a quad), so
+        // the two paths are compared without it in both.
+        world.thin_faces_unwidened = true;
         world.draw_offsets_off_by_one = fault;
     }
     let frame = Frame {

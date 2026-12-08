@@ -1660,7 +1660,8 @@ struct WorldUniform {
     /// z: buried boundary faces control; w: `tint_by_region` coding (0..=4).
     draws: [u32; 4],
     /// x: the band's fragment skip ([`BandSkip`] as a number); y: 1 to leave negative-axis faces
-    /// CW (`WL-M2` control); z, w unused.
+    /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
+    /// thin faces as they are).
     tests: [u32; 4],
 }
 
@@ -2005,6 +2006,58 @@ pub const fn band_colour(level: u8) -> [f32; 3] {
 /// the `16.8` fixed-point snapping of a T-junction cannot open a crack. A test reads the WGSL
 /// literal and checks it equals this constant, so the two cannot drift apart.
 pub const TANGENT_PAD: f32 = 8.0e-3;
+
+/// A quad thinner than this many pixels across (and at least [`THIN_LONG_MIN`] long) is widened to
+/// it: `THIN_TARGET` in `world_render.wgsl` (a test reads the literal).
+pub const THIN_TARGET: f32 = 1.05;
+/// The shortest, in pixels, a thin quad is widened: `THIN_LONG_MIN` in the shader.
+pub const THIN_LONG_MIN: f32 = 1.5;
+/// The relative depth a widened quad is moved back, so a real surface beside it wins:
+/// `THIN_PUSH` in the shader.
+pub const THIN_PUSH: f32 = 5.0e-5;
+
+/// The Rust twin of `thin_face_offset` in `world_render.wgsl`: the screen offset, pixels, of corner
+/// `(cx, cy)` (`px[cx + 2 cy]`, the quad's four corners in pixels) that widens a quad seen nearly
+/// edge-on to [`THIN_TARGET`] pixels across its long axis. A face nearly edge-on is thinner than a
+/// pixel and can fall between the pixel centres, which leaves a hole where nothing is behind it
+/// (a silhouette, a level's interface). Zero for a quad that is wide enough or too short.
+#[must_use]
+pub fn thin_face_offset(px: [[f32; 2]; 4], cx: u32, cy: u32) -> [f32; 2] {
+    let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
+    let dot = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+    let eu = sub(px[1], px[0]);
+    let ev = sub(px[2], px[0]);
+    let mut long_axis = eu;
+    if dot(ev, ev) > dot(long_axis, long_axis) {
+        long_axis = ev;
+    }
+    let long_length = dot(long_axis, long_axis).sqrt();
+    if long_length < THIN_LONG_MIN {
+        return [0.0, 0.0];
+    }
+    let dir = [long_axis[0] / long_length, long_axis[1] / long_length];
+    let perp = [-dir[1], dir[0]];
+    let across = {
+        let t: Vec<f32> = px.iter().map(|p| dot(*p, perp)).collect();
+        t.iter().copied().fold(f32::MIN, f32::max) - t.iter().copied().fold(f32::MAX, f32::min)
+    };
+    if across >= THIN_TARGET {
+        return [0.0, 0.0];
+    }
+    let mid = |a: [f32; 2], b: [f32; 2]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    let u_long = dot(eu, eu) >= dot(ev, ev);
+    let gap = if u_long {
+        sub(mid(px[2], px[3]), mid(px[0], px[1]))
+    } else {
+        sub(mid(px[1], px[3]), mid(px[0], px[2]))
+    };
+    let mut side = if u_long { cy as f32 * 2.0 - 1.0 } else { cx as f32 * 2.0 - 1.0 };
+    if dot(gap, perp) < 0.0 {
+        side = -side;
+    }
+    let k = side * 0.5 * (THIN_TARGET - across);
+    [perp[0] * k, perp[1] * k]
+}
 
 /// Writes `vertex.attributes[2]` of the four corners of one quad of a [`greedy_mesh`] mesh: bit 0
 /// is set where the corner lies at the larger `u` of the quad, bit 1 where it lies at the larger
@@ -2461,6 +2514,9 @@ pub struct WorldGpu {
     /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
     /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
     pub cull_against_dithered: bool,
+    /// True to leave faces seen nearly edge-on as they are, thinner than a pixel (control of
+    /// `thin_face_offset`: the holes `gpu_holes` found along a silhouette on the owner's GPU).
+    pub thin_faces_unwidened: bool,
     /// True to mesh coarse bricks (`level >= 1`) from their `4×4×4` (`8³`-cell) sub-block material
     /// table (`brick.materials`) instead of exact per-cell `brick.cells` (`WL-M3` control).
     pub smear_coarse_subblock_materials: bool,
@@ -2898,6 +2954,7 @@ impl WorldGpu {
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
             cull_against_dithered: self.cull_against_dithered,
+            thin_faces_unwidened: self.thin_faces_unwidened,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
             stand_ins_hidden: self.stand_ins_hidden,
             stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -2925,7 +2982,7 @@ impl WorldGpu {
         frame: &WorldFrame,
         view: &ViewSpec,
         camera: &Camera,
-        _pixels: [u32; 2],
+        pixels: [u32; 2],
         complete: bool,
         list: Option<&[(u8, ChunkKey)]>,
     ) -> Option<WorldDraw> {
@@ -4097,7 +4154,12 @@ impl WorldGpu {
                 u32::from(self.buried_faces_drawn),
                 self.tint_by_region,
             ],
-            tests: [self.band_skip as u32, u32::from(self.cw_negative_faces), 0, 0],
+            tests: [
+                self.band_skip as u32,
+                u32::from(self.cw_negative_faces),
+                if self.thin_faces_unwidened { 0 } else { pixels[0] },
+                if self.thin_faces_unwidened { 0 } else { pixels[1] },
+            ],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -6484,6 +6546,108 @@ mod tests {
         let literal =
             line.split('=').nth(1).and_then(|r| r.split('*').next()).expect("`pad = <literal> * ...`");
         literal.trim().parse().expect("the pad is a float literal")
+    }
+
+    /// The corners of a sliver `length` pixels long and `thickness` across, at `angle`, one corner at
+    /// `at`: `[cx + 2 cy]` as `thin_face_offset` takes them.
+    fn sliver(at: [f32; 2], angle: f32, length: f32, thickness: f32) -> [[f32; 2]; 4] {
+        let (d, n) = ([angle.cos(), angle.sin()], [-angle.sin(), angle.cos()]);
+        let corner = |cx: f32, cy: f32| {
+            [
+                at[0] + d[0] * length * cx + n[0] * thickness * cy,
+                at[1] + d[1] * length * cx + n[1] * thickness * cy,
+            ]
+        };
+        [corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0)]
+    }
+
+    /// Whether the pixel centre `p` is inside the convex quad `px` (corners `[cx + 2 cy]`).
+    fn centre_inside(px: &[[f32; 2]; 4], p: [f32; 2]) -> bool {
+        let ring = [px[0], px[1], px[3], px[2]];
+        let signs: Vec<f32> = (0..4)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % 4]);
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            })
+            .collect();
+        signs.iter().all(|s| *s >= 0.0) || signs.iter().all(|s| *s <= 0.0)
+    }
+
+    /// The columns (for a quad lying nearer to the x axis than to the y axis) between its ends with
+    /// no pixel centre inside it, after `offsets` are applied.
+    fn uncovered_columns(px: [[f32; 2]; 4], widen: bool) -> usize {
+        let mut moved = px;
+        if widen {
+            for (k, corner) in moved.iter_mut().enumerate() {
+                let o = thin_face_offset(px, (k % 2) as u32, (k / 2) as u32);
+                *corner = [corner[0] + o[0], corner[1] + o[1]];
+            }
+        }
+        let (lo, hi) = (px[0][0].min(px[1][0]).ceil() as i32 + 2, px[0][0].max(px[1][0]).floor() as i32 - 2);
+        (lo..hi)
+            .filter(|x| !(-4..120).any(|y| centre_inside(&moved, [*x as f32 + 0.5, y as f32 + 0.5])))
+            .count()
+    }
+
+    #[test]
+    fn a_face_seen_nearly_edge_on_covers_a_pixel_centre_in_every_column() {
+        // A sliver thinner than a pixel falls between the pixel centres in some columns (the holes
+        // along a silhouette the owner's GPU found); widened to a pixel it never does. Control: the
+        // same slivers unwidened miss columns, so the check could fail.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (mut missed_without, mut missed_with) = (0, 0);
+        for i in 0..300 {
+            let thickness = [0.0, 0.05, 0.2, 0.5, 0.9][i % 5];
+            let angle = (next() - 0.5) * 1.2; // within +-34 degrees of the x axis
+            let at = [10.0 + next() * 3.0, 40.0 + next() * 20.0];
+            let px = sliver(at, angle, 25.0 + next() * 20.0, thickness);
+            missed_without += uncovered_columns(px, false);
+            missed_with += uncovered_columns(px, true);
+        }
+        assert_eq!(missed_with, 0, "a widened sliver left columns without a pixel centre");
+        assert!(
+            missed_without > 100,
+            "control: unwidened slivers must miss columns, missed {missed_without}"
+        );
+    }
+
+    #[test]
+    fn a_face_wide_enough_or_too_short_is_left_alone() {
+        let wide = sliver([20.0, 20.0], 0.3, 30.0, 2.0);
+        let short = sliver([20.0, 20.0], 0.3, 1.0, 0.2);
+        for px in [wide, short] {
+            for k in 0..4 {
+                assert_eq!(thin_face_offset(px, (k % 2) as u32, (k / 2) as u32), [0.0, 0.0]);
+            }
+        }
+        // Control: a thin long one does move.
+        let thin = sliver([20.0, 20.0], 0.3, 30.0, 0.2);
+        assert_ne!(thin_face_offset(thin, 0, 0), [0.0, 0.0]);
+    }
+
+    fn wgsl_const(source: &str, name: &str) -> f32 {
+        let line = source
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name}: f32 =")))
+            .unwrap_or_else(|| panic!("const {name} in the shader"));
+        line.split('=')
+            .nth(1)
+            .and_then(|r| r.trim().trim_end_matches(';').parse().ok())
+            .expect("a float literal")
+    }
+
+    #[test]
+    fn the_shader_s_thin_face_literals_are_the_constants_the_tests_use() {
+        let source = render_source();
+        assert_eq!(wgsl_const(&source, "THIN_TARGET").to_bits(), THIN_TARGET.to_bits());
+        assert_eq!(wgsl_const(&source, "THIN_LONG_MIN").to_bits(), THIN_LONG_MIN.to_bits());
+        assert_eq!(wgsl_const(&source, "THIN_PUSH").to_bits(), THIN_PUSH.to_bits());
+        let planted = source.replace("const THIN_TARGET: f32 = 1.05;", "const THIN_TARGET: f32 = 0.5;");
+        assert_ne!(wgsl_const(&planted, "THIN_TARGET").to_bits(), THIN_TARGET.to_bits());
     }
 
     #[test]
