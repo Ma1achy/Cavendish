@@ -273,6 +273,12 @@ pub const COMMANDS: &[CommandDoc] = &[
         example: "seams off",
     },
     CommandDoc {
+        name: "lighting",
+        usage: "lighting <data|beauty|scene> [@N]",
+        about: "how a pane's world is lit: the data look (the default; colour maps reach the screen exactly as the legend says), the beauty look (the layers that make the world look good, which shift colours, so a pane that shows a colour map says so in a badge), or `scene`: the look the scene itself is saved with (`set look {\"emitter_light\": true}`)",
+        example: "lighting beauty",
+    },
+    CommandDoc {
         name: "section",
         usage: "section <off | x|y|z <metres>> [@N]",
         about: "a section plane square to an axis at a place along it (the world's frame): seen square-on (top, bottom, north, south, east, west) the bodies are cut to a 2-D section, the material filled by the colour field and empty where hollow, the tree overlay cut to its quadtree; from any other side the half nearer the camera is cut away",
@@ -574,6 +580,9 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
             }
             ViewCommand::Draw { pane, draw } => format!("draw {}{}", draw.name(), at(pane)),
             ViewCommand::Seams { pane, seams } => format!("seams {}{}", seams.name(), at(pane)),
+            ViewCommand::Lighting { pane, look } => {
+                format!("lighting {}{}", look.map_or("scene", |l| l.name()), at(pane))
+            }
             ViewCommand::LodView { pane, ref view } => {
                 use cav_sim::world::lod_view::LodView;
                 let words = match view {
@@ -1385,6 +1394,11 @@ impl Engine {
             ("seams", [word]) => match cav_sim::world::clipmap::Seams::parse(word) {
                 Some(seams) => view(ViewCommand::Seams { pane, seams }),
                 None => Err(format!("`{word}` is not a way to draw seams; {}", usage(name))),
+            },
+            ("lighting", ["scene"]) => view(ViewCommand::Lighting { pane, look: None }),
+            ("lighting", [word]) => match cav_sim::look::LookSpec::parse(word) {
+                Some(look) => view(ViewCommand::Lighting { pane, look: Some(look) }),
+                None => Err(format!("`{word}` is not a look (data, beauty or scene); {}", usage(name))),
             },
             ("draw", [word]) => match cav_sim::body_draw::BodyDraw::parse(word) {
                 Some(draw) => view(ViewCommand::Draw { pane, draw }),

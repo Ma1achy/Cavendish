@@ -263,6 +263,7 @@ pub fn write_with(
             && i.half_sequence.to_bits() == spec.array.instrument.half_sequence.to_bits()
             // ... and the array's own schedule: a tower's own start, count or jitter is its clock, not the array's.
             && spec.array.schedule_of(d) == spec.array.schedule
+            && spec.array.schedule_pieces(d).is_empty()
     });
     let time: std::borrow::Cow<'_, [Time]> = match own {
         Some(d) => std::borrow::Cow::Borrowed(signal.times(d)),
@@ -388,6 +389,49 @@ pub fn write_with(
         "",
         "whether the tower took the shot; where false the signal holds 0, which is not a measurement",
     );
+
+    // What the scene's rules recorded (TASK-S29-06): which shots were read out while the array was
+    // recording, and the marks. Only for a scene whose rules wrote any, so that every other bundle
+    // keeps its files and its bytes.
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if spec.array.has_record() {
+        let mut file = create(dir, "recorded.npy")?;
+        let written = npy::write_bool(
+            &mut file,
+            &[most, towers],
+            padded(signal, |d, k| spec.array.records_at(signal.readout(d, k)), false),
+        );
+        finish(dir, "recorded.npy", written, file)?;
+        list(
+            "recorded",
+            &[most, towers],
+            npy::BOOL,
+            "",
+            "whether the array was recording when the tower read the shot out (a rule's `Record` action; it records until one says otherwise); false in the padding",
+        );
+        let marks: Vec<serde_json::Value> = spec
+            .array
+            .pieces
+            .iter()
+            .flat_map(|p| p.marks.iter())
+            .map(|m| {
+                serde_json::json!({
+                    "label": m.label,
+                    "time": m.at.seconds(),
+                    "time_span": m.at.span(),
+                    "time_offset": m.at.offset(),
+                })
+            })
+            .collect();
+        let path = dir.join("marks.json");
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "marks_means": "the instants a rule's `Mark` action labelled, in time order: `time` is the nearest seconds, and `time_span` · 1048576 + `time_offset` the exact instant",
+            "marks": marks,
+        }))
+        .expect("marks are JSON");
+        std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+        extra.push(path);
+    }
 
     let mut file = create(dir, "signal.npy")?;
     let written = npy::write_f64(
@@ -589,6 +633,7 @@ pub fn write_with(
 
     let mut files: Vec<PathBuf> =
         listed.iter().map(|array| dir.join(format!("{}.npy", array.name))).collect();
+    files.extend(extra);
     files.extend([scene, manifest]);
     Ok(files)
 }

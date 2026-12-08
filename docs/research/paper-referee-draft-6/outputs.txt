@@ -1,0 +1,81 @@
+=== analyse_forty.py ===
+cube_aligned {1: '1.0e-15 / 1.5e-15', 2: '1.1e-15 / 3.6e-15', 3: '6.5e-15 / 9.9e-15', 10: '6.9e-14 / 2.3e-13', 30: '5.4e-13 / 1.5e-11', 100: '7.3e-12 / 4.8e-10', 300: '3.9e-11 / 1.3e-08', 1000: '5.3e-10 / 2.3e-07'}
+cube {1: '4.7e-15 / 6.7e-15', 2: '5.1e-15 / 3.7e-15', 3: '1.5e-14 / 1.6e-14', 10: '1.7e-13 / 4.1e-13', 30: '1.1e-12 / 1.3e-11', 100: '1.4e-11 / 1.7e-10', 300: '8.4e-11 / 1.7e-08', 1000: '8.1e-10 / 4.6e-07'}
+icosahedron {1: '2.1e-15 / 1.8e-15', 2: '1.8e-15 / 3.1e-15', 3: '9.8e-15 / 1.9e-14', 10: '8.7e-14 / 1.1e-12', 30: '6.1e-13 / 1.1e-11', 100: '1.3e-11 / 4.0e-10', 300: '1.6e-10 / 8.5e-09', 1000: '9.5e-10 / 3.1e-07'}
+plate {1: '1.7e-14 / 2.7e-14', 2: '1.8e-14 / 4.9e-14', 3: '8.6e-14 / 2.4e-13', 10: '6.8e-13 / 6.4e-12', 30: '1.0e-11 / 7.9e-11', 100: '1.4e-10 / 6.0e-09', 300: '1.6e-09 / 1.3e-07', 1000: '1.5e-08 / 5.9e-06'}
+stellated {1: '1.4e-15 / 1.9e-15', 2: '1.9e-15 / 2.3e-15', 3: '6.5e-15 / 1.9e-14', 10: '9.0e-14 / 6.5e-13', 30: '6.3e-13 / 1.3e-11', 100: '6.3e-12 / 6.2e-10', 300: '8.3e-11 / 2.1e-08', 1000: '6.5e-10 / 7.1e-07'}
+sphere {1: '1.3e-15 / 2.5e-15', 3: '5.0e-15 / 8.8e-15', 10: '8.6e-14 / 4.0e-13', 30: '6.4e-13 / 6.8e-12', 100: '5.0e-12 / 1.6e-10', 300: '2.5e-11 / 1.2e-08', 1000: '1.1e-09 / 5.2e-07'}
+aligned cube 10->100 growth: ours x106, triple x2081
+aligned cube 100->1000: ours x73, triple x493
+cube half side 0.4
+K2 worst |U_faceedge - U_Nagy|/U = 1.38e-32
+K5 cube_aligned R=1000 dps40 vs dps60 g: 1.25e-31
+K5 sphere R=1000 dps40 vs dps60 g: 9.13e-32
+control: wrong sign changes g by 1.16e+3
+=== check_factorial.py ===
+R/s ~ 10 (R = 10 m): area+log1p 6.9e-14  area+ratio 2.3e-13  triple+log1p 7.6e-14  triple+ratio 2.3e-13
+R/s ~ 100 (R = 100 m): area+log1p 7.3e-12  area+ratio 4.8e-10  triple+log1p 2.9e-11  triple+ratio 4.8e-10
+R/s ~ 1000 (R = 1000 m): area+log1p 5.3e-10  area+ratio 2.3e-07  triple+log1p 6.5e-09  triple+ratio 2.3e-07
+factor at 100: numerator only x4 ; edge log only x65.7 ; both x66
+=== check_orders.py ===
+worst |refit - stored order| = 0.000   control (last two pitches) differs by up to 1.67
+1.5 m / 10 m ratio at n=64: min 54 (('cube', 'zero_one_raw'))  max 10233 (('plate', 'frac_cen_q'))
+cube_aligned {'0/1': 65, 'sampled': 268, 'fill': 219, 'fill+centroid': 4559, 'second moment': 1426}
+cube {'0/1': 54, 'sampled': 223, 'fill': 183, 'fill+centroid': 2723, 'second moment': 5935}
+icosahedron {'0/1': 73, 'sampled': 306, 'fill': 820, 'fill+centroid': 4206, 'second moment': 10112}
+plate {'0/1': 70, 'sampled': 178, 'fill': 287, 'fill+centroid': 351, 'second moment': 10233}
+sphere {'0/1': 64, 'sampled': 166, 'fill': 145, 'fill+centroid': 736, 'second moment': 8421}
+0/1 1.5 orders 1.0-2.6
+0/1 10.0 orders 0.9-2.5
+sampled 1.5 orders 0.8-2.5
+sampled 10.0 orders 0.9-2.8
+fill 1.5 orders 2.0-4.4
+fill 10.0 orders 2.1-4.5
+fill+centroid 1.5 orders 2.8-4.1
+fill+centroid 10.0 orders 2.8-3.9
+second moment 1.5 orders 3.8-4.9
+second moment 10.0 orders 3.7-3.9
+=== check_read.py ===
+k_eff T^2 = n k T^2 = 4.7970e+09 rad/(m/s^2)   (paper 4.80e9)
+v_kick = n hbar k / m = 6.578 m/s   (paper 6.58)
+separation v_kick T = 4.802 m   (paper 4.8)
+upper arm height at T: 5.007 m (apex of the upper arm is later than T? vz at T = 3.28)
+launch-to-apex (upper arm to T): 5.007 m; paper: arms rise up to 5.01 m
+highest point of lower arm after the pi pulse: 0.753 m
+closing at 2T: upper -0.0145 lower -0.0145
+sinc^2(pi f T) at 0.076,0.24,0.61,1/T,10 Hz: [9.89914614e-01 9.03009275e-01 4.96028010e-01 3.25224089e-32
+ 1.24442814e-03]
+   1-sinc^2 at 0.076: 0.0101 ; at 0.24: 0.0970
+half response at f = 0.607 Hz (paper 0.61)
+first sidelobe 0.0472 at 1.959 Hz (paper 0.047 at 1.96)
+sinc^2 last above 1e-2 at 3.67 Hz (paper: below 1e-2 only above 3.7); envelope 1/(pi f T)^2 below 1e-2 above 4.36 Hz (paper 4.4)
+sinc^2 at 10 Hz: 1.24e-03 (paper 1.2e-3)
+Nyquist at 2 s cycle: 0.25 Hz
+Earth gradient 2g/R = 3.079e-06 s^-2 ; arms opening ~ (2g/R) * z * T^2 /2 scale: 4.10e-06 m
+order-of-magnitude Coriolis deflection 2 Om cos(lat) v_kick T^2/2 = 0.158 mm  (paper: up to 0.39 mm, 0.32 mm gap)
+   with the upper arm's full vertical speed (u0 + v_kick): 0.251 mm
+SNR: sigma per shot from 1e-4 /sqrt(Hz) at 2 s: one-sided S/sqrt(2 dt) = 5.00e-05 ; two-sided S/sqrt(dt) = 7.07e-05
+Coriolis (east-west) deflection at 2T: upper 0.387 mm, lower 0.070 mm, gap 0.316 mm (paper: up to 0.39 mm, gap 0.32 mm)
+   max |deflection| over the flight: 0.387 mm
+=== check_leading.py ===
+L1 uniform gradient: flight / (k T^2 dg) - 1 = 0.0e+00
+L2 level with the lower launch (z_s = 0)      10% beyond 26 m, 1% beyond 87 m
+   L4 |r-1|*d at 100 m: 0.75 ; at 400 m: 0.19
+L2 between the launch points (z_s = 2.5)      10% beyond 15 m, 1% beyond 51 m
+L2 mid-tower (z_s = 5)                        10% beyond 15 m, 1% beyond 47 m
+L3 level, 1.5 m                       flight +4.6959e+08  leading -1.6861e+08  flight/leading = -2.785
+L3 body 17 deg above launch, 1.5 m    flight +4.9535e+08  leading -8.2348e+08  flight/leading = -0.602
+L3 level, 2 m                         flight +2.7296e+08  leading -1.5358e+08  flight/leading = -1.777
+
+L5 ray at 17 deg: 10% beyond 49 m (paper: 44-68 m), 1% beyond 648 m (paper: ~640 m)
+   at 100 m: |flight/leading - 1| = 5.81 %  (paper: 5.5 % at 100 m, 1.5 % at 400 m)
+   at 400 m: |flight/leading - 1| = 1.60 %  (paper: 5.5 % at 100 m, 1.5 % at 400 m)
+=== estimate_cloud.py ===
+uniform: Delta Phi = +0.0000 rad; d2/dx0^2 = +0.000e+00, d2/dy0^2 = +0.000e+00 rad/m^2; d2/dvx^2 = +0.000e+00, d2/dvy^2 = +0.000e+00 rad/(m/s)^2
+    s_x = 1.0e-03 m, s_v = 1.0e-03 m/s : mean over the cloud shifts the phase by +0.00e+00 rad  (0 x the 5e-5 rad shot noise)
+    s_x = 1.0e-03 m, s_v = 1.0e-02 m/s : mean over the cloud shifts the phase by +0.00e+00 rad  (0 x the 5e-5 rad shot noise)
+    s_x = 1.0e-04 m, s_v = 1.0e-03 m/s : mean over the cloud shifts the phase by +0.00e+00 rad  (0 x the 5e-5 rad shot noise)
+point: Delta Phi = +43.3251 rad; d2/dx0^2 = +6.353e+01, d2/dy0^2 = -3.250e+01 rad/m^2; d2/dvx^2 = +4.303e+01, d2/dvy^2 = -2.130e+01 rad/(m/s)^2
+    s_x = 1.0e-03 m, s_v = 1.0e-03 m/s : mean over the cloud shifts the phase by +2.64e-05 rad  (0.53 x the 5e-5 rad shot noise)
+    s_x = 1.0e-03 m, s_v = 1.0e-02 m/s : mean over the cloud shifts the phase by +1.10e-03 rad  (22 x the 5e-5 rad shot noise)
+    s_x = 1.0e-04 m, s_v = 1.0e-03 m/s : mean over the cloud shifts the phase by +1.10e-05 rad  (0.22 x the 5e-5 rad shot noise)
