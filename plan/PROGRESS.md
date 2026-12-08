@@ -2148,3 +2148,14 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## The GPU timer's skipped frame under contention (`fix/gpu-time-flake`)
+
+`gpu_counters_equal_across_runs_and_the_rings_own_count` failed once on the build PC with
+`(skipped, dropped, lost) = (1, 0, 0)` while another GPU test ran (nextest `-j 2`). Cause: the ring
+is *meant* to skip rather than wait when all three slots hold frames, and the test's fixed 3 ms / 5 ms
+sleeps assumed the numbers come back within that; on a shared GPU they do not. The assertion stays
+as it was; the test now calls the new non-blocking `GpuTimer::settle` after each draw (polls only,
+`gpu.blocking_polls` unmoved) and waits for the numbers deterministically. CPU tests in `gpu_time.rs`
+play a slow fake GPU (fixed pause skips: the control; settling does not). For the owner on the PC:
+run `cargo nextest run -p cav --test gpu_time -j 2` a few times alongside another GPU test.

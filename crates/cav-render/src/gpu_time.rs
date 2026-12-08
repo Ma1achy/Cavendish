@@ -679,6 +679,28 @@ impl GpuTimer {
         }
     }
 
+    /// Waits, without blocking the GPU queue, until every frame submitted so far has had its
+    /// numbers read back (none in flight), or `timeout` has passed; returns whether it settled.
+    ///
+    /// The ring's rule is that a full ring means an *untimed* frame, never a wait
+    /// ([`GpuTimer::begin_frame`]), so a caller that must have every frame timed (a test, an
+    /// offline render of a timed run) cannot rely on a fixed sleep between frames: on a slow or
+    /// shared GPU the numbers come later than any chosen sleep. It calls this between frames
+    /// instead. Only non-blocking polls are made (`gpu.blocking_polls` does not move); the wait is
+    /// on the CPU thread, polling every 200 µs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settle(&self, gpu: &Gpu, timeout: std::time::Duration) -> bool {
+        if !self.available() {
+            return true;
+        }
+        wait_for(timeout, std::time::Duration::from_micros(200), || {
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            let mut state = self.lock();
+            self.collect(&mut state);
+            state.ring.busy() == 0
+        })
+    }
+
     /// Reads every slot whose map has completed, oldest frame first, into `latest`.
     fn collect(&self, state: &mut State) {
         for (i, slot) in self.slots.iter().enumerate() {
@@ -730,6 +752,28 @@ impl GpuTimer {
             }
             state.ring.release(i);
         }
+    }
+}
+
+/// Calls `done` until it says `true` or `timeout` has passed, pausing `pause` between calls;
+/// `done` is always called at least once, and once more at the deadline. Returns whether it
+/// came back `true`. The loop of [`GpuTimer::settle`], with the device taken out so a fake can
+/// drive it.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for(
+    timeout: std::time::Duration,
+    pause: std::time::Duration,
+    mut done: impl FnMut() -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return done();
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -978,6 +1022,74 @@ mod tests {
         assert_eq!(play(SLOTS, 3, 1000), 0);
         assert_eq!(play(SLOTS, 2, 1000), 0);
         assert!(play(2, 3, 1000) > 200, "the control of two slots must skip a third of the frames");
+    }
+
+    /// A slow GPU as a fake: each frame's map completes `latency` ticks of the clock after its
+    /// submit. A frame is drawn every `pause` ticks (the test's fixed sleep) and, when `settle`,
+    /// the driver then ticks on until nothing is in flight (what [`GpuTimer::settle`] does, with
+    /// the clock a tick at a time). Returns the frames that went untimed.
+    fn slow_gpu(latency: u64, pause: u64, settle: bool, frames: u64) -> u64 {
+        let mut ring = Ring::new(SLOTS);
+        let mut in_flight: Vec<(u64, usize)> = Vec::new(); // (tick the map completes at, slot)
+        let mut now = 0;
+        let mut tick = |ring: &mut Ring, in_flight: &mut Vec<(u64, usize)>, now: &mut u64| {
+            *now += 1;
+            let (due, rest): (Vec<_>, Vec<_>) = in_flight.iter().partition(|(at, _)| *at <= *now);
+            *in_flight = rest;
+            for (_, slot) in due {
+                ring.ready(slot);
+            }
+            while let Some((slot, _)) = ring.oldest_ready() {
+                ring.release(slot);
+            }
+        };
+        for frame in 0..frames {
+            if let Some(slot) = ring.acquire(frame) {
+                in_flight.push((now + latency, slot));
+            }
+            for _ in 0..pause {
+                tick(&mut ring, &mut in_flight, &mut now);
+            }
+            while settle && ring.busy() > 0 {
+                tick(&mut ring, &mut in_flight, &mut now);
+            }
+        }
+        ring.skipped()
+    }
+
+    #[test]
+    fn a_slow_gpu_skips_frames_after_a_fixed_pause_but_not_after_a_settle() {
+        // Criterion (written first, from the build PC's flake: one frame untimed while another
+        // GPU test shared the device): numbers that take 8 ticks to come back, a pause of 3 ticks
+        // between frames, three slots. The fixed pause fills the ring (the old test's way: the
+        // control, which must skip); settling after every frame leaves it empty for the next, so
+        // no frame is skipped whatever the latency.
+        assert!(slow_gpu(8, 3, false, 100) > 0, "the control: a fixed pause on a slow GPU must skip");
+        assert_eq!(slow_gpu(8, 3, true, 100), 0, "settling after each frame must time every frame");
+        assert_eq!(slow_gpu(500, 3, true, 100), 0, "however slow the GPU");
+        // And the pause was enough when the GPU is fast: the control is not skipping for no reason.
+        assert_eq!(slow_gpu(2, 3, false, 100), 0);
+    }
+
+    #[test]
+    fn waiting_for_numbers_ends_when_they_are_in_or_the_time_is_up() {
+        use std::time::Duration;
+        let (long, none) = (Duration::from_secs(5), Duration::ZERO);
+        let mut calls = 0;
+        let settled = wait_for(long, none, || {
+            calls += 1;
+            calls == 4
+        });
+        assert!(settled && calls == 4, "waited for the fourth look: {calls}");
+        // Already settled: one look, no wait.
+        let mut looks = 0;
+        assert!(wait_for(none, none, || {
+            looks += 1;
+            true
+        }));
+        assert_eq!(looks, 1);
+        // Control: numbers that never come end by the deadline, saying so.
+        assert!(!wait_for(Duration::from_millis(20), Duration::from_millis(1), || false));
     }
 
     #[test]
