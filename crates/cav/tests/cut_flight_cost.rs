@@ -1,0 +1,63 @@
+//! Scratch: where the CPU time of a cut flight goes (no GPU).
+use cav_engine::world::Streaming;
+use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, ViewSpec};
+use std::time::Instant;
+
+fn cam(t: &ViewSpec, radius: f64, pitch: f64, distance: f64, along: f64) -> ViewSpec {
+    let angle = along / radius;
+    let mut v = t.clone();
+    v.target = [radius * angle.cos(), radius * angle.sin(), 0.0];
+    v.yaw = (angle + std::f64::consts::FRAC_PI_2).to_degrees() + 180.0;
+    v.pitch = pitch;
+    v.distance = distance;
+    v
+}
+
+#[test]
+#[ignore]
+fn cost() {
+    let scene = std::env::var("SCENE").unwrap_or("town".into());
+    let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
+    let frames: usize = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240);
+    let spec = cav_sim::load(&scene).unwrap();
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let contents = [PaneContent::Scene];
+    let mut s = Streaming::default();
+    s.use_cut = true;
+    let first = cam(&template, 30.0, 30.0, 24.0, 0.0);
+    let t = Instant::now();
+    s.refresh(&bare, std::slice::from_ref(&first), &contents);
+    while s.pending() > 0 {
+        s.step(usize::MAX, f64::INFINITY);
+        if s.take_cut_dirty() {
+            s.refresh(&bare, std::slice::from_ref(&first), &contents);
+        }
+    }
+    println!("load {:.2}s, cut {} nodes", t.elapsed().as_secs_f64(), s.cut_list(0).map_or(0, <[_]>::len));
+    let (mut tr, mut ts, mut td) = (0.0, 0.0, 0.0);
+    let mut prev = first.clone();
+    for f in 1..=frames {
+        let v = cam(&template, 30.0, 30.0, 24.0, f as f64 * speed / 60.0);
+        let mut p = prev.clone();
+        p.target = v.target;
+        let t = Instant::now();
+        s.refresh(&bare, std::slice::from_ref(&p), &contents);
+        s.refresh(&bare, std::slice::from_ref(&v), &contents);
+        tr += t.elapsed().as_secs_f64();
+        prev = v.clone();
+        let t = Instant::now();
+        s.step(cav_engine::world::MAX_BUILDS_PER_POLL, f64::INFINITY);
+        ts += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        if s.take_cut_dirty() {
+            s.refresh(&bare, std::slice::from_ref(&v), &contents);
+        }
+        td += t.elapsed().as_secs_f64();
+        if f % 20 == 0 {
+            println!("f{f}: refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s  cut {} resident {}", s.cut_list(0).map_or(0, <[_]>::len), s.frame().map_or(0, |w| w.chunks.len() + w.bricks.len()));
+        }
+    }
+    println!("total refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s");
+}
