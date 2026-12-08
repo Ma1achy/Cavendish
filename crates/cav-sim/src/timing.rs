@@ -81,6 +81,13 @@ pub fn ticks_of(x: f64) -> i128 {
     if x < 0.0 { -magnitude } else { magnitude }
 }
 
+/// `t` as ticks: its whole spans exactly, and its offset as [`ticks_of`] (exact for an offset of at
+/// least 2⁻¹² s).
+#[must_use]
+pub fn ticks_of_time(t: Time) -> i128 {
+    i128::from(t.span()).saturating_mul(SPAN_TICKS).saturating_add(ticks_of(t.offset()))
+}
+
 /// The [`Time`] of `ticks` of 2⁻⁶⁴ s, rounded **once**: whole spans are split off exactly, and
 /// the rest (under 2⁸⁴ ticks) is rounded to an `f64` (nearest, ties to even) and scaled by
 /// 2⁻⁶⁴, which is exact. Within 2⁻³³ s at any instant.
@@ -117,6 +124,14 @@ pub struct TowerClock {
     checkpoints: Mutex<Vec<i128>>,
     /// The shots the run has, once counted.
     count: OnceLock<Result<u64, String>>,
+    /// Where a piece of a tower's clock hands over to the next ([`PiecedClock`]): no shot is
+    /// launched at or after it. Held to a launch, not a place (a jittered shot is cut by when it
+    /// launches), and rising with the shots, as the launches do.
+    cut: Option<Time>,
+    /// The run's number of this clock's first shot: 0, or, for a later piece of a tower's clock
+    /// ([`PiecedClock`]), the shots the earlier pieces launched. Jitter and loss are keyed by it
+    /// and the shot's number here, so the numbering runs on.
+    base: u64,
 }
 
 impl TowerClock {
@@ -124,17 +139,49 @@ impl TowerClock {
     /// `duration` seconds.
     #[must_use]
     pub fn new(schedule: &ScheduleSpec, cycle: f64, duration: f64) -> Self {
+        Self::piece(schedule, cycle, Time::ZERO, Time::from_seconds(schedule.stop(duration)), None, 0)
+    }
+
+    /// A piece of a tower's clock: `schedule` at `cycle`, whose `start` is counted from `origin`
+    /// (exactly: an `i128` of ticks), launching no shot whose place is at or after `stop`, and
+    /// whose first shot is the run's shot number `base` (jitter and loss are keyed by it), and
+    /// which launches nothing at or after `cut` (the next piece's beginning). `end`
+    /// and `count` in `schedule` hold as well. [`Self::new`] is the piece from time 0 to the
+    /// schedule's stop, numbered from 0.
+    #[must_use]
+    pub fn piece(
+        schedule: &ScheduleSpec,
+        cycle: f64,
+        origin: Time,
+        stop: Time,
+        cut: Option<Time>,
+        base: u64,
+    ) -> Self {
+        let stop_of_schedule = schedule.end.map(Time::from_seconds);
+        let mut duration = match stop_of_schedule {
+            Some(end) if end < stop => end,
+            _ => stop,
+        };
+        // A walk's launch is its place, so the cut is just an earlier end.
+        if let Some(cut) = cut
+            && matches!(schedule.jitter, Some(j) if j.model == JitterModel::Walk)
+            && cut < duration
+        {
+            duration = cut;
+        }
         Self {
             cycle,
             cycle_ticks: ticks_of(cycle),
             other: schedule.alternate.map(|other| (other, ticks_of(other))),
             jitter: schedule.jitter.map(|j| (j.model, j.kind, j.delta)),
             schedule: schedule.clone(),
-            duration: Time::from_seconds(schedule.stop(duration)),
-            start_ticks: ticks_of(schedule.start),
+            duration,
+            start_ticks: ticks_of_time(origin) + ticks_of(schedule.start),
             most: schedule.count,
             checkpoints: Mutex::new(vec![0]),
             count: OnceLock::new(),
+            cut,
+            base,
         }
     }
 
@@ -145,7 +192,7 @@ impl TowerClock {
 
     /// The draw of shot `k` that the jitter scales: `u`, or `2u − 1` for symmetric jitter.
     fn draw(&self, k: u64) -> f64 {
-        let u = unit(self.schedule.seed, STREAM_JITTER, 0, k);
+        let u = unit(self.schedule.seed, STREAM_JITTER, 0, self.base + k);
         match self.jitter {
             Some((_, JitterKind::Symmetric, _)) => 2.0 * u - 1.0,
             _ => u,
@@ -225,7 +272,7 @@ impl TowerClock {
 
     /// Whether shot `k` is one of the run's: its place is before the end of the timeline.
     fn in_run(&self, k: u64) -> bool {
-        self.place(k) < self.duration
+        self.place(k) < self.duration && self.cut.is_none_or(|cut| self.launch(k) < cut)
     }
 
     /// How many shots the run has: those whose place is before the end of the timeline (see the
@@ -248,7 +295,20 @@ impl TowerClock {
             if cap == 0 {
                 return Ok(0);
             }
-            let mut chunk = 0usize;
+            // A run that ends inside the first chunk is found by scanning, one increment a step,
+            // with no checkpoint made: a piece of two shots costs two increments, not a chunk's
+            // 2¹⁶ (a tower with a thousand pieces counts each of them).
+            {
+                let (mut k, mut sum) = (0u64, 0i128);
+                while k < cap.min(CHECKPOINT_EVERY) && time_of(self.start_ticks + sum) < self.duration {
+                    sum += self.increment(k);
+                    k += 1;
+                }
+                if k < CHECKPOINT_EVERY || k >= cap {
+                    return Ok(k);
+                }
+            }
+            let mut chunk = 1usize;
             loop {
                 let first = chunk as u64 * CHECKPOINT_EVERY;
                 if first >= cap {
@@ -374,13 +434,218 @@ impl TowerClock {
     pub fn taken_at(&self, tower: usize, k: u64, launch: Time) -> bool {
         self.planned_at(k, launch)
             && (self.schedule.loss == 0.0
-                || unit(self.schedule.seed, STREAM_LOSS, tower as u64, k) >= self.schedule.loss)
+                || unit(self.schedule.seed, STREAM_LOSS, tower as u64, self.base + k) >= self.schedule.loss)
     }
 
     /// [`Self::taken_at`] for shot `k` at its own launch.
     #[must_use]
     pub fn taken(&self, tower: usize, k: u64) -> bool {
         self.taken_at(tower, k, self.launch(k))
+    }
+}
+
+/// One stretch of a tower's clock: a schedule from `origin`, until the next stretch begins or the
+/// timeline ends (see [`PiecedClock`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockPiece {
+    /// Where the piece's `start` is counted from, on the scene's clock.
+    pub origin: Time,
+    /// The timeline's end.
+    pub stop: Time,
+    /// Where the next piece begins, if there is one: no shot of this piece is launched at or after it.
+    pub cut: Option<Time>,
+    /// The piece's schedule.
+    pub schedule: ScheduleSpec,
+}
+
+/// The stretches of tower `tower`'s clock: the tower's own schedule until its first piece, then
+/// each [`crate::pieces::SchedulePiece`] ([`crate::pieces::next_schedule`]) until the next. One
+/// stretch for a tower with no pieces.
+#[must_use]
+pub fn clock_pieces(array: &crate::spec::ArraySpec, tower: usize, duration: f64) -> Vec<ClockPiece> {
+    let end = Time::from_seconds(duration);
+    let pieces = array.schedule_pieces(tower);
+    let mut made = Vec::with_capacity(pieces.len() + 1);
+    let mut schedule = array.schedule_of(tower);
+    let mut origin = Time::ZERO;
+    for piece in pieces {
+        made.push(ClockPiece { origin, stop: end, cut: Some(piece.at), schedule: schedule.clone() });
+        schedule = crate::pieces::next_schedule(&schedule, piece);
+        origin = piece.at;
+    }
+    made.push(ClockPiece { origin, stop: end, cut: None, schedule });
+    made
+}
+
+/// What a join of two pieces may fall short of a shot by: the resolver's bracket, 2⁻³⁰ s
+/// (`2.0_f64.powi(-30)`, written out because `powi` is not `const`).
+const JOIN_SLACK: f64 = 9.313_225_746_154_785e-10;
+
+/// A tower's clock as the rules leave it: [`TowerClock`]s one after another, the shots numbered
+/// on from one to the next (`docs/slices/S29.md` §2 "Events", row E6). For a tower with no pieces it
+/// is its one [`TowerClock`], numbered from 0, and every answer is that clock's bit for bit.
+///
+/// The shots of a piece are those its clock launches before it stops; the first shot of the next
+/// piece is the run's shot number of the first's count. Launches are taken to rise from one piece
+/// to the next: a piece's last (jittered) launch may not pass the next piece's first. That is
+/// **checked**, not hoped: `pieces::check_joins` ([`Self::short_join`]) refuses a piece whose first
+/// launch is less than a shot, 2T, after the last launch before it, and a launch that is earlier
+/// than the one before it is a gap under 2T; so a scene that passes `validate` (or whose rules
+/// resolve) has rising launches and `first_where` is a valid bisection.
+#[derive(Debug)]
+pub struct PiecedClock {
+    pieces: Vec<TowerClock>,
+    /// The run's number of each piece's first shot, and, last, of the shot after the last piece's.
+    bases: Vec<u64>,
+}
+
+impl ClockPiece {
+    /// Where the piece ends: the next one's beginning, or the timeline's end.
+    #[must_use]
+    pub fn until(&self) -> Time {
+        match self.cut {
+            Some(cut) if cut < self.stop => cut,
+            _ => self.stop,
+        }
+    }
+}
+
+impl PiecedClock {
+    /// The clock of tower `tower` (from 0) of `array` on a timeline of `duration` seconds, at
+    /// `cycle` seconds a shot.
+    ///
+    /// # Errors
+    /// When an earlier piece's shots cannot be counted ([`TowerClock::count`]).
+    pub fn new(
+        array: &crate::spec::ArraySpec,
+        tower: usize,
+        cycle: f64,
+        duration: f64,
+    ) -> Result<Self, String> {
+        Self::of(&clock_pieces(array, tower, duration), cycle)
+    }
+
+    /// The clock of these stretches, at `cycle` seconds a shot.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn of(stretches: &[ClockPiece], cycle: f64) -> Result<Self, String> {
+        let mut pieces = Vec::with_capacity(stretches.len());
+        let mut bases = vec![0u64];
+        for stretch in stretches {
+            let base = *bases.last().expect("a base");
+            let clock =
+                TowerClock::piece(&stretch.schedule, cycle, stretch.origin, stretch.stop, stretch.cut, base);
+            let more = if pieces.len() + 1 < stretches.len() { clock.count()? } else { 0 };
+            bases.push(base.saturating_add(more));
+            pieces.push(clock);
+        }
+        Ok(Self { pieces, bases })
+    }
+
+    /// How many shots the run has, in all the pieces.
+    ///
+    /// # Errors
+    /// As [`TowerClock::count`].
+    pub fn count(&self) -> Result<u64, String> {
+        let last = self.pieces.len() - 1;
+        Ok(self.bases[last].saturating_add(self.pieces[last].count()?))
+    }
+
+    /// The piece shot `k` of the run is in, and its number in that piece.
+    fn locate(&self, k: u64) -> (usize, u64) {
+        let piece = self.bases[..self.pieces.len()].partition_point(|&base| base <= k).saturating_sub(1);
+        (piece, k - self.bases[piece])
+    }
+
+    /// When the clock launches shot `k` of the run.
+    #[must_use]
+    pub fn launch(&self, k: u64) -> Time {
+        let (piece, local) = self.locate(k);
+        self.pieces[piece].launch(local)
+    }
+
+    /// The first shot `k`, `k < count`, for which `before(launch(k))` is false (`count` if none):
+    /// the launches rise, so this is one bisection.
+    ///
+    /// # Errors
+    /// As [`Self::count`].
+    pub fn first_where(&self, before: impl Fn(Time) -> bool) -> Result<u64, String> {
+        let (mut low, mut high) = (0u64, self.count()?);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if before(self.launch(mid)) { low = mid + 1 } else { high = mid }
+        }
+        Ok(low)
+    }
+
+    /// The shots of the run launched in `[from, to)`.
+    ///
+    /// # Errors
+    /// As [`Self::count`].
+    pub fn range(&self, from: Time, to: Time) -> Result<Range<u64>, String> {
+        let first = self.first_where(|launch| launch < from)?;
+        let end = self.first_where(|launch| launch < to)?;
+        Ok(first..end.max(first))
+    }
+
+    /// The shots `range` of the run and their launches, in order: `(k, launch(k))`, a piece's walk
+    /// carried along as [`TowerClock::launches`] does.
+    pub fn launches(&self, range: Range<u64>) -> impl Iterator<Item = (u64, Time)> + '_ {
+        self.pieces.iter().enumerate().flat_map(move |(n, clock)| {
+            let base = self.bases[n];
+            let end = if n + 1 < self.pieces.len() { range.end.min(self.bases[n + 1]) } else { range.end };
+            let (from, to) = (range.start.max(base) - base, end.saturating_sub(base));
+            let local = if from < to { from..to } else { 0..0 };
+            clock.launches(local).map(move |(k, launch)| (base + k, launch))
+        })
+    }
+
+    /// Whether tower `tower` takes shot `k` of the run, launched at `launch`
+    /// ([`TowerClock::taken_at`] of its piece).
+    #[must_use]
+    pub fn taken_at(&self, tower: usize, k: u64, launch: Time) -> bool {
+        let (piece, local) = self.locate(k);
+        self.pieces[piece].taken_at(tower, local, launch)
+    }
+
+    /// The first place where a piece's first launch is less than `shot` seconds after the last
+    /// launch before it, as `(index of the piece, its first launch, the gap in seconds)`: two shots
+    /// of one tower would then be in flight together. A piece with no shots is passed over, and the
+    /// gap is allowed `2⁻³⁰ s` (the resolver's bracket) under `shot` for the rounding of a piece that
+    /// begins at a readout.
+    ///
+    /// # Errors
+    /// As [`Self::count`].
+    pub fn short_join(&self, shot: f64) -> Result<Option<(usize, Time, f64)>, String> {
+        let mut last: Option<Time> = None;
+        for (n, clock) in self.pieces.iter().enumerate() {
+            let shots = clock.count()?;
+            if shots == 0 {
+                continue;
+            }
+            if let Some(before) = last {
+                let first = clock.launch(0);
+                let gap = first.since(before);
+                if gap < shot - JOIN_SLACK {
+                    return Ok(Some((n, first, gap)));
+                }
+            }
+            last = Some(clock.launch(shots - 1));
+        }
+        Ok(None)
+    }
+
+    /// How many pieces there are: 1 for a tower the rules did not touch.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Never: a clock has at least one piece.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
     }
 }
 
@@ -464,6 +729,31 @@ mod tests {
     /// to 3 · 2¹⁶ + 5 (past three checkpoints), in any order of asking. The test's sum is made
     /// independently: `x · 2⁶⁴ as i128` of the `f64` increment. Control: an `f64` running sum of
     /// the same increments is not the exact sum's time at the last shot.
+    /// Review of PR 414, round 3, IMPORTANT 1. Criterion, written before the fix: counting a
+    /// walk-jittered run that ends inside the first chunk of 2¹⁶ shots makes **no checkpoint** (the
+    /// work is the shots' own increments, not a chunk's), and the count is the one the chunked path
+    /// gives. Control: the same walk on a timeline long enough to pass the first chunk does make
+    /// one (so the counter of checkpoints sees the chunked path), and the short counts equal the
+    /// counts found by launching shot by shot.
+    #[test]
+    fn counting_a_short_walk_makes_no_checkpoint() {
+        for duration in [0.0, 3.0, 8.0, 41.0, 1000.0] {
+            let clock = TowerClock::new(&walk(0.1, JitterKind::Positive), 2.0, duration);
+            let n = clock.count().unwrap();
+            assert_eq!(
+                clock.checkpoints.lock().unwrap().len(),
+                1,
+                "a run of {n} shots makes no checkpoint (duration {duration})"
+            );
+            // The same count by the definition: the shots whose place is before the end.
+            let by_hand = (0..).take_while(|&k| clock.place(k) < Time::from_seconds(duration)).count() as u64;
+            assert_eq!(n, by_hand, "duration {duration}");
+        }
+        let long = TowerClock::new(&walk(0.1, JitterKind::Positive), 2.0, 5.0 * CHECKPOINT_EVERY as f64);
+        let _ = long.count().unwrap();
+        assert!(long.checkpoints.lock().unwrap().len() > 1, "a long run does use its checkpoints");
+    }
+
     #[test]
     fn a_walk_is_its_exact_sum_through_the_checkpoints() {
         let schedule = walk(0.6, JitterKind::Symmetric);
