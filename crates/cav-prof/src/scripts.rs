@@ -139,6 +139,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     // sums, no timing, no streaming), so deterministic everywhere; no profiled script builds one yet.
     always_work("emitters.chunks_made", "emitters", "chunks"),
     always_work("emitters.ancestors_summed", "emitters", "nodes"),
+    // Events resolver (deterministic everywhere)
+    always_work("events.evaluations", "events", "evaluations"),
     // Signal bake (deterministic everywhere)
     always_work("bake.shots", "bake", "shots"),
     always_work("bake.steps", "bake", "steps"),
