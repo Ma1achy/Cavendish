@@ -1,5 +1,12 @@
 # Progress
 
+- `proofs/polyhedral-gravity` now has 23 audited theorems (was 17): the edge log as artanh, the triple-product and numerator-rule rounding bounds under the standard model (proven over ℝ, measured in double), a union of disjoint boxes; the polyhedral divergence theorem is still a hypothesis. Note `docs/research/paper-lean.md`; proposed text `docs/papers/polyhedral-gravity/sections/lean.tex` for the editor to merge. Not run: LaTeX (no TeX here).
+## Paper extension: more of the derivation in Lean (8 Dec 2026)
+`docs/research/paper-codes.md` (+ `paper-codes/`, section text `docs/papers/polyhedral-gravity/sections/codes.tex`): GraPly, geoana, Fatiando a Terra and a numpy Werner & Scheeres run on the paper's bodies against 40 digits (every published code ε(R/s)³, the paper's form ε(R/s)², and a 2×2 ablation that says which term does it), a benchmark suite with a checker (`paper-codes/suite/`, unpublished). **For the coordinator:** nothing needs a GPU; the section was test-compiled but not merged into `paper.tex`; two calls for the owner: the suite's licence (the repository has no `LICENSE` file) and whether GraPly's 1e-9 m failure is worth reporting to its authors (not contacted).
+## Research: paper — more independent implementations against 40 digits (8 Dec 2026) — `paper/codes`
+**Paper: referee report on draft 6 (8 Dec 2026, `paper/referee`):** major revision and a split into two papers recommended, checks reproduce (`docs/papers/polyhedral-gravity/REVIEW-draft-6.md`, `docs/research/paper-referee-draft-6.md`); for George: does the real sequence compensate Earth's rotation, and what are the cloud's size and temperature at launch?
+## Paper: the Earth's rotation in the read (8 Dec 2026) — `paper/rotation`, `docs/research/paper-rotation.md`
+First-order rotating-frame phase checked to 2e-14 rad against a 34-digit full phase: the rotation changes AION-10's read by 7.9e-3 rad (laser fixed to the Earth; the paper's 1.0e-3 was one of three terms) or 1.1e-3 rad (laser fixed in inertial space), common to all representations; not put in the Rust read (needs a `Source` trait change). For George: is the laser counter-rotated, and what is the clouds' horizontal launch velocity?
 The builder updates this after every slice. The owner reads it at checkpoints.
 
 | Slice | State | Tag | Notes |
