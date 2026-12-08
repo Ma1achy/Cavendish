@@ -75,8 +75,8 @@ Lean's three standard axioms (`propext`, `Classical.choice`, `Quot.sound`). What
   divergence of a field (the Piola transform). What remains for a convex polyhedron is (i) the
   decomposition of a polyhedron into simplices or into pieces carried to boxes by affine maps,
   (ii) the transformation of the divergence under such a map, and (iii) the cancellation of shared
-  faces. `Voxels.lean` does the first half of (iii)'s setting for boxes: sum over pieces. Nothing
-  here proves (i)–(iii), so `DivergenceTheorem` stays a hypothesis of `Polyhedron.lean`.
+  faces. `Voxels.lean` does the gluing of pieces for boxes (the sum over pieces) but not the
+  cancellation. Nothing here proves (i)–(iii), so `DivergenceTheorem` stays a hypothesis of `Polyhedron.lean`.
 
 ## Notes
 

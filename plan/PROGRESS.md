@@ -2148,3 +2148,7 @@ research note `docs/research/s13-heat.md` (methods, reference numbers and their 
 `slow_a_long_message_does_not_grow_the_log` is settled and held before it samples, and asserts its unchanged
 bound on the log's own bytes (`docs/slices/S25.md` §7.48). New: a 1 MiB slack on the process-wide `live()`
 check, stated there. Could not be reproduced on Linux; the owner's Windows PC is the place to see it stay green.
+
+## Paper extension: more of the derivation in Lean (8 Dec 2026)
+
+- `proofs/polyhedral-gravity` now has 23 audited theorems (was 17): the edge log as artanh, the triple-product and numerator-rule rounding bounds under the standard model (proven over ℝ, measured in double), a union of disjoint boxes; the polyhedral divergence theorem is still a hypothesis. Note `docs/research/paper-lean.md`; proposed text `docs/papers/polyhedral-gravity/sections/lean.tex` for the editor to merge. Not run: LaTeX (no TeX here).
