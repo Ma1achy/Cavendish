@@ -743,6 +743,7 @@ impl Renderer {
             .background_colour
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .or_else(|| world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
             .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {

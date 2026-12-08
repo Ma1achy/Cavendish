@@ -1663,6 +1663,9 @@ struct WorldUniform {
     /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
     /// thin faces as they are).
     tests: [u32; 4],
+    /// The beauty look's daylight layer ([`crate::daylight::Daylight::uniform`]); all zero in the
+    /// data look, where the shaders take the path they always took.
+    daylight: [[f32; 4]; 6],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -2079,7 +2082,12 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 /// fetch (bind group 1, `light_fetch.wgsl`).
 #[must_use]
 pub fn render_source() -> String {
-    format!("{}\n{}", include_str!("world_render.wgsl"), crate::light_volume::fetch_source())
+    format!(
+        "{}\n{}\n{}",
+        include_str!("world_render.wgsl"),
+        include_str!("daylight.wgsl"),
+        crate::light_volume::fetch_source()
+    )
 }
 
 /// The parity kernel's source: the march in a compute shader.
@@ -2477,6 +2485,9 @@ pub struct WorldGpu {
     /// True to measure the seams' band from each finer ring's snapped middle and end it at the
     /// snapped edge: the control arm of `gpu_ring_seams_are_hidden`.
     pub seams_on_the_snapped_edge: bool,
+    /// The numbers of the beauty look's daylight layer, used by any pane whose look has it
+    /// ([`crate::daylight::Daylight::BEAUTY`] unless a test or the owner's retuning says other).
+    pub daylight: crate::daylight::Daylight,
     /// True to draw no stand-ins (`gpu_a_moving_camera_never_loses_what_it_drew` control).
     pub without_stand_ins: bool,
     /// True to draw in stand-in only what this renderer already has a copy of
@@ -2560,6 +2571,16 @@ pub struct WorldGpu {
     slots_buf: Vec<GpuSlot>,
 }
 
+impl WorldDraw {
+    /// The colour the pane is cleared to, linear light, when its look has the daylight layer: the
+    /// sky's horizon colour, which the fog fades to, so that the world's far end meets the sky with
+    /// no seam. `None` in the data look: the style's own background.
+    #[must_use]
+    pub fn sky(&self, daylight: &crate::daylight::Daylight) -> Option<[f32; 3]> {
+        self.daylight.then_some(daylight.horizon)
+    }
+}
+
 impl std::fmt::Debug for WorldGpu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorldGpu")
@@ -2585,6 +2606,9 @@ pub struct WorldDraw {
     band_runs: Vec<Run>,
     /// Whether the pane's look binds the light volume (`crate::look::ResolvedLook::emitter_light`).
     emitter_light: bool,
+    /// Whether the pane's look has the daylight layer (`crate::look::ResolvedLook::daylight`): its
+    /// background is then the sky's horizon colour ([`WorldDraw::sky`]).
+    daylight: bool,
 }
 
 /// A run of a frame's chunks or coarse bricks drawn with one stencil value and pipeline.
@@ -2969,6 +2993,7 @@ impl WorldGpu {
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
             seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
+            daylight: self.daylight,
             ..Self::default()
         };
     }
@@ -4163,6 +4188,7 @@ impl WorldGpu {
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
             ],
+            daylight: self.daylight.uniform(look.daylight),
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
@@ -4200,7 +4226,15 @@ impl WorldGpu {
             uploaded_bytes += (size_of::<CullUniform>() + draws.len() * size_of::<[u32; 4]>()) as u64;
         }
         cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
-        Some(WorldDraw { chunks, draw_items, chunk_runs, brick_runs, band_runs, emitter_light: look.emitter_light })
+        Some(WorldDraw {
+            chunks,
+            draw_items,
+            chunk_runs,
+            brick_runs,
+            band_runs,
+            emitter_light: look.emitter_light,
+            daylight: look.daylight,
+        })
     }
 
     /// The cull pass: one thread per drawn chunk or coarse brick (`draw.draw_items`), writing

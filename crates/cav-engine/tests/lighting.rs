@@ -64,7 +64,7 @@ fn home_and_undo_leave_the_look_alone() {
 #[test]
 fn the_scene_carries_a_look_its_panes_follow() {
     let mut engine = Engine::new();
-    engine.run_line(r#"set look {"emitter_light": true}"#).unwrap();
+    engine.run_line(r#"set look {"emitter_light": true, "daylight": true}"#).unwrap();
     assert_eq!(engine.spec().look, LookSpec::beauty());
     assert_eq!(engine.view(0).effective_look(engine.spec()), LookSpec::beauty());
     // A pane that chose the data look keeps it.
@@ -72,7 +72,7 @@ fn the_scene_carries_a_look_its_panes_follow() {
     assert_eq!(engine.view(0).effective_look(engine.spec()), LookSpec::data());
     // The scene file writes the look, and a scene in the data look writes nothing of it.
     let text = serde_json::to_string(engine.spec()).unwrap();
-    assert!(text.contains("\"look\":{\"emitter_light\":true}"), "{text}");
+    assert!(text.contains("\"look\":{\"emitter_light\":true,\"daylight\":true}"), "{text}");
     let back: cav_sim::SceneSpec = serde_json::from_str(&text).unwrap();
     assert_eq!(back.look, LookSpec::beauty());
     engine.run_line("set look {}").unwrap();

@@ -21,6 +21,9 @@ pub struct ResolvedLook {
     /// layer on. Off, the pane binds the volume's off group and the bytes are those of a world
     /// without emitters.
     pub emitter_light: bool,
+    /// Whether the sun and sky light, the tone curve and the fog are on (TASK-S21-02,
+    /// [`crate::daylight`]): the lit draw of a look with the `daylight` layer.
+    pub daylight: bool,
 }
 
 impl ResolvedLook {
@@ -28,7 +31,12 @@ impl ResolvedLook {
     #[must_use]
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
-        Self { key_light, emitter_light: key_light && view.look.unwrap_or_default().emitter_light }
+        let look = view.look.unwrap_or_default();
+        Self {
+            key_light,
+            emitter_light: key_light && look.emitter_light,
+            daylight: key_light && look.daylight,
+        }
     }
 }
 
@@ -63,6 +71,7 @@ mod tests {
             let r = ResolvedLook::of(&view(style, LookSpec::data()));
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
+            assert!(!r.daylight, "{style:?}");
         }
     }
 
@@ -91,5 +100,20 @@ mod tests {
             ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())),
             ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data()))
         );
+    }
+
+    /// TASK-S21-02: the daylight layer is the beauty look's, in a lit draw, and its own field.
+    /// Control: the data look and a flat draw resolve to none, and a look with only the emitter
+    /// light has none.
+    #[test]
+    fn daylight_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).daylight);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).daylight);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Flat, LookSpec::beauty())).daylight);
+        let only_emitters = LookSpec { emitter_light: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_emitters)).daylight);
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight));
+        assert!(r.daylight && !r.emitter_light);
     }
 }

@@ -20,6 +20,7 @@
 
 pub mod camera;
 pub mod colour;
+pub mod daylight;
 pub mod gpu_time;
 pub mod light_volume;
 pub mod look;

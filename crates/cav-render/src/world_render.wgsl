@@ -29,6 +29,10 @@ struct World {
     // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
     // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
     tests: vec4<u32>,
+    // The beauty look's daylight layer (`daylight.wgsl`), all zero in the data look: [0] x: 1 when
+    // on, y: the fog's density per metre; [1] the sun's direction; [2] its colour; [3] the sky's
+    // ambient; [4] the ground's; [5] the horizon's colour (xyz each, linear).
+    daylight: array<vec4<f32>, 6>,
 };
 
 struct Slot {
@@ -114,6 +118,9 @@ fn region_colour(tag: u32, coding: u32) -> vec3<f32> {
 fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     if w.params.z < 0.5 {
         return base;
+    }
+    if w.daylight[0].x > 0.5 {
+        return base * daylight_light(normal);
     }
     let key = max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
     return base * (0.38 + 0.62 * key);
@@ -339,7 +346,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     if w.params.y > 0.5 {
         base = band(level);
     }
-    return vec4<f32>(shade_lit(base, face, in.local), 1.0);
+    return vec4<f32>(daylight_finish(shade_lit(base, face, in.local), in.local), 1.0);
 }
 
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
