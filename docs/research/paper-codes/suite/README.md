@@ -28,8 +28,8 @@ All outward-facing, anticlockwise triangles of a closed surface, about 1 m acros
 | `sphere` | 1280 | an icosphere (convex) |
 | `stellated` | 60 | non-convex: an icosahedron with a pyramid on every face (convex-only codes cannot run it) |
 
-The first five and the stellated body are the paper's benchmark (`oracle/fixtures/paper/polyhedral/`
-holds the same triangles, bit for bit, for the Rust oracle tier).
+All but `plate_aligned` are the paper's ESA fixtures (`docs/papers/polyhedral-gravity/data/esa_fixtures.json`);
+`oracle/fixtures/paper/polyhedral/` holds the same triangles, bit for bit, for the Rust oracle tier.
 
 ## The points
 

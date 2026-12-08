@@ -1,0 +1,160 @@
+% Proposed text for the polyhedral-gravity paper: a replacement for (or an extension of) Section 3.3,
+% "Against independent implementations and 40 digits" (\label{sec:codes}). Self-contained: it needs the
+% paper's macros \tagM and \tagD, the keys in codes.bib and refs.bib, and these files in this folder:
+%   codes-far.pdf, codes-ablation.pdf, codes-far.tex, codes-near.tex, codes-slopes.tex
+% Every number is from docs/research/paper-codes/ (summary.txt, errors.json); the note
+% docs/research/paper-codes.md says where each comes from. Not merged into paper.tex: the editor decides.
+% Written for draft 6's conventions: g = grad U at density 1, no G; errors worst of three directions.
+
+\subsection{Against more independent implementations and 40 digits}\label{sec:codes2}
+
+\paragraph{What was run.} The comparison of \S\ref{sec:codes} is extended from two other codes to
+seven. All were run as tools at density 1 without $G$, in the paper's convention, on the six
+benchmark bodies and the 5~cm plate with its faces on the axes (Appendix~\ref{app:suite}), against
+eq.~(\ref{eq:result}) evaluated at 40 digits on the same f64 vertices. The codes, and what each
+sums:
+\begin{itemize}\setlength\itemsep{0pt}
+\item ESA's polyhedral-gravity-model 3.4.1 \citep{schuhmacher2024}, \citet{tsoulis2012}'s line
+  integrals (GPL-3.0);
+\item GraPly \citep{ren2017}, the surface integral of $1/R$ over each face by line integrals, for
+  convex polyhedra (GPL-3.0, built from commit \texttt{dec17c5});
+\item Harmonica 0.7.0 with choclo 0.5.0 \citep{harmonica070}, Nagy's prism corners
+  \citep{nagy1966,nagy2000} with a safe logarithm and arctangent (BSD-3-Clause);
+\item geoana 0.9.0 \citep{geoana090}, a prism class (MIT);
+\item Fatiando a Terra 0.5 \citep{uieda2013}: its \texttt{prism} and its \texttt{polyprism}, Plouff's
+  polygonal prism \citep{plouff1976} (BSD-3-Clause); the last has only $g_z$ and was run where it is
+  defined, above the top face;
+\item the closed form of \citet{werner1997} as published, evaluated in numpy, and with each of the
+  two changes of \S\ref{sec:stability} made alone (below);
+\item two controls that sum no cancelling terms: the whole mass at the centroid, and a mascon of
+  $32^3$ points per longest side with its mass scaled to the exact volume.
+\end{itemize}
+The prism codes can run only the two aligned boxes, GraPly only convex bodies, and the tesseroid
+codes of the same ecosystem \citep{uieda2016} model spherical-coordinate cells and not polyhedra, so
+they have no benchmark body. The criteria were written before the runs
+(\texttt{docs/research/paper-codes/criteria.md}); the points are the 24 far ones of
+\S\ref{sec:codes} (1 to 1000~m), five at $10^{-2}$ to $10^{-10}$~m from the sharpest edge's midpoint,
+one $10^{-9}$~m above a face, and, on the aligned boxes, six on and beside the surface, whose 40-digit
+values are Nagy's corner sums. The 24 far values equal Cavendish's oracle fixtures to $5\times10^{-33}$
+and the other values agree between 40 and 60 digits to $3\times10^{-32}$ \tagM.
+
+\paragraph{Far from the body, every code that sums vertex-sized terms is in the cubic class.}
+Table~\ref{tab:codes2} gives the error of $\mathbf{g}$ and Table~\ref{tab:slopes} the fitted slope of
+$\log_{10}$error against $\log_{10}R$ from 10 to 1000~m (Figure~\ref{fig:codes2}a--c). Near the body
+($R\le3$~m) every code is within $1.3\times10^{-12}$ of 40 digits (Cavendish $1.4\times10^{-13}$, ESA
+$9.7\times10^{-13}$, GraPly $1.3\times10^{-12}$ on the aligned plate, the three prism codes
+$5.7$--$5.8\times10^{-13}$); Fatiando's polygonal prism, where it is defined, is at $10^{-9}$ to
+$10^{-8}$. Beyond that every published code grows as $\varepsilon(R/s)^3$ (fitted slopes
+$2.9$--$3.1$) and ours as $\varepsilon(R/s)^2$ ($1.9$--$2.0$): at 100 sizes on the aligned cube
+Cavendish is at $6\times10^{-12}$ and ESA, GraPly, Harmonica, geoana and Fatiando's prism at
+$1.9\times10^{-9}$ to $6.4\times10^{-9}$, and at 1000 sizes $7\times10^{-10}$ against $1.2\times10^{-6}$
+to $5.4\times10^{-6}$ \tagM. (These are one realisation of the rounding on a Linux build; the
+Windows-run values of Table~\ref{tab:codes} differ from them in the second digit for Cavendish and
+match to all digits for ESA and Harmonica.) Three prism codes with three authors give the same
+$6\times10^{-9}$ at 100 sizes because they sum the same eight corner terms.
+
+\begin{table}[tbp]\centering\tiny
+\caption{Relative error of $\mathbf{g}$ against a 40-digit evaluation, worst of three directions, at distance
+$R$ from the body's centre. ``W\&S'': eq.~(\ref{eq:result}) as published (log of a ratio, triple product), numpy.
+Prism codes run the aligned boxes only; GraPly convex bodies only; Fatiando's polygonal prism gives
+$g_z$ where the point is above the top face, and its column is the error of $g_z$ alone. Mascon: $32^3$
+points per side, mass scaled to the exact volume. \tagM, \texttt{docs/research/paper-codes/errors.json}.}\label{tab:codes2}
+\setlength\tabcolsep{3pt}
+\input{sections/codes-far.tex}
+\end{table}
+
+\begin{table}[tbp]\centering\small
+\caption{Fitted slope of $\log_{10}$ error against $\log_{10}R$, $R=10$ to 1000~m (five distances,
+worst of three directions). 2 is the class of an edge-sized largest term, 3 of a vertex-sized one
+(\S\ref{sec:stability}). \tagM}\label{tab:slopes}
+\input{sections/codes-slopes.tex}
+\end{table}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/codes-far.pdf}
+\caption{Relative error of $\mathbf{g}$ against 40 digits, worst of three directions. (a--c) By distance;
+dotted lines are $\varepsilon(R/s)^2$ and $\varepsilon(R/s)^3$ with $s=1$~m. (d) By distance from an edge of
+the aligned cube; a value is drawn at 1 where a code returned NaN or infinity. The point mass and the
+mascon have no rounding to speak of: their error is the truncation of the model, and the mascon of the
+aligned cube is exact to rounding beyond 30 sizes. \tagM}
+\label{fig:codes2}
+\end{figure}
+
+\paragraph{Which terms cancel.} The field of a body of size $s$ at distance $R$ is $O(s^3/R^2)$
+(volume times $1/R^2$). In Nagy's form (Harmonica, geoana, Fatiando's prism) it is a signed sum of
+eight corner terms $x\ln(y+r)$, $y\ln(x+r)$, $z\arctan(xy/zr)$, each of size $R\ln R$ and of
+alternating sign; the sum cancels from $R$ to $s^3/R^2$ and the roundings of the eight terms do not
+cancel with it, so the relative error is $\varepsilon(R/s)^3$ \tagD, and Fukushima's safe logarithm
+\citep{fukushima2020} cures the sign trouble near an edge, not this. In the line-integral forms (ESA;
+GraPly's $\int_f \mathrm{d}S/R$, whose per-edge term is $m_j\ln\frac{s_1+R_1}{s_0+R_0}$ with $m_j$ the
+point's in-plane distance from the edge) each term is a distance of size $R$ times the logarithm of a
+ratio of two numbers close to $2R$; the ratio is rounded to $\varepsilon$ and so the logarithm to
+$\varepsilon$ absolute, not to $\varepsilon\,s/R$ relative, and the product to $\varepsilon R$ against a
+sum of size $s^3/R^2$: again $\varepsilon(R/s)^3$ \tagD. This is the mechanism of
+\citet{holstein1996} (their Tables~2--5) seen in four more codes.
+
+The ablation of Figure~\ref{fig:ablation} separates the two changes of \S\ref{sec:stability} in numpy,
+everything else equal. At 100 sizes on the aligned cube the log of a ratio with the triple product
+(Werner \& Scheeres as published) is at $4.8\times10^{-10}$; forming the edge logarithm as
+$2\operatorname{artanh}(\ell/(a+b))$ alone gives $3.1\times10^{-11}$; the numerator $h_f2A_f$ alone
+gives $4.8\times10^{-10}$, no change; both give $7.4\times10^{-12}$ (at 1000 sizes
+$2.3\times10^{-7}$, $6.5\times10^{-9}$, $2.3\times10^{-7}$, $6.2\times10^{-10}$) \tagM. The numerator
+matters only once the logarithm is fixed, because until then the logarithm's $\varepsilon R$ is the
+larger of the two; and the fitted slopes of the four variants ($3.0$, $2.6$--$2.9$, $3.0$, $2.0$) are
+those of the classes. Cavendish's Rust kernel is within $1.2\times10^{-14}$ of the numpy form near
+the body \tagM.
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/codes-ablation.pdf}
+\caption{The two changes of \S\ref{sec:stability} one at a time, in numpy, on the aligned cube (a) and
+the 1280-triangle icosphere (b): relative error of $\mathbf{g}$ against 40 digits, worst of three
+directions. The logarithm moves the line down by a factor and the exponent from 3 towards 2; the
+numerator changes nothing until the logarithm is fixed. \tagM}
+\label{fig:ablation}
+\end{figure}
+
+\paragraph{Near an edge and on the surface.} Table~\ref{tab:near2} gives the aligned cube. Cavendish and
+Harmonica hold $4\times10^{-16}$ at every distance from the edge down to $10^{-10}$~m. The other codes lose
+digits close to the edge: ESA $2.2\times10^{-7}$ at $10^{-8}$~m, geoana and Fatiando's prism
+$1.6\times10^{-9}$ there, GraPly $1.1\times10^{-11}$ already at $10^{-6}$~m, and the numpy form of
+eq.~(\ref{eq:result}) without the near-edge rule returns NaN at $10^{-10}$~m and on every edge and
+vertex \tagM. This is the cancellation of eq.~(\ref{eq:hk}) in $a+b-\ell$, the part of
+\S\ref{sec:stability} that is Holstein and Ketteridge's and that Harmonica also has by another route.
+On the surface (face centre, generic, edge, vertex) and on a face's plane and an edge's line outside, all
+the closed-form codes except the numpy form agree with Nagy's 40-digit sum to $\le10^{-14}$ \tagM.
+One more observation, from the same data: GraPly returned a value wrong by 0.6 on the turned cube and by
+10 on the turned plate at exactly $10^{-9}$~m above a face (accurate to $10^{-15}$ at $3\times10^{-9}$~m and
+above, wrong in proportion to the height below $3\times10^{-10}$~m), which the aligned bodies did not
+show \tagM; it is recorded, not explained.
+
+\begin{table}[tbp]\centering\scriptsize
+\caption{Relative error of $\mathbf{g}$ against a 40-digit evaluation at points near and on the surface of the
+aligned 0.8~m cube. The first five rows are along the outward bisector from the midpoint of an edge. NaN:
+the code returned NaN or infinity. \tagM}\label{tab:near2}
+\setlength\tabcolsep{3pt}
+\input{sections/codes-near.tex}
+\end{table}
+
+\paragraph{The controls.} A point mass at the centroid is wrong by $4\times10^{-3}$ at 1.5~m from the
+aligned cube and by $2\times10^{-10}$ at 100~m (the cube has no quadrupole), and by $9\times10^{-2}$ and
+$2\times10^{-5}$ for the plate, so for a body of this size it fails the $10^{-12}$ bar at every
+distance the closed forms pass it. The mascon of $32^3$ points is at $4\times10^{-9}$ near the aligned cube
+(it stays above $10^{-12}$ at every $n\le32$) and, having no cancellation, at $9\times10^{-16}$ at 1000~m,
+better than every closed form there; for a body whose surface is not on the lattice it is at
+$10^{-3}$ to $10^{-4}$ near the body, from the boundary voxels. This is the argument for the
+paper's own choice: closed forms near the body, moments (a sum of positive terms) beyond some tens of
+sizes (\S\ref{sec:engine}). The controls also warn about the benchmark: the point mass is exact to
+$2\times10^{-16}$ at 100~m for the icosphere and $2\times10^{-15}$ for the regular icosahedron, whose
+low multipoles vanish by symmetry, so a far-field test on a symmetric body does not test a kernel
+\tagM.
+
+\paragraph{What this does and does not show.} The implementations differ in algebra (prism corners,
+line integrals, surface integrals), in authors and in language, and the five that sum the
+vertex-sized terms agree with the paper's form to $10^{-12}$ at the body and fall away in the same
+cubic way, as the analysis of \S\ref{sec:stability} says they must; the form with both changes is the
+only one in the quadratic class. This is a statement about double-precision rounding, not about
+physics: a code that uses extended precision, or that stops using the closed form beyond a few sizes
+as Cavendish does, would not show it. Whether a $10^{-9}$ relative error at 100 sizes matters for a
+gradiometer read is the question of \S\ref{sec:budget}; the answer there is that for most bodies it does not.
+The benchmark itself (bodies, points, 40-digit values, a checker with a control arm) is in the
+repository as \texttt{docs/research/paper-codes/suite/}.
