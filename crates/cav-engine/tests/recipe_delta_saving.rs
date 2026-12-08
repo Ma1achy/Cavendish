@@ -98,6 +98,7 @@ fn terrain_recipe_world_spec() -> WorldSpec {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec::from(&core)),
+        hills_frame: [0.0; 2],
     }
 }
 

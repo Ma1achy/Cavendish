@@ -60,6 +60,7 @@ pub mod rig;
 pub mod road;
 pub mod schedule;
 pub mod shape;
+mod shift;
 pub mod spec;
 pub mod starters;
 pub mod time_serde;

@@ -37,6 +37,7 @@ fn world() -> (WorldGrid, Vec<(ChunkKey, Option<Chunk>)>) {
         relief: 0.7,
         wavelength: 1.5,
         seed: 9,
+        frame: [0.0; 2],
     };
     let house = Cuboid { centre: Vec3::new(3.0, 3.0, 1.5), half: Vec3::new(1.0, 1.0, 0.8) };
     let pieces = [Piece { solid: &house, material: 3 }, Piece { solid: &terrain, material: 1 }];
@@ -314,6 +315,7 @@ fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec::from(&recipe)),
+        hills_frame: [0.0; 2],
     };
     let unedited = SavedWorld::new(spec).unwrap();
     let valid = encode_saved_world(&unedited).unwrap();

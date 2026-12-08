@@ -721,6 +721,7 @@ impl SavedWorld {
             lod,
             base,
             recipe: Some(recipe_spec),
+            hills_frame: [0.0; 2],
         };
         let mut out = Self::with_cap(spec, cap)?;
 

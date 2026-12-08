@@ -65,7 +65,16 @@ fn cuboid(lo: [f64; 3], hi: [f64; 3]) -> Cuboid {
 }
 
 fn terrain(level: f64, relief: f64, wavelength: f64) -> Terrain {
-    Terrain { lo: [0.0, 0.0], hi: [200.0, 200.0], bottom: 0.0, level, relief, wavelength, seed: 7 }
+    Terrain {
+        lo: [0.0, 0.0],
+        hi: [200.0, 200.0],
+        bottom: 0.0,
+        level,
+        relief,
+        wavelength,
+        seed: 7,
+        frame: [0.0; 2],
+    }
 }
 
 fn source<'a>(pieces: &'a [Piece<'a>], g: WorldGrid) -> PieceSource<'a> {
@@ -177,6 +186,7 @@ fn mass_is_the_summary_and_any_cover_is_not() {
         relief: 0.3,
         wavelength: 6.0,
         seed: 7,
+        frame: [0.0; 2],
     };
     let house = cuboid([5.03, 4.07, 0.0], [8.5, 7.61, 2.4]);
     let shed = cuboid([7.2, 6.4, 0.0], [10.1, 9.9, 1.3]);

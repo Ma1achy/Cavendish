@@ -25,6 +25,7 @@ fn spec(glow: bool, colour: &str) -> WorldSpec {
         pitch: 0.5,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![grass],
         pieces: vec![PieceSpec {
             label: "hills".into(),

@@ -2648,6 +2648,33 @@ mod tests {
         },
     }
 
+    cav_validate::case! {
+        test: validation_precision_far_planet,
+        name: "scenes.precision_far_planet",
+        subsystem: "scenes",
+        slice: "S25",
+        reference: Exact,
+        against: "precision-far at the planet's scale (TASK-S24-03): the scene 10^7 m from the origin against the same scene at the origin, all five towers; largest difference as a fraction of each tower's peak",
+        unit: Relative,
+        // Criterion, written before the first run: the inputs themselves round at 2^-29 m (1.9 nm)
+        // at 10^7 m, 5e-10 of the 4 m between towers, so the gradiometer moves by at most about
+        // 3 times that over a few such roundings: 1e-8. The control (a millimetre of the towers
+        // alone, 1e-3 / 4 m) must be seen above 1e-5.
+        tolerance: 1e-8,
+        measure: {
+            let (far, near) = (signal(&dev::precision_far_planet()).unwrap(), signal(&dev::precision_far_at([0.0; 3])).unwrap());
+            let worst = (0..5).fold(0.0f64, |worst, tower| {
+                worst.max(worst_of_peak(far.channel(tower, Channel::Gradiometer), near.channel(tower, Channel::Gradiometer)))
+            });
+            eprintln!("precision-far at 1e7 m: worst gradiometer difference {worst:e} of the peak");
+            let mut nudged = dev::precision_far_planet();
+            nudged.array.towers.iter_mut().for_each(|t| t.position[0] += 1e-3);
+            let moved = signal(&nudged).unwrap();
+            assert!(worst_of_peak(moved.channel(1, Channel::Gradiometer), near.channel(1, Channel::Gradiometer)) > 1e-5);
+            Measured::Error(worst)
+        },
+    }
+
     #[test]
     fn a_sphere_through_the_tower_is_finite_and_warned() {
         let scene = dev::through_the_tower();

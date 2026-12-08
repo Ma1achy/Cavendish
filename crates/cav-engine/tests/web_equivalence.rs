@@ -293,6 +293,7 @@ fn saved_world() -> Vec<(String, Vec<f64>)> {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec::from(&core)),
+        hills_frame: [0.0; 2],
     };
     let mut saved = SavedWorld::new(spec).expect("valid saved world");
     saved.fill_cells([2, 2, 0], [5, 5, 3], Some((8, 1))).expect("edit cells");

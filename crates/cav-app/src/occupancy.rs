@@ -301,6 +301,7 @@ impl<'a> Matter<'a> {
                         relief: *relief,
                         wavelength: *wavelength,
                         seed: u64::from(*seed),
+                        frame: world.hills_frame,
                     };
                     Self::height_field(
                         (*lo, *hi, *bottom, *level + relief.abs()),
@@ -894,6 +895,7 @@ mod tests {
             lod: LodSpec::default(),
             base: BaseSpec::Patch,
             recipe: Some(RecipeSpec::from(&recipe)),
+            hills_frame: [0.0; 2],
         });
         let mut engine = Engine::new();
         engine.apply(cav_engine::Command::load(scene)).unwrap();
@@ -934,6 +936,7 @@ mod tests {
                 pitch: 0.1,
                 supersample: 2,
                 origin: [0.0; 3],
+                hills_frame: [0.0; 2],
                 materials: vec![MaterialSpec::plain("concrete", 2400.0, "#b2b0a8")],
                 pieces: Vec::new(),
                 stream: StreamSpec::default(),

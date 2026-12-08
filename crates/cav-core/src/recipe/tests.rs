@@ -301,6 +301,7 @@ fn generated_chunks_equal_the_raster_oracle() {
                     top: 2.0,
                     slope: 0.0,
                     amplitude: 0.0,
+                    frame: [0.0; 2],
                 },
                 |x, y| 2.0 * sines(x, y, 1.5, 9),
             )
@@ -431,6 +432,7 @@ fn a_terrain_is_a_recipe_layer() {
         relief: 0.25,
         wavelength: 6.0,
         seed: 1,
+        frame: [0.0; 2],
     };
     let r = Recipe::of_terrain(&t, 0);
     let g = Generator::new(&r).unwrap();
@@ -649,6 +651,24 @@ fn a_chunk_is_a_function_of_recipe_and_key() {
     let other = Generator::new(&Recipe { seed: 8, ..recipe() }).unwrap();
     assert_ne!(other.chunk(&grid(), key).unwrap().unwrap(), first);
     assert_ne!(other.recipe_hash(), g.recipe_hash());
+}
+
+/// `of_terrain` refuses a terrain with a frame (TASK-S24-03): the recipe's hills count from the
+/// world's axes. Mutant that fails: the assertion removed (the call then returns other hills).
+#[test]
+#[should_panic(expected = "a terrain with a frame")]
+fn of_terrain_refuses_a_frame() {
+    let t = Terrain {
+        lo: [-8.0, -8.0],
+        hi: [8.0, 8.0],
+        bottom: -1.55,
+        level: -0.3,
+        relief: 0.25,
+        wavelength: 6.0,
+        seed: 1,
+        frame: [3.0, 0.0],
+    };
+    let _ = Recipe::of_terrain(&t, 0);
 }
 
 /// Criterion, written first: [`Recipe::from_bytes`] round-trips [`Recipe::to_bytes`] bit for bit

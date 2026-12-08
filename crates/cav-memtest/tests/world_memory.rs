@@ -25,6 +25,7 @@ fn reading_a_region_is_bounded() {
         relief: 0.75,
         wavelength: 0.4,
         seed: 2,
+        frame: [0.0; 2],
     };
     let pieces = [Piece { solid: &rough, material: 0 }];
     let key = ChunkKey::new(0, 0, 0);
