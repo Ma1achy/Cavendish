@@ -709,3 +709,8 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **A steering lock and a minimum turning circle per class** (TASK-S6-24): the rig refuses only a wheel on the turning centre; a real car locks at about 35° to 40° (Chrono's MAN truck 39°, `docs/research/vehicles.md` §4.1). A class limit would make the kinematics refuse a corner the car cannot make.
 - **Tandem and tridem scrub** (TASK-S6-24): a fixed axle `d` behind the reference scrubs sideways at `ψ̇ d`; the rig's spin ignores it (rolling speed is unaffected) but the tyre-wear and sound a scene may want are this number.
 
+
+## From TASK-S6-14 (events)
+- Rotated boxes as event regions (an oriented box has an exact signed distance too); today a `Box` is axis-aligned in the world's frame.
+- Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
+- A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.

@@ -236,6 +236,11 @@ pub fn write_with(
     compared_with: Option<&str>,
     trees: &[Option<std::sync::Arc<cav_core::voxel::VoxTree>>],
 ) -> Result<Vec<PathBuf>, String> {
+    // The scene the rules make (TASK-S6-14): bodies spawned and split by events are sources too,
+    // after the scene's own; the bundle's `scene.ron` is what was authored, rules and all.
+    let authored = spec;
+    let resolved = spec.resolved()?;
+    let spec = &*resolved;
     let (towers, most, total, bodies) = (signal.towers, signal.most(), signal.clock.len(), spec.bodies.len());
     if towers != spec.array.towers.len() {
         return Err(format!(
@@ -569,7 +574,7 @@ pub fn write_with(
     );
 
     let scene = dir.join("scene.ron");
-    std::fs::write(&scene, spec.to_ron()).map_err(|e| format!("{}: {e}", scene.display()))?;
+    std::fs::write(&scene, authored.to_ron()).map_err(|e| format!("{}: {e}", scene.display()))?;
 
     let manifest = dir.join("manifest.json");
     let comparison = compared_with.map(|name| {
