@@ -972,6 +972,87 @@ impl Motion {
         }
     }
 
+    /// A bound on the body's speed over all time, metres per second: `|velocity(t)| ≤` this for
+    /// every `t`, from the closed forms (a pass's speed, an oscillator's amplitude times its
+    /// angular frequency, the sum of a sum's parts, the quickest piece of a sequence). It is the
+    /// Lipschitz constant of the path that the scan of [`crate::events`] steps by, so it is
+    /// never below the truth; it may be above it.
+    ///
+    /// `None` when there is no closed bound: a `Live` body (its track is bounded by
+    /// [`crate::Poses::speed_bound`]), a `Keys` with `Step` (a jump has no speed), a pendulum
+    /// swung to the pivot's height, and a body in another body's frame (`In`: its bound is the
+    /// frame body's, which only the scene knows).
+    #[must_use]
+    pub fn speed_bound(&self, gravity: f64) -> Option<f64> {
+        if !self.is_plain() {
+            return self.compiled().and_then(|node| node.speed_bound(gravity));
+        }
+        self.plain_speed_bound(gravity)
+    }
+
+    /// [`Self::speed_bound`] from `from`, valid up to an instant `until ≤ limit`: `(bound, until)`.
+    /// A pass is at rest before it starts and after it stops, so a scan of a body that waits for
+    /// its pass (or has finished it) jumps over the wait instead of creeping through it at the
+    /// pass's speed; a sequence's pieces, a sum's parts and keys' stretches likewise. `None` as
+    /// [`Self::speed_bound`].
+    #[must_use]
+    pub fn speed_until(&self, gravity: f64, from: Time, limit: Time) -> Option<(f64, Time)> {
+        if !self.is_plain() {
+            return self.compiled().and_then(|node| node.speed_until(gravity, from, limit));
+        }
+        self.plain_speed_until(gravity, from, limit)
+    }
+
+    pub(crate) fn plain_speed_until(&self, gravity: f64, from: Time, limit: Time) -> Option<(f64, Time)> {
+        if let Self::Pass { from: a, to: b, start, speed } = *self {
+            let begin = Time::from_seconds(start);
+            let stop = begin + distance(a, b) / speed;
+            return Some(if from < begin {
+                (0.0, if begin < limit { begin } else { limit })
+            } else if from < stop {
+                (speed, if stop < limit { stop } else { limit })
+            } else {
+                (0.0, limit)
+            });
+        }
+        self.plain_speed_bound(gravity).map(|s| (s, limit))
+    }
+
+    pub(crate) fn plain_speed_bound(&self, gravity: f64) -> Option<f64> {
+        let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        match *self {
+            Self::Static { .. } => Some(0.0),
+            Self::Pass { speed, .. } => Some(speed),
+            Self::Linear { amplitude, frequency, .. } => Some(norm(amplitude) * TAU * frequency),
+            // |−u sin + v cos| ≤ √(|u|² + |v|²) by Cauchy–Schwarz.
+            Self::Circular { u, v, frequency, .. } => Some(norm(u).hypot(norm(v)) * TAU * frequency),
+            Self::Pendulum { length, major, minor, .. } => {
+                let swing = (gravity / length).sqrt();
+                let precession = 0.375 * swing * major * minor / (length * length);
+                // The horizontal reach `m` stays under the length, or the bob would be at the pivot's height.
+                let m = major.max(minor);
+                if m >= length * (1.0 - 1.0e-9) {
+                    return None;
+                }
+                let horizontal = (swing + precession) * m;
+                // dz = (x dx + y dy) / √(L² − x² − y²) ≤ m · horizontal / √(L² − m²).
+                let vertical = m * horizontal / (length * length - m * m).sqrt();
+                Some(horizontal.hypot(vertical))
+            }
+            Self::Sphere { radius, tilt, tilt_frequency, spin_frequency, .. } => {
+                // θ̇ ≤ 2π·(tilt/360)·2π f_t and φ̇ = 2π f_s; |v|² = r² (θ̇² + sin²θ φ̇²).
+                let d_theta = TAU * (tilt / 360.0) * TAU * tilt_frequency;
+                Some(radius * d_theta.hypot(TAU * spin_frequency))
+            }
+            Self::Modes { amplitude, ref modes, .. } => {
+                Some(norm(amplitude) * modes.iter().map(|m| m.scale.abs() * TAU * m.frequency).sum::<f64>())
+            }
+            Self::Live(_) => None,
+            _ => unreachable!("a plain motion is taken here"),
+        }
+        .filter(|s| s.is_finite())
+    }
+
     /// One word for what kind of motion it is.
     #[must_use]
     pub const fn kind(&self) -> &'static str {

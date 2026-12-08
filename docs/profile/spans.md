@@ -46,6 +46,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `read.base` | `L1` | `read` | `[tower]` | Closed-form planetary base and differenced gradiometer quadrature |
 | `read.leaf_block` | `L2` | `read` | `[cubes]` | Leaf-block evaluation (`256..=4,096` cubes) of series and exact kernel calls |
 | `chunk.voxelise` | `L2` | `world` | `—` | Voxelising and summarising a batch of up to 16 `32³` world chunks for the forward read |
+| `events.resolve` | `L1` | `events` | `[rules]` | Resolving a scene's rules into a scene without them: the crossing scans, the firings and the actions (`events::resolve`) |
 | `bake.signal` | `L1` | `bake` | `[shots]` | Synchronous multi-source forward signal assembly (`signal_of`) |
 | `noise.put` | `L1` | `noise` | `—` | Keyed instrument noise added to every tower's shots (`Signal::put_noise`) |
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
@@ -104,6 +105,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `world.chunks_made` | `world` | `chunks` | `work` | `work` | `work` | `work` | `work` | World chunks voxelised for the forward read (`World::read_leaves`) |
 | `emitters.chunks_made` | `emitters` | `chunks` | `work` | `work` | `work` | `work` | `work` | Chunks whose emitter summary was made from the field (`EmitterTree::build` or `update`) |
 | `emitters.ancestors_summed` | `emitters` | `nodes` | `work` | `work` | `work` | `work` | `work` | Emitter-tree nodes above the chunks summed again after an edit (`EmitterTree::update`) |
+| `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |
 | `bake.steps` | `bake` | `steps` | `work` | `work` | `work` | `work` | `work` | Source contribution steps computed for a `Signal` |
 | `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |
