@@ -1940,8 +1940,13 @@ pub fn render(reply: &Reply) -> String {
             // The newest entries that fit: the log is asked for what has just happened.
             let (mut lines, mut bytes) = (Vec::new(), 0);
             for e in entries.iter().rev() {
-                let line =
-                    format!("{:>9.3}  {:<5}  {:<6}  {}", e.at, e.level.name(), e.subsystem.name(), e.message);
+                let line = format!(
+                    "{:>9.3}  {:<5}  {:<6}  {}",
+                    e.at,
+                    e.level.name(),
+                    e.subsystem.name(),
+                    entry_text(&e.message)
+                );
                 bytes += line.len() + 1;
                 if bytes > MAX_ANSWER_BYTES {
                     break;
@@ -1960,6 +1965,31 @@ pub fn render(reply: &Reply) -> String {
             lines.join("\n")
         }
     }
+}
+
+/// The most bytes of one entry's message that `log` prints: 64 KiB. An entry keeps its whole text
+/// (an answer of the console is one entry, however long); `log` prints its start and how much it
+/// left out, so that a few long answers (the schema is a few hundred KiB, and grows with every
+/// field) never push the entries after them out of [`MAX_ANSWER_BYTES`].
+pub const MAX_LOG_ENTRY_BYTES: usize = 64 << 10;
+
+/// What `log` prints of one entry's message: all of it, or its first [`MAX_LOG_ENTRY_BYTES`]
+/// (cut at a character's edge) and a line saying how many bytes it left out.
+fn entry_text(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.len() <= MAX_LOG_ENTRY_BYTES {
+        return message.into();
+    }
+    let mut cut = MAX_LOG_ENTRY_BYTES;
+    while !message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}
+# … {} more bytes of this entry (`log` prints an entry's first {MAX_LOG_ENTRY_BYTES})",
+        &message[..cut],
+        message.len() - cut
+    )
+    .into()
 }
 
 /// The most bytes of a journal or of log entries an answer prints: 1 MiB. A journal may hold
