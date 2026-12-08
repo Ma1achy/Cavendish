@@ -625,6 +625,8 @@ canary's change next to the flags (a 5 % slower canary on B explains a 5 % slowd
 - **Canary.** Before and after each run a fixed 20 ms integer spin is timed (`load.canary_ms`): the machine's
   momentary speed. A test checks that it tracks a planted background spinner.
 
+**As built (TASK-S25-40):** a pair is dropped for load above `max(2 × the calibration's median, median + 10 points)` and for a canary more than 3 of the calibration's deviations away, the deviation never taken under 1 % of the mean (the literal "twice the median" and "3 σ" drop every pair on a quiet machine); fewer than 8 usable pairs flags no timing; a span only one build ran is listed `appeared`/`vanished` and read by the verdict.
+
 **Statistics tests (PR-S), every one with its control.**
 - **PR-S1 (synthetic, seeded):** pair log-ratios from `N(δ, σ)`; at δ = 0, σ ∈ {1, 3, 6} %, *m* = 20, 12
   pairs, 6,000 draws: runs with a false flag ≤ **6 %** (simulation error 0.3 %); at δ = +5 %, σ = 3 %, *m* = 20:
