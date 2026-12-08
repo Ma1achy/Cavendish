@@ -2622,14 +2622,20 @@ fn linear(c: u8) -> f32 {
 /// Whether a coarse brick's boundary face is left out because a same-level neighbour that is drawn
 /// this frame covers it.
 ///
-/// A neighbour in the seams' band is dithered: its fragments near the shared face are discarded
-/// wherever the finer ring is drawn instead, so a ray can pass through where it is not drawn and
-/// then enter this brick through the face, which must therefore be kept (cracks found by
-/// `gpu_holes` on the owner's GTX 1660 SUPER). `cull_against_dithered` keeps the old behaviour for
-/// the control arm.
+/// A neighbour in the seams' band is dithered: its fragments beside the shared face are discarded
+/// wherever the finer ring is drawn instead, so a ray can pass through the gap and enter an opaque
+/// brick through the face, which must therefore be kept (cracks `gpu_holes` found on the owner's
+/// GTX 1660 SUPER). When both bricks are dithered the finer ring is drawn under both and the face
+/// is culled, as before: keeping it showed lines at the bricks' edges at grazing angles
+/// (`gpu_no_lines_at_the_bricks_edges_grazing`). `cull_against_dithered` culls against every drawn
+/// neighbour (the control arm).
 #[must_use]
-fn coarse_face_is_culled_against(neighbour_dithered: bool, cull_against_dithered: bool) -> bool {
-    cull_against_dithered || !neighbour_dithered
+fn coarse_face_is_culled_against(
+    neighbour_dithered: bool,
+    brick_dithered: bool,
+    cull_against_dithered: bool,
+) -> bool {
+    cull_against_dithered || !neighbour_dithered || brick_dithered
 }
 
 impl WorldGpu {
@@ -3838,7 +3844,11 @@ impl WorldGpu {
                 if !nb_drawn_compatible {
                     return false;
                 }
-                coarse_face_is_culled_against(is_dithered_coarse(&nb), cull_dithered)
+                coarse_face_is_culled_against(
+                    is_dithered_coarse(&nb),
+                    is_dithered_coarse(&key),
+                    cull_dithered,
+                )
             });
             let up_to_date = self.bricks.get(&key).is_some_and(|gb| {
                 gb.count != u32::MAX
@@ -5718,12 +5728,16 @@ mod tests {
             }
             n
         };
-        let kept = coarse_face_is_culled_against(true, false);
+        let kept = coarse_face_is_culled_against(true, false, false);
         assert!(!kept, "a dithered neighbour must not cull the face");
-        assert!(coarse_face_is_culled_against(false, false), "an opaque neighbour still culls it");
+        assert!(coarse_face_is_culled_against(false, false, false), "an opaque neighbour still culls it");
+        assert!(
+            coarse_face_is_culled_against(true, true, false),
+            "two dithered bricks cull it (the finer ring is drawn under both; keeping it draws lines at grazing angles)"
+        );
         assert_eq!(leaks(&triangles(kept)), 0, "rays leak through the gap although the face is kept");
         // Control: the old rule culls the face against the dithered neighbour and the rays leak.
-        let old = coarse_face_is_culled_against(true, true);
+        let old = coarse_face_is_culled_against(true, false, true);
         assert!(old);
         assert!(leaks(&triangles(old)) > 100, "the control finds no leak: the test guards nothing");
     }
