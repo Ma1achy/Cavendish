@@ -63,9 +63,8 @@ fn compare_runs_two_binaries_alternated_and_diff_reads_what_it_wrote() {
         "2",
         "--env-b",
         "CAV_PROF_PLANT=read.chunk_open:+10%",
-        "--noise",
-        // No calibration: an absent file is an error, so give a real one made here.
-        &calibration(&out),
+        // Hermetic: under a loaded machine a calibration would (rightly) drop the pairs.
+        "--no-calibration",
         "--out",
         dir,
         "--",
@@ -81,6 +80,7 @@ fn compare_runs_two_binaries_alternated_and_diff_reads_what_it_wrote() {
     let line = last(&o);
     assert!(line.starts_with("COMPARE inconclusive:") && line.ends_with("rc=4"), "{line}");
     assert!(line.contains("n=2/2"), "{line}");
+    assert!(report(&out)["calibration"] == "none", "no calibration was asked for");
     for side in ["a", "b"] {
         for n in ["01", "02"] {
             assert!(out.join(side).join(n).join("summary.json").is_file(), "{side}/{n}");
@@ -104,10 +104,17 @@ fn compare_runs_two_binaries_alternated_and_diff_reads_what_it_wrote() {
     assert_eq!(strip(last(&d)), strip(line.clone()), "diff reproduces compare apart from the calibration");
 }
 
-/// A calibration file for the plumbing test, made by the command itself (4 pairs, the smallest).
-fn calibration(out: &std::path::Path) -> String {
+/// **`calibrate` writes what `compare` reads.** Criterion: `calibrate --pairs 4` exits 0, prints what
+/// pairs resolve and where it wrote, and the file holds 4 pairs of the run; a `compare --noise` of it
+/// names that calibration in its report. Control: `--pairs 3` is refused (a spread from fewer than 4
+/// pairs is not one), and so is a calibration file of another schema.
+#[test]
+fn calibrate_writes_a_calibration_that_compare_names() {
+    let out = scratch("calibrate");
     let file = out.join("noise.json");
-    let o = cav(&[
+    let run = ["world-box", "--script", "read", "--tower", "1", "--tolerance", "1e-2"];
+    let calibrate_dir = out.join("calibrate");
+    let mut args = vec![
         "profile",
         "calibrate",
         "--bin",
@@ -117,12 +124,56 @@ fn calibration(out: &std::path::Path) -> String {
         "--to",
         file.to_str().unwrap(),
         "--out",
-        out.join("calibrate").to_str().unwrap(),
-    ]);
+        calibrate_dir.to_str().unwrap(),
+        "--",
+    ];
+    args.extend_from_slice(&run);
+    let o = cav(&args);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("calibration written to"), "{}", stdout(&o));
-    assert!(stdout(&o).contains("pairs resolve"), "{}", stdout(&o));
-    file.to_str().unwrap().to_owned()
+    assert!(
+        stdout(&o).contains("pairs resolve") && stdout(&o).contains("calibration written to"),
+        "{}",
+        stdout(&o)
+    );
+    let noise: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!((noise["schema"].as_str(), noise["pairs"].as_u64()), (Some("cav-noise/1"), Some(4)));
+    assert_eq!(noise["args"], run.join(" "));
+
+    let dir = out.join("compare");
+    let mut args = vec![
+        "profile",
+        "compare",
+        "--a",
+        CAV,
+        "--b",
+        CAV,
+        "--pairs",
+        "2",
+        "--max-pairs",
+        "2",
+        "--noise",
+        file.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+        "--",
+    ];
+    args.extend_from_slice(&run);
+    let o = cav(&args);
+    assert_eq!(o.status.code(), Some(4), "{}\n{}", stdout(&o), stderr(&o));
+    assert!(
+        report(&dir)["calibration"].as_str().unwrap().contains("4 pairs of `world-box"),
+        "{}",
+        stdout(&o)
+    );
+
+    let few = cav(&["profile", "calibrate", "--bin", CAV, "--pairs", "3", "--to", file.to_str().unwrap()]);
+    assert_eq!(few.status.code(), Some(1));
+    assert!(stderr(&few).contains("from 4 to 20"), "{}", stderr(&few));
+    let text = std::fs::read_to_string(&file).unwrap().replace("cav-noise/1", "cav-noise/9");
+    std::fs::write(&file, text).unwrap();
+    let bad = cav(&["profile", "diff", "--noise", file.to_str().unwrap(), "x", "y"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("cav-noise/9"), "{}", stderr(&bad));
 }
 
 /// **Mistakes are exit 1 with the reason and no verdict.** Criterion: each bad command line below

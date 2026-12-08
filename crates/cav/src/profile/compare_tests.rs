@@ -110,7 +110,7 @@ fn no_test_flags(d: &[Vec<f64>], rule: &Rule) -> Vec<bool> {
 /// error). Control: the same draws under a rule with no test (flag when the mean passes the 2 %
 /// floor) flag far more than 6 % at sigma = 3 %, so the criterion can fail.
 #[test]
-fn s1_a_change_that_is_not_there_is_flagged_at_most_six_percent_of_runs() {
+fn slow_s1_a_change_that_is_not_there_is_flagged_at_most_six_percent_of_runs() {
     let rule = Rule::default();
     let mut rng = Rng::new(1);
     for sigma in [0.01, 0.03, 0.06] {
@@ -137,7 +137,7 @@ fn s1_a_change_that_is_not_there_is_flagged_at_most_six_percent_of_runs() {
 /// measured 0.94). Control: the first draft's rule (7 pairs, sign-flip, BH) over 600 draws of the
 /// same change flags it in fewer than 10 % (measured 0.00), failing the same criterion.
 #[test]
-fn s1_a_real_five_percent_is_found_nine_times_in_ten() {
+fn slow_s1_a_real_five_percent_is_found_nine_times_in_ten() {
     let rule = Rule::default();
     let delta = |j: usize| if j == 0 { 1.05f64.ln() } else { 0.0 };
     let mut rng = Rng::new(2);

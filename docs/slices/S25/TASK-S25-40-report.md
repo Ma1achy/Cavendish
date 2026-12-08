@@ -42,7 +42,8 @@ load 26 % and 42.6 % at 12 pairs.
 4. MDE formula as in the research (0.88 power at delta = MDE), not corrected.
 5. One of my own test bounds (spread within 35 %) was wrong by chi-square scatter and was rewritten before it passed (60 % each, 20 % on the mean).
 6. `compare` reads `target/prof/noise.json` when present (`--no-calibration` to ignore); `diff` only with `--noise`.
-7. `.config/nextest.toml`: the two real `slow_compare_` tests run one at a time, up to six minutes each (about 60 s each here in debug).
+7. Tests: +21 quick and +4 slow (the two 6,000-draw PR-S1 simulations are `slow_s1_*`, 8 to 19 s in debug, to keep quick under 30 s; the two real `slow_compare_*` ones). `xtask/floors.txt` is left to the coordinator's batch measurement (quick +21, slow +4).
+8. `.config/nextest.toml`: the two real `slow_compare_` tests run one at a time, up to six minutes each (about 60 s each here in debug).
 
 ## For the coordinator on the owner PC
 - No gpu-tier tests or pictures were added.
