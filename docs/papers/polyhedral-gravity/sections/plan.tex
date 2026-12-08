@@ -1,0 +1,41 @@
+% Proposed text for draft 7: the closing section "What is open", to replace draft 6's section 7
+% (Limitations and future work) once the editor has merged the other sections (TASK-PAPER-13).
+% Self-contained apart from the macros of paper.tex (\tagM, \tagMo, \tagD) and the labels named
+% below, which exist in draft 6. Planner session, 8 December 2026. No new bibliography entries:
+% sections/plan.bib lists the keys used, all already in refs.bib.
+\section{What is open}\label{sec:open}
+
+Each result's caveats are stated where it is; this section says what the paper does not cover and
+what would settle it. The study has ten shapes, three inference bodies and one tower, and a single
+card for the GPU timings. Some leading-read results were not recomputed with the flight read and
+are not quoted: the 26-direction sphere test, the primitives comparison, the spin harmonics and the
+world-frame lines of \S\ref{sec:motion}.
+
+Table~\ref{tab:plan} lists the extensions that were planned for this paper, so that a reader can see
+which are in it and which are not. They are of two kinds. Some change a \emph{claim}: the cost
+verdict of \S\ref{sec:costmodel} is a model of kernel times with no tree walk, and the layered read
+that would remove the model is measured only in part; the instrument model has no Earth's rotation,
+which \S\ref{sec:omitted} sizes at about the phase of 0.1~mm of position; and nothing here is compared
+with a published instrument result. Others widen a \emph{scope}: bodies that move and articulate (the
+moving body of \S\ref{sec:motion} is a rigid torus), a density that varies inside a cell, and rods and
+sheets, whose closed forms the engine already has and which are the limit of the thin plate of
+\S\ref{sec:codes}.
+
+\begin{table}[tbp]\centering\small
+\caption{Extensions planned for this paper and their state when it was written
+(\texttt{docs/papers/polyhedral-gravity/PLAN-draft-7.md}). \tagD}\label{tab:plan}
+\input{sections/tables/plan-status.tex}
+\end{table}
+
+\paragraph{What does not change if they are done.} The closed form of \S\ref{sec:closed}, its rounding
+class against 40 digits and the order of the representations of \S\ref{sec:grid} are properties of
+the mathematics and of the kernel, not of the instrument model or the world read; none of the
+extensions moves them. What each could change is a conclusion that rests on a model: the cost
+verdict, the budget's absolute claims, and the claim that the read model is the instrument's.
+
+\paragraph{What the paper can say now.} Until the end-to-end read is measured, whether the layered
+read holds the representation error near the values of Table~\ref{tab:budget} is a projection, and so
+is the cost of one tower's read. The octupole of cells several metres from an arm is the one term
+known to matter there (an icosahedron read at $1/16$~m is off by $1.3\times10^{-6}$ relative with
+second moments beyond three cells, \tagM), which is why a third moment at the cut cell is the first
+extension to measure.
