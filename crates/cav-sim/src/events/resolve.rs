@@ -597,6 +597,7 @@ impl<'a> State<'a> {
                     ));
                 }
                 pieces.schedule.push(crate::pieces::SchedulePiece { at, schedule: (**schedule).clone() });
+                crate::pieces::check_joins(&self.scene.array, n, self.scene.duration)?;
                 self.scheduled.insert(tower.clone());
             }
             Action::Noise { tower, noise } => {

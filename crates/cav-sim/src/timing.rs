@@ -464,14 +464,20 @@ pub fn clock_pieces(array: &crate::spec::ArraySpec, tower: usize, duration: f64)
     made
 }
 
+/// What a join of two pieces may fall short of a shot by: the resolver's bracket, 2⁻³⁰ s.
+const JOIN_SLACK: f64 = 9.313_225_746_154_785e-10;
+
 /// A tower's clock as the rules leave it: [`TowerClock`]s one after another, the shots numbered
 /// on from one to the next (`docs/slices/S29.md` §2 "Events", row E6). For a tower with no pieces it
 /// is its one [`TowerClock`], numbered from 0, and every answer is that clock's bit for bit.
 ///
 /// The shots of a piece are those its clock launches before it stops; the first shot of the next
 /// piece is the run's shot number of the first's count. Launches are taken to rise from one piece
-/// to the next: a piece's last (jittered) launch may not pass the next piece's first, which a
-/// scene whose jitter is under a cycle never does.
+/// to the next: a piece's last (jittered) launch may not pass the next piece's first. That is
+/// **checked**, not hoped: `pieces::check_joins` ([`Self::short_join`]) refuses a piece whose first
+/// launch is less than a shot, 2T, after the last launch before it, and a launch that is earlier
+/// than the one before it is a gap under 2T; so a scene that passes `validate` (or whose rules
+/// resolve) has rising launches and `first_where` is a valid bisection.
 #[derive(Debug)]
 pub struct PiecedClock {
     pieces: Vec<TowerClock>,
@@ -587,6 +593,33 @@ impl PiecedClock {
     pub fn taken_at(&self, tower: usize, k: u64, launch: Time) -> bool {
         let (piece, local) = self.locate(k);
         self.pieces[piece].taken_at(tower, local, launch)
+    }
+
+    /// The first place where a piece's first launch is less than `shot` seconds after the last
+    /// launch before it, as `(index of the piece, its first launch, the gap in seconds)`: two shots
+    /// of one tower would then be in flight together. A piece with no shots is passed over, and the
+    /// gap is allowed `2⁻³⁰ s` (the resolver's bracket) under `shot` for the rounding of a piece that
+    /// begins at a readout.
+    ///
+    /// # Errors
+    /// As [`Self::count`].
+    pub fn short_join(&self, shot: f64) -> Result<Option<(usize, Time, f64)>, String> {
+        let mut last: Option<Time> = None;
+        for (n, clock) in self.pieces.iter().enumerate() {
+            let shots = clock.count()?;
+            if shots == 0 {
+                continue;
+            }
+            if let Some(before) = last {
+                let first = clock.launch(0);
+                let gap = first.since(before);
+                if gap < shot - JOIN_SLACK {
+                    return Ok(Some((n, first, gap)));
+                }
+            }
+            last = Some(clock.launch(shots - 1));
+        }
+        Ok(None)
     }
 
     /// How many pieces there are: 1 for a tower the rules did not touch.

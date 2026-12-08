@@ -20,8 +20,8 @@
 //!
 //! ## Cost
 //! The whole thing is one `Option<Box<Pieces>>` on the array, absent for a scene whose rules do
-//! none of this, and a sparse map by tower: a scene of a thousand towers and bodies that uses no
-//! piece pays eight bytes, and the undo history, which holds whole scenes, nothing more.
+//! none of this, and a sorted list of the towers that have any: a scene of a thousand towers and
+//! bodies that uses no piece pays eight bytes, and the undo history, which holds whole scenes, nothing more.
 //!
 //! ## What it may depend on
 //! `cav-core` and the schedule and noise types of this crate.
@@ -207,6 +207,34 @@ pub fn next_schedule(previous: &ScheduleSpec, piece: &SchedulePiece) -> Schedule
     piece.schedule.applied_to(&base)
 }
 
+/// Checks that no schedule piece of tower `tower` launches a shot while the one before it is still
+/// in flight: its first launch must come at least a shot, 2T, after the last launch before it (the
+/// rule `validate_schedule_for` holds each piece to inside itself, held across the join).
+///
+/// # Errors
+/// In words, naming the tower, the piece's instant and the gap; or when the shots cannot be counted.
+pub fn check_joins(array: &crate::spec::ArraySpec, tower: usize, duration: f64) -> Result<(), String> {
+    let pieces = array.schedule_pieces(tower);
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    let instrument = array.instrument_of(tower);
+    let shot = 2.0 * instrument.half_sequence;
+    let clock = crate::timing::PiecedClock::new(array, tower, instrument.cycle, duration)?;
+    match clock.short_join(shot)? {
+        None => Ok(()),
+        Some((n, first, gap)) => {
+            let at = pieces[n - 1].at;
+            Err(format!(
+                "tower `{}`: the schedule piece at {} s first launches at {} s, only {gap} s after the shot before it, \
+                 less than a shot, 2T = {shot} s: two shots of one tower would be in flight together; begin the \
+                 piece at least {shot} s after a launch (a readout is one)",
+                array.towers[tower].label, at, first
+            ))
+        }
+    }
+}
+
 /// Checks the pieces: towers that exist, instants finite and rising, at most [`MAX_PIECES`] of each
 /// list, each schedule piece's schedule and each noise piece's noise valid.
 ///
@@ -256,6 +284,7 @@ pub fn validate(spec: &crate::spec::SceneSpec) -> Result<(), SpecError> {
             crate::spec::validate_schedule_fields(&here, &schedule)?;
             spec.validate_schedule_for(&here, &schedule, &instrument)?;
         }
+        check_joins(array, tower, duration).map_err(|why| SpecError(format!("{at}.schedule: {why}")))?;
         for (k, piece) in own.noise.iter().enumerate() {
             piece.noise.validate(&format!("{at}.noise[{k}].noise")).map_err(SpecError)?;
         }

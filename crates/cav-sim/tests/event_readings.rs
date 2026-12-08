@@ -560,3 +560,103 @@ fn every_new_field_is_reachable_by_path() {
         paths::set(&mut scene.to_value(), "array.pieces.recorded[0].on", serde_json::json!(true)).is_err()
     );
 }
+
+/// Review of PR 414, IMPORTANT 1. Criterion, written before the fix: a schedule piece (a rule's or
+/// written by hand) never launches a shot less than a shot, 2T = 1.46 s, after the launch before
+/// it, so two shots of one tower are never in flight together.
+/// - `At(11.0)` on a 2 s tower (launches 10.0, 12.0) would launch at 11.0, 1.0 s after: refused in
+///   words naming the tower, the piece's instant and the gap, by `resolved`
+///   (an `At` rule's instant is only known when the rules are resolved) and, written by hand, by
+///   `validate`.
+/// - Controls: `At(11.5)` (1.5 s after) and `At(11.46)`, the readout (1.46 s, the rounding
+///   allowed), are accepted, and every gap between the launches of the resolved scene is at least
+///   2T; a hand-written piece at 11.5 is accepted; a piece `start` that moves the first launch
+///   from 1.0 s to 1.6 s after a launch is accepted. Reverting the check makes the refusals fail.
+#[test]
+fn a_schedule_piece_never_launches_into_a_shot_in_flight() {
+    let flight = 2.0 * SceneSpec::room().array.instrument.half_sequence;
+    let at = |instant: f64, start: f64| {
+        base(
+            40.0,
+            vec![],
+            vec![rule(
+                "slow",
+                Condition::At(Time::from_seconds(instant)),
+                vec![Action::Schedule {
+                    tower: TOWER.into(),
+                    schedule: Box::new(ScheduleOverride {
+                        start: Some(start),
+                        ..ScheduleOverride::default()
+                    }),
+                }],
+            )],
+        )
+    };
+    let gaps_hold = |scene: &SceneSpec| {
+        let resolved = scene.resolved().unwrap().into_owned();
+        let shots = read::shots(&resolved).unwrap();
+        for k in 1..shots.count(0) {
+            let gap = shots.launch(0, k).since(shots.launch(0, k - 1));
+            assert!(gap >= flight - 1.0e-9, "shots {} and {k} launch {gap} s apart", k - 1);
+        }
+    };
+    // The review's repro, three ways.
+    let bad = at(11.0, 0.0);
+    let why = bad.resolved().map(|_| ()).unwrap_err();
+    assert!(
+        why.contains(TOWER) && why.contains("11") && why.contains("less than a shot"),
+        "the refusal names the tower, the instant and the rule: {why}"
+    );
+    let mut hand = base(40.0, vec![], vec![]);
+    hand.array.pieces = Some(Box::new(Pieces {
+        towers: vec![TowerPieces {
+            tower: 0,
+            schedule: vec![SchedulePiece {
+                at: Time::from_seconds(11.0),
+                schedule: ScheduleOverride::default(),
+            }],
+            noise: vec![],
+        }],
+        ..Pieces::default()
+    }));
+    let why = hand.validate().unwrap_err().0;
+    assert!(why.contains("array.pieces.towers[0]") && why.contains("less than a shot"), "{why}");
+    // Controls: a piece far enough after a launch, at a readout, and by a later start.
+    for (instant, start) in [(11.5, 0.0), (10.0 + flight, 0.0), (11.0, 0.6)] {
+        let scene = at(instant, start);
+        assert!(scene.resolved().is_ok(), "a piece at {instant} s with start {start} s is allowed");
+        gaps_hold(&scene);
+    }
+    hand.array.pieces.as_mut().unwrap().towers[0].schedule[0].at = Time::from_seconds(11.5);
+    assert_eq!(hand.validate(), Ok(()));
+}
+
+/// Review of PR 414, MINOR 1. Criterion, written before measuring: two reading rules on the same
+/// level of the same tower have the same shot's readout as their instant; the first spawns a mass
+/// (so the readings read out after it are read again), and the second **still fires at that same
+/// readout**: a rule whose candidate is of a shot read out at the firing's own instant keeps it.
+/// Measured, not assumed: the `<=` of `rewind_readings` keeps a candidate instead of looking
+/// again, and a look again re-finds the same candidate (a firing changes only the shots read out
+/// after it), so flipping it to `<` leaves this output unchanged and no test of the output can
+/// tell the two apart; it is an optimisation of the work (`events.readings`), recorded as such in
+/// the report, and this test pins the output that both must give.
+#[test]
+fn two_rules_on_one_readout_both_fire_there() {
+    let plain = read::signal(&base(20_000.0, vec![passing()], vec![])).unwrap();
+    let shots = read::shots(&base(20_000.0, vec![passing()], vec![])).unwrap();
+    let level = 0.5 * (plain.gradiometer[6000] + plain.gradiometer[6001]);
+    let readout = shots.readout(0, first_fall(&plain, level).unwrap());
+    let scene = base(
+        20_000.0,
+        vec![passing()],
+        vec![
+            rule("spawn", reading(Level::Below(level)), vec![Action::Spawn(Box::new(marker()))]),
+            rule("note", reading(Level::Below(level)), vec![Action::Mark("note".into())]),
+        ],
+    );
+    let resolved = resolve(&scene).unwrap();
+    let at: Vec<Time> = resolved.firings.iter().map(|f| f.crossing).collect();
+    assert_eq!(at, vec![readout, readout], "both rules fire at the readout of the same shot");
+    let marks = &resolved.scene.array.pieces.as_ref().expect("the mark is a piece").marks;
+    assert_eq!((marks.len(), marks[0].at), (1, readout));
+}
