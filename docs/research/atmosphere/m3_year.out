@@ -1,0 +1,15 @@
+site 51.76 N -1.26 E
+highest altitude of the year: 61.68 | expected 90 - lat + 23.44 = 61.68
+lowest altitude of the year (midwinter midnight): -61.68 | expected -(90 - lat + 23.44) = -61.68
+lowest altitude per night: min over the year -61.68 max over the year -14.8
+days with no astronomical night (sun never below -18): 61 ('2026-05-22', '2026-07-21')
+days with no nautical night (sun never below -12): 0 None
+
+minutes per day with the sun in each band (mean over the year, solstices, equinox):
+  year mean {'day>0': 724, 'civil 0..-6': 89, 'naut -6..-12': 96, 'astro -12..-18': 117, 'night<-18': 413} sum 1440
+  21 Jun    {'day>0': 987, 'civil 0..-6': 111, 'naut -6..-12': 153, 'astro -12..-18': 189, 'night<-18': 0} sum 1440
+  21 Dec    {'day>0': 453, 'civil 0..-6': 96, 'naut -6..-12': 86, 'astro -12..-18': 82, 'night<-18': 723} sum 1440
+  20 Mar    {'day>0': 719, 'civil 0..-6': 78, 'naut -6..-12': 80, 'astro -12..-18': 82, 'night<-18': 481} sum 1440
+
+criterion M3: solstice noon 61.68 vs 61.68 -> True
+control: latitude +1 deg moves the solstice noon by -1.0 deg (|change| > 0.5 expected)
