@@ -72,10 +72,13 @@ pub const DEFAULT_MIN_FREQUENCY_HZ: f64 = 0.002;
 /// Default upper frequency bound of the synthesised Kaimal gust band, hertz (`4.0 Hz`).
 pub const DEFAULT_MAX_FREQUENCY_HZ: f64 = 4.0;
 
-/// Default dimensionless cross-wind wavenumber spread `σ_v` (`2.8`, matching Davenport's
-/// atmospheric lateral coherence decay `c_y ≈ √2 π σ_v ≈ 12.4` in Simiu & Yeo 2019 §2.4.4:
-/// coherent within one crown at `0.5 m`, ~3 m correlation length at `0.4 Hz`, decorrelated across
-/// `50 m` town streets).
+/// Default dimensionless cross-wind wavenumber spread `σ_v` (`2.8`).
+///
+/// Gaussian cross-wind wavenumbers `κ_{v,m} ~ N(0, (σ_v n_m / U_adv)²)` yield a smooth `C^∞`
+/// Gaussian lateral coherence envelope `exp[−(√2 π σ_v n Δy / U_adv)²]`, calibrated here so its
+/// `1/e` decay scale matches Davenport's empirical exponential coherence `exp(−c_y n |Δy| / U_adv)`
+/// at `c_y = √2 π σ_v ≈ 12.4` (Simiu & Yeo 2019 §2.4.4: coherent within one crown at `0.5 m`,
+/// ~3 m correlation length at `0.4 Hz`, decorrelated across `50 m` town streets).
 pub const DEFAULT_LATERAL_SPREAD: f64 = 2.8;
 
 /// Upper bound on friction velocity `u_*`, metres per second.
@@ -83,6 +86,36 @@ pub const MAX_FRICTION_VELOCITY_M_PER_S: f64 = 100.0;
 
 /// Upper bound on reference mean wind speed `U_ref`, metres per second.
 pub const MAX_REFERENCE_SPEED_M_PER_S: f64 = 200.0;
+
+/// Minimum Taylor frozen-turbulence advection speed `U_adv` when `u_* > 0`, metres per second
+/// (`1 mm/s`), keeping wavenumbers `n_m / U_adv` and advection lags finite.
+pub const MIN_ADVECTION_SPEED_M_PER_S: f64 = 1.0e-3;
+
+/// Upper bound on derived Taylor frozen-turbulence advection speed `U_adv`, metres per second.
+pub const MAX_ADVECTION_SPEED_M_PER_S: f64 = 1.0e4;
+
+/// Lower bound on aerodynamic roughness length `z_0`, metres (`1 µm`).
+pub const MIN_ROUGHNESS_LENGTH_M: f64 = 1.0e-6;
+
+/// Upper bound on aerodynamic roughness length `z_0`, metres (`1 km`).
+pub const MAX_ROUGHNESS_LENGTH_M: f64 = 1.0e3;
+
+/// Maximum magnitude of `ground_z_m`, metres (`100 000 km`).
+pub const MAX_GROUND_Z_M: f64 = 1.0e8;
+
+/// Upper bound on `reference_height_m` and `displacement_m`, metres (`1 000 km`).
+pub const MAX_REFERENCE_HEIGHT_M: f64 = 1.0e6;
+
+/// Minimum height `reference_height_m − displacement_m` for [`MeanProfile::PowerLaw`], metres.
+pub const MIN_EFFECTIVE_REFERENCE_HEIGHT_M: f64 = 1.0e-3;
+
+/// Ceiling applied to `h = z − ground_z_m − d_0` when evaluating vertical shear profiles, metres
+/// (`10 000 km`), keeping `h / z_0` finite for any extreme `f64` query altitude.
+const MAX_EVAL_HEIGHT_M: f64 = 1.0e7;
+
+/// Lower bound on synthesised gust frequency, hertz (`1 µHz`), keeping `max_hz / min_hz` well
+/// inside [`portable_ln`] and [`portable_exp`]'s normal domain.
+pub const MIN_GUST_FREQUENCY_HZ: f64 = 1.0e-6;
 
 /// Upper bound on synthesised gust frequency, hertz.
 pub const MAX_GUST_FREQUENCY_HZ: f64 = 1_000.0;
@@ -230,8 +263,12 @@ impl WindSpec {
     /// roughness length `roughness_length_m` (`m`) and zero canopy displacement.
     ///
     /// # Errors
-    /// Returns [`WindError`] if any input is non-finite, `roughness_length_m <= 0`,
-    /// `reference_height_m <= roughness_length_m`, or `reference_speed_m_per_s < 0`.
+    /// Returns [`WindError`] if any input is non-finite, `direction` has horizontal length
+    /// `< 1e-12`, `roughness_length_m` lies outside
+    /// `[MIN_ROUGHNESS_LENGTH_M, MAX_ROUGHNESS_LENGTH_M]`, `reference_height_m` lies outside
+    /// `(roughness_length_m, MAX_REFERENCE_HEIGHT_M]`, `reference_speed_m_per_s` lies outside
+    /// `[0, MAX_REFERENCE_SPEED_M_PER_S]` (or in `(0, MIN_ADVECTION_SPEED_M_PER_S)`), or the
+    /// derived `u_*` exceeds [`MAX_FRICTION_VELOCITY_M_PER_S`] in [`Self::validate`].
     pub fn neutral_log_from_reference_speed(
         seed: u64,
         direction: [f64; 2],
@@ -246,17 +283,27 @@ impl WindSpec {
                 "reference_speed_m_per_s ({reference_speed_m_per_s}) must be finite and in 0..={MAX_REFERENCE_SPEED_M_PER_S} m/s"
             )));
         }
-        if !(roughness_length_m.is_finite() && roughness_length_m > 0.0) {
+        if !(roughness_length_m.is_finite()
+            && (MIN_ROUGHNESS_LENGTH_M..=MAX_ROUGHNESS_LENGTH_M).contains(&roughness_length_m))
+        {
             return Err(WindError(format!(
-                "roughness_length_m ({roughness_length_m}) must be finite and > 0 m"
+                "roughness_length_m ({roughness_length_m}) must be finite and in {MIN_ROUGHNESS_LENGTH_M}..={MAX_ROUGHNESS_LENGTH_M} m"
             )));
         }
-        if !(reference_height_m.is_finite() && reference_height_m > roughness_length_m) {
+        if !(reference_height_m.is_finite()
+            && reference_height_m > roughness_length_m
+            && reference_height_m <= MAX_REFERENCE_HEIGHT_M)
+        {
             return Err(WindError(format!(
-                "reference_height_m ({reference_height_m}) must exceed roughness_length_m ({roughness_length_m})"
+                "reference_height_m ({reference_height_m}) must be in ({roughness_length_m}, {MAX_REFERENCE_HEIGHT_M}] m"
             )));
         }
         let denom = portable_ln(reference_height_m / roughness_length_m);
+        if !(denom.is_finite() && denom > 0.0) {
+            return Err(WindError(format!(
+                "reference_height_m ({reference_height_m}) must be separated above roughness_length_m ({roughness_length_m})"
+            )));
+        }
         let u_star = VON_KARMAN * reference_speed_m_per_s / denom;
         let spec = Self {
             seed,
@@ -285,12 +332,18 @@ impl WindSpec {
                 self.direction
             )));
         }
-        if !self.ground_z_m.is_finite() {
-            return Err(WindError(format!("ground_z_m ({}) must be finite", self.ground_z_m)));
-        }
-        if !(self.reference_height_m.is_finite() && self.reference_height_m > 0.0) {
+        if !(self.ground_z_m.is_finite() && self.ground_z_m.abs() <= MAX_GROUND_Z_M) {
             return Err(WindError(format!(
-                "reference_height_m ({}) must be finite and > 0 m",
+                "ground_z_m ({}) must be finite and within ±{MAX_GROUND_Z_M} m",
+                self.ground_z_m
+            )));
+        }
+        if !(self.reference_height_m.is_finite()
+            && self.reference_height_m > 0.0
+            && self.reference_height_m <= MAX_REFERENCE_HEIGHT_M)
+        {
+            return Err(WindError(format!(
+                "reference_height_m ({}) must be finite and in (0, {MAX_REFERENCE_HEIGHT_M}] m",
                 self.reference_height_m
             )));
         }
@@ -304,21 +357,34 @@ impl WindSpec {
         }
         match self.profile {
             MeanProfile::LogLaw { roughness_length_m, displacement_m } => {
-                if !(roughness_length_m.is_finite() && roughness_length_m > 0.0) {
+                if !(roughness_length_m.is_finite()
+                    && (MIN_ROUGHNESS_LENGTH_M..=MAX_ROUGHNESS_LENGTH_M).contains(&roughness_length_m))
+                {
                     return Err(WindError(format!(
-                        "roughness_length_m ({roughness_length_m}) must be finite and > 0 m"
+                        "roughness_length_m ({roughness_length_m}) must be finite and in {MIN_ROUGHNESS_LENGTH_M}..={MAX_ROUGHNESS_LENGTH_M} m"
                     )));
                 }
-                if !(displacement_m.is_finite() && displacement_m >= 0.0) {
+                if !(displacement_m.is_finite() && (0.0..=MAX_REFERENCE_HEIGHT_M).contains(&displacement_m)) {
                     return Err(WindError(format!(
-                        "displacement_m ({displacement_m}) must be finite and >= 0 m"
+                        "displacement_m ({displacement_m}) must be finite and in 0..={MAX_REFERENCE_HEIGHT_M} m"
                     )));
                 }
-                if self.reference_height_m - displacement_m <= roughness_length_m {
+                let h_ref = self.reference_height_m - displacement_m;
+                if h_ref <= roughness_length_m {
                     return Err(WindError(format!(
                         "reference_height_m ({}) minus displacement_m ({displacement_m}) must exceed roughness_length_m ({roughness_length_m})",
                         self.reference_height_m
                     )));
+                }
+                if self.u_star_m_per_s > 0.0 {
+                    let u_adv = (self.u_star_m_per_s / VON_KARMAN) * portable_ln(h_ref / roughness_length_m);
+                    if !(u_adv.is_finite()
+                        && (MIN_ADVECTION_SPEED_M_PER_S..=MAX_ADVECTION_SPEED_M_PER_S).contains(&u_adv))
+                    {
+                        return Err(WindError(format!(
+                            "LogLaw advection speed at reference_height_m ({u_adv} m/s) must be in {MIN_ADVECTION_SPEED_M_PER_S}..={MAX_ADVECTION_SPEED_M_PER_S} m/s when u_star_m_per_s > 0"
+                        )));
+                    }
                 }
             }
             MeanProfile::PowerLaw { reference_speed_m_per_s, exponent, displacement_m } => {
@@ -332,21 +398,21 @@ impl WindSpec {
                 if !(exponent.is_finite() && (0.0..=2.0).contains(&exponent)) {
                     return Err(WindError(format!("exponent ({exponent}) must be finite and in 0..=2")));
                 }
-                if !(displacement_m.is_finite() && displacement_m >= 0.0) {
+                if !(displacement_m.is_finite() && (0.0..=MAX_REFERENCE_HEIGHT_M).contains(&displacement_m)) {
                     return Err(WindError(format!(
-                        "displacement_m ({displacement_m}) must be finite and >= 0 m"
+                        "displacement_m ({displacement_m}) must be finite and in 0..={MAX_REFERENCE_HEIGHT_M} m"
                     )));
                 }
-                if self.reference_height_m <= displacement_m {
+                if self.reference_height_m - displacement_m < MIN_EFFECTIVE_REFERENCE_HEIGHT_M {
                     return Err(WindError(format!(
-                        "reference_height_m ({}) must exceed displacement_m ({displacement_m})",
+                        "reference_height_m ({}) minus displacement_m ({displacement_m}) must be >= {MIN_EFFECTIVE_REFERENCE_HEIGHT_M} m",
                         self.reference_height_m
                     )));
                 }
-                if self.u_star_m_per_s > 0.0 && reference_speed_m_per_s == 0.0 {
-                    return Err(WindError(
-                        "PowerLaw reference_speed_m_per_s cannot be 0 when u_star_m_per_s > 0 (Taylor frozen turbulence requires positive advection speed)".to_owned(),
-                    ));
+                if self.u_star_m_per_s > 0.0 && reference_speed_m_per_s < MIN_ADVECTION_SPEED_M_PER_S {
+                    return Err(WindError(format!(
+                        "PowerLaw reference_speed_m_per_s ({reference_speed_m_per_s}) must be >= {MIN_ADVECTION_SPEED_M_PER_S} m/s when u_star_m_per_s > 0"
+                    )));
                 }
             }
         }
@@ -356,9 +422,11 @@ impl WindSpec {
                 self.mode_count
             )));
         }
-        if !(self.min_frequency_hz.is_finite() && self.min_frequency_hz > 0.0) {
+        if !(self.min_frequency_hz.is_finite()
+            && (MIN_GUST_FREQUENCY_HZ..MAX_GUST_FREQUENCY_HZ).contains(&self.min_frequency_hz))
+        {
             return Err(WindError(format!(
-                "min_frequency_hz ({}) must be finite and > 0 Hz",
+                "min_frequency_hz ({}) must be finite and in [{MIN_GUST_FREQUENCY_HZ}, {MAX_GUST_FREQUENCY_HZ}) Hz",
                 self.min_frequency_hz
             )));
         }
@@ -420,6 +488,11 @@ pub struct GustHarmonic {
 /// Precomputes the wind-aligned basis and harmonic tables once at construction; [`WindField::velocity`]
 /// performs no allocations and holds no mutable state, so arbitrary scrub order, parallel threads
 /// and native/`wasm32` builds return identical `f64` bits.
+///
+/// Not for obstacle wakes, terrain channelling, thermal stratification or two-way momentum
+/// coupling back onto the air: this field models horizontally homogeneous neutral surface-layer
+/// turbulence under Taylor's frozen-turbulence hypothesis (`TASK-S14-14`'s air solver implements
+/// [`WindField`] for coupled wakes and drag sinks).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnalyticWind {
     spec: WindSpec,
@@ -658,6 +731,7 @@ impl AnalyticWind {
         if !(h > 0.0 && h.is_finite()) {
             return 0.0;
         }
+        let h = h.min(MAX_EVAL_HEIGHT_M);
         match self.spec.profile {
             MeanProfile::LogLaw { roughness_length_m, .. } => {
                 if h <= roughness_length_m || self.spec.u_star_m_per_s == 0.0 {
@@ -727,9 +801,14 @@ impl AnalyticWind {
         let x_v = self.cross.dot(x);
         let tau_adv =
             if self.advection_speed_m_per_s > 0.0 { x_u / self.advection_speed_m_per_s } else { 0.0 };
-        let t_adv = if tau_adv == 0.0 { t } else { t.add_exact(-tau_adv) };
-        let lat = harmonic.lateral_wavenumber_per_m * x_v;
-        let lat_turns = lat - lat.round();
+        let t_adv = if tau_adv == 0.0 || !tau_adv.is_finite() { t } else { t.add_exact(-tau_adv) };
+        let t_adv = if t_adv.is_finite() { t_adv } else { t };
+        let lat_turns = if harmonic.lateral_wavenumber_per_m == 0.0 {
+            0.0
+        } else {
+            let lat = harmonic.lateral_wavenumber_per_m * x_v;
+            if lat.is_finite() { lat - lat.round() } else { 0.0 }
+        };
         let raw = (turns(harmonic.frequency_hz, t_adv) - lat_turns) + harmonic.phase_turns;
         raw - raw.round()
     }
@@ -748,12 +827,17 @@ impl AnalyticWind {
         let x_u = self.dir.dot(x);
         let x_v = self.cross.dot(x);
         let tau_adv = x_u / self.advection_speed_m_per_s;
-        let t_adv = if tau_adv == 0.0 { t } else { t.add_exact(-tau_adv) };
+        let t_adv = if tau_adv == 0.0 || !tau_adv.is_finite() { t } else { t.add_exact(-tau_adv) };
+        let t_adv = if t_adv.is_finite() { t_adv } else { t };
         let sum_modes = |modes: &[GustHarmonic]| -> f64 {
             let mut sum = 0.0;
             for mode in modes {
-                let lat = mode.lateral_wavenumber_per_m * x_v;
-                let lat_turns = lat - lat.round();
+                let lat_turns = if mode.lateral_wavenumber_per_m == 0.0 {
+                    0.0
+                } else {
+                    let lat = mode.lateral_wavenumber_per_m * x_v;
+                    if lat.is_finite() { lat - lat.round() } else { 0.0 }
+                };
                 let phase = (turns(mode.frequency_hz, t_adv) - lat_turns) + mode.phase_turns;
                 sum += mode.amplitude_m_per_s * cos_turns(phase);
             }

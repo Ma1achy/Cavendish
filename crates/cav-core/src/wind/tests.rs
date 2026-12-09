@@ -469,6 +469,77 @@ fn wnd2b_time_series_fft_psd_matches_kaimal_within_five_percent() {
         corr_uv <= 0.05 && corr_uw <= 0.05 && corr_vw <= 0.05,
         "components must be uncorrelated: ({corr_uv}, {corr_uw}, {corr_vw})"
     );
+
+    // Control 2b-1: feeding a flat/white-PSD harmonic time series (matching total variance) through
+    // the exact same Hann-window + `fft` + `psd_scale` + 12-band estimator fails the 5 % Kaimal gate.
+    let total_var: f64 =
+        ref_wind.u_harmonics().iter().map(|h| 0.5 * h.amplitude_m_per_s * h.amplitude_m_per_s).sum();
+    let s_flat = total_var / (ref_wind.spec().max_frequency_hz - ref_wind.spec().min_frequency_hz);
+    let mut flat_series: Vec<f64> = (0..n_samples)
+        .map(|j| {
+            let t = Time::from_seconds(j as f64 * dt);
+            ref_wind
+                .u_harmonics()
+                .iter()
+                .map(|h| {
+                    let a_flat = (2.0 * s_flat * h.bin_width_hz).sqrt();
+                    a_flat * cos_turns(turns(h.frequency_hz, t) + h.phase_turns)
+                })
+                .sum::<f64>()
+        })
+        .collect();
+    let flat_mean = flat_series.iter().sum::<f64>() / n_samples as f64;
+    for s in &mut flat_series {
+        *s -= flat_mean;
+    }
+    let flat_input: Vec<Complex> =
+        flat_series.iter().zip(&window).map(|(&s, &w)| Complex::new(s * w, 0.0)).collect();
+    let flat_fft = fft(&flat_input);
+    let mut worst_ctrl_fft_rel = 0.0f64;
+    for b in 0..12 {
+        let (lo, hi) = (band_edges[b], band_edges[b + 1]);
+        let mut sum_meas = 0.0;
+        let mut sum_targ = 0.0;
+        let mut count = 0usize;
+        for (k, c) in flat_fft.iter().enumerate().take(n_samples / 2).skip(1) {
+            let nu = k as f64 * df;
+            if nu >= lo && nu < hi {
+                sum_meas += nu * (psd_scale * c.norm_squared()) / (u_star * u_star);
+                sum_targ += kaimal_u_reduced(ref_wind.reduced_frequency(nu));
+                count += 1;
+            }
+        }
+        worst_ctrl_fft_rel =
+            worst_ctrl_fft_rel.max(((sum_meas / count as f64) / (sum_targ / count as f64) - 1.0).abs());
+    }
+    assert!(
+        worst_ctrl_fft_rel > 0.50,
+        "control: flat-spectrum series through the FFT PSD estimator must miss Kaimal by > 50% (got {worst_ctrl_fft_rel})"
+    );
+
+    // Control 2b-2: if lateral `v'` reuses longitudinal `u'`'s keyed substream (`axis = 0`), the
+    // orthogonality check (`|corr| <= 0.05`) fails with `|corr_uv| > 0.99`.
+    let w_ctrl =
+        AnalyticWind::new(WindSpec { seed: 777, u_star_m_per_s: u_star, ..WindSpec::default() }).unwrap();
+    let (mut cu2, mut cv2, mut cuv) = (0.0, 0.0, 0.0);
+    for j in 0..512usize {
+        let t = Time::from_seconds(j as f64 * 0.5);
+        let gu = w_ctrl.gust_components(x_ref, t)[0];
+        let gv_shared_key: f64 = w_ctrl
+            .u_harmonics()
+            .iter()
+            .zip(w_ctrl.v_harmonics())
+            .map(|(hu, hv)| hv.amplitude_m_per_s * cos_turns(turns(hu.frequency_hz, t) + hu.phase_turns))
+            .sum();
+        cu2 += gu * gu;
+        cv2 += gv_shared_key * gv_shared_key;
+        cuv += gu * gv_shared_key;
+    }
+    let ctrl_corr_uv = (cuv / (cu2 * cv2).sqrt()).abs();
+    assert!(
+        ctrl_corr_uv > 0.90,
+        "control: shared substream keys between u' and v' must fail |corr| <= 0.05 (got {ctrl_corr_uv})"
+    );
 }
 
 #[test]
@@ -758,6 +829,45 @@ fn wnd4_vertical_shear_profiles_calm_limits_and_parameter_validation() {
         ("zero modes", WindSpec { mode_count: 0, ..base }),
         ("too many modes", WindSpec { mode_count: MAX_WIND_MODES + 1, ..base }),
         ("min_frequency <= 0", WindSpec { min_frequency_hz: 0.0, ..base }),
+        (
+            "subnormal/tiny min_frequency 1e-308",
+            WindSpec {
+                min_frequency_hz: 1.0e-308,
+                max_frequency_hz: 100.0,
+                mode_count: MAX_WIND_MODES,
+                ..base
+            },
+        ),
+        (
+            "tiny z_0 1e-308",
+            WindSpec {
+                reference_height_m: 100.0,
+                profile: MeanProfile::LogLaw { roughness_length_m: 1.0e-308, displacement_m: 0.0 },
+                ..base
+            },
+        ),
+        (
+            "PowerLaw tiny speed 1e-308 with gusts",
+            WindSpec {
+                u_star_m_per_s: 0.5,
+                profile: MeanProfile::PowerLaw {
+                    reference_speed_m_per_s: 1.0e-308,
+                    exponent: 0.2,
+                    displacement_m: 0.0,
+                },
+                ..base
+            },
+        ),
+        (
+            "LogLaw tiny u_star yielding U_adv < 1e-3 m/s",
+            WindSpec {
+                u_star_m_per_s: 1.0e-9,
+                profile: MeanProfile::LogLaw { roughness_length_m: 0.1, displacement_m: 0.0 },
+                ..base
+            },
+        ),
+        ("huge ground_z", WindSpec { ground_z_m: 1.0e20, ..base }),
+        ("huge reference_height", WindSpec { reference_height_m: 1.0e9, ..base }),
         ("max_frequency <= min_frequency", WindSpec { min_frequency_hz: 2.0, max_frequency_hz: 2.0, ..base }),
         ("negative lateral_scale", WindSpec { lateral_scale: -1.0, ..base }),
         ("negative vertical_scale", WindSpec { vertical_scale: -0.1, ..base }),
@@ -767,6 +877,13 @@ fn wnd4_vertical_shear_profiles_calm_limits_and_parameter_validation() {
         let err = AnalyticWind::new(*bad).expect_err(why);
         assert!(!err.to_string().is_empty(), "{why}: error text must be non-empty");
     }
+    assert!(
+        WindSpec::neutral_log_from_reference_speed(1, [1.0, 0.0], 6.0, 100.0, 1.0e-308).is_err(),
+        "neutral_log_from_reference_speed must refuse tiny roughness_length_m = 1e-308"
+    );
+    // Extreme finite query position (`1e308`) stays finite (no `+inf - inf = NaN`).
+    let v_extreme = log_wind.velocity(Vec3::new(1.0e308, -1.0e308, 1.0e308), Time::ZERO);
+    assert!(v_extreme.x.is_finite() && v_extreme.y.is_finite() && v_extreme.z.is_finite());
 }
 
 #[test]
