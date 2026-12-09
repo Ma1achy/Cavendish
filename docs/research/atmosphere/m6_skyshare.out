@@ -1,0 +1,14 @@
+elev albedo | sky/direct-normal  single (R,G,B) | multi adds % (R,G,B) | sky share of global horizontal (G)
+  60   0.3 | [0.0258 0.052  0.1117]     | [52.5 63.3 85.3]       | 0.089
+  60   0.0 | [0.0258 0.052  0.1117]     | [ 9.  18.9 42.2]       | 0.067
+  30   0.3 | [0.0257 0.053  0.1194]     | [34.4 44.6 67.7]       | 0.133
+  30   0.0 | [0.0257 0.053  0.1194]     | [ 9.3 19.6 44.5]       | 0.112
+  10   0.3 | [0.0272 0.064  0.195 ]     | [17.9 27.5 52.4]       | 0.320
+  10   0.0 | [0.0272 0.064  0.195 ]     | [ 9.8 20.4 47.5]       | 0.307
+
+criterion: sky/direct-normal at 60 deg in 0.05..0.25 (G): True 0.0849 | MS adds 5..40 % in blue at 60 deg: False 85.3
+control (scattering off): sky/direct = [0. 0. 0.]
+control (Rayleigh x10): sky/direct (G) = 1.077 (> 0.25 expected)
+convergence (2x directions and steps): G changes 0.04 %
+
+haze: Mie x5 (about V = 20 km class), 60 deg, albedo 0.3: [0.0605 0.1045 0.2232]

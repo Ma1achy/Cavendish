@@ -849,6 +849,46 @@ pub fn town_colour() -> SceneSpec {
     scene
 }
 
+/// `scene` cut down to the square of `half` metres either side of the origin, for tests whose cost
+/// is the number of chunks a world holds (a settled cut builds a coarse brick from every chunk under
+/// it, so a world of a quarter the area settles in a quarter of the time: the town's first view is 41 s
+/// in release, 83 s on the build PC's dev profile, and a kilometre of terrain at 5 cm is 20 minutes,
+/// TASK-S25-63). The pitch, the materials and the ground's hills are the scene's own: the terrain is
+/// cut to the square, the boxes (buildings, a road) that lie wholly inside it stay, and a box that
+/// crosses its edge is cut to it. A scene with no world is returned as it is.
+#[must_use]
+pub fn cut_down(scene: &SceneSpec, half: f64) -> SceneSpec {
+    use crate::world::PieceKind;
+    let mut scene = scene.clone();
+    let Some(world) = scene.world.as_mut() else { return scene };
+    world.pieces.retain_mut(|piece| match &mut piece.kind {
+        PieceKind::Terrain { lo, hi, .. } => {
+            for k in 0..2 {
+                lo[k] = lo[k].max(-half);
+                hi[k] = hi[k].min(half);
+            }
+            true
+        }
+        PieceKind::Box { centre, size } => {
+            for k in 0..2 {
+                let (a, b) = (centre[k] - size[k] / 2.0, centre[k] + size[k] / 2.0);
+                if a >= -half && b <= half {
+                    continue; // wholly inside: left exactly as it is
+                }
+                let (a, b) = (a.max(-half), b.min(half));
+                if b <= a {
+                    return false;
+                }
+                centre[k] = (a + b) / 2.0;
+                size[k] = b - a;
+            }
+            true
+        }
+    });
+    scene.name = format!("{}-{half:.0}m", scene.name);
+    scene
+}
+
 /// `thin3d`: the seven thin and overhanging structures of `docs/research/lod-transitions.md` §11.4
 /// (a bridge, a tree, an arch, an overhang over a cave, a wall, a pole and a wire) in a row on a
 /// slab of ground, at 10 cm, as recipe pieces (`TASK-S25-62`). The scene the level-of-detail
@@ -1058,6 +1098,34 @@ mod tests {
 
     fn scene_path(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes/dev").join(format!("{name}.ron"))
+    }
+
+    #[test]
+    fn cut_down_keeps_the_scene_inside_the_square_and_its_pitch() {
+        // Pass criterion, written first: every piece of the cut-down scene lies inside the square;
+        // the pitch and the materials are the scene's; pieces outside are gone and the ground is
+        // cut. Control: the whole scene has pieces outside the square (so the cut did something),
+        // and a square wider than the scene changes no piece.
+        let whole = stress_1e10();
+        let small = cut_down(&whole, 50.0);
+        let (w, s) = (whole.world.as_ref().unwrap(), small.world.as_ref().unwrap());
+        assert_eq!((s.pitch, s.materials.len()), (w.pitch, w.materials.len()));
+        let inside = |spec: &crate::world::WorldSpec, half: f64| {
+            spec.pieces.iter().all(|piece| match &piece.kind {
+                crate::world::PieceKind::Terrain { lo, hi, .. } => {
+                    lo.iter().chain(hi).all(|v| v.abs() <= half + 1e-9)
+                }
+                crate::world::PieceKind::Box { centre, size } => {
+                    (0..2).all(|k| (centre[k].abs() + size[k] / 2.0) <= half + 1e-9)
+                }
+            })
+        };
+        assert!(inside(s, 50.0), "a piece lies outside the square");
+        assert!(!inside(w, 50.0), "the control: the whole scene has nothing outside the square");
+        assert!(s.pieces.len() < w.pieces.len(), "no piece was dropped");
+        assert!(s.pieces.iter().any(|p| p.label == "ground"), "the ground is gone");
+        let wide = cut_down(&whole, 1.0e4);
+        assert_eq!(wide.world.as_ref().unwrap().pieces, w.pieces, "a wider square changed a piece");
     }
 
     #[test]

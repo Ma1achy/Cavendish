@@ -67,6 +67,15 @@ impl Lods {
         }
     }
 
+    /// Gives each pane's frame the cut its camera draws (`cut(pane)`: the streaming's), or none.
+    pub fn set_cuts(&mut self, mut cut: impl FnMut(usize) -> Option<Vec<crate::world::Entry>>) {
+        for (pane, slot) in self.frames.iter_mut().enumerate() {
+            if let Some(frame) = slot {
+                frame.cut = cut(pane);
+            }
+        }
+    }
+
     /// Whether `read` is not the one the frames were made from.
     #[must_use]
     pub fn stale(&self, read: Option<&Arc<ReadView>>) -> bool {

@@ -13,7 +13,7 @@ shifts colours, saved in the scene and the session. Built on a branch from `main
 | `lighting data\|beauty\|scene [@N]` (`ViewCommand::Lighting`: a view's, never undone, in the journal as its line), View ▸ Lighting | `cav-engine` `command.rs`, `console.rs`, `engine.rs`; `cav-app/ui/actions.ron`, `header.rs` |
 | The renderer's resolution, in its own module: `ResolvedLook::of`, `with_scene_look` (borrows unless the scene's look must be written in) | `crates/cav-render/src/look.rs` |
 | The one layer today, `emitter_light`: the light volume's fetch group is bound only when the pane's look has it; else the off group | `world.rs` (`WorldDraw::emitter_light`, one `filter` at the bind) |
-| The badge `lit: colours shifted by the beauty look (emitter_light); the legend is the data look's` in the pane's header notes, when a layer that shifts colours is on and a legend or field colouring is shown | `header.rs` (`warnings`) |
+| The badge `lit: colours shifted wherever emitters light them (the beauty look: emitter_light); …` in the pane's header notes, from `cav_render::look::badge`: the resolved look (style included), a world drawn, and the world's level tint shown (`overlay bands\|level`). Voxel-body legends do not count: the volume does not light bodies | `cav-render/src/look.rs`; `header.rs` (`warnings`) |
 | The recipe for the layers after this one | `docs/extending/a-look-layer.md`; `docs/ARCHITECTURE.md` |
 
 **Shader changes: none.** The look decides which bind group group 1 is, per pane; `world_render.wgsl` is
@@ -61,7 +61,7 @@ only gained `look: Default::default()`. No picture is needed for a demo; the bad
 
 Passed here: `cargo test -p cav-sim -p cav-engine -p cav-render --lib --tests` (every non-gpu test), clippy with
 `-D warnings` over the workspace, `cargo fmt`, the slow memtest `slow_the_undo_history_is_bounded_by_bytes`, the
-`cav` bin's CPU `prof_tests` (58 pass; its three `gpu_` tests need an adapter).
+`cav` bin's CPU `prof_tests` (`cargo test -p cav --bins -- prof`: 58 pass; its three `gpu_` tests need an adapter).
 
 Not clean here, and not caused by this task: `cargo xtask quick` stops at pyright (four numpy-typing errors in
 `python/tests/test_figures.py`, a numpy version on this box); two `cav-app` editor tests

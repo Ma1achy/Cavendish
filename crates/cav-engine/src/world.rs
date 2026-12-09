@@ -56,6 +56,11 @@ mod maker;
 #[path = "world/save.rs"]
 mod save;
 
+#[path = "world/cuts.rs"]
+mod cuts;
+pub use cav_sim::world::live_cut::CutMemory;
+pub use cuts::{Entry, NOMINAL_ASPECT, NOMINAL_ROWS, PaneCuts, pane_view};
+
 pub use cache::{
     Cache, MAX_SAVE_QUEUE_BYTES, RegionSaver, SaveReport, SaverOptions, WriteGate, load_world_save,
 };
@@ -168,6 +173,16 @@ pub struct Streaming {
     /// level, and the seams' band it fades to, comes into being at a snap over the world. Never set
     /// it in the application.
     pub levels_to_the_edge: bool,
+    /// Whether the camera's panes want and draw the cut (`TASK-S25-63`, [`cuts::PaneCuts`]) and not
+    /// the clipmap (`cav_sim::world::clipmap`: levels in snapped boxes, the seams' band), which is
+    /// the control. Off by default, in a bare `Streaming` and in the engine, until the gpu tier has
+    /// run on the cut; `CAV_CUT=1` or [`crate::Engine::set_cut`] turns it on in the application.
+    pub use_cut: bool,
+    /// Each camera pane's cut (the nodes it wants and the renderer draws), and what is not yet known
+    /// of it ([`Self::step`] makes it).
+    cuts: cuts::PaneCuts,
+    /// Whether a step changed a pane's cut: the engine asks again ([`Self::take_cut_dirty`]).
+    cut_dirty: bool,
     /// What the last refresh wanted (and kept standing): something made after the camera moved on
     /// is let go when it arrives.
     keep: HashSet<Want>,
@@ -267,10 +282,45 @@ impl Streaming {
         self.standing.len()
     }
 
-    /// How many are waiting to be made.
+    /// What the cuts have learnt of the world ([`CutMemory`]), to hand to a run of the same world
+    /// ([`Self::recall_cut`]): the gpu flight tests fly one world many times and settle it once.
+    #[must_use]
+    pub fn cut_memory(&self) -> Option<CutMemory> {
+        self.cuts.remember()
+    }
+
+    /// Adopts what another run of **this world** learnt, then asks again on the next
+    /// [`Self::refresh`] (call it after the first, which gives the cuts their world).
+    pub fn recall_cut(&mut self, memory: &CutMemory) {
+        self.cuts.recall(memory);
+    }
+
+    /// How many are waiting to be made, and how many nodes of the cameras' cuts are drawn only
+    /// because their error is not made yet (`TASK-S25-63`).
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.queue.len() + self.in_flight().len()
+        self.queue.len() + self.in_flight().len() + self.cuts.provisional() as usize
+    }
+
+    /// Pane `pane`'s cut: the nodes its camera draws of the world and the streaming wants,
+    /// `(level, key)` (`cav_sim::world::cut`, a partition of the world's matter); `None` for a pane
+    /// that takes none (a LOD view's, a scene with no world, [`Self::use_cut`] off).
+    #[must_use]
+    pub fn cut_list(&self, pane: usize) -> Option<&[Entry]> {
+        self.cuts.list(pane)
+    }
+
+    /// The largest `τ_eff` over the cameras' cuts, thousandths of a pixel, and whether a node
+    /// budget set a cut (`cav_sim::world::cut::Cut::tau_eff_milli`).
+    #[must_use]
+    pub fn cut_tau_eff(&self) -> (u64, bool) {
+        self.cuts.tau_eff_milli()
+    }
+
+    /// Whether a step changed a cut since this was last asked (taken once): the cameras want
+    /// something else now, so [`Self::refresh_with`] must be asked again.
+    pub fn take_cut_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.cut_dirty)
     }
 
     /// Bytes resident.
@@ -290,6 +340,7 @@ impl Streaming {
             + self.notes.iter().map(String::capacity).sum::<usize>();
         world_bytes
             + self.frame.resident_bytes()
+            + self.cuts.resident_bytes()
             + hashset_heap_bytes::<Want>(self.known_empty.capacity())
             + self.queue.capacity() * size_of::<Want>()
             + hashset_heap_bytes::<Want>(self.standing.capacity())
@@ -328,6 +379,7 @@ impl Streaming {
             let (without_stand_ins, background) = (self.without_stand_ins, self.background);
             let stand_ins_go_when_handed_out = self.stand_ins_go_when_handed_out;
             let levels_to_the_edge = self.levels_to_the_edge;
+            let use_cut = self.use_cut;
             *self = Self {
                 cache: self.cache.take(),
                 caps: self.caps,
@@ -335,6 +387,7 @@ impl Streaming {
                 background,
                 stand_ins_go_when_handed_out,
                 levels_to_the_edge,
+                use_cut,
                 ..Self::default()
             };
             return;
@@ -350,6 +403,7 @@ impl Streaming {
                 background: self.background,
                 stand_ins_go_when_handed_out: self.stand_ins_go_when_handed_out,
                 levels_to_the_edge: self.levels_to_the_edge,
+                use_cut: self.use_cut,
                 ..Self::default()
             };
             self.world = Some((hash, Arc::new(World::new(world_spec))));
@@ -361,12 +415,29 @@ impl Streaming {
         };
         let grid = world.grid;
         let n = ring(world_spec.lod.error_px);
+        // A camera pane draws the cut (`TASK-S25-63`) unless a LOD view names its list or the clipmap
+        // is asked for (the control): its list is wanted below, and its clipmap is not.
+        let cut_changed = if !self.use_cut {
+            self.cuts = cuts::PaneCuts::default();
+            false
+        } else {
+            self.cuts.refresh(world, world_spec.lod.error_px, views, contents, |pane| {
+                lists.get(pane).is_none_or(Option::is_none)
+                    && views.get(pane).is_some_and(|v| v.lod_view.is_camera())
+            })
+        };
+        self.cut_dirty |= cut_changed;
+        let with_cuts: Vec<Option<&[Entry]>> = (0..views.len().max(lists.len()))
+            .map(|pane| lists.get(pane).copied().flatten().or_else(|| self.cuts.list(pane)))
+            .collect();
+        let lists = &with_cuts[..];
         // Every camera, and the levels enough for the farthest of them to see the whole world.
         let centres: Vec<Vec3> = views
             .iter()
             .zip(contents)
-            .filter(|(_, c)| **c == PaneContent::Scene)
-            .map(|(v, _)| lod_centre(v))
+            .enumerate()
+            .filter(|(pane, (_, c))| **c == PaneContent::Scene && self.cuts.list(*pane).is_none())
+            .map(|(_, (v, _))| lod_centre(v))
             .collect();
         let band = !self.levels_to_the_edge;
         let count = centres.iter().map(|c| level_count_with(&grid, &extent, *c, n, band)).max().unwrap_or(1);
@@ -565,6 +636,12 @@ impl Streaming {
     /// within `milliseconds` (reading the region cache on this thread); with `milliseconds`
     /// infinite and something in flight, it waits for one to arrive (a load made whole).
     pub fn step(&mut self, most: usize, milliseconds: f64) -> bool {
+        // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
+        self.cut_dirty |= if milliseconds.is_infinite() {
+            self.cuts.complete()
+        } else {
+            self.cuts.step(milliseconds.min(STEP_MILLISECONDS))
+        };
         // Taken out while it is used, so that the rest of `self` can change; put back below.
         let Some((hash, world)) = self.world.take() else { return false };
         let changed = if self.background {
@@ -823,7 +900,7 @@ fn make_one(world: &World, (level, key): Want) -> Made {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cav_sim::{DrawStyle, NamedView, Projection};
 
@@ -844,6 +921,124 @@ mod tests {
             streaming.step(MAX_BUILDS_PER_POLL, f64::INFINITY);
         }
         panic!("the streaming did not settle");
+    }
+
+    /// Steps `streaming` until nothing is queued, in flight or unknown in the cuts, asking for the
+    /// wants again whenever a step changed a cut (what the engine's `poll` does).
+    fn settle_cut(streaming: &mut Streaming, spec: &SceneSpec, views: &[ViewSpec], contents: &[PaneContent]) {
+        for _ in 0..100_000 {
+            if streaming.take_cut_dirty() {
+                streaming.refresh(spec, views, contents);
+            }
+            if streaming.pending() == 0 {
+                return;
+            }
+            streaming.step(MAX_BUILDS_PER_POLL, f64::INFINITY);
+        }
+        panic!("the streaming did not settle");
+    }
+
+    /// The world the cut tests use ([`cuts::tests::test_world`]), as a scene with no towers (their
+    /// chunks are wanted by every view).
+    pub(crate) fn cut_spec() -> SceneSpec {
+        let mut spec = SceneSpec::room();
+        spec.world = Some(cuts::tests::test_world());
+        spec.array.towers.clear();
+        spec
+    }
+
+    #[test]
+    fn a_camera_pane_wants_its_cut_and_nothing_else() {
+        // Criteria (`TASK-S25-63`, written before the first run): for a camera pane over the stress
+        // world, (1) its cut is a partition (no node holds another), (2) once the streaming has settled
+        // each entry of the cut with matter is resident (nothing of it waits), (3) every resident
+        // chunk is a level-0 entry of the cut and every resident brick a coarser one (the cameras'
+        // wants are the cut and no clipmap box beside it; no tower, no stand-in left). Control: the
+        // `clipmap` streaming keeps nodes the cut does not hold, so (3) fails for it.
+        let spec = cut_spec();
+        let contents = [PaneContent::Scene];
+        let views = [view_above([5.0, 5.0, 0.0], 12.0)];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &views, &contents);
+        settle_cut(&mut s, &spec, &views, &contents);
+        let cut: Vec<Entry> = s.cut_list(0).expect("a camera pane has a cut").to_vec();
+        assert!(cut.len() > 10, "{} nodes", cut.len());
+        let nodes: HashSet<Entry> = cut.iter().copied().collect();
+        for &(level, key) in &cut {
+            for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                let above = (to, cav_sim::world::clipmap::ancestor(level, key, to));
+                assert!(!nodes.contains(&above), "{:?} is held by {above:?}", (level, key));
+            }
+        }
+        let frame = s.frame().unwrap();
+        assert!(frame.waiting.is_empty() && s.pending() == 0);
+        let resident_in_cut = |f: &WorldFrame, nodes: &HashSet<Entry>| {
+            f.chunks.keys().all(|k| nodes.contains(&(0, *k))) && f.bricks.keys().all(|k| nodes.contains(k))
+        };
+        assert!(resident_in_cut(frame, &nodes), "something resident is not in the cut");
+        let resident = frame.chunks.len() + frame.bricks.len();
+        assert!(resident > 5 && resident <= cut.len(), "{resident} resident of {} nodes", cut.len());
+        // Control: the clipmap build holds other nodes.
+        let mut clip = Streaming::default();
+        clip.refresh(&spec, &views, &contents);
+        settle(&mut clip);
+        assert!(clip.cut_list(0).is_none(), "the control makes no cut");
+        assert!(
+            !resident_in_cut(clip.frame().unwrap(), &nodes),
+            "the clipmap's wants are the cut's: the control is dead"
+        );
+    }
+
+    #[test]
+    fn the_first_cut_is_what_is_known_and_a_step_makes_more() {
+        // Criteria: a new world's first cut draws the roots (nothing known: every node provisional,
+        // `pending` counts them); one step with no time left still makes at least one node's error
+        // (progress is guaranteed); and the steps end with nothing unknown and a finer cut (more nodes,
+        // finer levels). Control: a cut that is never stepped stays the roots.
+        let spec = cut_spec();
+        let contents = [PaneContent::Scene];
+        let views = [view_above([5.0, 5.0, 0.0], 12.0)];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &views, &contents);
+        let first: Vec<Entry> = s.cut_list(0).unwrap().to_vec();
+        let levels: HashSet<u8> = first.iter().map(|n| n.0).collect();
+        assert_eq!(levels.len(), 1, "the roots are one level: {levels:?}");
+        assert_eq!(s.cuts.provisional() as usize, first.len(), "every node is unknown");
+        s.step(0, 0.0);
+        assert!(s.cuts.built >= 1, "a step makes at least one");
+        settle_cut(&mut s, &spec, &views, &contents);
+        let last = s.cut_list(0).unwrap();
+        assert!(last.len() > first.len() && last.iter().any(|n| n.0 < first[0].0), "the cut did not refine");
+        assert_eq!(s.cuts.provisional(), 0);
+        // Control: another streaming, refreshed and never stepped, is still the roots.
+        let mut idle = Streaming { use_cut: true, ..Streaming::default() };
+        idle.refresh(&spec, &views, &contents);
+        assert!(idle.cut_list(0).unwrap() == &first[..]);
+    }
+
+    #[test]
+    fn a_small_move_of_the_camera_leaves_the_cut_and_a_big_one_changes_it() {
+        // Criteria (LT-1 for what the application wants): once settled, moving the camera by 5 cm
+        // changes no entry (a node's distance changes by 5 cm of a 1 px rule), and a climb to 3 km changes the list. Control: the
+        // second claim.
+        let spec = cut_spec();
+        let contents = [PaneContent::Scene];
+        let here = [view_above([5.0, 5.0, 0.0], 12.0)];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &here, &contents);
+        settle_cut(&mut s, &spec, &here, &contents);
+        let before: Vec<Entry> = s.cut_list(0).unwrap().to_vec();
+        let nudge = [view_above([5.05, 5.0, 0.0], 12.0)];
+        s.refresh(&spec, &nudge, &contents);
+        settle_cut(&mut s, &spec, &nudge, &contents);
+        assert!(s.cut_list(0).unwrap() == &before[..], "a nudge changed the cut");
+        let away = [view_above([5.0, 5.0, 0.0], 3000.0)];
+        s.refresh(&spec, &away, &contents);
+        settle_cut(&mut s, &spec, &away, &contents);
+        assert!(
+            s.cut_list(0).unwrap() != &before[..],
+            "a climb to 3 km changed nothing: the control is dead"
+        );
     }
 
     #[test]

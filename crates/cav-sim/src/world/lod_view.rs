@@ -325,6 +325,11 @@ pub struct LodFrame {
     /// For a tower's or towers' view: the entries to draw, `(level, key)` (level 0 a chunk's mesh,
     /// above a brick), in key order; none for the camera's.
     pub list: Option<Vec<Entry>>,
+    /// For the camera's view: the cut the pane draws, `(level, key)`, a partition of the world's
+    /// matter ([`super::cut`], made by the engine's streaming for the camera's eye: `TASK-S25-63`);
+    /// none when the pane's view has a [`Self::list`] or the streaming has no cut for it (the
+    /// renderer then draws the camera's clipmap). The renderer draws it as it draws a list.
+    pub cut: Option<Vec<Entry>>,
     /// The overlay's boxes, at most [`MAX_OVERLAY_NODES`].
     pub boxes: Vec<LodBox>,
     /// The levels drawn by the overlay, finest first, for its legend.

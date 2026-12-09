@@ -37,6 +37,7 @@ impl Mesher {
         _cells: Arc<ChunkCells>,
         _neighbours: [Option<Arc<ChunkCells>>; 6],
         _around: [bool; 6],
+        _ao: bool,
         _prof_ctx: cav_prof::Context,
     ) {
     }

@@ -191,3 +191,21 @@ beyond the glow itself.
 **Holds it:** `flat_tests.rs` (`the_twin_is_within_two_to_the_minus_ten_of_the_reference`, wrong-cosine control),
 `light_volume/tests.rs` (scrolling, unsnapped and dither controls, 60 fixed frames, seam step, shaders valid in
 naga) and, on a GPU, `cav-render/tests/gpu_light.rs`.
+
+## Shadows in the light volume (TASK-S21-11)
+
+The volume is shadowed once it is given the world's solid voxels; a material needs nothing for it.
+
+1. `LightVolume::set_shadows(Some(source))`, `source(lo, hi)` listing the solid voxels in the half-open voxel box
+   `lo..hi` (a sparse world's occupancy: it costs what it holds). `None` switches the shadows off (the light passes
+   through everything). The windows follow the clipmap by themselves; an edit that changes the world needs
+   `set_shadows` again until the incremental relight (S21-13).
+2. `set_ray_cap(Some(rays))` caps the shadow rays of a frame's fill; call `LightVolume::submitted()` after each
+   submit (it asks for the counts) and show `LightVolume::notes()` as badges. A cap only delays cells.
+3. A change to the march or the rule goes in **three** places that must agree: `light/shadow.rs` (`BlockGrid::cast`),
+   `light/flat.rs` (`cut`, `add_leaf`, `nth_face`) and `light_volume.wgsl` (`shadow_ray`, `nth_face`, `cut`).
+
+**Holds it:** `shadow_tests.rs` (the march is the shared ray query at every ray, tie control), `flat_shadow_tests.rs`
+(the twin is the reference, pillar, wall, penumbra with one-ray controls), `light_shadow_tests.rs` (the cap and its badge,
+the window follows the world) and, on a GPU, `cav-render/tests/gpu_light_shadow.rs` (set `CAV_LIGHT_PICTURES=<dir>`
+for pictures of the volume lit and unlit).

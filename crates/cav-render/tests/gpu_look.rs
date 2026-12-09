@@ -5,12 +5,13 @@
 //! 1. **The data look ignores the emitters.** A lit cube beside a lamp, the light volume filled and
 //!    attached to the world, drawn (a) with no look chosen, (b) in the data look, (c) with the
 //!    volume never attached: the three pictures are **byte for byte equal**.
-//! 2. **The beauty look shows them.** The same scene in the beauty look differs from (a) in at
+//! 2. **A look with the emitter layer shows them.** The same scene in that look (the beauty look less its
+//!    daylight layer, TASK-S21-02) differs from (a) in at
 //!    least 200 pixels, none of them darker (light only adds), and the difference is on the face
 //!    the lamp is beside (the left half of the picture holds all of it). *Control:* a draw that
 //!    ignored the look (criterion 1 failing) or a beauty look that did nothing (criterion 2's count
 //!    of zero) fails these two.
-//! 3. **The scene's look is the pane's default, and a pane's own wins.** A scene in the beauty
+//! 3. **The scene's look is the pane's default, and a pane's own wins.** A scene in that
 //!    look with a pane that chose nothing is byte for byte the beauty picture of 2; the same scene
 //!    with the pane in the data look is the picture of 1.
 //! 4. **A flat draw has no light to add to.** The flat style in the beauty look equals the flat
@@ -141,15 +142,19 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     let mut volume = LightVolume::new(&gpu, PITCH);
     volume.set_scene(&gpu, &light.flatten()).unwrap();
     let eye = eye_of(&view(DrawStyle::Shaded, None));
-    for _ in 0..8 {
+    let mut settled = false;
+    for _ in 0..64 {
         let mut encoder =
             gpu.device.create_command_encoder(&cav_gpu::wgpu::CommandEncoderDescriptor::default());
         let fills = volume.update(&gpu, &mut encoder, eye, 1 << 22, &|_, _| false);
         gpu.queue.submit([encoder.finish()]);
         if fills.is_empty() {
+            settled = true;
             break;
         }
     }
+    assert!(settled, "the light volume must finish filling all three levels");
+    volume.set_fetch(&gpu, &volume.fetch_for([0.0; 3]));
     gpu.wait_idle().unwrap();
 
     // 1. The data look ignores the emitters.
@@ -160,11 +165,15 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     assert_eq!(chosen_nothing, never_attached, "no look chosen: the volume must not light the world");
     assert_eq!(data, never_attached, "the data look must be the picture of a world without emitters");
 
-    // 2. The beauty look shows them, and only adds.
-    let beauty =
-        picture(&gpu, &renderer, Some(&volume), &scene, &view(DrawStyle::Shaded, Some(LookSpec::beauty())));
+    // 2. A look with the emitter layer shows them, and only adds. (The emitter layer alone: the
+    // beauty look also has the daylight layer of TASK-S21-02, which shifts every colour and is
+    // held by `gpu_daylight.rs`.)
+    let emitters = LookSpec { emitter_light: true, ..LookSpec::data() };
+    let beauty = picture(&gpu, &renderer, Some(&volume), &scene, &view(DrawStyle::Shaded, Some(emitters)));
     let (mut changed, mut darker, mut right_half) = (0, 0, 0);
-    for (i, (b, a)) in beauty.as_chunks::<4>().0.iter().zip(chosen_nothing.as_chunks::<4>().0).enumerate() {
+    for (i, (b, a)) in
+        beauty.as_chunks::<4>().0.iter().zip(chosen_nothing.as_chunks::<4>().0.iter()).enumerate()
+    {
         if b[..3] != a[..3] {
             changed += 1;
             right_half += usize::from(i % SIZE[0] as usize >= SIZE[0] as usize / 2);
@@ -174,12 +183,13 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     eprintln!(
         "beauty differs from the data look in {changed} pixels ({right_half} in the right half), {darker} darker"
     );
+    assert_eq!(right_half, 0, "the lamp is on the left; no pixel on the right half should change");
     assert!(changed >= 200, "the beauty look must show the lamp's light: {changed} pixels differ");
     assert_eq!(darker, 0, "light only adds");
 
     // 3. The scene's look is the pane's default; a pane's own look wins.
     let mut lit_scene = scene.clone();
-    lit_scene.look = LookSpec::beauty();
+    lit_scene.look = emitters;
     let follows = picture(&gpu, &renderer, Some(&volume), &lit_scene, &view(DrawStyle::Shaded, None));
     assert_eq!(follows, beauty, "a pane with no look follows the scene's");
     let own =

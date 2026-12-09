@@ -633,9 +633,11 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
                 && let Some(voxels) = frame.voxels
             {
                 notes.extend(voxels.notes.iter().cloned());
-                // A look that shifts colours over a colour map (a field's, a material legend's).
-                let map_shown = voxels.range.is_some() || !voxels.materials.is_empty();
-                notes.extend(frame.view.effective_look(frame.scene).badge(map_shown));
+            }
+            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06).
+            if let Ok(frame) = shell.engine.frame(pane) {
+                let world_drawn = frame.world.is_some_and(|w| w.grid.is_some());
+                notes.extend(cav_render::look::badge(frame.view, frame.scene, world_drawn));
             }
         }
         PaneContent::Signal | PaneContent::Periodogram => match shell.engine.signal() {
