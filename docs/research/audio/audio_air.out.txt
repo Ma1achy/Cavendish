@@ -1,0 +1,30 @@
+A1  T_c  band Hz   code dB/km   table [S]   error
+     10      63       0.121       0.1    +21.3% 
+     10     125       0.406       0.4     +1.6% 
+     10     250       1.038       1.0     +3.8% 
+     10     500       1.924       1.9     +1.3% 
+     10    1000       3.658       3.7     -1.1% 
+     10    2000       9.702       9.7     +0.0% 
+     10    4000      33.059      32.8     +0.8% 
+     10    8000     118.382     117.0     +1.2% 
+     20      63       0.089       0.1    -10.6% 
+     20     125       0.335       0.3    +11.7% 
+     20     250       1.124       1.1     +2.2% 
+     20     500       2.791       2.8     -0.3% 
+     20    1000       4.978       5.0     -0.4% 
+     20    2000       9.039       9.0     +0.4% 
+     20    4000      23.086      22.9     +0.8% 
+     20    8000      77.633      76.6     +1.3% 
+A1 all within the stated bound: True
+A1 control 4 kHz, 20 C: no nitrogen term 18.52 (-19.8%); RH 70 read as 0.7 7.06 (-69.4%)
+A1 other climates, 1 kHz and 4 kHz dB/km: [0 C 80% -> 4.06, 49.2] [10 C 70% -> 3.66, 33.1] [20 C 30% -> 5.01, 48.9] [20 C 70% -> 4.98, 23.1] [30 C 70% -> 7.41, 23.2] [35 C 20% -> 6.82, 39.7] 
+A2 dB per doubling (pressure 1/r): [6.0206 6.0206 6.0206]  control intensity-law 1/r gives 3.01
+A3 c(20 C) = 343.21 m/s, dc/dT = 0.585 m/s per K, c(0 C) = 331.3
+A4 g = -0.50 1/s: R = 686 m; height after 300 m = +69.039 m (closed form +69.039); max |err| 4.97e-13 m; a straight ray misses by 69.04 m
+A4 g = +0.50 1/s: R = 686 m; height after 300 m = -69.039 m (closed form -69.039); max |err| 4.97e-13 m; a straight ray misses by 69.04 m
+A4 g = -0.05 1/s: R = 6864 m; height after 1000 m = +73.260 m (closed form +73.260); max |err| 3.71e-12 m; a straight ray misses by 73.26 m
+A5 effective-speed gradients and the lateral bend of a horizontal ray, z = L^2 /(2R):
+    1 K/m of temperature (extreme plume): R =     572 m; bend over 20 m  34.97 cm, over 500 m  218.5 m
+    0.1 K/m (stratified hall): R =    5720 m; bend over 20 m   3.50 cm, over 500 m   21.9 m
+    wind shear 0.2 /s (windy day, near ground): R =    1716 m; bend over 20 m  11.66 cm, over 500 m   72.8 m
+    wind shear 0.02 /s (calm): R =   17160 m; bend over 20 m   1.17 cm, over 500 m    7.3 m
