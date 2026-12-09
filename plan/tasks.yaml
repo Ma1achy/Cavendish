@@ -919,6 +919,7 @@
   title: "Sun shadows: one ray per pixel through a camera-centred coarse occupancy volume, capped per frame (measure first)"
 - id: TASK-S21-04
   milestone: S21
+  status: done
   title: "Sky: an analytic gradient now; a scattering atmosphere (Hillaire 2020) with the planet world"
 - id: TASK-S21-05
   milestone: S21

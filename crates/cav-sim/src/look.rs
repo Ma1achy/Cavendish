@@ -72,6 +72,14 @@ pub struct LookSpec {
     /// untouched. Off in the data look, so a colour map is exact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub voxel_colour: bool,
+    /// Sky dome on uncovered background pixels (`depth == 0.0` in Reversed-Z, where nothing in the
+    /// scene or world drew; TASK-S21-04, `docs/research/voxel-lighting.md` §6,
+    /// `docs/research/atmosphere.md` §4, §8.5, §10): Hillaire 2020's `SkyViewLut` scattering dome
+    /// (or the analytic Rayleigh-plus-solar gradient) in photometric unit whites, passed through
+    /// the Khronos PBR Neutral curve when `daylight` is on. Off in the data look, keeping the flat
+    /// background clear byte for byte; does not shift any surface or colour-map legend colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sky: bool,
 }
 
 impl LookSpec {
@@ -79,23 +87,30 @@ impl LookSpec {
     /// under the key light the world has always had; the same bytes as before looks existed.
     #[must_use]
     pub const fn data() -> Self {
-        Self { emitter_light: false, ambient_occlusion: false, daylight: false, voxel_colour: false }
+        Self {
+            emitter_light: false,
+            ambient_occlusion: false,
+            daylight: false,
+            voxel_colour: false,
+            sky: false,
+        }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true, ambient_occlusion: true, daylight: true, voxel_colour: true }
+        Self { emitter_light: true, ambient_occlusion: true, daylight: true, voxel_colour: true, sky: true }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 4] {
+    pub fn layers(&self) -> [Layer; 5] {
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
             Layer { name: "daylight", on: self.daylight, shifts_colours: true },
             Layer { name: "voxel_colour", on: self.voxel_colour, shifts_colours: true },
+            Layer { name: "sky", on: self.sky, shifts_colours: false },
         ]
     }
 
@@ -164,20 +179,25 @@ mod tests {
         assert!(!LookSpec::beauty().is_data());
         assert_eq!(
             serde_json::to_string(&LookSpec::beauty()).unwrap(),
-            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true}"#
+            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true}"#
         );
         // Each layer writes only itself.
         let only = LookSpec { daylight: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&only).unwrap(), r#"{"daylight":true}"#);
+        let sky_only = LookSpec { sky: true, ..LookSpec::data() };
+        assert_eq!(serde_json::to_string(&sky_only).unwrap(), r#"{"sky":true}"#);
     }
 
     #[test]
     fn both_looks_round_trip_and_an_old_file_reads_as_data() {
-        for look in [LookSpec::data(), LookSpec::beauty()] {
+        for look in [LookSpec::data(), LookSpec::beauty(), LookSpec { sky: true, ..LookSpec::data() }] {
             let text = serde_json::to_string(&look).unwrap();
             assert_eq!(serde_json::from_str::<LookSpec>(&text).unwrap(), look);
+            let ron_text = ron::to_string(&look).unwrap();
+            assert_eq!(ron::from_str::<LookSpec>(&ron_text).unwrap(), look);
         }
         assert_eq!(serde_json::from_str::<LookSpec>("{}").unwrap(), LookSpec::data());
+        assert_eq!(ron::from_str::<LookSpec>("()").unwrap(), LookSpec::data());
         // A typo in a file is refused, not read as the data look.
         assert!(serde_json::from_str::<LookSpec>(r#"{"emiter_light":true}"#).is_err());
     }
@@ -206,9 +226,20 @@ mod tests {
         // The data look never shows it, with or without a colour map.
         assert_eq!(LookSpec::data().badge(true), None);
         assert_eq!(LookSpec::data().badge(false), None);
-        // The beauty look shows it over a colour map, and not over none.
-        assert!(LookSpec::beauty().badge(true).is_some_and(|b| b.starts_with("lit: colours shifted")));
+        // The beauty look shows it over a colour map, and not over none, listing only layers that
+        // shift surface colours (so `sky`, which only paints `depth == 0.0` background pixels, is
+        // omitted from the colour-shift list).
+        let beauty_badge = LookSpec::beauty().badge(true).expect("beauty shifts surface colours");
+        assert!(beauty_badge.starts_with("lit: colours shifted"));
+        assert!(!beauty_badge.contains("sky"), "{beauty_badge}");
         assert_eq!(LookSpec::beauty().badge(false), None);
+        // Sky alone paints background pixels where nothing drew, so it never shifts a colour map.
+        let sky_only = LookSpec { sky: true, ..LookSpec::data() };
+        assert!(!sky_only.is_data() && !sky_only.shifts_colours());
+        assert_eq!(sky_only.badge(true), None);
+        // Control: daylight shifts surface colours and turns the badge on.
+        let daylight_only = LookSpec { daylight: true, ..LookSpec::data() };
+        assert!(daylight_only.shifts_colours() && daylight_only.badge(true).is_some());
     }
 
     #[test]

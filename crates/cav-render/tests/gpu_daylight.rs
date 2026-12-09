@@ -211,7 +211,10 @@ fn gpu_the_fog_fades_to_the_sky() {
     let renderer = Renderer::new(&gpu);
     let albedo = ALBEDO.map(decode);
     let normal = [1.0, 0.0, 0.0];
-    let east = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    // Scoped to `sky: false` so `TASK-S21-02`'s legacy exponential distance fog is tested against
+    // its flat `Daylight.horizon` background clear; `LookSpec::beauty()` now also enables the
+    // `TASK-S21-04` sky dome, tested in `gpu_sky.rs`.
+    let east = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec { sky: false, ..LookSpec::beauty() }));
 
     // 3. The twin's fog; control: none.
     let misty = Daylight { fog_density: 0.1, ..Daylight::BEAUTY };
