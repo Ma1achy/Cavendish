@@ -1,0 +1,689 @@
+//! Deterministic multi-source renderer, plain per-tick control snapshots, in-memory PCM/WAV byte
+//! encoding and the `SA-7` byte-identity harness (`docs/research/audio.md` §3.4, §6.1, §6.2, §9.1).
+
+use std::collections::BTreeMap;
+
+use cav_core::cadence::keyed;
+use cav_core::maths::{Pose, Vec3};
+
+use crate::{
+    AudioError, BLOCK_LEN, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine,
+    EAR_BANDS, EarBands, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES, MAX_SOURCES, Ramp, SAMPLE_RATE_HZ,
+    SoundSource, SourceId, StereoFrame, fnv1a_64, min_ramp_samples_for_rate, portable_rint_i64,
+    ring::BlockRing,
+};
+
+/// Target DSP parameters for one [`SoundSource`] during a `1 024`-sample [`ControlTick`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceParams {
+    /// Identifier of the target [`SoundSource`].
+    pub id: SourceId,
+    /// Broadband linear gain (`>= 0`, dimensionless; smoothed by a `>= 30 ms` [`Ramp`]).
+    pub gain: f64,
+    /// Per-octave-band linear gains (`63 Hz … 8 kHz`, dimensionless; smoothed per band).
+    pub band_gains: [f64; EAR_BANDS],
+    /// Target propagation delay in samples (`0 ..= max_delay_samples`; interpolated across the
+    /// `1 024`-sample control tick).
+    pub delay_samples: f64,
+    /// Equal-power stereo pan in `[-1.0, 1.0]` (`-1.0` hard left, `0.0` centre, `+1.0` hard right;
+    /// smoothed by a `>= 30 ms` [`Ramp`] and evaluated via [`cav_core::trig::sin_cos_turns`]).
+    pub pan: f64,
+    /// Fractional delay-line interpolation rule (`Cubic` or `Sinc16`).
+    pub delay_kind: DelayKind,
+}
+
+impl SourceParams {
+    /// Unity-gain, zero-delay, centre-panned parameters for `id`.
+    #[must_use]
+    pub const fn unity(id: SourceId) -> Self {
+        Self {
+            id,
+            gain: 1.0,
+            band_gains: [1.0; EAR_BANDS],
+            delay_samples: 0.0,
+            pan: 0.0,
+            delay_kind: DelayKind::Cubic,
+        }
+    }
+}
+
+/// Sample-accurate event extracted from the engine's event log and handed to `cav-audio` for a
+/// tick (`docs/research/audio.md` §3.4, §9.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AudioEvent {
+    /// Adds an exact dry impulse `amplitude` to `source_id` at `sample_index`.
+    Impulse {
+        /// Target source voice.
+        source_id: SourceId,
+        /// Exact audio sample index on the audio sample clock.
+        sample_index: u64,
+        /// Linear impulse amplitude added before the voice's delay line.
+        amplitude: f64,
+    },
+    /// Retargets `source_id`'s broadband gain ramp starting at `sample_index`.
+    GainTarget {
+        /// Target source voice.
+        source_id: SourceId,
+        /// Exact audio sample index at which the ramp begins.
+        sample_index: u64,
+        /// New linear gain target.
+        gain: f64,
+    },
+}
+
+impl AudioEvent {
+    /// Target [`SourceId`] of this event.
+    #[must_use]
+    pub const fn source_id(&self) -> SourceId {
+        match *self {
+            Self::Impulse { source_id, .. } | Self::GainTarget { source_id, .. } => source_id,
+        }
+    }
+
+    /// Audio sample index at which this event fires.
+    #[must_use]
+    pub const fn sample_index(&self) -> u64 {
+        match *self {
+            Self::Impulse { sample_index, .. } | Self::GainTarget { sample_index, .. } => sample_index,
+        }
+    }
+}
+
+/// Plain per-tick control-plane snapshot keyed by [`ControlTick`] (`1 024` samples = `21.333 ms`
+/// at `48 kHz`), carrying no `cav-engine` types (`docs/research/audio.md` §6.1, §9.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickSnapshot {
+    /// Control tick index (`sample_start = tick.0 * 1 024`).
+    pub tick: ControlTick,
+    /// Interpolated world-frame listener pose at `tick` (`x` east, `y` north, `z` up, metres).
+    pub listener_pose: Pose,
+    /// Per-source target parameters for `tick`.
+    pub sources: Vec<SourceParams>,
+    /// Sample-accurate events falling within `[tick.sample_start(), (tick + 1).sample_start())`.
+    pub events: Vec<AudioEvent>,
+}
+
+impl TickSnapshot {
+    /// Empty snapshot at `tick` with listener at the world origin.
+    #[must_use]
+    pub const fn empty(tick: ControlTick) -> Self {
+        Self { tick, listener_pose: Pose::at(Vec3::ZERO), sources: Vec::new(), events: Vec::new() }
+    }
+}
+
+/// Logged record when the real-time audio plane reaches a `1 024`-sample [`ControlTick`] boundary
+/// before the control plane has delivered that tick's [`TickSnapshot`] (`docs/research/audio.md`
+/// §6.1 rule 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateTickEvent {
+    /// Missing control tick that held the previous tick's parameters.
+    pub tick: ControlTick,
+    /// Audio sample index (`tick.0 * 1 024`) at which the late tick was detected.
+    pub sample_index: u64,
+}
+
+/// Configuration for [`AudioRenderer`] and offline rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderConfig {
+    /// Audio sample rate, hertz (`48 000 Hz` default).
+    pub sample_rate_hz: u32,
+    /// Parameter ramp length, samples (`>= 30 ms`, i.e. `>= 1 440` at `48 kHz`).
+    pub ramp_samples: usize,
+    /// Maximum propagation delay per voice, samples (`<= MAX_DELAY_SAMPLES`).
+    pub max_delay_samples: usize,
+    /// Worker thread count for parallel per-voice block synthesis (`1` runs inline with no threads
+    /// spawned; `>= 2` partitions voices across `std::thread::scope` and reduces in `SourceId`
+    /// order).
+    pub threads: usize,
+    /// Whether reaching a [`ControlTick`] with no queued [`TickSnapshot`] logs a [`LateTickEvent`].
+    pub track_late_ticks: bool,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate_hz: SAMPLE_RATE_HZ,
+            ramp_samples: DEFAULT_RAMP_SAMPLES,
+            max_delay_samples: 8_192,
+            threads: 1,
+            track_late_ticks: false,
+        }
+    }
+}
+
+impl RenderConfig {
+    /// Validates all fields against sample-rate, ramp (`>= 30 ms`) and delay bounds.
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] when `sample_rate_hz == 0`, `ramp_samples < 30 ms`, or
+    /// `max_delay_samples > MAX_DELAY_SAMPLES`.
+    pub fn validate(&self) -> Result<(), AudioError> {
+        if self.sample_rate_hz == 0 {
+            return Err(AudioError::InvalidSampleRate { sample_rate_hz: self.sample_rate_hz });
+        }
+        let min_samples = min_ramp_samples_for_rate(self.sample_rate_hz);
+        if self.ramp_samples < min_samples {
+            return Err(AudioError::RampTooShort { requested_samples: self.ramp_samples, min_samples });
+        }
+        if self.max_delay_samples > MAX_DELAY_SAMPLES {
+            return Err(AudioError::DelayTooLong {
+                requested_samples: self.max_delay_samples,
+                max_samples: MAX_DELAY_SAMPLES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Completed stereo buffer produced by an offline or callback-chunked render, with in-memory byte
+/// encoders (zero I/O dependency).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderedAudio {
+    /// Sample rate in hertz.
+    pub sample_rate_hz: u32,
+    /// Left channel samples (`f64`, linear amplitude).
+    pub left: Vec<f64>,
+    /// Right channel samples (`f64`, linear amplitude; same length as `left`).
+    pub right: Vec<f64>,
+    /// Late control ticks encountered during rendering (empty for offline and on-time live runs).
+    pub late_ticks: Vec<LateTickEvent>,
+}
+
+impl RenderedAudio {
+    /// Number of rendered stereo frames.
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.left.len()
+    }
+
+    /// Interleaved `(left, right)` IEEE-754 little-endian `f64` bytes (`16` bytes per stereo
+    /// frame), exposing every bit of the internal `f64` stream for `SA-7`.
+    #[must_use]
+    pub fn to_f64_le_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.left.len() * 16);
+        for (&l, &r) in self.left.iter().zip(self.right.iter()) {
+            bytes.extend_from_slice(&l.to_le_bytes());
+            bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// 64-bit FNV-1a digest of [`Self::to_f64_le_bytes`].
+    #[must_use]
+    pub fn digest_f64_fnv1a(&self) -> u64 {
+        fnv1a_64(&self.to_f64_le_bytes())
+    }
+
+    /// Encodes the stereo buffer into an in-memory 24-bit signed PCM RIFF/WAVE file (`Vec<u8>`,
+    /// clamping full scale to `[-1.0, 1.0]`, ties-to-even rounding via `+ - *` only).
+    #[must_use]
+    pub fn to_wav_pcm24_bytes(&self) -> Vec<u8> {
+        const CHANNELS: u16 = 2;
+        const BITS_PER_SAMPLE: u16 = 24;
+        const BYTES_PER_SAMPLE: u32 = 3;
+        const SCALE: f64 = 8_388_607.0; // 2^23 - 1
+
+        let frames = self.left.len();
+        let data_bytes = (frames as u32).saturating_mul(u32::from(CHANNELS)).saturating_mul(BYTES_PER_SAMPLE);
+        let riff_size = 36u32.saturating_add(data_bytes);
+        let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
+        let byte_rate = self.sample_rate_hz.saturating_mul(u32::from(block_align));
+
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM format tag = 1
+        out.extend_from_slice(&CHANNELS.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate_hz.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+
+        for (&l, &r) in self.left.iter().zip(self.right.iter()) {
+            for sample in [l, r] {
+                let clamped = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+                let q = portable_rint_i64(clamped * SCALE).clamp(-8_388_608, 8_388_607) as i32;
+                let le = q.to_le_bytes();
+                out.push(le[0]);
+                out.push(le[1]);
+                out.push(le[2]);
+            }
+        }
+        out
+    }
+}
+
+/// Per-source stateful DSP voice owned by [`AudioRenderer`].
+#[derive(Clone, Debug)]
+struct VoiceState {
+    source: SoundSource,
+    delay_line: DelayLine,
+    delay_kind: DelayKind,
+    delay_current: f64,
+    delay_step_per_sample: f64,
+    delay_steps_left: usize,
+    delay_target: f64,
+    bands: EarBands,
+    gain_ramp: Ramp,
+    band_ramps: [Ramp; EAR_BANDS],
+    pan_ramp: Ramp,
+    pending_events: Vec<AudioEvent>,
+    scratch_block: [StereoFrame; BLOCK_LEN],
+}
+
+impl VoiceState {
+    fn try_new(source: SoundSource, config: &RenderConfig) -> Result<Self, AudioError> {
+        let sr = config.sample_rate_hz;
+        let ramp = config.ramp_samples;
+        let gain_ramp = Ramp::try_new(1.0, ramp, sr)?;
+        let unit_band = Ramp::try_new(1.0, ramp, sr)?;
+        let pan_ramp = Ramp::try_new(0.0, ramp, sr)?;
+        Ok(Self {
+            source,
+            delay_line: DelayLine::try_new(config.max_delay_samples)?,
+            delay_kind: DelayKind::Cubic,
+            delay_current: 0.0,
+            delay_step_per_sample: 0.0,
+            delay_steps_left: 0,
+            delay_target: 0.0,
+            bands: EarBands::new_octave(f64::from(sr)),
+            gain_ramp,
+            band_ramps: [unit_band; EAR_BANDS],
+            pan_ramp,
+            pending_events: Vec::new(),
+            scratch_block: [StereoFrame::ZERO; BLOCK_LEN],
+        })
+    }
+
+    fn apply_tick_params(&mut self, params: &SourceParams, snap_initial: bool) {
+        self.delay_kind = params.delay_kind;
+        let clamped_delay = params.delay_samples.clamp(0.0, self.delay_line.max_delay_samples() as f64);
+        let clamped_pan = params.pan.clamp(-1.0, 1.0);
+        let clamped_gain = if params.gain.is_finite() && params.gain >= 0.0 { params.gain } else { 0.0 };
+        if snap_initial {
+            self.gain_ramp.snap(clamped_gain);
+            for (r, &g) in self.band_ramps.iter_mut().zip(params.band_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            self.pan_ramp.snap(clamped_pan);
+            self.delay_current = clamped_delay;
+            self.delay_target = clamped_delay;
+            self.delay_step_per_sample = 0.0;
+            self.delay_steps_left = 0;
+        } else {
+            self.gain_ramp.set_target(clamped_gain);
+            for (r, &g) in self.band_ramps.iter_mut().zip(params.band_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            self.pan_ramp.set_target(clamped_pan);
+            self.delay_target = clamped_delay;
+            let delta = clamped_delay - self.delay_current;
+            if delta == 0.0 {
+                self.delay_step_per_sample = 0.0;
+                self.delay_steps_left = 0;
+            } else {
+                self.delay_step_per_sample = delta / (CONTROL_TICK_SAMPLES as f64);
+                self.delay_steps_left = CONTROL_TICK_SAMPLES as usize;
+            }
+        }
+    }
+
+    fn render_block(&mut self, block_start: u64, sample_rate_hz: u32) {
+        for (q, slot) in self.scratch_block.iter_mut().enumerate() {
+            let sample_u64 = block_start + (q as u64);
+            let sample_i64 = sample_u64 as i64;
+
+            let mut event_impulse = 0.0;
+            if !self.pending_events.is_empty() {
+                for ev in &self.pending_events {
+                    if ev.sample_index() == sample_u64 {
+                        match *ev {
+                            AudioEvent::Impulse { amplitude, .. } => {
+                                event_impulse += amplitude;
+                            }
+                            AudioEvent::GainTarget { gain, .. } => {
+                                self.gain_ramp.set_target(gain.max(0.0));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dry = self.source.sample_at(sample_i64, sample_rate_hz) + event_impulse;
+            self.delay_line.push(dry);
+
+            let delay_now = if self.delay_steps_left > 0 {
+                let d = self.delay_current;
+                self.delay_current += self.delay_step_per_sample;
+                self.delay_steps_left -= 1;
+                if self.delay_steps_left == 0 {
+                    self.delay_current = self.delay_target;
+                }
+                d
+            } else {
+                self.delay_target
+            };
+
+            let delayed = self.delay_line.read(delay_now, self.delay_kind);
+
+            let mut band_gains = [1.0; EAR_BANDS];
+            for (dst, ramp) in band_gains.iter_mut().zip(self.band_ramps.iter_mut()) {
+                *dst = ramp.next_sample();
+            }
+            let filtered = self.bands.process(delayed, &band_gains);
+            let gain = self.gain_ramp.next_sample();
+            let mono = filtered * gain;
+
+            // Equal-power stereo pan via portable sin_cos_turns: angle in [0, 1/4] turn.
+            let pan = self.pan_ramp.next_sample();
+            let pan_turns = (pan + 1.0) * 0.125;
+            let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
+            *slot = StereoFrame::new(mono * left_w, mono * right_w);
+        }
+        if !self.pending_events.is_empty() {
+            let block_end = block_start + (BLOCK_LEN as u64);
+            self.pending_events.retain(|ev| ev.sample_index() >= block_end);
+        }
+    }
+}
+
+/// Deterministic fixed-block audio renderer bridging [`ControlTick`] snapshots and [`SoundSource`]
+/// voices to arbitrary host callback sizes via [`BlockRing`].
+pub struct AudioRenderer {
+    config: RenderConfig,
+    voices: Vec<VoiceState>,
+    snapshots: BTreeMap<ControlTick, TickSnapshot>,
+    listener_pose: Pose,
+    late_ticks: Vec<LateTickEvent>,
+    ring: BlockRing,
+}
+
+impl AudioRenderer {
+    /// Creates a validated renderer for `sources` (sorted internally by ascending [`SourceId`]).
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `config` fails validation or `sources.len() > MAX_SOURCES`.
+    pub fn try_new(sources: Vec<SoundSource>, config: RenderConfig) -> Result<Self, AudioError> {
+        config.validate()?;
+        if sources.len() > MAX_SOURCES {
+            return Err(AudioError::TooManySources { count: sources.len(), max: MAX_SOURCES });
+        }
+        let mut sorted = sources;
+        sorted.sort_by_key(SoundSource::id);
+        // Deduplicate by SourceId (keeping the last definition if a caller passed duplicates) so
+        // SourceId order is strictly ascending.
+        sorted.dedup_by_key(|s| s.id());
+
+        let mut voices = Vec::with_capacity(sorted.len());
+        for src in sorted {
+            voices.push(VoiceState::try_new(src, &config)?);
+        }
+        Ok(Self {
+            config,
+            voices,
+            snapshots: BTreeMap::new(),
+            listener_pose: Pose::at(Vec3::ZERO),
+            late_ticks: Vec::new(),
+            ring: BlockRing::new(),
+        })
+    }
+
+    /// Queues a control-plane [`TickSnapshot`] keyed by its [`ControlTick`].
+    pub fn submit_snapshot(&mut self, snapshot: TickSnapshot) {
+        self.snapshots.insert(snapshot.tick, snapshot);
+    }
+
+    /// Most recent listener [`Pose`] applied on a control-tick boundary.
+    #[must_use]
+    pub const fn listener_pose(&self) -> Pose {
+        self.listener_pose
+    }
+
+    /// Late control ticks logged so far.
+    #[must_use]
+    pub fn late_ticks(&self) -> &[LateTickEvent] {
+        &self.late_ticks
+    }
+
+    /// Stated fixed software latency in stereo frames (`128` samples).
+    #[must_use]
+    pub const fn latency_samples(&self) -> usize {
+        self.ring.latency_samples()
+    }
+
+    /// Renders `output.len()` stereo frames for a host device callback of arbitrary length,
+    /// stepping internal DSP strictly in [`BLOCK_LEN`] (`128`-sample) blocks.
+    pub fn render_callback(&mut self, output: &mut [StereoFrame]) {
+        let config = self.config;
+        let voices = &mut self.voices;
+        let snapshots = &mut self.snapshots;
+        let listener_pose = &mut self.listener_pose;
+        let late_ticks = &mut self.late_ticks;
+
+        self.ring.pull_callback(output, |block_start, out_block| {
+            if block_start % CONTROL_TICK_SAMPLES == 0 {
+                let tick = ControlTick(block_start / CONTROL_TICK_SAMPLES);
+                let snap_initial = block_start == 0;
+                if let Some(snapshot) = snapshots.remove(&tick) {
+                    *listener_pose = snapshot.listener_pose;
+                    for params in &snapshot.sources {
+                        if let Ok(idx) = voices.binary_search_by_key(&params.id, |v| v.source.id()) {
+                            voices[idx].apply_tick_params(params, snap_initial);
+                        }
+                    }
+                    for ev in snapshot.events {
+                        if let Ok(idx) = voices.binary_search_by_key(&ev.source_id(), |v| v.source.id()) {
+                            voices[idx].pending_events.push(ev);
+                        }
+                    }
+                } else if config.track_late_ticks {
+                    late_ticks.push(LateTickEvent { tick, sample_index: block_start });
+                }
+            }
+
+            let sr = config.sample_rate_hz;
+            let threads = config.threads.max(1);
+            if threads <= 1 || voices.len() <= 1 {
+                for voice in voices.iter_mut() {
+                    voice.render_block(block_start, sr);
+                }
+            } else {
+                let workers = threads.min(voices.len());
+                let chunk_len = voices.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for chunk in voices.chunks_mut(chunk_len) {
+                        scope.spawn(move || {
+                            for voice in chunk {
+                                voice.render_block(block_start, sr);
+                            }
+                        });
+                    }
+                });
+            }
+
+            out_block.fill(StereoFrame::ZERO);
+            for voice in voices.iter() {
+                for (dst, &src) in out_block.iter_mut().zip(voice.scratch_block.iter()) {
+                    *dst += src;
+                }
+            }
+        });
+    }
+
+    /// Renders `total_frames` stereo frames offline in fixed `128`-frame requests.
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `total_frames > MAX_OFFLINE_FRAMES` or `config` is invalid.
+    pub fn render_offline(
+        sources: Vec<SoundSource>,
+        snapshots: Vec<TickSnapshot>,
+        total_frames: usize,
+        config: RenderConfig,
+    ) -> Result<RenderedAudio, AudioError> {
+        Self::render_with_callbacks(sources, snapshots, total_frames, &[BLOCK_LEN], config)
+    }
+
+    /// Renders `total_frames` stereo frames by driving [`Self::render_callback`] with the cycling
+    /// sequence `callback_sizes` (for example `&[1]`, `&[64]`, `&[480]`, `&[1500]` or a random
+    /// sequence in `1 ..= 1 500`).
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `total_frames > MAX_OFFLINE_FRAMES`, `callback_sizes` is empty or
+    /// contains `0`, `sources.len() > MAX_SOURCES`, or `config` fails validation.
+    pub fn render_with_callbacks(
+        sources: Vec<SoundSource>,
+        snapshots: Vec<TickSnapshot>,
+        total_frames: usize,
+        callback_sizes: &[usize],
+        config: RenderConfig,
+    ) -> Result<RenderedAudio, AudioError> {
+        if total_frames > MAX_OFFLINE_FRAMES {
+            return Err(AudioError::TooManyFrames {
+                requested_frames: total_frames,
+                max_frames: MAX_OFFLINE_FRAMES,
+            });
+        }
+        if callback_sizes.is_empty() || callback_sizes.contains(&0) {
+            return Err(AudioError::InvalidCallbackSizes);
+        }
+        let mut renderer = Self::try_new(sources, config)?;
+        for snap in snapshots {
+            renderer.submit_snapshot(snap);
+        }
+
+        let mut frames = vec![StereoFrame::ZERO; total_frames];
+        let mut drawn = 0usize;
+        let mut cb_idx = 0usize;
+        while drawn < total_frames {
+            let ask = callback_sizes[cb_idx % callback_sizes.len()].min(total_frames - drawn);
+            cb_idx += 1;
+            renderer.render_callback(&mut frames[drawn..drawn + ask]);
+            drawn += ask;
+        }
+
+        let mut left = Vec::with_capacity(total_frames);
+        let mut right = Vec::with_capacity(total_frames);
+        for f in frames {
+            left.push(f.left);
+            right.push(f.right);
+        }
+        Ok(RenderedAudio {
+            sample_rate_hz: config.sample_rate_hz,
+            left,
+            right,
+            late_ticks: renderer.late_ticks,
+        })
+    }
+}
+
+/// Summary returned by [`verify_byte_identity`] (`SA-7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByteIdentityReport {
+    /// FNV-1a 64-bit digest of the reference IEEE-754 `f64` interleaved byte stream.
+    pub f64_digest: u64,
+    /// FNV-1a 64-bit digest of the reference 24-bit RIFF/WAVE byte stream.
+    pub wav24_digest: u64,
+    /// Number of independent callback/thread configurations compared against the reference.
+    pub runs_compared: usize,
+    /// Total count of differing `f64` bytes across all compared runs (`0` when byte-identical).
+    pub differing_f64_bytes: usize,
+    /// Total count of differing 24-bit WAV bytes across all compared runs (`0` when
+    /// byte-identical).
+    pub differing_wav_bytes: usize,
+}
+
+/// Runs the `SA-7` byte-identity matrix on `(sources, snapshots, total_frames, base_config)`:
+/// - two independent offline runs,
+/// - fixed callback sizes `1, 7, 64, 128, 480, 1 000, 1 500`,
+/// - a keyed sequence of `64` pseudo-random callback sizes in `1 ..= 1 500`, and
+/// - `1, 2, 6` worker threads.
+///
+/// Counts any byte discrepancy against the first single-thread offline run.
+///
+/// # Errors
+/// Propagates any [`AudioError`] from [`AudioRenderer::render_with_callbacks`].
+pub fn verify_byte_identity(
+    sources: &[SoundSource],
+    snapshots: &[TickSnapshot],
+    total_frames: usize,
+    base_config: RenderConfig,
+) -> Result<ByteIdentityReport, AudioError> {
+    let mut cfg_1 = base_config;
+    cfg_1.threads = 1;
+    let reference = AudioRenderer::render_offline(sources.to_vec(), snapshots.to_vec(), total_frames, cfg_1)?;
+    let ref_f64 = reference.to_f64_le_bytes();
+    let ref_wav = reference.to_wav_pcm24_bytes();
+
+    let mut random_cbs = Vec::with_capacity(64);
+    for k in 0..64u64 {
+        let sz = 1 + (keyed(2026, 77, 0, k) % 1_500) as usize;
+        random_cbs.push(sz);
+    }
+
+    let fixed_schedules: &[&[usize]] = &[
+        &[128], // second identical offline run
+        &[1],
+        &[7],
+        &[64],
+        &[480],
+        &[1_000],
+        &[1_500],
+        &random_cbs,
+    ];
+
+    let mut runs_compared = 0usize;
+    let mut differing_f64_bytes = 0usize;
+    let mut differing_wav_bytes = 0usize;
+
+    for cbs in fixed_schedules {
+        let run = AudioRenderer::render_with_callbacks(
+            sources.to_vec(),
+            snapshots.to_vec(),
+            total_frames,
+            cbs,
+            cfg_1,
+        )?;
+        differing_f64_bytes += count_diff_bytes(&ref_f64, &run.to_f64_le_bytes());
+        differing_wav_bytes += count_diff_bytes(&ref_wav, &run.to_wav_pcm24_bytes());
+        runs_compared += 1;
+    }
+
+    for threads in [2usize, 6usize] {
+        let mut cfg_t = base_config;
+        cfg_t.threads = threads;
+        let run = AudioRenderer::render_with_callbacks(
+            sources.to_vec(),
+            snapshots.to_vec(),
+            total_frames,
+            &random_cbs,
+            cfg_t,
+        )?;
+        differing_f64_bytes += count_diff_bytes(&ref_f64, &run.to_f64_le_bytes());
+        differing_wav_bytes += count_diff_bytes(&ref_wav, &run.to_wav_pcm24_bytes());
+        runs_compared += 1;
+    }
+
+    Ok(ByteIdentityReport {
+        f64_digest: fnv1a_64(&ref_f64),
+        wav24_digest: fnv1a_64(&ref_wav),
+        runs_compared,
+        differing_f64_bytes,
+        differing_wav_bytes,
+    })
+}
+
+fn count_diff_bytes(a: &[u8], b: &[u8]) -> usize {
+    let common = a.len().min(b.len());
+    let mut diff = a.len().abs_diff(b.len());
+    for i in 0..common {
+        if a[i] != b[i] {
+            diff += 1;
+        }
+    }
+    diff
+}
