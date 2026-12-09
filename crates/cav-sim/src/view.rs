@@ -171,6 +171,12 @@ pub struct ViewSpec {
     /// default, not written), or cut at each ring's snapped edge.
     #[serde(default, skip_serializing_if = "crate::world::clipmap::Seams::is_dither")]
     pub seams: crate::world::clipmap::Seams,
+    /// The look this pane draws in, when it is not the scene's ([`SceneSpec::look`]): the data
+    /// look, which leaves colour maps exactly as they are, or the beauty look
+    /// ([`crate::look::LookSpec`]). `None` (the default, not written) follows the scene. A view's:
+    /// never undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::look::LookSpec>,
 }
 
 /// What a pane shows.
@@ -264,6 +270,7 @@ impl ViewSpec {
             body_draw: crate::body_draw::BodyDraw::Voxels,
             lod_view: crate::world::lod_view::LodView::Camera,
             seams: crate::world::clipmap::Seams::Dither,
+            look: None,
         };
         view.frame(scene);
         view
@@ -291,6 +298,12 @@ impl ViewSpec {
             distance = f64::max(distance, across / slope + nearer);
         }
         self.distance = FRAMING_MARGIN * distance;
+    }
+
+    /// The look the pane is drawn in: its own if it has one, else the scene's.
+    #[must_use]
+    pub fn effective_look(&self, scene: &SceneSpec) -> crate::look::LookSpec {
+        self.look.unwrap_or(scene.look)
     }
 
     /// The basis of the camera from its angles, `(to_eye, right, up)`: the unit vectors from the

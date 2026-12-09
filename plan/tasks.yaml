@@ -923,6 +923,7 @@
   title: "Voxel colour: cell-hash lightness jitter and height/slope blends per material, computed at draw time"
 - id: TASK-S21-06
   milestone: S21
+  status: done
   title: "Looks as data: a beauty look and a data look (identity on colour maps), switchable, with a badge when lighting shifts colours"
 - id: TASK-S21-07
   milestone: S21

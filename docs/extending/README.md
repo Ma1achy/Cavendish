@@ -27,6 +27,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a light or emitter whose strength is physical (lux, cd/m²), its exposure, its cap, or the night tone | [a-photometric-source.md](a-photometric-source.md) | `PreExposure::of` in `crates/cav-core/src/photometry.rs` |
 | a vehicle class, a car's fitted layout, or a measured vehicle held out of the fit | [a-vehicle.md](a-vehicle.md) | `car_parts()` in `crates/cav-sim/src/vehicle/classes.rs` |
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
+| a layer of the look (how a pane's world is lit and finished: AO, sun, sky, tone, fog, colour), with the data look unchanged and the badge | [a-look-layer.md](a-look-layer.md) | `emitter_light` in `crates/cav-sim/src/look.rs` |
 | a density function on a material, or a new kind of one | [a-density-function.md](a-density-function.md) | `crates/cav-core/src/density/tests.rs` |
 | a timed pass of the frame, or a part of one, on the GPU (a scope, a mark, a counter) | [a-gpu-scope.md](a-gpu-scope.md) | the scene pass in `Renderer::draw_things`, `crates/cav-render/src/gpu_time.rs` |
 | a case of the perf tier (a script held to a stored baseline: counters and leaks fail, times are recorded) | [a-perf-case.md](a-perf-case.md) | `CASES` in `xtask/src/perf.rs` |

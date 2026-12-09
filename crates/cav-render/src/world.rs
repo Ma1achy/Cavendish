@@ -2838,6 +2838,8 @@ pub struct WorldDraw {
     brick_runs: Vec<Run>,
     /// Ready seam-band coarse brick runs drawn again in Pass 2 (`quads_band` / `chunk_band`).
     band_runs: Vec<Run>,
+    /// Whether the pane's look binds the light volume (`crate::look::ResolvedLook::emitter_light`).
+    emitter_light: bool,
 }
 
 /// A run of a frame's chunks or coarse bricks drawn with one stencil value and pipeline.
@@ -3187,6 +3189,7 @@ impl WorldGpu {
     fn reset_for_world(&mut self, world: u64) {
         *self = Self {
             world,
+            light: self.light.take(),
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),
@@ -4475,7 +4478,9 @@ impl WorldGpu {
         let eye = camera.eye.to_f32();
         let forward = camera.forward.to_f32();
         let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let lit = f32::from(u8::from(view.style == cav_sim::DrawStyle::Shaded));
+        let look = crate::look::ResolvedLook::of(view);
+        let lit = f32::from(u8::from(look.key_light));
+        // The world tinted by level: `overlay bands`, or `overlay level` (S5).
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         let mode = match (blend, self.seams_on_the_snapped_edge) {
@@ -4550,7 +4555,14 @@ impl WorldGpu {
             uploaded_bytes += (size_of::<CullUniform>() + draws.len() * size_of::<[u32; 4]>()) as u64;
         }
         cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
-        Some(WorldDraw { chunks, draw_items, chunk_runs, brick_runs, band_runs })
+        Some(WorldDraw {
+            chunks,
+            draw_items,
+            chunk_runs,
+            brick_runs,
+            band_runs,
+            emitter_light: look.emitter_light,
+        })
     }
 
     /// The cull pass: one thread per drawn chunk or coarse brick (`draw.draw_items`), writing
@@ -4589,7 +4601,10 @@ impl WorldGpu {
     ) -> Option<u32> {
         let Some(p) = &self.persistent else { return None };
         pass.set_bind_group(0, &p.bind_group, &[]);
-        pass.set_bind_group(1, self.light.as_ref().unwrap_or(&pipelines.light_dummy), &[]);
+        // The light volume is bound only where the pane's look has emitter light (S21-06): the data
+        // look binds the off group, so its bytes are those of a world without emitters.
+        let light = self.light.as_ref().filter(|_| draw.emitter_light);
+        pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         let over = self.stand_ins_over_the_ready;
         let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
             pass.set_stencil_reference(run.stencil);
