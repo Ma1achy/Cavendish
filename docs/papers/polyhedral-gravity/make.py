@@ -310,6 +310,38 @@ def shapes_study() -> None:
     shapes()
 
 
+def meshes() -> None:
+    """Download and prepare the ten shapes' meshes into target/paper-meshes/ (never committed), then
+    check them against data/shapes/meshes.json (sources, licences, SHA-256)."""
+    script = str(HERE / "scripts" / "shapes_meshes.py")
+    for step in ("prepare", "originals", "check"):
+        run([sys.executable, script, step])
+
+
+def sweep() -> None:
+    """The ten shapes' sweep, regimes and whole-mesh reads through Cavendish (oracle/tests/shapes.rs;
+    about 15 minutes of CPU for the sweep, one core a placement), then their tables and figure.
+    CAV_PAPER_SHAPES / CAV_PAPER_NS pick a subset."""
+    for test in ("the_shapes_for_the_paper", "the_regimes_for_the_paper", "the_whole_meshes_for_the_paper"):
+        print(cargo([*ORACLE, "--test", "shapes", test, "--", "--ignored", "--nocapture"]))
+    shapes_tables()
+
+
+def shapes_tables() -> None:
+    """data/cavendish/tables-sweep.md and figures/sweep.pdf from data/cavendish/*.json, then realread."""
+    print(run([sys.executable, str(HERE / "scripts" / "shapes_tables.py")]))
+    realread()
+
+
+def flight() -> None:
+    """The flight-phase figure through Cavendish (TASK-S5-29): `cav run` of the passes (needs
+    `cargo build --release -p cav`; Spot and the torus's mesh are downloaded by the shapes study's
+    library, pinned by SHA-256) -> data/cavendish/flight-*.json -> figures/flight-phase.pdf."""
+    for step in ("check", "map", "spot", "torus"):
+        print(run([sys.executable, str(HERE / "scripts" / "flight_run.py"), step]))
+    run([sys.executable, str(HERE / "scripts" / "flightphase.py")])
+
+
 def figures() -> None:
     FIG.mkdir(exist_ok=True)
     style()
@@ -335,8 +367,9 @@ def pdf() -> None:
 TARGETS = {"bench": bench, "tables": tables, "farfield": farfield, "nearedge": nearedge,
            "forty": forty, "conv": conv, "engine": engine,
            "crosscheck": crosscheck, "mp": mp, "omitted": omitted, "scenes": scenes, "render": render,
-           "figures": figures, "diagrams": diagrams, "shapes": shapes, "shapes-study": shapes_study,
-           "level": level, "realread": realread, "realread-rerun": realread_rerun, "pdf": pdf}
+           "figures": figures, "flight": flight, "diagrams": diagrams, "shapes": shapes, "shapes-study": shapes_study,
+           "level": level, "meshes": meshes, "sweep": sweep, "shapes-tables": shapes_tables, "realread": realread,
+           "realread-rerun": realread_rerun, "pdf": pdf}
 
 
 def main() -> None:
@@ -346,7 +379,7 @@ def main() -> None:
         return
     if args == ["all"]:
         args = ["tables", "farfield", "nearedge", "forty", "crosscheck", "mp", "omitted", "scenes",
-                "diagrams", "shapes", "figures", "engine", "realread", "pdf"]
+                "diagrams", "shapes", "figures", "engine", "flight", "realread", "pdf"]
     for t in args:
         print("==", t)
         TARGETS[t]()
