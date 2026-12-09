@@ -29,6 +29,10 @@ pub struct ResolvedLook {
     /// Whether the sun and sky light, the tone curve and the fog are on (TASK-S21-02,
     /// [`crate::daylight`]): the lit draw of a look with the `daylight` layer.
     pub daylight: bool,
+    /// Whether each cell's colour varies by its material's `colour_rule` (cell-hash lightness
+    /// jitter, blends by height and face; TASK-S21-05, `voxel_colour.wgsl`). In any draw style,
+    /// and only in a look with the layer on: the data look's colours are the palette's.
+    pub voxel_colour: bool,
 }
 
 impl ResolvedLook {
@@ -42,6 +46,7 @@ impl ResolvedLook {
             emitter_light: key_light && look.emitter_light,
             ambient_occlusion: key_light && look.ambient_occlusion,
             daylight: key_light && look.daylight,
+            voxel_colour: look.voxel_colour,
         }
     }
 }
@@ -101,6 +106,7 @@ mod tests {
             assert!(!r.emitter_light, "{style:?}");
             assert!(!r.ambient_occlusion, "{style:?}");
             assert!(!r.daylight, "{style:?}");
+            assert!(!r.voxel_colour, "{style:?}");
         }
     }
 
@@ -152,6 +158,19 @@ mod tests {
         let own = view(DrawStyle::Shaded, LookSpec::data());
         assert!(!ResolvedLook::of(&with_scene_look(&own, &scene)).emitter_light);
         assert!(matches!(with_scene_look(&follows, &SceneSpec::room()), Cow::Borrowed(_)));
+    }
+
+    /// Voxel colour (TASK-S21-05) is a layer of the beauty look alone and, unlike the light, does
+    /// not need a lit draw: it is a colour, not a light. Control: the data look in the same styles
+    /// has it off, and a look with only the emitter layer does not turn it on.
+    #[test]
+    fn the_beauty_look_varies_voxel_colour_in_every_style_and_the_data_look_never_does() {
+        for style in DrawStyle::ALL {
+            assert!(ResolvedLook::of(&view(style, LookSpec::beauty())).voxel_colour, "{style:?}");
+            assert!(!ResolvedLook::of(&view(style, LookSpec::data())).voxel_colour, "{style:?}");
+            let only_light = LookSpec { voxel_colour: false, ..LookSpec::beauty() };
+            assert!(!ResolvedLook::of(&view(style, only_light)).voxel_colour, "{style:?}");
+        }
     }
 
     /// The beauty look lights emitters in a shaded draw; control: a flat draw has no light to add

@@ -36,6 +36,9 @@ struct World {
     // on, y: the fog's density per metre; [1] the sun's direction; [2] its colour; [3] the sky's
     // ambient; [4] the ground's; [5] the horizon's colour (xyz each, linear).
     daylight: array<vec4<f32>, 6>,
+    // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
+    // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
+    colour: vec4<f32>,
 };
 
 struct Slot {
@@ -414,6 +417,8 @@ fn shade_quad(in: MeshOut, pass_id: u32) -> vec4<f32> {
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
+    } else if w.colour.x > 0.5 {
+        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     return vec4<f32>(daylight_finish(shade_lit(base, face, in.local, in.ao), in.local), 1.0);
 }

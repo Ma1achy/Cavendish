@@ -85,6 +85,115 @@ pub struct MaterialSpec {
     /// beauty look reads it; the data look never does (`docs/research/emissive-light.md` §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<GlowSpec>,
+    /// How its colour varies over the cells it fills, in the beauty look (TASK-S21-05): absent for
+    /// a flat colour. The data look never reads it (`docs/research/voxel-lighting.md` §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour_rule: Option<ColourRuleSpec>,
+}
+
+/// How a material's colour varies over the cells it fills, **computed at draw time** from the
+/// cell's integer place (never stored; the 10^11-cell world pays no memory for it) and read by the
+/// beauty look only (TASK-S21-05; `docs/research/voxel-lighting.md` §7 items 3 and 4).
+///
+/// Neither part reaches the physics (the gravity read uses the density alone).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ColourRuleSpec {
+    /// Lightness jitter, 0 to 1: a cell's colour is scaled, in linear light, by
+    /// `1 + jitter × (h − ½)` where `h` in `[0, 1)` is a hash of the cell's integer place and
+    /// level (so ±`jitter`/2, the hue unchanged). Coarser levels get less of it
+    /// (`1 / (1 + level)`), so distant ground does not sparkle.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub jitter: f64,
+    /// A blend towards another material's colour by height and by face, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<BlendSpec>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// A blend from a material's colour towards another's, evaluated at the cell (so the steps are
+/// voxel-sized and the gradient broad): `t = smoothstep(height) × faces`, the colour
+/// `mix(own, other, t)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlendSpec {
+    /// The label of the material blended towards: one of the same list (a scene's `materials`, or
+    /// a world's), never the material itself.
+    pub to: String,
+    /// Metres above the world's origin plane (z, up) where the blend starts and where it is whole,
+    /// `[from, to]` with `from < to`, read at the cell's centre; absent for a blend at any height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "m"))]
+    pub height: Option<[f64; 2]>,
+    /// Which faces take the blend (the slope of a voxel surface is its face's: a top face is flat,
+    /// a side or an underside steep).
+    #[serde(default, skip_serializing_if = "BlendFaces::is_all")]
+    pub faces: BlendFaces,
+}
+
+/// Which faces of a cell a [`BlendSpec`] colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum BlendFaces {
+    /// Every face.
+    #[default]
+    All,
+    /// Only the faces that do not face up: walls and undersides (rock on steep ground).
+    Steep,
+    /// Only the faces that face up (snow on the tops).
+    Flat,
+}
+
+impl BlendFaces {
+    fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+}
+
+/// The most a blend's height edge may be, metres: heights are f32 on the GPU, exact to a
+/// millimetre within this.
+pub const MAX_BLEND_HEIGHT: f64 = 1.0e7;
+
+/// The most a colour rule's `jitter` may be (it is a fraction of lightness; the colour then
+/// reaches 1 + jitter/2 of its own, which may exceed 1 and is clamped by the framebuffer).
+pub const MAX_JITTER: f64 = 1.0;
+
+impl ColourRuleSpec {
+    /// Checks the jitter and the blend's heights, under `at` (`materials[2].colour_rule`). The
+    /// blend's target is checked by [`validate`], which sees the list.
+    ///
+    /// # Errors
+    /// A jitter not in `[0, 1]`; a height range not finite or not rising.
+    pub fn validate(&self, at: &str) -> Result<(), SpecError> {
+        crate::spec::within(&format!("{at}.jitter"), self.jitter, (0.0, MAX_JITTER))?;
+        if let Some(b) = &self.blend {
+            // Checked as the GPU receives it (f32): a range that is finite and rising in f64 can
+            // round to infinity or to two equal edges, and `smoothstep` of that is NaN.
+            if let Some([lo, hi]) = b.height
+                && !(lo.abs() <= MAX_BLEND_HEIGHT
+                    && hi.abs() <= MAX_BLEND_HEIGHT
+                    && (lo as f32) < (hi as f32))
+            {
+                return Err(SpecError(format!(
+                    "{at}.blend.height: [{lo}, {hi}] must be within +-{MAX_BLEND_HEIGHT:e} m and rise (from < to) \
+                     by more than an f32 can tell apart"
+                )));
+            }
+            if b.to.trim().is_empty() {
+                return Err(SpecError(format!("{at}.blend.to: must name a material")));
+            }
+            if b.height.is_none() && b.faces == BlendFaces::All {
+                return Err(SpecError(format!(
+                    "{at}.blend: needs a height range or a face set (else it is a constant mix; \
+                     change the colour instead)"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Light a material emits: a hue and a brightness, kept apart, so an author brightens without
@@ -336,6 +445,7 @@ impl MaterialSpec {
             source: None,
             field: None,
             glow: None,
+            colour_rule: None,
         }
     }
 
@@ -377,6 +487,9 @@ impl MaterialSpec {
         if let Some(glow) = &self.glow {
             glow.validate(&format!("{at}.glow"))?;
         }
+        if let Some(rule) = &self.colour_rule {
+            rule.validate(&format!("{at}.colour_rule"))?;
+        }
         Ok(())
     }
 
@@ -408,6 +521,42 @@ pub fn glow_palette(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
             }
         })
         .collect()
+}
+
+/// The colour rules of a list of materials (by index) as the GPU's table holds them: two rows a
+/// material, `[jitter, to, from, to_height]` then `[flags, 0, 0, 0]`, where `to` is the target's
+/// index plus one (0 for none, so a row of zeros is a material with no rule), `[from, to_height]` the
+/// height range in metres (the shader reads it only
+/// when `flags & 1`) and `flags` is bit 0 for a height range, bits 1 and 2 for the faces (0 all,
+/// 1 steep, 2 flat; `(flags >> 1) & 3`). A target the list does not hold reads as none.
+///
+/// **Empty when no material has a rule**, so a scene that does not use them carries and uploads
+/// nothing; the colour palette is separate and never reads this (the data look's identity).
+#[must_use]
+pub fn colour_rules(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
+    if materials.iter().all(|m| m.colour_rule.is_none()) {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(materials.len() * 2);
+    for m in materials {
+        let Some(rule) = &m.colour_rule else {
+            rows.push([0.0; 4]);
+            rows.push([0.0; 4]);
+            continue;
+        };
+        let blend = rule.blend.as_ref();
+        let to = blend.and_then(|b| materials.iter().position(|o| o.label == b.to));
+        let (h0, h1) = blend.and_then(|b| b.height).map_or((0.0, 0.0), |[a, b]| (a as f32, b as f32));
+        let faces = match blend.map_or(BlendFaces::All, |b| b.faces) {
+            BlendFaces::All => 0.0,
+            BlendFaces::Steep => 1.0,
+            BlendFaces::Flat => 2.0,
+        };
+        let has_height = blend.is_some_and(|b| b.height.is_some());
+        rows.push([rule.jitter as f32, to.map_or(0.0, |i| (i + 1) as f32), h0, h1]);
+        rows.push([f32::from(u8::from(has_height)) + 2.0 * faces, 0.0, 0.0, 0.0]);
+    }
+    rows
 }
 
 /// The library, in the file's order.
@@ -451,6 +600,25 @@ pub fn validate(scene: &[MaterialSpec]) -> Result<(), SpecError> {
         m.validate(&format!("materials[{n}]"))?;
         if scene[..n].iter().any(|o| o.label == m.label) {
             return Err(SpecError(format!("materials[{n}].label: `{}` is used twice", m.label)));
+        }
+    }
+    check_blend_targets(scene, "materials")
+}
+
+/// Checks that every colour rule's blend names another material of `list`, under `at`
+/// (`materials`, `world.materials`).
+///
+/// # Errors
+/// The first blend whose target is the material itself or not in the list, by its path.
+pub fn check_blend_targets(list: &[MaterialSpec], at: &str) -> Result<(), SpecError> {
+    for (n, m) in list.iter().enumerate() {
+        let target = m.colour_rule.as_ref().and_then(|r| r.blend.as_ref()).map(|b| &b.to);
+        if let Some(to) = target
+            && (*to == m.label || !list.iter().any(|o| o.label == *to))
+        {
+            return Err(SpecError(format!(
+                "{at}[{n}].colour_rule.blend.to: `{to}` must be another material of the list"
+            )));
         }
     }
     Ok(())

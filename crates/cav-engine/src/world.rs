@@ -592,6 +592,7 @@ impl Streaming {
         self.frame.grid = Some(grid);
         self.frame.colours.clone_from(&world.colours);
         self.frame.glow.clone_from(&world.glow);
+        self.frame.colour_rules.clone_from(&world.colour_rules);
         self.frame.ring = n;
         self.frame.levels = count;
         self.frame.extent = Some(extent);

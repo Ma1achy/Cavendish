@@ -66,6 +66,12 @@ pub struct LookSpec {
     /// a draw without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub daylight: bool,
+    /// Voxel colour (TASK-S21-05): each cell's colour jittered in lightness by a hash of its place
+    /// and blended by height and face, by the rules in its material's `colour_rule`
+    /// ([`crate::materials::ColourRuleSpec`]), computed at draw time. A material without a rule is
+    /// untouched. Off in the data look, so a colour map is exact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voxel_colour: bool,
 }
 
 impl LookSpec {
@@ -73,22 +79,23 @@ impl LookSpec {
     /// under the key light the world has always had; the same bytes as before looks existed.
     #[must_use]
     pub const fn data() -> Self {
-        Self { emitter_light: false, ambient_occlusion: false, daylight: false }
+        Self { emitter_light: false, ambient_occlusion: false, daylight: false, voxel_colour: false }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true, ambient_occlusion: true, daylight: true }
+        Self { emitter_light: true, ambient_occlusion: true, daylight: true, voxel_colour: true }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 3] {
+    pub fn layers(&self) -> [Layer; 4] {
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
             Layer { name: "daylight", on: self.daylight, shifts_colours: true },
+            Layer { name: "voxel_colour", on: self.voxel_colour, shifts_colours: true },
         ]
     }
 
@@ -157,7 +164,7 @@ mod tests {
         assert!(!LookSpec::beauty().is_data());
         assert_eq!(
             serde_json::to_string(&LookSpec::beauty()).unwrap(),
-            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true}"#
+            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true}"#
         );
         // Each layer writes only itself.
         let only = LookSpec { daylight: true, ..LookSpec::data() };

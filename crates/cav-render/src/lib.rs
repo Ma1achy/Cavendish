@@ -31,6 +31,7 @@ pub mod path;
 pub mod renderer;
 pub mod scene;
 pub mod tracked;
+pub mod voxel_colour;
 pub mod world;
 
 pub use camera::{Camera, PaneRect, pane_rects};
