@@ -187,6 +187,26 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
     The GPU test now runs the fill with the ray cap alone (printed, not asserted) and then with the time cap at 8 ms
     itself (asserted); the aim of 4 ms for the ray cap stays as the scene's frame-count guard.
 
+14. **Seventh GPU run (`2ccd45a8`): median 1.7 ms, 95th 3.1 ms over 3 683 frames, and three frames of 73 to 95 cells at
+    11 to 12.4 ms.** The suspicion was a handful of cells costing over 100 µs each. Measured on the CPU twin over
+    **every** cell of the three 32³ boxes the test fills (98 304 cells; the shader's counts are held to the twin's):
+    every cell casts 9 rays; the dearest cell is 1 497 steps (level 0, mean 946), 1 377 (level 1, mean 746) and 1 167
+    (level 2, mean 450): never more than 2.6 times the mean, and 1 497 steps is about 1.1 ms at the 0.75 µs a step the
+    floor frame implied. There is no dear cell: 12 ms for 94 cells would be 130 µs a cell, over 100 times what the
+    dearest cell here costs (`every_cell_of_the_capped_scene_costs_alike_and_a_dearer_scene_does_not`, control: three
+    lamps have a cell over the 3 000-step bound).
+    What the numbers do say: the same plan's frames of up to 1 107 cells have a 95th percentile of 3.1 ms, and three
+    frames of 73 to 95 cells (the sizes the plan falls to after a slow frame: its model reads a stall as a dear cell)
+    took 12 ms each, in a row. Equal work, a hundredfold time, lasting several frames: a stall outside the work
+    (the card's clock or power state, another process's work on the same GPU, the display's), not a cost the plan can
+    count before dispatch. That is an inference, not a measurement, so the test now measures the split: each sample
+    carries the fill pass's own time (the volume's timestamps), the cells by level, the windows uploaded, the frame's
+    time on the encoder's clock and the wall clock, the failure message lists the four slowest frames with all of
+    them, and the test **first** asserts the fill pass alone is under 8 ms (what the plan controls) and **then** the
+    whole frame (unchanged, still 8 ms). If the pass is under 8 ms on the frames that fail the second, the stall is
+    outside the fill and the whole-frame criterion cannot be held by the plan: that is a decision for the owner (hold
+    the pass, report the frame's tail), not one made here.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:

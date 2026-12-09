@@ -326,9 +326,29 @@ struct Sample {
     wall_ms: f64,
     /// Milliseconds on the GPU's clock, if it has one.
     gpu_ms: Option<f64>,
+    /// Milliseconds of the fill's compute pass alone (the volume's own timestamps), if timed:
+    /// what the plan controls.
+    pass_ms: Option<f64>,
+    /// Cells planned in each level.
+    levels: [u64; 3],
+    /// Windows uploaded during the frame's planning.
+    uploads: u64,
 }
 
 impl Sample {
+    /// All of a frame's measurements, for a message.
+    fn describe(&self) -> String {
+        format!(
+            "{} cells (levels {:?}, {} window uploads): frame {:.2} ms on the GPU's clock, {:.2} wall, the fill pass {}",
+            self.cells,
+            self.levels,
+            self.uploads,
+            self.ms(),
+            self.wall_ms,
+            self.pass_ms.map_or("untimed".to_string(), |p| format!("{p:.2} ms"))
+        )
+    }
+
     /// The time the frame is held to: the GPU's clock if there is one, else the wall clock.
     fn ms(&self) -> f64 {
         self.gpu_ms.unwrap_or(self.wall_ms)
@@ -344,6 +364,8 @@ fn timed_frame(
     budget: u64,
 ) -> Sample {
     let start = Instant::now();
+    let uploads_before = volume.window_uploads();
+    let pass_before = volume.totals().ms;
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     if let Some(c) = clock {
         encoder.write_timestamp(&c.set, 0);
@@ -362,7 +384,21 @@ fn timed_frame(
         let t = |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
         t(1).saturating_sub(t(0)) as f64 * gpu.timestamp_quantum_ms()
     });
-    Sample { cells: fills.iter().map(|f| f.cells.cells()).sum(), wall_ms, gpu_ms }
+    // This frame's counts and pass time, waited for (outside the timed span): the plan has them
+    // for the next frame, and the sample the pass's own time.
+    volume.drain_stats(gpu).unwrap();
+    let mut levels = [0u64; 3];
+    for f in &fills {
+        levels[usize::from(f.level)] += f.cells.cells();
+    }
+    Sample {
+        cells: levels.iter().sum(),
+        wall_ms,
+        gpu_ms,
+        pass_ms: volume.timed().then(|| volume.totals().ms - pass_before),
+        levels,
+        uploads: volume.window_uploads() - uploads_before,
+    }
 }
 
 /// The percentile `q` (0 to 1) of the held times of `samples`.
@@ -942,7 +978,7 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
             let mut by: Vec<&Sample> = held.iter().collect();
             by.sort_by(|a, b| b.ms().total_cmp(&a.ms()));
             by.truncate(4);
-            by
+            by.iter().map(|s| s.describe()).collect::<Vec<_>>()
         }
     );
     eprintln!("capped: {summary}");
@@ -951,6 +987,12 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         "the cap left the fill in {} frames: nothing to hold. {summary}",
         samples.len()
     );
+    let worst_pass = held.iter().filter_map(|s| s.pass_ms).fold(0.0, f64::max);
+    eprintln!("the fill pass alone: worst {worst_pass:.3} ms; the frame (encoder) worst {worst:.3} ms");
+    assert!(
+        worst_pass <= TIME_CAP_MS,
+        "the fill pass, which the plan controls, took {worst_pass:.3} ms, over {TIME_CAP_MS}. {summary}"
+    );
     assert!(worst <= TIME_CAP_MS, "a capped frame took {worst:.3} ms, over {TIME_CAP_MS}. {summary}");
     assert!(badge, "the badge never said the light was filling. {summary}");
     assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full. {summary}");
@@ -958,7 +1000,7 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     // cells, then doubled) until one takes over the time cap. Each is at most twice the work of
     // one that took under it, so none is near the driver's watchdog.
     let mut cells = 1024u64;
-    let mut last = Sample { cells: 0, wall_ms: 0.0, gpu_ms: None };
+    let mut last = Sample { cells: 0, wall_ms: 0.0, gpu_ms: None, pass_ms: None, levels: [0; 3], uploads: 0 };
     let mut tried = Vec::new();
     while cells <= 1 << 19 {
         let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
@@ -1014,4 +1056,48 @@ fn the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not() {
     let old = worst_cell_steps(&build(crowd(2000)), [25.0, 25.0, 25.0], 10);
     eprintln!("crowd of 2000: the worst sampled cell is {old} steps");
     assert!(old > MOST_CELL_STEPS, "control: the 2 000-lamp scene's worst cell is only {old} steps");
+}
+
+/// The most march steps any cell of the capped scene may take, and the most times its mean
+/// (the plan's time model is a floor and a cost a cell; a tail of dear cells would break it).
+const CAPPED_SCENE_MOST_STEPS: u64 = 3_000;
+
+#[test]
+fn every_cell_of_the_capped_scene_costs_alike_and_a_dearer_scene_does_not() {
+    // Measured over every cell of the boxes the GPU test fills (3 × 32³ cells, the CPU twin that
+    // the shader's counts are held to): on the build PC the slowest capped frames were of 73 to 95
+    // cells and took 12 ms, which a tail of dear cells would explain. There is none.
+    let built = build(crowd(CROWD_LAMPS));
+    let grids = built.grids();
+    let clip = cav_render::light_volume::Clipmap::with_side(PITCH, 32);
+    let eye = [25.0, 25.0, 25.0];
+    for (k, grid) in grids.iter().enumerate() {
+        let b = clip.box_at(k, eye);
+        let side = cell_voxels(k) as i32;
+        let (mut total, mut most, mut most_rays, mut n) = (0u64, 0u64, 0u32, 0u64);
+        for z in b.lo[2]..b.hi[2] {
+            for y in b.lo[1]..b.hi[1] {
+                for x in b.lo[0]..b.hi[0] {
+                    let ph = [x, y, z].map(|c| (2 * c as i32 + 1) * side);
+                    let st = built.flat.ambient_cube_with(ph, Some(&Shadows::new(grid))).1;
+                    total += u64::from(st.steps);
+                    most = most.max(u64::from(st.steps));
+                    most_rays = most_rays.max(st.rays);
+                    n += 1;
+                }
+            }
+        }
+        let mean = total / n;
+        eprintln!(
+            "level {k}: {n} cells, mean {mean} steps, the dearest {most} steps ({most_rays} rays at most)"
+        );
+        assert!(most <= CAPPED_SCENE_MOST_STEPS, "level {k}: a cell of {most} steps");
+        assert!(
+            most <= 3 * mean,
+            "level {k}: the dearest cell, {most} steps, is over 3 times the mean {mean}"
+        );
+    }
+    // Control: the scene of three lamps has a cell over the bound (the earlier floor of 7.7 ms).
+    let dearer = worst_cell_steps(&build(crowd(3)), eye, 40);
+    assert!(dearer > CAPPED_SCENE_MOST_STEPS, "control: three lamps' worst sampled cell is {dearer} steps");
 }

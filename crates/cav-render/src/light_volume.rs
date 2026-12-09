@@ -605,6 +605,8 @@ pub struct LightVolume {
     windows: ShadowWindows,
     cap: RayCap,
     stats: StatsReadback,
+    /// Windows uploaded so far (2 MiB each; a level's box moved or it was first filled).
+    uploads: u64,
     /// Rays and cells counted so far, for tests and the counters.
     totals: Measured,
     nodes: TrackedBuffer,
@@ -730,6 +732,7 @@ impl LightVolume {
             cap: RayCap::new(None),
             stats,
             totals: Measured::default(),
+            uploads: 0,
             nodes,
             faces,
             groups,
@@ -960,6 +963,13 @@ impl LightVolume {
         self.cap.set_time_cap(ms);
     }
 
+    /// How many occupancy windows have been uploaded (each 2 MiB: a level's box moved, or it was
+    /// first filled), for tests and tools that look for what a slow frame did besides the fill.
+    #[must_use]
+    pub fn window_uploads(&self) -> u64 {
+        self.uploads
+    }
+
     /// Whether the fill's pass is timed on the GPU, so that a time cap has a clock.
     #[must_use]
     pub fn timed(&self) -> bool {
@@ -1103,6 +1113,7 @@ impl LightVolume {
                 if self.windows.is_dirty(k) {
                     tracked::write_buffer(gpu, &self.occ[k], 0, bytemuck::cast_slice(self.windows.words(k)));
                     self.windows.clean(k);
+                    self.uploads += 1;
                 }
             }
             cav_prof::count!(work, "light.shadow_blocks", self.windows.take_asked());
