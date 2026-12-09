@@ -58,6 +58,7 @@ mod save;
 
 #[path = "world/cuts.rs"]
 mod cuts;
+pub use cav_sim::world::live_cut::CutMemory;
 pub use cuts::{Entry, NOMINAL_ASPECT, NOMINAL_ROWS, PaneCuts, pane_view};
 
 pub use cache::{
@@ -279,6 +280,19 @@ impl Streaming {
     #[must_use]
     pub fn standing(&self) -> usize {
         self.standing.len()
+    }
+
+    /// What the cuts have learnt of the world ([`CutMemory`]), to hand to a run of the same world
+    /// ([`Self::recall_cut`]): the gpu flight tests fly one world many times and settle it once.
+    #[must_use]
+    pub fn cut_memory(&self) -> Option<CutMemory> {
+        self.cuts.remember()
+    }
+
+    /// Adopts what another run of **this world** learnt, then asks again on the next
+    /// [`Self::refresh`] (call it after the first, which gives the cuts their world).
+    pub fn recall_cut(&mut self, memory: &CutMemory) {
+        self.cuts.recall(memory);
     }
 
     /// How many are waiting to be made, and how many nodes of the cameras' cuts are drawn only

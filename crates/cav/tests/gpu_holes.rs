@@ -260,6 +260,16 @@ const PAGE_MESHES: usize = 48;
 /// frame on every run: judged over the whole flight.
 const OFF_FRAME: usize = usize::MAX;
 
+/// What the first view of each world and camera settled to, kept for the other flights of the test
+/// process (see [`fly`]).
+fn settled_memories()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, cav_engine::world::CutMemory>> {
+    static MEMORIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, cav_engine::world::CutMemory>>,
+    > = std::sync::OnceLock::new();
+    MEMORIES.get_or_init(Default::default)
+}
+
 /// Flies `frames` frames of `spec` along `path` at `speed` m/s (a frame a sixtieth of a second),
 /// the streaming making at most `builds` a frame (a count, not a time, so that the run is the
 /// same on every machine), and counts the hole pixels; `png` gets the worst frame.
@@ -325,12 +335,27 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
     assert!(empty.chunks(4).all(|p| p[..3] == sky), "the bare scene is the background alone");
     // The first view made whole and drawn whole, as a load does.
     streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    // The first view's settle is the same every time a world is flown from it (a node's `E` is of its
+    // world), and over the town it is 1,692 builds, 28 s: the first flight makes it, the others of
+    // the test adopt it (`a_recalled_cut_settles_with_no_builds_to_the_same_list`). What the flight
+    // learns after the load is not kept, so every flight meets what it would meet cold.
+    let settled = format!("{:?}{:?}", spec.world, first);
+    let kept = settled_memories().lock().unwrap().get(&settled).cloned();
+    if let Some(memory) = &kept {
+        streaming.recall_cut(memory);
+        streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    }
     while streaming.pending() > 0 {
         streaming.step(usize::MAX, f64::INFINITY);
         // What a cut learnt changes what the camera wants: the engine's poll asks again.
         if streaming.take_cut_dirty() {
             streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
         }
+    }
+    if kept.is_none()
+        && let Some(memory) = streaming.cut_memory()
+    {
+        settled_memories().lock().unwrap().insert(settled, memory);
     }
     draw(&first, streaming.frame(), streaming.cut_list(0), true);
     let mut flight = Flight::default();

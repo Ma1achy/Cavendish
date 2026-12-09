@@ -62,6 +62,36 @@ pub struct LiveRun {
     pub built: u64,
 }
 
+/// What a [`LiveCut`] has learnt of a world's nodes (`E` and emptiness, a few bytes each), to hand to
+/// another live cut of **the same world** ([`LiveCut::remember`], [`LiveCut::recall`]). A node's `E` is a
+/// function of the world and the node alone, so adopting it changes how many bricks a settle makes
+/// and not what it settles to (`a_recalled_cut_settles_with_no_builds_to_the_same_list`). Made for the
+/// gpu flight tests, which fly one world many times and would each pay the town's 1,692 builds (28 s)
+/// to settle its first view (TASK-S25-63).
+#[derive(Clone, Debug, Default)]
+pub struct CutMemory(BTreeMap<NodeKey, NodeInfo>);
+
+impl CutMemory {
+    /// How many nodes are known.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether nothing is known.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds what `other` knows of nodes this does not.
+    pub fn merge(&mut self, other: &Self) {
+        for (&node, &info) in &other.0 {
+            self.0.entry(node).or_insert(info);
+        }
+    }
+}
+
 /// A world's cut with its memory. One per world (a different world is a new one).
 pub struct LiveCut {
     world: Arc<World>,
@@ -78,6 +108,21 @@ pub struct LiveCut {
 }
 
 impl LiveCut {
+    /// What this cut has learnt so far (a copy).
+    #[must_use]
+    pub fn remember(&self) -> CutMemory {
+        CutMemory(self.memo.borrow().clone())
+    }
+
+    /// Adopts what `memory` knows of nodes this cut does not know yet. `memory` must be of the same
+    /// world (the caller's word: a node's `E` is of its world).
+    pub fn recall(&self, memory: &CutMemory) {
+        let mut memo = self.memo.borrow_mut();
+        for (&node, &info) in &memory.0 {
+            memo.entry(node).or_insert(info);
+        }
+    }
+
     /// The live cut of `world`, or `None` when it holds nothing.
     #[must_use]
     pub fn new(world: Arc<World>) -> Option<Self> {

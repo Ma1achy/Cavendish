@@ -25,7 +25,7 @@ use cav_core::voxel::world::{ChunkKey, WorldGrid};
 use cav_sim::world::World;
 use cav_sim::world::clipmap::lod_centre;
 use cav_sim::world::cut::{Budget, CutOptions, CutState, View};
-use cav_sim::world::live_cut::{LiveCut, LiveRun, MAX_CUT_NODES};
+use cav_sim::world::live_cut::{CutMemory, LiveCut, LiveRun, MAX_CUT_NODES};
 use cav_sim::{PaneContent, Projection, ViewSpec};
 
 /// One drawn node: `(level, key)`, level 0 a chunk.
@@ -216,6 +216,21 @@ impl PaneCuts {
         self.built += made;
         cav_prof::count!(work, "cut.builds", made);
         changed
+    }
+
+    /// What the cuts have learnt of the world, to hand to another run of the same world
+    /// ([`Self::recall`]); `None` before a world is given.
+    #[must_use]
+    pub fn remember(&self) -> Option<CutMemory> {
+        self.live.as_ref().map(LiveCut::remember)
+    }
+
+    /// Adopts what another run of **this world** learnt; the next [`Self::refresh`] counts fewer nodes
+    /// as unknown.
+    pub fn recall(&self, memory: &CutMemory) {
+        if let Some(live) = &self.live {
+            live.recall(memory);
+        }
     }
 
     /// Makes every unknown node's `E` and settles the lists (for a client that takes one picture).
@@ -424,6 +439,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_recalled_cut_settles_with_no_builds_to_the_same_list() {
+        // Pass criterion, written first (the gpu flight tests settle the town's first view 9 times, 28 s
+        // each): a second run of the same world that adopts what the first learnt makes **no** brick to
+        // settle the same view and settles to the same list. Control: without recall it builds as the
+        // first did (so zero builds is the memory's doing), and a recall of an empty memory changes
+        // nothing.
+        let world = world();
+        let views = [view_at([7.0, 6.0, 0.0], 60.0)];
+        let settle = |memory: Option<&CutMemory>| {
+            let mut cuts = PaneCuts::default();
+            cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            if let Some(m) = memory {
+                cuts.recall(m);
+                cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            }
+            cuts.complete();
+            cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            (cuts.list(0).unwrap().to_vec(), cuts.built, cuts.remember().unwrap())
+        };
+        let (first, built, memory) = settle(None);
+        assert!(built > 5, "the first run builds ({built}): else this proves nothing");
+        let (again, none, _) = settle(Some(&memory));
+        assert_eq!(again, first, "the recalled settle differs");
+        assert_eq!(none, 0, "a recalled run built {none}");
+        let (cold, rebuilt, _) = settle(Some(&CutMemory::default()));
+        assert_eq!((cold, rebuilt), (first, built), "an empty memory changed the run");
+    }
+
+    #[test]
     fn a_batched_settle_is_the_one_build_a_pass_settle() {
         // Pass criterion, written first (the PC run of PR 419: a settle of N nodes cost N full
         // `select`s, 87 s over the town): `complete()` makes up to `COMPLETE_BATCH` nodes a `select`
@@ -460,6 +504,7 @@ pub(super) mod tests {
             changed += usize::from(b != unsettled);
             assert_eq!(one.built, many.built, "different nodes were built");
         }
+        assert!(changed > 0, "no eye's list changed on settling: the equality is of two empty settles");
         assert!(
             passes.0 > 20 * passes.1,
             "the old loop took {} passes against {} settles",

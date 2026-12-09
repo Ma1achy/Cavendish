@@ -56,7 +56,11 @@ fn cost() {
         }
         td += t.elapsed().as_secs_f64();
         if f % 20 == 0 {
-            println!("f{f}: refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s  cut {} resident {}", s.cut_list(0).map_or(0, <[_]>::len), s.frame().map_or(0, |w| w.chunks.len() + w.bricks.len()));
+            println!(
+                "f{f}: refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s  cut {} resident {}",
+                s.cut_list(0).map_or(0, <[_]>::len),
+                s.frame().map_or(0, |w| w.chunks.len() + w.bricks.len())
+            );
         }
     }
     println!("total refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s");
