@@ -6,7 +6,7 @@
 - `cav_engine::world::cuts::PaneCuts`: one `CutState` per camera pane, run on every refresh
   (allowance 0) and built in `Streaming::step`; spans `world.cut`, `world.cut_step`, counters
   `cut.nodes`, `cut.builds` (catalogue and `COUNTER_RULES` updated; scanned counters 44).
-- `Streaming::use_cut` (off in the bare struct: the control; on in `Engine::new`;
+- `Streaming::use_cut` (off in the bare struct (the control) and in `Engine::new`;
   `CAV_CUT=1` or `Engine::set_cut(true)` turns it on in the application, which keeps the clipmap by default until the GPU tier has run on the cut), `LodFrame::cut`, and the renderer draws the cut
   through its existing list path.
 
@@ -96,8 +96,7 @@ profile (`cut_flight_cost`; the build PC is about 1.4 times slower): `town` whol
 brick from every chunk under it, so the settle goes with the area. Optimising `cav-sim` at level 3 in dev
 did not help (64 s against 61 s), and building the pass's nodes in parallel was slower, so neither is kept.
 **Change:** the cut flights fly `town` cut to 50 m and `stress-1e10` cut to 30 m (`cut_scene` in
-`gpu_holes`; pitch, materials and hills are the scene's own; the hole detector counts only background
-enclosed by the world, so a smaller world's open edge counts for nothing); the clipmap's flights keep the
+`gpu_holes`; pitch, materials and hills are the scene's own; a hole is background over the world by the camera's rays (S25.md rounds 4 to 7), so a smaller world's open edge counts for nothing); the clipmap's flights keep the
 whole scenes. The page-rate test is three tests, one a path, each settling its first view once for its
 three speeds (nine flights in one test were three settles). The control tries terrain LOW at 160 m/s first
 (the clipmap controls' own third flight), then town HIGH at 160, then terrain SPIN at 10, and still fails

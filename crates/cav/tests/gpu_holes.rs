@@ -366,6 +366,9 @@ fn fly_unbounded(
         let mut world = renderer.world_parts().1.lock().unwrap();
         world.without_resident_stand_ins =
             matches!(fixes, Fixes::NoResidentStandIns | Fixes::CutWithoutStandIns);
+        // The control takes out every stand-in mechanism: the streaming's, the renderer's resident
+        // copies and its retired copies.
+        world.without_stand_ins = fixes == Fixes::CutWithoutStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
@@ -444,7 +447,7 @@ fn fly_unbounded(
     // Where the frames' time goes, every 30 frames: the streaming (refresh, step) against the draw
     // and its read-back and hole count.
     let (mut stream_s, mut draw_s) = (0.0f64, 0.0f64);
-    let ground = if fixes.cut() { common::Ground::of(spec) } else { None };
+    let ground = if fixes.cut() || is_cut_down(spec) { common::Ground::of(spec) } else { None };
     let mut flight = Flight::default();
     let mut rule = RuleCount::default();
     let mut previous = first.clone();
@@ -576,6 +579,10 @@ fn describe_holes(
     let lod = streaming
         .cut_list(0)
         .map(|list| cav_sim::world::lod_view::LodFrame { cut: Some(list.to_vec()), ..Default::default() });
+    let (before_meshes, before_held) = {
+        let world = renderer.world_parts().1.lock().unwrap();
+        (world.meshes_a_frame, world.retired_held)
+    };
     let mut pictures = Vec::new();
     let mut items = Vec::new();
     for coding in 1..=4u32 {
@@ -603,8 +610,9 @@ fn describe_holes(
     }
     {
         let mut world = renderer.world_parts().1.lock().unwrap();
-        world.meshes_a_frame = Some(PAGE_MESHES);
-        world.retired_held = false;
+        // As the flight had them (an off-frame flight has no limit on the meshes a frame).
+        world.meshes_a_frame = before_meshes;
+        world.retired_held = before_held;
         world.tint_by_region = 0;
         world.tint_by_item = false;
     }
@@ -678,13 +686,21 @@ fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
     no_holes_with(scene, builds, paths, Fixes::All);
 }
 
+/// Whether `spec` is a [`cut_scene`]'s world (`cav_sim::dev::cut_down` names it `<scene>-<half>m`): its
+/// edge is in view in some flights, so its holes are judged by the ray rule whichever fixes it flies.
+fn is_cut_down(spec: &SceneSpec) -> bool {
+    spec.name
+        .rsplit_once('-')
+        .is_some_and(|(_, half)| half.strip_suffix('m').is_some_and(|n| n.parse::<f64>().is_ok()))
+}
+
 /// The world a cut flight flies over: `town` cut to 50 m either side of the origin and `stress-1e10`
 /// (a kilometre at 5 cm) to 30 m ([`cav_sim::dev::cut_down`]). A settled cut builds a coarse brick
 /// from every chunk under it, so what a flight costs before its first frame is the area: measured in
 /// the dev profile here, `town` whole 61 s (83 s on the build PC), cut to 50 m 11 s; `stress-1e10`
 /// cut to 50 m 67 s, to 100 m 229 s and whole more than 11 minutes, which is why its flights timed
 /// out at 300 s (TASK-S25-63). The pitch, the materials and the hills are the scene's own; the hole
-/// detector counts only background enclosed by the world, so a smaller world's open edge counts for
+/// hole rule judges only background over the world (`common`), so a smaller world's open edge counts for
 /// nothing. The clipmap's flights keep the whole scenes.
 fn cut_scene(name: &str) -> SceneSpec {
     let whole = cav_sim::load(name).expect("a dev scene");
@@ -783,20 +799,26 @@ fn gpu_no_holes_while_flying_the_cut_control() {
         (&terrain, "terrain", SPIN, 10.0, PAGE),
     ];
     let mut tried = Vec::new();
-    let found = flights.iter().any(|(spec, name, path, speed, builds)| {
+    let found = flights.iter().find(|(spec, name, path, speed, builds)| {
         let label = format!("{name}-control-cut-without-stand-ins-{builds}");
         let flight = fly(spec, *path, *speed, *builds, Fixes::CutWithoutStandIns, picture(&label).as_deref());
         println!("G1 control CutWithoutStandIns {name} {speed} m/s, {builds} builds a frame: {flight:?}");
         tried.push(flight.frames_with);
         flight.frames_with > 0
     });
-    if found {
-        // For the record: the same starved flight with the stand-ins (the property the control
-        // guards: they are what covers it).
-        let flight = fly(&terrain, LOW, 160.0, 0, Fixes::Cut, None);
-        println!("G1 control arm: the same terrain flight with stand-ins, no builds: {flight:?}");
-    }
-    assert!(found, "the cut without stand-ins finds no hole in any flight: frames with holes {tried:?}");
+    let Some((spec, name, path, speed, builds)) = found else {
+        panic!("the cut without stand-ins finds no hole in any flight: frames with holes {tried:?}");
+    };
+    // The property the control guards: on the very flight where taking the stand-ins out leaves
+    // holes, the cut with them has none.
+    let with_stand_ins = fly(spec, *path, *speed, *builds, Fixes::Cut, None);
+    println!(
+        "G1 control arm: {name} {speed} m/s, {builds} builds a frame, with stand-ins: {with_stand_ins:?}"
+    );
+    assert_eq!(
+        with_stand_ins.holes, 0,
+        "the stand-ins leave a hole where the control's flight found them: {with_stand_ins:?}"
+    );
 }
 
 #[test]

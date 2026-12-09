@@ -1,4 +1,4 @@
-//! Scratch: where the CPU time of a cut flight goes (no GPU).
+//! A diagnostic, not a test: where the CPU time of a cut flight goes (no GPU; Linux only for the resident-set figure). Ignored; set `CAV_COST_SCENE`, `CAV_COST_SPEED`, `CAV_COST_FRAMES`, `CAV_COST_HALF`, `CAV_COST_ROUNDS` and `CAV_COST_CLIPMAP` (the clipmap, not the cut) and run `cargo test -p cav --test cut_flight_cost --release -- --ignored --nocapture`.
 use cav_engine::world::Streaming;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, ViewSpec};
 use std::time::Instant;
@@ -29,15 +29,15 @@ fn rss() -> String {
 #[test]
 #[ignore]
 fn cost() {
-    let scene = std::env::var("SCENE").unwrap_or("town".into());
-    let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
-    let frames: usize = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240);
+    let scene = std::env::var("CAV_COST_SCENE").unwrap_or("town".into());
+    let speed: f64 = std::env::var("CAV_COST_SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
+    let frames: usize = std::env::var("CAV_COST_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240);
     let mut spec = cav_sim::load(&scene).unwrap();
-    if let Some(half) = std::env::var("HALF").ok().and_then(|s| s.parse::<f64>().ok()) {
+    if let Some(half) = std::env::var("CAV_COST_HALF").ok().and_then(|s| s.parse::<f64>().ok()) {
         spec = cav_sim::dev::cut_down(&spec, half);
     }
     println!("after scene: {}", rss());
-    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let rounds: usize = std::env::var("CAV_COST_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     for round in 0..rounds {
         println!("round {round}");
         flight(&spec, speed, frames);
@@ -51,7 +51,7 @@ fn flight(spec: &cav_sim::SceneSpec, speed: f64, frames: usize) {
     let template = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     let contents = [PaneContent::Scene];
     let mut s = Streaming::default();
-    s.use_cut = std::env::var_os("CLIP").is_none();
+    s.use_cut = std::env::var_os("CAV_COST_CLIPMAP").is_none();
     let first = cam(&template, 30.0, 30.0, 24.0, 0.0);
     let t = Instant::now();
     s.refresh(&bare, std::slice::from_ref(&first), &contents);

@@ -736,12 +736,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
 
-## From TASK-S21-10 (the light volume on the GPU)
-- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
-- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
-- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
-- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
-
 ## From TASK-S25-63 (the cut drawn)
 - The coarse builds run on the engine thread (at least one a step): move them to the background threads of `Streaming::set_background`, or measure and keep.
 - A cheap proxy for `E` (from the parent's error and the child's size) so the cut can refine without building every node it visits.
