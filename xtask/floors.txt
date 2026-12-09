@@ -293,7 +293,9 @@
 # swap-error measurements): quick 1963.
 # TASK-S21-06 (looks as data: LookSpec, ResolvedLook, lighting commands and badge): 14 new quick
 # tests on main's 1963: quick 1977.
-quick 1977
+# TASK-S21-01 (baked ambient occlusion: ao::tests, ao_mesh::tests, W1/W2): 13 new quick tests on
+# main's 1977: quick 1990.
+quick 1990
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -316,7 +318,9 @@ quick 1977
 # TASK-S25-48 (WL-M2/WL-M3, un-ignored grazing edge check, and 3 rest-rule checks): gpu 132.
 # TASK-S21-06 (gpu_the_look_decides_whether_the_emitters_light_the_world in gpu_look.rs):
 # gpu 132 + 1 = 133.
-gpu 133
+# TASK-S21-01 (2 GPU AO tests in cav-render/tests/gpu_ao.rs):
+# gpu 133 + 2 = 135.
+gpu 135
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

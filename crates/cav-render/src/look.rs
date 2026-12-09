@@ -21,6 +21,11 @@ pub struct ResolvedLook {
     /// layer on. Off, the pane binds the volume's off group and the bytes are those of a world
     /// without emitters.
     pub emitter_light: bool,
+    /// Whether the pane's draw scales the ambient light by the ambient occlusion baked into the
+    /// meshes (TASK-S21-01, `crate::ao`), and so whether the world is meshed with it. Only in a
+    /// lit (shaded) draw and a look with the layer on; off, the shader reads no AO byte and the
+    /// bytes are those of a world drawn before the layer.
+    pub ambient_occlusion: bool,
 }
 
 impl ResolvedLook {
@@ -28,7 +33,12 @@ impl ResolvedLook {
     #[must_use]
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
-        Self { key_light, emitter_light: key_light && view.look.unwrap_or_default().emitter_light }
+        let look = view.look.unwrap_or_default();
+        Self {
+            key_light,
+            emitter_light: key_light && look.emitter_light,
+            ambient_occlusion: key_light && look.ambient_occlusion,
+        }
     }
 }
 
@@ -58,7 +68,8 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 #[must_use]
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
     let resolved = with_scene_look(view, scene);
-    if !world_drawn || !ResolvedLook::of(&resolved).emitter_light {
+    let r = ResolvedLook::of(&resolved);
+    if !world_drawn || !(r.emitter_light || r.ambient_occlusion) {
         return None;
     }
     resolved.look.unwrap_or_default().badge(world_colour_map(view))
@@ -84,6 +95,7 @@ mod tests {
             let r = ResolvedLook::of(&view(style, LookSpec::data()));
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
+            assert!(!r.ambient_occlusion, "{style:?}");
         }
     }
 
@@ -94,6 +106,9 @@ mod tests {
         let mut v = view(DrawStyle::Shaded, LookSpec::beauty());
         v.overlay.bands = true;
         assert!(badge(&v, &scene, true).is_some(), "beauty, shaded, a world tinted by level");
+        let mut ao_only = v.clone();
+        ao_only.look = Some(LookSpec { ambient_occlusion: true, ..LookSpec::data() });
+        assert!(badge(&ao_only, &scene, true).is_some(), "ambient occlusion alone shifts colours too");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();

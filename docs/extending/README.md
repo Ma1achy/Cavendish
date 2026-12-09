@@ -36,6 +36,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | something the first-person camera collides with (a new kind of matter) | [something-the-camera-collides-with.md](something-the-camera-collides-with.md) | `Matter::sphere` in `crates/cav-app/src/occupancy.rs` |
 | a profiling script, a field of the profile summary, or a hot-spot rule | [profiling.md](profiling.md) | `crates/cav/src/profile/run.rs` |
 | to the window: an action (menu item, key, palette entry), a button of the transport, a tool (its flyout, its options row), a layout, a panel or window, a starter | [a-tool-or-panel.md](a-tool-or-panel.md) | `proj-toggle` in `crates/cav-app/ui/actions.ron`; the Place tool |
+| a layer of a look (the beauty look's ambient occlusion, sun, sky, tone curve, fog, colour or glow): a field of `LookSpec`, its badge row, its resolved switch and its shader branch, with the data look left byte for byte as it was | [a-look-layer.md](a-look-layer.md) | `ambient_occlusion` in `crates/cav-sim/src/look.rs` and `crates/cav-render/src/ao.rs` |
 | a measure of the level of detail (a rule, a flight, a criterion with its control arm, the swap log) | [a-lod-measurement.md](a-lod-measurement.md) | `lod_transitions_before.rs` in `crates/cav-sim/tests` |
 | the level selection rule (a cut of the brick octree by screen-space error, its source of `E`, a criterion with its control, the golden swap log) | [a-level-selection.md](a-level-selection.md) | `cut/tests.rs` in `crates/cav-sim/src/world` |
 
