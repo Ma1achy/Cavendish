@@ -1726,6 +1726,27 @@ impl BandMode {
     }
 }
 
+/// For each coarse brick, which of its eight octants (bit `x + 2 y + 4 z`, the brick's own axes)
+/// hold something drawn at a finer level: the octant of the parent that each item in `items`
+/// (`(level, key)`: drawn chunks and bricks, and the finer items still being made) lies in, for
+/// every coarser ancestor. The seams' band fades a coarse brick into the finer level beneath it, so
+/// it is only meant where that level draws; where an octant holds nothing finer the band would
+/// leave a pixel undrawn (the dive's hole at frame 151: `WorldGpu::dither_without_finer_octant`),
+/// and the brick is drawn whole there (`quad_band_discard`, `GpuSlot::info.w`).
+#[must_use]
+fn finer_octants(items: impl IntoIterator<Item = (u8, ChunkKey)>) -> HashMap<(u8, ChunkKey), u8> {
+    let mut masks: HashMap<(u8, ChunkKey), u8> = HashMap::default();
+    for (level, key) in items {
+        for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+            let parent = cav_sim::world::clipmap::ancestor(level, key, to);
+            let child = cav_sim::world::clipmap::ancestor(level, key, to - 1);
+            let bit = child.x.rem_euclid(2) | (child.y.rem_euclid(2) << 1) | (child.z.rem_euclid(2) << 2);
+            *masks.entry((to, parent)).or_insert(0) |= 1u8 << bit;
+        }
+    }
+    masks
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_brick_band(
     grid: &WorldGrid,
@@ -2514,6 +2535,9 @@ pub struct WorldGpu {
     /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
     /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
     pub cull_against_dithered: bool,
+    /// True to dither a coarse brick's band over every octant, also where nothing finer is drawn
+    /// (what the band did before `finer_octants`: `gpu_no_holes_flying_fast_*` finds its pinholes).
+    pub dither_without_finer_octant: bool,
     /// True to leave faces seen nearly edge-on as they are, thinner than a pixel (control of
     /// `thin_face_offset`: the holes `gpu_holes` found along a silhouette on the owner's GPU).
     pub thin_faces_unwidened: bool,
@@ -2955,6 +2979,7 @@ impl WorldGpu {
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
             cull_against_dithered: self.cull_against_dithered,
             thin_faces_unwidened: self.thin_faces_unwidened,
+            dither_without_finer_octant: self.dither_without_finer_octant,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
             stand_ins_hidden: self.stand_ins_hidden,
             stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -3847,6 +3872,17 @@ impl WorldGpu {
             set
         };
 
+        let finer_present = finer_octants(
+            chunks
+                .iter()
+                .map(|k| (0u8, *k))
+                .chain(all_coarse_for_under.iter().copied())
+                .chain(unready_items.iter().copied()),
+        );
+        let every_octant = self.dither_without_finer_octant || self.band_dithered_without_finer;
+        let octants_of = |key: &(u8, ChunkKey)| -> u32 {
+            if every_octant { 0xff } else { u32::from(finer_present.get(key).copied().unwrap_or(0)) }
+        };
         let seams_snapped = self.seams_on_the_snapped_edge;
         let one_pass = self.band_in_one_pass;
         let band_skip = self.band_skip;
@@ -4102,7 +4138,7 @@ impl WorldGpu {
                     u32::from(key.0),
                     u32::from(whole_set.contains(&key)) | (tag << 1),
                     slot_brick_hash(key.0, key.1),
-                    0,
+                    octants_of(&key),
                 ],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -6638,6 +6674,33 @@ mod tests {
             .nth(1)
             .and_then(|r| r.trim().trim_end_matches(';').parse().ok())
             .expect("a float literal")
+    }
+
+    /// `finer_octants` (the dive's hole at frame 151): a level-2 brick over one drawn level-0 chunk
+    /// has exactly that chunk's octant set, and a brick with nothing below it has none. The octant
+    /// bit is `x + 2 y + 4 z` of the child's parity, also for negative keys (`rem_euclid`, as the
+    /// shader's `floor` of the cell index over 16). Control: a mask of all ones (the knob
+    /// `dither_without_finer_octant`) marks every octant, so a gate that did nothing would pass.
+    #[test]
+    fn finer_octants_marks_only_the_octants_that_hold_finer_content() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        // Level-0 chunk (-1, 2, 3): its level-1 parent is (-1, 1, 1), child parity (1, 0, 1) -> bit 5.
+        // Its level-2 parent is (-1, 0, 0), whose child (-1, 1, 1) has parity (1, 1, 1) -> bit 7.
+        let masks = finer_octants([(0u8, k(-1, 2, 3))]);
+        assert_eq!(masks.get(&(1, k(-1, 1, 1))), Some(&(1 << 5)));
+        assert_eq!(masks.get(&(2, k(-1, 0, 0))), Some(&(1 << 7)));
+        assert_eq!(masks.get(&(1, k(0, 0, 0))), None, "a brick with nothing below got a mask");
+        // Two chunks in different octants of one brick set two bits; a level-1 item adds its own.
+        let masks = finer_octants([(0u8, k(0, 0, 0)), (0, k(1, 1, 1)), (1, k(1, 0, 0))]);
+        assert_eq!(masks[&(1, k(0, 0, 0))], 1 | (1 << 7));
+        assert_eq!(masks[&(2, k(0, 0, 0))], 1 | (1 << 1));
+    }
+
+    /// The gate's control: with `dither_without_finer_octant` the slot mask is all ones.
+    #[test]
+    fn finer_octants_knob_default_is_the_gate_on() {
+        let gpu = super::WorldGpu::default();
+        assert!(!gpu.dither_without_finer_octant, "the fix must be on by default");
     }
 
     #[test]

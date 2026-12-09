@@ -36,7 +36,8 @@ struct Slot {
     lo_cell: vec4<f32>,
     // Camera-relative upper corner `hi` (xyz, metres, exact corner of `key + 1`) and padding `w`.
     hi_pad: vec4<f32>,
-    // x: level (0..11); y: (tag << 1) | whole; z: stable brick key hash; w: reserved.
+    // x: level (0..11); y: (tag << 1) | whole; z: stable brick key hash; w: the octants of the brick
+    // (bit x + 2 y + 4 z) that hold something drawn at a finer level (`finer_octants`).
     info: vec4<u32>,
 };
 
@@ -376,6 +377,13 @@ fn quad_band_discard(in: MeshOut, band_pass: bool) -> bool {
     let cell = slot.lo_cell.w;
     let origin = slot.lo_cell.xyz;
     let finer = w.params.w * exp2(f32(level - 1u));
+    // The band fades this brick into the finer level beneath it: where that level draws nothing
+    // (the octant of the brick holds nothing finer) the brick is drawn whole instead.
+    let octant_cell = clamp(floor((in.local - axis_normal(face) * (0.5 * cell) - origin) / cell), vec3<f32>(0.0), vec3<f32>(31.0));
+    let octant = u32(octant_cell.x >= 16.0) + 2u * u32(octant_cell.y >= 16.0) + 4u * u32(octant_cell.z >= 16.0);
+    if ((slot.info.w >> octant) & 1u) == 0u {
+        return band_pass;
+    }
     var centre = w.seams.xyz;
     var start = w.band.x;
     if w.seams.w > 1.5 {

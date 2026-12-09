@@ -205,6 +205,9 @@ enum Fixes {
     /// A brick in the seams' band dithered even where nothing finer is drawn under it
     /// (`WorldGpu::band_dithered_without_finer`, TASK-S25-19).
     BandDitheredWithoutFiner,
+    /// A coarse brick's band dithered over every octant, also those with nothing finer drawn
+    /// (`WorldGpu::dither_without_finer_octant`, the dive's frame 151).
+    DitherWithoutFinerOctant,
 }
 
 /// What one flight found: frames, the frames with a hole, the hole pixels in all and in the
@@ -268,6 +271,7 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
+        world.dither_without_finer_octant = fixes == Fixes::DitherWithoutFinerOctant;
         // The control arm also brings back the old culling against a dithered neighbour, whose cracks
         // this arm used to find (the faces are kept now, so dithering alone leaves no hole).
         world.cull_against_dithered = fixes == Fixes::BandDitheredWithoutFiner;
@@ -971,7 +975,11 @@ fn pictures_of_the_fast_flights() {
     // The dives before (TASK-S25-19's fix taken out) and after, the same frames.
     for scene in ["town", "stress-1e10"] {
         let spec = cav_sim::load(scene).expect("a dev scene");
-        for (fixes, when) in [(Fixes::BandDitheredWithoutFiner, "before"), (Fixes::All, "after")] {
+        for (fixes, when) in [
+            (Fixes::BandDitheredWithoutFiner, "before"),
+            (Fixes::DitherWithoutFinerOctant, "octant gate off"),
+            (Fixes::All, "after"),
+        ] {
             let label = format!("{when}-{scene}-dive-160-page");
             let flight = fly(&spec, DIVE, 160.0, PAGE, fixes, picture(&label).as_deref());
             println!("pictures {label}: {flight:?}");
