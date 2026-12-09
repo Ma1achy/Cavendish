@@ -33,9 +33,19 @@ fn cost() {
     let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
     let frames: usize = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240);
     let spec = cav_sim::load(&scene).unwrap();
+    println!("after scene: {}", rss());
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    for round in 0..rounds {
+        println!("round {round}");
+        flight(&spec, speed, frames);
+    }
+}
+
+/// One load and one flight of `spec` on a fresh streaming, as a gpu flight test does.
+fn flight(spec: &cav_sim::SceneSpec, speed: f64, frames: usize) {
     let mut bare = spec.clone();
     bare.array.towers.clear();
-    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let template = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     let contents = [PaneContent::Scene];
     let mut s = Streaming::default();
     s.use_cut = std::env::var_os("CLIP").is_none();
