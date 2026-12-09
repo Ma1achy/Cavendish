@@ -766,3 +766,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - A Biot-Tolstoy-Medwin check of the 3 dB gap between Maekawa and the Fresnel knife edge.
 - The `web-audio-api` crate as an alternative to a hand-written worklet host.
 - Outdoor ambient beds (birds, distant traffic) from CC0 recordings, placed by biome.
+
+## From the sky and atmosphere research (docs/research/atmosphere.md, 9 Dec 2026)
+- City skyglow from the emitter tree's total flux, so Oxford's night is not a dark-country night.
+- Polarisation of the blue sky as an optical-filter look; refraction flattening the setting sun; Moon libration; lunar eclipse; planets and bright comets as emitters; aurora.
+- Light shafts by marching the occupancy volume (S21-03) once the LUT atmosphere is in.
+- Prague 2021 (Wilkie et al.) tables as an offline reference sky; Haber 2005 or Elek 2010 as twilight comparisons.
+- HDR display output (a wider tone range would change the exposure design).
+- A 3D weather volume for local showers; lightning as an emitter in S21-08's tree.
+

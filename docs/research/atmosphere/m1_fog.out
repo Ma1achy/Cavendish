@@ -14,3 +14,15 @@ PR 437 fraction at 400 m = 0.451
 criterion M1 met: True | control (V=30 km under 5 % at 400 m): False
 
 Distance at which clean air reaches 63 % (tau=1), by channel (km): [70.4, 45.5, 24.1]
+
+Mie scale k(V) = (3.912/V - sigma_R(550)) / sigma_Mie_extinction, so that Hillaire's medium has visibility V:
+  V =   178.19 km  Mie scale     1.00  fraction at 400 m (R,G,B) = 0.006, 0.009, 0.016
+  V =   100.00 km  Mie scale     3.04  fraction at 400 m (R,G,B) = 0.012, 0.016, 0.023
+  V =    50.00 km  Mie scale     7.70  fraction at 400 m (R,G,B) = 0.028, 0.031, 0.038
+  V =    30.00 km  Mie scale    13.92  fraction at 400 m (R,G,B) = 0.048, 0.051, 0.058
+  V =    20.00 km  Mie scale    21.68  fraction at 400 m (R,G,B) = 0.072, 0.075, 0.082
+  V =    10.00 km  Mie scale    44.98  fraction at 400 m (R,G,B) = 0.142, 0.145, 0.152
+  V =     5.00 km  Mie scale    91.57  fraction at 400 m (R,G,B) = 0.266, 0.269, 0.274
+  V =     2.00 km  Mie scale   231.35  fraction at 400 m (R,G,B) = 0.541, 0.543, 0.546
+  V =     1.00 km  Mie scale   464.32  fraction at 400 m (R,G,B) = 0.790, 0.791, 0.792
+  V =     0.20 km  Mie scale  2328.07  fraction at 400 m (R,G,B) = 1.000, 1.000, 1.000
