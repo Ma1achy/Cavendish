@@ -61,12 +61,14 @@ pub fn tier(root: &Path) -> Result<(), String> {
 
 /// The renderer's WGSL modules as the page makes them: a module of several files is the files
 /// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
-const WGSL_MODULES: [(&str, &[&str]); 5] = [
+const WGSL_MODULES: [(&str, &[&str]); 7] = [
     ("shaders", &["shaders.wgsl"]),
     ("depth_resolve", &["depth_resolve.wgsl"]),
-    ("world_render", &["world_render.wgsl"]),
+    ("world_render", &["world_render.wgsl", "ao.wgsl", "light_fetch.wgsl"]),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
     ("world_cull", &["world_cull.wgsl"]),
+    ("light_volume", &["light_volume.wgsl"]),
+    ("exposure", &["exposure.wgsl"]),
 ];
 
 /// Every WGSL module compiled in headless Chrome (Tint), with a planted module as its control

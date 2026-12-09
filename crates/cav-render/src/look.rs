@@ -53,6 +53,28 @@ pub fn with_scene_look<'a>(view: &'a ViewSpec, scene: &SceneSpec) -> Cow<'a, Vie
     }
 }
 
+/// Whether the world's draw tints surfaces by level (`overlay bands`, `overlay level`): the one colour
+/// map the world draws (its materials are not a legend). The renderer's `by_level`.
+#[must_use]
+pub fn world_colour_map(view: &ViewSpec) -> bool {
+    view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level
+}
+
+/// The note a pane's header shows when lighting shifts the colours of a colour map it draws, else
+/// `None`. It follows what is drawn: the look the renderer resolves (the pane's own, else the scene's,
+/// with the draw style), a world drawn (`world_drawn`: the look acts on the world's draw only, never on
+/// voxel bodies), and the world's colour map shown ([`world_colour_map`]). A flat draw, a pane
+/// without a world and a data look show none.
+#[must_use]
+pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    let r = ResolvedLook::of(&resolved);
+    if !world_drawn || !(r.emitter_light || r.ambient_occlusion) {
+        return None;
+    }
+    resolved.look.unwrap_or_default().badge(world_colour_map(view))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +97,38 @@ mod tests {
             assert!(!r.emitter_light, "{style:?}");
             assert!(!r.ambient_occlusion, "{style:?}");
         }
+    }
+
+    /// The badge follows what is drawn. Each control arm turns it on or off by one condition.
+    #[test]
+    fn the_badge_follows_the_world_the_style_and_the_colour_map() {
+        let mut scene = SceneSpec::room();
+        let mut v = view(DrawStyle::Shaded, LookSpec::beauty());
+        v.overlay.bands = true;
+        assert!(badge(&v, &scene, true).is_some(), "beauty, shaded, a world tinted by level");
+        let mut ao_only = v.clone();
+        ao_only.look = Some(LookSpec { ambient_occlusion: true, ..LookSpec::data() });
+        assert!(badge(&ao_only, &scene, true).is_some(), "ambient occlusion alone shifts colours too");
+        // Control arms: each condition alone removes it.
+        assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
+        let mut plain = v.clone();
+        plain.overlay.bands = false;
+        assert_eq!(badge(&plain, &scene, true), None, "no colour map shown");
+        let mut level = plain.clone();
+        level.overlay.world = cav_sim::world::lod_view::WorldOverlay::Level;
+        assert!(badge(&level, &scene, true).is_some(), "the level overlay is a colour map too");
+        let mut flat = v.clone();
+        flat.style = DrawStyle::Flat;
+        assert_eq!(badge(&flat, &scene, true), None, "a flat draw cannot be shifted");
+        let mut data = v.clone();
+        data.look = Some(LookSpec::data());
+        assert_eq!(badge(&data, &scene, true), None, "the data look shifts nothing");
+        // The scene's look counts for a pane with none.
+        let mut follows = v.clone();
+        follows.look = None;
+        assert_eq!(badge(&follows, &scene, true), None);
+        scene.look = LookSpec::beauty();
+        assert!(badge(&follows, &scene, true).is_some());
     }
 
     /// A pane with no look of its own takes the scene's; its own wins; the data scene copies

@@ -1,0 +1,4 @@
+k = 0.02: max shift beyond 2 px of the edge    2 codes; 10-90 % width 0.80 -> 0.82 px
+k = 0.03: max shift beyond 2 px of the edge    3 codes; 10-90 % width 0.80 -> 0.83 px
+k = 0.04: max shift beyond 2 px of the edge    4 codes; 10-90 % width 0.80 -> 0.85 px
+k = 0.25: max shift beyond 2 px of the edge   23 codes; 10-90 % width 0.80 -> 4.62 px

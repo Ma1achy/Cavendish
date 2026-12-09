@@ -47,3 +47,49 @@ The cut says *which* bricks; the mesher says *how* a coarse one is drawn
 4. **A mesh is not yet drawn.** `SurfaceMesh::pack` gives the arena's words; the arena, its WGSL and
    the GPU tests wait for `TASK-S25-48`'s quad arena.
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
+
+## Making the application draw the cut (`TASK-S25-63`)
+
+`select` is a function of a source; the application has to supply a source that costs something
+and keep the cut between frames. To change how it does:
+
+1. **The source** is `LiveCut` (`cav-sim/src/world/live_cut.rs`): `cut(view, budget, options,
+   state, allowance)` runs `select` over the world, building at most `allowance` coarse bricks
+   not yet known. An unbuilt node is a provisional leaf (`E = 0`, counted in `LiveRun::provisional`):
+   the cut is still a partition, and later builds refine it. A build that fails is memoised as an
+   exact leaf and counted once.
+2. **The engine** keeps a `CutState` per camera pane (`PaneCuts`, `cav-engine/src/world/cuts.rs`).
+   `refresh` runs with allowance 0 (it never builds: it runs on every camera command) and
+   `step` spends the builds. Change the pane (nominal rows, aspect) only in `pane_view`, so that
+   the cut is a function of the camera and the setting `world.lod.error_px` alone.
+3. **The renderer** takes the list as `LodFrame::cut` and draws it as it draws any list; do not
+   add a second path.
+4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_cut(false)`, bare
+   `Streaming`) for the GPU tests, a planted list for a checker (`max_level_step`).
+5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
+
+## Handing the cut over to what is drawn (`TASK-S25-60`)
+
+The cut says what *should* be drawn; `crates/cav-sim/src/world/handover.rs` holds what *is*. To use or
+change it:
+
+1. **Call `Handover::step(source, &cut.drawn, &cut.needed, &ready)` once a frame**, after `select`.
+   `ready(node)` is the caller's word that the node can be drawn this frame (resident, meshed,
+   uploaded). It returns the `Step`: `moves` (each atomic refine or coarsen, with its frame: the swap
+   log), `waiting` (the nodes to make first: children to refine, the parent to coarsen) and `held`.
+   `Handover::drawn()` is the picture and what must stay resident. The first frame draws the roots as
+   they become ready.
+2. **Keep the three rules.** A refine needs all non-empty children ready and 2:1 to hold with them in;
+   a coarsen needs the parent ready, every non-empty child drawn (a refined child coarsens first, in an
+   earlier pass of the same step) and 2:1 to hold; nothing else changes the picture. `crowded` is the
+   exact local 2:1 test (a coarser neighbour by two levels, or a neighbour whose face side holds a
+   non-empty node two levels finer; a cell outside every root is not a neighbour).
+3. **A criterion** (`H1` partition, `H2` only atomic moves, `H3` converges, `LT-7` once) is written in
+   the head of `handover/tests.rs` before it is measured, with its control arm: `HandoverOptions`
+   switches (non-atomic, no balance gate, no waiting), a never-made node, the cut without a dead band,
+   today's snapped boxes. The streaming is a model there (`Stream`: a node is ready 1 to 5 frames after
+   it is asked for, let go when nothing draws or waits for it); `Coverage::defects` checks holes and
+   overlaps in the size of the drawn set, where `partition_defects` walks every level-0 brick.
+4. **Not drawn yet.** The renderer and the engine's streaming still use the clipmap and its stand-ins;
+   `TASK-S25-64` puts them on the handover and deletes the stand-ins (its list is in the task).
+5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.

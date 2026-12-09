@@ -1,0 +1,74 @@
+% Proposed text: the Earth's rotation in the read. Self-contained: needs sections/rotation.bib,
+% sections/rotation-table.tex and sections/figures/rotation.pdf; macros \vr, \citet, \tagM, \tagD
+% are the paper's. Measurements: docs/research/paper-rotation.md, scripts docs/research/paper-rotation/.
+% Replaces the sentence on rotation in \S\ref{sec:omitted} (the "Earth's rotation" item and the
+% closing sentence about "absolute claims"), the table row, and the mentions in \S\ref{sec:physical}.
+
+\subsection{Earth's rotation}\label{sec:rotation}
+
+Eq.~(\ref{eq:phase}) is written for a non-rotating Earth. Rotation enters the read of a nearby body in
+three ways, and the deflection of the arms is the smallest of them. In the local frame (east, north, up;
+$\boldsymbol\Omega=\Omega(0,\cos\varphi,\sin\varphi)$, here Oxford, $\varphi=51.76^\circ$\,N) the arms obey
+$\ddot{\vr}=-g\hat z+\Gamma\vr-2\boldsymbol\Omega\times\dot{\vr}+\mathbf{a}(\vr)$ with canonical momentum
+$\mathbf{p}=m(\dot{\vr}+\boldsymbol\Omega\times\vr)$. The phase of one interferometer is the difference of the
+arms' actions plus the laser phases at the three pulses plus the separation phase of the output
+port, $\bar{\mathbf{p}}\cdot(\vr_\mathrm{u}-\vr_\mathrm{l})/\hbar$
+\citep{storey1994,antoine2003}. To first order in the source the laser terms cancel the actions' end
+terms at each pulse (the kick is the momentum the laser gives), and what remains is
+\begin{equation}
+\Delta\phi=\underbrace{\tfrac{m_A}{\hbar}\!\int_0^{2T}\![V(\vr_\mathrm{u})-V(\vr_\mathrm{l})]\,dt}_{A}
++\underbrace{\tfrac{1}{\hbar}\bar{\mathbf{p}}^{(1)}\!\cdot\!(\vr_\mathrm{u}-\vr_\mathrm{l})_{2T}}_{B}
++\underbrace{\tfrac{1}{2\hbar}(\mathbf{p}_\mathrm{l}-\mathbf{p}_\mathrm{u})_{2T}\!\cdot\!(\vr^{(1)}_\mathrm{l}+\vr^{(1)}_\mathrm{u})}_{C},
+\label{eq:rotterms}
+\end{equation}
+with $\vr^{(1)},\bar{\mathbf{p}}^{(1)}$ the source's first-order displacement and mean momentum of the arms.
+$A$ is eq.~(\ref{eq:phase}) on the arms where they are, deflected sideways by up to 0.39~mm: the
+$1.0\times10^{-3}$~rad of the earlier draft. $B$ is the separation phase of the gap $-2\Omega\cos\varphi\,
+v_\mathrm{kick}T^2=0.316$~mm that the Coriolis force leaves between the arms at $2T$, with the source's
+kick to their mean momentum; $C$ is negligible. This was checked against the full semi-classical
+phase of one interferometer, found by integrating the arms with the source at $\pm\epsilon$ in 34-digit
+arithmetic, including every laser phase: the two agree to $2\times10^{-14}$~rad, and leaving out $B$
+misses by $9.4\times10^{-3}$~rad \tagM, \texttt{paper-rotation/checks.py}.
+
+\paragraph{What it is.} For the 2.7~t cube 2~m east of the tower and 1~m below, with the laser fixed to
+the Earth, $A=+1.0\times10^{-3}$, $B=-8.9\times10^{-3}$ and the read changes by
+$-7.9\times10^{-3}$~rad (Table~\ref{tab:rotation}), 157 times one shot's noise and the phase of moving the
+body 0.26~mm \tagM. It is largest for bodies east or west, scales with $\cos\varphi$, vanishes at the pole, and for
+bodies north or south is second order, below $3\times10^{-7}$~rad. A sequence that holds the laser's axis fixed in
+inertial space (the usual rotation compensation, \citealp{lan2012,dickerson2013,glick2024}) closes the gap to
+$8\times10^{-6}$~mm, takes $B$ to $10^{-7}$ and leaves $A$, which then depends on the pulse at which the
+tilt is zero: $-1.1\times10^{-3}$~rad (vertical at $T$; $-1.5$ and $-0.6\times10^{-3}$ at launch and at
+$2T$), 0.035~mm. The gradiometer removes the uniform part of the source's field only: the separation term of the
+two interferometers is $-9.4\times10^{-3}$ and $-0.5\times10^{-3}$, so 94\% of it survives; the instrument's
+own Coriolis phase $2\mathbf{k}_\mathrm{eff}\!\cdot\!(\boldsymbol\Omega\times\mathbf{v})T^2$ cancels exactly
+when the two clouds move alike \citep{peters2001,lan2012} and is not a property of a body near the tower.
+The centrifugal gradient changes the read by $3\times10^{-8}$~rad. The same analysis in an inertial frame, where the
+source's gradient tensor turns by $1.1\times10^{-4}$~rad over the shot, is the same calculation
+\citep{dimopoulos2008}.
+
+\begin{table}[tbp]\centering\small
+\caption{Earth's rotation in the gradiometer's first-order phase (rad): arms elsewhere ($A$), separation
+phase ($B$) and the total change, for the laser fixed to the Earth and held fixed in inertial space (vertical
+at $T$). \tagM, \texttt{paper-rotation/checks.py}.}\label{tab:rotation}
+\input{sections/rotation-table}
+\end{table}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{sections/figures/rotation.pdf}
+\caption{The rotation's change of the read for the 2.7~t cube against latitude, bearing and distance; dashed,
+one shot's noise. \tagM, \texttt{paper-rotation/checks.py}.}\label{fig:rotation}
+\end{figure}
+
+\paragraph{What it does to this paper.} It is common to every representation, so it changes a
+representation's error only by its own relative size, $1.9\times10^{-4}$ (Earth-fixed) or $2.5\times10^{-5}$
+(inertial): the comparisons of \S\S\ref{sec:moments}--\ref{sec:budget} stand. The absolute claims
+(micrometre Cram\'er--Rao bounds, a body known to better than a millimetre) hold only for a model that carries
+it: unmodelled, it is a 0.26~mm bias (0.035~mm compensated) on the cube's position. Cavendish's read does not yet
+carry it: its sources return a difference of potentials on the tower's axis, and the rotation needs the arms'
+sideways position and the source's acceleration along them. The read is therefore of a vertical-arm,
+rotation-compensated instrument, with the rotation a bounded systematic of up to $1.2\times10^{-2}$~rad at the
+distances studied \tagM.
+
+% Caveat for the three places that wave the rotation off (replace with):
+% "Earth's rotation is not in the read model; it changes the phase by up to 1.2e-2 rad (Earth-fixed laser)
+%  or 1.7e-3 rad (laser fixed in inertial space) at 1.5 m, common to all representations (\S\ref{sec:rotation})."

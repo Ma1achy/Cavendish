@@ -1,0 +1,581 @@
+//! The cut each scene pane draws of the world (S25, `TASK-S25-63`): what the streaming wants for a
+//! camera and what the renderer draws for it, one list, from `cav_sim::world::cut`.
+//!
+//! A pane that shows the scene through its camera (not a tower's or towers' LOD view, whose list
+//! the read makes) is given a [`PaneCut`]: its eye, a nominal pane (1080 rows at the engine's field
+//! of view and 16:9, as the clipmap's nominal pixel was: the engine does not know a window's size),
+//! `τ = world.lod.error_px`, a [`Budget`] of [`MAX_CUT_NODES`] nodes, and the [`CutState`] of last
+//! frame, so that a node changes level once (the dead band) and the budget's `τ_eff` moves smoothly.
+//! The list is a partition of what the world holds (`cut::select`); the streaming wants its entries
+//! nearest first and the renderer draws them by the list path it already has for a tower's cut.
+//!
+//! **Off the frame's critical path.** A node's `E` is a coarse brick built from the chunks under it;
+//! a command (a camera drag) asks the cut with no allowance, so it makes nothing and draws what is
+//! known (a node whose `E` is not known is a leaf, [`LiveRun::provisional`]), and
+//! [`PaneCuts::step`] makes the unknown ones, a few at a time within a time, and says when the list
+//! changed. A client that takes one picture ([`PaneCuts::complete`]) makes them all.
+//!
+//! Frames and units: the world's frame (x east, y north, z up); metres at the pane's eye.
+//!
+//! Allowed dependencies: `cav-sim`, `cav-core`, `cav-prof`.
+
+use std::sync::Arc;
+
+use cav_core::voxel::world::{ChunkKey, WorldGrid};
+use cav_sim::world::World;
+use cav_sim::world::clipmap::lod_centre;
+use cav_sim::world::cut::{Budget, CutOptions, CutState, View};
+use cav_sim::world::live_cut::{CutMemory, LiveCut, LiveRun, MAX_CUT_NODES};
+use cav_sim::{PaneContent, Projection, ViewSpec};
+
+/// One drawn node: `(level, key)`, level 0 a chunk.
+pub type Entry = (u8, ChunkKey);
+
+/// The most coarse bricks one [`PaneCuts::step`] may make however long they take: the first is
+/// always made (a step with work to do does some), the rest while the time lasts.
+const MOST_BUILDS_A_STEP: u64 = 64;
+/// How many nodes one `select` pass of a timed step makes (a build is 1 to 250 ms: a few keep the
+/// step near its time).
+const TIMED_BATCH: u64 = 4;
+/// How many nodes one `select` pass of [`PaneCuts::complete`] makes.
+const COMPLETE_BATCH: u64 = 256;
+
+/// The rows of the nominal pane the cut is measured on.
+pub const NOMINAL_ROWS: f64 = 1080.0;
+/// Its aspect (width over height).
+pub const NOMINAL_ASPECT: f64 = 16.0 / 9.0;
+
+/// The nominal pane for `view` at `tau_px` pixels (perspective: the eye; orthographic: the target,
+/// `distance` of picture's half height at the engine's field of view, as the camera has it).
+#[must_use]
+pub fn pane_view(grid: &WorldGrid, view: &ViewSpec, tau_px: f64) -> View {
+    let eye = lod_centre(view);
+    match view.projection {
+        Projection::Perspective => {
+            View::perspective(grid, eye, NOMINAL_ROWS, cav_sim::FOV_Y_DEGREES, NOMINAL_ASPECT, tau_px)
+        }
+        Projection::Orthographic => {
+            let height = 2.0 * view.distance * (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan();
+            View::orthographic(grid, eye, NOMINAL_ROWS, height, tau_px)
+        }
+    }
+}
+
+/// One pane's cut.
+#[derive(Clone, Debug, Default)]
+struct PaneCut {
+    view: Option<View>,
+    state: CutState,
+    list: Vec<Entry>,
+    provisional: u64,
+    limited: bool,
+}
+
+/// Every pane's cut, over one world's [`LiveCut`].
+pub struct PaneCuts {
+    live: Option<LiveCut>,
+    world: Option<Arc<World>>,
+    panes: Vec<PaneCut>,
+    /// Coarse bricks made, in all (the `cut.builds` counter's total).
+    pub built: u64,
+    /// The rule's switches: the whole rule ([`CutOptions::default`]) unless a test asks for a control
+    /// arm (no dead band, no balance). Never set in the application.
+    pub options: CutOptions,
+    /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
+    /// slots, unless a test asks for less. Never raised past it.
+    pub budget: u64,
+}
+
+impl Default for PaneCuts {
+    fn default() -> Self {
+        Self {
+            live: None,
+            world: None,
+            panes: Vec::new(),
+            built: 0,
+            options: CutOptions::default(),
+            budget: MAX_CUT_NODES,
+        }
+    }
+}
+
+impl std::fmt::Debug for PaneCuts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneCuts")
+            .field("panes", &self.panes.iter().map(|p| p.list.len()).collect::<Vec<_>>())
+            .field("provisional", &self.provisional())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PaneCuts {
+    /// Makes each eligible pane's cut again for `world` (which the cuts are kept for: another world
+    /// forgets what was known). `eligible(pane)` says whether the pane takes a cut. No coarse brick is
+    /// made here. True when a pane's list changed.
+    pub fn refresh(
+        &mut self,
+        world: &Arc<World>,
+        tau_px: f64,
+        views: &[ViewSpec],
+        contents: &[PaneContent],
+        eligible: impl Fn(usize) -> bool,
+    ) -> bool {
+        if self.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
+            self.live = LiveCut::new(Arc::clone(world));
+            self.world = Some(Arc::clone(world));
+            self.panes.clear();
+        }
+        self.panes.resize_with(views.len(), PaneCut::default);
+        let mut changed = false;
+        for pane in 0..views.len() {
+            let take = contents.get(pane) == Some(&PaneContent::Scene) && eligible(pane);
+            let (Some(live), true) = (&self.live, take) else {
+                changed |= !self.panes[pane].list.is_empty();
+                self.panes[pane] = PaneCut::default();
+                continue;
+            };
+            // A cut over thousands of nodes takes far more than a span's grain (5 µs): only a pane
+            // that takes one is timed, not the refresh that finds none.
+            cav_prof::span!(L2, "world.cut");
+            let view = pane_view(&world.grid, &views[pane], tau_px);
+            let run = live.cut(
+                &view,
+                Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                self.options,
+                &self.panes[pane].state,
+                0,
+            );
+            changed |= Self::keep(&mut self.panes[pane], view, run);
+        }
+        cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
+        changed
+    }
+
+    /// Stores `run` as `slot`'s cut. True when its list differs from before.
+    fn keep(slot: &mut PaneCut, view: View, run: LiveRun) -> bool {
+        let list: Vec<Entry> = run.cut.drawn.clone();
+        let changed = slot.list != list;
+        *slot = PaneCut {
+            view: Some(view),
+            state: run.cut.state(),
+            list,
+            provisional: run.provisional,
+            limited: run.cut.limited,
+        };
+        changed
+    }
+
+    /// Makes unknown nodes' `E`, a few at a time: at least one when any is unknown, then more while
+    /// `milliseconds` last (and under [`MOST_BUILDS_A_STEP`]). True when a pane's list changed.
+    pub fn step(&mut self, milliseconds: f64) -> bool {
+        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP)
+    }
+
+    /// The steps' loop: each pass is one `select` per pane that makes up to `batch` unknown nodes
+    /// (one `select` over thousands of nodes costs far more than a build of one of them, so a build a
+    /// pass made a settle of N nodes N passes: 87 s over the town, measured, TASK-S25-63), until
+    /// `most` are made or, after the first, `milliseconds` have passed.
+    fn run(&mut self, milliseconds: f64, batch: u64, most: u64) -> bool {
+        if self.provisional() == 0 {
+            return false;
+        }
+        cav_prof::span!(L2, "world.cut_step");
+        let started = web_time::Instant::now();
+        let mut changed = false;
+        let mut made = 0u64;
+        while self.provisional() > 0 && made < most {
+            if made > 0 && started.elapsed().as_secs_f64() * 1e3 > milliseconds {
+                break;
+            }
+            let Some(live) = &self.live else { break };
+            let mut progressed = false;
+            for pane in 0..self.panes.len() {
+                let Some(view) = self.panes[pane].view else { continue };
+                if self.panes[pane].provisional == 0 {
+                    continue;
+                }
+                let run = live.cut(
+                    &view,
+                    Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                    self.options,
+                    &self.panes[pane].state,
+                    batch.min(most - made).max(1),
+                );
+                made += run.built;
+                progressed |= run.built > 0;
+                changed |= Self::keep(&mut self.panes[pane], view, run);
+            }
+            if !progressed {
+                // Nothing could be made (a node over its caps): what is left is drawn as it is.
+                for p in &mut self.panes {
+                    p.provisional = 0;
+                }
+                break;
+            }
+        }
+        self.built += made;
+        cav_prof::count!(work, "cut.builds", made);
+        changed
+    }
+
+    /// What the cuts have learnt of the world, to hand to another run of the same world
+    /// ([`Self::recall`]); `None` before a world is given.
+    #[must_use]
+    pub fn remember(&self) -> Option<CutMemory> {
+        self.live.as_ref().map(LiveCut::remember)
+    }
+
+    /// Adopts what another run of **this world** learnt; the next [`Self::refresh`] counts fewer nodes
+    /// as unknown.
+    pub fn recall(&self, memory: &CutMemory) {
+        if let Some(live) = &self.live {
+            live.recall(memory);
+        }
+    }
+
+    /// Makes every unknown node's `E` and settles the lists (for a client that takes one picture).
+    /// True when a pane's list changed.
+    pub fn complete(&mut self) -> bool {
+        self.run(f64::INFINITY, COMPLETE_BATCH, u64::MAX)
+    }
+
+    /// How many drawn nodes, over the panes, are drawn only because their `E` is not made yet.
+    #[must_use]
+    pub fn provisional(&self) -> u64 {
+        self.panes.iter().map(|p| p.provisional).sum()
+    }
+
+    /// Pane `pane`'s list: the nodes it draws, `(level, key)`, a partition of the world's matter;
+    /// `None` when the pane takes no cut.
+    #[must_use]
+    pub fn list(&self, pane: usize) -> Option<&[Entry]> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.list.as_slice())
+    }
+
+    /// The largest `τ_eff` of the panes, in thousandths of a pixel (the budget's reached `τ`), and
+    /// whether the budget set any pane's cut.
+    #[must_use]
+    pub fn tau_eff_milli(&self) -> (u64, bool) {
+        (
+            self.panes.iter().map(|p| p.state.tau_eff_milli).max().unwrap_or(0),
+            self.panes.iter().any(|p| p.limited),
+        )
+    }
+
+    /// Heap bytes held (the live cut's memo and pyramid, the lists).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.live.as_ref().map_or(0, LiveCut::resident_bytes)
+            + self
+                .panes
+                .iter()
+                .map(|p| {
+                    p.list.capacity() * size_of::<Entry>() + p.state.drawn.len() * (size_of::<Entry>() + 24)
+                })
+                .sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    //! Tests of [`PaneCuts`] on a small world. Criteria, written before the first run:
+    //!
+    //! * **LT-1 in the application (b)**: a camera that hovers ±10 % of its distance across the
+    //!   switch of a node changes the level over a probe chunk 0 times in 400 steps; control: with the
+    //!   dead band off ([`PaneCuts::options`]) it changes it more than 0 times.
+    //! * **LT-2 in the application**: face neighbours in a pane's list differ by at most one level
+    //!   over the eyes tried; control: the checker reads two in a planted list. **Measured, and a
+    //!   limit** (the review of PR 419): with balance off the lists are *identical* to the balanced
+    //!   ones over about forty eyes and `τ` of 1 to 64 px, on terrain and house and on a flat plain
+    //!   with a 0.2 m pole; the real `E` is about proportional to a node's size, so the Euclidean
+    //!   rule is 2:1 without the pass, and balance binds only where `E` jumps (the `wire` source of
+    //!   `cav-sim`'s `lt2_..._balance_is_what_does_it`, whose control is live). The engine passes
+    //!   `CutOptions` whole to `select` (the hover test's dead-band control proves the pass), so
+    //!   `balance` is evidenced by that test and not by an engine world.
+    //! * **LT-13 in the application**: with a budget of 40 nodes the list has at most 40 nodes, `τ_eff`
+    //!   is above `τ` and the list is still a partition; control: with the full budget the list is
+    //!   longer and `τ_eff` is not above `τ`.
+    //! * **A pane that takes no cut gets none**: a tower's LOD view, an unlisted pane, a scene with
+    //!   no scene content; control: an eligible pane gets one.
+
+    use std::collections::HashSet;
+
+    use cav_core::voxel::world::ChunkKey;
+    use cav_sim::world::PieceKind;
+    use cav_sim::world::clipmap::ancestor;
+    use cav_sim::{DrawStyle, NamedView, SceneSpec};
+
+    use super::*;
+
+    /// Terrain 60 m across at 0.2 m, a house on it (about 100 chunks, five levels), `τ` of 1 px.
+    pub(crate) fn test_world() -> cav_sim::world::WorldSpec {
+        let piece = |label: &str, material: usize, kind: PieceKind| cav_sim::world::PieceSpec {
+            label: label.into(),
+            material,
+            kind,
+        };
+        cav_sim::world::WorldSpec {
+            pitch: 0.2,
+            supersample: 1,
+            origin: [0.0; 3],
+            materials: vec![
+                cav_sim::MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+                cav_sim::MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+            ],
+            pieces: vec![
+                piece("house", 1, PieceKind::Box { centre: [7.0, 6.0, 1.3], size: [3.4, 3.6, 2.6] }),
+                piece(
+                    "ground",
+                    0,
+                    PieceKind::Terrain {
+                        lo: [-30.0, -30.0],
+                        hi: [30.0, 30.0],
+                        bottom: -2.0,
+                        level: 0.5,
+                        relief: 0.4,
+                        wavelength: 9.0,
+                        seed: 5,
+                    },
+                ),
+            ],
+            stream: cav_sim::world::StreamSpec::default(),
+            read: cav_sim::world::WorldReadSpec::default(),
+            lod: cav_sim::world::LodSpec { error_px: 1.0 },
+            base: cav_sim::world::BaseSpec::Patch,
+            hills_frame: [0.0; 2],
+            recipe: None,
+        }
+    }
+
+    fn world() -> Arc<World> {
+        Arc::new(World::new(&test_world()))
+    }
+
+    fn view_at(target: [f64; 3], distance: f64) -> ViewSpec {
+        let mut view = ViewSpec::framing(
+            &SceneSpec::room(),
+            NamedView::Top,
+            cav_sim::Projection::Perspective,
+            DrawStyle::Shaded,
+        );
+        view.target = target;
+        view.distance = distance;
+        view
+    }
+
+    /// Refreshes and completes `cuts` for `view` (as the engine's polls do), returning the list.
+    fn settled(cuts: &mut PaneCuts, world: &Arc<World>, view: &ViewSpec) -> Vec<Entry> {
+        let views = std::slice::from_ref(view);
+        cuts.refresh(world, 1.0, views, &[PaneContent::Scene], |_| true);
+        cuts.complete();
+        cuts.refresh(world, 1.0, views, &[PaneContent::Scene], |_| true);
+        cuts.list(0).expect("a cut").to_vec()
+    }
+
+    /// The level of the node of `list` that holds chunk `key`.
+    fn level_over(list: &[Entry], key: ChunkKey) -> Option<u8> {
+        list.iter().find(|&&(l, k)| ancestor(0, key, l) == k).map(|n| n.0)
+    }
+
+    #[test]
+    fn a_hover_across_a_switch_changes_nothing_and_the_raw_rule_does() {
+        let world = world();
+        let probe = ChunkKey::new(-3, 2, 0);
+        // The distance at which the probe's level changes: found from the cut itself, as the lowest
+        // eye height at which the node over it is level 0, searched over heights.
+        let height_for = |cuts: &mut PaneCuts, h: f64| {
+            level_over(&settled(cuts, &world, &view_at([-9.6, 6.4, 0.0], h)), probe)
+        };
+        let mut probe_cuts = PaneCuts::default();
+        // The raw switch (no dead band), so that the hover is across it and not inside the band.
+        probe_cuts.options.hysteresis = false;
+        let mut switch = None;
+        for h in (10..400).map(|h| f64::from(h) * 2.0) {
+            if height_for(&mut probe_cuts, h) != Some(0) {
+                switch = Some(h);
+                break;
+            }
+        }
+        let switch = switch.expect("the probe changes level somewhere under 800 m");
+        let hover = |dead_band: bool| {
+            let mut cuts = PaneCuts::default();
+            cuts.options.hysteresis = dead_band;
+            let mut last = None;
+            let mut changes = 0;
+            for step in 0..400 {
+                let h = switch * (1.0 + 0.1 * (f64::from(step) * 0.7).sin());
+                let level = level_over(&settled(&mut cuts, &world, &view_at([-9.6, 6.4, 0.0], h)), probe);
+                if last.is_some_and(|l| l != level) {
+                    changes += 1;
+                }
+                last = Some(level);
+            }
+            changes
+        };
+        // The first change into the hover's band is the node's one refinement: counted from the start,
+        // so the bound is 1 (the arrival), not 0, for the rule; the control changes every pass.
+        let (rule, raw) = (hover(true), hover(false));
+        assert!(rule <= 1, "the dead band changed the level {rule} times");
+        assert!(raw > 4, "the raw rule changed it {raw} times: the control is dead");
+    }
+
+    /// The most levels two face neighbours of a list are apart: for each node, the drawn node
+    /// over each neighbouring cell of its own level (found at its level or above).
+    fn max_level_step(list: &[Entry]) -> u8 {
+        let set: HashSet<Entry> = list.iter().copied().collect();
+        let mut worst = 0u8;
+        for &(level, key) in list {
+            for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                let n = ChunkKey::new(key.x + dx, key.y + dy, key.z + dz);
+                if let Some((l2, _)) = (level..cav_sim::world::clipmap::MAX_LEVELS)
+                    .map(|to| (to, ancestor(level, n, to)))
+                    .find(|item| set.contains(item))
+                {
+                    worst = worst.max(l2.abs_diff(level));
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn a_recalled_cut_settles_with_no_builds_to_the_same_list() {
+        // Pass criterion, written first (the gpu flight tests settle the town's first view 9 times, 28 s
+        // each): a second run of the same world that adopts what the first learnt makes **no** brick to
+        // settle the same view and settles to the same list. Control: without recall it builds as the
+        // first did (so zero builds is the memory's doing), and a recall of an empty memory changes
+        // nothing.
+        let world = world();
+        let views = [view_at([7.0, 6.0, 0.0], 60.0)];
+        let settle = |memory: Option<&CutMemory>| {
+            let mut cuts = PaneCuts::default();
+            cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            if let Some(m) = memory {
+                cuts.recall(m);
+                cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            }
+            cuts.complete();
+            cuts.refresh(&world, 1.0, &views, &[PaneContent::Scene], |_| true);
+            (cuts.list(0).unwrap().to_vec(), cuts.built, cuts.remember().unwrap())
+        };
+        let (first, built, memory) = settle(None);
+        assert!(built > 5, "the first run builds ({built}): else this proves nothing");
+        let (again, none, _) = settle(Some(&memory));
+        assert_eq!(again, first, "the recalled settle differs");
+        assert_eq!(none, 0, "a recalled run built {none}");
+        let (cold, rebuilt, _) = settle(Some(&CutMemory::default()));
+        assert_eq!((cold, rebuilt), (first, built), "an empty memory changed the run");
+    }
+
+    #[test]
+    fn a_batched_settle_is_the_one_build_a_pass_settle() {
+        // Pass criterion, written first (the PC run of PR 419: a settle of N nodes cost N full
+        // `select`s, 87 s over the town): `complete()` makes up to `COMPLETE_BATCH` nodes a `select`
+        // pass, and the cut it settles to is the list the old one-build-a-pass loop settles to, over
+        // an approach and a climb (eye heights from near to far), with the same nodes built.
+        // Control: the unsettled list (allowance 0) differs from the settled one, so equality is not
+        // two empty settles; and the one-build loop does need more passes than the batch (counted).
+        let world = world();
+        let eyes = [
+            view_at([7.0, 6.0, 0.0], 12.0),
+            view_at([7.0, 6.0, 0.0], 60.0),
+            view_at([-9.0, 6.0, 0.0], 400.0),
+        ];
+        let (mut one, mut many) = (PaneCuts::default(), PaneCuts::default());
+        let mut passes = (0u64, 0u64);
+        let mut changed = 0;
+        for eye in &eyes {
+            let views = std::slice::from_ref(eye);
+            for cuts in [&mut one, &mut many] {
+                cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            }
+            let unsettled = many.list(0).unwrap().to_vec();
+            while one.provisional() > 0 {
+                one.run(f64::INFINITY, 1, 1);
+                passes.0 += 1;
+            }
+            many.complete();
+            passes.1 += 1;
+            for cuts in [&mut one, &mut many] {
+                cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            }
+            let (a, b) = (one.list(0).unwrap().to_vec(), many.list(0).unwrap().to_vec());
+            assert_eq!(a, b, "the batched settle differs from the one-build-a-pass settle");
+            changed += usize::from(b != unsettled);
+            assert_eq!(one.built, many.built, "different nodes were built");
+        }
+        assert!(changed > 0, "no eye's list changed on settling: the equality is of two empty settles");
+        assert!(
+            passes.0 > 20 * passes.1,
+            "the old loop took {} passes against {} settles",
+            passes.0,
+            passes.1
+        );
+    }
+
+    #[test]
+    fn the_application_runs_the_whole_rule() {
+        // Pass criterion: a pane's default options are the whole rule (balance and the dead band),
+        // which the tests that turn one off then differ from (the review of PR 419).
+        let whole = PaneCuts::default().options;
+        assert!(whole.balance && whole.hysteresis, "the default is not the whole rule: {whole:?}");
+        let mut off = PaneCuts::default();
+        off.options.balance = false;
+        assert_ne!(off.options, whole, "the control does not differ");
+    }
+
+    #[test]
+    fn neighbours_differ_by_one_level() {
+        // Pass criterion, written first: for every eye tried, no two face neighbours of the
+        // settled cut are more than one level apart (the 2:1 balance of the cut).
+        // Control: the checker finds two levels in a planted list, a level-0 chunk beside a
+        // level-2 node, so that a pass is not the checker seeing nothing.
+        let planted = [(0u8, ChunkKey::new(4, 0, 0)), (2u8, ChunkKey::new(0, 0, 0))];
+        assert_eq!(max_level_step(&planted), 2, "the checker is dead");
+        let world = world();
+        for h in [10.0, 40.0, 90.0, 200.0, 400.0] {
+            let mut cuts = PaneCuts::default();
+            let list = settled(&mut cuts, &world, &view_at([7.0, 6.0, 0.0], h));
+            assert!(max_level_step(&list) <= 1, "{} levels apart at {h} m", max_level_step(&list));
+        }
+    }
+
+    #[test]
+    fn a_budget_of_nodes_raises_the_error_not_holes() {
+        let world = world();
+        let view = view_at([0.0, 0.0, 0.0], 20.0);
+        let views = std::slice::from_ref(&view);
+        let run = |budget: u64| {
+            let mut cuts = PaneCuts { budget, ..PaneCuts::default() };
+            cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            cuts.complete();
+            cuts.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+            (cuts.list(0).unwrap().to_vec(), cuts.tau_eff_milli())
+        };
+        let (full, (tau_full, limited_full)) = run(MAX_CUT_NODES);
+        let (tight, (tau_tight, limited_tight)) = run(40);
+        assert!(tight.len() <= 40 && full.len() > 40, "{} nodes in 40, {} in all", tight.len(), full.len());
+        assert!(limited_tight && tau_tight > 1000, "tau_eff {tau_tight}");
+        assert!(!limited_full && tau_full <= 1000, "the full budget is not limited: {tau_full}");
+        // A partition: no node holds another.
+        let set: HashSet<Entry> = tight.iter().copied().collect();
+        for &(level, key) in &tight {
+            for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                assert!(!set.contains(&(to, ancestor(level, key, to))), "{:?} is held", (level, key));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_that_takes_no_cut_gets_none() {
+        let world = world();
+        let views =
+            [view_at([0.0, 0.0, 0.0], 20.0), view_at([0.0, 0.0, 0.0], 20.0), view_at([0.0, 0.0, 0.0], 20.0)];
+        let contents = [PaneContent::Scene, PaneContent::Scene, PaneContent::Signal];
+        let mut cuts = PaneCuts::default();
+        cuts.refresh(&world, 1.0, &views, &contents, |pane| pane != 1);
+        assert!(cuts.list(0).is_some_and(|l| !l.is_empty()), "an eligible scene pane has a cut");
+        assert!(cuts.list(1).is_none(), "an ineligible pane (a tower's LOD view) has none");
+        assert!(cuts.list(2).is_none(), "a pane that is not a scene has none");
+    }
+}

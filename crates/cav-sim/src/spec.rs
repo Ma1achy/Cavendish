@@ -193,6 +193,13 @@ pub struct ArraySpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-stage" = "forward"))]
     pub tower_noise: BTreeMap<usize, crate::noise::NoiseSpec>,
+    /// What rules write into the array from instants on (TASK-S29-06, [`crate::pieces`]): changes
+    /// of a tower's schedule and noise, when the array records, and marks. Written by the
+    /// resolver for a scene whose rules do any of it, and by hand to say the same thing without
+    /// rules. Absent (the default) costs eight bytes. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub pieces: Option<Box<crate::pieces::Pieces>>,
 }
 
 /// The array's cadence: how the launch times depart from one shot every `cycle`, and which
@@ -1228,6 +1235,7 @@ impl Default for ArraySpec {
             schedule: ScheduleSpec::default(),
             noise: None,
             tower_noise: BTreeMap::new(),
+            pieces: None,
         }
     }
 }
@@ -1572,14 +1580,14 @@ impl SceneSpec {
                 self.validate_schedule_for(&at, &self.array.schedule_of(n), &self.array.instrument_of(n))?;
             }
         }
-        Ok(())
+        crate::pieces::validate(self)
     }
 
     /// That `schedule` can fly an instrument `i`: no shot begun before the one before it
     /// has been read out. `owner` is where the schedule or instrument is (`array.schedule` for
     /// the array's, a tower's `instrument` or `schedule` for its own): a tower's refusal names
     /// the tower.
-    fn validate_schedule_for(
+    pub(crate) fn validate_schedule_for(
         &self,
         owner: &str,
         schedule: &ScheduleSpec,
@@ -1674,7 +1682,7 @@ impl SceneSpec {
 /// The checks of a schedule's own fields (`schedule` is the array's, or a tower's resolved one;
 /// `at` is the path refusals name): every number in its range, the pattern, the windows (at most
 /// 16 with `window`), and `start` before `end`.
-fn validate_schedule_fields(at: &str, schedule: &ScheduleSpec) -> Result<(), SpecError> {
+pub(crate) fn validate_schedule_fields(at: &str, schedule: &ScheduleSpec) -> Result<(), SpecError> {
     let fail = |why: String| Err(SpecError(why));
     if let Some(other) = schedule.alternate {
         positive(&format!("{at}.alternate"), other, limits::CYCLE)?;

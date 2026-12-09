@@ -1,35 +1,47 @@
-# Adding a layer to a look
+# Adding a layer to the look
 
-**Example to read:** `ambient_occlusion` (TASK-S21-01): `LookSpec::ambient_occlusion` in
-`crates/cav-sim/src/look.rs`, `ResolvedLook::ambient_occlusion` in `crates/cav-render/src/look.rs`,
-`crates/cav-render/src/ao.rs` and `ao.wgsl`, and `crates/cav-render/tests/gpu_ao.rs`.
+**Examples to read:** `emitter_light` (TASK-S21-06) and `ambient_occlusion` (TASK-S21-01) in
+`crates/cav-sim/src/look.rs`, resolved by `crates/cav-render/src/look.rs` and acted on in
+`crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`, `ao.wgsl`, and `crates/cav-render/tests/gpu_ao.rs`.
 
-A look is a record of layers (`LookSpec`), the *data look* every layer off, the *beauty look* the layers
-that make the world look good (`docs/research/voxel-lighting.md` §8). The data look is the identity on a
-colour map and must stay byte for byte the picture the renderer made before the layer existed. A layer
-multiplies or adds to a colour; it never touches a field's value.
+A **look** is how a pane's world is lit and finished on its way to the screen. There are two named looks and
+one record. The **data look** is the identity on colour maps: every layer off, the picture the renderer drew
+before looks existed, bit for bit. The **beauty look** has the layers on. A `LookSpec` field is one layer; its
+default is its value in the data look, so a file written before the layer existed reads as the data look and
+a data look writes nothing (`docs/research/voxel-lighting.md` §8, `docs/research/emissive-light.md` §2.2).
 
-1. **The field.** In `cav-sim/src/look.rs` add a field to `LookSpec`: documented, `#[serde(default,
-   skip_serializing_if = ...)]` with its data-look value as the default (so old files read as the data
-   look and a data look writes nothing). Set it in `LookSpec::beauty()` and give it a row in
-   `LookSpec::layers()` saying whether it shifts colours (it does if it multiplies or adds light: then a pane
-   that shows a colour map under it says so in a badge). `every_field_of_the_record_is_a_layer` fails until
-   the row exists.
-2. **The switch.** In `cav-render/src/look.rs` add the field to `ResolvedLook` and one line to
-   `ResolvedLook::of`, saying which draw styles it applies to (a layer that lights has nothing to do in
-   a flat draw). The data look must resolve to the old picture: extend
-   `the_data_look_resolves_to_the_picture_before_looks`.
-3. **The uniform.** The shader reads the look from `World.look` (`world_render.wgsl`, `WorldUniform.look`
-   in `world.rs`): one component a layer, **0 for off**. Put the layer's shader code in a file of its own
-   appended to the render module (`render_source`), in functions that read nothing when the component is 0
-   and fall back to the old expression, **written as it was** (`shade_ao` returns `shade(...)` untouched),
-   so that the compiler gives the data look the same bytes.
-4. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's
+A pane has `ViewSpec::look: Option<LookSpec>` (its own, never undone, set by `lighting data|beauty|scene
+[@N]`, the View ▸ Lighting menu, kept in the session's journal as that line); a scene has `SceneSpec::look`
+(`set look {"emitter_light": true}`) which a pane with no look of its own follows
+(`ViewSpec::effective_look`; the renderer writes it into the view it prepares with `look::with_scene_look`,
+which borrows when nothing changes).
+
+## To add a layer (ambient occlusion, sun, sky, tone curve, fog, voxel colour, shadows)
+
+1. **The field**, in `cav-sim/src/look.rs`, documented with its unit: a plain value whose default is the data
+   look's (a `bool` off, a strength `0.0`), `#[serde(default, skip_serializing_if = …)]` so the data look
+   writes nothing. `LookSpec` is `Copy` and sits inline in every `ViewSpec` and the scene: keep a layer a few
+   bytes; a table or a curve belongs behind an `Arc` or in its own asset, not here.
+2. **Its row in `LookSpec::layers`** (the array's length grows by one): its name, whether it is on, and
+   whether, on, it shifts colours. A layer that shifts colours turns the badge on
+   (`lit: colours shifted …`, shown in a pane's header over a colour map). The test
+   `every_field_of_the_record_is_a_layer` fails until the row is there, so a layer cannot slip past the badge.
+3. **Its value in `LookSpec::beauty`** (and in nothing else: the data look is `LookSpec::data()`, which must
+   stay every layer off).
+4. **Its switch in `cav-render/src/look.rs`**: a field of `ResolvedLook` and one line of `ResolvedLook::of`
+   (and include it in `look::badge` if it shifts colours). This is where a layer meets the draw; keep `world.rs`'s
+   part to reading that field (a bind group chosen, a uniform value in `WorldUniform.look`). Put the layer's shader
+   code in a `.wgsl` file of its own appended to `render_source` (and listed in `xtask/src/web.rs`'s `WGSL_MODULES`),
+   falling back to the old expression untouched when the component is 0 so the data look keeps the exact same bytes.
+5. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's
    word 1 (the free bits are listed on `pack_quads`), mesh with it only when a pane's look asks
    (`WorldGpu::bake_ao` is the pattern: set by the first such pane, kept, and a mesh made without it is made
    again), and keep the data look's meshes the plain ones.
-5. **The tests.** A CPU twin of the rule with exact hand-worked cases and a control that fails when the rule
-   is broken (`ao.rs`, `ao_mesh.rs`); a test that reads the shader's literals against the twin
-   (`the_shader_is_this_module_s_twin`); a `gpu_` test that the data look is unchanged and the beauty look
-   moves the right pixels, with a control arm (`gpu_ao.rs`; run on a machine with a GPU by `cargo xtask gpu`).
-6. **The docs.** A row in `docs/ARCHITECTURE.md`; the layer in the slice's results.
+6. **The tests, each with its control arm**: the data look's bytes are unchanged by the layer (a `gpu_` test
+   beside `crates/cav-render/tests/gpu_look.rs` and `gpu_ao.rs`: the same picture with the layer present and absent,
+   compared byte for byte; *control*: the beauty look with it differs); the layer's own property (a CPU twin
+   where the layer has a formula, plus a test checking the shader's literals against the twin); the badge shows
+   (`look::badge`). Never move a tolerance or regenerate a picture to pass.
+7. **The docs**: the layer's row in `docs/ARCHITECTURE.md`'s look entry and its note in the slice's section 7.
+
+A layer that is not a colour at all (a pane's wireframe, say) is a draw style, not a look.

@@ -1,0 +1,91 @@
+## G1 a cantilever under a tip load: steel bar 20 mm, 1 m, P = 5 N
+   closed form P L³/(3 E I) = 1.061033 mm   (EA 6.283e+07 N, EI 1.571e+03 N m²)
+   N   3: tip deflection 1.018590 mm (-4.000 %)
+   N   5: tip deflection 1.047933 mm (-1.235 %)
+   N   9: tip deflection 1.057360 mm (-0.346 %)
+   N  17: tip deflection 1.060057 mm (-0.092 %)
+   N  33: tip deflection 1.060781 mm (-0.024 %)
+   N  65: tip deflection 1.060968 mm (-0.006 %)
+   control: bend stiffness halved: deflection 2.119848 mm (+99.8 %)
+
+## G2 a simply supported steel bar, 20 mm, 2 m: first bending frequency
+   N   8: f1 9.7841 Hz against 9.9108 Hz (-1.279 %); doubling E: ratio 1.4142 (√2 = 1.4142)
+   N  16: f1 9.8790 Hz against 9.9108 Hz (-0.321 %); doubling E: ratio 1.4142 (√2 = 1.4142)
+   N  32: f1 9.9029 Hz against 9.9108 Hz (-0.080 %); doubling E: ratio 1.4142 (√2 = 1.4142)
+
+## G3 a taut string: T = 100 N, μ = 5 g/m (a guitar-like string), 0.65 m; then with bending stiffness
+   EI = 0: f1 108.741 Hz against c/2L 108.786 (-0.041 %), f2/f1 1.9994, f3/f1 2.9976; stiff-string law with B = 0.00e+00: 2.0000, 3.0000
+   steel 1 mm EI: f1 108.865 Hz against c/2L 108.786 (+0.073 %), f2/f1 2.0062, f3/f1 3.0248; stiff-string law with B = 2.29e-03: 2.0092, 3.0308
+   control: tension halved (50 N): f1 76.904 Hz, ratio to 100 N: 0.7069 (expected 1/√2 = 0.7071)
+
+## E1, G4 a cable hung between two supports at one height (self weight 1 kg/m, steel-like EA = 1e8 N); span 100 m
+   sag/span 0.1: catenary a = 126.632 m (H = w a = 1242.3 N), length 102.619 m; the parabola's H for the same sag 1226.2 N (-1.29 %)
+      N   2: sag at the middle  11.520 m (+15.199 %), shape error 15.199 % of sag, horizontal tension  1092.34 N (-12.069 %), spread along the span 0.0000 %
+      N   4: sag at the middle  10.326 m ( +3.263 %), shape error 3.263 % of sag, horizontal tension  1206.01 N (-2.918 %), spread along the span 0.0000 %
+      N   8: sag at the middle  10.081 m ( +0.807 %), shape error 0.807 % of sag, horizontal tension  1233.05 N (-0.742 %), spread along the span 0.0000 %
+      N  16: sag at the middle  10.022 m ( +0.219 %), shape error 0.219 % of sag, horizontal tension  1239.72 N (-0.205 %), spread along the span 0.0000 %
+      N  32: sag at the middle  10.007 m ( +0.074 %), shape error 0.074 % of sag, horizontal tension  1241.39 N (-0.071 %), spread along the span 0.0000 %
+      N  64: sag at the middle  10.004 m ( +0.038 %), shape error 0.038 % of sag, horizontal tension  1241.80 N (-0.037 %), spread along the span 0.0000 %
+   sag/span 0.25: catenary a = 53.716 m (H = w a = 527.0 N), length 115.079 m; the parabola's H for the same sag 490.5 N (-6.92 %)
+      N   2: sag at the middle  28.475 m (+13.901 %), shape error 13.901 % of sag, horizontal tension   495.57 N (-5.955 %), spread along the span 0.0000 %
+      N   4: sag at the middle  25.826 m ( +3.304 %), shape error 3.304 % of sag, horizontal tension   516.33 N (-2.015 %), spread along the span 0.0000 %
+      N   8: sag at the middle  25.199 m ( +0.797 %), shape error 0.797 % of sag, horizontal tension   524.26 N (-0.511 %), spread along the span 0.0000 %
+      N  16: sag at the middle  25.050 m ( +0.199 %), shape error 0.199 % of sag, horizontal tension   526.27 N (-0.130 %), spread along the span 0.0000 %
+      N  32: sag at the middle  25.013 m ( +0.052 %), shape error 0.052 % of sag, horizontal tension   526.77 N (-0.035 %), spread along the span 0.0000 %
+      N  64: sag at the middle  25.004 m ( +0.015 %), shape error 0.015 % of sag, horizontal tension   526.90 N (-0.011 %), spread along the span 0.0000 %
+
+## G5 materials: the same element, 10 mm round, 1 m cantilever, 1 N tip load, self weight off: steel, oak (library), nylon solid, yarn-like
+   steel                                   : deflection     3.3921 mm (closed form     3.3953); ratio to steel     1.00
+   oak (library, along grain)              : deflection    61.4359 mm (closed form    61.7328); ratio to steel    18.11
+   nylon 6,6 solid rod                     : deflection   236.6474 mm (closed form   251.5041); ratio to steel    69.76
+   cotton yarn, solid-circle equivalent    : deflection   133.1987 mm (closed form   135.8122); ratio to steel    39.27
+
+## E2 stretch under its own weight: a vertical rope of EA = 2e5 N (a 12 mm steel-wire-like rope), 1 kg/m, 10 m hung from its top
+   extension 2.4525 mm against μ g L²/(2 EA) = 2.4525 mm (+0.00 %)
+
+## E3 a rope's gravity as exact rods: a 12 m span, sag 1.2 m, 1 kg/m, hung 4 m above the tower base, in a plane through the tower axis offset d
+   d =    3 m: continuous (4000 point masses on the catenary) reads -0.151640382 rad
+      N    2 rods: -0.155265201 rad, difference 3.625e-03
+      N    4 rods: -0.152713238 rad, difference 1.073e-03
+      N    8 rods: -0.151918166 rad, difference 2.778e-04
+      N   16 rods: -0.151710426 rad, difference 7.004e-05
+      N   32 rods: -0.151657929 rad, difference 1.755e-05
+      N   64 rods: -0.151644769 rad, difference 4.387e-06
+      N  128 rods: -0.151641477 rad, difference 1.095e-06
+      smallest sampled N with the difference under 1 µrad: None; under 1e-10 rad: None
+   d =   10 m: continuous (4000 point masses on the catenary) reads -0.014764027 rad
+      N    2 rods: -0.014847669 rad, difference 8.364e-05
+      N    4 rods: -0.014789834 rad, difference 2.581e-05
+      N    8 rods: -0.014770778 rad, difference 6.751e-06
+      N   16 rods: -0.014765733 rad, difference 1.706e-06
+      N   32 rods: -0.014764454 rad, difference 4.277e-07
+      N   64 rods: -0.014764134 rad, difference 1.069e-07
+      N  128 rods: -0.014764053 rad, difference 2.663e-08
+      smallest sampled N with the difference under 1 µrad: 32; under 1e-10 rad: None
+   d =   30 m: continuous (4000 point masses on the catenary) reads -0.000703487 rad
+      N    2 rods: -0.000704020 rad, difference 5.334e-07
+      N    4 rods: -0.000703654 rad, difference 1.674e-07
+      N    8 rods: -0.000703531 rad, difference 4.398e-08
+      N   16 rods: -0.000703498 rad, difference 1.113e-08
+      N   32 rods: -0.000703490 rad, difference 2.789e-09
+      N   64 rods: -0.000703488 rad, difference 6.971e-10
+      N  128 rods: -0.000703487 rad, difference 1.735e-10
+      smallest sampled N with the difference under 1 µrad: 2; under 1e-10 rad: None
+   one rod of 2 m, 1 kg, 1 m from the axis: exact rod -0.051458848473 rad; 20 000 points -0.051458848482 rad; difference 8.81e-12
+
+## G6 the rigid bound: a steel beam, 3 m, 60 kg, flexed by its own weight (cantilever) and by a person's 700 N; read rigid against read flexed
+   steel bar 50 mm (mass 46 kg): mass 46 kg, tip deflection under its weight 24.951 mm, under 700 N 102.67 mm; the starting bound δ_rigid = min(1 mm, L/500 = 6 mm) = 1 mm: flexible
+      d    3 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by     59.18 µrad (the bound     183.1 µrad)  ≥ 1 µrad: the 1 mm default is NOT safe here
+      d   10 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by     4.605 µrad (the bound     5.891 µrad)  ≥ 1 µrad: the 1 mm default is NOT safe here
+      d   30 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by   0.09497 µrad (the bound   0.09813 µrad)  under 1 µrad
+   steel tube 100 mm × 4 mm: mass 28 kg, tip deflection under its weight 3.378 mm, under 700 N 22.63 mm; the starting bound δ_rigid = min(1 mm, L/500 = 6 mm) = 1 mm: flexible
+      d    3 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by     36.36 µrad (the bound     112.5 µrad)  ≥ 1 µrad: the 1 mm default is NOT safe here
+      d   10 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by     2.829 µrad (the bound      3.62 µrad)  ≥ 1 µrad: the 1 mm default is NOT safe here
+      d   30 m: reading it rigid when it is flexed by 1 mm at the tip changes the read by   0.05835 µrad (the bound   0.06029 µrad)  under 1 µrad
+   the safe rule is the first-order bound itself: rigid when Σ m |u| G(d) ≤ the population tolerance, i.e. δ_rigid = tol / (m G): for 46 kg at 3 m it is the number printed above divided by the bound
+
+## G7 the stiffness range and the step: a planar cantilever of N segments, linear dynamics at h = 1/60 s
+   steel bar 20 mm, 1 m, 16 segments: ω_max = 1.613e+05 rad/s, ω_max h = 2.69e+03 → explicit unstable (ω_max h > 2); lowest nonzero mode 15.04 Hz; stiffness ratio ω_max²/ω_min² = 2.91e+06
+      trapezoidal step: frequency error of the lowest mode -15.2902 %; of the mode at ω_max h = 2.69e+03: -99.9 % (its period is far shorter than the step: only its damping matters)
+   yarn: 1 mm, E = 3 GPa, 1 m, 200 segments: ω_max = 6.606e+05 rad/s, ω_max h = 1.1e+04 → explicit unstable (ω_max h > 2); lowest nonzero mode 0.2455 Hz; stiffness ratio ω_max²/ω_min² = 1.83e+11
+      trapezoidal step: frequency error of the lowest mode -0.0055 %; of the mode at ω_max h = 1.1e+04: -100.0 % (its period is far shorter than the step: only its damping matters)

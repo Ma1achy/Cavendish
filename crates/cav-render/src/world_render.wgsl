@@ -39,7 +39,8 @@ struct Slot {
     lo_cell: vec4<f32>,
     // Camera-relative upper corner `hi` (xyz, metres, exact corner of `key + 1`) and padding `w`.
     hi_pad: vec4<f32>,
-    // x: level (0..11); y: (tag << 1) | whole; z: stable brick key hash; w: reserved.
+    // x: level (0..11); y: (tag << 1) | whole; z: stable brick key hash; w: the octants of the brick
+    // (bit x + 2 y + 4 z) that hold something drawn at a finer level (`finer_octants`).
     info: vec4<u32>,
 };
 
@@ -367,7 +368,32 @@ fn pass_colour(pass_id: u32, level: u32, whole: u32) -> vec3<f32> {
     return c;
 }
 
+// The octant (bit `x + 2 y + 4 z` of the brick's own axes) a quad fragment of a brick lies in.
+fn brick_octant(in: MeshOut) -> u32 {
+    let slot = slots[in.info.z];
+    let cell = slot.lo_cell.w;
+    let face = in.info.x & 255u;
+    let octant_cell = clamp(floor((in.local - axis_normal(face) * (0.5 * cell) - slot.lo_cell.xyz) / cell), vec3<f32>(0.0), vec3<f32>(31.0));
+    return u32(octant_cell.x >= 16.0) + 2u * u32(octant_cell.y >= 16.0) + 4u * u32(octant_cell.z >= 16.0);
+}
+
+// For tests (`tint_by_region` 6): three bytes as the sRGB colour that draws them.
+fn byte_colour(a: u32, b: u32, c: u32) -> vec3<f32> {
+    var out = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i++) {
+        let d = select(select(c, b, i == 1u), a, i == 0u);
+        let v = f32(d) / 255.0;
+        out[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
+    }
+    return out;
+}
+
 fn shade_quad(in: MeshOut, pass_id: u32) -> vec4<f32> {
+    if w.draws.w == 6u {
+        let octant = brick_octant(in);
+        let held = (slots[in.info.z].info.w >> octant) & 1u;
+        return vec4<f32>(byte_colour(in.info.z & 255u, (in.info.z >> 8u) & 255u, octant | (held << 3u)), 1.0);
+    }
     if w.draws.w == 5u {
         return vec4<f32>(pass_colour(pass_id, (in.info.x >> 16u) & 255u, (in.info.x >> 24u) & 1u), 1.0);
     }
@@ -401,6 +427,12 @@ fn quad_band_discard(in: MeshOut, band_pass: bool) -> bool {
     let cell = slot.lo_cell.w;
     let origin = slot.lo_cell.xyz;
     let finer = w.params.w * exp2(f32(level - 1u));
+    // The band fades this brick into the finer level beneath it: where that level draws nothing
+    // (the octant of the brick holds nothing finer) the brick is drawn whole instead.
+    let octant = brick_octant(in);
+    if ((slot.info.w >> octant) & 1u) == 0u {
+        return band_pass;
+    }
     var centre = w.seams.xyz;
     var start = w.band.x;
     if w.seams.w > 1.5 {

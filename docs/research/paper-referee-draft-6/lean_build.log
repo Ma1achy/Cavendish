@@ -1,0 +1,79 @@
+⚠ [18250/18266] Built PolyhedralGravity.Superposition (7.3s)
+warning: PolyhedralGravity/Superposition.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18251/18266] Ran PolyhedralGravity.Superposition:irArts
+warning: PolyhedralGravity/Superposition.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18252/18266] Built PolyhedralGravity.SolidAngle (7.8s)
+warning: PolyhedralGravity/SolidAngle.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18253/18266] Ran PolyhedralGravity.SolidAngle:irArts
+warning: PolyhedralGravity/SolidAngle.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18254/18266] Built PolyhedralGravity.Divergence (7.9s)
+warning: PolyhedralGravity/Divergence.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+warning: PolyhedralGravity/Divergence.lean:82:56: `ContinuousLinearMap.add_apply` has been deprecated: Use `add_apply` instead
+
+Note: The updated constant is in a different namespace. Dot notation may need to be changed (e.g., from `x.add_apply` to `add_apply x`).
+
+Hint: Replace the deprecated name:
+  C̵o̵n̵t̵i̵n̵u̵o̵u̵s̵L̵i̵n̵e̵a̵r̵M̵a̵p̵.̵a̵d̵d̵_̵a̵p̵p̵l̵y̵a̲d̲d̲_̲a̲p̲p̲l̲y̲
+warning: PolyhedralGravity/Divergence.lean:83:4: `ContinuousLinearMap.smul_apply` has been deprecated: Use `smul_apply` instead
+
+Note: The updated constant is in a different namespace. Dot notation may need to be changed (e.g., from `x.smul_apply` to `smul_apply x`).
+
+Hint: Replace the deprecated name:
+  C̵o̵n̵t̵i̵n̵u̵o̵u̵s̵L̵i̵n̵e̵a̵r̵M̵a̵p̵.̵s̵m̵u̵l̵_̵a̵p̵p̵l̵y̵s̲m̲u̲l̲_̲a̲p̲p̲l̲y̲
+warning: PolyhedralGravity/Divergence.lean:118:55: `ContinuousLinearMap.smul_apply` has been deprecated: Use `smul_apply` instead
+
+Note: The updated constant is in a different namespace. Dot notation may need to be changed (e.g., from `x.smul_apply` to `smul_apply x`).
+
+Hint: Replace the deprecated name:
+  C̵o̵n̵t̵i̵n̵u̵o̵u̵s̵L̵i̵n̵e̵a̵r̵M̵a̵p̵.̵s̵m̵u̵l̵_̵a̵p̵p̵l̵y̵s̲m̲u̲l̲_̲a̲p̲p̲l̲y̲
+warning: PolyhedralGravity/Divergence.lean:138:2: Unused tactic linter: `try` can be removed.
+
+Note: This linter can be disabled with `set_option linter.unusedTactic false`
+warning: PolyhedralGravity/Divergence.lean:149:2: Unused tactic linter: there are no goals left for `try ring`.
+
+Note: This linter can be disabled with `set_option linter.unusedTactic false`
+warning: PolyhedralGravity/Divergence.lean:162:2: Unused tactic linter: `try` can be removed.
+
+Note: This linter can be disabled with `set_option linter.unusedTactic false`
+⚠ [18255/18266] Ran PolyhedralGravity.Divergence:irArts
+warning: PolyhedralGravity/Divergence.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18256/18266] Built PolyhedralGravity.Edge (8.3s)
+warning: PolyhedralGravity/Edge.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18257/18266] Ran PolyhedralGravity.Edge:irArts
+warning: PolyhedralGravity/Edge.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18258/18266] Built PolyhedralGravity.BoxFaces (5.3s)
+warning: PolyhedralGravity/BoxFaces.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18259/18266] Ran PolyhedralGravity.BoxFaces:irArts
+warning: PolyhedralGravity/BoxFaces.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18260/18266] Built PolyhedralGravity.Polyhedron (6.2s)
+warning: PolyhedralGravity/Polyhedron.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18261/18266] Ran PolyhedralGravity.Polyhedron:irArts
+warning: PolyhedralGravity/Polyhedron.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18262/18266] Built PolyhedralGravity.Box (11s)
+warning: PolyhedralGravity/Box.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+⚠ [18263/18266] Ran PolyhedralGravity.Box:irArts
+warning: PolyhedralGravity/Box.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file
+ℹ [18264/18266] Built PolyhedralGravity (4.3s)
+info: PolyhedralGravity.lean:12:0: 'PolyhedralGravity.edge_integral' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:13:0: 'PolyhedralGravity.edge_integral_log1p' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:14:0: 'PolyhedralGravity.gap_near_edge_vec' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:15:0: 'PolyhedralGravity.numerator_rule' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:16:0: 'PolyhedralGravity.vos_modulus' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:17:0: 'PolyhedralGravity.vos_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:18:0: 'PolyhedralGravity.box_potential' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:19:0: 'PolyhedralGravity.box_attraction' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:20:0: 'PolyhedralGravity.box_gauss' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:21:0: 'PolyhedralGravity.rect_face' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:22:0: 'PolyhedralGravity.rect_edge' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:23:0: 'PolyhedralGravity.potential_faces_edges' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:24:0: 'PolyhedralGravity.attraction_faces_edges' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:25:0: 'PolyhedralGravity.solid_angles_sum_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:26:0: 'PolyhedralGravity.quadrature_error_additive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:27:0: 'PolyhedralGravity.exact_pieces_exact_phase' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: PolyhedralGravity.lean:28:0: 'PolyhedralGravity.interior_and_boundary' depends on axioms: [propext, Classical.choice, Quot.sound]
+Build completed successfully (18266 jobs).
+
+real	0m29.951s
+user	0m53.421s
+sys	0m17.266s
+DONE

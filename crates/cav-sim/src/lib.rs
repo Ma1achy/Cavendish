@@ -52,6 +52,7 @@ pub mod motion_tree;
 pub mod noise;
 pub mod orientation;
 pub mod paths;
+pub mod pieces;
 pub mod pool;
 pub mod pose;
 pub mod presets;

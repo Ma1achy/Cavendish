@@ -5,15 +5,27 @@
 // `flat_tests.rs`); read its module documentation for the layout of `nodes` and `faces`.
 //
 // A cell's value is a function of the world and the cell's index alone: no camera, no frame, no
-// history (the one exception, `tests.y == 2`, is a planted fault for a control). The volume is
-// unshadowed (TASK-S21-11 adds the shadows).
+// history (the one exception, `tests.y == 2`, is a planted fault for a control).
+//
+// Shadows (TASK-S21-11, `fill.shadow.x == 1`): a ray from the cell's centre to the air in front of
+// each face the cut evaluates, through the level's window of occupancy bits (`occ`), by an integer
+// march that is `cav_sim::world::light::shadow::BlockGrid::cast` transliterated; a node the cut
+// would use whole is asked four rays a lobe and used, dropped or split by the answers
+// (`FlatLight::cut`, the twin). A cell's value stays a function of the world and the cell alone.
 
 // One fill: a box of cells of one level.
-struct Fill {
-    // xyz: the box's first cell (absolute index at the level); w: the level, 0 to 2.
+// One box of cells of the level.
+struct FillBox {
+    // xyz: the box's first cell (absolute index at the level).
     lo: vec4<i32>,
-    // xyz: its size in cells.
+    // xyz: its size in cells; w: the first workgroup of the dispatch that is in it (a box has
+    // ceil(cells / 64) of them, in order).
     size: vec4<u32>,
+};
+
+struct Fill {
+    // x: the level, 0 to 2; y: how many boxes; z: the workgroups of the dispatch in all.
+    head: vec4<u32>,
     // x: the finest cell's side, metres; y: the gate's epsilon.
     scene: vec4<f32>,
     // xyz: metres added to every cell's point (for the control of a volume not snapped to the world).
@@ -24,6 +36,11 @@ struct Fill {
     caps: vec4<u32>,
     // For each colour: x the first root's node index, y how many roots.
     roots: array<vec4<u32>, 3>,
+    // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control).
+    shadow: vec4<u32>,
+    // The boxes of one level to fill, all in one dispatch (a dispatch of a box each costs a
+    // dispatch's latency each, however few its cells).
+    boxes: array<FillBox, 64>,
 };
 
 @group(0) @binding(0) var<uniform> fill: Fill;
@@ -34,6 +51,11 @@ struct Fill {
 // A bit for each cell of the level's 64³ (toroidal): set where the cell is solid.
 @group(0) @binding(3) var<storage, read> solid: array<u32>;
 @group(0) @binding(4) var out: texture_storage_3d<rgba16float, write>;
+// The level's window of occupancy bits: 256 blocks a side, toroidal, one bit a block, x fastest
+// (`shadow::BlockGrid::words`).
+@group(0) @binding(5) var<storage, read> occ: array<u32>;
+// What the rays cost, summed over a fill: rays, blocks visited, rays clipped at the range, cells.
+@group(0) @binding(6) var<storage, read_write> stats: array<atomic<u32>, 4>;
 
 const SIDE: i32 = 64;
 const DIRECT: u32 = 4u;
@@ -50,8 +72,27 @@ const W_LO: u32 = 36u;
 const W_HI: u32 = 40u;
 const W_COUNTS: u32 = 44u;
 
+const NONE: u32 = 0xffffffffu;
+const WINDOW_MASK: i32 = 255;
+const RANGE: i32 = 63;
+const LONGEST: i32 = 1048576;
+const MAX_MARCH: u32 = 512u;
+// The most nodes a cut may pop (a tree is finite, so this only guards a corrupt one: a test checks
+// that no test scene comes near it).
+const MAX_VISITS: u32 = 65536u;
+
 var<private> acc: array<f32, 6>;
 var<private> stack: array<u32, 128>;
+// The cell being filled: its centre in half-voxels, its level, whether rays are cast, and how
+// many rays a lobe.
+var<private> cur_ph: vec3<i32>;
+var<private> cur_level: u32;
+var<private> shadows_on: bool;
+var<private> strata: u32;
+// This thread's ray counters, added to `stats` once at the end.
+var<private> n_rays: u32;
+var<private> n_steps: u32;
+var<private> n_clipped: u32;
 
 fn word(g: u32, w: u32) -> u32 {
     return nodes[g * 16u + w / 4u][w % 4u];
@@ -250,7 +291,141 @@ fn face_irradiance(p: vec3<f32>, n: vec3<f32>, centre: vec3<f32>, side: f32, lob
     return sum;
 }
 
-// One face (or volume cell) of a leaf group at p, added to `acc`.
+// Whether block `idx` (any sign: the window is a toroid) of the level's window is set.
+fn occ_get(idx: vec3<i32>) -> bool {
+    let m = idx & vec3<i32>(WINDOW_MASK);
+    let bit = u32(m.x + 256 * (m.y + 256 * m.z));
+    return ((occ[bit / 32u] >> (bit % 32u)) & 1u) == 1u;
+}
+
+// Whether the way from `o` to `goal` (half-voxels) is clear of the level's blocks: Amanatides
+// and Woo's march with the crossing times kept as fractions n / den of integers, so that ties
+// are decided and the answer is the same bits on every target (`BlockGrid::cast`, line for
+// line). A block is met when the ray is inside it for a positive length; the target's own block is
+// not tested; a crossing farther than RANGE blocks ends the ray, clear and counted as clipped.
+fn shadow_ray(o: vec3<i32>, goal: vec3<i32>, level: u32) -> bool {
+    let s = level + 1u;
+    let b = 1 << s;
+    let range = RANGE * b;
+    let d = goal - o;
+    n_rays = n_rays + 1u;
+    if any(abs(d) > vec3<i32>(LONGEST)) {
+        n_clipped = n_clipped + 1u;
+        return true;
+    }
+    let tb = goal >> vec3<u32>(s);
+    var idx = vec3<i32>(0);
+    var n = vec3<i32>(0);
+    var den = vec3<i32>(1);
+    var dir = vec3<i32>(0);
+    for (var a = 0; a < 3; a++) {
+        if d[a] > 0 {
+            idx[a] = o[a] >> s;
+            n[a] = (idx[a] + 1) * b - o[a];
+            den[a] = d[a];
+            dir[a] = 1;
+        } else if d[a] < 0 {
+            idx[a] = (o[a] - 1) >> s;
+            n[a] = o[a] - idx[a] * b;
+            den[a] = -d[a];
+            dir[a] = -1;
+        } else {
+            idx[a] = o[a] >> s;
+        }
+    }
+    for (var it = 0u; it < MAX_MARCH; it++) {
+        n_steps = n_steps + 1u;
+        if any(idx != tb) && occ_get(idx) {
+            return false;
+        }
+        // The next crossing: the least n / den of the axes that move.
+        var f = 3;
+        for (var a = 0; a < 3; a++) {
+            if dir[a] != 0 && (f == 3 || n[a] * den[f] < n[f] * den[a]) {
+                f = a;
+            }
+        }
+        if f == 3 {
+            return true;
+        }
+        let nf = n[f];
+        let df = den[f];
+        // t >= 1: the target is reached before another block is met.
+        if nf >= df {
+            return true;
+        }
+        if nf > range {
+            n_clipped = n_clipped + 1u;
+            return true;
+        }
+        // Every axis that crosses at this time steps (decided on the values before any moves).
+        var tied = vec3<bool>(false);
+        for (var a = 0; a < 3; a++) {
+            tied[a] = dir[a] != 0 && n[a] * df == nf * den[a];
+        }
+        for (var a = 0; a < 3; a++) {
+            if tied[a] {
+                idx[a] = idx[a] + dir[a];
+                n[a] = n[a] + b;
+            }
+        }
+    }
+    n_clipped = n_clipped + 1u;
+    return true;
+}
+
+// Whether the cell sees face `face` of the list: a ray to the air in front of it (the cell itself
+// for a volume cell).
+fn clear_face(face: u32) -> bool {
+    let a = faces[face * 2u];
+    var front = vec3<i32>(bitcast<i32>(a.x), bitcast<i32>(a.y), bitcast<i32>(a.z));
+    if a.w != 6u {
+        front = front + vec3<i32>(lobe_normal(a.w));
+    }
+    return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+}
+
+// The index (into `faces`) of the k-th face, in the cut's walk order, of lobe `lobe` below group
+// `start`, or NONE: descends by the children's counts (`FlatLight::nth_face`).
+fn nth_face(start: u32, lobe: u32, k0: u32) -> u32 {
+    var g = start;
+    var k = k0;
+    for (var depth = 0u; depth < 64u; depth++) {
+        let total = word(g, W_TOTAL);
+        if total <= DIRECT {
+            let f0 = word(g, W_FACE);
+            var seen = 0u;
+            for (var f = f0; f < f0 + total; f++) {
+                if faces[f * 2u].w == lobe {
+                    if seen == k {
+                        return f;
+                    }
+                    seen = seen + 1u;
+                }
+            }
+            return NONE;
+        }
+        let first = word(g, W_LO + 3u);
+        let count = word(g, W_HI + 3u);
+        var next = NONE;
+        for (var c = 0u; c < count; c++) {
+            let here = word(first + c, W_COUNTS + lobe);
+            if k < here {
+                next = first + c;
+                break;
+            }
+            k = k - here;
+        }
+        if next == NONE {
+            return NONE;
+        }
+        g = next;
+    }
+    return NONE;
+}
+
+// One face (or volume cell) of a leaf group at p, added to `acc` (when its ray is clear, if
+// shadows are on).
 fn add_leaf(face: u32, p: vec3<f32>, pitch: f32) {
     let a = faces[face * 2u];
     let radiance = bitcast<f32>(faces[face * 2u + 1u].x);
@@ -266,13 +441,22 @@ fn add_leaf(face: u32, p: vec3<f32>, pitch: f32) {
     }
     let u = p - centre;
     let r2 = dot(u, u);
+    var e: array<f32, 6>;
+    var any_light = false;
     for (var i = 0u; i < 6u; i++) {
         let n = receiver(i);
         if lobe == 6u {
-            acc[i] = acc[i] + isotropic_point(p, n, centre, 6.0 * pitch * pitch) * (radiance / 6.0);
+            e[i] = isotropic_point(p, n, centre, 6.0 * pitch * pitch) * (radiance / 6.0);
         } else {
-            acc[i] = acc[i] + face_irradiance(p, n, centre, pitch, lobe, r2) * radiance;
+            e[i] = face_irradiance(p, n, centre, pitch, lobe, r2) * radiance;
         }
+        any_light = any_light || e[i] != 0.0;
+    }
+    if !any_light || (shadows_on && !clear_face(face)) {
+        return;
+    }
+    for (var i = 0u; i < 6u; i++) {
+        acc[i] = acc[i] + e[i];
     }
 }
 
@@ -297,6 +481,25 @@ fn usable(g: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> bool {
     return 3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap);
 }
 
+// The node's analytic light at p (its lobes at their centroids), added to `acc`.
+fn add_node(g: u32, p: vec3<f32>) {
+    for (var i = 0u; i < 6u; i++) {
+        let n = receiver(i);
+        var e = 0.0;
+        for (var l = 0u; l < 6u; l++) {
+            let w = wordf(g, 4u + 4u * l + 3u);
+            if w != 0.0 {
+                e = e + lambert_point(p, n, vec3_at(g, 4u + 4u * l), lobe_normal(l), w);
+            }
+        }
+        let w6 = wordf(g, 4u + 4u * 6u + 3u);
+        if w6 != 0.0 {
+            e = e + isotropic_point(p, n, vec3_at(g, 4u + 4u * 6u), w6);
+        }
+        acc[i] = acc[i] + e;
+    }
+}
+
 // One colour's light at p with the cut at `eps`, into `acc`; returns the groups it used.
 fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
     for (var i = 0u; i < 6u; i++) {
@@ -310,7 +513,7 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         stack[sp] = first + i;
         sp = sp + 1u;
     }
-    loop {
+    for (var visit = 0u; visit < MAX_VISITS; visit++) {
         if sp == 0u {
             break;
         }
@@ -338,32 +541,72 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
             }
             continue;
         }
-        // The lobes that face the point, judged from the centroid.
+        // The lobes that face the point, judged from the centroid (a bit a lobe; the isotropic
+        // lobe, 6, always).
         let x = vec3_at(g, 0u);
+        var mask = 64u;
         var facing = word(g, W_COUNTS + 6u);
         for (var l = 0u; l < 6u; l++) {
             if dot(lobe_normal(l), p - x) > 0.0 {
+                mask = mask | (1u << l);
                 facing = facing + word(g, W_COUNTS + l);
             }
         }
         if facing == 0u {
             continue;
         }
-        used = used + 1u;
-        for (var i = 0u; i < 6u; i++) {
-            let n = receiver(i);
-            var e = 0.0;
-            for (var l = 0u; l < 6u; l++) {
-                let w = wordf(g, 4u + 4u * l + 3u);
-                if w != 0.0 {
-                    e = e + lambert_point(p, n, vec3_at(g, 4u + 4u * l), lobe_normal(l), w);
+        if !shadows_on {
+            used = used + 1u;
+            add_node(g, p);
+            continue;
+        }
+        if facing <= DIRECT {
+            // Few faces: each by its own ray.
+            for (var l = 0u; l < 7u; l++) {
+                if ((mask >> l) & 1u) == 0u {
+                    continue;
+                }
+                let n = word(g, W_COUNTS + l);
+                for (var k = 0u; k < n; k++) {
+                    let f = nth_face(g, l, k);
+                    if f != NONE {
+                        add_leaf(f, p, pitch);
+                    }
                 }
             }
-            let w6 = wordf(g, 4u + 4u * 6u + 3u);
-            if w6 != 0.0 {
-                e = e + isotropic_point(p, n, vec3_at(g, 4u + 4u * 6u), w6);
+            continue;
+        }
+        // Rays: `strata` for each lobe that faces the point, at both ends of its run of faces and
+        // between: the node is used whole if all are clear, dropped if none, split otherwise.
+        var lit = 0u;
+        var asked = 0u;
+        for (var l = 0u; l < 7u; l++) {
+            let n = word(g, W_COUNTS + l);
+            if ((mask >> l) & 1u) == 0u || n == 0u {
+                continue;
             }
-            acc[i] = acc[i] + e;
+            for (var j = 0u; j < strata; j++) {
+                var k = (n - 1u) / 2u;
+                if strata > 1u {
+                    k = j * (n - 1u) / (strata - 1u);
+                }
+                let f = nth_face(g, l, k);
+                if f != NONE && clear_face(f) {
+                    lit = lit + 1u;
+                }
+                asked = asked + 1u;
+            }
+        }
+        if lit == asked {
+            used = used + 1u;
+            add_node(g, p);
+        } else if lit > 0u {
+            for (var k = 0u; k < child_count; k++) {
+                if sp < STACK {
+                    stack[sp] = first_child + k;
+                    sp = sp + 1u;
+                }
+            }
         }
     }
     return used;
@@ -377,13 +620,31 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if any(gid >= fill.size.xyz) {
+// Workgroups in a row of the dispatch (it is a grid of rows of this many).
+const WG_ROW: u32 = 4096u;
+const MAX_BOXES: u32 = 64u;
+
+@compute @workgroup_size(64)
+fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let wg = wid.x + wid.y * WG_ROW;
+    if wg >= fill.head.z {
         return;
     }
-    let level = u32(fill.lo.w);
-    let cell = fill.lo.xyz + vec3<i32>(gid);
+    // The box this workgroup is in: the last whose first workgroup is at most this one.
+    var b = 0u;
+    for (var i = 1u; i < MAX_BOXES && i < fill.head.y; i++) {
+        if fill.boxes[i].size.w <= wg {
+            b = i;
+        }
+    }
+    let bx = fill.boxes[b];
+    let local = (wg - bx.size.w) * 64u + lid;
+    if local >= bx.size.x * bx.size.y * bx.size.z {
+        return;
+    }
+    let gid = vec3<u32>(local % bx.size.x, (local / bx.size.x) % bx.size.y, local / (bx.size.x * bx.size.y));
+    let level = fill.head.x;
+    let cell = bx.lo.xyz + vec3<i32>(gid);
     // The cell's side in voxels, and its centre in half-voxels: (2 i + 1) · side.
     let side = i32(2u << level);
     let ph = (cell * 2 + vec3<i32>(1)) * side;
@@ -394,6 +655,10 @@ fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
         let seed = fill.caps.z * 7919u + u32(cell.x) * 31u + u32(cell.y) * 131u + u32(cell.z) * 1031u;
         p = p + (vec3<f32>(hash_unit(seed), hash_unit(seed + 1u), hash_unit(seed + 2u)) - vec3<f32>(0.5)) * f32(side) * pitch;
     }
+    cur_ph = ph;
+    cur_level = level;
+    shadows_on = fill.shadow.x == 1u;
+    strata = max(fill.shadow.y, 1u);
     var rgb: array<vec3<f32>, 6>;
     for (var c = 0u; c < 3u; c++) {
         var eps = fill.scene.y;
@@ -405,6 +670,12 @@ fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var f = 0u; f < 6u; f++) {
             rgb[f][c] = min(acc[f], HALF_MAX);
         }
+    }
+    if shadows_on {
+        atomicAdd(&stats[0], n_rays);
+        atomicAdd(&stats[1], n_steps);
+        atomicAdd(&stats[2], n_clipped);
+        atomicAdd(&stats[3], 1u);
     }
     let t = cell & vec3<i32>(SIDE - 1);
     let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
