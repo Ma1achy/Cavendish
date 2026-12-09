@@ -1438,9 +1438,9 @@ fn fly_drawing_twice(
         previous = view.clone();
         streaming.step(PAGE, f64::INFINITY);
         set(&first, PAGE_MESHES);
-        let a = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+        let a = draw(&view, streaming.frame(), false);
         set(&second, 0);
-        let b = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+        let b = draw(&view, streaming.frame(), false);
         compare(&a, &b, f, sky);
     }
 }
@@ -1784,7 +1784,7 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
         streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
         previous = view.clone();
         streaming.step(PAGE, f64::INFINITY);
-        let shown = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+        let shown = draw(&view, streaming.frame(), false);
         let (regions, shared) = renderer.world_parts().1.lock().unwrap().regions;
         found.regions = found.regions.max(regions);
         found.shared_frames += usize::from(shared > 0);
