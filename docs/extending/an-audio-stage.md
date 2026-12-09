@@ -1,0 +1,44 @@
+# Adding a sound generator or DSP stage (`cav-audio`)
+
+**Example to read:** `AudioRenderer::render_callback` in `crates/cav-audio/src/render.rs`, `DelayLine::read`
+in `crates/cav-audio/src/delay.rs` and `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`; the tests that hold
+them are in `crates/cav-audio/src/tests.rs` (`sa6_gain_ramp_splatter_is_below_minus_60_db_and_short_controls_fail`,
+`sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads`,
+`sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`). The design is
+`docs/research/audio.md` §§4.1, 6.1 and 9.1; the record is `docs/slices/S31/TASK-S31-02-report.md`.
+
+## The rules
+
+1. **No I/O and no engine dependency.** `crates/cav-audio/Cargo.toml` depends on `cav-core` alone (held by
+   `the_crates_depend_as_the_plan_says` in `xtask/src/workspace.rs`). Device output (`cpal`), Web Audio
+   worklets and WAV file writing belong in `cav-app` and `cav`, which pass plain `TickSnapshot` values in.
+2. **Bit-exact arithmetic only.** Every calculation on the audio path uses only `+`, `-`, `*`, `/` and
+   `sqrt` of `f64`, integers, `cav_core::trig` (`sin_turns()`, `cos_turns()`, `sin_cos_turns()`) and
+   `cav_core::cadence::keyed`. Never call `mul_add` or platform `libm` float transcendentals: the source scan
+   `bit_exact_source_scan_and_resource_bounds_hold` rejects them so native and WebAssembly builds produce the
+   same bits.
+3. **Fixed internal block and deterministic voice order.** Host callbacks of arbitrary length go through
+   `BlockRing` (`BLOCK_LEN`, `SOFTWARE_LATENCY_SAMPLES`), so DSP blocks always step on `128`-sample boundaries.
+   Per-voice blocks may be rendered in parallel across worker threads, and are always summed in ascending
+   `SourceId` order.
+4. **Control ticks on the audio sample clock.** `ControlTick` runs every `CONTROL_TICK_SAMPLES` (`1 024`
+   samples at `SAMPLE_RATE_HZ`) on `SampleClock`, independent of engine `Time` and `0.05 s` solver steps;
+   poses between engine keyframes are read through `PoseTrack::sample_tick`
+   (`control_tick_between_engine_steps_reads_interpolated_pose`).
+5. **Click-free ramps and physical power.** Control-rate target changes smooth through `Ramp` of at least
+   `MIN_RAMP_SAMPLES` (`30 ms` = `1 440` samples at `48 kHz`), keeping out-of-band splatter below `-60 dB`.
+   Every `Generator` in `crates/cav-audio/src/source.rs` is a pure function of the integer sample index whose
+   mean-square output equals `SoundSource::total_ear_power_watts`
+   (`sound_source_power_spectrum_and_free_field_intensity_are_consistent`).
+6. **Bounded before allocation.** Check counts against `MAX_SOURCES`, `MAX_DELAY_SAMPLES`,
+   `MAX_SAMPLE_TABLE_LEN` and `MAX_OFFLINE_FRAMES`, and record any new user-sized allocation in
+   `docs/slices/S2.md` §3.1.
+
+## Steps to add a generator or per-voice stage
+
+1. Pre-register the pass criterion and its failing control arm in `docs/slices/S31/` before measuring.
+2. Add the generator variant to `Generator` in `crates/cav-audio/src/source.rs` (normalised to
+   `SoundSource::total_ear_power_watts`) or the per-voice stage inside `crates/cav-audio/src/render.rs`,
+   smoothing any control-tick parameter with `Ramp::try_new`.
+3. Add a unit test with a paired failing control in `crates/cav-audio/src/tests.rs` and run
+   `verify_byte_identity()` across callback sizes `1 … 1 500` and `1, 2, 6` threads.

@@ -919,6 +919,7 @@
   title: "Sun shadows: one ray per pixel through a camera-centred coarse occupancy volume, capped per frame (measure first)"
 - id: TASK-S21-04
   milestone: S21
+  status: done
   title: "Sky: an analytic gradient now; a scattering atmosphere (Hillaire 2020) with the planet world"
 - id: TASK-S21-05
   milestone: S21
@@ -1446,6 +1447,7 @@
   title: "Drawing many rigs (sway.md section 9): instanced draw of per-bone voxel grids for a town of trees through the body-local mesh cache and quad arena, rigs shared per species with per-instance transforms; pass: sway off leaves pixels and readings bit-identical to the rest scene (hash of the frame and of every tower's phase), a 200-tree town draws within the S25 budget on the 1660 SUPER; control: a deliberately stale transform changes the hash"
 - id: TASK-S6-33
   milestone: S6
+  status: done
   title: "The analytic wind field (sway.md section 5): WindField velocity(x, t) with a mean profile and gusts as a seekable sum of sinusoids with keyed phases (cadence::keyed, a Kaimal-type spectrum, frozen-turbulence phase delay between trees), no mutable state, the trait S14's air solver later implements; pass: a replayed gust gives identical frame hashes and identical phase bits at any scrub order, the spectrum matches nS_u/u*^2 = 105 f/(1+33 f)^(5/3) within 5 % over 0.01 to 2 Hz; controls: a different key changes the hash, a mutable-RNG variant fails the scrub-order test"
 - id: TASK-S6-34
   milestone: S6
@@ -1587,6 +1589,7 @@
   title: "Acoustic material data (docs/research/audio.md section 2.2): optional absorption per band, scattering and loss_factor in MaterialSpec with a source per library entry, the mass-law transmission loss and coincidence frequency from E, nu, rho and thickness, the brick's missing E and nu filled or the function refuses; SA-3 band level through a slab below f_c/2 within 0.5 dB of the mass law and f_c within 2 % of c^2/2pi sqrt(m''/B) (controls: half-space impedance only is 28 dB off for 200 mm concrete at 500 Hz; the max_tl cap absent, a thick wall exceeds 60 dB and an opened door raises the level by < 30 dB). After S19 materials"
 - id: TASK-S31-02
   milestone: S31
+  status: done
   title: "cav-audio core (docs/research/audio.md sections 6.1 and 9.1): SoundSource with a physical power spectrum, the fixed 128-sample block and ring buffer, cubic and sinc delay lines, ramps >= 30 ms, one-pole bands, the offline render and the byte-identity harness, no I/O dependency and no cav-engine dependency (cav-app and cav hand it plain per-tick data from the engine's event log and motion), a 1024-sample control tick on its own sample clock not tied to the engine's Time or the 0.05 s fluid step (tested: a tick between two engine steps reads the interpolated pose), only + - * / and sqrt on the bit-exact path; SA-6 a -20 dB gain change leaks <= -60 dB above 100 Hz (controls: a step -16.8 dB, a 20 ms ramp -53.8 dB), SA-7 bytes identical for callback sizes 1 to 1500, two runs and 1, 2, 6 threads, an impulse at n appears at n + L (controls: partitioned FFT blocks, unordered source sum, float32), SA-8 delay-line error <= -60 dB at 1 kHz and <= -40 dB at 6 kHz (controls: nearest-sample -28.5 dB, linear at 6 kHz -25.2 dB). After S0"
 - id: TASK-S31-03
   milestone: S31

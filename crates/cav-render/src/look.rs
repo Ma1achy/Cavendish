@@ -33,6 +33,10 @@ pub struct ResolvedLook {
     /// jitter, blends by height and face; TASK-S21-05, `voxel_colour.wgsl`). In any draw style,
     /// and only in a look with the layer on: the data look's colours are the palette's.
     pub voxel_colour: bool,
+    /// Whether uncovered background pixels (`depth == 0.0` in Reversed-Z) draw the sky dome
+    /// (TASK-S21-04, [`crate::sky`]): only in a lit (`Shaded`) draw and a look with `sky` on, so
+    /// flat, wireframe, x-ray and paper styles keep their own plain backgrounds.
+    pub sky: bool,
 }
 
 impl ResolvedLook {
@@ -47,6 +51,7 @@ impl ResolvedLook {
             ambient_occlusion: key_light && look.ambient_occlusion,
             daylight: key_light && look.daylight,
             voxel_colour: look.voxel_colour,
+            sky: key_light && look.sky,
         }
     }
 }
@@ -107,6 +112,7 @@ mod tests {
             assert!(!r.ambient_occlusion, "{style:?}");
             assert!(!r.daylight, "{style:?}");
             assert!(!r.voxel_colour, "{style:?}");
+            assert!(!r.sky, "{style:?}");
         }
     }
 
@@ -123,6 +129,9 @@ mod tests {
         let mut daylight_only = v.clone();
         daylight_only.look = Some(LookSpec { daylight: true, ..LookSpec::data() });
         assert!(badge(&daylight_only, &scene, true).is_some(), "daylight alone shifts colours too");
+        let mut sky_only = v.clone();
+        sky_only.look = Some(LookSpec { sky: true, ..LookSpec::data() });
+        assert_eq!(badge(&sky_only, &scene, true), None, "sky only paints uncovered background pixels");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();
@@ -197,6 +206,23 @@ mod tests {
         assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_emitters)).daylight);
         let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
         let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight));
-        assert!(r.daylight && !r.emitter_light);
+        assert!(r.daylight && !r.emitter_light && !r.sky);
+    }
+
+    /// TASK-S21-04: the sky dome is drawn in the beauty look's shaded style only, behind its own
+    /// `sky` field. Control: the data look, non-shaded styles (Flat, Wireframe, XRay, Paper), and
+    /// a look with only `daylight` on resolve `sky` to `false`.
+    #[test]
+    fn sky_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).sky);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).sky);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).sky, "{style:?}");
+        }
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight)).sky);
+        let only_sky = LookSpec { sky: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_sky));
+        assert!(r.sky && !r.daylight && !r.emitter_light);
     }
 }

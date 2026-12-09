@@ -340,10 +340,13 @@ pub struct Renderer {
     depth_resolve: wgpu::RenderPipeline,
     depth_format: wgpu::TextureFormat,
     world: crate::world::WorldPipelines,
+    sky: crate::sky::SkyPipelines,
     /// Persistent grow-only uniform and vertex buffers for scene geometry (`TASK-S25-46`).
     scene_buffers: std::sync::Mutex<SceneBuffers>,
     /// The world's GPU copies (chunk meshes, the brick store), kept between frames.
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
+    /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
+    sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
     /// queries (native: `CAV_GPU_TIMING`; the page: when the browser offers `timestamp-query`).
     timer: crate::gpu_time::GpuTimer,
@@ -530,8 +533,10 @@ impl Renderer {
             depth_resolve,
             depth_format: depth,
             world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
+            sky: crate::sky::SkyPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
+            sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
             background_colour: std::sync::Mutex::new(None),
@@ -574,6 +579,7 @@ impl Renderer {
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // The pane's look: its own, else the scene's (written into the view the world prepares by).
         let world_view = crate::look::with_scene_look(frame.view, frame.scene);
+        let resolved_look = crate::look::ResolvedLook::of(&world_view);
         let (camera, things, draw) = {
             cav_prof::span!(L1, "render.prepare");
             let [width, height] = target.size;
@@ -635,13 +641,17 @@ impl Renderer {
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         {
             cav_prof::span!(L1, "render.encode");
+            let sun_direction = world.daylight.sun_direction;
             gpu.checked(|| {
                 self.draw_things(
                     gpu,
                     target,
+                    frame.scene,
                     &camera,
                     &things,
                     frame.view.style,
+                    resolved_look,
+                    sun_direction,
                     draw.as_ref().map(|d| (&*world, d)),
                 );
             })
@@ -713,6 +723,14 @@ impl Renderer {
         (&self.world, &self.world_gpu)
     }
 
+    /// The beauty look's sky-dome configuration and GPU state ([`crate::sky::SkyGpu`]), for
+    /// switching between [`crate::sky::SkyMode::Atmosphere`] and [`crate::sky::SkyMode::Analytic`],
+    /// tuning the atmosphere medium, or planting test controls.
+    #[must_use]
+    pub fn sky_gpu(&self) -> &std::sync::Mutex<crate::sky::SkyGpu> {
+        &self.sky_gpu
+    }
+
     /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) into `ledger`.
     pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
         crate::scene::body_mesh_cache_memory(ledger);
@@ -726,13 +744,17 @@ impl Renderer {
         gpu.memory(ledger);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_things(
         &self,
         gpu: &Gpu,
         target: &PaneTarget,
+        scene: &cav_sim::SceneSpec,
         camera: &Camera,
         things: &Drawables,
         style: DrawStyle,
+        look: crate::look::ResolvedLook,
+        sun_direction: [f32; 3],
         world: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw)>,
     ) {
         let [width, height] = target.size;
@@ -741,10 +763,16 @@ impl Renderer {
         // The ground fades out over a range that grows with the camera's distance.
         let range = (frame_range(camera)).min(camera.far * 0.9) as f32;
         let ground = things.ground;
-        let [r, g, b] = self
-            .background_colour
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let draw_sky = look.sky && bg_override.is_none();
+        let mut sky_lock =
+            draw_sky.then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let [r, g, b] = bg_override
+            .or_else(|| {
+                sky_lock.as_ref().map(|sg| {
+                    sg.sky.horizon_clear_colour(camera.forward.to_f32(), sun_direction, look.daylight)
+                })
+            })
             .or_else(|| world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
             .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
@@ -795,6 +823,17 @@ impl Renderer {
         // the GPU has finished, never waits for it.
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
+        let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
+            let obs_h = sg.sky.observer_height_m(scene, camera);
+            let sky_frame = crate::sky::SkyFrame {
+                camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
+                sun_direction,
+                tone_map: look.daylight,
+            };
+            sg.prepare(gpu, &self.sky, &mut encoder, &sky_frame, &mut timing)
+        } else {
+            (0, 0)
+        };
         if let Some((gpu_world, draw)) = world {
             // A scope only for a pass that runs: `cull` begins none without chunks, and its
             // timestamps would then never be written.
@@ -868,12 +907,21 @@ impl Renderer {
                 pass.set_vertex_buffer(0, lines.slice(..bytes));
                 pass.draw(0..6, 0..things.lines.len() as u32);
             }
+            let sky_start = sky_lock.as_ref().and_then(|_| timing.mark(&mut pass));
+            if let Some(sg) = sky_lock.as_ref() {
+                sg.draw(&self.sky, &mut pass);
+            }
             timing.statistics_end(&mut pass);
             let edges = timing.pass_edges("gpu.scene");
             timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
             timing.between("gpu.scene.chunks", chunks_start, chunks_end);
             timing.between("gpu.scene.bricks", chunks_end, lines_start);
-            timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+            if sky_lock.is_some() {
+                timing.between("gpu.scene.lines", lines_start, sky_start);
+                timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
+            } else {
+                timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+            }
         }
         {
             let layout_id = std::ptr::from_ref(&self.depth_resolve_layout).addr();
@@ -919,6 +967,7 @@ impl Renderer {
         gpu.queue.submit([encoder.finish()]);
         // Asks for the slot's numbers and returns: they are read two or three frames on.
         timing.submitted(gpu);
+        drop(sky_lock);
         drop(scene_buffers);
         // Blocking waits made since the last frame (the picture-taking read-backs make them; a
         // drawn frame must not: PR-G1).
@@ -927,11 +976,14 @@ impl Renderer {
         cav_prof::count!(work, "gpu.blocking_polls", polls.saturating_sub(before));
 
         // Record deterministic GPU command, upload, and world-item counters for this pane draw.
-        let scene_bytes =
-            (size_of::<Globals>() as u64) + triangle_bytes.unwrap_or(0) + line_bytes.unwrap_or(0);
+        let scene_bytes = (size_of::<Globals>() as u64)
+            + triangle_bytes.unwrap_or(0)
+            + line_bytes.unwrap_or(0)
+            + sky_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world.is_some_and(|(gw, d)| gw.indirect(d).0.is_some());
-        let passes = u64::from(has_cull) + 2; // optional cull compute + scene render + depth_resolve render
+        // optional atmosphere LUT compute + optional cull compute + scene render + depth_resolve render
+        let passes = sky_compute_passes + u64::from(has_cull) + 2;
         cav_prof::count!(work, "gpu.passes", passes);
         if has_cull {
             cav_prof::count!(work, "gpu.dispatches", 1);
@@ -940,6 +992,7 @@ impl Renderer {
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
             + u64::from(line_bytes.is_some())
+            + u64::from(draw_sky)
             + 1; // +1 for depth_resolve fullscreen triangle
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
         if indirect_draws > 0 {
@@ -974,7 +1027,7 @@ impl Renderer {
     /// # Errors
     /// When the read-back fails.
     pub fn render_rgba(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<u8>, String> {
-        let target = PaneTarget::new(gpu, size);
+        let target = PaneTarget::with_samples(gpu, size, self.samples);
         self.draw_complete(gpu, &target, frame)?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_rgba8(target.texture())
@@ -987,7 +1040,7 @@ impl Renderer {
     /// # Errors
     /// When drawing or the GPU read-back fails.
     pub fn render_depth(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<f32>, String> {
-        let target = PaneTarget::new(gpu, size);
+        let target = PaneTarget::with_samples(gpu, size, self.samples);
         self.draw_complete(gpu, &target, frame)?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_r32float(target.resolved_depth())
