@@ -536,6 +536,42 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                     );
                 }
             }
+            // Which fragment fills each hole pixel when the band is drawn in one pass, and when
+            // its own pass is let over the sky mask: the pass map (`tint_by_region = 5`) at the
+            // hole pixels of the first draw. That fragment is what the split pass loses.
+            if flight.frames_with == 0 && mask.iter().any(|h| *h) {
+                for (label, set) in [
+                    (
+                        "in one pass",
+                        &(|w: &mut cav_render::world::WorldGpu, on: bool| w.band_in_one_pass = on)
+                            as &dyn Fn(&mut cav_render::world::WorldGpu, bool),
+                    ),
+                    ("over the sky mask", &|w, on| w.band_pass_over_the_sky = on),
+                ] {
+                    {
+                        let mut w = renderer.world_parts().1.lock().unwrap();
+                        set(&mut w, true);
+                        w.tint_by_region = 5;
+                    }
+                    let passes = draw(&view, streaming.frame(), false);
+                    {
+                        let mut w = renderer.world_parts().1.lock().unwrap();
+                        set(&mut w, false);
+                        w.tint_by_region = 0;
+                    }
+                    for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                        let at = i * 4;
+                        let d = [0, 1, 2].map(|k| (f32::from(passes[at + k]) * 7.0 / 255.0).round() as u8);
+                        let sky_here = passes[at..at + 3] == sky;
+                        println!(
+                            "HOLE frame {f} ({},{}) with the band {label}: (pass, level, whole) {d:?}{}",
+                            i % size[0] as usize,
+                            i / size[0] as usize,
+                            if sky_here { " (still background)" } else { "" }
+                        );
+                    }
+                }
+            }
             // Which bricks cover each hole pixel in world space, and which are in the draw lists:
             // the frame's draw lists dumped (`WorldGpu::dump_frame`), each hole pixel's ray tested
             // against every box. With `CAV_HOLES_DUMP=<path>` the dump goes to a file too (the hole
@@ -591,6 +627,7 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                 count("nothing changed", &|_, _| {});
                 count("the band's second pass skipped", &|w, on| w.band_pass_skipped = on);
                 count("the band in one pass", &|w, on| w.band_in_one_pass = on);
+                count("the band's pass over the sky mask", &|w, on| w.band_pass_over_the_sky = on);
                 count("stand-ins hidden", &|w, on| w.stand_ins_hidden = on);
                 count("buried faces drawn", &|w, on| w.buried_faces_drawn = on);
                 count("the octant gate off", &|w, on| w.dither_without_finer_octant = on);

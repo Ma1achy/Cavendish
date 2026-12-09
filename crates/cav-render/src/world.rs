@@ -2724,6 +2724,10 @@ pub struct WorldGpu {
     pub band_in_one_pass: bool,
     /// True to leave the seams' band pass out (`gpu_the_band_is_drawn_only_over_what_is_drawn`).
     pub band_pass_skipped: bool,
+    /// For tests: true to leave out the sky mask around the band's own pass (`depth_near`,
+    /// `depth_far`), so that it draws where nothing ready was drawn too: the pixels a hole shows
+    /// are the band's fragments lost to the mask, and the sky's fringe is drawn as well.
+    pub band_pass_over_the_sky: bool,
     /// How the seam band's shaders skip fragments outside the band (`gpu_the_band_skip_changes_no_pixel`).
     pub band_skip: BandSkip,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
@@ -3184,6 +3188,7 @@ impl WorldGpu {
             band_dithered_without_finer: self.band_dithered_without_finer,
             band_in_one_pass: self.band_in_one_pass,
             band_pass_skipped: self.band_pass_skipped,
+            band_pass_over_the_sky: self.band_pass_over_the_sky,
             band_skip: self.band_skip,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
@@ -4620,8 +4625,10 @@ impl WorldGpu {
 
         if !draw.band_runs.is_empty() && !self.band_pass_skipped {
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_near);
-            pass.draw(0..3, 0..1);
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_near);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(if self.per_chunk_draw {
                 &pipelines.chunk_band
             } else {
@@ -4631,8 +4638,10 @@ impl WorldGpu {
                 emit_run(pass, run);
             }
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_far);
-            pass.draw(0..3, 0..1);
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_far);
+                pass.draw(0..3, 0..1);
+            }
         }
 
         draw_opaque_or_stand_in(pass, &draw.chunk_runs, true);
