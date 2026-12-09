@@ -52,6 +52,8 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `bake.signal` | `L1` | `bake` | `[shots]` | Synchronous multi-source forward signal assembly (`signal_of`) |
 | `noise.put` | `L1` | `noise` | `—` | Keyed instrument noise added to every tower's shots (`Signal::put_noise`) |
 | `stream.refresh` | `L1` | `stream` | `—` | Clipmap wanted-set recomputation, stand-in retention, and queue ordering |
+| `world.cut` | `L2` | `world` | `—` | One camera pane's cut of the world (`cav_sim::world::cut::select` over a `LiveCut`, no coarse brick made): the nodes it draws and the streaming wants |
+| `world.cut_step` | `L2` | `world` | `—` | Making the unknown nodes' error (`E`, a coarse brick each) of the cameras' cuts, a few a step within a time, and the cuts again |
 | `stream.make` | `L2` | `stream` | `[level]` | Voxelising one streamed chunk (`level = 0`) or coarse brick (`level >= 1`) |
 | `world.coarse_surface` | `L2` | `world` | `[level]` | Meshing one coarse brick's smooth surface (surface nets and manifold dual contouring on its fraction field; its 26 neighbours made first) |
 | `store.region_read` | `L1` | `store` | `[bytes]` | Reading, verifying, and unsealing a `.cavr` region file from disc |
@@ -108,10 +110,15 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `emitters.chunks_made` | `emitters` | `chunks` | `work` | `work` | `work` | `work` | `work` | Chunks whose emitter summary was made from the field (`EmitterTree::build` or `update`) |
 | `emitters.ancestors_summed` | `emitters` | `nodes` | `work` | `work` | `work` | `work` | `work` | Emitter-tree nodes above the chunks summed again after an edit (`EmitterTree::update`) |
 | `lod.cuts` | `lod` | `cuts` | `work` | `work` | `work` | `work` | `work` | A pane's LOD cut and world overlay boxes made (about 0.1 µs each, under a span's grain) |
+| `cut.nodes` | `cut` | `nodes` | `state` | `state` | `work` | `state` | `work` | Nodes in the cameras' cuts, summed over the panes, each time they were made (`PaneCuts::refresh`) |
+| `cut.builds` | `cut` | `bricks` | `state` | `state` | `work` | `state` | `work` | Coarse bricks built to learn nodes' error for the cameras' cuts (`PaneCuts::step`) |
 | `light.rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays cast by the CPU emitter light through the shared ray query (`LightScene::ambient_cubes`) |
 | `light.cells` | `light` | `points` | `work` | `work` | `work` | `work` | `work` | Points whose ambient cube the CPU emitter light made |
 | `light.volume_fills` | `light` | `fills` | `work` | `work` | `work` | `work` | `work` | Fill dispatches the GPU light volume recorded in a frame (`LightVolume::fill`) |
 | `light.volume_cells` | `light` | `cells` | `work` | `work` | `work` | `work` | `work` | Clipmap cells the GPU light volume computed (entering slabs only; a scrolled cell is not recomputed) |
+| `light.gpu_rays` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Shadow rays the GPU light volume's shader cast, as counted by the shader and read back two or three frames later (`LightVolume::update`; the ray cap's measure) |
+| `light.gpu_rays_clipped` | `light` | `rays` | `work` | `work` | `work` | `work` | `work` | Of those, the rays that ended at the 63-block range and not at their target (the badge `emitter shadows reach 63 blocks`) |
+| `light.shadow_blocks` | `light` | `blocks` | `work` | `work` | `work` | `work` | `work` | Occupancy blocks asked of the world for the shadow windows (the entering slabs of a level's window; `ShadowWindows::sync`) |
 | `events.evaluations` | `events` | `evaluations` | `work` | `work` | `work` | `work` | `work` | Signed-distance evaluations of rule conditions while scanning for crossings |
 | `events.readings` | `events` | `readings` | `work` | `work` | `work` | `work` | `work` | Tower shots read while looking for the shot at which a `Reading` condition is first past its level (a block at a time, up to the next other firing) |
 | `bake.shots` | `bake` | `shots` | `work` | `work` | `work` | `work` | `work` | Total tower shots assembled into a finished `Signal` |

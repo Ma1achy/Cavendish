@@ -127,15 +127,18 @@ fn filled(
     eye: [f64; 3],
     solid: &dyn Fn(usize, [i64; 3]) -> bool,
 ) -> [Vec<u8>; 3] {
-    for _ in 0..8 {
+    // A frame is bounded (the volume plans at most so many cells), and each is waited for, so no
+    // one submission runs long enough for the driver to reset the device.
+    for frame in 0..2_000 {
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let fills = volume.update(gpu, &mut encoder, eye, 1 << 22, solid);
         gpu.queue.submit([encoder.finish()]);
+        gpu.wait_idle().unwrap();
         if fills.is_empty() {
             break;
         }
+        assert!(frame < 1_999, "the fill never finishes");
     }
-    gpu.wait_idle().unwrap();
     std::array::from_fn(|k| volume.read_level(gpu, k).unwrap())
 }
 

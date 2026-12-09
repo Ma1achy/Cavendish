@@ -849,7 +849,10 @@ impl<'a> LightScene<'a> {
 }
 
 pub mod flat;
+pub mod shadow;
 
+#[cfg(test)]
+mod flat_shadow_tests;
 #[cfg(test)]
 mod flat_tests;
 #[cfg(test)]
