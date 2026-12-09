@@ -31,6 +31,7 @@ pub mod look;
 pub mod path;
 pub mod renderer;
 pub mod scene;
+pub mod sky;
 pub mod tracked;
 pub mod voxel_colour;
 pub mod world;
