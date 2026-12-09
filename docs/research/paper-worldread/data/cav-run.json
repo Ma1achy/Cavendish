@@ -1,0 +1,173 @@
+[
+ {
+  "body": "icosahedron",
+  "representation": "Second",
+  "scene": "icosahedron-second.ron",
+  "pitch": 0.0625,
+  "mass": 1272.3645185324488,
+  "phase": [
+   39.88213375100949,
+   39.88180948209311,
+   39.88210591097096
+  ],
+  "estimate": [
+   9.237055564881302e-14,
+   1.1299405855424993e-11,
+   1.6437518013390218e-11
+  ],
+  "seconds": 0.2232278830000496,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-icosahedron-second: scene `icosahedron-second`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 0.22 s"
+ },
+ {
+  "body": "icosahedron",
+  "representation": "Pieces",
+  "scene": "icosahedron-pieces.ron",
+  "pitch": 0.0625,
+  "mass": 1272.3645185324488,
+  "phase": [
+   39.8821371820241,
+   39.881810126622376,
+   39.88210420650001
+  ],
+  "estimate": [
+   7.815970093361102e-14,
+   1.1517897746671224e-11,
+   1.653077674745873e-11
+  ],
+  "seconds": 0.3571577600000637,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-icosahedron-pieces: scene `icosahedron-pieces`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 0.35 s"
+ },
+ {
+  "body": "icosahedron",
+  "representation": "Exact",
+  "scene": "icosahedron-exact.ron",
+  "pitch": 0.0625,
+  "mass": 1272.3645185324488,
+  "phase": [
+   39.882136988327225,
+   39.88181008491025,
+   39.8821043106832
+  ],
+  "estimate": [
+   7.105427357601002e-14,
+   1.1503686891956022e-11,
+   1.652011860642233e-11
+  ],
+  "seconds": 0.024067172000059145,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-icosahedron-exact: scene `icosahedron-exact`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 0.02 s"
+ },
+ {
+  "body": "spot",
+  "representation": "Second",
+  "scene": "spot-second.ron",
+  "pitch": 0.03125,
+  "mass": 382.51128092832187,
+  "phase": [
+   11.612766659162638,
+   12.279540042843626,
+   11.781313320445875
+  ],
+  "estimate": [
+   1.9269918993813917e-11,
+   2.930988785010413e-14,
+   1.9539925233402755e-14
+  ],
+  "seconds": 1.3445080090000374,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-spot-second: scene `spot-second`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 1.34 s"
+ },
+ {
+  "body": "spot",
+  "representation": "Pieces",
+  "scene": "spot-pieces.ron",
+  "pitch": 0.03125,
+  "mass": 382.51128092832187,
+  "phase": [
+   11.612766690910128,
+   12.279540022552007,
+   11.7813132865993
+  ],
+  "estimate": [
+   1.9271695350653317e-11,
+   1.5987211554602254e-14,
+   2.1316282072803006e-14
+  ],
+  "seconds": 2.63081188000001,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-spot-pieces: scene `spot-pieces`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 2.61 s"
+ },
+ {
+  "body": "spot",
+  "representation": "Exact",
+  "scene": "spot-exact.ron",
+  "pitch": 0.03125,
+  "mass": 382.51128092832187,
+  "phase": [
+   11.612766687084692,
+   12.27954002283143,
+   11.781313289571854
+  ],
+  "estimate": [
+   1.9232615500186512e-11,
+   2.4868995751603507e-14,
+   2.842170943040401e-14
+  ],
+  "seconds": 2.3990406570000005,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-spot-exact: scene `spot-exact`, 3 tower(s), 6 shot(s) in all, quadrature within 2e-11 rad, 2.40 s"
+ },
+ {
+  "body": "bracket",
+  "representation": "Second",
+  "scene": "bracket-second.ron",
+  "pitch": 0.03125,
+  "mass": 184.25114970977998,
+  "phase": [
+   6.028573814524217,
+   6.938209100426322,
+   5.231769612283225
+  ],
+  "estimate": [
+   8.896128278479409e-11,
+   2.935429677108914e-13,
+   1.7852386235972517e-13
+  ],
+  "seconds": 0.8082218189999821,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-bracket-second: scene `bracket-second`, 3 tower(s), 6 shot(s) in all, quadrature within 9e-11 rad, 0.80 s"
+ },
+ {
+  "body": "bracket",
+  "representation": "Pieces",
+  "scene": "bracket-pieces.ron",
+  "pitch": 0.03125,
+  "mass": 184.25114970977998,
+  "phase": [
+   6.028573802241776,
+   6.938209080339927,
+   5.231769597075921
+  ],
+  "estimate": [
+   8.896261505242364e-11,
+   3.0109248427834245e-13,
+   1.6542323066914832e-13
+  ],
+  "seconds": 1.8866550650000136,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-bracket-pieces: scene `bracket-pieces`, 3 tower(s), 6 shot(s) in all, quadrature within 9e-11 rad, 1.87 s"
+ },
+ {
+  "body": "bracket",
+  "representation": "Exact",
+  "scene": "bracket-exact.ron",
+  "pitch": 0.03125,
+  "mass": 184.25114970977998,
+  "phase": [
+   6.028573800052078,
+   6.938209079992673,
+   5.231769597180935
+  ],
+  "estimate": [
+   8.897416137187975e-11,
+   2.984279490192421e-13,
+   1.4832579608992091e-13
+  ],
+  "seconds": 2.3270143839999946,
+  "stdout": "/tmp/claude-0/s/586425673865/scratchpad/scenes/bundle-bracket-exact: scene `bracket-exact`, 3 tower(s), 6 shot(s) in all, quadrature within 9e-11 rad, 2.32 s"
+ }
+]

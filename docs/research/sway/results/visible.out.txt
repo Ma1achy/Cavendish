@@ -1,0 +1,13 @@
+## D1 the distance beyond which a swing of amplitude A is under τ pixels (τ = 1, the owner's 6 Dec rule; 0.5 for a margin)
+      A (m)                              what  d for 1 px, corner   centre  d for 0.5 px, corner
+      0.500               tree top in a storm                1208      856                  2415
+      0.100           tree top, moderate wind                 242      171                   483
+      0.030              leaf cluster flutter                  72       51                   145
+      0.010         pole tip, grass blade tip                  24       17                    48
+      0.003          a building's sway (3 mm)                   7        5                    14
+   a bend of a tree top by 10 cm is a pixel at 240 m; the world's far bricks begin near that distance (§10.4): trunk sway cannot be dropped at the far march, only the leaf flutter can
+
+## D2 the swap between two levels under sway: |u(x_coarse) − u(x_fine)| against the rest difference |x_coarse − x_fine|
+   first bending mode, 0.5 m at the top    : largest |Δu| 0.0339 m for rest differences up to 0.700 m; pair Lipschitz ratio (max over pairs further than 5 cm apart) 0.062; swap error multiplier 1 + L = 1.062 (inside the 25 % dead band)
+   first bending mode, 0.05 m at the top   : largest |Δu| 0.0034 m for rest differences up to 0.700 m; pair Lipschitz ratio (max over pairs further than 5 cm apart) 0.006; swap error multiplier 1 + L = 1.006 (inside the 25 % dead band)
+   per-leaf flutter, 0.03 m (control)      : largest |Δu| 0.0600 m for rest differences up to 0.700 m; pair Lipschitz ratio (max over pairs further than 5 cm apart) 1.144; swap error multiplier 1 + L = 2.144 (OUTSIDE it)

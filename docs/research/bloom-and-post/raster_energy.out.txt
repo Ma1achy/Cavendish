@@ -1,0 +1,56 @@
+side px   exact p-p     msaa4 p-p    one-sample p-p   (peak to peak of the total delivered flux / mean, over the pan)
+  0.05     0.00000 %   4266.667 %        inf %
+  0.20     0.00000 %    426.667 %   1066.667 %
+  0.50     0.00000 %    198.450 %    355.556 %
+  1.00     0.00000 %      0.000 %      0.000 %
+  1.30     0.00000 %     44.755 %    185.507 %
+  2.50     0.00000 %      7.998 %     77.670 %
+  3.30     0.00000 %     16.098 %     65.354 %
+  4.00     0.00000 %      0.000 %      0.000 %
+  5.70     0.00000 %      9.226 %     34.552 %
+  7.50     0.00000 %      0.889 %     26.951 %
+  8.00     0.00000 %      0.000 %      0.000 %
+== non-integer sides 4 to 16 px under 4x MSAA: worst delivered-flux p-p
+  side  4.00:   0.00 %
+  side  4.37:  13.06 %
+  side  4.74:   6.67 %
+  side  5.11:   9.56 %
+  side  5.48:   5.80 %
+  side  5.85:   8.77 %
+  side  6.22:   8.40 %
+  side  6.59:   8.06 %
+  side  6.96:   7.24 %
+  side  7.33:   6.99 %
+  side  7.70:   6.76 %
+  side  8.07:   6.54 %
+  side  8.44:   6.32 %
+  side  8.81:   5.79 %
+  side  9.18:   5.63 %
+  side  9.55:   5.75 %
+  side  9.92:   5.07 %
+  side 10.29:   4.95 %
+  side 10.66:   5.06 %
+  side 11.03:   4.52 %
+  side 11.40:   4.62 %
+  side 11.77:   2.17 %
+  side 12.14:   4.25 %
+  side 12.51:   2.24 %
+  side 12.88:   3.92 %
+  side 13.25:   0.14 %
+  side 13.62:   3.91 %
+  side 13.99:   1.79 %
+  side 14.36:   3.63 %
+  side 14.73:   1.84 %
+  side 15.10:   3.29 %
+  side 15.47:   3.34 %
+  side 15.84:   3.19 %
+  worst for sides >= 4: 13.06 %  >= 6: 8.40 %  >= 8: 6.54 %
+== the splat: flicker of the 13-tap bloom (detrended, at 3/6/12/24 px) and delivered-flux p-p
+  13-tap                         side=0.1 msaa4  thr=None  flicker r=3/6/12/24:  2741.48% /  2741.48% /  2741.48% /  2741.48%   total-energy p-p 3200.000%
+  13-tap                         side=0.1 splat  thr=None  flicker r=3/6/12/24:     0.23% /     1.65% /     0.25% /     0.06%   total-energy p-p    0.001%
+  13-tap                         side=0.2 msaa4  thr=None  flicker r=3/6/12/24:   355.65% /   390.91% /   334.54% /   341.43%   total-energy p-p  457.144%
+  13-tap                         side=0.2 splat  thr=None  flicker r=3/6/12/24:     0.23% /     1.65% /     0.25% /     0.06%   total-energy p-p    0.001%
+  13-tap                         side=1.3 msaa4  thr=None  flicker r=3/6/12/24:    28.98% /    27.77% /    30.62% /    31.51%   total-energy p-p   44.240%
+  13-tap                         side=1.3 splat  thr=None  flicker r=3/6/12/24:     0.23% /     1.65% /     0.25% /     0.06%   total-energy p-p    0.001%
+  13-tap                         side=3.3 msaa4  thr=None  flicker r=3/6/12/24:    11.46% /    11.36% /    11.91% /    12.03%   total-energy p-p   16.023%
+  13-tap                         side=3.3 splat  thr=None  flicker r=3/6/12/24:     0.23% /     1.65% /     0.25% /     0.06%   total-energy p-p    0.001%
