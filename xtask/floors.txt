@@ -306,7 +306,8 @@
 # 8 new quick tests in cav-audio::tests on main's 2027: quick 2027 + 8 = 2035.
 # TASK-S21-04 (sky dome in beauty look: look::tests + sky::tests): 4 new quick tests on main's
 # 2035: quick 2035 + 4 = 2039.
-quick 2039
+# TASK-S6-33 (analytic wind field: 6 tests in cav-core::wind::tests): quick 2039 + 6 = 2045.
+quick 2045
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

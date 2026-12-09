@@ -1447,6 +1447,7 @@
   title: "Drawing many rigs (sway.md section 9): instanced draw of per-bone voxel grids for a town of trees through the body-local mesh cache and quad arena, rigs shared per species with per-instance transforms; pass: sway off leaves pixels and readings bit-identical to the rest scene (hash of the frame and of every tower's phase), a 200-tree town draws within the S25 budget on the 1660 SUPER; control: a deliberately stale transform changes the hash"
 - id: TASK-S6-33
   milestone: S6
+  status: done
   title: "The analytic wind field (sway.md section 5): WindField velocity(x, t) with a mean profile and gusts as a seekable sum of sinusoids with keyed phases (cadence::keyed, a Kaimal-type spectrum, frozen-turbulence phase delay between trees), no mutable state, the trait S14's air solver later implements; pass: a replayed gust gives identical frame hashes and identical phase bits at any scrub order, the spectrum matches nS_u/u*^2 = 105 f/(1+33 f)^(5/3) within 5 % over 0.01 to 2 Hz; controls: a different key changes the hash, a mutable-RNG variant fails the scrub-order test"
 - id: TASK-S6-34
   milestone: S6

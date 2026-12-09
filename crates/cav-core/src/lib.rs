@@ -33,7 +33,10 @@
 //! look in lux, the pre-exposure that is a function of the sky state, the framebuffer cap and the
 //! night tone, with a reference model of the half-float chain (`photometry`, S21); the spherical
 //! lookup-table atmosphere (Hillaire 2020 / Bruneton 2008: Rayleigh, Koschmieder Mie and ozone, the
-//! four `f32` LUTs and the order-by-order and white-furnace references, `atmosphere`, S21).
+//! four `f32` LUTs and the order-by-order and white-furnace references, `atmosphere`, S21); the
+//! wind-field trait and the stateless seekable analytic boundary-layer wind field (`wind`, S6:
+//! logarithmic and power-law vertical mean shear plus keyed Kaimal gust sinusoids with
+//! frozen-turbulence advection delay).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -63,5 +66,6 @@ pub mod spectrum;
 pub mod time;
 pub mod trig;
 pub mod voxel;
+pub mod wind;
 
 pub use maths::{Mat4, Pose, Quat, Vec3};
