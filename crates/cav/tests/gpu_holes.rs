@@ -292,6 +292,9 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
         world.dither_without_finer_octant = fixes == Fixes::DitherWithoutFinerOctant;
+        // `CAV_BAND_OVER_SKY=1`: every flight with the band's pass over the sky mask, to see which
+        // tests of this file the mask is what holds (a measurement; not set in a normal run).
+        world.band_pass_over_the_sky = std::env::var("CAV_BAND_OVER_SKY").is_ok();
         // The control arm also brings back the old culling against a dithered neighbour, whose cracks
         // this arm used to find (the faces are kept now, so dithering alone leaves no hole).
         world.cull_against_dithered = fixes == Fixes::BandDitheredWithoutFiner;
@@ -1027,6 +1030,18 @@ fn fly_drawing_twice(
 /// and the world with it: the band drawn over nothing, a coarse silhouette's surplus dithered
 /// against the sky (TASK-S25-27; what left G1's one hole pixel at the world's far edge).
 fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> BandFlight {
+    band_over_nothing_with(scene, path, speed, one_pass, false)
+}
+
+/// [`band_over_nothing`], with the band's pass let over the sky mask when `over_the_sky`
+/// (`WorldGpu::band_pass_over_the_sky`).
+fn band_over_nothing_with(
+    scene: &str,
+    path: Path,
+    speed: f64,
+    one_pass: bool,
+    over_the_sky: bool,
+) -> BandFlight {
     let mut found = BandFlight::default();
     fly_drawing_twice(
         scene,
@@ -1035,10 +1050,12 @@ fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> Ban
         |world| {
             world.band_in_one_pass = one_pass;
             world.band_pass_skipped = false;
+            world.band_pass_over_the_sky = over_the_sky;
         },
         |world| {
             world.band_in_one_pass = false;
             world.band_pass_skipped = true;
+            world.band_pass_over_the_sky = false;
         },
         |with, without, f, sky| {
             let mut over = 0;
@@ -1530,5 +1547,21 @@ fn analyse_a_frame_dump() {
     let dump = cav_render::world::FrameDump::from_text(&rest).expect("the dump's lines");
     for line in cover_report(&dump, size, &pixels) {
         println!("{line}");
+    }
+}
+
+/// A measurement for the record (not a gate): the pixels the band's pass draws over nothing when
+/// it is let over the sky mask (`WorldGpu::band_pass_over_the_sky`), over the flights of
+/// [`gpu_the_band_is_drawn_only_over_what_is_drawn`]. What the dive's hole costs to close by
+/// leaving the mask out: the sky fringe the mask exists to keep clean.
+#[test]
+#[ignore = "a measurement for the record: the band over the sky mask, over the band's flights"]
+fn the_band_over_the_sky_mask_costs() {
+    for (name, path, speed) in
+        [("dive-turn", DIVE_TURN, 160.0), ("dive-turn", DIVE_TURN, 1000.0), ("dive", DIVE, 160.0)]
+    {
+        let masked = band_over_nothing_with("town", path, speed, false, false);
+        let open = band_over_nothing_with("town", path, speed, false, true);
+        println!("band {name} {speed}: masked {masked:?}; over the sky mask {open:?}");
     }
 }
