@@ -566,7 +566,7 @@ fn fly_unbounded(
             // crack in a brick's own mesh).
             let mut tinted = view.clone();
             tinted.overlay.bands = true;
-            let levels = draw(&tinted, streaming.frame(), false);
+            let levels = draw(&tinted, streaming.frame(), streaming.cut_list(0), false);
             let colour = |x: usize, y: usize| {
                 let i = (y * size[0] as usize + x) * 4;
                 [levels[i], levels[i + 1], levels[i + 2]]
@@ -616,7 +616,7 @@ fn fly_unbounded(
             // and stand-in pipelines, 1 the band's ready pass, 2 the band's own pass.
             if let Some(first) = mask.iter().position(|h| *h) {
                 renderer.world_parts().1.lock().unwrap().tint_by_region = 5;
-                let passes = draw(&view, streaming.frame(), false);
+                let passes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
                 renderer.world_parts().1.lock().unwrap().tint_by_region = 0;
                 let digits = |x: usize, y: usize| {
                     let i = (y * size[0] as usize + x) * 4;
@@ -664,7 +664,7 @@ fn fly_unbounded(
             // coarse items beneath it. A hole pixel written by no brick shows as the sky colour.
             if flight.frames_with == 0 && mask.iter().any(|h| *h) {
                 renderer.world_parts().1.lock().unwrap().tint_by_region = 6;
-                let bytes = draw(&view, streaming.frame(), false);
+                let bytes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
                 let (notes, drawn) = {
                     let mut w = renderer.world_parts().1.lock().unwrap();
                     w.tint_by_region = 0;
@@ -728,7 +728,7 @@ fn fly_unbounded(
                         set(&mut w, true);
                         w.tint_by_region = 5;
                     }
-                    let passes = draw(&view, streaming.frame(), false);
+                    let passes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
                     {
                         let mut w = renderer.world_parts().1.lock().unwrap();
                         set(&mut w, false);
@@ -753,7 +753,7 @@ fn fly_unbounded(
             // pixels, the picture's size, the matrix and the items), for `analyse_a_frame_dump`.
             if (flight.frames_with == 0 && mask.iter().any(|h| *h)) || asked.is_some() {
                 renderer.world_parts().1.lock().unwrap().dump_frame = true;
-                draw(&view, streaming.frame(), false);
+                draw(&view, streaming.frame(), streaming.cut_list(0), false);
                 let dump = {
                     let mut w = renderer.world_parts().1.lock().unwrap();
                     w.dump_frame = false;
@@ -794,7 +794,7 @@ fn fly_unbounded(
                 println!("HOLE frame {f} chunks drawn by level: {levels_drawn:?}");
                 let count = |label: &str, set: &dyn Fn(&mut cav_render::world::WorldGpu, bool)| {
                     set(&mut renderer.world_parts().1.lock().unwrap(), true);
-                    let again = draw(&view, streaming.frame(), false);
+                    let again = draw(&view, streaming.frame(), streaming.cut_list(0), false);
                     set(&mut renderer.world_parts().1.lock().unwrap(), false);
                     let holes = holes(&again, size, sky).iter().filter(|h| **h).count();
                     println!("HOLE frame {f} redrawn with {label}: {holes} hole pixels (first draw {n})");
@@ -1438,9 +1438,9 @@ fn fly_drawing_twice(
         previous = view.clone();
         streaming.step(PAGE, f64::INFINITY);
         set(&first, PAGE_MESHES);
-        let a = draw(&view, streaming.frame(), false);
+        let a = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         set(&second, 0);
-        let b = draw(&view, streaming.frame(), false);
+        let b = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         compare(&a, &b, f, sky);
     }
 }
@@ -1784,7 +1784,7 @@ fn stand_in_overlap(spec: &SceneSpec, path: Path, speed: f64, fault: Fault) -> O
         streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
         previous = view.clone();
         streaming.step(PAGE, f64::INFINITY);
-        let shown = draw(&view, streaming.frame(), false);
+        let shown = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         let (regions, shared) = renderer.world_parts().1.lock().unwrap().regions;
         found.regions = found.regions.max(regions);
         found.shared_frames += usize::from(shared > 0);
