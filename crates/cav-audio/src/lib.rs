@@ -267,7 +267,7 @@ pub fn bessel_i0(z: f64) -> f64 {
     sum
 }
 
-/// Normalized cardinal sine `sinc(x) = sin(pi * x) / (pi * x)` (`1.0` at `x = 0`, `0.0` at every
+/// Normalised cardinal sine `sinc(x) = sin(pi * x) / (pi * x)` (`1.0` at `x = 0`, `0.0` at every
 /// non-zero integer `x`), computed through [`cav_core::trig::sin_turns`] and `+ - * /` only.
 /// Dimensionless.
 #[must_use]
