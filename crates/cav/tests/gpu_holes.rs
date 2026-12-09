@@ -9,8 +9,11 @@
 //! world's silhouette). Holes on the silhouette's own edge, open to the sky, are not counted: the
 //! detector's stated blind spot (§6).
 
+mod common;
+
 use cav_engine::world::Streaming;
 use cav_gpu::Gpu;
+use cav_memtest::{Counting, peak_during};
 use cav_render::{PaneTarget, Renderer};
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
@@ -96,6 +99,43 @@ fn depth_holes_where(depth: &[f32], size: [u32; 2], is_world: impl Fn(f32) -> bo
 
 fn depth_holes(depth: &[f32], size: [u32; 2]) -> Vec<bool> {
     depth_holes_where(depth, size, |d| d > 0.0)
+}
+
+#[test]
+fn only_holes_over_the_world_count_in_a_cut_down_world() {
+    // The cut-down town's ground: a 100 m square, its lowest surface at -0.55 m. A camera 56 m out
+    // at 45 degrees looks down on it; one pixel low in the picture sees the ground near the target
+    // (over the world); with the target at the edge the far half sees past it.
+    let spec = cut_scene("town");
+    let ground = common::Ground::of(&spec).expect("a terrain");
+    let size = [480u32, 270];
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let mut view = template;
+    view.pitch = 45.0;
+    view.distance = 56.0;
+    view.yaw = 90.0;
+    view.target = [0.0, 0.0, 0.0];
+    let over = common::over_the_world(&view, size, &ground);
+    let at = |x: usize, y: usize| over[y * 480 + x];
+    assert!(at(240, 200), "low in the picture the ground is under the camera's gaze, inside the square");
+    // Move the target to the edge: the far half of the picture looks past it.
+    let forward = cav_render::Camera::new(&view, 16.0 / 9.0).forward;
+    let flat = (forward.x.hypot(forward.y)).max(1e-9);
+    view.target = [50.0 * forward.x / flat, 50.0 * forward.y / flat, 0.0];
+    let over = common::over_the_world(&view, size, &ground);
+    let outside = over.iter().filter(|o| !**o).count();
+    assert!(outside > over.len() / 4, "the world's far edge is in view: {outside} pixels past it");
+    assert!(over.iter().any(|o| *o), "the near ground is still over the world");
+    // A mask with one hole on the near ground and one past the edge keeps the first only; control:
+    // the unfiltered mask has both.
+    let near = over.iter().position(|o| *o).unwrap();
+    let far = over.iter().position(|o| !*o).unwrap();
+    let mut mask = vec![false; over.len()];
+    mask[near] = true;
+    mask[far] = true;
+    let kept = common::holes_over_the_world(&mask, &view, size, &ground);
+    assert!(kept[near] && !kept[far]);
+    assert_eq!(mask.iter().filter(|h| **h).count(), 2, "control: both are in the mask");
 }
 
 #[test]
@@ -205,6 +245,20 @@ enum Fixes {
     /// A brick in the seams' band dithered even where nothing finer is drawn under it
     /// (`WorldGpu::band_dithered_without_finer`, TASK-S25-19).
     BandDitheredWithoutFiner,
+    /// The camera's pane draws and the streaming wants the cut (`cav_sim::world::cut`,
+    /// TASK-S25-63), not the clipmap: what the application draws now, every fix on.
+    Cut,
+    /// [`Self::Cut`] with the streaming dropping what is no longer wanted at once and the
+    /// renderer standing in only what it has a copy of: the cut's control (its handover is the
+    /// stand-ins until TASK-S25-60 replaces them).
+    CutWithoutStandIns,
+}
+
+impl Fixes {
+    /// Whether the camera draws the cut.
+    fn cut(self) -> bool {
+        matches!(self, Self::Cut | Self::CutWithoutStandIns)
+    }
 }
 
 /// What one flight found: frames, the frames with a hole, the hole pixels in all and in the
@@ -246,10 +300,54 @@ const PAGE_MESHES: usize = 48;
 /// frame on every run: judged over the whole flight.
 const OFF_FRAME: usize = usize::MAX;
 
+/// What the first view of each world and camera settled to, kept for the other flights of the test
+/// process (see [`fly`]).
+fn settled_memories()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, cav_engine::world::CutMemory>> {
+    static MEMORIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, cav_engine::world::CutMemory>>,
+    > = std::sync::OnceLock::new();
+    MEMORIES.get_or_init(Default::default)
+}
+
 /// Flies `frames` frames of `spec` along `path` at `speed` m/s (a frame a sixtieth of a second),
 /// the streaming making at most `builds` a frame (a count, not a time, so that the run is the
 /// same on every machine), and counts the hole pixels; `png` gets the worst frame.
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The most heap one flight may hold at once (the world, the cut, the staged meshes, the readbacks),
+/// bytes. The build PC (24 GB) ran out of memory over the cut flights (TASK-S25-63); measured on the
+/// town at 160 m/s: 0.97 GB before the pyramid was bounded during a settle, 0.32 GB after, so 2 GB is
+/// room for the renderer's CPU copies and none for a leak. Counted by [`Counting`] (the Rust heap:
+/// the driver's own memory is not in it).
+const FLIGHT_HEAP_BOUND: usize = 2 << 30;
+
+/// [`fly_unbounded`] under the heap bound: the flight's peak heap is printed and must stay under
+/// [`FLIGHT_HEAP_BOUND`]. Control: the bound is the one the measurement is judged by, and a flight
+/// that held nothing would show a peak far below any real world's (asserted above 1 MB).
 fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, png: Option<&str>) -> Flight {
+    let (flight, peak) = peak_during(|| fly_unbounded(spec, path, speed, builds, fixes, png));
+    println!("heap peak of the flight: {:.0} MB (bound {} MB)", peak as f64 / 1e6, FLIGHT_HEAP_BOUND >> 20);
+    assert!(peak > 1 << 20, "the flight's heap peak {peak} B is nothing: the counter is not counting");
+    assert!(
+        peak < FLIGHT_HEAP_BOUND,
+        "a flight held {:.2} GB of heap, over the {} GB bound",
+        peak as f64 / 1e9,
+        FLIGHT_HEAP_BOUND >> 30
+    );
+    flight
+}
+
+fn fly_unbounded(
+    spec: &SceneSpec,
+    path: Path,
+    speed: f64,
+    builds: usize,
+    fixes: Fixes,
+    png: Option<&str>,
+) -> Flight {
+    let began = std::time::Instant::now();
     let gpu = Gpu::new().expect("a GPU");
     let gpu = &gpu;
     let renderer = Renderer::new(gpu);
@@ -260,12 +358,17 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
     let mut bare = spec.clone();
     bare.array.towers.clear();
     let mut streaming = Streaming::default();
-    streaming.without_stand_ins = fixes == Fixes::NoStreamingStandIns;
+    streaming.use_cut = fixes.cut();
+    streaming.without_stand_ins = matches!(fixes, Fixes::NoStreamingStandIns | Fixes::CutWithoutStandIns);
     streaming.stand_ins_go_when_handed_out = fixes == Fixes::StandInsGoWhenHandedOut;
     let off_frame = builds == OFF_FRAME;
     {
         let mut world = renderer.world_parts().1.lock().unwrap();
-        world.without_resident_stand_ins = fixes == Fixes::NoResidentStandIns;
+        world.without_resident_stand_ins =
+            matches!(fixes, Fixes::NoResidentStandIns | Fixes::CutWithoutStandIns);
+        // The control takes out every stand-in mechanism: the streaming's, the renderer's resident
+        // copies and its retired copies.
+        world.without_stand_ins = fixes == Fixes::CutWithoutStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
@@ -276,7 +379,15 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         renderer.set_background_meshing(true);
     }
     let contents = [PaneContent::Scene];
-    let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
+    let draw = |view: &ViewSpec,
+                world: Option<&cav_sim::world::clipmap::WorldFrame>,
+                cut: Option<&[cav_engine::world::Entry]>,
+                complete: bool| {
+        // The camera's cut, handed over as the engine hands it (`LodFrame::cut`).
+        let lod = cut.map(|list| cav_sim::world::lod_view::LodFrame {
+            cut: Some(list.to_vec()),
+            ..Default::default()
+        });
         let frame = cav_render::Frame {
             scene: &bare,
             view,
@@ -286,7 +397,7 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             span: None,
             voxels: None,
             world,
-            lod: None,
+            lod: lod.as_ref(),
         };
         if complete {
             renderer.draw_complete(gpu, &target, frame).unwrap();
@@ -296,20 +407,54 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         gpu.read_rgba8(target.texture()).unwrap()
     };
     let first = camera_at(&template, path, 0.0, 0.0);
-    let empty = draw(&first, None, true);
+    let empty = draw(&first, None, None, true);
     let sky = [empty[0], empty[1], empty[2]];
     assert!(empty.chunks(4).all(|p| p[..3] == sky), "the bare scene is the background alone");
+    let setup = began.elapsed().as_secs_f64();
+    let settle_began = std::time::Instant::now();
     // The first view made whole and drawn whole, as a load does.
     streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    // The first view's settle is the same every time a world is flown from it (a node's `E` is of its
+    // world), and over the town it is 1,692 builds, 28 s: the first flight makes it, the others of
+    // the test adopt it (`a_recalled_cut_settles_with_no_builds_to_the_same_list`). What the flight
+    // learns after the load is not kept, so every flight meets what it would meet cold.
+    let settled = format!("{:?}{:?}", spec.world, first);
+    let kept = settled_memories().lock().unwrap().get(&settled).cloned();
+    if let Some(memory) = &kept {
+        streaming.recall_cut(memory);
+        streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+    }
     while streaming.pending() > 0 {
         streaming.step(usize::MAX, f64::INFINITY);
+        // What a cut learnt changes what the camera wants: the engine's poll asks again.
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
+        }
     }
-    draw(&first, streaming.frame(), true);
+    if kept.is_none()
+        && let Some(memory) = streaming.cut_memory()
+    {
+        settled_memories().lock().unwrap().insert(settled, memory);
+    }
+    let settle = settle_began.elapsed().as_secs_f64();
+    let draw_began = std::time::Instant::now();
+    draw(&first, streaming.frame(), streaming.cut_list(0), true);
+    println!(
+        "G1 phase: device and empty draw {setup:.1} s; settle {settle:.1} s ({} memory); first draw {:.1} s",
+        if kept.is_some() { "adopted" } else { "made" },
+        draw_began.elapsed().as_secs_f64()
+    );
+    // Where the frames' time goes, every 30 frames: the streaming (refresh, step) against the draw
+    // and its read-back and hole count.
+    let (mut stream_s, mut draw_s) = (0.0f64, 0.0f64);
+    let ground = if fixes.cut() || is_cut_down(spec) { common::Ground::of(spec) } else { None };
     let mut flight = Flight::default();
+    let mut rule = RuleCount::default();
     let mut previous = first.clone();
     let mut worst_rgba = Vec::new();
     for f in 1..=240 {
         let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
+        let frame_began = std::time::Instant::now();
         // As the engine does: a refresh a view command, so a pan then an orbit.
         let mut panned = previous.clone();
         panned.target = view.target;
@@ -321,10 +466,37 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
         } else {
             streaming.step(builds, f64::INFINITY);
         }
-        let rgba = draw(&view, streaming.frame(), false);
-        let mask = holes(&rgba, size, sky);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        }
+        stream_s += frame_began.elapsed().as_secs_f64();
+        let drawn = std::time::Instant::now();
+        let rgba = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+        draw_s += drawn.elapsed().as_secs_f64();
+        let mut mask = holes(&rgba, size, sky);
+        if let Some(ground) = ground {
+            // A cut-down world ends at its edge: only background whose ray meets the ground inside
+            // it is a hole (`common`).
+            let (skyward, past) = common::dropped_by(&mask, &view, size, &ground);
+            rule.raw += mask.iter().filter(|h| **h).count();
+            rule.skyward += skyward;
+            rule.past_edge += past;
+            // The rule's own check: the pixels it calls over the world are the world's, drawn.
+            let over = common::over_the_world(&view, size, &ground);
+            rule.over += over.iter().filter(|o| **o).count();
+            rule.over_background +=
+                over.iter().zip(rgba.chunks(4)).filter(|(o, p)| **o && p[..3] == sky).count();
+            // A hole is background over the world, enclosed in the picture or not: a missing
+            // brick open to the picture's edge is as much a hole (the enclosure test alone could
+            // not see it).
+            mask = over.iter().zip(rgba.chunks(4)).map(|(o, p)| *o && p[..3] == sky).collect();
+        }
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
+        if n > 0 && flight.frames_with < 3 {
+            // The first three frames with a hole are described (each costs four redraws).
+            describe_holes(&renderer, gpu, &target, &bare, &view, &streaming, &mask, &rgba, size, sky, f);
+        }
         let any = open > 0 && std::env::var("CAV_HOLES_SHOTS").is_ok_and(|v| v == "any");
         if let Some(prefix) = png.and_then(|p| p.strip_suffix(".png"))
             && (any || shots().contains(&f))
@@ -343,6 +515,12 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
         }
         flight.frames += 1;
+        if f % 30 == 0 {
+            println!(
+                "G1 phase: frame {f}: streaming {stream_s:.1} s, draw and read-back {draw_s:.1} s so far; since start {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
+        }
         if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {
             flight.cut_holes += n;
         }
@@ -358,7 +536,131 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
     if let (Some(path), false) = (png, worst_rgba.is_empty()) {
         std::fs::write(path, cav_render::encode_png(&worst_rgba, size).unwrap()).unwrap();
     }
+    if let Some(ground) = ground {
+        println!("G1 hole rule over {ground:?}: {rule:?}");
+    }
     flight
+}
+
+/// What the cut-down worlds' hole rule did over a flight (`common`): the hole pixels the detector
+/// found, those dropped because a corner ray does not go down to the ground plane and because the
+/// rays go down but not all inside the rectangle, and the pixels it called over the world with how
+/// many of them were background (the rule is sound where that is a small part of them).
+#[derive(Debug, Default)]
+struct RuleCount {
+    raw: usize,
+    skyward: usize,
+    past_edge: usize,
+    over: usize,
+    over_background: usize,
+}
+
+/// What is round each hole pixel of a frame, printed (the PC's frame-130 hole, TASK-S25-63): the
+/// hole's position, the colours of the 5 x 5 pixels about it (`.` the background), and the drawn item
+/// (level, key, stand-in) of each of its eight neighbours, found by drawing the same view again with
+/// every item flat in a colour that numbers it (`tint_by_item`, the four codings of
+/// `stand_in_overlap`). The draw is made again with the streaming as it is, no mesh made.
+#[allow(clippy::too_many_arguments)]
+fn describe_holes(
+    renderer: &Renderer,
+    gpu: &Gpu,
+    target: &PaneTarget,
+    bare: &SceneSpec,
+    view: &ViewSpec,
+    streaming: &Streaming,
+    mask: &[bool],
+    rgba: &[u8],
+    size: [u32; 2],
+    sky: [u8; 3],
+    frame: usize,
+) {
+    use cav_render::world::colour_tag;
+    let [w, h] = size.map(|v| v as usize);
+    let lod = streaming
+        .cut_list(0)
+        .map(|list| cav_sim::world::lod_view::LodFrame { cut: Some(list.to_vec()), ..Default::default() });
+    let (before_meshes, before_held) = {
+        let world = renderer.world_parts().1.lock().unwrap();
+        (world.meshes_a_frame, world.retired_held)
+    };
+    let mut pictures = Vec::new();
+    let mut items = Vec::new();
+    for coding in 1..=4u32 {
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.meshes_a_frame = Some(0);
+            world.retired_held = true;
+            world.tint_by_region = coding;
+            world.tint_by_item = true;
+        }
+        let frame_to_draw = cav_render::Frame {
+            scene: bare,
+            view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: lod.as_ref(),
+        };
+        renderer.draw(gpu, target, frame_to_draw).unwrap();
+        pictures.push(gpu.read_rgba8(target.texture()).unwrap());
+        items = renderer.world_parts().1.lock().unwrap().items.clone();
+    }
+    {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        // As the flight had them (an off-frame flight has no limit on the meshes a frame).
+        world.meshes_a_frame = before_meshes;
+        world.retired_held = before_held;
+        world.tint_by_region = 0;
+        world.tint_by_item = false;
+    }
+    let item_at = |x: usize, y: usize| -> Option<(u8, cav_core::voxel::world::ChunkKey, bool)> {
+        let at = (y * w + x) * 4;
+        let rgb = |k: usize| [pictures[k][at], pictures[k][at + 1], pictures[k][at + 2]];
+        let nine = |a: usize, b: usize| {
+            let one = colour_tag(rgb(a), a as u32 + 1)?;
+            (colour_tag(rgb(b), b as u32 + 1)? == one).then_some(one)
+        };
+        let index = (nine(0, 1)? | (nine(2, 3)? << 9)) as usize;
+        items.get(index).copied()
+    };
+    for (i, _) in mask.iter().enumerate().filter(|(_, hole)| **hole) {
+        let (x, y) = (i % w, i / w);
+        println!("G1 hole: frame {frame} at pixel ({x}, {y}) of {w} x {h}; the view {view:?}");
+        for dy in -2i64..=2 {
+            let row: String = (-2i64..=2)
+                .map(|dx| {
+                    let (px, py) = (x as i64 + dx, y as i64 + dy);
+                    if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                        return "  ----  ".to_string();
+                    }
+                    let at = (py as usize * w + px as usize) * 4;
+                    if rgba[at..at + 3] == sky {
+                        "   .    ".to_string()
+                    } else {
+                        format!(" {:02x}{:02x}{:02x} ", rgba[at], rgba[at + 1], rgba[at + 2])
+                    }
+                })
+                .collect();
+            println!("G1 hole:   {row}");
+        }
+        for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (px, py) = (x as i64 + dx, y as i64 + dy);
+            if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                continue;
+            }
+            let what = match item_at(px as usize, py as usize) {
+                Some((level, key, stand_in)) => {
+                    format!("level {level} {key:?}{}", if stand_in { " (stand-in)" } else { "" })
+                }
+                None if rgba[(py as usize * w + px as usize) * 4..][..3] == sky => "background".to_string(),
+                None => "not decoded".to_string(),
+            };
+            println!("G1 hole:   neighbour ({dx:+}, {dy:+}): {what}");
+        }
+    }
 }
 
 /// The frames of every flight to keep as pictures, with their holes marked: `CAV_HOLES_SHOTS`, a
@@ -381,13 +683,41 @@ fn picture(name: &str) -> Option<String> {
 /// `high`, `spin`) so that each stays well inside its five-minute watchdog under CPU load
 /// (TASK-S25-34: the nine flights together took 282 s over the terrain and 225 s over town).
 fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
-    let spec = cav_sim::load(scene).expect("a dev scene");
+    no_holes_with(scene, builds, paths, Fixes::All);
+}
+
+/// Whether `spec` is a [`cut_scene`]'s world (`cav_sim::dev::cut_down` names it `<scene>-<half>m`): its
+/// edge is in view in some flights, so its holes are judged by the ray rule whichever fixes it flies.
+fn is_cut_down(spec: &SceneSpec) -> bool {
+    spec.name
+        .rsplit_once('-')
+        .is_some_and(|(_, half)| half.strip_suffix('m').is_some_and(|n| n.parse::<f64>().is_ok()))
+}
+
+/// The world a cut flight flies over: `town` cut to 50 m either side of the origin and `stress-1e10`
+/// (a kilometre at 5 cm) to 30 m ([`cav_sim::dev::cut_down`]). A settled cut builds a coarse brick
+/// from every chunk under it, so what a flight costs before its first frame is the area: measured in
+/// the dev profile here, `town` whole 61 s (83 s on the build PC), cut to 50 m 11 s; `stress-1e10`
+/// cut to 50 m 67 s, to 100 m 229 s and whole more than 11 minutes, which is why its flights timed
+/// out at 300 s (TASK-S25-63). The pitch, the materials and the hills are the scene's own; the
+/// hole rule judges only background over the world (`common`), so a smaller world's open edge counts for
+/// nothing. The clipmap's flights keep the whole scenes.
+fn cut_scene(name: &str) -> SceneSpec {
+    let whole = cav_sim::load(name).expect("a dev scene");
+    let half = if name == "town" { 50.0 } else { 30.0 };
+    cav_sim::dev::cut_down(&whole, half)
+}
+
+/// [`no_holes`] with the application's wants named: the clipmap's ([`Fixes::All`]) or the cut's
+/// ([`Fixes::Cut`], TASK-S25-63).
+fn no_holes_with(scene: &str, builds: usize, paths: &[(&str, Path)], fixes: Fixes) {
+    let spec = if fixes.cut() { cut_scene(scene) } else { cav_sim::load(scene).expect("a dev scene") };
     let mut found = Vec::new();
     for &(name, path) in paths {
         for speed in [10.0, 40.0, 160.0] {
             let started = std::time::Instant::now();
-            let label = format!("{scene}-{name}-{speed}-{builds}");
-            let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
+            let label = format!("{scene}-{name}-{speed}-{builds}{}", if fixes.cut() { "-cut" } else { "" });
+            let flight = fly(&spec, path, speed, builds, fixes, picture(&label).as_deref());
             println!("G1 {label}: {flight:?} in {:.1} s", started.elapsed().as_secs_f64());
             assert_eq!(flight.frames, 240);
             if flight.holes > 0 {
@@ -399,6 +729,97 @@ fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
 }
 
 const ALL_PATHS: [(&str, Path); 3] = [("low", LOW), ("high", HIGH), ("spin", SPIN)];
+
+// The same flights with the cut as the application's wants (TASK-S25-63): G1 for what the
+// application draws. Not run where they were written (no GPU): the owner's PC runs them.
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_low() {
+    no_holes_with("town", NATIVE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_high() {
+    no_holes_with("town", NATIVE, &[("high", HIGH)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_spin() {
+    no_holes_with("town", NATIVE, &[("spin", SPIN)], Fixes::Cut);
+}
+
+// At a page's rate the three paths are three tests, each settling its own first view once and
+// flying it at the three speeds: nine flights in one test were three settles and nine flights, past
+// the watchdog on the build PC (TASK-S25-63).
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_low() {
+    no_holes_with("town", PAGE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_high() {
+    no_holes_with("town", PAGE, &[("high", HIGH)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_spin() {
+    no_holes_with("town", PAGE, &[("spin", SPIN)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_a_terrain_low() {
+    no_holes_with("stress-1e10", NATIVE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_a_terrain_spin() {
+    no_holes_with("stress-1e10", NATIVE, &[("spin", SPIN)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_control() {
+    // The cut's handover is the stand-ins (until TASK-S25-60): without them a flight at a page's
+    // rate has holes in some frame, as the clipmap's controls do. If this finds none, the tests
+    // above could not fail.
+    // The flights the clipmap's controls find holes in, over the cut-down worlds the cut flights fly,
+    // the fastest terrain flight first (it is the likeliest and the cheapest to settle).
+    let town = cut_scene("town");
+    let terrain = cut_scene("stress-1e10");
+    // At a page's rate the small worlds' cut is rebuilt in time and the control finds nothing (the
+    // build PC's run: no background pixel at all), so the flights go from the most starved: no build
+    // at all after the first view (the stand-ins are then all that covers what the camera comes to
+    // want), then one a frame, then a page's rate.
+    let flights = [
+        (&terrain, "terrain", LOW, 160.0, 0),
+        (&town, "town", HIGH, 160.0, 0),
+        (&terrain, "terrain", LOW, 160.0, 1),
+        (&terrain, "terrain", LOW, 160.0, PAGE),
+        (&town, "town", HIGH, 160.0, PAGE),
+        (&terrain, "terrain", SPIN, 10.0, PAGE),
+    ];
+    let mut tried = Vec::new();
+    let found = flights.iter().find(|(spec, name, path, speed, builds)| {
+        let label = format!("{name}-control-cut-without-stand-ins-{builds}");
+        let flight = fly(spec, *path, *speed, *builds, Fixes::CutWithoutStandIns, picture(&label).as_deref());
+        println!("G1 control CutWithoutStandIns {name} {speed} m/s, {builds} builds a frame: {flight:?}");
+        tried.push(flight.frames_with);
+        flight.frames_with > 0
+    });
+    let Some((spec, name, path, speed, builds)) = found else {
+        panic!("the cut without stand-ins finds no hole in any flight: frames with holes {tried:?}");
+    };
+    // The property the control guards: on the very flight where taking the stand-ins out leaves
+    // holes, the cut with them has none.
+    let with_stand_ins = fly(spec, *path, *speed, *builds, Fixes::Cut, None);
+    println!(
+        "G1 control arm: {name} {speed} m/s, {builds} builds a frame, with stand-ins: {with_stand_ins:?}"
+    );
+    assert_eq!(
+        with_stand_ins.holes, 0,
+        "the stand-ins leave a hole where the control's flight found them: {with_stand_ins:?}"
+    );
+}
 
 #[test]
 fn gpu_no_holes_while_flying_over_town_low() {
@@ -478,7 +899,9 @@ fn gpu_no_holes_while_flying_off_the_frame_control() {
     // out (the stand-ins dithered) finds them there. I1's own control is the streaming's
     // `a_stand_in_stays_while_its_region_is_made_off_the_frame`: flown, the old rule's holes are
     // covered by the renderer's own copies in every flight tried (`docs/slices/S25.md` §7.9).
-    let town = cav_sim::load("town").expect("town");
+    // Over the cut-down worlds (a settled world's cost is its area, `cut_down`): the whole town's
+    // settle alone was 83 s on the build PC, and the terrain's far longer.
+    let town = cut_scene("town");
     let flight = fly(
         &town,
         HIGH,
@@ -490,11 +913,9 @@ fn gpu_no_holes_while_flying_off_the_frame_control() {
     println!("G1 control off the frame: {flight:?}");
     assert!(flight.holes > flight.cut_holes, "the stand-ins dithered off the frame: {flight:?}");
     // Flown for the record with the old rule (a stand-in let go when handed out).
-    let terrain = cav_sim::load("stress-1e10").expect("stress-1e10");
-    for (path, speed) in [(SPIN, 10.0), (HIGH, 160.0)] {
-        let flight = fly(&terrain, path, speed, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
-        println!("G1 the old rule off the frame {path:?} {speed}: {flight:?}");
-    }
+    let terrain = cut_scene("stress-1e10");
+    let flight = fly(&terrain, HIGH, 160.0, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
+    println!("G1 the old rule off the frame {HIGH:?} 160: {flight:?}");
 }
 
 #[test]
