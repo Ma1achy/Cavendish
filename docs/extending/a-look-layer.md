@@ -1,32 +1,50 @@
-# A layer of the beauty look (sun, sky, tone, fog, and the ones after them)
+# Adding a layer to the look
 
-**Example to read:** the daylight layer of TASK-S21-02: `LookSpec::daylight` (`crates/cav-sim/src/look.rs`),
-`crates/cav-render/src/daylight.rs` (the numbers as data, the arithmetic in `f32`, the tests) and
-`crates/cav-render/src/daylight.wgsl` (the same arithmetic on the GPU).
+**Example to read:** `emitter_light` (TASK-S21-06), `ambient_occlusion` (TASK-S21-01), and `daylight` (TASK-S21-02) in
+`crates/cav-sim/src/look.rs`, resolved by `crates/cav-render/src/look.rs` and acted on in
+`crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`, `ao.wgsl`, `crates/cav-render/src/daylight.rs`,
+`daylight.wgsl`, `crates/cav-render/tests/gpu_ao.rs`, and `crates/cav-render/tests/gpu_daylight.rs`.
 
-A look is a record of switches (`LookSpec`); the **data look** has every layer off and is the picture the renderer
-drew before looks existed, byte for byte; the **beauty look** has them on and shifts colours, which a pane that
-shows a colour map says in a badge. A layer touches the renderer in four places, and nowhere else:
+A **look** is how a pane's world is lit and finished on its way to the screen. There are two named looks and
+one record. The **data look** is the identity on colour maps: every layer off, the picture the renderer drew
+before looks existed, bit for bit. The **beauty look** has the layers on. A `LookSpec` field is one layer; its
+default is its value in the data look, so a file written before the layer existed reads as the data look and
+a data look writes nothing (`docs/research/voxel-lighting.md` §8, `docs/research/emissive-light.md` §2.2).
 
-1. **The switch.** A `bool` field of `LookSpec` (default `false`, not written to a file when `false`), its row in
-   `LookSpec::layers` (with `shifts_colours`), and `true` in `LookSpec::beauty`. The test
-   `every_field_of_the_record_is_a_layer` fails until the row exists.
-2. **The resolution.** A field of `ResolvedLook` (`cav-render/src/look.rs`) set in `ResolvedLook::of`, `false`
-   unless the draw is lit and the field is on. Its test: the data look resolves to none; the flat style resolves to
-   none; the layer alone resolves to itself and nothing else.
-3. **The numbers.** A plain struct of the layer's constants (`Daylight`) with a `uniform(on)` that is all zero when
-   off. The renderer writes the block into the world's uniform each frame (`WorldUniform::daylight`); a field
-   added there goes at the end, in `vec4`s, and in the WGSL `struct World` in the same place.
-4. **The shader.** The layer's functions live in their own `.wgsl` file, appended to `world_render.wgsl` in
-   `world::render_source`, and are called from `shade` (the light) and `shade_quad` (the finish). Each is the
-   identity, **bit for bit**, when the uniform's `on` is 0: `if w.daylight[0].x < 0.5 { return colour; }`.
+A pane has `ViewSpec::look: Option<LookSpec>` (its own, never undone, set by `lighting data|beauty|scene
+[@N]`, the View ▸ Lighting menu, kept in the session's journal as that line); a scene has `SceneSpec::look`
+(`set look {"emitter_light": true}`) which a pane with no look of its own follows
+(`ViewSpec::effective_look`; the renderer writes it into the view it prepares with `look::with_scene_look`,
+which borrows when nothing changes).
 
-**Tests that every layer carries.** A Rust twin of the arithmetic, tested for its properties with a control arm
-each (an edited copy of the formula, a version in the wrong colour space, a clamp for a curve); a test that the
-constants in the `.wgsl` are the Rust ones (`constants_agree`); a test that the whole render module parses and
-validates with the layer and not without it; and a `gpu_` test that draws a known scene in the data look (the
-old formula, computed on the CPU, is the anchor) and the beauty look (the twin is the anchor).
+## To add a layer (ambient occlusion, sun, sky, tone curve, fog, voxel colour, shadows)
 
-**Order of the light.** Lit colour (`albedo × light`, plus the glow of emitters) → the tone curve → the fog. The
-curve comes after the glow is added, and the fog last, so that a face at the far end is the colour the pane is
-cleared to (`WorldDraw::sky`).
+1. **The field**, in `cav-sim/src/look.rs`, documented with its unit: a plain value whose default is the data
+   look's (a `bool` off, a strength `0.0`), `#[serde(default, skip_serializing_if = …)]` so the data look
+   writes nothing. `LookSpec` is `Copy` and sits inline in every `ViewSpec` and the scene: keep a layer a few
+   bytes; a table or a curve belongs behind an `Arc` or in its own asset, not here.
+2. **Its row in `LookSpec::layers`** (the array's length grows by one): its name, whether it is on, and
+   whether, on, it shifts colours. A layer that shifts colours turns the badge on
+   (`lit: colours shifted …`, shown in a pane's header over a colour map). The test
+   `every_field_of_the_record_is_a_layer` fails until the row is there, so a layer cannot slip past the badge.
+3. **Its value in `LookSpec::beauty`** (and in nothing else: the data look is `LookSpec::data()`, which must
+   stay every layer off).
+4. **Its switch in `cav-render/src/look.rs`**: a field of `ResolvedLook` and one line of `ResolvedLook::of`
+   (and include it in `look::badge` if it shifts colours). This is where a layer meets the draw; keep `world.rs`'s
+   part to reading that field (a bind group chosen, a uniform value in `WorldUniform`). Put the layer's shader
+   code in a `.wgsl` file of its own appended to `render_source` (and listed in `xtask/src/web.rs`'s `WGSL_MODULES`),
+   falling back to the old expression untouched when the component is 0 so the data look keeps the exact same bytes.
+   Order of the light: lit colour (`albedo × light`, ambient scaled by AO, plus emitter glow) → tone curve → fog/sky
+   (`WorldDraw::sky`).
+5. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's
+   word 1 (the free bits are listed on `pack_quads`), mesh with it only when a pane's look asks
+   (`WorldGpu::bake_ao` is the pattern: set by the first such pane, kept, and a mesh made without it is made
+   again), and keep the data look's meshes the plain ones.
+6. **The tests, each with its control arm**: the data look's bytes are unchanged by the layer (a `gpu_` test
+   beside `crates/cav-render/tests/gpu_look.rs`, `gpu_ao.rs`, and `gpu_daylight.rs`: the same picture with the layer
+   present and absent, compared byte for byte; *control*: the beauty look with it differs); the layer's own property
+   (a CPU twin where the layer has a formula, plus a test checking the shader's literals against the twin); the badge
+   shows (`look::badge`). Never move a tolerance or regenerate a picture to pass.
+7. **The docs**: the layer's row in `docs/ARCHITECTURE.md`'s look entry and its note in the slice's section 7.
+
+A layer that is not a colour at all (a pane's wireframe, say) is a draw style, not a look.

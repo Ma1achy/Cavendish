@@ -228,6 +228,7 @@ dependencies = [
  "cav-engine",
  "cav-gpu",
  "cav-infer",
+ "cav-memtest",
  "cav-plot",
  "cav-prof",
  "cav-prof-alloc",

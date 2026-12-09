@@ -142,15 +142,19 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     let mut volume = LightVolume::new(&gpu, PITCH);
     volume.set_scene(&gpu, &light.flatten()).unwrap();
     let eye = eye_of(&view(DrawStyle::Shaded, None));
-    for _ in 0..8 {
+    let mut settled = false;
+    for _ in 0..64 {
         let mut encoder =
             gpu.device.create_command_encoder(&cav_gpu::wgpu::CommandEncoderDescriptor::default());
         let fills = volume.update(&gpu, &mut encoder, eye, 1 << 22, &|_, _| false);
         gpu.queue.submit([encoder.finish()]);
         if fills.is_empty() {
+            settled = true;
             break;
         }
     }
+    assert!(settled, "the light volume must finish filling all three levels");
+    volume.set_fetch(&gpu, &volume.fetch_for([0.0; 3]));
     gpu.wait_idle().unwrap();
 
     // 1. The data look ignores the emitters.
@@ -167,7 +171,9 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     let emitters = LookSpec { emitter_light: true, ..LookSpec::data() };
     let beauty = picture(&gpu, &renderer, Some(&volume), &scene, &view(DrawStyle::Shaded, Some(emitters)));
     let (mut changed, mut darker, mut right_half) = (0, 0, 0);
-    for (i, (b, a)) in beauty.as_chunks::<4>().0.iter().zip(chosen_nothing.as_chunks::<4>().0).enumerate() {
+    for (i, (b, a)) in
+        beauty.as_chunks::<4>().0.iter().zip(chosen_nothing.as_chunks::<4>().0.iter()).enumerate()
+    {
         if b[..3] != a[..3] {
             changed += 1;
             right_half += usize::from(i % SIZE[0] as usize >= SIZE[0] as usize / 2);
@@ -177,6 +183,7 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     eprintln!(
         "beauty differs from the data look in {changed} pixels ({right_half} in the right half), {darker} darker"
     );
+    assert_eq!(right_half, 0, "the lamp is on the left; no pixel on the right half should change");
     assert!(changed >= 200, "the beauty look must show the lamp's light: {changed} pixels differ");
     assert_eq!(darker, 0, "light only adds");
 

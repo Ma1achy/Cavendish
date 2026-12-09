@@ -1,0 +1,364 @@
+//! The Sun and Moon series against astropy, the year's twilight, and the determinism of the clock
+//! (TASK-S21-26, T-SKY1). The criteria K1 to K7 and their controls were written before the module
+//! (`docs/slices/S21/TASK-S21-26-report.md` §1).
+//!
+//! The oracle is `fixtures/sky/*.csv` (`scripts/sky_fixture.py`, astropy 8.0.3, apparent position,
+//! refraction off). Nothing here moves a tolerance to pass.
+
+use super::*;
+
+const HOURLY: &str = include_str!("../../tests/fixtures/sky/hourly_2026.csv");
+const TWILIGHT: &str = include_str!("../../tests/fixtures/sky/twilight_2026.csv");
+
+/// 2026-01-01T00:00Z, the fixtures' first instant.
+fn start() -> JulianDate {
+    JulianDate::from_utc(2026, 1, 1, 0, 0, 0.0)
+}
+
+struct Hour {
+    sun_alt: f64,
+    sun_az: f64,
+    moon_alt: f64,
+    moon_az: f64,
+    fraction: f64,
+}
+
+fn hourly() -> Vec<Hour> {
+    HOURLY
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let v: Vec<f64> = l.split(',').map(|x| x.parse().unwrap()).collect();
+            Hour { sun_alt: v[1], sun_az: v[2], moon_alt: v[3], moon_az: v[4], fraction: v[5] }
+        })
+        .collect()
+}
+
+fn wrap(a: f64) -> f64 {
+    (a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The worst Sun error over the hours the Sun is above −12°, in degrees: altitude, and azimuth
+/// times cos(altitude) (the angle on the sky), the larger of the two.
+fn sun_worst(terms: Terms) -> f64 {
+    let mut worst = 0.0_f64;
+    for (i, h) in hourly().iter().enumerate() {
+        if h.sun_alt <= -12.0 {
+            continue;
+        }
+        let (p, _) = sun_with(Site::BEECROFT, start().plus_seconds(i as f64 * 3600.0), terms);
+        worst = worst.max((p.altitude_deg - h.sun_alt).abs());
+        worst = worst.max(wrap(p.azimuth_deg - h.sun_az).abs() * h.sun_alt.to_radians().cos());
+    }
+    worst
+}
+
+/// K1: the Sun within 0.05° hourly over 2026 (the brief's bound; the module claims 0.02°).
+#[test]
+fn k1_the_sun_is_within_a_twentieth_of_a_degree_of_astropy() {
+    let worst = sun_worst(Terms::ALL);
+    assert!(worst <= 0.02, "worst Sun error {worst:.4}°");
+}
+
+/// K1 control: without the equation of centre the Sun is over 0.5° off (the note: 1.67°).
+#[test]
+fn k1_control_without_the_equation_of_centre_the_sun_is_far_off() {
+    let worst = sun_worst(Terms { centre: false, ..Terms::ALL });
+    assert!(worst > 0.5, "control only {worst:.3}° off");
+}
+
+fn moon_worst(terms: Terms, altitude_only: bool) -> f64 {
+    let mut worst = 0.0_f64;
+    for (i, h) in hourly().iter().enumerate() {
+        if h.moon_alt <= -2.0 {
+            continue;
+        }
+        let m = moon_with(Site::BEECROFT, start().plus_seconds(i as f64 * 3600.0), terms);
+        worst = worst.max((m.position.altitude_deg - h.moon_alt).abs());
+        if !altitude_only {
+            worst = worst.max(wrap(m.position.azimuth_deg - h.moon_az).abs() * h.moon_alt.to_radians().cos());
+        }
+    }
+    worst
+}
+
+/// K2: the Moon within 0.25° while above −2° (the module claims 0.1°).
+#[test]
+fn k2_the_moon_is_within_a_quarter_of_a_degree_of_astropy() {
+    let worst = moon_worst(Terms::ALL, false);
+    assert!(worst <= 0.15, "worst Moon error {worst:.4}°");
+    assert!(worst <= 0.25);
+}
+
+/// K2 control: without parallax the Moon's altitude is over 0.5° off (the note: 1.11°).
+#[test]
+fn k2_control_without_parallax_the_moon_is_far_off() {
+    let worst = moon_worst(Terms { parallax: false, ..Terms::ALL }, true);
+    assert!(worst > 0.5, "control only {worst:.3}° off");
+}
+
+/// K3: the lit fraction within 0.01 of astropy's, every hour.
+fn fraction_worst(shift_rad: f64) -> f64 {
+    let mut worst = 0.0_f64;
+    for (i, h) in hourly().iter().enumerate() {
+        let m = moon_with(Site::BEECROFT, start().plus_seconds(i as f64 * 3600.0), Terms::ALL);
+        let k = 0.5 * (1.0 - (m.elongation_rad + shift_rad).cos());
+        worst = worst.max((k - h.fraction).abs());
+    }
+    worst
+}
+
+#[test]
+fn k3_the_lit_fraction_is_within_a_hundredth() {
+    let worst = fraction_worst(0.0);
+    assert!(worst <= 0.01, "worst fraction error {worst:.4}");
+}
+
+/// K3 control: the Sun's longitude shifted by 10° misses by more than 0.01.
+#[test]
+fn k3_control_a_sun_shifted_by_ten_degrees_misses() {
+    let worst = fraction_worst(10.0_f64.to_radians());
+    assert!(worst > 0.01, "control only {worst:.4} off");
+}
+
+/// K3, independent of astropy and of the formula: the published phases of 2026 (new Moon on 17
+/// February at 12:01 UTC, full Moon on 3 March at 11:38 UTC), and the quarter in between.
+#[test]
+fn k3_the_published_new_and_full_moons_are_dark_and_lit() {
+    let at = |d: u32, h: u32, mi: u32| {
+        SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, d / 100, d % 100, h, mi, 0.0)).moon()
+    };
+    let new = at(217, 12, 1);
+    let full = at(303, 11, 38);
+    let first_quarter = at(224, 12, 28); // first quarter, 24 February
+    assert!(new.illuminated_fraction < 0.005, "{}", new.illuminated_fraction);
+    assert!(full.illuminated_fraction > 0.995, "{}", full.illuminated_fraction);
+    assert!(
+        (first_quarter.illuminated_fraction - 0.5).abs() < 0.02,
+        "{}",
+        first_quarter.illuminated_fraction
+    );
+    assert!(first_quarter.waxing);
+    // Control: the unlit fraction (the note's script) would put them the other way round.
+    assert!(1.0 - new.illuminated_fraction > 0.995);
+}
+
+/// The Moon's waxing flag follows the fraction's rise and fall in astropy's own series: the lit
+/// fraction grows between two hours exactly when the flag says waxing (away from the turns).
+#[test]
+fn k3_the_waxing_flag_follows_the_growth_of_the_lit_fraction() {
+    let rows = hourly();
+    let (mut checked, mut wrong) = (0, 0);
+    for i in (0..rows.len() - 1).step_by(7) {
+        let d = rows[i + 1].fraction - rows[i].fraction;
+        if d.abs() < 1e-4 {
+            continue; // at a full or a new Moon the fraction is flat
+        }
+        let m = moon_with(Site::BEECROFT, start().plus_seconds(i as f64 * 3600.0), Terms::ALL);
+        checked += 1;
+        if m.waxing != (d > 0.0) {
+            wrong += 1;
+        }
+    }
+    assert!(checked > 600, "only {checked} checks");
+    assert_eq!(wrong, 0, "{wrong} of {checked} hours have the wrong flag");
+}
+
+/// The highest altitude of the Sun on one UTC day at a latitude, by minute samples.
+fn day_peak(latitude_deg: f64, midnight: JulianDate) -> f64 {
+    let site = Site { latitude_deg, ..Site::BEECROFT };
+    (0..1440)
+        .map(|m| sun_with(site, midnight.plus_seconds(f64::from(m) * 60.0), Terms::ALL).0.altitude_deg)
+        .fold(f64::MIN, f64::max)
+}
+
+/// K4: the solstice noon is `90 − φ + 23.44` within 0.05°; the control, a latitude 1° off, moves
+/// it by more than 0.9°.
+#[test]
+fn k4_the_solstice_noon_altitude_is_ninety_minus_latitude_plus_obliquity() {
+    let midnight = JulianDate::from_utc(2026, 6, 21, 0, 0, 0.0);
+    let want = 90.0 - Site::BEECROFT.latitude_deg + 23.44;
+    let got = day_peak(Site::BEECROFT.latitude_deg, midnight);
+    assert!((got - want).abs() <= 0.05, "{got} against {want}");
+    let moved = day_peak(Site::BEECROFT.latitude_deg + 1.0, midnight) - got;
+    assert!(moved.abs() > 0.9, "control moved only {moved}");
+}
+
+fn twilight_rows() -> Vec<[u32; 5]> {
+    TWILIGHT
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let v: Vec<u32> = l.split(',').skip(1).map(|x| x.parse().unwrap()).collect();
+            [v[0], v[1], v[2], v[3], v[4]]
+        })
+        .collect()
+}
+
+fn as_row(t: TwilightMinutes) -> [u32; 5] {
+    [t.day, t.civil, t.nautical, t.astronomical, t.night]
+}
+
+fn year_table(site: Site, terms: Terms) -> Vec<TwilightMinutes> {
+    (0..365).map(|d| twilight_with(site, start().plus_seconds(f64::from(d) * DAY_SECONDS), terms)).collect()
+}
+
+/// The year mean of each band, rounded to whole minutes.
+fn mean_row(table: &[TwilightMinutes]) -> [u32; 5] {
+    let mut sum = [0_u32; 5];
+    for t in table {
+        for (s, v) in sum.iter_mut().zip(as_row(*t)) {
+            *s += v;
+        }
+    }
+    sum.map(|s| (f64::from(s) / table.len() as f64).round() as u32)
+}
+
+/// K5: the note's §3.3 table reproduced exactly, the days summing to 1 440, the 61 days without
+/// a night, and every day within 3 minutes per band of astropy's.
+#[test]
+fn k5_the_twilight_table_of_the_year_is_reproduced() {
+    let table = year_table(Site::BEECROFT, Terms::ALL);
+    assert!(table.iter().all(|t| t.total() == 1440));
+    // (day index, [day, civil, nautical, astronomical, night]) as printed in the note, §3.3.
+    for (index, row) in
+        [(171, [987, 111, 153, 189, 0]), (78, [719, 78, 80, 82, 481]), (354, [453, 96, 86, 82, 723])]
+    {
+        assert_eq!(as_row(table[index]), row, "day {index}");
+    }
+    assert_eq!(mean_row(&table), [724, 89, 96, 117, 413]);
+    let nightless: Vec<usize> = (0..365).filter(|&d| table[d].night == 0).collect();
+    // 22 May is day 141 (0-based), 21 Jul is day 201: 61 days.
+    assert_eq!((nightless.first(), nightless.last(), nightless.len()), (Some(&141), Some(&201), 61));
+    let astropy = twilight_rows();
+    let mut worst = 0_u32;
+    for (t, a) in table.iter().zip(&astropy) {
+        for (x, y) in as_row(*t).iter().zip(a) {
+            worst = worst.max(x.abs_diff(*y));
+        }
+    }
+    assert!(worst <= 3, "worst day differs from astropy by {worst} minutes");
+}
+
+/// K5 control: without the equation of centre the year-mean row misses; a latitude 1° off misses
+/// the 21 June row.
+#[test]
+fn k5_control_a_broken_series_or_site_fails_the_table() {
+    let broken = year_table(Site::BEECROFT, Terms { centre: false, ..Terms::ALL });
+    assert_ne!(mean_row(&broken), [724, 89, 96, 117, 413]);
+    let off = Site { latitude_deg: Site::BEECROFT.latitude_deg + 1.0, ..Site::BEECROFT };
+    let june = twilight_with(off, start().plus_seconds(171.0 * DAY_SECONDS), Terms::ALL);
+    assert_ne!(as_row(june), [987, 111, 153, 189, 0]);
+}
+
+fn bits(p: SkyPosition) -> [u64; 3] {
+    [p.direction.x.to_bits(), p.direction.y.to_bits(), p.direction.z.to_bits()]
+}
+
+/// K6: the same instant gives the same bits, however the date was split.
+#[test]
+fn k6_the_same_instant_gives_the_same_bits_however_it_was_given() {
+    let a = JulianDate::from_utc(2026, 9, 23, 13, 37, 12.5);
+    let b = JulianDate::from_parts(2_461_306.5, (13.0 * 3600.0 + 37.0 * 60.0 + 12.5) / DAY_SECONDS);
+    let c =
+        JulianDate::from_parts(2_461_306.5 - 3.0, 3.0 + (13.0 * 3600.0 + 37.0 * 60.0 + 12.5) / DAY_SECONDS);
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    let (ka, kb) = (SkyClock::new(Site::BEECROFT, a), SkyClock::new(Site::BEECROFT, c));
+    assert_eq!(bits(ka.sun()), bits(kb.sun()));
+    assert_eq!(bits(ka.sun()), bits(ka.sun()));
+    let (ma, mb) = (ka.moon(), kb.moon());
+    assert_eq!(bits(ma.position), bits(mb.position));
+    assert_eq!(ma.illuminated_fraction.to_bits(), mb.illuminated_fraction.to_bits());
+}
+
+/// K6 control: the one-`f64` Julian date has a 40 µs spacing and shifts the Sun by more than 1e-9°
+/// at some seconds-level instant: the two parts are what keep the second.
+#[test]
+fn k6_control_one_f64_julian_date_loses_the_second() {
+    let site = Site::BEECROFT;
+    let mut worst = 0.0_f64;
+    for k in 0..200 {
+        let when = JulianDate::from_utc(2026, 3, 1, 12, 0, 0.0).plus_seconds(f64::from(k) * 0.37);
+        let careless = JulianDate::from_parts(when.jd(), 0.0); // JD rounded to one f64
+        let a = sun_with(site, when, Terms::ALL).0;
+        let b = sun_with(site, careless, Terms::ALL).0;
+        worst = worst.max((a.altitude_deg - b.altitude_deg).abs());
+    }
+    assert!(worst > 1e-9, "control moved only {worst:e}°");
+    // And the real clock, built two ways, does not move at all (K6).
+    let a = JulianDate::from_utc(2026, 3, 1, 12, 0, 0.37);
+    let b = JulianDate::from_utc(2026, 3, 1, 12, 0, 0.0).plus_seconds(0.37);
+    assert!((a.days_since_j2000() - b.days_since_j2000()).abs() < 1e-14);
+}
+
+/// K7: unit vectors, the angle ranges, the calendar arithmetic and the scene clock.
+#[test]
+fn k7_directions_are_unit_vectors_and_angles_are_in_range() {
+    for i in 0..2000 {
+        let clock = SkyClock::new(Site::BEECROFT, start().plus_seconds(f64::from(i) * 4_321.0));
+        let s = clock.state();
+        for p in [s.sun, s.moon.position] {
+            let n = p.direction.x.powi(2) + p.direction.y.powi(2) + p.direction.z.powi(2);
+            assert!((n - 1.0).abs() < 1e-15, "{n}");
+            assert!((-90.0..=90.0).contains(&p.altitude_deg));
+            assert!((0.0..360.0).contains(&p.azimuth_deg));
+        }
+        assert!((0.0..=1.0).contains(&s.moon.illuminated_fraction));
+        assert!((55.0..65.0).contains(&s.moon.distance_earth_radii), "{}", s.moon.distance_earth_radii);
+    }
+}
+
+#[test]
+fn k7_the_calendar_and_the_scene_clock_agree_with_known_dates() {
+    // J2000.0 and the Julian date of 2026-01-01T00:00Z (JD 2461041.5).
+    assert_eq!(JulianDate::from_utc(2000, 1, 1, 12, 0, 0.0).days_since_j2000(), 0.0);
+    assert_eq!(start().jd(), 2_461_041.5);
+    assert_eq!(JulianDate::from_utc(2024, 2, 29, 0, 0, 0.0).jd(), 2_460_369.5);
+    // A scene one span plus ten seconds after the start is that many seconds later.
+    let t = Time::new(1, 10.0);
+    let later = start().plus_time(t);
+    let want = start().plus_seconds(time::SPAN + 10.0);
+    assert!((later.days_since_j2000() - want.days_since_j2000()).abs() < 1e-11);
+    // A different date must not compare equal (the control for the equalities above).
+    assert_ne!(start(), start().plus_seconds(1.0));
+}
+
+#[test]
+fn the_moon_and_sun_discs_have_their_known_sizes() {
+    let m = SkyClock::new(Site::BEECROFT, start()).moon();
+    let diameter_deg = 2.0 * m.angular_radius_rad.to_degrees();
+    assert!((0.48..0.57).contains(&diameter_deg), "{diameter_deg}");
+    assert!((SUN_ANGULAR_RADIUS_RAD.to_degrees() * 2.0 - 0.533).abs() < 0.01);
+    // Bennett: 0.57° at the horizon, tiny at the zenith.
+    assert!((refraction_deg(0.0) - 0.48).abs() < 0.1);
+    assert!(refraction_deg(60.0) < 0.01);
+    assert_eq!(refraction_deg(-5.0), 0.0);
+}
+
+/// Prints the figures the report quotes (`cargo test -p cav-core --lib sky::tests::figures -- --nocapture`).
+#[test]
+fn figures() {
+    eprintln!(
+        "sun worst {:.4} deg; control no centre {:.3} deg",
+        sun_worst(Terms::ALL),
+        sun_worst(Terms { centre: false, ..Terms::ALL })
+    );
+    eprintln!(
+        "moon worst {:.4} deg; control no parallax (altitude) {:.3} deg",
+        moon_worst(Terms::ALL, false),
+        moon_worst(Terms { parallax: false, ..Terms::ALL }, true)
+    );
+    eprintln!(
+        "fraction worst {:.4}; control +10 deg {:.4}",
+        fraction_worst(0.0),
+        fraction_worst(10.0_f64.to_radians())
+    );
+    let midnight = JulianDate::from_utc(2026, 6, 21, 0, 0, 0.0);
+    eprintln!(
+        "solstice peak {:.4} (want {:.2}); lat+1 moves {:.3}",
+        day_peak(51.76, midnight),
+        90.0 - 51.76 + 23.44,
+        day_peak(52.76, midnight) - day_peak(51.76, midnight)
+    );
+}

@@ -12,11 +12,12 @@ const TONE_DARK: f32 = 0.08;
 const TONE_DESATURATION: f32 = 0.15;
 
 // The light a face of unit normal `n` receives: the sun's by the cosine, plus the ambient (the
-// ground's colour for a face turned down, the sky's for one turned up, linear in between).
-fn daylight_light(n: vec3<f32>) -> vec3<f32> {
+// ground's colour for a face turned down, the sky's for one turned up, linear in between, scaled by
+// `ambient_scale` when baked AO is on).
+fn daylight_light(n: vec3<f32>, ambient_scale: f32) -> vec3<f32> {
     let cos_sun = max(dot(n, w.daylight[1].xyz), 0.0);
     let ambient = mix(w.daylight[4].xyz, w.daylight[3].xyz, 0.5 + 0.5 * n.z);
-    return w.daylight[2].xyz * cos_sun + ambient;
+    return w.daylight[2].xyz * cos_sun + ambient * ambient_scale;
 }
 
 // Khronos PBR Neutral on a linear colour (`daylight.rs`, `tone`).

@@ -131,6 +131,8 @@ use cav_sim::world::clipmap::{WorldFrame, levels, lod_centre, stand_in_groups, s
 
 use crate::camera::Camera;
 
+#[path = "world/ao_mesh.rs"]
+pub mod ao_mesh;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "world/mesher_native.rs"]
 mod mesher;
@@ -233,22 +235,29 @@ pub struct Mesh {
     pub vertices: Vec<ChunkVertex>,
     /// Three a triangle.
     pub indices: Vec<u32>,
+    /// Whether the mesh has ambient occlusion baked in (TASK-S21-01, [`ao_mesh::greedy_mesh_chunk_ao`]):
+    /// its quads' vertices carry their AO byte in `attributes[3]` and were merged by the AO rule.
+    /// A mesh made without it has the byte 0 everywhere, which reads as open.
+    pub ao: bool,
 }
 
 /// A mesh's quads as the world's one buffer holds them (TASK-S25-11), 8 bytes a quad, pulled by
 /// the vertex shader (`vs_quad`): word 0 the quad's plane (6 bits, 0 to 32 cells along its face's
 /// axis), its corner along the two other axes (5 bits each, `u = (axis + 1) % 3` then
 /// `v = (axis + 2) % 3`), its width and height less one (5 bits each) and its face (3 bits); word 1
-/// its world material (8 bits), its chunk's slot (16 bits) and the quad's glow scale (8 bits,
-/// TASK-S21-07; 0 for matter that does not shine, so a world without glow packs the bytes it
-/// always did). Its four corners are
+/// its world material (8 bits, bits 0 to 7), its ambient-occlusion byte (bits 8 to 15,
+/// TASK-S21-01, [`crate::ao`]; 0 for a mesh made without AO, which reads as open), bits 16 to 23
+/// free, and the quad's glow scale (8 bits, TASK-S21-07; 0 for matter that does not shine). The
+/// chunk's slot, which word 1 held in bits 8 to 23 until TASK-S21-01, is not in the quad: the
+/// shader never read it (a draw's record says the slot), so the AO byte took its place, and
+/// [`unpack_quad`] is given the slot. Its four corners are
 /// [`greedy_mesh`]'s, in its order, so the two triangles are the same: [`unpack_quad`] gives them
 /// back (held by `quads_pack_the_mesh_s_corners`).
 ///
 /// # Panics
 /// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
 #[must_use]
-pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
+pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
     let (quads, rest) = mesh.vertices.as_chunks::<4>();
     assert!(rest.is_empty(), "not greedy_mesh's: four vertices a quad");
     quads
@@ -264,17 +273,19 @@ pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
             let plane = u32::from(v[0].cell[axis]);
             [
                 plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
-                u32::from(v[0].attributes[1]) | slot << 8 | u32::from(v[0].attributes[2]) << 24,
+                u32::from(v[0].attributes[1])
+                    | u32::from(v[0].attributes[3]) << 8
+                    | u32::from(v[0].attributes[2]) << 24,
             ]
         })
         .collect()
 }
 
 /// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s counter-clockwise
-/// (`FrontFace::Ccw`) order, with its slot, face and material: the CPU twin of `vs_quad`'s
+/// (`FrontFace::Ccw`) order, with `slot`, its face and material: the CPU twin of `vs_quad`'s
 /// unpacking (`WL-M2`).
 #[must_use]
-pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
+pub fn unpack_quad(quad: [u32; 2], slot: u16) -> [ChunkVertex; 4] {
     let [q, m] = quad;
     let plane = q & 63;
     let (a, b) = ((q >> 6) & 31, (q >> 11) & 31);
@@ -287,8 +298,11 @@ pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
         p[axis] = plane as u16;
         p[u] = (a + du) as u16;
         p[w] = (b + dv) as u16;
-        p[3] = ((m >> 8) & 0xFFFF) as u16;
-        ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, 0] }
+        p[3] = slot;
+        ChunkVertex {
+            cell: p,
+            attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, ((m >> 8) & 255) as u8],
+        }
     };
     if face & 1 == 0 {
         [corner(0, 0), corner(0, height), corner(width, height), corner(width, 0)]
@@ -1663,6 +1677,10 @@ struct WorldUniform {
     /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
     /// thin faces as they are).
     tests: [u32; 4],
+    /// The pane's look (TASK-S21-01, `ao.wgsl`): x the ambient-occlusion strength, 0 for none (the
+    /// data look; then no AO byte is read and the draw is the one made before the layer existed);
+    /// y: 1 for the test control that never flips an AO quad's cut.
+    look: [f32; 4],
     /// The beauty look's daylight layer ([`crate::daylight::Daylight::uniform`]); all zero in the
     /// data look, where the shaders take the path they always took.
     daylight: [[f32; 4]; 6],
@@ -1729,6 +1747,229 @@ impl BandMode {
     }
 }
 
+/// For each coarse brick, which of its eight octants (bit `x + 2 y + 4 z`, the brick's own axes)
+/// hold something drawn at a finer level: the octant of the parent that each item in `items`
+/// (`(level, key)`: drawn chunks and bricks, and the finer items still being made) lies in, for
+/// every coarser ancestor. The seams' band fades a coarse brick into the finer level beneath it, so
+/// it is only meant where that level draws; where an octant holds nothing finer the band would
+/// leave a pixel undrawn (the dive's hole at frame 151: `WorldGpu::dither_without_finer_octant`),
+/// and the brick is drawn whole there (`quad_band_discard`, `GpuSlot::info.w`).
+#[must_use]
+fn finer_octants(items: impl IntoIterator<Item = (u8, ChunkKey)>) -> HashMap<(u8, ChunkKey), u8> {
+    let mut masks: HashMap<(u8, ChunkKey), u8> = HashMap::default();
+    for (level, key) in items {
+        for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+            let parent = cav_sim::world::clipmap::ancestor(level, key, to);
+            let child = cav_sim::world::clipmap::ancestor(level, key, to - 1);
+            let bit = child.x.rem_euclid(2) | (child.y.rem_euclid(2) << 1) | (child.z.rem_euclid(2) << 2);
+            *masks.entry((to, parent)).or_insert(0) |= 1u8 << bit;
+        }
+    }
+    masks
+}
+
+/// One brick or chunk of a frame's dump (`WorldGpu::dump_frame`): where it is (`lo`, `side`: the
+/// shader's view-relative space, metres) and how the frame treated it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DumpItem {
+    /// `C` a drawn level-0 chunk, `B` a brick the GPU holds, `U` an item wanted and not ready.
+    pub kind: char,
+    /// The level (0 for a chunk).
+    pub level: u8,
+    /// The key at that level.
+    pub key: ChunkKey,
+    /// The brick's low corner in view-relative metres.
+    pub lo: [f32; 3],
+    /// The brick's side in metres.
+    pub side: f32,
+    /// Bricks: wanted by the clipmap this frame (`selected`).
+    pub selected: bool,
+    /// Bricks: stands in for what is not ready.
+    pub stand_in: bool,
+    /// Bricks: in the draw order (`order`), so drawn if `quads > 0`.
+    pub in_order: bool,
+    /// Bricks: drawn whole (not dithered by the band).
+    pub whole: bool,
+    /// Bricks: the band mode, as `Debug` says it.
+    pub mode: String,
+    /// Quads of its mesh (`None`: no mesh yet).
+    pub quads: Option<u32>,
+    /// Bricks: the octant mask the shader reads.
+    pub octants: u32,
+}
+
+/// What a frame drew, for `WorldGpu::dump_frame`: the camera and every item of the draw lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameDump {
+    /// The shader's `view_proj` (columns, Reversed-Z).
+    pub view_proj: [[f32; 4]; 4],
+    /// The items.
+    pub items: Vec<DumpItem>,
+}
+
+impl FrameDump {
+    /// The dump as text, one item a line, for a file a test can read back with
+    /// [`FrameDump::from_text`].
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("V");
+        for v in self.view_proj.iter().flatten() {
+            out += &format!(" {v:e}");
+        }
+        out.push('\n');
+        for i in &self.items {
+            out += &format!(
+                "{} {} {} {} {} {:e} {:e} {:e} {:e} {} {} {} {} {} {} {}\n",
+                i.kind,
+                i.level,
+                i.key.x,
+                i.key.y,
+                i.key.z,
+                i.lo[0],
+                i.lo[1],
+                i.lo[2],
+                i.side,
+                u8::from(i.selected),
+                u8::from(i.stand_in),
+                u8::from(i.in_order),
+                u8::from(i.whole),
+                i.mode,
+                i.quads.map_or(-1, i64::from),
+                i.octants,
+            );
+        }
+        out
+    }
+
+    /// The inverse of [`FrameDump::to_text`]; `None` if a line does not parse.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let first = lines.next()?.strip_prefix("V ")?;
+        let v: Vec<f32> = first.split(' ').map(str::parse).collect::<Result<_, _>>().ok()?;
+        let mut view_proj = [[0f32; 4]; 4];
+        for (n, x) in v.iter().take(16).enumerate() {
+            view_proj[n / 4][n % 4] = *x;
+        }
+        let mut items = Vec::new();
+        for line in lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.len() != 16 {
+                return None;
+            }
+            let n = |i: usize| f[i].parse::<f32>().ok();
+            let b = |i: usize| f[i] == "1";
+            let quads = f[14].parse::<i64>().ok()?;
+            items.push(DumpItem {
+                kind: f[0].chars().next()?,
+                level: f[1].parse().ok()?,
+                key: ChunkKey::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?),
+                lo: [n(5)?, n(6)?, n(7)?],
+                side: n(8)?,
+                selected: b(9),
+                stand_in: b(10),
+                in_order: b(11),
+                whole: b(12),
+                mode: f[13].to_string(),
+                quads: u32::try_from(quads).ok(),
+                octants: f[15].parse().ok()?,
+            });
+        }
+        Some(Self { view_proj, items })
+    }
+
+    /// The items whose boxes the ray through the centre of pixel `(px, py)` of a `size` picture
+    /// crosses, nearest entry first, with the ray parameter of the entry (0 at the near plane, 1
+    /// at the far end of the ray). Reversed-Z: NDC depth 1 is the near plane. The ray goes
+    /// through the pixel's centre; a face a fraction of a pixel wide is crossed by a neighbour's
+    /// ray, so `margin` metres grow every box (use a few cells of the finest level).
+    #[must_use]
+    pub fn covering(&self, size: [u32; 2], px: u32, py: u32, margin: f32) -> Vec<(f64, &DumpItem)> {
+        let ndc_x = (f64::from(px) + 0.5) / f64::from(size[0]) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (f64::from(py) + 0.5) / f64::from(size[1]) * 2.0;
+        let m = self.view_proj.map(|c| c.map(f64::from));
+        let Some(inverse) = invert_columns(m) else { return Vec::new() };
+        let point = |z: f64| {
+            let clip = [ndc_x, ndc_y, z, 1.0];
+            let mut p = [0.0; 4];
+            for (r, p) in p.iter_mut().enumerate() {
+                *p = (0..4).map(|c| inverse[c][r] * clip[c]).sum();
+            }
+            [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+        };
+        let (a, b) = (point(1.0), point(1e-4));
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let mut hits = Vec::new();
+        for item in &self.items {
+            let (mut t0, mut t1) = (0.0f64, 1.0f64);
+            let mut inside = true;
+            for k in 0..3 {
+                let lo = f64::from(item.lo[k] - margin);
+                let hi = f64::from(item.lo[k] + item.side + margin);
+                if d[k].abs() < 1e-12 {
+                    inside &= a[k] >= lo && a[k] <= hi;
+                } else {
+                    let (u, v) = ((lo - a[k]) / d[k], (hi - a[k]) / d[k]);
+                    t0 = t0.max(u.min(v));
+                    t1 = t1.min(u.max(v));
+                }
+            }
+            if inside && t0 <= t1 {
+                hits.push((t0, item));
+            }
+        }
+        hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+        hits
+    }
+}
+
+/// The inverse of a 4 by 4 matrix given as columns (Gauss-Jordan, partial pivoting), as columns.
+fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = cols[c][r];
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for i in 0..4 {
+        let pivot = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs()))?;
+        if a[pivot][i].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(i, pivot);
+        let p = a[i][i];
+        for v in &mut a[i] {
+            *v /= p;
+        }
+        for r in 0..4 {
+            if r != i {
+                let f = a[r][i];
+                for c in 0..8 {
+                    a[r][c] -= f * a[i][c];
+                }
+            }
+        }
+    }
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c][r] = a[r][4 + c];
+        }
+    }
+    Some(out)
+}
+
+/// [`finer_octants`] of the items that are drawn: each `(level, key)` with whether it draws
+/// anything (a level-0 chunk with a mesh; a brick with a mesh and a quad). One that draws nothing,
+/// not meshed yet or without a face, is left out: it leaves no finer surface to take the place of
+/// the coarse brick's dithered samples.
+fn drawn_finer_octants(
+    items: impl IntoIterator<Item = ((u8, ChunkKey), bool)>,
+) -> HashMap<(u8, ChunkKey), u8> {
+    finer_octants(items.into_iter().filter(|(_, drawn)| *drawn).map(|(item, _)| item))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_brick_band(
     grid: &WorldGrid,
@@ -1789,6 +2030,9 @@ struct GpuMesh {
     /// changes, so faces a same-level drawn neighbour buries are not drawn while LOD step rims
     /// stay sealed (`WL-M2`).
     around: [bool; 6],
+    /// Whether it has ambient occlusion baked in ([`Mesh::ao`], TASK-S21-01): re-meshed when a pane's
+    /// look wants AO and it has none.
+    ao: bool,
 }
 
 /// One coarse brick's (`level >= 1`) greedy mesh on the GPU (`TASK-S25-48`, `WL-M2`, `WL-M3`).
@@ -1803,6 +2047,8 @@ struct GpuBrick {
     smeared: bool,
     cell_ref: bool,
     per_chunk: bool,
+    /// As [`GpuMesh::ao`].
+    ao: bool,
 }
 
 /// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
@@ -1890,6 +2136,7 @@ fn to_mesh_with<'f>(
     eye: cav_core::Vec3,
     buried_drawn: bool,
     cull_undrawn_resident: bool,
+    want_ao: bool,
 ) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
     let Some(grid) = frame.grid else { return Vec::new() };
     let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
@@ -1897,7 +2144,9 @@ fn to_mesh_with<'f>(
         .filter_map(|&(key, cells)| {
             let now = around_l0(frame, occluders, key, buried_drawn, cull_undrawn_resident);
             let stale = match (meshes.get(&key), empty.get(&key)) {
-                (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
+                (Some(mesh), _) => {
+                    mesh.around != now || !Arc::ptr_eq(&mesh.source, cells) || (want_ao && !mesh.ao)
+                }
                 (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
                 _ => false,
             };
@@ -1941,6 +2190,12 @@ fn promotable_staged_keys(
     keys.sort_unstable();
     keys
 }
+
+/// How many frames running the camera and the world must be the same for the seams' band to go
+/// (half a second at 60 frames a second): the view is at rest, every level swap has finished, and
+/// each brick is drawn whole. The band cross-fades levels while the camera moves; at rest it is
+/// only noise along a coarse silhouette.
+pub const REST_FRAMES: u32 = 30;
 
 /// The one stencil value every ready item and stand-in is given under the control
 /// [`WorldGpu::one_stencil_value`] (the rule of TASK-S25-21). As built, each stand-in region has
@@ -2083,8 +2338,9 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
+        include_str!("ao.wgsl"),
         include_str!("daylight.wgsl"),
         crate::light_volume::fetch_source()
     )
@@ -2471,6 +2727,15 @@ pub struct WorldGpu {
     /// True to build meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
     /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`.
     pub cell_mesher_reference: bool,
+    /// True once any pane's look has asked for baked ambient occlusion (TASK-S21-01, `ao_mesh`): the
+    /// world is then meshed with it, every chunk and brick, and stays so (a world shared by panes
+    /// of both looks would otherwise re-mesh twice a frame; the data look's pictures do not change,
+    /// as its shader leaves the AO byte unread). Set by a test or the renderer with
+    /// [`Self::set_bake_ao`]; never cleared by a frame.
+    pub bake_ao: bool,
+    /// True to cut every AO quad along its usual diagonal, never through its odd corner
+    /// (`gpu_the_ao_is_symmetric_about_a_cube` control: the picture of a symmetric scene stops being symmetric).
+    pub ao_diagonal_unflipped: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
@@ -2512,6 +2777,20 @@ pub struct WorldGpu {
     pub band_in_one_pass: bool,
     /// True to leave the seams' band pass out (`gpu_the_band_is_drawn_only_over_what_is_drawn`).
     pub band_pass_skipped: bool,
+    /// For tests: true to leave out the sky mask around the band's own pass (`depth_near`,
+    /// `depth_far`), so that it draws where nothing ready was drawn too: the pixels a hole shows
+    /// are the band's fragments lost to the mask, and the sky's fringe is drawn as well.
+    pub band_pass_over_the_sky: bool,
+    /// True when the caller draws a still picture (a one-shot render): at rest from the first
+    /// frame, no brick dithered.
+    pub at_rest: bool,
+    /// For tests, the control of the rest rule: true to keep the seams' band over a camera that
+    /// has not moved (the dithered fringe the owner saw on the town at 400 m).
+    pub never_at_rest: bool,
+    /// How many frames running the camera and the world have been the same ([`REST_FRAMES`]).
+    rest_frames: u32,
+    /// The camera of the last frame, for [`Self::rest_frames`].
+    rest_camera: Option<(cav_core::Vec3, Mat4)>,
     /// How the seam band's shaders skip fragments outside the band (`gpu_the_band_skip_changes_no_pixel`).
     pub band_skip: BandSkip,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
@@ -2525,6 +2804,13 @@ pub struct WorldGpu {
     /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
     /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
     pub cull_against_dithered: bool,
+    /// For tests: true to record the next prepared frame's draw lists in [`WorldGpu::frame_dump`].
+    pub dump_frame: bool,
+    /// The last frame's draw lists, when [`WorldGpu::dump_frame`] was set for it.
+    pub frame_dump: Option<FrameDump>,
+    /// True to dither a coarse brick's band over every octant, also where nothing finer is drawn
+    /// (what the band did before `finer_octants`: `gpu_no_holes_flying_fast_*` finds its pinholes).
+    pub dither_without_finer_octant: bool,
     /// True to leave faces seen nearly edge-on as they are, thinner than a pixel (control of
     /// `thin_face_offset`: the holes `gpu_holes` found along a silhouette on the owner's GPU).
     pub thin_faces_unwidened: bool,
@@ -2539,6 +2825,11 @@ pub struct WorldGpu {
     pub one_stencil_value: bool,
     /// For tests: 1 to 4 to draw every world item flat in its region or item tag colour.
     pub tint_by_region: u32,
+    /// For tests: with `tint_by_region` at 6, each fragment is drawn as its slot index (red: low
+    /// byte, green: high byte) and its octant (blue: bits 0 to 2) with whether the slot's mask holds
+    /// that octant (blue bit 3); this lists the last frame's brick slots to read it with:
+    /// `(slot, level, key, octant mask, whole)`.
+    pub slot_notes: Vec<(u32, u8, ChunkKey, u32, bool)>,
     /// For tests: with [`WorldGpu::tint_by_region`] at 1 to 4, tag each item by its index in [`WorldGpu::items`].
     pub tint_by_item: bool,
     /// For tests: far bricks left out of `stand_in_groups` (`gpu_stand_in_regions_from_the_boxes_control`).
@@ -2902,6 +3193,7 @@ impl WorldGpu {
             eye,
             self.buried_faces_drawn,
             self.cull_against_undrawn_resident,
+            self.bake_ao && !self.cell_mesher_reference,
         )
     }
 
@@ -2958,11 +3250,14 @@ impl WorldGpu {
     fn reset_for_world(&mut self, world: u64) {
         *self = Self {
             world,
+            light: self.light.take(),
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),
             per_chunk_draw: self.per_chunk_draw,
             cell_mesher_reference: self.cell_mesher_reference,
+            bake_ao: self.bake_ao,
+            ao_diagonal_unflipped: self.ao_diagonal_unflipped,
             caps: self.caps,
             without_stand_ins: self.without_stand_ins,
             without_resident_stand_ins: self.without_resident_stand_ins,
@@ -2975,12 +3270,16 @@ impl WorldGpu {
             band_dithered_without_finer: self.band_dithered_without_finer,
             band_in_one_pass: self.band_in_one_pass,
             band_pass_skipped: self.band_pass_skipped,
+            band_pass_over_the_sky: self.band_pass_over_the_sky,
+            never_at_rest: self.never_at_rest,
+            at_rest: self.at_rest,
             band_skip: self.band_skip,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
             cull_against_dithered: self.cull_against_dithered,
             thin_faces_unwidened: self.thin_faces_unwidened,
+            dither_without_finer_octant: self.dither_without_finer_octant,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
             stand_ins_hidden: self.stand_ins_hidden,
             stand_ins_over_the_ready: self.stand_ins_over_the_ready,
@@ -3019,6 +3318,11 @@ impl WorldGpu {
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
+        // Ambient occlusion is baked into the meshes once any pane's look wants it (TASK-S21-01).
+        let look = crate::look::ResolvedLook::of(view);
+        self.bake_ao |= look.ambient_occlusion;
+        // (The reference mesher of the tests has no AO; it is never asked for it.)
+        let want_ao = self.bake_ao && !self.cell_mesher_reference;
         if self.free_meshes.is_empty() && self.meshes.is_empty() {
             self.free_meshes = (0..self.caps.meshes as u32).rev().collect();
         }
@@ -3044,7 +3348,20 @@ impl WorldGpu {
             self.persistent = Some(Persistent::new(gpu, pipelines, arena));
         }
         let levels = levels(&grid, lod_centre(view), frame.ring, frame.levels.max(1));
+        // A camera that has not moved, over a world with nothing left to make, for REST_FRAMES
+        // frames: every transition has finished, so no brick is dithered (the owner's still frame
+        // of the town at 400 m showed the band's speckle along the back buildings' edges).
+        let same = self.rest_camera.is_some_and(|(o, m)| o == camera.origin && m == camera.view_proj)
+            && frame.pending == 0
+            && frame.waiting.is_empty();
+        self.rest_frames = if same { self.rest_frames.saturating_add(1) } else { 0 };
+        self.rest_camera = Some((camera.origin, camera.view_proj));
+        // A picture the caller says is still (`at_rest`: `cav render`, drawn once) has no
+        // transition to show, so it is at rest from its first frame.
+        let at_rest =
+            list.is_none() && !self.never_at_rest && (self.at_rest || self.rest_frames >= REST_FRAMES);
         let blend = list.is_none()
+            && !at_rest
             && view.seams == cav_sim::world::clipmap::Seams::Dither
             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
         let centre_at = lod_centre(view);
@@ -3176,6 +3493,8 @@ impl WorldGpu {
                     around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
                 });
                 greedy_mesh_by_cells(&cells.materials(), layers.each_ref().map(Option::as_deref), 0)
+            } else if want_ao {
+                ao_mesh::greedy_mesh_chunk_ao(cells, around.each_ref().map(Option::as_deref), 0)
             } else {
                 greedy_mesh_chunk(cells, around.each_ref().map(Option::as_deref), 0)
             }
@@ -3289,6 +3608,7 @@ impl WorldGpu {
                     eye,
                     buried_drawn,
                     cull_undrawn,
+                    want_ao,
                 );
             }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
@@ -3314,7 +3634,7 @@ impl WorldGpu {
                 let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
                 let neighbours = neighbours_of_with(&wave_occluders, key);
                 self.sent_near.insert(key, near_flags_of(key));
-                mesher.send(key, Arc::clone(cells), neighbours, now, cav_prof::context());
+                mesher.send(key, Arc::clone(cells), neighbours, now, want_ao, cav_prof::context());
             }
             skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
                 + self.staged.len()
@@ -3553,7 +3873,7 @@ impl WorldGpu {
                     + mesh.indices.len() * size_of::<u32>()) as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&mesh, slot);
+                let packed = pack_quads(&mesh);
                 let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
@@ -3570,6 +3890,7 @@ impl WorldGpu {
                     vertex_count: mesh.vertices.len(),
                     source: Arc::clone(cells),
                     around: now,
+                    ao: mesh.ao,
                 },
             );
         }
@@ -3644,6 +3965,7 @@ impl WorldGpu {
                     smeared: false,
                     cell_ref: false,
                     per_chunk: false,
+                    ao: false,
                 },
             );
         }
@@ -3710,6 +4032,7 @@ impl WorldGpu {
                     smeared: false,
                     cell_ref: false,
                     per_chunk: false,
+                    ao: false,
                 },
             );
         }
@@ -3874,6 +4197,7 @@ impl WorldGpu {
             set
         };
 
+        let every_octant = self.dither_without_finer_octant || self.band_dithered_without_finer;
         let seams_snapped = self.seams_on_the_snapped_edge;
         let one_pass = self.band_in_one_pass;
         let band_skip = self.band_skip;
@@ -3964,6 +4288,7 @@ impl WorldGpu {
                     && gb.smeared == smear
                     && gb.cell_ref == use_cell_ref
                     && gb.per_chunk == per_chunk
+                    && (gb.ao || !want_ao)
             });
             if up_to_date {
                 continue;
@@ -4004,8 +4329,11 @@ impl WorldGpu {
                 });
                 coarse_mesh_buf =
                     greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
+            } else if want_ao {
+                coarse_mesh_buf = ao_mesh::greedy_mesh_chunk_ao(&own_cells, nb_refs, 0);
             } else {
                 greedy_mesh_chunk_into(&own_cells, nb_refs, 0, &mut coarse_mesh_buf);
+                coarse_mesh_buf.ao = false;
             }
 
             let slot = match self.bricks.get_mut(&key) {
@@ -4028,6 +4356,7 @@ impl WorldGpu {
                     gb.smeared = smear;
                     gb.cell_ref = use_cell_ref;
                     gb.per_chunk = per_chunk;
+                    gb.ao = want_ao;
                 }
                 continue;
             }
@@ -4077,7 +4406,7 @@ impl WorldGpu {
                     as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&coarse_mesh_buf, slot);
+                let packed = pack_quads(&coarse_mesh_buf);
                 let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 gpu.queue.write_buffer(arena, u64::from(at) * 8, quad_bytes);
@@ -4092,9 +4421,24 @@ impl WorldGpu {
                 gb.smeared = smear;
                 gb.cell_ref = use_cell_ref;
                 gb.per_chunk = per_chunk;
+                gb.ao = coarse_mesh_buf.ao;
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+
+        // The octants of each coarse brick that something finer is *drawn* in: a meshed level-0
+        // chunk, or a brick with a mesh and a quad. A finer brick not meshed yet (off the frame) or
+        // with no face lies under the coarse one, `whole_set` counts it, and it draws nothing: its
+        // octant must not keep the coarse brick dithered (the dive's frame 151, owner's 1660 run).
+        let finer_present = drawn_finer_octants(
+            chunks
+                .iter()
+                .map(|k| ((0u8, *k), true))
+                .chain(order.iter().map(|k| (*k, self.bricks.get(k).is_some_and(|gb| gb.quads > 0)))),
+        );
+        let octants_of = |key: &(u8, ChunkKey)| -> u32 {
+            if every_octant { 0xff } else { u32::from(finer_present.get(key).copied().unwrap_or(0)) }
+        };
 
         let brick_meta = |i: usize, key: &(u8, ChunkKey)| -> (u8, bool, BandMode) {
             if i < ready_bricks {
@@ -4104,6 +4448,7 @@ impl WorldGpu {
             }
         };
         let mut max_brick_slot = MAX_CHUNK_SLOTS;
+        self.slot_notes.clear();
         let mut brick_marks: Vec<(usize, u32)> = Vec::with_capacity(order.len() + 1);
         for (i, &key) in order.iter().enumerate() {
             brick_marks.push((draw_items.len(), total_quads));
@@ -4122,6 +4467,9 @@ impl WorldGpu {
             let cell_f32 = (side as f32) / 32.0;
             let slot_idx = gb.slot as usize;
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
+            if self.tint_by_region == 6 {
+                self.slot_notes.push((gb.slot, key.0, key.1, octants_of(&key), whole_set.contains(&key)));
+            }
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
                 hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
@@ -4129,7 +4477,7 @@ impl WorldGpu {
                     u32::from(key.0),
                     u32::from(whole_set.contains(&key)) | (tag << 1),
                     slot_brick_hash(key.0, key.1),
-                    0,
+                    octants_of(&key),
                 ],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -4138,6 +4486,68 @@ impl WorldGpu {
             total_quads += gb.quads;
         }
         brick_marks.push((draw_items.len(), total_quads));
+        self.frame_dump = self.dump_frame.then(|| {
+            let place = |level: u8, key: ChunkKey| {
+                let lo = grid.brick_lo_from(level, key, origin);
+                ([lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(level) as f32)
+            };
+            let in_order: HashSet<(u8, ChunkKey)> = order.iter().copied().collect();
+            let mut items = Vec::new();
+            for &key in &chunks {
+                let (lo, side) = place(0, key);
+                let quads = self.meshes.get(&key).map(|m| m.quads);
+                items.push(DumpItem {
+                    kind: 'C',
+                    level: 0,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: true,
+                    whole: true,
+                    mode: String::new(),
+                    quads,
+                    octants: 0,
+                });
+            }
+            for (&key, gb) in &self.bricks {
+                let (lo, side) = place(key.0, key.1);
+                let i = order.iter().position(|k| *k == key);
+                items.push(DumpItem {
+                    kind: 'B',
+                    level: key.0,
+                    key: key.1,
+                    lo,
+                    side,
+                    selected: selected(key),
+                    stand_in: standing_set.contains(&key),
+                    in_order: in_order.contains(&key),
+                    whole: whole_set.contains(&key),
+                    mode: i.map_or(String::new(), |i| format!("{:?}", brick_meta(i, &key).2)),
+                    quads: (gb.buffers.is_some() || gb.quads > 0).then_some(gb.quads),
+                    octants: octants_of(&key),
+                });
+            }
+            for &(level, key) in &unready_items {
+                let (lo, side) = place(level, key);
+                items.push(DumpItem {
+                    kind: 'U',
+                    level,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: false,
+                    whole: false,
+                    mode: String::new(),
+                    quads: None,
+                    octants: 0,
+                });
+            }
+            FrameDump { view_proj: camera.view_proj.to_f32(), items }
+        });
 
         let (brick_runs, band_runs) = build_brick_runs(
             order.iter().enumerate().map(|(i, key)| brick_meta(i, key)),
@@ -4149,8 +4559,8 @@ impl WorldGpu {
         let eye = camera.eye.to_f32();
         let forward = camera.forward.to_f32();
         let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let look = crate::look::ResolvedLook::of(view);
         let lit = f32::from(u8::from(look.key_light));
+        // The world tinted by level: `overlay bands`, or `overlay level` (S5).
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         let mode = match (blend, self.seams_on_the_snapped_edge) {
@@ -4187,6 +4597,12 @@ impl WorldGpu {
                 u32::from(self.cw_negative_faces),
                 if self.thin_faces_unwidened { 0 } else { pixels[0] },
                 if self.thin_faces_unwidened { 0 } else { pixels[1] },
+            ],
+            look: [
+                if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 },
+                f32::from(u8::from(self.ao_diagonal_unflipped)),
+                0.0,
+                0.0,
             ],
             daylight: self.daylight.uniform(look.daylight),
         };
@@ -4343,8 +4759,10 @@ impl WorldGpu {
 
         if !draw.band_runs.is_empty() && !self.band_pass_skipped {
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_near);
-            pass.draw(0..3, 0..1);
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_near);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(if self.per_chunk_draw {
                 &pipelines.chunk_band
             } else {
@@ -4354,8 +4772,10 @@ impl WorldGpu {
                 emit_run(pass, run);
             }
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_far);
-            pass.draw(0..3, 0..1);
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_far);
+                pass.draw(0..3, 0..1);
+            }
         }
 
         draw_opaque_or_stand_in(pass, &draw.chunk_runs, true);
@@ -4763,17 +5183,17 @@ mod tests {
         let mut scaled = Mesh::default();
         greedy_mesh_scaled_into(&m, &s, &e, none, 0xBEEF, &mut scaled);
         let plain = greedy_mesh(&m, none, 0xBEEF);
-        for q in pack_quads(&plain, 0xBEEF) {
-            assert_eq!(q[1] >> 24, 0, "no glow, nothing above the slot");
+        for q in pack_quads(&plain) {
+            assert_eq!(q[1] >> 8, 0, "no glow and no AO: word 1 is the material alone");
         }
-        let packed = pack_quads(&scaled, 0xBEEF);
+        let packed = pack_quads(&scaled);
         assert!(packed.iter().any(|q| q[1] >> 24 == 40) && packed.iter().any(|q| q[1] >> 24 == 90));
         for (q, v) in packed.iter().zip(scaled.vertices.chunks(4)) {
-            assert_eq!(unpack_quad(*q).as_slice(), v);
-            assert_eq!((q[1] >> 8) & 0xFFFF, 0xBEEF);
+            assert_eq!(unpack_quad(*q, 0xBEEF).as_slice(), v);
+            assert_eq!((q[1] >> 8) & 0xFFFF, 0, "the slot is not in the quad");
         }
         let q = packed[0];
-        assert_ne!(unpack_quad([q[0], q[1] ^ (1 << 24)]), unpack_quad(q));
+        assert_ne!(unpack_quad([q[0], q[1] ^ (1 << 24)], 0xBEEF), unpack_quad(q, 0xBEEF));
     }
 
     #[test]
@@ -4798,14 +5218,14 @@ mod tests {
         let slot = 8191;
         let mut quads = 0;
         for mesh in &meshes {
-            let packed = pack_quads(mesh, slot);
+            let packed = pack_quads(mesh);
             assert_eq!(packed.len() * 4, mesh.vertices.len());
             for (k, q) in packed.iter().enumerate() {
                 let mut want: [ChunkVertex; 4] = mesh.vertices[4 * k..4 * k + 4].try_into().unwrap();
                 for v in &mut want {
                     v.cell[3] = slot as u16;
                 }
-                assert_eq!(unpack_quad(*q), want, "quad {k}");
+                assert_eq!(unpack_quad(*q, slot as u16), want, "quad {k}");
                 let first = (4 * k) as u32;
                 assert_eq!(
                     mesh.indices[6 * k..6 * k + 6],
@@ -4815,10 +5235,65 @@ mod tests {
             quads += packed.len();
         }
         assert!(quads > 2000 && meshes[1].vertices.len() == 24, "{quads}");
-        let q = pack_quads(&meshes[0], slot)[7];
+        let q = pack_quads(&meshes[0])[7];
         for bit in 0..29 {
-            assert_ne!(unpack_quad([q[0] ^ (1 << bit), q[1]]), unpack_quad(q), "bit {bit}");
+            assert_ne!(unpack_quad([q[0] ^ (1 << bit), q[1]], 0), unpack_quad(q, 0), "bit {bit}");
         }
+        // Word 1: the material (bits 0 to 7), the AO byte (8 to 15) and the glow scale (24 to 31)
+        // are the quad's; the free bits 16 to 23 are read by nothing (control: flipping a used bit shows).
+        for bit in (0..16).chain(24..32) {
+            assert_ne!(unpack_quad([q[0], q[1] ^ (1 << bit)], 0), unpack_quad(q, 0), "word 1 bit {bit}");
+        }
+        for bit in 16..24 {
+            assert_eq!(unpack_quad([q[0], q[1] ^ (1 << bit)], 0), unpack_quad(q, 0), "free bit {bit}");
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_ao_is_made_again_when_a_look_wants_ao_and_not_otherwise() {
+        // TASK-S21-01. Criteria, written before the run: a chunk whose mesh was made without AO
+        // is stale (to be made again) exactly when AO is wanted; a mesh made with AO is never
+        // stale for it, wanted or not (a world once baked stays baked); the data look's world,
+        // never asking, is never made again for it. Control: a mesh with AO but wanting none is
+        // left alone, and one without AO wanting it is not (the two differ).
+        let key = ChunkKey::new(0, 0, 0);
+        let cells = Arc::new(ChunkCells {
+            key,
+            leaves: vec![cav_core::voxel::Leaf { key: 0, level: 5, count: 1, material: 0 }],
+            palette: vec![0],
+        });
+        let mut frame = WorldFrame {
+            grid: Some(WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 }),
+            ..WorldFrame::default()
+        };
+        frame.chunks.insert(key, Arc::clone(&cells));
+        let near = [(key, frame.chunks.get(&key).unwrap())];
+        let occluders: HashSet<ChunkKey> = [key].into_iter().collect();
+        let empty: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])> = HashMap::default();
+        let around = around_l0(&frame, &occluders, key, false, false);
+        let stale = |ao: bool, want: bool| {
+            let mut meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+            meshes.insert(
+                key,
+                GpuMesh {
+                    slot: 0,
+                    buffers: None,
+                    block: None,
+                    quads: 6,
+                    count: 36,
+                    vertex_count: 24,
+                    source: Arc::clone(&cells),
+                    around,
+                    ao,
+                },
+            );
+            let eye = cav_core::Vec3::new(1.0, 1.0, 1.0);
+            to_mesh_with(&meshes, &empty, &near, &occluders, &frame, eye, false, false, want).len()
+        };
+        assert_eq!(stale(false, false), 0, "no AO made, none wanted: left alone");
+        assert_eq!(stale(false, true), 1, "no AO made, AO wanted: made again");
+        assert_eq!(stale(true, true), 0, "AO made, AO wanted: left alone");
+        assert_eq!(stale(true, false), 0, "AO made, none wanted: left alone (the shader ignores the byte)");
     }
 
     #[test]
@@ -5194,7 +5669,7 @@ mod tests {
 
             assert_eq!(got_slice, want, "slice mesher mismatch at {key:?}");
             assert_eq!(got_chunk, want, "chunk mesher mismatch at {key:?}");
-            assert_eq!(pack_quads(&got_chunk, u32::from(slot)), pack_quads(&want, u32::from(slot)));
+            assert_eq!(pack_quads(&got_chunk), pack_quads(&want));
 
             total_scalar_ops += s_ops;
             total_bitwise_ops += b_ops;
@@ -5450,7 +5925,8 @@ mod tests {
             })
             .collect();
 
-        let mut out = Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144) };
+        let mut out =
+            Mesh { vertices: Vec::with_capacity(4096), indices: Vec::with_capacity(6144), ao: false };
         // Warm up
         for (mats, nbs) in &expanded {
             greedy_mesh_into(mats, nbs.each_ref().map(Option::as_deref), 0, &mut out);
@@ -5644,7 +6120,7 @@ mod tests {
         }
         let mesh = greedy_mesh(&cells_raw, [None; 6], 42);
         assert_eq!(mesh.vertices.len(), 6 * 4, "box should merge to 6 quads (one per face)");
-        let packed = pack_quads(&mesh, 42);
+        let packed = pack_quads(&mesh);
 
         let normals: [[f64; 3]; 6] = [
             [-1.0, 0.0, 0.0],
@@ -5696,7 +6172,7 @@ mod tests {
             let dist = 80.0 * cell_m;
 
             for (qi, &q) in packed.iter().enumerate() {
-                let unpacked = unpack_quad(q);
+                let unpacked = unpack_quad(q, 42);
                 assert_eq!(&unpacked[..], &mesh.vertices[4 * qi..4 * qi + 4]);
                 let face = usize::from(unpacked[0].attributes[0]);
                 seen_faces[face] = true;
@@ -6437,6 +6913,7 @@ mod tests {
             vertex_count: 24,
             source: Arc::clone(cells),
             around,
+            ao: false,
         };
 
         // Part (a1): Rate-capped (`most = 2`) arrival across `(0,0,0)..(3,0,0)`.
@@ -6469,7 +6946,7 @@ mod tests {
         for step in 0..3 {
             let ready_now = ready_l0_keys(&near_initial, &meshes, &empty);
             let mut todo =
-                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false);
+                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false, false);
             todo.truncate(todo.len().min(2));
             let mut batch_occ = ready_now.clone();
             batch_occ.extend(todo.iter().map(|t| t.2));
@@ -6540,8 +7017,17 @@ mod tests {
 
         // Pre-fix control (b): plain `todo.truncate(2)` meshes only `(-3,0,0)` and `(-2,0,0)`,
         // leaving `(2,0,0)` drawn with `around[+X] == true` against departed `(3,0,0)`!
-        let todo_all =
-            to_mesh_with(&meshes, &empty, &near_shifted, &ready_shifted, &frame, eye_shifted, false, false);
+        let todo_all = to_mesh_with(
+            &meshes,
+            &empty,
+            &near_shifted,
+            &ready_shifted,
+            &frame,
+            eye_shifted,
+            false,
+            false,
+            false,
+        );
         let mut control_b: HashMap<ChunkKey, GpuMesh> =
             meshes.iter().map(|(&k, m)| (k, make_gpu_mesh(m.slot, &m.source, m.around))).collect();
         for (_, _, k, cells) in todo_all.iter().take(2) {
@@ -6680,6 +7166,269 @@ mod tests {
             .expect("a float literal")
     }
 
+    /// `finer_octants` (the dive's hole at frame 151): a level-2 brick over one drawn level-0 chunk
+    /// has exactly that chunk's octant set, and a brick with nothing below it has none. The octant
+    /// bit is `x + 2 y + 4 z` of the child's parity, also for negative keys (`rem_euclid`, as the
+    /// shader's `floor` of the cell index over 16). Control: a mask of all ones (the knob
+    /// `dither_without_finer_octant`) marks every octant, so a gate that did nothing would pass.
+    #[test]
+    fn finer_octants_marks_only_the_octants_that_hold_finer_content() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        // Level-0 chunk (-1, 2, 3): its level-1 parent is (-1, 1, 1), child parity (1, 0, 1) -> bit 5.
+        // Its level-2 parent is (-1, 0, 0), whose child (-1, 1, 1) has parity (1, 1, 1) -> bit 7.
+        let masks = finer_octants([(0u8, k(-1, 2, 3))]);
+        assert_eq!(masks.get(&(1, k(-1, 1, 1))), Some(&(1 << 5)));
+        assert_eq!(masks.get(&(2, k(-1, 0, 0))), Some(&(1 << 7)));
+        assert_eq!(masks.get(&(1, k(0, 0, 0))), None, "a brick with nothing below got a mask");
+        // Two chunks in different octants of one brick set two bits; a level-1 item adds its own.
+        let masks = finer_octants([(0u8, k(0, 0, 0)), (0, k(1, 1, 1)), (1, k(1, 0, 0))]);
+        assert_eq!(masks[&(1, k(0, 0, 0))], 1 | (1 << 7));
+        assert_eq!(masks[&(2, k(0, 0, 0))], 1 | (1 << 1));
+    }
+
+    /// The gate's control: with `dither_without_finer_octant` the slot mask is all ones.
+    #[test]
+    fn finer_octants_knob_default_is_the_gate_on() {
+        let gpu = super::WorldGpu::default();
+        assert!(!gpu.dither_without_finer_octant, "the fix must be on by default");
+    }
+
+    /// The octants kept dithered are those with something *drawn* finer (`drawn_finer_octants`),
+    /// not what is merely wanted or meshed with no face: the dive's frame 151 (owner's 1660 run
+    /// showed level-2 fragments in octants whose mask bit was set with no level-0 or level-1 item
+    /// drawn at all). Control: counting the undrawn brick too (as the mask first did) sets the bit.
+    #[test]
+    fn finer_octants_leave_out_what_is_not_drawn() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        let items = [((1u8, k(0, 0, 0)), false), ((1, k(1, 1, 1)), true), ((0, k(3, 3, 3)), true)];
+        let masks = drawn_finer_octants(items);
+        // Level-1 (1,1,1) lies in octant 7 of level-2 brick (0,0,0); the undrawn (0,0,0) would be bit 0.
+        assert_eq!(masks[&(2, k(0, 0, 0))] & 1, 0, "an undrawn brick set an octant");
+        assert_eq!(masks[&(2, k(0, 0, 0))] & (1 << 7), 1 << 7, "a drawn brick did not");
+        let counted = finer_octants(items.iter().map(|(item, _)| *item));
+        assert_eq!(counted[&(2, k(0, 0, 0))] & 1, 1, "the control (undrawn counted) must set bit 0");
+    }
+
+    /// A measurement, not a guard: the two bricks of the dive's frame 151 (level 3 `(3, 3, -1)` and
+    /// level 2 `(6, 7, -1)` of `town`), meshed as the renderer does; how much of the level-3 brick's
+    /// surface in octant 6 (where the level-2 brick lies) has a level-2 face within it, at which
+    /// block size (in level-3 cells).
+    #[test]
+    #[ignore = "a measurement of frame 151's two bricks; run by hand"]
+    fn measure_frame_151_two_bricks() {
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let quads_of = |level: u8, key: ChunkKey| -> Vec<([u32; 3], [u32; 3], usize)> {
+            let brick = world.brick(level, key).expect("a brick");
+            let mut mesh = Mesh::default();
+            greedy_mesh_chunk_into(
+                &brick.effective_cells(),
+                [None, None, None, None, None, None],
+                0,
+                &mut mesh,
+            );
+            let (quads, _) = mesh.vertices.as_chunks::<4>();
+            quads
+                .iter()
+                .map(|v| {
+                    let face = usize::from(v[0].attributes[0]);
+                    let axis = face / 2;
+                    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut lo = [0u32; 3];
+                    let mut hi = [0u32; 3];
+                    lo[axis] = u32::from(v[0].cell[axis]);
+                    hi[axis] = lo[axis];
+                    lo[u] = u32::from(v[0].cell[u]);
+                    hi[u] = u32::from(v[2].cell[u]);
+                    lo[w] = u32::from(v[0].cell[w]);
+                    hi[w] = u32::from(v[2].cell[w]);
+                    (lo, hi, face)
+                })
+                .collect()
+        };
+        let coarse = quads_of(3, ChunkKey::new(3, 3, -1));
+        let fine = quads_of(2, ChunkKey::new(6, 7, -1));
+        println!("MEASURE L3 quads {} L2 quads {}", coarse.len(), fine.len());
+        for (lo, hi, face) in &coarse {
+            println!("MEASURE L3 quad face {face} lo {lo:?} hi {hi:?}");
+        }
+        type Plane = (u32, [u32; 3], [u32; 3]);
+        let mut fine_planes: std::collections::BTreeMap<(usize, u32), Plane> = Default::default();
+        for (lo, hi, face) in &fine {
+            let e = fine_planes.entry((*face, lo[face / 2])).or_insert((0, [99; 3], [0; 3]));
+            e.0 += 1;
+            for i in 0..3 {
+                e.1[i] = e.1[i].min(lo[i]);
+                e.2[i] = e.2[i].max(hi[i]);
+            }
+        }
+        for ((face, plane), (n, lo, hi)) in &fine_planes {
+            println!("MEASURE L2 face {face} plane {plane}: {n} quads, lo {lo:?} hi {hi:?}");
+        }
+        // Level-2 cell c lies in level-3 cell (c / 2 + offset): octant 6 is x 0, y 16, z 16.
+        let off = [0u32, 16, 16];
+        for block in [16u32, 8, 4, 2, 1] {
+            let mut keys = std::collections::HashSet::new();
+            for (lo, hi, _) in &fine {
+                let a: [u32; 3] = std::array::from_fn(|i| (lo[i] / 2 + off[i]) / block);
+                let b: [u32; 3] = std::array::from_fn(|i| (hi[i].div_ceil(2) + off[i]) / block);
+                for x in a[0]..=b[0] {
+                    for y in a[1]..=b[1] {
+                        for z in a[2]..=b[2] {
+                            keys.insert([x, y, z]);
+                        }
+                    }
+                }
+            }
+            let (mut inside, mut covered) = (0u32, 0u32);
+            for (lo, hi, _) in &coarse {
+                let mid: [u32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) / 2);
+                if mid[0] < 16 && mid[1] >= 16 && mid[2] >= 16 {
+                    inside += 1;
+                    if keys.contains(&std::array::from_fn(|i| mid[i] / block)) {
+                        covered += 1;
+                    }
+                }
+            }
+            println!(
+                "MEASURE block {block}: L3 quads in octant 6: {inside}, with an L2 face in their block: {covered}"
+            );
+        }
+    }
+
+    /// A measurement, not a guard: the surface error of a coarse brick against the level under it,
+    /// on the real `town` and `terrain` bricks, as a swap would show it (the coordinator's design
+    /// question on PR 370: a once-only swap at the one-pixel error bound, the coarse brick whole).
+    /// For each pair of levels and each way of making a coarse brick, the columns of the coarse
+    /// brick against the columns of its eight children: how far its top stands above theirs, in
+    /// coarse cells (the overhang: a column whose children hold nothing), then at the swap today
+    /// (11.4 finer bricks out, a coarse cell 9.4 px at 1080 rows and 35 degrees) the pixels, and how
+    /// far out the swap would have to be for one pixel, as finer bricks (the ring is capped at 16).
+    #[test]
+    #[ignore = "a measurement of the swap error on town and terrain; run by hand"]
+    fn measure_the_swap_error_of_coarse_bricks() {
+        use cav_sim::world::coarse::CoarseMode;
+        const FOCAL: f64 = 1713.0;
+        for scene in ["town", "stress-1e10"] {
+            let spec = cav_sim::load(scene).expect("a dev scene");
+            for mode in [CoarseMode::AnyCover, CoarseMode::Fraction] {
+                let world =
+                    cav_sim::world::World::new(spec.world.as_ref().expect("a world")).with_coarse_mode(mode);
+                let grid = world.grid;
+                let extent = world.extent().expect("an extent");
+                for fine in 0..4u8 {
+                    let coarse = fine + 1;
+                    // Top of each column (global column at its level -> top in that level's cells).
+                    let tops = |level: u8| -> StdHashMap<(i64, i64), f64> {
+                        let (lo, hi) = grid.bricks_of(level, &extent);
+                        // A window of 24 coarse bricks (4 on stress-1e10) about the origin (`stress-1e10` is huge).
+                        let reach = if scene == "town" { 24i64 } else { 4 } << (coarse - level);
+                        let (lo, hi) = (
+                            ChunkKey::new(lo.x.max(-reach), lo.y.max(-reach), lo.z.max(-reach)),
+                            ChunkKey::new(hi.x.min(reach), hi.y.min(reach), hi.z.min(reach)),
+                        );
+                        let mut map: StdHashMap<(i64, i64), f64> = StdHashMap::default();
+                        for kz in lo.z..=hi.z {
+                            for ky in lo.y..=hi.y {
+                                for kx in lo.x..=hi.x {
+                                    let key = ChunkKey::new(kx, ky, kz);
+                                    let Some(brick) = world.brick(level, key) else { continue };
+                                    for cy in 0..32u32 {
+                                        for cx in 0..32u32 {
+                                            if let Some(cz) =
+                                                (0..32u32).rev().find(|&cz| brick.get([cx, cy, cz]))
+                                            {
+                                                let top = (kz * 32 + i64::from(cz) + 1) as f64;
+                                                let at = (kx * 32 + i64::from(cx), ky * 32 + i64::from(cy));
+                                                let e = map.entry(at).or_insert(f64::MIN);
+                                                *e = e.max(top);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        map
+                    };
+                    let (fine_tops, coarse_tops) = (tops(fine), tops(coarse));
+                    let (mut n, mut sum, mut worst, mut over, mut above) =
+                        (0usize, 0.0f64, 0.0f64, 0usize, 0usize);
+                    let mut devs: Vec<f64> = Vec::new();
+                    for (&(gx, gy), &top) in &coarse_tops {
+                        let children = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                            .iter()
+                            .filter_map(|(dx, dy)| fine_tops.get(&(2 * gx + dx, 2 * gy + dy)))
+                            .fold(None, |m: Option<f64>, t| Some(m.map_or(*t, |m| m.max(*t))));
+                        n += 1;
+                        match children {
+                            None => over += 1,
+                            Some(t) => {
+                                let dev = (top - t / 2.0).abs();
+                                sum += dev;
+                                devs.push(dev);
+                                worst = worst.max(dev);
+                                above += usize::from(dev > 0.5);
+                            }
+                        }
+                    }
+                    devs.sort_by(f64::total_cmp);
+                    let p99 = devs.get(devs.len() * 99 / 100).copied().unwrap_or(0.0);
+                    let cell = grid.brick_side(coarse) / 32.0;
+                    let at_swap = 1713.0 / (11.4 * 32.0 * grid.brick_side(fine) / 32.0 / cell);
+                    // One pixel: the distance at which `worst` cells (+ 1 cell where a column overhangs) is a pixel.
+                    let metres = p99.max(if over > 0 { 1.0 } else { 0.0 }) * cell;
+                    let d1 = metres * FOCAL;
+                    println!(
+                        "SWAP {scene} {mode:?} L{fine}->L{coarse}: {n} columns, mean dev {:.2} cells, 99th percentile {p99:.2} ({:.2} px at today's swap), worst {worst:.2}, >0.5 cell {above}, overhang {over} ({:.1} %); one pixel at the 99th percentile needs {d1:.0} m = {:.0} finer bricks out (ring cap 16)",
+                        sum / (n - over).max(1) as f64,
+                        p99 * at_swap,
+                        100.0 * over as f64 / n as f64,
+                        d1 / grid.brick_side(fine)
+                    );
+                }
+            }
+        }
+    }
+
+    /// `FrameDump::covering` and its text round trip: an orthographic Reversed-Z camera looking
+    /// down +z (clip = (x, y, 1 - z/100, 1)), pixel (5, 4) of a 10 by 10 picture looks along
+    /// (x, y) = (0.1, 0.1): the box over that point is hit at its entry depth, the box beside it
+    /// is not (control), a box behind the first is hit after it, and the text survives.
+    #[test]
+    fn a_frame_dump_finds_the_boxes_on_a_pixels_ray() {
+        let item = |x: f32, z: f32| DumpItem {
+            kind: 'B',
+            level: 2,
+            key: ChunkKey::new(-1, 2, 3),
+            lo: [x, 0.0, z],
+            side: 1.0,
+            selected: true,
+            stand_in: false,
+            in_order: true,
+            whole: false,
+            mode: "BandReadyOnly".to_string(),
+            quads: Some(12),
+            octants: 0b1010_0101,
+        };
+        let dump = FrameDump {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -0.01, 0.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ],
+            items: vec![item(0.0, 20.0), item(0.0, 10.0), item(5.0, 10.0)],
+        };
+        let hits = dump.covering([10, 10], 5, 4, 0.0);
+        assert_eq!(hits.len(), 2, "the box beside the ray was hit, or one over it missed: {hits:?}");
+        assert!((hits[0].0 - 0.10).abs() < 1e-3, "entry of the nearer box: {}", hits[0].0);
+        assert!(hits[0].0 < hits[1].0, "not nearest first");
+        assert_eq!(hits[0].1.lo, [0.0, 0.0, 10.0]);
+        assert!(dump.covering([10, 10], 9, 9, 0.0).is_empty(), "a pixel far from every box hit one");
+        let back = FrameDump::from_text(&dump.to_text()).expect("the text parses");
+        assert_eq!(back, dump, "the text lost something");
+    }
+
     #[test]
     fn the_shader_s_thin_face_literals_are_the_constants_the_tests_use() {
         let source = render_source();
@@ -6734,7 +7483,7 @@ mod tests {
             // calls the same one).
             set_corner_bits(quad);
         }
-        let packed = pack_quads(&single_mesh, 0);
+        let packed = pack_quads(&single_mesh);
         let pad_pos = |cell: [u32; 3], axis: usize, c_uv: [u32; 2], pad_scale: f32| -> [f32; 3] {
             let mut p: [f32; 3] = std::array::from_fn(|i| {
                 if cell[i] >= 32 {

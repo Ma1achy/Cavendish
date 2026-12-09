@@ -24,8 +24,11 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a body made of voxels | [a-voxel-body.md](a-voxel-body.md) | `platonic_row` in `crates/cav-sim/src/dev.rs` |
 | static matter in the world volume: a kind of piece, or a material | [a-world-piece.md](a-world-piece.md) | `PieceKind::Terrain` in `crates/cav-sim/src/world.rs` |
 | a generated world: a recipe of layers and expressions, the same chunk bits everywhere | [a-world-recipe.md](a-world-recipe.md) | `Layer::HeightField` and `Expr::Value` in `crates/cav-core/src/recipe.rs` |
+| where the Sun or Moon is at a time and site (a better ephemeris, a site, a phase), for the sky and the tide | [a-sky-body.md](a-sky-body.md) | `SkyClock` in `crates/cav-core/src/sky.rs` |
+| a light or emitter whose strength is physical (lux, cd/m²), its exposure, its cap, or the night tone | [a-photometric-source.md](a-photometric-source.md) | `PreExposure::of` in `crates/cav-core/src/photometry.rs` |
 | a vehicle class, a car's fitted layout, or a measured vehicle held out of the fit | [a-vehicle.md](a-vehicle.md) | `car_parts()` in `crates/cav-sim/src/vehicle/classes.rs` |
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
+| a layer of the look (how a pane's world is lit and finished: AO, sun, sky, tone, fog, colour), with the data look unchanged and the badge | [a-look-layer.md](a-look-layer.md) | `emitter_light` in `crates/cav-sim/src/look.rs` |
 | a density function on a material, or a new kind of one | [a-density-function.md](a-density-function.md) | `crates/cav-core/src/density/tests.rs` |
 | a timed pass of the frame, or a part of one, on the GPU (a scope, a mark, a counter) | [a-gpu-scope.md](a-gpu-scope.md) | the scene pass in `Renderer::draw_things`, `crates/cav-render/src/gpu_time.rs` |
 | a case of the perf tier (a script held to a stored baseline: counters and leaks fail, times are recorded) | [a-perf-case.md](a-perf-case.md) | `CASES` in `xtask/src/perf.rs` |
@@ -34,6 +37,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | something the first-person camera collides with (a new kind of matter) | [something-the-camera-collides-with.md](something-the-camera-collides-with.md) | `Matter::sphere` in `crates/cav-app/src/occupancy.rs` |
 | a profiling script, a field of the profile summary, or a hot-spot rule | [profiling.md](profiling.md) | `crates/cav/src/profile/run.rs` |
 | to the window: an action (menu item, key, palette entry), a button of the transport, a tool (its flyout, its options row), a layout, a panel or window, a starter | [a-tool-or-panel.md](a-tool-or-panel.md) | `proj-toggle` in `crates/cav-app/ui/actions.ron`; the Place tool |
+| a layer of a look (the beauty look's ambient occlusion, sun, sky, tone curve, fog, colour or glow): a field of `LookSpec`, its badge row, its resolved switch and its shader branch, with the data look left byte for byte as it was | [a-look-layer.md](a-look-layer.md) | `ambient_occlusion` in `crates/cav-sim/src/look.rs` and `crates/cav-render/src/ao.rs` |
 | a measure of the level of detail (a rule, a flight, a criterion with its control arm, the swap log) | [a-lod-measurement.md](a-lod-measurement.md) | `lod_transitions_before.rs` in `crates/cav-sim/tests` |
 | the level selection rule (a cut of the brick octree by screen-space error, its source of `E`, a criterion with its control, the golden swap log) | [a-level-selection.md](a-level-selection.md) | `cut/tests.rs` in `crates/cav-sim/src/world` |
 
